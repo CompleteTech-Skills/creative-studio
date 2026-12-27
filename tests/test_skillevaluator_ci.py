@@ -15,6 +15,7 @@ import tempfile
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
+from urllib.parse import urlsplit
 
 ROOT = Path(__file__).resolve().parents[1]
 ADVISORY_WORKFLOW = ROOT / '.github/workflows/skillevaluator.yml'
@@ -382,11 +383,11 @@ class SkillEvaluatorCI(unittest.TestCase):
                              ['SKILL.md', 'examples/keep/c'])
 
 
-def markdown_text(value):
+def markdown_text(value, *, table=True):
     escaped = html.escape(' '.join(value.split()), quote=False)
-    for char in '#`*_[]@|':
+    for char in '#\\`*_[]@':
         escaped = escaped.replace(char, f'&#{ord(char)};')
-    return escaped
+    return escaped.replace('|', '&#124;') if table else escaped
 
 
 class GateTests(unittest.TestCase):
@@ -414,12 +415,13 @@ class GateTests(unittest.TestCase):
               finding_message='Check this line', score=None, finding_path='sample file.txt',
               finding_uri='sample%20file.txt', finding_line=3, category='SECURITY', check='check: example',
               independent_errors=0, independent_warnings=0, harness_skip=True,
-              finding_content=None, finding_count=2, bandit_applicable=True):
+              finding_content=None, finding_count=2, bandit_applicable=True, suggestion=None):
         passed = status == 'passed'
         quality_passed = status != 'failed'
         if score is None:
             score = 80 if quality_passed else 77.5
-        quality = dict(overall_score=score, grade='B' if quality_passed else 'C', skill_name='hatch-pet')
+        quality = dict(overall_score=score, grade='B' if quality_passed else 'C', skill_name='hatch-pet',
+                       dimensions={'correctness': dict(score=80, weight=0.25)})
         findings, sarif_results, rules, groups = [], [], [], []
         finding_validator = CODE_RISK if category == 'BANDIT' else SECURITY
         validator_id = finding_validator.replace(' ', '-')
@@ -436,10 +438,11 @@ class GateTests(unittest.TestCase):
                 content = finding_content if located else None
                 finding_id, occurrence_id = f'F{max(1, index)}', f'O{index}'
                 findings.append(dict(category=category, check_name=check, severity=severity, message=message,
-                                     file_path=path, line_number=line, line_content=content, suggestion=None,
+                                     file_path=path, line_number=line, line_content=content, suggestion=suggestion,
                                      finding_id=finding_id, occurrence_id=occurrence_id, metadata=metadata))
                 if located:
-                    groups.append(dict(finding_id=finding_id, severity=severity, message=message,
+                    groups.append(dict(finding_id=finding_id, severity=severity, message=message, metadata=metadata,
+                                       category=category, check_name=check, suggestion=suggestion,
                                        validators=[finding_validator], occurrences=[], occurrence_count=0))
                 groups[-1]['occurrences'].append(dict(file_path=path, line_number=line,
                                                        occurrence_id=occurrence_id, validator=finding_validator))
@@ -455,6 +458,8 @@ class GateTests(unittest.TestCase):
                         location['region']['snippet'] = {'text': content}
                 sarif_results.append(dict(ruleId=rule_id, level=level, message=dict(text=sarif_message),
                                           properties=properties, locations=[dict(physicalLocation=location)]))
+                if suggestion:
+                    sarif_results[-1]['message']['markdown'] = f'{sarif_message}\n\n**Suggestion:** {suggestion}'
             rules.append(dict(id=rule_id, name=check, shortDescription=dict(text=check),
                               defaultConfiguration=dict(level=sarif_results[-1]['level'])))
         for group in groups:
@@ -462,13 +467,14 @@ class GateTests(unittest.TestCase):
         results = []
         for name, check_id in VALIDATORS:
             skipped = name == HARNESS and harness_skip
-            scans = list(incomplete) if name == SECURITY else []
+            scans = [tool for tool in incomplete if name == (CODE_RISK if tool in ('semgrep', 'bandit') else SECURITY)]
             records = findings if name == finding_validator else []
             outcome = ('failed' if records or (name == QUALITY and not quality_passed)
                        else 'incomplete' if scans else 'skipped' if skipped else 'passed')
             result = dict(validator=name, status=outcome, passed=outcome in ('passed', 'skipped'), skipped=skipped,
                           skip_reason='No supported skills or plugins found' if skipped else None,
-                          incomplete_scans=scans, findings=records, legacy=dict(messages=[]),
+                          incomplete_scans=scans, findings=records, legacy=dict(messages=[], errors=[], warnings=[]),
+                          description='', success_details=[],
                           publication_evidence=dict(schema_version=1, producer='skillevaluator.tier1',
                                                     tier=1, check_id=check_id))
             scanner = {SECURITY: 'skillspector', CODE_RISK: 'bandit', 'Secrets Detection': 'gitleaks'}.get(name)
@@ -476,21 +482,47 @@ class GateTests(unittest.TestCase):
                 result['scanners'] = {scanner: 'fixture-version'}
             if name == CODE_RISK and not bandit_applicable:
                 result['legacy']['messages'] = ['Found 0 Python, 1 Shell, 0 JavaScript/TypeScript files']
+            elif outcome == 'passed':
+                result['success_details'] = [dict(check=scanner or check_id, message='Completed')]
+            if name == SECURITY:
+                result['legacy']['errors'] = ['Diagnostic'] * independent_errors
+                result['legacy']['warnings'] = ['Coverage warning'] * independent_warnings
+            result['summary'] = dict(checks_performed=len(result['success_details']), files_scanned=0,
+                                     errors=len(result['legacy']['errors']), warnings=len(result['legacy']['warnings']),
+                                     critical_count=0, high_count=len(groups) if records else 0, medium_count=0, low_count=0)
             if name == QUALITY:
                 result['quality'] = quality
             results.append(result)
+        unfinished = sum(bool(row['incomplete_scans']) for row in results)
+        failures = sum(row['status'] == 'failed' for row in results)
+        passes = sum(row['status'] == 'passed' for row in results)
         report_data = dict(version='1.5.0', overall_passed=passed, overall_status=status, incomplete_scans=list(incomplete),
+                           total_skipped=int(harness_skip), total_advisory_skipped=0, total_errors=independent_errors,
+                           total_warnings=independent_warnings,
                            severity_counts=dict(critical=0, high=len(groups), medium=0, low=0),
                            finding_counts=dict(unique_findings=len(groups), distinct_occurrences=len(findings),
                                                raw_occurrences=len(findings), duplicates_removed=0,
+                                               occurrences_grouped=len(findings) - len(groups),
+                                               raw_by_severity=dict(critical=0, high=len(groups), medium=0, low=0,
+                                                                    info=int(bool(findings))),
                                                unique_by_severity=dict(critical=0, high=len(groups), medium=0, low=0, info=0)),
                            finding_groups=groups, message_counts=dict(independent_errors=independent_errors,
                                                                       independent_warnings=independent_warnings),
                            quality_summary=[quality], total_validators=len(results), results=results)
+        for row in results:
+            empty = dict(critical=0, high=0, medium=0, low=0, info=0)
+            row['finding_counts'] = report_data['finding_counts'] if row['findings'] else dict(
+                unique_findings=0, distinct_occurrences=0, raw_occurrences=0, duplicates_removed=0,
+                occurrences_grouped=0, raw_by_severity=empty, unique_by_severity=empty)
         successful = not incomplete if successful is None else successful
+        invocation = dict(executionSuccessful=successful)
+        if incomplete:
+            invocation['toolExecutionNotifications'] = [
+                dict(descriptor=dict(id='incomplete/' + tool), level='error',
+                     message=dict(text=tool + ' scan did not complete')) for tool in incomplete]
         sarif = {'version': '2.1.0', '$schema': SCHEMA, 'runs': [
-            dict(tool=dict(driver=dict(name='SkillEvaluator', rules=rules)), properties=dict(status=status),
-                 invocations=[dict(executionSuccessful=successful)], results=sarif_results),
+            dict(tool=dict(driver=dict(name='SkillEvaluator', version='1.5.0', rules=rules)), properties=dict(status=status),
+                 invocations=[invocation], results=sarif_results),
         ]}
         (self.reports / (base + '.json')).write_text(json.dumps(report_data), encoding='utf-8')
         (self.reports / (base + '.sarif.json')).write_text(json.dumps(sarif), encoding='utf-8')
@@ -518,23 +550,42 @@ class GateTests(unittest.TestCase):
                 reconciliation.append(f'| ... | | *{len(groups) - 10} more unique findings* | | |')
             reconciliation.append('')
         markdown = ['# SkillEvaluator Validation Report', '', f'**Status:** {label}', '', '## Summary', '',
-                    f'| Validator Results | {len(results)} |', f'| ⚠️ Incomplete | {int(bool(incomplete))} |',
+                    '| Metric | Value |', '|--------|-------|', f'| Validator Results | {len(results)} |',
+                    f'| Validators Run | {len(results) - int(harness_skip)} |', f'| ✅ Passed | {passes} |',
+                    f'| ❌ Failed | {failures} |', f'| ⚠️ Incomplete | {unfinished} |',
+                    *(['| ⏭️ Skipped | 1 |'] if harness_skip else []),
                     f'| Total Issues | {issues} |', '| Duplicate Occurrences Reconciled | 0 |', '',
                     *reconciliation, '## Quality Score', '',
                     '| Skill | Score | Grade | Type | Correctness | Discoverability | Reliability | Efficiency |',
                     '|-------|-------|-------|------|-------------|-----------------|-------------|------------|',
-                    f'| hatch-pet | {score:.1f} | {quality["grade"]} | — | 0.0 | 0.0 | 0.0 | 0.0 |', '', '## Results', '']
+                    f'| hatch-pet | {score:.1f} | {quality["grade"]} | — | 80.0 | 0.0 | 0.0 | 0.0 |', '', '## Results', '']
         labels = {'failed': '❌', 'incomplete': '⚠️ INCOMPLETE', 'passed': '✅', 'skipped': '⏭️ SKIPPED'}
         for result in results:
             name = result['validator']
             grade = f' {quality["grade"]}' if name == QUALITY else ''
             markdown.extend([f"### {labels[result['status']]}{grade} {name}", ''])
+            if name == QUALITY:
+                markdown.extend([f'**Overall: {score:.1f}/100 (Grade:{grade})** | Skill Type: unknown', '',
+                                 '| Dimension | Score | Weight |', '|-----------|-------|--------|',
+                                 '| Correctness | 80.0 | 25% |', ''])
             if result['incomplete_scans']:
                 markdown.extend(['**Incomplete scanners:** ' + ', '.join(result['incomplete_scans']), ''])
             if result['skipped']:
                 markdown.append('- Skip reason: ' + result['skip_reason'])
+            elif result['passed']:
+                for detail in result['success_details']:
+                    markdown.append(f"- [OK] **{detail['check']}**: Completed")
+                markdown.extend('- ' + message for message in result['legacy']['messages'])
+            else:
+                counts = result['summary']
+                markdown.extend([f"**{counts['errors']} errors, {counts['warnings']} warnings**", ''])
+                if counts['errors']:
+                    markdown.extend(['**Execution errors:**' if result['incomplete_scans'] else '**Errors:**', ''])
+                    markdown.extend(['- ❌ Diagnostic'] * counts['errors'] + [''])
             if result['findings']:
                 markdown.extend(self.markdown_findings(findings))
+            if result['incomplete_scans'] and not result['legacy']['errors']:
+                markdown.extend(['- ⚠️ Coverage warning'] * result['summary']['warnings'])
             markdown.append('')
         markdown.extend(['---', '*Generated by SkillEvaluator*'])
         markdown = '\n'.join(markdown)
@@ -552,11 +603,13 @@ class GateTests(unittest.TestCase):
             message = '<br>'.join(markdown_text(line) for line in finding['message'].splitlines())
             cell = re.sub(r'[\ud800-\udfff]', ' ', location)
             table.append(f'| {severity} | {message} | <code>{html.escape(cell, quote=False)}</code> |')
-            details.extend([f"**{number}. {markdown_text(finding['message'])}**", f"- File: `{location}`",
+            details.extend([f"**{number}. {markdown_text(finding['message'], table=False)}**", f"- File: `{location}`",
                             f"- Check: `{finding['check_name']}`", f"- Finding ID: `{finding['finding_id']}`",
                             f"- Occurrence ID: `{finding['occurrence_id']}`"])
             if content := finding['line_content']:
                 details.append(f"- Content: `{content}`")
+            if suggestion := finding['suggestion']:
+                details.append(f'- Fix: {suggestion}')
             details.append('')
         if len(findings) > 10:
             table.append(f'| ... | *{len(findings) - 10} more issues* | |')
@@ -601,14 +654,17 @@ class GateTests(unittest.TestCase):
             with self.subTest(case=case):
                 self.write()
                 heading = f'### ✅ {SECURITY}\n'
+                passed_body = heading + '\n- [OK] **skillspector**: Completed\n\n'
                 if case == 'missing':
                     def omit(report_data):
                         report_data['results'].remove(self.result(report_data))
                         report_data['total_validators'] -= 1
 
                     self.edit_json('.json', omit)
-                    self.edit_markdown(lambda text: text.replace(heading + '\n\n', '')
-                                       .replace('Validator Results | 12', 'Validator Results | 11'))
+                    self.edit_markdown(lambda text: text.replace(passed_body, '')
+                                       .replace('Validator Results | 12', 'Validator Results | 11')
+                                       .replace('Validators Run | 11', 'Validators Run | 10')
+                                       .replace('✅ Passed | 11', '✅ Passed | 10'))
                 elif case == 'duplicate':
                     self.edit_json('.json', lambda report_data: self.result(report_data).update(validator=CODE_RISK))
                     self.edit_markdown(lambda text: text.replace(heading, f'### ✅ {CODE_RISK}\n'))
@@ -622,9 +678,16 @@ class GateTests(unittest.TestCase):
                         'wrong producer': (dict(publication_evidence=None), heading),
                     }[case]
                     self.edit_json('.json', lambda report_data: self.result(report_data).update(fields))
-                    self.edit_markdown(lambda text: text.replace(heading, replacement))
-                    if case == 'incomplete':
-                        self.edit_markdown(lambda text: text.replace('| ⚠️ Incomplete | 0 |', '| ⚠️ Incomplete | 1 |'))
+                    if case in ('failed', 'incomplete'):
+                        label = '❌ Failed' if case == 'failed' else '⚠️ Incomplete'
+                        self.edit_markdown(lambda text: text.replace(passed_body, replacement + '\n**0 errors, 0 warnings**\n\n\n')
+                                           .replace('✅ Passed | 11', '✅ Passed | 10')
+                                           .replace(f'{label} | 0', f'{label} | 1'))
+                    elif case == 'skipped':
+                        self.edit_markdown(lambda text: text.replace(passed_body, replacement + '\n')
+                                           .replace('✅ Passed | 11', '✅ Passed | 10')
+                                           .replace('Validators Run | 11', 'Validators Run | 10')
+                                           .replace('⏭️ Skipped | 1', '⏭️ Skipped | 2'))
                 for mode in ('advisory', 'enforce'):
                     self.assertEqual(self.gate('0', mode), (2, ''))
                     self.assertEqual((self.root / 'output').read_text(encoding='utf-8'), '')
@@ -645,6 +708,151 @@ class GateTests(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertIn('| 77.5 | 0 | 1 | 0 | 0 |', summary)
         self.assertEqual(self.gate('1', 'enforce')[0], 1)
+
+    def assert_withheld(self, status):
+        for mode in ('advisory', 'enforce'):
+            with self.subTest(mode=mode):
+                self.assertEqual(self.gate(status, mode), (2, ''))
+                self.assertEqual((self.root / 'output').read_text(encoding='utf-8'), '')
+
+    def test_validator_work_and_status_must_agree(self):
+        def no_work(data):
+            row = self.result(data)
+            row['summary']['checks_performed'] = 0
+            row['success_details'].clear()
+
+        cases = {
+            'empty work': no_work,
+            'unreported gap': lambda data: self.result(data).update(reported_incomplete_scans=['skillspector']),
+            'skipped with gate failure': lambda data: self.result(data, HARNESS).update(gate_failures=['failed']),
+            'skipped with work': lambda data: self.result(data, HARNESS)['summary'].update(checks_performed=1),
+            'missing summary': lambda data: self.result(data).pop('summary'),
+            'nonempty errors': lambda data: self.result(data)['legacy'].update(errors=['failed']),
+            'wrong severity': lambda data: self.result(data)['summary'].update(high_count=1),
+            'wrong raw count': lambda data: self.result(data)['finding_counts'].update(raw_occurrences=1),
+            'wrong raw severity': lambda data: data['finding_counts']['raw_by_severity'].update(info=1),
+            'boolean tier': lambda data: self.result(data)['publication_evidence'].update(tier=True),
+            'wrong skip count': lambda data: data.update(total_skipped=0),
+        }
+        for case, change in cases.items():
+            with self.subTest(case=case):
+                self.write()
+                self.edit_json('.json', change)
+                if case == 'empty work':
+                    self.edit_markdown(lambda md: md.replace('- [OK] **skillspector**: Completed', '- All checks passed'))
+                self.assert_withheld('0')
+        for status in ('failed', 'incomplete'):
+            with self.subTest(status=status):
+                self.write(status=status, incomplete=['skillspector'])
+                self.edit_json('.json', lambda data: self.result(data).update(passed=True))
+                self.assert_withheld('1')
+
+    def test_complete_markdown_requires_summary_and_each_validator_body(self):
+        for status, before, after in (
+            ('passed', '| Validators Run | 11 |', '| Validators Run | 12 |'),
+            ('passed', '| ✅ Passed | 11 |', '| ✅ Passed | 1 |'),
+            ('passed', '| ❌ Failed | 0 |', '| ❌ Failed | 1 |'),
+            ('passed', '| ⏭️ Skipped | 1 |', ''),
+            ('passed', '- [OK] **skillspector**: Completed', ''),
+            ('passed', '**Overall: 80.0/100', '**Overall: 89.0/100'),
+            ('passed', '| Correctness | 80.0 |', '| Correctness | 79.0 |'),
+            ('failed', '**1 errors, 0 warnings**', '**0 errors, 0 warnings**'),
+            ('failed', '- ❌ Diagnostic', ''),
+            ('incomplete', '- ⚠️ Coverage warning', ''),
+        ):
+            with self.subTest(before=before):
+                self.write(status=status, independent_errors=int(status == 'failed'),
+                           independent_warnings=int(status == 'incomplete'),
+                           incomplete=['skillspector'] if status == 'incomplete' else [])
+                original = (self.reports / (BASE + '.md')).read_text(encoding='utf-8')
+                self.assertIn(before, original)
+                self.edit_markdown(lambda md: md.replace(before, after))
+                self.assert_withheld('0' if status == 'passed' else '1')
+        self.write(status='incomplete', incomplete=['skillspector'])
+        self.edit_markdown(lambda md: md.replace('**Incomplete scanners:** skillspector\n\n', '')
+                           .replace('### ✅ PII Scan\n\n', '### ✅ PII Scan\n\n**Incomplete scanners:** skillspector\n\n'))
+        self.assert_withheld('1')
+
+    def test_sarif_version_scanner_notifications_and_suggestions(self):
+        for change in (
+            lambda run: run['tool']['driver'].update(version='1.4.0'),
+            lambda run: run['invocations'][0].pop('toolExecutionNotifications'),
+            lambda run: run['invocations'][0]['toolExecutionNotifications'][0]['descriptor'].update(id='incomplete/other'),
+            lambda run: run['results'][0]['message'].update(markdown='Different advice'),
+            lambda run: run['results'][0]['message'].pop('markdown'),
+        ):
+            with self.subTest(change=change):
+                self.write(status='failed', incomplete=['skillspector'], suggestion='Check this file')
+                self.assertEqual(self.gate('1')[0], 0)
+                self.edit_json('.sarif.json', lambda data: change(data['runs'][0]))
+                self.assert_withheld('1')
+
+    def test_reconciliation_is_derived_from_reported_locations(self):
+        for change in (
+            lambda group: group['occurrences'][1].update(line_number=99),
+            lambda group: group['occurrences'][1].update(file_path='other.txt'),
+            lambda group: group['occurrences'][0].update(validator=QUALITY),
+            lambda group: group.update(check_name='other'),
+        ):
+            with self.subTest(change=change):
+                self.write(status='failed')
+                self.edit_json('.json', lambda data: change(data['finding_groups'][0]))
+                self.assert_withheld('1')
+        self.write(status='failed')
+        self.edit_json('.json', lambda data: data['finding_counts'].update(duplicates_removed=1))
+        self.edit_markdown(lambda md: md.replace('Reconciled | 0', 'Reconciled | 1'))
+        self.assert_withheld('1')
+
+    def test_folded_locations_count_once_and_stay_private(self):
+        self.write(status='failed', category='PII', check='emails')
+        locations = [dict(file='sample file.txt', line=3), dict(file='other.txt', line=8),
+                     dict(file='other.txt', line=8)]
+
+        def fold(data):
+            row = self.result(data)
+            row['findings'][0]['metadata']['occurrences'] = locations
+            for record in (data, row):
+                record['finding_counts'].update(distinct_occurrences=3, occurrences_grouped=2, duplicates_removed=1)
+            group = data['finding_groups'][0]
+            group['metadata']['occurrences'] = locations
+            group['occurrence_count'] = 3
+            group['occurrences'].insert(1, dict(occurrence_id='SEO-77b209e491a28adac5e0', validator=SECURITY,
+                                                file_path='other.txt', line_number=8))
+
+        self.edit_json('.json', fold)
+        self.edit_json('.sarif.json', lambda doc: doc['runs'][0]['results'][0]['properties']['metadata'].update(
+            occurrences=locations))
+        self.edit_markdown(lambda md: md.replace('Reconciled | 0', 'Reconciled | 1').replace(
+            '2 occurrences', '3 occurrences').replace(' | 2 | Security Scan |', ' | 3 | Security Scan |'))
+        self.assertEqual(self.gate('1')[0], 0)
+        public = (self.root / 'public' / 'findings.json').read_text(encoding='utf-8')
+        for key in ('other.txt', 'file_index', 'line', 'occurrences'):
+            self.assertNotIn(key, public)
+        self.edit_json('.json', lambda data: data['finding_groups'][0]['occurrences'][1].update(line_number=9))
+        self.assert_withheld('1')
+
+    def test_passing_quality_still_needs_minimum_when_another_check_is_incomplete(self):
+        self.write(status='incomplete', incomplete=['skillspector'], score=79)
+        self.assert_withheld('1')
+
+    def test_report_with_a_heading_in_a_source_snippet(self):
+        self.write(status='failed', finding_content='source\n### ✅ another\n## Results\nexample')
+        self.assertEqual(self.gate('1')[0], 0)
+
+    def test_ambiguous_output_sets_and_duplicate_fields_are_rejected(self):
+        self.write()
+        for suffix in ('.json', '.md'):
+            extra = self.reports / (BASE + '-orphan' + suffix)
+            extra.touch()
+            with self.subTest(orphan=suffix):
+                self.assert_withheld('0')
+            extra.unlink()
+        for suffix in ('.json', '.sarif.json'):
+            self.write()
+            path = self.reports / (BASE + suffix)
+            path.write_text('{"version":"wrong",' + path.read_text(encoding='utf-8')[1:], encoding='utf-8')
+            with self.subTest(duplicate=suffix):
+                self.assert_withheld('0')
 
     def test_incomplete_scan_is_named_and_blocks_only_when_enforced(self):
         self.write(status='failed', incomplete=['skillspector'])
@@ -716,7 +924,7 @@ class GateTests(unittest.TestCase):
 
     def test_incomplete_verdict_is_accepted(self):
         # One incomplete validator can represent more than one unfinished scanner.
-        self.write(status='incomplete', incomplete=['skillspector', 'gitleaks'])
+        self.write(status='incomplete', incomplete=['bandit', 'semgrep'])
         code, summary = self.gate('1')
         self.assertEqual(code, 0)
         self.assertIn('Incomplete scanners: 2', summary)
@@ -833,11 +1041,12 @@ class GateTests(unittest.TestCase):
                     self.assertEqual(self.gate('1', mode), (2, ''))
                     self.assertEqual((self.root / 'output').read_text(encoding='utf-8'), '')
 
-    @unittest.skipUnless(os.sep == '/', 'POSIX filenames can contain bytes that are not UTF-8')
     def test_markdown_details_preserve_exported_surrogate_escapes(self):
-        self.write(status='failed', finding_path='file-\udcff.txt', finding_uri='file-%FF.txt')
+        # Raw snippets can contain undecodable bytes on every platform.
+        paths = {'finding_path': 'file-\udcff.txt', 'finding_uri': 'file-%FF.txt'} if os.sep == '/' else {}
+        self.write(status='failed', finding_content='bytes-\udcff', **paths)
         self.assertEqual(self.gate('1')[0], 0)
-        self.edit_markdown(lambda text: text.replace(r'- File: `file-\udcff.txt:3`', '- File: `other.txt:3`'))
+        self.edit_markdown(lambda text: text.replace(r'bytes-\udcff', 'changed'))
         self.assertEqual(self.gate('1'), (2, ''))
 
     def test_sarif_rules_and_results_agree_with_json_findings(self):
@@ -877,29 +1086,48 @@ class GateTests(unittest.TestCase):
                     self.assertEqual(self.gate('1', mode), (2, ''))
 
     def test_sarif_uses_exporter_path_and_line_encoding(self):
+        outside = self.root / 'outside @ file.txt'
         for path, uri, line in (('nested\\café #%.md', 'nested/caf%C3%A9%20%23%25.md', '3'),
                                 ('notes:v2.md', './notes:v2.md', None),
                                 (str(self.skill / 'sample file.txt'), 'sample%20file.txt', 3),
-                                (str(self.root / 'outside file.txt'), (self.root / 'outside file.txt').as_uri(), 2)):
+                                (str(outside), self.outside_uri(outside), 2)):
             with self.subTest(path=path, line=line):
                 self.write(status='failed', finding_path=path, finding_uri=uri, finding_line=line)
                 self.assertEqual(self.gate('1')[0], 0)
 
-    def test_sarif_outside_file_under_symlinked_temp_directory(self):
+    @staticmethod
+    def outside_uri(path):
+        # The SARIF exporter leaves @ and : in the path component unescaped.
+        uri = urlsplit(path.as_uri())
+        return uri._replace(path=uri.path.replace('%40', '@').replace('%3A', ':')).geturl()
+
+    def check_outside_file_under_alias(self):
         parent = self.root / 'parent'
         parent.mkdir()
         alias = self.root / 'alias'
         try:
             alias.symlink_to(parent, target_is_directory=True)
-        except OSError as error:
-            self.skipTest(f'Directory symlinks unavailable: {error}')
+        except OSError:
+            # Windows runners without symlink privileges still exercise path normalization.
+            alias = parent / '..' / parent.name
         outside = self.temporary_root(alias) / 'outside file.txt'
-        self.write(status='failed', finding_path=str(outside), finding_uri=outside.as_uri())
+        self.write(status='failed', finding_path=str(outside), finding_uri=self.outside_uri(outside))
         self.assertEqual(self.gate('1')[0], 0)
+
+    def test_sarif_outside_file_under_symlinked_temp_directory(self):
+        self.check_outside_file_under_alias()
+
+    def test_outside_file_without_symlink_privileges(self):
+        with patch.object(Path, 'symlink_to', side_effect=PermissionError):
+            self.check_outside_file_under_alias()
 
     def test_sarif_manifest_anchor_is_required_only_for_skill_wide_findings(self):
         self.write(status='failed')
-        self.edit_json('.json', lambda report_data: self.result(report_data)['findings'][1].update(file_path='.'))
+        def use_dot(data):
+            self.result(data)['findings'][1].update(file_path='.')
+            data['finding_groups'][0]['occurrences'][0].update(file_path='.')
+
+        self.edit_json('.json', use_dot)
         self.edit_markdown(lambda text: text.replace('<code></code>', '<code>.</code>').replace('- File: ``', '- File: `.`'))
         self.assertEqual(self.gate('1')[0], 0)
 
@@ -960,6 +1188,8 @@ class GateTests(unittest.TestCase):
         self.assertEqual(code, 0)
         public = self.root / 'public'
         self.assertEqual({p.name for p in public.iterdir()}, {'summary.json', 'summary.md', 'findings.json'})
+        self.assertIn('`findings.json`', summary)
+        self.assertIn('git ls-tree -rz --name-only <revision>', summary)
         self.assertNotIn(email, summary)
         for path in public.iterdir():
             self.assertNotIn(email, path.read_text(encoding='utf-8'))

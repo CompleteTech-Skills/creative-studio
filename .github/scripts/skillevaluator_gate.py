@@ -7,8 +7,11 @@ Run from the root of the scanned checkout. Reads TIER1_MIN_SCORE from the enviro
 from collections import Counter
 import errno
 from functools import lru_cache
+import hashlib
 import html
 import json
+import math
+from operator import itemgetter
 import os
 from pathlib import Path
 import re
@@ -45,7 +48,8 @@ EXTERNAL_SCANNERS = {'Security Scan': 'skillspector', CODE_RISK_VALIDATOR: 'band
 HARNESS_SKIP = 'No supported skills or plugins found'
 MARKDOWN_LIMIT = 10
 MARKDOWN_SEVERITY = dict(critical='[CRIT]', high='[HIGH]', medium='[MED]', low='[LOW]', info='[INFO]')
-MARKDOWN_ENTITIES = {ord(char): f'&#{ord(char)};' for char in '#\\`*_[]@|'}
+PRIORITY = {severity: rank for rank, severity in enumerate(MARKDOWN_SEVERITY)}
+MARKDOWN_ENTITIES = {ord(char): f'&#{ord(char)};' for char in '#\\`*_[]@'}
 FINDINGS_TABLE = '| Severity | Issue | Location |'
 FINDINGS_DETAILS = '<summary>View Details</summary>'
 # Reviewed category names from the Tier 1 validators. Only these categories can carry
@@ -101,10 +105,25 @@ class EvidenceError(ValueError):
     """The reports do not show that a scan finished."""
 
 
+def unique_fields(pairs):
+    fields = dict(pairs)
+    if len(fields) != len(pairs):
+        raise ValueError
+    return fields
+
+
+def finite_number(text):
+    value = float(text)
+    if not math.isfinite(value):
+        raise ValueError
+    return value
+
+
 def load(path):
     try:
-        value = json.loads(path.read_text(encoding='utf-8'))
-    except (OSError, ValueError) as error:
+        value = json.loads(path.read_text(encoding='utf-8'), object_pairs_hook=unique_fields,
+                           parse_constant=finite_number, parse_float=finite_number)
+    except (OSError, ValueError, RecursionError) as error:
         raise EvidenceError('a JSON report is unreadable') from error
     if not isinstance(value, dict):
         raise EvidenceError('a JSON report is not an object')
@@ -120,6 +139,49 @@ def bandit_not_applicable(result):
         for detail in result.get('success_details', ()))
 
 
+def check_execution(result):
+    """A producer marker and a scanner version alone do not prove work."""
+    name, summary, legacy = result['validator'], result['summary'], result['legacy']
+    findings, details = result['findings'], result['success_details']
+    counts = Counter(finding['severity'] for finding in findings)
+    if (not isinstance(details, list) or not isinstance(summary, dict)
+            or not {'checks_performed', 'files_scanned'} <= summary.keys()
+            or any(not isinstance(item[key], str) for item in details for key in ('check', 'message'))
+            or any(type(value) is not int or value < 0 for value in summary.values())
+            or any(summary[key + '_count'] != counts[key] for key in SEVERITIES)
+            or any(not isinstance(legacy[key], list) or not all(isinstance(item, str) for item in legacy[key])
+                   for key in ('messages', 'errors', 'warnings'))
+            or any(summary[key] != len(legacy[key]) for key in ('errors', 'warnings'))):
+        raise ValueError
+    receipts = result.get('scanners', {})
+    scanner = EXTERNAL_SCANNERS.get(name)
+    allowed = {scanner} if scanner else set()
+    if name == CODE_RISK_VALIDATOR:
+        allowed.add('semgrep')
+    reported = result.get('reported_incomplete_scans', [])
+    gaps = result['incomplete_scans']
+    if (not isinstance(receipts, dict) or not receipts.keys() <= allowed or not set(gaps) <= allowed
+            or any(not isinstance(version, str) or not version.strip() for version in receipts.values())
+            or not isinstance(reported, list) or not set(reported) <= set(gaps) & receipts.keys()):
+        raise ValueError
+    work = summary['checks_performed'] or summary['files_scanned'] or details or findings
+    if result['passed'] and (summary['errors'] or result.get('confirmed_failure') or result.get('gate_failures')):
+        raise ValueError
+    if result['skipped']:
+        if work or receipts:
+            raise ValueError
+        return
+    no_python = name == CODE_RISK_VALIDATOR and bandit_not_applicable(result)
+    if scanner and scanner not in gaps and scanner not in receipts and not no_python:
+        raise ValueError
+    blocking = any(finding['severity'] in ('critical', 'high') or (
+        finding['severity'] == 'medium' and (finding['metadata'] or {}).get('fail_on_medium') is True)
+        for finding in findings)
+    if (result['status'] == 'passed' and not (work or no_python)
+            or result['status'] != 'failed' and (blocking or result.get('confirmed_failure'))):
+        raise ValueError
+
+
 def check_validators(report):
     """Reconcile the pinned command's validator lineup and gate outcomes."""
     try:
@@ -128,17 +190,19 @@ def check_validators(report):
                 or type(report['total_validators']) is not int or report['total_validators'] != len(results)
                 or Counter(result['validator'] for result in results) != Counter(TIER1_VALIDATORS.keys())):
             raise ValueError
-        outcomes = set()
+        outcomes = Counter()
+        incomplete = []
         for result in results:
             name, status, passed = result['validator'], result['status'], result['passed']
             skipped, reason, scanners = result['skipped'], result['skip_reason'], result['incomplete_scans']
             findings = result['findings']
             if (result['publication_evidence'] != {'schema_version': 1, 'producer': 'skillevaluator.tier1',
                                                    'tier': 1, 'check_id': TIER1_VALIDATORS[name]}
-                    or status not in RESULT_LABELS or type(passed) is not bool or type(skipped) is not bool
+                    or any(type(result['publication_evidence'][key]) is not int for key in ('schema_version', 'tier'))
+                    or status not in RESULT_LABELS or type(skipped) is not bool
+                    or passed is not (status in ('passed', 'skipped'))
                     or skipped != (status == 'skipped') or not isinstance(findings, list)
                     or not isinstance(scanners, list) or len(scanners) != len(set(scanners))
-                    or any(scanner not in report['incomplete_scans'] for scanner in scanners)
                     or (scanners and status not in ('failed', 'incomplete'))
                     or (status == 'incomplete' and not scanners)
                     or ('quality' in result and name != QUALITY_VALIDATOR)):
@@ -148,19 +212,15 @@ def check_validators(report):
                     raise ValueError
             elif reason is not None:
                 raise ValueError
-            if status == 'passed':
-                if (not passed or result.get('confirmed_failure') or result.get('gate_failures')
-                        or any(finding['severity'] in ('critical', 'high') for finding in findings)):
-                    raise ValueError
-                scanner = EXTERNAL_SCANNERS.get(name)
-                if scanner:
-                    receipt = result.get('scanners', {}).get(scanner)
-                    if not (isinstance(receipt, str) and receipt.strip()
-                            or name == CODE_RISK_VALIDATOR and bandit_not_applicable(result)):
-                        raise ValueError
-            outcomes.add(status)
+            check_execution(result)
+            outcomes[status] += 1
+            incomplete.extend(scanners)
         expected = 'failed' if 'failed' in outcomes else 'incomplete' if 'incomplete' in outcomes else 'passed'
-        if report['overall_status'] != expected:
+        totals = {'skipped': outcomes['skipped'], 'advisory_skipped': 0,
+                  **{key: sum(row['summary'][key] for row in results) for key in ('errors', 'warnings')}}
+        if (report['overall_status'] != expected or report['incomplete_scans'] != list(dict.fromkeys(incomplete))
+                or any(type(report['total_' + key]) is not int or report['total_' + key] != count
+                       for key, count in totals.items())):
             raise ValueError
     except (AttributeError, IndexError, KeyError, TypeError, ValueError) as error:
         raise EvidenceError('the JSON report lacks the required Tier 1 validator evidence or has a contradictory verdict') from error
@@ -199,7 +259,7 @@ def markdown_issues(report):
     return issues
 
 
-def check_markdown_quality(sections, quality):
+def check_markdown_quality(table, quality):
     columns = '| Skill | Score | Grade | Type | Correctness | Discoverability | Reliability | Efficiency |'
     separator = '|-------|-------|-------|------|-------------|-----------------|-------------|------------|'
     expected = []
@@ -213,7 +273,7 @@ def check_markdown_quality(sections, quality):
             scores = [f'{dimensions.get(name, {}).get("score", 0):.1f}' for name in QUALITY_COLUMNS]
             expected.append(f"| {item.get('skill_name', '—')} | {score:.1f} | {item.get('grade', '?')} "
                             f"| {item.get('skill_type', '—')} | {' | '.join(scores)} |")
-    if sections != ([expected] if quality else []):
+    if table != expected:
         raise ValueError
 
 
@@ -228,11 +288,12 @@ def markdown_characters(value, *, preserve_newlines=False):
     return ''.join(safe)
 
 
-def markdown_text(value, *, path=False):
+def markdown_text(value, *, path=False, table=True):
     text = markdown_characters(value)
     if not path:
         text = ' '.join(text.split())
-    return html.escape(text, quote=False).translate(MARKDOWN_ENTITIES)
+    escaped = html.escape(text, quote=False).translate(MARKDOWN_ENTITIES)
+    return escaped.replace('|', '&#124;') if table else escaped
 
 
 def finding_location(finding):
@@ -241,7 +302,7 @@ def finding_location(finding):
 
 
 def markdown_finding_detail(number, finding, location):
-    lines = [f"**{number}. {markdown_text(finding['message'])}**", f'- File: `{location}`',
+    lines = [f"**{number}. {markdown_text(finding['message'], table=False)}**", f'- File: `{location}`',
              f"- Check: `{finding['check_name']}`", f"- Finding ID: `{finding['finding_id']}`",
              f"- Occurrence ID: `{finding['occurrence_id']}`"]
     paths = []
@@ -262,15 +323,7 @@ def markdown_finding_detail(number, finding, location):
     return lines
 
 
-def check_markdown_findings(body, result):
-    findings = result['findings']
-    if not findings:
-        if FINDINGS_TABLE in body or FINDINGS_DETAILS in body:
-            raise ValueError
-        if result['skipped'] and f"\n- Skip reason: {markdown_text(result['skip_reason'])}\n" not in body:
-            raise ValueError
-        return
-
+def markdown_findings(findings):
     table = [FINDINGS_TABLE, '|----------|-------|----------|']
     details = ['<details>', FINDINGS_DETAILS, '']
     for number, finding in enumerate(findings[:MARKDOWN_LIMIT], 1):
@@ -287,53 +340,175 @@ def check_markdown_findings(body, result):
     if remaining > 0:
         table.append(f'| ... | *{remaining} more issues* | |')
         details.extend([f'*... and {remaining} more issues*', ''])
-    expected = '\n'.join(['', *table, '', *details, '</details>', ''])
-    # The exporter escapes lone surrogates when it writes raw details to UTF-8.
-    expected = expected.encode('utf-8', 'backslashreplace').decode('utf-8')
-    expected = expected.replace('\r\n', '\n').replace('\r', '\n')
-    before, marker, after = body.partition('\n' + FINDINGS_TABLE + '\n')
-    block = marker + after
-    if not block.startswith(expected):
-        raise ValueError
-    extras = before + block[len(expected):]
-    if FINDINGS_TABLE in extras or FINDINGS_DETAILS in extras:
-        raise ValueError
+    return [*table, '', *details, '</details>', '']
 
 
-def check_markdown_reconciliation(sections, report):
-    groups, counts = report['finding_groups'], report['finding_counts']
-    if not isinstance(groups, list) or len(groups) != counts['unique_findings']:
+def independent_diagnostics(result):
+    # Legacy messages mirror findings, sometimes with a collection label
+    # moved from the location to the beginning of the line.
+    mirrors = set()
+    for finding in result['findings']:
+        text = f"[{finding['category']}-{finding['severity'].upper()}] {finding['message']} in "
+        location = finding_location(finding)
+        prefix = ''
+        mirrors.add(text + location)
+        while location.startswith('[') and '] ' in location:
+            label, _, location = location.partition('] ')
+            prefix += label + '] '
+            mirrors.add(prefix + text + location)
+    return ([line for line in result['legacy'][key] if line not in mirrors] for key in ('errors', 'warnings'))
+
+
+def markdown_result(result, errors, warnings):
+    """Render the pinned Tier 1 result as a unit, including diagnostics without a finding."""
+    status, quality = result['status'], result.get('quality', {})
+    label = RESULT_LABELS[status]
+    if status in ('passed', 'failed') and quality.get('grade'):
+        label += f" {quality['grade']}"
+    lines = [f"### {label} {result['validator']}"]
+    if result['description']:
+        lines.append(f"*{result['description']}*")
+    lines.append('')
+    if quality.get('dimensions'):
+        lines.extend([f"**Overall: {quality['overall_score']:.1f}/100 (Grade: {quality.get('grade', '?')})** "
+                      f"| Skill Type: {quality.get('skill_type', 'unknown')}", '',
+                      '| Dimension | Score | Weight |', '|-----------|-------|--------|'])
+        for name, data in quality['dimensions'].items():
+            lines.append(f"| {name.title()} | {data.get('score', 0):.1f} | {data.get('weight', 0) * 100:.0f}% |")
+        lines.append('')
+    reference = result.get('skillspector_reference_summary')
+    if reference and status != 'passed':
+        qualifier = 'at least ' if reference['reference_occurrences_truncated'] else ''
+        lines.extend([f"- skillspector could not completely inspect {reference['affected_artifacts']} referenced "
+                      f"artifact(s) across {qualifier}{reference['reference_occurrences']} reference occurrence(s); "
+                      "each AE1 finding names the artifact and any reasons SkillSpector gave", ''])
+
+    gaps, findings = result['incomplete_scans'], result['findings']
+    if result['skipped']:
+        lines.append(f"- Skip reason: {markdown_text(result['skip_reason'], table=False)}")
+    elif status == 'passed':
+        if result['success_details']:
+            lines.extend(f"- [OK] **{item['check']}**: {item['message']}" for item in result['success_details'])
+        elif result['legacy']['messages']:
+            lines.extend(f'- {item}' for item in result['legacy']['messages'])
+        else:
+            lines.append('- All checks passed')
+        if findings:
+            lines.extend(['', f'**Non-blocking findings: {len(findings)}**', ''])
+    else:
+        if gaps:
+            lines.extend([f"**Incomplete scanners:** {', '.join(gaps)}", ''])
+        summary = result['summary']
+        lines.extend([f"**{summary['errors']} errors, {summary['warnings']} warnings**", ''])
+        if errors:
+            lines.extend(['**Execution errors:**' if gaps else '**Errors:**', ''])
+            lines.extend(f'- ❌ {html.escape(item, quote=False)}' for item in errors[:MARKDOWN_LIMIT])
+            if len(errors) > MARKDOWN_LIMIT:
+                lines.append(f'- *... and {len(errors) - MARKDOWN_LIMIT} more errors*')
+            lines.append('')
+    if findings:
+        lines.extend(markdown_findings(findings))
+    if gaps and not errors:
+        lines.extend(f'- ⚠️ {html.escape(item, quote=False)}' for item in warnings[:MARKDOWN_LIMIT])
+    return [*lines, '']
+
+
+def finding_locations(finding):
+    """Include locations folded into a single PII or quality record by 1.5.0."""
+    path, line = finding['file_path'], finding['line_number']
+    yield finding['occurrence_id'], path, line
+    metadata = finding['metadata'] or {}
+    extra = metadata.get('occurrences')
+    if not isinstance(extra, list):
+        return
+    for location in extra:
+        if not isinstance(location, dict) or 'file' not in location:
+            continue
+        file, number = location['file'], location.get('line')
+        if (file, number) == (path, line):
+            continue
+        # Finding.location_occurrence_id uses an empty source snippet here.
+        parts = [finding['finding_id'], str(file or '').replace('\\', '/'),
+                 '' if number is None else str(number), '']
+        if metadata.get('collection_skill_path'):
+            parts.append(str(metadata['collection_skill_path']))
+        identity = '\x1f'.join(parts).encode('utf-8', 'surrogatepass')
+        yield 'SEO-' + hashlib.sha256(identity, usedforsecurity=False).hexdigest()[:20], file, number
+
+
+def group_locations(entries):
+    locations = {}
+    reported = 0
+    for finding, validator in entries:
+        for key, path, line in finding_locations(finding):
+            reported += 1
+            if not isinstance(key, str) or not key:
+                raise ValueError
+            item = locations.setdefault(key, dict(occurrence_id=key, file_path=path,
+                                                  line_number=line, validator=validator))
+            if validator != item['validator']:
+                item['validators'] = sorted({*item.get('validators', ()), item['validator'], validator})
+
+    def order(item):
+        line = item['line_number']
+        return (str(item['file_path'] or ''), line if isinstance(line, int) else 0,
+                item['validator'], item['occurrence_id'])
+
+    return sorted(locations.values(), key=order), reported - len(locations)
+
+
+def reconcile_findings(results, counts):
+    """Rebuild both the per-validator and overall counts from raw evidence."""
+    records = {}
+    raw = dict.fromkeys(PRIORITY, 0)
+    unique = dict.fromkeys(PRIORITY, 0)
+    for result in results:
+        for finding in result['findings']:
+            raw[finding['severity']] += 1
+            key = finding['finding_id']
+            if not isinstance(key, str) or not key:
+                raise ValueError
+            records.setdefault(key, []).append((finding, result['validator']))
+
+    groups = []
+    duplicates = distinct = 0
+    for key, entries in records.items():
+        locations, repeated = group_locations(entries)
+        duplicates += repeated
+        distinct += len(locations)
+        first = entries[0][0]
+        severity = min((finding['severity'] for finding, _ in entries), key=PRIORITY.get)
+        unique[severity] += 1
+        group = {field: first[field] for field in ('category', 'check_name', 'message', 'suggestion', 'metadata')}
+        group.update(finding_id=key, severity=severity, validators=sorted({validator for _, validator in entries}),
+                     occurrences=locations, occurrence_count=len(locations))
+        groups.append(group)
+    expected = dict(raw_by_severity=raw, unique_by_severity=unique, raw_occurrences=sum(raw.values()),
+                    distinct_occurrences=distinct, unique_findings=len(groups), duplicates_removed=duplicates,
+                    occurrences_grouped=distinct - len(groups))
+    # JSON distinguishes booleans and floats from integer counts.
+    if json.dumps(counts, sort_keys=True) != json.dumps(expected, sort_keys=True):
         raise ValueError
-    priorities = {severity: rank for rank, severity in enumerate(MARKDOWN_SEVERITY)}
-    records, detailed = {}, set()
-    for result in report['results']:
-        for index, finding in enumerate(result['findings']):
-            finding_id = finding['finding_id']
-            records.setdefault(finding_id, []).append((finding, result['validator']))
-            if index < MARKDOWN_LIMIT and not result['skipped']:
-                detailed.add(finding_id)
-    if Counter(group['finding_id'] for group in groups) != Counter(records.keys()):
+    return groups
+
+
+def check_markdown_reconciliation(table, report):
+    validators = report['results']
+    for result in validators:
+        reconcile_findings([result], result['finding_counts'])
+    groups = reconcile_findings(validators, report['finding_counts'])
+    by_id = itemgetter('finding_id')
+    if (not isinstance(report['finding_groups'], list)
+            or sorted(report['finding_groups'], key=by_id) != sorted(groups, key=by_id)
+            or any(type(group['occurrence_count']) is not int for group in report['finding_groups'])):
         raise ValueError
-    for group in groups:
-        entries = records[group['finding_id']]
-        occurrence_ids = {item['occurrence_id'] for item in group['occurrences']}
-        if (group['validators'] != sorted({validator for _, validator in entries})
-                or group['message'] != entries[0][0]['message']
-                or group['severity'] != min((finding['severity'] for finding, _ in entries), key=priorities.get)
-                or len(group['occurrences']) != len(occurrence_ids) or len(occurrence_ids) != group['occurrence_count']
-                or any(finding['occurrence_id'] not in occurrence_ids for finding, _ in entries)):
-            raise ValueError
-    if sum(group['occurrence_count'] for group in groups) != counts['distinct_occurrences']:
-        raise ValueError
-    group_severities = Counter(group['severity'] for group in groups)
-    if any(counts['unique_by_severity'][severity] != group_severities[severity] for severity in MARKDOWN_SEVERITY):
-        raise ValueError
+    detailed = {finding['finding_id'] for result in validators for finding in result['findings'][:MARKDOWN_LIMIT]}
 
     expected = []
     if groups:
         expected.extend(['| Finding ID | Severity | Finding | Occurrences | Validators |',
                          '|------------|----------|---------|-------------|------------|'])
-        prioritized = sorted(groups, key=lambda group: (priorities[group['severity']],
+        prioritized = sorted(groups, key=lambda group: (PRIORITY[group['severity']],
                                                         -group['occurrence_count'], group['finding_id']))
         for group in prioritized[:MARKDOWN_LIMIT]:
             finding_id = group['finding_id']
@@ -347,7 +522,7 @@ def check_markdown_reconciliation(sections, report):
                             f"| {group['occurrence_count']} | {validators} |")
         if len(groups) > MARKDOWN_LIMIT:
             expected.append(f'| ... | | *{len(groups) - MARKDOWN_LIMIT} more unique findings* | | |')
-    if sections != ([expected] if groups else []):
+    if table != expected:
         raise ValueError
 
 
@@ -355,65 +530,54 @@ def check_markdown(markdown, report):
     """Check the reported summary, reconciliation and validator evidence against JSON."""
     try:
         validators = report['results']
-        headings = []
-        scanner_lines = []
-        all_scanners = set()
-        incomplete_count = 0
-        validator_quality = []
-        for result in validators:
-            name, status, scanners = result['validator'], result['status'], result['incomplete_scans']
-            grade = result.get('quality', {}).get('grade')
-            if 'quality' in result:
-                validator_quality.append(result['quality'])
-            if grade is not None and not isinstance(grade, str):
-                raise ValueError
-            label = RESULT_LABELS[status]
-            if status in ('passed', 'failed') and grade:
-                label += f' {grade}'
-            headings.append(f'### {label} {name}')
-            if scanners:
-                scanner_lines.append(', '.join(scanners))
-                all_scanners.update(scanners)
-            # A blocking finding can make an unfinished validator's heading say FAILED.
-            incomplete_count += bool(scanners)
-
+        outcomes = Counter(result['status'] for result in validators)
+        skipped = outcomes['skipped']
+        unfinished = sum(bool(result['incomplete_scans']) for result in validators)
         verdict = report['overall_status']
         status_label = RESULT_LABELS[verdict]
         if verdict != 'incomplete':
             status_label += f' {verdict.upper()}'
-        header, body = markdown.split('\n## Summary\n')
-        prelude, results = body.split('\n## Results\n')
+        header, _, rest = markdown.partition('\n## Summary\n')
+        prelude, _, results = rest.partition('\n## Results\n')
         summary, *sections = re.split(r'^## ', prelude, flags=re.M)
-        check_markdown_reconciliation([section.removeprefix('Finding Reconciliation\n').strip().splitlines()
-                                       for section in sections if section.startswith('Finding Reconciliation\n')], report)
-        quality = report.get('quality_summary', [])
-        if quality != validator_quality:
-            raise ValueError
-        check_markdown_quality([section.removeprefix('Quality Score\n').strip().splitlines()
-                                for section in sections if section.startswith('Quality Score\n')], quality)
-        duplicates = report['finding_counts']['duplicates_removed']
-        if type(duplicates) is not int or duplicates < 0:
-            raise ValueError
+        expected = ['| Metric | Value |', '|--------|-------|', f'| Validator Results | {len(validators)} |',
+                    f'| Validators Run | {len(validators) - skipped} |', f"| ✅ Passed | {outcomes['passed']} |",
+                    f"| ❌ Failed | {outcomes['failed']} |", f'| ⚠️ Incomplete | {unfinished} |']
+        if skipped:
+            expected.append(f'| ⏭️ Skipped | {skipped} |')
+        expected.extend([f'| Total Issues | {markdown_issues(report)} |',
+                         f"| Duplicate Occurrences Reconciled | {report['finding_counts']['duplicates_removed']} |"])
         if (not header.startswith('# SkillEvaluator Validation Report\n')
                 or re.findall(r'^\*\*Status:\*\* .*$', header, re.M) != [f'**Status:** {status_label}']
-                or re.findall(r'^\| Validator Results \| .*$', summary, re.M) !=
-                [f'| Validator Results | {len(validators)} |']
-                or re.findall(r'^\| ⚠️ Incomplete \| .*$', summary, re.M) !=
-                [f'| ⚠️ Incomplete | {incomplete_count} |']
-                or re.findall(r'^\| Total Issues \|.*$', summary, re.M) !=
-                [f'| Total Issues | {markdown_issues(report)} |']
-                or re.findall(r'^\| Duplicate Occurrences Reconciled \|.*$', summary, re.M) !=
-                [f'| Duplicate Occurrences Reconciled | {duplicates} |']
-                or re.findall(r'^\*\*Incomplete scanners:\*\* (.+)$', results, re.M) != scanner_lines
-                or all_scanners != set(report['incomplete_scans'])
-                or not results.endswith('\n---\n*Generated by SkillEvaluator*')):
+                or summary.strip().splitlines() != expected):
             raise ValueError
-        _, *result_parts = re.split(r'^(### (?:✅|❌|⚠️|⏭️) .+)$', results, flags=re.M)
-        if result_parts[::2] != headings:
+        quality = [row['quality'] for row in validators if 'quality' in row]
+        if report.get('quality_summary', []) != quality:
             raise ValueError
-        for body, result in zip(result_parts[1::2], validators, strict=True):
-            check_markdown_findings(body, result)
-    except (AttributeError, IndexError, KeyError, TypeError, ValueError) as error:
+        names = [section.partition('\n')[0] for section in sections]
+        if names != (['Finding Reconciliation'] if report['finding_groups'] else []) + (['Quality Score'] if quality else []):
+            raise ValueError
+        tables = {name: section.partition('\n')[2].strip().splitlines()
+                  for name, section in zip(names, sections)}
+        check_markdown_reconciliation(tables.get('Finding Reconciliation', []), report)
+        check_markdown_quality(tables.get('Quality Score', []), quality)
+
+        # Compare complete bodies instead of searching for headings in raw
+        # source excerpts, which can themselves contain Markdown headings.
+        lines = ['']
+        error_count = warning_count = 0
+        for result in validators:
+            errors, warnings = independent_diagnostics(result)
+            error_count += len(errors)
+            warning_count += sum(not item.startswith('Workflow scope: ') for item in warnings)
+            lines.extend(markdown_result(result, errors, warnings))
+        lines.extend(['---', '*Generated by SkillEvaluator*'])
+        rendered = '\n'.join(lines).encode('utf-8', 'backslashreplace').decode('utf-8')
+        if (results != rendered.replace('\r\n', '\n').replace('\r', '\n')
+                or error_count != report['message_counts']['independent_errors']
+                or warning_count != report['message_counts']['independent_warnings']):
+            raise ValueError
+    except (AttributeError, IndexError, KeyError, OverflowError, TypeError, ValueError) as error:
         raise EvidenceError('the Markdown report is incomplete or disagrees with JSON') from error
 
 
@@ -511,7 +675,13 @@ def check_location(result, finding, workspace):
         location['region'] = {'startLine': line}
         if scope is None and finding.get('line_content'):
             location['region']['snippet'] = {'text': finding['line_content']}
-    if result['locations'] != [{'physicalLocation': location}] or result['message']['text'] != message:
+    expected_message = {'text': message}
+    if suggestion := finding['suggestion']:
+        if finding['check_name'].startswith('quality_'):
+            message = markdown_text(message, table=False)
+            suggestion = markdown_text(suggestion, table=False)
+        expected_message['markdown'] = f'{message}\n\n**Suggestion:** {suggestion}'
+    if result['locations'] != [{'physicalLocation': location}] or result['message'] != expected_message:
         raise ValueError
     if line is not None and type(result['locations'][0]['physicalLocation']['region']['startLine']) is not int:
         raise ValueError
@@ -530,10 +700,14 @@ def check_sarif(document, report, workspace):
         driver = run['tool']['driver']
         results = run['results']
         invocations = run['invocations']
-        if (driver['name'] != 'SkillEvaluator' or not isinstance(results, list)
+        if (driver['name'] != 'SkillEvaluator' or driver['version'] != report['version'] or not isinstance(results, list)
                 or not isinstance(invocations, list) or len(invocations) != 1
                 or run['properties']['status'] != report['overall_status']
                 or invocations[0]['executionSuccessful'] is not (not report['incomplete_scans'])):
+            raise ValueError
+        notifications = [{'descriptor': {'id': f'incomplete/{tool}'}, 'level': 'error',
+                          'message': {'text': f'{tool} scan did not complete'}} for tool in report['incomplete_scans']]
+        if invocations[0].get('toolExecutionNotifications', []) != notifications:
             raise ValueError
 
         findings = []
@@ -570,19 +744,22 @@ def check_sarif(document, report, workspace):
         raise EvidenceError('the SARIF report is invalid or disagrees with JSON') from error
     if any(severity_counts[severity] != report['severity_counts'][severity] for severity in SEVERITIES):
         raise EvidenceError('the JSON severity counts disagree with its finding records')
-    if len(verified) != report['finding_counts']['raw_occurrences']:
-        raise EvidenceError('the JSON raw finding count disagrees with its finding records')
     return verified
 
 
 def read_reports(directory, status, minimum, workspace):
     if status not in ('0', '1'):
         raise EvidenceError('the scanner did not finish normally')
-    found = sorted(Path(directory).glob('skillevaluator-output-*.sarif.json'))
-    if len(found) != 1:
+    directory = Path(directory)
+    found = set(directory.glob('skillevaluator-output-*'))
+    sarifs = [path for path in found if path.name.endswith('.sarif.json')]
+    if len(sarifs) != 1:
         raise EvidenceError('expected exactly one set of reports')
-    sarif = found[0]
+    sarif = sarifs[0]
     base = sarif.name[:-len('.sarif.json')]
+    if (found != {sarif, directory / (base + '.md'), directory / (base + '.json')}
+            or any(path.is_symlink() or not path.is_file() for path in found)):
+        raise EvidenceError('expected exactly one set of regular report files')
     try:
         markdown = sarif.with_name(base + '.md').read_text(encoding='utf-8')
     except (OSError, UnicodeError) as error:
@@ -606,9 +783,10 @@ def read_reports(directory, status, minimum, workspace):
     score = quality[0].get('overall_score') if isinstance(quality, list) and quality and isinstance(quality[0], dict) else None
     if type(score) not in (int, float) or not 0 <= score <= 100:
         score = None
-    if passed and (score is None or score < minimum):
-        raise EvidenceError('the JSON report passes without a valid quality score at the configured minimum')
     check_validators(report)
+    quality_result = next(row for row in report['results'] if row['validator'] == QUALITY_VALIDATOR)
+    if quality_result['passed'] and (score is None or score < minimum):
+        raise EvidenceError('the quality check passes without a valid score at the configured minimum')
     check_markdown(markdown, report)
     findings = check_sarif(document, report, workspace)
     return {'status': verdict, 'incomplete_scanner_count': len(incomplete), 'quality_score': score,
@@ -664,7 +842,11 @@ def summarize(report, mode):
                       '| ' + ' | '.join(str(value) for value in
                                         (score, *(counts[name] for name in SEVERITIES))) + ' |',
                       '', f'Incomplete scanners: {report["incomplete_scanner_count"]}', '',
-                      'The artifact contains this summary and a privacy-filtered finding index.', ''])
+                      'The artifact contains `summary.md`, `summary.json` and `findings.json`.',
+                      'Each index entry represents one raw finding. Only reviewed rule IDs and eligible '
+                      'committed file locations are included. Raw reports and logs are deleted after the job.',
+                      'Resolve `file_index` as a zero-based position in the NUL-separated output of '
+                      '`git ls-tree -rz --name-only <revision>` at the revision in the index.', ''])
 
 
 def write_summary(text):
