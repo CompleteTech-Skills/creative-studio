@@ -1,0 +1,240 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Hatch fff-support-estimate v1",
+  "description": "Structural validation only; runtime also checks sizes against each other, IDs and paths.",
+  "$defs": {
+    "file": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "path": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 1024,
+          "pattern": "^(?!(?:[aA][uU][xX]|[cC][oO][mM]1|[cC][oO][mM]2|[cC][oO][mM]3|[cC][oO][mM]4|[cC][oO][mM]5|[cC][oO][mM]6|[cC][oO][mM]7|[cC][oO][mM]8|[cC][oO][mM]9|[cC][oO][nN]|[cC][oO][nN][iI][nN]\\$|[cC][oO][nN][oO][uU][tT]\\$|[lL][pP][tT]1|[lL][pP][tT]2|[lL][pP][tT]3|[lL][pP][tT]4|[lL][pP][tT]5|[lL][pP][tT]6|[lL][pP][tT]7|[lL][pP][tT]8|[lL][pP][tT]9|[nN][uU][lL]|[pP][rR][nN])(?:[./]|(?![\\s\\S])))[^/\\\\:<>\"|?*\\x00-\\x1f\\x7f\\ud800-\\udfff]*[^/\\\\:<>\"|?*\\x00-\\x1f\\x7f\\ud800-\\udfff .](?:/(?!(?:[aA][uU][xX]|[cC][oO][mM]1|[cC][oO][mM]2|[cC][oO][mM]3|[cC][oO][mM]4|[cC][oO][mM]5|[cC][oO][mM]6|[cC][oO][mM]7|[cC][oO][mM]8|[cC][oO][mM]9|[cC][oO][nN]|[cC][oO][nN][iI][nN]\\$|[cC][oO][nN][oO][uU][tT]\\$|[lL][pP][tT]1|[lL][pP][tT]2|[lL][pP][tT]3|[lL][pP][tT]4|[lL][pP][tT]5|[lL][pP][tT]6|[lL][pP][tT]7|[lL][pP][tT]8|[lL][pP][tT]9|[nN][uU][lL]|[pP][rR][nN])(?:[./]|(?![\\s\\S])))[^/\\\\:<>\"|?*\\x00-\\x1f\\x7f\\ud800-\\udfff]*[^/\\\\:<>\"|?*\\x00-\\x1f\\x7f\\ud800-\\udfff .])*(?![\\s\\S])"
+        },
+        "sha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}(?![\\s\\S])"
+        },
+        "bytes": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 268435456
+        }
+      },
+      "required": [
+        "path",
+        "sha256",
+        "bytes"
+      ]
+    }
+  },
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "schema_version": {
+      "type": "integer",
+      "const": 1
+    },
+    "kind": {
+      "const": "fff-support-estimate"
+    },
+    "id": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}(?![\\s\\S])"
+    },
+    "version": {
+      "type": "string",
+      "maxLength": 64,
+      "pattern": "^(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)(?![\\s\\S])"
+    },
+    "conventions": {
+      "const": {
+        "mesh": {
+          "handedness": "right",
+          "right": "+X",
+          "up": "+Y",
+          "forward": "+Z",
+          "unit": "meter",
+          "angles": "radian",
+          "quaternion": "XYZW",
+          "matrices": "column-vectors",
+          "time": "second"
+        },
+        "build_direction": "+Y",
+        "unit": "mm",
+        "angles": "degree",
+        "overhang_angle": "from-build-direction-vertical-wall-0-flat-ceiling-90"
+      }
+    },
+    "mesh": {
+      "type": [
+        "object",
+        "null"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "path": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 1024,
+          "pattern": "^(?!(?:[aA][uU][xX]|[cC][oO][mM]1|[cC][oO][mM]2|[cC][oO][mM]3|[cC][oO][mM]4|[cC][oO][mM]5|[cC][oO][mM]6|[cC][oO][mM]7|[cC][oO][mM]8|[cC][oO][mM]9|[cC][oO][nN]|[cC][oO][nN][iI][nN]\\$|[cC][oO][nN][oO][uU][tT]\\$|[lL][pP][tT]1|[lL][pP][tT]2|[lL][pP][tT]3|[lL][pP][tT]4|[lL][pP][tT]5|[lL][pP][tT]6|[lL][pP][tT]7|[lL][pP][tT]8|[lL][pP][tT]9|[nN][uU][lL]|[pP][rR][nN])(?:[./]|(?![\\s\\S])))[^/\\\\:<>\"|?*\\x00-\\x1f\\x7f\\ud800-\\udfff]*[^/\\\\:<>\"|?*\\x00-\\x1f\\x7f\\ud800-\\udfff .](?:/(?!(?:[aA][uU][xX]|[cC][oO][mM]1|[cC][oO][mM]2|[cC][oO][mM]3|[cC][oO][mM]4|[cC][oO][mM]5|[cC][oO][mM]6|[cC][oO][mM]7|[cC][oO][mM]8|[cC][oO][mM]9|[cC][oO][nN]|[cC][oO][nN][iI][nN]\\$|[cC][oO][nN][oO][uU][tT]\\$|[lL][pP][tT]1|[lL][pP][tT]2|[lL][pP][tT]3|[lL][pP][tT]4|[lL][pP][tT]5|[lL][pP][tT]6|[lL][pP][tT]7|[lL][pP][tT]8|[lL][pP][tT]9|[nN][uU][lL]|[pP][rR][nN])(?:[./]|(?![\\s\\S])))[^/\\\\:<>\"|?*\\x00-\\x1f\\x7f\\ud800-\\udfff]*[^/\\\\:<>\"|?*\\x00-\\x1f\\x7f\\ud800-\\udfff .])*(?![\\s\\S])"
+        },
+        "sha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}(?![\\s\\S])"
+        },
+        "bytes": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 268435456
+        }
+      },
+      "required": [
+        "path",
+        "sha256",
+        "bytes"
+      ]
+    },
+    "overhang_threshold_deg": {
+      "type": "number",
+      "minimum": 1e-06,
+      "exclusiveMaximum": 90,
+      "description": "Downward faces steeper than this need support. 0 is a vertical wall and 90 a flat ceiling."
+    },
+    "support_style": {
+      "enum": [
+        "pillar",
+        "tree"
+      ]
+    },
+    "support_z_gap_mm": {
+      "type": "number",
+      "minimum": 0,
+      "maximum": 1000000.0,
+      "description": "Air gap along the build direction between a support and the part."
+    },
+    "nozzle_diameter_mm": {
+      "type": "number",
+      "minimum": 1e-06,
+      "maximum": 1000000.0,
+      "description": "Diameter of the nozzle opening."
+    },
+    "layer_height_mm": {
+      "type": "number",
+      "minimum": 1e-06,
+      "maximum": 1000000.0,
+      "description": "Height of one layer. At most the nozzle diameter."
+    },
+    "infill_fraction": {
+      "type": "number",
+      "minimum": 0,
+      "maximum": 1,
+      "description": "Filled share of the volume inside the part; 1 is solid."
+    },
+    "filament_diameter_mm": {
+      "type": "number",
+      "minimum": 1e-06,
+      "maximum": 1000000.0,
+      "description": "Diameter of the filament before it melts."
+    },
+    "filament_density_g_cm3": {
+      "type": [
+        "number",
+        "null"
+      ],
+      "minimum": 1e-06,
+      "maximum": 100,
+      "description": "Density of the filament. Null when not known."
+    },
+    "print_speed_mm_s": {
+      "type": [
+        "number",
+        "null"
+      ],
+      "minimum": 1e-06,
+      "maximum": 1000000.0,
+      "description": "Average speed of the nozzle while it extrudes. Null when not known."
+    },
+    "estimate": {
+      "type": [
+        "object",
+        "null"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "filament_mm": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 1000000000000.0,
+          "description": "Length of filament for the part and its supports."
+        },
+        "mass_g": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "minimum": 0,
+          "maximum": 1000000000000.0,
+          "description": "Mass of that filament. Null when the density is not known."
+        },
+        "estimated_print_time_s": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "minimum": 0,
+          "maximum": 1000000000000.0,
+          "description": "Time to print the part and its supports. Null when the speed is not known."
+        }
+      },
+      "required": [
+        "filament_mm",
+        "mass_g",
+        "estimated_print_time_s"
+      ],
+      "description": "Null before the estimate is made. An estimate names its mesh."
+    },
+    "extensions": {
+      "type": "array",
+      "minItems": 0,
+      "maxItems": 32,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "namespace": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}(?![\\s\\S])"
+          },
+          "payload": {
+            "$ref": "#/$defs/file"
+          }
+        },
+        "required": [
+          "namespace",
+          "payload"
+        ]
+      }
+    }
+  },
+  "required": [
+    "schema_version",
+    "kind",
+    "id",
+    "version",
+    "conventions",
+    "mesh",
+    "overhang_threshold_deg",
+    "support_style",
+    "support_z_gap_mm",
+    "nozzle_diameter_mm",
+    "layer_height_mm",
+    "infill_fraction",
+    "filament_diameter_mm",
+    "filament_density_g_cm3",
+    "print_speed_mm_s",
+    "estimate"
+  ]
+}

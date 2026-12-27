@@ -1,0 +1,41 @@
+{
+  "schema_version": 1,
+  "kind": "cnc-toolpath-spec",
+  "id": "lid-milling",
+  "version": "1.0.0",
+  "conventions": {
+    "basis": "right-handed-z-up",
+    "unit": "mm",
+    "angles": "degree",
+    "spindle_axis": "+Z",
+    "tab_width": "material-left-along-the-part-edge",
+    "tab_height": "up-from-the-bottom-of-the-cut"
+  },
+  "dialect": "grbl",
+  "stock_bounds_mm": {
+    "minimum": [
+      0,
+      0,
+      -6
+    ],
+    "maximum": [
+      120,
+      80,
+      0
+    ]
+  },
+  "safe_z_mm": 5,
+  "cutter_diameter_mm": 3.175,
+  "step_over_fraction": 0.4,
+  "step_down_mm": 1.5,
+  "pocket_strategy": "spiral",
+  "feed_rate_mm_min": 800,
+  "plunge_rate_mm_min": 250,
+  "rapid_rate_mm_min": 3000,
+  "spindle_speed_rpm": null,
+  "holding_tabs": {
+    "tab_count": 4,
+    "tab_width_mm": 5,
+    "tab_height_mm": 1.2
+  }
+}

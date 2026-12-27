@@ -1,0 +1,351 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Hatch snap-fit-enclosure-spec v1",
+  "description": "Structural validation only; runtime also checks sizes against each other, IDs and paths.",
+  "$defs": {
+    "file": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "path": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 1024,
+          "pattern": "^(?!(?:[aA][uU][xX]|[cC][oO][mM]1|[cC][oO][mM]2|[cC][oO][mM]3|[cC][oO][mM]4|[cC][oO][mM]5|[cC][oO][mM]6|[cC][oO][mM]7|[cC][oO][mM]8|[cC][oO][mM]9|[cC][oO][nN]|[cC][oO][nN][iI][nN]\\$|[cC][oO][nN][oO][uU][tT]\\$|[lL][pP][tT]1|[lL][pP][tT]2|[lL][pP][tT]3|[lL][pP][tT]4|[lL][pP][tT]5|[lL][pP][tT]6|[lL][pP][tT]7|[lL][pP][tT]8|[lL][pP][tT]9|[nN][uU][lL]|[pP][rR][nN])(?:[./]|(?![\\s\\S])))[^/\\\\:<>\"|?*\\x00-\\x1f\\x7f\\ud800-\\udfff]*[^/\\\\:<>\"|?*\\x00-\\x1f\\x7f\\ud800-\\udfff .](?:/(?!(?:[aA][uU][xX]|[cC][oO][mM]1|[cC][oO][mM]2|[cC][oO][mM]3|[cC][oO][mM]4|[cC][oO][mM]5|[cC][oO][mM]6|[cC][oO][mM]7|[cC][oO][mM]8|[cC][oO][mM]9|[cC][oO][nN]|[cC][oO][nN][iI][nN]\\$|[cC][oO][nN][oO][uU][tT]\\$|[lL][pP][tT]1|[lL][pP][tT]2|[lL][pP][tT]3|[lL][pP][tT]4|[lL][pP][tT]5|[lL][pP][tT]6|[lL][pP][tT]7|[lL][pP][tT]8|[lL][pP][tT]9|[nN][uU][lL]|[pP][rR][nN])(?:[./]|(?![\\s\\S])))[^/\\\\:<>\"|?*\\x00-\\x1f\\x7f\\ud800-\\udfff]*[^/\\\\:<>\"|?*\\x00-\\x1f\\x7f\\ud800-\\udfff .])*(?![\\s\\S])"
+        },
+        "sha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}(?![\\s\\S])"
+        },
+        "bytes": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 268435456
+        }
+      },
+      "required": [
+        "path",
+        "sha256",
+        "bytes"
+      ]
+    }
+  },
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "schema_version": {
+      "type": "integer",
+      "const": 1
+    },
+    "kind": {
+      "const": "snap-fit-enclosure-spec"
+    },
+    "id": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}(?![\\s\\S])"
+    },
+    "version": {
+      "type": "string",
+      "maxLength": 64,
+      "pattern": "^(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)(?![\\s\\S])"
+    },
+    "conventions": {
+      "const": {
+        "unit": "mm",
+        "angles": "degree",
+        "snap_fit_angles": "from-the-length-of-the-arm",
+        "hinge_slots": "parallel-to-the-bend-axis"
+      }
+    },
+    "cantilever_snap_fits": {
+      "type": "array",
+      "minItems": 0,
+      "maxItems": 256,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "id": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}(?![\\s\\S])"
+          },
+          "arm_length_mm": {
+            "type": "number",
+            "minimum": 1e-06,
+            "maximum": 1000000.0,
+            "description": "From the fixed end to the start of the barb."
+          },
+          "arm_width_mm": {
+            "type": "number",
+            "minimum": 1e-06,
+            "maximum": 1000000.0,
+            "description": "Across the arm, square to the bending direction."
+          },
+          "root_thickness_mm": {
+            "type": "number",
+            "minimum": 1e-06,
+            "maximum": 1000000.0,
+            "description": "In the bending direction, at the fixed end."
+          },
+          "tip_thickness_mm": {
+            "type": "number",
+            "minimum": 1e-06,
+            "maximum": 1000000.0,
+            "description": "In the bending direction, at the barb. At most root_thickness_mm."
+          },
+          "undercut_mm": {
+            "type": "number",
+            "minimum": 1e-06,
+            "maximum": 1000000.0,
+            "description": "How far the barb stands out, which is how far the arm must bend."
+          },
+          "insertion_angle_deg": {
+            "type": "number",
+            "minimum": 1,
+            "maximum": 89,
+            "description": "Slope of the chamfer that bends the arm during assembly."
+          },
+          "retention_angle_deg": {
+            "type": "number",
+            "minimum": 1,
+            "maximum": 90,
+            "description": "Slope of the face that holds the parts together; 90 does not release."
+          },
+          "yield_strain": {
+            "type": "number",
+            "minimum": 1e-06,
+            "maximum": 1,
+            "description": "Strain at which the material yields; 0.02 is 2 percent."
+          }
+        },
+        "required": [
+          "id",
+          "arm_length_mm",
+          "arm_width_mm",
+          "root_thickness_mm",
+          "tip_thickness_mm",
+          "undercut_mm",
+          "insertion_angle_deg",
+          "retention_angle_deg",
+          "yield_strain"
+        ]
+      },
+      "description": "Bending arms with a barb at the free end."
+    },
+    "pcb_standoff_bosses": {
+      "type": "array",
+      "minItems": 0,
+      "maxItems": 256,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "id": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}(?![\\s\\S])"
+          },
+          "height_mm": {
+            "type": "number",
+            "minimum": 1e-06,
+            "maximum": 1000000.0,
+            "description": "Height of the post."
+          },
+          "outer_diameter_mm": {
+            "type": "number",
+            "minimum": 1e-06,
+            "maximum": 1000000.0,
+            "description": "Diameter of the post."
+          },
+          "hole_diameter_mm": {
+            "type": "number",
+            "minimum": 1e-06,
+            "maximum": 1000000.0,
+            "description": "Diameter of the pilot or insert hole."
+          },
+          "hole_depth_mm": {
+            "type": "number",
+            "minimum": 1e-06,
+            "maximum": 1000000.0,
+            "description": "Depth from the top. Equal to height_mm for a through hole."
+          },
+          "counterbore": {
+            "type": [
+              "object",
+              "null"
+            ],
+            "additionalProperties": false,
+            "properties": {
+              "diameter_mm": {
+                "type": "number",
+                "minimum": 1e-06,
+                "maximum": 1000000.0,
+                "description": "Diameter of the wider part of the hole."
+              },
+              "depth_mm": {
+                "type": "number",
+                "minimum": 1e-06,
+                "maximum": 1000000.0,
+                "description": "Depth of the wider part, from the top."
+              }
+            },
+            "required": [
+              "diameter_mm",
+              "depth_mm"
+            ],
+            "description": "Wider part at the top of the hole. Null when there is none."
+          },
+          "ribs": {
+            "type": [
+              "object",
+              "null"
+            ],
+            "additionalProperties": false,
+            "properties": {
+              "rib_count": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 64,
+                "description": "Ribs, evenly spaced around the post."
+              },
+              "thickness_mm": {
+                "type": "number",
+                "minimum": 1e-06,
+                "maximum": 1000000.0,
+                "description": "Thickness of each rib."
+              },
+              "length_mm": {
+                "type": "number",
+                "minimum": 1e-06,
+                "maximum": 1000000.0,
+                "description": "How far each rib reaches out from the side of the post, at the base."
+              },
+              "height_mm": {
+                "type": "number",
+                "minimum": 1e-06,
+                "maximum": 1000000.0,
+                "description": "Height of each rib at the post. At most the height of the post."
+              }
+            },
+            "required": [
+              "rib_count",
+              "thickness_mm",
+              "length_mm",
+              "height_mm"
+            ],
+            "description": "Reinforcement around the base. Null when there is none."
+          }
+        },
+        "required": [
+          "id",
+          "height_mm",
+          "outer_diameter_mm",
+          "hole_diameter_mm",
+          "hole_depth_mm",
+          "counterbore",
+          "ribs"
+        ]
+      },
+      "description": "Round posts with a screw or insert hole along the axis."
+    },
+    "living_hinge_patterns": {
+      "type": "array",
+      "minItems": 0,
+      "maxItems": 256,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "id": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}(?![\\s\\S])"
+          },
+          "sheet_thickness_mm": {
+            "type": "number",
+            "minimum": 1e-06,
+            "maximum": 1000000.0,
+            "description": "Thickness of the sheet."
+          },
+          "kerf_mm": {
+            "type": "number",
+            "minimum": 1e-06,
+            "maximum": 1000000.0,
+            "description": "Width of each slot, which is the full width of one cut."
+          },
+          "slot_length_mm": {
+            "type": "number",
+            "minimum": 1e-06,
+            "maximum": 1000000.0,
+            "description": "Length of each slot."
+          },
+          "slot_gap_mm": {
+            "type": "number",
+            "minimum": 1e-06,
+            "maximum": 1000000.0,
+            "description": "Uncut material between two slots of the same row."
+          },
+          "row_spacing_mm": {
+            "type": "number",
+            "minimum": 1e-06,
+            "maximum": 1000000.0,
+            "description": "Distance between the center lines of neighboring rows."
+          },
+          "pattern_width_mm": {
+            "type": "number",
+            "minimum": 1e-06,
+            "maximum": 1000000.0,
+            "description": "Size of the pattern along the bend axis."
+          },
+          "pattern_length_mm": {
+            "type": "number",
+            "minimum": 1e-06,
+            "maximum": 1000000.0,
+            "description": "Size of the pattern across the bend axis, measured flat."
+          }
+        },
+        "required": [
+          "id",
+          "sheet_thickness_mm",
+          "kerf_mm",
+          "slot_length_mm",
+          "slot_gap_mm",
+          "row_spacing_mm",
+          "pattern_width_mm",
+          "pattern_length_mm"
+        ]
+      },
+      "description": "Rows of slots that let a flat sheet bend."
+    },
+    "extensions": {
+      "type": "array",
+      "minItems": 0,
+      "maxItems": 32,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "namespace": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}(?![\\s\\S])"
+          },
+          "payload": {
+            "$ref": "#/$defs/file"
+          }
+        },
+        "required": [
+          "namespace",
+          "payload"
+        ]
+      }
+    }
+  },
+  "required": [
+    "schema_version",
+    "kind",
+    "id",
+    "version",
+    "conventions",
+    "cantilever_snap_fits",
+    "pcb_standoff_bosses",
+    "living_hinge_patterns"
+  ]
+}
