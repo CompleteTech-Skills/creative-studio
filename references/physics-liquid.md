@@ -8,9 +8,11 @@ independent gzip BOBJ mesh decoder. `verify CACHE_DIRECTORY` checks the full
 artifact inventory, source identities and those retained comparisons without
 running Blender. Each worker report records SHA-256 digests of its canonical
 job, mesh sample file and each review PNG it rendered. The bake report also
-records a digest for every OpenVDB file. Verification checks the exact sets
-of frames and the retained bytes against these reports. Both maps use
-zero-based output frames, so frame 0 refers to `fluid_data_0001.vdb` and
+records a digest for every OpenVDB file and compressed BOBJ mesh. Verification
+checks the exact sets of frames and the retained bytes against these reports.
+Motion checks use decoded surfaces, so changing gzip metadata cannot establish
+movement. All maps use zero-based output frames, so frame 0 refers to
+`fluid_data_0001.vdb`, `fluid_mesh_0001.bobj.gz` and
 `frame-0000.png` or `replay-frame-0000.png`. The bake worker also hashes
 `scene.blend` after the final save. The host checks that digest before
 launching the reopen worker and again during offline verification.
@@ -28,6 +30,12 @@ velocity, emission interval and explicit domain boundaries have bounded
 settings. Spray, foam, bubbles, dynamic rigid-fluid feedback, external force
 fields and solver continuation are rejected or unavailable. It does not
 advertise these capabilities through the rigid-body backend.
+
+Before baking and after reopening, the worker records the original domain
+cube's eight local vertices and its world matrix at Blender frame 1.
+Verification checks both measurements against the requested cube in Blender
+coordinates at float32 precision. This checks the size and center independently
+of the normalized BOBJ positions.
 
 The engineering fixture pours water into a simple container. The native solver
 generates the liquid surface. The `--moving` option adds a paddle with an

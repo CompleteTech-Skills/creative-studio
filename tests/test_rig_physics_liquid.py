@@ -21,7 +21,7 @@ sys.path.insert(0,str(Path(__file__).resolve().parents[1]/'scripts'))
 import physics_backends as core
 from physics_liquid import _expected_inlet,_expected_location_curves,_native_float,simulate,verify_cache
 from physics_liquid_example import build_liquid_inputs
-from physics_liquid_mesh import canonical_vertices
+from physics_liquid_mesh import canonical_vertices,decode_bobj
 from test_rig_physics_liquid_mesh import encoded,vdb_container
 
 
@@ -185,6 +185,7 @@ class LiquidWorkerSampleTests(unittest.TestCase):
             samples=[dict(frame=i,vertices=[],triangles=[]) for i in range(3)]
             for frame in range(3):
                 core._write(root/f'cache/data/fluid_data_{frame+1:04d}.vdb',bytes([frame]))
+                core._write(root/f'cache/mesh/fluid_mesh_{frame+1:04d}.bobj.gz',bytes([frame+6]))
             for frame in (2,0):
                 core._write(root/f'frame-{frame:04d}.png',bytes([frame+3]))
             (root/'scene.blend').write_bytes(b'pre-bake save')
@@ -204,6 +205,7 @@ class LiquidWorkerSampleTests(unittest.TestCase):
             self.assertEqual(report['samples_sha256'],core.digest(payload))
             self.assertEqual(report['blend_sha256'],core.digest(b'final save'))
             self.assertEqual(report['vdb_sha256'],{str(i):core.digest(bytes([i])) for i in range(3)})
+            self.assertEqual(report['bobj_sha256'],{str(i):core.digest(bytes([i+6])) for i in range(3)})
             self.assertEqual(report['png_sha256'],{str(i):core.digest(bytes([i+3])) for i in (2,0)})
 
     def test_cancelled_render_cannot_claim_existing_png(self):
@@ -363,6 +365,12 @@ class LiquidAdmissionAndCacheTests(unittest.TestCase):
             x,y,z=map(_native_float,body['transform']['translation'])
             transforms[body['id']]=[[1.,0.,0.,x],[0.,1.,0.,y],[0.,0.,1.,z],[0.,0.,0.,1.]]
         obstacle_motion={name:[] for name in world['components'][0]['colliders']}
+        component=world['components'][0]
+        half=_native_float(component['size'][0]/2)
+        x,y,z=component['transform']['translation']
+        cage=dict(vertices=[[a,b,c] for a in (-half,half) for b in (-half,half) for c in (-half,half)],
+                  matrix_world=[[1.,0.,0.,_native_float(x)],[0.,1.,0.,_native_float(-z)],
+                                [0.,0.,1.,_native_float(y)],[0.,0.,0.,1.]])
         if moving:
             obstacle_motion['paddle']=[dict(axis=i,keys=[[1.,a,'LINEAR'],[3.,b,'LINEAR']])
                 for i,(a,b) in enumerate([(-.5,.5),(0.,0.),(_native_float(.45),_native_float(.45))])]
@@ -378,7 +386,7 @@ class LiquidAdmissionAndCacheTests(unittest.TestCase):
                 hashes[str(frame)]=core.digest(png.getvalue())
             return hashes
         core._write(root/'replay-report.json',core.canonical(dict(mode='reopen',blend_sha256=core.digest(blend),
-            png_sha256=render_files('replay-'),
+            png_sha256=render_files('replay-'),domain_cage=cage,
             job_sha256=core.digest(core.canonical(job)),domain_name=world['components'][0]['id'],
             samples_sha256=core.digest((root/'replay-mesh-samples.json').read_bytes()),
             initial_source_transforms=transforms,source_mesh_sha256=mesh_hashes,
@@ -389,7 +397,8 @@ class LiquidAdmissionAndCacheTests(unittest.TestCase):
             device='cpu',precision='mixed',solver_name='Blender Mantaflow liquid',solver_version='bundled with Blender')
         if backend_override is not None:backend.update(backend_override)
         report=dict(world_sha256=world_hash,settings_sha256=settings_hash,blend_sha256=core.digest(blend),
-            png_sha256=render_files(''),
+            png_sha256=render_files(''),domain_cage=cage,
+            bobj_sha256={str(i):core.digest((root/f'cache/mesh/fluid_mesh_{i+1:04d}.bobj.gz').read_bytes()) for i in range(3)},
             vdb_sha256={str(i):core.digest((root/f'cache/data/fluid_data_{i+1:04d}.vdb').read_bytes()) for i in range(3)},
             job_sha256=core.digest(core.canonical(dict(job,mode='simulate',expected_blend_sha256=None))),
             samples_sha256=core.digest((root/'mesh-samples.json').read_bytes()),
@@ -454,7 +463,11 @@ class LiquidAdmissionAndCacheTests(unittest.TestCase):
             bpy=Mock()
             domain=core.parse(job)['world']['components'][0]
             bpy.data.objects={name:SimpleNamespace(animation_data=None) for name in domain['colliders']}
-            bpy.data.objects[domain['id']]=SimpleNamespace(name='observed-domain')
+            # The original cage and object matrix differ from the request and evaluated surface.
+            points=[[x,y,z] for x in (-2.,2.) for y in (-2.,2.) for z in (-2.,2.)]
+            matrix=[[1.,0.,0.,.5],[0.,1.,0.,-.25],[0.,0.,1.,2.],[0.,0.,0.,1.]]
+            bpy.data.objects[domain['id']]=SimpleNamespace(name='observed-domain',matrix_world=matrix,
+                data=SimpleNamespace(vertices=[SimpleNamespace(co=p) for p in reversed(points)]))
             floor=Mock()
             floor.action.fcurves=[Mock(data_path='location',array_index=2,
                 keyframe_points=[SimpleNamespace(co=(2.,.25),interpolation='LINEAR')])]
@@ -470,12 +483,57 @@ class LiquidAdmissionAndCacheTests(unittest.TestCase):
             replay=core.parse((root/'replay-report.json').read_bytes())
             self.assertEqual(replay['job_sha256'],core.digest(job))
             self.assertEqual(replay['domain_name'],'observed-domain')
+            self.assertEqual(replay['domain_cage'],dict(vertices=points,matrix_world=matrix))
             self.assertEqual(replay['obstacle_motion']['floor'],[dict(axis=2,keys=[[2.,.25,'LINEAR']])])
             self.assertEqual(replay['samples_sha256'],core.digest((root/'replay-mesh-samples.json').read_bytes()))
             self.assertEqual(replay['initial_source_transforms'],transforms)
             self.assertEqual(replay['source_mesh_sha256'],{'inlet':'a'*64})
             self.assertEqual(replay['png_sha256'],{str(i):core.digest((root/f'replay-frame-{i:04d}.png').read_bytes())
                                                    for i in range(3)})
+
+    @unittest.skipUnless(os.name=='posix','Liquid cache inspection requires POSIX')
+    def test_bobj_changes_after_inventory_refresh(self):
+        with self._cache() as (root,manifest):
+            path=root/'cache/mesh/fluid_mesh_0002.bobj.gz'
+            original=path.read_bytes()
+            raw=gzip.decompress(original)
+            count=struct.unpack_from('<i',raw)[0]
+            for change in ('normals','position','gzip'):
+                with self.subTest(change=change):
+                    changed=bytearray(raw)
+                    if change=='normals':
+                        offset=8+12*count
+                        changed[offset:offset+12*count]=bytes(12*count)
+                    if change=='position':struct.pack_into('<f',changed,4,1e-6)
+                    replacement=gzip.compress(changed,mtime=1)
+                    self.assertNotEqual(original,replacement)
+                    if change!='position':self.assertEqual(decode_bobj(original),decode_bobj(replacement))
+                    path.write_bytes(replacement)
+                    self._reject(root,manifest,'BOBJ digest.*'+path.name)
+            path.write_bytes(original)
+            (root/'cache/mesh/fluid_mesh_0004.bobj.gz').write_bytes(original)
+            self._reject(root,manifest,'BOBJ.*frame')
+
+    @unittest.skipUnless(os.name=='posix','Liquid staging requires POSIX')
+    def test_bobj_changed_during_reopen_fails_before_inventory(self):
+        world,payloads,settings=build_liquid_inputs(frames=3,resolution=8)
+        with self._cache() as (root,_),tempfile.TemporaryDirectory() as name:
+            def process(command,stage,*,label,**kwargs):
+                if label=='simulate':
+                    shutil.copytree(root/'cache',stage/'cache')
+                    for filename in ('scene.blend','liquid-report.json','mesh-samples.json'):
+                        shutil.copyfile(root/filename,stage/filename)
+                else:
+                    shutil.copyfile(root/'replay-mesh-samples.json',stage/'replay-mesh-samples.json')
+                    path=stage/'cache/mesh/fluid_mesh_0001.bobj.gz'
+                    path.write_bytes(gzip.compress(gzip.decompress(path.read_bytes()),mtime=1))
+                return {}
+            with patch.object(core.BlenderBackend,'_discover',return_value={}), \
+                    patch.object(core,'_run_process',process),patch.object(core,'_inventory',side_effect=AssertionError('inventory reached')) as inventory:
+                with self.assertRaisesRegex(core.BackendError,'BOBJ digest'):
+                    simulate(world,payloads,Path(name)/'out',settings=settings)
+                inventory.assert_not_called()
+                self.assertEqual(list(Path(name).iterdir()),[])
 
     @unittest.skipUnless(os.name=='posix','Liquid cache inspection requires POSIX')
     def test_swapped_vdb_frames_after_inventory_refresh(self):
@@ -514,7 +572,8 @@ class LiquidAdmissionAndCacheTests(unittest.TestCase):
     @unittest.skipUnless(os.name=='posix','Liquid cache inspection requires POSIX')
     def test_frame_digest_maps_require_exact_frame_sets(self):
         with self._cache() as (root,manifest):
-            for name,key in [('liquid-report.json','vdb_sha256'),('liquid-report.json','png_sha256'),
+            for name,key in [('liquid-report.json','vdb_sha256'),('liquid-report.json','bobj_sha256'),
+                             ('liquid-report.json','png_sha256'),
                              ('replay-report.json','png_sha256')]:
                 path=root/name
                 original=path.read_bytes()
@@ -677,6 +736,60 @@ class LiquidAdmissionAndCacheTests(unittest.TestCase):
                         if field=='kinematic':transforms['paddle'][0][3]=.5
                         path.write_bytes(core.canonical(report))
                         self._reject(root,manifest,'source transform')
+                path.write_bytes(original)
+
+    @unittest.skipUnless(os.name=='posix','Liquid cache inspection requires POSIX')
+    def test_resized_domain_with_compensated_bobjs_requires_both_cages(self):
+        with self._cache() as (root,manifest):
+            world=core.parse((root/'world.json').read_bytes())
+            domain=world['components'][0]
+            domain['size']=[6.]*3
+            (root/'world.json').write_bytes(core.canonical(world))
+            manifest['world_sha256']=core.digest(core.canonical(world))
+            job=core.parse((root/'liquid-job.json').read_bytes())
+            job.update(world=world,world_sha256=manifest['world_sha256'])
+            (root/'liquid-job.json').write_bytes(core.canonical(job))
+            path=root/'liquid-report.json'
+            report=core.parse(path.read_bytes())
+            report['world_sha256']=manifest['world_sha256']
+            samples=core.parse((root/'mesh-samples.json').read_bytes())['samples']
+            for frame,sample in enumerate(samples):
+                mesh=root/f'cache/mesh/fluid_mesh_{frame+1:04d}.bobj.gz'
+                data=decode_bobj(mesh.read_bytes())
+                points=[[v/2 for v in point] for point in data['vertices']]
+                mesh.write_bytes(encoded(points,data['triangles']))
+                self.assertEqual(canonical_vertices(decode_bobj(mesh.read_bytes()),domain),sample['vertices'])
+                report['bobj_sha256'][str(frame)]=core.digest(mesh.read_bytes())
+            path.write_bytes(core.canonical(report))
+            self._refresh_report_jobs(root)
+            self._reject(root,manifest,'Bake domain cage')
+            report=core.parse(path.read_bytes())
+            for point in report['domain_cage']['vertices']:
+                point[:]=[2*v for v in point]
+            path.write_bytes(core.canonical(report))
+            self._reject(root,manifest,'Reopened domain cage')
+
+    @unittest.skipUnless(os.name=='posix','Liquid cache inspection requires POSIX')
+    def test_domain_cage_and_transform_at_native_precision(self):
+        def translated(world):
+            domain=world['components'][0]
+            domain['size']=[3.1]*3
+            domain['transform']['translation']=[.1,1.2,-.3]
+        with self._cache(world_override=translated) as (root,manifest):
+            for name in ('liquid-report.json','replay-report.json'):
+                path=root/name
+                original=path.read_bytes()
+                for field in ('missing','corner','center','scale','boolean'):
+                    with self.subTest(name=name,field=field):
+                        record=core.parse(original)
+                        cage=record['domain_cage']
+                        if field=='missing':del record['domain_cage']
+                        if field=='corner':cage['vertices'][0][2]=_native_float(-1.5500001)
+                        if field=='center':cage['matrix_world'][1][3]=_native_float(.3000001)
+                        if field=='scale':cage['matrix_world'][2][2]=2.
+                        if field=='boolean':cage['matrix_world'][0][0]=True
+                        path.write_bytes(core.canonical(record))
+                        self._reject(root,manifest,'domain cage')
                 path.write_bytes(original)
 
     def test_renamed_domain_rejects_stale_replay(self):

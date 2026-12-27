@@ -36,9 +36,12 @@ def write_samples_and_report(root,job,samples,report):
     report['png_sha256']={str(frame):file_sha256(root/f'{prefix}frame-{frame:04d}.png')
                           for frame in job['settings']['render_frames']}
     if not replay:
-        # Both maps use output frames. Mantaflow numbers its files from one.
+        # Report keys use output frames. Mantaflow numbers its files from one.
+        frames=range(job['world']['frame_range']['end'])
         report['vdb_sha256']={str(frame):file_sha256(root/f'cache/data/fluid_data_{frame+1:04d}.vdb')
-                              for frame in range(job['world']['frame_range']['end'])}
+                              for frame in frames}
+        report['bobj_sha256']={str(frame):file_sha256(root/f'cache/mesh/fluid_mesh_{frame+1:04d}.bobj.gz')
+                               for frame in frames}
     payload=canonical(dict(samples=samples))
     (root/(prefix+'mesh-samples.json')).write_bytes(payload)
     report.update(job_sha256=hashlib.sha256(canonical(job)).hexdigest(),
@@ -117,6 +120,13 @@ def observe_scene(scene):
         fps=scene.render.fps,fps_base=scene.render.fps_base)
 
 
+def observe_domain_cage(domain):
+    # The evaluated mesh can be the liquid surface. Read the original cube
+    # in Blender local coordinates and its world matrix at frame 1.
+    return dict(vertices=sorted(list(v.co) for v in domain.data.vertices),
+                matrix_world=[[x or 0. for x in row] for row in domain.matrix_world])
+
+
 def observe_initial_sources(scene,objects,bodies):
     # The saved scene can be on any review frame. Frame 1 is the admitted
     # initial pose even for a translating obstacle.
@@ -162,9 +172,10 @@ def main():
         obstacle_motion=observe_obstacle_motion(bpy.data.objects,d['colliders'])
         samples=sample(scene,domain,reversed(range(frames)),world['budgets']['vertices'],world['budgets']['triangles'])
         transforms,mesh_hashes=observe_initial_sources(scene,bpy.data.objects,world['bodies'])
+        cage=observe_domain_cage(domain)
         render(scene,root,settings,'replay-')
         write_samples_and_report(root,job,samples,dict(mode='reopen',blend_sha256=job['expected_blend_sha256'],
-            domain_name=domain.name,initial_source_transforms=transforms,source_mesh_sha256=mesh_hashes,
+            domain_name=domain.name,domain_cage=cage,initial_source_transforms=transforms,source_mesh_sha256=mesh_hashes,
             obstacle_motion=obstacle_motion,
             frames=list(range(frames)),version=bpy.app.version_string,build=bpy.app.build_hash.decode()))
         return
@@ -225,6 +236,7 @@ def main():
         boundaries={name:getattr(ds,'use_collision_border_'+name) for name in settings['boundaries']})
     bpy.context.view_layer.objects.active=domain;bpy.ops.object.select_all(action='DESELECT');domain.select_set(True)
     transforms,mesh_hashes=observe_initial_sources(scene,objects,world['bodies'])
+    cage=observe_domain_cage(domain)
     bpy.ops.wm.save_as_mainfile(filepath=str(root/'scene.blend'))
     if bpy.ops.fluid.bake_all()!={'FINISHED'} or not ds.has_cache_baked_data or not ds.has_cache_baked_mesh:
         raise ValueError('Native liquid data and mesh baking did not complete.')
@@ -246,7 +258,7 @@ def main():
     render(scene,root,settings,'')
     blend_hash=save_baked_project(root)
     report=dict(protocol=1,backend='Blender Mantaflow',version=bpy.app.version_string,build=bpy.app.build_hash.decode(),
-        blend_sha256=blend_hash,
+        blend_sha256=blend_hash,domain_cage=cage,
         initial_source_transforms=transforms,source_mesh_sha256=mesh_hashes,
         native_bake=True,frame_count=frames,cache_format='OPENVDB+BOBJECT',observed=observed,
         world_sha256=job['world_sha256'],settings_sha256=job['settings_sha256'],render_frames=settings['render_frames'],

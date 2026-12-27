@@ -152,16 +152,24 @@ def _surface_digest(vertices,triangles):
     return core.digest(core.canonical(dict(vertices=ordered,triangles=sorted(faces))))
 
 
-def verify_geometry(reader,world,*,vdb_sha256,require_replay=True):
+def verify_geometry(reader,world,*,vdb_sha256,bobj_sha256,require_replay=True):
     native=validate_samples(core.parse(reader.read('mesh-samples.json',64*1024**2)),world)
-    core.require(type(vdb_sha256) is dict and vdb_sha256.keys()=={str(frame) for frame in native},
-        'PHYSICS_CACHE_CORRUPT','Liquid OpenVDB digest inventory differs.')
+    frames={str(frame) for frame in native}
+    for label,hashes in (('OpenVDB',vdb_sha256),('BOBJ',bobj_sha256)):
+        core.require(type(hashes) is dict and hashes.keys()==frames,
+            'PHYSICS_CACHE_CORRUPT','Liquid '+label+' digest inventory differs.')
+    paths={frame:f'cache/mesh/fluid_mesh_{frame+1:04d}.bobj.gz' for frame in native}
+    core.require({name for name in reader.names() if name.startswith('cache/mesh/') and name.endswith('.bobj.gz')}==set(paths.values()),
+        'PHYSICS_CACHE_CORRUPT','Liquid BOBJ frame inventory differs.')
     replay=validate_samples(core.parse(reader.read('replay-mesh-samples.json',64*1024**2)),world,reverse=True) if require_replay else None
     d=world['components'][0];reports=[];evaluated_digests=set()
     nontrivial=False
     for frame,sample in native.items():
-        path=f'cache/mesh/fluid_mesh_{frame+1:04d}.bobj.gz'
+        path=paths[frame]
         payload=reader.read(path,16*1024**2)
+        mesh_sha256=core.digest(payload)
+        core.require(bobj_sha256[str(frame)]==mesh_sha256,
+            'PHYSICS_CACHE_CORRUPT','Liquid BOBJ digest differs: '+path)
         try:
             mesh=decode_bobj(payload,max_vertices=min(100000,world['budgets']['vertices']),max_triangles=min(200000,world['budgets']['triangles']))
         except LiquidMeshError as exc:
@@ -185,7 +193,7 @@ def verify_geometry(reader,world,*,vdb_sha256,require_replay=True):
         # Gzip headers and compression can vary for identical surfaces.
         geometry_sha256=_surface_digest(vertices,triangles)
         evaluated_digests.add(_surface_digest(evaluated,faces))
-        reports.append(dict(frame=frame,mesh_sha256=core.digest(payload),geometry_sha256=geometry_sha256,
+        reports.append(dict(frame=frame,mesh_sha256=mesh_sha256,geometry_sha256=geometry_sha256,
             native_vertex_error=error,**measurements(vertices,triangles)))
     core.require(nontrivial,'PHYSICS_OUTPUT_MISSING','Native liquid never produced a nontrivial surface.')
     core.require(len({r['geometry_sha256'] for r in reports})>1,'PHYSICS_OUTPUT_MISSING','Native liquid mesh did not evolve.')

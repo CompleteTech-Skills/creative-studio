@@ -52,11 +52,15 @@ def verify_pair(first,second,data=None,*,domain=None,evaluated=None):
     files['replay-mesh-samples.json']=core.canonical(dict(samples=samples[::-1]))
 
     class Reader:
+        def names(self):
+            return files.keys()
+
         def read(self,name,limit):
             return files[name]
 
     hashes={str(i):core.digest(files[f'cache/data/fluid_data_{i+1:04d}.vdb']) for i in range(2)}
-    return verify_geometry(Reader(),world,vdb_sha256=hashes)['samples']
+    meshes={'0':core.digest(first),'1':core.digest(second)}
+    return verify_geometry(Reader(),world,vdb_sha256=hashes,bobj_sha256=meshes)['samples']
 
 
 class NativeLiquidMeshTests(unittest.TestCase):

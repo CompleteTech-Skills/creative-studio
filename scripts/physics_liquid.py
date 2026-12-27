@@ -4,6 +4,7 @@ This separate profile does not advertise liquid through the rigid-body adapter.
 It executes one water domain; neither mass conservation nor two-way coupling is
 certified. Cache hashes provide integrity, not authenticated provenance.
 """
+from itertools import product
 from pathlib import Path
 import io
 import os
@@ -22,6 +23,16 @@ SOLVER_VERSION='bundled with Blender'
 
 def _native_float(value):
     return struct.unpack('<f',struct.pack('<f',value))[0] or 0.
+
+
+def _expected_domain_cage(domain):
+    # The primitive is built in Blender axes with its size in the local mesh.
+    # Only the center is transformed from canonical Y-up to Blender Z-up.
+    half=_native_float(domain['size'][0])/2
+    x,y,z=domain['transform']['translation']
+    return dict(vertices=[list(point) for point in product((-half,half),repeat=3)],
+                matrix_world=[[1.,0.,0.,_native_float(x)],[0.,1.,0.,_native_float(-z)],
+                              [0.,0.,1.,_native_float(y)],[0.,0.,0.,1.]])
 
 
 def _expected_inlet(settings):
@@ -126,6 +137,9 @@ def verify_cache(root, *, expected_world_sha256=None):
             payloads[name]=payload
         core.require(reader.names()==names|{'liquid-cache.json'},'PHYSICS_CACHE_CORRUPT','Liquid inventory is incomplete.')
         class Snapshot:
+            def names(self):
+                return payloads.keys()
+
             def read(self,name,limit=core.MAX_CACHE_BYTES):
                 value=payloads.get(name)
                 core.require(value is not None and len(value)<=limit,'PHYSICS_CACHE_CORRUPT','Missing or excessive liquid artifact.')
@@ -186,7 +200,10 @@ def verify_cache(root, *, expected_world_sha256=None):
             type(report.get('version')) is str and 'Blender '+report['version']==backend_info['application_version'],
             'PHYSICS_CACHE_CORRUPT','Liquid worker report identity differs.')
         mesh_hashes={name:_source_mesh_digest(mesh) for name,mesh in meshes.items()}
+        cage=_expected_domain_cage(d)
         for record,filename,phase in ((report,'mesh-samples.json','Bake'),(replay,'replay-mesh-samples.json','Reopened')):
+            core.require(core.canonical(record.get('domain_cage'))==core.canonical(cage),
+                'PHYSICS_CACHE_CORRUPT',phase+' domain cage or world transform differs.')
             core.require(record.get('samples_sha256')==core.digest(reader.read(filename,64*1024**2)),
                 'PHYSICS_CACHE_CORRUPT','Liquid worker sample digest differs: '+filename)
             _verify_initial_sources(record.get('initial_source_transforms'),world['bodies'],phase)
@@ -238,7 +255,7 @@ def verify_cache(root, *, expected_world_sha256=None):
                             'PHYSICS_CACHE_CORRUPT','Native liquid render is blank or has incorrect dimensions.')
                 except (OSError,ValueError,Image.DecompressionBombError) as exc:
                     raise core.BackendError('PHYSICS_CACHE_CORRUPT','Invalid native liquid PNG.') from exc
-        geometry=verify_geometry(reader,world,vdb_sha256=report.get('vdb_sha256'))
+        geometry=verify_geometry(reader,world,vdb_sha256=report.get('vdb_sha256'),bobj_sha256=report.get('bobj_sha256'))
         return dict(status='verified',world_sha256=manifest['world_sha256'],geometry=geometry,
             backend=manifest['backend'],resources=manifest['resources'],review_status='unreviewed',
             limitations=['mass conservation unverified','no two-way coupling','no secondary particles','no solver continuation'])
@@ -312,7 +329,7 @@ def simulate(world, source_payloads, destination, *, settings, executable=None, 
                 memory_bytes=min(2*1024**3,world['budgets']['memory_bytes']),
                 output_bytes=limit,cancel_token=cancel_token,label=mode))
         with core._Reader(stage) as reader:
-            verify_geometry(reader,world,vdb_sha256=report.get('vdb_sha256'))
+            verify_geometry(reader,world,vdb_sha256=report.get('vdb_sha256'),bobj_sha256=report.get('bobj_sha256'))
         manifest=dict(protocol=1,kind='hatch-native-liquid-cache',world_sha256=job['world_sha256'],
             settings_sha256=job['settings_sha256'],files=core._inventory(stage),backend=identity,resources=resources,project_manifest=project_manifest)
         manifest_bytes=core.canonical(manifest)
