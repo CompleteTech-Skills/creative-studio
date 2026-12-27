@@ -1,12 +1,13 @@
 """Offline directional-sphere tests for the panorama samplers."""
 import sys
+import itertools
 from pathlib import Path
 import unittest
 
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
-from camera3d_pano import cubemap_to_equirectangular, equirectangular_to_cubemap
+from camera3d_pano import _cube_sample, cubemap_to_equirectangular, equirectangular_to_cubemap
 
 
 def sphere(d):
@@ -71,6 +72,32 @@ class PanoramaTest(unittest.TestCase):
         samples = pano[row, 638:643, 0]  # longitude near +45 degrees
         self.assertTrue(np.any((samples > .05) & (samples < .95)), samples)
         np.testing.assert_array_equal(pano, cubemap_to_equirectangular(source, 1024, 512))
+
+    def test_cube_corners_average_all_three_faces(self):
+        names = ('+X', '-X', '+Y', '-Y', '+Z', '-Z')
+        for size in (1, 8):
+            for channels in (3, 4):
+                source = [np.arange(size * size * channels).reshape(size, size, channels)
+                          + 1000 * f for f in range(6)]
+                for x, y, z in itertools.product((-1, 1), repeat=3):
+                    corners = ((0 if x > 0 else 1, -z*x, -y),
+                               (2 if y > 0 else 3, x, z*y),
+                               (4 if z > 0 else 5, x*z, -y))
+                    expected = np.mean([source[f][0 if v < 0 else size-1,
+                                                   0 if u < 0 else size-1]
+                                        for f, u, v in corners], axis=0)
+                    for axis in range(3):
+                        direction = np.array([x, y, z], dtype=float)
+                        direction[axis] *= 1 + 1e-10
+                        with self.subTest(size=size, channels=channels, corner=(x, y, z), axis=axis):
+                            actual = _cube_sample(source, *(np.array([d]) for d in direction))
+                            np.testing.assert_allclose(actual[0], expected, atol=2e-6, rtol=0)
+
+    def test_cube_corner_panorama_mirrors_across_seam(self):
+        source = {name: np.zeros((8, 8, 3)) for name in faces(8)}
+        source['+Y'][:] = 1
+        pano = cubemap_to_equirectangular(source, 1024, 512)
+        np.testing.assert_allclose(pano[155, 895], pano[155, 896], atol=1e-12, rtol=0)
 
     def test_validation(self):
         source = faces(5)

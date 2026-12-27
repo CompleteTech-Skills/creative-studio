@@ -7,7 +7,8 @@ The panorama spans longitude [-pi, pi], with zero at -Z and positive towards
     +X (1,-v,-u)    -X (-1,-v,u)    +Y (u,1,v)
     -Y (u,-1,-v)    +Z (u,-v,1)     -Z (-u,-v,-1)
 
-Bilinear cube taps beyond an edge are projected onto the neighbouring face.
+Bilinear cube taps beyond an edge are projected onto the neighbouring face;
+those beyond two edges average the three texels at the shared corner.
 Panorama taps wrap in longitude and reflect across the poles. Channels are
 independent (including alpha); output is float64 in the input value scale.
 Dimensions are limited to 16384 per side and 16,777,216 total output pixels
@@ -84,6 +85,26 @@ def _cube_sample(faces, x, y, z):
                 for g in range(6):
                     select = adjacent == g
                     edge[select] = faces[g][aj[select], ai[select]]
+                outside_x = (xx[~inside] < 0) | (xx[~inside] >= size)
+                outside_y = (yy[~inside] < 0) | (yy[~inside] >= size)
+                corner = outside_x & outside_y
+                if np.any(corner):
+                    # Use the signs of the corner direction to find the corner
+                    # texel on each of its three faces, independent of tie order.
+                    cx, cy, cz = _face_direction(f, np.sign(u2[corner]), np.sign(v2[corner]))
+                    cx, cy, cz = np.sign(cx), np.sign(cy), np.sign(cz)
+                    average = np.zeros((len(cx), result.shape[-1]), dtype=np.float64)
+                    for ids, cu, cv in (
+                        (np.where(cx > 0, 0, 1), -cz*cx, -cy),
+                        (np.where(cy > 0, 2, 3), cx, cz*cy),
+                        (np.where(cz > 0, 4, 5), cx*cz, -cy),
+                    ):
+                        ci = np.where(cu < 0, 0, size-1)
+                        cj = np.where(cv < 0, 0, size-1)
+                        for g in range(6):
+                            select = ids == g
+                            average[select] += faces[g][cj[select], ci[select]] / 3.0
+                    edge[corner] = average
                 values[~inside] = edge
             result[mask] += values * weight[mask, None]
     return result
