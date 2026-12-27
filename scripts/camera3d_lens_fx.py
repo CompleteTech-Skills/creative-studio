@@ -8,9 +8,12 @@ moves points outwards. Inverse sampling solves for the undistorted source point;
 RGB scales multiply its offset from the center independently. Alpha uses the
 unscaled source point. Bilinear samples clamp to the nearest edge, and uint8
 results round to nearest integer. Inputs are straight, not premultiplied, alpha.
-Non-invertible or numerically divergent mappings raise ValueError; no partial
-image or invalid coordinate is returned. Identity produces an exact copy.
+Inverse sampling raises ValueError when the bounded solver fails to converge;
+an accepted root meets the residual tolerance but may be singular or non-unique.
+Callers must choose coefficients that avoid folds when a unique inverse is needed.
+No partial image or invalid coordinate is returned. Identity produces an exact copy.
 """
+from collections.abc import Sequence
 from dataclasses import dataclass, fields
 import math
 
@@ -57,7 +60,35 @@ class LensProfile:
 
 
 def _points(points):
-    a = np.asarray(points, dtype=np.float64)
+    # Inspect arrays before casting and bound nested sequences before NumPy can
+    # materialize them. Count containers as well as values, including empties.
+    values_left = MAX_PIXELS * 2
+    nodes_left = MAX_PIXELS * 4 + 64
+
+    def bounded(value, depth=0):
+        nonlocal values_left, nodes_left
+        nodes_left -= 1
+        if nodes_left < 0 or depth > 32:
+            raise ValueError('points must have shape (..., 2) and bounded size')
+        if isinstance(value, np.ndarray):
+            values_left -= value.size
+            if values_left < 0:
+                raise ValueError('points must have shape (..., 2) and bounded size')
+            return value
+        if isinstance(value, Sequence) and not isinstance(value, (str, bytes, bytearray)):
+            if len(value) > nodes_left:
+                raise ValueError('points must have shape (..., 2) and bounded size')
+            return [bounded(value[i], depth + 1) for i in range(len(value))]
+        if not np.isscalar(value):
+            raise ValueError('points must be arrays or bounded sequences')
+        values_left -= 1
+        if values_left < 0:
+            raise ValueError('points must have shape (..., 2) and bounded size')
+        return value
+
+    if isinstance(points, np.ndarray) and (points.ndim < 1 or points.shape[-1] != 2 or points.size > MAX_PIXELS * 2):
+        raise ValueError('points must have shape (..., 2) and bounded size')
+    a = np.asarray(bounded(points), dtype=np.float64)
     if a.ndim < 1 or a.shape[-1] != 2 or a.size > MAX_PIXELS * 2:
         raise ValueError('points must have shape (..., 2) and bounded size')
     if not np.isfinite(a).all() or np.any(np.abs(a) > _MAX_COORD):
