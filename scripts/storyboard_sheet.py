@@ -15,6 +15,8 @@ existing ordered shot records before exporting; this does not render artwork.
 Inputs must be regular files; keyframe paths cannot contain symlinks. Secure
 descriptor-relative, no-follow opens are required (not available on Windows).
 Grayscale PNGs without an alpha channel must use at most 8 bits per sample.
+Use sRGB or untagged PNGs, or RGB and palette PNGs with a valid RGB ICC
+profile. Sheets convert profiled colors to sRGB before compositing.
 Captions must use characters supported by Pillow's built-in default font.
 """
 import argparse
@@ -33,7 +35,7 @@ import struct
 from pathlib import Path, PureWindowsPath
 import sys
 
-from PIL import ExifTags, Image, ImageDraw, ImageFont, ImageOps, UnidentifiedImageError
+from PIL import ExifTags, Image, ImageCms, ImageDraw, ImageFont, ImageOps, UnidentifiedImageError
 
 MAX_MANIFEST = 2 * 1024 * 1024
 MAX_IMAGE_BYTES = 8 * 1024 * 1024
@@ -95,6 +97,44 @@ def _read_regular(root_fd, parts, limit):
         os.close(directory)
 
 
+def _icc_transform(image):
+    if 'icc_profile' not in image.info:
+        return None
+    profile = image.info['icc_profile']
+    if not profile or image.mode not in ('RGB', 'RGBA', 'P'):
+        raise ValueError('keyframe requires a valid RGB ICC profile on an RGB or palette PNG')
+    try:
+        source = ImageCms.ImageCmsProfile(io.BytesIO(profile))
+        return ImageCms.buildTransform(source, ImageCms.createProfile('sRGB'), 'RGBA', 'RGBA')
+    except (ImportError, OSError, ImageCms.PyCMSError, TypeError, ValueError) as exc:
+        raise ValueError('unsupported keyframe ICC profile, convert to sRGB first') from exc
+
+
+def _validate_color(image, data):
+    # Pillow does not expose cICP. It takes precedence over ICC in PNG.
+    offset = 8
+    while offset + 8 <= len(data):
+        size, kind = struct.unpack_from('>I4s', data, offset)
+        if kind in (b'IDAT', b'IEND'):
+            break
+        if kind == b'cICP':
+            if size != 4 or data[offset + 8:offset + 12] != bytes((1, 13, 0, 1)) or 'icc_profile' in image.info:
+                raise ValueError('unsupported keyframe cICP metadata, convert to sRGB first')
+        offset += size + 12
+
+    # Check transform support before creating any output. ICC and sRGB
+    # override the fallback gamma and chromaticity values.
+    if _icc_transform(image) is not None or 'srgb' in image.info:
+        return
+    primaries = (.3127, .3290, .6400, .3300, .3000, .6000, .1500, .0600)
+    chromaticity = image.info.get('chromaticity', primaries)
+    gamma = image.info.get('gamma', .45455)
+    if (not isinstance(gamma, float) or not isinstance(chromaticity, tuple) or
+            abs(gamma - .45455) > .01 or
+            any(abs(a - b) > .001 for a, b in zip(chromaticity, primaries))):
+        raise ValueError('unsupported keyframe gamma or chromaticity, convert to sRGB first')
+
+
 def _keyframe(root_fd, value):
     if not isinstance(value, str) or not value or '\x00' in value:
         raise ValueError('keyframe must be a relative PNG path')
@@ -118,7 +158,8 @@ def _keyframe(root_fd, value):
             if not 0 < pixels <= MAX_IMAGE_PIXELS:
                 raise ValueError('keyframe exceeds the pixel limit')
             image.load()
-    except (UnidentifiedImageError, OSError, Image.DecompressionBombError) as exc:
+            _validate_color(image, data)
+    except (UnidentifiedImageError, OSError, SyntaxError, IndexError, Image.DecompressionBombError) as exc:
         raise ValueError(f'invalid keyframe PNG: {exc}') from exc
     return data, pixels
 
@@ -281,6 +322,9 @@ def export(panels, fps, destination, layout):
                     source.save(buffer, format='PNG')
                     png = buffer.getvalue()
                 frame = source.convert('RGBA')
+                transform = _icc_transform(source)
+                if transform is not None:
+                    ImageCms.applyTransform(frame, transform, inPlace=True)
                 frame.thumbnail((cell_w - 24, image_h), Image.Resampling.LANCZOS)
                 page.paste(frame, (x + 12 + (cell_w - 24 - frame.width) // 2,
                                    y + 12 + (image_h - frame.height) // 2), frame)

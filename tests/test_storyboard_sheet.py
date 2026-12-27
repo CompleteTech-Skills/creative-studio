@@ -89,6 +89,53 @@ class StoryboardTest(unittest.TestCase):
         Image.new('L', (2, 1), 64).save(self.root / 'frame.png')
         self.parse()
 
+    def test_icc_color_and_alpha_match_deck(self):
+        from test_silent_video_frame_color import SRGB_COLORANTS, icc_profile
+
+        profile = icc_profile(*SRGB_COLORANTS, (1.0,))
+        self.shots = self.shots[:1]
+        self.write()
+        for mode, alpha, orientation in [('RGB', 255, 1), ('RGBA', 128, 6), ('P', 64, 1)]:
+            with self.subTest(mode=mode):
+                if mode == 'P':
+                    frame = Image.new('P', (40, 20))
+                    frame.putpalette([128, 128, 128])
+                    frame.info['transparency'] = bytes([alpha])
+                else:
+                    frame = Image.new(mode, (40, 20), (128, 128, 128, alpha))
+                exif = Image.Exif()
+                exif[ExifTags.Base.Orientation] = orientation
+                frame.save(self.root / 'frame.png', icc_profile=profile, exif=exif)
+                panels, fps = self.parse()
+                out = self.root / mode
+                self.module.export(panels, fps, out, '2x2')
+                html = (out / 'storyboard.html').read_text(encoding='utf-8')
+                encoded = html.split('data:image/png;base64,')[1].split('"')[0]
+                with Image.open(io.BytesIO(base64.b64decode(encoded))) as embedded:
+                    self.assertEqual(embedded.info['icc_profile'], profile)
+                    self.assertEqual(embedded.convert('RGBA').getpixel((0, 0)), (128, 128, 128, alpha))
+                # Linear 128 maps to sRGB 188 before compositing over white.
+                expected = round(188 * alpha / 255 + 255 - alpha)
+                with Image.open(out / 'page-001.png') as page:
+                    for channel in page.getpixel((460, 277)):
+                        self.assertAlmostEqual(channel, expected, delta=1)
+
+    def test_reader_rejects_unsupported_color(self):
+        from test_silent_video_frame_color import numbers, plain, tagged
+
+        frame = Image.new('RGB', (2, 2))
+        frame.save(self.root / 'frame.png', icc_profile=b'invalid')
+        with self.subTest(kind='ICC'):
+            with self.assertRaisesRegex(ValueError, 'ICC'):
+                self.parse()
+        for kind, value in [(b'gAMA', numbers(100000)),
+                            (b'cHRM', numbers(31270, 32900, 68000, 32000, 26500, 69000, 15000, 6000)),
+                            (b'cICP', bytes((9, 16, 0, 1)))]:
+            with self.subTest(kind=kind):
+                (self.root / 'frame.png').write_bytes(tagged(plain(frame), (kind, value)))
+                with self.assertRaisesRegex(ValueError, 'sRGB'):
+                    self.parse()
+
     def test_exif_orientation_matches_sheet_and_deck(self):
         self.shots = self.shots[:1]
         self.write()
