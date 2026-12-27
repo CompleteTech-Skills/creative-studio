@@ -18,27 +18,22 @@ def _number(value, label):
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise ValueError(f'{label} must be a finite number')
     try:
-        value = float(value)
+        finite = math.isfinite(value)
     except OverflowError as exc:
         raise ValueError(f'{label} must be a finite number') from exc
-    if not math.isfinite(value):
+    if not finite:
         raise ValueError(f'{label} must be a finite number')
     return value
 
 
-def _spread(sensitivity, lower, upper, sigma):
-    """Scale the half-width without overflowing or losing a positive spread."""
-    if sensitivity == 0 or lower == upper:
-        return 0.0
-    exponent = max(math.frexp(value)[1] for value in (upper, -lower) if value)
-    width = math.ldexp(upper, -exponent) - math.ldexp(lower, -exponent)
-    factor, factor_exp = math.frexp(abs(sensitivity))
-    divisor, divisor_exp = math.frexp(sigma)
-    result = math.ldexp((width * factor / divisor) / 2,
-                        exponent + factor_exp - divisor_exp)
-    if result == 0 or not math.isfinite(result):
-        raise ValueError('spread exceeds finite numerical range')
-    return result
+def _standardized_gap(gap, spread):
+    if not math.isfinite(float(gap)):
+        raise ValueError('gap exceeds finite numerical range')
+    try:
+        return float(gap / spread)
+    except OverflowError:
+        # A distant limit can have a vanishing tail even with finite Cpk.
+        return math.inf if gap > 0 else -math.inf
 
 
 def analyze_1d(contributors, *, min_gap, max_gap, cpk_target=None,
@@ -59,7 +54,8 @@ def analyze_1d(contributors, *, min_gap, max_gap, cpk_target=None,
 
     mean_exact = min_exact = max_exact = Fraction(0)
     variance_exact = Fraction(0)
-    deviations = []
+    variances = []
+    scale = Fraction(0)
     names = set()
     try:
         for item in contributors:
@@ -80,26 +76,32 @@ def analyze_1d(contributors, *, min_gap, max_gap, cpk_target=None,
             min_exact += center + min(ends)
             max_exact += center + max(ends)
             spread_exact = abs(sens) * (Fraction(upper) - Fraction(lower)) / (2 * Fraction(sigma))
-            variance_exact += spread_exact ** 2
-            deviations.append((name, _spread(sensitivity, lower, upper, sigma)))
+            if spread_exact and float(spread_exact) == 0:
+                raise ValueError('spread exceeds finite numerical range')
+            scale = max(scale, spread_exact)
+            variance = spread_exact ** 2
+            variance_exact += variance
+            variances.append((name, variance))
         mean, wc_min, wc_max = map(float, (mean_exact, min_exact, max_exact))
-        std = math.hypot(*(value for _, value in deviations))
+        # In units of the largest spread, variance lies between 1 and
+        # the contributor count. Keep the scale exact through division.
+        spread = Fraction(0)
+        if scale:
+            scaled_std = math.sqrt(variance_exact / scale ** 2)
+            spread = scale * Fraction(scaled_std)
+        std = float(spread)
         if not all(math.isfinite(x) for x in (mean, wc_min, wc_max, std)):
             raise ValueError('stack exceeds finite numerical range')
         lower_gap_exact = mean_exact - Fraction(low)
         upper_gap_exact = Fraction(high) - mean_exact
         in_spec = lower_gap_exact >= 0 and upper_gap_exact >= 0
-        if std == 0:
+        if not variance_exact:
             cpk = None
             reject_ppm = 0.0 if in_spec else 1_000_000.0
             cpk_pass = None if target is None else in_spec
         else:
-            lower_gap = float(lower_gap_exact)
-            upper_gap = float(upper_gap_exact)
-            if not math.isfinite(lower_gap) or not math.isfinite(upper_gap):
-                raise ValueError('gap exceeds finite numerical range')
-            lower_z = lower_gap / std
-            upper_z = upper_gap / std
+            lower_z = _standardized_gap(lower_gap_exact, spread)
+            upper_z = _standardized_gap(upper_gap_exact, spread)
             cpk = min(lower_z, upper_z) / 3
             reject_ppm = 500_000 * (math.erfc(lower_z / math.sqrt(2)) +
                                     math.erfc(upper_z / math.sqrt(2)))
@@ -110,13 +112,10 @@ def analyze_1d(contributors, *, min_gap, max_gap, cpk_target=None,
                 cpk_pass = gap >= 0 and gap ** 2 >= 9 * Fraction(target) ** 2 * variance_exact
             if not math.isfinite(cpk):
                 raise ValueError('capability exceeds finite numerical range')
-        scale = max((value for _, value in deviations), default=0.0)
-        weights = [(name, (value / scale) ** 2 if scale else 0.0)
-                   for name, value in deviations]
-        total_weight = math.fsum(weight for _, weight in weights)
-        shares = [dict(name=name, percent=100 * (weight / total_weight) if total_weight else 0.0)
-                  for name, weight in weights]
-        shares.sort(key=lambda row: -row['percent'])
+        variances.sort(key=lambda row: row[1], reverse=True)
+        shares = [dict(name=name, percent=float(100 * variance / variance_exact)
+                       if variance_exact else 0.0)
+                  for name, variance in variances]
         wc_pass = min_exact >= Fraction(low) and max_exact <= Fraction(high)
         return dict(wc_min=wc_min, wc_max=wc_max, rss_mean=mean, rss_std=std,
                     cpk=cpk, reject_ppm=reject_ppm, variance_shares=shares,

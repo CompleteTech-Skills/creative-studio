@@ -9,6 +9,39 @@ from cad_tolerance_stackup import analyze_1d
 
 
 class LinearStackupTests(unittest.TestCase):
+    def test_adjacent_large_integer_dimensions_and_limits(self):
+        limit = 2**53
+        fixed = dict(name='fixed', nominal=limit + 1, sensitivity=1, lower=0, upper=0)
+        result = analyze_1d([fixed], min_gap=limit, max_gap=limit, cpk_target=0)
+        self.assertFalse(result['diagnostics']['worst_case_pass'])
+        self.assertFalse(result['diagnostics']['cpk_pass'])
+        self.assertEqual(result['reject_ppm'], 1_000_000)
+        with self.assertRaises(ValueError):
+            analyze_1d([], min_gap=limit + 1, max_gap=limit)
+
+    def test_unequal_subnormal_spreads(self):
+        tiny = math.ulp(0.0)
+        items = [dict(name='a', nominal=0, sensitivity=1, lower=0, upper=tiny),
+                 dict(name='b', nominal=0, sensitivity=1.25, lower=0, upper=tiny)]
+        result = analyze_1d(items, min_gap=-tiny, max_gap=tiny,
+                            tolerance_sigma=0.5, cpk_target=0.22)
+        z = 4 / math.sqrt(41)
+        self.assertAlmostEqual(result['cpk'], z / 3)
+        self.assertFalse(result['diagnostics']['cpk_pass'])
+        self.assertAlmostEqual(result['reject_ppm'], 1e6 * math.erfc(z / math.sqrt(2)))
+        self.assertEqual(result['rss_std'], 2 * tiny)
+        larger, smaller = result['variance_shares']
+        self.assertEqual(larger['name'], 'b')
+        self.assertAlmostEqual(larger['percent'], 2500 / 41)
+        self.assertAlmostEqual(smaller['percent'], 1600 / 41)
+
+    def test_subnormal_gap_from_product(self):
+        tiny = math.ulp(0.0)
+        item = dict(name='x', nominal=tiny, sensitivity=0.5, lower=-tiny, upper=tiny)
+        result = analyze_1d([item], min_gap=0, max_gap=tiny, tolerance_sigma=0.5)
+        self.assertAlmostEqual(result['cpk'], 1 / 6)
+        self.assertAlmostEqual(result['reject_ppm'], 1e6 * math.erfc(0.5 / math.sqrt(2)))
+
     def test_cancelling_nominals_preserve_offsets_and_inclusive_limits(self):
         for nominal, tolerance in ((100, 0.01), (1e16, 1)):
             with self.subTest(nominal=nominal):
