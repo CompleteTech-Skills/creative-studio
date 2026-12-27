@@ -25,7 +25,7 @@ def validate_correction_binding(rig, correction):
             'RIG_STALE_CORRECTION', 'Correction targets a different rig revision; rebase it against the current rig.')
 
 
-def apply_rig_corrections(rig, correction, *, persist=True, resolve_template=None):
+def apply_rig_corrections(rig, correction, *, persist=True, resolve_template=None, _save=save_rig):
     validate_correction_binding(rig, correction)
     result=deepcopy(rig);skeleton_changed=False;invalidated=[]
     specs=[];evidence={}
@@ -170,5 +170,5 @@ def apply_rig_corrections(rig, correction, *, persist=True, resolve_template=Non
     validate_eyelid_bindings(result)
     if persist:
         digest=object_hash(correction);atomic_json(safe_path(result.root,'rig/corrections/'+digest+'.json'),correction)
-        save_rig(result,operation='manual-correction')
+        _save(result,operation='manual-correction')
     return result,dict(invalidated=invalidated,rig_sha256=rig_signature(result.manifest),source_preserved=True)

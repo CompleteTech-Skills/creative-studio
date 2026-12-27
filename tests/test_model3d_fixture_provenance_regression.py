@@ -24,7 +24,7 @@ from model3d_mesh_asset import build_asset
 from model3d_mesh_import import import_canonical, import_mesh
 from model3d_primitives import primitive
 from model3d_topology import clean_mesh, shade_mesh, subdivide_mesh
-from rig_errors import RigError, atomic_json, sha256
+from rig_errors import RigError, atomic_json, job_lock, read_json, sha256
 from rig_gltf import export_geometry, export_gltf
 from rig_import import load_character_model
 from rig_jobs import create_run, save_rig
@@ -651,9 +651,71 @@ class FixtureProvenanceRegression(unittest.TestCase):
                 raise OSError('manifest failed')
             replace(source, target)
 
-        with patch('os.replace', fail_manifest), self.assertRaisesRegex(OSError, 'manifest failed'):
-            save_rig(rig)
+        from rig_jobs import _remove_if_owned
+
+        def rollback(path, original):
+            with self.assertRaises(RigError) as busy, job_lock(rig.root):
+                self.fail('Another writer entered during rollback')
+            self.assertEqual(busy.exception.report['code'], 'RIG_BUSY')
+            _remove_if_owned(path, original)
+
+        with patch('os.replace', fail_manifest), patch('rig_jobs._remove_if_owned', rollback):
+            with self.assertRaisesRegex(OSError, 'manifest failed'):
+                save_rig(rig)
         self.assert_run_and_package(rig.root, before)
+
+    def test_overlapping_saves_cannot_reuse_uncommitted_fixture_geometry(self):
+        from rig_models import rig_signature
+
+        first, marked_bytes = self.legacy_fixture_at_archive_limit()
+        second = load_rig(first.root)
+        for rig in (first, second):
+            rig.manifest['limits']['archive_bytes'] = marked_bytes
+
+        refusals = []
+
+        def overlap(source, target):
+            if target.parent == first.root / 'rig/revisions':
+                # The marked NPZ is visible, but the first save can still roll it back.
+                with patch('rig_jobs._rename_no_replace', _rename_no_replace):
+                    try:
+                        save_rig(second)
+                    except RigError as exc:
+                        refusals.append(exc.report['code'])
+            _rename_no_replace(source, target)
+
+        with patch('rig_jobs._rename_no_replace', overlap):
+            save_rig(first)
+        self.assertEqual(refusals, ['RIG_BUSY'])
+        reopened = load_rig(first.root)
+        self.assertEqual(reopened.manifest, first.manifest)
+        self.assertEqual(reopened.manifest['revision'], second.manifest['revision'] + 1)
+        self.assertTrue(load_geometry(first.root, reopened.manifest['geometry']).fixture)
+        self.assertEqual(read_json(first.root / 'job.json')['rig_sha256'], rig_signature(reopened.manifest))
+
+    def test_save_holds_run_lock_from_manifest_read_through_job_update(self):
+        rig = self.approved_fixture()
+        checked = []
+
+        def check_locked(path):
+            with self.assertRaises(RigError) as busy, job_lock(rig.root):
+                self.fail('Another writer entered during save')
+            self.assertEqual(busy.exception.report['code'], 'RIG_BUSY')
+            checked.append(path.name)
+
+        def read_manifest(path):
+            if path == rig.root / 'rig.json':
+                check_locked(path)
+            return read_json(path)
+
+        def update_job(path, data):
+            if path == rig.root / 'job.json':
+                check_locked(path)
+            atomic_json(path, data)
+
+        with patch('rig_jobs.read_json', read_manifest), patch('rig_jobs.atomic_json', update_job):
+            save_rig(rig)
+        self.assertEqual(checked, ['rig.json', 'job.json'])
 
     def test_save_collision_preserves_competing_files_during_rollback(self):
         rig = self.approved_fixture()

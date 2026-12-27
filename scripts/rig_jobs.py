@@ -104,6 +104,14 @@ def _publish_revision_files(root, staged_files, rollback):
 def save_rig(rig: RigAsset, *, bump=True, operation='save') -> dict:
     """Write immutable blobs first and atomically promote the one active manifest last."""
     require(rig.root is not None, 'RIG_RUN', 'The rig needs a run directory.')
+    with job_lock(rig.root):
+        return _save_rig_locked(rig, bump=bump, operation=operation)
+
+
+def _save_rig_locked(rig: RigAsset, *, bump=True, operation='save') -> dict:
+    """Caller holds the run lock or owns a private import stage."""
+    # Keep the lock through rollback and job publication. Another save could
+    # otherwise commit a blob that this one still owns and may remove.
     root = Path(rig.root);old = read_json(root/'rig.json') if (root/'rig.json').exists() else None
     manifest = deepcopy(rig.manifest)
     if old is not None:
@@ -199,7 +207,7 @@ def create_run(model, root, *, identifier=None, scale=1., limits=None, fixture=F
                 for clip in rig.clips.values():
                     clip['rig_id']=identifier
                     if rig.manifest['skeleton']:clip['skeleton_version']=rig.skeleton['version']
-                save_rig(rig, bump=False)
+                _save_rig_locked(rig, bump=False)
                 atomic_json(stage/'validation/import.json', imported.report)
                 job = dict(schema_version=1, kind='hatch-3d-rig-job', id=identifier, status='imported',
                            rig_sha256=rig_signature(rig.manifest), steps={}, limits=limits,
@@ -264,13 +272,13 @@ def run_step(root, name, parameters, action, *, status, retry=False, admit=None)
             atomic_json(root/'job.json', validate_contract(job, 'RigJob'))
 
 
-def configure_limits(rig, changes):
+def configure_limits(rig, changes, *, _save=save_rig):
     value={**rig.manifest['limits'], **changes};validate_contract(value, 'Limits')
     require(value['influences'] in (4,8), 'RIG_INFLUENCES', 'Choose four or eight influences.')
     require(rig.geometry.vertex_count <= value['vertices'] and rig.geometry.triangle_count <= value['triangles'],
             'RIG_LIMIT_GEOMETRY', 'Existing geometry exceeds the proposed limits.')
     if rig.manifest['skeleton']:require(len(rig.skeleton['bones']) <= value['bones'], 'RIG_LIMIT_BONES', 'Existing skeleton exceeds the proposed limits.')
-    rig.manifest['limits']=value;save_rig(rig, operation='configure-limits')
+    rig.manifest['limits']=value;_save(rig, operation='configure-limits')
 
 
 def status(root):

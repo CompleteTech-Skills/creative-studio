@@ -193,6 +193,19 @@ class RigWorkflowTests(unittest.TestCase):
             helper.write_bytes(helper.read_bytes() + b'\n# revised winding check\n')
             self.assertNotEqual(before, rig_jobs.code_signature())
 
+    def test_configure_limits_respects_another_writer_and_reuses_step_lock(self):
+        from rig_operations import mutate
+
+        root = self.rig.root
+        limits = {'attempts': 2}
+        with job_lock(root), self.assertRaises(RigError) as busy:
+            rig_jobs.configure_limits(load_rig(root), limits)
+        self.assertEqual(busy.exception.report['code'], 'RIG_BUSY')
+        self.assertEqual(load_rig(root).manifest, self.rig.manifest)
+        result = mutate(root, 'configure', {'limits': limits})
+        self.assertEqual(result['status'], 'succeeded')
+        self.assertEqual(load_rig(root).manifest['limits']['attempts'], 2)
+
     def test_job_cache_bound_to_artifacts_and_single_writer(self):
         root=self.rig.root;calls=[]
         def action(r):calls.append(1);atomic_json(r.root/'validation/check.json',{'ok':True});return {'artifact_paths':['validation/check.json']}
