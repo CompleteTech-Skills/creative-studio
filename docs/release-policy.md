@@ -2,7 +2,7 @@
 
 ## Supported verification environment
 
-Required CI uses Python 3.12. Public 2D delivery runs on GitHub-hosted Linux,
+Required CI uses Python 3.12. Public 2D delivery runs on Linux,
 Windows and macOS with `requirements-delivery.txt`, including its pinned raster
 and Playwright versions. Optional native 3D tests use `requirements-rig-test.txt`
 in a separate environment. Never merge those dependency environments merely to
@@ -34,8 +34,10 @@ forbids force pushes and deletion. It does not require a GitHub approval count
 while the only verified collaborator is the shared administrator: setting one
 would deadlock author-owned PRs or encourage false approval. Independent review
 remains a mandatory release/merge procedure, and this limitation is explicit.
-Path-filtered Strict JPEG checks remain mandatory when triggered, but are not
-configured as an always-required context that would block unrelated changes.
+Strict JPEG checks run in required jobs on every pull request: on Linux in the
+import and export gate, on Windows and macOS in the Model3D matrix. On Linux the 2D
+test files run once, in Existing 2D compatibility; Delivery (ubuntu-latest) covers
+the inventory, reconstruction, films and editor handoffs.
 Apply protections only after current required jobs and the policy have been
 reviewed; retain before/after settings and rejected-update evidence.
 
