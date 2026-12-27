@@ -27,6 +27,15 @@ class ReaderTests(unittest.TestCase):
             path.write_bytes(data)
             return midi_smf.read_smf(path)
 
+    def test_capability_table_lists_reader_and_validator(self):
+        catalog = Path(__file__).resolve().parents[1] / 'docs/capabilities.md'
+        rows = [line for line in catalog.read_text(encoding='utf-8').splitlines()
+                if line.startswith('|') and '../references/midi-contracts.md' in line]
+        self.assertTrue(any('midi_seq.py validate --file FILE' in row for row in rows))
+        self.assertTrue(any('| Works |' in row and 'midi_smf.read_smf(path)' in row
+                            for row in rows), rows)
+        self.assertNotIn('no midi import', ' '.join(rows).lower())
+
     def test_channels_running_tempo_and_silence(self):
         conductor = (b'\x00\xff\x51\x03\x07\xa1\x20' +
                      b'\x83\x60\xff\x51\x03\x0f\x42\x40' + END)
