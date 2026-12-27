@@ -375,8 +375,10 @@ def _check_schema(value, kind):
 def validate_contract(value):
     """Validate strict shape and internal consistency, reading no file; return the same record."""
     finite_json(value)
-    kind = value.get('kind') if isinstance(value, dict) else None
-    require(kind in KINDS, 'BOTANY_KIND', 'Expected a versioned plant document.', stage=STAGE, expected=list(KINDS))
+    is_object = isinstance(value, dict)
+    kind = value.get('kind') if is_object else None
+    _check(kind in KINDS, 'KIND', 'Expected a versioned plant document.',
+           '/kind' if is_object else '/', expected=list(KINDS))
     _check_schema(value, kind)
     _SEMANTICS[kind](value)
     _files(value)

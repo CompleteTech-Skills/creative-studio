@@ -128,7 +128,7 @@ class ContractTests(unittest.TestCase):
                         if prefix + name == 'extensions':
                             validate_contract(changed)
                         elif prefix + name == 'kind':
-                            self.rejects(changed, 'BOTANY_KIND')
+                            self.rejects(changed, 'BOTANY_KIND', '/kind')
                         else:
                             self.assertEqual(self.rejects(changed, 'BOTANY_SCHEMA', where)['expected'],
                                              dict(required=[name]))
@@ -142,7 +142,8 @@ class ContractTests(unittest.TestCase):
     def test_unknown_kinds_and_versions(self):
         for value in (None, [], {}, TREE, dict(kind='scene3d-scene'), dict(kind=[TREE]), dict(kind=HOME)):
             with self.subTest(value=value):
-                self.assertEqual(self.rejects(value, 'BOTANY_KIND')['expected'], list(KINDS))
+                asset = '/kind' if isinstance(value, dict) else '/'
+                self.assertEqual(self.rejects(value, 'BOTANY_KIND', asset)['expected'], list(KINDS))
         for value in RECORDS.values():
             for version in (0, 2, True, 1.0, '1', None):
                 with self.subTest(kind=value['kind'], version=version):
@@ -572,6 +573,8 @@ class CommandTests(unittest.TestCase):
                               (b' ' * (1024**2 + 1), 'BOTANY_LIMIT')):
             with self.subTest(payload=payload[:24]):
                 self.fails(self.write(payload), [code])
+        self.fails(self.write(tree(kind=HOME)), ['BOTANY_KIND'], '/kind')
+        self.fails(self.write([]), ['BOTANY_KIND'], '/')
         self.fails(self.write(tree(recursion_depth=13)), ['BOTANY_SCHEMA'], '/recursion_depth')
         # The largest record that is still read.
         payload = json.dumps(tree()).encode()
