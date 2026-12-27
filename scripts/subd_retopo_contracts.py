@@ -331,6 +331,8 @@ def _cycle_sizes_fit(boundary, interior, multi, sides, triangles, quads, ngons, 
     bi_corners = boundary + 2 * interior
     fewest = int(boundary > 0) + 2 * int(interior > 0)
     most = boundary // 3 + 2 * (interior // 3)
+    step = 2 if not boundary else 1
+    min_nbi = 2 if not boundary else 1
     for t_on in (0, 1):
         if t_on and triangles < 3:
             continue
@@ -339,15 +341,26 @@ def _cycle_sizes_fit(boundary, interior, multi, sides, triangles, quads, ngons, 
                 continue
             min_nm = 6 if not t_on and not q_on else 3
             min_multi = 10 if not t_on and not q_on else 3 * t_on + 4 * q_on + 5
-            if multi < min_multi or ngons < 1 + min_nm:
+            if multi < min_multi or ngons < min_nbi + min_nm:
                 continue
-            t_lo, t_hi = (0, triangles - 3) if t_on else (triangles, triangles)
-            q_lo, q_hi = (0, quads - 3) if q_on else (quads, quads)
-            n_lo = max(1, fewest - t_hi - q_hi, (bi_corners - 3 * t_hi - 4 * q_hi - extra + 4) // 5)
+            if not boundary and ((not t_on and triangles % 2) or (not q_on and quads % 2)):
+                continue
+            max_tm = (sides - 5 * min_nm - 12 * q_on) // 3
+            max_qm = (sides - 5 * min_nm - 9 * t_on) // 4
+            t_lo, t_hi = ((max(0, triangles - max_tm), min(triangles - 3, (bi_corners - 5 * min_nbi) // 3))
+                          if t_on else (triangles, triangles))
+            q_lo, q_hi = ((max(0, quads - max_qm), min(quads - 3, (bi_corners - 5 * min_nbi) // 4))
+                          if q_on else (quads, quads))
+            if not boundary:
+                t_lo += t_lo % 2
+                t_hi -= t_hi % 2
+                q_lo += q_lo % 2
+                q_hi -= q_hi % 2
+            if t_lo > t_hi or q_lo > q_hi:
+                continue
+            n_lo = max(min_nbi, fewest - t_hi - q_hi, (bi_corners - 3 * t_hi - 4 * q_hi - extra + 4) // 5)
             n_hi = min(ngons - min_nm, most - t_lo - q_lo, (bi_corners - 3 * t_lo - 4 * q_lo) // 5)
             if not boundary:
-                if (not t_on and triangles % 2) or (not q_on and quads % 2):
-                    continue
                 n_lo += n_lo % 2
                 n_hi -= n_hi % 2
             if n_lo > n_hi:
@@ -368,8 +381,36 @@ def _cycle_sizes_fit(boundary, interior, multi, sides, triangles, quads, ngons, 
                 max_sides = 12 + (avail_m - 3) * (multi - 4)
             else:
                 max_sides = 15 + (avail_m - 3) * (multi - 5)
-            if sides <= max_sides:
-                return True
+            if sides > max_sides:
+                continue
+            if not t_on and not q_on:
+                nm_lo = ngons - n_hi
+                if nm_lo // 3 >= multi // 5 and sides < 5 * nm_lo + 3 * (multi % 5):
+                    continue
+            # Check exact feasibility for forced and bounded splits.
+            t_count = (t_hi - t_lo) // step + 1
+            q_count = (q_hi - q_lo) // step + 1
+            n_count = (n_hi - n_lo) // step + 1
+            if t_count * q_count * n_count <= 512:
+                for t_bi in range(t_lo, t_hi + 1, step):
+                    q_top = min(q_hi, (bi_corners - 3 * t_bi - 5 * min_nbi) // 4)
+                    if not boundary:
+                        q_top -= q_top % 2
+                    for q_bi in range(q_lo, q_top + 1, step):
+                        rem_bi = bi_corners - 3 * t_bi - 4 * q_bi
+                        lo = max(n_lo, fewest - t_bi - q_bi, (rem_bi - extra + 4) // 5)
+                        hi = min(n_hi, most - t_bi - q_bi, rem_bi // 5)
+                        if not boundary:
+                            lo += lo % 2
+                            hi -= hi % 2
+                        for n_bi in range(lo, hi + 1, step):
+                            e_bi = rem_bi - 5 * n_bi
+                            if (_bi_fits(boundary, interior, t_bi, q_bi, n_bi, e_bi) and
+                                    _pure_multi_fits(multi, triangles - t_bi, quads - q_bi,
+                                                     ngons - n_bi, extra - e_bi)):
+                                return True
+                continue
+            return True
     return False
 
 
@@ -465,6 +506,112 @@ def _loops_fit(lengths, count, target):
     return bool(reachable[count] >> target)
 
 
+def _subset_sums(lengths, limit, start=1):
+    reachable = start
+    mask = (1 << (limit + 1)) - 1
+    for length, copies in Counter(lengths).items():
+        if length > limit:
+            continue
+        batch = 1
+        while copies:
+            take = min(batch, copies)
+            reachable |= (reachable << (take * length)) & mask
+            copies -= take
+            batch *= 2
+    return reachable
+
+
+def _side_cycles(total, free, long_paths, pairs_only, excess):
+    if total == 0:
+        return 0, 0
+    if total < 3:
+        return None
+    if free >= pairs_only:
+        return 1, (total - excess) // 3
+    return 1, long_paths + free + (pairs_only - free) // 2
+
+
+def _degree_two_creases_fit(vertices, faces, boundary, loops, paths, max_new):
+    interior = vertices - boundary
+    loop_total, path_total = sum(loops), sum(paths)
+    free = vertices - loop_total - path_total
+    cycles = len(loops)
+    loop_counts, path_counts = Counter(loops), Counter(paths)
+    product = 1
+    for counts in (loop_counts, path_counts):
+        for copies in counts.values():
+            product *= copies + 1
+            if product > 256:
+                break
+        if product > 256:
+            break
+    if product <= 256:
+        # Check exact boundary/interior splits of whole loops and paths.
+        loop_states = [(0, 0)]
+        for length, copies in loop_counts.items():
+            loop_states = [(size + take * length, count + take)
+                           for size, count in loop_states
+                           for take in range(copies + 1)
+                           if size + take * length <= boundary]
+        valid_loops = []
+        for size_b, count_b in loop_states:
+            rem_b, rem_i = boundary - size_b, interior - (loop_total - size_b)
+            if rem_i >= 0 and rem_b not in (1, 2) and rem_i not in (1, 2):
+                valid_loops.append((count_b, rem_b, rem_i))
+        if not valid_loops:
+            return False
+        total_m2 = path_counts.get(2, 0)
+        total_p3 = len(paths) - total_m2
+        total_exc = sum(max(0, size - 3) for size in paths)
+        path_states = [(0, 0, 0, 0)]
+        for length, copies in path_counts.items():
+            is2 = int(length == 2)
+            is3 = 1 - is2
+            exc = max(0, length - 3)
+            path_states = [(size + take * length, p3 + take * is3, m2 + take * is2, ex + take * exc)
+                           for size, p3, m2, ex in path_states
+                           for take in range(copies + 1)
+                           if size + take * length <= boundary]
+        for count_b, rem_b, rem_i in valid_loops:
+            count_i = cycles - count_b
+            for size_pb, p3_b, m2_b, exc_b in path_states:
+                free_b, free_i = rem_b - size_pb, rem_i - (path_total - size_pb)
+                if free_b < 0 or free_i < 0:
+                    continue
+                b_rng = _side_cycles(rem_b, free_b, p3_b, m2_b, exc_b)
+                i_rng = _side_cycles(rem_i, free_i, total_p3 - p3_b, total_m2 - m2_b, total_exc - exc_b)
+                if b_rng is None or i_rng is None:
+                    continue
+                b_lo, b_hi = b_rng
+                i_lo, i_hi = i_rng
+                if count_b + b_lo + 2 * (count_i + i_lo) <= faces <= count_b + b_hi + 2 * (count_i + i_hi):
+                    if b_hi > b_lo or (faces - (count_b + b_lo)) % 2 == 0:
+                        return True
+        return False
+    # For large piece sets, check reachable loop and path sums plus unmarked vertices.
+    loop_sums = _subset_sums(loops, min(boundary, loop_total))
+    if boundary <= loop_total and (loop_sums >> boundary) & 1:
+        k_lo = max(1, 2 * cycles - faces + 2)
+        k_hi = min(cycles, boundary // 3, 2 * (cycles + max_new) - faces)
+        if k_lo % 2 != faces % 2:
+            k_lo += 1
+        if k_lo <= k_hi:
+            return True
+    if interior <= loop_total and (loop_sums >> (loop_total - interior)) & 1:
+        if max(1, faces - cycles - max_new) <= min(cycles, interior // 3, faces - cycles - 1):
+            return True
+    lo_s, hi_s = max(0, loop_total - interior + 3), min(loop_total, boundary - 3)
+    if lo_s <= hi_s:
+        start = (loop_sums >> lo_s) & ((1 << (hi_s - lo_s + 1)) - 1)
+        if start:
+            limit = min(boundary, loop_total + path_total)
+            both = _subset_sums(paths, limit, start=start << lo_s)
+            lo_t = max(0, boundary - free)
+            if lo_t <= limit and ((both >> lo_t) & ((1 << (limit - lo_t + 1)) - 1)):
+                return True
+    return False
+
+
 def _creases_fit(cage, pairs, degree):
     vertices, edges, faces, corners = (int(cage[name]) for name in ('vertices', 'edges', 'faces', 'face_corners'))
     boundary = 2 * edges - corners
@@ -506,6 +653,27 @@ def _creases_fit(cage, pairs, degree):
                     triangular += maximum
             if faces > capacity or corners < 4 * faces - triangular or (not triangular and corners % 2):
                 return False
+            if corners == 3 * faces:
+                # Every face is a triangle, so every edge needs a common neighbour;
+                # edges with only one in a component of four or more vertices must lie on the border.
+                neighbours = {vertex: set(others) for vertex, others in adjacent.items()}
+                forced_boundary = 0
+                for first, second in pairs:
+                    small, large = neighbours[first], neighbours[second]
+                    if len(small) > len(large):
+                        small, large = large, small
+                    common = 0
+                    for third in small:
+                        if third in large:
+                            common += 1
+                            if common == 2:
+                                break
+                    if not common:
+                        return False
+                    if common == 1 and (len(small) > 2 or len(large) > 2):
+                        forced_boundary += 1
+                        if forced_boundary > boundary:
+                            return False
             if not boundary:
                 return faces >= 2 * components and euler <= 2 * components
             total = open_min = 0
@@ -526,8 +694,7 @@ def _creases_fit(cage, pairs, degree):
         max_open = min(boundary // 3, faces)
         return euler <= min(max_components + max_closed, 2 * max_closed + max_open)
     # When E = V every vertex has degree two, so each closed cycle of creases is a full component.
-    seen, loops = set(), []
-    excess = 0
+    seen, loops, paths = set(), [], []
     for start in adjacent:
         if start in seen:
             continue
@@ -542,30 +709,39 @@ def _creases_fit(cage, pairs, degree):
                 if neighbour not in seen:
                     seen.add(neighbour)
                     stack.append(neighbour)
-        # Even an unfinished path must stay in one component. Reserve
-        # its vertices beyond the minimum three before counting cycles.
+        # Even an unfinished path must stay in one component.
         if size > max(boundary, vertices - boundary):
             return False
-        excess += max(0, size - 3)
         if closed:
             # A completed loop cannot grow. Removing it from either set
             # must leave zero vertices or enough for another cycle.
             if not any(count == size or count >= size + 3 for count in (boundary, vertices - boundary)):
                 return False
             loops.append(size)
+        else:
+            paths.append(size)
     cycles = len(loops)
     rest = vertices - sum(loops)
     if 0 < rest < 3:
         return False
     # Each component uses one face, plus another for each closed surface.
     interior = vertices - boundary
+    free = rest - sum(paths)
+    path_excess = sum(max(0, size - 3) for size in paths)
+    pairs_only = paths.count(2)
+    max_new = (0 if not rest else ((rest - path_excess) // 3 if free >= pairs_only else
+                                   len(paths) - pairs_only + free + (pairs_only - free) // 2))
     fewest = max(cycles + int(rest > 0), faces - interior // 3, (faces + int(boundary > 0) + 1) // 2)
-    most = min((vertices - excess) // 3, (faces + boundary // 3) // 2, faces - int(interior > 0))
+    most = min(cycles + max_new, (faces + boundary // 3) // 2, faces - int(interior > 0))
     if fewest > most:
         return False
     if rest:
         if most > cycles + 1:
-            return True
+            if not boundary or not interior:
+                return True
+            if not free and not pairs_only and fewest == cycles + len(paths):
+                return _loops_fit(loops + paths, 2 * fewest - faces, boundary)
+            return _degree_two_creases_fit(vertices, faces, boundary, loops, paths, max_new)
         # All remaining vertices must form one more loop.
         loops.append(rest)
     # Doubling every loop would give two faces each. Each single

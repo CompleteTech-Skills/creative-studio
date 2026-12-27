@@ -376,6 +376,33 @@ class ContractTests(unittest.TestCase):
         validate_contract(large)
         self.rejects(edit(large, 'result/face_corners', 121), 'TOPOLOGY', '/result')
 
+    def test_split_nonmanifold_ngons_need_whole_copy_counts(self):
+        # A boundary pentagon leaves seven faces on eleven nonmanifold edges:
+        # 43, 44 and 82 corners are reachable, while 42 and 45 are not.
+        for copies in (4, 3):
+            value = report([(0, 1, 2, 3, 4)] + [tuple(range(5, 10))] * copies +
+                           [tuple(range(10, 16))] * (7 - copies))
+            self.assertEqual(value['result']['face_corners'], 47 - copies)
+            validate_contract(value)
+        validate_contract(report([(0, 1, 2, 3, 4)] + [tuple(range(5, 16))] * 7))
+        for corners in (42, 45):
+            self.rejects(edit(value, 'result/face_corners', corners), 'TOPOLOGY', '/result')
+        # A doubled interior pentagon forces the same split on the remaining eleven edges.
+        interior_split = report([(0, 1, 2, 3, 4)] * 2 + [tuple(range(5, 10))] * 4 + [tuple(range(10, 16))] * 3)
+        self.assertEqual(interior_split['result']['face_corners'], 48)
+        validate_contract(interior_split)
+        self.rejects(edit(interior_split, 'result/face_corners', 47), 'TOPOLOGY', '/result')
+        # Forced boundary splits with nonmanifold triangles also check the remaining copies.
+        with_triangles = report([(0, 1, 2, 3, 4)] + [(5, 6, 7)] * 3 +
+                                [tuple(range(8, 13))] * 4 + [tuple(range(13, 19))] * 3)
+        self.assertEqual(with_triangles['result']['face_corners'], 52)
+        validate_contract(with_triangles)
+        self.rejects(edit(with_triangles, 'result/face_corners', 51), 'TOPOLOGY', '/result')
+        single_ngon = report([(0, 1, 2, 3, 4)] + [(5, 6, 7)] * 3 + [tuple(range(8, 14))] * 3)
+        self.assertEqual(single_ngon['result']['face_corners'], 32)
+        validate_contract(single_ngon)
+        self.rejects(edit(single_ngon, 'result/face_corners', 31), 'TOPOLOGY', '/result')
+
     def test_degree_two_multiple_cycles_need_three_copies_each(self):
         tri_and_quad = [(0, 1, 2)] * 3 + [(3, 4, 5, 6)] * 3
         valid = report(tri_and_quad)
@@ -427,6 +454,26 @@ class ContractTests(unittest.TestCase):
             value['edge_creases'].pop()
             validate_contract(value)
             self.rejects(edit(value, 'cage/face_corners', invalid), 'CREASE', '/edge_creases')
+            # Removing one closing edge from a second loop still fixes the reachable boundary sums.
+            closing = sorted((loops[-2][0], loops[-2][-1]))
+            value['edge_creases'] = [item for item in value['edge_creases'] if item['vertices'] != closing]
+            validate_contract(value)
+            self.rejects(edit(value, 'cage/face_corners', invalid), 'CREASE', '/edge_creases')
+        # Unmarked vertices can fill reachable gaps, but one unmarked vertex cannot turn {5, 5, 5} into 8.
+        pentagons_plus_one = [(0, 1, 2, 3, 4), (5, 6, 7, 8, 9), (10, 11, 12, 13, 14, 15), (10, 15, 14, 13, 12, 11)]
+        gap_creases = [dict(vertices=list(pair), weight=1)
+                       for pair in (*sides_of([(0, 1, 2, 3, 4)]),
+                                    *((i, i + 1) for i in range(5, 9)),
+                                    *((i, i + 1) for i in range(10, 14)))]
+        with_gap = surface(pentagons_plus_one, edge_creases=gap_creases)
+        validate_contract(with_gap)
+        validate_contract(edit(with_gap, 'cage/face_corners', 21))
+        self.rejects(edit(with_gap, 'cage/face_corners', 24), 'CREASE', '/edge_creases')
+        # Three disjoint creased edges on six vertices cannot fit two closed triangles.
+        three_edges = [dict(vertices=[0, 1], weight=1), dict(vertices=[2, 3], weight=1),
+                       dict(vertices=[4, 5], weight=1)]
+        validate_contract(surface([(0, 1, 2, 3, 4, 5)] * 2, edge_creases=three_edges))
+        self.rejects(surface([(0, 1, 2)] * 2 + [(3, 4, 5)] * 2, edge_creases=three_edges), 'CREASE', '/edge_creases')
 
     def test_full_crease_graph_cannot_pinch_a_manifold(self):
         # The same counts fit two neighbouring quads, but a bridge
@@ -457,6 +504,28 @@ class ContractTests(unittest.TestCase):
         value = surface(squares + squares[:2], edge_creases=creases)
         validate_contract(value)
         self.rejects(edit(value, 'cage/face_corners', 25), 'CREASE', '/edge_creases')
+
+    def test_full_triangular_crease_graph_needs_common_neighbours(self):
+        creases = lambda pairs: [dict(vertices=list(pair), weight=1) for pair in sorted(pairs)]
+        bipyramid = [(tip, i, (i + 1) % 5) for tip in (5, 6) for i in range(5)]
+        valid = surface(bipyramid, edge_creases=creases(sides_of(bipyramid)))
+        self.assertEqual((valid['cage']['vertices'], valid['cage']['edges'], valid['cage']['faces'],
+                          valid['cage']['face_corners']), (7, 15, 10, 30))
+        validate_contract(valid)
+        # Edge (0, 1) has no common neighbour, so it cannot belong to any triangle.
+        no_triangle = ({(a, b) for a in range(2, 7) for b in range(a + 1, 7) if (a, b) != (2, 3)} |
+                       {(0, 1), (0, 2), (0, 3), (1, 4), (1, 5), (1, 6)})
+        self.rejects(surface(bipyramid, edge_creases=creases(no_triangle)), 'CREASE', '/edge_creases')
+        # In a closed triangular cage of four or more vertices, every edge needs two distinct triangles.
+        octahedron = [(tip, i, (i + 1) % 4) for tip in (4, 5) for i in range(4)]
+        validate_contract(surface(octahedron, edge_creases=creases(sides_of(octahedron))))
+        one_common = set(sides_of(TETRAHEDRON)) | {(0, 4), (1, 4), (2, 4), (0, 5), (3, 5), (4, 5)}
+        self.rejects(surface(octahedron, edge_creases=creases(one_common)), 'CREASE', '/edge_creases')
+        # A disconnected doubled triangle still passes alongside a tetrahedron, as does an open triangular cage.
+        tet_and_tri = TETRAHEDRON + [(4, 5, 6), (4, 6, 5)]
+        validate_contract(surface(tet_and_tri, edge_creases=creases(sides_of(tet_and_tri))))
+        open_pyramid = [(4, i, (i + 1) % 4) for i in range(4)]
+        validate_contract(surface(open_pyramid, edge_creases=creases(sides_of(open_pyramid))))
 
     def test_full_crease_graph_fixes_component_euler_bound(self):
         creases = lambda pairs: [dict(vertices=list(pair), weight=1) for pair in pairs]
