@@ -6,7 +6,7 @@ from contextlib import contextmanager
 import hashlib
 import json
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import shutil
 import sys
 
@@ -59,10 +59,11 @@ def _read_record(root, name, where, sha256=None):
         payload = stream.read(MAX_RECORD_BYTES + 1)
     require(len(payload) <= MAX_RECORD_BYTES, 'STEREO_LIMIT', 'The JSON record is too large.', stage=STAGE,
             asset=where, expected=MAX_RECORD_BYTES)
-    require(sha256 in (None, hashlib.sha256(payload).hexdigest()), 'STEREO_HASH',
+    digest = hashlib.sha256(payload).hexdigest()
+    require(sha256 in (None, digest), 'STEREO_HASH',
             'File content does not match its declared SHA-256.', stage=STAGE, asset=where)
     try:
-        return decode_json(payload)
+        return decode_json(payload), digest
     except RigError as exc:
         # The shared message for a repeated key contains that key.
         message = ('An object repeats a field name.' if exc.report['code'] == 'RIG_JSON_DUPLICATE'
@@ -70,11 +71,11 @@ def _read_record(root, name, where, sha256=None):
         raise RigError(exc.report['code'], message, stage=STAGE, asset=where) from None
 
 
-def _verify(root, value, paths, prefix=''):
+def _verify(root, value, paths, referenced, prefix=''):
     """Check every declared file against the same root and path map."""
     for where, item in file_references(value):
         where = prefix + where
-        register_path(paths, item, where)
+        referenced.add(register_path(paths, item, where))
         if 'kind' not in item:
             digest, remaining = hashlib.sha256(), item['bytes']
             with _open(root, item['path'], where) as (stream, info):
@@ -87,7 +88,7 @@ def _verify(root, value, paths, prefix=''):
             require(digest.hexdigest() == item['sha256'], 'STEREO_HASH',
                     'File content does not match its declared SHA-256.', stage=STAGE, asset=where)
             continue
-        document = _read_record(root, item['path'], where, item['sha256'])
+        document, _ = _read_record(root, item['path'], where, item['sha256'])
         try:
             if item['kind'] == CAMERA:
                 camera3d_contracts.validate(document, 'camera')
@@ -100,25 +101,59 @@ def _verify(root, value, paths, prefix=''):
         require(all(document[name] == item[name] for name in ('kind', 'id', 'version')), 'STEREO_REFERENCE',
                 'The referenced record has another kind, id or version.', stage=STAGE, asset=where)
         if item['kind'] != CAMERA:
-            _verify(root, document, paths, where)
+            _verify(root, document, paths, referenced, where)
+
+
+def _resolve_directory(directory, option):
+    """Verify the original directory (including components crossed by ..) before resolving."""
+    require(os.path.isdir(directory), 'STEREO_IO', option + ' is not an existing folder.', stage=STAGE)
+    parts = Path(directory).parts
+    for index, part in enumerate(parts):
+        if part == '..' and index > 0:
+            require(os.path.isdir(Path(*parts[:index])), 'STEREO_IO',
+                    option + ' is not an existing folder.', stage=STAGE)
+    try:
+        resolved = Path(os.path.realpath(directory, strict=True))
+    except (OSError, ValueError):
+        raise RigError('STEREO_IO', 'Cannot resolve the record or reference folder.', stage=STAGE) from None
+    require(os.path.isdir(resolved), 'STEREO_IO', option + ' is not an existing folder.', stage=STAGE)
+    return resolved
+
+
+def _relative_under_root(folder, name, root):
+    """Return the root-relative POSIX spelling of folder/name when it lies under root."""
+    target = folder / name
+    if target.is_relative_to(root):
+        return target.relative_to(root).as_posix()
+    current, tail = folder, [name]
+    while True:
+        try:
+            same = os.path.samefile(current, root)
+        except OSError:
+            return None
+        if same:
+            return PurePosixPath(*reversed(tail)).as_posix()
+        parent = current.parent
+        if parent == current:
+            return None
+        tail.append(current.name)
+        current = parent
 
 
 def validate_file(path, root=None):
     """Validate one record and the exact bytes of every file it declares under root."""
-    path = Path(path)
-    # realpath() leaves a link loop unresolved, so isdir() refuses it; Path.resolve() may raise.
-    try:
-        folder = Path(os.path.realpath(path.parent))
-        root = folder if root is None else Path(os.path.realpath(root))
-    except OSError:
-        raise RigError('STEREO_IO', 'Cannot resolve the record or reference folder.', stage=STAGE) from None
-    for directory, option in ((folder, 'The folder of --file'), (root, '--root')):
-        require(os.path.isdir(directory), 'STEREO_IO', option + ' is not an existing folder.', stage=STAGE)
-    value = validate_contract(_read_record(folder, path.name, '--file'))
-    files = {}
-    _verify(root, value, files)
+    parent, name = os.path.split(os.fspath(path))
+    folder = _resolve_directory(parent or '.', 'The folder of --file')
+    root = folder if root is None else _resolve_directory(os.fspath(root), '--root')
+    document, digest = _read_record(folder, name, '--file')
+    value = validate_contract(document)
+    files, referenced = {}, set()
+    relative = _relative_under_root(folder, name, root)
+    if relative is not None:
+        register_path(files, dict(path=relative, sha256=digest), '--file')
+    _verify(root, value, files, referenced)
     return dict(ok=True, schema_version=1, kind=value['kind'], id=value['id'], version=value['version'],
-                contract_valid=True, references_verified=True, files=len(files), rendered=False,
+                contract_valid=True, references_verified=True, files=len(referenced), rendered=False,
                 network_calls=False)
 
 

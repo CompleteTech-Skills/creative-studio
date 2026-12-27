@@ -220,6 +220,7 @@ def register_path(paths, item, where):
     entry = (item['path'], item['sha256'])
     _check(paths.setdefault(key, entry) == entry, 'STEREO_PATH',
            'Two records disagree about one file, or their paths differ only in case.', where)
+    return key
 
 
 def validate_contract(value):

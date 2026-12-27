@@ -426,6 +426,52 @@ class FileTests(unittest.TestCase):
                            'STEREO_PATH', '/extensions/0/payload')
         self.fails(edit(value, 'extensions/0/payload/bytes', 1), 'STEREO_SIZE', '/extensions/0/payload')
 
+    def test_input_record_is_reserved_in_portable_path_map(self):
+        camera = reference('main-camera.json', self.camera)
+        self.fails(rig(camera=camera), 'STEREO_PATH', '/camera', name='MAIN-CAMERA.json')
+
+    def test_input_record_reservation_follows_root_and_nesting(self):
+        camera = reference('main-camera.json', self.camera)
+        inner = self.write('rig.json', rig(camera=camera))
+        link = reference('rig.json', inner, STEREO_RIG, 'sample')
+        self.fails(pano('vr180_sbs', 'half_equirectangular', (1024, 1024), camera=link,
+                        horizon=dict(level=True, tilt_rad=None)),
+                   'STEREO_PATH', '/camera/camera', name='MAIN-CAMERA.json')
+
+    def test_input_outside_root_or_in_another_folder_does_not_collide(self):
+        camera = reference('main-camera.json', self.camera)
+        (self.root / 'shots').mkdir()
+        self.write('shots/MAIN-CAMERA.json', rig(camera=camera))
+        report = self.run_cli('validate', '--file', self.root / 'shots/MAIN-CAMERA.json', '--root', self.root)
+        self.assertEqual((report['ok'], report['files']), (True, 1))
+
+        payload = dict(path='SHOTS/main-camera.json', sha256=camera['sha256'], bytes=len(self.camera))
+        self.fails(dict(rig(camera=camera), extensions=[dict(namespace='notes', payload=payload)]),
+                   'STEREO_PATH', '/extensions/0/payload', name='shots/MAIN-CAMERA.json', root=self.root)
+
+        outside = self.root.parent / 'outside'
+        outside.mkdir()
+        (outside / 'MAIN-CAMERA.json').write_bytes(json.dumps(rig(camera=camera)).encode())
+        report = self.run_cli('validate', '--file', outside / 'MAIN-CAMERA.json', '--root', self.root)
+        self.assertEqual((report['ok'], report['files']), (True, 1))
+
+    def test_directory_traversal_across_missing_or_file_is_refused(self):
+        self.write('record.json', rig(camera=reference('main-camera.json', self.camera)))
+        for bad in (self.root / 'missing/..', self.root / 'main-camera.json/..'):
+            with self.subTest(option='file', bad=bad.relative_to(self.root)):
+                self.fails(None, 'STEREO_IO', name=bad / 'record.json')
+            with self.subTest(option='root', bad=bad.relative_to(self.root)):
+                self.fails(None, 'STEREO_IO', name='record.json', root=bad)
+        report = self.run_cli('validate', '--file', str(self.root / 'record.json') + os.sep)
+        self.assertFalse(report['ok'])
+        self.assertEqual((report['error']['code'], report['error']['asset']), ('STEREO_IO', None), report)
+        (self.root / 'sub').mkdir()
+        for args in (('--file', self.root / 'sub/../record.json'),
+                     ('--file', self.root / 'record.json', '--root', self.root / 'sub/..')):
+            with self.subTest(valid=args):
+                report = self.run_cli('validate', *args)
+                self.assertEqual((report['ok'], report['files']), (True, 1))
+
     def test_root_and_extension_payloads(self):
         (self.root / 'shots').mkdir()
         notes = self.write('notes.txt', b'notes')
