@@ -24,6 +24,53 @@ def box():
 
 
 class CageTests(unittest.TestCase):
+    def test_thin_tetra_interior_follows_independent_control(self):
+        cage = tetra()
+        cage.positions[2] = [1, 5e-13, 0]
+        target = mesh([[.25, 5e-14, .25]], [])
+        binding = bind_cage(target, cage)
+        moved = cage.positions.copy()
+        moved[2, 1] += 1
+        result = deform_with_cage(target, binding, moved)
+        np.testing.assert_allclose(result.positions, target.positions + [0, .1, 0],
+                                   rtol=0, atol=1e-14)
+
+    def test_thin_box_interior_keeps_both_sides(self):
+        cage = box()
+        cage.positions[:, 2] *= 5e-13
+        target = mesh([[.25, .4, 5e-14], [.5, .5, 5e-14]], [])
+        binding = bind_cage(target, cage)
+        np.testing.assert_allclose(binding.weights[:, 4:].sum(axis=1), .1, atol=1e-12, rtol=0)
+
+    def test_short_edge_midpoint_after_control_reordering(self):
+        d = 1025 * 2**-53
+        for base in (tetra(), box()):
+            if len(base.positions) == 4:
+                base.positions[:] = [[1,1,0], [0,0,0], [d,0,0], [0,0,1]]
+            else:
+                base.positions[:] = [[0,1,0], [0,0,0], [d,0,0], [1,1,0],
+                                     [0,1,1], [0,0,1], [1,0,1], [1,1,1]]
+            target = mesh([[d/2, 0, 0]], [])
+            for order in (np.arange(len(base.positions)), np.roll(np.arange(len(base.positions)), 1)):
+                with self.subTest(order=order):
+                    inverse = np.argsort(order)
+                    cage = mesh(base.positions[order], inverse[base.triangles])
+                    binding = bind_cage(target, cage)
+                    moved = cage.positions.copy()
+                    moved[inverse[2], 2] += 1
+                    self.assertAlmostEqual(deform_with_cage(target, binding, moved).positions[0, 2],
+                                           .5, places=14)
+
+    def test_overflowing_edges_keep_direction_and_relative_area(self):
+        cage = tetra()
+        target = mesh(cage.positions, [[0,1,2], [0,2,3]])
+        binding = bind_cage(target, cage)
+        moved = [[-1e308,0,0], [1e308,0,0], [-1e308,1,0], [-1e308,0,1e308]]
+        with np.errstate(over='raise', invalid='raise'):
+            normals = deform_with_cage(target, binding, moved).attributes['NORMAL']
+        shared = np.array([1,0,2]) / np.sqrt(5)
+        np.testing.assert_allclose(normals, [shared, [0,0,1], shared, [1,0,0]])
+
     def test_close_controls_and_midpoint_follow_both_ends(self):
         cage = tetra()
         cage.positions[2] = [1, 5e-13, 0]

@@ -5,6 +5,7 @@ Cage positions supplied for evaluation must use the original vertex ordering.
 """
 from copy import deepcopy
 from dataclasses import dataclass
+from fractions import Fraction
 
 import numpy as np
 
@@ -53,54 +54,80 @@ def _cage(cage):
     if not np.isfinite(scale) or scale <= 0:
         raise ValueError('singular cage')
     # Work in a local, dimensionless frame to limit scale sensitivity.
-    q = (p - p[0]) / scale
-    a, b, c = q[t[:, 0]], q[t[:, 1]], q[t[:, 2]]
-    cross = np.cross(b-a, c-a)
+    a, b, c = p[t[:, 0]], p[t[:, 1]], p[t[:, 2]]
+    cross = np.cross((b-a)/scale, (c-a)/scale)
     if np.any(np.linalg.norm(cross, axis=1) < 1e-14):
         raise ValueError('degenerate cage face')
-    volume = np.einsum('ij,ij->', a, np.cross(b, c)) / 6
+    volume = np.einsum('ij,ij->', (a-p[0])/scale, cross) / 6
     if not np.isfinite(volume) or abs(volume) < 1e-14:
         raise ValueError('singular cage volume')
-    return p, q, t, scale
+    return p, t, scale
 
 
-def _coordinates(x, q, t):
-    delta = q - x
-    d = np.linalg.norm(delta, axis=1)
+def _exact_offsets(points, origin):
+    # Preserve the binary input values even when subtracting a remote vertex
+    # would round away part of a short edge.
+    return np.array([[Fraction(float(v)) for v in row] for row in points]) - [
+        Fraction(float(v)) for v in origin]
+
+
+def _cross(a, b):
+    return np.array([a[1]*b[2] - a[2]*b[1], a[2]*b[0] - a[0]*b[2],
+                     a[0]*b[1] - a[1]*b[0]])
+
+
+def _tetra_weights(x, p):
+    # Signed subvolumes give the unique affine coordinates, including on
+    # the boundary. Do not classify points by distance to a face.
+    a, b, c, v = _exact_offsets([*p[1:], x], p[0])
+    bc = _cross(b, c)
+    volume = a @ bc
+    if not volume:
+        raise ValueError('singular cage volume')
+    u = v @ bc / volume
+    w = v @ _cross(c, a) / volume
+    z = v @ _cross(a, b) / volume
+    try:
+        return np.array([1-u-w-z, u, w, z], dtype=float)
+    except OverflowError as exc:
+        raise ValueError("unrepresentable tetrahedral weights") from exc
+
+
+def _coordinates(x, p, t, scale):
+    if len(p) == 4:
+        return _tetra_weights(x, p)
+    delta = (p - x) / scale
+    d = np.hypot.reduce(delta, axis=1)
     nearest = np.argmin(d)
-    separation = np.linalg.norm(q - q[nearest], axis=1)
-    separation[nearest] = np.inf
-    # A tolerance must not swallow another control or the edge between them.
-    tolerance = min(1e-12, separation.min() * .25)
     if d[nearest] == 0:
-        w = np.zeros(len(q)); w[nearest] = 1
-        return w
-    # Surface points are handled directly with triangle barycentric coordinates,
-    # including edges shared by two faces.
-    a, b, c = q[t[:, 0]], q[t[:, 1]], q[t[:, 2]]
-    e0, e1, v = b-a, c-a, x-a
-    normal = np.cross(e0, e1)
-    n2 = np.einsum('ij,ij->i', normal, normal)
-    plane = np.abs(np.einsum('ij,ij->i', v, normal)) / np.sqrt(n2)
-    beta = np.einsum('ij,ij->i', np.cross(v, e1), normal) / n2
-    gamma = np.einsum('ij,ij->i', np.cross(e0, v), normal) / n2
-    bary = np.column_stack((1-beta-gamma, beta, gamma))
-    reconstructed = np.einsum('ij,ijk->ik', bary, q[t])
-    error = np.linalg.norm(reconstructed - x, axis=1)
-    # Compare projections before snapping to a nearby control. Even a point
-    # within the snap radius can lie exactly on a short edge.
-    on = np.flatnonzero((plane < tolerance) & (error < tolerance) &
-                        np.all(bary >= -1e-12, axis=1))
-    if len(on):
-        # Use control indices to break geometric ties independently of face order.
-        best = min(on, key=lambda i: (error[i], plane[i], *sorted(t[i])))
-        w = np.zeros(len(q))
-        w[t[best]] = bary[best]
-        return w / w.sum()
-    if d[nearest] < tolerance:
-        w = np.zeros(len(q))
+        w = np.zeros(len(p))
         w[nearest] = 1
         return w
+
+    # Use floating point to find possible surface hits, then distinguish
+    # coplanarity from a small but significant signed distance exactly.
+    a, b, c = p[t[:, 0]], p[t[:, 1]], p[t[:, 2]]
+    normal = np.cross((b-a)/scale, (c-a)/scale)
+    volume = np.einsum('ij,ij->i', delta[t[:, 0]], normal)
+    near = np.flatnonzero(np.abs(volume) <= 1e-12)
+    for i in near:
+        e, f, v = _exact_offsets([b[i], c[i], x], a[i])
+        n = _cross(e, f)
+        signed = -v @ n
+        if signed:
+            volume[i] = float(signed / Fraction(float(scale))**3)
+            continue
+        volume[i] = 0
+        area = n @ n
+        if not area:
+            raise ValueError('degenerate cage face')
+        beta = _cross(v, f) @ n / area
+        gamma = _cross(e, v) @ n / area
+        if beta >= 0 and gamma >= 0 and beta + gamma <= 1:
+            w = np.zeros(len(p))
+            w[t[i]] = [1-beta-gamma, beta, gamma]
+            return w
+
     u = delta / d[:, None]
     u0, u1, u2 = u[t[:, 0]], u[t[:, 1]], u[t[:, 2]]
     cross = (np.cross(u1, u2), np.cross(u2, u0), np.cross(u0, u1))
@@ -118,10 +145,11 @@ def _coordinates(x, q, t):
         cos[valid, i] = -np.einsum('ij,ij->i', cross[j][valid], cross[k][valid]) / denom[valid, i]
     cos = np.clip(cos, -1, 1)
     determinant = np.einsum('ij,ij->i', u0, cross[0])
+    determinant[near] = volume[near] / np.prod(d[t[near]], axis=1)
     s = np.zeros_like(theta)
     s[valid] = determinant[valid, None] / denom[valid]
-    valid &= np.all(np.abs(s) > 1e-12, axis=1)
-    w = np.zeros(len(q))
+    valid &= np.all(s != 0, axis=1)
+    w = np.zeros(len(p))
     for i in range(3):
         j, k = (i+1)%3, (i+2)%3
         contrib = (theta[valid, i]-cos[valid, j]*theta[valid, k]-cos[valid, k]*theta[valid, j]) / (d[t[valid, i]]*sin[valid, j]*s[valid, k])
@@ -130,7 +158,7 @@ def _coordinates(x, q, t):
     if not np.isfinite(w).all() or not np.isfinite(total) or abs(total) < 1e-14:
         raise ValueError('singular mean-value coordinates')
     w /= total
-    if not np.allclose(w @ q, x, rtol=1e-7, atol=1e-9):
+    if not np.allclose(w @ delta, 0, atol=1e-9):
         raise ValueError('unstable mean-value coordinates')
     return w
 
@@ -139,13 +167,13 @@ def bind_cage(target_mesh, cage_mesh):
     """Bind target vertices to a closed triangular cage; return a CageBinding."""
     target = _positions(target_mesh.positions)
     triangles = _triangles(target_mesh.triangles, len(target)).copy()
-    p, q, faces, scale = _cage(cage_mesh)
+    p, faces, scale = _cage(cage_mesh)
     if len(target)*len(p)*8 > MAX_WEIGHT_BYTES:
         raise ValueError('cage weight storage limit exceeded')
     weights = np.empty((len(target), len(p)), dtype=np.float64)
     # One target at a time bounds temporary storage by cage topology size.
     for i, x in enumerate(target):
-        weights[i] = _coordinates((x-p[0])/scale, q, faces)
+        weights[i] = _coordinates(x, p, faces, scale)
     return CageBinding(weights, triangles)
 
 
@@ -153,13 +181,20 @@ def _deformed_normals(positions, triangles):
     # Keep edge powers of two separate so even tiny faces have a representable
     # cross product. Restore relative areas at a common scale per vertex.
     a, b, c = positions[triangles].transpose(1, 0, 2)
-    edges = np.stack((b - a, c - a))
+    # Halve endpoints of potentially overflowing edges before subtraction.
+    # Each such edge contributes one extra power of two to its face area.
+    ends = np.stack((b, c))
+    limit = np.finfo(positions.dtype).max / 2
+    opposite = ((ends > 0) & (a < 0)) | ((ends < 0) & (a > 0))
+    halve = (opposite & ((np.abs(ends) > limit) | (np.abs(a) > limit))).any(axis=2)
+    shift = -halve.astype(np.int32)[..., None]
+    edges = np.ldexp(ends, shift) - np.ldexp(a, shift)
     powers = np.frexp(np.max(np.abs(edges), axis=2))[1]
     first, second = np.ldexp(edges, -powers[..., None])
     faces = np.cross(first, second)
     active = faces.any(axis=1)
     triangles, faces = triangles[active], faces[active]
-    area_power = powers.sum(axis=0)[active]
+    area_power = (powers + halve).sum(axis=0)[active]
     local_power = np.full(len(positions), area_power.min(initial=0))
     for indices in triangles.T:
         np.maximum.at(local_power, indices, area_power)
