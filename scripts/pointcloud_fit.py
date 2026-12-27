@@ -18,6 +18,17 @@ class PlaneFit:
     residuals: dict[str, float]
 
 
+def _real_array(value, message):
+    try:
+        array = np.asarray(value)
+        if np.iscomplexobj(array) or (array.dtype.kind == 'O' and
+                                      any(np.iscomplexobj(item) for item in array.flat)):
+            raise ValueError(message)
+        return np.asarray(array, dtype=np.float64)
+    except (TypeError, ValueError, OverflowError):
+        raise ValueError(message) from None
+
+
 def fit_plane(positions, *, threshold_m=0.01, iterations=500, seed=0, normals=None):
     """Fit one plane using bounded RANSAC followed by orthogonal least squares.
 
@@ -28,14 +39,14 @@ def fit_plane(positions, *, threshold_m=0.01, iterations=500, seed=0, normals=No
     the largest-magnitude component of the normal is made positive.
     Raises ValueError if inputs are invalid or no non-collinear fit is found.
     """
-    points = np.asarray(positions, dtype=np.float64)
+    points = _real_array(positions, 'positions must be a finite N x 3 array with N >= 3')
     if points.ndim != 2 or points.shape[1:] != (3,) or len(points) < 3 or not np.isfinite(points).all():
         raise ValueError('positions must be a finite N x 3 array with N >= 3')
-    if isinstance(threshold_m, (bool, np.bool_)) or not np.isscalar(threshold_m):
+    if isinstance(threshold_m, (bool, np.bool_)) or not np.isscalar(threshold_m) or np.iscomplexobj(threshold_m):
         raise ValueError('threshold_m must be finite and positive')
     try:
         threshold_m = float(threshold_m)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         raise ValueError('threshold_m must be finite and positive') from None
     if not math.isfinite(threshold_m) or threshold_m <= 0:
         raise ValueError('threshold_m must be finite and positive')
@@ -44,7 +55,7 @@ def fit_plane(positions, *, threshold_m=0.01, iterations=500, seed=0, normals=No
     if isinstance(seed, bool) or not isinstance(seed, int) or seed < 0:
         raise ValueError('seed must be a nonnegative integer')
     if normals is not None:
-        normals = np.asarray(normals, dtype=np.float64)
+        normals = _real_array(normals, 'normals must be a finite N x 3 array')
         if normals.shape != points.shape or not np.isfinite(normals).all():
             raise ValueError('normals must be a finite N x 3 array')
 

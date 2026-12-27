@@ -85,6 +85,31 @@ class PlaneTests(unittest.TestCase):
             with self.subTest(options=options), self.assertRaises(ValueError):
                 fit_plane(points, **options)
 
+    def test_numeric_conversion_rejects_invalid_values(self):
+        points = np.array([[0., 0., 0.], [1., 0., 0.], [0., 1., 0.]])
+        normals = np.tile([0., 0., 1.], (3, 1))
+        complex_points = points.astype(complex)
+        complex_points[0, 2] = 1j
+        complex_normals = normals.astype(complex)
+        complex_normals[0, 0] = 1j
+        huge = 10**400
+        cases = [
+            (complex_points, {}),
+            (complex_points.astype(object), {}),
+            ({'points': points}, {}),
+            ([[0, 0, huge], [1, 0, 0], [0, 1, 0]], {}),
+            (points, {'normals': complex_normals}),
+            (points, {'normals': complex_normals.astype(object)}),
+            (points, {'normals': {'values': normals}}),
+            (points, {'normals': [[0, 0, huge]] * 3}),
+            (points, {'threshold_m': huge}),
+            (points, {'threshold_m': 'invalid'}),
+            (points, {'threshold_m': np.complex128(0.01 + 1j)}),
+        ]
+        for invalid_points, options in cases:
+            with self.subTest(options=options, positions_type=type(invalid_points)), self.assertRaises(ValueError):
+                fit_plane(invalid_points, **options)
+
 
 if __name__ == '__main__':
     unittest.main()
