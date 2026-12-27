@@ -79,6 +79,7 @@ Some tests stay off until a switch is set to `1`:
 | `HATCH_RIG_BLENDER_TEST` | Rig and scene round trips in Blender | `HATCH_BLENDER` |
 | `HATCH_CAMERA3D_BLENDER_TEST` | [Camera optics](references/camera3d-optics.md) in Blender | `HATCH_BLENDER`, `HATCH_CAMERA_TEST_SITE` |
 | `HATCH_LOOKDEV_BLENDER_TEST`, `HATCH_LOOKDEV_TEXTURE_TEST` | Material renders in Blender | `HATCH_BLENDER` |
+| `HATCH_LOOKDEV_STYLE_TEST` | [Style and OCIO renders](.github/workflows/lookdev-styles.yml) in Blender | Set `HATCH_BLENDER` to the executable and `HATCH_LOOKDEV_BLENDER_PYTHONPATH` to the directory containing Blender’s Python 3.11 `jsonschema` dependencies. Install `OpenEXR==3.3.4` in the test environment. |
 | `HATCH_PHYSICS_BACKEND_TEST` | [Physics solvers](references/physics-backends.md) | `HATCH_BLENDER`, `HATCH_PYBULLET_PYTHON` |
 | `HATCH_ANALYSIS_BACKEND_TEST` | OpenCV backend in `tests/optional/test_decomposition_analysis_backend.py`; [image analysis job](.github/workflows/decomposition-analysis.yml) | Install `requirements-analysis.txt` |
 | `HATCH_SILENT_MEDIA_TEST` | `tests/test_silent_video.py` and native `tests/optional/test_silent_video*native.py`; [silent video job](.github/workflows/silent-video.yml) | FFmpeg and ffprobe |
