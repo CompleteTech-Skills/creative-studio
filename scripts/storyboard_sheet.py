@@ -14,6 +14,7 @@ The output directory must not already exist. Add keyframe and caption fields to
 existing ordered shot records before exporting; this does not render artwork.
 Inputs must be regular files; keyframe paths cannot contain symlinks. Secure
 descriptor-relative, no-follow opens are required (not available on Windows).
+Grayscale PNGs without an alpha channel must use at most 8 bits per sample.
 Captions must use characters supported by Pillow's built-in default font.
 """
 import argparse
@@ -110,6 +111,9 @@ def _keyframe(root_fd, value):
         with Image.open(io.BytesIO(data)) as image:
             if image.format != 'PNG' or getattr(image, 'is_animated', False):
                 raise ValueError('keyframe must be a static PNG')
+            # Pillow clips integer samples above 255 when converting to RGBA.
+            if image.mode.startswith('I'):
+                raise ValueError('16-bit grayscale keyframes are unsupported. Use 8-bit grayscale')
             pixels = image.width * image.height
             if not 0 < pixels <= MAX_IMAGE_PIXELS:
                 raise ValueError('keyframe exceeds the pixel limit')

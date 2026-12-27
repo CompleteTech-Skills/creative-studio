@@ -79,6 +79,16 @@ class StoryboardTest(unittest.TestCase):
         self.assertEqual(''.join(lines), text)
         self.assertTrue(all(probe.textlength(line, font=font) <= 80 for line in lines))
 
+    def test_reader_rejects_16_bit_grayscale(self):
+        frame = Image.new('I;16', (2, 1), 16384)
+        frame.putpixel((1, 0), 49152)
+        frame.save(self.root / 'frame.png')
+        with self.assertRaisesRegex(ValueError, '16-bit grayscale'):
+            self.parse()
+
+        Image.new('L', (2, 1), 64).save(self.root / 'frame.png')
+        self.parse()
+
     def test_exif_orientation_matches_sheet_and_deck(self):
         self.shots = self.shots[:1]
         self.write()
