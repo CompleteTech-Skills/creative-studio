@@ -80,9 +80,19 @@ def subdivide(cage, *, levels=1, creases=None, limits=None):
             'MODEL3D_PARAMETER', 'levels must be a nonnegative integer.')
     bounds = _limits(limits)
     positions, faces = cage.source_positions, cage.faces
-    corners = sum(map(len, faces))
+    require(isinstance(faces, (tuple, list)) and faces,
+            'MODEL3D_TOPOLOGY', 'Expected nonempty control faces.')
+    corners = 0
+    for face in faces:
+        require(isinstance(face, (tuple, list)) and len(face) >= 3,
+                'MODEL3D_TOPOLOGY', 'Control loops need at least three indices.')
+        corners += len(face)
     _admit(len(positions), corners, len(faces), corners, cage.normal_mode, bounds,
            rendered=len(cage.mesh.positions), triangles=len(cage.mesh.triangles))
+    for face in faces:
+        require(all(type(i) is int and 0 <= i < len(positions) for i in face)
+                and len(set(face)) == len(face),
+                'MODEL3D_TOPOLOGY', 'Control indices must be distinct integers in range.')
     edges, incident, neighbors = _topology(faces, len(positions))
     require(creases is None or isinstance(creases, dict), 'MODEL3D_PARAMETER', 'Creases must be a mapping.')
     weights = {}

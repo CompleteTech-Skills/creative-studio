@@ -1,4 +1,5 @@
 import collections
+from dataclasses import replace
 from fractions import Fraction
 import pathlib
 import sys
@@ -13,6 +14,17 @@ from subd_catmull_clark import subdivide
 
 
 class CatmullClarkTests(unittest.TestCase):
+    def test_invalid_control_loops_raise_topology_error(self):
+        plane = primitive('plane')
+        invalid = (None, (), (0, 1), (0, 1, 2, 3, 1), (0, 1, 2, -1),
+                   (0, 1, 2, 4), (0, True, 2, 3), (0, 1.0, 2, 3), (0, [], 2, 3))
+        for faces in (None, (), *((face,) for face in invalid)):
+            for levels in (0, 1):
+                with self.subTest(faces=faces, levels=levels):
+                    with self.assertRaises(RigError) as error:
+                        subdivide(replace(plane, faces=faces), levels=levels)
+                    self.assertEqual(error.exception.report['code'], 'MODEL3D_TOPOLOGY')
+
     def test_zero_level_uses_source_render_counts(self):
         plane = primitive('plane', normal_mode='flat')
         self.assertIs(subdivide(plane, levels=0, limits={'vertices': 4}), plane)
