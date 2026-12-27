@@ -6,6 +6,82 @@ import sys
 import stat
 
 
+_UNAVAILABLE_MESSAGE = 'Atomic exclusive rename is unavailable on this system.'
+_UNSUPPORTED_MESSAGE = ("This drive can't publish without the risk of replacing something; "
+                        "choose a folder on another drive.")
+_AMBIGUOUS_MESSAGE = ("The system or drive may lack support for atomic exclusive rename. "
+                      "Try another drive only if the system supports this operation.")
+_DIAGNOSTIC_MESSAGES = frozenset((
+    _UNAVAILABLE_MESSAGE,
+    _UNSUPPORTED_MESSAGE,
+    _AMBIGUOUS_MESSAGE,
+))
+
+
+def _publication_diagnostic(error):
+    """Return atomic_publish's static path-free diagnostic for an OSError, or None."""
+    if not isinstance(error, OSError) or error.errno != errno.ENOTSUP:
+        return None
+    message = error.strerror
+    return message if type(message) is str and message in _DIAGNOSTIC_MESSAGES else None
+
+
+def _windows_rename_error(error, destination):
+    code = getattr(error, 'winerror', None)
+    if code == 50:  # ERROR_NOT_SUPPORTED
+        return OSError(errno.ENOTSUP, _UNSUPPORTED_MESSAGE, str(destination))
+    if code == 120:  # ERROR_CALL_NOT_IMPLEMENTED
+        return OSError(errno.ENOTSUP, _UNAVAILABLE_MESSAGE, str(destination))
+    return error
+
+
+def _destination_inside_source(stage, destination, source_dir_fd, destination_dir_fd):
+    """Check actual parent ancestry, including aliases and pinned directories.
+
+    If ancestry cannot be inspected, preserve EINVAL rather than misdiagnose it.
+    """
+    try:
+        source = os.stat(stage, dir_fd=source_dir_fd, follow_symlinks=False)
+        if not stat.S_ISDIR(source.st_mode):
+            return False
+        directory = '.'
+        if destination_dir_fd is None:
+            # A directory target may end in slashes even when it doesn't exist.
+            # Strip only those slashes, keeping aliases and '..' for the kernel.
+            target = os.fsdecode(destination)
+            directory = os.path.dirname(target.rstrip('/') or target) or '.'
+        search = getattr(os, 'O_PATH', getattr(os, 'O_SEARCH', None))
+        if search is None:
+            # stat needs only search permission. Keep '..' components so the
+            # kernel follows actual ancestry even through directory aliases.
+            current = os.stat(directory, dir_fd=destination_dir_fd)
+            while not os.path.samestat(current, source):
+                directory = os.path.join(directory, '..')
+                above = os.stat(directory, dir_fd=destination_dir_fd)
+                if os.path.samestat(current, above):
+                    return False
+                current = above
+            return True
+        flags = search | os.O_DIRECTORY
+        parent = (os.dup(destination_dir_fd) if destination_dir_fd is not None
+                  else os.open(directory, flags))
+        try:
+            current = os.fstat(parent)
+            while not os.path.samestat(current, source):
+                # Transfer ownership before close or fstat can fail or be interrupted.
+                previous, parent = parent, os.open('..', flags, dir_fd=parent)
+                os.close(previous)
+                above = os.fstat(parent)
+                if os.path.samestat(current, above):
+                    return False
+                current = above
+            return True
+        finally:
+            os.close(parent)
+    except OSError:
+        return True
+
+
 def _validate_publication_path(path):
     """Reject null bytes in the exact encoded path used for publication."""
     encoded = os.fsencode(path)
@@ -42,7 +118,10 @@ def _rename_no_replace(stage, destination, *, source_dir_fd=None, destination_di
     if os.name == 'nt':
         if relative:
             raise OSError(errno.ENOTSUP, 'descriptor-relative publication is unavailable on Windows')
-        os.rename(stage, destination)
+        try:
+            os.rename(stage, destination)
+        except OSError as error:
+            raise _windows_rename_error(error, destination)
         return
     library = ctypes.CDLL(None, use_errno=True)
     if sys.platform.startswith('linux') and hasattr(library, 'renameat2'):
@@ -61,9 +140,18 @@ def _rename_no_replace(stage, destination, *, source_dir_fd=None, destination_di
         operation.restype = ctypes.c_int
         result = operation(old, new, 4)  # RENAME_EXCL
     else:
-        raise OSError(errno.ENOTSUP, 'atomic exclusive directory publication is unavailable', str(destination))
+        raise OSError(errno.ENOTSUP, _UNAVAILABLE_MESSAGE, str(destination))
     if result != 0:
         error = ctypes.get_errno()
+        if error == errno.ENOSYS:
+            raise OSError(errno.ENOTSUP, _UNAVAILABLE_MESSAGE, str(destination))
+        if error == errno.EINVAL and not _destination_inside_source(
+                stage, destination, source_dir_fd, destination_dir_fd):
+            # With RENAME_NOREPLACE, glibc can translate ENOSYS to EINVAL.
+            message = _AMBIGUOUS_MESSAGE if sys.platform.startswith('linux') else _UNSUPPORTED_MESSAGE
+            raise OSError(errno.ENOTSUP, message, str(destination))
+        if error in (errno.ENOTSUP, errno.EOPNOTSUPP):
+            raise OSError(errno.ENOTSUP, _UNSUPPORTED_MESSAGE, str(destination))
         raise OSError(error, os.strerror(error), str(destination))
 
 
@@ -273,6 +361,23 @@ def _registered_directory(path):
             yield descriptor
 
 
+def macos_system_path(path):
+    """Canonicalize a known macOS top-level alias in an absolute path."""
+    if sys.platform != 'darwin' or path.anchor != '/' or len(path.parts) < 2:
+        return path
+    first, *tail = path.parts[1:]
+    if first not in ('etc', 'tmp', 'var'):
+        return path
+    target = Path('/private') / first
+    try:
+        link = os.readlink('/' + first)
+    except OSError:
+        return path
+    if link in (str(target), str(target.relative_to('/'))):
+        return target.joinpath(*tail)
+    return path
+
+
 @contextmanager
 def _pinned_directory_common(path):
     """Open every existing path component without following symbolic links.
@@ -288,6 +393,7 @@ def _pinned_directory_common(path):
     path = Path(path).absolute()
     if any(part == '..' for part in path.parts):
         raise ValueError('pinned directory path must not contain parent traversal')
+    path = macos_system_path(path)
     descriptor = os.open('/', os.O_RDONLY | os.O_DIRECTORY)
     error = None
     try:

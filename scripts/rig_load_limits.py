@@ -17,7 +17,6 @@ import binascii
 from threading import RLock
 import tokenize
 import zipfile
-import zlib
 
 import numpy as np
 
@@ -143,7 +142,7 @@ def bundle_admission(limits: dict, budget: LoadBudget | None = None):
     # Keep other admissions from changing the live budget while this bundle is staged.
     with budget._lock:
         effective = dict(budget.limits)
-        for key in ('dependency_bytes', 'memory_bytes', 'archive_files'):
+        for key in ('dependency_bytes', 'memory_bytes', 'archive_files', 'archive_bytes'):
             effective[key] = min(effective[key], limits[key])
         require(budget.memory <= effective['memory_bytes'], 'RIG_LIMIT_MEMORY',
                 'Aggregate native load estimate exceeds the caller/manifest budget.',
@@ -280,13 +279,37 @@ class _HeaderReader:
 
 
 
-def scan_bundle(path: Path, limits: dict, budget: LoadBudget, expected_hash=None):
+# Element limit for every axis of a geometry or skin array. An embedded image is
+# one byte vector, so its length is a file size and only the byte budgets bound it.
+MAX_ARRAY_DIMENSION = 2_000_000
+
+
+def _reported_header_integer(value: int) -> int | str:
+    """Keep ordinary sizes numeric and bound decimal conversion in JSON errors."""
+    bits = value.bit_length()
+    if bits <= 64:
+        return value
+    sign = 'negative ' if value < 0 else ''
+    return f'{sign}{bits}-bit integer'
+
+
+def _image_label(key: str, name=None) -> str:
+    """Name an embedded image by its native key (``image<index>``) and source name."""
+    return key[:80] + (' (' + name[:80] + ')' if isinstance(name, str) and name else '')
+
+
+def _largest_member(infos) -> str:
+    largest = max(infos, key=lambda info: info.file_size)
+    return f'largest member {largest.filename[:80]}, {largest.file_size} bytes'
+
+
+def scan_bundle(path: Path, limits: dict, budget: LoadBudget, expected_hash=None, kind=None):
     """Inspect all headers and image dimensions without allocating NumPy arrays."""
     with budget._lock:
-        return _scan_bundle(path, limits, budget, expected_hash)
+        return _scan_bundle(path, limits, budget, expected_hash, kind)
 
 
-def _scan_bundle(path, limits, budget, expected_hash):
+def _scan_bundle(path, limits, budget, expected_hash, kind=None):
     size = budget.file(path)
     budget.add(size, path.name + ': immutable encoded bundle snapshot')
     with open_payload(path.parent, path.name) as (stream, _):
@@ -299,12 +322,16 @@ def _scan_bundle(path, limits, budget, expected_hash):
         with zipfile.ZipFile(io.BytesIO(snapshot)) as archive:
             infos = archive.infolist()
             names = [info.filename for info in infos]
-            require(len(infos) <= limits['archive_files'] and len(names) == len(set(names))
+            archive_files = min(limits['archive_files'], budget.limits.get('archive_files', limits['archive_files']))
+            archive_bytes = min(limits['archive_bytes'], budget.limits.get('archive_bytes', limits['archive_bytes']))
+            require(len(infos) <= archive_files and len(names) == len(set(names))
                     and 'metadata.json' in names, 'RIG_BINARY', 'Binary needs bounded unique members and metadata.')
             expanded = sum(info.file_size for info in infos)
-            require(expanded <= limits['archive_bytes'], 'RIG_LIMIT_BINARY', 'Expanded binary exceeds its byte budget.')
+            require(expanded <= archive_bytes, 'RIG_LIMIT_BINARY', 'Expanded binary exceeds its byte budget.',
+                    asset=path.name + ': ' + _largest_member(infos),
+                    expected=archive_bytes, observed=expanded)
             # Covers live arrays, decompression buffers, geometry copies and validation temporaries.
-            budget.add(expanded * 4, path.name + ': expanded binary working set')
+            budget.add(expanded * 4, path.name + ': expanded binary working set, ' + _largest_member(infos))
             for info in infos:
                 require(info.compress_type in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED)
                         and not info.flag_bits & 1, 'RIG_BINARY',
@@ -319,10 +346,30 @@ def _scan_bundle(path, limits, budget, expected_hash):
             budget.json_bytes += meta_info.file_size
             metadata = decode_json(read_bundle_member(archive, meta_info))
             require(isinstance(metadata, dict), 'RIG_BINARY', 'Binary metadata must be an object.')
+            images = metadata.get('images', [])
+            require(isinstance(images, list), 'RIG_BINARY', 'Image records must be a list.')
+            require(kind != 'skin' or not images, 'RIG_SKIN', 'A skin bundle cannot hold image records.')
+            geometry_keys = set()
+            if kind == 'geometry':
+                for mesh in metadata.get('meshes', []):
+                    geometry_keys.update((mesh['positions'], mesh['triangles']))
+                    geometry_keys.update(mesh['attributes'].values())
+                    for fields in mesh['morphs'].values():
+                        geometry_keys.update(fields.values())
+            image_labels = {}
+            members = set(names)
+            for image in images:
+                require(isinstance(image, dict) and isinstance(image.get('data'), str)
+                        and image['data'] + '.npy' in members, 'RIG_BINARY',
+                        'Image refers to missing native data.')
+                image_labels.setdefault(image['data'], _image_label(image['data'], image.get('name')))
             headers = {}
+            header_byte_limit = min(limits['memory_bytes'], budget.limits.get('memory_bytes', limits['memory_bytes'])) // 4
             for info in infos:
                 if not info.filename.endswith('.npy'):
                     continue
+                key = info.filename[:-4]
+                label = image_labels.get(key, info.filename)
                 with archive.open(info) as raw:
                     stream = _HeaderReader(raw)
                     version = np.lib.format.read_magic(stream)
@@ -331,35 +378,51 @@ def _scan_bundle(path, limits, budget, expected_hash):
                                        else np.lib.format.read_array_header_2_0(stream))
                     require(0 < len(shape) <= 8 and not dtype.hasobject and dtype.kind in 'fiu'
                             and 0 < dtype.itemsize <= 16, 'RIG_BINARY', 'Unsafe NumPy array type or rank.')
-                    count = 1
+                    # Checked first: only a plain byte vector is exempt from the element limit.
+                    require(key not in image_labels or len(shape) == 1 and dtype == np.dtype('u1'),
+                            'RIG_BINARY', 'Native image must be a byte vector.', asset=label)
+                    image_only = key in image_labels and key not in geometry_keys and kind != 'skin'
+                    array_bytes = dtype.itemsize
                     for dimension in shape:
-                        require(type(dimension) is int and 0 <= dimension <= 2_000_000,
-                                'RIG_BINARY', 'Invalid NumPy array dimension.')
-                        count *= dimension
-                        require(count * dtype.itemsize <= limits['memory_bytes'] // 4,
-                                'RIG_LIMIT_MEMORY', 'NumPy header exceeds the load memory budget.')
-                    array_bytes = count * dtype.itemsize
+                        if (type(dimension) is not int or dimension < 0
+                                or (not image_only and dimension > MAX_ARRAY_DIMENSION)):
+                            raise RigError('RIG_BINARY', 'Invalid NumPy array dimension.', asset=label,
+                                           expected=MAX_ARRAY_DIMENSION, observed=_reported_header_integer(dimension))
+                        array_bytes *= dimension
+                        if array_bytes > header_byte_limit:
+                            raise RigError('RIG_LIMIT_MEMORY', 'NumPy header exceeds the load memory budget.', asset=label,
+                                           expected=header_byte_limit, observed=_reported_header_integer(array_bytes))
                     require(stream.tell() + array_bytes == info.file_size, 'RIG_BINARY',
                             'NumPy header and ZIP member byte count disagree.', asset=info.filename)
-                    headers[info.filename[:-4]] = (shape, dtype, stream.tell(), fortran)
+                    headers[key] = (shape, dtype, stream.tell(), fortran)
                     budget.array_bytes += array_bytes
-            for image in metadata.get('images', []):
-                require(isinstance(image, dict) and image.get('data') in headers, 'RIG_BINARY',
-                        'Image refers to missing native data.')
+            # Several image records can share one byte vector. Read and probe it once;
+            # repeating that per record would let small metadata multiply large reads.
+            sizes = {}
+            for image in images:
                 name = image['data']
-                shape, dtype, offset, _ = headers[name]
-                require(len(shape) == 1 and dtype == np.dtype('u1'), 'RIG_BINARY', 'Native image must be a byte vector.')
-                with archive.open(name + '.npy') as stream:
-                    stream.read(offset)
-                    payload = stream.read(shape[0] + 1)
-                require(len(payload) == shape[0], 'RIG_BINARY', 'Native image byte count changed.')
-                width, height = image_dimensions(payload)
+                if name not in sizes:
+                    shape, _, offset, _ = headers[name]
+                    with archive.open(name + '.npy') as stream:
+                        stream.read(offset)
+                        payload = bytearray()
+                        while len(payload) < shape[0]:
+                            chunk = stream.read(min(64 * 1024, shape[0] - len(payload)))
+                            if not chunk:
+                                break
+                            payload.extend(chunk)
+                        require(len(payload) == shape[0] and stream.read(1) == b'',
+                                'RIG_BINARY', 'Native image byte count changed.')
+                    sizes[name] = image_dimensions(payload)
+                    del payload
+                width, height = sizes[name]
                 pixels = width * height * 4
                 budget.texture_rgba_bytes += pixels
-                budget.add(pixels * 4, name + ': decoded texture working set')
+                budget.add(pixels * 4, _image_label(image['data'], image.get('name')) + ': decoded texture working set')
             return metadata, headers, snapshot
     except RigError:
         raise
-    except (OSError, ValueError, EOFError, KeyError, TypeError, zipfile.BadZipFile, OverflowError,
-            RuntimeError, struct.error, tokenize.TokenError, SyntaxError, zlib.error) as exc:
+    except (OSError, ValueError, EOFError, KeyError, TypeError, AttributeError, zipfile.BadZipFile,
+            OverflowError, RuntimeError, struct.error, tokenize.TokenError, SyntaxError) + (
+                (zipfile.zlib.error,) if zipfile.zlib is not None else ()) as exc:
         raise RigError('RIG_BINARY', 'Invalid native binary data: ' + str(exc), asset=path.name) from exc

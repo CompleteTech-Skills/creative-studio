@@ -13,8 +13,9 @@ import os
 from pathlib import Path, PurePosixPath
 import re
 import stat
+import sys
 import tempfile
-from typing import Any, Iterator
+from typing import Any, Callable, Iterator
 
 VERSION = '1.0.0'
 MAX_JSON_BYTES = 32 * 1024 * 1024
@@ -56,17 +57,18 @@ def object_hash(value: Any) -> str:
                                      allow_nan=False).encode('utf-8')).hexdigest()
 
 
-def finite_json(value: Any, depth: int = 0) -> None:
-    require(depth <= 64, 'RIG_JSON_DEPTH', 'JSON nesting exceeds 64 levels.')
+def finite_json(value: Any, depth: int = 0, *, strict_container_depth: bool = False) -> None:
+    container_at_limit = strict_container_depth and depth == 64 and isinstance(value, (dict, list, tuple))
+    require(depth <= 64 and not container_at_limit, 'RIG_JSON_DEPTH', 'JSON nesting exceeds 64 levels.')
     if isinstance(value, float):
         require(math.isfinite(value), 'RIG_NONFINITE', 'Numbers must be finite.')
     elif isinstance(value, dict):
         for key, child in value.items():
             require(isinstance(key, str), 'RIG_SCHEMA', 'Object keys must be strings.')
-            finite_json(child, depth + 1)
+            finite_json(child, depth + 1, strict_container_depth=strict_container_depth)
     elif isinstance(value, (list, tuple)):
         for child in value:
-            finite_json(child, depth + 1)
+            finite_json(child, depth + 1, strict_container_depth=strict_container_depth)
 
 
 class RoundedJsonInteger(float):
@@ -86,7 +88,8 @@ def _mark_rounded_integer(token: str) -> float:
 
 
 def decode_json(payload: bytes | str, *, max_bytes: int | None = None,
-                mark_rounded_integers: bool = False) -> Any:
+                mark_rounded_integers: bool = False, strict_container_depth: bool = False,
+                parse_float: Callable[[str], float] = float) -> Any:
     if max_bytes is None:
         max_bytes = MAX_JSON_BYTES
     require(len(payload) <= max_bytes, 'RIG_LIMIT_JSON', f'JSON exceeds the {max_bytes}-byte bound.')
@@ -110,7 +113,7 @@ def decode_json(payload: bytes | str, *, max_bytes: int | None = None,
 
     try:
         value = json.loads(payload, object_pairs_hook=pairs,
-                           parse_float=_mark_rounded_integer if mark_rounded_integers else None,
+                           parse_float=_mark_rounded_integer if mark_rounded_integers else parse_float,
                            parse_constant=lambda _: (_ for _ in ()).throw(
                                RigError('RIG_NONFINITE', 'JSON numbers must be finite.')))
     except RigError:
@@ -120,7 +123,7 @@ def decode_json(payload: bytes | str, *, max_bytes: int | None = None,
         # JSONDecodeError, UnicodeError and integer-conversion limits all reach
         # this decoder boundary as ValueError; preserve the shared report shape.
         raise RigError('RIG_JSON', 'Invalid JSON: ' + str(exc)) from exc
-    finite_json(value)
+    finite_json(value, strict_container_depth=strict_container_depth)
     return value
 
 
@@ -390,7 +393,8 @@ def _admitted_path(cap, root, suffix, name, exists, profile):
 
 
 @contextmanager
-def open_payload(root: str | Path, name: str, *, root_identity=None, profile: str = 'default'):
+def open_payload(root: str | Path, name: str, *, root_identity=None, profile: str = 'default',
+                 buffering: int = -1):
     """Open an admitted regular payload without following replaceable parents.
 
     Reads remain the caller's responsibility and must be bounded. Descriptor and
@@ -399,8 +403,10 @@ def open_payload(root: str | Path, name: str, *, root_identity=None, profile: st
     A system error, also one that the caller's block raises, becomes a RigError
     with the relative name and the reason, never with the local folder.
     """
-    capability,anchored,root_parts = _directory_anchor(root)
-    root = anchored if capability is not None else Path(root).absolute()
+    capability,root,root_parts = _directory_anchor(root)
+    if capability is None and sys.platform == 'darwin':
+        from atomic_publish import macos_system_path
+        root = macos_system_path(root)
     target = safe_path(root, name, exists=True, profile=profile)
     def check_root(info):
         require(root_identity is None or (info.st_dev,info.st_ino) == root_identity,
@@ -420,7 +426,8 @@ def open_payload(root: str | Path, name: str, *, root_identity=None, profile: st
                 descriptors.append(os.dup(capability.fd))
                 directory_parts = root_parts
             else:
-                # Ordinary untrusted path behavior is deliberately unchanged.
+                # The known macOS alias was canonicalized above. Walk every
+                # component of the selected path without following symlinks.
                 descriptors.append(os.open(root.anchor, directory_flags))
                 directory_parts = root.parts[1:]
             for part in directory_parts:
@@ -434,7 +441,7 @@ def open_payload(root: str | Path, name: str, *, root_identity=None, profile: st
         else:
             root_open = True
             descriptor = os.open(target, flags)
-        with os.fdopen(descriptor, 'rb') as stream:
+        with os.fdopen(descriptor, 'rb', buffering=buffering) as stream:
             before = os.fstat(stream.fileno())
             require(stat.S_ISREG(before.st_mode), 'RIG_PAYLOAD_TYPE',
                     'Payload must be a regular file.', asset=name)

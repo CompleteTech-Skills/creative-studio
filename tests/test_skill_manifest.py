@@ -42,9 +42,12 @@ class SkillManifestTests(unittest.TestCase):
 
     def test_reference_guides_are_linked_directly_from_the_entry_point(self):
         links = local_links(self.skill)
-        for guide in REFERENCE_GUIDES:
+        for guide in (*REFERENCE_GUIDES, 'lookdev-cube-lut.md'):
             with self.subTest(guide=guide):
                 self.assertIn('references/' + guide, links)
+
+    def test_entry_point_has_no_merge_conflicts(self):
+        self.assertNotRegex(self.skill, r"(?m)^(?:<{7}|={7}|>{7})(?: |$)")
 
     def test_reference_map_links_both_vfx2d_guides(self):
         reference_map = self.skill.split('## Reference map\n', 1)[1].split('\n## ', 1)[0]
@@ -57,6 +60,10 @@ class SkillManifestTests(unittest.TestCase):
         reference_map = self.skill.split('## Reference map\n', 1)[1].split('\n## ', 1)[0]
         self.assertIn('references/continuity-temporal.md', local_links(reference_map))
 
+    def test_foundations_link_pbr_preset_guide(self):
+        foundations = self.skill.split('## 3D document foundations\n', 1)[1].split('\n## ', 1)[0]
+        self.assertIn('references/pbr-material-presets.md', local_links(foundations))
+
     def test_models_link_to_ply_guide(self):
         models = next(line for line in self.skill.splitlines() if line.startswith('- **Models:**'))
         self.assertIn('references/model3d/ply.md', local_links(models))
@@ -68,6 +75,14 @@ class SkillManifestTests(unittest.TestCase):
             for target in links:
                 with self.subTest(document=document, target=target):
                     self.assertTrue((ROOT / document).parent.joinpath(target).is_file())
+
+    def test_foundations_link_cloth_and_render3d_guides_once(self):
+        foundations = self.skill.partition('\n## 3D document foundations\n')[2].partition('\n## ')[0]
+        links = local_links(foundations)
+        for guide in ('references/cloth-pattern-contracts.md', 'references/render3d-archives.md',
+                      'references/render3d-verification.md'):
+            with self.subTest(guide=guide):
+                self.assertEqual(links.count(guide), 1)
 
 
 if __name__ == '__main__':

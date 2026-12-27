@@ -112,6 +112,13 @@ class ShapeTests(ClipCase):
         link = '](references/vector-clip2d-contracts.md)'
         self.assertTrue(any(link in line and 'scripts/vector_clip2d.py' in line for line in skill.splitlines()))
 
+    def test_capabilities_list_clip_validation_once(self):
+        guide = (ROOT / 'docs' / 'capabilities.md').read_text(encoding='utf-8')
+        rows = [line for line in guide.splitlines() if '](../references/vector-clip2d-contracts.md)' in line]
+        self.assertEqual(len(rows), 1)
+        self.assertIn('| Contract only |', rows[0])
+        self.assertIn('vector_clip2d.py validate --file', rows[0])
+
     def test_generated_schema_matches_the_contract(self):
         path = ROOT / 'profiles' / SCHEMA
         self.assertEqual(list(schemas()), [SCHEMA])

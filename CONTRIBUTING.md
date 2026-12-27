@@ -35,7 +35,7 @@ the implemented rigging and 2D production capabilities.
 
 ## Test environments and gates
 
-The [README matrix](README.md#environments-and-optional-tools) lists every
+The [setup matrix](docs/setup.md#environments-and-optional-tools) lists every
 environment and optional tool. Run each gate in its own environment, on Python
 3.12. A gate passes when its command exits with 0.
 
@@ -49,17 +49,22 @@ environment and optional tool. Run each gate in its own environment, on Python
 | Import and export | `requirements-rig-test.txt` | `python scripts/test_rig_gate.py interoperability` | Needs Node and the Khronos validator, with `HATCH_RIG_INTEROP_TEST=1` |
 | Operations and archives | `requirements-rig-test.txt` | `python scripts/test_rig_gate.py operations-archive` | None needed |
 | Model3D | `requirements-rig-test.txt` | `python -m unittest discover -s tests -p "test_model3d_*.py" -v` | Khronos validator tests are skipped when it is missing |
-| Everything, with strict skips | `requirements-rig-test.txt` | `python scripts/verify_public_delivery.py --destination output/delivery-all --tests --test-scope all` | Needs Linux, an account other than root, executable `/usr/bin/prlimit`, and the tools and switches for top-level tests below; an unexpected skip fails |
+| Everything, with strict skips | `requirements-render3d-test.txt` (includes `requirements-rig-test.txt`) | `python scripts/verify_public_delivery.py --destination output/delivery-all --tests --test-scope all` | Needs Linux, an account other than root, executable `/usr/bin/prlimit`, and the tools and switches for top-level tests below; an unexpected skip fails |
 
 For the CI-equivalent 2D compatibility check, install Chromium in the 2D environment with `python -m playwright install --with-deps chromium` (on Linux), then run `HATCH_DECOMPOSITION_BROWSER_TEST=1 python scripts/test_rig_gate.py compatibility`. With the switch on, missing Chromium is an error. On PowerShell, set `$env:HATCH_DECOMPOSITION_BROWSER_TEST = '1'` before running the gate.
 
 The Blender AssetLibrary check in the [rig workflow](.github/workflows/rig-3d.yml) also requires executable `/usr/bin/prlimit` on Linux; without it three tests skip and strict verification fails.
 
-Other CI checks and their setup are in the [rig workflow](.github/workflows/rig-3d.yml) (including Three.js browser playback), [LookDev](.github/workflows/lookdev-pbr.yml), [physics](.github/workflows/physics-backends.yml), [Scene3D service](.github/workflows/scene3d-service.yml), [silent video](.github/workflows/silent-video.yml), [image analysis](.github/workflows/decomposition-analysis.yml), and the remaining [workflows](.github/workflows/).
+Other CI checks and their setup are in the [rig workflow](.github/workflows/rig-3d.yml) (including Three.js browser playback), [LookDev](.github/workflows/lookdev-pbr.yml), [physics](.github/workflows/physics-backends.yml), [Scene3D service](.github/workflows/scene3d-service.yml), [silent video](.github/workflows/silent-video.yml), [image analysis](.github/workflows/decomposition-analysis.yml), [Render3D image verification](.github/workflows/render3d-verification.yml), and the remaining [workflows](.github/workflows/).
 
 `--destination` must name a new directory. Add `--render --video` to the 2D
 delivery command for the complete gate that CI runs. CI runs the 3D checks as
 separate jobs, never as `--test-scope all`.
+
+CI tests every pull request on the latest `main`, so it doesn't test the merge again. The
+workflows also run on Mondays and Thursdays. On pull requests the Linux
+2D tests run once, in parallel, in the job Existing 2D compatibility. The twice-weekly run
+also runs them in a single process.
 
 To run every `tests/test_*.py` file directly in `tests/`, use the last command.
 The separate `tests/optional/` suites run in their own workflows, linked above
@@ -79,11 +84,12 @@ Some tests stay off until a switch is set to `1`:
 | `HATCH_RIG_BLENDER_TEST` | Rig and scene round trips in Blender | `HATCH_BLENDER` |
 | `HATCH_CAMERA3D_BLENDER_TEST` | [Camera optics](references/camera3d-optics.md) in Blender | `HATCH_BLENDER`, `HATCH_CAMERA_TEST_SITE` |
 | `HATCH_LOOKDEV_BLENDER_TEST`, `HATCH_LOOKDEV_TEXTURE_TEST` | Material renders in Blender | `HATCH_BLENDER` |
+| `HATCH_LOOKDEV_STYLE_TEST` | [Style and OCIO renders](.github/workflows/lookdev-styles.yml) in Blender | Set `HATCH_BLENDER` to the executable and `HATCH_LOOKDEV_BLENDER_PYTHONPATH` to the directory containing Blender’s Python 3.11 `jsonschema` dependencies. Install `OpenEXR==3.3.4` in the test environment. |
 | `HATCH_PHYSICS_BACKEND_TEST` | [Physics solvers](references/physics-backends.md) | `HATCH_BLENDER`, `HATCH_PYBULLET_PYTHON` |
 | `HATCH_ANALYSIS_BACKEND_TEST` | OpenCV backend in `tests/optional/test_decomposition_analysis_backend.py`; [image analysis job](.github/workflows/decomposition-analysis.yml) | Install `requirements-analysis.txt` |
 | `HATCH_SILENT_MEDIA_TEST` | `tests/test_silent_video.py` and native `tests/optional/test_silent_video*native.py`; [silent video job](.github/workflows/silent-video.yml) | FFmpeg and ffprobe |
 | `HATCH_SILENT_BLENDER_TEST` | `tests/optional/test_silent_video_blender_adapter.py`; [rig Blender job](.github/workflows/rig-3d.yml) | `HATCH_BLENDER` |
-| `HATCH_SCENE3D_WINDOWS_SNAPSHOT` | `tests/optional/test_scene3d_snapshot_publication_windows.py`; [Windows snapshot job](.github/workflows/atomic-windows.yml) | Windows |
+| `HATCH_SCENE3D_WINDOWS_SNAPSHOT` | `tests/optional/test_scene3d_snapshot_publication_windows.py`; [filesystem job](.github/workflows/filesystem-publication.yml) | Windows |
 
 In a POSIX shell, put a switch before the command, as in
 `HATCH_RIG_INTEROP_TEST=1 python scripts/test_rig_gate.py interoperability`. In
@@ -99,15 +105,22 @@ solver behavior, external interoperability or artistic acceptance.
 
 Keep historical logs and receipts bound to their original revisions. New
 evidence supplements them; it does not rewrite an earlier failure or approval.
-The one exception is local path text, which #1158 replaced in place. Its
-[receipt](tests/results/local-path-scrub-20261225/receipt.json) lists each
-changed file with its checksum before and after.
+For historical path redactions, see the [local path receipt](tests/results/local-path-scrub-20261225/receipt.json)
+for #1158 and the [folder name receipt](tests/results/evidence-path-sanitization-1185.json)
+for #1185. Where the two overlap, #1185 identifies the current copy.
 Use repository-relative paths in new evidence. For paths outside the repository,
 use a placeholder such as `<local-work-dir>/inputs/example.json`. Pull request
 CI checks added text lines for absolute home-directory paths, including any
 added lines in existing receipts.
-The tests also scan every tracked text file. Run
-`python scripts/check_evidence_paths.py --tracked HEAD` to check a commit first.
+The tests also scan every tracked text file for local paths. Run
+`python scripts/check_evidence_paths.py --tracked HEAD` to check a commit.
+
+The evidence path guard also supports `python scripts/check_evidence_paths.py --tracked`
+to scan tracked working-tree files for restricted folder names, including raw binary
+content and ZIP, TAR and gzip members. It checks symbolic link targets as text
+and scans submodule entries by name. Zstandard-compressed Blender data needs a
+separate decompression check; the standard-library guard cannot inspect it.
+
 The existing workflow files define independent 2D, rig/native and Model3D gates.
 Preserve optional dependency isolation and all applicable integration gates.
 Use PRs for substantial documentation or implementation changes. Check the

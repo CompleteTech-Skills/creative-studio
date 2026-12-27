@@ -115,6 +115,8 @@ Provide landmarks with `auto --landmarks landmarks.json`:
 
 Semantic mesh region IDs can come from imported `hatchRegion` extras or a `weights --regions` JSON mapping of mesh ID to allowed deform-bone IDs. These are explicit 3D annotations. A 2D mask or image decomposition does not supply hidden 3D geometry, depth, a joint position or approval.
 
+glTF allows any JSON value in `extras`. Where a file has text, a list, `null` or a number in the place of a Hatch record (`hatchSource`, `hatchRig`, `hatchBone`) or of the whole `extras`, the import goes on as if that record were not there. Bones, meshes and morph targets without a name then get a generic one. A model is a test fixture when `hatchSource` or `hatchRig` is an object that says so, whatever the other one holds.
+
 The primary weight method diffuses segment-distance seeds over actual mesh adjacency, then prunes and normalizes influences. Segmented regions constrain candidate bones. Rigid weighting serves mechanical parts. Large or unsuitable diffusion workloads use a recorded bounded distance fallback. Manual vertex locks survive regeneration. Four influences are the portable viewer profile; native data and glTF also support an explicitly configured eight-influence profile, which requires a compatible external consumer.
 
 ## Correct and version a rig
@@ -272,6 +274,17 @@ Archive creation requires a new destination and holds the run writer lock. It st
 
 Archive inventory covers every included file, hash and size. Restoration rejects path escapes, aliases/collisions, links, encrypted/special files, excessive expansion and unexpected/missing members, verifies all bytes in a fresh temporary directory, loads the actual rig, then promotes the directory. A restored fixture is evaluated again by the demonstration gate. Repeated demo verification writes new archives beneath a fresh `packages/verification-*` directory and records those exact relative paths, preserving previously retained packages.
 
+Restore reports `RIG_ARCHIVE_FORMAT` for outer ZIP parsing and decompression
+errors detected by the ZIP reader. A truncated stream trailer can go undetected
+if the reader returns the complete payload and all integrity checks pass.
+Unavailable or unsupported outer codecs report `RIG_ARCHIVE_CODEC`. Stored, deflate, BZIP2
+and LZMA outer members remain supported when their Python codecs are available.
+Native bundles use the loader's stored/deflate policy. Native ZIP format, read
+and decompression failures report `RIG_BINARY`. Metadata parsing and validation
+retain their specific diagnostics where applicable, such as `RIG_JSON` for
+malformed `metadata.json`. Filesystem and output errors remain distinct. Failed
+restores preserve the input and do not publish the destination.
+
 Restoration requires a new destination and rejects destination symlinks, including those with missing targets. If another writer creates that destination before publication, even as an empty directory or symlink, restoration fails, preserves the competing destination, and removes only its own temporary extraction directory.
 
 ## Troubleshooting
@@ -284,6 +297,7 @@ Restoration requires a new destination and rejects destination symlinks, includi
 | `RIG_SOURCE_CHANGED`, `RIG_IDENTITY_CHANGED`, `RIG_HASH` | Restore exact retained bytes or import the intentional new source as a new identity/run |
 | `RIG_BIND_SHAPE`, unsupported extension, shear/reflection | Decode/apply the source transforms in an editor; preserve the original source alongside the derived input |
 | `RIG_MISSING_SKIN`, `RIG_WEIGHT_*` | Bind every mesh, correct references/weights, and regenerate only affected evidence |
+| `RIG_IK_SCALE` | Under non-uniform scale, a rotated segment missed its intended length or direction, or the solver encountered a sheared frame. Inspect the reported bone and its ancestors, which can be on a separate branch used by a constraint. Try uniform scale in that hierarchy or adjust the pose to avoid the reported problem |
 | `RIG_IK_*`, unreachable/residual report | Correct the chain/pole/limits or move the target inside the actual reachable workspace |
 | `RIG_REVIEW_UNCERTAINTY` | Resolve the recorded uncertainty through explicit anatomical corrections |
 | `RIG_LIMIT_*`, `RIG_RENDER_BUDGET` | Reduce mesh size, key count, frame dimensions or selected scope |
@@ -425,6 +439,30 @@ than two segments retain the previous matching pole: FABRIK steers each joint
 around its own neighbor axis, which can differ from the root-to-endpoint axis.
 Runtime segment-length checks, joint limits, endpoint orientation, actual
 residuals and bounded convergence reporting remain authoritative.
+
+For nonclosed FABRIK chains with a short intermediate neighbor axis, a target
+and pole exactly matching the seed can retain that seed when its interior pole
+projections agree within a floating-point uncertainty bound. The bound tracks
+rounding in each coordinate through the matching pole's projection and
+normalization. The alignment test measures the scalar triple product of the
+neighbor axis, joint offset and pole offset, with roundoff bounded by the
+magnitudes of its individual products. It repeats the test with projected
+offsets from both neighbors to reduce cancellation. It also checks the supplied
+pole with an integer-scaled determinant of the four original points. This
+combines each point's contributions before bounding its rounding error and
+allows for cancellation of the two adjacent segments once per axis. Uncertainty
+in the first bend alone cannot mask a later mismatch.
+
+FABRIK runs normally if a joint or pole projection is poorly resolved, if
+the projected pole could fall below the solver's cutoff, or if the target or
+pole was edited. This can move the seed even for equal folds. Otherwise the
+solver tries constraints and endpoint orientation on a copy of the seed.
+It keeps the result only if it converges. A failed trial, including a pose
+error during orientation evaluation, leaves the full iteration budget for a
+normal solve from the original seed.
+
+The single-pole contract for unequal nested folds remains an owner design
+decision. This safeguard does not guarantee preservation for those cases.
 
 Twelve independent boundary tests exercise ordinary near-folded matching,
 small segments at large world translations, both explicit backfolded pole

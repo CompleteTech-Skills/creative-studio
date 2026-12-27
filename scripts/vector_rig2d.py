@@ -7,6 +7,7 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import stat
 import sys
 
 from rig_errors import MAX_JSON_BYTES, RigError, decode_json, open_payload
@@ -31,10 +32,11 @@ def capabilities():
 def _read(path):
     reason = 'Give --file the path of a regular file, not a folder or a symbolic link.'
     try:
+        info = os.lstat(path)
         path = Path(path)
-        # realpath() leaves a link loop unresolved, so is_dir() refuses it; Path.resolve() may raise.
-        folder = Path(os.path.realpath(path.parent))
-        if folder.is_dir() and not path.is_symlink():
+        # Resolve the parent strictly so missing, looping or non-directory segments before ".." fail as the OS does.
+        folder = Path(os.path.realpath(path.parent, strict=True))
+        if stat.S_ISREG(info.st_mode) and folder.is_dir():
             with open_payload(folder, path.name) as (stream, _):
                 return stream.read(MAX_JSON_BYTES + 1)
     except (OSError, RuntimeError, ValueError) as exc:  # RigError is a ValueError.

@@ -217,6 +217,8 @@ python scripts/production.py repair --project PROJECT --binding milo --job base 
 
 Every recorded claim counts, including failed and uncertain attempts. Explicit repair can reset native per-job attempts but does not erase history or restore the project call budget. Project bounds apply across bound runs; native run limits remain in force.
 
+`generation_status`, `validate_handoff`, `read_openraster` and the renderer's `file_hash` report an input location that cannot be read as `ValueError`. The message includes the system's reason, such as "No such file or directory" or "No space left on device", with no local path. `production.py generation-status` also reports project argument errors this way in its JSON error. A project starts with empty workflow history only when `production-workflow.json` is absent. An existing directory, pipe or dangling link at that location is an error.
+
 ## Render recovery and editor handoff
 
 `render --shot ... --max-frames N` produces a bounded partial shot. Repeat without the limit to verify/reuse completed frames and finish missing work. Partial output cannot support final artifact review.
