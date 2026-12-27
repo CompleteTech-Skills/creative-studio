@@ -1,0 +1,101 @@
+"""Pre-drape mesh keeps paired boundaries and flat metric UVs."""
+import math
+import unittest
+
+from test_cloth_pattern_contracts import panel, pattern, seam, validate_contract
+from cloth_pattern_mesh import mesh_pattern
+from cloth_pattern_seams import sample_boundaries
+
+
+def rectangle(name, width=1, height=1, target=.25):
+    p = panel(name, [[0, 0], [width, 0], [width, height], [0, height]])
+    p['triangle_target_edge_m'] = target
+    return p
+
+
+def area(points, tri):
+    a, b, c = (points[i] for i in tri)
+    return abs((b[0]-a[0])*(c[1]-a[1])-(b[1]-a[1])*(c[0]-a[0])) / 2
+
+
+class MeshTests(unittest.TestCase):
+    def test_panels_seams_and_uv(self):
+        a, b = rectangle('a'), rectangle('b', 2, 1, .18)
+        value = pattern(a, b, seams=[seam('s', 'a', 1, 'b', 3)])
+        validate_contract(value)
+        sampled = sample_boundaries(value)
+        m = mesh_pattern(value)
+        self.assertEqual(len(m['stitch_pairs']), len(sampled['stitches'][0]['pairs']))
+        for ((pa, ia), (pb, ib), rest), (x, y, r) in zip(sampled['stitches'][0]['pairs'], m['stitch_pairs']):
+            self.assertEqual((x, y, r), (m['panels'][pa]['offset'] + ia, m['panels'][pb]['offset'] + ib, rest))
+        edge = sampled['stitches'][0]['edges'][0]
+        for ia, ib in zip(edge['a'], edge['b']):
+            da = math.dist(sampled['panels']['a']['vertices'][edge['a'][0]], sampled['panels']['a']['vertices'][ia])
+            db = math.dist(sampled['panels']['b']['vertices'][edge['b'][0]], sampled['panels']['b']['vertices'][ib])
+            self.assertLess(abs(da-db), 1e-4)
+        areas = []
+        boxes = []
+        for name in ('a', 'b'):
+            p = m['panels'][name]
+            self.assertGreater(p['count'], len(sampled['panels'][name]['vertices']))
+            triangles = p['triangles']
+            areas.append(sum(area(m['texcoord_0'], t) for t in triangles))
+            uv = m['texcoord_0'][p['offset']:p['offset'] + p['count']]
+            boxes.append((min(x for x,y in uv), max(x for x,y in uv)))
+        self.assertAlmostEqual(areas[1]/areas[0], 2)
+        self.assertLess(boxes[0][1], boxes[1][0])
+
+    def test_cylinder_anchor_and_quality(self):
+        p = rectangle('a', target=.2)
+        p['placement']['cylinder_radius_m'] = 1
+        p['placement']['anchor_role'] = 'torso'
+        transform = [[1,0,0,2], [0,1,0,3], [0,0,1,4], [0,0,0,1]]
+        m = mesh_pattern(pattern(p), anchors={'torso': transform})
+        self.assertEqual(m['positions'][0], (2, 3, 5))
+        flat = m['pattern_coordinates']
+        angles = []
+        for tri in m['panels']['a']['triangles']:
+            points = [flat[i] for i in tri]
+            for j in range(3):
+                a, b, c = points[j], points[(j+1)%3], points[(j+2)%3]
+                u, v = (b[0]-a[0], b[1]-a[1]), (c[0]-a[0], c[1]-a[1])
+                angles.append(math.degrees(math.atan2(abs(u[0]*v[1]-u[1]*v[0]), u[0]*v[0]+u[1]*v[1])))
+        self.assertGreaterEqual(min(angles), 20 - 1e-7)
+
+    def test_smooth_panel_minimum_angle(self):
+        points = [[math.cos(2*math.pi*i/20), math.sin(2*math.pi*i/20)] for i in range(20)]
+        p = panel('round', points)
+        p['triangle_target_edge_m'] = .25
+        value = pattern(p)
+        validate_contract(value)
+        m = mesh_pattern(value)
+        angles = []
+        for tri in m['panels']['round']['triangles']:
+            for i in range(3):
+                a, b, c = (m['pattern_coordinates'][tri[(i+j)%3]] for j in range(3))
+                u, v = (b[0]-a[0], b[1]-a[1]), (c[0]-a[0], c[1]-a[1])
+                angles.append(math.degrees(math.atan2(abs(u[0]*v[1]-u[1]*v[0]), u[0]*v[0]+u[1]*v[1])))
+        self.assertGreaterEqual(min(angles), 20)
+
+    def test_concave_outline_and_limits(self):
+        p = rectangle('a', target=.2)
+        p['contour_m'] = [[0,0],[1,0],[1,.4],[.4,.4],[.4,1],[0,1]]
+        value = pattern(p)
+        validate_contract(value)
+        m = mesh_pattern(value)
+        self.assertAlmostEqual(sum(area(m['pattern_coordinates'], t) for t in m['panels']['a']['triangles']), .64)
+        with self.assertRaisesRegex(ValueError, 'limit'):
+            mesh_pattern(value, max_vertices=20)
+        p['placement']['anchor_role'] = 'torso'
+        with self.assertRaisesRegex(ValueError, 'anchor'):
+            mesh_pattern(value)
+
+    def test_unsupported_outlines(self):
+        p = rectangle('a')
+        p['cutouts'] = [dict(id='hole', contour_m=[[.2,.2],[.4,.2],[.4,.4],[.2,.4]])]
+        with self.assertRaisesRegex(ValueError, 'cutouts'):
+            mesh_pattern(pattern(p))
+        p['cutouts'] = []
+        p['darts'] = [dict(id='dart', contour_m=[[.3,.2],[.4,.5],[.3,.8],[.2,.5]])]
+        with self.assertRaisesRegex(ValueError, 'darts'):
+            mesh_pattern(pattern(p))
