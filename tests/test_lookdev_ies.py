@@ -1,0 +1,62 @@
+import math
+from pathlib import Path
+import sys
+import unittest
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
+from lookdev_ies import parse_ies
+
+
+def fixture(vertical='0 90 180', horizontal='0', samples='10 10 10',
+            counts='3 1', multiplier='1', version='2002'):
+    return (f'IESNA:LM-63-{version}\n[TEST] inline\nTILT=NONE\n'
+            f'1 1000 {multiplier} {counts} 1 2 1 1 1\n'
+            f'1 1 10\n{vertical}\n{horizontal}\n{samples}\n')
+
+
+class IESTests(unittest.TestCase):
+    def test_constant_intensity_all_symmetries(self):
+        for angles, rows in [('0', 1), ('0 90', 2), ('0 180', 2), ('0 180 360', 3)]:
+            with self.subTest(angles=angles):
+                data = parse_ies(fixture(horizontal=angles, counts=f'3 {rows}',
+                                         samples=' '.join(['5'] * (3 * rows)), multiplier='2', version='1995'))
+                self.assertAlmostEqual(data.luminous_flux(), 40 * math.pi, places=9)
+                self.assertAlmostEqual(data.sample_candela(42, -17), 10)
+
+    def test_asymmetric_interpolation_and_wrap(self):
+        data = parse_ies(fixture(vertical='0 180', horizontal='0 90 180 270 360',
+                                 counts='2 5', samples='10 20 20 30 30 40 40 50 10 20'))
+        self.assertAlmostEqual(data.sample_candela(90, 45), 20)
+        self.assertAlmostEqual(data.sample_candela(90, 315), 30)
+        self.assertAlmostEqual(data.sample_candela(90, -0.000001), data.sample_candela(90, 359.999999))
+        self.assertAlmostEqual(data.luminous_flux(), 120 * math.pi, places=9)
+
+    def test_vertical_integration_and_missing_hemisphere(self):
+        data = parse_ies(fixture(vertical='0 180', counts='2 1', samples='0 180'))
+        self.assertAlmostEqual(data.luminous_flux(), 360 * math.pi, places=9)
+        data = parse_ies(fixture(vertical='0 90', counts='2 1', samples='10 10'))
+        self.assertAlmostEqual(data.luminous_flux(), 20 * math.pi, places=9)
+        self.assertEqual(data.sample_candela(100, 0), 0)
+
+    def test_quadrant_and_bilateral_reflection(self):
+        for endpoint in (90, 180):
+            data = parse_ies(fixture(vertical='0 180', horizontal=f'0 {endpoint}',
+                                     counts='2 2', samples='10 10 30 30'))
+            self.assertAlmostEqual(data.sample_candela(45, -45), data.sample_candela(45, 45))
+            self.assertAlmostEqual(data.sample_candela(45, 360 - endpoint), 30)
+
+    def test_reject_malformed(self):
+        cases = [fixture(counts='999999999 1'), fixture(counts='3 0'),
+                 fixture(samples='1 2'), fixture(samples='1 2 -1'),
+                 fixture(vertical='0 90 90'), fixture(horizontal='0 180', counts='3 2', samples='1 2 3 4 5'),
+                 fixture().replace('TILT=NONE', 'TILT=INCLUDE'),
+                 fixture().replace('3 1 1 2', '3 1 2 2'),
+                 fixture(horizontal='0 360', counts='3 2', samples='1 1 1 2 2 2'),
+                 fixture(samples='1 2 nan'), fixture() + '99\n']
+        for text in cases:
+            with self.subTest(text=text), self.assertRaises(ValueError):
+                parse_ies(text)
+
+
+if __name__ == '__main__':
+    unittest.main()

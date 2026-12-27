@@ -1,0 +1,121 @@
+"""Bounded LM-63 Type C text parsing and piecewise-linear photometry.
+
+Vertical angles are measured from nadir. Missing vertical hemispheres contribute
+zero; horizontal symmetry is inferred from the last horizontal angle. Flux is
+integrated analytically for the same interpolation used by sample_candela.
+"""
+from bisect import bisect_right
+from dataclasses import dataclass
+import math
+
+MAX_TEXT = 4_000_000
+MAX_ANGLES = 4096
+MAX_SAMPLES = 500_000
+MAX_VALUE = 1e100
+
+
+def _bracket(grid, value):
+    index = max(0, min(len(grid) - 2, bisect_right(grid, value) - 1))
+    return index, (value - grid[index]) / (grid[index + 1] - grid[index])
+
+
+@dataclass(frozen=True)
+class Photometry:
+    version: str
+    vertical_angles: tuple
+    horizontal_angles: tuple
+    candela: tuple
+    lamp_count: int
+    lumens_per_lamp: float
+
+    def sample_candela(self, theta_deg, phi_deg):
+        """Return interpolated candela at vertical theta and periodic azimuth phi."""
+        if not (math.isfinite(theta_deg) and math.isfinite(phi_deg)) or not 0 <= theta_deg <= 180:
+            raise ValueError('angles must be finite and theta must be in 0..180')
+        vertical = self.vertical_angles
+        if not vertical[0] <= theta_deg <= vertical[-1]:
+            return 0.0
+        i, t = _bracket(vertical, theta_deg)
+        def row_value(row):
+            return row[i] * (1 - t) + row[i + 1] * t
+        horizontal = self.horizontal_angles
+        if len(horizontal) == 1:
+            return row_value(self.candela[0])
+        phi = phi_deg % 360
+        if horizontal[-1] == 90:
+            phi = phi % 180
+            phi = min(phi, 180 - phi)
+        elif horizontal[-1] == 180:
+            phi = min(phi, 360 - phi)
+        j, u = _bracket(horizontal, phi)
+        return row_value(self.candela[j]) * (1 - u) + row_value(self.candela[j + 1]) * u
+
+    def luminous_flux(self):
+        """Integrate the interpolated distribution over the sphere, in lumens."""
+        vertical = [math.radians(x) for x in self.vertical_angles]
+        integrated = []
+        for row in self.candela:
+            parts = []
+            for a, b, va, vb in zip(vertical, vertical[1:], row, row[1:]):
+                mid, half = (a + b) / 2, (b - a) / 2
+                # Avoid cancellation for closely spaced angles.
+                difference = (half**3 / 3 - half**5 / 30 + half**7 / 840
+                              if half < 0.001 else math.sin(half) - half * math.cos(half))
+                parts.append((va + vb) * math.sin(mid) * math.sin(half)
+                             + (vb - va) / (b - a) * 2 * math.cos(mid) * difference)
+            integrated.append(math.fsum(parts))
+        if len(integrated) == 1:
+            return 2 * math.pi * integrated[0]
+        h = self.horizontal_angles
+        factor = {90: 4, 180: 2, 360: 1}[h[-1]]
+        return factor * math.fsum(math.radians(b - a) * (x + y) / 2
+                                  for a, b, x, y in zip(h, h[1:], integrated, integrated[1:]))
+
+
+def parse_ies(text):
+    """Parse a bounded LM-63-1995/2002 string with TILT=NONE and Type C."""
+    if not isinstance(text, str) or len(text) > MAX_TEXT:
+        raise ValueError('IES text is missing or exceeds the size limit')
+    lines = text.splitlines()
+    if not lines or lines[0].strip() not in ('IESNA:LM-63-1995', 'IESNA:LM-63-2002'):
+        raise ValueError('unsupported LM-63 version')
+    tilt = next ( (i for i, line in enumerate(lines[1:], 1) if line.strip().upper().startswith('TILT=')), None)
+    if tilt is None or lines[tilt].strip().upper() != 'TILT=NONE':
+        raise ValueError('only TILT=NONE is supported')
+    tokens = ' '.join(lines[tilt + 1:]).replace(',', ' ').split()
+    try:
+        values = [float(token) for token in tokens]
+    except ValueError as exc:
+        raise ValueError('invalid numeric field') from exc
+    if len(values) < 13 or any(not math.isfinite(v) or abs(v) > MAX_VALUE for v in values):
+        raise ValueError('invalid or missing numeric fields')
+    def integer(value):
+        if not value.is_integer():
+            raise ValueError('integer field required')
+        return int(value)
+    lamps, lumens, multiplier = integer(values[0]), values[1], values[2]
+    nv, nh = integer(values[3]), integer(values[4])
+    photometric, units = integer(values[5]), integer(values[6])
+    if not (1 <= lamps <= MAX_ANGLES and (lumens == -1 or lumens >= 0) and multiplier > 0
+            and 2 <= nv <= MAX_ANGLES and 1 <= nh <= MAX_ANGLES and nv * nh <= MAX_SAMPLES
+            and photometric == 1 and units in (1, 2)):
+        raise ValueError('invalid counts or unsupported photometry')
+    if any(v < 0 for v in values[7:13]):
+        raise ValueError('invalid dimensions or ballast fields')
+    if len(values) != 13 + nv + nh + nv * nh:
+        raise ValueError('declared counts do not match numeric data')
+    vertical = tuple(values[13:13 + nv])
+    horizontal = tuple(values[13 + nv:13 + nv + nh])
+    if (vertical[0] not in (0, 90) or vertical[-1] not in (90, 180)
+            or any(a >= b for a, b in zip(vertical, vertical[1:]))):
+        raise ValueError('unsupported or nonmonotonic vertical angles')
+    if (horizontal[0] != 0 or (nh > 1 and horizontal[-1] not in (90, 180, 360))
+            or any(a >= b for a, b in zip(horizontal, horizontal[1:]))):
+        raise ValueError('unsupported or nonmonotonic horizontal angles')
+    raw = values[13 + nv + nh:]
+    if any(v < 0 or v * multiplier > MAX_VALUE for v in raw):
+        raise ValueError('invalid candela sample')
+    rows = tuple(tuple(v * multiplier for v in raw[i:i + nv]) for i in range(0, len(raw), nv))
+    if nh > 1 and horizontal[-1] == 360 and rows[0] != rows[-1]:
+        raise ValueError('full distribution must be continuous at 360 degrees')
+    return Photometry(lines[0].strip(), vertical, horizontal, rows, lamps, lumens)
