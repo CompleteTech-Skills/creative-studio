@@ -1,9 +1,7 @@
-import json
 import math
 import os
 from pathlib import Path
 import shutil
-import struct
 import sys
 import tempfile
 import unittest
@@ -14,7 +12,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'scripts'))
 import groom_cards
 from rig_models import validate_geometry
-from rig_gltf import export_geometry
+from rig_gltf import export_geometry, read_gltf
 from rig_interop import validate_gltf
 
 
@@ -339,6 +337,50 @@ class GroomCardsTests(unittest.TestCase):
                     else:
                         groom_cards.generate_geometry(case)
 
+    def check_export(self, geometry):
+        mesh = geometry.meshes[0]
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / 'hair.glb'
+            export_geometry(geometry, path)
+            doc = read_gltf(path)
+            primitive = doc.json['meshes'][0]['primitives'][0]
+            attrs = primitive['attributes']
+            self.assertTrue({'POSITION', 'NORMAL', 'TEXCOORD_0'} <= set(attrs))
+            positions = doc.accessor(attrs['POSITION']).astype(float)
+            normals = doc.accessor(attrs['NORMAL']).astype(float)
+            uv = doc.accessor(attrs['TEXCOORD_0'])
+            triangles = doc.accessor(primitive['indices']).reshape(-1, 3)
+            np.testing.assert_array_equal(triangles, mesh.triangles)
+            np.testing.assert_allclose(positions, mesh.positions, atol=1e-6)
+            np.testing.assert_allclose(normals, mesh.attributes['NORMAL'], atol=1e-6)
+            np.testing.assert_allclose(uv, mesh.attributes['TEXCOORD_0'], atol=1e-6)
+            a, b, c = positions[triangles].transpose(1, 0, 2)
+            face = np.cross(b - a, c - a)
+            alignment = np.sum(face * normals[triangles].mean(axis=1), axis=1)
+            self.assertGreater(alignment.min(), 0)
+            validator = Path(os.environ.get('HATCH_GLTF_VALIDATOR_ROOT', ROOT / 'tools/rig/node_modules/gltf-validator'))
+            if shutil.which('node') and validator.exists():
+                self.assertTrue(validate_gltf(path)['ok'])
+
+    def test_float32_normal_alignment(self):
+        def ribbon(offset, degrees, tip=.12):
+            return guide(segments=1, width_profile=[1, tip], twist_rad=math.radians(degrees),
+                         control_points=[[offset, y, offset] for y in (0, 10, 20, 30)])
+
+        # The rounded tip turns the second face away from its shading normal.
+        # The same twist is safe at the origin or with finer sampling.
+        self.check_export(groom_cards.generate_geometry(ribbon(0, 123)))
+        distant = ribbon(1_000_000, 123)
+        self.check_export(groom_cards.generate_geometry(dict(distant, segments=4)))
+        with self.subTest(rounding='positions'):
+            with self.assertRaisesRegex(ValueError, 'inconsistent'):
+                groom_cards.generate_geometry(distant)
+        # Here the rounded face still agrees with the native vertex normals.
+        # Rounding the normals too takes the alignment just below zero.
+        with self.subTest(rounding='normals'):
+            with self.assertRaisesRegex(ValueError, 'inconsistent'):
+                groom_cards.generate_geometry(ribbon(0, 145.659962, tip=.5))
+
     def test_geometry_and_export(self):
         cases = [guide(), guide(spline='catmull-rom', control_points=[[0, 0, 0], [0.1, 1, 0], [1, 2, .2], [1, 3, 1]]),
                  guide(control_points=[[0, 0, 0], [.001, 1, 0], [.002, 2, .001], [.003, 3, 0]])]
@@ -366,24 +408,7 @@ class GroomCardsTests(unittest.TestCase):
                         self.assertTrue(np.all(uv[stride-1::stride, 0] == 1))
                     again = groom_cards.generate_geometry(case).meshes[0]
                     np.testing.assert_array_equal(mesh.positions, again.positions)
-                    with tempfile.TemporaryDirectory() as tmp:
-                        path = Path(tmp) / 'hair.glb'
-                        export_geometry(geometry, path)
-                        raw = path.read_bytes()
-                        length = struct.unpack_from('<I', raw, 12)[0]
-                        doc = json.loads(raw[20:20+length])
-                        attrs = doc['meshes'][0]['primitives'][0]['attributes']
-                        self.assertTrue({'POSITION', 'NORMAL', 'TEXCOORD_0'} <= set(attrs))
-                        binary_start = 20 + length + 8
-                        for semantic, expected in [('POSITION', mesh.positions), ('NORMAL', normals), ('TEXCOORD_0', uv)]:
-                            accessor = doc['accessors'][attrs[semantic]]
-                            view = doc['bufferViews'][accessor['bufferView']]
-                            offset = binary_start + view.get('byteOffset', 0) + accessor.get('byteOffset', 0)
-                            values = np.frombuffer(raw, dtype='<f4', count=expected.size, offset=offset).reshape(expected.shape)
-                            np.testing.assert_allclose(values, expected, atol=1e-6)
-                        validator = Path(os.environ.get('HATCH_GLTF_VALIDATOR_ROOT', ROOT / 'tools/rig/node_modules/gltf-validator'))
-                        if shutil.which('node') and validator.exists():
-                            self.assertTrue(validate_gltf(path)['ok'])
+                    self.check_export(geometry)
 
     def test_bad_input(self):
         for changes in (dict(width_profile=[0, 1]), dict(width_profile=[-1, 1]),

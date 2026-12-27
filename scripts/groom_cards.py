@@ -404,8 +404,13 @@ def generate_geometry(guide):
     if not np.isfinite(lengths).all() or np.any(lengths <= 1e-12):
         raise ValueError('Guide produces unusable normals')
     normals /= lengths[:, None]
-    if np.any(np.sum(face_normals * normals[triangles].mean(axis=1), axis=1) <= 0):
-        raise ValueError('Guide produces folded or inconsistent geometry')
+    # Rounding can preserve winding yet turn a face away from its shading
+    # normal. Check the centroid in both native and exported precision.
+    portable_vertex_normals = normals.astype(np.float32).astype(float)
+    for geometric, shading in ((face_normals, normals), (portable_normals, portable_vertex_normals)):
+        centroid_normals = shading[triangles].mean(axis=1)
+        if np.any(np.sum(geometric * centroid_normals, axis=1) <= 0):
+            raise ValueError('Guide produces folded or inconsistent geometry')
     geometry = Geometry([Mesh('hair', positions, triangles, attributes={
         'NORMAL': normals, 'TEXCOORD_0': np.asarray(uv)})], materials=[{'doubleSided': sides == 1}])
     validate_geometry(geometry)
