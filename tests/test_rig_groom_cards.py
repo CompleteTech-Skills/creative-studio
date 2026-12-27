@@ -355,13 +355,57 @@ class GroomCardsTests(unittest.TestCase):
             np.testing.assert_allclose(normals, mesh.attributes['NORMAL'], atol=1e-6)
             np.testing.assert_allclose(uv, mesh.attributes['TEXCOORD_0'], atol=1e-6)
             a, b, c = positions[triangles].transpose(1, 0, 2)
-            face = np.cross(b - a, c - a)
+            # Anchor at the corner shared by the row and longitudinal edges
+            # so the narrower row of a steep taper retains its full width.
+            face = np.cross(c - b, a - b)
             alignment = np.sum(face * normals[triangles].mean(axis=1), axis=1)
             self.assertGreater(alignment.min(), 0)
             validator = Path(os.environ.get('HATCH_GLTF_VALIDATOR_ROOT', ROOT / 'tools/rig/node_modules/gltf-validator'))
             if shutil.which('node') and validator.exists():
                 self.assertTrue(validate_gltf(path)['ok'])
             return positions
+
+    def test_width_profile_rows(self):
+        large = 2**56
+        # Row 5/6 rounds above the corresponding linspace knot, while
+        # row 3/10 rounds below it. Check both sides of a large width step.
+        rising = [1] * 6 + [large]
+        falling = [large] * 3 + [1] * 8
+        for profile, expected in ((rising, rising), (falling, falling),
+                                  ([large, 1], [large, 1]),
+                                  (rising, [1] * 11 + [large / 2, large]),
+                                  ([1, 4, 1], [1, 2, 3, 4, 3, 2, 1])):
+            case = guide(segments=len(expected) - 1, twist_rad=0, width_profile=profile)
+            with self.subTest(profile=profile, segments=case['segments']):
+                geometry = groom_cards.generate_geometry(case)
+                np.testing.assert_array_equal(geometry.meshes[0].attributes['NORMAL'][:, 0], 1)
+                for positions in (geometry.meshes[0].positions, self.check_export(geometry)):
+                    widths = np.linalg.norm(positions[::2] - positions[1::2], axis=1)
+                    np.testing.assert_array_equal(widths, expected)
+
+    def test_spline_interior_rows(self):
+        large = 2**56
+        # Large terms cancel at both half and one third of the sampled span.
+        cases = [('cubic', [large, 1, -.5, -large], 2, 1, .1875),
+                 ('catmull-rom', [large, large/2, -large/2, -large + 8], 6, 3, -.5),
+                 ('cubic', [large, 1, -.5, -8*large], 3, 1, 1/3),
+                 ('catmull-rom', [large, large/4, -large/2, -5*large/4 + 16], 9, 4, -16/27)]
+        for spline, heights, segments, row, expected in cases:
+            case = guide(spline=spline, control_points=[[0, y, 0] for y in heights],
+                         segments=segments, twist_rad=0, width_profile=[.25, .25])
+            with self.subTest(spline=spline, row=row, segments=segments):
+                geometry = groom_cards.generate_geometry(case)
+                exported = self.check_export(geometry)
+                for positions, height in ((geometry.meshes[0].positions, expected),
+                                          (exported, float(np.float32(expected)))):
+                    np.testing.assert_array_equal(positions.reshape(-1, 2, 3)[row, :, 1], height)
+
+    def test_spline_interior_tangents(self):
+        points = np.array([[0, y, 0] for y in (2**56, 1, 0, 2**56)], dtype=float)
+        for spline, expected in (('cubic', -.75), ('catmull-rom', -11/8)):
+            with self.subTest(spline=spline):
+                _, derivative = groom_cards._sample(points, spline, 1, 2)
+                np.testing.assert_array_equal(derivative, [0, expected, 0])
 
     def test_catmull_rom_control_rows(self):
         large = 2**56

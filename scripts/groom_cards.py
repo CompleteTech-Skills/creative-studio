@@ -243,24 +243,56 @@ def _check_duplicate_faces(portable, triangles):
     _check_coplanar_overlap(positions, face_ids)
 
 
+def _scaled_values(values):
+    # Binary floats have power-of-two denominators, so the largest one
+    # gives exact integer units for all the values in this coordinate.
+    ratios = [x.as_integer_ratio() for x in values]
+    scale = max(d for _, d in ratios)
+    return [n * (scale // d) for n, d in ratios], scale
+
+
+def _sample_width(widths, row, segments):
+    i, remainder = divmod(row * (len(widths) - 1), segments)
+    if remainder == 0:
+        return widths[i]
+    (a, b), scale = _scaled_values(widths[i:i+2])
+    return ((segments - remainder)*a + remainder*b) / (segments*scale)
+
+
 def _sample(points, spline, row, segments):
     if spline == 'cubic':
-        a, b, c, d = points
-        t = row / segments
-        s = 1 - t
-        return (s**3*a + 3*s*s*t*b + 3*s*t*t*c + t**3*d,
-                3*(s*s*(b-a) + 2*s*t*(c-b) + t*t*(d-c)))
-    # Locate knots exactly and avoid cancellation in the polynomial at the tip.
-    last = len(points) - 1
-    i, remainder = divmod(row * last, segments)
-    p0, p1 = points[max(i-1, 0)], points[i]
-    p2 = points[min(i+1, last)]
-    if remainder == 0:
-        return p1, .5*(p2 - p0)
-    p3 = points[min(i+2, last)]
-    u = remainder / segments
-    a, b, c, d = 2*p1, -p0+p2, 2*p0-5*p1+4*p2-p3, -p0+3*p1-3*p2+p3
-    return .5*(a+b*u+c*u*u+d*u*u*u), .5*(b+2*c*u+3*d*u*u)
+        controls, t = points, row
+    else:
+        last = len(points) - 1
+        i, t = divmod(row * last, segments)
+        p0, p1 = points[max(i-1, 0)], points[i]
+        p2 = points[min(i+1, last)]
+        if t == 0:
+            return p1, .5*(p2 - p0)
+        controls = (p0, p1, p2, points[min(i+2, last)])
+
+    # The local parameter is t/n. Keep the cubic and its derivative in
+    # integer units until after cancellation, even when t/n is inexact.
+    n = segments
+    center, derivative = np.empty(3), np.empty(3)
+    for axis, values in enumerate(zip(*controls)):
+        (p0, p1, p2, p3), scale = _scaled_values(values)
+        if spline == 'cubic':
+            s = n - t
+            position = s**3*p0 + 3*s*s*t*p1 + 3*s*t*t*p2 + t**3*p3
+            slope = 3*(s*s*(p1-p0) + 2*s*t*(p2-p1) + t*t*(p3-p2))
+        else:
+            a, b = 2*p1, p2-p0
+            c, d = 2*p0-5*p1+4*p2-p3, -p0+3*p1-3*p2+p3
+            position = a*n**3 + b*t*n*n + c*t*t*n + d*t**3
+            slope = b*n*n + 2*c*t*n + 3*d*t*t
+            scale *= 2
+        try:
+            center[axis] = position / (scale * n**3)
+            derivative[axis] = slope / (scale * n**2)
+        except OverflowError as exc:
+            raise ValueError('Guide sample exceeds floating-point range') from exc
+    return center, derivative
 
 
 def generate_geometry(guide):
@@ -299,7 +331,6 @@ def generate_geometry(guide):
     uv = []
     tangents = []
     previous_tangent = frame = None
-    width_parameters = np.linspace(0, 1, len(widths))
     for row in range(segments + 1):
         t = row / segments
         center, derivative = _sample(points, spline, row, segments)
@@ -321,7 +352,7 @@ def generate_geometry(guide):
         angle = twist*t
         rotated = math.cos(angle)*frame + math.sin(angle)*other
         other = np.cross(tangent, rotated)
-        width = np.interp(t, width_parameters, widths)
+        width = _sample_width(widths, row, segments)
         for col in range(stride):
             u = col / sides
             if sides == 1:
@@ -389,10 +420,12 @@ def generate_geometry(guide):
         if (np.any(np.sum(area * tangents, axis=1) <= 0)
                 or np.any(np.sum(turns * tangents[:, None, :], axis=2) < 0)):
             raise ValueError('Guide produces collapsed or inverted float32 tube ring')
-    faces = positions[triangles]
-    face_normals = np.cross(faces[:, 1]-faces[:, 0], faces[:, 2]-faces[:, 0])
-    portable_faces = portable[triangles]
-    portable_normals = np.cross(portable_faces[:, 1]-portable_faces[:, 0], portable_faces[:, 2]-portable_faces[:, 0])
+    # AB and BC include the row edge in both triangles. Using the diagonal
+    # instead can lose the narrow edge of a steep taper to cancellation.
+    a, b, c = positions[triangles].transpose(1, 0, 2)
+    face_normals = np.cross(b - a, c - b)
+    a, b, c = portable[triangles].transpose(1, 0, 2)
+    portable_normals = np.cross(b - a, c - b)
     if (not np.isfinite(face_normals).all() or np.any(np.linalg.norm(face_normals, axis=1) <= 1e-12)
             or np.any(np.sum(face_normals * portable_normals, axis=1) <= 0)):
         raise ValueError('Guide produces degenerate geometry')
