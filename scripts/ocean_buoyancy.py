@@ -36,9 +36,10 @@ def _clip(triangle, level):
     for current in triangle:
         pin, cin = previous[2] <= level, current[2] <= level
         if pin != cin:
-            t = (level - previous[2]) / (current[2] - previous[2])
-            output.append((previous[0] + t*(current[0]-previous[0]),
-                           previous[1] + t*(current[1]-previous[1]), level))
+            wet, dry = (previous, current) if pin else (current, previous)
+            t = (level - wet[2]) / (dry[2] - wet[2])
+            output.append((wet[0] + t*(dry[0]-wet[0]),
+                           wet[1] + t*(dry[1]-wet[1]), level))
         if cin:
             output.append(current)
         previous = current
@@ -93,9 +94,9 @@ def hydrostatics(vertices, faces, water_level, density, center_of_mass, gravity=
         raise ValueError('mesh must have a single connected shell')
 
     # A partial hull needs a reference on the water plane so the omitted cap
-    # contributes zero. For a closed submerged hull, keep it near the hull to
-    # avoid cancellation when the water plane is far above it.
-    anchor = vertices[faces[0][0]]
+    # contributes zero. Keep it above a low hull vertex to avoid cancellation
+    # for shallow cuts. For a fully submerged hull keep it on the hull itself.
+    anchor = min((vertices[i] for face in faces for i in face), key=lambda p: p[2])
     fully_submerged = all(vertices[i][2] <= level for face in faces for i in face)
     ref = anchor if fully_submerged else (anchor[0], anchor[1], level)
     volumes = []

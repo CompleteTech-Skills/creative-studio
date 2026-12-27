@@ -1,5 +1,6 @@
 import sys
 import unittest
+from itertools import permutations
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
@@ -86,6 +87,20 @@ class HydrostaticsTests(unittest.TestCase):
                         at_top.center_of_buoyancy):
                     self.assertAlmostEqual(value, expected, delta=s * 1e-12)
                     self.assertAlmostEqual(value, baseline, delta=s * 1e-12)
+
+    def test_shallow_tetrahedron_tip_all_face_orders_and_windings(self):
+        h = 1e-8
+        vertices = [(0, 0, 0), (1, 0, 1), (0, 1, 1), (0, 0, 1)]
+        faces = [(1, 2, 3), (0, 2, 1), (0, 3, 2), (0, 1, 3)]
+        for order in permutations(faces):
+            for reverse in (False, True):
+                winding = [face[::-1] if reverse else face for face in order]
+                with self.subTest(order=order, reverse=reverse):
+                    result = hydrostatics(vertices, winding, h, 1, (0, 0, 0))
+                    self.assertAlmostEqual(result.volume, h**3 / 6, delta=h**3 * 1e-12)
+                    for coordinate, expected in zip(result.center_of_buoyancy,
+                                                    (h / 4, h / 4, 3 * h / 4)):
+                        self.assertAlmostEqual(coordinate, expected, delta=h * 1e-12)
 
 
 if __name__ == '__main__':
