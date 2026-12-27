@@ -1,0 +1,78 @@
+import itertools
+import math
+import unittest
+
+from scripts.opencad_exploded import explode
+
+
+class ExplodedTests(unittest.TestCase):
+    def fixture(self):
+        return [
+            {'id': 'bracket', 'bounds': [[-2, -2, -1], [2, 2, 1]]},
+            {'id': 'pin', 'bounds': [[-0.5, -0.5, -2], [0.5, 0.5, 2]], 'axis': [0, 0, 1]},
+            {'id': 'collar', 'bounds': [[-1, -1, -0.5], [1, 1, 0.5]]},
+        ]
+
+    def test_bracket_pin_collar_and_factors(self):
+        parts = self.fixture()
+        assembled = explode(parts, factor=0)
+        full = explode(parts)
+        half = explode(parts, factor=0.5)
+        self.assertEqual(assembled['unresolved'], [])
+        self.assertEqual(full['unresolved'], [])
+        for a, b in itertools.combinations(parts, 2):
+            ao, bo = full['offsets'][a['id']], full['offsets'][b['id']]
+            self.assertTrue(any(a['bounds'][1][i] + ao[i] < b['bounds'][0][i] + bo[i] or
+                                b['bounds'][1][i] + bo[i] < a['bounds'][0][i] + ao[i]
+                                for i in range(3)))
+        self.assertGreater(full['offsets']['pin'][2], 0)
+        self.assertEqual(full['offsets']['pin'][:2], [0, 0])
+        for part in parts:
+            key = part['id']
+            center = [(a + b) / 2 for a, b in zip(*part['bounds'])]
+            self.assertEqual(assembled['offsets'][key], [0, 0, 0])
+            self.assertEqual(assembled['leaders'][key], {'start': center, 'end': center})
+            self.assertEqual(full['leaders'][key]['start'], center)
+            self.assertEqual(full['leaders'][key]['end'], [a + b for a, b in zip(center, full['offsets'][key])])
+            self.assertEqual(half['offsets'][key], [x * 0.5 for x in full['offsets'][key]])
+        self.assertEqual(full, explode(parts))
+        self.assertEqual(half, explode(parts, factor=0.5))
+
+    def test_nested_group_carries_children(self):
+        parts = [
+            {'id': 'obstacle', 'bounds': [[-2, -2, -2], [2, 2, 2]]},
+            {'id': 'group', 'bounds': [[-1, -1, -1], [1, 1, 1]], 'axis': [1, 0, 0]},
+            {'id': 'a', 'parent': 'group', 'bounds': [[-1, -1, -1], [0, 1, 1]]},
+            {'id': 'b', 'parent': 'group', 'bounds': [[0, -1, -1], [1, 1, 1]]},
+        ]
+        result = explode(parts)
+        self.assertEqual(result['unresolved'], [])
+        self.assertEqual(result['offsets']['a'], result['offsets']['group'])
+        self.assertEqual(result['offsets']['b'], result['offsets']['group'])
+        self.assertGreater(result['offsets']['group'][0], 0)
+
+    def test_nested_expansion_and_limit(self):
+        parts = self.fixture() + [
+            {'id': 'child1', 'parent': 'collar', 'bounds': [[-1, -1, -1], [1, 1, 1]]},
+            {'id': 'child2', 'parent': 'collar', 'bounds': [[-1, -1, -1], [1, 1, 1]]},
+        ]
+        self.assertEqual(explode(parts)['unresolved'], [])
+        limited = explode(parts, max_moves=0)
+        self.assertTrue(limited['unresolved'])
+        self.assertTrue(all(len(pair) == 2 for pair in limited['unresolved']))
+
+    def test_invalid_inputs(self):
+        for axis in ([0, 0, 0], [math.nan, 0, 1], [1, 2]):
+            with self.subTest(axis=axis), self.assertRaisesRegex(ValueError, 'axis'):
+                explode([{'id': 'x', 'bounds': [[0, 0, 0], [1, 1, 1]], 'axis': axis}])
+        with self.assertRaisesRegex(ValueError, 'cycle'):
+            explode([{'id': 'x', 'parent': 'y', 'bounds': [[0]*3, [1]*3]},
+                     {'id': 'y', 'parent': 'x', 'bounds': [[0]*3, [1]*3]}])
+        with self.assertRaisesRegex(ValueError, 'factor'):
+            explode(self.fixture(), factor=1.1)
+        with self.assertRaisesRegex(ValueError, 'parent'):
+            explode([{'id': 'x', 'parent': 'missing', 'bounds': [[0]*3, [1]*3]}])
+
+
+if __name__ == '__main__':
+    unittest.main()

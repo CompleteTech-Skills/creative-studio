@@ -1,0 +1,132 @@
+"""Calculate deterministic explosions from assembled world-space AABBs.
+
+Each part has an id, bounds [minimum, maximum], optional parent id and axis.
+A node with children is an assembly: its bounds locate its leader, and its
+leaf descendants define its geometry. Offsets are world-space translations.
+Unresolved leaf pairs refer to the full explosion, regardless of factor.
+This calculation makes no claim about collision-free movement between states.
+"""
+import math
+
+
+def _vector(value, label):
+    if (not isinstance(value, (list, tuple)) or len(value) != 3 or
+            any(isinstance(x, bool) or not isinstance(x, (int, float)) or
+                not math.isfinite(x) for x in value)):
+        raise ValueError(f'{label} must contain three finite numbers')
+    return tuple(float(x) for x in value)
+
+
+def explode(parts, factor=1.0, *, clearance=0.01, max_moves=10000):
+    """Return offsets, leader segments and overlapping leaf pairs.
+
+    A fresh full explosion is calculated on every call, then scaled by factor.
+    Input order breaks ties. At most 512 nodes and max_moves translations are
+    allowed. Positive clearance gives separated siblings a gap.
+    """
+    if isinstance(factor, bool) or not isinstance(factor, (int, float)) or not math.isfinite(factor) or not 0 <= factor <= 1:
+        raise ValueError('factor must be finite and between zero and one')
+    if isinstance(clearance, bool) or not isinstance(clearance, (int, float)) or not math.isfinite(clearance) or clearance <= 0:
+        raise ValueError('clearance must be finite and positive')
+    if isinstance(max_moves, bool) or not isinstance(max_moves, int) or max_moves < 0:
+        raise ValueError('max_moves must be a nonnegative integer')
+    if not isinstance(parts, (list, tuple)) or len(parts) > 512:
+        raise ValueError('parts must be a sequence of at most 512 nodes')
+    nodes = {}
+    children = {None: []}
+    for part in parts:
+        if not isinstance(part, dict):
+            raise ValueError('each part must be a dictionary')
+        key = part.get('id')
+        if not isinstance(key, str) or not key or key in nodes:
+            raise ValueError('part id must be a unique nonempty string')
+        bounds = part.get('bounds')
+        if not isinstance(bounds, (list, tuple)) or len(bounds) != 2:
+            raise ValueError('bounds must contain minimum and maximum vectors')
+        lo, hi = (_vector(v, 'bounds') for v in bounds)
+        if any(a > b for a, b in zip(lo, hi)):
+            raise ValueError('bounds minimum exceeds maximum')
+        axis = None
+        if 'axis' in part:
+            axis = _vector(part['axis'], 'axis')
+            length = math.hypot(*axis)
+            if not math.isfinite(length) or length == 0:
+                raise ValueError('axis must be finite and nonzero')
+            axis = tuple(x / length for x in axis)
+        nodes[key] = {'lo': lo, 'hi': hi, 'axis': axis, 'parent': part.get('parent')}
+        children[key] = []
+    for key, node in nodes.items():
+        parent = node['parent']
+        if parent is not None and (not isinstance(parent, str) or parent not in nodes):
+            raise ValueError(f'unknown parent for {key}')
+        children[parent].append(key)
+    order = []
+    stack = list(reversed(children[None]))
+    while stack:
+        key = stack.pop()
+        order.append(key)
+        stack.extend(reversed(children[key]))
+    if len(order) != len(nodes):
+        raise ValueError('parent cycle detected')
+    leaves, subtrees = {}, {}
+    for key in reversed(order):
+        subtrees[key] = [key] + [item for child in children[key] for item in subtrees[child]]
+        leaves[key] = ([key] if not children[key] else
+                       [item for child in children[key] for item in leaves[child]])
+    offsets = {key: [0.0, 0.0, 0.0] for key in nodes}
+
+    def envelope(key):
+        members = leaves[key]
+        return ([min(nodes[k]['lo'][i] + offsets[k][i] for k in members) for i in range(3)],
+                [max(nodes[k]['hi'][i] + offsets[k][i] for k in members) for i in range(3)])
+
+    def overlap(a, b):
+        return all(a[0][i] < b[1][i] and b[0][i] < a[1][i] for i in range(3))
+
+    moves = 0
+
+    def pass_level(siblings):
+        nonlocal moves
+        while moves < max_moves:
+            before = moves
+            for index, key in enumerate(siblings):
+                for other in siblings[:index]:
+                    a, b = envelope(other), envelope(key)
+                    if not overlap(a, b) or moves >= max_moves:
+                        continue
+                    direction = nodes[key]['axis']
+                    if direction is None:
+                        delta = [(b[0][i] + b[1][i] - a[0][i] - a[1][i]) / 2 for i in range(3)]
+                        length = math.hypot(*delta)
+                        direction = tuple(x / length for x in delta) if length else (1.0, 0.0, 0.0)
+                    distances = []
+                    for i, component in enumerate(direction):
+                        if component > 0:
+                            distances.append((a[1][i] - b[0][i] + clearance) / component)
+                        elif component < 0:
+                            distances.append((b[1][i] - a[0][i] + clearance) / -component)
+                    distance = min(distances)
+                    for descendant in subtrees[key]:
+                        for i in range(3):
+                            offsets[descendant][i] += distance * direction[i]
+                    moves += 1
+            if moves == before:
+                break
+
+    # Move sibling groups before expanding children, then separate expanded
+    # envelopes bottom-up. Repeated passes handle newly introduced overlaps.
+    pass_level(children[None])
+    for key in order:
+        pass_level(children[key])
+    for key in reversed(order):
+        pass_level(children[key])
+    pass_level(children[None])
+    leaf_ids = [key for key in order if not children[key]]
+    unresolved = [[a, b] for i, a in enumerate(leaf_ids) for b in leaf_ids[i + 1:]
+                  if overlap(envelope(a), envelope(b))]
+    scaled = {key: [x * factor for x in offsets[key]] for key in nodes}
+    leaders = {}
+    for key, node in nodes.items():
+        center = [(a + b) / 2 for a, b in zip(node['lo'], node['hi'])]
+        leaders[key] = {'start': center, 'end': [a + b for a, b in zip(center, scaled[key])]}
+    return {'offsets': scaled, 'leaders': leaders, 'unresolved': unresolved}
