@@ -400,6 +400,7 @@ flowchart LR
 | `scripts/decomposition_masks.py` / `scripts/decomposition_spec.py` | Bounded source-space masks and strict extensible character contracts |
 | `scripts/decomposition_review.py` | Source-bound component corrections, review evidence and revision restoration |
 | `scripts/decomposition_package.py` / `scripts/decomposition_reuse.py` | Validated portable layer packages and provenance-tracked forward generation inputs |
+| `scripts/sprite2d_isotiles.py` | [16/47-tile auto-tile atlases and 2:1 isometric tile packs](references/sprite2d-isotiles.md) with exact seam checks and Tiled/Godot metadata |
 
 **Design principles**
 
