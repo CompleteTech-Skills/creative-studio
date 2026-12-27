@@ -111,19 +111,20 @@ def register(source, target, *, initial_transform=None, trim_quantile=1.0,
         moved = source @ transform[:3, :3].T + transform[:3, 3]
         indices, squared = _nearest(moved, target)
         selected = np.argsort(squared, kind='stable')[:count]
-        a, b = moved[selected], target[indices[selected]]
-        center_a, center_b = a.mean(axis=0), b.mean(axis=0)
-        covariance = (a - center_a).T @ (b - center_b)
+        # Fit the absolute pose from the original points. Applying the current
+        # pose first can round a short line into a triangle at large offsets.
+        a, b = source[selected], target[indices[selected]]
+        local_a, local_b = a - a[0], b - b[0]
+        center_a, center_b = local_a.mean(axis=0), local_b.mean(axis=0)
+        covariance = (local_a - center_a).T @ (local_b - center_b)
         u, singular, vt = np.linalg.svd(covariance)
         if singular[0] == 0 or singular[1] <= singular[0] * 1e-12:
             raise ValueError('degenerate correspondences cannot determine a rigid rotation')
         correction = np.eye(3)
         correction[2, 2] = np.linalg.det(vt.T @ u.T)
         rotation = vt.T @ correction @ u.T
-        translation = center_b - rotation @ center_a
-        update = np.eye(4)
-        update[:3, :3], update[:3, 3] = rotation, translation
-        transform = update @ transform
+        translation = (b[0] - rotation @ a[0]) + (center_b - rotation @ center_a)
+        transform[:3, :3], transform[:3, 3] = rotation, translation
         residual = a @ rotation.T + translation - b
         rmse = float(np.sqrt(np.mean(np.sum(residual * residual, axis=1))))
         history.append(rmse)

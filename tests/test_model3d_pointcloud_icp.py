@@ -49,6 +49,20 @@ class PointCloudICPTests(unittest.TestCase):
         np.testing.assert_array_equal(result.transform, repeat.transform)
         self.assertEqual(result.rmse_history, repeat.rmse_history)
 
+    def test_offset_line_is_degenerate(self):
+        line = np.array([[x, 999999.9999999998, 0.] for x in (-2**-16, 0., 2**-16)])
+        with self.assertRaisesRegex(ValueError, "degenerate correspondences"):
+            pointcloud_icp.register(line, line, max_iterations=1)
+
+    def test_initial_pose_cannot_give_a_line_rank_two(self):
+        line = np.array([[x, 0., 0.] for x in (0., 2**-17, 2**-16)])
+        initial = np.eye(4)
+        initial[:2, :2] = [[0.8, -0.6], [0.6, 0.8]]
+        initial[:2, 3] = 900000.
+        target = line @ initial[:3, :3].T + initial[:3, 3]
+        with self.assertRaisesRegex(ValueError, "degenerate correspondences"):
+            pointcloud_icp.register(line, target, initial_transform=initial, max_iterations=1)
+
     def test_degenerate_and_invalid_inputs(self):
         line = np.column_stack((np.arange(8), np.zeros((8, 2))))
         for source, target in [(line, line), (np.ones((4, 3)), np.ones((4, 3))),
