@@ -46,13 +46,23 @@ class ComposeTest(unittest.TestCase):
 
     def test_bad_inputs_and_limits_rejected(self):
         for kwargs in ({'bars': 0}, {'bars': 10**9}, {'bpm': 0}, {'tonic': 'H'},
-                       {'mode': 'unknown'}, {'tonic': 'Cb', 'mode': 'minor'},
+                       {'mode': 'unknown'}, {'mode': []}, {'bpm': 10**400},
+                       {'tonic': 'Cb', 'mode': 'minor'},
                        {'meter': (4, 3)}, {'meter': (0, 4)}, {'seed': True},
                        {'groove': 'unknown'}):
             params = dict(tonic='C', mode='major', bpm=120, bars=4, seed=0)
             params.update(kwargs)
-            with self.subTest(kwargs=kwargs), self.assertRaises((ValueError, TypeError)):
+            with self.subTest(kwargs=kwargs), self.assertRaises(ValueError):
                 midi_compose.compose(**params)
+
+    def test_event_limit_counts_each_groove(self):
+        args = ('C', 'major', 200, 2500, 0)
+        score = midi_compose.compose(*args, groove='offbeat')
+        events = sum(len(track['notes']) for track in score['tracks'])
+        events += len(score['tempo_events']) + len(score['time_signatures']) + len(score['keys'])
+        self.assertEqual(events, 40003)
+        with self.assertRaises(ValueError):
+            midi_compose.compose(*args, groove='straight')
 
     def test_nearby_chord_voicings(self):
         score = midi_compose.compose('C', 'major', 120, 16, 7)

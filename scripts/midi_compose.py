@@ -26,9 +26,9 @@ def _voicing(classes, degree, previous):
 
 def compose(tonic, mode, bpm, bars, seed, *, meter=(4, 4), groove='straight'):
     """Return a validated four-track midi-sequence-spec. Raises ValueError for bad inputs."""
-    if tonic not in TONICS or mode not in SCALES or abs(key_sharps(tonic, mode)) > 7:
+    if tonic not in TONICS or not isinstance(mode, str) or mode not in SCALES or abs(key_sharps(tonic, mode)) > 7:
         raise ValueError('Unsupported tonic or mode, or key signature outside seven sharps/flats')
-    if type(bpm) not in (int, float) or not math.isfinite(bpm) or not 4 <= bpm <= 1000:
+    if type(bpm) not in (int, float) or not 4 <= bpm <= 1000 or not math.isfinite(bpm):
         raise ValueError('BPM must be between 4 and 1000')
     if type(bars) is not int or bars < 1 or type(seed) is not int:
         raise ValueError('Bars must be a positive integer and seed an integer')
@@ -44,7 +44,7 @@ def compose(tonic, mode, bpm, bars, seed, *, meter=(4, 4), groove='straight'):
     # Bound work before allocating notes, including all metadata events.
     if (length > LIMITS['length_ticks'] or
             length * tempo_microseconds(bpm) > LIMITS['seconds'] * PPQN * 1_000_000 or
-            3 + bars * (4 + 4 * numerator) > MAX_EVENTS):
+            3 + bars * (4 + (3 if groove == 'offbeat' else 4) * numerator) > MAX_EVENTS):
         raise ValueError('Score exceeds contract limits')
 
     tracks = [dict(id=name, name=name, notes=[], controls=[], programs=[])
