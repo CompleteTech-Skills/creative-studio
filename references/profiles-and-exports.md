@@ -86,6 +86,14 @@ python scripts/export_assets.py export-aseprite --run-dir <local-work-dir>/run -
 
 Neither file is a native `.aseprite` project, and no engine import is verified.
 
+For Godot 4 SpriteFrames, use the same source and publication rules:
+
+```bash
+python scripts/export_game_2d.py export-godot2d --source <local-work-dir>/run --destination <local-work-dir>/godot
+```
+
+The output contains the unchanged atlas, `spritesheet.spriteframes.tres` and an export receipt. Place the atlas at the Godot project root: the resource uses `res://spritesheet.png` or `res://spritesheet.webp`. Each actual atlas cell has a stable AtlasTexture, with states in profile order. Loop and once states use all their frames; a hold state uses its selected frame as a looping single-frame animation. At 100 FPS the duration multipliers reproduce the profile's millisecond timings. The command reports unsupported events, global playback and state completion, interruption and reduced-motion settings in `not_exported`. Pivots are not encoded by SpriteFrames. This creates no cutout scene, does not run Godot and does not verify engine import.
+
 ## Representative examples
 
 All profile versions use the same [style registry](style-catalog.md). Their own subject and generation requirements remain authoritative. Controller exports retain the complete frozen style under `provenance.json.resolved_style`; reviewed packages add hashed `style-provenance.json` without changing `pet.json` or atlas dimensions. These are requested artistic specifications, with separate actual source origins and review evidence.
