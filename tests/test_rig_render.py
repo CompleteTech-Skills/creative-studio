@@ -4,6 +4,7 @@ import json
 from pathlib import Path
 import struct
 import tempfile
+import weakref
 import zlib
 import tracemalloc
 import unittest
@@ -213,6 +214,36 @@ class RigTextureRenderTests(unittest.TestCase):
             with self.subTest(cutoff=cutoff):
                 out=render_rig_preview(rig,width=100,height=100,camera='front',transparent=True)
                 self.assertTrue(np.all(np.asarray(out)[10:88,59,3]==expected))
+
+    def test_bilinear_mask_preserves_exact_halfway_weight_at_integral_texel_coordinate(self):
+        # Center column of a 65x65 or 129x129 front-facing card lands at exact texel coordinate 16.
+        for size in (65,129):
+            mid=size//2
+            for reverse in (False,True):
+                row=([RED]*16+[CLEAR]*16) if reverse else ([CLEAR]*16+[RED]*16)
+                image=texture(row)
+                opaque_col=mid-1 if reverse else mid+1
+                for cutoff,expected in ((.5,255),(.5+1e-12,0)):
+                    with self.subTest(axis='u',size=size,reverse=reverse,cutoff=cutoff):
+                        rig=card_rig((0,image,dict(alphaMode='MASK',alphaCutoff=cutoff)),
+                                     sampler=dict(magFilter=9729,wrapS=33071,wrapT=33071))
+                        alpha=np.asarray(render_rig_preview(rig,width=size,height=size,camera='front',transparent=True))[:,:,3]
+                        rows=np.flatnonzero(alpha[:,opaque_col]==255)
+                        self.assertGreater(len(rows),size*7//10)
+                        self.assertTrue(np.all(alpha[rows,mid]==expected))
+        # Row 73 of a 150x150 front-facing card (center 73.5 = 150 * 0.49) lands at V = 0.5 (texel 16).
+        for reverse in (False,True):
+            column=[[RED]]*16+[[CLEAR]]*16 if reverse else [[CLEAR]]*16+[[RED]]*16
+            image=texture(*column)
+            opaque_row=72 if reverse else 74
+            for cutoff,expected in ((.5,255),(.5+1e-12,0)):
+                with self.subTest(axis='v',reverse=reverse,cutoff=cutoff):
+                    rig=card_rig((0,image,dict(alphaMode='MASK',alphaCutoff=cutoff)),
+                                 sampler=dict(magFilter=9729,wrapS=33071,wrapT=33071))
+                    alpha=np.asarray(render_rig_preview(rig,width=150,height=150,camera='front',transparent=True))[:,:,3]
+                    cols=np.flatnonzero(alpha[opaque_row]==255)
+                    self.assertGreater(len(cols),110)
+                    self.assertTrue(np.all(alpha[73,cols]==expected))
 
     def test_mask_combines_texel_and_material_alpha_at_cutoff(self):
         pbr=dict(baseColorFactor=[1,1,1,.75])
@@ -803,6 +834,31 @@ class RigRenderTests(unittest.TestCase):
     def test_frame_memory_budget_fails_before_allocation(self):
         self.rig.manifest['limits']['memory_bytes']=4096
         with self.assertRaises(RigError):render_frame_sequence(self.rig,Path(self.temp.name)/'big',clip='bend',fps=60,width=2048,height=2048)
+
+    def test_frame_sequence_releases_bounds_positions_before_next_deformation(self):
+        class TrackedArray(np.ndarray):
+            pass
+        original=rig_render.evaluate_deformation
+        for fps in (1,2):
+            with self.subTest(fps=fps):
+                pending=[];calls=0
+                def tracked(rig,pose=None,*,normals=False):
+                    nonlocal calls
+                    calls+=1
+                    self.assertTrue(all(ref() is None for ref in pending),
+                                    'Previous bounds positions remained alive during next deformation.')
+                    pending.clear()
+                    result=original(rig,pose,normals=normals)
+                    if not normals:
+                        for record in result.values():
+                            positions=record['positions'].view(TrackedArray)
+                            record['positions']=positions
+                            pending.append(weakref.ref(positions))
+                    return result
+                with patch.object(rig_render,'evaluate_deformation',side_effect=tracked):
+                    report=render_frame_sequence(self.rig,Path(self.temp.name)/f'release-{fps}',
+                                                 clip='bend',fps=fps,width=64,height=64)
+                self.assertEqual(calls,2*len(report['frames']))
 
     def test_frame_triangle_budget_fails_before_raster_allocations(self):
         for mode in ('BLEND','MASK','OPAQUE'):

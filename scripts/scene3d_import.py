@@ -144,6 +144,7 @@ def _preview(rig, destination):
         original = np.concatenate([m.positions for m in rig.geometry.meshes])
         deformed = np.concatenate([m['positions'] for m in evaluate_deformation(rig).values()])
         lower, upper = np.minimum(original.min(axis=0), deformed.min(axis=0)), np.maximum(original.max(axis=0), deformed.max(axis=0))
+        del original, deformed
         bounds = [lower.tolist(), upper.tolist()]
         image = render_rig_preview(rig, destination, width=256, height=256, bounds=bounds)
         return dict(backend='hatch-native-cpu-triangle-zbuffer', textures=image.info['texture_shading'],

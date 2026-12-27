@@ -8,6 +8,7 @@ from pathlib import Path
 import tempfile
 import unittest
 from unittest.mock import patch
+import weakref
 
 import numpy as np
 from PIL import Image
@@ -93,6 +94,47 @@ class Rig2DBridgeTests(unittest.TestCase):
                              note='Synthetic textured card for lineage testing.')
         job=hatch.job_for(hatch.manifest(self.run),'base')
         self.assertEqual(job['import_receipt']['rig_2d_bridge']['manifest']['renderer'],info['renderer'])
+
+    def test_textured_multi_frame_bridge_decodes_textures_once(self):
+        import rig_render
+        from test_rig_render import card_rig, texture
+        card=card_rig((0,texture([(255,0,0,128)]),dict(alphaMode='BLEND')))
+        with patch('rig_test_helpers.test_geometry',return_value=card.geometry):
+            self.rig=fixture(self.home,name='textured')
+        with patch.object(rig_render,'_decode_rgba',wraps=rig_render._decode_rgba) as decode:
+            result=self.render('textured-jump',job='jump')
+        self.assertEqual(decode.call_count,1)
+        info=result['manifest']
+        self.assertEqual(len(info['frames']),3)
+        for frame in info['frames']:
+            with Image.open(Path(result['path'])/frame['path']) as image:
+                self.assertTrue(np.any(np.asarray(image)[:,:,3]==128))
+        bridge.verify_bridge(self.rig.root,result['path'],expected_sha256=result['sha256'])
+
+    def test_bridge_releases_bounds_positions_before_next_deformation(self):
+        import rig_render
+        import rig_skinning
+        class TrackedArray(np.ndarray):
+            pass
+        original=rig_skinning.evaluate_deformation
+        pending=[];calls=0
+        def tracked(rig,pose=None,*,normals=False):
+            nonlocal calls
+            calls+=1
+            self.assertTrue(all(ref() is None for ref in pending),
+                            'Previous bounds positions remained alive during next deformation.')
+            pending.clear()
+            result=original(rig,pose,normals=normals)
+            if not normals:
+                for record in result.values():
+                    positions=record['positions'].view(TrackedArray)
+                    record['positions']=positions
+                    pending.append(weakref.ref(positions))
+            return result
+        with patch.object(rig_skinning,'evaluate_deformation',side_effect=tracked), \
+                patch.object(rig_render,'evaluate_deformation',side_effect=tracked):
+            result=self.render('bounds-release',job='jump')
+        self.assertEqual(calls,2*len(result['manifest']['frames']))
 
     def test_state_import_requires_existing_base_review(self):
         result=self.render('unreviewed-state');before=(self.run/'imagegen-jobs.json').read_bytes()

@@ -94,8 +94,7 @@ def render_bridge(rig_root, destination, *, profile, job, clip, expected_rig_sha
                   camera='three-quarter', width=256, height=256, start_time='0'):
     """Render source PNGs only; this never approves or packages 2D artwork."""
     from rig_animation import evaluate_animation
-    from rig_render import render_rig_preview
-    from rig_skinning import evaluate_deformation
+    from rig_render import _frame_bounds, _prepare_surfaces, render_rig_preview
 
     rig=load_rig(rig_root)
     signature=rig_signature(rig.manifest)
@@ -121,6 +120,7 @@ def render_bridge(rig_root, destination, *, profile, job, clip, expected_rig_sha
     _validate_publication_path(destination)
     require(not destination.exists() and not destination.is_symlink(), 'RIG_BRIDGE_EXISTS',
             'Use a new bridge destination; existing artifacts are preserved.')
+    surfaces=_prepare_surfaces(rig,width,height)
     destination.parent.mkdir(parents=True,exist_ok=True)
     with tempfile.TemporaryDirectory(prefix='.rig-2d-',dir=destination.parent) as temporary:
         stage=Path(temporary)/'bridge';stage.mkdir()
@@ -129,16 +129,16 @@ def render_bridge(rig_root, destination, *, profile, job, clip, expected_rig_sha
         for time,_ in samples:
             require(clock.monotonic()<deadline,'RIG_BRIDGE_TIMEOUT','Bridge evaluation exceeded its deadline.')
             pose=evaluate_animation(rig,clip,float(time))['pose']
-            for value in evaluate_deformation(rig,pose).values():
-                lower=np.minimum(lower,value['positions'].min(axis=0));upper=np.maximum(upper,value['positions'].max(axis=0))
+            lower,upper=_frame_bounds(rig,pose,lower,upper)
         bounds=[lower.tolist(),upper.tolist()];frames=[]
         for index,(time,duration) in enumerate(samples):
             require(clock.monotonic()<deadline,'RIG_BRIDGE_TIMEOUT','Bridge rendering exceeded its deadline.')
             name=f'frame-{index:04d}.png';path=stage/name
             render_rig_preview(rig,path,clip=clip,time=float(time),width=width,height=height,
-                               camera=camera,transparent=True,bounds=bounds)
+                               camera=camera,transparent=True,bounds=bounds,surfaces=surfaces)
             require(clock.monotonic()<deadline,'RIG_BRIDGE_TIMEOUT','Bridge rendering exceeded its deadline.')
             frames.append(dict(path=name,sha256=sha256(path),time=[time.numerator,time.denominator],duration_ms=duration))
+        del surfaces
         atomic_json(stage/'profile.json',definition)
         atomic_json(stage/'rig.json',rig.manifest)
         atomic_json(stage/'clip.json',rig.clips[clip])

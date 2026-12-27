@@ -100,12 +100,17 @@ class _Surface:
                 return np.where((coord<rounded)&(rounded-coord<=bound),rounded,np.floor(coord))
             value=self._texels(nearest(x,sx,tx),nearest(y,sy,ty))
         else:
-            # Start at the nearer texel center. Compute the shorter distance
-            # before dividing so even a small contribution to alpha survives.
+            # Start at the nearer texel center. Use the unscaled offset near
+            # texel centers so small alpha weights keep full precision, and the
+            # divided fractional distance elsewhere so integral coordinates keep
+            # exact 0.5 halfway weights without scaled-center rounding error.
             def neighbors(position,scale):
-                center=np.floor(position/scale)
+                coord=position/scale
+                center=np.floor(coord)
+                frac=coord-center-.5
                 offset=position-(center+.5)*scale
-                return center,center+np.sign(offset),(np.abs(offset)/scale)[:,None]
+                delta=np.where(np.abs(frac)<.25,offset/scale,frac)
+                return center,center+np.sign(delta),np.abs(delta)[:,None]
             x0,x1,fx=neighbors(x,sx)
             y0,y1,fy=neighbors(y,sy)
             top=self._texels(x0,y0);top+=(self._texels(x1,y0)-top)*fx
@@ -511,7 +516,7 @@ def render_rig_preview(rig,destination=None,*,clip=None,time=0.,pose=None,width=
     _validate_dimensions(width,height)
     require(camera in ('front','side','back','three-quarter'),'RIG_CAMERA','Unknown camera view.')
     memory_bytes=_memory_budget(rig,memory_bytes)
-    if surfaces is None:surfaces=_load_surfaces(rig,memory_bytes=memory_bytes)
+    if surfaces is None:surfaces=_prepare_surfaces(rig,width,height,retained_frame_bytes=retained_frame_bytes,memory_bytes=memory_bytes)
     cached_images={id(surface.pixels):surface.pixels for surface in surfaces.values()}
     texture_bytes=sum(pixels.nbytes for pixels in cached_images.values())
     depth_type,available_bytes=_preview_buffers(rig,width,height,bool(surfaces),texture_bytes,
@@ -569,15 +574,29 @@ def render_rig_preview(rig,destination=None,*,clip=None,time=0.,pose=None,width=
     return result
 
 
+def _prepare_surfaces(rig,width,height,*,retained_frame_bytes=0,memory_bytes=None):
+    """Admit texture and preview budgets before decoding assigned surfaces once."""
+    budget=_memory_budget(rig,memory_bytes)
+    sizes=_texture_sizes(rig,_textured_materials(rig.geometry).values(),memory_bytes=budget)
+    _preview_buffers(rig,width,height,bool(sizes),_cache_bytes(rig,sizes),retained_frame_bytes,budget)
+    return _load_surfaces(rig,sizes=sizes)
+
+
+def _frame_bounds(rig,pose,lower,upper):
+    """Expand bounds for one pose and release deformed vertex arrays on return."""
+    for value in evaluate_deformation(rig,pose).values():
+        lower=np.minimum(lower,value['positions'].min(axis=0))
+        upper=np.maximum(upper,value['positions'].max(axis=0))
+    return lower,upper
+
+
 def render_pose_sheet(rig,destination,*,cell=320):
     clips=list(rig.clips);require(clips,'RIG_RENDER_ANIMATION','Pose sheet needs executable animations.')
     _validate_dimensions(cell,cell)
     columns=3;rows=math.ceil(len(clips)/columns)
     size=(columns*cell,rows*(cell+50)+76)
     sheet_bytes=math.prod(size)*4
-    sizes=_texture_sizes(rig,_textured_materials(rig.geometry).values())
-    _preview_buffers(rig,cell,cell,bool(sizes),_cache_bytes(rig,sizes),sheet_bytes,_memory_budget(rig))
-    surfaces=_load_surfaces(rig,sizes=sizes)
+    surfaces=_prepare_surfaces(rig,cell,cell,retained_frame_bytes=sheet_bytes)
     sheet=Image.new('RGB',size,(13,21,32))
     draw=ImageDraw.Draw(sheet)
     try:
@@ -617,8 +636,7 @@ def render_frame_sequence(rig,destination,*,clip,fps=12,width=256,height=256,cam
     for i in range(count):
         require(clock.monotonic()<deadline,'RIG_RENDER_TIMEOUT','Frame processing exceeded its deadline.',preserved=str(destination))
         pose=evaluate_animation(rig,clip,i/fps)['pose']
-        for value in evaluate_deformation(rig,pose).values():
-            lower=np.minimum(lower,value['positions'].min(axis=0));upper=np.maximum(upper,value['positions'].max(axis=0))
+        lower,upper=_frame_bounds(rig,pose,lower,upper)
     bounds=[lower.tolist(),upper.tolist()]
     for i in range(count):
         require(clock.monotonic()<deadline,'RIG_RENDER_TIMEOUT','Frame processing exceeded its deadline.',preserved=str(destination))
