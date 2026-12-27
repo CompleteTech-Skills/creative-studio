@@ -81,7 +81,13 @@ Colors are hexadecimal, `rgb()`, `hsl()` or names.
 Strokes wider than a small closed shape can fill its center. Editors that leave a hole in the
 stroke may show a different result.
 
-Gradients, patterns, masks, clip paths, filters, blend modes, dashes, markers, text, images, `use`,
+Local `clip-path="url(#id)"` references on shapes and groups draw clip paths in user space.
+Clip silhouettes are combined, and nested clips intersect at the same sampling resolution as fills.
+Transforms and `clip-rule` apply. Empty clips hide their contents. Missing, cyclic and non-clip
+references, object-bounding-box units, text, `use` and CSS shapes in clips are reported as
+unsupported. Root clips are also unsupported.
+
+Gradients, patterns, masks, filters, blend modes, dashes, markers, text, images, `use`,
 `switch`, nested `svg`, `paint-order`, `vector-effect`, conditional attributes and a transform on the
 root are not drawn. `inspect` lists each one under `unsupported`, and `render` stops when a requested
 layer uses one. `--allow-unsupported` draws the rest without it and lists it under `omitted`, so the
@@ -100,4 +106,4 @@ head = rasterize(document, 'head', width=1024)
 ```
 
 `document.layers` holds the parsed groups and shapes: transforms, paints, and paths as absolute lines
-and cubic Beziers. `flatten()` turns one path into points for a given scale.
+and cubic Beziers. Shapes and groups expose an optional `clip` record. `flatten()` turns one path into points for a given scale.
