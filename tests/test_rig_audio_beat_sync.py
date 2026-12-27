@@ -1,0 +1,71 @@
+import tempfile
+import unittest
+import wave
+from pathlib import Path
+
+import numpy as np
+
+from scripts.audio_beat_sync import estimate_beats, MAX_DURATION_SECONDS
+
+
+class BeatSyncTests(unittest.TestCase):
+    def write_wav(self, samples, rate):
+        tmp = tempfile.NamedTemporaryFile(suffix='.wav', delete=False)
+        tmp.close()
+        self.addCleanup(Path(tmp.name).unlink)
+        with wave.open(tmp.name, 'wb') as wav:
+            wav.setnchannels(1 if samples.ndim == 1 else samples.shape[1])
+            wav.setsampwidth(2)
+            wav.setframerate(rate)
+            wav.writeframes(np.asarray(samples, dtype='<i2').tobytes())
+        return tmp.name
+
+    def test_click_tracks(self):
+        for bpm, rate, stereo in [(120, 22050, False), (96, 44100, True)]:
+            with self.subTest(bpm=bpm, rate=rate):
+                times = np.arange(0.137, 10, 60 / bpm)
+                samples = np.zeros(rate * 11, dtype=np.int16)
+                for time in times:
+                    start = round(time * rate)
+                    samples[start:start + 8] = 20000
+                if stereo:
+                    samples = np.column_stack((samples // 100, -samples))
+                result = estimate_beats(self.write_wav(samples, rate))
+                self.assertEqual(result['status'], 'ok')
+                self.assertAlmostEqual(result['bpm'], bpm, delta=1)
+                self.assertEqual(len(result['beat_times_s']), len(times))
+                np.testing.assert_allclose(result['beat_times_s'], times, atol=0.015)
+
+    def test_silence_is_explicit(self):
+        result = estimate_beats(self.write_wav(np.zeros(16000, dtype=np.int16), 16000))
+        self.assertEqual(result['status'], 'insufficient_signal')
+        self.assertIsNone(result['bpm'])
+        self.assertEqual(result['beat_times_s'], [])
+
+    def test_other_pcm_widths_and_short_signal(self):
+        for width in (1, 3, 4):
+            with self.subTest(width=width):
+                tmp = tempfile.NamedTemporaryFile(suffix='.wav', delete=False)
+                tmp.close()
+                self.addCleanup(Path(tmp.name).unlink)
+                with wave.open(tmp.name, 'wb') as wav:
+                    wav.setnchannels(1)
+                    wav.setsampwidth(width)
+                    wav.setframerate(8000)
+                    wav.writeframes((b'\x80' if width == 1 else b'\x00' * width) * 8000)
+                self.assertEqual(estimate_beats(tmp.name)['status'], 'insufficient_signal')
+        self.assertEqual(estimate_beats(self.write_wav(np.zeros(10), 8000))['status'],
+                         'insufficient_signal')
+
+    def test_rejects_unsupported_channels(self):
+        with self.assertRaises(ValueError):
+            estimate_beats(self.write_wav(np.zeros((8000, 3)), 8000))
+
+    def test_duration_is_bounded(self):
+        samples = np.zeros((MAX_DURATION_SECONDS + 1) * 8000, dtype=np.int16)
+        with self.assertRaises(ValueError):
+            estimate_beats(self.write_wav(samples, 8000))
+
+
+if __name__ == '__main__':
+    unittest.main()
