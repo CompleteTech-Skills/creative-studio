@@ -50,6 +50,7 @@ class BlenderDeadlineTests(unittest.TestCase):
         self.clock = self.enterContext(patch.object(asset_import_blender, 'time'))
         self.clock.monotonic.return_value = 9.95
         self.system = self.enterContext(patch.object(asset_import_blender, 'os'))
+        self.signal = self.enterContext(patch.object(asset_import_blender, 'signal'))
         self.system.wait4.return_value = (0, 0, None)
         self.launch = self.enterContext(patch.object(asset_import_blender.subprocess, 'Popen'))
 
@@ -81,7 +82,7 @@ class BlenderDeadlineTests(unittest.TestCase):
 
         self.assert_timeout(check)
         self.assertEqual(checks, [9.95])
-        self.system.killpg.assert_called_once()
+        self.system.killpg.assert_called_once_with(self.launch.return_value.pid, self.signal.SIGKILL)
         self.launch.return_value.wait.assert_called_once_with()
 
     def test_slow_live_check_times_out_without_sleeping(self):
@@ -92,7 +93,7 @@ class BlenderDeadlineTests(unittest.TestCase):
 
         self.assert_timeout(check)
         self.clock.sleep.assert_not_called()
-        self.system.killpg.assert_called_once()
+        self.system.killpg.assert_called_once_with(self.launch.return_value.pid, self.signal.SIGKILL)
         self.launch.return_value.wait.assert_called_once_with()
 
 
