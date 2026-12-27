@@ -51,7 +51,7 @@ SCRIPT_ELEMENTS = frozenset(('script', 'foreignobject', 'handler', 'listener'))
 INHERITED = {'color': 'black', 'fill': 'black', 'fill-opacity': '1', 'fill-rule': 'nonzero', 'stroke': 'none',
              'stroke-opacity': '1', 'stroke-width': '1', 'stroke-linecap': 'butt', 'stroke-linejoin': 'miter',
              'stroke-miterlimit': '4', 'stroke-dasharray': 'none', 'paint-order': 'normal', 'visibility': 'visible',
-             'marker-start': 'none', 'marker-mid': 'none', 'marker-end': 'none'}
+             'marker-start': 'none', 'marker-mid': 'none', 'marker-end': 'none', 'clip-rule': 'nonzero'}
 OWN = {'opacity': '1', 'display': 'inline', 'clip-path': 'none', 'mask': 'none', 'filter': 'none',
        'mix-blend-mode': 'normal', 'vector-effect': 'none', 'transform-origin': '0 0', 'transform-box': 'view-box'}
 # Resolve aliases into the same cascade as their unprefixed properties.
@@ -118,6 +118,7 @@ class Shape:
     fill: Paint | None
     fill_rule: str
     stroke: Stroke | None
+    clip: Clip | None = None
 
 
 @dataclass(frozen=True)
@@ -128,6 +129,13 @@ class Group:
     transform_origin: tuple | None
     opacity: float
     children: tuple
+    clip: Clip | None = None
+
+
+@dataclass(frozen=True)
+class Clip:
+    """A clip silhouette in the clipped element’s user space."""
+    node: Group
 
 
 @dataclass(frozen=True)
@@ -884,6 +892,10 @@ def _escaped_size(value):
     return 2 + sum(len(json.dumps(value[i:i + 4096])) - 2 for i in range(0, len(value), 4096))
 
 
+class _InvalidClip(Exception):
+    pass
+
+
 class _Builder:
     def __init__(self, root):
         # Share one declaration budget across all sheets and applied inline styles.
@@ -893,11 +905,15 @@ class _Builder:
         self.report_bytes = 1024  # Header, canvas, hashes and outer JSON structure.
         self.layer_bytes = _escaped_size(None)
         self.servers = {}
+        self.ids, self.clips, self.active_clips = {}, {}, set()
+        self.clip_depth = 0
         self.dash_patterns = {}
         pending = [root]
         while pending:
             element = pending.pop()
             pending.extend(element.children)
+            if element.namespace == SVG_NS and 'id' in element.attributes:
+                self.ids.setdefault(element.attributes['id'], element)
             if element.namespace == SVG_NS and element.tag == 'pattern' and 'id' in element.attributes:
                 self.servers['#' + element.attributes['id']] = 'pattern'
 
@@ -942,6 +958,8 @@ class _Builder:
         view_box = tuple(float(value) for value in view_box_exact) if view_box_exact else (0.0, 0.0, width, height)
         self.size = view_box[2:]
         self.effects(root, own)
+        if own['clip-path'].lower() != 'none':
+            self.omit('clip-path', root)
         if attributes.get('transform', '').strip(_ASCII_SPACE) not in ('', 'none'):
             self.omit('root-transform', root)
         layers = self.layers(root, inherited, own['display'] != 'none')
@@ -987,12 +1005,81 @@ class _Builder:
         return tuple(layers)
 
     def effects(self, element, own):
-        for name, feature in (('clip-path', 'clip-path'), ('mask', 'mask'), ('filter', 'filter'),
+        for name, feature in (('mask', 'mask'), ('filter', 'filter'),
                               ('mix-blend-mode', 'blend-mode')):
             if own[name].lower() != OWN[name]:
                 self.omit(feature, element)
         if any(name in element.attributes for name in ('requiredFeatures', 'requiredExtensions', 'systemLanguage')):
             self.omit('conditional', element)
+
+    def clip_reference(self, value):
+        if value.lower() == 'none':
+            return None
+        match = re.fullmatch(r"url\(\s*['\"]?#([^()'\"\s]+)['\"]?\s*\)", value, re.I)
+        if not match:
+            raise _InvalidClip('unsupported clip')
+        try:
+            name = unquote(match[1], encoding='utf-8', errors='strict')
+        except UnicodeDecodeError:
+            raise _InvalidClip('unsupported clip')
+        if name in self.active_clips or len(self.active_clips) >= LIMITS['depth']:
+            raise _InvalidClip('cyclic clip')
+        if name in self.clips:
+            result = self.clips[name]
+            if result is None:
+                raise _InvalidClip('unsupported clip')
+            return result
+        element = self.ids.get(name)
+        if element is None or element.tag != 'clipPath' or element.attributes.get('clipPathUnits', 'userSpaceOnUse') != 'userSpaceOnUse':
+            self.clips[name] = None
+            raise _InvalidClip('unsupported clip')
+        self.active_clips.add(name)
+        try:
+            result = Clip(self.clip_node(element, INHERITED, root=True))
+            self.clips[name] = result
+            return result
+        except _InvalidClip:
+            self.clips[name] = None
+            raise
+        finally:
+            self.active_clips.remove(name)
+
+    def clip_node(self, element, parent, root=False):
+        self.clip_depth += 1
+        try:
+            if self.clip_depth > LIMITS['depth']:
+                _fail('SVG_LIMIT', 'Clip nesting exceeds the depth limit.', element.line)
+            return self._clip_node(element, parent, root)
+        finally:
+            self.clip_depth -= 1
+
+    def _clip_node(self, element, parent, root=False):
+        if element.namespace != SVG_NS or not (root or element.tag in GROUPS or element.tag in SHAPES):
+            raise _InvalidClip('unsupported clip child')
+        inherited, own = _style(element, parent, self.rules, self.entries)
+        matrix, origin = self.matrix(element, own)
+        nested = self.clip_reference(own['clip-path'])
+        if own['display'] == 'none':
+            return Group(None, None, matrix, origin, 1, (), nested)
+        if root or element.tag in GROUPS:
+            children = tuple(self.clip_node(child, inherited) for child in element.children)
+            return Group(element.attributes.get('id'), None, matrix, origin, 1, children, nested)
+        if inherited['visibility'] != 'visible':
+            return Group(None, None, matrix, origin, 1, (), nested)
+        subpaths = _basic_shape(element, self.size, LIMITS['segments'] - self.segments)
+        self.segments += sum(len(path.segments) + 1 for path in subpaths)
+        rule = inherited['clip-rule'].lower()
+        if rule not in ('nonzero', 'evenodd'):
+            raise _InvalidClip('unsupported clip rule')
+        return Shape(element.attributes.get('id'), element.tag, matrix, origin, 1, subpaths,
+                     Paint((0, 0, 0), 1), rule, None, nested)
+
+    def element_clip(self, element, own):
+        try:
+            return self.clip_reference(own['clip-path'])
+        except _InvalidClip:
+            self.omit('clip-path', element)
+            return None
 
     def matrix(self, element, own):
         """Return the element's transform and its explicit transform-origin in the parent's space."""
@@ -1028,10 +1115,11 @@ class _Builder:
             return None
         matrix, origin = self.matrix(element, own)
         opacity = _fraction(own['opacity'], line)
+        clip = self.element_clip(element, own)
         if element.tag in GROUPS:
             self.effects(element, own)
             children = (self.node(child, inherited) for child in element.children)
-            return Group(name, element.label, matrix, origin, opacity, tuple(child for child in children if child))
+            return Group(name, element.label, matrix, origin, opacity, tuple(child for child in children if child), clip)
         if inherited['visibility'] != 'visible':
             return None
         self.effects(element, own)
@@ -1048,7 +1136,7 @@ class _Builder:
                 self.omit('paint-order', element)
         if any(inherited[key].lower() != 'none' for key in ('marker-start', 'marker-mid', 'marker-end')):
             self.omit('marker', element)
-        return Shape(name, element.tag, matrix, origin, opacity, subpaths, fill, rule, stroke)
+        return Shape(name, element.tag, matrix, origin, opacity, subpaths, fill, rule, stroke, clip)
 
     def paint(self, kind, element, style):
         value = style[kind].strip(_ASCII_SPACE)
@@ -1290,6 +1378,7 @@ class _Canvas:
         self.width, self.height = width, height
         self.spent = dict(curve_points=0, edges=0, rows=0, crossings=0, painted_pixels=0)
         self.buffers = 0
+        self.clip_nodes = 0
 
     def spend(self, name, amount):
         self.spent[name] += amount
@@ -1329,7 +1418,7 @@ class _Canvas:
         result.sort()
         return result
 
-    def paint(self, image, edges, rule, color, opacity):
+    def paint(self, image, edges, rule, color, opacity, clips=()):
         """Composite the area inside `edges` in one flat color."""
         if not edges or opacity <= 0:
             return
@@ -1368,8 +1457,16 @@ class _Canvas:
                         crossings += [key + (sample << shift) + (int(min(right, max(0, x + sample * slope)) + .5) << 1)
                                       for sample in range(start, end)]
                 crossings.sort()
+                spans = []
                 for left, end in _spans(crossings, rule):
-                    left, end = left >> 1 & low_bits, end >> 1 & low_bits
+                    sample = left >> shift
+                    intervals = [(left >> 1 & low_bits, end >> 1 & low_bits)]
+                    for clip in clips:
+                        intervals = self.intersect(intervals, self.clip_spans(clip, begin + sample, right))
+                        if not intervals:
+                            break
+                    spans.extend(intervals)
+                for left, end in spans:
                     pixel, part = left >> 8, left & 255
                     changes[pixel] += 256 - part
                     changes[pixel + 1] += part
@@ -1409,9 +1506,64 @@ class _Canvas:
     def fade(self, image, opacity):
         image.putalpha(image.getchannel('A').point([int(value * opacity + .5) for value in range(256)]))
 
-    def draw(self, image, node, matrix, opacity=1.0):
+    @staticmethod
+    def intersect(a, b):
+        result = []
+        i = j = 0
+        while i < len(a) and j < len(b):
+            left, right = max(a[i][0], b[j][0]), min(a[i][1], b[j][1])
+            if left < right:
+                result.append((left, right))
+            if a[i][1] < b[j][1]:
+                i += 1
+            else:
+                j += 1
+        return result
+
+    def compile_clip(self, node, matrix, depth=0):
+        self.clip_nodes += 1
+        if depth >= LIMITS['depth'] or self.clip_nodes > LIMITS['elements']:
+            _fail('SVG_LIMIT', 'Clip expansion exceeds the work limit.')
+        self.spend('rows', 1)
+        matrix = _multiply(matrix, node.matrix)
+        if not all(math.isfinite(value) and abs(value) <= 1e12 for value in matrix):
+            _fail('SVG_TRANSFORM', 'The combined transforms are too large.')
+        nested = self.compile_clip(node.clip.node, matrix, depth + 1) if node.clip else None
+        if isinstance(node, Group):
+            children = [self.compile_clip(child, matrix, depth + 1) for child in node.children]
+            return (None, children, nested, None)
+        contours = (flatten(path, matrix, _canvas=self)[0] for path in node.subpaths)
+        return (self.edges(contours, matrix), (), nested, node.fill_rule)
+
+    def clip_spans(self, clip, sample, right):
+        self.spend('crossings', 1)
+        edges, children, nested, rule = clip
+        if edges is None:
+            spans = []
+            for child in children:
+                spans.extend(self.clip_spans(child, sample, right))
+            spans.sort()
+            merged = []
+            for left, end in spans:
+                if merged and left <= merged[-1][1]:
+                    merged[-1] = (merged[-1][0], max(end, merged[-1][1]))
+                else:
+                    merged.append((left, end))
+            spans = merged
+        else:
+            self.spend('crossings', len(edges))
+            crossings = sorted((int(min(right, max(0, x + (sample - first) * slope)) + .5) << 1) + winding
+                               for first, last, x, slope, winding in edges if first <= sample < last)
+            spans = [(a >> 1, b >> 1) for a, b in _spans(crossings, rule)]
+        if nested is not None:
+            spans = self.intersect(spans, self.clip_spans(nested, sample, right))
+        return spans
+
+    def draw(self, image, node, matrix, opacity=1.0, clips=()):
         matrix = _multiply(matrix, node.matrix)
         opacity *= node.opacity
+        if node.clip is not None:
+            clips = (*clips, self.compile_clip(node.clip.node, matrix))
         if not all(math.isfinite(value) and abs(value) <= 1e12 for value in matrix):
             _fail('SVG_TRANSFORM', 'The combined transforms are too large.')
         if opacity <= 0:
@@ -1421,25 +1573,25 @@ class _Canvas:
         if opacity < 1 and len(parts) > 1:
             # Overlapping parts fade together, not one by one.
             target = self.new()
-            self.parts(target, node, matrix, 1.0)
+            self.parts(target, node, matrix, 1.0, clips)
             self.fade(target, opacity)
             image.alpha_composite(target)
             self.buffers -= self.width * self.height
         else:
-            self.parts(image, node, matrix, opacity)
+            self.parts(image, node, matrix, opacity, clips)
 
-    def parts(self, image, node, matrix, opacity):
+    def parts(self, image, node, matrix, opacity, clips):
         if isinstance(node, Group):
             for child in node.children:
-                self.draw(image, child, matrix, opacity)
+                self.draw(image, child, matrix, opacity, clips)
             return
         if node.fill:
             contours = (flatten(subpath, matrix, _canvas=self)[0] for subpath in node.subpaths)
-            self.paint(image, self.edges(contours, matrix), node.fill_rule, node.fill.color, node.fill.opacity * opacity)
+            self.paint(image, self.edges(contours, matrix), node.fill_rule, node.fill.color, node.fill.opacity * opacity, clips)
         if node.stroke:
             pieces = (piece for subpath in node.subpaths for piece in _stroke_pieces(self, subpath, node.stroke, matrix))
             self.paint(image, self.edges(pieces, matrix, True), 'nonzero', node.stroke.color,
-                       node.stroke.opacity * opacity)
+                       node.stroke.opacity * opacity, clips)
 
 
 def _positive(value, label):
