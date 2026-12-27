@@ -342,7 +342,12 @@ def mastering_settings(target_lufs=None, ceiling_dbfs=None):
 
 
 def processor_sha256():
+    """Read the currently installed processor for review and restore checks."""
     return sha256(__file__)
+
+
+# Receipts identify the code loaded here even if the file changes during a render.
+_LOADED_PROCESSOR_SHA256 = processor_sha256()
 
 
 def master(signal, path, settings):
@@ -459,7 +464,7 @@ def master(signal, path, settings):
                        f'the {MAX_GAIN_DB:g} dB gain limit. Choose a lower target.')
     _need(abs(error) <= TOLERANCE_LU, 'AUDIO_TARGET_UNREACHABLE',
           message, expected=target, observed=_rounded(loudness))
-    return {'version': VERSION, 'processor_sha256': processor_sha256(),
+    return {'version': VERSION, 'processor_sha256': _LOADED_PROCESSOR_SHA256,
             **settings, 'normalized': target is not None, 'gain_db': gain_db,
             'max_reduction_db': _rounded(-_decibels(min_edge / UNITY)), 'passes': passes,
             'before': _public(before), 'after': _public(after)}

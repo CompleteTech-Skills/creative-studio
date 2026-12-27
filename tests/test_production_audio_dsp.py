@@ -839,6 +839,37 @@ class ProductionMasteringTests(unittest.TestCase):
     def manifest(self, folder):
         return json.loads((folder / 'render-manifest.json').read_text('utf-8'))
 
+    def test_processor_change_during_mastering_keeps_the_loaded_digest(self):
+        from production_workflow import _cached_render_freshness, _render_artifacts
+
+        bundle = load_project(self.project / 'project.json')
+        output = self.project / 'mastered'
+        shot = 'mastered/render-manifest.json'
+        target = {'scene_id': 'scene-one', 'shot_id': 'first'}
+        processor = self.home / 'production_audio_dsp.py'
+        source = Path(dsp.__file__).read_bytes()
+        processor.write_bytes(source)
+        original = file_hash(processor)
+        write = dsp._write
+
+        def update_processor(*args):
+            processor.write_bytes(source + b'\n# Updated during mastering\n')
+            write(*args)
+
+        with patch.object(dsp, '__file__', str(processor)):
+            with patch.object(dsp, '_write', update_processor):
+                render_shot(bundle, 'first', output, mastering={'ceiling_dbfs': -1})
+            self.assertNotEqual(original, file_hash(processor))
+            self.assertEqual(original, self.manifest(output)['audio']['mastering']['processor_sha256'])
+            with self.assertRaisesRegex(ValueError, 'mastering processor'):
+                _render_artifacts(self.project, shot, target, bundle=bundle)
+            stale = _cached_render_freshness(self.project, bundle)['affected_renders']
+            self.assertEqual([shot], [item['path'] for item in stale])
+
+            # A second call in this process still runs the original code.
+            result = dsp.master_wav(self.project / 'cue.wav', self.home / 'out.wav', ceiling_dbfs=-1)
+            self.assertEqual(original, result['mastering']['processor_sha256'])
+
     def test_processor_change_stales_only_mastered_reviews_and_cached_renders(self):
         from production_workflow import _cached_render_freshness, _render_artifacts
 
