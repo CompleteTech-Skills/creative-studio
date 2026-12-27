@@ -49,21 +49,74 @@ class JpegWork:
                 observed=image_segments if image_segments > JPEG_IMAGE_SEGMENTS else self.segments)
 
 
-def _native_jpeg_dimensions(payload: bytes, image_segments: int, jpeg_work: JpegWork) -> tuple[int, int]:
-    """Read JPEG header dimensions in C without pixel decoding after Python marker caps."""
+_JPEG_FRAMES = {0xc0, 0xc1, 0xc2, 0xc3, 0xc5, 0xc6, 0xc7, 0xc9, 0xca, 0xcb, 0xcd, 0xce, 0xcf}
+# Consume dense runs of TEM and empty APP/COM markers without building
+# jump tables or keeping regex backtracking state for each marker.
+_JPEG_EMPTY_RUN = re.compile(b'(?:\xff++(?:\x01|[\xe0-\xef\xfe]\x00\x02))++')
+_JPEG_STOP = bytes(marker in _JPEG_FRAMES or marker in (0, 0xd8, 0xd9, 0xda)
+                   for marker in range(256))
+
+
+def _native_frame_offset(payload: bytes, cursor: int) -> int:
+    """Follow segment lengths in bounded blocks when simplejpeg is absent.
+
+    Each byte points to its successor if it starts a marker, or to itself
+    at a frame, error or block exit. Doubling the jumps in parallel finds
+    the end of the chain from byte zero without a Python loop per marker.
+    Only that chain matters, so marker-like bytes inside metadata are inert.
+    """
+    stop = np.frombuffer(_JPEG_STOP, dtype=np.uint8)
+    while cursor + 4 <= len(payload):
+        empty = _JPEG_EMPTY_RUN.match(payload, cursor)
+        if empty:
+            cursor = empty.end()
+            continue
+        # Three lookahead bytes cover the marker code and length. Keep
+        # scratch arrays within the I/O reserve even for very large images.
+        size = min(32768, len(payload) - cursor - 3)
+        data = np.frombuffer(payload, dtype=np.uint8, count=size + 3, offset=cursor)
+        codes = data[1:size + 1]
+        lengths = (data[2:size + 2].astype(np.int32) << 8) | data[3:]
+        steps = np.where(lengths >= 2, lengths + 2, 0)
+        steps[codes == 0xff] = 1  # fill
+        steps[codes == 1] = 2     # TEM
+        steps[(data[:size] != 0xff) | (stop[codes] != 0)] = 0
+
+        offsets = np.arange(size, dtype=np.int32)
+        links = offsets + steps
+        exits = links >= size
+        links[exits] = offsets[exits]
+        for _ in range((size - 1).bit_length()):
+            if links[links[0]] == links[0]:
+                break
+            links = links[links]
+        end = int(links[0])
+        cursor += end
+        if steps[end] == 0:
+            require(payload[cursor] == 0xff and payload[cursor + 1] in _JPEG_FRAMES,
+                    'RIG_TEXTURE_FORMAT', 'Invalid JPEG header marker.')
+            return cursor
+        cursor += int(steps[end])
+    raise RigError('RIG_TEXTURE_FORMAT', 'Missing JPEG frame dimensions.')
+
+
+def _jpeg_frame_dimensions(payload: bytes, cursor: int) -> tuple[int, int]:
+    length = struct.unpack_from('>H', payload, cursor)[0]
+    require(length >= 8 and cursor + length <= len(payload), 'RIG_TEXTURE_FORMAT', 'Incomplete JPEG frame header.')
+    precision, height, width, components = struct.unpack_from('>BHHB', payload, cursor + 2)
+    require(precision in (8, 12, 16) and width > 0 and height > 0 and components in (1, 3, 4)
+            and length == 8 + 3 * components, 'RIG_TEXTURE_FORMAT', 'Unsupported JPEG frame dimensions.')
+    return width, height
+
+
+def _native_jpeg_dimensions(payload: bytes, cursor: int, jpeg_work: JpegWork) -> tuple[int, int]:
+    """Read only JPEG framing after the Python marker caps."""
+    jpeg_work.native_fallbacks += 1
     try:
         import simplejpeg
-    except ImportError as exc:
-        over_image = image_segments >= JPEG_IMAGE_SEGMENTS
-        raise RigError(
-            'RIG_LIMIT_JPEG_SEGMENTS',
-            'JPEG header segment limit exceeded and native compatibility header reader is unavailable.',
-            asset='jpeg_header_segments',
-            expected=JPEG_IMAGE_SEGMENTS if over_image else JPEG_LOAD_SEGMENTS,
-            observed=image_segments + 1 if over_image else jpeg_work.segments + 1,
-            correction='Install the optional requirements-rig.txt dependencies.',
-        ) from exc
-    jpeg_work.native_fallbacks += 1
+    except ImportError:
+        frame = _native_frame_offset(payload, cursor)
+        return _jpeg_frame_dimensions(payload, frame + 2)
     try:
         height, width, _, _ = simplejpeg.decode_jpeg_header(payload, strict=True)
     except (ValueError, RuntimeError, MemoryError, OverflowError, KeyError) as exc:
@@ -231,10 +284,9 @@ def image_dimensions(payload: bytes, jpeg_work: JpegWork | None = None) -> tuple
     jpeg_work = jpeg_work if jpeg_work is not None else JpegWork()
     segments = 0
     dimensions = None
-    frame_markers = {0xc0, 0xc1, 0xc2, 0xc3, 0xc5, 0xc6, 0xc7, 0xc9, 0xca, 0xcb, 0xcd, 0xce, 0xcf}
     while cursor < len(payload):
         if jpeg_work.native_compatibility and jpeg_work.exceeded(segments):
-            return _native_jpeg_dimensions(payload, segments, jpeg_work)
+            return _native_jpeg_dimensions(payload, cursor, jpeg_work)
         require(payload[cursor] == 0xff, 'RIG_TEXTURE_FORMAT', 'Invalid JPEG header marker.')
         cursor = _JPEG_FILL.match(payload, cursor).end()
         require(cursor < len(payload), 'RIG_TEXTURE_FORMAT', 'Incomplete JPEG marker.')
@@ -250,12 +302,9 @@ def image_dimensions(payload: bytes, jpeg_work: JpegWork | None = None) -> tuple
         require(cursor + 2 <= len(payload), 'RIG_TEXTURE_FORMAT', 'Incomplete JPEG segment length.')
         length = struct.unpack_from('>H', payload, cursor)[0]
         require(length >= 2 and cursor + length <= len(payload), 'RIG_TEXTURE_FORMAT', 'Invalid JPEG segment range.')
-        if marker in frame_markers:
+        if marker in _JPEG_FRAMES:
             require(dimensions is None, "RIG_TEXTURE_FORMAT", "Multiple JPEG frames before first scan.")
-            require(length >= 8, 'RIG_TEXTURE_FORMAT', 'Incomplete JPEG frame header.')
-            precision, height, width, components = struct.unpack_from('>BHHB', payload, cursor + 2)
-            require(precision in (8, 12, 16) and width > 0 and height > 0 and components in (1, 3, 4)
-                    and length == 8 + 3 * components, 'RIG_TEXTURE_FORMAT', 'Unsupported JPEG frame dimensions.')
+            width, height = _jpeg_frame_dimensions(payload, cursor)
             if jpeg_work.native_compatibility:
                 return width, height
             # Strict admission also budgets tables and comments after the frame.
@@ -305,7 +354,7 @@ class _HeaderReader:
 
 
 def scan_bundle(path: Path, limits: dict, budget: LoadBudget, expected_hash=None):
-    """Inspect all headers and image dimensions without allocating NumPy arrays."""
+    """Inspect all headers and image dimensions without materializing bundle arrays."""
     size = budget.file(path)
     budget.add(size, path.name + ': immutable encoded bundle snapshot')
     with open_payload(path.parent, path.name) as (stream, _):
@@ -364,7 +413,7 @@ def scan_bundle(path: Path, limits: dict, budget: LoadBudget, expected_hash=None
                     budget.array_bytes += array_bytes
             # Each distinct NPY member is scanned once. The Python marker walk
             # stays bounded at JPEG_IMAGE_SEGMENTS / JPEG_LOAD_SEGMENTS and hands
-            # marker-heavy saved rigs off to the header-only C framing reader.
+            # marker-heavy saved rigs off to a header-only bulk probe.
             dimensions = {}
             for image in metadata.get('images', []):
                 require(isinstance(image, dict) and image.get('data') in headers, 'RIG_BINARY',

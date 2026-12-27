@@ -339,6 +339,30 @@ class NativeLoadLimitTests(unittest.TestCase):
         self.assertIs(reopened.geometry.images[0].data, reopened.geometry.images[1].data)
         self.assertEqual(reopened.geometry.images[0].data, stream.getvalue())
 
+    def test_saved_jpegs_reopen_without_simplejpeg_after_aggregate_limit(self):
+        rig = load_rig(self.root)
+        images = []
+        for index in range(JPEG_LOAD_SEGMENTS // JPEG_IMAGE_SEGMENTS + 1):
+            stream = io.BytesIO()
+            Image.new('RGB', (20 + index, 13), 'red').save(stream, format='JPEG')
+            data = stream.getvalue()
+            if index < JPEG_LOAD_SEGMENTS // JPEG_IMAGE_SEGMENTS:
+                work = JpegWork(native_compatibility=True)
+                image_dimensions(data, work)
+                comments = b'\xff\xfe\x00\x02' * (JPEG_IMAGE_SEGMENTS - work.segments)
+                data = data[:2] + comments + data[2:]
+            images.append(data)
+        rig.geometry.images = [TextureImage(str(i), 'image/jpeg', data)
+                               for i, data in enumerate(images)]
+        rig.manifest['geometry'] = save_geometry(self.root, rig.geometry, rig.manifest['limits'])
+        (self.root / 'rig.json').write_text(json.dumps(rig.manifest))
+        with patch.dict(sys.modules, {'simplejpeg': None}), \
+                patch('PIL.Image.open', side_effect=AssertionError('pixel decode invoked')):
+            reopened = load_rig(self.root)
+        self.assertEqual([image.data for image in reopened.geometry.images], images)
+        self.assertEqual(reopened.resource_usage['texture_rgba_bytes'],
+                         sum((20 + i) * 13 * 4 for i in range(len(images))))
+
     def test_saved_marker_heavy_jpegs_reopen(self):
         rig = load_rig(self.root)
         stream = io.BytesIO()

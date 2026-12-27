@@ -63,9 +63,9 @@ reject unusually marker-heavy valid JPEGs. Native bundle preflight and loading
 preserve compatibility with saved rigs while bounding the Python marker walk to
 the same 4,096 markers per image and 16,384 per pass: each distinct image member
 is scanned once per bundle pass, and when either marker threshold is reached,
-probing hands off to `simplejpeg`'s strict header-only framing reader
-(`decode_jpeg_header`) without decoding raster pixels (or rejects with
-`RIG_LIMIT_JPEG_SEGMENTS` if `simplejpeg` is unavailable). Each image reference
+probing uses the strict header reader in `simplejpeg` when available.
+Without it, NumPy follows marker lengths in blocks of up to 32 KiB, starting
+at the first uncounted marker. Neither path decodes pixels. Each image reference
 still incurs its decoded texture charge, and existing expanded archive and
 memory limits continue to apply. All probes skip large metadata segments by
 length and skip fill runs efficiently.
