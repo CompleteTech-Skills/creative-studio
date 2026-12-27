@@ -1,0 +1,104 @@
+"""Handcrafted Standard MIDI File reader fixtures."""
+import os
+from pathlib import Path
+import struct
+import sys
+import tempfile
+import unittest
+from unittest import mock
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
+import midi_smf
+from midi_contracts import validate_contract
+
+
+def smf(*tracks, fmt=1, division=480):
+    return (b'MThd' + struct.pack('>IHHH', 6, fmt, len(tracks), division) +
+            b''.join(b'MTrk' + struct.pack('>I', len(track)) + track for track in tracks))
+
+
+END = b'\x00\xff\x2f\x00'
+
+
+class ReaderTests(unittest.TestCase):
+    def read(self, data):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / 'song.mid'
+            path.write_bytes(data)
+            return midi_smf.read_smf(path)
+
+    def test_channels_running_tempo_and_silence(self):
+        conductor = (b'\x00\xff\x51\x03\x07\xa1\x20' +
+                     b'\x83\x60\xff\x51\x03\x0f\x42\x40' + END)
+        notes = (b'\x00\xc0\x05\x00\xb1\x07\x64\x00\x90\x3c\x64'
+                 b'\x00\x91\x3c\x50\x81\x70\x3c\x00'
+                 b'\x00\x80\x3c\x40\x83\x60\xff\x2f\x00')
+        seq, report = self.read(smf(conductor, notes))
+        validate_contract(seq)
+        self.assertEqual(seq['length_ticks'], 720)
+        self.assertEqual(seq['tempo_events'], [dict(tick=0, bpm=120), dict(tick=480, bpm=60)])
+        self.assertEqual([(n['channel'], n['duration_ticks']) for n in seq['tracks'][0]['notes']], [(0, 240), (1, 240)])
+        self.assertEqual(seq['tracks'][0]['programs'][0]['program'], 5)
+        self.assertEqual(seq['tracks'][0]['controls'][0]['channel'], 1)
+
+    def test_dangling_and_defaults(self):
+        seq, report = self.read(smf(b'\x00\x90\x3c\x64\x60\xff\x2f\x00', fmt=0, division=24))
+        validate_contract(seq)
+        self.assertEqual(seq['ppqn'], 48)
+        self.assertEqual(seq['tracks'][0]['notes'][0]['duration_ticks'], 192)
+        self.assertEqual(seq['time_signatures'][0]['numerator'], 4)
+        self.assertTrue(report)
+
+    def test_invalid_and_path_free(self):
+        fixtures = [smf(END, fmt=2), smf(END, fmt=0, division=961),
+                    smf(b'\x81\x80\x80\x80\x00' + END, fmt=0),
+                    smf(b'\x00\x90\x3c', fmt=0), smf(END, fmt=0)[:-1],
+                    smf(b'\x00\x90\x3c\x64' + END, fmt=0)]
+        for data in fixtures[:-1]:
+            with self.subTest(data=data), self.assertRaises(ValueError) as caught:
+                self.read(data)
+            self.assertNotIn('song.mid', str(caught.exception))
+        with mock.patch.object(midi_smf, 'MAX_EVENTS', 2), self.assertRaises(ValueError):
+            self.read(smf(b'\x00\xc0\x01' * 3 + END, fmt=0))
+
+    def test_symlink(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / 'song.mid'
+            path.write_bytes(smf(END, fmt=0))
+            link = Path(folder) / 'link.mid'
+            try:
+                os.symlink(path, link)
+            except (OSError, NotImplementedError):
+                self.skipTest('symlinks unavailable')
+            with self.assertRaises(ValueError) as caught:
+                midi_smf.read_smf(link)
+            self.assertNotIn(str(path), str(caught.exception))
+
+class EdgeTests(unittest.TestCase):
+    read = ReaderTests.read
+    def test_map_conflicts_and_simultaneous_hits(self):
+        one = b'\x00\xff\x51\x03\x07\xa1\x20\x01\xff\x2f\x00'
+        two = (b'\x00\xff\x51\x03\x0f\x42\x40\x00\x90\x3c\x40'
+               b'\x00\x80\x3c\x00\x00\x90\x3c\x50\x00\x80\x3c\x00' + END)
+        seq, notices = self.read(smf(one, two))
+        validate_contract(seq)
+        self.assertEqual(seq['tempo_events'][0]['bpm'], 60)
+        self.assertEqual(seq['tracks'][0]['notes'][0]['velocity'], 80)
+        self.assertEqual(len(seq['tracks'][0]['notes']), 1)
+        self.assertTrue(any(x['kind'] == 'duplicate-tempo_events' for x in notices))
+
+    def test_empty_track_and_file_limits(self):
+        with self.assertRaises(ValueError):
+            self.read(smf(END, fmt=0))
+        with mock.patch.object(midi_smf, 'MAX_BYTES', 10), self.assertRaises(ValueError):
+            self.read(smf(END, fmt=0))
+
+    def test_trailing_hit_extends_end(self):
+        seq, notices = self.read(smf(b'\x00\x90\x3c\x40\x00\x80\x3c\x00' + END, fmt=0))
+        validate_contract(seq)
+        self.assertEqual(seq['length_ticks'], 1)
+        self.assertTrue(any(x['kind'] == 'length-extended' for x in notices))
+
+
+if __name__ == '__main__':
+    unittest.main()

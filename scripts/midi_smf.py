@@ -1,0 +1,243 @@
+"""Dependency-free, bounded Standard MIDI File reader.
+
+read_smf(path) returns (sequence, notices). Notices describe conversions and omissions;
+no input path or text from the file is included in diagnostics.
+"""
+from copy import deepcopy
+import os
+from pathlib import Path
+import stat
+
+from midi_contracts import CONVENTIONS, LIMITS, MAX_EVENTS, SEQUENCE
+
+MAX_BYTES = 8 * 1024 * 1024
+
+
+def _fail(message):
+    raise ValueError(message)
+
+
+def _load(path):
+    try:
+        path = Path(os.path.abspath(path))
+        for part in (path, *path.parents):
+            if stat.S_ISLNK(os.lstat(part).st_mode):
+                _fail('Symlink inputs are not supported.')
+        flags = os.O_RDONLY | getattr(os, 'O_BINARY', 0) | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_NONBLOCK', 0)
+        fd = os.open(path, flags)
+        with os.fdopen(fd, 'rb') as stream:
+            info = os.fstat(stream.fileno())
+            if not stat.S_ISREG(info.st_mode) or info.st_size > MAX_BYTES:
+                _fail('Input must be a regular file of at most 8 MiB.')
+            data = stream.read(MAX_BYTES + 1)
+            if len(data) > MAX_BYTES:
+                _fail('Input exceeds the byte limit.')
+            return data
+    except (OSError, TypeError, RuntimeError, ValueError) as exc:
+        if isinstance(exc, ValueError) and str(exc) in ('Symlink inputs are not supported.',
+                'Input must be a regular file of at most 8 MiB.', 'Input exceeds the byte limit.'):
+            raise
+        raise ValueError('Cannot read MIDI input.') from None
+
+
+class _Reader:
+    def __init__(self, data):
+        self.data = data
+        self.pos = 0
+
+    def take(self, size):
+        if size < 0 or size > len(self.data) - self.pos:
+            _fail('Truncated MIDI record.')
+        result = self.data[self.pos:self.pos + size]
+        self.pos += size
+        return result
+
+    def byte(self):
+        return self.take(1)[0]
+
+    def vlq(self):
+        value = 0
+        for _ in range(4):
+            byte = self.byte()
+            value = (value << 7) | (byte & 127)
+            if byte < 128:
+                return value
+        _fail('Variable length quantity exceeds four bytes.')
+
+
+def read_smf(path):
+    """Read SMF type 0/1 into a sequence and a list of path-free notices."""
+    source = _Reader(_load(path))
+    if source.take(4) != b'MThd' or int.from_bytes(source.take(4), 'big') != 6:
+        _fail('Invalid MIDI header.')
+    fmt = int.from_bytes(source.take(2), 'big')
+    count = int.from_bytes(source.take(2), 'big')
+    division = int.from_bytes(source.take(2), 'big')
+    if fmt not in (0, 1) or not 1 <= count <= LIMITS['tracks'] or (fmt == 0 and count != 1):
+        _fail('Unsupported MIDI format or track count.')
+    if not 1 <= division <= 960:
+        _fail('Unsupported MIDI division.')
+    factor = (48 + division - 1) // division
+    ppqn = division * factor
+    notices, tracks = [], []
+    maps = {'tempo_events': [], 'time_signatures': [], 'keys': []}
+    total, length = 0, 0
+    for track_index in range(count):
+        if source.take(4) != b'MTrk':
+            _fail('Expected a track chunk.')
+        size = int.from_bytes(source.take(4), 'big')
+        reader = _Reader(source.take(size))
+        track = dict(id=f'track-{track_index + 1}', name=None, notes=[], controls=[], programs=[])
+        active = {}
+        same_tick_hits = {}
+        tick, running, ended = 0, None, False
+
+        def notice(kind):
+            notices.append(dict(kind=kind, track=track_index, tick=tick))
+
+        def finish(key, end):
+            start, velocity = active.pop(key)
+            duration = max(1, end - start)
+            note = dict(tick=start, duration_ticks=duration, channel=key[0], pitch=key[1], velocity=velocity)
+            track['notes'].append(note)
+            if end == start:
+                same_tick_hits[key] = note
+
+        while reader.pos < len(reader.data):
+            total += 1
+            if total > MAX_EVENTS:
+                _fail('MIDI event budget exceeded.')
+            tick += reader.vlq() * factor
+            if tick > LIMITS['length_ticks']:
+                _fail('MIDI tick limit exceeded.')
+            first = reader.byte()
+            if first < 128:
+                if running is None:
+                    _fail('Missing running status.')
+                status, data_first = running, first
+            else:
+                status, data_first = first, None
+            if 0x80 <= status <= 0xef:
+                running = status
+                kind, channel = status >> 4, status & 15
+                n = 1 if kind in (0xc, 0xd) else 2
+                values = ([data_first] if data_first is not None else [])
+                values += list(reader.take(n - len(values)))
+                if any(value >= 128 for value in values):
+                    _fail('Invalid channel event data.')
+                if kind in (8, 9):
+                    key = (channel, values[0])
+                    if kind == 9 and values[1]:
+                        hit = same_tick_hits.pop(key, None)
+                        if hit is not None and hit['tick'] == tick:
+                            hit['discard'] = True
+                            notice('overlapping-note')
+                        if key in active:
+                            if active[key][0] == tick:
+                                active.pop(key)
+                            else:
+                                finish(key, tick)
+                            notice('overlapping-note')
+                        active[key] = (tick, values[1])
+                    elif key in active:
+                        finish(key, tick)
+                    else:
+                        notice('unmatched-release')
+                elif kind == 0xb:
+                    if values[0] < 120:
+                        track['controls'].append(dict(tick=tick, channel=channel, controller=values[0], value=values[1]))
+                    else:
+                        notice('channel-mode-omitted')
+                elif kind == 0xc:
+                    track['programs'].append(dict(tick=tick, channel=channel, program=values[0]))
+                else:
+                    notice('channel-event-omitted')
+            elif status == 0xff:
+                running = None
+                meta = reader.byte()
+                payload = reader.take(reader.vlq())
+                if meta == 0x2f:
+                    if payload or reader.pos != len(reader.data):
+                        _fail('Invalid end of track.')
+                    ended = True
+                    break
+                if meta == 0x51:
+                    if len(payload) != 3 or not 60000 <= int.from_bytes(payload, 'big') <= 15000000:
+                        _fail('Unsupported tempo.')
+                    maps['tempo_events'].append(dict(tick=tick, bpm=60000000 / int.from_bytes(payload, 'big')))
+                elif meta == 0x58:
+                    if len(payload) != 4 or not 1 <= payload[0] <= 64 or payload[1] > 5 or payload[3] != 8 or 4 * ppqn % (1 << payload[1]):
+                        _fail('Unsupported time signature.')
+                    maps['time_signatures'].append(dict(tick=tick, numerator=payload[0], denominator=1 << payload[1]))
+                elif meta == 0x59:
+                    if len(payload) != 2 or not -7 <= int.from_bytes(payload[:1], 'big', signed=True) <= 7 or payload[1] > 1:
+                        _fail('Invalid key signature.')
+                    sf = int.from_bytes(payload[:1], 'big', signed=True)
+                    names = ('Cb', 'Gb', 'Db', 'Ab', 'Eb', 'Bb', 'F', 'C', 'G', 'D', 'A', 'E', 'B', 'F#', 'C#', 'G#', 'D#', 'A#')
+                    maps['keys'].append(dict(tick=tick, tonic=names[sf + 7 + 3 * payload[1]], scale=('major', 'minor')[payload[1]]))
+                elif meta == 3:
+                    name = payload.decode('utf-8', errors='replace')
+                    clean = ''.join(' ' if ord(c) < 32 or 127 <= ord(c) <= 159 or ord(c) in (0x2028, 0x2029) or 0xd800 <= ord(c) <= 0xdfff else c for c in name).strip()[:128].strip() or None
+                    if clean != name:
+                        notice('track-name-changed')
+                    track['name'] = clean
+                else:
+                    notice('meta-event-omitted')
+                if meta in (0x51, 0x58, 0x59) and fmt == 1 and track_index:
+                    notice('map-event-in-later-track')
+            elif status in (0xf0, 0xf7):
+                running = None
+                reader.take(reader.vlq())
+                notice('system-event-omitted')
+            else:
+                _fail('Unsupported system event.')
+        if not ended:
+            _fail('Missing end of track.')
+        length = max(length, tick)
+        tracks.append((track, active))
+    if source.pos != len(source.data):
+        _fail('Unexpected data after tracks.')
+    for name, entries in maps.items():
+        entries.sort(key=lambda item: item['tick'])
+        merged = []
+        for entry in entries:
+            if merged and merged[-1]['tick'] == entry['tick']:
+                merged[-1] = entry
+                notices.append(dict(kind='duplicate-' + name, tick=entry['tick']))
+            else:
+                merged.append(entry)
+        maps[name] = merged
+    if not maps['tempo_events'] or maps['tempo_events'][0]['tick']:
+        maps['tempo_events'].insert(0, dict(tick=0, bpm=120))
+    if not maps['time_signatures'] or maps['time_signatures'][0]['tick']:
+        maps['time_signatures'].insert(0, dict(tick=0, numerator=4, denominator=4))
+    # Same-tick releases need one tick; extend the end only when necessary.
+    latest_hit = max((n['tick'] + n['duration_ticks'] for track, _ in tracks for n in track['notes'] if not n.get('discard')), default=0)
+    if latest_hit > length:
+        length = latest_hit
+        notices.append(dict(kind='length-extended', tick=length))
+    if not 1 <= length <= LIMITS['length_ticks']:
+        _fail('Unsupported sequence length.')
+    for track, active in tracks:
+        for (channel, pitch), (start, velocity) in active.items():
+            notices.append(dict(kind='dangling-note', tick=start, track=track['id']))
+            if start < length:
+                track['notes'].append(dict(tick=start, duration_ticks=length - start, channel=channel, pitch=pitch, velocity=velocity))
+        track['notes'] = [note for note in track['notes'] if not note.get('discard')]
+        track['notes'].sort(key=lambda note: (note['tick'], note['channel'], note['pitch']))
+    result_tracks = [t for i, (t, _) in enumerate(tracks) if fmt == 0 or i != 0 or t['notes'] or t['controls'] or t['programs']]
+    if not result_tracks:
+        result_tracks = [tracks[0][0]]
+    if sum(len(maps[k]) for k in maps) + sum(len(t[k]) for t in result_tracks for k in ('notes', 'controls', 'programs')) > MAX_EVENTS:
+        _fail('Sequence event budget exceeded.')
+    # Check the duration using original, integral microsecond tempos.
+    units = 0
+    tempos = maps['tempo_events']
+    for i, tempo in enumerate(tempos):
+        end = tempos[i + 1]['tick'] if i + 1 < len(tempos) else length
+        units += (end - tempo['tick']) * round(60000000 / tempo['bpm'])
+    if units > LIMITS['seconds'] * ppqn * 1000000:
+        _fail('Sequence duration exceeds the limit.')
+    return dict(schema_version=1, kind=SEQUENCE, id='imported', version='1.0.0',
+                conventions=deepcopy(CONVENTIONS[SEQUENCE]), ppqn=ppqn, length_ticks=length,
+                tracks=result_tracks, beat_grid=None, **maps), notices

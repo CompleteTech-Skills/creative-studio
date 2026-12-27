@@ -2,7 +2,7 @@
 
 Three strict, versioned records describe a piece of music as notes, the synthetic instruments
 that can play it, and which instrument plays what, how loud and from where. This foundation only
-validates them. It reads and writes no MIDI file, composes nothing and makes no sound.
+validates them. A separate reader imports MIDI files; it composes nothing and makes no sound.
 [Silent video](silent-video.md) uses none of this and still refuses every audio stream.
 
 ```sh
@@ -162,6 +162,17 @@ lies. A negative number means that the piece starts before the recording. `valid
 that the grid is valid or that the tempo of the piece fits it.
 
 ### From and to a MIDI file
+
+`scripts/midi_smf.py` provides `read_smf(path)`, returning `(sequence, notices)`.
+It reads regular, non-symlinked files of at most 8 MiB, with a budget of 50000
+input events and the sequence event limit. It raises a path-free `ValueError`
+for malformed or unsupported input. Notices describe discarded or changed data,
+including dangling notes and conflicting map events. Track names use UTF-8 with
+replacement for invalid bytes. Missing tempo or meter at tick 0 becomes 120 bpm
+or 4/4 respectively. Type 1 track 0 without musical events is omitted unless
+it is needed to provide the required track. This reader does not serialize,
+quantize or make audio. `midi_seq.py` remains a record-validation CLI.
+
 
 This is how a [standard MIDI file](https://www.music.mcgill.ca/~ich/classes/mumt306/StandardMIDIfileformat.html)
 and a sequence correspond. Read types 0 and 1. Refuse type 2 because its tracks have independent
