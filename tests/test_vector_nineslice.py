@@ -319,18 +319,46 @@ class NineSliceTests(unittest.TestCase):
                 self.assertFalse((root/'out').exists())
             ns.pack_nineslice(root/'source.png', root/'out', margins=(2,2,3,3))
 
+    def test_previews_fit_large_borders(self):
+        for size, margins, expected in [
+            ((220, 12), (100, 2, 100, 2), [(201, 80), (420, 160)]),
+            ((500, 300), (230, 90, 220, 110), [(451, 201), (452, 202)]),
+        ]:
+            with self.subTest(size=size), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                image = Image.new('RGBA', size, 'red')
+                left, top, right, bottom = margins
+                image.paste('blue', (left, top, size[0] - right, size[1] - bottom))
+                image.save(root / 'source.png')
+                meta = ns.pack_nineslice(root / 'source.png', root / 'out', margins=margins)
+                self.assertEqual(meta['previews'], [f'preview-{w}x{h}.png' for w, h in expected])
+                for name, dimensions in zip(meta['previews'], expected):
+                    with Image.open(root / 'out' / name) as preview:
+                        self.assertEqual(preview.size, dimensions)
+                        self.assertEqual(preview.getchannel('B').getbbox(),
+                                         (left, top, preview.width - right, preview.height - bottom))
+
     def test_preview_margins_and_input_limits(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            Image.new('RGBA', (220, 12), 'red').save(root/'source.png')
-            with self.assertRaises(ValueError):
-                ns.pack_nineslice(root/'source.png', root/'out', margins=(100, 2, 100, 2))
-            self.assertFalse((root/'out').exists())
             with self.assertRaises(ValueError):
                 ns.stretch(frame(), (4,3,5,4), (9, 10))
             (root/'bad.png').write_bytes(b'not a PNG')
             with self.assertRaises(ValueError):
                 ns.pack_nineslice(root/'bad.png', root/'out', margins=(1,1,1,1))
+
+    def test_fractional_svg_size_rejected_before_rasterization(self):
+        for attributes in ('width="10.5" height="8"', 'width="10" height="8.00000000000000001"',
+                           'width="10" viewBox="0 0 4 3"'):
+            with self.subTest(attributes=attributes), tempfile.TemporaryDirectory() as tmp:
+                source, out = Path(tmp) / 'frame.svg', Path(tmp) / 'out'
+                source.write_text(f'<svg xmlns="http://www.w3.org/2000/svg" {attributes}>'
+                                  '<rect width="10" height="8"/></svg>')
+                with mock.patch.object(ns, 'rasterize', wraps=ns.rasterize) as render:
+                    with self.assertRaisesRegex(ValueError, 'whole-pixel'):
+                        ns.pack_nineslice(source, out, margins=(2, 2, 2, 2))
+                    render.assert_not_called()
+                self.assertFalse(out.exists())
 
     def test_svg_input(self):
         with tempfile.TemporaryDirectory() as tmp:

@@ -12,6 +12,10 @@ ICC-tagged grayscale images and incompatible profiles are rejected.
 PNG gamma, chromaticity and sRGB rendering intent are retained.
 PNGs with cICP or 16-bit samples are rejected to avoid color or precision loss.
 
+SVG dimensions must be whole pixels at 1x. The 200x80 and 420x160 previews
+grow as needed to leave at least one and two stretch pixels respectively
+on each axis.
+
 The destination must be new. The metadata records CSS slices in top, right,
 bottom, left order. Append the CSS keyword "fill" when css.fill is true.
 Godot/Android values are recorded by side name. Preview corners are
@@ -113,7 +117,11 @@ def _load(source):
     except OSError as exc:
         raise ValueError('Cannot read the source file.') from exc
     if source.suffix.lower() == '.svg':
-        image = rasterize(load_svg(source))
+        document = load_svg(source)
+        # The rasterizer rounds up, and even the float viewport can hide fractions.
+        if any(side.denominator != 1 for side in document._exact_size):
+            raise ValueError('SVG dimensions must have whole-pixel values at 1x.')
+        image = rasterize(document)
     elif source.suffix.lower() == '.png':
         try:
             with open_payload(source.parent, source.name) as (stream, _):
@@ -240,9 +248,12 @@ def pack_nineslice(source, destination, *, margins=None, padding=None):
     margins = _sides(detect_margins(image) if margins is None else margins, image.size, 'margins')
     padding = _sides(margins if padding is None else padding, image.size, 'padding')
     # Validate every output before making the destination.
-    for size in PREVIEWS:
+    left, top, right, bottom = margins
+    # Keep previews distinct even when both defaults are smaller than the borders.
+    previews = [(max(w, left + right + interior), max(h, top + bottom + interior))
+                for interior, (w, h) in enumerate(PREVIEWS, start=1)]
+    for size in previews:
         _size(size)
-        _sides(margins, size, 'margins')
     _size((image.width + 2, image.height + 2))
     named = dict(zip(SIDES, margins))
     content = dict(zip(SIDES, padding))
@@ -251,7 +262,7 @@ def pack_nineslice(source, destination, *, margins=None, padding=None):
                          fill=True, border_image_repeat='stretch'),
                 godot4=dict(texture='frame.png', texture_margin=named, content_margin=content),
                 ninepatch=dict(file='frame.9.png', stretch=named, padding=content),
-                previews=[f'preview-{w}x{h}.png' for w, h in PREVIEWS])
+                previews=[f'preview-{w}x{h}.png' for w, h in previews])
     destination = Path(destination)
     with tempfile.TemporaryDirectory(prefix='.nineslice-', dir=destination.parent) as staging:
         payload = Path(staging) / 'payload'
@@ -259,7 +270,7 @@ def pack_nineslice(source, destination, *, margins=None, padding=None):
         png_options = _png_options(image.info)
         image.save(payload / 'frame.png', **png_options)
         _ninepatch(image, margins, padding).save(payload / 'frame.9.png', **png_options)
-        for size, filename in zip(PREVIEWS, meta['previews']):
+        for size, filename in zip(previews, meta['previews']):
             stretch(image, margins, size).save(payload / filename, **png_options)
         (payload / 'metadata.json').write_text(json.dumps(meta, indent=2) + '\n', encoding='utf-8')
         _rename_no_replace(payload, destination)
