@@ -1,4 +1,6 @@
 """Offline nine-slice packing and pixel/metadata checks."""
+from contextlib import contextmanager
+import errno
 import io
 import json
 import os
@@ -233,6 +235,151 @@ class NineSliceTests(unittest.TestCase):
                             for key in keys:
                                 self.assertEqual(output.info.get(key), source.info[key])
 
+    def assert_empty_stages(self, parent, count=1):
+        wrappers = list(parent.glob('.nineslice-*'))
+        self.assertEqual(len(wrappers), count)
+        for wrapper in wrappers:
+            self.assertEqual(list(wrapper.iterdir()), [])
+
+    def test_publication_keeps_the_original_parent_and_stage(self):
+        for move_parent in (True, False):
+            with self.subTest(move_parent=move_parent), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                source, parent, moved = root / 'source.png', root / 'parent', root / 'moved'
+                frame().save(source)
+                parent.mkdir()
+                ninepatch = ns._ninepatch
+
+                def replace_after_frame(*args):
+                    wrapper, = parent.glob('.nineslice-*')
+                    original = parent if move_parent else wrapper
+                    if os.name == 'nt':
+                        with self.assertRaises(OSError):
+                            original.rename(moved)
+                    else:
+                        original.rename(moved)
+                        (wrapper / 'payload').mkdir(parents=True)
+                        (wrapper / 'payload/frame.png').write_bytes(b'foreign')
+                    return ninepatch(*args)
+
+                with mock.patch.object(ns, '_ninepatch', side_effect=replace_after_frame) as replace:
+                    meta = ns.pack_nineslice(source, parent / 'out')
+                replace.assert_called_once()
+                published = parent / 'out'
+                if os.name == 'nt':
+                    self.assert_empty_stages(parent)
+                else:
+                    replacements = list(parent.glob('.nineslice-*/payload'))
+                    self.assertEqual(len(replacements), 1, 'replacement payload removed')
+                    foreign = replacements[0]
+                    self.assertEqual(list(foreign.iterdir()), [foreign / 'frame.png'])
+                    self.assertEqual((foreign / 'frame.png').read_bytes(), b'foreign')
+                    if move_parent:
+                        self.assertFalse(published.exists())
+                        published = moved / 'out'
+                        self.assert_empty_stages(moved)
+                    else:
+                        self.assertEqual(list(moved.iterdir()), [])
+                self.assertEqual(json.loads((published / 'metadata.json').read_bytes()), meta)
+                with Image.open(published / 'frame.png') as result:
+                    self.assertEqual(result.tobytes(), frame().tobytes())
+
+    def test_replaced_inner_payload_is_never_published(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source, destination = root / 'source.png', root / 'out'
+            frame().save(source)
+            ninepatch = ns._ninepatch
+
+            def replace_after_frame(*args):
+                payload, = root.glob('.nineslice-*/payload')
+                if os.name == 'nt':
+                    with self.assertRaises(OSError):
+                        payload.rename(payload.with_name('old'))
+                else:
+                    payload.rename(payload.with_name('old'))
+                    payload.mkdir()
+                    (payload / 'foreign').touch()
+                return ninepatch(*args)
+
+            with mock.patch.object(ns, '_ninepatch', side_effect=replace_after_frame) as replace:
+                if os.name == 'nt':
+                    ns.pack_nineslice(source, destination)
+                    self.assertTrue((destination / 'frame.png').is_file())
+                else:
+                    with self.assertRaises(OSError):
+                        ns.pack_nineslice(source, destination)
+                    self.assertFalse(destination.exists())
+            replace.assert_called_once()
+            self.assert_empty_stages(root)
+
+    def test_verifies_every_staged_file_and_inventory_before_publication(self):
+        for name in ('frame.png', 'frame.9.png', 'preview-200x80.png', 'preview-420x160.png',
+                     'metadata.json', 'extra'):
+            with self.subTest(name=name), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                source, destination = root / 'source.png', root / 'out'
+                frame().save(source)
+                real_open = io.open
+                changed = False
+
+                @contextmanager
+                def damage_pack(metadata):
+                    nonlocal changed
+                    with metadata:
+                        yield metadata
+                    payload, = root.glob('.nineslice-*/payload')
+                    if name == 'extra':
+                        (payload / name).touch()
+                    else:
+                        with real_open(payload / name, 'r+b') as stream:
+                            stream.write(b'!')
+                    changed = True
+
+                def corrupt_after_write(file, mode='r', *args, **kwargs):
+                    stream = real_open(file, mode, *args, **kwargs)
+                    if mode in ('w', 'wb', 'xb') and Path(file).name == 'metadata.json':
+                        return damage_pack(stream)
+                    return stream
+
+                with mock.patch.object(io, 'open', corrupt_after_write), self.assertRaises(OSError):
+                    ns.pack_nineslice(source, destination)
+                self.assertTrue(changed)
+                self.assertFalse(destination.exists())
+                self.assert_empty_stages(root)
+
+    def test_destination_parent_rejects_traversal_and_symlinks(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source, target = root / 'source.png', root / 'target'
+            frame().save(source)
+            target.mkdir()
+            parents = [target / '..' / 'target']
+            if os.name == 'posix':
+                link = root / 'alias'
+                link.symlink_to(target, target_is_directory=True)
+                parents.append(link)
+            for index, parent in enumerate(parents):
+                with self.subTest(parent=parent):
+                    name = f'out-{index}'
+                    with self.assertRaises((OSError, ValueError)):
+                        ns.pack_nineslice(source, parent / name)
+                    self.assertFalse((target / name).exists())
+
+    def test_unavailable_pinning_creates_no_output(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source = root / 'source.png'
+            frame().save(source)
+            if os.name == 'nt':
+                unavailable = mock.patch('atomic_windows._api', side_effect=OSError(errno.ENOTSUP, 'unsupported'))
+            else:
+                unavailable = mock.patch('atomic_publish.private_stage_fd_supported', return_value=False)
+            with unavailable, self.assertRaises(OSError) as error:
+                ns.pack_nineslice(source, root / 'out')
+            self.assertEqual(error.exception.errno, errno.ENOTSUP)
+            self.assertEqual(list(root.iterdir()), [source])
+
     def test_failed_save_preserves_competing_destination(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -240,36 +387,42 @@ class NineSliceTests(unittest.TestCase):
             frame().save(source)
             save = Image.Image.save
 
-            def fail_during_save(image, path, *args, **kwargs):
-                if Path(path).name == 'frame.9.png':
+            def fail_during_save(image, stream, *args, **kwargs):
+                if image.size == (15, 13):  # Android nine-patch, after writing the frame
                     destination.mkdir(exist_ok=True)
                     (destination / 'other.txt').write_text('keep')
                     raise OSError('disk full')
-                return save(image, path, *args, **kwargs)
+                return save(image, stream, *args, **kwargs)
 
             with mock.patch.object(Image.Image, 'save', fail_during_save):
                 with self.assertRaisesRegex(OSError, 'disk full'):
                     ns.pack_nineslice(source, destination)
             self.assertEqual((destination / 'other.txt').read_text(), 'keep')
-            self.assertEqual({p.name for p in root.iterdir()}, {'source.png', 'out'})
+            self.assert_empty_stages(root)
+            self.assertEqual(list(destination.iterdir()), [destination / 'other.txt'])
 
     def test_publication_does_not_replace_existing_destination(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             source, destination = root / 'source.png', root / 'out'
             frame().save(source)
-            publish = ns._rename_no_replace
-            for kind in ('empty directory', 'file'):
+            if os.name == 'nt':
+                from atomic_windows import PrivateStage
+                owner, method = PrivateStage, 'publish_to'
+            else:
+                owner, method = ns, 'rename_no_replace_at'
+            publish = getattr(owner, method)
+            for count, kind in enumerate(('empty directory', 'file'), start=1):
                 with self.subTest(kind=kind):
-                    def compete(stage, target):
+                    def compete(*args):
                         if kind == 'empty directory':
                             destination.mkdir()
                         else:
                             destination.write_text('keep')
-                        publish(stage, target)
+                        publish(*args)
 
-                    with mock.patch.object(ns, '_rename_no_replace', compete):
-                        with self.assertRaises(FileExistsError):
+                    with mock.patch.object(owner, method, compete):
+                        with self.assertRaises(OSError if os.name == 'nt' else FileExistsError):
                             ns.pack_nineslice(source, destination)
                     if kind == 'empty directory':
                         self.assertEqual(list(destination.iterdir()), [])
@@ -277,7 +430,7 @@ class NineSliceTests(unittest.TestCase):
                     else:
                         self.assertEqual(destination.read_text(), 'keep')
                         destination.unlink()
-                    self.assertEqual({p.name for p in root.iterdir()}, {'source.png'})
+                    self.assert_empty_stages(root, count)
 
     def test_png_color_profile_is_preserved_in_all_outputs(self):
         with tempfile.TemporaryDirectory() as tmp:
