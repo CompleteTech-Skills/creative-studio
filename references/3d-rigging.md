@@ -43,7 +43,11 @@ Immutable example fixtures and retained validation evidence preserve their autho
 
 Shared JSON ingestion bounds document size in encoded bytes and nesting, rejects duplicate keys and nonfinite numbers, and reports decoder failures as structured `RIG_JSON` errors. This includes the interpreter's decimal-integer conversion limit; it does not disable or raise that resource limit. String payloads count UTF-8 bytes in bounded chunks before parsing, matching byte-payload admission without allocating a full encoded copy. Invalid raw Unicode encoding produces `RIG_JSON`; JSON escape spelling retains its prior parsing semantics. Existing specific duplicate-key, nonfinite, nesting and size diagnostic codes remain distinct. Invalid input is rejected before a CLI configuration/correction operation persists state.
 
-Transforms must be finite and nonsingular. Rest transforms that contain shear or a reflection are rejected for the skeletal core; apply those transforms in an editor first. Static reflected geometry is baked with corrected winding. Original files are copied byte for byte and hash checked. `identity.json` locks the source identity, origin, fixture classification and import scale. Its complete version-1 shape and field types are validated independently of its hash. New records store the import scale as a number greater than zero and at most 10,000. Historical records with JSON `true` for unit scale remain readable under their original byte hashes. An imported procedural fixture stays a fixture when exported and reimported.
+Transforms must be finite and nonsingular. The skeletal core rejects rest shear and reflections. Apply those transforms in an editor first. When a skeleton fails because of rounding, the importer can average near-uniform bone scales while preserving rest joint positions. For example, Blender can write `1.0000235` on one axis and `1.0` on another, producing slight shear at a rotated child bone. The repair applies a relative limit of `1e-4` to rest scales, scale keys and cubic control points. It can also average an entire cubic segment when subdivision proves the evaluated curve stays within that limit. The import report warns when this repair is applied.
+
+Child translation curves are converted to the repaired parent frame. The importer bounds joint displacement over each clip using both the transformed curves and the rest offsets used by unkeyed joints. It adds displacement along the hierarchy and refuses a repair with `RIG_SHEAR` if the bound can exceed `1e-4` meters at any joint. The repair also bounds world-axis drift to `5e-4` and requires the animated axes to stay within the decomposition shear tolerance, including between keys. These bounds can refuse a repair when ancestor scales stretch different axes or when the source clip relies on those scales canceling. Skeletons that pass the original rest validation follow the existing import path.
+
+Static reflected geometry is baked with corrected winding. Original files are copied byte for byte and hash checked. `identity.json` locks the source identity, origin, fixture classification and import scale. Its complete version-1 shape and field types are validated independently of its hash. New records store the import scale as a number greater than zero and at most 10,000. Historical records with JSON `true` for unit scale remain readable under their original byte hashes. An imported procedural fixture stays a fixture when exported and reimported.
 
 glTF node admission retains the existing `abs(det(linear)) > 1e-12` admission,
 and additionally admits smaller determinants when the determinant after dividing
@@ -83,6 +87,8 @@ GLB/glTF import handles real mesh primitives and scene instances, local or embed
 Use a new, nonexistent run destination. Import captures and decodes a private exact-byte source closure, builds and reopens the complete run in a sibling staging directory, then publishes it with an exclusive rename. Changing the original source after capture cannot change the retained source or its provenance. Failure before publication leaves no partial run, and an existing or racing destination is preserved, including an empty directory. The persistent sibling writer-lock file is retained for safe future locking.
 
 When static glTF node transforms are baked into canonical geometry, normals use the inverse transpose while tangent XYZ uses the forward linear transform. Base vectors are normalized, and their morph deltas use the same per-vertex normalization denominator, preserving the direction of the transformed base plus weighted deltas. Reflections retain the existing triangle-winding correction and invert tangent handedness. This assumes an authored valid normal/tangent basis; the importer does not infer UV tangents or repair artistic shading. Direction morphs require their corresponding base attribute, and zero-length direction attributes are rejected. Original source bytes remain unchanged. These attribute checks do not establish renderer or skinned shading equivalence; independent rendering remains a separate gate.
+
+Import refuses a model whose files or folders have names that differ only in letter case or Unicode form, such as `Skin` beside `skin/base.png`, or `Textures/a.png` beside `textures/b.png`. They can be one name on Windows or macOS, so the retained copy could lose a file or stop loading on another system. The `RIG_PATH` error gives both names; use one spelling in the model and on disk. This also applies on Windows and macOS when a model spells one folder in two ways.
 
 OBJ import handles groups, materials, per-corner attributes, negative indices and planar concave polygons through deterministic ear clipping. It converts bottom-left OBJ UVs to glTF texture coordinates. Self-crossing/nonplanar polygons and partial per-face UV/normal data need explicit source repair. MTL support covers diffuse color, opacity and local PNG/JPEG diffuse textures; bake advanced MTL shader/texture options in an editor. OBJ has no skin or animation data to recover.
 
@@ -131,6 +137,17 @@ The viewer downloads a correction bound to the current revision. A later edit ma
 ## Pose, IK, face and objects
 
 FK evaluates parent-to-child TRS without mutating the rest pose. Analytical two-bone IK uses a pole target; FABRIK handles longer chains. Both measure the actual evaluated endpoint, handle unreachable targets and obey bounded iterations. Constraints include hinges, swing/twist, ball limits, locked rotation axes, translation limits, aiming and transform copying, with dependency-cycle rejection.
+
+Hinge and swing/twist limits are rest-relative radians in the ordered range
+`[-pi, pi]`; angular endpoints outside it are rejected, including ranges such
+as 0 to 270 degrees. A quaternion pose does not encode extra revolutions. An
+allowed twist stays within the range, including the equivalent +pi and -pi
+orientations. An outside twist uses the nearest endpoint around the circle. If
+both endpoints are equally distant (within floating-point precision), the
+ordinary clamp of the signed angle in `[-pi, pi)` chooses the endpoint: the
+minimum if the signed angle is below the range, otherwise the maximum. Baking
+and default GLB/glTF export reject a sampled rotation interval when its linear
+quaternion interpolation would leave a twist limit; adjust the clip or bake rate.
 
 Structural validation checks every declared IK chain, even when no clip or contact uses it. Chain IDs must be unique, bone references must exist, the ordered bones must follow direct parent relationships, and an optional target orientation must be a valid unit quaternion. Every evaluated rest-pose segment between consecutive joint origins must be strictly longer than `1e-8` meters, matching the existing solver threshold; positive authored bone head-to-tail lengths alone do not establish this separation. Both two-bone and FABRIK solvers also enforce that same length guard on the supplied runtime pose. GLB/glTF export runs declaration checks before writing output; Blender export uses that same validated native export boundary.
 
@@ -221,7 +238,7 @@ The facade exports model import/analysis, templates/skeleton generation, correct
 python scripts/rig.py serve --run-dir output/rig-jobs --intake input/models --port 8766
 ```
 
-The server binds only `127.0.0.1` and prints its local bearer token. Send `Authorization: Bearer TOKEN` and `Content-Type: application/json`. Cross-origin requests are refused, intake reads stay inside the chosen folder, exports stay inside the selected job, JSON bodies are limited to four MiB, connections time out, and two workers are available. There is no remote/public-server mode.
+The server binds only `127.0.0.1` and prints its local bearer token. Configured tokens must contain 24–4096 printable ASCII characters without whitespace; missing, repeated, malformed or non-ASCII authorization fields return structured `401 RIG_API_AUTH` responses. Send one `Authorization: Bearer TOKEN` field and `Content-Type: application/json`. Cross-origin requests are refused, intake reads stay inside the chosen folder, exports stay inside the selected job, JSON bodies are limited to four MiB, connections time out, and two workers are available. There is no remote/public-server mode.
 
 | Method and route | Behavior |
 | --- | --- |
@@ -237,11 +254,15 @@ The server binds only `127.0.0.1` and prints its local bearer token. Send `Autho
 | `POST /v1/rigs/{id}/pose`, `/solve-ik` | Evaluate a native pose or spatial target |
 | `POST .../retarget`, `/review` | Retarget from another local job or apply a bound review receipt |
 
-Operation parameters are shared with `rig_operations.py`; unknown mutation fields fail. A stale correction returns a conflict, missing jobs return 404, unauthenticated requests 401, and occupied workers 429. Tests issue real local HTTP requests rather than stubbing route behavior.
+Unknown mutation fields fail. For HTTP `generate` and template-replacement corrections, use an exact installed canonical template ID such as `humanoid`. The server checks a correction's schema, 1,024-edit ceiling and current rig binding before looking up its templates. One installed catalogue serves all edits in a request. Native execution opens the installed file for each selected ID. Native Python and CLI callers can also select custom files explicitly.
+
+Job status and portable archives record the canonical ID and the operation's `template_source` of `installed`. Resume uses that source to resolve the ID on the current installation. A saved correction contains the submitted object, and its filename is the hash of that object. A stale correction returns 409, missing jobs return 404, unauthenticated requests return 401, and occupied workers return 429.
 
 ## Resource limits, jobs and recovery
 
 Defaults: 256 MiB encoded source, 1 GiB dependencies/archive expansion, one million vertices, two million triangles, 256 bones, four influences, 128 morph targets per mesh, 64 clips, 250,000 total authored keys, 120 seconds per clip, 60 FPS, two GiB estimated processing memory, 128 solver iterations, 300 seconds per external/render operation and three attempts for a failed step.
+
+An embedded-buffer `.gltf` holds its images and geometry as base64 inside the JSON, and JSON import is limited to 32 MiB, which leaves room for about 25 MB of data. A larger `.gltf` export is refused with `RIG_LIMIT_JSON` before anything is written, and an existing file at the destination stays as it is. The error gives the size and the limit. If the `.glb` JSON chunk and total file fit the default import size limits, the error suggests exporting to `.glb`, which stores the data outside the JSON. Otherwise, reduce image sizes or split the model into smaller models.
 
 `configure --file limits.json` uses strict bounded overrides. `status` shows active/pending/failed/stale work. `resume` retries failed/interrupted operations within the attempt budget. An OS file lock gives one writer ownership; claims survive in the journal and lock ownership releases after a process crash. Cache identity covers the core rig, parameters, implementation files and retained artifact hashes. Changing a covered input makes prior results stale. Failed exports never count as independent acceptance.
 
@@ -368,6 +389,107 @@ and its requested orientation is within `1e-5` radians. A reachable position can
 therefore have `reachable: true` and `converged: false` when a joint limit prevents
 the orientation. Contact and grasp reports retain this angular residual.
 
+FK-to-IK matching accepts fully folded chains whose endpoint coincides with
+their root, using the already evaluated first joint position as its matching pole.
+A matching pole preserves an already closed authoritative seed and its evaluated
+joint transforms and bound geometry. Ordinary matches retain their original
+reach-based pole distance. When that reach is at most `1e-6` meters, the matching pole is placed `1e-6`
+meters along the same bend direction; a reach-distance pole below the solver's
+`1e-8` meter pole-degeneracy cutoff would otherwise be replaced by an arbitrary
+axis and move the elbow of a valid near-closed seed. Closure is tested within `1e-9` meters, the matched
+endpoint must also meet the chain's residual tolerance, and normalized pole/first
+segment directions must differ by at most eight machine epsilons in unit-vector
+distance. Comparing the vector difference avoids a dot product rounding a
+measurable small pole change to an apparent exact match. A finite pole
+direction must exceed `1e-9` meters. An explicitly changed pole reorients a closed
+seed's existing shape, including backfolded multisegment chains with degenerate
+neighbor axes. At the equal-length two-segment fold, either solver can also
+construct the elbow along that pole from an open seed.
+Runtime segment-length checks, joint limits, endpoint orientation, actual
+residuals and bounded convergence reporting remain authoritative.
+
+Twelve independent boundary tests exercise ordinary near-folded matching,
+small segments at large world translations, both explicit backfolded pole
+directions, actual blended skinning, length limits and the native orientation/
+constraint pass. They produced four failing methods on the previous candidate
+and passed all twelve after the correction on Linux/Python 3.12.14 (1.845s,
+exit 0, zero skips). The original thirteen #348 test methods remain unchanged.
+This is local numerical evidence; independent review and exact published-head
+checks are required before integration.
+
+The shared quaternion-between-directions helper preserves measurable small
+angles instead of snapping near-parallel directions to identity. Near opposite
+directions it uses the cross-product magnitude and `atan2`, avoiding cancellation
+in `1 + dot`; exactly opposite directions retain a stable perpendicular axis.
+Both the folded rotation and its ordinary chain-orientation pass use this same
+native helper. Four additional independently authored methods cover small pole
+changes, near-opposite changes, exact matches and controls at unit and 1,000 m
+segment scales, including translated roots. Six subtests failed on published
+`f19906ea` despite its 81-test gate passing. The corrected helper passed these
+four methods together with the twelve folded boundaries and fourteen native
+math tests: 30 tests in 1.165 seconds, exit 0, zero skips. This is synthetic
+numerical evidence, not an artistic or production acceptance claim.
+
+Independent re-review of that correction identified cancellation in oblique
+near-opposite cross products, including a valid scaled-pole control that had
+worked on the earlier source. The negative-dot hemisphere now computes its axis
+as `cross(a, a + b)` to avoid subtracting nearly equal products, with a stable
+perpendicular fallback only at machine-roundoff scale. Two further independent
+methods retain the exact oblique-opposite case and genuine angular differences
+of `1e-8` and `1e-12` radians, with a `1e-5` control. All six pole-precision
+methods, twelve folded boundaries and fourteen native math tests passed after
+this correction: 32 tests in 1.211 seconds, exit 0, zero skips. Earlier failed
+cases remain in the gate and in source history.
+
+Ten further independent methods cover explicit positive and negative pole changes
+of 1e-6 and 1e-7 radians through both declared and override inputs at 1 m and
+1000 m segment lengths. Cartesian joint and actual blended-skin oracles detect
+changes hidden by a normalized dot product. Four methods failed on 5e8d6df2
+(16 failing subcases); all ten pass with the direct unit-vector comparison,
+including exact-match, orientation, joint-limit and runtime-length controls.
+
+Six further independent native methods cover closed squares and rectangles at
+large translated roots, including microscopic segments and blended skin. Three
+methods failed on `92d5e138` across eight subcases even though its 98-test native
+gate passed. Reconstructing each joint from translated rotated positions lost
+precision and changed the internal frames. Explicit pole steering now applies
+one coherent rotation at the chain root, preserving all descendant local
+transforms before the ordinary endpoint and constraint pass. The root's new
+local TRS must remain representable. If the shortest pole swing would require
+local shear under a scaled parent, a bounded solve checks the remaining twist
+freedom about the pole. Pairwise local-column orthogonality produces three
+quartic polynomials, with at most twelve candidate roots plus the omitted
+half-turn; every candidate is verified against the original matrices. A
+representable rigid turn preserves the closed seed, while singular or genuinely
+unrepresentable transforms retain the structured transform error. The four independent
+fold modules passed all 34 methods after this correction in 0.985 seconds,
+exit 0, zero skips. Full corrected gates and fresh review remain required.
+
+Parent stretch symmetries and rigid axis permutations supply directly
+representable candidates before the polynomial fallback. Each reconstructed
+world turn must still satisfy the independent rigidity check. The pole fit
+accounts separately for the representable spacing of the supplied world
+positions, so subtraction at a translated origin cannot reject an attainable
+turn solely through coordinate rounding. Independent native controls retain
+small attainable turns, highly scaled parents, changed local scales and
+structured rejection of a nearby direction that would require shear.
+
+Pole admission intersects the candidate's positive ray with the separate
+coordinate rounding intervals of the supplied pole and origin. A distant pole
+does not borrow uncertainty from a short first segment, and an imprecise X
+coordinate cannot conceal a resolved Y/Z mismatch. The first segment comes
+from its native local offset before world translation is added. Trial local
+transforms below the native scale floor are discarded while other rigid
+candidates are checked; the original seed still passes the ordinary native
+transform validation. Three preserved independent regressions exercise both
+solvers at these distance, translation and near-floor scale boundaries.
+For an axial parent, candidate generation also checks the finite intersections
+of its rotation circle with the pole's coordinate intervals and their intervening
+arcs. Pairwise coordinate ratios give linear sine/cosine equations; this keeps
+an attainable azimuth when different world coordinates have different precision.
+Bounded normalization makes the folded steering independent of finite pole
+distance even when squaring the supplied components would overflow.
+
 Retargeting transforms an authored contact orientation using the endpoint's
 calibrated rest-orientation offset. It does not replace that goal with the target
 rest pose. Position-only contacts remain position-only; their orientation is not
@@ -410,6 +532,23 @@ one-sided pose does not automatically mirror to the other side. Finger spread an
 tail phase follow parent-to-child hierarchy, so reordering the serialized bone
 array does not change those authored motions.
 
+For the humanoid template, finger controls assume a rest hand in the XY plane,
+with the finger row along Z and palms facing inward toward the body (and down in
+the A-pose). Curl bends toward that palm normal; positive spread separates the
+fingertips and negative spread brings them closer. The existing template places
+the thumb at the rear (-Z) and the pinky at the front (+Z) on both hands; this
+is a stylized ordering, not an anatomical thumb placement for an inward palm.
+The template geometry and stored poses and clips are unchanged. Newly evaluated
+humanoid finger controls use the corrected axes, so procedural callers that
+recreate poses will see different finger motion. The controller recognizes a
+complete five-finger row with a shared parent, increasing Z from thumb to pinky,
+and segments in the XY plane pointing outward on the appropriate side. It also
+recognizes that layout on a rig labeled custom, including older template
+corrections. Other archetypes and hands outside this convention retain the
+previous control axes. Imported or custom humanoid hands with a different
+rest plane or finger ordering need individually authored controls; this
+convention is not a general anatomical inference.
+
 For imported wing joints, the twist axis follows the authored head-to-tail
 direction in the space where rotation acts after local rest scale. The full
 parent transform is removed before restoring that local scale. Pure twist
@@ -423,3 +562,34 @@ float64 position-buffer sizes. Missing-animation/capability results add no work.
 These figures exclude normals, textures, renderer memory, repeated playback,
 encoded file sizes and wall time; unavailable costs remain `null`. Discovery makes
 zero model calls and does not generate the catalog's missing animations.
+
+### Authored eyelid response to gaze
+
+The optional `facial.eyelids` array binds an exact eye, mesh and morph. Each
+binding names `eye`, `mesh`, `morph`, `up_weight`, `down_weight`, `up_radians`
+and `down_radians`. Weights stay in [-2, 2]; directional angles must be positive
+and at most pi/2. At most 128 closed bindings are accepted. Existing facial
+controllers without this optional array retain their original contract.
+
+The facial owner computes eyelid weights from the final constrained local eye
+pitch. Parent motion does not become an eyelid command. Each exact mesh/morph
+channel has one gaze owner; missing, inert or multiply owned targets reject.
+Releasing gaze removes only its owned morph overrides so authored defaults can
+resume. Existing expressions and unrelated morph channels keep their ownership.
+Public pose and IK operations resample only gaze-owned channels after their
+last constraint or IK pass, including the pose embedded in the IK report.
+Operations without active gaze preserve existing morph overrides and released
+channels instead of inferring gaze ownership from the bone pose.
+
+Native correction remaps an eyelid eye when its bone is renamed and removes
+only dependencies on an eye or exact mesh/morph that was removed. The completed
+correction is admitted before the active rig is saved. Automatic skeleton
+replacement regenerates the eye list, drops bindings only for eyes absent from
+that new list, and validates every surviving binding before saving. This also
+restores the dispatcher behavior originally merged in PR #361.
+
+The optional contract and its runtime owner integrate together. Accepting an
+eyelid field without its owning validation/runtime would admit inert state.
+The preserved synthetic gaze, correction and automatic-replacement regressions
+exercise native morph geometry and saved/reloaded rigs; they do not establish
+artistic expression quality or complete the broader facial-animation program.

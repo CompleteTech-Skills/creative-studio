@@ -14,6 +14,10 @@ Individual generators can impose shorter limits. The same recipe produces the sa
 `primitive` accepts `kind` and `dimensions`; the available kinds are box, plane,
 cylinder, cone, sphere, capsule, torus, stairs, ramp, pipe, beam, platform, door,
 window, polygon (simple convex or concave XZ polygon), extrude (simple XZ polygon), and curve (capped straight spans).
+Odd-ring capsules normally have a full-radius ring at each equator. If the
+cylinder is so short that its triangles would fail the mesh area check, they
+instead share one centered equator; the poles still retain the requested height.
+At exactly twice the radius the equator is also shared.
 `apply_recipes(source, destination, scene_path, recipes, offsets=None, parents=None)`
 prepares up to sixteen distinct named recipes and publishes one snapshot. A
 failure anywhere publishes nothing. Optional maps select recipe IDs: offsets are
@@ -27,8 +31,12 @@ revision once. `create_environments(destination, recipes,
 offsets=None, parents=None)` constructs a first project through this batch API.
 
 Meshes use meters, right-handed Y-up coordinates and counterclockwise exterior
-triangles. OBJ resources contain actual triangles, explicit flat normals and
-per-triangle UVs; they are not textured material demonstrations.
+triangles. OBJ resources contain actual triangles and explicit flat normals.
+Texture coordinates are written only when the mesh has authored UVs, such as
+`planar_uv` terrain; none are invented. Without authored UVs, the native importer
+shares corners when their position indices match and their face normals match
+after rounding to nine decimals. Coplanar faces can still split through rounding;
+the default box imports with 24 vertices.
 
 `rooms`, `workshop`, `fantasy`, and `science-fiction` accept room count,
 width/depth/height, wall thickness, door width/height, a windows boolean, and an `external_door` boolean (default
@@ -42,8 +50,8 @@ claim the complete themed asset/material catalogs requested by issue #61.
 `terrain` accepts width/depth, resolution, elevation, optional exact heights,
 maximum slope in degrees, smoothing iterations, explicit elevation edits,
 mask/target grids, LOD strides, paths (points/width/elevation),
-and bounded seeded tree scatter. Heights use the actual emitted triangular
-surface for queries. A supplied slope limit is clamped against both triangles
+bounded seeded tree scatter, and optional planar UVs. Height queries use the
+actual emitted triangular surface. A supplied slope limit is clamped against both triangles
 of every cell, and checked again before publication after path/height edits.
 Elevation edits use exact grid coordinates and explicit bounds. Mask weights in
 [0,1] blend the actual elevations toward a bounded target. Both operations reject
@@ -52,6 +60,19 @@ Optional LOD strides must divide the grid interval count; each LOD samples exact
 existing vertices, persists as a separate mesh asset, and stays in the hash-bound
 asset dependency closure. Maximum four LOD levels and the aggregate triangle
 budget include all coarse meshes.
+
+Set `parameters.planar_uv` to `true` to map the whole ground footprint into
+one texture tile. Native U increases with +X and V with +Z, with both axes
+spanning [0, 1]. The stored OBJ uses bottom-left V, which the native importer
+converts to glTF V. Each LOD uses the same coordinates at its shared vertices.
+The option defaults to `false`; omitting it and passing `false` write the same
+assets, without texture coordinates.
+`test_saved_planar_terrain_uvs_match_lods_and_native_obj_import` verifies the
+saved boolean, unchanged assets for explicit `false`, shared ground/LOD UVs,
+and actual GLB/glTF native roundtrips with preserved triangles. It rejects
+non-boolean recipe options before publication. With `HATCH_RIG_INTEROP_TEST=1`,
+`test_khronos_accepts_saved_planar_ground_and_lod_transports` also runs the
+independent Khronos validator on both formats for the ground and each saved LOD.
 
 Tree placement checks complete crown footprint clearance at the boundary and
 exclusions and uses a grid index for minimum-distance tests. Spacing defaults

@@ -1,13 +1,17 @@
 """Real generated geometry, spatial limits and immutable save/reopen regressions."""
+from collections import Counter
 from copy import deepcopy
 import json
 import hashlib
 import math
+import os
 from pathlib import Path
 import tempfile
 import unittest
 import numpy as np
+from model3d_topology import orient_mesh
 from rig_errors import RigError
+from rig_models import Mesh as TopologyMesh
 from scene3d_geometry import Mesh, primitive, wall, extrude, curve, polygon
 from scene3d_terrain import Heightfield, scatter
 from scene3d_environment import plan, create_environment, create_environments, apply_recipe, apply_recipes, load_meshes, fingerprint
@@ -44,7 +48,7 @@ class GeometryTests(unittest.TestCase):
     def test_integer_json_vertices_emit_finite_unit_normals(self):
         mesh=Mesh([[0,0,0],[1,0,0],[0,1,0]],[[0,1,2]])
         mesh.validate();payload=mesh.obj()
-        self.assertIn(b'f 1/1/1 2/2/1 3/3/1',payload)
+        self.assertIn(b'f 1//1 2//1 3//1',payload)
         normals=[line for line in payload.decode().splitlines() if line.startswith('vn ')]
         self.assertEqual(len(normals),1)
         self.assertAlmostEqual(np.linalg.norm([float(v) for v in normals[0].split()[1:]]),1)
@@ -52,6 +56,68 @@ class GeometryTests(unittest.TestCase):
         numeric_strings=Mesh([['0','0','0'],['1','0','0'],['0','1','0']],[[0,1,2]])
         self.assertEqual(numeric_strings.bounds,dict(minimum=[0.,0.,0.],maximum=[1.,1.,0.]))
         self.assertEqual(numeric_strings.obj(),payload)
+
+    def test_default_obj_import_shares_box_corners_by_normal(self):
+        from rig_import import load_character_model
+
+        def imported(mesh):
+            with tempfile.TemporaryDirectory() as temporary:
+                path=Path(temporary)/'mesh.obj';path.write_bytes(mesh.obj())
+                return load_character_model(path).geometry.meshes[0]
+
+        def edge_uses(triangles):
+            return Counter(tuple(sorted(edge)) for a,b,c in np.asarray(triangles).tolist()
+                           for edge in ((a,b),(b,c),(c,a)))
+
+        source=primitive('box');mesh=imported(source)
+        # Three creased sides meet at each of the eight corners; each quad keeps its diagonal.
+        self.assertEqual(len(mesh.positions),24)
+        self.assertEqual(Counter(edge_uses(mesh.triangles).values()),{1:24,2:6})
+        self.assertNotIn('TEXCOORD_0',mesh.attributes)
+        corners=np.asarray(source.vertices)
+        np.testing.assert_array_equal(mesh.positions[mesh.triangles],corners[source.triangles])
+        welded={tuple(p):i for i,p in enumerate(corners.tolist())}
+        shared=[[welded[tuple(mesh.positions[i].tolist())] for i in face] for face in mesh.triangles]
+        self.assertEqual(set(edge_uses(shared).values()),{2})
+
+        # A flat surface stays one connected piece.
+        flat=imported(Heightfield(width=2,depth=2,resolution=5,elevation=1,heights=np.zeros((5,5))).mesh())
+        self.assertEqual(len(flat.positions),25)
+        # Rotated coplanar quads share normals despite cross-product rounding.
+        for kind in ('sphere','torus'):
+            with self.subTest(kind=kind):
+                source=primitive(kind);mesh=imported(source)
+                face_normals=np.asarray(mesh.attributes['NORMAL'])[mesh.triangles]
+                np.testing.assert_array_equal(face_normals,face_normals[:,:1].repeat(3,axis=1))
+                v=np.asarray(source.vertices);f=np.asarray(source.triangles)
+                expected=np.cross(v[f[:,1]]-v[f[:,0]],v[f[:,2]]-v[f[:,0]])
+                expected/=np.linalg.norm(expected,axis=1)[:,None]
+                np.testing.assert_allclose(face_normals[:,0],expected,rtol=0,atol=2e-9)
+                quads=sum(1 for uses in edge_uses(mesh.triangles).values() if uses==2)
+                caps=48 if kind=='sphere' else 0
+                self.assertEqual(quads,(len(source.triangles)-caps)//2)
+
+    def test_coplanar_faces_can_split_after_normal_rounding(self):
+        from rig_import import load_character_model
+
+        source=Mesh([[0,0,0],[1,0.3,1],[2,0.6,2.00000001],[0,0,-3]],
+                    [[0,2,1],[0,1,3]])
+        payload=source.obj()
+        self.assertEqual(sum(line.startswith('vn ') for line in payload.decode().splitlines()),2)
+        with tempfile.TemporaryDirectory() as temporary:
+            path=Path(temporary)/'mesh.obj';path.write_bytes(payload)
+            mesh=load_character_model(path).geometry.meshes[0]
+        self.assertEqual(len(mesh.positions),6)
+        reference=(Path(__file__).resolve().parents[1]/'references'/'scene3d-environment.md').read_text()
+        for description in (Mesh.obj.__doc__,reference):
+            self.assertIn('Coplanar faces can still split through rounding',description)
+            self.assertIn('24 vertices',description)
+
+    def test_authored_texture_coordinates_keep_exact_obj_records(self):
+        mesh=Mesh([[0,0,0],[0,0,1],[1,0,1],[1,0,0]],[[0,1,2],[0,2,3]],[[0,0],[0,1],[1,1],[1,0]])
+        self.assertEqual(mesh.obj().decode().splitlines()[1:],[
+            'v 0 0 0','v 0 0 1','v 1 0 1','v 1 0 0','vn 0 1 0','vn 0 1 0',
+            'vt 0 0','vt 0 1','vt 1 1','vt 1 0','f 1/1/1 2/2/1 3/3/1','f 1/1/2 3/3/2 4/4/2'])
 
     def test_custom_coordinate_overflow_is_rejected_before_normals(self):
         for coordinate in (1e100,1e155):
@@ -92,11 +158,80 @@ class GeometryTests(unittest.TestCase):
             volume=np.einsum('ij,ij->i',v[f[:,0]],np.cross(v[f[:,1]],v[f[:,2]])).sum()/6
             self.assertGreater(volume,0,kind)
 
+    def test_ramp_faces_point_outward_with_exact_volume(self):
+        for dimensions,signed_volume6 in ((dict(),3.),(dict(width=6.5,height=1.6,depth=6.5),3*6.5*1.6*6.5)):
+            mesh=primitive('ramp',**dimensions);v=np.array(mesh.vertices);f=np.array(mesh.triangles)
+            corners=v[f];normals=np.cross(corners[:,1]-corners[:,0],corners[:,2]-corners[:,0])
+            self.assertAlmostEqual(np.einsum('ij,ij->',corners[:,0],np.cross(corners[:,1],corners[:,2])),signed_volume6)
+            self.assertTrue((np.einsum('ij,ij->i',normals,corners.mean(axis=1)-v.mean(axis=0))>0).all())
+
+    def test_closed_shapes_need_no_outward_reorientation(self):
+        # The plane and polygon are open surfaces; the pipe keeps an unwelded profile seam.
+        square=[[0,0],[1,0],[1,1],[0,1]]
+        shapes={kind:primitive(kind) for kind in ('box','cylinder','cone','sphere','capsule','torus','ramp','stairs','beam','platform','door','window')}
+        shapes.update(extrude=extrude(square),reversed_extrude=extrude(square[::-1]),curve=curve([[0,0,0],[1,1,0],[2,1,1]]),
+                      wall=wall(2,2,.2,[dict(x=.5,y=.5,width=.5,height=.5)]))
+        for kind,shape in shapes.items():
+            with self.subTest(kind=kind):
+                mesh=TopologyMesh(kind,np.array(shape.vertices,float),np.array(shape.triangles,np.int64))
+                np.testing.assert_array_equal(orient_mesh(mesh,outward=True).triangles,mesh.triangles)
+
     def test_opening_has_no_crossing_triangles(self):
         mesh=wall(5,3,.2,[dict(x=2,y=0,width=1,height=2)])
         for tri in np.array(mesh.vertices)[mesh.triangles]:
             center=tri.mean(axis=0)
             self.assertFalse(-.5<center[0]<.5 and 0<center[1]<2)
+
+    def test_capsule_hemispheres_are_symmetric_for_odd_and_even_rings(self):
+        segments=16
+        for radius,height in ((1,4),(1,2),(.3,1.7)):
+            for rings in (4,5,7,12):
+                with self.subTest(radius=radius,height=height,rings=rings):
+                    mesh=primitive('capsule',radius=radius,height=height,segments=segments,rings=rings)
+                    v=np.array(mesh.vertices);f=np.array(mesh.triangles);half=height/2-radius
+                    # Each pole is one vertex; every latitude between them is one run of segments.
+                    levels=v[1:-1].reshape(-1,segments,3)
+                    radii=np.hypot(levels[:,:,0],levels[:,:,2]);y=levels[:,0,1]
+                    np.testing.assert_allclose(levels[:,:,1],np.repeat(y[:,None],segments,axis=1),atol=0)
+                    np.testing.assert_allclose(radii,np.repeat(radii[:,:1],segments,axis=1),atol=1e-12)
+                    self.assertTrue((np.diff(y)>0).all())
+                    np.testing.assert_allclose(y,-y[::-1],atol=1e-12)
+                    np.testing.assert_allclose(radii[:,0],radii[::-1,0],atol=1e-12)
+                    np.testing.assert_allclose(v[[0,-1]],[[0,-height/2,0],[0,height/2,0]],atol=1e-12)
+                    for equator in (-half,half):
+                        found=radii[np.isclose(y,equator,rtol=0,atol=1e-12)]
+                        self.assertEqual(len(found),1)
+                        np.testing.assert_allclose(found,radius,atol=1e-12)
+                    # Every latitude lies on its own hemisphere, never on a taper between them.
+                    np.testing.assert_allclose(np.hypot(radii[:,0],np.abs(y)-half),radius,atol=1e-12)
+                    edges=[(int(a),int(b)) for face in f for a,b in zip(face,np.roll(face,-1))]
+                    self.assertEqual(len(set(edges)),len(edges))
+                    self.assertEqual({(b,a) for a,b in edges},set(edges))
+                    volume=np.einsum('ij,ij->i',v[f[:,0]],np.cross(v[f[:,1]],v[f[:,2]])).sum()/6
+                    self.assertGreater(volume,0)
+
+    def test_odd_capsule_uses_center_equator_for_too_thin_band(self):
+        for radius,segments,rings in ((1,16,5),(.15,24,7),(10,128,9)):
+            for gap in (1e-14,1e-12):
+                height=2*radius+gap
+                with self.subTest(radius=radius,segments=segments,rings=rings,gap=gap):
+                    mesh=primitive('capsule',radius=radius,height=height,segments=segments,rings=rings)
+                    v=np.array(mesh.vertices);f=np.array(mesh.triangles)
+                    levels=v[1:-1].reshape(-1,segments,3)
+                    self.assertEqual(np.count_nonzero(levels[:,0,1]==0),1)
+                    np.testing.assert_array_equal(v[[0,-1],1],[-height/2,height/2])
+                    self.assertEqual(len(levels),rings)
+                    edges=[(int(a),int(b)) for face in f for a,b in zip(face,np.roll(face,-1))]
+                    self.assertEqual(len(set(edges)),len(edges))
+                    self.assertEqual({(b,a) for a,b in edges},set(edges))
+                    self.assertGreater(np.einsum('ij,ij->i',v[f[:,0]],np.cross(v[f[:,1]],v[f[:,2]])).sum(),0)
+                    mesh.obj()
+
+        # Once the band clears the area cutoff both equators must be retained.
+        mesh=primitive('capsule',radius=1,height=2+1e-10,segments=16,rings=5)
+        y=np.array(mesh.vertices)[1:-1].reshape(-1,16,3)[:,0,1]
+        self.assertEqual(len(y),6)
+        self.assertEqual(sum(abs(y)<1e-9),2)
 
     def test_invalid_dimensions_and_profiles_rejected(self):
         for kwargs in (dict(width=0),dict(width=float('nan')),dict(no_such_parameter=1)):
@@ -265,6 +400,97 @@ class EnvironmentTests(unittest.TestCase):
                 verified=load_project(staged);selected=verified['project']['scenes'][-1]['path']
                 with self.assertRaises(RigError) as failure:load_meshes(staged,selected)
                 self.assertIsNotNone(failure.exception.__cause__)
+
+    def test_saved_planar_terrain_uvs_match_lods_and_native_obj_import(self):
+        from rig_obj import import_obj
+        from rig_gltf import export_geometry
+        from rig_import import load_character_model
+
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            arguments = dict(width=12, depth=6, resolution=13, elevation=2, lod_strides=[2, 3])
+            original = root / 'original'
+            create_environment(original, recipe('terrain', **arguments))
+            planar = root / 'planar'
+            create_environment(planar, recipe('terrain', planar_uv=True, **arguments))
+
+            def assets(project):
+                bundle = load_project(project)
+                path = bundle['project']['scenes'][-1]['path']
+                scene = bundle['documents'][path]
+                stored = json.loads((project / scene['metadata']['generator_recipe_test']).read_text())
+                self.assertEqual(stored['parameters'].get('planar_uv', False), project == planar)
+                ground = next(node for node in scene['nodes'] if node['id'] == 'test-ground')
+                asset = bundle['documents'][ground['asset']['path']]
+                return path, [asset, *(bundle['documents'][r['path']] for r in asset['lods'])]
+
+            legacy_path, legacy_assets = assets(original)
+            planar_path, planar_assets = assets(planar)
+            explicit_false = root / 'explicit-false'
+            create_environment(explicit_false, recipe('terrain', planar_uv=False, **arguments))
+            self.assertEqual(assets(explicit_false)[1], legacy_assets)
+            self.assertEqual(load_meshes(original, legacy_path), load_meshes(planar, planar_path))
+            for stride, legacy_asset, asset in zip((1, 2, 3), legacy_assets, planar_assets, strict=True):
+                with self.subTest(stride=stride):
+                    path = planar / asset['content']['path']
+                    lines = path.read_text().splitlines()
+                    old = (original / legacy_asset['content']['path']).read_text().splitlines()
+                    self.assertEqual([line for line in lines if line.startswith(('v ', 'vn '))],
+                                     [line for line in old if line.startswith(('v ', 'vn '))])
+                    uv = np.array([list(map(float, line.split()[1:])) for line in lines if line.startswith('vt ')])
+                    n = 12 // stride + 1
+                    self.assertEqual(uv.shape, (n*n, 2))
+                    np.testing.assert_array_equal(uv[[0, n-1, -n, -1]], [[0, 1], [1, 1], [0, 0], [1, 0]])
+                    if stride == 1:
+                        full_uv = uv.reshape(n, n, 2)
+                    else:
+                        np.testing.assert_array_equal(uv, full_uv[::stride, ::stride].reshape(-1, 2))
+                    imported = import_obj(path)
+                    mesh = imported.geometry.meshes[0]
+                    native_uv = np.column_stack((mesh.positions[:, 0] / 12 + .5, mesh.positions[:, 2] / 6 + .5))
+                    np.testing.assert_allclose(mesh.attributes['TEXCOORD_0'], native_uv, rtol=0, atol=1e-15)
+                    for extension in ('glb', 'gltf'):
+                        output = root / f'lod-{stride}.{extension}'
+                        export_geometry(imported.geometry, output, provenance={'fixture': True})
+                        reopened = load_character_model(output).geometry.meshes[0]
+                        np.testing.assert_array_equal(reopened.triangles, mesh.triangles)
+                        np.testing.assert_allclose(reopened.positions, mesh.positions, rtol=0, atol=1e-6)
+                        np.testing.assert_allclose(reopened.attributes['TEXCOORD_0'], native_uv, rtol=0, atol=1e-7)
+            for index, value in enumerate((0, 1, None, 'true', [], {})):
+                with self.subTest(planar_uv=value):
+                    invalid = root / f'invalid-{index}'
+                    with self.assertRaises(RigError):
+                        create_environment(invalid, recipe('terrain', planar_uv=value))
+                    self.assertFalse(invalid.exists())
+
+    @unittest.skipUnless(os.environ.get('HATCH_RIG_INTEROP_TEST') == '1',
+                         'Enable HATCH_RIG_INTEROP_TEST=1 for independent optional validators.')
+    def test_khronos_accepts_saved_planar_ground_and_lod_transports(self):
+        from rig_obj import import_obj
+        from rig_gltf import export_geometry
+        from rig_interop import validate_gltf
+
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            project = root / 'project'
+            create_environment(project, recipe('terrain', width=12, depth=6, resolution=13,
+                                              elevation=2, lod_strides=[2, 3], planar_uv=True))
+            bundle = load_project(project)
+            scene = bundle['documents'][bundle['project']['scenes'][-1]['path']]
+            ground = next(node for node in scene['nodes'] if node['id'] == 'test-ground')
+            asset = bundle['documents'][ground['asset']['path']]
+            assets = [asset, *(bundle['documents'][ref['path']] for ref in asset['lods'])]
+            for stride, asset in zip((1, 2, 3), assets, strict=True):
+                geometry = import_obj(project / asset['content']['path']).geometry
+                for extension in ('glb', 'gltf'):
+                    with self.subTest(stride=stride, extension=extension):
+                        output = root / f'lod-{stride}.{extension}'
+                        exported = export_geometry(geometry, output, provenance={'fixture': True})
+                        report = validate_gltf(output)
+                        self.assertTrue(report['ok'], report)
+                        self.assertEqual(report['issues']['numErrors'], 0)
+                        self.assertIs(report['issues']['truncated'], False)
+                        self.assertEqual(report['asset_sha256'], exported['sha256'])
 
     def test_actual_terrain_lod_dependency_closure_survives_reopen(self):
         with tempfile.TemporaryDirectory() as temp:

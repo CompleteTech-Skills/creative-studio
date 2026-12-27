@@ -7,7 +7,7 @@ import shutil
 import tempfile
 import zipfile
 from asset_contracts import versions
-from atomic_publish import _rename_no_replace
+from atomic_publish import _rename_no_replace, _validate_publication_path
 
 MAX_ARCHIVE_BYTES = 1024 * 1024 * 1024
 
@@ -125,6 +125,7 @@ def restore_run(archive_path, destination):
     import hatch
     receipt = verify_archive(archive_path)
     destination = Path(destination)
+    _validate_publication_path(destination)
     if destination.exists() or destination.is_symlink():
         raise ValueError('restore destination must not exist; use a new directory')
     # Resolve parent aliases without following a destination link created after the check.
@@ -138,6 +139,10 @@ def restore_run(archive_path, destination):
                 path.parent.mkdir(parents=True, exist_ok=True)
                 path.write_bytes(archive.read(name))
         data = hatch.read(stage / 'imagegen-jobs.json')
+        jobs = data.get('jobs')
+        if 'director_budget' in data or (isinstance(jobs, list) and any(
+                isinstance(job, dict) and 'budget_operation' in job for job in jobs)):
+            raise ValueError('budgeted acquisitions cannot be restored without an explicit accounting reconciliation transaction')
         if data.get('schema_version') == 2:
             migrate(stage)
             data = hatch.manifest(stage)

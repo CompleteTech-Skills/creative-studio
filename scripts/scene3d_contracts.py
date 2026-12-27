@@ -19,13 +19,14 @@ import re
 import unicodedata
 
 from portable_paths import existing_relative
-from rig_errors import RigError, RoundedJsonInteger, decode_json, finite_json, normalize_root, open_payload
+from rig_errors import RigError, RoundedJsonInteger, decode_json, finite_json, normalize_root, open_payload, open_payload_at, owned_directory_fd, payload_io_error
 
 MAX_DOCUMENT_BYTES = 16 * 1024 * 1024
 MAX_FILES = 4096
 MAX_TOTAL_BYTES = 1024 ** 3
 MAX_NODES = 10000
 MAX_DEPTH = 128
+MIN_SCALE_RATIO = 1e-8
 COORDINATES = dict(handedness='right', right='+X', up='+Y', forward='+Z', unit='meter',
                    angles='radian', quaternion='XYZW', matrices='column-vectors', time='second')
 KINDS = ('project', 'scene', 'shot', 'node', 'asset', 'prefab', 'animation', 'render')
@@ -336,13 +337,20 @@ def _unicode_scalars(value):
             _unicode_scalars(child)
 
 
+def _stable_scale(scale):
+    return min(scale) / max(scale) >= MIN_SCALE_RATIO
+
+
+def _require_stable_scale(scale):
+    require(_stable_scale(scale), 'Transform scale is numerically unstable.')
+
+
 def _transforms(value, kind):
     for name, transform in _typed_values(value, ref(kind)):
         if name == 'transform':
             q = transform['rotation']
             require(abs(sum(x*x for x in q) - 1) <= 1e-6, 'Quaternion must already be normalized.')
-            require(min(transform['scale']) / max(transform['scale']) >= 1e-8,
-                    'Transform scale is numerically unstable.')
+            _require_stable_scale(transform['scale'])
         elif name == 'bounds':
             require(all(a <= b for a, b in zip(transform['minimum'], transform['maximum'])), 'Inverted bounds.')
 
@@ -665,19 +673,21 @@ def validate_document(value, kind=None):
     return value
 
 
-def canonical_bytes(value):
-    value = validate_document(value)
+def _canonical_chunks(value, *, used):
     # Bound encoded output while walking tokens instead of materializing a
     # potentially oversized whole JSON string before checking its byte length.
     encoder = json.JSONEncoder(sort_keys=True, separators=(',', ':'),
                                ensure_ascii=False, allow_nan=False)
-    chunks, size = [], 1  # Include the terminating newline in the byte budget.
     for token in encoder.iterencode(value):
         chunk = token.encode('utf-8')
-        size += len(chunk)
-        require(size <= MAX_DOCUMENT_BYTES, 'Canonical manifest exceeds 16 MiB.')
-        chunks.append(chunk)
-    return b''.join(chunks) + b'\n'
+        used += len(chunk)
+        require(used <= MAX_DOCUMENT_BYTES, 'Canonical manifest exceeds 16 MiB.')
+        yield chunk
+
+
+def canonical_bytes(value):
+    value = validate_document(value)
+    return b''.join(_canonical_chunks(value, used=1)) + b'\n'
 
 
 def document_hash(value):
@@ -711,6 +721,39 @@ def load_project(root, name='project.json'):
     """
     root = normalize_root(root)
     require(root.is_dir(), 'Project root must be a directory.')
+
+    def file_size(path):
+        try:
+            return admitted_size(path)
+        except OSError as exc:  # Its text can hold the local project folder.
+            refused = payload_io_error(exc, path)
+        try:
+            raise refused
+        finally:
+            refused.__context__ = None
+
+    def admitted_size(path):
+        target = root
+        for part in path.split('/'):
+            target = target / part
+            require(not target.is_symlink(), 'Dependency path traverses a symlink.')
+            require(not getattr(target, 'is_junction', lambda: False)(), 'Dependency path traverses a junction.')
+            # Resolve only this containment comparison, never the authority used
+            # for opening files below. Registered descriptor roots stay pinned.
+            require(target.resolve().is_relative_to(root.resolve()), 'Dependency resolves outside the project root.')
+        require(target.is_file(), 'Missing regular dependency: ' + path)
+        return target.stat().st_size
+
+    return _load_project(name, lambda path: open_payload(root, path, profile='scene3d'), file_size)
+
+
+def load_project_at(root_fd, name='project.json'):
+    """Verify the project and its closure relative to a caller-held directory."""
+    with owned_directory_fd(root_fd) as descriptor:
+        return _load_project(name, lambda path: open_payload_at(descriptor, path, profile='scene3d'))
+
+
+def _load_project(name, open_file, file_size=None):
     documents, inventory, identities, edges, aliases, payloads = {}, {}, {}, {}, {}, {}
     total = 0
     budgets = dict(max_files=MAX_FILES, max_bytes=MAX_TOTAL_BYTES, max_nodes=MAX_NODES, max_frames=1_000_000)
@@ -721,23 +764,19 @@ def load_project(root, name='project.json'):
         folded = unicodedata.normalize('NFC', path).casefold()
         require(folded not in aliases or aliases[folded] == path, 'Portable path alias collision.')
         aliases[folded] = path
-        target = root
-        for part in path.split('/'):
-            target = target / part
-            require(not target.is_symlink(), 'Dependency path traverses a symlink.')
-            require(not getattr(target, 'is_junction', lambda: False)(), 'Dependency path traverses a junction.')
-            # Resolve only this containment comparison, never the authority used
-            # for opening files below. Registered descriptor roots stay pinned.
-            require(target.resolve().is_relative_to(root.resolve()), 'Dependency resolves outside the project root.')
-        require(target.is_file(), 'Missing regular dependency: ' + path)
-        size = target.stat().st_size
-        require(size <= budgets['max_bytes'] - total, 'Project byte budget exceeded.')
+        size = file_size(path) if file_size is not None else None
+        if size is not None:
+            require(size <= budgets['max_bytes'] - total, 'Project byte budget exceeded.')
         require(len(inventory) < budgets['max_files'], 'Project file budget exceeded.')
         digest = hashlib.sha256()
         observed = 0
         chunks = []
-        with open_payload(root, path, profile='scene3d') as (stream, opened):
-            require(opened.st_size == size, 'Dependency changed size while opening: ' + path)
+        with open_file(path) as (stream, opened):
+            if size is None:
+                size = opened.st_size
+                require(size <= budgets['max_bytes'] - total, 'Project byte budget exceeded.')
+            else:
+                require(opened.st_size == size, 'Dependency changed size while opening: ' + path)
             while True:
                 chunk = stream.read(min(1024*1024, budgets['max_bytes'] - total + 1))
                 if not chunk:

@@ -1,4 +1,5 @@
 """Operational hierarchy/prefab/import acceptance using real native files."""
+from contextlib import nullcontext
 from copy import deepcopy
 import base64
 import hashlib
@@ -8,6 +9,7 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -17,7 +19,7 @@ from asset_library import AssetLibrary
 from rig_errors import RigError
 from rig_gltf import GltfBuilder, export_gltf
 from rig_math import axis_angle
-from rig_test_helpers import fixture as rig_fixture
+from rig_test_helpers import fixture as rig_fixture, single_bone_fixture
 from scene3d_contracts import canonical_bytes, load_project, schemas, validate_document
 from scene3d_example import build_example, node, TRANSFORM
 from scene3d_graph import SceneGraph, transform_for_matrix
@@ -25,6 +27,7 @@ from scene3d_import import (add_import, evaluate_imported_vertices, import_gltf,
                             materialize, source_snapshot, resolve_import, edit_mesh_vertices)
 from scene3d_edit import apply_commands
 from scene3d_prefabs import PrefabLibrary
+import scene3d_snapshot
 from scene3d_snapshot import snapshot_project
 
 
@@ -845,16 +848,21 @@ class SceneServiceTests(unittest.TestCase):
             self.assertEqual(hashlib.sha256((self.root/'portable'/path).read_bytes()).hexdigest(), info['sha256'])
 
     def test_snapshot_racing_destination_and_stale_source_are_preserved(self):
-        import scene3d_snapshot
-        original = scene3d_snapshot._rename_no_replace
         destination = self.root/'race'
         inode = []
+        if os.name == 'nt':
+            from atomic_windows import PrivateStage
+            publisher, operation = PrivateStage, 'publish_to'
+        else:
+            publisher, operation = scene3d_snapshot, '_rename_no_replace'
+        original = getattr(publisher, operation)
+
         def race(stage, target, **publication):
             selected = destination if publication else target
             selected.mkdir()
             inode.append(selected.stat().st_ino)
             return original(stage, target, **publication)
-        with patch.object(scene3d_snapshot, '_rename_no_replace', race), self.assertRaises(OSError) as caught:
+        with patch.object(publisher, operation, race), self.assertRaises(OSError) as caught:
             snapshot_project(self.root/'source', destination)
         import errno
         self.assertEqual(caught.exception.errno, errno.EEXIST)
@@ -945,7 +953,7 @@ class SceneServiceTests(unittest.TestCase):
         self.assertEqual(output['inventory'][path]['sha256'], hashlib.sha256(payload).hexdigest())
         load_project(self.root/'foreign-copy')
 
-    def test_hybrid_snapshot_delegates_complete_native_legacy_closure(self):
+    def _verify_hybrid_snapshot_round_trip(self):
         from production_fixture import build_fixture_project
         from production_contracts import load_project as load_legacy_project
         legacy_root = self.root/'source/legacy'
@@ -966,6 +974,51 @@ class SceneServiceTests(unittest.TestCase):
         for path, payload in before.items():
             self.assertEqual((self.root/'hybrid/legacy'/path).read_bytes(), payload)
         self.assertGreater(len(output['inventory']), len(self.bundle['inventory'])+len(legacy['inventory']))
+        return output
+
+    def test_hybrid_snapshot_delegates_complete_native_legacy_closure(self):
+        self._verify_hybrid_snapshot_round_trip()
+
+    @unittest.skipUnless(sys.platform == 'darwin' or sys.platform.startswith('linux'),
+                         'POSIX descriptor-relative snapshot publication')
+    def test_protected_descriptor_hybrid_snapshot_round_trip(self):
+        # Linux exercises the same consumer with its own kernel exclusive rename.
+        # In the macOS workflow the native platform dispatch needs no override.
+        routing = (nullcontext() if sys.platform == 'darwin'
+                   else patch.object(scene3d_snapshot, 'sys', SimpleNamespace(platform='darwin')))
+        with routing, patch.object(scene3d_snapshot, '_publish_snapshot_fd',
+                                   wraps=scene3d_snapshot._publish_snapshot_fd) as publisher:
+            output = self._verify_hybrid_snapshot_round_trip()
+            publisher.assert_called_once()
+        destination = self.root / 'hybrid'
+        observed = {}
+        for path in destination.rglob('*'):
+            if path.is_file():
+                data = path.read_bytes()
+                observed[path.relative_to(destination).as_posix()] = dict(
+                    bytes=len(data), sha256=hashlib.sha256(data).hexdigest())
+        self.assertEqual(observed, output['inventory'])
+        self.assertEqual(observed['project.json']['sha256'], output['project_sha256'])
+        stages = list(self.root.glob('.scene3d-snapshot-*'))
+        self.assertEqual(len(stages), 1)
+        self.assertEqual(list(stages[0].iterdir()), [])
+
+    @unittest.skipUnless(os.open in os.supports_dir_fd, 'descriptor-relative project reads')
+    def test_hybrid_legacy_descriptor_validates_canonical_fixture(self):
+        from production_fixture import build_fixture_project
+        from production_contracts import load_project as load_legacy_project, load_project_at
+        legacy_root = (self.root / 'source' / 'legacy').resolve()
+        build_fixture_project(legacy_root)
+        expected = load_legacy_project(legacy_root)
+        fd = os.open(legacy_root, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            project_digest = hashlib.sha256((legacy_root / 'project.json').read_bytes()).hexdigest()
+            observed = load_project_at(fd, expected_project_sha256=project_digest)
+            self.assertEqual(os.fstat(fd).st_ino, legacy_root.stat().st_ino)
+        finally:
+            os.close(fd)
+        self.assertIsNone(observed['root'])
+        self.assertEqual(observed, dict(expected, root=None))
 
     def test_locked_promoted_child_and_invalid_contexts_are_structured(self):
         graph = self.graph()
@@ -1320,6 +1373,20 @@ class RealSceneImportTests(unittest.TestCase):
         result = self.native_evidence('browser-rest', lambda: verify_browser(rig, self.root/'viewer'))
         self.assertTrue(result['ok'])
         self.assertTrue(result['ui_playback'])
+
+    @unittest.skipUnless(os.environ.get('HATCH_RIG_BROWSER_TEST') == '1',
+                         'Enable actual Chromium to verify a single-bone morph rig.')
+    def test_actual_single_bone_morph_rig_threejs_vertex_comparison(self):
+        from rig_browser import verify_browser
+        from rig_viewer import create_review_ui
+        rig = single_bone_fixture(self.root)
+        self.assertEqual(len(rig.skeleton['bones']), 1)
+        create_review_ui(rig, self.root/'single-bone-viewer')
+        result = self.native_evidence('browser-single-bone', lambda: verify_browser(rig, self.root/'single-bone-viewer'))
+        self.assertTrue(result['ok'])
+        self.assertGreater(result['compared_vertices'], 0)
+        self.assertTrue(result['ui_playback'])
+        self.assertTrue(result['ui_weights'])
 
     @unittest.skipUnless(os.environ.get('HATCH_RIG_BROWSER_TEST') == '1',
                          'Enable actual Chromium to verify version-scoped clip label mappings.')

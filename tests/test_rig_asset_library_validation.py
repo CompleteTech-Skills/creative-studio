@@ -12,7 +12,7 @@ from unittest.mock import Mock, patch
 
 from asset_library import AssetLibrary
 from asset_library_import import ImportPipeline
-from asset_library_validation import _generated_workspace, validate_asset
+from asset_library_validation import _generated_workspace, _preflight, validate_asset
 from rig_contracts import DEFAULT_LIMITS
 from rig_errors import RigError, object_hash
 from rig_gltf import GltfBuilder, read_gltf
@@ -128,16 +128,30 @@ class NativeVerificationTests(unittest.TestCase):
         self.license = self.root / 'license.txt'
         self.license.write_bytes(b'Engineering test fixture. CC0-1.0.\n')
 
-    def import_asset(self, source=None, *, category='prop', scale=2):
+    def import_asset(self, source=None, *, category='prop', scale=2, asset_id='triangle'):
         if source is None:
             source = import_fixture.NativeImportTests.external_source(SimpleNamespace(root=self.root))
             document = json.loads(source.read_bytes())
             document['nodes'][0]['translation'] = [3, -1, 2]
             source.write_text(json.dumps(document), encoding='utf-8')
-        identity = dict(import_fixture.IDENTITY, kind=category)
+        identity = dict(import_fixture.IDENTITY, id=asset_id, slug=asset_id, kind=category)
         return ImportPipeline(self.library).import_asset(
             source, identity=identity, version='1.0.0', metadata=import_fixture.METADATA,
             license_file=self.license, fixture=True, unit_scale=scale)
+
+    def test_geometry_only_obj_cannot_verify_as_material(self):
+        source = self.root / 'triangle.obj'
+        source.write_bytes(b'v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n')
+        with self.subTest(category='prop'):
+            reference = self.import_asset(source)
+            report = validate_asset(self.library, reference)
+            self.assertEqual(report['authored_materials'], 0)
+            self.assertEqual(report['capabilities'], ['mesh'])
+        with self.subTest(category='material'):
+            reference = self.import_asset(source, category='material', asset_id='triangle-material')
+            with self.assertRaises(RigError) as error:
+                validate_asset(self.library, reference)
+            self.assertEqual(error.exception.report['code'], 'ASSET_TECHNICAL_CATEGORY')
 
     def test_textured_import_reopens_and_verifies_without_library_changes(self):
         reference = self.import_asset()
@@ -163,6 +177,18 @@ class NativeVerificationTests(unittest.TestCase):
         self.assertFalse(report['production_approved'])
         self.assertEqual(report['visual_review'], 'unreviewed')
         self.assertEqual(report['capabilities'], ['material', 'mesh', 'texture'])
+        self.assertEqual(report['payload']['bytes'], 928)
+        self.assertEqual(report['resources'], dict(
+            active_mesh_primitives=1, active_nodes=2, accessors=2,
+            embedded_image_count=1, embedded_image_encoded_bytes=79, embedded_image_pixels=4,
+            gltf_load_estimate=dict(
+                method='native-gltf-load-conservative-v1',
+                scope='geometry metadata/accessors/instances only; image decoding requires separate admission',
+                memory_bytes=2_161_480, array_bytes=840),
+            verification_reserve_bytes=18_943_103,
+            native_decode_memory_budget_bytes=2_128_540_545,
+            raster_estimate_bytes=64, raster_budget_bytes=1_064_270_272,
+        ))
         self.assertEqual(report['geometry'], dict(vertices=3, triangles=1, bounds=[[6, -2, 4], [8, 0, 4]],
                                                   dimensions_m=[2, 2, 0], surface_area_m2=2))
         self.assertEqual([(node['node'], node['parent']) for node in report['hierarchy']], [(1, None), (0, 1)])
@@ -385,6 +411,31 @@ class NativeVerificationTests(unittest.TestCase):
                 validate_asset(self.library, reference)
         self.assertEqual(error.exception.report['code'], 'RIG_VALIDATOR_MISSING')
         self.assertNotIn(str(self.root), json.dumps(error.exception.report))
+
+    def test_reported_resource_estimates_match_admission_boundaries(self):
+        reference = self.import_asset()
+        report = validate_asset(self.library, reference)
+        resources = report['resources']
+        reserve = resources['verification_reserve_bytes']
+        raster_estimate = resources['raster_estimate_bytes']
+        minimum_raster_admission = reserve + 2 * raster_estimate
+        with patch('asset_library_validation.validate_gltf') as independent:
+            for memory_bytes, code in ((reserve, 'RIG_LIMIT_MEMORY'),
+                                       (minimum_raster_admission - 1, 'RIG_LIMIT_TEXTURE')):
+                with self.subTest(memory_bytes=memory_bytes), self.assertRaises(RigError) as error:
+                    validate_asset(self.library, reference, limits={'memory_bytes': memory_bytes})
+                self.assertEqual(error.exception.report['code'], code)
+            independent.assert_not_called()
+
+        path = self.root / 'normalized.glb'
+        payload = self.library.read_file(reference, 'normalized.glb')
+        path.write_bytes(payload)
+        profile = dict(report['limits'], memory_bytes=minimum_raster_admission)
+        *_, admitted = _preflight(path, len(payload), profile)
+        self.assertEqual(admitted['verification_reserve_bytes'], reserve)
+        self.assertEqual(admitted['native_decode_memory_budget_bytes'], 2 * raster_estimate)
+        self.assertEqual(admitted['raster_budget_bytes'], raster_estimate)
+        self.assertEqual(admitted['raster_estimate_bytes'], raster_estimate)
 
     def test_canonical_owner_missing_or_corrupt_bytes_fail_before_decode(self):
         reference = self.import_asset()

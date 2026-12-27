@@ -5,6 +5,7 @@ import numpy as np
 from scene3d_graph import require
 
 MAX_TRIANGLES = 200000
+MIN_TRIANGLE_CROSS = 1e-12
 
 
 def numeric_array(value, label):
@@ -31,6 +32,7 @@ def count(value, name, low=3, high=256):
 class Mesh:
     vertices: list
     triangles: list
+    texcoords: list | None = None
 
     def validate(self, budget=MAX_TRIANGLES):
         count(budget, 'triangle budget', 1, MAX_TRIANGLES)
@@ -43,8 +45,11 @@ class Mesh:
                 'Invalid or excessive mesh vertices.', 'SCENE3D_GEOMETRY')
         require(f.ndim == 2 and f.shape[1] == 3 and 1 <= len(f) <= budget and f.dtype.kind in 'iu'
                 and f.min() >= 0 and f.max() < len(v), 'Invalid or excessive triangle indices.', 'SCENE3D_GEOMETRY')
+        if self.texcoords is not None:
+            uv = numeric_array(self.texcoords, 'texture coordinates')
+            require(uv.shape == (len(v), 2),'Expected one UV pair per vertex.', 'SCENE3D_GEOMETRY')
         area = np.linalg.norm(np.cross(v[f[:, 1]]-v[f[:, 0]], v[f[:, 2]]-v[f[:, 0]]), axis=1)
-        require(np.isfinite(area).all() and (area > 1e-12).all(), 'Degenerate geometry.', 'SCENE3D_GEOMETRY')
+        require(np.isfinite(area).all() and (area > MIN_TRIANGLE_CROSS).all(), 'Degenerate geometry.', 'SCENE3D_GEOMETRY')
         return self
 
     @property
@@ -54,18 +59,34 @@ class Mesh:
         return dict(minimum=v.min(axis=0).tolist(), maximum=v.max(axis=0).tolist())
 
     def obj(self):
-        """Separate vertex normals preserve hard edges; planar per-face UVs are explicit."""
+        """Write flat normals, plus texture coordinates only when the mesh has them.
+
+        Without authored UVs, the native importer shares corners when their position
+        indices match and their face normals match after rounding to nine decimals.
+        Coplanar faces can still split through rounding; the default box imports with
+        24 vertices.
+        """
         self.validate()
         lines = ['# Scene3D procedural geometry v1; right handed Y up meters']
         lines += ['v '+' '.join(format(float(x), '.17g') for x in p) for p in self.vertices]
         v = numeric_array(self.vertices,'vertices')
-        for a,b,c in self.triangles:
+        shared, normal_ids = {}, []
+        for i,(a,b,c) in enumerate(self.triangles):
             normal = np.cross(v[b]-v[a], v[c]-v[a]); length=float(np.linalg.norm(normal))
             require(math.isfinite(length) and length>1e-12,'Cannot emit a nonfinite or degenerate normal.')
             normal /= length
-            lines.append('vn '+' '.join(format(float(x), '.17g') for x in normal))
-        lines += ['vt 0 0','vt 1 0','vt 0 1']
-        lines += [f'f {a+1}/1/{i+1} {b+1}/2/{i+1} {c+1}/3/{i+1}' for i,(a,b,c) in enumerate(self.triangles)]
+            # Rounding reduces cross-product noise; + 0.0 folds -0.0 into 0.0.
+            key = i if self.texcoords is not None else tuple((np.round(normal, 9)+0.0).tolist())
+            if key not in shared:
+                shared[key] = len(shared)+1
+                lines.append('vn '+' '.join(format(float(x), '.17g') for x in normal))
+            normal_ids.append(shared[key])
+        if self.texcoords is None:
+            lines += [f'f {a+1}//{n} {b+1}//{n} {c+1}//{n}' for n,(a,b,c) in zip(normal_ids,self.triangles)]
+        else:
+            lines += ['vt '+' '.join(format(float(x), '.17g') for x in uv) for uv in self.texcoords]
+            lines += [f'f {a+1}/{a+1}/{n} {b+1}/{b+1}/{n} {c+1}/{c+1}/{n}'
+                      for n,(a,b,c) in zip(normal_ids,self.triangles)]
         return ('\n'.join(lines)+'\n').encode()
 
 
@@ -141,9 +162,21 @@ def primitive(kind, **p):
         rings=count(p.get('rings',12),'rings',4,128)
         require(kind!='capsule' or h>=2*r, 'Capsule height must include its hemispheres.')
         half=0 if kind=='sphere' else h/2-r
+        shared_equator=False
+        if kind=='capsule' and rings%2 and half:
+            # Use the same vertices and cross products as revolve/Mesh.validate, including
+            # roundoff at each segment, before deciding whether the band is viable.
+            lower=np.array([[r*math.cos(2*math.pi*i/segments),-half,r*math.sin(2*math.pi*i/segments)] for i in range(segments)])
+            upper=lower.copy();upper[:,1]=half
+            next_lower=np.roll(lower,-1,axis=0);next_upper=np.roll(upper,-1,axis=0)
+            area1=np.linalg.norm(np.cross(upper-lower,next_upper-lower),axis=1)
+            area2=np.linalg.norm(np.cross(next_upper-lower,next_lower-lower),axis=1)
+            shared_equator=bool((area1<=MIN_TRIANGLE_CROSS).any() or (area2<=MIN_TRIANGLE_CROSS).any())
         profile=[(0,-half-r)]
         profile += [(r*math.sin(math.pi*i/rings), -half+r*-math.cos(math.pi*i/rings)) for i in range(1,rings//2+1)]
-        if half: profile.append((r,half))
+        # An odd ring count has no latitude at the equator, so close the lower hemisphere explicitly.
+        if kind=='capsule' and rings%2: profile.append((r,0 if shared_equator else -half))
+        if half and not shared_equator: profile.append((r,half))
         profile += [(r*math.sin(math.pi*i/rings),half-r*math.cos(math.pi*i/rings)) for i in range(rings//2+1,rings)]
         profile += [(0,half+r)]
         return revolve(profile,segments)
@@ -153,7 +186,7 @@ def primitive(kind, **p):
             steps=count(p.get('steps',8),'steps',1,128)
             return combine([(box(w,h*(i+1)/steps,d/steps),[0,h*(i+1)/steps/2,-d/2+d*(i+.5)/steps]) for i in range(steps)])
         return Mesh([[-w/2,0,-d/2],[w/2,0,-d/2],[-w/2,0,d/2],[w/2,0,d/2],[-w/2,h,d/2],[w/2,h,d/2]],
-                    [[0,2,3],[0,3,1],[0,1,5],[0,5,4],[0,4,2],[1,3,5],[2,4,5],[2,5,3]]).validate()
+                    [[0,3,2],[0,1,3],[0,5,1],[0,4,5],[0,2,4],[1,5,3],[2,5,4],[2,3,5]]).validate()
     if kind=='pipe':
         inner=positive(p.get('inner_radius',r*.75),'inner_radius'); require(inner<r,'Pipe interior must be smaller than exterior.')
         # Closed profile gives actual hollow pipe, including annular end faces.
