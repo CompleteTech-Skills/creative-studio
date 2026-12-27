@@ -317,6 +317,23 @@ class NestedFoldTests(unittest.TestCase):
         self.assertEqual(solve_ik(skeleton, pose, declaration, **controls).iterations, 0)
         return pose, declaration, controls
 
+    def test_shared_neighbor_rounding_cannot_hide_pole_mismatch(self):
+        skeleton = chain_skeleton(4)
+        z = 2.**38
+        pose, declaration, controls = self.admitted_seed(skeleton, z, gap=1/64)
+        # At b2 the plane weights of b1, pole and b3 are -63, 126 and
+        # 1 divided by 64. Including b2 allows just under four steps.
+        for steps in (4, 7):
+            with self.subTest(steps=steps):
+                dz = steps * math.ulp(z)
+                pose['bones']['b2']['translation'][2] = dz
+                pose['bones']['b3']['translation'][2] = -dz
+                self.assertEqual(match_fk_to_ik(skeleton, pose, declaration), controls)
+                self.assertEqual(evaluate_fk(skeleton, pose)['b2'][2, 3], z + dz)
+                result = solve_ik(skeleton, pose, declaration, **controls)
+                self.assertGreater(result.iterations, 0)
+                self.assertEqual(evaluate_fk(skeleton, result.pose)['b2'][2, 3], z)
+
     def test_aim_failure_on_admitted_seed_retries_from_original_pose(self):
         skeleton = chain_skeleton(5)
         skeleton['bones'][4]['parent'] = 'b2'

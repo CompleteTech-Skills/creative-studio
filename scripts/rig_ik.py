@@ -510,6 +510,53 @@ def _pole_determinant(axis, joint, toward, axis_error, joint_error, pole_error):
     return determinant, linear_error + mixed_error + rounding_error
 
 
+def _within_pole_resolution(start, end, joint, pole):
+    """Test the supplied pole against one coordinate step per original point."""
+    points = (start, end, joint, pole)
+    steps = [_coordinate_resolution(point) for point in points]
+    # The short axis can lose precision when its two segments cancel.
+    segment_steps = (_coordinate_resolution(joint - start), _coordinate_resolution(end - joint))
+
+    # Binary floats and their steps are dyadic. Scale to common integer
+    # units so cancellation in long offsets costs no extra tolerance.
+    scale = float(min(map(min, [*steps, *segment_steps]))).as_integer_ratio()[1]
+
+    def scaled(row):
+        ratios = (float(x).as_integer_ratio() for x in row)
+        return tuple(n * (scale // d) for n, d in ratios)
+
+    def cross(a, b):
+        return (a[1]*b[2] - a[2]*b[1], a[2]*b[0] - a[0]*b[2], a[0]*b[1] - a[1]*b[0])
+
+    vertices = list(map(scaled, points))
+    a, b, c = [tuple(x - y for x, y in zip(vertex, vertices[0])) for vertex in vertices[1:]]
+    gradients = [cross(b, c), cross(c, a), cross(a, b)]
+    determinant = sum(x*y for x, y in zip(a, gradients[0]))
+    # Moving the origin changes all three offsets together. Combine
+    # their signed derivatives before taking any absolute values.
+    gradients.insert(0, tuple(-sum(column) for column in zip(*gradients)))
+    point_steps = list(map(scaled, steps))
+    axis_step = tuple(map(sum, zip(*map(scaled, segment_steps))))
+
+    def bound(axis_end):
+        errors = point_steps.copy()
+        errors[axis_end] = tuple(x+y for x, y in zip(errors[axis_end], axis_step))
+        total = sum(abs(x)*step for gradient, error in zip(gradients, errors)
+                    for x, step in zip(gradient, error))
+        # In the four-point determinant each pair of perturbations has
+        # the opposite edge as coefficient. Triple products have sign +/-1.
+        for i, j, k, l in permutations(range(4)):
+            total += errors[i][0] * errors[j][1] * errors[k][2]
+            if k < l:
+                for x, y, z in ((0, 1, 2), (1, 2, 0), (2, 0, 1)):
+                    total += errors[i][x] * errors[j][y] * abs(vertices[k][z] - vertices[l][z])
+        return total
+
+    # Either neighbor can anchor the axis. Charge segment rounding only
+    # to the other end, and require agreement with both choices.
+    return abs(determinant) <= bound(0) and abs(determinant) <= bound(1)
+
+
 def _matched_nested_fold(points, target, pole, pole_cutoff):
     """Recognize an already satisfied pole when its neighbor axes are ill-conditioned."""
     if not np.array_equal(points[-1], target):
@@ -545,10 +592,8 @@ def _matched_nested_fold(points, target, pole, pole_cutoff):
         # The change in the projection operator is the sine of the axis
         # angle. Bound it by the relative axis error plus projection roundoff.
         tilt = np.linalg.norm(axis_error) + 4 * np.finfo(float).eps
-        # A second estimate uses the two incident segments whose sum forms
-        # this axis. Their coordinate resolution matters when they nearly cancel.
-        segment_error = (_coordinate_resolution(points[i] - neighbors[0])
-                         + _coordinate_resolution(neighbors[1] - points[i])) / length
+        if not _within_pole_resolution(*neighbors, points[i], pole):
+            return False
         # Changing the origin along the axis preserves the determinant.
         # Long, nearly parallel offsets can inflate its rounding bound at
         # one end, so require agreement from both neighbors independently.
@@ -577,19 +622,12 @@ def _matched_nested_fold(points, target, pole, pole_cutoff):
             # multiples as fixed and bound the multiply and subtract steps.
             joint_error += _coordinate_resolution(axis * joint_along) + _coordinate_resolution(joint)
             pole_error += _coordinate_resolution(axis * pole_along) + _coordinate_resolution(toward)
-            # Also check the actual control at the resolution of these two
-            # segments. An ill-conditioned first bend can give a large error
-            # box even for an exactly represented pole. That box alone must
-            # never excuse a resolved mismatch elsewhere in the chain.
-            bounds = ((axis_error, pole_error + match_error),
-                      (axis_error + segment_error, pole_error))
-            for axis_bound, pole_bound in bounds:
-                projected, projected_error = _pole_determinant(
-                    axis, joint, toward, axis_bound,
-                    joint_error + abs(joint_along) * axis_bound,
-                    pole_bound + abs(pole_along) * axis_bound)
-                if not abs(projected) <= projected_error:
-                    return False
+            projected, projected_error = _pole_determinant(
+                axis, joint, toward, axis_error,
+                joint_error + abs(joint_along) * axis_error,
+                pole_error + match_error + abs(pole_along) * axis_error)
+            if not abs(projected) <= projected_error:
+                return False
     return True
 
 

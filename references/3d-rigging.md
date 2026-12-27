@@ -434,8 +434,10 @@ normalization. The alignment test measures the scalar triple product of the
 neighbor axis, joint offset and pole offset, with roundoff bounded by the
 magnitudes of its individual products. It repeats the test with projected
 offsets from both neighbors to reduce cancellation. It also checks the supplied
-pole at the resolution of the two adjacent segments, so uncertainty in the
-first bend alone cannot mask a later mismatch.
+pole with an integer-scaled determinant of the four original points. This
+combines each point's contributions before bounding its rounding error and
+allows for cancellation of the two adjacent segments once per axis. Uncertainty
+in the first bend alone cannot mask a later mismatch.
 
 FABRIK runs normally if a joint or pole projection is poorly resolved, if
 the projected pole could fall below the solver's cutoff, or if the target or
