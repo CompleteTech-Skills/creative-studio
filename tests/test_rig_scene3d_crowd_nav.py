@@ -55,6 +55,27 @@ def reference(blocked, size, start, goal):
 
 
 class NavigationTests(unittest.TestCase):
+    def test_off_grid_connectors_cannot_cross_blocked_corner(self):
+        walls = [box(.9, -.1, 1.1, .1), box(-.1, .9, .1, 1.1)]
+        for start, goal in (((.25, .25), (1, 1)), ((1, 1), (.25, .25))):
+            with self.subTest(start=start):
+                self.assertEqual(route(start, goal, (0, 0, 1, 1), walls).status, 'no-route')
+
+    def test_decimal_grid_smoothing_preserves_blocked_corner(self):
+        a, b = (.1, 0), (.30000000000000004, .2)
+        walls = [box(.29, 0, .31, .01)]
+        for start, goal in ((a, b), (b, a)):
+            with self.subTest(start=start):
+                result = route(start, goal, (.1, 0, .31, .2), walls, cell_size=.2)
+                self.assertEqual(result.path, (start, (.1, .2), goal))
+
+    def test_rounded_grid_boundary_cannot_escape_wall(self):
+        walls = [box(.15, -.1, .25, .2)]
+        for start, goal in (((0, 0), (.4, 0)), ((.4, 0), (0, 0))):
+            with self.subTest(start=start):
+                self.assertEqual(route(start, goal, (0, -.1, .4, .2), walls,
+                                       cell_size=.1).status, 'no-route')
+
     def test_smoothing_respects_single_blocked_corner_in_both_directions(self):
         for start, goal, blocked, detour in (
                 ((0, 0), (1, 1), (1, 0), (0, 1)),

@@ -116,14 +116,59 @@ def route(start, goal, bounds, obstacles, *, cell_size=1.0, clearance=0.0):
         return RouteResult('ok', (start,), 0.0)
 
     def point(node):
-        return (x0 + node[0]*cell_size, z0 + node[1]*cell_size)
+        return (min(x1, x0 + node[0]*cell_size),
+                min(z1, z0 + node[1]*cell_size))
+
+    def shortcut_clear(a, b):
+        pa, na = a
+        pb, nb = b
+        if not _clear(pa, pb, walls):
+            return False
+        # A simultaneous crossing of two nearest-node cell boundaries is a
+        # diagonal grid move. Its two side nodes must be unoccupied, just as
+        # they are for A*. Exact arithmetic preserves simultaneous crossings.
+        origin = (Fraction(x0), Fraction(z0))
+        step = Fraction(cell_size)
+        aa = tuple(map(Fraction, na)) if na is not None else tuple(
+            (Fraction(v)-o)/step for v, o in zip(pa, origin))
+        bb = tuple(map(Fraction, nb)) if nb is not None else tuple(
+            (Fraction(v)-o)/step for v, o in zip(pb, origin))
+        crossings = []
+        for axis, count in enumerate((nx, nz)):
+            delta = bb[axis] - aa[axis]
+            events = {}
+            if delta:
+                first = max(0, math.floor(min(aa[axis], bb[axis])))
+                last = min(count-2, math.floor(max(aa[axis], bb[axis])))
+                for index in range(first, last+1):
+                    t = (Fraction(2*index+1, 2)-aa[axis])/delta
+                    if 0 < t < 1:
+                        events[t] = index
+            crossings.append(events)
+        for t in crossings[0].keys() & crossings[1].keys():
+            x, z = crossings[0][t], crossings[1][t]
+            sides = (((x, z+1), (x+1, z)) if (bb[0]-aa[0])*(bb[1]-aa[1]) > 0
+                     else ((x, z), (x+1, z+1)))
+            for node in sides:
+                p = point(node)
+                if not _clear(p, p, walls):
+                    return False
+        return True
+
+    def endpoint(p):
+        # Preserve lattice identity when an endpoint is exactly a generated node.
+        indices = (round((p[0]-x0)/cell_size), round((p[1]-z0)/cell_size))
+        if 0 <= indices[0] < nx and 0 <= indices[1] < nz and point(indices) == p:
+            return (p, indices)
+        return (p, None)
 
     def connectors(p):
         fx, fz = (p[0]-x0)/cell_size, (p[1]-z0)/cell_size
         nodes = sorted({(x, z) for x in (math.floor(fx), math.ceil(fx))
                         for z in (math.floor(fz), math.ceil(fz))
                         if 0 <= x < nx and 0 <= z < nz})
-        return {n: math.dist(p, point(n)) for n in nodes if _clear(p, point(n), walls)}
+        return {n: math.dist(p, point(n)) for n in nodes
+                if shortcut_clear(endpoint(p), (point(n), n))}
 
     starts, goals = connectors(start), connectors(goal)
     if not starts or not goals:
@@ -155,7 +200,7 @@ def route(start, goal, bounds, obstacles, *, cell_size=1.0, clearance=0.0):
             if dx and dz and (not _clear(point((node[0]+dx, node[1])), point((node[0]+dx, node[1])), walls)
                               or not _clear(point((node[0], node[1]+dz)), point((node[0], node[1]+dz)), walls)):
                 continue
-            candidate = cost + cell_size * math.hypot(dx, dz)
+            candidate = cost + math.dist(p, q)
             if candidate < distances.get(nxt, math.inf):
                 distances[nxt], parent[nxt] = candidate, node
                 heapq.heappush(queue, (candidate + math.dist(q, goal), candidate, nxt))
@@ -163,41 +208,9 @@ def route(start, goal, bounds, obstacles, *, cell_size=1.0, clearance=0.0):
         return no_route
     nodes = []
     while best_node is not None:
-        nodes.append(point(best_node))
+        nodes.append((point(best_node), best_node))
         best_node = parent[best_node]
-    raw = [start] + list(reversed(nodes)) + [goal]
-
-    def shortcut_clear(a, b):
-        if not _clear(a, b, walls):
-            return False
-        # A simultaneous crossing of two nearest-node cell boundaries is a
-        # diagonal grid move. Its two side nodes must be unoccupied, just as
-        # they are for A*. Exact arithmetic preserves simultaneous crossings.
-        origin = (Fraction(x0), Fraction(z0))
-        step = Fraction(cell_size)
-        aa = tuple((Fraction(v)-o)/step for v, o in zip(a, origin))
-        bb = tuple((Fraction(v)-o)/step for v, o in zip(b, origin))
-        crossings = []
-        for axis, count in enumerate((nx, nz)):
-            delta = bb[axis] - aa[axis]
-            events = {}
-            if delta:
-                first = max(0, math.floor(min(aa[axis], bb[axis])))
-                last = min(count-2, math.floor(max(aa[axis], bb[axis])))
-                for index in range(first, last+1):
-                    t = (Fraction(2*index+1, 2)-aa[axis])/delta
-                    if 0 < t < 1:
-                        events[t] = index
-            crossings.append(events)
-        for t in crossings[0].keys() & crossings[1].keys():
-            x, z = crossings[0][t], crossings[1][t]
-            sides = (((x, z+1), (x+1, z)) if (bb[0]-aa[0])*(bb[1]-aa[1]) > 0
-                     else ((x, z), (x+1, z+1)))
-            for node in sides:
-                p = point(node)
-                if not _clear(p, p, walls):
-                    return False
-        return True
+    raw = [endpoint(start)] + list(reversed(nodes)) + [endpoint(goal)]
 
     # Greedily retain the furthest visible later waypoint.
     path = [start]
@@ -206,7 +219,7 @@ def route(start, goal, bounds, obstacles, *, cell_size=1.0, clearance=0.0):
         j = len(raw)-1
         while j > i+1 and not shortcut_clear(raw[i], raw[j]):
             j -= 1
-        if raw[j] != path[-1]:
-            path.append(raw[j])
+        if raw[j][0] != path[-1]:
+            path.append(raw[j][0])
         i = j
     return RouteResult('ok', tuple(path), best_cost)
