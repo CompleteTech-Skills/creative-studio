@@ -12,7 +12,9 @@ from atomic_publish import _rename_no_replace
 from rig_contracts import COORDINATES, DEFAULT_LIMITS, valid_import_scale, validate_contract
 from rig_errors import (VERSION, RigError, atomic_bytes, atomic_json, job_lock,
                         object_hash, read_json, require, safe_path, sha256, slug, timestamp, normalize_root)
-from rig_models import RigAsset, load_rig, rig_signature, save_geometry, save_weights
+from rig_load_limits import LoadBudget
+from rig_models import (RigAsset, load_rig, rig_signature, save_geometry, save_weights,
+                        validate_rig_fixture, validate_rig_identity)
 
 
 def provenance(operation, inputs=None, ancestry=None):
@@ -27,10 +29,13 @@ def next_version(version):
 def save_rig(rig: RigAsset, *, bump=True, operation='save') -> dict:
     """Write immutable blobs first and atomically promote the one active manifest last."""
     require(rig.root is not None, 'RIG_RUN', 'The rig needs a run directory.')
-    require(rig.manifest['source']['fixture'] or not rig.geometry.fixture, 'RIG_FIXTURE',
-            'Test fixture geometry needs a rig marked as a test fixture; import the combined model as a new rig.')
     root = Path(rig.root);old = read_json(root/'rig.json') if (root/'rig.json').exists() else None
     manifest = deepcopy(rig.manifest)
+    if old is not None:
+        require(manifest['character']['identity_sha256'] == old['character']['identity_sha256'],
+                'RIG_IDENTITY_CHANGED', 'A revision cannot replace the character identity.')
+    validate_rig_identity(root, manifest, LoadBudget(manifest['limits']))
+    validate_rig_fixture(manifest, rig.geometry)
     if old and bump:
         manifest['version'] = next_version(old['version']);manifest['revision'] = old['revision']+1
         manifest['review'] = dict(status='pending', receipts=[]);manifest['validation'] = []

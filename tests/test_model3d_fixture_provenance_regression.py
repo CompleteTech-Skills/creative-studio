@@ -21,7 +21,7 @@ from model3d_mesh_asset import build_asset
 from model3d_mesh_import import import_canonical, import_mesh
 from model3d_primitives import primitive
 from model3d_topology import clean_mesh, shade_mesh, subdivide_mesh
-from rig_errors import RigError
+from rig_errors import RigError, atomic_json
 from rig_gltf import export_geometry, export_gltf
 from rig_import import load_character_model
 from rig_jobs import create_run, save_rig
@@ -404,6 +404,57 @@ class FixtureProvenanceRegression(unittest.TestCase):
         self.assertTrue(all(mesh.fixture for mesh in saved.meshes))
         export_geometry(saved, self.root / 'declared.glb')
         self.assertTrue(marked(self.root / 'declared.glb'))
+
+    def test_save_refuses_fixture_reclassification_before_writing(self):
+        path = self.source('plain.glb', fixture=False)
+        for fixture in (False, True):
+            with self.subTest(fixture=fixture):
+                rig = create_run(path, self.root / f'run-{fixture}', fixture=fixture)
+
+                def files():
+                    return {p: p.read_bytes() for p in rig.root.rglob('*') if p.is_file()}
+
+                before = files()
+                rig.manifest['source']['fixture'] = not fixture
+                for mesh in rig.geometry.meshes:
+                    mesh.fixture = not fixture
+                with self.assertRaises(RigError) as caught:
+                    save_rig(rig)
+                self.assertEqual(caught.exception.report['code'], 'RIG_IDENTITY_CHANGED')
+                self.assertEqual(files(), before)
+                reopened = load_rig(rig.root)
+                self.assertIs(reopened.manifest['source']['fixture'], fixture)
+                self.assertIs(reopened.geometry.fixture, fixture)
+
+    def test_save_cannot_replace_the_saved_identity_with_a_fixture_identity(self):
+        path = self.source('plain.glb', fixture=False)
+        real = create_run(path, self.root / 'real')
+        fixture = create_run(path, self.root / 'fixture', fixture=True)
+        before = (real.root / 'rig.json').read_bytes()
+        (real.root / 'identity.json').write_bytes((fixture.root / 'identity.json').read_bytes())
+        fixture.root = real.root
+        with self.assertRaises(RigError) as caught:
+            save_rig(fixture, bump=False)
+        self.assertEqual(caught.exception.report['code'], 'RIG_IDENTITY_CHANGED')
+        self.assertEqual((real.root / 'rig.json').read_bytes(), before)
+
+    def test_real_run_rejects_a_valid_marked_bundle(self):
+        rig = create_run(self.source('plain.glb', fixture=False), self.root / 'real')
+        rig.geometry.mark_fixture()
+        rig.manifest['geometry'] = save_geometry(rig.root, rig.geometry)
+        atomic_json(rig.root / 'rig.json', rig.manifest)
+        with self.assertRaises(RigError) as caught:
+            load_rig(rig.root)
+        self.assertEqual(caught.exception.report['code'], 'RIG_FIXTURE')
+
+    def test_legacy_fixture_run_restores_marks_on_unmarked_bundle(self):
+        rig = create_run(self.source('plain.glb', fixture=False), self.root / 'legacy', fixture=True)
+        for mesh in rig.geometry.meshes:
+            mesh.fixture = False
+        rig.manifest['geometry'] = save_geometry(rig.root, rig.geometry)
+        atomic_json(rig.root / 'rig.json', rig.manifest)
+        self.assertFalse(load_geometry(rig.root, rig.manifest['geometry']).fixture)
+        self.assertTrue(all(mesh.fixture for mesh in load_rig(rig.root).geometry.meshes))
 
     def test_marked_glb_export_keeps_fixture_mark_and_size_warnings(self):
         from rig_contracts import DEFAULT_LIMITS

@@ -617,6 +617,35 @@ def _preflight_load(root, manifest, limits, verify_source, *, max_total_morph_ta
     return budget.report()
 
 
+def validate_rig_identity(root, manifest, budget):
+    """Check the proposed or loaded manifest against the immutable source record."""
+    require(budget.hash(safe_path(root, 'identity.json', exists=True)) == manifest['character']['identity_sha256'],
+            'RIG_IDENTITY_CHANGED', 'Character identity bytes differ from the manifest.')
+    identity = budget.json(safe_path(root, 'identity.json', exists=True),
+                           expected_hash=manifest['character']['identity_sha256'], hash_code='RIG_IDENTITY_CHANGED')
+    require(isinstance(identity, dict) and set(identity) == {
+                'schema_version', 'id', 'source_sha256', 'fixture', 'origin',
+                'attribution', 'coordinate_system', 'import_scale', 'approved_artwork'},
+            'RIG_IDENTITY_SCHEMA', 'Identity must contain the complete versioned source record.')
+    require(type(identity['schema_version']) is int and identity['schema_version'] == 1
+            and isinstance(identity['id'], str) and isinstance(identity['source_sha256'], str)
+            and isinstance(identity['origin'], str) and type(identity['fixture']) is bool
+            and type(identity['approved_artwork']) is bool
+            and isinstance(identity['attribution'], str) and 0 < len(identity['attribution']) <= 4096
+            and identity['coordinate_system'] == COORDINATES
+            # Older writers could persist True for unit scale. Its exact bytes remain hash-bound.
+            and (identity['import_scale'] is True or valid_import_scale(identity['import_scale'])),
+            'RIG_IDENTITY_SCHEMA', 'Identity fields do not match the supported source contract.')
+    require(identity['id']==manifest['character']['id']==manifest['id'] and identity['fixture'] is manifest['source']['fixture']
+            and identity['source_sha256']==manifest['source']['sha256'] and identity['origin']==manifest['source']['origin'],
+            'RIG_IDENTITY_CHANGED','Source origin, fixture classification and character identity must match their immutable record.')
+
+
+def validate_rig_fixture(manifest, geometry):
+    require(manifest['source']['fixture'] or not geometry.fixture, 'RIG_FIXTURE',
+            'Test fixture geometry needs a rig marked as a test fixture; import the combined model as a new rig.')
+
+
 def load_rig(root: str | Path, verify_source: bool = True, *, limits: dict | None = None,
              expected_manifest_sha256: str | None = None,
              max_total_morph_targets: int | None = None, inspect_admission=None) -> RigAsset:
@@ -648,26 +677,7 @@ def load_rig(root: str | Path, verify_source: bool = True, *, limits: dict | Non
     budget = LoadBudget(limits)
     # Count the already parsed manifest in the live aggregate as well.
     budget.charge_json(root / 'rig.json', captured_size=captured_manifest_bytes)
-    require(budget.hash(safe_path(root, 'identity.json', exists=True)) == manifest['character']['identity_sha256'],
-            'RIG_IDENTITY_CHANGED', 'Character identity bytes differ from the manifest.')
-    identity = budget.json(safe_path(root, 'identity.json', exists=True),
-                           expected_hash=manifest['character']['identity_sha256'], hash_code='RIG_IDENTITY_CHANGED')
-    require(isinstance(identity, dict) and set(identity) == {
-                'schema_version', 'id', 'source_sha256', 'fixture', 'origin',
-                'attribution', 'coordinate_system', 'import_scale', 'approved_artwork'},
-            'RIG_IDENTITY_SCHEMA', 'Identity must contain the complete versioned source record.')
-    require(type(identity['schema_version']) is int and identity['schema_version'] == 1
-            and isinstance(identity['id'], str) and isinstance(identity['source_sha256'], str)
-            and isinstance(identity['origin'], str) and type(identity['fixture']) is bool
-            and type(identity['approved_artwork']) is bool
-            and isinstance(identity['attribution'], str) and 0 < len(identity['attribution']) <= 4096
-            and identity['coordinate_system'] == COORDINATES
-            # Older writers could persist True for unit scale. Its exact bytes remain hash-bound.
-            and (identity['import_scale'] is True or valid_import_scale(identity['import_scale'])),
-            'RIG_IDENTITY_SCHEMA', 'Identity fields do not match the supported source contract.')
-    require(identity['id']==manifest['character']['id']==manifest['id'] and identity['fixture']==manifest['source']['fixture']
-            and identity['source_sha256']==manifest['source']['sha256'] and identity['origin']==manifest['source']['origin'],
-            'RIG_IDENTITY_CHANGED','Source origin, fixture classification and character identity must match their immutable record.')
+    validate_rig_identity(root, manifest, budget)
     dependencies=manifest['source']['dependencies']
     require(len({d['path'] for d in dependencies})==len(dependencies),'RIG_SOURCE_INVENTORY','Source inventory repeats a path.')
     require(any(d['path']==manifest['source']['path'] and d['sha256']==manifest['source']['sha256'] for d in dependencies),
@@ -683,6 +693,7 @@ def load_rig(root: str | Path, verify_source: bool = True, *, limits: dict | Non
                     'Original source changed; dependent rig evidence is stale.', asset=descriptor['path'])
     geometry = load_geometry(root, manifest['geometry'], limits, budget=budget,
                              max_total_morph_targets=max_total_morph_targets)
+    validate_rig_fixture(manifest, geometry)
     if manifest['source']['fixture']:
         geometry.mark_fixture()
     weights = {d['mesh']: load_weights(root, d, limits, budget=budget) for d in manifest['skins']}
