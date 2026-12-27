@@ -7,7 +7,8 @@ import json
 import math
 import re
 from pathlib import Path
-from asset_contracts import RESAMPLING, check_resources, strict_keys
+from asset_contracts import (InputFileError, RESAMPLING, check_resources, input_entry_exists,
+                             parse_input_json, read_input_bytes, strict_keys)
 
 DEFAULT_PROFILE = Path(__file__).resolve().parents[1] / 'profiles' / 'codex-v1.json'
 FORMATS = {'frames', 'atlas', 'gif', 'webp', 'browser', 'cards', 'flipbook', 'board', 'stimuli', 'cursor', 'craft'}
@@ -268,10 +269,24 @@ def validate_export_options(p):
             raise ValueError('craft grids are limited to 128 cells per side')
 
 
+def parse_profile_bytes(payload: bytes) -> dict:
+    value = parse_input_json(payload, 'profile')
+    try:
+        return validate_profile(value)
+    except OverflowError:
+        raise InputFileError('invalid profile: number out of range') from None
+    except ValueError as exc:
+        # Schema diagnostics can contain user-supplied field names.
+        detail = ''.join(c if c.isprintable() else '?' for c in str(exc)[:400])
+        raise InputFileError(detail) from None
+
+
 def load_profile(path=None) -> dict:
     if isinstance(path, dict):
         return validate_profile(path)
-    return validate_profile(json.loads(Path(path or DEFAULT_PROFILE).read_text(encoding='utf-8')))
+    if path:
+        return parse_profile_bytes(read_input_bytes(path, 'profile'))
+    return validate_profile(json.loads(DEFAULT_PROFILE.read_text(encoding='utf-8')))
 
 
 def profile_hash(profile) -> str:
@@ -283,7 +298,7 @@ def profile_for_run(root: Path, override=None) -> dict:
         return load_profile(override)
     for folder in (Path(root), Path(root).parent):
         candidate = folder / 'profile.json'
-        if candidate.is_file():
+        if input_entry_exists(candidate):
             return load_profile(candidate)
     return load_profile()
 
@@ -312,4 +327,7 @@ if __name__ == '__main__':
     parser.add_argument('--profile')
     parser.add_argument('--table', action='store_true')
     args = parser.parse_args()
-    print(documentation_table(args.profile) if args.table else json.dumps(load_profile(args.profile), indent=2))
+    try:
+        print(documentation_table(args.profile) if args.table else json.dumps(load_profile(args.profile), indent=2))
+    except InputFileError as exc:
+        parser.exit(1, str(exc) + '\n')
