@@ -65,7 +65,9 @@ persistent scheduler/restart support tracked in #239.
 
 A frame may say nothing about its color, or say that it is sRGB. Reading the
 frames refuses anything else, before any encoding, and names the frame index
-and the PNG chunk. Convert such a frame to sRGB first. What counts as sRGB:
+and the PNG chunk. Convert such a frame to sRGB first. A truncated `iCCP`
+header or missing profile data triggers the `invalid or unsafe PNG frame`
+error. What counts as sRGB:
 
 | PNG chunk | Accepted value |
 | --- | --- |

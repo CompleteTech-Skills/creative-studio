@@ -71,6 +71,7 @@ When authorized to delegate, one worker may own one existing generation claim or
 - [3D rigging](references/3d-rigging.md): contracts, commands, API, limits and troubleshooting.
 - [Continuity replay timelines](references/continuity-temporal.md): timeline prerequisite and unmeasured storage limits.
 - [Production contracts](references/production-contracts.md), [operations](references/production-operations.md), [rendering and editor handoff](references/production-rendering.md), [pilot recipe and migration](references/production-pilot.md).
+- [Silent video export](references/silent-video.md) covers PNG color checks and movie verification.
 - [Production traceability](references/production-traceability.md): P01–P15; [current validation](references/production-validation.md) and [demonstration index](examples/production-pilot/README.md).
 
 Cleanup affects only exact run-owned files. Preview it first. Keep repair archives, original inputs, external imagegen outputs, failure history and unrelated files. Removing files cannot remove image payloads already embedded in a conversation.

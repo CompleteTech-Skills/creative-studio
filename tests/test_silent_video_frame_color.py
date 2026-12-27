@@ -381,6 +381,17 @@ class FrameColor(unittest.TestCase):
                     self.assert_rejected_on_read(names, video.make_request(source), r'index 1.*duplicate PNG iCCP chunk')
                 self.assertTrue(all(call.args[0] != frame for call in decode.call_args_list))
 
+    def test_cut_short_icc_header_is_invalid_before_color_conversion(self):
+        names = self.write(self.plain)
+        source = video.build_source(self.root, names, FPS)
+        unnamed = iccp(icc_profile(*SRGB_COLORANTS, SRGB_CURVE), name=b'')[1]
+        for after_pixels, payload in product((False, True), (b'', b'name', b'name\0', b'name\0\0', unnamed)):
+            with self.subTest(after_pixels=after_pixels, payload=payload):
+                frame = tagged(self.plain[1], (b'iCCP', payload), after_pixels=after_pixels)
+                (self.root / names[1]).write_bytes(frame)
+                source['frames'][1].update(sha256=hashlib.sha256(frame).hexdigest(), bytes=len(frame))
+                self.assert_rejected_on_read(names, video.make_request(source), 'invalid or unsafe PNG frame')
+
     def test_a_profile_is_unpacked_with_care(self):
         profile = icc_profile(*SRGB_COLORANTS, SRGB_CURVE)
         names = self.write([tagged(self.plain[0], iccp(profile))])

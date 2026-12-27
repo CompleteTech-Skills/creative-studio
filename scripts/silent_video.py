@@ -240,14 +240,10 @@ def _colors_match(colors, transform):
             return all(high <= 2 for _, high in difference.getextrema())
 
 
-def _icc_chunk_transforms(data, start, end):
-    end = min(end, len(data))
-    separator = data.find(b'\0', start, end)
-    if separator < 0 or separator + 1 >= end or data[separator + 1] != 0:
-        return None
+def _icc_chunk_transforms(compressed):
     inflate = zlib.decompressobj()
     try:
-        profile = inflate.decompress(memoryview(data)[separator + 2:end], MAX_ICC_BYTES)
+        profile = inflate.decompress(compressed, MAX_ICC_BYTES)
     except zlib.error:
         return None
     return _srgb_transforms(profile) if inflate.eof else None
@@ -295,10 +291,17 @@ def _check_png_color(data, index):
             raise _color_error(index, kind)
     if icc_bounds is None:
         return ()
+    # A truncated PNG chunk is invalid even when Little CMS is unavailable.
+    start, end = icc_bounds
+    separator = data.find(b'\0', start, end)
+    if end + 4 > len(data) or separator <= start or separator + 2 >= end:
+        raise ValueError('invalid or unsafe PNG frame')
+    if data[separator + 1] != 0:
+        raise _color_error(index, b'iCCP')
     try:
         if not features.check_module('littlecms2'):
             raise ImportError('littlecms2')
-        transforms = _icc_chunk_transforms(data, *icc_bounds)
+        transforms = _icc_chunk_transforms(view[separator + 2:end])
     except ImportError as exc:
         raise ValueError(f'source frame at index {index} (PNG iCCP chunk) '
                          'requires Pillow with Little CMS support') from exc
