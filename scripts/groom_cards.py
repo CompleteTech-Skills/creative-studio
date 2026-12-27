@@ -29,6 +29,11 @@ def _unit(vector):
     return vector / length
 
 
+def _has_antiparallel_pair(start, end):
+    parallel = np.all(np.cross(start, end) == 0, axis=1)
+    return np.any(parallel & (np.sum(start * end, axis=1) < 0))
+
+
 def _sample(points, spline, t):
     if spline == 'cubic':
         a, b, c, d = points
@@ -134,7 +139,13 @@ def generate_geometry(guide):
     direction = tangents[:-1] + tangents[1:]
     if np.any(np.sum(np.diff(centers, axis=0) * direction, axis=1) <= 0):
         raise ValueError('Guide loses length in float32')
-    if sides > 1:
+    if sides == 1:
+        # Opposite widths put both longitudinal edges at the same point
+        # between rows, even when the triangles retain their winding.
+        spans = rows[:, 1] - rows[:, 0]
+        if _has_antiparallel_pair(spans[:-1], spans[1:]):
+            raise ValueError('Guide produces crossing float32 ribbon edges')
+    else:
         for a in range(sides):
             for b in range(a + 1, sides):
                 end = rings[1:, a] - rings[1:, b]
@@ -144,8 +155,7 @@ def generate_geometry(guide):
                 # Two diagonals meet at the same fraction along them exactly when
                 # their separation vectors are antiparallel, even with taper.
                 start = rows[:-1, a+1] - rows[:-1, b+1]
-                parallel = np.all(np.cross(start, end) == 0, axis=1)
-                if np.any(parallel & (np.sum(start * end, axis=1) < 0)):
+                if _has_antiparallel_pair(start, end):
                     raise ValueError('Guide produces pinched float32 tube diagonals')
         # Translate before taking cross products to avoid cancellation at large coordinates.
         relative = rings - rings[:, :1]

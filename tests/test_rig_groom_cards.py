@@ -26,6 +26,18 @@ def guide(**changes):
 
 
 class GroomCardsTests(unittest.TestCase):
+    def test_float32_ribbon_edge_crossing(self):
+        for tip in (.25, .125):
+            with self.subTest(tip=tip):
+                case = guide(segments=1, twist_rad=math.pi - 1e-8, width_profile=[.25, tip],
+                             control_points=[[1, i, 1] for i in range(4)])
+                with self.assertRaisesRegex(ValueError, 'crossing'):
+                    groom_cards.generate_geometry(case)
+                groom_cards.generate_geometry(dict(case, segments=4))
+        # At x=0 the small transverse offset survives float32 rounding.
+        groom_cards.generate_geometry(guide(segments=1, twist_rad=math.pi - 1e-8,
+                                            width_profile=[.25, .25]))
+
     def test_float32_twisted_ribbon_length(self):
         case = guide(segments=1, twist_rad=math.pi / 2, width_profile=[.25, .25],
                      control_points=[[0, 4096 + i * .00005, 0] for i in range(4)])
