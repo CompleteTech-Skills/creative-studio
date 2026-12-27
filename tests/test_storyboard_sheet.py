@@ -18,6 +18,9 @@ SCRIPT = Path(__file__).resolve().parents[1] / 'scripts' / 'storyboard_sheet.py'
 
 
 class StoryboardTest(unittest.TestCase):
+    supports_file_access = (all(hasattr(os, name) for name in ('O_DIRECTORY', 'O_NOFOLLOW', 'O_NONBLOCK'))
+                            and os.open in os.supports_dir_fd)
+
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
@@ -440,10 +443,41 @@ class StoryboardTest(unittest.TestCase):
                         x, y = 460 - w // 2, 277 - h // 2
                         self.assertEqual(page.crop((x, y, x + w, y + h)).tobytes(), embedded.tobytes())
 
+    def assert_manifest_error(self, text, message):
+        self.manifest.write_text(text, encoding='utf-8')
+        with self.subTest(interface='reader'):
+            with self.assertRaises(ValueError) as error:
+                self.parse()
+            self.assertEqual(str(error.exception), message)
+        if self.supports_file_access:
+            with self.subTest(interface='cli'), tempfile.TemporaryDirectory() as tmp:
+                out = Path(tmp) / 'output'
+                result = subprocess.run([sys.executable, str(SCRIPT), str(self.manifest), str(out)],
+                                        capture_output=True, text=True)
+                self.assertEqual(result.returncode, 1)
+                self.assertEqual(result.stderr, f'error: {message}\n')
+                self.assertFalse(out.exists())
+
+    def test_duplicate_manifest_keys(self):
+        # Insert a second member directly into the JSON so both values survive.
+        text = self.manifest.read_text(encoding='utf-8')
+        for key, extra in (
+            ('shots', '"shots":' + json.dumps([self.shots[-1]]) + ','),
+            ('dialogue', '"dialogue":"First line",'),
+            ('numerator', r'"\u006eumerator":30,'),
+        ):
+            with self.subTest(key=key):
+                member = f'"{key}":'
+                duplicate = text.replace(member, extra + member, 1)
+                self.assert_manifest_error(duplicate, f'duplicate JSON key: "{key}"')
+
+    def test_deeply_nested_manifest(self):
+        nested = '[' * 10_000 + json.dumps(self.shots[0]) + ']' * 10_000
+        text = '{"fps":{"numerator":24,"denominator":1},"shots":' + nested + '}'
+        self.assert_manifest_error(text, 'manifest is nested too deeply')
+
     def test_file_access_or_explicit_refusal(self):
-        supported = (all(hasattr(os, name) for name in ('O_DIRECTORY', 'O_NOFOLLOW', 'O_NONBLOCK'))
-                     and os.open in os.supports_dir_fd)
-        if supported:
+        if self.supports_file_access:
             panels, fps = self.module.read_storyboard(self.manifest)
             self.assertEqual((len(panels), fps), (5, Fraction(24000, 1001)))
             out = self.root / 'cli-output'

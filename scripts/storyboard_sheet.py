@@ -246,11 +246,22 @@ def read_storyboard(manifest_path):
         return _read_storyboard_data(data, root_fd)
 
 
+def _unique_object(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError(f'duplicate JSON key: {json.dumps(key)}')
+        result[key] = value
+    return result
+
+
 def _read_storyboard_data(data, root_fd):
     if len(data) > MAX_MANIFEST:
         raise ValueError('manifest exceeds the byte limit')
     try:
-        manifest = json.loads(data)
+        manifest = json.loads(data, object_pairs_hook=_unique_object)
+    except RecursionError as exc:
+        raise ValueError('manifest is nested too deeply') from exc
     except (UnicodeError, json.JSONDecodeError) as exc:
         raise ValueError('manifest must be valid UTF-8 JSON') from exc
     if not isinstance(manifest, dict):
