@@ -8,14 +8,18 @@ OpenPBR, other graphs and non-default unrepresented surface settings are rejecte
 from __future__ import annotations
 
 import argparse
+import hashlib
 import math
-from pathlib import Path
 import sys
+import tempfile
 import xml.etree.ElementTree as ET
 
 from defusedxml import ElementTree as safe_xml
 from defusedxml.common import DefusedXmlException
-from lookdev_contracts import canonical_bytes, default_surface, read_document, validate_resource
+from atomic_publish import publish_verified_file
+from lookdev_contracts import (
+    canonical_bytes, default_surface, read_document, read_resource_bytes, validate_resource,
+)
 from rig_errors import RigError, require
 
 MAX_XML_BYTES = 1024 * 1024
@@ -146,11 +150,15 @@ def main():
         if args.action == 'export':
             data = export_material(read_document(args.input))
         else:
-            with open(args.input, 'rb') as stream:
-                data = import_material(stream.read(MAX_XML_BYTES + 1))
-            data = canonical_bytes(data)
-        Path(args.output).write_bytes(data)
-    except (RigError, OSError) as exc:
+            xml = read_resource_bytes(args.input, MAX_XML_BYTES)
+            data = canonical_bytes(import_material(xml))
+        with tempfile.TemporaryFile() as source:
+            source.write(data)
+            source.flush()
+            publish_verified_file(source.fileno(), args.output,
+                                  expected_sha256=hashlib.sha256(data).hexdigest(),
+                                  expected_size=len(data), max_bytes=len(data))
+    except (ValueError, OSError) as exc:
         print(str(exc), file=sys.stderr)
         return 1
     return 0

@@ -1,5 +1,6 @@
 """Offline tests for the deliberately limited MaterialX interchange."""
 import copy
+import os
 import subprocess
 import sys
 import tempfile
@@ -81,12 +82,67 @@ class MaterialXTests(unittest.TestCase):
             value = self.fixture(); change(value)
             with self.assertRaises(RigError): export_material(value)
 
+    def run_cli(self, action, src, dst):
+        return subprocess.run([sys.executable, str(ROOT / 'scripts/lookdev_materialx.py'), action,
+                               '--input', str(src), '--output', str(dst)],
+                              capture_output=True, text=True, timeout=10)
+
+    def test_cli_preserves_existing_outputs(self):
+        value = self.fixture()
+        for action, payload in [('export', canonical_bytes(value)), ('import', export_material(value))]:
+            for target in ('existing', 'source', 'hardlink', 'symlink'):
+                with self.subTest(action=action, target=target), tempfile.TemporaryDirectory() as tmp:
+                    src = Path(tmp) / 'source'
+                    dst = Path(tmp) / target
+                    src.write_bytes(payload)
+                    if target == 'existing':
+                        dst.write_bytes(b'previous output')
+                    elif target == 'hardlink':
+                        dst.hardlink_to(src)
+                    elif target == 'symlink':
+                        try:
+                            dst.symlink_to(src)
+                        except OSError as exc:
+                            if os.name == 'nt' and exc.winerror == 1314:
+                                self.skipTest('Creating symbolic links requires privileges')
+                            raise
+                    original = dst.read_bytes()
+                    run = self.run_cli(action, src, dst)
+                    self.assertEqual(src.read_bytes(), payload)
+                    self.assertEqual(dst.read_bytes(), original)
+                    self.assertEqual(run.returncode, 1)
+                    self.assertNotIn('Traceback', run.stderr)
+
+    @unittest.skipUnless(hasattr(os, 'mkfifo'), 'Named pipes require mkfifo')
+    def test_cli_rejects_fifo_without_writer(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            src = Path(tmp) / 'pipe'
+            dst = Path(tmp) / 'result.json'
+            os.mkfifo(src)
+            run = self.run_cli('import', src, dst)
+            self.assertEqual(run.returncode, 1)
+            self.assertIn('regular', run.stderr)
+            self.assertFalse(dst.exists())
+
+    def test_cli_xml_size_limit(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            src = Path(tmp) / 'source.mtlx'
+            dst = Path(tmp) / 'result.json'
+            xml = export_material(self.fixture()).ljust(MAX_XML_BYTES)
+            src.write_bytes(xml + b' ')
+            run = self.run_cli('import', src, dst)
+            self.assertEqual(run.returncode, 1)
+            self.assertFalse(dst.exists())
+            src.write_bytes(xml)
+            run = self.run_cli('import', src, dst)
+            self.assertEqual(run.returncode, 0, run.stderr)
+            self.assertEqual(dst.read_bytes(), canonical_bytes(import_material(xml)))
+
     def test_cli_roundtrip(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp); source = root/'source.json'; xml = root/'material.mtlx'; result = root/'result.json'
             source.write_bytes(canonical_bytes(self.fixture()))
             for action, src, dst in [('export', source, xml), ('import', xml, result)]:
-                run = subprocess.run([sys.executable, str(ROOT/'scripts/lookdev_materialx.py'), action,
-                                      '--input', str(src), '--output', str(dst)], capture_output=True, text=True)
+                run = self.run_cli(action, src, dst)
                 self.assertEqual(run.returncode, 0, run.stderr)
             self.assertEqual(import_material(xml.read_bytes())['surface']['roughness'], .19)
