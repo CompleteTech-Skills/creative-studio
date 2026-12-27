@@ -173,6 +173,40 @@ class EdgeTests(unittest.TestCase):
                 with self.subTest(meta=meta, payload=payload), self.assertRaises(ValueError):
                     self.read(smf(event + end, fmt=0))
 
+    def test_initial_meta_placement(self):
+        end = b'\x01\xff\x2f\x00'
+        for event in (b'\xff\x00\x02\x00\x01', b'\xff\x00\x00', b'\xff\x54\x05' + bytes(5)):
+            with self.subTest(event=event, delta=1), self.assertRaises(ValueError):
+                self.read(smf(b'\x01' + event + END, fmt=0))
+            for prior in (b'\x00\xc0\x05', b'\x00\xd0\x01', b'\x00\xf0\x01\xf7', b'\x00\xf7\x01\xf8'):
+                # An intervening meta event clears running status but cannot undo transmission.
+                track = prior + b'\x00\xff\x01\x00\x00' + event + end
+                with self.subTest(event=event, prior=prior), self.assertRaises(ValueError):
+                    self.read(smf(track, fmt=0))
+            _, notices = self.read(smf(b'\x00\xff\x03\x01A\x00' + event + end, fmt=0))
+            self.assertEqual(notices, [dict(kind='meta-event-omitted', track=0, tick=0)])
+
+    def test_type_one_smpte_offset_track(self):
+        offset = b'\x00\xff\x54\x05' + bytes(5)
+        end = b'\x01\xff\x2f\x00'
+        with self.assertRaises(ValueError):
+            self.read(smf(END, offset + end))
+        _, notices = self.read(smf(offset + END, end))
+        self.assertEqual(notices, [dict(kind='meta-event-omitted', track=0, tick=0)])
+
+    def test_smpte_drop_frame_labels(self):
+        def file_with_offset(hour, minute, second, frame):
+            event = b'\x00\xff\x54\x05' + bytes([hour, minute, second, frame, 0])
+            return smf(event + b'\x01\xff\x2f\x00', fmt=0)
+
+        for fields in ((0x40, 1, 0, 0), (0x57, 59, 0, 1)):
+            with self.subTest(fields=fields), self.assertRaises(ValueError):
+                self.read(file_with_offset(*fields))
+        for fields in ((0x40, 1, 0, 2), (0x40, 10, 0, 0), (0x40, 1, 1, 1), (0x60, 1, 0, 0)):
+            with self.subTest(fields=fields):
+                _, notices = self.read(file_with_offset(*fields))
+                self.assertEqual(notices, [dict(kind='meta-event-omitted', track=0, tick=0)])
+
     def test_smpte_offset_ranges(self):
         for fields in ((128, 0, 0, 0, 0), (24, 0, 0, 0, 0), (0, 60, 0, 0, 0),
                        (0, 0, 60, 0, 0), (0, 0, 0, 0, 100),

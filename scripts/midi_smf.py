@@ -58,7 +58,11 @@ def _validate_omitted_meta(meta, payload):
             _fail('Incomplete SMPTE offset.')
         hour, minute, second, frame, subframe = payload[:5]
         # Bits 5 and 6 select 24, 25, 30 drop-frame or 30 non-drop.
-        fps = (24, 25, 30, 30)[(hour >> 5) & 3]
+        rate = (hour >> 5) & 3
+        fps = (24, 25, 30, 30)[rate]
+        # Drop-frame skips labels 00 and 01 except every tenth minute.
+        if rate == 2 and minute % 10 and second == 0 and frame < 2:
+            _fail('Invalid SMPTE drop-frame label.')
         if (hour >= 128 or (hour & 31) >= 24 or minute >= 60 or second >= 60
                 or frame >= fps or subframe >= 100):
             _fail('Invalid SMPTE offset.')
@@ -124,6 +128,7 @@ def read_smf(path):
             _fail('Too many track chunks.')
         reader = _Reader(chunk)
         name_tick = None
+        transmitted = False
         track = dict(id=f'track-{track_index + 1}', name=None, notes=[], controls=[], programs=[])
         active = {}
         same_tick_hits = {}
@@ -154,6 +159,8 @@ def read_smf(path):
                 status, data_first = running, first
             else:
                 status, data_first = first, None
+            if status != 0xff:
+                transmitted = True
             if 0x80 <= status <= 0xef:
                 if sysex_open:
                     _fail('Channel event interrupts system exclusive message.')
@@ -232,6 +239,10 @@ def read_smf(path):
                     track['name'] = clean
                     name_tick = tick
                 else:
+                    if meta in (0x00, 0x54) and (tick or transmitted):
+                        _fail('Sequence number or SMPTE offset appears too late.')
+                    if meta == 0x54 and fmt == 1 and track_index != 0:
+                        _fail('SMPTE offset must be in the tempo track.')
                     _validate_omitted_meta(meta, payload)
                     notice('meta-event-omitted')
                 if meta in (0x51, 0x58, 0x59) and fmt == 1 and track_index:
