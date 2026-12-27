@@ -7,6 +7,7 @@ an asymptotic decider, with a fixed tie break. Isolated points are omitted.
 The output is a list of dictionaries containing level, major and X/Y/Z points;
 closed paths repeat their first point. SVG projects +X right and +Z down.
 """
+from itertools import groupby
 import math
 from xml.etree import ElementTree as ET
 
@@ -89,8 +90,11 @@ def extract_contours(terrain, contour_interval_m, major_every=5, *, max_levels=M
         if level_at(index) <= level_at(index - 1):
             raise ValueError('Contour levels must be strictly increasing')
     center = (n - 1) / 2
-    xs = [(i - center) * terrain.width / (n - 1) for i in range(n)]
-    zs = [(i - center) * terrain.depth / (n - 1) for i in range(n)]
+    # Normalize first so the endpoints are exactly ±0.5 before scaling,
+    # matching the inclusive bounds used by Heightfield.sample().
+    offsets = [(i - center) / (n - 1) for i in range(n)]
+    xs = [offset * terrain.width for offset in offsets]
+    zs = [offset * terrain.depth for offset in offsets]
     result = []
     for index in range(first, last + 1):
         level = index * contour_interval_m
@@ -161,7 +165,11 @@ def extract_contours(terrain, contour_interval_m, major_every=5, *, max_levels=M
                     current = nxt
                     if current == start or len(adjacency[current]) != 1:
                         break
-                points = [[nodes[k][0], level, nodes[k][1]] for k in path]
+                # Distinct crossings can round to the same coordinate. Collapse
+                # runs only after stitching so their neighbors stay connected.
+                points = [[x, level, z] for (x, z), _ in groupby(map(nodes.get, path))]
+                if len(points) < 2:
+                    continue
                 result.append({'level': level, 'major': index % major_every == 0, 'points': points})
     return result
 

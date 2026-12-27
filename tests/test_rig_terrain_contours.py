@@ -83,6 +83,40 @@ class TerrainContoursTest(unittest.TestCase):
             group = root.find(f"{{*}}g[@id='{name}']")
             self.assertEqual([float(p.get('data-elevation')) for p in group], expected)
 
+    def test_boundary_endpoints_are_sampleable(self):
+        for along_x in (True, False):
+            with self.subTest(along_x=along_x):
+                heights = [[z if along_x else x for x in range(7)] for z in range(7)]
+                width, depth = (12.8, 6) if along_x else (6, 12.8)
+                terrain = Heightfield(width=width, depth=depth, resolution=7,
+                                      elevation=6, heights=heights)
+                line, = [c for c in extract_contours(terrain, 3) if c['level'] == 3]
+                points = line['points']
+                for sign, (x, y, z) in ((-1, points[0]), (1, points[-1])):
+                    self.assertEqual(terrain.sample(x, z)['height'], y)
+                    self.assertEqual(x if along_x else z, sign * 6.4)
+
+    def test_rounded_corner_point_is_omitted(self):
+        terrain = Heightfield(width=2, depth=2, resolution=2, elevation=10,
+                              heights=[[1 + 2**-52, -10], [-10, -10]])
+        contours = extract_contours(terrain, 1)
+        with self.subTest(output='meters'):
+            self.assertEqual([c['level'] for c in contours], list(range(-9, 1)))
+        with self.subTest(output='svg'):
+            root = ET.fromstring(render_svg(terrain, contours))
+            self.assertIsNone(root.find(".//{*}path[@data-elevation='1']"))
+
+    def test_collapsed_segment_keeps_its_neighbors_connected(self):
+        heights = [[2 if x and z else -10 for x in range(4)] for z in range(4)]
+        heights[1][1] = 1 + 2**-52
+        terrain = Heightfield(width=6, depth=6, resolution=4, elevation=10,
+                              heights=heights)
+        line, = [c for c in extract_contours(terrain, 1) if c['level'] == 1]
+        points = line['points']
+        self.assertEqual(points.count([-1, 1, -1]), 1)
+        self.assertEqual(points[0][2], 3)
+        self.assertEqual(points[-1][0], 3)
+
     def test_crossing_just_off_even_grid_midpoint(self):
         terrain = Heightfield(width=2, depth=4, resolution=2, elevation=2,
                               heights=[[-1, 1 + 2**-52]] * 2)
