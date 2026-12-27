@@ -6,9 +6,11 @@ from pathlib import Path
 import sys
 import tempfile
 import unittest
+import zlib
 from unittest import mock
 
 from PIL import Image, ImageCms
+from PIL.PngImagePlugin import PngInfo
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
 import vector_nineslice as ns
@@ -58,6 +60,47 @@ class NineSliceTests(unittest.TestCase):
                     with self.assertRaisesRegex(ValueError, 'ICC profile'):
                         ns.pack_nineslice(root / 'source.png', root / 'out', margins=(1, 1, 1, 1))
                     self.assertEqual({p.name for p in root.iterdir()}, {'source.png'})
+
+    def test_corrupt_iccp_and_tagged_16bit_gray_alpha_are_rejected(self):
+        def chunk(kind, data):
+            return (struct.pack('>I', len(data)) + kind + data
+                    + struct.pack('>I', zlib.crc32(kind + data)))
+
+        rgb = ImageCms.ImageCmsProfile(ImageCms.createProfile('sRGB')).tobytes()
+        for depth, color_type, compressed in [(8, 6, b'broken zlib'), (16, 4, zlib.compress(rgb))]:
+            with self.subTest(depth=depth), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                # Both formats use four bytes per pixel plus one filter byte per row.
+                header = struct.pack('>IIBBBBB', 5, 5, depth, color_type, 0, 0, 0)
+                source = root / 'source.png'
+                source.write_bytes(b'\x89PNG\r\n\x1a\n' + chunk(b'IHDR', header)
+                                   + chunk(b'iCCP', b'RGB\0\0' + compressed)
+                                   + chunk(b'IDAT', zlib.compress(bytes(5 * 21)))
+                                   + chunk(b'IEND', b''))
+                with self.assertRaisesRegex(ValueError, 'ICC profile'):
+                    ns.pack_nineslice(source, root / 'out', margins=(1, 1, 1, 1))
+                self.assertFalse((root / 'out').exists())
+
+    def test_png_color_chunks_are_preserved_in_all_outputs(self):
+        for chunk_type in (b'gAMA', b'sRGB'):
+            with self.subTest(chunk=chunk_type), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                info = PngInfo()
+                if chunk_type == b'gAMA':
+                    info.add(b'gAMA', struct.pack('>I', 100000))
+                    info.add(b'cHRM', struct.pack('>8I', 31270, 32900, 64000, 33000,
+                                                 30000, 60000, 15000, 6000))
+                    keys = ('gamma', 'chromaticity')
+                else:
+                    info.add(b'sRGB', b'\0')
+                    keys = ('srgb',)
+                frame().save(root / 'source.png', pnginfo=info)
+                meta = ns.pack_nineslice(root / 'source.png', root / 'out')
+                with Image.open(root / 'source.png') as source:
+                    for name in ['frame.png', 'frame.9.png', *meta['previews']]:
+                        with self.subTest(name=name), Image.open(root / 'out' / name) as output:
+                            for key in keys:
+                                self.assertEqual(output.info.get(key), source.info[key])
 
     def test_failed_save_preserves_competing_destination(self):
         with tempfile.TemporaryDirectory() as tmp:

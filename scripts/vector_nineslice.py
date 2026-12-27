@@ -7,8 +7,9 @@ to the margins. Automatic detection selects the unique longest run of identical
 whole columns and rows on each axis. A run must contain at least two pixels and
 have pixels on both sides; uniform images, ties and absent runs need explicit
 margins. This conservative rule cannot infer artistic intent.
-Tagged PNGs must have RGB pixels (or a palette) and a readable RGB ICC profile;
-tagged grayscale images and incompatible profiles are rejected.
+ICC-tagged PNGs must have RGB pixels (or a palette) and a readable RGB ICC profile;
+ICC-tagged grayscale images and incompatible profiles are rejected.
+PNG gamma, chromaticity and sRGB rendering intent are retained.
 
 The destination must be new. The metadata records CSS slices in top, right,
 bottom, left order and Godot/Android values by side name. Preview corners are
@@ -20,9 +21,11 @@ import io
 import json
 import os
 from pathlib import Path
+import struct
 import tempfile
 
 from PIL import Image, ImageCms, UnidentifiedImageError
+from PIL.PngImagePlugin import PngInfo
 
 from atomic_publish import _rename_no_replace
 from rig_errors import open_payload
@@ -72,13 +75,17 @@ def _load(source):
                 _size(png.size)
                 if getattr(png, 'n_frames', 1) != 1:
                     raise ValueError('Animated PNG is not supported.')
-                profile = png.info.get('icc_profile')
-                if profile is not None:
+                if 'icc_profile' in png.info:
+                    profile = png.info['icc_profile']
+                    if not profile:  # Pillow returns None for a broken iCCP stream.
+                        raise ValueError('Cannot read the PNG ICC profile.')
                     try:
                         colorspace = ImageCms.ImageCmsProfile(io.BytesIO(profile)).profile.xcolor_space.strip()
                     except (ImageCms.PyCMSError, OSError, TypeError, ValueError) as exc:
                         raise ValueError('Cannot read the PNG ICC profile.') from exc
-                    if png.mode not in ('RGB', 'RGBA', 'P') or colorspace != 'RGB':
+                    # Pillow expands 16-bit gray+alpha to RGBA. Check IHDR before conversion.
+                    color_type = data[25]
+                    if data[12:16] != b'IHDR' or color_type not in (2, 3, 6) or colorspace != 'RGB':
                         raise ValueError('PNG ICC profile must match RGB or palette pixels.')
                 image = png.convert('RGBA')
         except (OSError, UnidentifiedImageError) as exc:
@@ -163,6 +170,19 @@ def _ninepatch(image, margins, padding):
     return out
 
 
+def _png_options(info):
+    chunks = PngInfo()
+    # Restore PNG's fixed-point values from Pillow's decoded floats.
+    if 'gamma' in info:
+        chunks.add(b'gAMA', struct.pack('>I', round(info['gamma'] * 100000)))
+    if 'chromaticity' in info:
+        values = (round(value * 100000) for value in info['chromaticity'])
+        chunks.add(b'cHRM', struct.pack('>8I', *values))
+    if 'srgb' in info and 'icc_profile' not in info:
+        chunks.add(b'sRGB', bytes([info['srgb']]))
+    return {'pnginfo': chunks, 'icc_profile': info.get('icc_profile')}
+
+
 def pack_nineslice(source, destination, *, margins=None, padding=None):
     """Write two previews, a source PNG, Android nine-patch and metadata JSON."""
     image = _load(source)
@@ -185,8 +205,7 @@ def pack_nineslice(source, destination, *, margins=None, padding=None):
     with tempfile.TemporaryDirectory(prefix='.nineslice-', dir=destination.parent) as staging:
         payload = Path(staging) / 'payload'
         payload.mkdir()
-        profile = image.info.get('icc_profile')
-        png_options = {'icc_profile': profile} if profile else {}
+        png_options = _png_options(image.info)
         image.save(payload / 'frame.png', **png_options)
         _ninepatch(image, margins, padding).save(payload / 'frame.9.png', **png_options)
         for size, filename in zip(PREVIEWS, meta['previews']):
