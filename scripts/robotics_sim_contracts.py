@@ -5,6 +5,7 @@ in meters, angles in radians; randomization values are inclusive ordered bounds.
 Schemas describe structure; validate also enforces uniqueness and rigid transforms.
 """
 import math
+from decimal import Decimal
 
 MAX_FILE_BYTES = 1024 * 1024
 MAX_JOINTS = 1024
@@ -52,8 +53,10 @@ def _check(value, schema, path='$'):
         raise ValueError(f'{path}: {message}')
     if 'const' in schema:
         expected = schema['const']
-        numeric = (isinstance(expected, (int, float)) and not isinstance(expected, bool)
-                   and isinstance(value, (int, float)) and not isinstance(value, bool))
+        numeric = (isinstance(expected, (int, float, Decimal)) and not isinstance(expected, bool)
+                   and isinstance(value, (int, float, Decimal)) and not isinstance(value, bool))
+        if isinstance(value, Decimal) and not value.is_finite():
+            fail('expected finite number')
         if value != expected or (not numeric and type(value) is not type(expected)):
             fail('unexpected value')
     if 'enum' in schema and value not in schema['enum']:
@@ -81,13 +84,15 @@ def _check(value, schema, path='$'):
         if not schema.get('minLength', 0) <= len(value) <= schema.get('maxLength', 10000): fail('invalid string length')
         if 'pattern' in schema and not re.fullmatch(schema['pattern'], value): fail('invalid string')
     elif kind in ('number', 'integer'):
-        if isinstance(value, bool) or not isinstance(value, (int, float)):
+        if isinstance(value, bool) or not isinstance(value, (int, float, Decimal)):
             fail('expected ' + kind)
         try:
-            if not math.isfinite(value): fail('expected finite number')
+            if not (value.is_finite() if isinstance(value, Decimal) else math.isfinite(value)):
+                fail('expected finite number')
         except OverflowError:
             fail('number out of range')
-        if kind == 'integer' and isinstance(value, float) and not value.is_integer():
+        if kind == 'integer' and ((isinstance(value, float) and not value.is_integer()) or
+                                  (isinstance(value, Decimal) and value != value.to_integral_value())):
             fail('expected integer')
         if value < schema.get('minimum', -math.inf) or value > schema.get('maximum', math.inf) or value <= schema.get('exclusiveMinimum', -math.inf):
             fail('number out of range')
@@ -103,9 +108,9 @@ def validate(record):
         if len(ids) != len(set(ids)): raise ValueError('repeated joint identity')
     else:
         matrix = record['camera']['extrinsics']
-        if any(abs(matrix[3][i] - (1 if i == 3 else 0)) > 1e-7 for i in range(4)):
+        if any(matrix[3][i] != (1 if i == 3 else 0) for i in range(4)):
             raise ValueError('extrinsics must be homogeneous')
-        rows = [row[:3] for row in matrix[:3]]
+        rows = [[float(value) for value in row[:3]] for row in matrix[:3]]
         for i in range(3):
             for j in range(3):
                 if abs(sum(rows[i][k] * rows[j][k] for k in range(3)) - (1 if i == j else 0)) > 1e-7:

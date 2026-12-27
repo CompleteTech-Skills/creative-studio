@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Inspect and validate offline robotics records; no simulation is performed."""
 import argparse
+from decimal import Decimal, DecimalException
 import json
 import sys
 
@@ -33,10 +34,10 @@ def main():
             data = stream.read(MAX_FILE_BYTES + 1)
         if len(data) > MAX_FILE_BYTES:
             raise ValueError('file exceeds size limit')
-        record = json.loads(data.decode('utf-8'), object_pairs_hook=_object,
+        record = json.loads(data.decode('utf-8'), object_pairs_hook=_object, parse_float=Decimal,
                             parse_constant=lambda value: (_ for _ in ()).throw(ValueError('non-finite number')))
         validate(record)
-    except (OSError, UnicodeError, ValueError, RecursionError) as exc:
+    except (OSError, UnicodeError, ValueError, RecursionError, DecimalException) as exc:
         print(f'invalid: {exc}', file=sys.stderr)
         return 1
     print(json.dumps({'valid': True, 'kind': record['kind']}))

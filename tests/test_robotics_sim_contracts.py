@@ -1,4 +1,5 @@
 import copy
+from decimal import Decimal
 import json
 import os
 from pathlib import Path
@@ -30,6 +31,46 @@ def dataset():
 
 
 class ContractsTest(unittest.TestCase):
+    def test_homogeneous_row_is_exact(self):
+        record = dataset()
+        record['camera']['extrinsics'][0][3] = 2**24
+        record['camera']['extrinsics'][3][0] = 2**-24
+        with self.assertRaisesRegex(ValueError, 'homogeneous'):
+            contracts.validate(record)
+        record = dataset()
+        record['camera']['extrinsics'][0][0] = 1 + 1e-8
+        contracts.validate(record)
+
+    def test_precise_json_numbers(self):
+        cli = [sys.executable, str(ROOT / 'scripts' / 'robotics_sim.py'), 'validate', '--file']
+        cases = [
+            ('"width": 640', '"width": 640.00000000000005', False),
+            ('"schema_version": 1', '"schema_version": 1.00000000000000001', False),
+            ('"lighting": [0, 1]', '"lighting": [1000000000000.00001, 1000000000000]', False),
+            ('"lighting": [0, 1]', '"lighting": [999999999999.99999, 999999999999.99998]', False),
+            ('"fx": 500', '"fx": 1000000000000.00001', False),
+            ('"width": 640', '"width": 640.000', True),
+            ('"schema_version": 1', '"schema_version": 1.0', True),
+            ('"fx": 500', '"fx": 1e-10000', True),
+            ('"fx": 500', '"fx": 1e99999999999999999999', False),
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / 'spec.json'
+            for old, new, valid in cases:
+                with self.subTest(literal=new):
+                    path.write_text(json.dumps(dataset()).replace(old, new), encoding='utf-8')
+                    result = subprocess.run(cli + [str(path)], capture_output=True, text=True)
+                    self.assertEqual(result.returncode, 0 if valid else 1, result.stderr)
+                    self.assertNotIn('Traceback', result.stderr)
+
+        record = dataset()
+        record['camera']['intrinsics']['width'] = Decimal('640.000')
+        record['camera']['extrinsics'][0][0] = Decimal('1.00000001')
+        contracts.validate(record)
+        record['camera']['intrinsics']['width'] = Decimal('640.00000000000005')
+        with self.assertRaises(ValueError):
+            contracts.validate(record)
+
     def test_numeric_schema_equality_and_integer_dimensions(self):
         cli = [sys.executable, str(ROOT / 'scripts' / 'robotics_sim.py'), 'validate', '--file']
         cases = []
