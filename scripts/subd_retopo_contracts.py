@@ -73,7 +73,7 @@ def validate_contract(value):
     else:
         for field in ('base_cage_ref', 'sculpt_ref'):
             try:
-                portable_name(value[field])
+                portable_name(value[field], profile='scene3d')
             except RigError:
                 raise RigError('SUBD_REFERENCE', 'Reference must be a portable relative path.',
                                stage=STAGE, asset='/' + field) from None

@@ -52,6 +52,27 @@ class ContractTests(unittest.TestCase):
                 with self.subTest(field=field, value=value), self.assertRaises(RigError):
                     contracts.validate_contract(dict(displacement(), **{field: value}))
 
+    def test_reserved_windows_reference_components(self):
+        for field in ('base_cage_ref', 'sculpt_ref'):
+            for name in ('meshes/COM¹.obj', 'LPT²'):
+                with self.subTest(field=field, name=name), self.assertRaises(RigError):
+                    contracts.validate_contract(dict(displacement(), **{field: name}))
+
+    def test_cli_exact_crease_weight_bounds(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'spec.json'
+            for field in ('vertex_creases', 'edge_creases'):
+                for token, expected in (('1.00000000000000001', 2), ('-1e-400', 2),
+                                        ('0.0', 0), ('1.0', 0)):
+                    value = cage()
+                    value[field][0]['weight'] = 'WEIGHT_TOKEN'
+                    path.write_text(json.dumps(value).replace('"WEIGHT_TOKEN"', token), encoding='utf-8')
+                    result = subprocess.run([sys.executable, str(ROOT / 'scripts/subd_retopo.py'),
+                                             'validate', '--file', str(path)],
+                                            capture_output=True, text=True, timeout=20)
+                    with self.subTest(field=field, token=token):
+                        self.assertEqual(result.returncode, expected, result.stderr)
+
     def test_schema_copy_and_lazy_import(self):
         from jsonschema import Draft202012Validator
         schemas = contracts.schemas()
