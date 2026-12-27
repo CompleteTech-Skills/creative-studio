@@ -25,26 +25,60 @@ def _name_key(name):
 class _Names:
     """Remember relative components, retaining their original spellings and types."""
     def __init__(self):
-        self.paths = {}
+        self.root = _NameNode()
 
     def add(self, name, is_dir=False, *, strict=False):
         parts = name.split('/')
-        for index in range(len(parts)):
-            path = '/'.join(parts[:index + 1])
+        node = self.root
+        for index, part in enumerate(parts):
             directory = index < len(parts) - 1 or is_dir
-            key = _name_key(path)
-            previous = self.paths.get(key, [])
+            key = _name_key(part)
+            previous = node.folded.get(key, [])
             if strict:
-                for other, other_dir in previous:
-                    require(other == path and other_dir == directory, 'RIG_ARCHIVE_COLLISION',
-                            'Portable names collide: %s and %s.' % (other, path),
-                            expected=other, observed=path)
-            item = (path, directory)
-            if item not in previous:
-                self.paths.setdefault(key, []).append(item)
+                for other in previous:
+                    if other.name != part or other.directory != directory:
+                        path = '/'.join(parts[:index + 1])
+                        other_path = '/'.join(parts[:index] + [other.name])
+                        require(False, 'RIG_ARCHIVE_COLLISION',
+                                'Portable names collide: %s and %s.' % (other_path, path),
+                                expected=other_path, observed=path)
+            node = node.child(part, directory)
 
-    def other(self, name):
-        return next((path for path, _ in self.paths.get(_name_key(name), []) if path != name), name)
+
+class _NameNode:
+    def __init__(self, name='', directory=True):
+        self.name = name
+        self.directory = directory
+        self.children = {}
+        self.folded = {}
+        self.created = False
+        self.created_directory = False
+        self.counted_directory = False
+
+    def child(self, name, directory=True):
+        if name not in self.children:
+            child = _NameNode(name, directory)
+            self.children[name] = child
+            self.folded.setdefault(_name_key(name), []).append(child)
+        return self.children[name]
+
+
+def _collision(parent, node, part, relative):
+    candidates = [child for child in node.children.values()
+                  if child.created and child.name != part]
+    other = None
+    for child in candidates:
+        try:
+            if (parent / part).samefile(parent / child.name):
+                other = child.name
+                break
+        except OSError:
+            pass
+    prefix = relative.rpartition('/')[0]
+    expected = '/'.join(filter(None, (prefix, other))) if other else relative
+    raise RigError('RIG_ARCHIVE_COLLISION',
+                   'Destination cannot hold both %s and %s.' % (expected, relative),
+                   expected=expected, observed=relative) from None
 
 
 def _check_references(paths, entries):
@@ -78,23 +112,24 @@ def _manifest_references(root, manifest):
     return paths
 
 
-def _restore_parent(root, name, made, names):
-    parts = name.split('/')[:-1]
-    for index in range(len(parts)):
-        relative = '/'.join(parts[:index + 1])
-        if relative in made:
+def _restore_parent(root, name, names):
+    parts = name.split('/')
+    parent, node = root, names.root
+    for index, part in enumerate(parts[:-1]):
+        child = node.children[part]
+        if child.created_directory:
+            parent, node = parent / part, child
             continue
         try:
-            (root / relative).mkdir()
+            (parent / part).mkdir()
         except OSError as exc:
             if exc.errno not in (errno.EEXIST, errno.ENOTDIR, errno.EISDIR):
                 raise
-            other = names.other(relative)
-            raise RigError('RIG_ARCHIVE_COLLISION',
-                           'Destination cannot hold both %s and %s.' % (other, relative),
-                           expected=other, observed=relative) from None
-        made.add(relative)
-        names.add(relative, is_dir=True)
+            _collision(parent, node, part, '/'.join(parts[:index + 1]))
+        child.created = True
+        child.created_directory = True
+        parent, node = parent / part, child
+    return parent, node
 
 
 def _package_paths(root):
@@ -206,7 +241,11 @@ def package_rig(root, destination):
                     'Rig files changed during packaging; no archive was published.')
             # Validate the actual bytes and rig closure, not the mutable input.
             with tempfile.TemporaryDirectory(prefix='.rig-package-verify-', dir=destination.parent) as verification:
-                restore_rig(temporary, Path(verification) / 'run', limits=rig.manifest['limits'])
+                verified_root = Path(verification) / 'run'
+                restore_rig(temporary, verified_root, limits=rig.manifest['limits'])
+                verified_references = set()
+                verified = load_rig(verified_root, inspect_admission=lambda paths, *_: verified_references.update(paths))
+                _check_references(verified_references | _manifest_references(verified_root, verified.manifest), entries)
             _rename_no_replace(temporary, destination)
         finally:
             Path(temporary).unlink(missing_ok=True)
@@ -260,13 +299,24 @@ def restore_rig(archive_path,destination,*,limits=None):
             expected = [entry['path'] for entry in entries]
             require(len(set(expected))==len(expected) and set(expected)|{'inventory.json'}==set(names.values()),
                     'RIG_ARCHIVE_INVENTORY','Archive and inventory members differ.')
-            made = set()
             restored_names = _Names()
+            visited = len(entries)
+            for name in expected:
+                node = restored_names.root
+                parts = name.split('/')
+                for part in parts[:-1]:
+                    node = node.child(part)
+                    if not node.counted_directory:
+                        visited += 1
+                        require(visited <= limits['archive_files'] * 2, 'RIG_ARCHIVE_LIMIT',
+                                'Archive directory traversal exceeds its entry budget.')
+                        node.counted_directory = True
+                node.child(parts[-1], directory=False)
             for entry in entries:
                 require(set(entry)=={'path','sha256','bytes'},'RIG_ARCHIVE_INVENTORY','Unexpected inventory fields.')
                 name=entry['path'];info=archive.getinfo(name)
                 require(type(entry['bytes']) is int and entry['bytes']==info.file_size,'RIG_ARCHIVE_SIZE','Inventory size mismatch.')
-                _restore_parent(temporary, name, made, restored_names)
+                parent, parent_node = _restore_parent(temporary, name, restored_names)
                 target=safe_path(temporary,name)
                 digest=hashlib.sha256();written=0
                 try:
@@ -274,11 +324,8 @@ def restore_rig(archive_path,destination,*,limits=None):
                 except OSError as exc:
                     if exc.errno not in (errno.EEXIST, errno.ENOTDIR, errno.EISDIR):
                         raise
-                    other = restored_names.other(name)
-                    raise RigError('RIG_ARCHIVE_COLLISION',
-                                   'Destination cannot hold both %s and %s.' % (other, name),
-                                   expected=other, observed=name) from None
-                restored_names.add(name)
+                    _collision(parent, parent_node, name.rsplit('/', 1)[-1], name)
+                parent_node.children[name.rsplit('/', 1)[-1]].created = True
                 with output, archive.open(name) as source:
                     while True:
                         chunk=source.read(1024*1024)

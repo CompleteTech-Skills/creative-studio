@@ -93,6 +93,42 @@ class PackagePortabilityTests(unittest.TestCase):
         self.assertIn('source/', str(caught.exception.report))
         self.assertFalse(dest.exists())
 
+    def test_pack_checks_references_from_captured_manifest(self):
+        evidence = self.rig.root / 'reports' / 'a'
+        evidence.parent.mkdir()
+        evidence.write_bytes(b'evidence')
+        original = rig_package.load_rig
+
+        def load(root, *args, **kwargs):
+            manifest_path = Path(root) / 'rig.json'
+            if Path(root) == self.rig.root:
+                rig = original(root, *args, **kwargs)
+                manifest = json.loads(manifest_path.read_text())
+                manifest['validation'].append({'path': 'Reports/a', 'sha256': hashlib.sha256(b'evidence').hexdigest()})
+                manifest_path.write_text(json.dumps(manifest))
+                return rig
+            # Simulate a case-insensitive filesystem for the verification load.
+            captured = manifest_path.read_bytes()
+            manifest = json.loads(captured)
+            manifest['validation'][0]['path'] = 'reports/a'
+            manifest_path.write_text(json.dumps(manifest))
+            try:
+                rig = original(root, *args, **kwargs)
+            finally:
+                manifest_path.write_bytes(captured)
+            rig.manifest['validation'][0]['path'] = 'Reports/a'
+            return rig
+
+        dest = self.root / 'stale.zip'
+        with patch.object(rig_package, 'load_rig', side_effect=load):
+            with self.assertRaises(RigError) as caught:
+                rig_package.package_rig(self.rig.root, dest)
+        self.assertEqual(caught.exception.report['code'], 'RIG_ARCHIVE_REFERENCE')
+        self.assertEqual(caught.exception.report['expected'], 'Reports/a')
+        self.assertEqual(caught.exception.report['observed'], 'reports/a')
+        self.assertFalse(dest.exists())
+        self.assertFalse(list(self.root.glob('.rig-package-*')))
+
     def test_package_does_not_publish_aliases(self):
         for name in ('Dir/a', 'dir/b'):
             path = self.rig.root / name
@@ -132,7 +168,7 @@ class PackagePortabilityTests(unittest.TestCase):
                 raise FileExistsError(17, 'exists', str(path))
             return original(path, *args, **kwargs)
         dest = self.root / 'out'
-        with patch.object(Path, 'mkdir', mkdir):
+        with patch.object(Path, 'mkdir', mkdir), patch.object(Path, 'samefile', lambda path, other: other.name == 'A'):
             with self.assertRaises(RigError) as caught:
                 rig_package.restore_rig(archive, dest)
         report = str(caught.exception.report)
@@ -149,7 +185,7 @@ class PackagePortabilityTests(unittest.TestCase):
             if path.name == 'same' and mode == 'xb':
                 raise FileExistsError(17, 'exists', str(path))
             return original(path, mode, *args, **kwargs)
-        with patch.object(Path, 'open', open_file):
+        with patch.object(Path, 'open', open_file), patch.object(Path, 'samefile', lambda path, other: other.name == 'Same'):
             with self.assertRaises(RigError) as caught:
                 rig_package.restore_rig(archive, self.root / 'out')
         report = str(caught.exception.report)
@@ -157,6 +193,41 @@ class PackagePortabilityTests(unittest.TestCase):
         self.assertIn('same', report)
         self.assertNotIn(str(self.root), report)
         self.assertFalse((self.root / 'out').exists())
+        self.assertFalse(list(self.root.glob('.rig-restore-*')))
+
+    def test_collision_reports_the_actual_filesystem_entry(self):
+        probe = self.root / 'unicode-probe'
+        probe.mkdir()
+        (probe / 'e\u0301').write_bytes(b'one')
+        (probe / 'é').write_bytes(b'two')
+        if (probe / 'e\u0301').samefile(probe / 'é'):
+            self.skipTest('Destination cannot hold distinct Unicode names')
+        archive = self.archive_with({'e\u0301': b'one', 'é': b'two', 'É': b'three'})
+        original_open = Path.open
+        original_samefile = Path.samefile
+        def open_file(path, mode='r', *args, **kwargs):
+            if path.name == 'É' and mode == 'xb':
+                raise FileExistsError(17, 'exists')
+            return original_open(path, mode, *args, **kwargs)
+        def samefile(path, other):
+            if path.name == 'É':
+                return other.name == 'é'
+            return original_samefile(path, other)
+        with patch.object(Path, 'open', open_file), patch.object(Path, 'samefile', samefile):
+            with self.assertRaises(RigError) as caught:
+                rig_package.restore_rig(archive, self.root / 'out')
+        self.assertEqual(caught.exception.report['expected'], 'é')
+        self.assertEqual(caught.exception.report['observed'], 'É')
+        self.assertFalse(list(self.root.glob('.rig-restore-*')))
+
+    def test_deep_branches_are_bounded_before_extraction(self):
+        files = {('branch%d/' % i) + 'x/' * 400 + 'file': b'' for i in range(55)}
+        archive = self.archive_with(files)
+        with patch.object(rig_package, '_restore_parent', side_effect=AssertionError('extraction started')) as extract:
+            with self.assertRaises(RigError) as caught:
+                rig_package.restore_rig(archive, self.root / 'out')
+        self.assertEqual(caught.exception.report['code'], 'RIG_ARCHIVE_LIMIT')
+        extract.assert_not_called()
         self.assertFalse(list(self.root.glob('.rig-restore-*')))
 
     def test_partial_and_unknown_limits(self):
