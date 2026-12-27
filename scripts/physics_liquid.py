@@ -137,19 +137,22 @@ def verify_cache(root, *, expected_world_sha256=None):
             type(report.get('version')) is str and 'Blender '+report['version']==backend_info['application_version'],
             'PHYSICS_CACHE_CORRUPT','Liquid worker report identity differs.')
         d=world['components'][0]
-        observed=dict(inlets={name:_expected_inlet(settings) for name in d['emitters']},
+        observed=dict(gravity=[_native_float(v) for v in world['gravity']],
+            fps=world['fps']['numerator'],fps_base=_native_float(world['fps']['denominator']),
+            render_samples=settings['render_samples'],
+            inlets={name:_expected_inlet(settings) for name in d['emitters']},
             surface_distances={name:_native_float(settings['collision_distance']) for name in d['colliders']},
-            resolution=d['resolution'][0],mesh_scale=settings['mesh_scale'],particle_radius=settings['particle_radius'],
-            viscosity_enabled=d['viscosity']>0,viscosity=d['viscosity'],cfl=settings['cfl'],
-            minimum_substeps=settings['minimum_substeps'],maximum_substeps=settings['maximum_substeps'],boundaries=settings['boundaries'])
+            resolution=d['resolution'][0],mesh_scale=settings['mesh_scale'],
+            particle_radius=_native_float(settings['particle_radius']),
+            viscosity_enabled=d['viscosity']>0,viscosity=_native_float(d['viscosity']),
+            cfl=_native_float(settings['cfl']),
+            minimum_substeps=settings['minimum_substeps'],maximum_substeps=settings['maximum_substeps'],
+            boundaries=settings['boundaries'])
         actual=report.get('observed')
         core.require(type(actual) is dict and set(actual)==set(observed),'PHYSICS_CACHE_CORRUPT','Liquid observed settings are incomplete.')
         for key,value in observed.items():
-            if key in ('particle_radius','viscosity','cfl'):
-                same=type(actual[key]) in (int,float) and abs(actual[key])<=10**300 and abs(actual[key]-value)<=1e-6*max(1,abs(value))
-            else:
-                same=core.canonical(actual[key])==core.canonical(value)
-            core.require(same,'PHYSICS_CACHE_CORRUPT','Liquid native setting differs: '+key)
+            core.require(core.canonical(actual[key])==core.canonical(value),
+                'PHYSICS_CACHE_CORRUPT','Liquid native setting differs: '+key)
         core.require(type(report.get('frame_count')) is int and report['frame_count']==world['frame_range']['end'] and
             core.canonical(report.get('render_frames'))==core.canonical(settings['render_frames']) and
             report.get('cache_format')=='OPENVDB+BOBJECT' and report.get('build')==core.SUPPORTED_BLENDER_BUILD and

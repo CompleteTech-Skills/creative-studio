@@ -2,6 +2,7 @@
 from pathlib import Path
 import gzip
 import io
+import math
 import os
 import runpy
 from types import SimpleNamespace
@@ -15,7 +16,7 @@ import unittest
 from contextlib import contextmanager
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]/'scripts'))
 import physics_backends as core
-from physics_liquid import _expected_inlet,simulate,verify_cache
+from physics_liquid import _expected_inlet,_native_float,simulate,verify_cache
 from physics_liquid_example import build_liquid_inputs
 
 
@@ -95,6 +96,35 @@ class NativeLiquidTests(unittest.TestCase):
 
 
 class LiquidWorkerSampleTests(unittest.TestCase):
+    def test_scene_observation_reads_canonical_gravity_and_frame_rate(self):
+        class Vec(tuple):
+            def __new__(cls,values):
+                return super().__new__(cls,(_native_float(x) for x in values))
+
+        class Mat:
+            def __init__(self,rows):
+                self.rows=tuple(tuple(float(x) for x in row) for row in rows)
+            def to_3x3(self):
+                return Mat([row[:3] for row in self.rows[:3]])
+            def transposed(self):
+                return Mat(zip(*self.rows))
+            def __matmul__(self,vec):
+                return Vec(sum(a*b for a,b in zip(row,vec)) for row in self.rows)
+
+        mathutils=SimpleNamespace(Matrix=Mat,Quaternion=None,Vector=Vec)
+        with patch.dict(sys.modules,bpy=Mock(),mathutils=mathutils):
+            module=runpy.run_path(str(Path(core.__file__).with_name('physics_liquid_worker.py')))
+        basis=module['BASIS'].to_3x3()
+        observe=module['observe_scene']
+        for gravity in ([0,-9.81,0],[1.5,-9.81,2.25],[0,0,0]):
+            scene=SimpleNamespace(gravity=basis@Vec(gravity),
+                render=SimpleNamespace(fps=24000,fps_base=1001.))
+            observed=observe(scene)
+            self.assertEqual(observed,dict(gravity=[_native_float(v) for v in gravity],fps=24000,fps_base=1001.))
+            for component in observed['gravity']:
+                if component==0:
+                    self.assertGreater(math.copysign(1.,component),0)
+
     def test_inlet_observation_uses_native_coordinates_and_keys(self):
         with patch.dict(sys.modules,bpy=Mock(),mathutils=Mock()):
             observe=runpy.run_path(str(Path(core.__file__).with_name('physics_liquid_worker.py')))['observe_inlet']
@@ -178,11 +208,18 @@ class LiquidAdmissionAndCacheTests(unittest.TestCase):
         report=dict(world_sha256=world_hash,settings_sha256=settings_hash,
             protocol=1,backend='Blender Mantaflow',native_bake=True,version='4.5.3 LTS',build=core.SUPPORTED_BLENDER_BUILD,
             frame_count=3,render_frames=settings['render_frames'],cache_format='OPENVDB+BOBJECT',
-            observed=dict(resolution=8,viscosity=0.,viscosity_enabled=False,
+            observed=dict(gravity=[_native_float(v) for v in world['gravity']],
+                fps=world['fps']['numerator'],fps_base=_native_float(world['fps']['denominator']),
+                render_samples=settings['render_samples'],
+                resolution=world['components'][0]['resolution'][0],
+                viscosity=_native_float(world['components'][0]['viscosity']),
+                viscosity_enabled=world['components'][0]['viscosity']>0,
                 inlets={'inlet':dict(flow_type='LIQUID',flow_behavior='INFLOW',use_initial_velocity=True,
                     velocity_coord=[0.,0.,0.],inflow_keys=[[1.,1.],[2.,1.],[3.,0.]])},
-                surface_distances={name:1.5 for name in world['components'][0]['colliders']},
-                **{k:settings[k] for k in ('mesh_scale','particle_radius','cfl','minimum_substeps','maximum_substeps','boundaries')}))
+                surface_distances={name:_native_float(settings['collision_distance']) for name in world['components'][0]['colliders']},
+                mesh_scale=settings['mesh_scale'],particle_radius=_native_float(settings['particle_radius']),
+                cfl=_native_float(settings['cfl']),minimum_substeps=settings['minimum_substeps'],
+                maximum_substeps=settings['maximum_substeps'],boundaries=settings['boundaries']))
         if report_override is not None:report=report_override
         from PIL import Image
         image=Image.new('RGB',(settings['render_size'],)*2)
@@ -232,6 +269,55 @@ class LiquidAdmissionAndCacheTests(unittest.TestCase):
                     path.write_bytes(core.canonical(record))
                 self._reject(root,manifest,'native setting')
 
+    def test_rehashed_world_and_render_settings_must_match_native_observations(self):
+        world_cases=[
+            ('gravity',lambda w:w.update(gravity=[0,0,0])),
+            ('fps',lambda w:(w.update(fps=dict(numerator=48,denominator=1)),
+                             w['solver'].update(fixed_step=dict(numerator=1,denominator=48)))),
+            ('fps_base',lambda w:(w.update(fps=dict(numerator=24,denominator=5)),
+                                  w['solver'].update(fixed_step=dict(numerator=5,denominator=24)))),
+        ]
+        for field,mutate in world_cases:
+            with self.subTest(field=field),self._cache() as (root,manifest):
+                path=root/'world.json'
+                world=core.parse(path.read_bytes())
+                mutate(world)
+                path.write_bytes(core.canonical(world))
+                manifest['world_sha256']=core.digest(path.read_bytes())
+                for name in ('liquid-job.json','liquid-report.json'):
+                    path=root/name
+                    record=core.parse(path.read_bytes())
+                    if name=='liquid-job.json':record['world']=world
+                    record['world_sha256']=manifest['world_sha256']
+                    path.write_bytes(core.canonical(record))
+                self._reject(root,manifest,'native setting.*'+field)
+        with self.subTest(field='render_samples'),self._cache() as (root,manifest):
+            path=root/'liquid-settings.json'
+            settings=core.parse(path.read_bytes())
+            settings['render_samples']=1
+            path.write_bytes(core.canonical(settings))
+            manifest['settings_sha256']=core.digest(path.read_bytes())
+            for name in ('liquid-job.json','liquid-report.json'):
+                path=root/name
+                record=core.parse(path.read_bytes())
+                if name=='liquid-job.json':record['settings']=settings
+                record['settings_sha256']=manifest['settings_sha256']
+                path.write_bytes(core.canonical(record))
+            self._reject(root,manifest,'native setting.*render_samples')
+
+    def test_small_positive_viscosity_requires_exact_native_float(self):
+        with self._cache(world_override=lambda w:w['components'][0].update(viscosity=5e-7)) as (root,manifest):
+            path=root/'liquid-report.json'
+            original=path.read_bytes()
+            for field,value in [('viscosity',0.),('viscosity',5e-8),('viscosity',_native_float(5e-8)),
+                                ('viscosity',_native_float(5e-6)),('particle_radius',1.+5e-7),('cfl',2.+5e-7)]:
+                with self.subTest(field=field,value=value):
+                    record=core.parse(original)
+                    record['observed'][field]=value
+                    path.write_bytes(core.canonical(record))
+                    self._reject(root,manifest,'native setting.*'+field)
+                    path.write_bytes(original)
+
     def test_rehashed_truncated_project(self):
         with self._cache() as (root,manifest):
             project=root/'scene.blend'
@@ -249,6 +335,9 @@ class LiquidAdmissionAndCacheTests(unittest.TestCase):
             ('liquid-job.json','settings','mesh_scale','source job'),
             ('liquid-report.json','observed','mesh_scale','native setting'),
             ('liquid-report.json','observed','particle_radius','native setting'),
+            ('liquid-report.json','observed','fps','native setting'),
+            ('liquid-report.json','observed','fps_base','native setting'),
+            ('liquid-report.json','observed','render_samples','native setting'),
             ('liquid-report.json','render_frames',1,'native report timing'),
             ('replay-report.json','frames',1,'replay binding'),
         ]:

@@ -68,6 +68,11 @@ def observe_inlet(obj):
         inflow_keys=keys)
 
 
+def observe_scene(scene):
+    return dict(gravity=[x or 0. for x in BASIS.to_3x3().transposed()@Vector(scene.gravity)],
+        fps=scene.render.fps,fps_base=scene.render.fps_base)
+
+
 def main():
     root=Path(__file__).resolve().parent
     arg=Path(sys.argv[sys.argv.index('--')+1]).resolve()
@@ -141,11 +146,12 @@ def main():
     ds.use_viscosity=d['viscosity']>0;ds.viscosity_value=d['viscosity']
     ds.cfl_condition=settings['cfl'];ds.timesteps_min=settings['minimum_substeps'];ds.timesteps_max=settings['maximum_substeps']
     for name,value in settings['boundaries'].items():setattr(ds,'use_collision_border_'+name,value)
-    observed=dict(inlets={name:observe_inlet(objects[name]) for name in d['emitters']},
+    observed=dict(**observe_scene(scene),
+        inlets={name:observe_inlet(objects[name]) for name in d['emitters']},
         surface_distances={name:objects[name].modifiers['Native liquid obstacle'].effector_settings.surface_distance
                            for name in d['colliders']},
         resolution=ds.resolution_max,mesh_scale=ds.mesh_scale,particle_radius=ds.particle_radius,
-        viscosity_enabled=ds.use_viscosity,viscosity=ds.viscosity_value,cfl=ds.cfl_condition,
+        viscosity_enabled=ds.use_viscosity,viscosity=ds.viscosity_value or 0.,cfl=ds.cfl_condition,
         minimum_substeps=ds.timesteps_min,maximum_substeps=ds.timesteps_max,
         boundaries={name:getattr(ds,'use_collision_border_'+name) for name in settings['boundaries']})
     bpy.context.view_layer.objects.active=domain;bpy.ops.object.select_all(action='DESELECT');domain.select_set(True)
@@ -160,6 +166,7 @@ def main():
     for name,obj in objects.items():
         if name in ('front','right'):obj.hide_render=True
     scene.render.engine='CYCLES';scene.cycles.device='CPU';scene.cycles.samples=settings['render_samples'];scene.cycles.seed=0;scene.cycles.use_adaptive_sampling=False
+    observed['render_samples']=scene.cycles.samples
     scene.render.resolution_x=scene.render.resolution_y=settings['render_size'];scene.render.resolution_percentage=100
     scene.world=bpy.data.worlds.new('Liquid review');scene.world.color=(.15,.15,.15)
     bpy.ops.object.camera_add(location=center+Vector((size*1.5,-size*2,size*.8)));camera=bpy.context.object
