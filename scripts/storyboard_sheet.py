@@ -98,7 +98,7 @@ def _keyframe(root_fd, value):
         raise ValueError('keyframe must be a relative PNG path')
     path = Path(value)
     win = PureWindowsPath(value)
-    if path.is_absolute() or win.is_absolute() or win.drive or '..' in path.parts or '..' in win.parts or '\\' in value:
+    if path.is_absolute() or win.root or win.drive or '..' in path.parts or '..' in win.parts or '\\' in value:
         raise ValueError('keyframe must stay within the input root')
     if not path.parts or path.suffix.lower() != '.png':
         raise ValueError('keyframe must be a PNG within the input root')
@@ -246,9 +246,7 @@ def export(panels, fps, destination, layout):
             raise ValueError(f'caption contains characters unsupported by the default font: {codes}')
     line_h = 29
     probe = ImageDraw.Draw(Image.new('RGB', (1, 1)))
-    destination = Path(destination)
-    destination.mkdir(parents=True, exist_ok=False)
-    html_pages = []
+    pages = []
     for start in range(0, len(panels), per_page):
         group = panels[start:start + per_page]
         captions = [_caption(p, start + i + 1, fps) for i, p in enumerate(group)]
@@ -257,6 +255,11 @@ def export(panels, fps, destination, layout):
         height = 2 * margin + rows * cell_h + (rows - 1) * gap
         if width * height > 50_000_000:
             raise ValueError('page exceeds the output pixel limit')
+        pages.append((start, group, captions, wrapped, cell_h, height))
+    destination = Path(destination)
+    destination.mkdir(parents=True, exist_ok=False)
+    html_pages = []
+    for start, group, captions, wrapped, cell_h, height in pages:
         page = Image.new('RGB', (width, height), 'white')
         draw = ImageDraw.Draw(page)
         cards = []
