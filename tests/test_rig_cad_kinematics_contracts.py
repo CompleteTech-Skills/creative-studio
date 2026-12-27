@@ -80,6 +80,34 @@ class CadContractsTests(unittest.TestCase):
         piston = dict(c, type='piston-aim'); del piston['ratio']
         cad.validate_contract(piston, 'cad-coupler')
 
+    def test_coupler_motion_requirements(self):
+        joint_types = {
+            'revolute': ([0, 0, 1], {'angular_rad': [-1, 1]}),
+            'prismatic': ([0, 0, 1], {'linear_m': [-1, 1]}),
+            'cylindrical': ([0, 0, 1], {'angular_rad': [-1, 1], 'linear_m': [-1, 1]}),
+            'ball': (None, {}),
+            'fixed': (None, {}),
+        }
+        # Piston aim maps a linear driver to an angular driven joint.
+        allowed = {'gear': ({'revolute', 'cylindrical'}, {'revolute', 'cylindrical'}),
+                   'belt': ({'revolute', 'cylindrical'}, {'revolute', 'cylindrical'}),
+                   'piston-aim': ({'prismatic', 'cylindrical'}, {'revolute', 'cylindrical'})}
+        for coupler_type, (drivers, driven) in allowed.items():
+            for driver_type, (driver_axis, driver_limits) in joint_types.items():
+                for driven_type, (driven_axis, driven_limits) in joint_types.items():
+                    with self.subTest(coupler=coupler_type, driver=driver_type, driven=driven_type):
+                        value = copy.deepcopy(assembly())
+                        value['joints'][0].update(type=driver_type, axis=driver_axis, limits=driver_limits)
+                        value['joints'][1].update(type=driven_type, axis=driven_axis, limits=driven_limits)
+                        value['couplers'][0]['type'] = coupler_type
+                        if coupler_type == 'piston-aim':
+                            del value['couplers'][0]['ratio']
+                        if driver_type in drivers and driven_type in driven:
+                            cad.validate_contract(value, 'cad-assembly')
+                        else:
+                            with self.assertRaises(RigError):
+                                cad.validate_contract(value, 'cad-assembly')
+
     def test_definitions_load_without_numeric_or_cad_engines(self):
         code = """import sys, json
 sys.path.insert(0, 'scripts')

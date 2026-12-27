@@ -3,6 +3,8 @@
 Origins and axes are expressed in the parent link frame. Linear limits are
 meters, angular limits radians. A cylindrical joint has both; fixed and ball
 joints have no scalar limits or axis. Couplers are relationships, not tree edges.
+Gear and belt couplers connect two angular coordinates; piston-aim connects a
+linear driver to an angular driven coordinate. Cylindrical joints support both.
 Loading definitions needs no numeric, schema-validation, or CAD engine.
 """
 from functools import lru_cache
@@ -12,6 +14,11 @@ from rig_contracts import COORDINATES, arr, obj, ref
 from rig_errors import RigError, finite_json, require
 
 KINDS = {'cad-assembly': 'CadAssembly', 'cad-joint': 'CadJoint', 'cad-coupler': 'CadCoupler'}
+COUPLER_JOINT_TYPES = {
+    'gear': ({'revolute', 'cylindrical'}, {'revolute', 'cylindrical'}),
+    'belt': ({'revolute', 'cylindrical'}, {'revolute', 'cylindrical'}),
+    'piston-aim': ({'prismatic', 'cylindrical'}, {'revolute', 'cylindrical'}),
+}
 
 
 @lru_cache(maxsize=1)
@@ -104,7 +111,7 @@ def validate_contract(value, kind):
             ids = [item['id'] for item in value[group]]
             require(len(ids) == len(set(ids)), 'RIG_SCHEMA', 'Identifiers must be unique within each collection.')
         links = {link['id'] for link in value['links']}
-        joints = {joint['id'] for joint in value['joints']}
+        joints = {joint['id']: joint for joint in value['joints']}
         parents = {}
         for joint in value['joints']:
             _joint(joint)
@@ -127,4 +134,8 @@ def validate_contract(value, kind):
             _coupler(coupler)
             require(coupler['driver'] in joints and coupler['driven'] in joints,
                     'RIG_SCHEMA', 'Coupler references an unknown joint.')
+            driver_types, driven_types = COUPLER_JOINT_TYPES[coupler['type']]
+            require(joints[coupler['driver']]['type'] in driver_types and
+                    joints[coupler['driven']]['type'] in driven_types,
+                    'RIG_SCHEMA', 'Coupler joints do not support the required motion.')
     return value
