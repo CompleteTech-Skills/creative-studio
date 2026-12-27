@@ -1,6 +1,7 @@
 """Subdivision, retopology and displacement records: validation, exact payload checks and command output."""
 import contextlib
 from copy import deepcopy
+from decimal import Decimal
 import hashlib
 import io
 import json
@@ -15,7 +16,7 @@ from unittest import mock
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'scripts'))
 from generate_schemas import build as generated_schemas
-from rig_errors import RigError, decode_json
+from rig_errors import JsonFloat, RigError, RoundedJsonInteger, decode_json
 import subd_retopo
 from subd_retopo_contracts import (DISPLACEMENT, KINDS, LIMITS, REPORT, SURFACE, check_surface, crease_sharpness,
                                    file_references, schemas, subdivided_counts, validate_contract)
@@ -710,6 +711,29 @@ class CommandTests(unittest.TestCase):
         with self.assertRaises(RigError):
             crease_sharpness(decode_json('1.0000000000000001', mark_rounded_integers=True))
         self.assertEqual(crease_sharpness(decode_json('0.99999999999999999', mark_rounded_integers=True)), 10)
+
+    def test_volume_bounds_check_exact_binary64_floats(self):
+        raw = json.dumps(edit(report(CUBE), 'result/signed_volume_m3', 'token'))
+        binary64_1e27 = '1000000000000000013287555072'
+        for sign in ('', '-'):
+            for token in (f'{sign}1e27', f'{sign}1000000000000000000000000000',
+                          f'{sign}1000000000000000000000000000.0'):
+                with self.subTest(valid=token):
+                    self.write(raw.replace('"token"', token))
+                    self.assertEqual(self.validate()[0], 0)
+            for token in (f'{sign}{binary64_1e27}', f'{sign}{binary64_1e27}.0',
+                          f'{sign}1.000000000000000013287555072e27'):
+                with self.subTest(invalid=token):
+                    self.write(raw.replace('"token"', token))
+                    self.assertEqual(self.rejects('SUBD_RETOPO_SCHEMA')['asset'], '/result/signed_volume_m3')
+        exact = decode_json(binary64_1e27 + '.0', preserve_decimals=True)
+        self.assertIs(type(exact), JsonFloat)
+        self.assertEqual(exact.decimal, Decimal(binary64_1e27 + '.0'))
+        inexact = decode_json('1e27', preserve_decimals=True)
+        self.assertIs(type(inexact), RoundedJsonInteger)
+        self.assertEqual(inexact.decimal, Decimal('1e27'))
+        plain = decode_json(binary64_1e27 + '.0', mark_rounded_integers=True)
+        self.assertIs(type(plain), float)
 
     def test_whole_fields_reject_rounded_json_numbers(self):
         for value, path in ((surface(), 'schema_version'), (surface(), 'edge_creases/0/vertices/1'),

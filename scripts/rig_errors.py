@@ -91,9 +91,9 @@ def _parse_float(token: str, *, preserve_decimals=False) -> float:
         if not preserve_decimals:
             return RoundedJsonInteger(value)
         raise RigError('RIG_JSON', 'JSON number exceeds decimal limits.') from None
-    if value.is_integer():
-        return value if exact == Decimal.from_float(value) else RoundedJsonInteger(value, exact)
-    return JsonFloat(value, exact)
+    if value.is_integer() and exact != Decimal.from_float(value):
+        return RoundedJsonInteger(value, exact)
+    return JsonFloat(value, exact) if preserve_decimals else value
 
 
 def decode_json(payload: bytes | str, *, max_bytes: int | None = None,
