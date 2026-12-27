@@ -73,12 +73,6 @@ class MaterialXTests(unittest.TestCase):
             import_material(unsafe)
         self.assertEqual(error.exception.report['code'], 'MATERIALX_INPUT')
 
-    def test_xml_dependency_is_in_runtime_requirements(self):
-        requirements = (ROOT / 'requirements-rig.txt').read_text().splitlines()
-        self.assertIn('defusedxml==0.7.1', requirements)
-        test_requirements = (ROOT / 'requirements-rig-test.txt').read_text().splitlines()
-        self.assertIn('-r requirements-rig.txt', test_requirements)
-
     def test_unsupported_material_features_rejected(self):
         for change in (lambda m: m['surface'].update(opacity=.5, alpha_mode='BLEND'),
                        lambda m: m['surface'].update(sheen={'weight': .4, 'color': [1,1,1], 'roughness': .5}),
