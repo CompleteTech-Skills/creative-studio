@@ -1,0 +1,82 @@
+"""Sparse voxel processing of native PLY point clouds."""
+from pathlib import Path
+import sys
+import unittest
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
+import numpy as np
+from model3d_ply import parse_ply, serialize_ply
+from rig_models import Mesh
+from pointcloud_normals import voxel_downsample
+
+
+def cloud(points, **attributes):
+    return Mesh('scan', np.asarray(points, dtype=float), np.empty((0, 3), dtype=np.int64),
+                attributes={k: np.asarray(v, dtype=float) for k, v in attributes.items()}, name='scan')
+
+
+class VoxelTests(unittest.TestCase):
+    def test_cells_attributes_and_ply_roundtrip(self):
+        source = cloud([[-.1, 0, 0], [.1, 0, 0], [-.9, 0, 0], [.1, 0, 0], [1, 0, 0]],
+                       COLOR_0=[[1, 0, 0, 1], [0, 1, 0, .5], [0, 0, 1, 0],
+                                [1, 1, 0, 1], [1, 1, 1, 1]],
+                       NORMAL=[[1, 0, 0], [0, 1, 0], [0, 1, 0], [0, 1, 0], [0, 0, 1]])
+        out = voxel_downsample(source, 1.0)
+        np.testing.assert_allclose(out.positions, [[-.5, 0, 0], [.1, 0, 0], [1, 0, 0]])
+        np.testing.assert_allclose(out.attributes['COLOR_0'], [[.5, 0, .5, .5], [.5, 1, 0, .75], [1, 1, 1, 1]])
+        np.testing.assert_allclose(out.attributes['NORMAL'], [[2**-.5, 2**-.5, 0], [0, 1, 0], [0, 0, 1]])
+        self.assertEqual(out.triangles.shape, (0, 3))
+        for encoding in ('ascii', 'binary_little_endian'):
+            result = parse_ply(serialize_ply(out, encoding=encoding, color_encoding='linear'), color_encoding='linear')
+            self.assertTrue(result.is_point_cloud)
+            np.testing.assert_allclose(result.mesh.positions, out.positions)
+            np.testing.assert_allclose(result.mesh.attributes['NORMAL'], out.attributes['NORMAL'])
+            np.testing.assert_allclose(result.mesh.attributes['COLOR_0'], out.attributes['COLOR_0'], atol=1/255)
+
+    def test_sparse_and_order(self):
+        data = [[1e12, 0, 0], [-1e12, 0, 0], [0, 0, 0], [1e12, 0, 0]]
+        a = voxel_downsample(cloud(data), .5)
+        b = voxel_downsample(cloud(list(reversed(data))), .5)
+        np.testing.assert_array_equal(a.positions, [[-1e12, 0, 0], [0, 0, 0], [1e12, 0, 0]])
+        np.testing.assert_array_equal(a.positions, b.positions)
+
+    def test_invalid_input_and_budget(self):
+        for size in (0, -1, float('nan'), float('inf')):
+            with self.subTest(size=size), self.assertRaises(ValueError):
+                voxel_downsample(cloud([[0, 0, 0]]), size)
+        for coord in (float('nan'), float('inf'), 1e30):
+            with self.subTest(coord=coord), self.assertRaises(ValueError):
+                voxel_downsample(cloud([[coord, 0, 0]]), 1.)
+        with self.assertRaises(ValueError):
+            voxel_downsample(cloud([[0, 0, 0]]), 1, max_scratch_bytes=1)
+        with self.assertRaises(ValueError):
+            voxel_downsample(cloud([[0, 0, 0]], TEXCOORD_0=[[0, 0]]), 1)
+        mesh = cloud([[0, 0, 0], [1, 0, 0], [0, 1, 0]])
+        mesh.triangles = np.array([[0, 1, 2]])
+        with self.assertRaises(ValueError):
+            voxel_downsample(mesh, 1)
+
+    def test_index_limits_and_negative_boundary(self):
+        result = voxel_downsample(cloud([[-1, 0, 0], [-1.0000000000000002, 0, 0],
+                                         [0, 0, 0], [1, 0, 0]]), 1)
+        np.testing.assert_array_equal(result.positions[:, 0], [-1.0000000000000002, -1, 0, 1])
+        voxel_downsample(cloud([[-float(2**63), 0, 0]]), 1)
+        with self.assertRaises(ValueError):
+            voxel_downsample(cloud([[float(2**63), 0, 0]]), 1)
+        with self.assertRaises(ValueError):
+            voxel_downsample(cloud([[1, 0, 0]]), 5e-324)
+
+    def test_invalid_attributes_and_unchanged_input(self):
+        source = cloud([[.1, 0, 0], [.2, 0, 0]], COLOR_0=[[1, 0, 0, 1], [0, 1, 0, 1]])
+        before = source.positions.copy()
+        voxel_downsample(source, 1)
+        np.testing.assert_array_equal(source.positions, before)
+        for normal in ([0, 0, 0], [float('nan'), 0, 0]):
+            with self.subTest(normal=normal), self.assertRaises(ValueError):
+                voxel_downsample(cloud([[0, 0, 0]], NORMAL=[normal]), 1)
+        with self.assertRaises(ValueError):
+            voxel_downsample(cloud([[0, 0, 0]], COLOR_0=[[1.1, 0, 0, 1]]), 1)
+
+    def test_cancelling_normals_are_rejected(self):
+        with self.assertRaises(ValueError):
+            voxel_downsample(cloud([[0, 0, 0], [0, 0, 0]], NORMAL=[[1, 0, 0], [-1, 0, 0]]), 1)
