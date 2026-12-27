@@ -19,6 +19,16 @@ class TerrainBiomesTest(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, 'spacing'):
                     classify_biomes(terrain, water, water)
 
+    def test_reject_nonfinite_gradients(self):
+        z, x = np.indices((3, 3))
+        water = np.zeros((3, 3))
+        for width, depth in ((2e-310, 2e-309), (2e-310, 2), (2, 2e-309)):
+            with self.subTest(width=width, depth=depth):
+                terrain = Heightfield(width=width, depth=depth, resolution=3,
+                                      elevation=4, heights=x + z)
+                with self.assertRaisesRegex(ValueError, 'gradient'):
+                    classify_biomes(terrain, water, water)
+
     def test_reject_unrepresentable_moisture_scale(self):
         water = np.zeros((3, 3))
         water[1, 1] = 1

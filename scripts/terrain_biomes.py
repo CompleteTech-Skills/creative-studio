@@ -77,7 +77,10 @@ def classify_biomes(terrain, stream_mask, lake_depth):
     dz = terrain.depth / (terrain.resolution - 1)
     if dx == 0 or dz == 0:
         raise ValueError('terrain spacing is too small to represent')
-    gz, gx = np.gradient(heights, dz, dx)
+    with np.errstate(over='ignore', invalid='ignore'):
+        gz, gx = np.gradient(heights, dz, dx)
+    if not np.isfinite(gx).all() or not np.isfinite(gz).all():
+        raise ValueError('terrain gradients must be finite')
     slope = np.degrees(np.arctan(np.hypot(gx, gz)))
     aspect = np.mod(np.degrees(np.arctan2(-gx, -gz)), 360.0)
     aspect = np.where((gx == 0) & (gz == 0), 0.0, aspect)
