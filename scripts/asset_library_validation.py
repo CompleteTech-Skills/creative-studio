@@ -1,4 +1,4 @@
-"""Read-only technical verification of a registered normalized glTF 2.0 GLB."""
+"""Read-only technical verification of registered normalized GLBs, scenes and prefabs."""
 from fractions import Fraction
 import hashlib
 import math
@@ -22,6 +22,7 @@ from scene3d_import import _json
 _PAYLOAD = 'normalized.glb'
 _CATEGORY_CAPABILITY = {'prop': 'mesh', 'character': 'mesh', 'rig': 'skin',
                         'animation': 'animation', 'material': 'material', 'texture': 'texture'}
+_SCENE_CATEGORIES = {'prefab': 'scene3d-prefab', 'environment': 'scene3d-scene'}
 _GEOMETRY_FIELDS = ('vertices', 'triangles', 'bounds', 'dimensions_m', 'surface_area_m2')
 _MESH_FIELDS = ('vertices', 'triangles', 'components', 'boundary_edges', 'nonmanifold_edges',
                 'degenerate_triangles', 'surface_area_m2', 'signed_volume_m3', 'bounds')
@@ -32,21 +33,23 @@ def _ratio(seconds):
     return {'numerator': value.numerator, 'denominator': value.denominator}
 
 
-def _exact_record(manifest, limits):
+def _require_self_contained(manifest, limits):
     require(not (manifest['dependencies'] or manifest['provenance']['parents']
                  or manifest['metadata']['style_refs']),
             'ASSET_TECHNICAL_UNSUPPORTED', 'This verifier accepts self-contained versions.')
+    require(sum(file['bytes'] for file in manifest['files']) <= limits['dependency_bytes'],
+            'RIG_LIMIT_DEPENDENCIES', 'Registered inventory exceeds the verification byte limit.')
+
+
+def _exact_record(manifest, limits):
     require(manifest['identity']['kind'] in _CATEGORY_CAPABILITY, 'ASSET_TECHNICAL_UNSUPPORTED',
             'This category has no normalized GLB verification adapter.')
     payloads = [file for file in manifest['files'] if file['role'] == 'payload']
     require(len(payloads) == 1 and payloads[0]['path'] == _PAYLOAD and payloads[0]['format'] == 'glb',
             'ASSET_TECHNICAL_UNSUPPORTED', 'Expected a single normalized GLB payload.')
     record = payloads[0]
-    closure_bytes = sum(file['bytes'] for file in manifest['files'])
     require(record['bytes'] <= limits['source_bytes'], 'RIG_LIMIT_SOURCE',
             'Normalized GLB exceeds the source byte limit.')
-    require(closure_bytes <= limits['dependency_bytes'], 'RIG_LIMIT_DEPENDENCIES',
-            'Registered inventory exceeds the verification byte limit.')
     # The library verifies each own blob against both index and durable storage
     # when enabled. Account for copies there and before parsing GLB JSON.
     reserve = max(4 * max(file['bytes'] for file in manifest['files']),
@@ -56,11 +59,15 @@ def _exact_record(manifest, limits):
     return record
 
 
+def _require_extensions(document):
+    require(set(document.get('extensionsUsed', [])) <= EXTENSIONS,
+            'ASSET_TECHNICAL_UNSUPPORTED', 'The model declares an unsupported extension.')
+
+
 def _require_embedded(payload):
     document = _json(payload, '.glb')
     require(isinstance(document, dict), 'ASSET_TECHNICAL_FORMAT', 'Expected a GLB JSON object.')
-    require(set(document.get('extensionsUsed', [])) <= EXTENSIONS,
-            'ASSET_TECHNICAL_UNSUPPORTED', 'GLB declares an unsupported extension.')
+    _require_extensions(document)
     for kind in ('buffers', 'images'):
         resources = document.get(kind, [])
         require(isinstance(resources, list) and all(isinstance(item, dict) for item in resources),
@@ -143,8 +150,21 @@ def _generated_workspace(document, order, limits):
     return reserve
 
 
+def _image_header(document, image, limits):
+    """Return the encoded size of an image and a function that reads its dimensions."""
+    if 'uri' in image:
+        # Only scene content reaches this. Keep no copy of a repeated file.
+        payload = document.uri(image['uri'], limits['dependency_bytes'])
+        dimensions = image_dimensions(payload)
+        return len(payload), lambda: dimensions
+    buffer, offset, length, _ = document.view(image['bufferView'])
+    return length, lambda: image_dimensions(buffer[offset:offset + length])
+
+
 def _preflight(path, size, limits):
     document = read_gltf(path, limits)
+    _require_extensions(document.json)
+    size += sum(source.stat().st_size for source in document.dependencies[1:])
     raw = preflight_gltf(document, encoded_bytes=size, limits=limits)
     require(1 <= raw['mesh_instances'] <= 4096, 'RIG_GEOMETRY',
             'Expected 1–4096 active mesh primitives.')
@@ -153,10 +173,14 @@ def _preflight(path, size, limits):
     require(all(math.isfinite(value) for i in order for value in world[i].flat),
             'ASSET_TECHNICAL_TRANSFORM', 'Selected-scene transforms must be finite.')
     hierarchy = [dict(node=i, parent=parents.get(i), world_matrix=world[i].tolist()) for i in order]
-    image_views = [document.view(image['bufferView'])[:3] for image in document.json.get('images', [])]
-    image_bytes = sum(size for _, _, size in image_views)
-    require(image_bytes <= limits['dependency_bytes'], 'RIG_LIMIT_DEPENDENCIES',
-            'Expanded embedded textures exceed the verification byte limit.')
+    images = []
+    image_bytes = 0
+    for image in document.json.get('images', []):
+        length, read_dimensions = _image_header(document, image, limits)
+        images.append(read_dimensions)
+        image_bytes += length
+        require(image_bytes <= limits['dependency_bytes'], 'RIG_LIMIT_DEPENDENCIES',
+                'Expanded textures exceed the verification byte limit.')
     # Admit the retained preflight document alongside the loader, geometry
     # analysis and native raster allocations.
     # Analysis includes transient topology, vertex and nearest-neighbor arrays.
@@ -171,8 +195,8 @@ def _preflight(path, size, limits):
     raster_budget = decode_limits['memory_bytes'] // 2
     dimensions = []
     total_pixels = raster_estimate = 0
-    for buffer, offset, length in image_views:
-        width, height = image_dimensions(buffer[offset:offset + length])
+    for read_dimensions in images:
+        width, height = read_dimensions()
         pixels = width * height
         total_pixels += pixels
         raster_estimate = total_pixels * 16
@@ -184,7 +208,7 @@ def _preflight(path, size, limits):
         active_mesh_primitives=raw['mesh_instances'],
         active_nodes=raw['active_nodes'],
         accessors=raw['accessors'],
-        embedded_image_count=len(image_views),
+        embedded_image_count=len(images),
         embedded_image_encoded_bytes=image_bytes,
         embedded_image_pixels=total_pixels,
         gltf_load_estimate=dict(method=raw['method'], scope=raw['scope'],
@@ -229,6 +253,13 @@ def _measure_tracks(clip, channels, document, targets):
     return summaries
 
 
+def _summarize_skeleton(skeleton):
+    bones = skeleton['bones']
+    return dict(bones=len(bones), deform_bones=sum(bone['deform'] for bone in bones),
+                hierarchy_sha256=object_hash([(b['id'], b['parent'], b['deform']) for b in bones]),
+                rest_sha256=object_hash([(b['id'], b['rest'], b['head'], b['tail']) for b in bones]))
+
+
 def _measure_rig(model, limits, document, expected_clips, targets):
     require(len(model.clips) == len(expected_clips), 'ASSET_TECHNICAL_ANIMATION',
             'Preflight and decoded animation clip counts differ.',
@@ -237,10 +268,7 @@ def _measure_rig(model, limits, document, expected_clips, targets):
     summary = None
     if skeleton is not None:
         validate_skeleton(skeleton, limits)
-        bones = skeleton['bones']
-        summary = dict(bones=len(bones), deform_bones=sum(bone['deform'] for bone in bones),
-                       hierarchy_sha256=object_hash([(b['id'], b['parent'], b['deform']) for b in bones]),
-                       rest_sha256=object_hash([(b['id'], b['rest'], b['head'], b['tail']) for b in bones]))
+        summary = _summarize_skeleton(skeleton)
     require(skeleton is not None or not model.clips, 'ASSET_TECHNICAL_UNSUPPORTED',
             'Native animation validation requires a skeleton.')
     rig = RigAsset(dict(id='imported', skeleton=skeleton, limits=limits,
@@ -274,7 +302,20 @@ def _measure_rig(model, limits, document, expected_clips, targets):
     return summary, skins, rigid_bindings, clips
 
 
-def _native_report(path, record, limits):
+def _measure_geometry(model):
+    geometry = {key: model.report[key] for key in _GEOMETRY_FIELDS}
+    require(max(abs(value) for point in geometry['bounds'] for value in point) <= 1e9,
+            'ASSET_TECHNICAL_GEOMETRY', 'Decoded geometry exceeds the supported coordinate domain.')
+    meshes = []
+    for mesh, metrics in zip(model.geometry.meshes, model.report['meshes'], strict=True):
+        meshes.append(dict({key: metrics[key] for key in _MESH_FIELDS},
+                           source_node=mesh.source_node, material_slot=mesh.material,
+                           morph_targets=len(mesh.morphs), texcoord_sets=sum(
+                               key.startswith('TEXCOORD_') for key in mesh.attributes)))
+    return geometry, meshes
+
+
+def _native_report(path, record, limits, *, names=None, sources=None):
     raw, hierarchy, materials, dimensions, decode_limits, document, expected_clips, resources = _preflight(
         path, record['bytes'], limits)
     independent = validate_gltf(path, timeout=min(120, limits['timeout_seconds']))
@@ -294,17 +335,12 @@ def _native_report(path, record, limits):
     model = load_character_model(path, limits=decode_limits, _animation_targets=targets)
     require(model.report['source_sha256'] == record['sha256'], 'ASSET_TECHNICAL_HASH',
             'Native import must decode the exact registered bytes.')
-    geometry = {key: model.report[key] for key in _GEOMETRY_FIELDS}
+    geometry, meshes = _measure_geometry(model)
     require(geometry['vertices'] == raw['vertices'] and geometry['triangles'] == raw['triangles'],
             'ASSET_TECHNICAL_GEOMETRY', 'Preflight and decoded geometry counts differ.')
-    require(max(abs(value) for point in geometry['bounds'] for value in point) <= 1e9,
-            'ASSET_TECHNICAL_GEOMETRY', 'Decoded geometry exceeds the supported coordinate domain.')
-    meshes = []
-    for mesh, metrics in zip(model.geometry.meshes, model.report['meshes'], strict=True):
-        meshes.append(dict({key: metrics[key] for key in _MESH_FIELDS},
-                           source_node=mesh.source_node, material_slot=mesh.material,
-                           morph_targets=len(mesh.morphs), texcoord_sets=sum(
-                               key.startswith('TEXCOORD_') for key in mesh.attributes)))
+    if names is not None:
+        names.extend(mesh.id for mesh in model.geometry.meshes)
+        sources.extend(document.dependencies)
     textures = []
     for image, (width, height) in zip(model.geometry.images, dimensions, strict=True):
         textures.append(dict(width=width, height=height, mime_type=image.mime_type,
@@ -324,12 +360,61 @@ def _native_report(path, record, limits):
                                             errors=0, warnings=issues['numWarnings']))
 
 
+def _obj_report(path, record, limits, *, names, sources):
+    """Decode OBJ content. The format has no hierarchy, rig, animation or Khronos check."""
+    model = load_character_model(path, limits=limits)
+    require(model.report['source_sha256'] == record['sha256'], 'ASSET_TECHNICAL_HASH',
+            'Native import must decode the exact registered bytes.')
+    geometry, meshes = _measure_geometry(model)
+    names.extend(mesh.id for mesh in model.geometry.meshes)
+    sources.extend(model.source_files)
+    textures = []
+    for image in model.geometry.images:
+        width, height = image_dimensions(image.data)
+        textures.append(dict(width=width, height=height, mime_type=image.mime_type,
+                             sha256=hashlib.sha256(image.data).hexdigest()))
+    # The reader adds one default material in front of the authored ones.
+    materials = len(model.geometry.materials) - 1
+    capabilities = ['mesh', *(['material'] if materials else []), *(['texture'] if textures else [])]
+    return dict(geometry=geometry, meshes=meshes, hierarchy=[], authored_materials=materials,
+                authored_textures=len(model.geometry.textures), textures=textures, skeleton=None, skins=[],
+                native_rigid_bindings=0, clips=[], capabilities=sorted(capabilities),
+                independent_validation=dict(status='not-applicable', asset_sha256=record['sha256']))
+
+
+def _mesh_report(path, record, limits, *, names, sources):
+    """Decode one geometry file of a scene. Its resources lie beside it in the same version."""
+    require((_JSON_FACTOR + 4) * record['bytes'] < limits['memory_bytes'], 'RIG_LIMIT_MEMORY',
+            'Scene geometry exceeds the verification working-set estimate.')
+    reader = _obj_report if path.suffix.lower() == '.obj' else _native_report
+    return reader(path, record, limits, names=names, sources=sources)
+
+
+def _finish(reference, limits, result):
+    return dict(schema_version=1, kind='asset-library-technical-report', reference=dict(reference),
+                limits=limits, status='technically-verified', visual_review='unreviewed',
+                production_approved=False, **result)
+
+
 def validate_asset(library, reference, *, limits=None):
-    """Measure native technical properties of an exact AssetLibrary GLB version."""
+    """Measure native technical properties of an exact GLB, scene or prefab version."""
     stage = 'asset-technical-validation'
+    asset = _PAYLOAD
+
+    def at(name):
+        nonlocal asset
+        asset = name
+        return name
+
     try:
         profile = effective_limits({**DEFAULT_LIMITS, 'influences': 8}, limits)
         manifest = library.inspect(reference, verify_payloads=False)
+        if manifest['identity']['kind'] in _SCENE_CATEGORIES:
+            from asset_library_scene_validation import scene_report
+            at(manifest['identity']['id'])
+            _require_self_contained(manifest, profile)
+            return _finish(reference, profile, scene_report(library, reference, manifest, profile, at))
+        _require_self_contained(manifest, profile)
         record = _exact_record(manifest, profile)
         payload = library.read_file(reference, _PAYLOAD)
         require(len(payload) == record['bytes'] and hashlib.sha256(payload).hexdigest() == record['sha256'],
@@ -341,22 +426,20 @@ def validate_asset(library, reference, *, limits=None):
             result = _native_report(path, record, profile)
         require(_CATEGORY_CAPABILITY[manifest['identity']['kind']] in result['capabilities'],
                 'ASSET_TECHNICAL_CATEGORY', 'Decoded content does not satisfy the registered category.')
-        return dict(schema_version=1, kind='asset-library-technical-report',
-                    reference=dict(reference), payload={key: record[key] for key in ('path', 'bytes', 'sha256')},
-                    limits=profile, status='technically-verified', visual_review='unreviewed',
-                    production_approved=False, **result)
+        return _finish(reference, profile, dict(
+            payload={key: record[key] for key in ('path', 'bytes', 'sha256')}, **result))
     except RigError as exc:
         code = exc.report['code']
         counts = {key: exc.report[key] for key in ('expected', 'observed')
                   if type(exc.report[key]) is int}
-        raise RigError(code, f'Cannot technically verify {_PAYLOAD} ({code}).', stage=stage,
-                       asset=_PAYLOAD, retryable=exc.report['retryable'], **counts) from None
+        raise RigError(code, f'Cannot technically verify {asset} ({code}).', stage=stage,
+                       asset=asset, retryable=exc.report['retryable'], **counts) from None
     except MemoryError:
         raise RigError('RIG_LIMIT_MEMORY', 'Cannot allocate verification working memory.',
-                       stage=stage, asset=_PAYLOAD) from None
+                       stage=stage, asset=asset) from None
     except OSError:
         raise RigError('ASSET_TECHNICAL_IO', 'Cannot access the verification payload or tools.',
-                       stage=stage, asset=_PAYLOAD) from None
+                       stage=stage, asset=asset) from None
     except (TypeError, ValueError, AttributeError, KeyError, IndexError, OverflowError, RecursionError):
         raise RigError('ASSET_TECHNICAL_FORMAT', 'Cannot interpret the verification payload or tool response.',
-                       stage=stage, asset=_PAYLOAD) from None
+                       stage=stage, asset=asset) from None
