@@ -3,10 +3,11 @@ import math
 import random
 import sys
 import unittest
+from fractions import Fraction
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
-from scene3d_crowd_nav import route
+from scene3d_crowd_nav import _clear, route
 
 
 def box(x0, z0, x1, z1):
@@ -14,9 +15,10 @@ def box(x0, z0, x1, z1):
 
 
 def intersects(a, b, rect):
-    # Independent slab calculation, including touching a wall.
-    low, high = 0.0, 1.0
+    # Exact arithmetic keeps tangencies from rounding into gaps.
+    low, high = Fraction(0), Fraction(1)
     for p, q, lo, hi in zip(a, b, rect[:2], rect[2:]):
+        p, q, lo, hi = map(Fraction, (p, q, lo, hi))
         d = q - p
         if d == 0:
             if not lo <= p <= hi:
@@ -53,6 +55,37 @@ def reference(blocked, size, start, goal):
 
 
 class NavigationTests(unittest.TestCase):
+    def test_smoothing_respects_single_blocked_corner_in_both_directions(self):
+        for start, goal, blocked, detour in (
+                ((0, 0), (1, 1), (1, 0), (0, 1)),
+                ((1, 1), (0, 0), (1, 0), (0, 1)),
+                ((0, 1), (1, 0), (0, 0), (1, 1)),
+                ((1, 0), (0, 1), (0, 0), (1, 1))):
+            x, z = blocked
+            walls = [box(x-.1, z-.1, x+.1, z+.1)]
+            result = route(start, goal, (0, 0, 1, 1), walls)
+            self.assertEqual(result.status, 'ok')
+            self.assertEqual(result.path, (start, detour, goal))
+            self.assertEqual(result.grid_cost, 2)
+
+    def test_tangent_is_collision_and_route_detours(self):
+        start, goal = (-1.9, -2), (.5, 2)
+        walls = [box(.2, 1, .4, 1.5)]
+        self.assertFalse(_clear(start, goal, ((.2, 1, .4, 1.5),)))
+        for a, b in ((start, goal), (goal, start)):
+            result = route(a, b, (-2, -2, 1, 2), walls)
+            self.assertEqual(result.status, 'ok')
+            self.assertGreater(len(result.path), 2)
+            self.assert_safe(result.path, walls, 0)
+
+    def test_thin_side_obstacles_allow_symmetric_diagonal(self):
+        walls = [box(.4, 0, .6, .1), box(0, .4, .1, .6)]
+        for start, goal in (((0, 0), (1, 1)), ((1, 1), (0, 0))):
+            result = route(start, goal, (0, 0, 1, 1), walls)
+            self.assertEqual(result.status, 'ok')
+            self.assertEqual(result.path, (start, goal))
+            self.assertAlmostEqual(result.grid_cost, math.sqrt(2))
+
     def test_small_grid_against_exhaustive_dijkstra(self):
         rng = random.Random(31)
         for _ in range(80):

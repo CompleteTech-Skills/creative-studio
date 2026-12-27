@@ -8,6 +8,7 @@ not a continuous-space completeness guarantee. A no-route result can therefore
 also mean that the selected resolution cannot represent a passage.
 """
 from dataclasses import dataclass
+from fractions import Fraction
 import heapq
 import math
 
@@ -35,6 +36,20 @@ def _numbers(value, count, label):
 
 def _clear(a, b, walls):
     """Closed segment against closed inflated rectangles (slab intersection)."""
+    def exact_intersection(rect):
+        low, high = Fraction(0), Fraction(1)
+        for p, q, lo, hi in zip(a, b, rect[:2], rect[2:]):
+            p, q, lo, hi = map(Fraction, (p, q, lo, hi))
+            if p == q:
+                if not lo <= p <= hi:
+                    return False
+                continue
+            u, v = sorted(((lo-p)/(q-p), (hi-p)/(q-p)))
+            low, high = max(low, u), min(high, v)
+            if low > high:
+                return False
+        return True
+
     for x0, z0, x1, z1 in walls:
         t0, t1 = 0.0, 1.0
         for p, q, lo, hi in ((a[0], b[0], x0, x1), (a[1], b[1], z0, z1)):
@@ -45,6 +60,10 @@ def _clear(a, b, walls):
             else:
                 u, v = sorted(((lo-p)/d, (hi-p)/d))
                 t0, t1 = max(t0, u), min(t1, v)
+                if not math.isfinite(d) or math.isclose(t0, t1, rel_tol=1e-12, abs_tol=1e-12):
+                    if exact_intersection((x0, z0, x1, z1)):
+                        return False
+                    break
                 if t0 > t1:
                     break
         else:
@@ -133,8 +152,8 @@ def route(start, goal, bounds, obstacles, *, cell_size=1.0, clearance=0.0):
             q = point(nxt)
             if not _clear(p, q, walls):
                 continue
-            if dx and dz and (not _clear(p, point((node[0]+dx, node[1])), walls)
-                              or not _clear(p, point((node[0], node[1]+dz)), walls)):
+            if dx and dz and (not _clear(point((node[0]+dx, node[1])), point((node[0]+dx, node[1])), walls)
+                              or not _clear(point((node[0], node[1]+dz)), point((node[0], node[1]+dz)), walls)):
                 continue
             candidate = cost + cell_size * math.hypot(dx, dz)
             if candidate < distances.get(nxt, math.inf):
@@ -147,12 +166,45 @@ def route(start, goal, bounds, obstacles, *, cell_size=1.0, clearance=0.0):
         nodes.append(point(best_node))
         best_node = parent[best_node]
     raw = [start] + list(reversed(nodes)) + [goal]
-    # Greedily retain the furthest visible later waypoint, checking each segment.
+
+    def shortcut_clear(a, b):
+        if not _clear(a, b, walls):
+            return False
+        # A simultaneous crossing of two nearest-node cell boundaries is a
+        # diagonal grid move. Its two side nodes must be unoccupied, just as
+        # they are for A*. Exact arithmetic preserves simultaneous crossings.
+        origin = (Fraction(x0), Fraction(z0))
+        step = Fraction(cell_size)
+        aa = tuple((Fraction(v)-o)/step for v, o in zip(a, origin))
+        bb = tuple((Fraction(v)-o)/step for v, o in zip(b, origin))
+        crossings = []
+        for axis, count in enumerate((nx, nz)):
+            delta = bb[axis] - aa[axis]
+            events = {}
+            if delta:
+                first = max(0, math.floor(min(aa[axis], bb[axis])))
+                last = min(count-2, math.floor(max(aa[axis], bb[axis])))
+                for index in range(first, last+1):
+                    t = (Fraction(2*index+1, 2)-aa[axis])/delta
+                    if 0 < t < 1:
+                        events[t] = index
+            crossings.append(events)
+        for t in crossings[0].keys() & crossings[1].keys():
+            x, z = crossings[0][t], crossings[1][t]
+            sides = (((x, z+1), (x+1, z)) if (bb[0]-aa[0])*(bb[1]-aa[1]) > 0
+                     else ((x, z), (x+1, z+1)))
+            for node in sides:
+                p = point(node)
+                if not _clear(p, p, walls):
+                    return False
+        return True
+
+    # Greedily retain the furthest visible later waypoint.
     path = [start]
     i = 0
     while i < len(raw)-1:
         j = len(raw)-1
-        while j > i+1 and not _clear(raw[i], raw[j], walls):
+        while j > i+1 and not shortcut_clear(raw[i], raw[j]):
             j -= 1
         if raw[j] != path[-1]:
             path.append(raw[j])
