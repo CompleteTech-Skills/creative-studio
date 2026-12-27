@@ -234,6 +234,27 @@ class PackagePortabilityTests(unittest.TestCase):
         self.assertEqual((dest / 'é').read_bytes(), b'x')
         self.assertEqual((dest / 'e\u0301').read_bytes(), b'y')
 
+    def assert_member_conflict(self, first, second):
+        archive = self.archive_with({first: b'one', second: b'two'})
+        dest = self.root / 'out'
+        with patch.object(rig_package, '_restore_parent', wraps=rig_package._restore_parent) as extract:
+            with self.assertRaises(RigError) as caught:
+                rig_package.restore_rig(archive, dest)
+        report = caught.exception.report
+        self.assertEqual(report['code'], 'RIG_ARCHIVE_COLLISION')
+        self.assertEqual(report['expected'], first)
+        self.assertEqual(report['observed'], second)
+        self.assertIn(f'{first} and {second}', report['message'])
+        extract.assert_not_called()
+        self.assertFalse(dest.exists())
+        self.assertFalse(list(self.root.glob('.rig-restore-*')))
+
+    def test_file_precedes_implicit_directory(self):
+        self.assert_member_conflict('reports/a', 'reports/a/detail.json')
+
+    def test_implicit_directory_precedes_file(self):
+        self.assert_member_conflict('reports/a/detail.json', 'reports/a')
+
     def test_simulated_filesystem_collision_cleans_up(self):
         archive = self.archive_with({'A': b'one', 'a/b': b'two'})
         original = Path.mkdir
@@ -246,14 +267,38 @@ class PackagePortabilityTests(unittest.TestCase):
             with self.assertRaises(RigError) as caught:
                 rig_package.restore_rig(archive, dest)
         report = str(caught.exception.report)
-        self.assertIn('A', report)
-        self.assertIn('a', report)
+        self.assertEqual(caught.exception.report['expected'], 'A')
+        self.assertEqual(caught.exception.report['observed'], 'a/b')
         self.assertNotIn(str(self.root), report)
         self.assertFalse(dest.exists())
         self.assertFalse(list(self.root.glob('.rig-restore-*')))
 
+    def test_unidentified_collision_does_not_repeat_member(self):
+        archive = self.archive_with({'reports/a': b'one'})
+        original = Path.open
+
+        def open_file(path, mode='r', *args, **kwargs):
+            if path.name == 'a' and mode == 'xb':
+                raise FileExistsError(17, 'exists', str(path))
+            return original(path, mode, *args, **kwargs)
+
+        with patch.object(Path, 'open', open_file):
+            with self.assertRaises(RigError) as caught:
+                rig_package.restore_rig(archive, self.root / 'out')
+        report = caught.exception.report
+        self.assertEqual(report['code'], 'RIG_ARCHIVE_COLLISION')
+        self.assertIsNone(report['expected'])
+        self.assertEqual(report['observed'], 'reports/a')
+        self.assertEqual(report['message'].count('reports/a'), 1)
+
     def test_simulated_file_alias_collision_cleans_up(self):
-        archive = self.archive_with({'Same': b'one', 'same': b'two'})
+        self.assert_file_alias_collision('Same')
+
+    def test_simulated_directory_alias_reports_full_member(self):
+        self.assert_file_alias_collision('Same/detail.json')
+
+    def assert_file_alias_collision(self, first):
+        archive = self.archive_with({first: b'one', 'same': b'two'})
         original = Path.open
         def open_file(path, mode='r', *args, **kwargs):
             if path.name == 'same' and mode == 'xb':
@@ -263,8 +308,8 @@ class PackagePortabilityTests(unittest.TestCase):
             with self.assertRaises(RigError) as caught:
                 rig_package.restore_rig(archive, self.root / 'out')
         report = str(caught.exception.report)
-        self.assertIn('Same', report)
-        self.assertIn('same', report)
+        self.assertEqual(caught.exception.report['expected'], first)
+        self.assertEqual(caught.exception.report['observed'], 'same')
         self.assertNotIn(str(self.root), report)
         self.assertFalse((self.root / 'out').exists())
         self.assertFalse(list(self.root.glob('.rig-restore-*')))

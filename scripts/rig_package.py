@@ -47,12 +47,13 @@ class _Names:
                         require(False, 'RIG_ARCHIVE_COLLISION',
                                 'Portable names collide: %s and %s.' % (other_path, path),
                                 expected=other_path, observed=path)
-            node = node.child(part, directory)
+            node = node.child(part, name, directory)
 
 
 class _NameNode:
-    def __init__(self, name='', directory=True):
+    def __init__(self, name='', member=None, directory=True):
         self.name = name
+        self.member = member  # First full member that requires this component.
         self.directory = directory
         self.children = {}
         self.folded = {}
@@ -61,31 +62,35 @@ class _NameNode:
         self.created_directory = False
         self.counted_directory = False
 
-    def child(self, name, directory=True):
+    def child(self, name, member, directory=True):
         if name not in self.children:
-            child = _NameNode(name, directory)
+            child = _NameNode(name, member, directory)
             self.children[name] = child
             self.folded.setdefault(_name_key(name), []).append(child)
             self.casefolded.setdefault(name.casefold(), []).append(child)
-        return self.children[name]
+        child = self.children[name]
+        if child.directory != directory:
+            _member_collision(child.member, member)
+        return child
+
+
+def _member_collision(expected, observed):
+    raise RigError('RIG_ARCHIVE_COLLISION',
+                   'Destination cannot hold both %s and %s.' % (expected, observed),
+                   expected=expected, observed=observed) from None
 
 
 def _collision(parent, node, part, relative):
     candidates = [child for child in node.children.values()
                   if child.created and child.name != part]
-    other = None
     for child in candidates:
         try:
             if (parent / part).samefile(parent / child.name):
-                other = child.name
-                break
+                _member_collision(child.member, relative)
         except OSError:
             pass
-    prefix = relative.rpartition('/')[0]
-    expected = '/'.join(filter(None, (prefix, other))) if other else relative
     raise RigError('RIG_ARCHIVE_COLLISION',
-                   'Destination cannot hold both %s and %s.' % (expected, relative),
-                   expected=expected, observed=relative) from None
+                   'Destination cannot create %s.' % relative, observed=relative) from None
 
 
 def _check_references(paths, entries):
@@ -116,7 +121,7 @@ def _manifest_references(manifest):
 def _restore_parent(root, name, names):
     parts = name.split('/')
     parent, node = root, names.root
-    for index, part in enumerate(parts[:-1]):
+    for part in parts[:-1]:
         child = node.children[part]
         if child.created_directory:
             parent, node = parent / part, child
@@ -126,7 +131,7 @@ def _restore_parent(root, name, names):
         except OSError as exc:
             if exc.errno not in (errno.EEXIST, errno.ENOTDIR, errno.EISDIR):
                 raise
-            _collision(parent, node, part, '/'.join(parts[:index + 1]))
+            _collision(parent, node, part, name)
         child.created = True
         child.created_directory = True
         parent, node = parent / part, child
@@ -327,13 +332,13 @@ def restore_rig(archive_path,destination,*,limits=None):
                 require(len(parts) <= _MAX_ARCHIVE_DEPTH, 'RIG_ARCHIVE_LIMIT',
                         'Archive path exceeds its depth budget.', asset=name)
                 for part in parts[:-1]:
-                    node = node.child(part)
+                    node = node.child(part, name)
                     if not node.counted_directory:
                         visited += 1
                         require(visited <= limits['archive_files'] * 2, 'RIG_ARCHIVE_LIMIT',
                                 'Archive directory traversal exceeds its entry budget.')
                         node.counted_directory = True
-                node.child(parts[-1], directory=False)
+                node.child(parts[-1], name, directory=False)
             for entry in entries:
                 require(set(entry)=={'path','sha256','bytes'},'RIG_ARCHIVE_INVENTORY','Unexpected inventory fields.')
                 name=entry['path'];info=archive.getinfo(name)
