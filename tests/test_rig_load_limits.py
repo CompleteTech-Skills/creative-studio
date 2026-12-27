@@ -39,8 +39,10 @@ class NativeLoadLimitTests(unittest.TestCase):
                             ("schema-math", "test_animation3d_poses.py"),
                             ("schema-math", "test_rig_pbr_library_contracts.py"),
                             ("animation-ik", "test_rig_constraint_circle.py"),
+                            ("animation-ik", "test_rig_ik_scale.py"),
                             ("animation-ik", "test_rig_tiny_chain_matching.py"),
                             ("animation-ik", "test_rig_nested_fold.py"),
+                            ("operations-archive", "test_rig_restore_errors.py"),
                             ("operations-archive", "test_rig_2d_bridge.py")):
             with self.subTest(gate=gate, suite=suite):
                 self.assertEqual(GROUPS[gate].count(suite), 1)

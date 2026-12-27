@@ -18,7 +18,6 @@ import binascii
 from threading import RLock
 import tokenize
 import zipfile
-import zlib
 
 import numpy as np
 
@@ -529,5 +528,6 @@ def _scan_bundle(path, limits, budget, expected_hash, kind=None):
     except RigError:
         raise
     except (OSError, ValueError, EOFError, KeyError, TypeError, AttributeError, zipfile.BadZipFile,
-            OverflowError, RuntimeError, struct.error, tokenize.TokenError, SyntaxError, zlib.error) as exc:
+            OverflowError, RuntimeError, struct.error, tokenize.TokenError, SyntaxError) + (
+                (zipfile.zlib.error,) if zipfile.zlib is not None else ()) as exc:
         raise RigError('RIG_BINARY', 'Invalid native binary data: ' + str(exc), asset=path.name) from exc
