@@ -21,7 +21,7 @@ import sys
 import tempfile
 import wave
 
-from rig_errors import RigError, open_local_file, require, sha256
+from rig_errors import RigError, is_local_filename, open_local_file, require, sha256
 
 VERSION = '1.0.0'
 FULL_SCALE = 32768
@@ -497,7 +497,7 @@ def check_pcm_layout(stream, source):
 
 def check_wav_path(raw, *, destination=False):
     """Check the final component before Path drops a trailing separator or dot."""
-    _need(isinstance(raw, str) and os.path.basename(raw) not in ('', '.', '..'),
+    _need(isinstance(raw, str) and is_local_filename(os.path.basename(raw)),
           'AUDIO_DESTINATION' if destination else 'AUDIO_INPUT',
           'The destination must name a file.' if destination else 'The input must name a file.')
     return raw

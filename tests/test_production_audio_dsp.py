@@ -4,8 +4,9 @@ import contextlib
 import io
 import json
 import math
+import ntpath
 import os
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 import random
 import struct
 import subprocess
@@ -654,6 +655,30 @@ class AudioDspTests(unittest.TestCase):
                 self.assertEqual('AUDIO_DESTINATION', caught.exception.report['code'])
                 self.assertEqual([source], list(self.home.iterdir()))
 
+    def test_windows_wav_destinations_are_rejected_before_staging(self):
+        source = write_wav(self.home / 'source.wav', [1, -1])
+        check_path = dsp.check_wav_path
+
+        def windows_check(raw, **options):
+            # Simulate only filename validation. File I/O still uses the host OS.
+            with patch('rig_errors.os', wraps=os) as windows, patch('rig_errors.Path', PureWindowsPath):
+                windows.name, windows.path = 'nt', ntpath
+                return check_path(raw, **options)
+
+        with (patch.object(dsp, 'check_wav_path', check_path if os.name == 'nt' else windows_check),
+              patch.object(dsp, 'audio_stage', wraps=dsp.audio_stage) as stage):
+            for name in ('mix.wav.', 'mix.wav ', 'aux.wav', 'mix.wav:stream'):
+                for command in ('master', 'mix'):
+                    with self.subTest(name=name, command=command):
+                        with self.assertRaises(RigError) as caught:
+                            if command == 'master':
+                                dsp.master_wav(source, self.home / name, ceiling_dbfs=-1)
+                            else:
+                                self.mix(name, [])
+                        self.assertEqual('AUDIO_DESTINATION', caught.exception.report['code'])
+                        stage.assert_not_called()
+                        self.assertEqual([source], list(self.home.iterdir()))
+
     def test_unencodable_destination_is_rejected_before_staging(self):
         source = write_wav(self.home / 'source.wav', [1, -1])
         with (patch.object(os, 'fsencode', side_effect=UnicodeError('invalid filename')),
@@ -754,7 +779,7 @@ class AudioDspTests(unittest.TestCase):
     if os.name == 'posix':
         def test_standalone_wav_round_trip_with_local_names(self):
             source = write_wav(self.home / 'source.wav', tone(440, 12000, .05, 48000), rate=48000)
-            for name in ('aux.wav', 'take:2?.wav', r'side\track.wav', 'mix.wav.'):
+            for name in ('aux.wav', 'take:2?.wav', r'side\track.wav', 'mix.wav.', 'mix.wav '):
                 with self.subTest(name=name):
                     output = self.home / name
                     receipt = dsp.master_wav(source, output, ceiling_dbfs=-6)

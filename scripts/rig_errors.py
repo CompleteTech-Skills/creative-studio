@@ -402,15 +402,20 @@ def open_payload(root: str | Path, name: str, *, root_identity=None, profile: st
     return _open_file(root, name, root_identity=root_identity, profile=profile, buffering=buffering)
 
 
+def is_local_filename(name: str) -> bool:
+    """Check one local filename without imposing archive portability rules."""
+    if name in ('', '.', '..') or Path(name).name != name:
+        return False
+    if os.name == 'nt':
+        # Exclude devices, alternate data streams and suffixes Win32 can strip.
+        reserved = os.path.isreserved(name) if hasattr(os.path, 'isreserved') else Path(name).is_reserved()
+        return not reserved and ':' not in name and not name.endswith((' ', '.'))
+    return True
+
+
 def open_local_file(root: Path, name: str):
     """Open a single local filename with the same read guards as an archive payload."""
-    require(name not in ('', '.', '..') and Path(name).name == name,
-            'RIG_PATH', 'Expected a local filename.')
-    if os.name == 'nt':
-        # Device names and alternate data streams are not ordinary files.
-        reserved = os.path.isreserved(name) if hasattr(os.path, 'isreserved') else Path(name).is_reserved()
-        require(not reserved and ':' not in name and not name.endswith((' ', '.')),
-                'RIG_PATH', 'Expected a local filename.')
+    require(is_local_filename(name), 'RIG_PATH', 'Expected a local filename.')
     return _open_file(root, name, local_leaf=True)
 
 
