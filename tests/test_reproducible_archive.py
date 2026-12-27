@@ -323,6 +323,19 @@ class ReproducibleArchiveTests(unittest.TestCase):
             self.assertEqual({member.mtime for member in archive.getmembers()}, {1700000001})
         self.assertEqual((self.root / 'env.tar.gz').read_bytes()[4:8], bytes(4))
 
+    def test_zip_bytes_ignore_host_leap_seconds(self):
+        source = self.tree('source')
+        # Leap-aware gmtime subtracts eight seconds in 1980 and 27 in 2023.
+        for epoch, shifted in ((None, (1979, 12, 31, 23, 59, 52, 0, 365, 0)),
+                               (1700000000, (2023, 11, 14, 22, 12, 53, 1, 318, 0))):
+            with self.subTest(epoch=epoch):
+                ordinary = self.root / f'ordinary-{epoch}.zip'
+                leap_aware = self.root / f'leap-{epoch}.zip'
+                archives.pack(source, ordinary, source_date_epoch=epoch)
+                with mock.patch('time.gmtime', return_value=shifted):
+                    archives.pack(source, leap_aware, source_date_epoch=epoch)
+                self.assertEqual(leap_aware.read_bytes(), ordinary.read_bytes())
+
     def test_zip_times_stay_inside_the_dos_range(self):
         source = self.tree('source')
         for epoch, expected, date in ((0, archives.ZIP_EPOCH, (1980, 1, 1, 0, 0, 0)),

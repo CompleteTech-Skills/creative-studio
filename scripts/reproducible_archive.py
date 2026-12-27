@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import argparse
 from contextlib import contextmanager
+from datetime import datetime, timedelta
 import errno
 import gzip
 import hashlib
@@ -22,7 +23,6 @@ import stat
 import struct
 import sys
 import tarfile
-import time
 import unicodedata
 import zipfile
 import zlib
@@ -305,7 +305,8 @@ def _zip_entry_tail(info):
 
 @contextmanager
 def _zip_writer(output, epoch):
-    date = time.gmtime(epoch)[:6]
+    # SOURCE_DATE_EPOCH counts POSIX seconds. The host's gmtime may apply leap seconds.
+    date = (datetime(1970, 1, 1) + timedelta(seconds=epoch)).timetuple()[:6]
     with zipfile.ZipFile(output, 'w') as archive:
         def add(name, executable, size, source):
             info = zipfile.ZipInfo(name, date)
