@@ -2,9 +2,12 @@
 
 Usage: python scripts/export_game_3d.py --run-dir RUN --glb MODEL.glb
        --target godot4|unity|unreal --output SIDECAR.json
+       [--source-bytes MAX_BYTES]
 
 Indices refer to the captured GLB, not an engine's imported objects. Mapping
 statuses are observations, not engine import or humanoid configuration claims.
+The source limit defaults to 256 MiB; raise it for larger native GLBs. Reading
+large files requires substantial memory. Other reader limits remain unchanged.
 """
 from __future__ import annotations
 
@@ -13,6 +16,7 @@ import json
 import os
 from pathlib import Path
 
+from rig_contracts import DEFAULT_LIMITS
 from rig_errors import atomic_bytes
 from rig_gltf import extras_object, read_gltf
 from rig_models import load_rig, rig_signature
@@ -27,15 +31,17 @@ def _index(value, items, label):
     return value
 
 
-def generate_sidecar(rig, glb, target):
-    """Return deterministic metadata for a validated rig and its native GLB."""
+def generate_sidecar(rig, glb, target, *, source_bytes=DEFAULT_LIMITS['source_bytes']):
+    """Return metadata, reading at most source_bytes from the native GLB."""
+    if type(source_bytes) is not int or not 1 <= source_bytes <= 0xFFFFFFFF:
+        raise ValueError('source_bytes must be an integer from 1 to 4294967295')
     if target not in TARGETS:
         raise ValueError('Unknown engine target')
     if Path(glb).suffix.lower() != '.glb':
         raise ValueError('Expected a GLB file')
     if not validate_rig(rig)['ok']:
         raise ValueError('Native rig validation failed')
-    captured = read_gltf(glb)
+    captured = read_gltf(glb, {**DEFAULT_LIMITS, 'source_bytes': source_bytes})
     doc = captured.json
     # Native GLBs are self-contained. Images are not loaded by read_gltf,
     # so inspect both resource types rather than relying on its dependencies.
@@ -99,7 +105,11 @@ def main():
     parser.add_argument('--glb', required=True, type=Path)
     parser.add_argument('--target', required=True, choices=TARGETS)
     parser.add_argument('--output', required=True, type=Path)
+    parser.add_argument('--source-bytes', type=int, default=DEFAULT_LIMITS['source_bytes'],
+                        help='Maximum GLB size in bytes (default: 256 MiB; maximum: 4294967295)')
     args = parser.parse_args()
+    if not 1 <= args.source_bytes <= 0xFFFFFFFF:
+        parser.error('--source-bytes must be between 1 and 4294967295')
     output = args.output.resolve()
     run = args.run_dir.resolve()
     glb = args.glb.resolve()
@@ -113,7 +123,7 @@ def main():
             if path.is_file() and os.path.samefile(output, path):
                 parser.error('Output must be distinct from all rig files')
     rig = load_rig(run)
-    manifest = generate_sidecar(rig, glb, args.target)
+    manifest = generate_sidecar(rig, glb, args.target, source_bytes=args.source_bytes)
     atomic_bytes(output, (json.dumps(manifest, sort_keys=True, indent=2, ensure_ascii=True) + '\n').encode('utf-8'))
 
 
