@@ -94,6 +94,23 @@ class SpringChainTests(unittest.TestCase):
         samples = self.solve(roots, substeps=1)
         self.assert_geometry(samples)
 
+    def test_small_lateral_shift_on_long_segment(self):
+        rest = [[1e6, 0., 0.]]
+        roots = [[0., 0., 0.], [0., .005, 0.]]
+        for angle, expected_y in [(0., .005), (2e-9, .003), (6e-9, 0.)]:
+            with self.subTest(angle=angle):
+                options = self.options | dict(substeps=1, max_angle_rad=angle)
+                samples = solve_chain(roots, rest, **options)
+                np.testing.assert_allclose(samples[-1, 1], [1e6, expected_y, 0.],
+                                           rtol=0., atol=1e-12)
+
+    def test_tiny_cone_preserves_bend_plane(self):
+        roots = [[0., 0., 0.], [0., 0., 5e-7]]
+        options = self.options | dict(substeps=1, max_angle_rad=2e-13)
+        samples = solve_chain(roots, [[1e6, 0., 0.]], **options)
+        np.testing.assert_allclose(samples[-1, 1], [1e6, 0., 3e-7],
+                                   rtol=0., atol=1e-15)
+
     def test_near_antiparallel_diagonal_cone(self):
         rest = np.array([[1., 1., 0.]])
         roots = np.array([[0., 0., 0.], [2., 2., -2e-12]])

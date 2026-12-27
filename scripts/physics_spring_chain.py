@@ -102,22 +102,22 @@ def solve_chain(root_positions, rest_segments, *, fps, substeps, stiffness,
             predicted[1:] += (positions[1:] - previous[1:]) * decay + (
                 gravity + stiffness * (positions[:-1] + rest - positions[1:])) * dt * dt
             for i, direction in enumerate(directions):
+                if angle == 0.:
+                    predicted[i + 1] = predicted[i] + rest[i]
+                    continue
                 delta = predicted[i + 1] - predicted[i]
                 norm = np.linalg.norm(delta)
                 unit = delta / norm if norm > 1e-15 else direction.copy()
-                dot = float(np.clip(np.dot(unit, direction), -1., 1.))
-                if dot < cosine:
-                    tangent = unit - dot * direction
-                    tangent_norm = np.linalg.norm(tangent)
-                    if tangent_norm >= 1e-12:
-                        tangent /= tangent_norm
-                        tangent -= np.dot(tangent, direction) * direction
-                        tangent_norm = np.linalg.norm(tangent)
-                    if tangent_norm < 1e-12:
+                # The dot alone rounds to +/-1 for small deviations.
+                normal = np.cross(direction, unit)
+                bend = math.atan2(math.hypot(*normal), np.dot(direction, unit))
+                if bend > angle:
+                    # Keep the bend plane even for very narrow cones.
+                    tangent = np.cross(normal, direction)
+                    if not tangent.any():
                         axis = np.eye(3)[np.argmin(np.abs(direction))]
                         tangent = axis - np.dot(axis, direction) * direction
-                        tangent_norm = np.linalg.norm(tangent)
-                    unit = cosine * direction + sine * tangent / tangent_norm
+                    unit = cosine * direction + sine * (tangent / math.hypot(*tangent))
                 predicted[i + 1] = predicted[i] + lengths[i] * unit
             positions = predicted
             previous = old
