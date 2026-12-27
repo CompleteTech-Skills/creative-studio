@@ -84,6 +84,41 @@ class TexturePreviewTests(unittest.TestCase):
                     self.assertTrue(np.all(image[rows,middle,2]>200))
                     self.assertTrue(np.all(image[rows,middle-1,0]>200))
 
+    def test_diagonal_mask_boundary_survives_gradient_cancellation(self):
+        from io import BytesIO
+        from PIL import Image
+        from rig_models import TextureImage
+        self.geometry.materials=[dict(pbrMetallicRoughness=dict(baseColorTexture=dict(index=0)),alphaMode='MASK'),
+                                 dict(pbrMetallicRoughness=dict(baseColorFactor=[0,0,1,1]))]
+        points=np.array([[-.75,.7578125,1],[-.75,.7421875,1],[.75,-.7578125,1]])
+        uv=np.zeros((3,2))
+        front=self.Mesh('front',points,np.array([[0,1,2]]),0,{'TEXCOORD_0':uv})
+        self.geometry.meshes=[front,self.card('back',0,1)]
+        # Along y=x-2 the first vertex has weight 1/2 from the inclusive
+        # left edge through the last pixel before the opposite edge.
+        x=np.arange(41,100)
+        for axis,shape in enumerate(((2,1),(1,2))):
+            pixels=Image.new('RGBA',shape)
+            pixels.putdata([(255,0,0,255),(0,255,0,0)])
+            data=BytesIO()
+            pixels.save(data,format='PNG')
+            self.geometry.images=[TextureImage('colors','image/png',data.getvalue())]
+            # Expected channels just below, on and just above each boundary.
+            red,blue=0,2
+            for mode,end,channels in ((33071,1.,(red,blue,blue)),
+                                      (10497,2.,(blue,red,red)),
+                                      (33648,-1.,(blue,blue,red))):
+                self.geometry.samplers=[dict(wrapS=mode,wrapT=mode)]
+                for delta,channel in zip((-2.**-54,0.,2.**-54),channels):
+                    with self.subTest(axis=axis,mode=mode,delta=delta):
+                        uv.fill(0)
+                        uv[:,axis]=[delta,end,end]
+                        image=np.asarray(render_rig_preview(self.rig,width=200,height=200,camera='front',
+                                                            bounds=[[-1]*3,[1]*3],transparent=True))
+                        line=image[x-2,x]
+                        wrong=(line[:,channel]<=200) | (line[:,2-channel]!=0)
+                        self.assertEqual(x[wrong].tolist(),[])
+
     def test_constant_uv_repeat_keeps_mask_surface_uniform(self):
         self.geometry.samplers=[{}]
         self.geometry.materials=[dict(pbrMetallicRoughness=dict(baseColorTexture=dict(index=0)),alphaMode='MASK')]
@@ -93,6 +128,8 @@ class TexturePreviewTests(unittest.TestCase):
         image=self.render()
         self.assertTrue(np.all(image[13, 12:88, 3]==255))
         self.assertGreater(image[13,87,0],200)
+        card.attributes['TEXCOORD_0'][:,0]=np.nextafter(1.,0.)
+        self.assertTrue(np.all(self.render()[:,:,3]==0))
 
     def test_blend_over_untextured_opaque_ignores_factor_alpha(self):
         self.geometry.materials=[dict(pbrMetallicRoughness=dict(baseColorFactor=[1,1,1,.5],baseColorTexture=dict(index=0)),alphaMode='BLEND'),

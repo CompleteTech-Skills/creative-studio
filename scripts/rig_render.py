@@ -50,6 +50,59 @@ def _depth_plane(points, center, basis):
     return float(offset/forward), float(-right/forward), float(-up/forward)
 
 
+def _texel_sampler(tri, values, size, mode, origin_x, origin_y):
+    """Build one affine texel coordinate over integer pixel indices."""
+    def wrap(scaled, unit):
+        # The exact path keeps the denominator through reflection and repeat.
+        extent = size * unit
+        if mode == 33071:
+            scaled = np.clip(scaled, 0, extent)
+        elif mode == 33648:
+            phase = scaled % (2 * extent)
+            scaled = np.minimum(phase, 2 * extent - phase)
+        else:
+            scaled = scaled % extent
+        if unit != 1:
+            scaled = scaled // unit
+        return np.minimum(scaled, size - 1).astype(np.intp)
+
+    if size == 1 or values[0] == values[1] == values[2]:
+        value = Fraction(float(values[0])) * size
+        index = wrap(np.array([value.numerator], dtype=object), value.denominator)[0]
+        return lambda x, y, mask: np.full(x.shape, index, dtype=np.intp)
+
+    # Solve exactly once so cancellation in the determinant or gradients
+    # cannot affect the error bound for evaluating the plane.
+    (ax, ay), (bx, by), (cx, cy) = [tuple(map(Fraction, point[:2])) for point in tri]
+    a, b, c = (Fraction(float(v)) * size for v in values)
+    det = (bx-ax)*(cy-ay) - (cx-ax)*(by-ay)
+    if not det:
+        return None
+    dx = ((b-a)*(cy-ay) - (c-a)*(by-ay)) / det
+    dy = ((c-a)*(bx-ax) - (b-a)*(cx-ax)) / det
+    first_x = Fraction(.5) - Fraction(origin_x)
+    first_y = Fraction(.5) - Fraction(origin_y)
+    start = a + dx*(first_x-ax) + dy*(first_y-ay)
+    unit = math.lcm(start.denominator, dx.denominator, dy.denominator)
+    base, step_x, step_y = (int(v * unit) for v in (start, dx, dy))
+    offset, gx, gy = map(float, (start, dx, dy))
+
+    def sample(x, y, mask):
+        x_term, y_term = gx*x, gy*y
+        scaled = offset + x_term + y_term
+        # Bound roundoff before the terms cancel, including wrapping a
+        # negative value into a period of up to twice the texture size.
+        error = 8*np.finfo(float).eps*(abs(offset) + abs(x_term) + abs(y_term) + size)
+        uncertain = mask & (abs(scaled - np.rint(scaled)) <= error)
+        indices = wrap(scaled, 1)
+        if np.any(uncertain):
+            # Python integers keep even sub-ulp offsets on the correct side.
+            exact = base + step_x*x[uncertain].astype(object) + step_y*y[uncertain].astype(object)
+            indices[uncertain] = wrap(exact, unit)
+        return indices
+    return sample
+
+
 def _minimum_alpha(factor,cutoff,maximum):
     # Decimal material values define equality. Round only the final texel threshold.
     if cutoff==0:return 0
@@ -175,17 +228,6 @@ def render_rig_preview(rig,destination=None,*,clip=None,time=0.,pose=None,width=
         item=(mesh,screen,material,base,colors,intensity,texture,sampler,maximum)
         (blended if material.get('alphaMode','OPAQUE')=='BLEND' else opaque).append(item)
 
-    def texel(values,size,mode,tolerance):
-        # Snap roundoff at texel boundaries before wrapping, including repeat seams.
-        scaled=values*size
-        nearest=np.rint(scaled)
-        scaled=np.where(np.abs(scaled-nearest)<=tolerance*size,nearest,scaled)
-        if mode==33071:scaled=np.clip(scaled,0,size)
-        elif mode==33648:
-            value=np.mod(scaled,2*size);scaled=np.minimum(value,2*size-value)
-        else:scaled=np.mod(scaled,size)
-        return np.minimum(scaled.astype(int),size-1)
-
     tile_pixels=min(1024,(budget-fixed-texture_bytes)//1024)
     require(tile_pixels>=1,'RIG_RENDER_BUDGET','Preview has no space for raster work.')
     tile_side=max(1,int(math.sqrt(tile_pixels)))
@@ -214,17 +256,16 @@ def render_rig_preview(rig,destination=None,*,clip=None,time=0.,pose=None,width=
             z0, zx, zy = plane
         if texture is not None:
             uv=mesh.attributes['TEXCOORD_0'][triangle].astype(np.float64)
-            ab=b-a;ac=c-a
-            du=uv[1]-uv[0];dv=uv[2]-uv[0]
-            grad_x=(du*ac[1]-dv*ab[1])/den
-            grad_y=(dv*ab[0]-du*ac[0])/den
-            tolerance=8*np.finfo(float).eps*np.max(np.abs(uv),axis=0)
+            h,w=texture.shape[:2]
+            sample_u=_texel_sampler(tri,uv[:,0],w,sampler.get('wrapS',10497),origin_x,origin_y)
+            sample_v=_texel_sampler(tri,uv[:,1],h,sampler.get('wrapT',10497),origin_x,origin_y)
+            if sample_u is None or sample_v is None:return
         for ty0 in range(y0,y1+1,tile_side):
             for tx0 in range(x0,x1+1,tile_side):
                 check_deadline()
                 ty1=min(y1,ty0+tile_side-1);tx1=min(x1,tx0+tile_side-1)
-                ys,xs=np.mgrid[ty0:ty1+1,tx0:tx1+1]
-                xs=xs+.5-origin_x;ys=ys+.5-origin_y
+                rows,cols=np.mgrid[ty0:ty1+1,tx0:tx1+1]
+                xs=cols+.5-origin_x;ys=rows+.5-origin_y
                 wa=((b[1]-c[1])*(xs-c[0])+(c[0]-b[0])*(ys-c[1]))/den
                 wb=((c[1]-a[1])*(xs-c[0])+(a[0]-c[0])*(ys-c[1]))/den;wc=1-wa-wb
                 # Evaluate shared edges from the same endpoint in both triangles.
@@ -248,10 +289,8 @@ def render_rig_preview(rig,destination=None,*,clip=None,time=0.,pose=None,width=
                 color=wa[:,:,None]*colors[triangle[0]]+wb[:,:,None]*colors[triangle[1]]+wc[:,:,None]*colors[triangle[2]]
                 alpha=np.full(wa.shape,base[3],dtype=float)
                 if texture is not None:
-                    coords=uv[0]+(xs-a[0])[:,:,None]*grad_x+(ys-a[1])[:,:,None]*grad_y
-                    h,w=texture.shape[:2]
-                    tx=texel(coords[:,:,0],w,sampler.get('wrapS',10497),tolerance[0])
-                    ty=texel(coords[:,:,1],h,sampler.get('wrapT',10497),tolerance[1])
+                    tx=sample_u(cols,rows,mask)
+                    ty=sample_v(cols,rows,mask)
                     sample=texture[ty,tx]
                     # Texture RGB is sRGB; multiply factors and lighting in linear space.
                     rgb=sample[:,:,:3]/maximum;rgb=np.where(rgb<=.04045,rgb/12.92,((rgb+.055)/1.055)**2.4)
