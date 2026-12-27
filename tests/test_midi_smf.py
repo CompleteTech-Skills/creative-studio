@@ -77,9 +77,53 @@ class ReaderTests(unittest.TestCase):
 class EdgeTests(unittest.TestCase):
     read = ReaderTests.read
 
+    def test_header_extensions(self):
+        music = b'\x00\xc0\x05\x01\xff\x2f\x00'
+        for data in (smf(music, fmt=0), smf(END, music)):
+            header = b'MThd' + struct.pack('>I', 8) + data[8:14]
+            with self.subTest(data=data):
+                self.assertEqual(self.read(header + b'\xff\x00' + data[14:]), self.read(data))
+                with self.assertRaisesRegex(ValueError, 'Truncated'):
+                    self.read(header + b'\xff')
+                with self.assertRaisesRegex(ValueError, 'Invalid MIDI header'):
+                    self.read(b'MThd' + struct.pack('>I', 5) + data[8:])
+
+    def test_map_payload_lengths(self):
+        end = b'\x01\xff\x2f\x00'
+        for meta, fields, name, expected in (
+                (0x51, b'\x0f\x42\x40', 'tempo_events', dict(tick=0, bpm=60)),
+                (0x58, b'\x03\x03\x18\x08', 'time_signatures', dict(tick=0, numerator=3, denominator=8)),
+                (0x59, b'\xff\x01', 'keys', dict(tick=0, tonic='D', scale='minor'))):
+            prefix = bytes([0, 0xff, meta])
+            with self.subTest(meta=meta, case='extended'):
+                event = prefix + bytes([len(fields) + 1]) + fields + b'\xff'
+                seq, _ = self.read(smf(event + end, fmt=0))
+                self.assertEqual(seq[name], [expected])
+                self.assertEqual(seq['length_ticks'], 1)
+            with self.subTest(meta=meta, case='short'), self.assertRaises(ValueError):
+                self.read(smf(prefix + bytes([len(fields) - 1]) + fields[:-1] + end, fmt=0))
+
+    def test_end_event_extension_must_finish_track(self):
+        end = b'\x01\xff\x2f\x01\xff'
+        seq, _ = self.read(smf(end, fmt=0))
+        self.assertEqual(seq['length_ticks'], 1)
+        with self.assertRaises(ValueError):
+            self.read(smf(end + END, fmt=0))
+
+    def test_sysex_packet_data_and_escape(self):
+        end = b'\x01\xff\x2f\x00'
+        for status in (0x80, 0xc0, 0xf0, 0xf2, 0xf7):
+            packet = bytes([4, 0x7d, status, 5, 0xf7])
+            for start in (b'\x00\xf0', b'\x00\xf0\x01\x7d\x00\xf7'):
+                with self.subTest(start=start, status=status), self.assertRaises(ValueError):
+                    self.read(smf(start + packet + end, fmt=0))
+            _, notices = self.read(smf(b'\x00\xf7' + packet + end, fmt=0))
+            self.assertEqual([n['kind'] for n in notices], ['system-event-omitted'])
+
     def test_sysex_completion_and_escape(self):
         end = b'\x01\xff\x2f\x00'
-        for events in (b'\x00\xf0\x03\x7d\x01\xf7',
+        for events in (b'\x00\xf0\x03\x7d\xf8\xf7',
+                       b'\x00\xf0\x03\x7d\x01\xf7',
                        b'\x00\xf0\x02\x7d\x01\x00\xf7\x01\xf7',
                        b'\x00\xf0\x01\x7d\x00\xf7\x01\x01\x00\xf7\x01\xf7',
                        b'\x00\xf7\x02\x7d\x01'):

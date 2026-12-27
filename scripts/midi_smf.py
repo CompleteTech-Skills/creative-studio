@@ -70,11 +70,14 @@ class _Reader:
 def read_smf(path):
     """Read SMF type 0/1 into a sequence and a list of path-free notices."""
     source = _Reader(_load(path))
-    if source.take(4) != b'MThd' or int.from_bytes(source.take(4), 'big') != 6:
+    tag = source.take(4)
+    header_size = int.from_bytes(source.take(4), 'big')
+    if tag != b'MThd' or header_size < 6:
         _fail('Invalid MIDI header.')
     fmt = int.from_bytes(source.take(2), 'big')
     count = int.from_bytes(source.take(2), 'big')
     division = int.from_bytes(source.take(2), 'big')
+    source.take(header_size - 6)
     if fmt not in (0, 1) or not 1 <= count <= LIMITS['tracks'] + (fmt == 1) or (fmt == 0 and count != 1):
         _fail('Unsupported MIDI format or track count.')
     if not 1 <= division <= 960:
@@ -173,20 +176,21 @@ def read_smf(path):
                     _fail('Invalid meta event type.')
                 payload = reader.take(reader.vlq())
                 if meta == 0x2f:
-                    if payload or reader.pos != len(reader.data):
+                    if reader.pos != len(reader.data):
                         _fail('Invalid end of track.')
                     ended = True
                     break
                 if meta == 0x51:
-                    if len(payload) != 3 or not 60000 <= int.from_bytes(payload, 'big') <= 15000000:
+                    micros = int.from_bytes(payload[:3], 'big')
+                    if len(payload) < 3 or not 60000 <= micros <= 15000000:
                         _fail('Unsupported tempo.')
-                    maps['tempo_events'].append(dict(tick=tick, bpm=60000000 / int.from_bytes(payload, 'big')))
+                    maps['tempo_events'].append(dict(tick=tick, bpm=60000000 / micros))
                 elif meta == 0x58:
-                    if len(payload) != 4 or not 1 <= payload[0] <= 64 or payload[1] > 5 or payload[3] != 8 or 4 * ppqn % (1 << payload[1]):
+                    if len(payload) < 4 or not 1 <= payload[0] <= 64 or payload[1] > 5 or payload[3] != 8 or 4 * ppqn % (1 << payload[1]):
                         _fail('Unsupported time signature.')
                     maps['time_signatures'].append(dict(tick=tick, numerator=payload[0], denominator=1 << payload[1]))
                 elif meta == 0x59:
-                    if len(payload) != 2 or not -7 <= int.from_bytes(payload[:1], 'big', signed=True) <= 7 or payload[1] > 1:
+                    if len(payload) < 2 or not -7 <= int.from_bytes(payload[:1], 'big', signed=True) <= 7 or payload[1] > 1:
                         _fail('Invalid key signature.')
                     sf = int.from_bytes(payload[:1], 'big', signed=True)
                     names = ('Cb', 'Gb', 'Db', 'Ab', 'Eb', 'Bb', 'F', 'C', 'G', 'D', 'A', 'E', 'B', 'F#', 'C#', 'G#', 'D#', 'A#')
@@ -212,12 +216,14 @@ def read_smf(path):
             elif status in (0xf0, 0xf7):
                 running = None
                 payload = reader.take(reader.vlq())
-                if status == 0xf0:
-                    if sysex_open:
-                        _fail('Unfinished system exclusive message.')
+                if status == 0xf0 and sysex_open:
+                    _fail('Unfinished system exclusive message.')
+                # A standalone F7 escape can carry arbitrary bytes. Within SysEx,
+                # only real-time statuses can occur before the final F7.
+                if status == 0xf0 or sysex_open:
+                    if any(0x80 <= byte < 0xf8 for byte in payload.removesuffix(b'\xf7')):
+                        _fail('Invalid system exclusive data.')
                     sysex_open = not payload.endswith(b'\xf7')
-                elif sysex_open and payload.endswith(b'\xf7'):
-                    sysex_open = False
                 notice('system-event-omitted')
             else:
                 _fail('Unsupported system event.')
