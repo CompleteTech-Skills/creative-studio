@@ -214,8 +214,18 @@ def _ngon_multi_fits(vertices, ngons, extra):
     k_lo = max(2, (vertices - extra // 3 + 4) // 5)
     if k_lo > max_k:
         return False
-    if k_lo == max_k == 2 and vertices == 12:
-        return extra == ngons or (extra % 2 == 0 and 6 <= extra <= 2 * (ngons - 3))
+    if max_k == 2:
+        # Reserve five vertices and three copies per cycle. The remaining
+        # extra corners are the dot product of the two surplus allocations.
+        small, large = sorted((vertices - 10, ngons - 6))
+        target = extra - 3 * (vertices - 10)
+        # Either fewer than 15 vertices or fewer than nine copies fit.
+        for first in range(small // 2 + 1):
+            rest = target - first * large
+            step = small - 2 * first
+            if rest == 0 or (0 < rest <= step * large and rest % step == 0):
+                return True
+        return False
     return extra <= (ngons - 3 * k_lo + 3) * (vertices - 5 * k_lo)
 
 
@@ -381,13 +391,16 @@ def _euler_fits(vertices, edges, faces, boundary, interior):
 
 
 def _crease_components(adjacent, check_cut=False):
-    # Return the vertex count of each connected component, or None if check_cut
+    # Return vertex count, edge count and bipartiteness per component, or None if check_cut
     # finds a cut vertex (removing a manifold vertex leaves its neighbours connected).
     # Use an explicit stack because a crease chain can exceed the recursion limit.
-    order, low, sizes = {}, {}, []
+    order, low, color, components = {}, {}, {}, []
     for root in adjacent:
         if root in order:
             continue
+        color[root] = 0
+        bipartite = True
+        ends = 0
         start = len(order)
         order[root] = low[root] = start
         stack = [(root, iter(adjacent[root]))]
@@ -395,7 +408,9 @@ def _crease_components(adjacent, check_cut=False):
         while stack:
             node, neighbours = stack[-1]
             for other in neighbours:
+                ends += 1
                 if other not in order:
+                    color[other] = 1 - color[node]
                     if node == root:
                         children += 1
                         if check_cut and children > 1:
@@ -403,6 +418,8 @@ def _crease_components(adjacent, check_cut=False):
                     order[other] = low[other] = len(order)
                     stack.append((other, iter(adjacent[other])))
                     break
+                if color[node] == color[other]:
+                    bipartite = False
                 if check_cut:
                     low[node] = min(low[node], order[other])
             else:
@@ -412,8 +429,8 @@ def _crease_components(adjacent, check_cut=False):
                     if parent != root and low[node] >= order[parent]:
                         return None
                     low[parent] = min(low[parent], low[node])
-        sizes.append(len(order) - start)
-    return sizes
+        components.append((len(order) - start, ends // 2, bipartite))
+    return components
 
 
 def _creases_fit(cage, pairs, degree):
@@ -440,12 +457,23 @@ def _creases_fit(cage, pairs, degree):
         adjacent.setdefault(first, []).append(second)
         adjacent.setdefault(second, []).append(first)
     if edges != vertices:
-        sizes = _crease_components(adjacent, check_cut=not remaining)
-        if sizes is None:
+        parts = _crease_components(adjacent, check_cut=not remaining)
+        if parts is None:
             return False
+        sizes = [size for size, _, _ in parts]
         euler = vertices - edges + faces
         if not remaining:
             components = len(sizes)
+            # Every face alternates colors in a bipartite component. Bound
+            # each component by both its available sides and its Euler limit.
+            capacity = triangular = 0
+            for size, count, bipartite in parts:
+                maximum = min(count - size + 2, 2 * count // (4 if bipartite else 3))
+                capacity += maximum
+                if not bipartite:
+                    triangular += maximum
+            if faces > capacity or corners < 4 * faces - triangular or (not triangular and corners % 2):
+                return False
             if not boundary:
                 return faces >= 2 * components and euler <= 2 * components
             total = open_min = 0
@@ -468,6 +496,7 @@ def _creases_fit(cage, pairs, degree):
     # When E = V every vertex has degree two, so each closed cycle of creases is a full component.
     seen, cycles, cycle_vertices = set(), 0, 0
     excess = 0
+    all_even = True
     for start in adjacent:
         if start in seen:
             continue
@@ -492,10 +521,11 @@ def _creases_fit(cage, pairs, degree):
             # must leave zero vertices or enough for another cycle.
             if not any(count == size or count >= size + 3 for count in (boundary, vertices - boundary)):
                 return False
+            all_even = all_even and size % 2 == 0
             cycles += 1
             cycle_vertices += size
     rest = vertices - cycle_vertices
-    if 0 < rest < 3:
+    if (not rest and all_even and corners % 2) or 0 < rest < 3:
         return False
     # Each component uses one face, plus another for each closed surface.
     interior = vertices - boundary
@@ -676,6 +706,28 @@ def _ratio_fits(value, part, total):
         return number * total <= part + tolerance
 
 
+def _triangle_volume_fits(vertices, poles, pole_ends, forced_twos):
+    # A degree-two vertex forces an isolated doubled triangle. Reserve
+    # whole triples, leaving poles of degree three or at least five.
+    twos = 3 * ((forced_twos + 2) // 3)
+    # Each further triple adds three surplus ends and reduces capacity.
+    # Only a surplus of one or a parity gap can require a second try.
+    for reserved in (twos, twos + 3):
+        left = poles - reserved
+        size = vertices - reserved
+        surplus = pole_ends - 2 * reserved - 3 * left
+        if left < 0 or (vertices > poles and size < 5):
+            return False
+        if not left:
+            return surplus == 0
+        if size < 4 or surplus > (size - 4) * left:
+            return False
+        # Each remaining pole can take zero or 2..size-4 extra ends.
+        if surplus == 0 or (surplus >= 2 and (size >= 7 or (size == 6 and surplus % 2 == 0))):
+            return True
+    return False
+
+
 def _result(value):
     def check(condition, message, name=''):
         _need(condition, 'TOPOLOGY', message, asset='/result' + name)
@@ -753,6 +805,9 @@ def _result(value):
         # its edges, hence at least four vertices of degree three or more.
         pole_ends = 2 * edges - 4 * regular
         forced_twos = max(0, 3 * poles - pole_ends)
+        if value['signed_volume_m3'] is not None:
+            check(_triangle_volume_fits(vertices, poles, pole_ends, forced_twos),
+                  'Degree-two vertices must form isolated triangles for a volume.', '/signed_volume_m3')
         if vertices - forced_twos < 4:
             # All triangles are paired. Each contributes two edges at each
             # vertex, so poles have even degree two or at least six.

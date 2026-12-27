@@ -357,6 +357,18 @@ class ContractTests(unittest.TestCase):
         repeated['result'].update(triangles=2, quads=2, ngons=2, face_corners=24, quad_ratio=1 / 3)
         self.rejects(repeated, 'TOPOLOGY', '/result')
 
+    def test_two_nonmanifold_ngons_need_whole_copy_counts(self):
+        for copies in (6, 5):
+            value = report([tuple(range(5))] * copies + [tuple(range(5, 13))] * (9 - copies))
+            self.assertEqual(value['result']['face_corners'], 72 - 3 * copies)
+            validate_contract(value)
+        for corners in (55, 56, 61, 62):
+            self.rejects(edit(value, 'result/face_corners', corners), 'TOPOLOGY', '/result')
+        # Eight faces limit even long cycles to two, including equal copy counts.
+        large = report([tuple(range(10))] * 4 + [tuple(range(10, 30))] * 4)
+        validate_contract(large)
+        self.rejects(edit(large, 'result/face_corners', 121), 'TOPOLOGY', '/result')
+
     def test_degree_two_multiple_cycles_need_three_copies_each(self):
         tri_and_quad = [(0, 1, 2)] * 3 + [(3, 4, 5, 6)] * 3
         valid = report(tri_and_quad)
@@ -403,6 +415,23 @@ class ContractTests(unittest.TestCase):
         # No bridge here, but the two triangles meet only at vertex 2.
         pinch = sides_of([(0, 1, 2), (2, 3, 4)])
         self.rejects(surface([(0, 1, 2), (0, 2, 3, 4)], edge_creases=creases(pinch)), 'CREASE')
+
+    def test_bipartite_crease_components_need_four_corners_per_face(self):
+        prism = [(0, 1, 2), (3, 4, 5), (0, 1, 4, 3), (1, 2, 5, 4), (2, 0, 3, 5)]
+        bipartite = [(i, j) for i in range(3) for j in range(3, 6)]
+        for other in ([], [(6, 7, 8)] * 2, [(6, 7, 8)]):
+            faces = prism + other
+            valid = [dict(vertices=list(pair), weight=1) for pair in sides_of(faces)]
+            validate_contract(surface(faces, edge_creases=valid))
+            invalid = [dict(vertices=list(pair), weight=1) for pair in bipartite + list(sides_of(other))]
+            self.rejects(surface(faces, edge_creases=invalid), 'CREASE', '/edge_creases')
+
+        # Four disjoint squares cannot supply an odd boundary of seven edges.
+        squares = [tuple(range(i, i + 4)) for i in range(0, 16, 4)]
+        creases = [dict(vertices=list(pair), weight=1) for pair in sides_of(squares)]
+        value = surface(squares + squares[:2], edge_creases=creases)
+        validate_contract(value)
+        self.rejects(edit(value, 'cage/face_corners', 25), 'CREASE', '/edge_creases')
 
     def test_full_crease_graph_fixes_component_euler_bound(self):
         creases = lambda pairs: [dict(vertices=list(pair), weight=1) for pair in pairs]
@@ -703,6 +732,19 @@ class ContractTests(unittest.TestCase):
         self.rejects(edit(single, 'result/interior_valence4_ratio', 1), 'TOPOLOGY', '/result/interior_valence4_ratio')
         crowded = dict(interior_valence4_vertices=23, singularity_poles=3, interior_valence4_ratio=23 / 26)
         self.rejects(report(result=dict(count(subdivide(CUBE)), **crowded)), 'TOPOLOGY')
+
+    def test_triangle_volume_requires_degree_two_poles_in_triples(self):
+        audit = dict(output=None, target_faces=None, symmetry_axis=None, preserve_sharp=None)
+        ring = report([(i, (i + 1) % 4, i + 4) for i in range(4)] * 2, **audit)
+        validate_contract(ring)
+        self.rejects(edit(ring, 'result/signed_volume_m3', 1), 'TOPOLOGY', '/result/signed_volume_m3')
+        # Reserving three twos leaves one pole with degree four.
+        gap = deepcopy(ring)
+        gap['result'].update(vertices=9, edges=15, triangles=10, face_corners=30, interior_vertices=9,
+                             interior_valence4_vertices=5, interior_valence4_ratio=5 / 9)
+        self.rejects(edit(gap, 'result/signed_volume_m3', 1), 'TOPOLOGY', '/result/signed_volume_m3')
+        separate = report(TETRAHEDRON + [(4, 5, 6)] * 2, **audit)
+        validate_contract(edit(separate, 'result/signed_volume_m3', 1))
 
     def test_signed_volume_requires_closed_orientable_manifold(self):
         audit = dict(output=None, target_faces=None, symmetry_axis=None, preserve_sharp=None)
