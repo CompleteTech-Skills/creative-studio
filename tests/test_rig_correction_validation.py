@@ -161,3 +161,74 @@ class RigCorrectionValidationTests(unittest.TestCase):
             evidence=[dict(path='validation/test-evidence.json', sha256=sha256(rig.root/'validation/test-evidence.json'))],
             dimensions={k:dict(verdict='approved', note='Synthetic gate test only') for k in REVIEW_DIMENSIONS})
         self.assertEqual(apply_review(rig, receipt)['status'], 'approved')
+
+
+class RigDirectAuthorityTests(unittest.TestCase):
+    def setUp(self):
+        from pathlib import Path
+        from rig_jobs import create_run, save_rig
+        from test_rig_math import chain_skeleton
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        parent = Path(self.temp.name)
+        source = parent / 'triangle.obj'
+        source.write_text('v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n')
+        rig = create_run(source, parent / 'run', identifier='authority')
+        rig.manifest['skeleton'] = chain_skeleton(3)
+        save_rig(rig, operation='test-skeleton')
+        self.root = rig.root
+        (self.root / 'unrelated.txt').write_bytes(b'keep this artifact\n')
+
+    def correction(self, rig, role):
+        return dict(schema_version=1, kind='hatch-3d-rig-correction',
+                    rig_id=rig.manifest['id'], rig_version=rig.manifest['version'],
+                    expected_sha256=rig_signature(rig.manifest), author='unit fixture',
+                    reason='Authority regression', created_at=timestamp(),
+                    edits=[dict(operation='bone-update', target='b1', value={'role': role})])
+
+    def snapshot(self):
+        return {p.relative_to(self.root).as_posix(): p.read_bytes()
+                for p in self.root.rglob('*') if p.is_file()}
+
+    def test_stale_public_handle_preserves_every_file_and_fresh_paths_work(self):
+        from rig_api import apply_rig_corrections as public_apply
+        first, stale = load_rig(self.root), load_rig(self.root)
+        stale_edit = self.correction(stale, 'stale-role')
+        updated, _ = public_apply(first, self.correction(first, 'fresh-role'))
+        files = self.snapshot()
+        with self.assertRaises(RigError) as caught:
+            public_apply(stale, stale_edit)
+        self.assertEqual(caught.exception.report['code'], 'RIG_STALE_CORRECTION')
+        self.assertEqual(files, self.snapshot())
+        self.assertEqual(load_rig(self.root).skeleton['bones'][1]['role'], 'fresh-role')
+        # A detached preview still uses the submitted handle and writes nothing.
+        preview, _ = public_apply(stale, stale_edit, persist=False)
+        self.assertEqual(preview.skeleton['bones'][1]['role'], 'stale-role')
+        self.assertEqual(files, self.snapshot())
+        result = mutate(self.root, 'correct', {'correction': self.correction(updated, 'dispatch-role')})
+        self.assertEqual(result['status'], 'succeeded')
+        self.assertEqual(load_rig(self.root).skeleton['bones'][1]['role'], 'dispatch-role')
+
+    def test_same_version_changed_signature_is_stale(self):
+        from rig_errors import atomic_json
+        handle = load_rig(self.root)
+        edit = self.correction(handle, 'submitted')
+        active = deepcopy(handle.manifest)
+        active['skeleton']['bones'][1]['role'] = 'other'
+        atomic_json(self.root / 'rig.json', active)
+        files = self.snapshot()
+        with self.assertRaises(RigError) as caught:
+            apply_rig_corrections(handle, edit)
+        self.assertEqual(caught.exception.report['code'], 'RIG_STALE_CORRECTION')
+        self.assertEqual(files, self.snapshot())
+
+    def test_direct_writer_respects_native_lock(self):
+        from rig_errors import job_lock
+        handle = load_rig(self.root)
+        edit = self.correction(handle, 'locked')
+        with job_lock(self.root):
+            files = self.snapshot()
+            with self.assertRaises(RigError) as caught:
+                apply_rig_corrections(handle, edit)
+            self.assertEqual(caught.exception.report['code'], 'RIG_BUSY')
+            self.assertEqual(files, self.snapshot())
