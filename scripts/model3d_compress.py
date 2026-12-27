@@ -80,6 +80,8 @@ def _decoded(path, doc, *, reserved=0):
         document = read_gltf(path, limits)
         preflight = preflight_gltf(document, encoded_bytes=path.stat().st_size, limits=limits)
         estimate = preflight['estimated_memory_bytes']
+        # The importer retains a separate byte slice for each image, even for shared views.
+        estimate += sum(document.view(image['bufferView'])[2] for image in document.json.get('images', []))
         require(estimate < available, 'RIG_LIMIT_MEMORY', 'No memory remains for texture decoding.')
         del document
         decode_limits = {**limits, 'memory_bytes': available - estimate}
@@ -119,6 +121,7 @@ def compress_glb(source, *, profile='quantize', tolerance_m=0.001, timeout=120):
                 'MODEL3D_COMPRESS_PARAMETER', f'Invalid {label}.')
     executable = shutil.which('gltf-transform')
     require(executable is not None, 'MODEL3D_COMPRESS_TOOL_MISSING', 'Install gltf-transform to compress GLBs.')
+    executable = str(Path(executable).absolute())
     path = Path(source)
     require(path.suffix.lower() == '.glb' and path.is_file() and not path.is_symlink(),
             'MODEL3D_COMPRESS_INPUT', 'Choose a local GLB file.')

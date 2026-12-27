@@ -1,4 +1,6 @@
 """Offline compression gate tests with real GLBs and a local fake CLI."""
+from contextlib import chdir
+import io
 import json
 import os
 import struct
@@ -12,7 +14,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
 import numpy as np
 from rig_errors import RigError
 from rig_gltf import export_geometry
-from rig_models import Geometry, Mesh
+from rig_models import Geometry, Mesh, TextureImage
 import model3d_compress
 from model3d_compress import compress_glb
 
@@ -86,6 +88,12 @@ class CompressionTests(unittest.TestCase):
                 self.assertNotEqual(Path(args[1]), self.source)
                 self.assertEqual(Path(args[1]).parent, Path(args[2]).parent)
                 self.assertFalse(Path(args[2]).exists())
+
+    def test_relative_path_tool_runs_in_isolated_directory(self):
+        self.which.stop()
+        with chdir(self.root), patch.dict(os.environ, PATH="."):
+            data, _ = compress_glb(self.source)
+        self.assertEqual(data, self.output.read_bytes())
 
     def test_missing_tool_and_invalid_profile(self):
         self.which_mock.return_value = None
@@ -192,6 +200,30 @@ class CompressionTests(unittest.TestCase):
                      patch.object(model3d_compress, 'load_character_model', wraps=model3d_compress.load_character_model) as load:
                     self.assert_code('MODEL3D_COMPRESS_CORRESPONDENCE')
                     self.assertEqual(load.call_count, calls)
+
+    def test_shared_image_view_budget_before_each_import(self):
+        from PIL import Image
+
+        png = io.BytesIO()
+        Image.new('RGB', (1, 1)).save(png, format='PNG')
+        image = TextureImage('pixel', 'image/png', png.getvalue())
+        mesh = Mesh('part', np.eye(3), np.array([[0, 1, 2]]))
+        export_geometry(Geometry([mesh], [{}], [image]), self.source)
+        edit_glb(self.source, lambda doc: doc['images'].extend([doc['images'][0]] * 3))
+        self.output.write_bytes(self.source.read_bytes())
+
+        limits = model3d_compress.DEFAULT_LIMITS
+        document = model3d_compress.read_gltf(self.source, limits)
+        preflight = model3d_compress.preflight_gltf(
+            document, encoded_bytes=self.source.stat().st_size, limits=limits)
+        per_model = preflight['estimated_memory_bytes'] + 4 * len(image.data)
+        for side, calls in (('source', 0), ('output', 1)):
+            budget = {**limits, 'memory_bytes': (calls + 1) * per_model - 1}
+            with self.subTest(side=side), patch.object(model3d_compress, 'DEFAULT_LIMITS', budget), \
+                 patch.object(model3d_compress, 'load_character_model', wraps=model3d_compress.load_character_model) as load:
+                self.assert_code('MODEL3D_COMPRESS_CORRESPONDENCE')
+                self.assertEqual(load.call_count, calls)
+                self.assertEqual(self.validation_mock.call_count, calls)
 
     def test_output_preflight_reserves_original_geometry(self):
         real_preflight = model3d_compress.preflight_gltf
