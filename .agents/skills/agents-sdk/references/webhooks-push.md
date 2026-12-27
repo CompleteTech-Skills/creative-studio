@@ -111,7 +111,7 @@ in a fresh store. `CREATE TABLE IF NOT EXISTS` cannot change an existing key.
 
 ```typescript
 import { Agent } from "agents";
-import webpush, { type PushSubscription } from "web-push";
+import { sendNotification, WebPushError, type PushSubscription } from "web-push";
 
 export class NotifyAgent extends Agent<Env> {
   onStart() {
@@ -144,7 +144,7 @@ export class NotifyAgent extends Agent<Env> {
       if (!row) continue;
       const subscription: PushSubscription = JSON.parse(row.subscription);
       try {
-        await webpush.sendNotification(subscription, JSON.stringify({
+        await sendNotification(subscription, JSON.stringify({
           title: "Reminder",
           body: payload.message
         }), {
@@ -155,7 +155,7 @@ export class NotifyAgent extends Agent<Env> {
           }
         });
       } catch (error) {
-        if (!(error instanceof webpush.WebPushError) ||
+        if (!(error instanceof WebPushError) ||
             (error.statusCode !== 404 && error.statusCode !== 410)) throw error;
         this.sql`DELETE FROM push_subscriptions WHERE user_id = ${payload.userId}
           AND endpoint = ${endpoint} AND subscription = ${row.subscription}`;
