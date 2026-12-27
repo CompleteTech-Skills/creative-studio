@@ -117,6 +117,20 @@ def regular_input(path):
         yield stream, info.st_size
 
 
+class _PCMReader(wave.Wave_read):
+    def _read_fmt_chunk(self, chunk):
+        # wave derives frame size and discards the declared block alignment.
+        # Read it from the same fmt chunk, including for extensible PCM.
+        header = chunk.read(14)
+        if len(header) != 14:
+            raise EOFError
+        alignment = int.from_bytes(header[12:14], 'little')
+        chunk.seek(0)
+        super()._read_fmt_chunk(chunk)
+        if alignment != self.getnchannels() * self.getsampwidth():
+            raise ValueError('invalid WAV block alignment')
+
+
 def _wav(root, ref, rate):
     existing_relative(ref, profile='scene3d')
     if not ref.lower().endswith('.wav'):
@@ -133,9 +147,12 @@ def _wav(root, ref, rate):
             if not path.is_relative_to(root):
                 raise ValueError('wav_ref escapes the scene directory')
         with regular_input(path) as (stream, size):
+            # Strict resolution can collapse ".." after a non-directory.
+            if not os.path.samestat(os.stat(root / ref), os.fstat(stream.fileno())):
+                raise ValueError('wav_ref does not identify the opened file')
             if not 0 < size <= MAX_WAV_BYTES:
                 raise ValueError('WAV file size exceeds limit')
-            with wave.open(stream, 'rb') as wav:
+            with _PCMReader(stream) as wav:
                 if wav.getframerate() != rate or wav.getnchannels() not in (1, 2) or wav.getsampwidth() not in (1, 2, 3, 4):
                     raise ValueError('WAV must be mono or stereo PCM at the scene sample rate')
                 frame_size = wav.getnchannels() * wav.getsampwidth()

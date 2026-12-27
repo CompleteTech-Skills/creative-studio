@@ -31,7 +31,7 @@ class SpatialTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
-        self.root = Path(self.temp.name)
+        self.root = Path(self.temp.name).resolve()
         with wave.open(str(self.root / 'source.wav'), 'wb') as f:
             f.setparams((1, 2, 48000, 0, 'NONE', 'not compressed'))
             f.writeframes(b'\0\0' * 16)
@@ -206,16 +206,42 @@ class SpatialTests(unittest.TestCase):
         with patch.object(Path, 'symlink_to', side_effect=OSError('unavailable')):
             self.check_missing_component_in_symlink_target()
 
+    if os.name == 'posix':
+        def test_wav_rejects_regular_file_before_parent_in_link_target(self):
+            link = self.root / 'take.wav'
+            try:
+                link.symlink_to('source.wav/../source.wav')
+            except (OSError, NotImplementedError):
+                self.test_wav_rejects_different_resolved_file()
+                return
+            value = scene()
+            value['emitters'][0]['wav_ref'] = link.name
+            with self.assertRaisesRegex(ValueError, 'cannot decode WAV'):
+                self.validate(value)
+
+    def test_wav_rejects_different_resolved_file(self):
+        other = self.root / 'other.wav'
+        other.write_bytes((self.root / 'source.wav').read_bytes())
+        original = Path.resolve
+        def resolve(path, *args, **kwargs):
+            if path.name == 'source.wav':
+                return other
+            return original(path, *args, **kwargs)
+        with patch.object(Path, 'resolve', resolve), self.assertRaises(ValueError):
+            self.validate(scene())
+
     def test_pcm_data_must_contain_complete_frames(self):
-        def make_wav(data, declared):
-            fmt = struct.pack('<HHIIHH', 1, 2, 48000, 192000, 4, 16)
+        def make_wav(data, declared, alignment):
+            fmt = struct.pack('<HHIIHH', 1, 2, 48000, 48000 * alignment, alignment, 16)
             body = b'WAVEfmt ' + struct.pack('<I', len(fmt)) + fmt
             body += b'data' + struct.pack('<I', declared) + data
             return b'RIFF' + struct.pack('<I', len(body)) + body
 
-        for data, declared in ((b'\0' * 6, 6), (b'\0' * 4, 8)):
-            with self.subTest(declared=declared):
-                (self.root / 'source.wav').write_bytes(make_wav(data, declared))
+        (self.root / 'source.wav').write_bytes(make_wav(bytes(4), 4, 4))
+        self.assertTrue(self.validate(scene())['valid'])
+        for size, declared, alignment in ((6, 6, 4), (4, 8, 4), (4, 4, 8), (8, 8, 2)):
+            with self.subTest(size=size, declared=declared, alignment=alignment):
+                (self.root / 'source.wav').write_bytes(make_wav(bytes(size), declared, alignment))
                 with self.assertRaises(ValueError):
                     self.validate(scene())
 
