@@ -116,5 +116,9 @@ An empty `folder` makes paths relative to the output directory. The registry acc
 up to 64 MiB of payloads in total, so a large set may exceed its limit.
 In a `material3d` height slot, use `relief_meters` as the strength.
 
+The separate `generate_texture_set` fixture API for brushed metal and woven fabric
+uses NumPy random phases, duplicates the boundary samples and returns RGBA base
+color. The pixel guarantees above apply to `synthesize` and the `generate` command.
+
 `procedural_maps` in `lookdev_textures.py` is older and unchanged. Its patterns repeat only
 at some scales and frequencies, and it uses `sin` and NumPy's random generator.

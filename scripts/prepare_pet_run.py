@@ -15,8 +15,9 @@ from types import SimpleNamespace
 
 from PIL import Image
 from PIL import ImageDraw
-from profile_spec import load_profile
-from asset_contracts import validate_identity, reference_roles, check_image
+from profile_spec import load_profile, parse_profile_bytes
+from asset_contracts import (InputFileError, check_image, expand_input_path, input_entry_exists, parse_input_json,
+                             read_input_at, read_input_json, reference_roles, validate_identity, write_input_copy)
 from style_registry import resolve_style, validate_snapshot, compatibility_warnings, preset_mapping
 
 # Module defaults come from the same profile as every deterministic consumer.
@@ -367,13 +368,18 @@ def _text_list(value, label):
     return list(dict.fromkeys(x.strip() for x in value))
 
 
-def discovery_guidance(path: Path | None) -> dict:
+def discovery_guidance(path: Path | None, *, payload: bytes | None = None) -> dict:
     """Read the established JSON or brief markdown handoff without losing avoidances."""
     if path is None:
         return {"avoid": [], "sources": [], "text": "", "uncertainty": "No researched brand guidance supplied."}
-    text = path.read_text(encoding="utf-8")
+    if payload is None:
+        path, payload = read_input_at(path, "brand discovery")
+    try:
+        text = payload.decode("utf-8-sig")
+    except UnicodeError:
+        raise InputFileError("brand discovery is not UTF-8 text") from None
     if path.suffix.lower() == ".json" or text.lstrip().startswith("{"):
-        value = json.loads(text)
+        value = parse_input_json(payload, "brand discovery")
         if not isinstance(value, dict):
             raise ValueError("brand discovery must be an object")
         avoid = value.get("avoid", value.get("brand_avoid", []))
@@ -389,7 +395,7 @@ def discovery_guidance(path: Path | None) -> dict:
         if match:
             raw = match[1].strip()
             if raw.startswith("["):
-                avoid.extend(_text_list(json.loads(raw), "discovery avoid"))
+                avoid.extend(_text_list(parse_input_json(raw.encode("utf-8"), "brand discovery"), "discovery avoid"))
             elif raw:
                 avoid.extend(x.strip() for x in re.split(r"[,;]", raw) if x.strip())
             collecting = not bool(raw)
@@ -650,28 +656,32 @@ def main() -> None:
     parser.add_argument('--reference-roles', help='JSON list of role/note records, in --reference order')
     args = parser.parse_args()
     global ATLAS, ROWS
-    profile = load_profile(args.profile)
+    companion = None
+    if args.profile:
+        profile_path, profile_bytes = read_input_at(args.profile, 'profile')
+        profile = parse_profile_bytes(profile_bytes)
+        companion = profile_path.with_suffix('.selection.json')
+    else:
+        profile = load_profile()
     args.profile_data = profile
     ATLAS = dict(profile["layout"])
     ROWS = [(s["id"], i, s["frames"], s["purpose"]) for i, s in enumerate(profile["states"])]
-    raw_constraints = json.loads(Path(args.constraints).read_text(encoding="utf-8")) if args.constraints else {}
-    args.identity = validate_identity(json.loads(Path(args.identity).read_text(encoding='utf-8')) if args.identity else None, profile)
-    selection_path = Path(args.state_selection).expanduser().resolve() if args.state_selection else None
-    if selection_path is None and args.profile:
-        companion = Path(args.profile).expanduser().resolve().with_suffix('.selection.json')
-        if companion.is_file():
-            selection_path = companion
+    raw_constraints = read_input_json(args.constraints, 'constraints') if args.constraints else {}
+    args.identity = validate_identity(read_input_json(args.identity, 'identity') if args.identity else None, profile)
+    selection_path = args.state_selection or None
+    if selection_path is None and companion is not None and input_entry_exists(companion):
+        selection_path = companion
     selection = None
     if selection_path is not None:
         from state_selection import read_selection
         selection = read_selection(selection_path, profile, args.identity)
-    roles = reference_roles(json.loads(Path(args.reference_roles).read_text(encoding='utf-8')) if args.reference_roles else None, len(args.reference))
+    roles = reference_roles(read_input_json(args.reference_roles, 'reference roles') if args.reference_roles else None, len(args.reference))
 
     raw_reference_paths = [
         Path(raw_path).expanduser().resolve() for raw_path in args.reference
     ]
     raw_brand_discovery_path = (
-        Path(args.brand_discovery_file).expanduser().resolve()
+        expand_input_path(args.brand_discovery_file, 'brand discovery')
         if args.brand_discovery_file.strip()
         else None
     )
@@ -689,7 +699,16 @@ def main() -> None:
     ]
     if not args.pet_id:
         raise SystemExit("pet id must contain at least one letter or digit")
-    constraints = build_constraints(raw_constraints, args.require, args.avoid, discovery_guidance(raw_brand_discovery_path), args.brand_brief, args.brand_source)
+    discovery_bytes = None
+    discovery_mode = None
+    discovery_acl = None
+    if raw_brand_discovery_path is not None:
+        discovery_snapshot = read_input_at(raw_brand_discovery_path, 'brand discovery')
+        raw_brand_discovery_path, discovery_bytes = discovery_snapshot
+        discovery_mode = getattr(discovery_snapshot, 'mode', None)
+        discovery_acl = getattr(discovery_snapshot, 'posix_acl', None)
+    discovery = discovery_guidance(raw_brand_discovery_path, payload=discovery_bytes)
+    constraints = build_constraints(raw_constraints, args.require, args.avoid, discovery, args.brand_brief, args.brand_source)
     conflicts = set(x.casefold() for x in args.identity['markings'] + args.identity['approved_props']) & set(x.casefold() for x in constraints['avoid'])
     if conflicts:
         raise ValueError('identity contradicts explicit avoidances: ' + ', '.join(sorted(conflicts)))
@@ -742,11 +761,9 @@ def main() -> None:
         copied_ref_paths.append(copied)
 
     brand_discovery_path = ""
-    if raw_brand_discovery_path is not None:
-        if not raw_brand_discovery_path.is_file():
-            raise SystemExit(f"brand discovery file not found: {raw_brand_discovery_path}")
+    if discovery_bytes is not None:
         copied_discovery = run_dir / ("references/brand-discovery.json" if raw_brand_discovery_path.suffix.lower() == ".json" else BRAND_DISCOVERY_PATH)
-        shutil.copy2(raw_brand_discovery_path, copied_discovery)
+        write_input_copy(copied_discovery, discovery_bytes, discovery_mode, posix_acl=discovery_acl)
         brand_discovery_path = rel(copied_discovery, run_dir)
 
     args.chroma_key = choose_chroma_key(copied_ref_paths, args.chroma_key)
@@ -842,4 +859,7 @@ def main() -> None:
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except ValueError as exc:
+        raise SystemExit(str(exc)) from None

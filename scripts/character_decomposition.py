@@ -18,7 +18,8 @@ import uuid
 
 from PIL import Image, ImageChops, ImageDraw, ImageFilter, ImageStat, UnidentifiedImageError
 
-from asset_contracts import check_image, hash_object, sha, validate_identity, MAX_SOURCE_BYTES
+from asset_contracts import (check_image, hash_object, parse_input_json, read_input_at,
+                             require_input_object, sha, validate_identity, MAX_SOURCE_BYTES)
 from decomposition_masks import (MAX_COMPONENTS, MAX_MASK_PIXELS, MAX_TOTAL_RUNS, apply_mask, binary, count,
     decode_mask, identify_foreground, intersect, mask_to_runs, palette, quality, subtract,
     union, character_candidates)
@@ -28,6 +29,15 @@ from extraction_annotations import rectangle
 from extract_strip_frames import atomic_json
 
 MAX_JSON_BYTES = 64 * 1024 * 1024
+
+
+class NoVisiblePixelsError(ValueError):
+    """A proposed component owns no pixels after foreground and overlap checks."""
+
+    def __init__(self, component_id, z_index):
+        self.z_index = z_index
+        super().__init__(f'component has no supported visible pixels: {component_id}; '
+                         'remove the hidden-only proposal or provide visible geometry')
 
 
 def read_json(path):
@@ -82,13 +92,22 @@ def _content_image(root, folder, identifier, image):
     return _save_image(root, relative, image)
 
 
+def _supplied_annotation(value, base):
+    if isinstance(value, (str, Path)):
+        label = 'decomposition annotation'
+        path, payload = read_input_at(value, label, MAX_JSON_BYTES)
+        base = path.parent
+        value = require_input_object(parse_input_json(payload, label, MAX_JSON_BYTES), label)
+    return value, base
+
+
 def _annotation(value, source_hash, image, base):
     if value is None:
         result = {'schema_version': 1, 'source_sha256': source_hash, 'author': 'Hatch Pet deterministic foreground analysis',
             'note': 'No semantic analyzer was called. Identify and review components using source-bound annotations.',
             'orientation': 'unknown', 'components': [], 'extensions': {}}
     else:
-        result = read_json(value) if isinstance(value, (str, Path)) else copy.deepcopy(value)
+        result = copy.deepcopy(value)
     validate_structure(result, ANNOTATION_SCHEMA, 'decomposition annotation')
     if result['source_sha256'] != source_hash:
         raise ValueError('annotation must bind the exact original source sha256')
@@ -142,7 +161,7 @@ def _extract(root, source, annotation, foreground_mask, previous=None, corrected
         occluded_by = [identifier for identifier, mask in masks.items() if count(intersect(proposed, mask))]
         if not count(visible):
             # Completely hidden components cannot be claimed as extracted observed artwork.
-            raise ValueError('component has no supported visible pixels: ' + record['id'] + '; remove the hidden-only proposal or provide visible geometry')
+            raise NoVisiblePixelsError(record['id'], record['z_index'])
         if count(shared):
             record['occlusion']['status'] = 'partial'
             record['occlusion']['occluded_by'] = sorted(set(record['occlusion']['occluded_by']) | set(occluded_by))
@@ -695,8 +714,8 @@ def create_decomposition(source, run_dir, annotations=None, background='auto', f
     if not image.getchannel('A').getbbox():
         raise ValueError('empty transparent character source')
     original_hash = sha(source_path)
-    base = Path(annotations).resolve().parent if isinstance(annotations, (str, Path)) else source_path.parent
-    annotation = _annotation(annotations, original_hash, image, base)
+    supplied_annotation, base = _supplied_annotation(annotations, source_path.parent)
+    annotation = _annotation(supplied_annotation, original_hash, image, base)
     if annotation.get('extensions', {}).get('fixture') is True and not fixture:
         raise ValueError('fixture annotation must use --fixture-mode; never relabel synthetic artwork')
     supplied = foreground_mask if foreground_mask is not None else annotation.get('foreground_mask')
@@ -813,12 +832,12 @@ def recover_decomposition(root):
 def rebuild_from_annotation(root, annotation, reason='Component correction', author='Local reviewer'):
     """Repair observed components transactionally; preserve unaffected hashes and approvals."""
     root = Path(root).resolve()
+    annotation, base = _supplied_annotation(annotation, root)
     recover_decomposition(root)
     previous = load_decomposition(root)
     from decomposition_package import _inventory
     old_files = _inventory(root, exclude_receipt=False)  # Refuse unsafe or excessive repair trees before copying.
     original = _image(root, {'path': previous['source']['normalized_path'], 'sha256': previous['source']['normalized_sha256']}).convert('RGBA')
-    base = Path(annotation).resolve().parent if isinstance(annotation, (str, Path)) else root
     normalized = _annotation(annotation, previous['source']['sha256'], original, base)
     normalized['author'], normalized['note'] = author, reason
     validate_structure(normalized, ANNOTATION_SCHEMA, 'corrected annotation')

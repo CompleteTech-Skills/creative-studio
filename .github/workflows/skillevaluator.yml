@@ -1,15 +1,23 @@
 name: SkillEvaluator Tier 1 (advisory)
+# An advisory scan of about 20 minutes. Findings don't fail it, invalid evidence does.
+# Pull requests run it only when they change the scan.
 on:
-  push:
-    branches: [main]
-  workflow_dispatch:
   pull_request:
+    paths:
+      - .github/workflows/skillevaluator.yml
+      - scripts/skillevaluator_ci.py
+  schedule:
+    - cron: '17 6 * * 1,4'
+  workflow_dispatch:
 permissions:
   contents: read
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
 jobs:
   skillevaluator:
     name: SkillEvaluator Tier 1 (advisory)
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, linux, x64, cs-linux]
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -34,6 +42,7 @@ jobs:
         working-directory: hatch-pet
         env:
           SKILLEVALUATOR_CI_REDACTION: ${{ github.workspace }}/skillevaluator-ci-tools/ci/secret_redaction.py
+          SKILLEVALUATOR_RUNTIME_DIR: ${{ runner.temp }}/skillevaluator-runtime
         run: python scripts/skillevaluator_ci.py
       - name: Upload reports
         if: always()
@@ -43,3 +52,6 @@ jobs:
           path: ${{ runner.temp }}/skillevaluator-reports/
           if-no-files-found: ignore
           retention-days: 30
+      - name: Remove downloaded scanners
+        if: always()
+        run: rm -rf "$RUNNER_TEMP/skillevaluator-runtime"

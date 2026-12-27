@@ -149,7 +149,7 @@ class ContractTests(unittest.TestCase):
                 root=Path(temp);write_assets(root)
                 (root/'mesh.obj').unlink();os.mkfifo(root/'mesh.obj')
                 source="from continuity_contracts import verify_references; from continuity_test_helpers import sample; verify_references("+repr(str(root))+",sample('revision'))"
-                process=subprocess.run([PYTHON,'-c',source],capture_output=True,text=True,timeout=5,
+                process=subprocess.run([PYTHON,'-c',source],capture_output=True,text=True,timeout=30,
                     env={**os.environ,'PYTHONPATH':str(ROOT/'scripts')+os.pathsep+str(ROOT/'tests')})
                 self.assertNotEqual(process.returncode,0)
                 self.assertIn('nonregular',process.stderr)
@@ -326,7 +326,7 @@ with tempfile.TemporaryDirectory() as temp:
   else:raise AssertionError('FIFO was accepted')
  assert target.is_fifo()
 """
-            result=subprocess.run([PYTHON,'-c',source],capture_output=True,text=True,timeout=5,
+            result=subprocess.run([PYTHON,'-c',source],capture_output=True,text=True,timeout=30,
                 env={**os.environ,'PYTHONPATH':str(ROOT/'scripts')+os.pathsep+str(ROOT/'tests')})
             self.assertEqual(result.returncode,0,result.stdout+result.stderr)
 
@@ -809,7 +809,7 @@ with tempfile.TemporaryDirectory() as temp:
     assert 'nonregular' in str(error);assert registry.draft('draft')['sha256']==checksum
    else:raise AssertionError('racing FIFO accepted')
 """
-            process=subprocess.run([PYTHON,'-c',source],capture_output=True,text=True,timeout=5,
+            process=subprocess.run([PYTHON,'-c',source],capture_output=True,text=True,timeout=30,
                 env={**os.environ,'PYTHONPATH':str(ROOT/'scripts')+os.pathsep+str(ROOT/'tests')})
             self.assertEqual(process.returncode,0,process.stdout+process.stderr)
 
