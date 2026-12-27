@@ -747,7 +747,10 @@ class NativeBudget:
         owner = self.root if depth == 0 else self.root.parents[depth - 1]
         self.owner = owner
         project_state = owner / 'production-workflow.json'
-        if project_state.is_file():
+        info = _file_stat(project_state, project_state.name, missing_ok=True)
+        if info is not None:
+            if not stat.S_ISREG(info.st_mode):
+                _raise_read_error(project_state.name, 'Expected a regular file.')
             _require_unrestored_budget(hatch.input_json(project_state))
         from pathlib import PurePosixPath
         relative = config['ledger_path']

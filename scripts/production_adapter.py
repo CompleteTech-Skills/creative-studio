@@ -24,7 +24,7 @@ from PIL import Image, ImageChops
 
 from production_render import (MAX_FRAME_PIXELS, MAX_RENDER_FRAMES, NonRegularFileError, _color,
     _output_record_valid, _wave_info, atomic_json, file_hash, fps_fraction,
-    open_regular_file, path_free_errors, resolve_existing, safe_path, sample_at_frame, validate_render)
+    open_regular_file, path_free_errors, reader_path, resolve_existing, safe_path, sample_at_frame, validate_render)
 
 ADAPTER_VERSION = "1.0.0"
 MAX_ARCHIVE_BYTES = 1024 * 1024 * 1024
@@ -123,7 +123,7 @@ def _member_path(value):
         raise ValueError("unsafe archive member path")
     path = PurePosixPath(value)
     if path.is_absolute() or ".." in path.parts or ":" in value or value != path.as_posix():
-        raise ValueError("unsafe archive member path: " + value)
+        raise ValueError("unsafe archive member path")
     return path
 
 
@@ -191,7 +191,7 @@ def read_openraster(source):
             raise ValueError("OpenRaster decompressed content exceeds 1 GiB bound")
         for entry in infos:
             if entry.orig_filename != entry.filename:
-                raise ValueError("unsafe normalized OpenRaster member: " + entry.orig_filename)
+                raise ValueError("unsafe normalized OpenRaster member")
             _member_path(entry.filename.rstrip("/"))
             if stat.S_ISLNK(entry.external_attr >> 16) or entry.compress_type not in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED):
                 raise ValueError("OpenRaster links and nonbaseline compression are unsupported")
@@ -374,7 +374,7 @@ def _read_handoff_manifest(destination):
 @path_free_errors("editor handoff cannot be read")
 def validate_handoff(destination):
     """Verify retained source identity, actual animation timing, audio and ORA pixels."""
-    destination = resolve_existing(Path(destination))
+    destination = resolve_existing(reader_path(destination))
     manifest = _read_handoff_manifest(destination)
     if manifest.get("schema_version") != 1 or manifest.get("kind") != "krita-portable-handoff":
         raise ValueError("unsupported editor handoff")
@@ -400,7 +400,12 @@ def validate_handoff(destination):
                 if name in ("handoff.json", "consumer-integration.json") or relative.parts[0] == "consumer-evidence":
                     continue
                 actual.add(name)
-    if actual != set(manifest["files"]):
+    expected_files = set(manifest["files"])
+    if actual != expected_files:
+        # Distinguish unreadable or missing files from unexpected inventory.
+        for name in sorted(expected_files - actual):
+            if not stat.S_ISREG(safe_path(destination, name).stat().st_mode):
+                raise NonRegularFileError("handoff member is not a regular file")
         raise ValueError("handoff file inventory differs; record edited assets as new versions")
     total = 0
     for name, digest in manifest["files"].items():
@@ -408,7 +413,7 @@ def validate_handoff(destination):
         total += path.stat().st_size
         if total > MAX_HANDOFF_BYTES:
             raise ValueError("editor handoff exceeds 2 GiB file budget")
-        if not path.is_file() or file_hash(path) != digest:
+        if file_hash(path) != digest:
             raise ValueError("editor handoff file missing or changed: " + name)
     retained = safe_path(destination, "source-render-manifest.json")
     if ("source-render-manifest.json" not in manifest["files"]

@@ -329,6 +329,24 @@ class ProductionPathErrorTests(unittest.TestCase):
             self.assert_path_free(lambda: workflow.generation_status(root, reconcile=False),
                                   os.strerror(errno.EACCES), rig_code="DIRECTOR_BUDGET_STORAGE")
 
+    def test_budget_cannot_skip_invalid_workflow_on_recheck(self):
+        root, run = self.acquisition()
+        limits = {key: int(key == "provider_calls") for key in METRICS}
+        ledger = BudgetLedger.create(root/"ledger", limits, provider_limits={"imagegen": limits})
+        bind_native_budget(run, ledger.root, owner_root=root, provider="imagegen",
+                           estimate=limits, retry_allowance=0, evidence=[])
+        bound_runs = workflow._bound_runs
+
+        def replace_state(path, state):
+            target = path/workflow.WORKFLOW_FILE
+            target.unlink()
+            target.mkdir()
+            return bound_runs(path, state)
+
+        with patch.object(workflow, "_bound_runs", replace_state), patch("hatch.reconcile") as reconcile:
+            self.assert_path_free(lambda: workflow.generation_status(root), "regular file")
+            reconcile.assert_not_called()
+
     def test_budget_replay_lock_failure_keeps_rig_diagnostic(self):
         root, run = self.acquisition()
         limits = {key: int(key == "provider_calls") for key in METRICS}
@@ -543,7 +561,7 @@ class ProductionPathErrorTests(unittest.TestCase):
                 except PermissionError as error:
                     raise wrapper(str(error)) from cause
 
-        for wrapper in (ValueError, RuntimeError):
+        for wrapper in (ValueError, RuntimeError, LookupError, render.LocationError):
             for operation, location in self.entrypoints(Location()):
                 with self.subTest(reader=operation.__name__, wrapper=wrapper):
                     self.assert_path_free(lambda: operation(location), os.strerror(errno.EACCES))
@@ -558,6 +576,87 @@ class ProductionPathErrorTests(unittest.TestCase):
                 with self.subTest(failure=repr(failure), operation=operation.__name__), \
                         patch.object(Path, "stat", side_effect=failure):
                     self.assert_path_free(lambda: operation(location))
+
+    def test_caller_wrapping_host_error_does_not_taint_parser_failure(self):
+        source = self.private/"bad.ora"
+        source.write_bytes(b"not a ZIP")
+        try:
+            try:
+                (self.private/"primary").read_bytes()
+            except FileNotFoundError as error:
+                raise ValueError(str(error)) from error
+        except ValueError:
+            self.assert_path_free(lambda: adapter.read_openraster(source), "invalid OpenRaster ZIP wrapper")
+
+    def test_unsafe_archive_paths_are_not_echoed(self):
+        source = self.private/"unsafe.ora"
+        with zipfile.ZipFile(source, "w") as archive:
+            archive.writestr("../private-marker/drawing.png", b"invalid")
+        self.assert_path_free(lambda: adapter.read_openraster(source), "unsafe")
+
+    def test_invalid_recorded_paths_are_not_echoed(self):
+        root, run = self.acquisition()
+        manifest = root/"project.json"
+        state = root/workflow.WORKFLOW_FILE
+        handoff = self.copy("handoff")
+        private = str(self.private/"outside")
+        for file, keys, operation in (
+                (manifest, ("cast", "path"), lambda: workflow.generation_status(root)),
+                (state, ("generation_bindings", "a", "run_path"), lambda: workflow.generation_status(root)),
+                (run/"pet_request.json", ("references", 0, "copied_path"), lambda: workflow.generation_status(root)),
+                (run/"imagegen-jobs.json", ("jobs", 0, "input_images", 0, "path"), lambda: workflow.generation_status(root)),
+                (handoff/"handoff.json", ("drawings", 0, "path"), lambda: adapter.validate_handoff(handoff))):
+            saved = file.read_bytes()
+            value = entry = json.loads(saved)
+            for key in keys[:-1]:
+                entry = entry[key]
+            entry[keys[-1]] = private
+            hatch.atomic(file, value)
+            with self.subTest(file=file.name):
+                self.assert_path_free(operation)
+            file.write_bytes(saved)
+
+    def test_non_object_workflow_is_not_empty_history(self):
+        root, _ = self.acquisition()
+        state = root/workflow.WORKFLOW_FILE
+        state.write_bytes(b"null")
+        with patch("hatch.reconcile") as reconcile:
+            self.assert_path_free(lambda: workflow.generation_status(root), state.name)
+            self.assertIn(state.name, self.cli_error(root))
+            reconcile.assert_not_called()
+        with self.assertRaisesRegex(ValueError, state.name):
+            workflow.migrate_project(root)
+        self.assertEqual(state.read_bytes(), b"null")
+
+    def test_missing_handoff_members_keep_the_system_reason(self):
+        root = self.copy("handoff")
+        for relative in ("animation/000000.png", "source-render-manifest.json", "audio.wav"):
+            target = root/relative
+            saved = target.read_bytes()
+            target.unlink()
+            with self.subTest(member=relative):
+                self.assert_path_free(lambda: adapter.validate_handoff(root), os.strerror(errno.ENOENT))
+            target.write_bytes(saved)
+
+    def test_handoff_audio_lost_after_inventory_keeps_reason(self):
+        root = self.copy("handoff")
+        def lose_audio(*args):
+            (root/"audio.wav").unlink()
+            return render._wave_info(*args)
+
+        with patch.object(adapter, "_wave_info", lose_audio):
+            self.assert_path_free(lambda: adapter.validate_handoff(root), os.strerror(errno.ENOENT))
+
+    def test_lost_project_is_not_an_absent_workflow(self):
+        root, _ = self.acquisition()
+        read_workflow = workflow._read_workflow
+
+        def lost_project(path):
+            path.rename(self.private/"moved")
+            return read_workflow(path)
+
+        with patch.object(workflow, "_read_workflow", lost_project):
+            self.assert_path_free(lambda: workflow.generation_status(root), os.strerror(errno.ENOENT))
 
     def test_validated_bundle_does_not_hide_a_missing_project(self):
         project = self.copy("project")
@@ -719,6 +818,16 @@ class ProductionPathErrorTests(unittest.TestCase):
                             with self.subTest(argument=argument):
                                 self.assertIn(denied, self.cli_error(argument))
                     reconcile.assert_not_called()
+
+        def test_raw_paths_are_checked_before_pathlib_drops_trailing_components(self):
+            root, _ = self.acquisition()
+            drawing = self.copy("handoff")/"drawings/frame-000000.ora"
+            for suffix in ("/", "/."):
+                with self.subTest(suffix=suffix), patch("hatch.reconcile") as reconcile:
+                    self.assertIn(os.strerror(errno.ENOTDIR), self.cli_error(str(root/"project.json") + suffix))
+                    reconcile.assert_not_called()
+                    for operation in (render.file_hash, adapter.read_openraster):
+                        self.assert_path_free(lambda: operation(str(drawing) + suffix), os.strerror(errno.ENOTDIR))
 
         def test_bound_pipe_drops_native_report_and_caller_context(self):
             root, run = self.acquisition()

@@ -11,11 +11,11 @@ import sys
 import tempfile
 import hatch
 import production_workflow as workflow
-from production_render import path_free_errors, resolve_existing
+from production_render import path_free_errors, reader_path, resolve_existing
 
 
 def _root(value, *, strict=False):
-    path = resolve_existing(Path(value)) if strict else Path(value).resolve()
+    path = resolve_existing(reader_path(value)) if strict else Path(value).resolve()
     directory = stat.S_ISDIR(path.stat().st_mode) if strict else path.is_dir()
     if directory:
         return path

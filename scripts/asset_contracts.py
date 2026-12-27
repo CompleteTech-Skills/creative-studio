@@ -172,5 +172,5 @@ def resolve_ref(root, value, former_root=None):
             pass
     target = (root / path).resolve()
     if not target.is_relative_to(root):
-        raise ValueError('artifact reference escapes run: ' + str(value))
+        raise LocationError('artifact reference escapes run')
     return target

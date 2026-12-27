@@ -21,7 +21,7 @@ from PIL import Image
 from asset_contracts import LocationError, check_image, hash_object, strict_keys, text
 import hatch
 from portable_runs import MAX_ARCHIVE_BYTES, verify_archive
-from production_render import open_regular_file, path_free_errors, resolve_existing
+from production_render import open_regular_file, path_free_errors, reader_path, resolve_existing
 
 WORKFLOW_VERSION = 2
 WORKFLOW_FILE = 'production-workflow.json'
@@ -42,10 +42,10 @@ def file_hash(path):
 
 def safe_path(root, relative):
     if not isinstance(relative, str) or not relative or '\\' in relative or ':' in relative:
-        raise ValueError('production reference must be a portable relative path: ' + str(relative))
+        raise LocationError('production reference must be a portable relative path')
     value = PurePosixPath(relative)
     if value.is_absolute() or '..' in value.parts or '.' == relative or value.as_posix() != relative:
-        raise ValueError('production reference escapes project or is not canonical: ' + relative)
+        raise LocationError('production reference escapes project or is not canonical')
     root = Path(root).resolve()
     target = root.joinpath(*value.parts)
     if not target.resolve().is_relative_to(root):
@@ -81,10 +81,17 @@ def _read_workflow(root):
         return None if stream is None else stream.read()
 
 
+def _decode_workflow(payload):
+    value = json.loads(payload.decode('utf-8'))
+    if not isinstance(value, dict):
+        raise ValueError(WORKFLOW_FILE + ' must contain a workflow object')
+    return value
+
+
 def _state(root, bundle=None):
     bundle = _bundle(root, bundle)
     payload = _read_workflow(root)
-    value = _new_state(bundle) if payload is None else json.loads(payload.decode('utf-8'))
+    value = _new_state(bundle) if payload is None else _decode_workflow(payload)
     return _validate_state(value, bundle)
 
 
@@ -633,7 +640,7 @@ def _generation_bundle(root, project):
 
 @path_free_errors('production generation status cannot be read')
 def generation_status(root, project=None, reconcile=True):
-    root = path_free_errors('project.json cannot be read')(resolve_existing)(Path(root))
+    root = path_free_errors('project.json cannot be read')(resolve_existing)(reader_path(root))
     bundle = _generation_bundle(root, project)
     state = _state(root, bundle)
     runs = _bound_runs(root, state)
@@ -1004,7 +1011,7 @@ def migrate_project(root):
         if payload is None:
             _save(root, _new_state(bundle))
             return {'migrated': False, 'initialized': True, 'schema_version': WORKFLOW_VERSION}
-        old = json.loads(payload.decode('utf-8'))
+        old = _decode_workflow(payload)
         if old.get('schema_version') == WORKFLOW_VERSION:
             _validate_state(old, bundle)
             return {'migrated': False, 'schema_version': WORKFLOW_VERSION}

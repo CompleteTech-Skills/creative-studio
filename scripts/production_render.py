@@ -157,7 +157,8 @@ def path_free_errors(message):
                         link.report["asset"] = None
                 reasons = "; then ".join(dict.fromkeys(_failure_reasons(links)))
                 if not reasons:
-                    if isinstance(exc, LocationError) or _host_failure(outer):
+                    if isinstance(exc, LocationError) or any(
+                            _host_failure(link) for link in _exception_links(outer, None)):
                         _detach_context(exc, outer)
                     raise
                 validation = next((link for link in links
@@ -178,6 +179,28 @@ def path_free_errors(message):
     return decorate
 
 
+def reader_path(value):
+    """Convert a caller's location once, before trusting internal diagnostics."""
+    if isinstance(value, Path):
+        return value
+    outer = sys.exc_info()[1]
+    try:
+        raw = os.fspath(value)
+    except RigError:
+        # The boundary rebuilds native reports using the portable code.
+        raise
+    except Exception as exc:
+        if any(_host_failure(link) for link in _exception_links(exc, outer)):
+            # Even a LocationError from a provider can contain the host text.
+            raise ValueError("invalid file location") from exc
+        raise
+    path = Path(raw)
+    if str(path) != raw:
+        # Path silently drops trailing separators, final /. and empty names.
+        os.stat(raw)
+    return path
+
+
 def resolve_existing(path):
     """Check OS traversal before resolve can collapse an inaccessible child/.."""
     path.stat()
@@ -187,7 +210,7 @@ def resolve_existing(path):
 @contextmanager
 def open_regular_file(path, label, *, missing_ok=False):
     """Yield the stream and stat of the same regular file, following existing links."""
-    path = Path(path)
+    path = reader_path(path)
     message = label + " cannot be read"
     flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NONBLOCK", 0)
     try:
@@ -201,6 +224,8 @@ def open_regular_file(path, label, *, missing_ok=False):
         try:
             path.lstat()
         except FileNotFoundError:
+            # A missing parent is not evidence of a new project.
+            path.parent.stat()
             info = None
         else:
             raise
@@ -262,7 +287,7 @@ def safe_path(root, relative):
         raise ValueError("source/output paths must be nonempty portable relative paths")
     value = Path(relative)
     if value.is_absolute() or ".." in value.parts:
-        raise ValueError("path escapes project/output: " + relative)
+        raise LocationError("path escapes project/output")
     current = root
     for part in value.parts:
         current = current/part
@@ -487,10 +512,9 @@ def _settings(bundle, shot):
     return settings, cache_bytes, estimate
 
 
+@path_free_errors("audio file cannot be read")
 def _wave_info(root, reference, expected_rate=None):
     path = safe_path(root, reference["path"])
-    if not path.is_file():
-        raise ValueError("audio file missing or larger than 512 MiB: " + reference["path"])
     with open_regular_file(path, reference["path"]) as (stream, file_info):
         if file_info.st_size > MAX_AUDIO_BYTES:
             raise ValueError("audio file missing or larger than 512 MiB: " + reference["path"])

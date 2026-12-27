@@ -335,7 +335,7 @@ def safe_path(root, relative, *, must_exist=True):
     if (not isinstance(relative, str) or not 0 < len(relative) <= 1024 or
             '\\' in relative or ':' in relative or relative.startswith('/') or
             any(part in ('', '.', '..') for part in relative.split('/'))):
-        raise ValueError('asset path must be a portable relative path without traversal: ' + repr(relative))
+        raise LocationError('asset path must be a portable relative path without traversal')
     root = Path(root).resolve()
     path = root
     for part in relative.split('/'):

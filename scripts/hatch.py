@@ -196,7 +196,7 @@ def inside(root, relative):
     root = Path(root).resolve()
     path = (root / str(relative).replace('\\', '/')).resolve()
     if not path.is_relative_to(root):
-        raise ValueError('path escapes run: ' + str(relative))
+        raise LocationError('path escapes run')
     return path
 
 
