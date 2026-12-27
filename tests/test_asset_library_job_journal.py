@@ -525,6 +525,53 @@ manager.resume(identifier)
         self.manager.submit('import', {'x': [True]}, key='typed')
         self.error('ASSET_JOB_CONFLICT', lambda: self.manager.submit('import', {'x': [1]}, key='typed'))
 
+    def test_submit_keeps_request_when_caller_mutates_inputs_during_scan(self):
+        manager = self.manager
+        manager.submit('import', {'text': 'other'}, key='other')
+        snapshot = manager._snapshot
+        parameters = {'text': 'a', 'options': [{'size': 1}]}
+        resources = ['cpu']
+        estimates = {'bytes': 10}
+
+        def mutate_during_scan():
+            parameters['text'] = 'b'
+            parameters['options'][0]['size'] = 2
+            resources.clear()
+            estimates['bytes'] = -1
+            return snapshot()
+
+        with patch.object(manager, '_snapshot', mutate_during_scan):
+            submitted = manager.submit('import', parameters, resources=resources,
+                                       estimates=estimates, key='shared')
+
+        reopened = JobManager(manager.root)
+        self.assertEqual([r['id'] for r in reopened.list()], ['other', 'shared'])
+        self.assertEqual(reopened.status('shared'), submitted)
+        self.assertEqual(submitted['parameters'], {'text': 'a', 'options': [{'size': 1}]})
+        self.assertEqual(submitted['resources'], ['cpu'])
+        self.assertEqual(submitted['estimates'], {'bytes': 10})
+        self.assertEqual(reopened.run('other', self.adapter)['status'], 'published')
+        self.assertEqual(reopened.submit('import', {}, key='next')['sequence'], 2)
+
+    def test_submit_compares_original_request_on_key_retry(self):
+        manager = self.manager
+        saved = manager.submit('import', {'text': 'a'}, key='same', estimates={'bytes': 10})
+        snapshot = manager._snapshot
+        parameters = {'text': 'a'}
+        resources = ['io']
+        estimates = {'bytes': 10}
+
+        def mutate_during_scan():
+            parameters['text'] = 'b'
+            resources[0] = 'cpu'
+            estimates['bytes'] = 20
+            return snapshot()
+
+        with patch.object(manager, '_snapshot', mutate_during_scan):
+            retry = manager.submit('import', parameters, resources=resources,
+                                   estimates=estimates, key='same')
+        self.assertEqual(retry, saved)
+
     def test_reserve_receipt_before_authorizing_publication(self):
         manager = JobManager(self.root / 'tight', create=True, limits={'journal_bytes': 4096})
         manager.submit('import', {'text': 'a'}, key='tight')

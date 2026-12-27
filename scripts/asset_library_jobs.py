@@ -164,25 +164,33 @@ def _diagnostic(exc):
     return dict(code='ASSET_JOB_ADAPTER', message=clean(message))
 
 
-def _json(value, maximum=1048576, *, max_nodes=65536, persisted=False):
-    pending, nodes = [(value, 0)], 0
+def _json(value, maximum=1048576, *, max_nodes=65536, persisted=False, snapshot=False):
+    # Copy one container at a time so unvalidated requests stay within the
+    # traversal budgets and never invoke arbitrary objects' deepcopy hooks.
+    root = [value]
+    pending, nodes = [(root, 0, 0)], 0
     while pending:
-        node, depth = pending.pop(); nodes += 1
+        parent, key, depth = pending.pop(); nodes += 1
+        node = parent[key]
         if depth > 32 or nodes > max_nodes:
             fail('LIMIT', 'Job JSON exceeds its nesting or node budget.')
-        if type(node) in (dict, list) and nodes + len(pending) + len(node) > max_nodes:
-            fail('LIMIT', 'Job JSON exceeds its node budget.')
+        if type(node) in (dict, list):
+            if nodes + len(pending) + len(node) > max_nodes:
+                fail('LIMIT', 'Job JSON exceeds its node budget.')
+            if snapshot:
+                parent[key] = node = node.copy()
         if type(node) is dict:
             if len(node) > 4096 or any(type(k) is not str or len(k) > 1024 for k in node):
                 fail('JSON', 'Job JSON object keys must be bounded strings.')
-            pending.extend((child, depth + 1) for child in node.values())
+            pending.extend((node, k, depth + 1) for k in node)
         elif type(node) is list:
             if len(node) > 65536: fail('LIMIT', 'Job JSON array is too large.')
-            pending.extend((child, depth + 1) for child in node)
+            pending.extend((node, i, depth + 1) for i in range(len(node)))
         elif type(node) is str:
             if len(node) > maximum: fail('LIMIT', 'Job JSON string is too large.')
         elif node is not None and type(node) not in (int, float, bool):
             fail('JSON', 'Job data must contain JSON values only.')
+    value = root[0]
     # Match atomic_json's indentation and trailing newline for persisted records.
     encoder = json.JSONEncoder(indent=2 if persisted else None, ensure_ascii=False, allow_nan=False)
     size = 1 if persisted else 0
@@ -195,6 +203,7 @@ def _json(value, maximum=1048576, *, max_nodes=65536, persisted=False):
         raise RigError('ASSET_JOB_JSON', 'Job data must be bounded finite JSON.') from exc
     if size > maximum:
         fail('LIMIT', 'Job JSON exceeds its byte budget.')
+    return value
 
 
 def _plain_floats(value):
@@ -519,13 +528,18 @@ class JobManager:
             fail('ID', 'Expected a bounded lowercase job kind.')
         if not isinstance(parameters, dict):
             fail('PARAMETERS', 'Job parameters must be an explicit JSON object.')
-        if (not isinstance(resources, (tuple, list)) or not resources or any(type(r) is not str for r in resources)
+        if not isinstance(resources, (tuple, list)):
+            fail('RESOURCE', 'Choose unique supported resource pools.')
+        resources = list(resources)
+        if (not resources or any(type(r) is not str for r in resources)
             or set(resources) - set(RESOURCES) or len(set(resources)) != len(resources)):
             fail('RESOURCE', 'Choose unique supported resource pools.')
-        estimates = {} if estimates is None else estimates
-        if not isinstance(estimates, dict) or any(not isinstance(k, str) or not _number(v, 0, 2**53) for k, v in estimates.items()):
+        if estimates is not None and not isinstance(estimates, dict):
             fail('ESTIMATE', 'Resource estimates must contain finite nonnegative measurements.')
-        _json(parameters, self.limits['journal_bytes'] // 4)
+        estimates = {} if estimates is None else dict.copy(estimates)
+        if any(not isinstance(k, str) or not _number(v, 0, 2**53) for k, v in estimates.items()):
+            fail('ESTIMATE', 'Resource estimates must contain finite nonnegative measurements.')
+        parameters = _json(parameters, self.limits['journal_bytes'] // 4, snapshot=True)
         digest = object_hash(parameters)
         identifier = _identifier(key) if key is not None else uuid.uuid4().hex
         known = self._snapshot()
@@ -533,7 +547,7 @@ class JobManager:
             records = self._records(known)
             if self._path(identifier).exists():
                 record = self._read(identifier)
-                if (record['kind'], record['parameters_sha256'], record['resources'], record['estimates']) != (kind, digest, list(resources), estimates):
+                if (record['kind'], record['parameters_sha256'], record['resources'], record['estimates']) != (kind, digest, resources, estimates):
                     fail('CONFLICT', 'Idempotency key already names a different request.')
                 return deepcopy(record)
             sequence = records[-1]['sequence'] + 1 if records else 0
@@ -541,8 +555,8 @@ class JobManager:
                 fail('LIMIT', 'Job record budget is exhausted.')
             record = JobRecord(schema_version=1, id=identifier, kind=kind,
                 sequence=sequence,
-                status='queued', parameters=deepcopy(parameters), parameters_sha256=digest,
-                resources=list(resources), estimates=deepcopy(estimates), limits=deepcopy(self.limits),
+                status='queued', parameters=parameters, parameters_sha256=digest,
+                resources=resources, estimates=estimates, limits=deepcopy(self.limits),
                 progress=0., operation='queued', attempts=0, created_at=timestamp(), started_at=None,
                 finished_at=None, history=[], staged=None, verified=None, receipt=None, error=None)
             self._write(record)
