@@ -12,7 +12,7 @@ import unittest
 import zlib
 from unittest import mock
 
-from PIL import ExifTags, Image, PngImagePlugin
+from PIL import ExifTags, Image, ImageCms, PngImagePlugin
 
 SCRIPT = Path(__file__).resolve().parents[1] / 'scripts' / 'storyboard_sheet.py'
 
@@ -161,14 +161,62 @@ class StoryboardTest(unittest.TestCase):
         png = (b'\x89PNG\r\n\x1a\n' + chunk(b'IHDR', header) +
                chunk(b'IDAT', zlib.compress(row)) + chunk(b'IEND', b''))
         path = self.root / 'frame.png'
-        path.write_bytes(tagged(png, (b'tRNS', bytes(6))))
+        keyed = tagged(png, (b'tRNS', bytes(6)))
+        path.write_bytes(keyed)
         with self.assertRaisesRegex(ValueError, '16-bit RGB.*tRNS'):
+            self.parse()
+
+        # Pillow can use the second header to decode 16-bit pixels.
+        first = numbers(2, 1) + bytes((8, 2, 0, 0, 0))
+        path.write_bytes(keyed[:8] + chunk(b'IHDR', first) + keyed[8:])
+        with self.assertRaisesRegex(ValueError, 'IHDR'):
             self.parse()
 
         path.write_bytes(png)
         self.parse()
         Image.new('RGB', (2, 1)).save(path, transparency=(0, 0, 0))
         self.parse()
+
+    def test_reader_requires_one_initial_png_header(self):
+        from test_silent_video_frame_color import chunk, tagged
+
+        path = self.root / 'frame.png'
+        png = path.read_bytes()
+        header = png[16:29]
+        for case, data in (
+            ('misplaced', png[:8] + chunk(b'tEXt', b'Comment\0note') + png[8:]),
+            ('oversized', png[:8] + chunk(b'IHDR', header + b'\0') + png[33:]),
+            ('after pixels', tagged(png, (b'IHDR', header), after_pixels=True)),
+        ):
+            with self.subTest(case=case):
+                path.write_bytes(data)
+                with self.assertRaisesRegex(ValueError, 'IHDR'):
+                    self.parse()
+
+    def test_sheet_uses_deck_icc_rendering_intent(self):
+        from test_silent_video_frame_color import icc_display_profile, numbers, srgb_lookup
+
+        self.shots = self.shots[:1]
+        self.write()
+        # Make mid-gray darker for perceptual and lighter for saturation.
+        tags = {b'wtpt': b'XYZ \0\0\0\0' + numbers(63190, 65536, 54061),
+                b'A2B0': srgb_lookup(111 if 112 <= code <= 143 else code for code in range(256)),
+                b'A2B1': srgb_lookup(range(256)),
+                b'A2B2': srgb_lookup(144 if 112 <= code <= 143 else code for code in range(256))}
+        for intent in (ImageCms.Intent.RELATIVE_COLORIMETRIC, ImageCms.Intent.SATURATION):
+            with self.subTest(intent=intent.name):
+                profile = icc_display_profile(tags, intent)
+                Image.new('RGB', (40, 20), (127,) * 3).save(self.root / 'frame.png', icc_profile=profile)
+                out = self.root / intent.name
+                self.module.export(*self.parse(), out, '2x2')
+                with Image.open(io.BytesIO(self.embedded_png(out))) as embedded:
+                    self.assertEqual(embedded.info['icc_profile'], profile)
+                    source = ImageCms.ImageCmsProfile(io.BytesIO(embedded.info['icc_profile']))
+                    converted = ImageCms.profileToProfile(embedded, source, ImageCms.createProfile('sRGB'),
+                                                          renderingIntent=ImageCms.getDefaultIntent(source))
+                    expected = converted.getpixel((0, 0))[:3]
+                with Image.open(out / 'page-001.png') as page:
+                    self.assertEqual(page.getpixel((460, 277)), expected)
 
     def test_icc_color_and_alpha_match_deck(self):
         from test_silent_video_frame_color import SRGB_COLORANTS, icc_profile

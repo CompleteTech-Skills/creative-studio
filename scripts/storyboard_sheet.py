@@ -112,24 +112,32 @@ def _icc_transform(image):
         raise ValueError('keyframe requires a valid RGB ICC profile on an RGB or palette PNG')
     try:
         source = ImageCms.ImageCmsProfile(io.BytesIO(profile))
-        return ImageCms.buildTransform(source, ImageCms.createProfile('sRGB'), 'RGBA', 'RGBA')
+        return ImageCms.buildTransform(source, ImageCms.createProfile('sRGB'), 'RGBA', 'RGBA',
+                                       renderingIntent=ImageCms.getDefaultIntent(source))
     except (ImportError, OSError, ImageCms.PyCMSError, TypeError, ValueError) as exc:
         raise ValueError('unsupported keyframe ICC profile, convert to sRGB first') from exc
 
 
 def _validate_png_chunks(data):
+    # Both transparency checks rely on the bit depth in the first header.
+    # Pillow can replace it with a later IHDR while decoding.
+    if (len(data) < 33 or data[:8] != b'\x89PNG\r\n\x1a\n' or
+            struct.unpack_from('>I4s', data, 8) != (13, b'IHDR')):
+        raise ValueError('invalid keyframe PNG: expected a 13-byte IHDR first')
     # Pillow mixes text keywords with decoder settings in image.info. Check
     # before opening the image, including text stored after the pixel data.
     reserved = {b'srgb', b'gamma', b'chromaticity', b'icc_profile', b'transparency',
                 b'exif', b'xmp', b'interlace', b'bbox'}
     color_chunks = set()
     before_palette_and_pixels = True
-    offset = 8
+    offset = 33  # PNG signature and complete IHDR chunk
     while offset + 8 <= len(data):
         size, kind = struct.unpack_from('>I4s', data, offset)
         start = offset + 8
         if kind == b'IEND':
             break
+        if kind == b'IHDR':
+            raise ValueError('invalid keyframe PNG: duplicate IHDR')
         if kind in (b'tEXt', b'zTXt', b'iTXt'):
             # All three formats start with a NUL-terminated keyword (max 79 bytes).
             keyword = data[start:start + min(size, 80)].split(b'\0', 1)[0]
