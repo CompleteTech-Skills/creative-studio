@@ -31,6 +31,12 @@ Call budgets count recorded claims, including failed and uncertain calls. Estima
 
 Bounds include 64 frames/state, 1,024 total frames, at most 2,000,000 source pixels and 64 MiB encoded bytes before decoding, a 64-million-pixel atlas ceiling plus a stricter estimated 768 MiB raster working-set bound, 256 MiB print-page buffers, 256-pixel cursor edges, 128-cell craft edges, and 1 GiB restored archive content. Estimates are conservative planning bounds, not precise peak-RAM guarantees. Native codec memory and browser decoding vary. Split larger jobs into profiles or reduce source resolution; do not bypass checks.
 
+The following checks apply to JSON files supplied to `hatch.py` and to `--profile` files supplied to helper scripts. These checks do not apply to `hatch.py rig` or `scripts/production.py`. Hatch checks profiles, companion state selections, constraints, identities, annotations, catalogs and receipts. These inputs must be regular UTF-8 files of at most 64 MiB, or the smaller bound for their format. The commands refuse linked files, nonfinite numbers (`NaN`, `Infinity`), repeated keys and more than 64 levels of JSON arrays or objects. The containing folder may be reached through a link.
+
+A `hatch.py ingest --receipt` file can start with a UTF-8 byte-order mark, which counts toward the byte limit. Save generation receipts previously written in UTF-16 as UTF-8. `decompose-analysis-ingest` uses its existing 8 MiB file reader and requires UTF-8 without a byte-order mark.
+
+Hatch can recover an earlier interrupted prepare or decomposition transaction before validating the new command's input. Commands that check existing review gates before admitting package metadata can also reconcile stale run state. These updates can be saved even if the new request fails validation.
+
 ## Migration and verified restoration
 
 Operational artifact references are relative to the run/frame tree. Original external paths and historical diagnostic path strings are preserved as attribution; they are not dependencies that must exist elsewhere. Locate restored assets through the relative frame manifest and current run directory. Keeping historical reports byte-for-byte avoids silently rewriting the evidence covered by an earlier review. Code, schema, Python, Pillow, platform and playback implementation versions are recorded. Generation receipts retain genuine call metadata when available and mark missing fields unavailable.
