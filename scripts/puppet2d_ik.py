@@ -63,8 +63,12 @@ def solve_two_link(joints, target, *, bend_sign=1, root=None):
     if reach == 0:
         elbow = (root[0] + a*direction[0], root[1] + a*direction[1])
         return _result((root, elbow, root), target, 1)
-    along = (reach*reach + a*a - b*b) / (2*reach)
-    height = math.sqrt(max(0.0, a*a - along*along)) * bend_sign
+    if reach == abs(a-b):
+        along = a if a >= b else -a
+    else:
+        along = reach/2 + ((a-b)/reach) * (a/2+b/2)
+        along = max(-a, min(a, along))
+    height = math.sqrt(max(0.0, a-along)) * math.sqrt(a+along) * bend_sign
     elbow = (root[0] + along*direction[0] - height*direction[1],
              root[1] + along*direction[1] + height*direction[0])
     tip = (root[0] + reach*direction[0], root[1] + reach*direction[1])
@@ -113,6 +117,11 @@ def solve_fabrik(joints, target, *, root=None, limits=None, tolerance=1e-5, max_
             previous_angle = angle
         return result
 
+    best = forward(points)
+    best_error = math.dist(best[-1], target)
+    if best_error <= tolerance:
+        return _result(best, target, 0)
+
     # A perfectly straight seed aimed at the target is a FABRIK fixed point.
     # Give intermediate joints a small deterministic in-plane displacement.
     dx, dy = target[0]-root[0], target[1]-root[1]
@@ -123,8 +132,10 @@ def solve_fabrik(joints, target, *, root=None, limits=None, tolerance=1e-5, max_
                   (p[0]-uy*scale*math.sin(math.pi*i/len(lengths)),
                    p[1]+ux*scale*math.sin(math.pi*i/len(lengths)))
                   for i, p in enumerate(points)]
-    best = forward(points)
-    best_error = math.dist(best[-1], target)
+    candidate = forward(points)
+    error = math.dist(candidate[-1], target)
+    if error < best_error:
+        best, best_error = candidate, error
     for iteration in range(1, max_iterations+1):
         points[-1] = target
         for i in range(len(lengths)-1, -1, -1):

@@ -1,10 +1,23 @@
 import math
+from pathlib import Path
+import subprocess
+import sys
 import unittest
 
-from scripts.puppet2d_ik import solve_two_link, solve_fabrik
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
+from puppet2d_ik import solve_two_link, solve_fabrik
 
 
 class PlanarIKTests(unittest.TestCase):
+    def test_discovery_without_repository_root_on_path(self):
+        root = Path(__file__).resolve().parents[1]
+        code = ("import sys, unittest; "
+                "sys.path[:] = [sys.argv[1], sys.argv[2]] + sys.path; "
+                "suite = unittest.defaultTestLoader.discover(sys.argv[2], pattern='test_puppet2d_ik.py'); "
+                "assert not unittest.defaultTestLoader.errors, unittest.defaultTestLoader.errors")
+        subprocess.run([sys.executable, '-I', '-c', code, str(root / 'scripts'),
+                        str(root / 'tests')], cwd=root / 'tests', check=True)
+
     def assert_pose(self, result, lengths, target, tolerance=1e-4):
         points = result.joints
         for a, b, length in zip(points, points[1:], lengths):
@@ -26,6 +39,30 @@ class PlanarIKTests(unittest.TestCase):
         self.assertAlmostEqual(result.residual, 1)
         result = solve_two_link([(0, 0), (2, 0), (4, 0)], (10, 0))
         self.assertAlmostEqual(result.residual, 6)
+
+    def test_two_link_nearly_equal_folded_lengths(self):
+        for chain in ([(0, 0), (100, 0), (200.0000000000001, 0)],
+                      [(0, 0), (100.0000000000001, 0), (200.0000000000001, 0)]):
+            lengths = [math.dist(a, b) for a, b in zip(chain, chain[1:])]
+            for target in ((0, 0), (2e-13, 0)):
+                with self.subTest(chain=chain, target=target):
+                    result = solve_two_link(chain, target)
+                    for a, b, length in zip(result.joints, result.joints[1:], lengths):
+                        self.assertAlmostEqual(math.dist(a, b), length, places=10)
+
+    def test_fabrik_keeps_full_extension_pin(self):
+        chain = [(0, 0), (100, 0), (200, 0)]
+        result = solve_fabrik(chain, (200, 0))
+        self.assertEqual(result.joints, tuple(chain))
+        self.assertEqual(result.residual, 0)
+        self.assertEqual(result.iterations, 0)
+
+    def test_fabrik_projects_limits_before_accepting_seed(self):
+        chain = [(0, 0), (1, 0), (2, 0)]
+        result = solve_fabrik(chain, (2, 0), limits=[(math.pi / 2, math.pi / 2)], max_iterations=1)
+        a, b, c = result.joints
+        turn = math.atan2(c[1]-b[1], c[0]-b[0]) - math.atan2(b[1]-a[1], b[0]-a[0])
+        self.assertAlmostEqual(turn, math.pi / 2)
 
     def test_fabrik_collinear_and_root(self):
         chain = [(0, 0), (1, 0), (2, 0), (3, 0), (4, 0)]
