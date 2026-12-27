@@ -243,6 +243,16 @@ class WardrobeContractTests(unittest.TestCase):
             with self.subTest(path=path):
                 self.rejects(edit(value, field, path), 'RIG_PATH')
 
+    def test_loadout_path_rejects_padded_device_names_in_any_component(self):
+        def check(path):
+            return check_loadout_items(LOADOUT, {'helmet': ITEM}, loadout_path=path)
+
+        for path in ('outfits/CoNOut$  .daily.json', 'outfits/COM0 .dir/daily.json',
+                     'lPt³  .dir.extra/daily.json'):
+            with self.subTest(path=path):
+                self.rejects(path, 'RIG_PATH', check)
+        self.assertIs(check('outfits/COM10 .dir/daily.json'), LOADOUT)
+
     def test_a_declared_file_cannot_also_be_a_directory(self):
         for path in ('items/helmet.glb/notes.json', 'ITEMS/Helmet.GLB/data/notes.json'):
             with self.subTest(path=path):
@@ -408,10 +418,10 @@ class WardrobeContractTests(unittest.TestCase):
             with self.subTest(field=field):
                 self.rejects(edit(value, field, 10 ** 5000), 'WARDROBE_SCHEMA')
 
-    def test_skill_links_wardrobe_and_lookdev_guides_once(self):
+    def test_skill_links_rigging_wardrobe_and_lookdev_guides_once(self):
         skill = (ROOT / 'SKILL.md').read_text(encoding='utf-8')
         reference_map = skill.split('## Reference map\n', 1)[1].split('\n## ', 1)[0]
-        for guide in ('wardrobe-contracts.md', 'lookdev-cube-lut.md'):
+        for guide in ('3d-rigging.md', 'rig-2d-bridge.md', 'wardrobe-contracts.md', 'lookdev-cube-lut.md'):
             self.assertEqual(reference_map.count(f'](references/{guide})'), 1, guide)
 
     def test_guide_requires_self_contained_meshes(self):

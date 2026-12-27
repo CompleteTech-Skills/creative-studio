@@ -72,8 +72,7 @@ When authorized to delegate, one worker may own one existing generation claim or
 - [Ten uses](references/additional-uses.md): inputs, semantics, constraints, commands and external requirements.
 - [Profiles and exports](references/profiles-and-exports.md), [QA rubric](references/qa-rubric.md), [Codex contract](references/codex-pet-contract.md), [default animation table](references/animation-rows.md).
 - [Traceability](references/traceability.md): L01–L10 / I01–I10 / U01–U10 and validation evidence.
-- [3D rigging](references/3d-rigging.md): contracts, commands, API, limits and troubleshooting. See [Import native 3D frames into 2D runs](references/rig-2d-bridge.md).
-- [Wardrobe contracts](references/wardrobe-contracts.md) describe wearable items and rig loadouts.
+- [3D rigging](references/3d-rigging.md), [wardrobe items and loadouts](references/wardrobe-contracts.md) and [importing 3D frames into 2D runs](references/rig-2d-bridge.md).
 - [LookDev 3D LUTs](references/lookdev-cube-lut.md) covers `.cube` files, color encodings and generated looks.
 - [Continuity replay timelines](references/continuity-temporal.md): timeline prerequisite and unmeasured storage limits.
 - [Production contracts](references/production-contracts.md), [operations](references/production-operations.md), [rendering and editor handoff](references/production-rendering.md), [pilot recipe and migration](references/production-pilot.md).
@@ -94,6 +93,7 @@ Read [3D foundations](references/3d-foundations.md) before authoring separately 
 - **Cloth patterns:** `python scripts/cloth_pattern.py validate --file FILE`; see [cloth pattern contracts](references/cloth-pattern-contracts.md).
 - Use [studio gaffer rigs](references/lookdev-gaffer.md) to size and power lights from a subject's world bounding box.
 - See [Render3D image verification](references/render3d-verification.md) for independent PNG and EXR checks and their evidence limits.
+- [Archive and restore Render3D deliveries](references/render3d-archives.md).
 
 Preserve Y-up/meters/XYZW conventions and all existing 2D semantics; use explicit 2D/3D adapters. Structural validation never proves payload availability, execution or approval. Final cinematic media require independently verified zero audio streams.
 

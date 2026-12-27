@@ -27,6 +27,15 @@ def chain_skeleton(count=3):
 
 
 class RigMathTests(unittest.TestCase):
+    def test_decompose_extreme_column_lengths(self):
+        frame = compose(rotation=axis_angle([0, 0, 1], math.pi/4), scale=[1e180, 1, 2])
+        with np.errstate(over='raise'):
+            np.testing.assert_allclose(decompose(frame)['scale'], [1e180, 1, 2])
+            frame[:2, 0] = np.finfo(float).max
+            with self.assertRaises(RigError) as caught:
+                decompose(frame)
+        self.assertEqual(caught.exception.report['code'], 'RIG_NONFINITE')
+
     def test_quaternion_angle_preserves_small_rotations_and_hemisphere(self):
         base = [0.0, 0.0, math.sin(0.35), math.cos(0.35)]
         angle = 1e-8
