@@ -80,6 +80,9 @@ def subdivide(cage, *, levels=1, creases=None, limits=None):
             'MODEL3D_PARAMETER', 'levels must be a nonnegative integer.')
     bounds = _limits(limits)
     positions, faces = cage.source_positions, cage.faces
+    require(isinstance(positions, np.ndarray) and positions.ndim == 2
+            and positions.shape[1] == 3 and positions.dtype.kind in 'iuf',
+            'MODEL3D_TOPOLOGY', 'Expected a real numeric Nx3 array of control positions.')
     require(isinstance(faces, (tuple, list)) and faces,
             'MODEL3D_TOPOLOGY', 'Expected nonempty control faces.')
     corners = 0
@@ -114,6 +117,11 @@ def subdivide(cage, *, levels=1, creases=None, limits=None):
     for _ in range(levels):
         v, e, f, c = v+e+f, 2*e+c, c, 4*c
         _admit(v, e, f, c, cage.normal_mode, bounds)
+    # Match editable_mesh's coordinate range and precision before any mask arithmetic.
+    with np.errstate(over='ignore', under='ignore'):
+        positions = np.asarray(positions, dtype=np.float64)
+    require(np.isfinite(positions).all() and (np.abs(positions) <= 1e100).all(),
+            'MODEL3D_TOPOLOGY', 'Control positions must be finite and within ±1e100.')
     if not levels:
         return cage
     for level in range(levels):

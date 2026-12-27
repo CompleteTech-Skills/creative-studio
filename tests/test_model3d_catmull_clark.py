@@ -14,6 +14,29 @@ from subd_catmull_clark import subdivide
 
 
 class CatmullClarkTests(unittest.TestCase):
+    def test_integer_positions_match_float64_refinement(self):
+        cage = editable_mesh([[32, 0, 0], [32, 8, 0], [32, 8, 8], [32, 0, 8]],
+                             [(0, 1, 2, 3)])
+        integer = replace(cage, source_positions=cage.source_positions.astype(np.int8))
+        self.assertIs(subdivide(integer, levels=0), integer)
+        np.testing.assert_array_equal(subdivide(integer).source_positions,
+                                      subdivide(cage).source_positions)
+
+    def test_invalid_source_positions_raise_topology_error(self):
+        cage = primitive('plane')
+        points = cage.source_positions
+        invalid = (None, np.array(0), points.ravel(), points[:, :2],
+                   np.column_stack((points, np.ones(len(points)))), points[:, :, None],
+                   points.astype(bool), points.astype(complex), points.astype(object),
+                   np.full_like(points, np.nan), np.full_like(points, np.inf),
+                   np.full_like(points, -1e101))
+        for positions in invalid:
+            for levels in (0, 1):
+                with self.subTest(positions=positions, levels=levels):
+                    with self.assertRaises(RigError) as error:
+                        subdivide(replace(cage, source_positions=positions), levels=levels)
+                    self.assertEqual(error.exception.report['code'], 'MODEL3D_TOPOLOGY')
+
     def test_invalid_control_loops_raise_topology_error(self):
         plane = primitive('plane')
         invalid = (None, (), (0, 1), (0, 1, 2, 3, 1), (0, 1, 2, -1),
