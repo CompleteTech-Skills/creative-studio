@@ -76,6 +76,7 @@ When authorized to delegate, one worker may own one existing generation claim or
 - [LookDev 3D LUTs](references/lookdev-cube-lut.md) covers `.cube` files, color encodings and generated looks.
 - [Continuity replay timelines](references/continuity-temporal.md): timeline prerequisite and unmeasured storage limits.
 - [Production contracts](references/production-contracts.md), [operations](references/production-operations.md), [rendering and editor handoff](references/production-rendering.md), [pilot recipe and migration](references/production-pilot.md).
+- [Timing charts](references/storyboard-dopesheet.md).
 - [Silent video export](references/silent-video.md) covers PNG color checks and movie verification.
 - [Production traceability](references/production-traceability.md): P01–P15; [current validation](references/production-validation.md) and [demonstration index](examples/production-pilot/README.md).
 

@@ -9,9 +9,11 @@ modules are needed.
 python scripts/storyboard_dopesheet.py project.json --format production-project --svg timing.svg --html timing.html
 ```
 
+Use two distinct, new output paths. Existing files and links are refused.
+
 Choose `production-project`, `production-scene`, `production-clip`, `rig-clip`,
 `animation3d-clip`, or `animation3d-sequence` to identify the input contract.
-A production project loads its scene and clip references relative to the project
+A [production project](production-contracts.md) loads its scene and clip references relative to the project
 file, verifies supplied SHA-256 hashes, and rejects paths outside that directory.
 A standalone scene shows placement spans but cannot show clip-local details
 without the referenced clips; use a project for those. The Python functions
@@ -24,7 +26,8 @@ instance keys, ownership changes and clip-local keys, events and contact
 intervals are offset from their respective shot and placement origins. Looped
 production clips repeat their supplied local marks and intervals within each
 placement. Shot boundaries are cuts. Animation3D sequence placement and shot
-positions are already sequence-relative; standalone clips keep clip-local
+positions are already sequence-relative. Placements without an actor use a
+separate lane for each layer. Standalone clips keep clip-local
 frames including subframe ticks. Sequence references are shown as spans: their
 external clip and scene records are not sampled or expanded. Rig clips use
 seconds multiplied by their frame rate exactly, using decimal input values;

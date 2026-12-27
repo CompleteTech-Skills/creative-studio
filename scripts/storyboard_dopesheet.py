@@ -7,6 +7,7 @@ import argparse
 import hashlib
 import html
 import json
+import re
 from dataclasses import dataclass, field
 from fractions import Fraction
 from pathlib import Path
@@ -83,7 +84,7 @@ def add(lane, kind, start, end=None, label=''):
 def keys(node):
     """Walk production component/root track maps without interpreting values."""
     if isinstance(node, dict):
-        if 'keys' in node:
+        if isinstance(node.get('keys'), list):
             for key in node['keys']:
                 yield key['frame']
         else:
@@ -184,11 +185,17 @@ def from_animation3d_sequence(sequence):
                 continue
             start = placement['start_frame']
             ref = placement['clip']
-            add(chart.lane(placement['actor_id']), 'clip', start, start + placement['duration_frames'],
+            lane = placement.get('actor_id') or f"Layer: {placement['layer_id']}"
+            add(chart.lane(lane), 'clip', start, start + placement['duration_frames'],
                 ref.get('id', placement.get('id', 'clip')) if isinstance(ref, dict) else ref)
     for event in sequence.get('markers', []):
         add(chart.lane('Events'), event['type'], event['frame'], label=event.get('name', event['type']))
     return chart
+
+
+def xml_text(value):
+    """Replace code points outside the XML 1.0 Char production."""
+    return re.sub(r'[^\t\n\r\x20-\ud7ff\ue000-\ufffd\U00010000-\U0010ffff]', '\ufffd', value)
 
 
 def to_svg(chart):
@@ -210,10 +217,10 @@ def to_svg(chart):
     for index, lane in enumerate(chart.lanes):
         y = 48 + index * ROW
         group = ET.SubElement(root, 'g', {'class': 'lane', 'data-lane': str(index)})
-        ET.SubElement(group, 'text', {'class': 'lane-label', 'x': '5', 'y': str(y + 5)}).text = lane.label
+        ET.SubElement(group, 'text', {'class': 'lane-label', 'x': '5', 'y': str(y + 5)}).text = xml_text(lane.label)
         ET.SubElement(group, 'line', {'x1': str(LEFT), 'x2': str(LEFT + PLOT_WIDTH), 'y1': str(y), 'y2': str(y), 'stroke': '#ddd'})
         for mark in lane.marks:
-            attrs = {'data-kind': mark.kind, 'data-frame': show(mark.start)}
+            attrs = {'data-kind': xml_text(mark.kind), 'data-frame': show(mark.start)}
             if mark.end is not None:
                 attrs['data-end'] = show(mark.end)
             px = x(mark.start)
@@ -226,12 +233,15 @@ def to_svg(chart):
             else:
                 attrs.update({'class': 'key' if mark.kind == 'key' else 'event', 'points': f'{fmt(px)},{y-6} {fmt(px+6)},{y} {fmt(px)},{y+6} {fmt(px-6)},{y}'})
                 element = ET.SubElement(group, 'polygon', attrs)
-            ET.SubElement(element, 'title').text = f'{mark.kind}: {mark.label} ({show(mark.start)}' + (f'–{show(mark.end)}' if mark.end is not None else '') + ')'
+            interval = show(mark.start)
+            if mark.end is not None:
+                interval += f'–{show(mark.end)}'
+            ET.SubElement(element, 'title').text = xml_text(f'{mark.kind}: {mark.label} ({interval})')
     return ET.tostring(root, encoding='unicode')
 
 
 def to_html(chart):
-    options = ''.join(f'<label><input type="checkbox" checked data-lane="{i}"> {html.escape(lane.label)}</label> ' for i, lane in enumerate(chart.lanes))
+    options = ''.join(f'<label><input type="checkbox" checked data-lane="{i}"> {html.escape(xml_text(lane.label))}</label> ' for i, lane in enumerate(chart.lanes))
     return ('<!doctype html><html lang="en"><meta charset="utf-8"><title>Timing chart</title>'
             '<style>body{font:14px sans-serif;margin:1em}label{display:inline-block;margin:.3em} .chart{overflow:auto}</style>'
             '<h1>Timing chart</h1><p>Hover over a mark for its details. Toggle lanes below.</p>'
@@ -272,8 +282,21 @@ def main():
         chart = from_production([scene], [data])
     else:
         chart = {'rig-clip': from_rig_clip, 'animation3d-clip': from_animation3d_clip, 'animation3d-sequence': from_animation3d_sequence}[args.format](data)
-    args.svg.write_text(to_svg(chart), encoding='utf-8')
-    args.html.write_text(to_html(chart), encoding='utf-8')
+    svg, page = to_svg(chart), to_html(chart)
+    # Reserve both names exclusively before writing either chart.
+    try:
+        with args.svg.open('x', encoding='utf-8') as svg_file:
+            try:
+                html_file = args.html.open('x', encoding='utf-8')
+            except OSError:
+                svg_file.close()
+                args.svg.unlink()
+                raise
+            with html_file:
+                svg_file.write(svg)
+                html_file.write(page)
+    except OSError as error:
+        parser.error(str(error))
 
 
 if __name__ == '__main__':
