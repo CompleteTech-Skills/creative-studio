@@ -9,7 +9,7 @@ import sys
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 
 import numpy as np
-from rig_animation import validate_animation
+from rig_animation import evaluate_track, validate_animation
 from rig_errors import RigError
 from rig_facial import VISEMES, create_morph_target
 from rig_lipsync import generate_lipsync
@@ -97,6 +97,16 @@ class LipSyncTests(unittest.TestCase):
         with self.assertRaises(RigError):
             generate_lipsync(self.rig, self.path)
 
+    def test_declared_data_with_partial_stereo_frame_rejected(self):
+        self.wav([0, 0, 0, 0], channels=2)
+        wav = bytearray(self.path.read_bytes())
+        wav[4:8] = struct.pack('<I', len(wav) - 8 - 2)
+        wav[40:44] = struct.pack('<I', 6)
+        self.path.write_bytes(wav[:-2])
+        with self.assertRaises(RigError) as error:
+            generate_lipsync(self.rig, self.path)
+        self.assertEqual(error.exception.report['code'], 'RIG_LIPSYNC_AUDIO')
+
     def test_authored_qualified_binding_and_partial_catalog(self):
         mesh = self.rig.geometry.meshes[0]
         self.rig.manifest['facial']['expressions']['viseme-aa'] = dict(
@@ -140,6 +150,24 @@ class LipSyncTests(unittest.TestCase):
         self.assertEqual(error.exception.report['code'], 'RIG_EXPRESSION_CONFLICT')
         self.wav(np.zeros(1000))
         generate_lipsync(self.rig, self.path)
+
+    def test_incompatible_controls_cannot_overlap_between_keys(self):
+        self.wav([16384, -16384] + [0] * 98, rate=100)
+        track, names = self.tracks(generate_lipsync(self.rig, self.path, fps=1))
+        self.assertEqual(track['values'][0][names['viseme_sil']], 0.)
+        self.assertEqual(track['values'][1][names['jawOpen']], 0.)
+        midpoint = evaluate_track(track, .5)
+        self.assertGreater(midpoint[names['viseme_sil']], 0.)
+        self.assertGreater(midpoint[names['jawOpen']], 0.)
+        for semantic, morph, other in (('viseme-sil', 'viseme_sil', 'jaw-open'),
+                                       ('jaw-open', 'jawOpen', 'viseme-sil')):
+            with self.subTest(semantic=semantic):
+                self.rig.manifest['facial']['expressions'][semantic] = dict(
+                    schema_version=1, morphs={morph: 1.}, bones={}, incompatible=[other])
+                with self.assertRaises(RigError) as error:
+                    generate_lipsync(self.rig, self.path, fps=1)
+                self.assertEqual(error.exception.report['code'], 'RIG_EXPRESSION_CONFLICT')
+                del self.rig.manifest['facial']['expressions'][semantic]
 
     def test_oversized_container_rejected(self):
         self.wav(np.zeros(8000))

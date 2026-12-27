@@ -41,7 +41,7 @@ def _decode_pcm(source, duration_limit):
             and 0 < rate <= 192000 and 0 < count <= duration_limit * rate
             and count * channels * width <= _MAX_BYTES,
             'RIG_LIPSYNC_AUDIO', 'WAV must be bounded nonempty mono or stereo PCM.')
-    raw = source.readframes(count)
+    raw = source.readframes(count + 1)
     require(len(raw) == count * channels * width, 'RIG_LIPSYNC_AUDIO', 'WAV PCM data is truncated.')
     if width == 1:
         samples = (np.frombuffer(raw, dtype=np.uint8).astype(np.float64) - 128) / 128
@@ -121,6 +121,7 @@ def generate_lipsync(rig, audio, *, fps=24, identifier='audio-lipsync'):
             'RIG_LIMIT_KEYFRAMES', 'Lip sync exceeds the clip key budget.')
     state = np.zeros(4)
     poses = []
+    previous_active = set()
     previous = 0.
     half = max(1, round(rate * .015))
     for time in times:
@@ -136,13 +137,17 @@ def generate_lipsync(rig, audio, *, fps=24, identifier='audio-lipsync'):
                    'jaw-open': min(1., float(state[0] + state[1]))}
         active = {name for name, targets in bindings.items()
                   if amounts.get(name, 0.) > 0 and any(weight > 0 for _, _, weight in targets)}
-        for name in active:
-            require(not set(incompatible[name]) & active, 'RIG_EXPRESSION_CONFLICT',
+        # LINEAR interpolation makes every control active at either endpoint
+        # positive inside the segment, even if it is zero at the other end.
+        segment_active = previous_active | active
+        for name in segment_active:
+            require(not set(incompatible[name]) & segment_active, 'RIG_EXPRESSION_CONFLICT',
                     'Incompatible facial expressions were combined.', asset=name)
         pose = neutral_pose(rig.skeleton)
         for semantic, targets in bindings.items():
             for mesh, name, weight in targets:
                 pose['morphs'].setdefault(mesh, {})[name] = amounts.get(semantic, 0.) * weight
         poses.append(pose)
+        previous_active = active
         previous = time
     return clip_from_poses(rig, identifier, times, poses, fps=fps)
