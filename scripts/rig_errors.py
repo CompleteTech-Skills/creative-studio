@@ -5,6 +5,7 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation
+import errno
 import hashlib
 import json
 import math
@@ -295,12 +296,67 @@ def normalize_root(root: str | Path) -> Path:
     return path
 
 
+def payload_io_error(exc: Exception, name: str, *, folder: bool = False) -> RigError:
+    """Describe a failed system call by the payload's own name and the reason.
+
+    The text and the file names of a system error can hold the local folder. So
+    the cause is a new error of the same number. Callers clear ``__context__``
+    during propagation to discard any active exception from their caller.
+    ``folder`` says that the folder that holds the payload was refused.
+    """
+    number = getattr(exc, 'errno', None)
+    if type(number) is int:
+        cause = OSError(number, os.strerror(number))
+    elif isinstance(exc, RuntimeError):  # Path.resolve() before Python 3.13.
+        cause = OSError(errno.ELOOP, 'A symbolic link leads back to itself')
+    elif isinstance(exc, OSError):
+        cause = OSError(type(exc).__name__)
+    else:  # A null byte or a character that the file system cannot store.
+        cause = OSError(errno.EINVAL, 'Not a valid path on this system')
+    subject = 'open the folder of the payload' if folder else 'read the payload'
+    error = RigError('RIG_PAYLOAD_IO', f'Cannot safely {subject}: {name}: {cause.strerror or cause}', asset=name,
+                     correction='Use the real path of the folder, without symbolic links, and check that you may open it.'
+                     if folder else 'Resolve the reason given, such as a missing permission or a program that holds the file, then retry.')
+    error.__cause__ = cause
+    return error
+
+
 def safe_path(root: str | Path, name: str, *, exists: bool = False, profile: str = 'default') -> Path:
-    cap,anchored,suffix = _directory_anchor(root)
-    root = anchored if cap is not None else Path(root).resolve()
+    """Admit a portable name below root; refusals never show the local folder."""
+    folder = True
+    try:
+        cap,anchored,suffix = _directory_anchor(root)
+        root = anchored if cap is not None else Path(root).resolve()
+        folder = False
+        return _admitted_path(cap, root, suffix, name, exists, profile)
+    except RigError as refused:
+        refused.__context__ = None
+        raise
+    except (OSError, RuntimeError, ValueError) as exc:
+        if not folder and isinstance(exc, OSError) and exc.errno in (errno.EACCES, errno.EPERM):
+            # A successful root resolve does not imply permission to search it.
+            try:
+                folder = stat.S_ISDIR(root.stat().st_mode) and not os.access(root, os.X_OK)
+            except OSError as root_error:
+                folder = root_error.errno in (errno.EACCES, errno.EPERM)
+            except ValueError:
+                pass
+        refused = payload_io_error(exc, name, folder=folder)
+    try:
+        raise refused
+    finally:
+        refused.__context__ = None
+
+
+def _admitted_path(cap, root, suffix, name, exists, profile):
     target = root / portable_name(name, profile=profile)
     if cap is None:
-        require(target.resolve().is_relative_to(root), 'RIG_PATH', 'Path escapes the asset directory.', asset=name)
+        try:
+            resolved = target.resolve()
+        except RuntimeError:  # A link to itself; from Python 3.13 the walk below refuses it.
+            resolved = None
+        require(resolved is not None, 'RIG_SYMLINK', 'Symbolic links are not portable rig assets.', asset=name)
+        require(resolved.is_relative_to(root), 'RIG_PATH', 'Path escapes the asset directory.', asset=name)
     else:
         # Root descendants must also be ordinary directories, not a symlink
         # smuggled in before the separately validated payload-relative name.
@@ -310,9 +366,19 @@ def safe_path(root: str | Path, name: str, *, exists: bool = False, profile: str
             for part in suffix:
                 opened.append(os.open(part,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW,dir_fd=opened[-1]))
         except OSError as exc:
-            raise RigError('RIG_DIRECTORY_PATH','Capability root descendant is missing or unsafe.',asset=name) from exc
+            refused = RigError('RIG_DIRECTORY_PATH','Capability root descendant is missing or unsafe.',asset=name)
+            number = exc.errno
+            refused.__cause__ = (OSError(number, os.strerror(number)) if type(number) is int
+                                 else OSError(type(exc).__name__))
+        else:
+            refused = None
         finally:
             for fd in reversed(opened):os.close(fd)
+        if refused is not None:
+            try:
+                raise refused
+            finally:
+                refused.__context__ = None
     cursor = root
     for part in PurePosixPath(name).parts:
         cursor = cursor / part
@@ -331,6 +397,8 @@ def open_payload(root: str | Path, name: str, *, root_identity=None, profile: st
     Reads remain the caller's responsibility and must be bounded. Descriptor and
     path identity are rechecked after the caller finishes. POSIX retains each
     directory descriptor; Windows checks the opened handle's canonical path.
+    A system error, also one that the caller's block raises, becomes a RigError
+    with the relative name and the reason, never with the local folder.
     """
     capability,anchored,root_parts = _directory_anchor(root)
     root = anchored if capability is not None else Path(root).absolute()
@@ -340,6 +408,7 @@ def open_payload(root: str | Path, name: str, *, root_identity=None, profile: st
                 'RIG_PAYLOAD_CHANGED','Selected source directory changed.',asset=name)
     flags = os.O_RDONLY | getattr(os, 'O_BINARY', 0) | getattr(os, 'O_NONBLOCK', 0)
     descriptors = []
+    root_open = False
     try:
         check_root(root.stat())
         if os.open in os.supports_dir_fd and hasattr(os, 'O_NOFOLLOW'):
@@ -358,11 +427,13 @@ def open_payload(root: str | Path, name: str, *, root_identity=None, profile: st
             for part in directory_parts:
                 descriptors.append(os.open(part, directory_flags, dir_fd=descriptors[-1]))
             check_root(os.fstat(descriptors[-1]))
+            root_open = True
             parts = PurePosixPath(name).parts
             for part in parts[:-1]:
                 descriptors.append(os.open(part, directory_flags, dir_fd=descriptors[-1]))
             descriptor = os.open(parts[-1], flags | os.O_NOFOLLOW, dir_fd=descriptors[-1])
         else:
+            root_open = True
             descriptor = os.open(target, flags)
         with os.fdopen(descriptor, 'rb', buffering=buffering) as stream:
             before = os.fstat(stream.fileno())
@@ -399,11 +470,17 @@ def open_payload(root: str | Path, name: str, *, root_identity=None, profile: st
                 return fields if os.name == 'nt' else fields + (info.st_ctime_ns,)
             require(fingerprint(before) == fingerprint(after) == fingerprint(current),
                     'RIG_PAYLOAD_CHANGED', 'Payload changed during reading.', asset=name)
+        return
     except OSError as exc:
-        raise RigError('RIG_PAYLOAD_IO', 'Cannot safely read the payload: ' + str(exc), asset=name) from exc
+        refused = payload_io_error(exc, name, folder=not root_open)
     finally:
         for descriptor in reversed(descriptors):
             os.close(descriptor)
+    try:
+        raise refused
+    finally:
+        refused.__context__ = None
+
 
 @contextmanager
 def owned_directory_fd(root_fd: int):
@@ -486,8 +563,13 @@ def open_payload_at(root_fd: int, name: str, *, profile: str = 'default'):
                             'RIG_PAYLOAD_CHANGED', 'Payload changed during reading.', asset=name)
             finally:
                 os.close(fd)
+        return
     except OSError as exc:
-        raise RigError('RIG_PAYLOAD_IO', 'Cannot safely read the payload: ' + str(exc), asset=name) from exc
+        refused = payload_io_error(exc, name)
+    try:
+        raise refused
+    finally:
+        refused.__context__ = None
 
 
 def slug(text: str) -> str:

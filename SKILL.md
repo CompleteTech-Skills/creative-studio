@@ -58,8 +58,10 @@ When authorized to delegate, one worker may own one existing generation claim or
 - [Style catalog](references/style-catalog.md): complete IDs, aliases, modifiers, compatibility and extension schema.
 - [Sources and identity](references/sources-and-identity.md): schemas and complete import recipe.
 - [Extraction and review](references/extraction-and-review.md): annotations, filters, calibration and evidence UI.
+- [2D particle strips](references/vfx2d-particles.md) for seeded effects such as landing dust, impact sparks and smoke.
 - [Character decomposition](references/character-decomposition.md): image-to-layers workflow, masks, correction, reconstruction and reuse.
 - [Portability and operations](references/portability-and-operations.md): limits, stale work, schema migration, archives and restore.
+- See the [local artifact cache](references/studio-artifact-cache.md) for storing and restoring finished build outputs from Python.
 - [Playback and extensions](references/playback-and-extensions.md): state-machine and exporter/consumer contracts.
 - [Character states](references/character-states.md): catalog, packs, anatomy rules, compilation and migration.
 - [Character state validation](references/character-state-validation.md): acceptance mapping, tested workflows and capability boundaries.
@@ -81,6 +83,7 @@ Read [3D foundations](references/3d-foundations.md) before authoring separately 
 - **Scenes:** `python scripts/scene3d_contracts.py PROJECT_ROOT` and `python scripts/scene3d_edit.py`; see [Scene3D contracts](references/scene3d-contracts.md) and [service](references/scene3d-service.md).
 - **Models:** `python scripts/model3d.py validate --file MANIFEST --root PROJECT_ROOT` and `python scripts/model3d.py mesh ...`; see [Model3D contracts](references/model3d-contracts.md), [mesh foundation](references/model3d/mesh-foundation.md), and [collider vertex limit prerequisite and status](references/model3d/collider-vertex-limit-status.md).
 - **Cinematics:** `python scripts/cinematics3d_contracts.py --validate FILE`; see [cinematic contracts](references/cinematics3d-contracts.md).
+- Use [studio gaffer rigs](references/lookdev-gaffer.md) to size and power lights from a subject's world bounding box.
 - See [Render3D image verification](references/render3d-verification.md) for independent PNG and EXR checks and their evidence limits.
 
 Preserve Y-up/meters/XYZW conventions and all existing 2D semantics; use explicit 2D/3D adapters. Structural validation never proves payload availability, execution or approval. Final cinematic media require independently verified zero audio streams.
