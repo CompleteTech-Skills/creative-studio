@@ -5,7 +5,7 @@ import hashlib
 import io
 import os
 import stat
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 import sys
 import tempfile
 import traceback
@@ -557,6 +557,70 @@ class TextureTests(unittest.TestCase):
             t.publish_texture(data,Path(Path.cwd().anchor),role='base-color',encoding='srgb',attribution='fixture',license_id='CC0')
         self.assertEqual(caught.exception.report['code'],'TEXTURE_EXISTS')
 
+    def test_windows_root_paths_are_checked_before_reporting_exists(self):
+        class FakeWindowsPath(PureWindowsPath):
+            def absolute(self):
+                return self
+
+        data = png(np.zeros((2, 2, 3), np.uint8))
+        with tempfile.TemporaryDirectory() as temporary:
+            dir_stat = os.stat(temporary)
+            symlink_stat = mock.Mock(st_mode=stat.S_IFLNK | 0o777)
+
+            cases = (
+                ('Z:\\', 'missing', 'TEXTURE_PATH', 'Destination parents must be existing real directories.'),
+                ('\\\\missing\\share\\', 'missing', 'TEXTURE_PATH', 'Destination parents must be existing real directories.'),
+                ('\\\\nullhost\0x\\share\\', 'forbid', 'TEXTURE_PATH', 'Destination parents must be existing real directories.'),
+                ('\\\\blocked\\share\\', 'denied', 'TEXTURE_PATH', f"Destination can't be checked: {os.strerror(errno.EACCES)}."),
+                ('Y:\\', 'symlink', 'TEXTURE_PATH', 'Destination parents must be existing real directories.'),
+                ('C:\\', 'dir', 'TEXTURE_EXISTS', 'Destination already exists.'),
+            )
+            for raw_path, behavior, code, message in cases:
+                for handling_caller_error in (False, True):
+                    lstat_calls = []
+
+                    def fake_lstat(path, **options):
+                        lstat_calls.append(path)
+                        if behavior == 'forbid':
+                            raise AssertionError(f'lstat should not run for {path!r}')
+                        if behavior == 'missing':
+                            raise FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT), str(path))
+                        if behavior == 'denied':
+                            raise PermissionError(errno.EACCES, os.strerror(errno.EACCES), str(path))
+                        if behavior == 'symlink':
+                            return symlink_stat
+                        return dir_stat
+
+                    with self.subTest(path=ascii(raw_path), handling_caller_error=handling_caller_error), \
+                         mock.patch.object(t, 'Path', FakeWindowsPath), \
+                         mock.patch.object(t.os, 'name', 'nt'), \
+                         mock.patch.object(t.sys, 'platform', 'win32'), \
+                         mock.patch.object(t.os, 'lstat', fake_lstat), \
+                         mock.patch.object(t.os, 'open', side_effect=AssertionError('opened')), \
+                         mock.patch.object(t.os, 'mkdir', side_effect=AssertionError('staged')):
+                        if handling_caller_error:
+                            try:
+                                raise FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT), raw_path)
+                            except FileNotFoundError:
+                                with self.assertRaises(RigError) as caught:
+                                    t.publish_texture(data, raw_path, role='base-color', encoding='srgb',
+                                                      attribution='fixture', license_id='CC0')
+                        else:
+                            with self.assertRaises(RigError) as caught:
+                                t.publish_texture(data, raw_path, role='base-color', encoding='srgb',
+                                                  attribution='fixture', license_id='CC0')
+                            self.assertIsNone(caught.exception.__context__)
+                        error = caught.exception
+                        self.assertEqual((error.report['code'], str(error)), (code, message))
+                        self.assertIsNone(error.__cause__)
+                        formatted = ''.join(traceback.format_exception(error)) + repr(error.report)
+                        for leak in ('missing', 'nullhost', 'blocked', 'share', 'Z:', 'Y:', 'C:'):
+                            self.assertNotIn(leak, formatted)
+                        if behavior == 'forbid':
+                            self.assertEqual(lstat_calls, [])
+                        else:
+                            self.assertEqual(lstat_calls, [FakeWindowsPath(raw_path)])
+
     def test_leaf_lookup_precedes_parent_read_open(self):
         with tempfile.TemporaryDirectory() as temporary:
             root=Path(temporary).resolve();parent=root/'parent';parent.mkdir();(parent/'out').mkdir()
@@ -671,6 +735,101 @@ class TextureTests(unittest.TestCase):
             self.assertEqual(caller_error.report, original_report)
             self.assertEqual(list(root.iterdir()), [destination])
             self.assertEqual((destination / 'source.bin').read_bytes(), data)
+
+    @unittest.skipUnless(sys.platform.startswith('linux') or sys.platform == 'darwin', 'Native publication required.')
+    def test_non_rig_error_and_cleanup_failure_preserve_primary_exception(self):
+        data = png(np.zeros((2, 2, 3), np.uint8))
+        staging_cases = (
+            ('oserror-rmdir', lambda: OSError(errno.ENOSPC, os.strerror(errno.ENOSPC)), 'rmdir'),
+            ('oserror-unlink', lambda: OSError(errno.EIO, os.strerror(errno.EIO)), 'unlink'),
+            ('oserror-close', lambda: OSError(errno.ENOSPC, os.strerror(errno.ENOSPC)), 'close'),
+            ('keyboard-interrupt', lambda: KeyboardInterrupt('stop'), 'rmdir'),
+            ('system-exit', lambda: SystemExit(2), 'unlink'),
+        )
+        for label, make_primary, failing_cleanup in staging_cases:
+            with self.subTest(case=label), tempfile.TemporaryDirectory() as temporary:
+                root = Path(temporary).resolve()
+                destination = root / 'out'
+                primary = make_primary()
+                close = os.close
+                closed = []
+                primary_raised = False
+
+                def fail_staging_sync(fd):
+                    nonlocal primary_raised
+                    primary_raised = True
+                    raise primary
+
+                def record_close(fd):
+                    closed.append(fd)
+                    close(fd)
+                    if primary_raised and failing_cleanup == 'close':
+                        raise OSError(errno.EIO, os.strerror(errno.EIO), str(root))
+
+                def fail_path_op(path, **kwargs):
+                    raise PermissionError(errno.EACCES, os.strerror(errno.EACCES), str(root / path))
+
+                with contextlib.ExitStack() as patches:
+                    patches.enter_context(mock.patch.object(t.os, 'fsync', fail_staging_sync))
+                    patches.enter_context(mock.patch.object(t.os, 'close', record_close))
+                    if failing_cleanup == 'unlink':
+                        patches.enter_context(mock.patch.object(t.os, 'unlink', fail_path_op))
+                    elif failing_cleanup == 'rmdir':
+                        patches.enter_context(mock.patch.object(t.os, 'rmdir', fail_path_op))
+                    with self.assertRaises(type(primary)) as caught:
+                        t.publish_texture(data, destination, role='base-color', encoding='srgb',
+                                          attribution='fixture', license_id='CC0')
+                self.assertTrue(primary_raised)
+                self.assertIs(caught.exception, primary)
+                self.assertIn('Staging cleanup was incomplete.', getattr(caught.exception, '__notes__', ()))
+                self.assertNotIn(root.name, ''.join(traceback.format_exception(caught.exception)))
+                self.assertGreaterEqual(len(closed), 2)
+                for fd in closed[-2:]:
+                    with self.assertRaises(OSError) as stat_error:
+                        os.fstat(fd)
+                    self.assertEqual(stat_error.exception.errno, errno.EBADF)
+                self.assertFalse(destination.exists())
+
+        with self.subTest(case='post-rename-fsync-and-close'), tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary).resolve()
+            destination = root / 'out'
+            primary = OSError(errno.EIO, os.strerror(errno.EIO))
+            fsync, close = os.fsync, os.close
+            fsync_count = 0
+            primary_raised = False
+            closed = []
+
+            def fail_final_sync(fd):
+                nonlocal fsync_count, primary_raised
+                fsync_count += 1
+                # source.bin (1), receipt.json (2), stage_fd (3), parent fd after rename (4)
+                if fsync_count == 4:
+                    primary_raised = True
+                    raise primary
+                return fsync(fd)
+
+            def fail_close(fd):
+                closed.append(fd)
+                close(fd)
+                if primary_raised:
+                    raise OSError(errno.EIO, os.strerror(errno.EIO), str(root))
+
+            with mock.patch.object(t.os, 'fsync', fail_final_sync), \
+                 mock.patch.object(t.os, 'close', fail_close), \
+                 self.assertRaises(OSError) as caught:
+                t.publish_texture(data, destination, role='base-color', encoding='srgb',
+                                  attribution='fixture', license_id='CC0')
+            self.assertTrue(primary_raised)
+            self.assertIs(caught.exception, primary)
+            self.assertIn('Staging cleanup was incomplete.', getattr(caught.exception, '__notes__', ()))
+            self.assertNotIn(root.name, ''.join(traceback.format_exception(caught.exception)))
+            self.assertEqual(list(root.iterdir()), [destination])
+            self.assertEqual((destination / 'source.bin').read_bytes(), data)
+            self.assertGreaterEqual(len(closed), 2)
+            for fd in closed[-2:]:
+                with self.assertRaises(OSError) as stat_error:
+                    os.fstat(fd)
+                self.assertEqual(stat_error.exception.errno, errno.EBADF)
 
     @unittest.skipUnless(os.name == 'posix', 'Raw byte names require POSIX.')
     def test_existing_parent_with_surrogate_is_refused(self):

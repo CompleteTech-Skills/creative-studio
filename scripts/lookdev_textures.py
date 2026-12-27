@@ -769,9 +769,11 @@ def _check_destination(destination):
         encodable = False
     if not encodable:
         raise RigError("TEXTURE_PATH", "Destination names must be encodable as file names.") from None
+    if "\0" in os.fspath(destination.parent):
+        raise RigError("TEXTURE_PATH", "Destination parents must be existing real directories.") from None
+    if "\0" in os.fspath(destination):
+        raise RigError("TEXTURE_PATH", "Destination name must not contain a null byte.") from None
     for part in destination.parents:
-        if "\0" in os.fspath(part):
-            raise RigError("TEXTURE_PATH", "Destination parents must be existing real directories.") from None
         mode = _entry_mode(part)
         if mode is None or not stat.S_ISDIR(mode):
             raise RigError("TEXTURE_PATH", "Destination parents must be existing real directories.") from None
@@ -796,18 +798,20 @@ def publish_texture(source, destination, *, role, encoding, attribution, license
     # Reject every parent symlink before creating files. Publication callers own
     # this parent; the returned receipt makes later byte verification explicit.
     _check_destination(destination)
-    if not destination.name:
-        raise RigError("TEXTURE_EXISTS", "Destination already exists.") from None
     supported = os.name == 'posix' and (sys.platform.startswith('linux') or sys.platform == 'darwin')
     # A searchable directory need not be readable. Classify the leaf before
     # opening its parent. Defer full-path length failures only if publication
     # can retry the lookup relative to the parent descriptor.
     length_error = None
     try:
-        mode = _entry_mode(destination, defer_long=supported)
+        mode = _entry_mode(destination, defer_long=supported and bool(destination.name))
     except OSError as error:
         length_error = _destination_failure(error.errno, "TEXTURE_PATH", "Destination can't be checked")
     else:
+        if not destination.name:
+            if mode is None or not stat.S_ISDIR(mode):
+                raise RigError("TEXTURE_PATH", "Destination parents must be existing real directories.") from None
+            raise RigError("TEXTURE_EXISTS", "Destination already exists.") from None
         if mode is not None:
             raise RigError("TEXTURE_EXISTS", "Destination already exists.") from None
     receipt={"schema_version":1,"generator_version":VERSION,"source":{"sha256":texture.source_sha256,"bytes":len(source),
@@ -883,12 +887,14 @@ def publish_texture(source, destination, *, role, encoding, attribution, license
             try:os.close(fd)
             except OSError:cleanup_failed = True
         if cleanup_failed:
+            if primary is None:
+                raise RigError('TEXTURE_PUBLISH', 'Staging cleanup was incomplete.') from None
             if isinstance(primary, RigError):
                 message = str(primary) + ' Staging cleanup was incomplete.'
                 primary.args = (message,)
                 primary.report['message'] = message
-            else:
-                raise RigError('TEXTURE_PUBLISH', 'Staging cleanup was incomplete.') from None
+            elif hasattr(primary, 'add_note'):
+                primary.add_note('Staging cleanup was incomplete.')
 
     return receipt
 
