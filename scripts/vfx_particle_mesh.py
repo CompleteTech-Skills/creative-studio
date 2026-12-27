@@ -77,10 +77,16 @@ def _validated(mesh, seeds, impulse):
     return p, raw.astype(int), s, speed, origin, span, tol
 
 
-def _clip(vertices, faces, normal, midpoint, tol):
+def _clip(vertices, faces, normal, midpoint):
     distances = [float(np.dot(v - midpoint, normal)) for v in vertices]
-    distances = [0.0 if abs(d) <= tol else d for d in distances]
+    # Keep this much smaller than the validated minimum seed separation.
+    # If snapping would suppress a whole cut, reject the ambiguous result.
+    clip_tol = 1e-12
+    used_distances = [distances[v] for face in faces for v in face]
+    distances = [0.0 if abs(d) <= clip_tol else d for d in distances]
     if max(distances[v] for face in faces for v in face) <= 0:
+        if 0 < max(used_distances) <= clip_tol:
+            raise ValueError('Clip is too close to an existing boundary to resolve.')
         return vertices, faces
     intersections = {}
     out = []
@@ -136,7 +142,8 @@ def fracture_convex(mesh, seeds, *, impulse=1.0):
     Input must be one welded, closed, consistently outward convex triangle mesh.
     Seed count, input size and intermediate polygon growth are bounded. Velocity
     points from the input vertex centroid toward the seed, scaled by impulse;
-    a seed at that centroid receives zero velocity. Invalid input raises ValueError.
+    a seed at that centroid receives zero velocity. Invalid input or shards that
+    cannot be represented without collapsed faces raise ValueError.
     """
     p, triangles, s, speed, origin, span, tol = _validated(mesh, seeds, impulse)
     pieces = []
@@ -148,7 +155,7 @@ def fracture_convex(mesh, seeds, *, impulse=1.0):
             if i != j:
                 normal = other - seed
                 normal /= np.linalg.norm(normal)
-                vertices, faces = _clip(vertices, faces, normal, (seed + other) / 2, tol)
+                vertices, faces = _clip(vertices, faces, normal, (seed + other) / 2)
         # Compact to referenced vertices. Face-center fans preserve every boundary
         # edge, including collinear vertices introduced by neighboring cuts.
         used = sorted({v for face in faces for v in face})
@@ -165,7 +172,19 @@ def fracture_convex(mesh, seeds, *, impulse=1.0):
                 tris.extend([[a, b, c] for a, b in zip(f, f[1:] + f[:1])])
         direction = seed - center
         length = np.linalg.norm(direction)
-        velocity = direction * (speed / length) if length > tol else np.zeros(3)
-        shard = Mesh(f'debris-{i}', np.asarray(result) * span + origin, np.asarray(tris, dtype=int))
+        velocity = (direction / length) * speed if length > tol else np.zeros(3)
+        positions = np.asarray(result) * span + origin
+        indices = np.asarray(tris, dtype=int)
+        # Test the actual returned coordinates in a local, scaled frame. Large
+        # translations can round distinct vertices to the same float.
+        local = (positions - positions[0]) / span
+        triangles_local = local[indices]
+        cross = np.cross(triangles_local[:, 1] - triangles_local[:, 0],
+                         triangles_local[:, 2] - triangles_local[:, 0])
+        volume6 = np.einsum('ij,ij->i', triangles_local[:, 0], cross).sum()
+        if (not np.isfinite(local).all() or np.any(np.all(cross == 0, axis=1))
+                or not np.isfinite(volume6) or volume6 <= 0):
+            raise ValueError('Shard cannot be represented without collapsed faces or volume.')
+        shard = Mesh(f'debris-{i}', positions, indices)
         pieces.append(DebrisPiece(shard, velocity))
     return pieces

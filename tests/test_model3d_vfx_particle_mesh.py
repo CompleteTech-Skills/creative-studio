@@ -1,6 +1,7 @@
 """Convex Voronoi fracture contracts, independent of rendering."""
 import sys
 import unittest
+from itertools import permutations
 from collections import Counter
 from pathlib import Path
 
@@ -17,6 +18,28 @@ def volume(mesh):
 
 
 class FractureTests(unittest.TestCase):
+    def test_close_seed_cell_bounds_in_every_order(self):
+        for xs in permutations((-3e-9, 0, 3e-9)):
+            with self.subTest(xs=xs):
+                pieces = fracture_convex(box(2, 2, 2), [[x, 0, 0] for x in xs])
+                cells = {x: piece.mesh.positions[:, 0] for x, piece in zip(xs, pieces)}
+                for x, low, high in ((-3e-9, -1, -1.5e-9),
+                                     (0, -1.5e-9, 1.5e-9),
+                                     (3e-9, 1.5e-9, 1)):
+                    self.assertAlmostEqual(cells[x].min(), low, delta=1e-15)
+                    self.assertAlmostEqual(cells[x].max(), high, delta=1e-15)
+
+    def test_unrepresentable_translated_shard_is_rejected(self):
+        mesh = box(8, 8, 8)
+        center = 2**52 + 8
+        translated = Mesh('translated', mesh.positions + [center, 0, 0], mesh.triangles)
+        with self.assertRaises(ValueError):
+            fracture_convex(translated, [[center-1, 0, 0], [center, 0, 0], [center+1, 0, 0]])
+
+    def test_large_finite_impulse(self):
+        piece, = fracture_convex(box(2, 2, 2), [[.5, 0, 0]], impulse=1e308)
+        np.testing.assert_array_equal(piece.velocity, [1e308, 0, 0])
+
     def check_pieces(self, mesh, seeds):
         pieces = fracture_convex(mesh, seeds, impulse=2.0)
         self.assertEqual(len(pieces), len(seeds))
