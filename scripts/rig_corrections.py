@@ -3,7 +3,7 @@ from __future__ import annotations
 from copy import deepcopy
 import numpy as np
 from rig_contracts import validate_contract
-from rig_errors import atomic_json, object_hash, require, safe_path, sha256
+from rig_errors import require
 from rig_jobs import next_version, save_rig
 from rig_models import rig_signature
 from rig_skeleton import skeleton_from_heads, validate_skeleton
@@ -169,6 +169,5 @@ def apply_rig_corrections(rig, correction, *, persist=True, resolve_template=Non
     from rig_facial import validate_eyelid_bindings
     validate_eyelid_bindings(result)
     if persist:
-        digest=object_hash(correction);atomic_json(safe_path(result.root,'rig/corrections/'+digest+'.json'),correction)
-        _save(result,operation='manual-correction')
+        _save(result, operation='manual-correction', _correction=correction)
     return result,dict(invalidated=invalidated,rig_sha256=rig_signature(result.manifest),source_preserved=True)

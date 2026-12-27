@@ -28,7 +28,7 @@ def next_version(version):
     a, b, c = map(int, version.split('.'));return f'{a}.{b}.{c+1}'
 
 
-def _prepare_revision(root, stage, rig, manifest, old, bump):
+def _prepare_revision(root, stage, rig, manifest, old, bump, correction):
     staged_files = {}
 
     def stage_blob(name, payload):
@@ -68,6 +68,15 @@ def _prepare_revision(root, stage, rig, manifest, old, bump):
         if target.exists():require(read_json(target) == old, 'RIG_REVISION_COLLISION', 'Immutable revision was modified.')
         else:
             stage_blob(snapshot, encode_json(old))
+        if correction is not None:
+            digest = object_hash(correction)
+            name = f'rig/corrections/{digest}.json'
+            target = safe_path(root, name)
+            if target.exists():
+                require(target.is_file() and object_hash(read_json(target)) == digest,
+                        'RIG_HASH', 'Stored correction does not match its name.', asset=name)
+            else:
+                stage_blob(name, encode_json(correction))
     return payload, staged_files
 
 
@@ -101,18 +110,22 @@ def _publish_revision_files(root, staged_files, rollback):
         rollback.callback(_remove_if_owned, target, original)
 
 
-def save_rig(rig: RigAsset, *, bump=True, operation='save') -> dict:
+def save_rig(rig: RigAsset, *, bump=True, operation='save', _correction=None) -> dict:
     """Write immutable blobs first and atomically promote the one active manifest last."""
     require(rig.root is not None, 'RIG_RUN', 'The rig needs a run directory.')
     with job_lock(rig.root):
-        return _save_rig_locked(rig, bump=bump, operation=operation)
+        return _save_rig_locked(rig, bump=bump, operation=operation, _correction=_correction)
 
 
-def _save_rig_locked(rig: RigAsset, *, bump=True, operation='save') -> dict:
+def _save_rig_locked(rig: RigAsset, *, bump=True, operation='save', _correction=None) -> dict:
     """Caller holds the run lock or owns a private import stage."""
     # Keep the lock through rollback and job publication. Another save could
     # otherwise commit a blob that this one still owns and may remove.
     root = Path(rig.root);old = read_json(root/'rig.json') if (root/'rig.json').exists() else None
+    if _correction is not None:
+        # Direct callers may have prepared the edit before another writer committed.
+        require(old and bump and _correction['expected_sha256'] == rig_signature(old),
+                'RIG_STALE_CORRECTION', 'Correction must target the active rig revision.')
     manifest = deepcopy(rig.manifest)
     if old is not None:
         require(manifest['character']['identity_sha256'] == old['character']['identity_sha256'],
@@ -128,7 +141,7 @@ def _save_rig_locked(rig: RigAsset, *, bump=True, operation='save') -> dict:
     # the entire tree that package_rig inventories until all checks pass.
     with ExitStack() as rollback:
         with (tempfile.TemporaryDirectory(prefix='.rig-save-', dir=root.parent) if old else nullcontext(root)) as stage:
-            payload, staged_files = _prepare_revision(root, Path(stage), rig, manifest, old, bump)
+            payload, staged_files = _prepare_revision(root, Path(stage), rig, manifest, old, bump, _correction)
             if old:
                 _publish_revision_files(root, staged_files, rollback)
         atomic_bytes(root/'rig.json', payload)

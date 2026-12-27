@@ -24,11 +24,12 @@ from model3d_mesh_asset import build_asset
 from model3d_mesh_import import import_canonical, import_mesh
 from model3d_primitives import primitive
 from model3d_topology import clean_mesh, shade_mesh, subdivide_mesh
-from rig_errors import RigError, atomic_json, job_lock, read_json, sha256
+from rig_corrections import apply_rig_corrections
+from rig_errors import RigError, atomic_json, job_lock, object_hash, read_json, sha256, timestamp
 from rig_gltf import export_geometry, export_gltf
 from rig_import import load_character_model
 from rig_jobs import create_run, save_rig
-from rig_models import Geometry, load_geometry, load_rig, save_geometry
+from rig_models import Geometry, load_geometry, load_rig, rig_signature, save_geometry
 from rig_obj import FIXTURE_COMMENT, import_obj
 from rig_package import package_rig
 from rig_retarget import retarget_animation
@@ -464,8 +465,6 @@ class FixtureProvenanceRegression(unittest.TestCase):
         self.assertEqual(caught.exception.report['code'], 'RIG_FIXTURE')
 
     def legacy_fixture_at_archive_limit(self):
-        from rig_models import rig_signature
-
         def expanded_bytes(descriptor):
             with zipfile.ZipFile(rig.root / descriptor['data']['path']) as archive:
                 return sum(member.file_size for member in archive.infolist())
@@ -526,8 +525,6 @@ class FixtureProvenanceRegression(unittest.TestCase):
         self.assertEqual(updated.resource_usage['input_bytes'], rig.manifest['limits']['dependency_bytes'])
 
     def approved_fixture(self, *, legacy=False):
-        from rig_errors import timestamp
-        from rig_models import rig_signature
         from rig_review import apply_review
         from rig_test_helpers import fixture
         from rig_validation import REVIEW_DIMENSIONS
@@ -600,6 +597,74 @@ class FixtureProvenanceRegression(unittest.TestCase):
             inventory = json.loads(archive.read('inventory.json'))
             self.assertEqual({f['path']: f['sha256'] for f in inventory['files']}, expected)
 
+    def proposed_correction(self):
+        rig = self.approved_fixture()
+        correction = dict(schema_version=1, kind='hatch-3d-rig-correction', rig_id=rig.manifest['id'],
+                          rig_version=rig.manifest['version'], expected_sha256=rig_signature(rig.manifest),
+                          author='unit fixture', reason='Adjust elbow', created_at=timestamp(),
+                          edits=[dict(operation='bone-update', target='b1', value={'head': [.1, 1, 0]})])
+        return rig, correction, rig.root / 'rig/corrections' / (object_hash(correction) + '.json')
+
+    def test_busy_correction_stays_out_of_approved_package(self):
+        rig, correction, record = self.proposed_correction()
+        before = run_files(rig.root)
+        with job_lock(rig.root), self.assertRaises(RigError) as busy:
+            apply_rig_corrections(rig, correction)
+        self.assertEqual(busy.exception.report['code'], 'RIG_BUSY')
+        self.assert_run_and_package(rig.root, before)
+        self.assertFalse(record.exists())
+
+    def check_correction_rollback(self, *, existing):
+        rig, correction, record = self.proposed_correction()
+        if existing:
+            record.parent.mkdir(parents=True, exist_ok=True)
+            record.write_bytes(json.dumps(correction, sort_keys=True).encode())
+        before = run_files(rig.root)
+        replace = os.replace
+
+        def fail_manifest(source, target):
+            if target == rig.root / 'rig.json':
+                self.assertEqual(read_json(record), correction)
+                raise OSError('manifest failed')
+            replace(source, target)
+
+        with patch('os.replace', fail_manifest), self.assertRaisesRegex(OSError, 'manifest failed'):
+            apply_rig_corrections(rig, correction)
+        self.assert_run_and_package(rig.root, before)
+        updated, _ = apply_rig_corrections(rig, correction)
+        self.assertEqual(load_rig(rig.root).manifest, updated.manifest)
+        self.assertEqual(updated.manifest['review']['status'], 'pending')
+        self.assertEqual(updated.manifest['revision'], rig.manifest['revision'] + 1)
+        self.assertEqual(read_json(record), correction)
+        if existing:
+            self.assertEqual(sha256(record), before[record.relative_to(rig.root).as_posix()])
+
+    def test_correction_rolls_back_with_failed_manifest_and_retries(self):
+        self.check_correction_rollback(existing=False)
+
+    def test_correction_preserves_matching_record_on_failure_and_retry(self):
+        self.check_correction_rollback(existing=True)
+
+    def test_correction_refuses_mismatched_record(self):
+        rig, correction, record = self.proposed_correction()
+        atomic_json(record, dict(correction, reason='Different edit'))
+        before = run_files(rig.root)
+        with self.assertRaises(RigError) as caught:
+            apply_rig_corrections(rig, correction)
+        self.assertEqual(caught.exception.report['code'], 'RIG_HASH')
+        self.assert_run_and_package(rig.root, before)
+
+    def test_correction_rechecks_active_revision_under_lock(self):
+        rig, correction, _ = self.proposed_correction()
+        newer = load_rig(rig.root)
+        newer.clips['bend']['fps'] += 1
+        save_rig(newer)
+        before = run_files(rig.root)
+        with self.assertRaises(RigError) as caught:
+            apply_rig_corrections(rig, correction)
+        self.assertEqual(caught.exception.report['code'], 'RIG_STALE_CORRECTION')
+        self.assert_run_and_package(rig.root, before)
+
     def test_save_across_mounts_publishes_beside_each_destination(self):
         rig = self.approved_fixture()
         before = run_files(rig.root)
@@ -665,8 +730,6 @@ class FixtureProvenanceRegression(unittest.TestCase):
         self.assert_run_and_package(rig.root, before)
 
     def test_overlapping_saves_cannot_reuse_uncommitted_fixture_geometry(self):
-        from rig_models import rig_signature
-
         first, marked_bytes = self.legacy_fixture_at_archive_limit()
         second = load_rig(first.root)
         for rig in (first, second):
