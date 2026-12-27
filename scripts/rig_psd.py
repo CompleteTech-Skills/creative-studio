@@ -82,8 +82,11 @@ def evaluate_correctives(rig, pose: dict, corrective_morphs: list[dict]) -> dict
         else:
             relative = quaternion(qmul(qinverse(rest), posed))
             # Select one quaternion at the 180-degree sign tie as well.
-            if relative[3] == 0 and next((x for x in relative[:3] if x != 0), 0) < 0:
-                relative = -relative
+            if relative[3] == 0:
+                if next((x for x in relative[:3] if x != 0), 0) < 0:
+                    relative = -relative
+                # atan2 distinguishes -0.0 from +0.0 for a pure swing.
+                relative[3] = 0.0
             angle = signed_twist(relative, axis)
         if angle <= low:
             weight = 0.

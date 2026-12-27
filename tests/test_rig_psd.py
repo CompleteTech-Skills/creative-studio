@@ -50,6 +50,16 @@ class CorrectiveTests(unittest.TestCase):
             self.assertAlmostEqual(a['morphs']['strip']['jaw'], expected)
             self.assertAlmostEqual(b['morphs']['strip']['jaw'], expected)
 
+    def test_perpendicular_half_turn_has_zero_twist_for_both_signs(self):
+        self.rig.skeleton['bones'][1]['rest']['rotation'] = [.5, .5, .5, .5]
+        binding = {**self.binding, 'axis': [1, 0, 0], 'min_rad': -1., 'max_rad': 0.}
+        for rotation in ([.5, -.5, -.5, .5], [-.5, .5, .5, -.5]):
+            with self.subTest(rotation=rotation):
+                pose = neutral_pose(self.rig.skeleton)
+                pose['bones']['b1'] = {'rotation': rotation}
+                result = evaluate_correctives(self.rig, pose, [binding])
+                self.assertEqual(result['morphs']['strip']['jaw'], 1.)
+
     def test_shared_mesh_weights_do_not_spread_correctives(self):
         coat = deepcopy(self.mesh)
         coat.id = 'coat'
