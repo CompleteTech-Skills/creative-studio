@@ -6,7 +6,6 @@ produces bytes only and does not admit files or implement a 3MF reader.
 """
 from __future__ import annotations
 
-from collections.abc import Mapping
 from decimal import Decimal
 import io
 import math
@@ -99,7 +98,9 @@ def _conversion_geometry(meshes):
     # and caches behind. One empty material satisfies native validation.
     parts = []
     for index, mesh in enumerate(meshes):
-        attributes = {'NORMAL': mesh.attributes['NORMAL']} if mesh.attributes else {}
+        attributes = {}
+        if dict.__len__(mesh.attributes):
+            attributes['NORMAL'] = dict.__getitem__(mesh.attributes, 'NORMAL')
         parts.append(Mesh(str(index), mesh.positions, mesh.triangles, attributes=attributes))
     return Geometry(parts, [{}])
 
@@ -153,13 +154,15 @@ def write_3mf(geometry: Geometry, *, limits=None) -> bytes:
     memory, member bytes, and total package bytes. Material and mesh order in
     the input determines stable resource IDs. Positions and normals must be
     real numeric Nx3 NumPy arrays. Position elements must be at most 64
-    bits wide. Triangles must be integer Nx3 NumPy arrays. Unsupported
-    appearances fail.
+    bits wide. Triangles must be integer Nx3 NumPy arrays. Vertex attributes
+    must be a dictionary containing at most NORMAL. Unsupported appearances fail.
     """
     budget = _limits(limits)
     require(isinstance(geometry, Geometry), 'MODEL3D_3MF_GEOMETRY', 'Expected Geometry.')
+    require(isinstance(geometry.meshes, (list, tuple)), 'MODEL3D_3MF_GEOMETRY', 'Expected a mesh sequence.')
     require(len(geometry.meshes) <= budget['parts'], 'MODEL3D_3MF_LIMIT', 'Part budget exceeded.')
-    require(not geometry.images and not geometry.textures and not geometry.samplers and not geometry.extensions_used,
+    resources = (geometry.images, geometry.textures, geometry.samplers, geometry.extensions_used)
+    require(all(isinstance(items, (list, tuple)) and not items for items in resources),
             'MODEL3D_3MF_APPEARANCE', 'Texture resources and extensions are unsupported.')
     for mesh in geometry.meshes:
         _check_array(mesh.positions, 'fiu')
@@ -170,15 +173,20 @@ def write_3mf(geometry: Geometry, *, limits=None) -> bytes:
         _check_array(mesh.triangles, 'iu')
         require(type(mesh.source_node) is int, 'MODEL3D_3MF_GEOMETRY',
                 'Mesh source_node must be an integer.')
-        require(not mesh.morphs and not mesh.morph_defaults,
+        require(all(isinstance(table, dict) and dict.__len__(table) == 0
+                    for table in (mesh.morphs, mesh.morph_defaults)),
                 'MODEL3D_3MF_APPEARANCE', 'Morphs are unsupported.')
         attributes = mesh.attributes
-        require(isinstance(attributes, Mapping) and
-                (not attributes or (len(attributes) == 1 and 'NORMAL' in attributes)),
+        # General mappings can allocate a union of backing keys just to count them.
+        require(isinstance(attributes, dict), 'MODEL3D_3MF_APPEARANCE',
+                'Vertex attributes must be a dictionary.')
+        count = dict.__len__(attributes)
+        require(count == 0 or (count == 1 and dict.__contains__(attributes, 'NORMAL')),
                 'MODEL3D_3MF_APPEARANCE', 'Non-normal vertex attributes are unsupported.')
-        if attributes:
-            _check_array(attributes['NORMAL'], 'fiu')
-            require(attributes['NORMAL'].shape == mesh.positions.shape, 'MODEL3D_3MF_GEOMETRY',
+        if count:
+            normals = dict.__getitem__(attributes, 'NORMAL')
+            _check_array(normals, 'fiu')
+            require(normals.shape == mesh.positions.shape, 'MODEL3D_3MF_GEOMETRY',
                     'Expected one normal per vertex.')
     material_cost = _material_cost(geometry.materials, budget['memory_bytes'])
     metadata_cost = sum(_material_cost([mesh.id, mesh.name, mesh.region], budget['memory_bytes'])

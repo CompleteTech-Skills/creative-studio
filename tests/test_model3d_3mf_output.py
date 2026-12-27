@@ -1,3 +1,4 @@
+from collections import ChainMap
 import copy
 from decimal import Decimal, localcontext
 import io
@@ -230,6 +231,28 @@ class Output(unittest.TestCase):
                 self.assertEqual(validate.call_count, 0)
                 self.assertEqual(error.exception.report['code'], 'MODEL3D_3MF_APPEARANCE')
                 self.assertEqual(str(error.exception), 'Non-normal vertex attributes are unsupported.')
+
+    def test_chain_maps_rejected_before_length_check(self):
+        normals = {'NORMAL': np.tile([0., 0., 1.], (4, 1))}
+        for field in ('attributes', 'morphs', 'morph_defaults', 'images', 'textures',
+                      'samplers', 'extensions_used', 'meshes'):
+            g = fixture()
+            owner = g.meshes[0] if field in ('attributes', 'morphs', 'morph_defaults') else g
+            setattr(owner, field, ChainMap(normals, normals))
+            with self.subTest(field=field), patch.object(
+                    ChainMap, '__len__', side_effect=AssertionError('queried ChainMap length')):
+                with self.assertRaises(RigError):
+                    write_3mf(g, limits={'memory_bytes': 65536})
+
+    def test_attribute_count_uses_dict_storage(self):
+        class CachedDict(dict):
+            def __len__(self):
+                raise AssertionError('queried custom length')
+
+        g = fixture()
+        g.meshes[0].attributes = CachedDict()
+        g.meshes[1].attributes = CachedDict(NORMAL=np.tile([0., 0., 1.], (4, 1)))
+        self.assertEqual(write_3mf(g, limits={'memory_bytes': 65536}), write_3mf(fixture()))
 
     def test_name_memory_before_quoting(self):
         # Both quote types force &quot; expansion. The emoji makes the
