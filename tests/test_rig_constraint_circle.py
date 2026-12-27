@@ -58,11 +58,18 @@ class CircularJointLimitsTests(unittest.TestCase):
                     with self.subTest(kind=kind, sign=sign, w=w):
                         pose = neutral_pose(self.rig.skeleton)
                         pose['bones']['b1'] = {'rotation': [sign * x for x in (.0001, 0., -.8, w)]}
-                        clip = clip_from_poses(self.rig, 'held', [0., 1.], [pose, pose])
-                        result = evaluate_animation(self.rig, clip, 0.)
-                        rotation = result['pose']['bones']['b1']['rotation']
-                        twist = signed_twist(qmul(qinverse(self.rest), rotation), self.axis)
-                        self.assertAlmostEqual(twist, math.radians(expected), delta=1e-8)
+                        clip = clip_from_poses(self.rig, 'held', [0., 1., 2.], [pose] * 3)
+                        track = clip['tracks'][0]
+                        for mode in ('LINEAR', 'CUBICSPLINE'):
+                            track['interpolation'] = mode
+                            if mode == 'CUBICSPLINE':
+                                track.update(in_tangents=[[0.] * 4] * 3, out_tangents=[[0.] * 4] * 3)
+                            for time in (0., .5, 1., 1.5, 2.):
+                                with self.subTest(mode=mode, time=time):
+                                    result = evaluate_animation(self.rig, clip, time)
+                                    rotation = result['pose']['bones']['b1']['rotation']
+                                    twist = signed_twist(qmul(qinverse(self.rest), rotation), self.axis)
+                                    self.assertAlmostEqual(twist, math.radians(expected), delta=1e-8)
 
     def test_clip_crosses_half_turn_with_turned_rest(self):
         for kind in ('hinge', 'swing-twist'):
