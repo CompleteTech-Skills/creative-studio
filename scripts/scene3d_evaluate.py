@@ -9,10 +9,12 @@ from __future__ import annotations
 from copy import deepcopy
 from fractions import Fraction
 import bisect
+import math
+from operator import itemgetter
 from pathlib import Path, PurePosixPath
 
 from rig_errors import RigError
-from scene3d_contracts import COORDINATES, load_project, validate_document, require
+from scene3d_contracts import COORDINATES, MIN_SCALE_RATIO, _stable_scale, load_project, validate_document, require
 from scene3d_graph import SceneGraph
 from scene3d_prefabs import PrefabLibrary
 
@@ -43,7 +45,7 @@ def _select(bundle, selector, kind):
 def _sample(track, frame):
     """Sample the existing track contract, using the canonical quaternion math."""
     keys = track['keys']
-    right = bisect.bisect_right([key['frame'] for key in keys], frame)
+    right = bisect.bisect_right(keys, frame, key=itemgetter('frame'))
     if right == 0:
         return deepcopy(keys[0]['value'])
     if right == len(keys) or track['interpolation'] == 'step':
@@ -58,7 +60,21 @@ def _sample(track, frame):
     # avoid losing an exact key boundary to conversion of a large frame number.
     value = evaluate_track({'times': [0., 1.], 'values': [a['value'], b['value']],
                             'interpolation': 'LINEAR', 'path': track['property']}, fraction)
-    return value.tolist()
+    sample = value.tolist()
+    if track['property'] in ('translation', 'scale'):
+        left, right = a['value'], b['value']
+        # A linear blend stays within the component bounds of its endpoints.
+        sample = [min(max(x, min(y, z)), max(y, z)) for x, y, z in zip(sample, left, right)]
+        if (track['property'] == 'scale' and not _stable_scale(sample)
+                and _stable_scale(left) and _stable_scale(right)):
+            # Stable scales form a convex set. Correct roundoff at its boundary
+            # without admitting a segment that has an unstable authored key.
+            largest = max(sample)
+            floor = largest * MIN_SCALE_RATIO
+            if floor / largest < MIN_SCALE_RATIO:
+                floor = math.nextafter(floor, math.inf)
+            sample = [max(x, floor) for x in sample]
+    return sample
 
 
 def _reference_identity(document, path):
