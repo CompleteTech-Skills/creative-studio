@@ -3,7 +3,8 @@
 Socket indices refer to the fixed, default configurations in NODE_TYPES. The
 contract deliberately admits no node properties, dynamic sockets or implicit
 Blender type conversions. Group inputs expose unlinked node input sockets;
-group outputs expose node output sockets. Resource budgets are requests, not
+group outputs expose node output sockets. Links to a multi-input socket follow
+their order in the links array. Resource budgets are requests, not
 proof that executing a graph would stay within them.
 """
 from collections import deque
@@ -17,7 +18,8 @@ NODE_TYPES = {
     # Rotation is distinct from vector and cannot yet be exposed by this contract.
     'GeometryNodeTransform': {'inputs': ('geometry', 'vector', 'rotation', 'vector'),
                               'outputs': ('geometry',)},
-    'GeometryNodeJoinGeometry': {'inputs': ('geometry',), 'outputs': ('geometry',)},
+    'GeometryNodeJoinGeometry': {'inputs': ('geometry',), 'outputs': ('geometry',),
+                                 'multi_inputs': (0,)},
 }
 LIMITS = dict(nodes=256, links=255, group_inputs=128, group_outputs=128,
               max_vertices=1_000_000, max_triangles=2_000_000, max_instances=100_000)
@@ -123,7 +125,7 @@ def validate_graph(value):
         if socket(source, 'outputs', link['from_socket']) != socket(target, 'inputs', link['to_socket']):
             raise ValueError('Incompatible socket types')
         destination = (target, link['to_socket'])
-        if destination in occupied:
+        if destination in occupied and link['to_socket'] not in nodes[target].get('multi_inputs', ()):
             raise ValueError('Input socket has multiple connections')
         occupied.add(destination)
         edges[source].append(target)

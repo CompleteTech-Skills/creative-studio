@@ -62,6 +62,24 @@ class GraphTests(unittest.TestCase):
             with self.subTest(mutate=mutate):
                 g = graph(); mutate(g); self.rejected(g)
 
+    def test_two_cubes_join_in_link_order(self):
+        g = graph()
+        g['nodes'].extend([dict(id='second', bl_idname='GeometryNodeMeshCube'),
+                           dict(id='join', bl_idname='GeometryNodeJoinGeometry')])
+        g['links'][0].update(from_node='join')
+        g['links'].extend(dict(from_node=node, from_socket=0, to_node='join', to_socket=0)
+                          for node in ('second', 'cube'))
+        expected = deepcopy(g)
+        self.assertEqual(validate_graph(g), expected)
+
+        g['group_inputs'].append(dict(id='extra', node='join', socket=0, type='geometry', default=None))
+        with self.assertRaisesRegex(ValueError, 'already exposed or connected'):
+            validate_graph(g)
+        g['group_inputs'].pop()
+        g['links'][-1].update(to_node='transform')
+        with self.assertRaisesRegex(ValueError, 'multiple connections'):
+            validate_graph(g)
+
     def test_disconnected_cycle(self):
         g = graph()
         g['nodes'] += [dict(id='a', bl_idname='GeometryNodeTransform'), dict(id='b', bl_idname='GeometryNodeTransform')]
