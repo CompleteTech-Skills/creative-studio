@@ -124,6 +124,50 @@ class SupportSiteTests(unittest.TestCase):
         self.assertEqual(r['sites'][1]['status'], 'clear')
         self.assertAlmostEqual(r['sites'][0]['clearance'], 1.8)
 
+    def test_angle_endpoints_and_shallow_slopes(self):
+        for angle, rise, run, expected in (
+            (90, 1, 1e-17, [[0]]),
+            (90, 1, 0, []),
+            (0, 0, 1, []),
+            (1e-7, 0, 1, [[0]]),
+            (1e-7, 1e-9, 1, [[0]]),
+            (1e-7, 2e-9, 1, []),
+            (math.ulp(0.0), 0, 1, [[0]]),
+        ):
+            with self.subTest(angle=angle, rise=rise, run=run):
+                vertices = [(0, 0, 0), (1, 0, 0), (0, rise, run)]
+                result = select_support_sites(vertices, [(0, 1, 2), (0, 2, 1)],
+                                              overhang_deg=angle)
+                self.assertEqual(result['clusters'], expected)
+
+    def test_translation_preserves_clearance(self):
+        for plate in (0, 1e16):
+            for gap, blocked in ((2.75, False), (3.5, False), (3.5, True)):
+                with self.subTest(plate=plate, gap=gap, blocked=blocked):
+                    y = plate + (6 if blocked else 4)
+                    vertices = [(0, y, 0), (3, y, 0), (0, y, 3)]
+                    faces = [(0, 1, 2)]
+                    if blocked:
+                        vertices.extend([(0, plate + 2, 0), (0, plate + 2, 3), (3, plate + 2, 0)])
+                        faces.append((3, 4, 5))
+                    site = select_support_sites(vertices, faces, buildplate_y=plate,
+                                                tip_gap=gap)['sites'][0]
+                    self.assertEqual(site['clearance'], 4 - gap)
+                    self.assertEqual(site['status'], 'obstructed' if blocked else 'clear')
+
+    def test_clearance_beyond_float_range(self):
+        vertices = [(0, 1e308, 0), (3, 1e308, 0), (0, 1e308, 3)]
+        site = select_support_sites(vertices, [(0, 1, 2)], buildplate_y=-1e308,
+                                    tip_gap=1e307)['sites'][0]
+        self.assertEqual(site['clearance'], math.inf)
+
+    def test_blocker_above_exact_tip_clamps_clearance(self):
+        vertices = [(0, 1e16 + 4, 0), (3, 1e16 + 4, 0), (0, 1e16 + 4, 3)]
+        site = select_support_sites(vertices, [(0, 1, 2)], buildplate_y=1e16,
+                                    tip_gap=1.5)['sites'][0]
+        self.assertEqual(site['blocking_faces'], [0])
+        self.assertEqual(site['clearance'], 0)
+
     def test_angle_is_strict(self):
         # normal (0, -cos(a), sin(a))
         a = math.radians(45)

@@ -107,7 +107,20 @@ def select_support_sites(vertices, triangles, *, overhang_deg=45, buildplate_y=N
             raise ValueError('invalid triangle indices')
         faces.append(tuple(int(i) for i in face))
     grid, grid_radius, scale = _integer_grid(points, radius)
-    threshold = math.cos(math.radians(angle))
+    # Compare squared slopes on the integer grid. Use the complementary
+    # angle near vertical so the cosine reaches zero exactly at 90 degrees.
+    if angle <= 45:
+        radians = math.radians(angle)
+        sine, cosine = math.sin(radians), math.cos(radians)
+        if radians < math.ulp(1.0):
+            # Even conversion to radians can underflow for tiny angles.
+            sine = Fraction(angle) * Fraction(math.pi) / 180
+    else:
+        radians = math.radians(90 - angle)
+        sine, cosine = math.cos(radians), math.sin(radians)
+    sn, sd = sine.as_integer_ratio()
+    cn, cd = cosine.as_integer_ratio()
+    sin2, cos2 = (sn * cd) ** 2, (cn * sd) ** 2
     selected = []
     contacts = []
     edges = defaultdict(list)
@@ -116,13 +129,10 @@ def select_support_sites(vertices, triangles, *, overhang_deg=45, buildplate_y=N
         u = tuple(b[i] - a[i] for i in range(3))
         v = tuple(c[i] - a[i] for i in range(3))
         n = (u[1]*v[2]-u[2]*v[1], u[2]*v[0]-u[0]*v[2], u[0]*v[1]-u[1]*v[0])
-        largest = max(map(abs, n))
-        if not largest:
+        if not any(n):
             raise ValueError('degenerate triangle')
-        # Convert to floats only after cancellation, with the largest magnitude at 1.
-        normal = tuple(component / largest for component in n)
-        dot = -normal[1] / math.hypot(*normal)
-        if dot > threshold:
+        nx, ny, nz = n
+        if ny < 0 and (nx * nx + nz * nz) * cos2 < ny * ny * sin2:
             selected.append(idx)
             if min(points[i][1] for i in face) <= plate:
                 contacts.append(idx)
@@ -168,7 +178,8 @@ def select_support_sites(vertices, triangles, *, overhang_deg=45, buildplate_y=N
             tip_upper = math.nextafter(tip, math.inf)
         blockers = []
         highest = plate
-        if tip > plate:
+        above_plate = exact_tip > plate
+        if above_plate:
             for other, face in enumerate(faces):
                 heights = [points[i][1] for i in face]
                 high = max(heights)
@@ -176,9 +187,13 @@ def select_support_sites(vertices, triangles, *, overhang_deg=45, buildplate_y=N
                     continue
                 if _near_projection(xz, [projected[i] for i in face], grid_radius):
                     blockers.append(other)
-                    highest = max(highest, min(high, tip))
-        status = 'insufficient_clearance' if tip <= plate else ('obstructed' if blockers else 'clear')
+                    highest = max(highest, high)
+        status = 'insufficient_clearance' if not above_plate else ('obstructed' if blockers else 'clear')
+        try:
+            clearance = float(max(0, exact_tip - Fraction.from_float(highest)))
+        except OverflowError:
+            clearance = math.inf  # Opposite finite heights can span more than a float.
         sites.append({'face': idx, 'position': center, 'tip_y': tip,
-                      'clearance': max(0.0, tip - highest), 'status': status,
+                      'clearance': clearance, 'status': status,
                       'blocking_faces': blockers})
     return {'clusters': clusters, 'buildplate_faces': contacts, 'sites': sites}
