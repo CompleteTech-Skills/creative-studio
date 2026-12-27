@@ -24,6 +24,47 @@ def box():
 
 
 class CageTests(unittest.TestCase):
+    def test_large_cage_preserves_small_triangle_and_rest_positions(self):
+        for cage in (tetra(), box()):
+            if len(cage.positions) == 4:
+                cage.positions[:] = [[1,1,1], [1,-1,-1], [-1,1,-1], [-1,-1,1]]
+            else:
+                cage.positions = 2*cage.positions - 1
+            cage.positions *= 2**56
+            target = mesh([[0,0,0], [1,0,0], [0,1,0]], [[0,1,2]])
+            rest = target.positions.copy()
+            controls = cage.positions.copy()
+            binding = bind_cage(target, cage)
+            target.positions[:] = -1
+            for shift in ([0,0,0], [16,-32,48]):
+                with self.subTest(count=len(controls), shift=shift):
+                    cage.positions[:] = controls + shift
+                    result = deform_with_cage(target, binding, cage.positions)
+                    np.testing.assert_array_equal(result.positions, rest + shift)
+                    np.testing.assert_array_equal(result.attributes['NORMAL'],
+                                                  np.tile([0,0,1], (3,1)))
+
+    def test_single_control_contraction_preserves_tiny_position(self):
+        cage = box()
+        target = mesh(cage.positions[[0,1,3]], [[0,1,2]])
+        binding = bind_cage(target, cage)
+        moved = cage.positions.copy()
+        moved[1, 0] = 1e-200
+        result = deform_with_cage(target, binding, moved)
+        np.testing.assert_array_equal(result.positions, moved[[0,1,3]])
+        np.testing.assert_array_equal(result.attributes['NORMAL'], np.tile([0,0,1], (3,1)))
+
+    def test_box_near_diagonal_keeps_endpoint_weights(self):
+        cage = box()
+        for height in (1e-200, 1e-310):
+            with self.subTest(height=height):
+                target = mesh([[.5, .5, height]], [])
+                binding = bind_cage(target, cage)
+                np.testing.assert_allclose(binding.weights[0], [.5,0,.5,0,0,0,0,0],
+                                           rtol=0, atol=1e-14)
+                np.testing.assert_allclose(binding.weights @ cage.positions,
+                                           target.positions, rtol=1e-12, atol=0)
+
     def test_thin_tetra_interior_follows_independent_control(self):
         cage = tetra()
         cage.positions[2] = [1, 5e-13, 0]

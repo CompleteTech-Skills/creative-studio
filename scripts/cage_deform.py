@@ -18,6 +18,8 @@ MAX_WEIGHT_BYTES = 128 * 1024 * 1024
 class CageBinding:
     weights: np.ndarray
     target_triangles: np.ndarray
+    rest_target: np.ndarray
+    rest_cage: np.ndarray
 
 
 def _positions(value):
@@ -133,7 +135,7 @@ def _coordinates(x, p, t, scale):
     u = delta / d[:, None]
     u0, u1, u2 = u[t[:, 0]], u[t[:, 1]], u[t[:, 2]]
     cross = (np.cross(u1, u2), np.cross(u2, u0), np.cross(u0, u1))
-    sin = np.column_stack([np.linalg.norm(v, axis=1) for v in cross])
+    sin = np.column_stack([np.hypot.reduce(v, axis=1) for v in cross])
     dots = np.column_stack((np.einsum('ij,ij->i', u1, u2),
                             np.einsum('ij,ij->i', u2, u0),
                             np.einsum('ij,ij->i', u0, u1)))
@@ -151,13 +153,19 @@ def _coordinates(x, p, t, scale):
     s = np.zeros_like(theta)
     s[valid] = determinant[valid, None] / denom[valid]
     valid &= np.all(s != 0, axis=1)
+    # A subnormal sine can produce an overflowing reciprocal. Leave
+    # exponent headroom for division and accumulation. Normalization
+    # cancels this common power of two.
+    factor = 2.0**-128
     w = np.zeros(len(p))
     for i in range(3):
         j, k = (i+1)%3, (i+2)%3
-        contrib = (theta[valid, i]-cos[valid, j]*theta[valid, k]-cos[valid, k]*theta[valid, j]) / (d[t[valid, i]]*sin[valid, j]*s[valid, k])
+        angle = (theta[valid, i] - cos[valid, j]*theta[valid, k]
+                 - cos[valid, k]*theta[valid, j])
+        contrib = factor * angle / (d[t[valid, i]]*sin[valid, j]*s[valid, k])
         np.add.at(w, t[valid, i], contrib)
     total = w.sum()
-    if not np.isfinite(w).all() or not np.isfinite(total) or abs(total) < 1e-14:
+    if not np.isfinite(w).all() or not np.isfinite(total) or abs(total) < factor * 1e-14:
         raise ValueError('singular mean-value coordinates')
     w /= total
     if not np.allclose(w @ delta, 0, atol=1e-9):
@@ -176,7 +184,7 @@ def bind_cage(target_mesh, cage_mesh):
     # One target at a time bounds temporary storage by cage topology size.
     for i, x in enumerate(target):
         weights[i] = _coordinates(x, p, faces, scale)
-    return CageBinding(weights, triangles)
+    return CageBinding(weights, triangles, target.copy(), p.copy())
 
 
 def _deformed_normals(positions, triangles):
@@ -208,7 +216,24 @@ def deform_with_cage(target_mesh, weights, deformed_cage_positions):
     cage = _positions(deformed_cage_positions)
     if not isinstance(weights, CageBinding) or weights.weights.shape != (len(target), len(cage)) or not np.array_equal(t, weights.target_triangles) or not np.isfinite(weights.weights).all():
         raise ValueError('binding does not match target or cage topology')
-    positions = weights.weights @ cage
+    # Rounded weights can erase small details at cage scale. Apply the
+    # change to the saved target, using uniform translations directly.
+    w = weights.weights
+    with np.errstate(over='ignore', invalid='ignore'):
+        delta = cage - weights.rest_cage
+        uniform = np.all(delta == delta[0], axis=0)
+        change = w @ delta
+        change[:, uniform] = delta[0, uniform]
+        positions = weights.rest_target + change
+
+        # A large contraction can cancel the rest position completely.
+        # Prefer direct evaluation where its weighted terms are smaller,
+        # or where subtracting opposite finite endpoints overflowed.
+        magnitude = np.abs(w)
+        direct = magnitude @ np.abs(cage) < magnitude @ np.abs(delta)
+        direct |= ~np.isfinite(positions)
+        if direct.any():
+            np.copyto(positions, w @ cage, where=direct)
     if not np.isfinite(positions).all():
         raise ValueError('nonfinite deformed positions')
     result = deepcopy(target_mesh)
