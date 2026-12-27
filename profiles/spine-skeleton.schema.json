@@ -155,12 +155,12 @@
                   "width": {
                     "type": "integer",
                     "minimum": 1,
-                    "maximum": 1000000
+                    "maximum": 2000000
                   },
                   "height": {
                     "type": "integer",
                     "minimum": 1,
-                    "maximum": 1000000
+                    "maximum": 2000000
                   }
                 },
                 "required": [

@@ -50,7 +50,8 @@ TEXT = {'type': 'string', 'minLength': 1, 'maxLength': 1024}
 DIGEST = {'type': 'string', 'pattern': r'^[0-9a-f]{64}(?![\s\S])'}
 NUMBER = {'type': 'number', 'minimum': -1e9, 'maximum': 1e9}
 TIME = {'type': 'number', 'minimum': 0, 'maximum': 1e6}
-SIZE = {'type': 'integer', 'minimum': 1, 'maximum': 1_000_000}
+# A single row or column can span the full asset_contracts.MAX_SOURCE_PIXELS budget.
+SIZE = {'type': 'integer', 'minimum': 1, 'maximum': 2_000_000}
 COUNT = {'type': 'integer', 'minimum': 1, 'maximum': 2**31 - 1}
 STEPPED = {'const': 'stepped'}
 FILE = _obj({'path': NAME, 'sha256': DIGEST, 'bytes': COUNT})

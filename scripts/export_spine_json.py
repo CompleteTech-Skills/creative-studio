@@ -81,24 +81,17 @@ def _decomposition(source, require_approved):
     try:
         with _reading('DECOMPOSITION', 'The source is not a valid, current character decomposition.',
                       'Run hatch.py decompose-validate on it for the exact reason.'):
-            from character_decomposition import load_decomposition
-            from decomposition_package import (RECEIPT, _check_receipt_labels, _package_validation,
-                                               import_decomposition, verify_package)
-            root = Path(source).resolve()
-            receipt = None
-            if root.is_file():
+            from decomposition_package import RECEIPT, _verified_snapshot, import_decomposition, verify_package
+            # Let the package verifier check the supplied path before resolving links.
+            source = Path(source).absolute()
+            if source.is_file():
                 temporary = tempfile.TemporaryDirectory(prefix='spine-import-')
-                run = Path(temporary.name).resolve() / 'run'
-                import_decomposition(root, run)
-                root = run
-            elif os.path.lexists(root / RECEIPT):
-                receipt = verify_package(root)
-            manifest, digest = load_decomposition(root, with_digest=True)
-            _need(receipt is None or digest == receipt['decomposition_sha256'], 'DECOMPOSITION',
-                  'The package manifest changed during verification.', correction='Restore the exact package and retry.')
-            _, accepted = _package_validation(manifest)
-            if receipt is not None:
-                _check_receipt_labels(receipt, manifest, accepted)
+                root = Path(temporary.name).resolve() / 'run'
+                manifest, digest, accepted = import_decomposition(source, root, return_snapshot=True)
+            else:
+                receipt = verify_package(source) if os.path.lexists(source / RECEIPT) else None
+                root = source.resolve()
+                manifest, digest, accepted = _verified_snapshot(root, receipt)
         _need(accepted or not require_approved, 'APPROVAL', 'The decomposition has no current approval.',
               correction='Approve every component, or leave out --require-approved.')
         yield root, manifest, digest
@@ -109,13 +102,18 @@ def _decomposition(source, require_approved):
                 temporary.cleanup()
 
 
-def _png_headers(payload):
-    """Count IHDR chunks: decoders disagree about which of several headers wins."""
-    count, offset = 0, 8
-    while offset + 8 <= len(payload):
-        count += payload[offset + 4:offset + 8] == b'IHDR'
+def _valid_png_chunks(payload):
+    """Pillow can accept multiple headers or stop before checking the final CRC."""
+    offset = 8
+    while offset + 12 <= len(payload):
+        kind = payload[offset + 4:offset + 8]
+        if (kind == b'IHDR') != (offset == 8):
+            return False
+        if kind == b'IEND':
+            # IEND has zero data bytes and a fixed checksum.
+            return offset + 12 == len(payload) and payload[offset:] == bytes.fromhex('00000000 49454e44 ae426082')
         offset += 12 + int.from_bytes(payload[offset:offset + 4], 'big')
-    return count
+    return False
 
 
 def _picture(path, digest, size, name):
@@ -131,7 +129,7 @@ def _picture(path, digest, size, name):
                   'A part image must be one still picture of its recorded size.', asset=name)
             kind, pixels = image.format, image.convert('RGBA')
         if kind == 'PNG':
-            _need(_png_headers(payload) == 1, 'IMAGE', 'A part image has more than one PNG header.', asset=name)
+            _need(_valid_png_chunks(payload), 'IMAGE', 'A part image has invalid PNG chunks.', asset=name)
             return payload
         stream = io.BytesIO()
         pixels.save(stream, format='PNG')

@@ -19,6 +19,7 @@ import zlib
 from jsonschema import Draft202012Validator
 from PIL import Image
 
+from asset_contracts import MAX_SOURCE_PIXELS
 from character_decomposition import create_decomposition, load_decomposition
 from decomposition_assisted import ingest_reconstruction, request_reconstruction
 from decomposition_fixtures import FIXTURE_ORIGIN, make_fixture
@@ -365,6 +366,30 @@ class SetupPoseTests(SpineCase):
             outputs.append(tree(out))
         self.assertEqual(outputs[0], outputs[1])
         self.assertEqual(outputs[0], outputs[2])
+
+    def test_setup_crop_can_span_the_source_pixel_budget(self):
+        # A single-row crop can use the entire pixel budget along one axis.
+        path = self.home / 'strip.png'
+        size = (MAX_SOURCE_PIXELS, 1)
+        Image.new('RGBA', size, '#285078').save(path)
+        part = {'id': 'strip', 'parent_id': None, 'pivot': None, 'attachments': [], 'provenance': {},
+                'z_index': 0, 'bbox': [0, 0, *size], 'asset': {'path': path.name, 'sha256': file_sha(path)}}
+        manifest = {'canvas': {'width': size[0], 'height': size[1]}, 'components': [part]}
+        skeleton = export_spine_json.Skeleton(self.home, manifest, export_spine_json.Losses())
+        document = spine_contracts.validate_skeleton(skeleton.document({}, {}, None))
+        region = document['skins'][0]['attachments']['strip']['strip']
+        self.assertEqual((region['width'], region['height']), size)
+        Draft202012Validator(spine_contracts.schemas()['spine-skeleton.schema.json']).validate(document)
+
+    def test_archive_uses_the_manifest_verified_during_import(self):
+        archive = self.home / 'package.zip'
+        export_decomposition(self.run_dir, archive)
+        expected = file_sha(self.run_dir / 'decomposition.json')
+        with mock.patch('character_decomposition.load_decomposition', wraps=load_decomposition) as load:
+            code, _, stderr = self.command(source=archive)
+        self.assertEqual(code, 0, stderr)
+        load.assert_called_once()
+        self.assertEqual(self.read()[1]['source']['decomposition_sha256'], expected)
 
     def test_missing_pivot_points_and_a_part_named_root(self):
         source = self.home / 'art.png'
@@ -903,13 +928,17 @@ class RejectionTests(SpineCase):
                                'SPINE_IMAGE'),
             'oversized header': (lambda data, size: data[:8] + chunk(
                 b'IHDR', struct.pack('>II', 10000, 10000) + data[24:29]) + data[33:], 'SPINE_PROJECT'),
+            'truncated end checksum': (lambda data, size: data[:-1], 'SPINE_IMAGE'),
+            'wrong end checksum': (lambda data, size: data[:-1] + b'\0', 'SPINE_IMAGE'),
             'truncated': (lambda data, size: data[:-30], 'SPINE_PROJECT'),
             'other type': (lambda data, size: b'secret', 'SPINE_PROJECT')}
         for index, (name, (payload, code)) in enumerate(damaged.items()):
             with self.subTest(name), warnings.catch_warnings():
                 warnings.simplefilter('default')
+                self.out = self.home / f'out-{index}'
                 project = build_project(self.home / f'project-{index}', self.run_dir, change=drawing(payload))
                 self.rejects(code, '--project', project, '--character', CHARACTER)
+        self.out = self.home / 'out'
         project = build_project(self.home / 'project', self.run_dir)
         for payload in (b'{"secret": NaN}', b'{"secret": 1}', b'\xff', b'[' * 100000):
             (project / 'project.json').write_bytes(payload)
@@ -934,9 +963,9 @@ class RejectionTests(SpineCase):
         export_decomposition(self.run_dir, package)
         path = package / decomposition_package.RECEIPT
         original = json.loads(path.read_bytes())
-        for field in ('source_sha256', 'fixture', 'accepted'):
-            receipt = original.copy()
-            receipt[field] = '0' * 64 if field == 'source_sha256' else not original[field]
+        for field, changed in (('source_sha256', '0' * 64), ('fixture', not original['fixture']),
+                               ('accepted', not original['accepted']), ('semantic_status', 'approved')):
+            receipt = {**original, field: changed}
             write_json(path, receipt)
             decomposition_package._write_zip(archive, package, receipt['files'], receipt)
             for source in (package, archive):
@@ -1014,6 +1043,16 @@ class RejectionTests(SpineCase):
 
     if os.name != 'nt':
         # Ordinary Windows users cannot create links, and a skipped test would fail the delivery gate.
+        def test_package_source_links_follow_the_package_import_policy(self):
+            for name in ('package', 'package.zip'):
+                with self.subTest(name=name):
+                    package = self.home / name
+                    export_decomposition(self.run_dir, package)
+                    link = self.home / ('secret-' + name)
+                    link.symlink_to(package, target_is_directory=package.is_dir())
+                    self.out = self.home / ('out-' + name)
+                    self.rejects('SPINE_DECOMPOSITION', source=link)
+
         def test_link_loops(self):
             loop = self.home / 'secret-loop'
             loop.symlink_to(loop)

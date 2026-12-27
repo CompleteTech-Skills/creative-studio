@@ -129,11 +129,20 @@ def _package_validation(manifest, require_approved=False):
     return validation, accepted
 
 
-def _check_receipt_labels(receipt, manifest, accepted):
-    if (manifest['source']['sha256'] != receipt['source_sha256']
-            or manifest['source']['fixture'] != receipt['fixture']
-            or accepted != receipt['accepted']):
-        raise ValueError('decomposition package labels disagree with current source and review evidence')
+def _verified_snapshot(root, receipt=None):
+    """Bind the transport evidence to the exact manifest used for conversion."""
+    from character_decomposition import load_decomposition
+    manifest, digest = load_decomposition(root, with_digest=True)
+    _, accepted = _package_validation(manifest)
+    if receipt is not None:
+        if digest != receipt['decomposition_sha256']:
+            raise ValueError('decomposition manifest changed during verification')
+        if (manifest['source']['sha256'] != receipt['source_sha256']
+                or manifest['source']['fixture'] != receipt['fixture']
+                or manifest['review']['status'] != receipt['semantic_status']
+                or accepted != receipt['accepted']):
+            raise ValueError('decomposition package labels disagree with current source and review evidence')
+    return manifest, digest, accepted
 
 
 def _receipt(root, files, manifest, validation, accepted):
@@ -269,7 +278,8 @@ def export_decomposition(root, destination, require_approved=False):
             'codex_pet_package': False, 'integration_verified': False}
 
 
-def import_decomposition(source, destination):
+def import_decomposition(source, destination, *, return_snapshot=False):
+    """Import a package, optionally returning the verified snapshot for immediate conversion."""
     source = Path(source).expanduser()
     receipt = verify_package(source)
     source = source.resolve()
@@ -294,8 +304,7 @@ def import_decomposition(source, destination):
                         shutil.copyfileobj(stream, output, length=1024 * 1024)
                     if sha(target) != expected:
                         raise ValueError('decomposition archive changed during import: ' + name)
-        manifest, validation, accepted = _validated(stage)
-        _check_receipt_labels(receipt, manifest, accepted)
+        manifest, digest, accepted = _verified_snapshot(stage, receipt)
         # Keep the transport receipt as history, not an active inventory which
         # would necessarily become stale when this editable run is corrected.
         historical = stage / 'review' / 'imports' / ('package-' + hash_object(receipt) + '.json')
@@ -305,7 +314,9 @@ def import_decomposition(source, destination):
     finally:
         if stage.exists():
             shutil.rmtree(stage)
+    if return_snapshot:
+        return manifest, digest, accepted
     return {'imported': str(destination), 'source_package_inventory_sha256': receipt['inventory_sha256'],
             'source_sha256': receipt['source_sha256'], 'accepted': accepted,
-            'fixture': receipt['fixture'], 'validation': validation,
+            'fixture': receipt['fixture'], 'validation': manifest['validation'],
             'codex_pet_package': False, 'external_integration_verified': False}

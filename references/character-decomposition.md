@@ -308,12 +308,12 @@ python scripts/export_spine_json.py \
   --source output/decomposed-creature --destination output/creature-spine
 ```
 
-`--source` is a decomposition run, or its exported package directory or ZIP. The new directory holds `skeleton.json`, one PNG per part in `images/`, and `loss_report.json`. Source files are not changed. Unapproved decompositions are exported and labeled as such; `--require-approved` refuses them.
+`--source` is a decomposition run, or its exported package directory or ZIP. For a package, give the directory or ZIP itself. The exporter rejects symbolic links to packages and checks the inventory, source hash, fixture flag and review labels against the verified files. The new directory holds `skeleton.json`, `loss_report.json` and an `images/` folder with a PNG for each setup part and any additional drawings shown by the selected clips. Source files are unchanged. Unapproved decompositions are exported and labeled as such. Use `--require-approved` to refuse them.
 
 | Decomposition | Skeleton |
 | --- | --- |
 | Component | One bone, one slot and one region attachment, all named by the component ID |
-| `parent_id` and `pivot` | Bone parent and position. Y is flipped to point up, and the `root` bone is at the bottom center of the canvas |
+| `parent_id` and `pivot` | Bone parent and position. Y is flipped to point up, and the root bone is at the bottom center of the canvas. Its name is `root`, or `_root` if a component already uses `root` |
 | `z_index`, then ID | Slot order, back to front |
 | Extracted PNG | An exact copy, placed by its bounding box |
 
