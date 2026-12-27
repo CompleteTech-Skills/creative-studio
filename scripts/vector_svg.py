@@ -896,6 +896,10 @@ class _InvalidClip(Exception):
     pass
 
 
+class _ClipDepthExceeded(Exception):
+    """This traversal has too little depth left to expand the definition."""
+
+
 class _Builder:
     def __init__(self, root):
         # Share one declaration budget across all sheets and applied inline styles.
@@ -906,7 +910,7 @@ class _Builder:
         self.layer_bytes = _escaped_size(None)
         self.servers = {}
         self.ids, self.clips, self.active_clips = {}, {}, set()
-        self.clip_depth = 0
+        self.clip_min_depth = {}
         self.parents, self.ancestor_styles = {}, {}
         self.dash_patterns = {}
         pending = [root]
@@ -1029,22 +1033,27 @@ class _Builder:
             self.ancestor_styles[id(ancestor)] = inherited
         return inherited
 
-    def clip_reference(self, value):
+    def clip_reference(self, value, remaining):
+        """Return the clip and its expanded height, including geometry nodes."""
         if value.lower() == 'none':
-            return None
-        match = re.fullmatch(r"url\(\s*['\"]?#([^()'\"\s]+)['\"]?\s*\)", value, re.I)
+            return None, 0
+        match = re.fullmatch(r"""url\(\s*(?:'#([^'\s]+)'|"#([^"\s]+)"|#([^()'"\s]+))\s*\)""", value, re.I)
         if not match:
             raise _InvalidClip('unsupported clip')
         try:
-            name = unquote(match[1], encoding='utf-8', errors='strict')
+            name = unquote(match[1] or match[2] or match[3], encoding='utf-8', errors='strict')
         except UnicodeDecodeError:
             raise _InvalidClip('unsupported clip')
-        if name in self.active_clips or len(self.active_clips) >= LIMITS['depth']:
+        if name in self.active_clips:
             raise _InvalidClip('cyclic clip')
+        if remaining < self.clip_min_depth.get(name, 1):
+            raise _ClipDepthExceeded
         if name in self.clips:
             result = self.clips[name]
             if result is None:
                 raise _InvalidClip('unsupported clip')
+            if result[1] > remaining:
+                raise _ClipDepthExceeded
             return result
         element = self.ids.get(name)
         if element is None or element.tag != 'clipPath' or element.attributes.get('clipPathUnits', 'userSpaceOnUse') != 'userSpaceOnUse':
@@ -1052,51 +1061,60 @@ class _Builder:
             raise _InvalidClip('unsupported clip')
         self.active_clips.add(name)
         try:
-            result = Clip(self.clip_node(element, self.clip_parent_style(element), root=True))
+            node, height = self.clip_node(element, self.clip_parent_style(element), remaining, root=True)
+            result = Clip(node), height
             self.clips[name] = result
             return result
+        except _ClipDepthExceeded:
+            # Retry only from a shallower caller with more room to expand.
+            self.clip_min_depth[name] = remaining + 1
+            raise
         except _InvalidClip:
             self.clips[name] = None
             raise
         finally:
             self.active_clips.remove(name)
 
-    def clip_node(self, element, parent, root=False):
-        self.clip_depth += 1
-        try:
-            if self.clip_depth > LIMITS['depth']:
-                _fail('SVG_LIMIT', 'Clip nesting exceeds the depth limit.', element.line)
-            return self._clip_node(element, parent, root)
-        finally:
-            self.clip_depth -= 1
-
-    def _clip_node(self, element, parent, root=False):
-        if element.namespace != SVG_NS or not (root or element.tag in GROUPS or element.tag in SHAPES):
+    def clip_node(self, element, parent, remaining, root=False):
+        if element.namespace != SVG_NS:
+            raise _InvalidClip('unsupported clip child')
+        inherited, own = _style(element, parent, self.rules, self.entries)
+        if not root and own['display'] == 'none':
+            return None, 0
+        if not (root or element.tag in GROUPS or element.tag in SHAPES):
             raise _InvalidClip('unsupported clip child')
         if any(name in element.attributes for name in ('requiredFeatures', 'requiredExtensions', 'systemLanguage')):
             raise _InvalidClip('unsupported condition')
-        inherited, own = _style(element, parent, self.rules, self.entries)
+        if element.tag in SHAPES and inherited['visibility'] != 'visible':
+            return None, 0
+        if remaining <= 0:
+            raise _ClipDepthExceeded
         matrix, origin = self.matrix(element, own)
-        if not root and (own['display'] == 'none' or
-                         element.tag in SHAPES and inherited['visibility'] != 'visible'):
-            return Group(None, None, matrix, origin, 1, (), None)
-        nested = self.clip_reference(own['clip-path'])
+        nested, height = self.clip_reference(own['clip-path'], remaining - 1)
         if root or element.tag in GROUPS:
-            children = tuple(self.clip_node(child, inherited) for child in element.children
-                             if not (child.namespace == SVG_NS and child.tag in ('title', 'desc', 'metadata')))
-            return Group(element.attributes.get('id'), None, matrix, origin, 1, children, nested)
+            children = []
+            for child in element.children:
+                if child.namespace == SVG_NS and child.tag in ('title', 'desc', 'metadata'):
+                    continue
+                node, child_height = self.clip_node(child, inherited, remaining - 1)
+                if node is not None:
+                    children.append(node)
+                    height = max(height, child_height)
+            group = Group(element.attributes.get('id'), None, matrix, origin, 1, tuple(children), nested)
+            return group, height + 1
         subpaths = _basic_shape(element, self.size, LIMITS['segments'] - self.segments)
         self.segments += sum(len(path.segments) + 1 for path in subpaths)
         rule = inherited['clip-rule'].lower()
         if rule not in ('nonzero', 'evenodd'):
             raise _InvalidClip('unsupported clip rule')
         return Shape(element.attributes.get('id'), element.tag, matrix, origin, 1, subpaths,
-                     Paint((0, 0, 0), 1), rule, None, nested)
+                     Paint((0, 0, 0), 1), rule, None, nested), height + 1
 
     def element_clip(self, element, own):
         try:
-            return self.clip_reference(own['clip-path'])
-        except _InvalidClip:
+            clip, _ = self.clip_reference(own['clip-path'], LIMITS['depth'])
+            return clip
+        except (_InvalidClip, _ClipDepthExceeded):
             self.omit('clip-path', element)
             return None
 

@@ -161,3 +161,51 @@ class ClipTests(unittest.TestCase):
             with self.assertRaises(RigError) as caught:
                 rasterize(doc)
             self.assertEqual(caught.exception.report['code'], 'SVG_LIMIT')
+
+    def test_display_none_skips_unsupported_clip_subtrees(self):
+        for child in ('<text class="off">label</text>',
+                      '<rect display="none" systemLanguage="fr"/>',
+                      '<g style="display:none" transform="invalid"><use href="#x"/></g>'):
+            with self.subTest(child=child):
+                doc = document('<style>.off {display:none}</style>'
+                               f'<defs><clipPath id="c">{child}<rect width="5" height="10"/>'
+                               '</clipPath></defs><rect width="10" height="10" clip-path="url(#c)"/>')
+                self.assertFalse(omitted(doc))
+                image = rasterize(doc)
+                self.assertEqual([image.getpixel((x, 5))[3] for x in (2, 7)], [255, 0])
+        for child in ('<text>label</text>', '<rect systemLanguage="fr"/>'):
+            doc = document(f'<defs><clipPath id="c">{child}</clipPath></defs>'
+                           '<rect width="10" height="10" clip-path="url(#c)"/>')
+            self.assertEqual([item.feature for item in omitted(doc)], ['clip-path'])
+
+    def test_clip_depth_is_independent_of_layer_order(self):
+        definitions = ''.join(f'<clipPath id="c{i}" clip-path="url(#c{i+1})"/>'
+                              for i in range(1, 64))
+        definitions += ('<clipPath id="c64" clip-path="url(#c65)">'
+                        '<rect width="10" height="10"/></clipPath>')
+        definitions += '<clipPath id="c65"><rect width="5" height="10"/></clipPath>'
+        for order in ((1, 64, 2, 3), (64, 3, 2, 1)):
+            with self.subTest(order=order):
+                layers = ''.join(f'<rect id="r{i}" width="10" height="10" clip-path="url(#c{i})"/>'
+                                 for i in order)
+                doc = document(f'<defs>{definitions}</defs>{layers}')
+                self.assertEqual(sorted((item.layer, item.feature) for item in omitted(doc)),
+                                 [('r1', 'clip-path'), ('r2', 'clip-path')])
+                image = rasterize(doc, 'r64')
+                self.assertEqual([image.getpixel((x, 5))[3] for x in (2, 7)], [255, 0])
+                self.assertIsNotNone(doc.layers[order.index(3)].node.clip)
+
+    def test_quoted_clip_fragments(self):
+        for ref in ("url('#frame(1)')", "url(&quot;#frame(1)&quot;)", 'url(#frame%281%29)'):
+            with self.subTest(ref=ref):
+                doc = document('<defs><clipPath id="frame(1)"><rect width="5" height="10"/>'
+                               f'</clipPath></defs><rect width="10" height="10" clip-path="{ref}"/>')
+                self.assertFalse(omitted(doc))
+                image = rasterize(doc)
+                self.assertEqual([image.getpixel((x, 5))[3] for x in (2, 7)], [255, 0])
+
+    def test_unpaired_clip_quotes_are_unsupported(self):
+        for ref in ("url('#c)", "url(#c')", "url('#c&quot;)"):
+            with self.subTest(ref=ref):
+                doc = document(f'<defs><clipPath id="c"/></defs><rect clip-path="{ref}"/>')
+                self.assertEqual([item.feature for item in omitted(doc)], ['clip-path'])
