@@ -61,6 +61,37 @@ class NavigationTests(unittest.TestCase):
             with self.subTest(start=start):
                 self.assertEqual(route(start, goal, (0, 0, 1, 1), walls).status, 'no-route')
 
+    def test_mixed_decimal_corner_connectors_and_smoothing(self):
+        a, b = (.15, .05), (.30000000000000004, .2)
+        walls = [box(.29, 0, .31, .01), box(.1, .19, .11, .2)]
+        for start, goal in ((a, b), (b, a)):
+            with self.subTest(start=start):
+                result = route(start, goal, (.1, 0, .31, .2), walls, cell_size=.2)
+                self.assertEqual(result.status, 'no-route')
+                detour = route(start, goal, (.1, 0, .31, .2), walls[:1], cell_size=.2)
+                self.assertEqual(detour.path, (start, (.1, .2), goal))
+
+    def test_exact_boundary_row_allows_detour(self):
+        a, b = (0, .6), (.7, .6)
+        walls = [box(.3, .6, .4, 1.5)]
+        for start, goal in ((a, b), (b, a)):
+            with self.subTest(start=start):
+                result = route(start, goal, (0, .6, .7, 1.65), walls, cell_size=.35)
+                self.assertEqual(result.status, 'ok')
+                self.assertEqual(max(z for x, z in result.path), 1.65)
+                self.assert_safe(result.path, walls, 0)
+
+    def test_exact_boundary_row_counts_toward_budget(self):
+        # Four rows of 62,501 nodes exceed the budget.
+        with self.assertRaisesRegex(ValueError, 'budget'):
+            route((0, .6), (0, .6), (0, .6, 21875, 1.65), [], cell_size=.35)
+
+    def test_partial_final_cell_keeps_in_bounds_connector(self):
+        # .9 / .1 rounds up to 9, but the exact ratio is just below it.
+        # Counting a tenth column would put 25,001 rows over budget.
+        result = route((.8, 0), (.9, 0), (0, 0, .9, 2500.05), [], cell_size=.1)
+        self.assertEqual(result.path, ((.8, 0), (.9, 0)))
+
     def test_decimal_grid_smoothing_preserves_blocked_corner(self):
         a, b = (.1, 0), (.30000000000000004, .2)
         walls = [box(.29, 0, .31, .01)]

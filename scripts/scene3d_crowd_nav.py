@@ -88,10 +88,14 @@ def route(start, goal, bounds, obstacles, *, cell_size=1.0, clearance=0.0):
         raise ValueError('Invalid bounds, cell size or clearance')
     if not all(x0 <= p[0] <= x1 and z0 <= p[1] <= z1 for p in (start, goal)):
         raise ValueError('Endpoints must be within bounds')
-    spans = ((x1-x0)/cell_size, (z1-z0)/cell_size)
-    if not all(math.isfinite(n) and 0 <= n < MAX_CELLS for n in spans):
-        raise ValueError('Grid exceeds cell budget')
-    nx, nz = (math.floor(n)+1 for n in spans)
+    origin = (Fraction(x0), Fraction(z0))
+    step = Fraction(cell_size)
+
+    def grid_position(p):
+        # Round only after subtracting and dividing the exact input values.
+        return tuple((Fraction(v)-o)/step for v, o in zip(p, origin))
+
+    nx, nz = (math.floor(n)+1 for n in grid_position((x1, z1)))
     if nx * nz > MAX_CELLS:
         raise ValueError('Grid exceeds cell budget')
     walls = []
@@ -124,15 +128,17 @@ def route(start, goal, bounds, obstacles, *, cell_size=1.0, clearance=0.0):
         pb, nb = b
         if not _clear(pa, pb, walls):
             return False
-        # A simultaneous crossing of two nearest-node cell boundaries is a
-        # diagonal grid move. Its two side nodes must be unoccupied, just as
-        # they are for A*. Exact arithmetic preserves simultaneous crossings.
-        origin = (Fraction(x0), Fraction(z0))
-        step = Fraction(cell_size)
-        aa = tuple(map(Fraction, na)) if na is not None else tuple(
-            (Fraction(v)-o)/step for v, o in zip(pa, origin))
-        bb = tuple(map(Fraction, nb)) if nb is not None else tuple(
-            (Fraction(v)-o)/step for v, o in zip(pb, origin))
+        # Generated points can round away from their lattice positions.
+        # Neither representation may hide a blocked diagonal crossing.
+        world_a, world_b = grid_position(pa), grid_position(pb)
+        if not corners_clear(world_a, world_b):
+            return False
+        aa = world_a if na is None else na
+        bb = world_b if nb is None else nb
+        return (aa == world_a and bb == world_b) or corners_clear(aa, bb)
+
+    def corners_clear(aa, bb):
+        # Crossing both half-step boundaries at once requires two clear side nodes.
         crossings = []
         for axis, count in enumerate((nx, nz)):
             delta = bb[axis] - aa[axis]
@@ -157,18 +163,19 @@ def route(start, goal, bounds, obstacles, *, cell_size=1.0, clearance=0.0):
 
     def endpoint(p):
         # Preserve lattice identity when an endpoint is exactly a generated node.
-        indices = (round((p[0]-x0)/cell_size), round((p[1]-z0)/cell_size))
+        indices = tuple(map(round, grid_position(p)))
         if 0 <= indices[0] < nx and 0 <= indices[1] < nz and point(indices) == p:
             return (p, indices)
         return (p, None)
 
     def connectors(p):
-        fx, fz = (p[0]-x0)/cell_size, (p[1]-z0)/cell_size
+        waypoint = endpoint(p)
+        fx, fz = waypoint[1] if waypoint[1] is not None else grid_position(p)
         nodes = sorted({(x, z) for x in (math.floor(fx), math.ceil(fx))
                         for z in (math.floor(fz), math.ceil(fz))
                         if 0 <= x < nx and 0 <= z < nz})
         return {n: math.dist(p, point(n)) for n in nodes
-                if shortcut_clear(endpoint(p), (point(n), n))}
+                if shortcut_clear(waypoint, (point(n), n))}
 
     starts, goals = connectors(start), connectors(goal)
     if not starts or not goals:
