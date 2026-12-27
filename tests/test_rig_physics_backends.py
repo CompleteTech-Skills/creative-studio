@@ -7,10 +7,12 @@ from copy import deepcopy
 from dataclasses import replace
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
@@ -23,6 +25,7 @@ import venv
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]/'scripts'))
 import physics_backends as physics
 from physics_backend_example import build_inputs
+from physics_rigid import overlap
 
 
 def error_code(test,expected,operation):
@@ -33,8 +36,16 @@ def error_code(test,expected,operation):
     return raised.exception
 
 
+def isolate_slot(add_cleanup):
+    # Parallel test workers must not contend for the user's one global slot.
+    directory=tempfile.TemporaryDirectory(prefix='hatch-physics-slot-');add_cleanup(directory.cleanup)
+    environment=patch.dict(os.environ,HATCH_PHYSICS_SLOT_ROOT=directory.name)
+    environment.start();add_cleanup(environment.stop)
+
+
 class PhysicsBackendAdmissionTests(unittest.TestCase):
     def setUp(self):
+        isolate_slot(self.addCleanup)
         self.world,self.payloads=build_inputs()
         self.backend=physics.BlenderBackend('/not/an/installed/blender')
         self.temp=tempfile.TemporaryDirectory(prefix='hatch-physics-tests-')
@@ -162,15 +173,152 @@ class PhysicsBackendAdmissionTests(unittest.TestCase):
             bad=dict(self.payloads);bad['project.json']=b'{}'
             error_code(self,'PHYSICS_SOURCE_INVALID',lambda:self.backend.prepare(self.world,bad))
 
-    def test_process_output_budget_and_global_os_worker_lock(self):
+    def test_process_output_budget_and_shared_os_worker_lock(self):
         error_code(self,'PHYSICS_RESOURCE_LIMIT',lambda:physics._run_process(
             [sys.executable,'-I','-c','import sys,time;sys.stdout.write("x"*2000000);sys.stdout.flush();time.sleep(1)'],self.root,
             timeout=5,memory_bytes=1024**3,output_bytes=65536,label='output'))
-        with physics._slot():
+        shared=self.root/'shared-slot'
+        with physics._slot(shared):
             error_code(self,'PHYSICS_BUSY',lambda:physics._run_process(
                 [sys.executable,'-I','-c','raise RuntimeError("must not launch")'],self.root,
-                timeout=5,memory_bytes=1024**3,output_bytes=16*1024**2,label='locked'))
+                timeout=5,memory_bytes=1024**3,output_bytes=16*1024**2,label='locked',slot_root=shared))
+            # A different root is a different slot; release makes this one free.
+            physics._run_process([sys.executable,'-I','-c','pass'],self.root,
+                timeout=5,memory_bytes=1024**3,output_bytes=16*1024**2,label='separate')
         self.assertFalse((self.root/'locked-stdout.log').exists())
+        with physics._slot(shared):pass
+
+    def test_default_slot_stays_shared_and_isolation_is_opt_in(self):
+        with patch.object(physics.tempfile,'gettempdir',return_value=str(self.root)):
+            with patch.dict(os.environ):
+                del os.environ['HATCH_PHYSICS_SLOT_ROOT']
+                with physics._slot():
+                    owner=str(os.getuid() if hasattr(os,'getuid') else os.getpid())
+                    self.assertTrue((self.root/('hatch-physics-workers-'+owner)).is_dir())
+                    error_code(self,'PHYSICS_BUSY',physics._slot().__enter__)
+                    # An empty override is no override, never a second slot.
+                    os.environ['HATCH_PHYSICS_SLOT_ROOT']=''
+                    error_code(self,'PHYSICS_BUSY',physics._slot().__enter__)
+                    os.environ['HATCH_PHYSICS_SLOT_ROOT']=str(self.root/'isolated')
+                    with physics._slot():
+                        error_code(self,'PHYSICS_BUSY',physics._slot().__enter__)
+
+    @unittest.skipUnless(os.name == 'posix','POSIX file permissions')
+    def test_existing_main_lock_is_accepted_and_secured(self):
+        owner=str(os.getuid())
+        default=self.root/('hatch-physics-workers-'+owner)
+        explicit=self.root/'explicit-slot'
+        cases = ((0o700, True), (0o300, True), (0o300, False))
+        for root in (default,explicit):
+            root.mkdir(mode=0o700)
+            lock=root/'.slot.rig.lock'
+            lock.touch()
+            argument = None if root == default else root
+            with patch.object(physics.tempfile, 'gettempdir', return_value=str(self.root)), patch.dict(os.environ, HATCH_PHYSICS_SLOT_ROOT=''):
+                for mode, search_flags in cases:
+                    with self.subTest(root=root.name, mode=oct(mode), search_flags=search_flags), patch.dict(vars(os)):
+                        if not search_flags:
+                            os.__dict__.pop('O_PATH', None)
+                            os.__dict__.pop('O_SEARCH', None)
+                        lock.chmod(0o664)
+                        root.chmod(mode)
+                        try:
+                            with physics._slot(argument):
+                                self.assertEqual(stat.S_IMODE(lock.stat().st_mode), 0o600)
+                                error_code(self, 'PHYSICS_BUSY', physics._slot(argument).__enter__)
+                            with physics._slot(argument):
+                                pass
+                        finally:
+                            root.chmod(0o700)
+
+    @unittest.skipUnless(os.name == 'posix', 'POSIX directory permissions')
+    def test_unsearchable_slot_root_is_rejected_before_launch(self):
+        slot = self.root / 'unsearchable'
+        slot.mkdir(mode=0o700)
+        slot.chmod(0o600)
+        try:
+            if os.access(slot, os.X_OK):
+                self.skipTest('Current user can bypass directory search permissions')
+            with patch.object(physics.subprocess, 'Popen', side_effect=AssertionError('Worker must not launch')) as launch:
+                error_code(self, 'PHYSICS_LOCK', lambda: physics._run_process(
+                    [sys.executable, '-I', '-c', 'pass'], self.root, timeout=5,
+                    memory_bytes=1024**3, output_bytes=16*1024**2,
+                    label='unsearchable', slot_root=slot))
+                launch.assert_not_called()
+            self.assertFalse((self.root / 'unsearchable-stdout.log').exists())
+        finally:
+            slot.chmod(0o700)
+
+    def test_unsafe_slot_roots_are_rejected_before_launch(self):
+        private=self.root/'private';private.mkdir(mode=0o700)
+        (self.root/'link').symlink_to(private,target_is_directory=True)
+        (self.root/'file').write_bytes(b'')
+        shared=self.root/'group-readable';shared.mkdir();shared.chmod(0o750)
+        values=['relative-slot',self.root/'missing'/'slot',private/'..'/'slot',
+                self.root/'link',self.root/'file']
+        if os.name == 'posix': values.append(shared)
+        for value in values:
+            with self.subTest(value=Path(value).name):
+                error_code(self,'PHYSICS_LOCK',physics._slot(value).__enter__)
+                with patch.dict(os.environ,HATCH_PHYSICS_SLOT_ROOT=str(value)):
+                    error_code(self,'PHYSICS_LOCK',lambda:physics._run_process(
+                        [sys.executable,'-I','-c','raise RuntimeError("must not launch")'],self.root,
+                        timeout=5,memory_bytes=1024**3,output_bytes=16*1024**2,label='unsafe'))
+        self.assertFalse((self.root/'unsafe-stdout.log').exists())
+        for value in (self.root / 'invalid\0leaf', self.root / 'invalid\0parent' / 'slot'):
+            with self.subTest(value=value):
+                error_code(self, 'PHYSICS_LOCK', physics._slot(value).__enter__)
+
+    def test_slot_rejects_redirects_and_unsafe_lock_files(self):
+        root=self.root/'slot-root';root.mkdir(mode=0o700)
+        outside=self.root/'outside';outside.mkdir()
+        (root/'slot').symlink_to(outside, target_is_directory=True)
+        error_code(self,'PHYSICS_LOCK',lambda:physics._run_process(
+            [sys.executable,'-I','-c','pass'],self.root,timeout=5,memory_bytes=1024**3,
+            output_bytes=16*1024**2,label='redirect',slot_root=root))
+        self.assertFalse((self.root/'redirect-stdout.log').exists())
+        self.assertFalse((outside.parent/('.'+outside.name+'.rig.lock')).exists())
+        (root/'slot').unlink()
+        lock=root/'.slot.rig.lock';target=outside/'target';target.write_bytes(b'keep')
+        lock.symlink_to(target)
+        error_code(self,'PHYSICS_LOCK',physics._slot(root).__enter__)
+        self.assertEqual(target.read_bytes(),b'keep')
+        lock.unlink()
+        os.link(target,lock)
+        error_code(self,'PHYSICS_LOCK',physics._slot(root).__enter__)
+        lock.unlink()
+        lock.mkdir()
+        error_code(self,'PHYSICS_LOCK',physics._slot(root).__enter__)
+
+    @unittest.skipUnless(os.name == 'posix','POSIX directory permissions')
+    def test_slot_rejects_replaceable_ancestors(self):
+        shared=self.root/'shared';shared.mkdir(mode=0o777);shared.chmod(0o777)
+        private=shared/'private';private.mkdir(mode=0o700)
+        for slot in (private, private/'nested'):
+            with self.subTest(slot=slot):
+                error_code(self,'PHYSICS_LOCK',physics._slot(slot).__enter__)
+        alias=shared/'alias';alias.symlink_to(self.root,target_is_directory=True)
+        error_code(self,'PHYSICS_LOCK',physics._slot(alias/'other-slot').__enter__)
+        aliases = self.root / 'aliases'
+        aliases.mkdir(mode=0o700)
+        absolute = aliases / 'absolute'
+        absolute.symlink_to(alias, target_is_directory=True)
+        relative = aliases / 'relative'
+        relative.symlink_to('../shared/alias', target_is_directory=True)
+        for hop in (absolute, relative):
+            with self.subTest(hop=hop.name):
+                with self.assertRaises(physics.BackendError) as raised:
+                    with physics._slot(hop / 'other-slot'):
+                        pass
+                self.assertEqual(raised.exception.report['code'], 'PHYSICS_LOCK')
+
+        shared.chmod(0o1777)
+        with physics._slot(private):
+            error_code(self,'PHYSICS_BUSY',physics._slot(private).__enter__)
+        with physics._slot(self.root / 'other-slot'):
+            for hop in (absolute, relative):
+                with self.subTest(hop=hop.name):
+                    error_code(self, 'PHYSICS_BUSY', physics._slot(hop / 'other-slot').__enter__)
 
     def test_fast_exit_worker_output_and_each_log_cap_are_enforced(self):
         sleep = time.sleep
@@ -357,12 +505,216 @@ class PhysicsBackendAdmissionTests(unittest.TestCase):
             self.assertEqual(physics._failure_state(code),state)
 
 
+class InitialOverlapTests(unittest.TestCase):
+    """Bodies that start inside each other are thrown apart, so admission refuses them."""
+    CUBE=dict(type='box',size=[1,1,1])
+    BALL=dict(type='sphere',radius=.5)
+
+    @staticmethod
+    def turn(degrees,axis):
+        half=math.radians(degrees)/2;norm=math.hypot(*axis)
+        return [math.sin(half)*x/norm for x in axis]+[math.cos(half)]
+
+    @staticmethod
+    def placed(shape,position=(0,0,0),rotation=(0,0,0,1)):
+        return dict(transform=dict(translation=list(position),rotation=list(rotation)),colliders=[dict(shape=shape)])
+
+    def world(self,shape,position,*,rotation=(0,0,0,1),backend='blender',rate=240,floor=None):
+        world,_=build_inputs(backend=backend,dynamic_shape=shape['type'])
+        world['solver']['fixed_step']=dict(numerator=1,denominator=rate)
+        body,ground=world['bodies']
+        body['transform']=dict(translation=list(position),rotation=list(rotation))
+        body['colliders'][0]['shape']=deepcopy(shape)
+        moments=physics._primitive_inertia(body)
+        body['mass']['inertia']=[[moments[i] if i==j else 0 for j in range(3)] for i in range(3)]
+        if floor:ground['colliders'][0]['shape']['size']=floor;ground['transform']['translation']=[0,-floor[1]/2,0]
+        return world
+
+    def admit(self,world):
+        return physics._admit_world(world,world['solver']['backend'])
+
+    def refuse(self,world):
+        error = error_code(self,'PHYSICS_INITIAL_OVERLAP',lambda:self.admit(world))
+        self.assertEqual(error.report['category'], 'invalid-input')
+        return error
+
+    def test_reported_overlaps_are_refused_and_contact_is_admitted_on_both_backends(self):
+        for backend in ('blender','pybullet'):
+            for shape in (self.CUBE,self.BALL):
+                for depth in (.05,.2,.01,.5,1):
+                    with self.subTest(backend=backend,shape=shape['type'],depth=depth):
+                        error=self.refuse(self.world(shape,[0,.5-depth,0],backend=backend))
+                        # Below the 0.2 m floor's middle, down is the shorter way out for a cube.
+                        self.assertIn('Bodies ball and floor start %.6g m inside'%min(depth,1.2-depth),str(error))
+                for height in (.5,.5000001,3):
+                    with self.subTest(backend=backend,shape=shape['type'],height=height):
+                        self.admit(self.world(shape,[0,height,0],backend=backend))
+
+    def test_refusal_comes_before_any_backend_is_started(self):
+        world=self.world(self.CUBE,[0,.45,0])
+        backend=physics.BlenderBackend('/not/an/installed/blender')
+        with patch.object(backend,'_discover') as discover:
+            error_code(self,'PHYSICS_INITIAL_OVERLAP',lambda:backend.prepare(world,{'project.json':b'{}'}))
+            discover.assert_not_called()
+
+    def test_allowed_depth_follows_the_solver_step_and_the_thinner_body(self):
+        for rate,allowed in [(24,.25/24),(240,.25/240),(2400,.25/2400)]:
+            with self.subTest(rate=rate):
+                self.admit(self.world(self.CUBE,[0,.5-allowed*.99,0],rate=rate))
+                self.refuse(self.world(self.CUBE,[0,.5-allowed*1.01,0],rate=rate))
+        substeps=self.world(self.CUBE,[0,.4995,0]);self.admit(substeps)
+        substeps['solver']['substeps']=10;self.refuse(substeps)
+        # A coarse step must not hide a small body, or a thin floor, inside the other.
+        for shape,floor in [(dict(type='sphere',radius=.001),[10,.2,10]),
+                            (self.CUBE,[.002,.2,10]),(self.CUBE,[10,.002,10]),(self.CUBE,[10,.2,.002])]:
+            rest=shape.get('radius',.5)
+            self.admit(self.world(shape,[0,rest-.00019,0],rate=24,floor=floor))
+            self.refuse(self.world(shape,[0,rest-.00021,0],rate=24,floor=floor))
+
+    def test_rounding_at_allowed_depth_on_both_backends(self):
+        # These binary floats have exactly 1/1024 m overlap, although summing
+        # the projected half sizes rounds the measured depth upward.
+        for backend in ('blender', 'pybullet'):
+            with self.subTest(backend=backend):
+                world=self.world(self.CUBE,[0,0.9990234375000003,0],backend=backend,rate=256)
+                world['fps']=dict(numerator=32,denominator=1)
+                ground=world['bodies'][1]
+                ground['colliders'][0]['shape']['size']=[1,1.0000000000000007,1]
+                ground['transform']['translation']=[0,0,0]
+                self.admit(world)
+                world['bodies'][0]['transform']['translation'][1]-=1e-10
+                self.refuse(world)
+                # The common floor example also rounds just beyond its limit.
+                floor_world=self.world(self.CUBE,[0,.499,0],backend=backend,rate=250)
+                floor_world['fps']=dict(numerator=25,denominator=1)
+                self.admit(floor_world)
+                floor_world['bodies'][0]['transform']['translation'][1]=.4989999999
+                self.refuse(floor_world)
+
+    def test_nearly_parallel_long_edges_at_finest_step(self):
+        shape = dict(type='box', size=[1000,.1,.1])
+        world = self.world(shape, [0,0,0], backend='pybullet', rate=240)
+        world['solver']['substeps'] = 1000
+        world['fps'] = dict(numerator=240, denominator=1)
+        world['frame_range']['end'] = 2
+        other = world['bodies'][1]
+        other['colliders'][0]['shape'] = deepcopy(shape)
+        angle = 9.9e-10
+        other['transform'] = dict(translation=[0,.09999927875108322,.09999927875108322],
+                                  rotation=[0,math.sin(angle/2)/math.sqrt(2),math.sin(angle/2)/math.sqrt(2),math.cos(angle/2)])
+        self.assertAlmostEqual(overlap(*world['bodies']), 1.020e-6, delta=2e-9)
+        self.admit(world)
+        other['transform']['translation'][1] -= 1e-7
+        other['transform']['translation'][2] -= 1e-7
+        self.refuse(world)
+
+    def test_nearly_parallel_long_edges_with_a_common_rotation(self):
+        shape = dict(type='box', size=[1000,.1,.1])
+        world = self.world(shape, [0,0,0], backend='pybullet', rate=240,
+                           rotation=[.2,.3,.4,.8426149773176358])
+        world['solver']['substeps'] = 1000
+        world['fps'] = dict(numerator=240, denominator=1)
+        world['frame_range']['end'] = 2
+        first, second = world['bodies']
+        second['colliders'][0]['shape'] = deepcopy(shape)
+        second['transform'] = dict(translation=[.011147620050978512,.050295038152260316,.13170364917471114],
+                                   rotation=[.19999999996499823,.30000000022492673,.4000000003649339,.8426149770726233])
+        # Independent high-precision vertex projections give a 1.020 µm depth.
+        self.assertAlmostEqual(overlap(first, second), 1.020e-6, delta=2e-9)
+        self.assertAlmostEqual(overlap(second, first), 1.020e-6, delta=2e-9)
+        self.admit(world)
+        second['transform']['translation'] = [value*.999999 for value in second['transform']['translation']]
+        self.refuse(world)
+
+    def test_declared_contact_tolerance_is_allowed_on_top(self):
+        world=self.world(self.CUBE,[0,.45,0],backend='pybullet');self.refuse(world)
+        world['solver']['stability']=dict(contact_penetration_tolerance=.05);self.admit(world)
+        world['bodies'][0]['transform']['translation'][1]=.4495;self.admit(world)
+        world['bodies'][0]['transform']['translation'][1]=.448
+        self.assertIn('at most 0.0510417 m is allowed', str(self.refuse(world)))
+
+    def test_only_pairs_that_can_push_a_dynamic_body_are_compared(self):
+        world=self.world(self.CUBE,[0,3,0]);floor=world['bodies'][1]
+        wall=deepcopy(floor);wall['id']='wall';wall['colliders'][0]['id']='wall-collider'
+        world['bodies'].append(wall);self.admit(world)
+        other=deepcopy(world['bodies'][0]);other['id']='other';other['colliders'][0]['id']='other-collider'
+        other['transform']['translation']=[.9,3,0];world['bodies'].insert(2,other)
+        self.assertIn('Bodies ball and other',str(self.refuse(world)))
+        sunk=self.world(self.CUBE,[0,.4,0]);sunk['bodies'].reverse()
+        self.assertIn('Bodies floor and ball',str(self.refuse(sunk)))
+        other['transform']['translation']=[1,3,0];self.admit(world)
+        kinematic=self.world(self.CUBE,[0,.4,0])
+        kinematic['assets'].append(dict(id='floor-motion',version='1.0.0',kind='animation',path='floor-motion.json',sha256='0'*64))
+        kinematic['bodies'][1].update(mode='kinematic',authority='animation',animation='floor-motion')
+        self.refuse(kinematic)
+        kinematic['bodies'][0]['transform']['translation'][1]=.5;self.admit(kinematic)
+
+    def test_repository_stack_touches_and_a_sunk_stack_is_refused(self):
+        from physics_rigid_example import build_falling_inputs,build_stack_inputs
+        for backend in ('blender','pybullet'):
+            self.admit(build_falling_inputs(backend=backend)[0])
+            self.admit(build_stack_inputs(backend=backend)[0])
+            self.admit(build_stack_inputs(backend=backend,overlap=.001)[0])
+            sunk=build_stack_inputs(backend=backend,overlap=.002)[0]
+            self.assertIn('0.002 m inside',str(self.refuse(sunk)))
+
+    def test_depth_is_exact_for_each_shape_pair_and_rotation(self):
+        cube,ball=self.CUBE,self.BALL
+        edge,corner=.5**.5,.75**.5
+        on_edge=self.turn(45,[0,0,1]);on_corner=self.turn(math.degrees(math.acos(3**-.5)),[1,0,-1])
+        slab=dict(type='box',size=[10,1,10])
+        # Each second body touches the first at `reach` along `way`, then slides along the contact.
+        cases=dict(
+            spheres=(ball,None,dict(type='sphere',radius=.25),None,[1,2,-2],.75,[0,0,0]),
+            sphere_on_face=(slab,None,ball,None,[0,1,0],1,[3,0,-2]),
+            sphere_at_edge=(cube,None,ball,None,[-1,1,0],edge+.5,[0,0,.3]),
+            sphere_at_corner=(cube,None,ball,None,[1,-1,-1],corner+.5,[0,0,0]),
+            sphere_on_turned_box=(cube,on_edge,ball,None,[0,1,0],edge+.5,[0,0,-.3]),
+            box_on_face=(slab,None,cube,None,[0,1,0],1,[3,0,-2]),
+            box_on_edge=(slab,None,cube,on_edge,[0,1,0],.5+edge,[3,0,-2]),
+            box_on_corner=(slab,None,cube,on_corner,[0,1,0],.5+corner,[-3,0,2]),
+            crossed_edges=(cube,on_edge,cube,self.turn(45,[1,0,0]),[0,1,0],2*edge,[.2,0,-.3]))
+        for name,(first,first_turn,second,second_turn,way,reach,slide) in cases.items():
+            norm=math.hypot(*way)
+            for depth in (.1,.001,0,-.001,-.5):
+                with self.subTest(case=name,depth=depth):
+                    left=self.placed(first,(3,-2,5),first_turn or (0,0,0,1))
+                    right=self.placed(second,[a+b*(reach-depth)/norm+c for a,b,c in zip((3,-2,5),way,slide)],second_turn or (0,0,0,1))
+                    for pair in ((left,right),(right,left)):
+                        if depth>=0:self.assertAlmostEqual(overlap(*pair),depth,places=9)
+                        else:self.assertLess(overlap(*pair),0)
+
+    def test_depth_of_contained_bodies_is_the_shortest_way_out(self):
+        slab=self.placed(dict(type='box',size=[10,1,10]))
+        for shape,position,depth in [(self.BALL,(0,0,0),1),(self.BALL,(0,.2,0),.8),(self.BALL,(4.9,0,0),.6),(self.CUBE,(0,.2,0),.8)]:
+            with self.subTest(shape=shape['type'],position=position):
+                self.assertAlmostEqual(overlap(slab,self.placed(shape,position)),depth,places=12)
+        self.assertEqual(overlap(self.placed(self.BALL),self.placed(self.BALL)),1)
+
+    def test_rounding_in_a_quaternion_does_not_resize_a_box(self):
+        cube=self.placed(self.CUBE,(0,1,0));turn=self.turn(30,[1,2,3])
+        floor=dict(type='box',size=[1000,1,1000])
+        self.assertAlmostEqual(overlap(cube,self.placed(floor,rotation=turn)),
+            overlap(cube,self.placed(floor,rotation=[value*1.000004 for value in turn])),places=9)
+
+    def test_turned_bodies_beside_each_other_are_not_mistaken_for_overlap(self):
+        # Their upright bounding boxes overlap, but the bodies themselves do not.
+        beam=dict(type='box',size=[4,.1,.1]);tilt=self.turn(45,[0,0,1])
+        for shape,position in [(beam,(.2,-.2,0)),(self.BALL,(1,-1,0)),(self.CUBE,(1,-1,0))]:
+            with self.subTest(shape=shape['type'],position=position):
+                turned=self.placed(shape,position,tilt if shape is beam else (0,0,0,1))
+                self.assertLess(overlap(self.placed(beam,rotation=tilt),turned),0)
+        self.admit(self.world(self.CUBE,[0,.5**.5,0],rotation=self.turn(45,[0,0,1])))
+        self.refuse(self.world(self.CUBE,[0,.6,0],rotation=self.turn(45,[0,0,1])))
+
+
 @unittest.skipUnless(os.environ.get('HATCH_PHYSICS_BACKEND_TEST')=='1','Explicit real physics backend test gate is not enabled.')
 class BlenderPhysicsLifecycleTests(unittest.TestCase):
     backend_class=physics.BlenderBackend
 
     @classmethod
     def setUpClass(cls):
+        isolate_slot(cls.addClassCleanup)
         cls.directory=tempfile.TemporaryDirectory(prefix='hatch-physics-real-')
         cls.root=Path(cls.directory.name)
         cls.backend=cls.backend_class()
@@ -615,6 +967,72 @@ class PyBulletPhysicsLifecycleTests(BlenderPhysicsLifecycleTests):
             raise unittest.SkipTest('Optional PyBullet interpreter not configured; no readiness claimed.')
         cls.backend_class=lambda:physics.PyBulletBackend(path)
         super().setUpClass()
+
+
+@unittest.skipUnless(os.environ.get('HATCH_PHYSICS_BACKEND_TEST')=='1','Explicit real physics backend test gate is not enabled.')
+class BlenderInitialOverlapTests(unittest.TestCase):
+    def prepare_box(self, *, fps, rate, height, floor=-.1, y_bounds=None):
+        from scene3d_contracts import all_refs
+
+        world, payloads = build_inputs(backend='blender', dynamic_shape='box')
+        world['fps'] = dict(numerator=fps, denominator=1)
+        world['solver']['fixed_step'] = dict(numerator=1, denominator=rate)
+        world['frame_range']['end'] = 2
+        documents = {name: json.loads(data) for name,data in payloads.items() if name.endswith('.json')}
+        scene_path = world['scene']['path']
+        for node, body, y in zip(documents[scene_path]['nodes'], world['bodies'], (height, floor)):
+            node['transform']['translation'] = body['transform']['translation'] = [0,y,0]
+        if y_bounds is not None:
+            lines = []
+            for line in payloads['ball.obj'].decode().splitlines():
+                if line.startswith('v '):
+                    _, x, y, z = line.split()
+                    line = f'v {x} {y_bounds[int(float(y) > 0)]:.17g} {z}'
+                lines.append(line)
+            payloads['ball.obj'] = ('\n'.join(lines)+'\n').encode()
+            asset = documents['ball-asset.json']
+            asset['bounds']['minimum'][1], asset['bounds']['maximum'][1] = y_bounds
+            asset['resources']['bytes'] = len(payloads['ball.obj'])
+            world['assets'][0]['sha256'] = physics.digest(payloads['ball.obj'])
+        for name in ('ball-asset.json', 'floor-asset.json', scene_path, 'project.json'):
+            document = documents[name]
+            for ref in all_refs(document):
+                ref['sha256'] = physics.digest(payloads[ref['path']])
+            payloads[name] = physics.canonical(document)
+        world['scene']['sha256'] = physics.digest(payloads[scene_path])
+        self.backend = physics.BlenderBackend()
+        self.backend.validate_scene(world)
+        prepared = self.backend.prepare(world, payloads)
+        self.addCleanup(self.backend.cleanup, prepared)
+        return prepared
+
+    def assert_refused_before_save(self, prepared, depth, allowed):
+        error = error_code(self, 'PHYSICS_INITIAL_OVERLAP', lambda: self.backend.simulate(prepared))
+        self.assertIn(f'ball and floor start {depth} m inside each other in Blender', str(error))
+        self.assertIn(f'at most {allowed} m is allowed', str(error))
+        self.assertFalse((prepared.root/'scene.blend').exists())
+
+    def test_blender_rejects_overlap_created_by_native_position_rounding(self):
+        prepared = self.prepare_box(fps=24, rate=2400, height=8193.00045, floor=8192.40050)
+        self.assert_refused_before_save(prepared, '0.000390626', '0.000104167')
+
+    def test_blender_rejects_overlap_from_a_longer_asymmetric_box(self):
+        prepared = self.prepare_box(fps=240, rate=240000, height=.5, y_bounds=(-.5, .5+2**-18))
+        self.assert_refused_before_save(prepared, '1.90735e-06', '1.04167e-06')
+
+    def test_blender_admits_contact_with_shifted_mesh_bounds(self):
+        prepared = self.prepare_box(fps=240, rate=240000, height=.5, y_bounds=(-.5-2**-18, .5-2**-18))
+        result = self.backend.simulate(prepared)
+        with tempfile.TemporaryDirectory() as directory:
+            cache = Path(directory)/'cache'
+            self.backend.bake(result, cache)
+            self.assertEqual(self.backend.inspect(cache, 0)['bodies'][0]['translation'][1], .5)
+
+    def test_blender_rounds_the_bounds_difference_to_native_precision(self):
+        unit = 2**-25
+        prepared = self.prepare_box(fps=240, rate=240000, height=.5-33*unit,
+                                    y_bounds=(-.5+unit, .5+4*unit))
+        self.assert_refused_before_save(prepared, '1.04308e-06', '1.04167e-06')
 
 
 if __name__=='__main__':unittest.main()
