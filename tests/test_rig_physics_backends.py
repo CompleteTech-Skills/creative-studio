@@ -12,6 +12,7 @@ import os
 from pathlib import Path
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
@@ -35,8 +36,16 @@ def error_code(test,expected,operation):
     return raised.exception
 
 
+def isolate_slot(add_cleanup):
+    # Parallel test workers must not contend for the user's one global slot.
+    directory=tempfile.TemporaryDirectory(prefix='hatch-physics-slot-');add_cleanup(directory.cleanup)
+    environment=patch.dict(os.environ,HATCH_PHYSICS_SLOT_ROOT=directory.name)
+    environment.start();add_cleanup(environment.stop)
+
+
 class PhysicsBackendAdmissionTests(unittest.TestCase):
     def setUp(self):
+        isolate_slot(self.addCleanup)
         self.world,self.payloads=build_inputs()
         self.backend=physics.BlenderBackend('/not/an/installed/blender')
         self.temp=tempfile.TemporaryDirectory(prefix='hatch-physics-tests-')
@@ -164,15 +173,152 @@ class PhysicsBackendAdmissionTests(unittest.TestCase):
             bad=dict(self.payloads);bad['project.json']=b'{}'
             error_code(self,'PHYSICS_SOURCE_INVALID',lambda:self.backend.prepare(self.world,bad))
 
-    def test_process_output_budget_and_global_os_worker_lock(self):
+    def test_process_output_budget_and_shared_os_worker_lock(self):
         error_code(self,'PHYSICS_RESOURCE_LIMIT',lambda:physics._run_process(
             [sys.executable,'-I','-c','import sys,time;sys.stdout.write("x"*2000000);sys.stdout.flush();time.sleep(1)'],self.root,
             timeout=5,memory_bytes=1024**3,output_bytes=65536,label='output'))
-        with physics._slot():
+        shared=self.root/'shared-slot'
+        with physics._slot(shared):
             error_code(self,'PHYSICS_BUSY',lambda:physics._run_process(
                 [sys.executable,'-I','-c','raise RuntimeError("must not launch")'],self.root,
-                timeout=5,memory_bytes=1024**3,output_bytes=16*1024**2,label='locked'))
+                timeout=5,memory_bytes=1024**3,output_bytes=16*1024**2,label='locked',slot_root=shared))
+            # A different root is a different slot; release makes this one free.
+            physics._run_process([sys.executable,'-I','-c','pass'],self.root,
+                timeout=5,memory_bytes=1024**3,output_bytes=16*1024**2,label='separate')
         self.assertFalse((self.root/'locked-stdout.log').exists())
+        with physics._slot(shared):pass
+
+    def test_default_slot_stays_shared_and_isolation_is_opt_in(self):
+        with patch.object(physics.tempfile,'gettempdir',return_value=str(self.root)):
+            with patch.dict(os.environ):
+                del os.environ['HATCH_PHYSICS_SLOT_ROOT']
+                with physics._slot():
+                    owner=str(os.getuid() if hasattr(os,'getuid') else os.getpid())
+                    self.assertTrue((self.root/('hatch-physics-workers-'+owner)).is_dir())
+                    error_code(self,'PHYSICS_BUSY',physics._slot().__enter__)
+                    # An empty override is no override, never a second slot.
+                    os.environ['HATCH_PHYSICS_SLOT_ROOT']=''
+                    error_code(self,'PHYSICS_BUSY',physics._slot().__enter__)
+                    os.environ['HATCH_PHYSICS_SLOT_ROOT']=str(self.root/'isolated')
+                    with physics._slot():
+                        error_code(self,'PHYSICS_BUSY',physics._slot().__enter__)
+
+    @unittest.skipUnless(os.name == 'posix','POSIX file permissions')
+    def test_existing_main_lock_is_accepted_and_secured(self):
+        owner=str(os.getuid())
+        default=self.root/('hatch-physics-workers-'+owner)
+        explicit=self.root/'explicit-slot'
+        cases = ((0o700, True), (0o300, True), (0o300, False))
+        for root in (default,explicit):
+            root.mkdir(mode=0o700)
+            lock=root/'.slot.rig.lock'
+            lock.touch()
+            argument = None if root == default else root
+            with patch.object(physics.tempfile, 'gettempdir', return_value=str(self.root)), patch.dict(os.environ, HATCH_PHYSICS_SLOT_ROOT=''):
+                for mode, search_flags in cases:
+                    with self.subTest(root=root.name, mode=oct(mode), search_flags=search_flags), patch.dict(vars(os)):
+                        if not search_flags:
+                            os.__dict__.pop('O_PATH', None)
+                            os.__dict__.pop('O_SEARCH', None)
+                        lock.chmod(0o664)
+                        root.chmod(mode)
+                        try:
+                            with physics._slot(argument):
+                                self.assertEqual(stat.S_IMODE(lock.stat().st_mode), 0o600)
+                                error_code(self, 'PHYSICS_BUSY', physics._slot(argument).__enter__)
+                            with physics._slot(argument):
+                                pass
+                        finally:
+                            root.chmod(0o700)
+
+    @unittest.skipUnless(os.name == 'posix', 'POSIX directory permissions')
+    def test_unsearchable_slot_root_is_rejected_before_launch(self):
+        slot = self.root / 'unsearchable'
+        slot.mkdir(mode=0o700)
+        slot.chmod(0o600)
+        try:
+            if os.access(slot, os.X_OK):
+                self.skipTest('Current user can bypass directory search permissions')
+            with patch.object(physics.subprocess, 'Popen', side_effect=AssertionError('Worker must not launch')) as launch:
+                error_code(self, 'PHYSICS_LOCK', lambda: physics._run_process(
+                    [sys.executable, '-I', '-c', 'pass'], self.root, timeout=5,
+                    memory_bytes=1024**3, output_bytes=16*1024**2,
+                    label='unsearchable', slot_root=slot))
+                launch.assert_not_called()
+            self.assertFalse((self.root / 'unsearchable-stdout.log').exists())
+        finally:
+            slot.chmod(0o700)
+
+    def test_unsafe_slot_roots_are_rejected_before_launch(self):
+        private=self.root/'private';private.mkdir(mode=0o700)
+        (self.root/'link').symlink_to(private,target_is_directory=True)
+        (self.root/'file').write_bytes(b'')
+        shared=self.root/'group-readable';shared.mkdir();shared.chmod(0o750)
+        values=['relative-slot',self.root/'missing'/'slot',private/'..'/'slot',
+                self.root/'link',self.root/'file']
+        if os.name == 'posix': values.append(shared)
+        for value in values:
+            with self.subTest(value=Path(value).name):
+                error_code(self,'PHYSICS_LOCK',physics._slot(value).__enter__)
+                with patch.dict(os.environ,HATCH_PHYSICS_SLOT_ROOT=str(value)):
+                    error_code(self,'PHYSICS_LOCK',lambda:physics._run_process(
+                        [sys.executable,'-I','-c','raise RuntimeError("must not launch")'],self.root,
+                        timeout=5,memory_bytes=1024**3,output_bytes=16*1024**2,label='unsafe'))
+        self.assertFalse((self.root/'unsafe-stdout.log').exists())
+        for value in (self.root / 'invalid\0leaf', self.root / 'invalid\0parent' / 'slot'):
+            with self.subTest(value=value):
+                error_code(self, 'PHYSICS_LOCK', physics._slot(value).__enter__)
+
+    def test_slot_rejects_redirects_and_unsafe_lock_files(self):
+        root=self.root/'slot-root';root.mkdir(mode=0o700)
+        outside=self.root/'outside';outside.mkdir()
+        (root/'slot').symlink_to(outside, target_is_directory=True)
+        error_code(self,'PHYSICS_LOCK',lambda:physics._run_process(
+            [sys.executable,'-I','-c','pass'],self.root,timeout=5,memory_bytes=1024**3,
+            output_bytes=16*1024**2,label='redirect',slot_root=root))
+        self.assertFalse((self.root/'redirect-stdout.log').exists())
+        self.assertFalse((outside.parent/('.'+outside.name+'.rig.lock')).exists())
+        (root/'slot').unlink()
+        lock=root/'.slot.rig.lock';target=outside/'target';target.write_bytes(b'keep')
+        lock.symlink_to(target)
+        error_code(self,'PHYSICS_LOCK',physics._slot(root).__enter__)
+        self.assertEqual(target.read_bytes(),b'keep')
+        lock.unlink()
+        os.link(target,lock)
+        error_code(self,'PHYSICS_LOCK',physics._slot(root).__enter__)
+        lock.unlink()
+        lock.mkdir()
+        error_code(self,'PHYSICS_LOCK',physics._slot(root).__enter__)
+
+    @unittest.skipUnless(os.name == 'posix','POSIX directory permissions')
+    def test_slot_rejects_replaceable_ancestors(self):
+        shared=self.root/'shared';shared.mkdir(mode=0o777);shared.chmod(0o777)
+        private=shared/'private';private.mkdir(mode=0o700)
+        for slot in (private, private/'nested'):
+            with self.subTest(slot=slot):
+                error_code(self,'PHYSICS_LOCK',physics._slot(slot).__enter__)
+        alias=shared/'alias';alias.symlink_to(self.root,target_is_directory=True)
+        error_code(self,'PHYSICS_LOCK',physics._slot(alias/'other-slot').__enter__)
+        aliases = self.root / 'aliases'
+        aliases.mkdir(mode=0o700)
+        absolute = aliases / 'absolute'
+        absolute.symlink_to(alias, target_is_directory=True)
+        relative = aliases / 'relative'
+        relative.symlink_to('../shared/alias', target_is_directory=True)
+        for hop in (absolute, relative):
+            with self.subTest(hop=hop.name):
+                with self.assertRaises(physics.BackendError) as raised:
+                    with physics._slot(hop / 'other-slot'):
+                        pass
+                self.assertEqual(raised.exception.report['code'], 'PHYSICS_LOCK')
+
+        shared.chmod(0o1777)
+        with physics._slot(private):
+            error_code(self,'PHYSICS_BUSY',physics._slot(private).__enter__)
+        with physics._slot(self.root / 'other-slot'):
+            for hop in (absolute, relative):
+                with self.subTest(hop=hop.name):
+                    error_code(self, 'PHYSICS_BUSY', physics._slot(hop / 'other-slot').__enter__)
 
     def test_fast_exit_worker_output_and_each_log_cap_are_enforced(self):
         sleep = time.sleep
@@ -568,6 +714,7 @@ class BlenderPhysicsLifecycleTests(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls):
+        isolate_slot(cls.addClassCleanup)
         cls.directory=tempfile.TemporaryDirectory(prefix='hatch-physics-real-')
         cls.root=Path(cls.directory.name)
         cls.backend=cls.backend_class()
