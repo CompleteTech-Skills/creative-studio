@@ -1,0 +1,70 @@
+"""Offline point-to-point registration and boundary tests."""
+import importlib.util
+from pathlib import Path
+import sys
+import unittest
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
+import pointcloud_icp
+
+HAS_NUMPY = importlib.util.find_spec('numpy') is not None
+if HAS_NUMPY:
+    import numpy as np
+
+
+@unittest.skipUnless(HAS_NUMPY, 'NumPy is optional')
+class PointCloudICPTests(unittest.TestCase):
+    def setUp(self):
+        rng = np.random.default_rng(192)
+        self.source = rng.normal(size=(240, 3)) * [0.7, 0.4, 0.2] + [0.2, -0.1, 0.3]
+        angle = 0.09
+        self.rotation = np.array([[np.cos(angle), -np.sin(angle), 0],
+                                  [np.sin(angle), np.cos(angle), 0], [0, 0, 1]])
+        self.translation = np.array([0.035, -0.025, 0.02])
+        self.target = self.source @ self.rotation.T + self.translation
+
+    def assert_registration(self, result, tolerance):
+        transform = result.transform
+        np.testing.assert_allclose(transform[:3, :3].T @ transform[:3, :3], np.eye(3), atol=1e-12)
+        self.assertAlmostEqual(np.linalg.det(transform[:3, :3]), 1, places=12)
+        error = self.source @ transform[:3, :3].T + transform[:3, 3] - self.target
+        self.assertLess(np.sqrt(np.mean(np.sum(error * error, axis=1))), tolerance)
+        self.assertTrue(result.converged)
+        self.assertGreater(len(result.rmse_history), 0)
+        self.assertLess(result.rmse_history[-1], tolerance)
+
+    def test_clean_and_outliers_with_start(self):
+        self.assert_registration(pointcloud_icp.register(self.source, self.target), 1e-4)
+        rng = np.random.default_rng(9)
+        contaminated = np.vstack((self.source, rng.uniform(3, 5, (24, 3))))
+        initial = np.eye(4)
+        initial[:3, 3] = [0.01, -0.01, 0.005]
+        result = pointcloud_icp.register(contaminated, self.target, initial_transform=initial, trim_quantile=0.9)
+        self.assert_registration(result, 2e-3)
+        self.assertAlmostEqual(result.inlier_ratio, 237 / 264)
+        repeat = pointcloud_icp.register(contaminated, self.target, initial_transform=initial, trim_quantile=0.9)
+        np.testing.assert_array_equal(result.transform, repeat.transform)
+        self.assertEqual(result.rmse_history, repeat.rmse_history)
+
+    def test_degenerate_and_invalid_inputs(self):
+        line = np.column_stack((np.arange(8), np.zeros((8, 2))))
+        for source, target in [(line, line), (np.ones((4, 3)), np.ones((4, 3))),
+                               (self.source[:2], self.target), (self.source * np.nan, self.target)]:
+            with self.subTest(source=source), self.assertRaises(ValueError):
+                pointcloud_icp.register(source, target)
+        for kwargs in ({'trim_quantile': 0}, {'max_iterations': 0},
+                       {'initial_transform': np.diag([-1, 1, 1, 1])}):
+            with self.subTest(kwargs=kwargs), self.assertRaises(ValueError):
+                pointcloud_icp.register(self.source, self.target, **kwargs)
+
+    def test_iteration_limit_and_tie_break(self):
+        result = pointcloud_icp.register(self.source, self.target, max_iterations=1, tolerance=0)
+        self.assertFalse(result.converged)
+        indices, distances = pointcloud_icp._nearest(np.array([[0., 0, 0]]),
+                                                      np.array([[1., 0, 0], [-1., 0, 0]]))
+        np.testing.assert_array_equal(indices, [0])
+        np.testing.assert_array_equal(distances, [1])
+
+
+if __name__ == '__main__':
+    unittest.main()
