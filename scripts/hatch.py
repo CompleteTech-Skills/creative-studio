@@ -17,8 +17,11 @@ import uuid
 import zipfile
 
 from PIL import Image
-from profile_spec import load_profile
-from asset_contracts import LocationError, versions, resolve_ref, check_image, hash_object, REVIEW_DIMENSIONS, generation_projection, extraction_projection, MAX_SOURCE_BYTES
+from profile_spec import load_profile, parse_profile_bytes
+from asset_contracts import (LocationError, MAX_SOURCE_BYTES, REVIEW_DIMENSIONS, check_image, extraction_projection,
+    generation_projection, hash_object, input_entry_exists, parse_input_json, read_input_at,
+    read_input_bytes, read_input_json, read_input_object, require_input_object, resolve_input_parent,
+    resolve_ref, versions, write_input_copy)
 
 SCRIPTS = Path(__file__).resolve().parent
 SCHEMA = 3
@@ -26,6 +29,7 @@ RETRIES = 3
 
 
 def read(path):
+    """Read a file this controller wrote; user-supplied files use read_input_json."""
     return json.loads(Path(path).read_text(encoding='utf-8'))
 
 
@@ -208,7 +212,7 @@ def execute(name, *args):
     return result.stdout
 
 
-def manifest(root, *, recovery=False):
+def manifest(root, *, recovery=False, artifact_inventory=None):
     root = Path(root).resolve()
     if type(recovery) is not bool:
         raise ValueError('recovery mode must be explicit')
@@ -217,7 +221,10 @@ def manifest(root, *, recovery=False):
         raise ValueError('unsupported run schema; use hatch.py migrate --run-dir PATH for schema 2, or recover into a separate run')
     if recovery:
         return _recovery_manifest(result)
-    profile = load_profile(input_json(root / 'profile.json'))
+    profile_bytes = read_input_bytes(root / 'profile.json', 'profile')
+    profile = parse_profile_bytes(profile_bytes)
+    if artifact_inventory is not None:
+        artifact_inventory['profile.json'] = hashlib.sha256(profile_bytes).hexdigest()
     request = input_json(root / 'pet_request.json')
     from state_selection import prepared_selection
     prepared_selection(root, reader=input_bytes)
@@ -315,6 +322,8 @@ def job_for(data, name):
 
 def inputs(root, job, *, profile=None, request=None):
     root = Path(root).resolve()
+    if profile is None:
+        profile = load_profile(root / 'profile.json')
     paths = ['pet_request.json']
     if not job.get('import_receipt'):
         paths.append(job['prompt_file'])
@@ -332,8 +341,6 @@ def inputs(root, job, *, profile=None, request=None):
     for path in paths:
         inside(root, path)  # Preserve the native containment policy.
         hashes[path] = input_digest(root / path)
-    if profile is None:
-        profile = load_profile(input_json(root / 'profile.json'))
     hashes['@generation-profile'] = object_hash(generation_projection(profile, job['id']))
     return hashes
 
@@ -434,13 +441,13 @@ def release_budget(root, data, name, *, idempotency_key, outcome, evidence):
     return budget.release(job_for(data, name), idempotency_key=idempotency_key,
                           outcome=outcome, evidence=evidence)
 
-def _stale_jobs(root, data):
+def _stale_jobs(root, data, *, profile=None):
     stale = set()
     for job in data['jobs']:
         if job['status'] not in ('generated', 'running'):
             continue
         try:
-            valid = inputs(root, job) == job['input_hashes']
+            valid = inputs(root, job, profile=profile) == job['input_hashes']
             if job['status'] == 'generated':
                 valid = valid and input_digest(inside(root, job['output_path'])) == job['output_hash']
                 if job['id'] == 'base':
@@ -453,13 +460,13 @@ def _stale_jobs(root, data):
     return stale
 
 
-def reconcile(root, data):
+def reconcile(root, data, *, profile=None):
     """Invalidate stale work without ever launching or duplicating generation."""
     root = Path(root).resolve()
     budget = _native_budget(root, data, recovery=True)
     if budget is not None:
         budget.reconcile()
-    stale = _stale_jobs(root, data)
+    stale = _stale_jobs(root, data, profile=profile)
     changed = False
     for job in data['jobs']:
         if job['id'] not in stale:
@@ -469,7 +476,7 @@ def reconcile(root, data):
             if not job.get('stale'):
                 job['stale'] = True
                 try:
-                    current = inputs(root, job)
+                    current = inputs(root, job, profile=profile)
                     reasons = [key for key in set(current) | set(job['input_hashes']) if current.get(key) != job['input_hashes'].get(key)]
                 except (ValueError, OSError):
                     reasons = ['missing required input']
@@ -480,7 +487,7 @@ def reconcile(root, data):
             job['status'] = 'pending'
             previous = job.get('input_hashes', {})
             try:
-                current = inputs(root, job)
+                current = inputs(root, job, profile=profile)
                 reasons = [key for key in set(previous) | set(current) if previous.get(key) != current.get(key)]
             except (OSError, ValueError):
                 reasons = ['missing required input']
@@ -591,7 +598,8 @@ def recover_prepare(root):
 
 def claim(root, data, name):
     _require_current_authority(data)
-    reconcile(root, data)
+    profile = load_profile(root / 'profile.json')
+    reconcile(root, data, profile=profile)
     job = job_for(data, name)
     if job['status'] == 'running':
         raise ValueError('generation is already running; reconcile its existing token with ingest or fail')
@@ -616,7 +624,8 @@ def claim(root, data, name):
         raise ValueError('calibration changed outside configure; regenerate prompts with configure before claiming rows')
     for key in ('derived_from', 'derivation_receipt', 'import_receipt'):
         job.pop(key, None)
-    hashes = inputs(root, job)
+    hashes = inputs(root, job, profile=profile)
+    warnings = style_warnings(root, profile=profile)
     job.pop('stale', None)
     budget = _native_budget(root, data)
     token = budget.before_claim(job, hashes) if budget is not None else uuid.uuid4().hex
@@ -642,7 +651,7 @@ def claim(root, data, name):
             'previous_failures': [e for e in job['history'] if e.get('event') in ('failed', 'repair')],
             'identity': read(root / 'pet_request.json').get('identity', {}),
             'resolved_style': request.get('resolved_style'),
-            'style_warnings': style_warnings(root),
+            'style_warnings': warnings,
             'tool_arguments': {'transparent_background': read(root / 'extraction-settings.json').get('background') != 'chroma'} if name != 'base' else {'transparent_background': read(root / 'pet_request.json')['extraction']['background'] != 'chroma'},
             'attachment_rules': 'View local inputs before editing. Attach every input using referenced_image_paths when all are local; otherwise num_last_images_to_include (max 5). Never use both. A brand-new text-only base omits both.',
             'output_rules': 'Follow installed imagegen skill, including image output; return selected source and QA note. Do not mutate manifests.'}
@@ -656,7 +665,7 @@ def select_base(root, data, source_origin=None, *, profile=None, request=None):
     if request is None:
         request = input_json(root / 'pet_request.json')
     if profile is None:
-        profile = load_profile(input_json(root / 'profile.json'))
+        profile = load_profile(root / 'profile.json')
     with Image.open(path) as opened:
         image = opened.convert('RGBA')
     key = tuple(request['chroma_key']['rgb'])
@@ -740,8 +749,8 @@ def ingest(root, data, name, source, token, note, used_inputs, fixture=False):
         raise ValueError('generation token is not active')
     if fixture != bool(data.get('fixture_mode')):
         raise ValueError('fixture artifacts require an explicitly fixture-only run; production must use imagegen')
-    receipt = input_json(used_inputs)
-    receipt = receipt.get('receipt_template', receipt)
+    receipt = read_input_object(used_inputs, 'generation receipt')
+    receipt = require_input_object(receipt.get('receipt_template', receipt), 'generation receipt template')
     if receipt.get('generation_skill') != ('$fixture' if fixture else '$imagegen'):
         raise ValueError('generation receipt must identify installed imagegen (or fixture-only source)')
     if receipt.get('input_hashes') != job['input_hashes'] or receipt.get('token') != token or receipt.get('job') != name:
@@ -760,7 +769,8 @@ def ingest(root, data, name, source, token, note, used_inputs, fixture=False):
         current = manifest(root)
         if current != data:
             raise ValueError('native journal changed before current-input validation')
-    if job.get('stale') or inputs(root, job) != job['input_hashes']:
+    profile = None if job.get('stale') else load_profile(root / 'profile.json')
+    if profile is None or inputs(root, job, profile=profile) != job['input_hashes']:
         raise ValueError('generation inputs changed; record failure before retrying')
     if budget is not None:
         budget.authorize_finalization(job, token, observation)
@@ -782,7 +792,7 @@ def ingest(root, data, name, source, token, note, used_inputs, fixture=False):
     os.replace(temp, output)
     if name == 'base':
         shutil.copy2(output, root / 'references/canonical-base.png')
-        select_base(root, data, source_origin='fixture' if fixture else 'imagegen')
+        select_base(root, data, source_origin='fixture' if fixture else 'imagegen', profile=profile)
         job['canonical_hash'] = digest(root / 'references/canonical-base.png')
     for field in ('derived_from', 'derivation_receipt', 'import_receipt'):
         job.pop(field, None)
@@ -954,13 +964,13 @@ def derive(root, data, name, reason, approved):
 
 
 def artifact_hashes(root):
-    files = ['pet_request.json', 'profile.json', 'extraction-settings.json', 'frames/frames-manifest.json',
+    files = ['pet_request.json', 'extraction-settings.json', 'frames/frames-manifest.json',
              'qa/contact-sheet.png', 'qa/review.json', 'state-selection.json']
     for folder in ('references', 'prompts', 'decoded', 'frames', 'final', 'qa/previews', 'annotations'):
         files += [p.relative_to(root).as_posix() for p in sorted((root / folder).rglob('*'))
                   if p.is_file() and not p.name.endswith(('.tmp', '.lock'))]
     result = {p: digest(inside(root, p)) for p in sorted(set(files)) if inside(root, p).is_file()}
-    data = manifest(root)
+    data = manifest(root, artifact_inventory=result)
     keys = ('id', 'status', 'input_hashes', 'input_images', 'output_hash', 'generation_receipt', 'derivation_receipt', 'import_receipt', 'source_origin', 'canonical_hash')
     result['@generation'] = object_hash([{k: j[k] for k in keys if k in j} for j in data['jobs']])
     result['@base-review'] = object_hash(data.get('base_review'))
@@ -1043,11 +1053,13 @@ def require_valid(root, data, *, read_only=False):
         raise ValueError('validation failed')
 
 
-def style_warnings(root):
+def style_warnings(root, *, profile=None):
     from style_registry import compatibility_warnings
     request = read(root / 'pet_request.json')
     settings = read(root / 'extraction-settings.json') if (root / 'extraction-settings.json').is_file() else request.get('extraction', {})
-    return compatibility_warnings(request.get('resolved_style'), load_profile(root / 'profile.json'),
+    if profile is None:
+        profile = load_profile(root / 'profile.json')
+    return compatibility_warnings(request.get('resolved_style'), profile,
                                   settings.get('background', 'auto'), settings.get('resampling'))
 
 
@@ -1073,15 +1085,17 @@ def review_template(root, data):
 
 
 def review(root, data, receipt):
+    value = read_input_object(receipt, 'review receipt')
     require_valid(root, data)
-    value = read(receipt)
     states = {s['id'] for s in load_profile(root / 'profile.json')['states']}
     if not isinstance(value.get('reviewer'), str) or not value['reviewer'].strip() or value.get('artifact_hashes') != artifact_hashes(root):
         raise ValueError('review must name reviewer and bind exact current artifact_hashes from review-template')
     if value.get('fixture') is not data['fixture_mode']:
         raise ValueError('review must retain the fixture/production label')
-    evidence = value.get('evidence', {})
-    if evidence.get('canonical_reference_viewed') is not True or evidence.get('contact_sheet_viewed') is not True or set(evidence.get('playback_states', [])) != states:
+    evidence = require_input_object(value.get('evidence', {}), 'review receipt evidence')
+    playback = evidence.get('playback_states', [])
+    if (evidence.get('canonical_reference_viewed') is not True or evidence.get('contact_sheet_viewed') is not True
+            or not isinstance(playback, list) or any(not isinstance(state, str) for state in playback) or set(playback) != states):
         raise ValueError('record canonical reference, contact sheet, and timed playback evidence for every state')
     rows = value.get('rows', {})
     if not isinstance(rows, dict) or set(rows) != states or any(not isinstance(r, dict) or r.get('verdict') not in ('pass', 'fail') or not isinstance(r.get('notes'), str) or not r['notes'].strip() for r in rows.values()):
@@ -1089,12 +1103,12 @@ def review(root, data, receipt):
     expected = review_template(root, data)
     for state, row in rows.items():
         dimensions = row.get('dimensions', {})
-        if set(dimensions) != set(REVIEW_DIMENSIONS) or any(not isinstance(d, dict) or d.get('verdict') not in ('pass', 'fail') or not isinstance(d.get('notes'), str) or not d['notes'].strip() for d in dimensions.values()):
+        if not isinstance(dimensions, dict) or set(dimensions) != set(REVIEW_DIMENSIONS) or any(not isinstance(d, dict) or d.get('verdict') not in ('pass', 'fail') or not isinstance(d.get('notes'), str) or not d['notes'].strip() for d in dimensions.values()):
             raise ValueError('review requires identity, action, direction, loop, extraction and reduced_motion verdicts with evidence notes')
         if row['verdict'] == 'pass' and any(d['verdict'] != 'pass' for d in dimensions.values()):
             raise ValueError('passing row cannot contain a failing review dimension')
         notes = row.get('warning_notes', {})
-        if set(notes) != set(expected['rows'][state]['warning_notes']) or any(not isinstance(n, str) or not n.strip() for n in notes.values()):
+        if not isinstance(notes, dict) or set(notes) != set(expected['rows'][state]['warning_notes']) or any(not isinstance(n, str) or not n.strip() for n in notes.values()):
             raise ValueError('specific review notes required for every current warning')
     value['accepted'] = all(r['verdict'] == 'pass' for r in rows.values())
     value['recorded_at'] = time.time()
@@ -1158,13 +1172,51 @@ def export(root, data, destination):
     return {'export': str(destination), 'accepted': _review_ok(root, data), 'fixture': data['fixture_mode']}
 
 
-def tree_hashes(root, exclude=()):
+_PACKAGE_METADATA_LABELS = {
+    'receipt.json': 'package receipt',
+    'pet.json': 'installed pet.json',
+    'profile.json': 'profile',
+}
+
+
+def tree_hashes(root, exclude=(), *, metadata_hashes=None, validate_metadata=False,
+                captured_metadata=None):
     files = {}
+    metadata_hashes = metadata_hashes or {}
+    seen_metadata = set()
     for p in sorted(root.rglob('*')):
         if p.is_symlink() or (hasattr(p, 'is_junction') and p.is_junction()):
             raise ValueError('package/archive trees cannot contain links')
-        if p.is_file() and p.relative_to(root).as_posix() not in exclude:
-            files[p.relative_to(root).as_posix()] = digest(p)
+        relative = p.relative_to(root).as_posix()
+        canonical = relative.lower()
+        if canonical in _PACKAGE_METADATA_LABELS:
+            if canonical in seen_metadata:
+                raise ValueError('package contains ambiguous metadata names')
+            seen_metadata.add(canonical)
+            if canonical == 'receipt.json' and relative != canonical:
+                raise ValueError('package receipt must be named receipt.json')
+        if relative in exclude:
+            continue
+        if relative in metadata_hashes:
+            files[relative] = metadata_hashes[relative]
+        elif canonical in _PACKAGE_METADATA_LABELS:
+            label = _PACKAGE_METADATA_LABELS[canonical]
+            snapshot = read_input_at(p, label)
+            payload = snapshot[1]
+            if validate_metadata:
+                if canonical == 'profile.json':
+                    parsed = parse_profile_bytes(payload)
+                else:
+                    parsed = require_input_object(parse_input_json(payload, label), label)
+                if captured_metadata is not None:
+                    captured_metadata[canonical] = (
+                        relative, payload, parsed,
+                        getattr(snapshot, 'mode', None),
+                        getattr(snapshot, 'posix_acl', None),
+                    )
+            files[relative] = hashlib.sha256(payload).hexdigest()
+        elif p.is_file():
+            files[relative] = digest(p)
     return files
 
 
@@ -1192,21 +1244,39 @@ def package(root, data, destination):
             write_export_receipt(stage, profile)
             atomic(stage / 'receipt.json', {'schema_version': 2, 'run_id': data['run_id'], 'fixture': data['fixture_mode'],
                    'artifacts': artifact_hashes(root), 'files': tree_hashes(stage), 'app_integration_verified': False})
-            verify_package(stage)
+            payload = _package_receipt_bytes(stage)
+            verify_package(stage, payload=payload)
             os.replace(stage, destination)
         finally:
             if stage.exists():
                 shutil.rmtree(stage)
-        data['gates']['packaged'] = {'path': str(destination), 'receipt_hash': digest(destination / 'receipt.json')}
+        data['gates']['packaged'] = {'path': str(destination), 'receipt_hash': hashlib.sha256(payload).hexdigest()}
     return {'package': str(destination), 'installed': False, 'fixture': data['fixture_mode']}
 
 
-def verify_package(package):
-    package = Path(package).resolve()
-    receipt = read(package / 'receipt.json')
+def _package_receipt_snapshot(package):
+    return read_input_at(package / 'receipt.json', 'package receipt')
+
+
+def _package_receipt_bytes(package):
+    return _package_receipt_snapshot(package)[1]
+
+
+_NO_RECEIPT_HASH = object()
+
+
+def verify_package(package, *, payload=None, expected_hash=_NO_RECEIPT_HASH,
+                   mismatch='package receipt hash differs from recorded hash',
+                   metadata=None):
+    package = resolve_input_parent(Path(package) / 'receipt.json', 'package receipt')
+    if payload is None:
+        payload = _package_receipt_bytes(package)
+    if expected_hash is not _NO_RECEIPT_HASH and hashlib.sha256(payload).hexdigest() != expected_hash:
+        raise ValueError(mismatch)
+    receipt = require_input_object(parse_input_json(payload, 'package receipt'), 'package receipt')
     if receipt.get('schema_version') != 2 or not isinstance(receipt.get('files'), dict) or not receipt['files']:
         raise ValueError('missing or unsupported package receipt')
-    if tree_hashes(package, ('receipt.json',)) != receipt['files']:
+    if tree_hashes(package, ('receipt.json',), validate_metadata=True, captured_metadata=metadata) != receipt['files']:
         raise ValueError('package file hashes/contents differ from receipt')
     return receipt
 
@@ -1219,11 +1289,18 @@ def recover_install(destination):
     value = read(journal)
     backup = _journal_sibling(value['backup'], destination, destination.name + '.previous-')
     stage = _journal_sibling(value['stage'], destination, '.' + destination.name + '-stage-')
-    promoted = ((destination / 'receipt.json').is_file() and
-                digest(destination / 'receipt.json') == value['receipt_hash'])
+    expected = value['receipt_hash']
+    destination_payload = (_package_receipt_bytes(destination)
+                           if input_entry_exists(destination / 'receipt.json') else None)
+    destination_hash = hashlib.sha256(destination_payload).hexdigest() if destination_payload is not None else None
+    promoted = destination_payload is not None and destination_hash == expected
+    previous_hashes = value.get('previous_hashes')
+    if backup.exists() and tree_hashes(backup) != previous_hashes:
+        raise ValueError('interrupted installation backup changed; preserve it for inspection')
     if not promoted:
         if destination.exists():
-            if backup.exists() or tree_hashes(destination) != value.get('previous_hashes'):
+            known_hashes = {'receipt.json': destination_hash} if destination_hash is not None else {}
+            if backup.exists() or tree_hashes(destination, metadata_hashes=known_hashes) != previous_hashes:
                 raise ValueError('interrupted installation destination changed; all versions preserved')
         if not stage.is_dir():
             if not destination.exists() and backup.is_dir():
@@ -1231,52 +1308,69 @@ def recover_install(destination):
                 journal.unlink()
                 return {'recovered': 'rolled-back', 'destination': str(destination)}
             raise ValueError('interrupted installation stage is missing; prior files preserved')
-        if digest(stage / 'receipt.json') != value['receipt_hash']:
-            raise ValueError('interrupted installation stage changed; all versions preserved')
-        verify_package(stage)
+        verify_package(stage, expected_hash=expected, mismatch='interrupted installation stage changed; all versions preserved')
         if destination.exists():
             os.replace(destination, backup)
+            if tree_hashes(backup) != previous_hashes:
+                raise ValueError('interrupted installation backup changed; preserve it for inspection')
         os.replace(stage, destination)
-    verify_package(destination)
-    if backup.exists() and tree_hashes(backup) != value.get('previous_hashes'):
-        raise ValueError('interrupted installation backup changed; preserve both versions for inspection')
-    if stage.exists():
-        if digest(stage / 'receipt.json') != value['receipt_hash']:
-            raise ValueError('interrupted installation stage changed; preserved')
-        verify_package(stage)
+        verify_package(destination, expected_hash=expected)
+    else:
+        verify_package(destination, payload=destination_payload)
+    if promoted and stage.exists():
+        verify_package(stage, expected_hash=expected, mismatch='interrupted installation stage changed; preserved')
         shutil.rmtree(stage)
     journal.unlink()
     return {'destination': str(destination), 'backup': str(backup) if backup.exists() else None,
-            'backup_hashes': value.get('previous_hashes'), 'receipt_hash': value['receipt_hash'], 'app_integration_verified': False, 'recovered': 'committed'}
+            'backup_hashes': previous_hashes, 'receipt_hash': expected, 'app_integration_verified': False, 'recovered': 'committed'}
 
 
 def _existing_install(destination):
-    if not destination.exists() or not any(destination.iterdir()):
-        return
-    if (destination / 'receipt.json').is_file():
-        verify_package(destination)
-        return
+    """Validate the previous installation and bind its inventory to admitted bytes."""
+    if not destination.exists():
+        return None
+    if not any(destination.iterdir()):
+        return {}
+    if input_entry_exists(destination / 'receipt.json'):
+        payload = _package_receipt_bytes(destination)
+        receipt = verify_package(destination, payload=payload)
+        return {**receipt['files'], 'receipt.json': hashlib.sha256(payload).hexdigest()}
     # Legacy Codex package: only the exact manifest and its sprite are replaceable.
-    value = read(destination / 'pet.json') if (destination / 'pet.json').is_file() else {}
+    manifest_path = destination / 'pet.json'
+    label = 'installed pet.json'
+    payload = read_input_bytes(manifest_path, label) if input_entry_exists(manifest_path) else b'{}'
+    value = require_input_object(parse_input_json(payload, label), label)
     sprite = value.get('spritesheetPath')
     if sprite not in ('spritesheet.webp', 'spritesheet.png') or set(p.name for p in destination.iterdir()) != {'pet.json', sprite}:
         raise ValueError('destination contains unrecognized/unrelated files; choose an isolated package directory')
     with Image.open(destination / sprite) as image:
         image.verify()
+    inventory = tree_hashes(destination, metadata_hashes={'pet.json': hashlib.sha256(payload).hexdigest()})
+    if set(inventory) != {'pet.json', sprite}:
+        raise ValueError('installation destination changed during inspection')
+    return inventory
 
 
 def install(root, data, package_path, destination, allow_fixture=False, fail_after_backup=False, fail_after_promote=False):
     require_review(root, data)
     package_path = Path(package_path).resolve()
     record = data['gates'].get('packaged')
-    if not record or Path(record['path']) != package_path or digest(package_path / 'receipt.json') != record['receipt_hash']:
+    if not record or Path(record['path']) != package_path:
         raise ValueError('package not bound to this reviewed run')
-    receipt = verify_package(package_path)
+    receipt_snapshot = _package_receipt_snapshot(package_path)
+    payload = receipt_snapshot[1]
+    receipt_mode = getattr(receipt_snapshot, 'mode', None)
+    receipt_acl = getattr(receipt_snapshot, 'posix_acl', None)
+    metadata = {}
+    receipt = verify_package(package_path, payload=payload, expected_hash=record['receipt_hash'],
+                             mismatch='package not bound to this reviewed run', metadata=metadata)
     if receipt['artifacts'] != artifact_hashes(root):
         raise ValueError('stale package')
     if receipt['fixture'] and not allow_fixture:
         raise ValueError('fixture package may only be installed with explicit --test-destination')
-    profile = load_profile(package_path / 'profile.json')
+    if 'profile.json' not in metadata:
+        raise ValueError('package receipt must include a profile')
+    _, _, profile, _, _ = metadata['profile.json']
     if not profile['export'].get('codex_compatible') and not allow_fixture:
         raise ValueError('custom profile is an asset export, not a Codex pet')
     destination = Path(destination).resolve()
@@ -1293,45 +1387,59 @@ def install(root, data, package_path, destination, allow_fixture=False, fail_aft
         event(data, 'install-recovered', **recovered)
         save(root, data)
         return recovered
-    _existing_install(destination)
-    stage = Path(tempfile.mkdtemp(prefix='.' + destination.name + '-stage-', dir=destination.parent))
+    previous_hashes = _existing_install(destination)
     backup = destination.with_name(destination.name + '.previous-' + uuid.uuid4().hex)
     journal = destination.parent / ('.' + destination.name + '.install.json')
-    promoted = False
-    try:
-        shutil.copytree(package_path, stage, dirs_exist_ok=True)
-        verify_package(stage)
-        data['pending_install'] = {'destination': str(destination)}
-        save(root, data)
-        atomic(journal, {'backup': str(backup), 'stage': str(stage), 'receipt_hash': digest(stage / 'receipt.json'),
-                         'previous_hashes': tree_hashes(destination) if destination.exists() else None})
-        if destination.exists():
-            os.replace(destination, backup)
-        if fail_after_backup:
-            raise OSError('injected installation failure after backup')
-        os.replace(stage, destination)
-        promoted = True
-        if fail_after_promote:
-            raise OSError('injected installation failure after promotion')
-        verify_package(destination)
-        journal.unlink()
-    except BaseException:
-        if promoted and destination.exists():
-            failed = destination.with_name(destination.name + '.failed-' + uuid.uuid4().hex)
-            os.replace(destination, failed)
-        if backup.exists():
-            os.replace(backup, destination)
-        journal.unlink(missing_ok=True)
-        data.pop('pending_install', None)
-        event(data, 'installation-rolled-back', destination=str(destination))
-        save(root, data)
-        raise
-    finally:
-        if stage.exists():
-            shutil.rmtree(stage)
+    with tempfile.TemporaryDirectory(prefix='.' + destination.name + '-stage-', dir=destination.parent) as temporary:
+        stage = Path(temporary)
+        write_input_copy(stage / 'receipt.json', payload, receipt_mode, posix_acl=receipt_acl)
+        for name, content, _, mode, posix_acl in metadata.values():
+            write_input_copy(stage / name, content, mode, posix_acl=posix_acl)
+
+        def skip_staged(directory, names):
+            if Path(directory) != package_path:
+                return set()
+            # Never reopen reserved metadata, even if its spelling changed.
+            return {name for name in names if name.lower() in _PACKAGE_METADATA_LABELS}
+
+        shutil.copytree(package_path, stage, dirs_exist_ok=True, ignore=skip_staged)
+        verify_package(stage, expected_hash=record['receipt_hash'])
+        changed = 'installation destination changed before promotion. Previous files were preserved.'
+        current_hashes = tree_hashes(destination) if destination.exists() else None
+        if current_hashes != previous_hashes:
+            raise ValueError(changed)
+        promoted = False
+        try:
+            data['pending_install'] = {'destination': str(destination)}
+            save(root, data)
+            atomic(journal, {'backup': str(backup), 'stage': str(stage), 'receipt_hash': record['receipt_hash'],
+                             'previous_hashes': previous_hashes})
+            if previous_hashes is not None:
+                os.replace(destination, backup)
+                if tree_hashes(backup) != previous_hashes:
+                    raise ValueError(changed)
+            if fail_after_backup:
+                raise OSError('injected installation failure after backup')
+            os.replace(stage, destination)
+            promoted = True
+            if fail_after_promote:
+                raise OSError('injected installation failure after promotion')
+            verify_package(destination, expected_hash=record['receipt_hash'])
+            journal.unlink()
+        except BaseException:
+            if promoted and destination.exists():
+                failed = destination.with_name(destination.name + '.failed-' + uuid.uuid4().hex)
+                os.replace(destination, failed)
+            if backup.exists():
+                os.replace(backup, destination)
+            journal.unlink(missing_ok=True)
+            data.pop('pending_install', None)
+            event(data, 'installation-rolled-back', destination=str(destination))
+            save(root, data)
+            raise
     data['gates']['installed'] = {'destination': str(destination), 'backup': str(backup) if backup.exists() else None,
-                                  'backup_hashes': tree_hashes(backup) if backup.exists() else None,
-                                  'receipt_hash': digest(destination / 'receipt.json'), 'app_integration_verified': False}
+                                  'backup_hashes': previous_hashes,
+                                  'receipt_hash': record['receipt_hash'], 'app_integration_verified': False}
     data.pop('pending_install', None)
     event(data, 'installed', **data['gates']['installed'])
     save(root, data)
@@ -1349,11 +1457,14 @@ def rollback(root, data):
         recover_install(destination)
         if not backup.is_dir():
             raise ValueError('previous package is unavailable')
-        if record.get('backup_hashes') is None or tree_hashes(backup) != record['backup_hashes']:
-            raise ValueError('previous backup is unbound or changed; refusing to restore it')
-        if digest(destination / 'receipt.json') != record['receipt_hash']:
+        expected = record.get('backup_hashes')
+        changed = 'previous backup is unbound or changed. Refusing to restore it.'
+        if expected is None or tree_hashes(backup) != expected:
+            raise ValueError(changed)
+        if hashlib.sha256(_package_receipt_bytes(destination)).hexdigest() != record['receipt_hash']:
             raise ValueError('installation changed since this run; refusing to displace it')
-        _existing_install(backup)
+        if _existing_install(backup) != expected:
+            raise ValueError(changed)
         displaced = destination.with_name(destination.name + '.rolled-back-' + uuid.uuid4().hex)
         os.replace(destination, displaced)
         try:
@@ -1442,7 +1553,8 @@ def status(root, data):
     if reviewed and data.get('gates', {}).get('packaged'):
         p = data['gates']['packaged']
         try:
-            packaged = digest(Path(p['path']) / 'receipt.json') == p['receipt_hash'] and verify_package(Path(p['path']))['artifacts'] == artifact_hashes(root)
+            receipt = verify_package(p['path'], expected_hash=p['receipt_hash'])
+            packaged = receipt['artifacts'] == artifact_hashes(root)
         except (ValueError, OSError, KeyError, TypeError):
             pass
     state = 'packaged' if packaged else 'reviewed' if reviewed else 'validated' if valid else 'generated' if all(j['status'] == 'generated' for j in data['jobs']) else 'running' if any(j['status'] == 'running' for j in data['jobs']) else 'failed' if any(j['status'] == 'failed' for j in data['jobs']) else 'pending'
@@ -1453,7 +1565,7 @@ def status(root, data):
     if packaged and installation:
         try:
             target = Path(installation['destination'])
-            installed = digest(target / 'receipt.json') == installation['receipt_hash'] and bool(verify_package(target))
+            installed = bool(verify_package(target, expected_hash=installation['receipt_hash']))
         except (OSError, ValueError, KeyError, TypeError):
             pass
     result = {'run_id': data['run_id'], 'fixture': data['fixture_mode'], 'status': state, 'jobs': data['jobs'],
@@ -1525,7 +1637,7 @@ def annotate(root, data, name, path):
         raise ValueError('annotations require a current state source')
     from extraction_annotations import annotated_source
     from extract_strip_frames import mask_background, load_extraction_config
-    value = read(path)
+    value = read_input_object(path, 'extraction annotation')
     config = load_extraction_config(root)
     with Image.open(root / job['output_path']) as image:
         masked, _ = mask_background(image, tuple(config['chroma_key']), config['key_threshold'], config['background'], config['holes'], config['edge_cleanup'])
@@ -1547,7 +1659,7 @@ def calibrate(root, data, path, apply=False):
     from statistics import median
     from types import SimpleNamespace
     from extraction_annotations import rectangle
-    value = read(path)
+    value = read_input_json(path, 'calibration file')
     if not isinstance(value, list) or not value:
         raise ValueError('calibration needs a list of measured source body rectangles')
     ratios = []
