@@ -104,3 +104,71 @@ class TexturePreviewTests(unittest.TestCase):
             self.geometry.materials[0]={}
             report=render_pose_sheet(self.rig,Path(self.temp.name)/'sheet.png',cell=64)
             self.assertEqual(report['texture_shading'],'base-color-only')
+
+    def test_tilted_blend_quad_has_no_diagonal_seam(self):
+        self.geometry.materials=[dict(pbrMetallicRoughness=dict(baseColorFactor=[1,0,0,.5]),alphaMode='BLEND')]
+        card=self.card('card',0,0);card.positions[:,2]=[-1,1,1,-1]
+        self.geometry.meshes=[card]
+        image=self.render()
+        self.assertTrue(np.all(image[15:83,16:84,3]==128))
+
+    def test_equal_depth_blends_keep_both_layers_in_either_order(self):
+        self.geometry.materials=[dict(pbrMetallicRoughness=dict(baseColorFactor=[1,0,0,.5]),alphaMode='BLEND'),
+                                 dict(pbrMetallicRoughness=dict(baseColorFactor=[0,0,1,.5]),alphaMode='BLEND')]
+        a=self.card('a',0,0);b=self.card('b',0,1)
+        self.geometry.meshes=[a,b];first=self.render()
+        self.geometry.meshes=[b,a];second=self.render()
+        np.testing.assert_array_equal(first,second)
+        self.assertEqual(first[49,40,3],191)
+        self.assertGreater(first[49,40,0],0);self.assertGreater(first[49,40,2],0)
+
+    def test_tight_memory_budget_tiles_textured_opaque_and_blend(self):
+        for mode in ('OPAQUE','BLEND'):
+            with self.subTest(mode=mode):
+                self.geometry.materials=[dict(pbrMetallicRoughness=dict(baseColorTexture=dict(index=0)),alphaMode=mode)]
+                self.geometry.meshes=[self.card('card',0,0)]
+                self.rig.manifest['limits']['memory_bytes']=10000000
+                expected=np.asarray(render_rig_preview(self.rig,width=64,height=64,camera='front',transparent=True))
+                self.rig.manifest['limits']['memory_bytes']=1100000
+                actual=np.asarray(render_rig_preview(self.rig,width=64,height=64,camera='front',transparent=True))
+                np.testing.assert_array_equal(actual,expected)
+                self.rig.manifest['limits']['memory_bytes']=1048576
+                with self.assertRaises(RigError) as error:
+                    render_rig_preview(self.rig,width=64,height=64,camera='front')
+                self.assertEqual(error.exception.report['code'],'RIG_RENDER_BUDGET')
+
+    def test_deadline_expires_during_preview_and_sequence(self):
+        from unittest.mock import patch
+        self.geometry.materials=[dict(pbrMetallicRoughness=dict(baseColorFactor=[1,0,0,.5]),alphaMode='BLEND')]
+        self.geometry.meshes=[self.card('card',0,0)]
+        self.rig.manifest['limits'].update(timeout_seconds=1,fps=10)
+        self.rig.manifest['source']={'sha256':'a'*64,'fixture':True}
+        def ticks():
+            for i in range(10000):yield i*.1
+        for sequence in (False,True):
+            with self.subTest(sequence=sequence), patch('rig_render.clock.monotonic',side_effect=ticks()), patch('rig_render.rig_signature',return_value='signature'):
+                with self.assertRaises(RigError) as error:
+                    if sequence:
+                        render_frame_sequence(self.rig,Path(self.temp.name)/'timed',clip='neutral',fps=1,width=64,height=64)
+                    else:render_rig_preview(self.rig,width=64,height=64)
+                self.assertEqual(error.exception.report['code'],'RIG_RENDER_TIMEOUT')
+
+    def test_texture_shading_reaches_scene_and_continuity_reports(self):
+        from unittest.mock import patch
+        from continuity_capability_owners import RigOwner
+        from scene3d_import import _preview
+        self.geometry.materials=[dict(pbrMetallicRoughness=dict(baseColorTexture=dict(index=0)))]
+        self.geometry.meshes=[self.card('card',0,0)]
+        self.rig.manifest['limits']['memory_bytes']=30000000
+        self.rig.skeleton={'bones':[]};self.rig.weights={'card':object()}
+        self.rig.manifest.update(skeleton={'bones':[]},source={'sha256':'a'*64,'fixture':True})
+        def deformation(rig,pose=None,normals=True):
+            return {m.id:dict(positions=m.positions,normals=np.tile([0.,0.,1.],(len(m.positions),1))) for m in rig.geometry.meshes}
+        owner=object.__new__(RigOwner);owner._rig=self.rig;owner._capability='visual-reference';owner._bound={}
+        with patch('rig_skinning.evaluate_deformation',deformation), patch('rig_models.rig_signature',return_value='signature'), patch.object(RigOwner,'_emit',return_value={}):
+            with self.subTest(consumer='scene'):
+                report=_preview(self.rig,Path(self.temp.name)/'scene.png')
+                self.assertEqual(report['textures'],'base-color-texture')
+            with self.subTest(consumer='continuity'):
+                result=owner._execute()
+                self.assertEqual(result['measurements']['texture_shading'],'base-color-texture')

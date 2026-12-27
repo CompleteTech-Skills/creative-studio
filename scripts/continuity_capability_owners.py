@@ -221,7 +221,7 @@ class RigOwner(OwnerAdapter):
             stream = io.BytesIO(); image.save(stream, format='PNG')
             evidence.append(self._emit(stream.getvalue(), 'png'))
             measurements.update(width=64, height=64, device='cpu', renderer='native-rig-z-buffer',
-                                texture_shading='base-color-only', camera='three-quarter')
+                                texture_shading=image.info.get('texture_shading', 'base-color-only'), camera='three-quarter')
         artifact = dict(schema_version=VERSION, kind='continuity-native-capability-evidence',
                         capability=cap, source=self.bound, measurements=measurements)
         evidence.append(self._emit(canonical_bytes(artifact)))

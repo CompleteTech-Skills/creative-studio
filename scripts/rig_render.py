@@ -20,10 +20,21 @@ from rig_skinning import evaluate_deformation
 
 
 def render_rig_preview(rig,destination=None,*,clip=None,time=0.,pose=None,width=512,height=512,
-                       camera='three-quarter',transparent=False,skeleton=False,bounds=None):
+                       camera='three-quarter',transparent=False,skeleton=False,bounds=None, deadline=None, _reserved_bytes=0):
     require(type(width) is int and type(height) is int and 64<=width<=2048 and 64<=height<=2048,
             'RIG_RENDER_SIZE','Use dimensions from 64 to 2048 pixels.')
     require(camera in ('front','side','back','three-quarter'),'RIG_CAMERA','Unknown camera view.')
+    if deadline is None:deadline=clock.monotonic()+rig.manifest['limits'].get('timeout_seconds',30)
+    def check_deadline():
+        require(clock.monotonic()<deadline,'RIG_RENDER_TIMEOUT','Frame processing exceeded its deadline.')
+    check_deadline()
+    # Reserve space for frame arrays, geometry/deformation and bounded shading tiles.
+    mesh_bytes=sum(m.positions.nbytes + m.triangles.nbytes + sum(a.nbytes for a in m.attributes.values()) + sum(a.nbytes for morph in m.morphs.values() for a in morph.values()) for m in rig.geometry.meshes)
+    mesh_bytes+=sum(sum(getattr(w,k).nbytes for k in ('indices','weights','inverse_bind','locked') if hasattr(w,k)) for w in getattr(rig,'weights',{}).values())
+    fixed=(width*height*256 + mesh_bytes*8 + 256*sum(len(m.triangles) for m in rig.geometry.meshes)
+           + sum(len(image.data) for image in rig.geometry.images) + _reserved_bytes)
+    budget=rig.manifest['limits']['memory_bytes']
+    require(fixed+1024<=budget,'RIG_RENDER_BUDGET','Preview exceeds its estimated processing memory budget.')
     if pose is None:pose=evaluate_animation(rig,clip,time)['pose'] if clip else neutral_pose(rig.skeleton)
     evaluated=evaluate_deformation(rig,pose,normals=True)
     all_points=np.concatenate([v['positions'] for v in evaluated.values()])
@@ -48,6 +59,7 @@ def render_rig_preview(rig,destination=None,*,clip=None,time=0.,pose=None,width=
     # and aggregate working-memory limits used during texture admission.
     textures={}; total_pixels=0; textured=False; opaque=[]; blended=[]
     for mesh in rig.geometry.meshes:
+        check_deadline()
         positions=evaluated[mesh.id]['positions'];normals=evaluated[mesh.id]['normals'];screen=project(positions)
         material=rig.geometry.materials[mesh.material];pbr=material.get('pbrMetallicRoughness',{})
         base=np.array(pbr.get('baseColorFactor',[1.,1.,1.,1.] if pbr.get('baseColorTexture') else [.7,.7,.7,1.]))
@@ -60,7 +72,7 @@ def render_rig_preview(rig,destination=None,*,clip=None,time=0.,pose=None,width=
             if index not in textures:
                 data=rig.geometry.images[index].data;w,h=image_dimensions(data);pixels=w*h
                 require(len(data)<=rig.manifest['limits']['source_bytes'] and 0<pixels<=16_777_216 and
-                        (total_pixels+pixels)*16<=rig.manifest['limits']['memory_bytes']//2,
+                        fixed+(total_pixels+pixels)*16+1024<=budget,
                         'RIG_LIMIT_TEXTURE','Decoded textures exceed the pixel/memory budget.')
                 with Image.open(io.BytesIO(data)) as image:
                     textures[index]=np.asarray(image.convert('RGBA')).copy()
@@ -75,6 +87,10 @@ def render_rig_preview(rig,destination=None,*,clip=None,time=0.,pose=None,width=
             value=np.mod(values,2);return np.where(value<=1,value,2-value)
         return np.mod(values,1)
 
+    tile_pixels=min(1024,(budget-fixed-total_pixels*16)//1024)
+    require(tile_pixels>=1,'RIG_RENDER_BUDGET','Preview has no space for raster work.')
+    tile_side=max(1,int(math.sqrt(tile_pixels)))
+
     def fragments(item,triangle):
         nonlocal textured
         mesh,screen,material,base,colors,intensity,texture,sampler=item
@@ -83,65 +99,83 @@ def render_rig_preview(rig,destination=None,*,clip=None,time=0.,pose=None,width=
         if x1<x0 or y1<y0:return
         a,b,c=tri;den=(b[1]-c[1])*(a[0]-c[0])+(c[0]-b[0])*(a[1]-c[1])
         if abs(den)<1e-10:return
-        ys,xs=np.mgrid[y0:y1+1,x0:x1+1];xs=xs+.5;ys=ys+.5
-        wa=((b[1]-c[1])*(xs-c[0])+(c[0]-b[0])*(ys-c[1]))/den
-        wb=((c[1]-a[1])*(xs-c[0])+(a[0]-c[0])*(ys-c[1]))/den;wc=1-wa-wb
-        mask=(wa>=-1e-7)&(wb>=-1e-7)&(wc>=-1e-7)
-        if not np.any(mask):return
-        z=wa*a[2]+wb*b[2]+wc*c[2]
-        color=wa[:,:,None]*colors[triangle[0]]+wb[:,:,None]*colors[triangle[1]]+wc[:,:,None]*colors[triangle[2]]
-        alpha=np.full(wa.shape,base[3],dtype=float)
-        if texture is not None:
-            uv=mesh.attributes['TEXCOORD_0'][triangle]
-            coords=wa[:,:,None]*uv[0]+wb[:,:,None]*uv[1]+wc[:,:,None]*uv[2]
-            u=wrap(coords[:,:,0],sampler.get('wrapS',10497));v=wrap(coords[:,:,1],sampler.get('wrapT',10497))
-            h,w=texture.shape[:2];tx=np.minimum((u*w).astype(int),w-1);ty=np.minimum((v*h).astype(int),h-1)
-            sample=texture[ty,tx].astype(float)/255
-            # Texture RGB is sRGB; multiply factors and lighting in linear space.
-            rgb=sample[:,:,:3];rgb=np.where(rgb<=.04045,rgb/12.92,((rgb+.055)/1.055)**2.4)
-            shade=wa*intensity[triangle[0]]+wb*intensity[triangle[1]]+wc*intensity[triangle[2]]
-            linear=np.clip(rgb*base[:3]*shade[:,:,None],0,1)
-            color=np.where(linear<=.0031308,linear*12.92,1.055*linear**(1/2.4)-.055)*255
-            alpha*=sample[:,:,3];textured=True
-        mode=material.get('alphaMode','OPAQUE')
-        if mode=='MASK':
-            mask &= alpha>=material.get('alphaCutoff',.5);alpha[:]=1
-        elif mode=='OPAQUE' and texture is not None:alpha[:]=1
-        return (slice(y0,y1+1),slice(x0,x1+1)),z,mask,color,alpha
+        for ty0 in range(y0,y1+1,tile_side):
+            for tx0 in range(x0,x1+1,tile_side):
+                check_deadline()
+                ty1=min(y1,ty0+tile_side-1);tx1=min(x1,tx0+tile_side-1)
+                ys,xs=np.mgrid[ty0:ty1+1,tx0:tx1+1];xs=xs+.5;ys=ys+.5
+                wa=((b[1]-c[1])*(xs-c[0])+(c[0]-b[0])*(ys-c[1]))/den
+                wb=((c[1]-a[1])*(xs-c[0])+(a[0]-c[0])*(ys-c[1]))/den;wc=1-wa-wb
+                # Evaluate shared edges from the same endpoint in both triangles.
+                # The tolerance is in screen space, independent of triangle area.
+                def owns(p,q):
+                    if den<0:p,q=q,p
+                    dx=q[0]-p[0];dy=q[1]-p[1]
+                    inclusive=dy<0 or (dy==0 and dx>0)
+                    if (p[0],p[1])>(q[0],q[1]):
+                        p,q=q,p;sign=-1
+                    else:sign=1
+                    edge=sign*((q[0]-p[0])*(ys-p[1])-(q[1]-p[1])*(xs-p[0]))
+                    eps=1e-10*max(1,abs(dx)+abs(dy))
+                    return (edge>eps) | ((np.abs(edge)<=eps) & inclusive)
+                mask=owns(b,c)&owns(c,a)&owns(a,b)
+                if not np.any(mask):continue
+                z=wa*a[2]+wb*b[2]+wc*c[2]
+                color=wa[:,:,None]*colors[triangle[0]]+wb[:,:,None]*colors[triangle[1]]+wc[:,:,None]*colors[triangle[2]]
+                alpha=np.full(wa.shape,base[3],dtype=float)
+                if texture is not None:
+                    uv=mesh.attributes['TEXCOORD_0'][triangle]
+                    coords=wa[:,:,None]*uv[0]+wb[:,:,None]*uv[1]+wc[:,:,None]*uv[2]
+                    u=wrap(coords[:,:,0],sampler.get('wrapS',10497));v=wrap(coords[:,:,1],sampler.get('wrapT',10497))
+                    h,w=texture.shape[:2];tx=np.minimum((u*w).astype(int),w-1);ty=np.minimum((v*h).astype(int),h-1)
+                    sample=texture[ty,tx].astype(float)/255
+                    # Texture RGB is sRGB; multiply factors and lighting in linear space.
+                    rgb=sample[:,:,:3];rgb=np.where(rgb<=.04045,rgb/12.92,((rgb+.055)/1.055)**2.4)
+                    shade=wa*intensity[triangle[0]]+wb*intensity[triangle[1]]+wc*intensity[triangle[2]]
+                    linear=np.clip(rgb*base[:3]*shade[:,:,None],0,1)
+                    color=np.where(linear<=.0031308,linear*12.92,1.055*linear**(1/2.4)-.055)*255
+                    alpha*=sample[:,:,3];textured=True
+                mode=material.get('alphaMode','OPAQUE')
+                if mode=='MASK':
+                    mask &= alpha>=material.get('alphaCutoff',.5);alpha[:]=1
+                elif mode=='OPAQUE' and texture is not None:alpha[:]=1
+                yield (slice(ty0,ty1+1),slice(tx0,tx1+1)),z,mask,color,alpha
 
     for item in opaque:
         for triangle in item[0].triangles:
-            fragment=fragments(item,triangle)
-            if fragment is None:continue
-            region,z,mask,color,alpha=fragment;d=depth[region];mask &= z>d
-            rgba[region][:,:,:3][mask]=np.clip(color[mask],0,255).astype(np.uint8)
-            rgba[region][:,:,3][mask]=np.rint(alpha[mask]*255).astype(np.uint8);d[mask]=z[mask]
+            check_deadline()
+            for region,z,mask,color,alpha in fragments(item,triangle):
+                d=depth[region];mask &= z>d
+                rgba[region][:,:,:3][mask]=np.clip(color[mask],0,255).astype(np.uint8)
+                rgba[region][:,:,3][mask]=np.rint(alpha[mask]*255).astype(np.uint8);d[mask]=z[mask]
 
-    # Peel the nearest remaining translucent surface per pixel. This handles
-    # intersecting triangles independently of submission order with bounded
-    # frame-sized working arrays, and avoids double coverage on shared edges.
+    # Order equal-depth fragments by stable mesh ID and triangle index.
     if blended:
-        require(width*height*192+total_pixels*16<=rig.manifest['limits']['memory_bytes'],
-                'RIG_RENDER_BUDGET','Translucent preview exceeds its estimated processing memory budget.')
-        ceiling=np.full((height,width),np.inf);accum=np.zeros((height,width,3));coverage=np.zeros((height,width))
+        ordered=sorted(((item[0].id, index, item, tri) for item in blended
+                        for index,tri in enumerate(item[0].triangles)),key=lambda x:(x[0],x[1]))
+        ceiling=np.full((height,width),np.inf);ceiling_id=np.full((height,width),-1,dtype=np.int64)
+        accum=np.zeros((height,width,3));coverage=np.zeros((height,width))
         while True:
-            nearest=np.full((height,width),-np.inf);layer=np.zeros((height,width,4))
-            for item in blended:
-                for triangle in item[0].triangles:
-                    fragment=fragments(item,triangle)
-                    if fragment is None:continue
-                    region,z,mask,color,alpha=fragment
-                    mask &= (z>depth[region]) & (z<ceiling[region]) & (z>nearest[region]) & (alpha>0)
-                    nearest[region][mask]=z[mask];layer[region][:,:,:3][mask]=color[mask];layer[region][:,:,3][mask]=alpha[mask]
+            check_deadline()
+            nearest=np.full((height,width),-np.inf);nearest_id=np.full((height,width),-1,dtype=np.int64)
+            layer=np.zeros((height,width,4))
+            for rank,(_,_,item,triangle) in enumerate(ordered):
+                check_deadline()
+                for region,z,mask,color,alpha in fragments(item,triangle):
+                    cd=ceiling[region];ci=ceiling_id[region];nd=nearest[region];ni=nearest_id[region]
+                    mask &= (z>depth[region]) & ((z<cd)|((z==cd)&(rank>ci))) & ((z>nd)|((z==nd)&((ni<0)|(rank<ni)))) & (alpha>0)
+                    nd[mask]=z[mask];ni[mask]=rank
+                    layer[region][:,:,:3][mask]=color[mask];layer[region][:,:,3][mask]=alpha[mask]
             found=np.isfinite(nearest)
             if not np.any(found):break
             weight=(1-coverage)*layer[:,:,3];accum+=weight[:,:,None]*layer[:,:,:3];coverage+=weight
-            ceiling[found]=nearest[found]
+            ceiling[found]=nearest[found];ceiling_id[found]=nearest_id[found]
         background=rgba.astype(float);bg_alpha=background[:,:,3]/255
         out_alpha=coverage+(1-coverage)*bg_alpha
         premult=accum+(1-coverage)[:,:,None]*bg_alpha[:,:,None]*background[:,:,:3]
         rgba[:,:,:3]=np.clip(np.divide(premult,out_alpha[:,:,None],out=np.zeros_like(premult),where=out_alpha[:,:,None]>0),0,255).astype(np.uint8)
         rgba[:,:,3]=np.rint(out_alpha*255).astype(np.uint8)
+    check_deadline()
     result=Image.fromarray(rgba)
     result.info['texture_shading']='base-color-texture' if textured else 'base-color-only'
     if skeleton:
@@ -152,6 +186,7 @@ def render_rig_preview(rig,destination=None,*,clip=None,time=0.,pose=None,width=
                 draw.line([tuple(p[0,:2]),tuple(p[1,:2])],fill=(255,195,91,230),width=2)
     if destination:
         target=Path(destination);target.parent.mkdir(parents=True,exist_ok=True);result.save(target)
+    check_deadline()
     return result
 
 
@@ -196,9 +231,12 @@ def render_frame_sequence(rig,destination,*,clip,fps=12,width=256,height=256,cam
         require(clock.monotonic()<deadline,'RIG_RENDER_TIMEOUT','Frame processing exceeded its deadline.',preserved=str(destination))
         pose=evaluate_animation(rig,clip,i/fps)['pose']
         name=f'frame-{i:04d}.png';image=render_rig_preview(rig,destination/name,pose=pose,width=width,height=height,
-                                                        camera=camera,transparent=transparent,bounds=bounds)
+                                                        camera=camera,transparent=transparent,bounds=bounds,deadline=deadline,
+                                                        _reserved_bytes=count*width*height*4*3)
         frames.append(dict(path=name,sha256=sha256(destination/name),time=i/fps,duration=min(1/fps,duration-i/fps)));images.append(image)
+    require(clock.monotonic()<deadline,'RIG_RENDER_TIMEOUT','Frame processing exceeded its deadline.',preserved=str(destination))
     if images:images[0].save(destination/'animation.webp',save_all=True,append_images=images[1:],duration=round(1000/fps),loop=0,lossless=True)
+    require(clock.monotonic()<deadline,'RIG_RENDER_TIMEOUT','Frame processing exceeded its deadline.',preserved=str(destination))
     report=dict(schema_version=1,kind='hatch-3d-rendered-frames',rig_sha256=rig_signature(rig.manifest),
                 source_sha256=rig.manifest['source']['sha256'],fixture=rig.manifest['source']['fixture'],
                 clip=clip,fps=fps,duration=duration,width=width,height=height,camera=camera,bounds=bounds,
