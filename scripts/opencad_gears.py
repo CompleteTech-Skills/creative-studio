@@ -14,7 +14,8 @@ def gear_profile(module_m, teeth_z, pressure_angle_deg=20.0, *, backlash_m=0.0, 
 
     backlash_m reduces this gear's pitch-circle tooth thickness by that
     amount. The involute begins at the larger of base and root radii. Samples
-    are placed on each flank on both sides of the pitch circle.
+    are placed on each flank on both sides of the pitch circle. Profiles whose
+    samples collapse to zero-length edges are rejected.
     """
     def finite_number(x):
         return isinstance(x, (int, float)) and not isinstance(x, bool) and math.isfinite(x)
@@ -62,6 +63,8 @@ def gear_profile(module_m, teeth_z, pressure_angle_deg=20.0, *, backlash_m=0.0, 
     for i in range(teeth_z):
         center = 2 * math.pi * i / teeth_z
         result.extend((r * math.cos(center+a), r * math.sin(center+a)) for r, a in tooth)
+    if any(a == b for a, b in zip(result, result[1:] + result[:1])):
+        raise ValueError('profile has unresolved zero-length edges')
     return result
 
 

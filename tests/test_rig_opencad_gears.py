@@ -27,6 +27,17 @@ def transform(poly, angle, dx=0):
 
 
 class GearTests(unittest.TestCase):
+    def test_flank_samples_never_create_zero_length_edges(self):
+        with self.assertRaises(ValueError):
+            gear_profile(0.002, 16, pressure_angle_deg=1e-8, samples=8)
+        for module, teeth, angle, samples in [(0.002, 16, 20, 8),
+                                               (0.01, 32, 30, 12),
+                                               (1e-200, 16, 20, 8)]:
+            with self.subTest(module=module, teeth=teeth, angle=angle):
+                profile = gear_profile(module, teeth, pressure_angle_deg=angle, samples=samples)
+                for a, b in zip(profile, profile[1:] + profile[:1]):
+                    self.assertNotEqual(a, b)
+
     def test_dimensions_winding_symmetry_and_simple_polygon(self):
         p = gear_profile(0.002, 16, samples=8)
         radii = [math.hypot(*v) for v in p]
