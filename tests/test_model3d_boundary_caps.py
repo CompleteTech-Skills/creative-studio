@@ -125,3 +125,46 @@ class BoundaryCaps(unittest.TestCase):
             with self.assertRaises(RigError) as exc:
                 fill_holes(mesh)
         self.assertEqual(exc.exception.report['code'], 'MODEL3D_TOPOLOGY_LIMIT')
+
+    def test_many_components_bound_mesh_scans_and_seed_search(self):
+        from model3d_topology import _edges
+
+        count = 128
+        points = np.tile([[0., 0., 0.], [1., 0., 0.], [0., 1., 0.]], (count, 1))
+        points[:, 0] += np.repeat(2 * np.arange(count), 3)
+        triangles = np.arange(3 * count).reshape(count, 3)
+        mesh = Mesh('separate', points, triangles[::-1].copy())
+        searched = 0
+
+        def count_min(*args):
+            nonlocal searched
+            if len(args) == 1 and isinstance(args[0], set):
+                searched += len(args[0])
+            return min(*args)
+
+        with patch('mesh_repair_holes.min', count_min, create=True), \
+             patch('model3d_topology._edges', wraps=_edges) as scans, \
+             patch('mesh_repair_holes._CAP_WORK_LIMIT', 3 * 4 * count, create=True):
+            result, report = fill_holes(mesh)
+        with self.subTest('seed search'):
+            self.assertLessEqual(searched, len(points))
+        with self.subTest('initial topology and three rejected caps'):
+            self.assertEqual(scans.call_count, 4)
+        np.testing.assert_array_equal(result.triangles, mesh.triangles)
+        self.assertEqual(report['filled'], [])
+        skipped = report['skipped']
+        self.assertEqual([entry['boundary'] for entry in skipped], triangles.tolist())
+        for entry in skipped[:3]:
+            self.assertIn('occupy', entry['reason'])
+        for entry in skipped[3:]:
+            self.assertEqual(entry['reason'], 'cap_work_limit')
+
+    def test_successful_caps_charge_updated_mesh_size(self):
+        mesh = box(two=True)
+        # First scan costs 16 rows. The new triangles raise the next cost to 18.
+        with patch('mesh_repair_holes._CAP_WORK_LIMIT', 32, create=True):
+            result, report = fill_holes(mesh)
+        self.assertEqual(len(result.triangles), 10)
+        self.assertEqual(report['filled'][0]['boundary'], [0, 1, 2, 3])
+        self.assertEqual(report['skipped'][0]['boundary'], [4, 7, 6, 5])
+        self.assertEqual(report['skipped'][0]['reason'], 'cap_work_limit')

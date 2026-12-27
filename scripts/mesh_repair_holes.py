@@ -9,6 +9,10 @@ from rig_errors import RigError, require
 from rig_mesh_precision import exact_coordinates
 
 
+# Each explicit cap validates the mesh and can rebuild its entire edge table.
+_CAP_WORK_LIMIT = 1_000_000
+
+
 def _area_vector(positions, boundary):
     # Exact coordinate differences avoid losing small openings at large offsets.
     points = exact_coordinates(positions[boundary])
@@ -47,6 +51,11 @@ def fill_holes(mesh, max_loop_edges=256, max_hole_area=None):
     ambiguous boundaries) and a reason for each skipped component. Area is in
     squared mesh coordinate units. Boundaries must be exactly coplanar and caps
     inherit fill_planar_hole's restrictions.
+
+    Attempts share a budget of one million vertex and triangle rows, or one
+    full input scan for larger meshes. Each attempt costs the current mesh
+    size, even on rejection. Later eligible loops are skipped with reason
+    'cap_work_limit' when the next scan would exceed the budget.
     """
     require(type(max_loop_edges) is int and max_loop_edges >= 3,
             'MODEL3D_TOPOLOGY_HOLE', 'max_loop_edges must be an integer of at least 3.')
@@ -68,8 +77,12 @@ def fill_holes(mesh, max_loop_edges=256, max_hole_area=None):
     result = copy.deepcopy(mesh)
     report = {'filled': [], 'skipped': []}
     remaining = set(adjacency)
-    while remaining:
-        stack = [min(remaining)]; vertices = set()
+    work_left = max(_CAP_WORK_LIMIT, len(mesh.positions) + len(mesh.triangles))
+    for start in sorted(adjacency):
+        if start not in remaining:
+            continue
+        stack = [start]
+        vertices = set()
         while stack:
             v = stack.pop()
             if v in vertices:
@@ -86,7 +99,7 @@ def fill_holes(mesh, max_loop_edges=256, max_hole_area=None):
         if any(len(outgoing[v]) != 1 or len(incoming[v]) != 1 for v in vertices):
             report['skipped'].append({'edges': [list(e) for e in edges], 'reason': 'inconsistent boundary winding'})
             continue
-        start = min(vertices); loop = [start]; seen = {start}; v = outgoing[start][0]
+        loop = [start]; seen = {start}; v = outgoing[start][0]
         while v not in seen:
             loop.append(v); seen.add(v); v = outgoing[v][0]
         if v != start or len(loop) != len(vertices) or len(loop) < 3:
@@ -104,6 +117,12 @@ def fill_holes(mesh, max_loop_edges=256, max_hole_area=None):
                     sum(x * x for x in vector) > 4 * Fraction(max_hole_area) ** 2):
                 entry['reason'] = 'area_limit'
             else:
+                cost = len(result.positions) + len(result.triangles)
+                if cost > work_left:
+                    entry['reason'] = 'cap_work_limit'
+                    report['skipped'].append(entry)
+                    continue
+                work_left -= cost
                 try:
                     result = fill_planar_hole(result, loop)
                 except RigError as exc:
