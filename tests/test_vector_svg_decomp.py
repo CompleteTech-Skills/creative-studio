@@ -48,6 +48,19 @@ class SvgDecompositionTests(unittest.TestCase):
                               'decompose-validate', '--run-dir', str(target)], capture_output=True, text=True)
         self.assertEqual(cli.returncode, 0, cli.stderr)
 
+    def test_explicit_zero_origin_and_omitted_origin_give_different_pivots(self):
+        cases = [
+            ('transform-origin="0 0"', [3, 2]),
+            ('transform-origin="0px 0px"', [3, 2]),
+            ('transform-origin="center" style="-webkit-transform-origin: 0 0"', [3, 2]),
+            ('', [5, 4]),
+        ]
+        for index, (attributes, expected) in enumerate(cases):
+            with self.subTest(attributes=attributes):
+                source = self.write_svg(f'<rect width="4" height="4" transform="translate(3 2)" {attributes}/>')
+                result = convert_svg(source, self.root / f'origin-{index}')
+                self.assertEqual(result['components'][0]['pivot'], expected)
+
     def test_viewbox_hidden_layer_and_colliding_names(self):
         source = self.root / 'offset.svg'
         source.write_text('<svg xmlns="http://www.w3.org/2000/svg" width="40" height="20" viewBox="10 20 20 10">'
