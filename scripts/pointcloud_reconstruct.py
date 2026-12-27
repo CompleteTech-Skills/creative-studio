@@ -59,7 +59,8 @@ def evaluate_mls_field(points, normals, bounds, shape, radius, *, max_work=MAX_W
     outside the spherical cutoff. It cannot be raised above MAX_WORK.
     """
     try:
-        shape = tuple(operator.index(x) for x in shape)
+        x, y, z = shape
+        shape = tuple(operator.index(axis) for axis in (x, y, z))
         max_work = operator.index(max_work)
     except (TypeError, ValueError):
         raise ValueError('shape and max_work must be integers') from None
@@ -125,6 +126,10 @@ def evaluate_mls_field(points, normals, bounds, shape, radius, *, max_work=MAX_W
         delta = displacement / radius
         distance2 = np.einsum('ij,ij->i', delta, delta)
         inside = distance2 <= 1.0
+        # Resolve rounding on either side of the inclusive cutoff in input units.
+        near = np.flatnonzero(np.abs(distance2 - 1.0) <= 8 * np.finfo(float).eps)
+        for i in near:
+            inside[i] = math.hypot(*displacement[i]) <= radius
         if not np.any(inside):
             continue
         weights = np.exp(-4.0 * distance2[inside])

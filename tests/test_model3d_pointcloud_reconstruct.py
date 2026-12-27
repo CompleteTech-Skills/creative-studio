@@ -88,6 +88,26 @@ class FieldTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             evaluate_mls_field(p, n, ((0, 0, 0), (0, 0, 0)), (1, 1, 1), 1., max_work=1)
 
+    def test_radius_cutoff_rounding(self):
+        for y, expected in ((480., 31.), (np.nextafter(480., np.inf), np.nan)):
+            with self.subTest(y=y):
+                bounds = ((31., y, 0.), (31., y, 0.))
+                value = evaluate_mls_field([[0., 0., 0.]], [[1., 0., 0.]],
+                                           bounds, (1, 1, 1), 481.)[0, 0, 0]
+                if np.isnan(expected):
+                    self.assertTrue(np.isnan(value))
+                else:
+                    self.assertEqual(value, expected)
+
+    def test_shape_rejects_long_iterator_without_exhausting_it(self):
+        def axes():
+            yield from (1, 1, 1, 1)
+            self.fail('shape validation requested a fifth item')
+
+        with self.assertRaises(ValueError):
+            evaluate_mls_field([[0., 0., 0.]], [[1., 0., 0.]],
+                               ((0., 0., 0.), (0., 0., 0.)), axes(), 1.)
+
 
 if __name__ == '__main__':
     unittest.main()
