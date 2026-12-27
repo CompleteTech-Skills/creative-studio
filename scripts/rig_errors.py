@@ -390,7 +390,8 @@ def _admitted_path(cap, root, suffix, name, exists, profile):
 
 
 @contextmanager
-def open_payload(root: str | Path, name: str, *, root_identity=None, profile: str = 'default'):
+def open_payload(root: str | Path, name: str, *, root_identity=None, profile: str = 'default',
+                 buffering: int = -1):
     """Open an admitted regular payload without following replaceable parents.
 
     Reads remain the caller's responsibility and must be bounded. Descriptor and
@@ -434,7 +435,7 @@ def open_payload(root: str | Path, name: str, *, root_identity=None, profile: st
         else:
             root_open = True
             descriptor = os.open(target, flags)
-        with os.fdopen(descriptor, 'rb') as stream:
+        with os.fdopen(descriptor, 'rb', buffering=buffering) as stream:
             before = os.fstat(stream.fileno())
             require(stat.S_ISREG(before.st_mode), 'RIG_PAYLOAD_TYPE',
                     'Payload must be a regular file.', asset=name)

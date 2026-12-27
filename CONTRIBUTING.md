@@ -49,13 +49,13 @@ environment and optional tool. Run each gate in its own environment, on Python
 | Import and export | `requirements-rig-test.txt` | `python scripts/test_rig_gate.py interoperability` | Needs Node and the Khronos validator, with `HATCH_RIG_INTEROP_TEST=1` |
 | Operations and archives | `requirements-rig-test.txt` | `python scripts/test_rig_gate.py operations-archive` | None needed |
 | Model3D | `requirements-rig-test.txt` | `python -m unittest discover -s tests -p "test_model3d_*.py" -v` | Khronos validator tests are skipped when it is missing |
-| Everything, with strict skips | `requirements-rig-test.txt` | `python scripts/verify_public_delivery.py --destination output/delivery-all --tests --test-scope all` | Needs Linux, an account other than root, executable `/usr/bin/prlimit`, and the tools and switches for top-level tests below; an unexpected skip fails |
+| Everything, with strict skips | `requirements-render3d-test.txt` (includes `requirements-rig-test.txt`) | `python scripts/verify_public_delivery.py --destination output/delivery-all --tests --test-scope all` | Needs Linux, an account other than root, executable `/usr/bin/prlimit`, and the tools and switches for top-level tests below; an unexpected skip fails |
 
 For the CI-equivalent 2D compatibility check, install Chromium in the 2D environment with `python -m playwright install --with-deps chromium` (on Linux), then run `HATCH_DECOMPOSITION_BROWSER_TEST=1 python scripts/test_rig_gate.py compatibility`. With the switch on, missing Chromium is an error. On PowerShell, set `$env:HATCH_DECOMPOSITION_BROWSER_TEST = '1'` before running the gate.
 
 The Blender AssetLibrary check in the [rig workflow](.github/workflows/rig-3d.yml) also requires executable `/usr/bin/prlimit` on Linux; without it three tests skip and strict verification fails.
 
-Other CI checks and their setup are in the [rig workflow](.github/workflows/rig-3d.yml) (including Three.js browser playback), [LookDev](.github/workflows/lookdev-pbr.yml), [physics](.github/workflows/physics-backends.yml), [Scene3D service](.github/workflows/scene3d-service.yml), [silent video](.github/workflows/silent-video.yml), [image analysis](.github/workflows/decomposition-analysis.yml), and the remaining [workflows](.github/workflows/).
+Other CI checks and their setup are in the [rig workflow](.github/workflows/rig-3d.yml) (including Three.js browser playback), [LookDev](.github/workflows/lookdev-pbr.yml), [physics](.github/workflows/physics-backends.yml), [Scene3D service](.github/workflows/scene3d-service.yml), [silent video](.github/workflows/silent-video.yml), [image analysis](.github/workflows/decomposition-analysis.yml), [Render3D image verification](.github/workflows/render3d-verification.yml), and the remaining [workflows](.github/workflows/).
 
 `--destination` must name a new directory. Add `--render --video` to the 2D
 delivery command for the complete gate that CI runs. CI runs the 3D checks as
