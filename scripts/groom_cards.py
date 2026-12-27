@@ -243,17 +243,22 @@ def _check_duplicate_faces(portable, triangles):
     _check_coplanar_overlap(positions, face_ids)
 
 
-def _sample(points, spline, t):
+def _sample(points, spline, row, segments):
     if spline == 'cubic':
         a, b, c, d = points
+        t = row / segments
         s = 1 - t
         return (s**3*a + 3*s*s*t*b + 3*s*t*t*c + t**3*d,
                 3*(s*s*(b-a) + 2*s*t*(c-b) + t*t*(d-c)))
-    scaled = t * (len(points) - 1)
-    i = min(int(scaled), len(points) - 2)
-    u = scaled - i
+    # Locate knots exactly and avoid cancellation in the polynomial at the tip.
+    last = len(points) - 1
+    i, remainder = divmod(row * last, segments)
     p0, p1 = points[max(i-1, 0)], points[i]
-    p2, p3 = points[i+1], points[min(i+2, len(points)-1)]
+    p2 = points[min(i+1, last)]
+    if remainder == 0:
+        return p1, .5*(p2 - p0)
+    p3 = points[min(i+2, last)]
+    u = remainder / segments
     a, b, c, d = 2*p1, -p0+p2, 2*p0-5*p1+4*p2-p3, -p0+3*p1-3*p2+p3
     return .5*(a+b*u+c*u*u+d*u*u*u), .5*(b+2*c*u+3*d*u*u)
 
@@ -297,7 +302,7 @@ def generate_geometry(guide):
     width_parameters = np.linspace(0, 1, len(widths))
     for row in range(segments + 1):
         t = row / segments
-        center, derivative = _sample(points, spline, t)
+        center, derivative = _sample(points, spline, row, segments)
         tangent = _unit(derivative)
         tangents.append(tangent)
         if frame is None:

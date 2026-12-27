@@ -361,6 +361,24 @@ class GroomCardsTests(unittest.TestCase):
             validator = Path(os.environ.get('HATCH_GLTF_VALIDATOR_ROOT', ROOT / 'tools/rig/node_modules/gltf-validator'))
             if shutil.which('node') and validator.exists():
                 self.assertTrue(validate_gltf(path)['ok'])
+            return positions
+
+    def test_catmull_rom_control_rows(self):
+        large = 2**56
+        # The expanded polynomial can lose the tip coordinate or the
+        # tangent of a short final span. Also, (15 / 22) * 22 rounds below 15.
+        interior = [(15 - i) * large for i in range(23)]
+        interior[15] = 1
+        for heights in ([large, 1], [large, 2, 1], interior):
+            controls = [[0, y, 0] for y in heights]
+            case = guide(spline='catmull-rom', control_points=controls,
+                         segments=len(controls) - 1, twist_rad=0, width_profile=[.25, .25])
+            with self.subTest(segments=case['segments']):
+                geometry = groom_cards.generate_geometry(case)
+                exported = self.check_export(geometry)
+                for positions in (geometry.meshes[0].positions, exported):
+                    centers = positions.reshape(-1, 2, 3).mean(axis=1)
+                    np.testing.assert_array_equal(centers, controls)
 
     def test_float32_normal_alignment(self):
         def ribbon(offset, degrees, tip=.12):
