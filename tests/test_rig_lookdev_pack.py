@@ -46,6 +46,42 @@ def run(*args):
 
 
 class PackTests(unittest.TestCase):
+    def test_compressed_png_metadata_rejected_before_decoding(self):
+        def chunk(kind, payload):
+            return struct.pack('>I', len(payload)) + kind + payload + struct.pack('>I', zlib.crc32(kind + payload) & 0xffffffff)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp); src = root/'source.png'; out = root/'out.png'
+            png(src, [[[10, 20, 30]]], mode='RGB')
+            original = src.read_bytes()
+            compressed = zlib.compress(b'x' * (512 * 1024))
+            chunks = (chunk(b'zTXt', b'comment\0\0' + compressed),
+                      chunk(b'iCCP', b'profile\0\0' + compressed),
+                      chunk(b'iTXt', b'comment\0\1\0\0\0' + compressed))
+            for metadata in chunks:
+                for position in (33, len(original) - 12):
+                    with self.subTest(kind=metadata[4:8], position=position):
+                        src.write_bytes(original[:position] + metadata + original[position:])
+                        for command in (('pack-orm', '--occlusion', src),
+                                        ('convert-normal', '--input', src, '--direction', 'directx-to-opengl')):
+                            result = run(*command, '--max-working-bytes', '65536', '--output', out)
+                            self.assertNotEqual(result.returncode, 0)
+                            self.assertEqual(json.loads(result.stderr)['error']['code'], 'TEXTURE_LIMIT')
+                            self.assertFalse(out.exists())
+            text = chunk(b'iTXt', b'comment\0\0\0\0\0hello')
+            src.write_bytes(original[:33] + text + original[33:])
+            result = run('convert-normal', '--input', src, '--direction', 'directx-to-opengl', '--output', out)
+            self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_normal_rejects_cmyk_jpeg(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp); src = root/'source.jpg'; out = root/'out.png'
+            Image.new('CMYK', (1, 1), (10, 20, 30, 40)).save(src)
+            result = run('convert-normal', '--input', src, '--direction', 'directx-to-opengl', '--output', out)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertEqual(json.loads(result.stderr)['error']['code'], 'TEXTURE_FORMAT')
+            self.assertFalse(out.exists())
+
     def test_orm_channels_defaults_and_hashes(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp); a = root/'a.png'; b = root/'b.png'; out = root/'out.png'

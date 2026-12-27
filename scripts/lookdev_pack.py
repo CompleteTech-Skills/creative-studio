@@ -2,6 +2,7 @@
 
 Prints a JSON receipt with input and output hashes to standard output. Scalar
 inputs use their red channel; at least one input supplies the output dimensions.
+PNG inputs with compressed text or ICC metadata are rejected to bound memory.
 """
 import argparse
 import hashlib
@@ -17,6 +18,31 @@ from rig_errors import RigError, require
 
 def digest(data):
     return hashlib.sha256(data).hexdigest()
+
+
+def reject_compressed_png_metadata(data):
+    """Keep Pillow from expanding ancillary chunks outside the working budget."""
+    if not data.startswith(b'\x89PNG\r\n\x1a\n'):
+        return
+    offset = 8
+    while offset < len(data):
+        require(offset + 12 <= len(data), 'TEXTURE_DECODE', 'Invalid PNG chunk.')
+        size = int.from_bytes(data[offset:offset + 4], 'big')
+        end = offset + 12 + size
+        require(end <= len(data), 'TEXTURE_DECODE', 'Invalid PNG chunk length.')
+        kind = data[offset + 4:offset + 8]
+        require(kind not in (b'zTXt', b'iCCP'), 'TEXTURE_LIMIT',
+                'Compressed PNG metadata is not permitted within the working budget.')
+        if kind == b'iTXt':
+            start = offset + 8
+            separator = data.find(b'\0', start, start + size)
+            require(separator >= start and separator + 1 < start + size,
+                    'TEXTURE_DECODE', 'Invalid PNG international text chunk.')
+            require(data[separator + 1] == 0, 'TEXTURE_LIMIT',
+                    'Compressed PNG metadata is not permitted within the working budget.')
+        offset = end
+        if kind == b'IEND':
+            break
 
 
 def read_inputs(paths, limits, max_resolution):
@@ -47,11 +73,17 @@ def read_inputs(paths, limits, max_resolution):
         require(total <= limits.encoded_bytes, 'TEXTURE_LIMIT', 'Aggregate encoded inputs exceed byte limit.')
         require(pixel_cost + 2 * total <= limits.working_bytes,
                 'TEXTURE_LIMIT', 'Aggregate working-set budget exceeded.')
+        reject_compressed_png_metadata(data)
         try:
             with warnings.catch_warnings():
                 warnings.simplefilter('error', Image.DecompressionBombWarning)
                 with Image.open(io.BytesIO(data)) as image:
                     width, height = image.size
+                    if role == 'normal':
+                        require(image.mode in ('RGB', 'RGBA'), 'TEXTURE_FORMAT',
+                                'Normal conversion requires an RGB or RGBA input.')
+        except RigError:
+            raise
         except (Image.DecompressionBombWarning, Image.DecompressionBombError) as exc:
             raise RigError('TEXTURE_LIMIT', 'Input exceeds resolution or pixel limit.') from exc
         except (OSError, ValueError, SyntaxError) as exc:
