@@ -9,7 +9,7 @@ try:
 except ImportError:
     np = None
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'scripts'))
 import vfx2d_inbetween
 
 
@@ -56,6 +56,42 @@ class InbetweenTests(unittest.TestCase):
             for x in range(9):
                 self.assertAlmostEqual(distances[y, x], min(math.hypot(y-1, x-7), math.hypot(y-5, x-2)))
                 self.assertTrue(features[ys[y, x], xs[y, x]])
+
+    def test_opposite_edge_strokes_keep_coverage(self):
+        a = Image.new('RGBA', (8, 8))
+        b = Image.new('RGBA', (8, 8))
+        ImageDraw.Draw(a).line((0, 0, 0, 7), fill=(255, 0, 0, 255))
+        ImageDraw.Draw(b).line((7, 0, 7, 6), fill=(255, 0, 0, 255))
+        alpha = np.asarray(vfx2d_inbetween.interpolate(a, b, .5))[:, :, 3]
+        self.assertGreater(int(alpha[:, 3:5].sum()), 0)
+
+    def test_diagonal_pixel_translation_preserves_coverage(self):
+        a = Image.new('RGBA', (8, 8))
+        b = Image.new('RGBA', (8, 8))
+        a.putpixel((2, 2), (200, 20, 10, 255))
+        b.putpixel((5, 5), (200, 20, 10, 255))
+        alpha = np.asarray(vfx2d_inbetween.interpolate(a, b, .5))[:, :, 3]
+        self.assertAlmostEqual(int(alpha.sum()), 255, delta=2)
+        self.assertTrue(np.all(alpha[3:5, 3:5] > 0))
+
+    def test_translated_strokes_and_faint_pixels_preserve_alpha(self):
+        for value in (96, 255):
+            with self.subTest(alpha=value):
+                a = Image.new('RGBA', (8, 8))
+                b = Image.new('RGBA', (8, 8))
+                ImageDraw.Draw(a).line((0, 0, 0, 7), fill=(40, 30, 20, value))
+                ImageDraw.Draw(b).line((7, 0, 7, 7), fill=(40, 30, 20, value))
+                alpha = np.asarray(vfx2d_inbetween.interpolate(a, b, .5))[:, :, 3]
+                self.assertAlmostEqual(int(alpha.sum()), 8 * value, delta=8)
+                self.assertTrue(np.all(alpha[:, 3:5] > 0))
+
+    def test_disabling_alignment_does_not_move_matching_masks(self):
+        a = Image.new('RGBA', (8, 8))
+        b = Image.new('RGBA', (8, 8))
+        a.putpixel((2, 2), (255, 0, 0, 255))
+        b.putpixel((5, 5), (255, 0, 0, 255))
+        alpha = np.asarray(vfx2d_inbetween.interpolate(a, b, .5, align_centroids=False))[:, :, 3]
+        self.assertEqual(int(alpha[3:5, 3:5].sum()), 0)
 
     def test_invalid_inputs(self):
         a = self.disc(12)

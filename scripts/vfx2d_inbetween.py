@@ -3,8 +3,9 @@
 ``interpolate(a, b, t, align_centroids=True)`` accepts Pillow RGBA images and
 returns an RGBA image. NumPy and Pillow are needed only when it is called.
 Masks use alpha >= 128 (or positive alpha for entirely faint drawings). Empty
-masks fade the nonempty image; endpoints retain every original byte. A bounded
-separable squared-distance transform avoids a pixel-by-pixel distance table.
+masks fade the nonempty image; endpoints retain every original byte. Matching
+translated masks resample alpha to preserve subpixel coverage. A bounded separable
+squared-distance transform avoids a pixel-by-pixel distance table.
 """
 import math
 
@@ -103,6 +104,17 @@ def interpolate(a, b, t, align_centroids=True):
         output[output[:, :, 3] == 0, :3] = 0
         return Image.fromarray(output, 'RGBA')
 
+    # Equal silhouettes can be translated without losing fractional coverage to
+    # interpolation of pixel-center signed distances.
+    bounds = []
+    for mask in masks:
+        ys, xs = np.nonzero(mask)
+        bounds.append((ys.min(), ys.max() + 1, xs.min(), xs.max() + 1))
+    y0, y1, x0, x1 = bounds[0]
+    v0, v1, u0, u1 = bounds[1]
+    translated = (align_centroids and (y1-y0, x1-x0) == (v1-v0, u1-u0)
+                  and np.array_equal(masks[0][y0:y1, x0:x1], masks[1][v0:v1, u0:u1]))
+
     fields, colors, centers = [], [], []
     for data, mask in zip((aa, bb), masks):
         ys, xs = np.nonzero(mask)
@@ -111,21 +123,24 @@ def interpolate(a, b, t, align_centroids=True):
         padded = np.pad(mask, 1)
         inside, _, _ = _edt(~padded, np)
         outside, ny, nx = _edt(padded, np)
-        fields.append((inside - outside)[1:-1, 1:-1])
+        fields.append(inside - outside)
         # Extend visible colors to transparent pixels without using hidden RGB.
         ny, nx = ny[1:-1, 1:-1] - 1, nx[1:-1, 1:-1] - 1
         visible = data[:, :, 3] > 0
         colors.append(np.where(visible[:, :, None], data[:, :, :3], data[ny, nx, :3]).astype(float))
     yy, xx = np.indices((h, w), dtype=float)
     target = tuple((1-t)*centers[0][i] + t*centers[1][i] for i in (0, 1))
-    sampled_fields, sampled_colors = [], []
-    for field, color, center in zip(fields, colors, centers):
+    sampled_fields, sampled_colors, sampled_alpha = [], [], []
+    for field, color, center, data in zip(fields, colors, centers, (aa, bb)):
         dx, dy = (center[0]-target[0], center[1]-target[1]) if align_centroids else (0, 0)
-        sampled_fields.append(_sample(field, xx+dx, yy+dy, -math.hypot(w, h), np))
-        # Clamp color samples at the canvas edge; SDF controls visibility.
+        sampled_fields.append(_sample(field, xx+dx+1, yy+dy+1, -math.hypot(w, h), np))
+        if translated:
+            sampled_alpha.append(_sample(data[:, :, 3], xx+dx, yy+dy, 0, np) / 255)
+        # Clamp color samples at the canvas edge; alpha controls visibility.
         sampled_colors.append(_sample(color, np.clip(xx+dx, 0, w-1), np.clip(yy+dy, 0, h-1), 0, np))
     distance = (1-t)*sampled_fields[0] + t*sampled_fields[1]
-    alpha = np.clip(distance + .5, 0, 1)
+    alpha = ((1-t)*sampled_alpha[0] + t*sampled_alpha[1] if translated
+             else np.clip(distance + .5, 0, 1))
     rgb = (1-t)*sampled_colors[0] + t*sampled_colors[1]
     output = np.empty((h, w, 4), dtype=np.uint8)
     output[:, :, :3] = np.rint(np.clip(rgb, 0, 255)).astype(np.uint8)
