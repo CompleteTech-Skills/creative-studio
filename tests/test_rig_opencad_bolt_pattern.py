@@ -1,0 +1,74 @@
+"""Plane-based pattern expansion; distances are in metres."""
+import math
+from pathlib import Path
+import sys
+import unittest
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
+from opencad_bolt_pattern import expand_pattern
+
+
+class BoltPatternTests(unittest.TestCase):
+    def setUp(self):
+        self.plane = {'center': (0.1, -0.2, 0.3),
+                      'normal': (0, 1, 1), 'reference': (1, 0, 0)}
+
+    def test_oblique_circle_frames(self):
+        pattern = {'type': 'bolt_circle', 'count': 6, 'pitch_diameter': .04,
+                   'clearance_diameter': .004}
+        placements = expand_pattern(pattern, self.plane)
+        self.assertEqual(len(placements), 6)
+        n = (0, 2**-.5, 2**-.5)
+        y = (0, 2**-.5, -2**-.5)
+        for i, item in enumerate(placements):
+            angle = 2 * math.pi * i / 6
+            expected = (0.1 + .02 * math.cos(angle),
+                        -.2 + .02 * math.sin(angle) * y[1],
+                        .3 + .02 * math.sin(angle) * y[2])
+            delta = [a-b for a, b in zip(item['center'], self.plane['center'])]
+            self.assertAlmostEqual(math.hypot(*delta), .02, delta=1e-5)
+            for a, b in zip(item['center'], expected):
+                self.assertAlmostEqual(a, b, delta=1e-5)
+            for actual, target in zip(item['z_axis'], n):
+                self.assertAlmostEqual(actual, target, delta=1e-5)
+            for actual, target in zip(item['x_axis'], (1, 0, 0)):
+                self.assertAlmostEqual(actual, target, delta=1e-5)
+            for actual, target in zip(item['y_axis'], y):
+                self.assertAlmostEqual(actual, target, delta=1e-5)
+        self.assertEqual(placements, expand_pattern(pattern, self.plane))
+
+    def test_centered_grid_and_single_row(self):
+        plane = {'center': (0, 0, 0), 'normal': (0, 0, 1), 'reference': (1, 0, 0)}
+        pattern = {'type': 'rect_grid', 'columns': 3, 'rows': 2,
+                   'pitch_x': .01, 'pitch_y': .02, 'clearance_diameter': .004}
+        centers = [p['center'] for p in expand_pattern(pattern, plane)]
+        self.assertEqual(centers, [(-.01, -.01, 0.), (0., -.01, 0.), (.01, -.01, 0.),
+                                   (-.01, .01, 0.), (0., .01, 0.), (.01, .01, 0.)])
+        pattern.update(rows=1, pitch_y=0)
+        self.assertEqual([p['center'] for p in expand_pattern(pattern, plane)],
+                         [(-.01, 0., 0.), (0., 0., 0.), (.01, 0., 0.)])
+
+    def test_invalid_inputs(self):
+        base = {'type': 'bolt_circle', 'count': 6, 'pitch_diameter': .04,
+                'clearance_diameter': .004}
+        for change in ({'pitch_diameter': 0}, {'pitch_diameter': float('nan')},
+                       {'clearance_diameter': .021}, {'count': 0}, {'count': True},
+                       {'count': 10001}, {'count': 1.5}, {'type': 'other'}):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                expand_pattern({**base, **change}, self.plane)
+        for change in ({'normal': (0, 0, 0)}, {'reference': (0, 1, 1)},
+                       {'center': (float('inf'), 0, 0)}, {'reference': (1, 1, 0)}):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                expand_pattern(base, {**self.plane, **change})
+        for change in ({'pitch_x': 0}, {'pitch_x': .003}, {'rows': 0},
+                       {'columns': 10001}, {'pitch_y': float('inf')}):
+            grid = {'type': 'rect_grid', 'columns': 2, 'rows': 2,
+                    'pitch_x': .01, 'pitch_y': .01, 'clearance_diameter': .004}
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                expand_pattern({**grid, **change}, self.plane)
+        with self.assertRaises(ValueError):
+            expand_pattern(base, self.plane, max_instances=5)
+
+
+if __name__ == '__main__':
+    unittest.main()
