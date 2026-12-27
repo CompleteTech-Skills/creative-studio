@@ -1,7 +1,10 @@
 import math
+from pathlib import Path
+import sys
 import unittest
 
-from scripts.botany_wind import sample_wind
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
+from botany_wind import sample_wind
 
 
 class WindTests(unittest.TestCase):
