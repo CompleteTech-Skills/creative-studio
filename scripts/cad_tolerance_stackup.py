@@ -11,6 +11,7 @@ All dimensions and gap limits must use the same units.
 """
 
 import math
+import sys
 from fractions import Fraction
 
 
@@ -34,6 +35,18 @@ def _standardized_gap(gap, spread):
     except OverflowError:
         # A distant limit can have a vanishing tail even with finite Cpk.
         return math.inf if gap > 0 else -math.inf
+
+
+def _round_subnormal_rss(variance):
+    # Subnormal floats are integer multiples of the smallest positive float.
+    # Compare squared values to avoid rounding the square root prematurely.
+    unit = Fraction(math.ulp(0.0))
+    squared_units = variance / unit ** 2
+    lower = math.isqrt(squared_units.numerator // squared_units.denominator)
+    midpoint_squared = Fraction((2 * lower + 1) ** 2, 4)
+    if squared_units > midpoint_squared or (squared_units == midpoint_squared and lower % 2):
+        lower += 1
+    return float(lower * unit)
 
 
 def analyze_1d(contributors, *, min_gap, max_gap, cpk_target=None,
@@ -90,6 +103,8 @@ def analyze_1d(contributors, *, min_gap, max_gap, cpk_target=None,
             scaled_std = math.sqrt(variance_exact / scale ** 2)
             spread = scale * Fraction(scaled_std)
         std = float(spread)
+        if scale and std <= sys.float_info.min:
+            std = _round_subnormal_rss(variance_exact)
         if not all(math.isfinite(x) for x in (mean, wc_min, wc_max, std)):
             raise ValueError('stack exceeds finite numerical range')
         lower_gap_exact = mean_exact - Fraction(low)
@@ -102,13 +117,13 @@ def analyze_1d(contributors, *, min_gap, max_gap, cpk_target=None,
         else:
             lower_z = _standardized_gap(lower_gap_exact, spread)
             upper_z = _standardized_gap(upper_gap_exact, spread)
-            cpk = min(lower_z, upper_z) / 3
+            gap = min(lower_gap_exact, upper_gap_exact)
+            cpk = float(gap / (3 * spread))
             reject_ppm = 500_000 * (math.erfc(lower_z / math.sqrt(2)) +
                                     math.erfc(upper_z / math.sqrt(2)))
             if target is None:
                 cpk_pass = None
             else:
-                gap = min(lower_gap_exact, upper_gap_exact)
                 cpk_pass = gap >= 0 and gap ** 2 >= 9 * Fraction(target) ** 2 * variance_exact
             if not math.isfinite(cpk):
                 raise ValueError('capability exceeds finite numerical range')

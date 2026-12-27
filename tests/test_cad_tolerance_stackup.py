@@ -9,6 +9,30 @@ from cad_tolerance_stackup import analyze_1d
 
 
 class LinearStackupTests(unittest.TestCase):
+    def test_finite_capability_with_overflowing_z_scores(self):
+        item = dict(name='x', nominal=0, sensitivity=1, lower=-1.5, upper=1.5)
+        for low, high, sign in [(-1e308, 1e308, 1), (1e308, 1e308, -1)]:
+            with self.subTest(low=low):
+                result = analyze_1d([item], min_gap=low, max_gap=high)
+                self.assertAlmostEqual(result['cpk'] / 1e307, sign * (20 / 3))
+                self.assertEqual(result['reject_ppm'], 0 if sign > 0 else 1_000_000)
+
+    def test_subnormal_rss_rounds_exact_variance(self):
+        tiny = math.ulp(0.0)
+        def item(name, sensitivity):
+            return dict(name=name, nominal=0, sensitivity=sensitivity, lower=0, upper=tiny)
+        for first, expected in [(math.nextafter(15, math.inf), 2),
+                                (15, 2),
+                                (math.nextafter(15, 0), 1)]:
+            with self.subTest(first=first):
+                result = analyze_1d([item('a', first), item('b', 36)],
+                                    min_gap=-tiny, max_gap=tiny, tolerance_sigma=13)
+                self.assertEqual(result['rss_std'], expected * tiny)
+        # Exact 2.5 units rounds down to the even neighbor.
+        result = analyze_1d([item('a', 3), item('b', 4)],
+                            min_gap=-tiny, max_gap=tiny, tolerance_sigma=1)
+        self.assertEqual(result['rss_std'], 2 * tiny)
+
     def test_adjacent_large_integer_dimensions_and_limits(self):
         limit = 2**53
         fixed = dict(name='fixed', nominal=limit + 1, sensitivity=1, lower=0, upper=0)
