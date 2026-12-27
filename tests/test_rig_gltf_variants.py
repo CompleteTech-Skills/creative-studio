@@ -43,6 +43,29 @@ class VariantsTests(unittest.TestCase):
         entries[0]['extras']['id'] = 99
         self.assertEqual(replaced['extensions'][ext]['variants'][0]['extras']['id'], 2)
 
+    def test_reorder_distinguishes_nested_booleans_from_numbers(self):
+        ext = 'KHR_materials_variants'
+        doc = self.document
+        primitive = doc['meshes'][0]['primitives'][0]
+        for flag, number in ((True, 1), (False, 0)):
+            for material in (0, 1):
+                with self.subTest(flag=flag, material=material):
+                    doc['extensions'][ext] = {'variants': [
+                        {'name': 'red', 'extras': {'ids': [flag]}},
+                        {'name': 'red', 'extras': {'ids': [number]}}]}
+                    primitive['extensions'][ext] = {'mappings': [
+                        {'material': 0, 'variants': [0], 'extras': 'boolean'},
+                        {'material': material, 'variants': [1], 'extras': 'number'}]}
+                    entries, assignments = read_variants(doc)
+                    entries.reverse()
+                    entries[0]['extras']['ids'] = [float(number)]
+                    assignments[0]['mappings'][0]['variants'] = [1]
+                    assignments[0]['mappings'][1]['variants'] = [0]
+                    result = attach_variants(doc, entries, assignments)
+                    payload = result['meshes'][0]['primitives'][0]['extensions'][ext]
+                    self.assertEqual([m.get('extras') for m in payload['mappings']],
+                                     ['boolean', 'number'])
+
     def setUp(self):
         self.document = {
             'asset': {'version': '2.0'},

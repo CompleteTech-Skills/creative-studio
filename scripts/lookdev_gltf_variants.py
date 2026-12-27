@@ -43,6 +43,19 @@ def _entries(entries):
     return entries
 
 
+def _json_equal(left, right):
+    """Compare parsed JSON without treating booleans as numbers."""
+    if isinstance(left, bool) or isinstance(right, bool):
+        return left is right
+    if isinstance(left, dict) and isinstance(right, dict):
+        return left.keys() == right.keys() and all(
+            _json_equal(value, right[key]) for key, value in left.items())
+    if isinstance(left, list) and isinstance(right, list):
+        return len(left) == len(right) and all(
+            _json_equal(a, b) for a, b in zip(left, right))
+    return left == right
+
+
 def _inventory(document):
     _object(document, 'glTF')
     materials = _array(document.get('materials', []), 'materials')
@@ -153,7 +166,7 @@ def attach_variants(document, entries, assignments):
     old_indices = {}
     for new_index, entry in enumerate(entries):
         for old_index in remaining:
-            if entry == old_entries[old_index]:
+            if _json_equal(entry, old_entries[old_index]):
                 old_indices[new_index] = old_index
                 remaining.remove(old_index)
                 break
