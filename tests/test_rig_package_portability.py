@@ -1,0 +1,173 @@
+import hashlib
+from copy import deepcopy
+import json
+from pathlib import Path
+import shutil
+import tempfile
+import unittest
+from unittest.mock import patch
+import zipfile
+
+from rig_test_helpers import fixture
+import rig_package
+from rig_errors import RigError
+
+
+class PackagePortabilityTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+        self.rig = fixture(self.root)
+
+    def archive_with(self, files):
+        base = self.root / 'base.zip'
+        rig_package.package_rig(self.rig.root, base)
+        result = self.root / 'legacy.zip'
+        with zipfile.ZipFile(base) as src, zipfile.ZipFile(result, 'w') as dst:
+            inventory = json.loads(src.read('inventory.json'))
+            for info in src.infolist():
+                if info.filename != 'inventory.json':
+                    dst.writestr(info, src.read(info))
+            for name, data in files.items():
+                dst.writestr(name, data)
+                inventory['files'].append(dict(path=name, sha256=hashlib.sha256(data).hexdigest(), bytes=len(data)))
+            dst.writestr('inventory.json', json.dumps(inventory))
+        return result
+
+    def test_pack_rejects_component_aliases(self):
+        probe = self.root / 'probe'
+        probe.mkdir()
+        (probe / 'A').write_bytes(b'a')
+        (probe / 'a').write_bytes(b'b')
+        (probe / 'é').write_bytes(b'a')
+        (probe / 'e\u0301').write_bytes(b'b')
+        if (probe / 'A').samefile(probe / 'a') or (probe / 'é').samefile(probe / 'e\u0301'):
+            self.skipTest('Destination cannot hold distinct case and Unicode names')
+        for first, second in [('Dir/a', 'dir/b'), ('A', 'a/b'), ('é/a', 'e\u0301/b'), ('Foo', 'foo')]:
+            with self.subTest(first=first, second=second):
+                source = self.root / ('names-' + str(len(list(self.root.glob('names-*')))))
+                source.mkdir()
+                for name in (first, second):
+                    p = source / name
+                    p.parent.mkdir(parents=True, exist_ok=True)
+                    p.write_bytes(b'x')
+                with self.assertRaises(RigError) as caught:
+                    rig_package._package_entries(source, self.rig.manifest['limits'])
+                report = str(caught.exception.report)
+                self.assertIn(first.split('/')[0], report)
+                self.assertIn(second.split('/')[0], report)
+                shutil.rmtree(source)
+
+    def test_reference_spelling_must_match_inventory(self):
+        original = rig_package.load_rig
+        def load(root, *args, **kwargs):
+            callback = kwargs.get('inspect_admission')
+            if callback:
+                def altered(paths, *rest):
+                    name = next(p for p in paths if p.startswith('source/'))
+                    callback((paths - {name}) | {'SOURCE/' + name.split('/', 1)[1]}, *rest)
+                kwargs['inspect_admission'] = altered
+            return original(root, *args, **kwargs)
+        dest = self.root / 'bad.zip'
+        with patch.object(rig_package, 'load_rig', side_effect=load):
+            with self.assertRaises(RigError) as caught:
+                rig_package.package_rig(self.rig.root, dest)
+        self.assertIn('SOURCE/', str(caught.exception.report))
+        self.assertIn('source/', str(caught.exception.report))
+        self.assertFalse(dest.exists())
+
+    def test_manifest_spelling_is_checked_even_if_load_accounting_folds_case(self):
+        original = rig_package.load_rig
+        def load(root, *args, **kwargs):
+            rig = original(root, *args, **kwargs)
+            rig.manifest = deepcopy(rig.manifest)
+            name = rig.manifest['source']['dependencies'][0]['path']
+            rig.manifest['source']['dependencies'][0]['path'] = name.replace('source/', 'SOURCE/')
+            return rig
+        dest = self.root / 'bad-manifest.zip'
+        with patch.object(rig_package, 'load_rig', side_effect=load):
+            with self.assertRaises(RigError) as caught:
+                rig_package.package_rig(self.rig.root, dest)
+        self.assertIn('SOURCE/', str(caught.exception.report))
+        self.assertIn('source/', str(caught.exception.report))
+        self.assertFalse(dest.exists())
+
+    def test_package_does_not_publish_aliases(self):
+        for name in ('Dir/a', 'dir/b'):
+            path = self.rig.root / name
+            path.parent.mkdir(exist_ok=True)
+            path.write_bytes(b'x')
+        if (self.rig.root / 'Dir').samefile(self.rig.root / 'dir'):
+            self.skipTest('Destination cannot hold distinct case names')
+        dest = self.root / 'bad.zip'
+        with self.assertRaises(RigError) as caught:
+            rig_package.package_rig(self.rig.root, dest)
+        self.assertEqual(caught.exception.report['code'], 'RIG_ARCHIVE_COLLISION')
+        self.assertFalse(dest.exists())
+        self.assertFalse(list(self.root.glob('.rig-package-*')))
+
+    def test_legacy_aliases_restore_when_disk_can_hold_them(self):
+        probe = self.root / 'probe'
+        probe.mkdir()
+        (probe / 'A').write_bytes(b'a')
+        (probe / 'a').write_bytes(b'b')
+        (probe / 'é').write_bytes(b'a')
+        (probe / 'e\u0301').write_bytes(b'b')
+        if (probe / 'A').samefile(probe / 'a') or (probe / 'é').samefile(probe / 'e\u0301'):
+            self.skipTest('Destination cannot hold distinct case and Unicode names')
+        archive = self.archive_with({'A': b'one', 'a/b': b'two', 'é': b'x', 'e\u0301': b'y'})
+        dest = self.root / 'out'
+        rig_package.restore_rig(archive, dest, limits={'fps': 24})
+        self.assertEqual((dest / 'A').read_bytes(), b'one')
+        self.assertEqual((dest / 'a/b').read_bytes(), b'two')
+        self.assertEqual((dest / 'é').read_bytes(), b'x')
+        self.assertEqual((dest / 'e\u0301').read_bytes(), b'y')
+
+    def test_simulated_filesystem_collision_cleans_up(self):
+        archive = self.archive_with({'A': b'one', 'a/b': b'two'})
+        original = Path.mkdir
+        def mkdir(path, *args, **kwargs):
+            if path.name == 'a' and path.parent.name.startswith('.rig-restore-'):
+                raise FileExistsError(17, 'exists', str(path))
+            return original(path, *args, **kwargs)
+        dest = self.root / 'out'
+        with patch.object(Path, 'mkdir', mkdir):
+            with self.assertRaises(RigError) as caught:
+                rig_package.restore_rig(archive, dest)
+        report = str(caught.exception.report)
+        self.assertIn('A', report)
+        self.assertIn('a', report)
+        self.assertNotIn(str(self.root), report)
+        self.assertFalse(dest.exists())
+        self.assertFalse(list(self.root.glob('.rig-restore-*')))
+
+    def test_simulated_file_alias_collision_cleans_up(self):
+        archive = self.archive_with({'Same': b'one', 'same': b'two'})
+        original = Path.open
+        def open_file(path, mode='r', *args, **kwargs):
+            if path.name == 'same' and mode == 'xb':
+                raise FileExistsError(17, 'exists', str(path))
+            return original(path, mode, *args, **kwargs)
+        with patch.object(Path, 'open', open_file):
+            with self.assertRaises(RigError) as caught:
+                rig_package.restore_rig(archive, self.root / 'out')
+        report = str(caught.exception.report)
+        self.assertIn('Same', report)
+        self.assertIn('same', report)
+        self.assertNotIn(str(self.root), report)
+        self.assertFalse((self.root / 'out').exists())
+        self.assertFalse(list(self.root.glob('.rig-restore-*')))
+
+    def test_partial_and_unknown_limits(self):
+        archive = self.archive_with({})
+        rig_package.restore_rig(archive, self.root / 'out', limits={'fps': 24})
+        with self.assertRaises(RigError) as caught:
+            rig_package.restore_rig(archive, self.root / 'other', limits={'archve_bytes': 123})
+        self.assertEqual(caught.exception.report['code'], 'RIG_LIMIT')
+
+    def test_ordinary_archive_bytes_stable(self):
+        a, b = self.root / 'a.zip', self.root / 'b.zip'
+        rig_package.package_rig(self.rig.root, a)
+        rig_package.package_rig(self.rig.root, b)
+        self.assertEqual(a.read_bytes(), b.read_bytes())

@@ -9,10 +9,92 @@ import shutil
 import stat
 import tempfile
 import zipfile
+import unicodedata
+import errno
 from atomic_publish import _rename_no_replace, _validate_publication_path
-from rig_contracts import DEFAULT_LIMITS
-from rig_errors import MAX_JSON_BYTES, atomic_bytes, decode_json, job_lock, open_payload, portable_name, require, safe_path, sha256
+from rig_contracts import merge_limits
+from rig_errors import RigError, MAX_JSON_BYTES, atomic_bytes, decode_json, job_lock, open_payload, portable_name, require, safe_path, sha256
 from rig_models import load_rig, rig_signature
+
+
+def _name_key(name):
+    # Normalize after folding too: folding can itself introduce combining marks.
+    return unicodedata.normalize('NFD', unicodedata.normalize('NFD', name).casefold())
+
+
+class _Names:
+    """Remember relative components, retaining their original spellings and types."""
+    def __init__(self):
+        self.paths = {}
+
+    def add(self, name, is_dir=False, *, strict=False):
+        parts = name.split('/')
+        for index in range(len(parts)):
+            path = '/'.join(parts[:index + 1])
+            directory = index < len(parts) - 1 or is_dir
+            key = _name_key(path)
+            previous = self.paths.get(key, [])
+            if strict:
+                for other, other_dir in previous:
+                    require(other == path and other_dir == directory, 'RIG_ARCHIVE_COLLISION',
+                            'Portable names collide: %s and %s.' % (other, path),
+                            expected=other, observed=path)
+            item = (path, directory)
+            if item not in previous:
+                self.paths.setdefault(key, []).append(item)
+
+    def other(self, name):
+        return next((path for path, _ in self.paths.get(_name_key(name), []) if path != name), name)
+
+
+def _check_references(paths, entries):
+    names = {entry['path'] for entry in entries}
+    aliases = {_name_key(name): name for name in names}
+    for name in sorted(paths):
+        if name not in names:
+            other = aliases.get(_name_key(name))
+            require(False, 'RIG_ARCHIVE_REFERENCE',
+                    'Referenced file spelling differs from inventory: %s and %s.' % (name, other),
+                    expected=name, observed=other)
+
+
+
+def _manifest_references(root, manifest):
+    # Do not rely only on Path-keyed load accounting: on Windows Path equality
+    # folds case, so two differently spelled references can collapse there.
+    paths = {'rig.json', 'identity.json', manifest['source']['path'],
+             manifest['geometry']['data']['path']}
+    paths.update(item['path'] for item in manifest['source']['dependencies'])
+    paths.update(item['data']['path'] for item in manifest['skins'])
+    paths.update(item['path'] for item in manifest['animations'])
+    paths.update(item['path'] for item in manifest['validation'])
+    for receipt in manifest['review']['receipts']:
+        paths.add(receipt['path'])
+        with open_payload(root, receipt['path']) as (source, info):
+            require(info.st_size <= MAX_JSON_BYTES, 'RIG_LIMIT_JSON',
+                    'Review receipt exceeds the JSON byte budget.')
+            value = decode_json(source.read(MAX_JSON_BYTES + 1))
+        paths.update(item['path'] for item in value['evidence'])
+    return paths
+
+
+def _restore_parent(root, name, made, names):
+    parts = name.split('/')[:-1]
+    for index in range(len(parts)):
+        relative = '/'.join(parts[:index + 1])
+        if relative in made:
+            continue
+        try:
+            (root / relative).mkdir()
+        except OSError as exc:
+            if exc.errno not in (errno.EEXIST, errno.ENOTDIR, errno.EISDIR):
+                raise
+            other = names.other(relative)
+            raise RigError('RIG_ARCHIVE_COLLISION',
+                           'Destination cannot hold both %s and %s.' % (other, relative),
+                           expected=other, observed=relative) from None
+        made.add(relative)
+        names.add(relative, is_dir=True)
 
 
 def _package_paths(root):
@@ -28,21 +110,24 @@ def _package_paths(root):
 
 def _package_entries(root, limits):
     """Inventory bounded regular files; reads are pinned to admitted descriptors."""
-    entries, names, total, visited = [], set(), 0, 0
+    entries, names, total, visited = [], _Names(), 0, 0
+    names.add('inventory.json', strict=True)
     for path in _package_paths(root):
         visited += 1
         require(visited <= limits['archive_files'] * 2, 'RIG_ARCHIVE_LIMIT',
                 'Archive directory traversal exceeds its entry budget.')
         require(not path.is_symlink(), 'RIG_ARCHIVE_SYMLINK',
                 'Symlinks cannot enter a rig package.', asset=path.relative_to(root).as_posix())
-        if path.is_dir():
-            continue
         relative = portable_name(path.relative_to(root).as_posix())
-        require(relative.casefold() not in names and relative != 'inventory.json',
-                'RIG_ARCHIVE_COLLISION', 'Portable filenames collide.')
+        directory = path.is_dir()
+        names.add(relative, is_dir=directory, strict=True)
+        if directory:
+            continue
+        require(relative != 'inventory.json', 'RIG_ARCHIVE_COLLISION',
+                'Portable filenames collide: inventory.json and inventory.json.',
+                expected='inventory.json', observed=relative)
         require(len(entries) + 2 <= limits['archive_files'], 'RIG_ARCHIVE_LIMIT',
                 'Archive exceeds its file budget.')
-        names.add(relative.casefold())
         digest, size = hashlib.sha256(), 0
         with open_payload(root, relative) as (source, info):
             require(info.st_size <= limits['archive_bytes'] - total,
@@ -90,8 +175,12 @@ def package_rig(root, destination):
     require(not destination.exists() and not destination.is_symlink(), 'RIG_ARCHIVE_EXISTS',
             'Archive into a new destination; existing files are preserved.')
     with job_lock(root):
-        rig = load_rig(root)
+        references = set()
+        def record_references(paths, *_):
+            references.update(paths)
+        rig = load_rig(root, inspect_admission=record_references)
         entries, total = _package_entries(root, rig.manifest['limits'])
+        _check_references(references | _manifest_references(root, rig.manifest), entries)
         inventory = dict(schema_version=1, kind='hatch-3d-rig-package',
                          rig_sha256=rig_signature(rig.manifest), files=entries)
         inventory_bytes = json.dumps(inventory, sort_keys=True, allow_nan=False).encode()
@@ -126,7 +215,7 @@ def package_rig(root, destination):
 
 
 def restore_rig(archive_path,destination,*,limits=None):
-    limits=limits or DEFAULT_LIMITS;archive_path=Path(archive_path);destination=Path(destination).absolute()
+    limits=merge_limits(limits);archive_path=Path(archive_path);destination=Path(destination).absolute()
     _validate_publication_path(destination)
     require(archive_path.is_file() and not archive_path.is_symlink(),'RIG_ARCHIVE','Archive must be a regular file.')
     require(archive_path.stat().st_size <= limits['archive_bytes'],'RIG_ARCHIVE_LIMIT','Compressed archive exceeds its byte budget.')
@@ -139,8 +228,8 @@ def restore_rig(archive_path,destination,*,limits=None):
             require(len(infos)<=limits['archive_files'],'RIG_ARCHIVE_LIMIT','Archive contains too many entries.')
             for info in infos:
                 require(info.orig_filename==info.filename and not info.is_dir(),'RIG_ARCHIVE_PATH','Only regular file entries are accepted.')
-                name=portable_name(info.filename);key=name.casefold()
-                require(key not in names,'RIG_ARCHIVE_COLLISION','Duplicate or case-aliased archive member.')
+                name=portable_name(info.filename);key=name
+                require(key not in names,'RIG_ARCHIVE_COLLISION','Duplicate archive member.')
                 mode=stat.S_IFMT(info.external_attr>>16)
                 require(mode in (0,stat.S_IFREG) and not info.flag_bits&1,'RIG_ARCHIVE_TYPE','Links, special files and encrypted entries are unsupported.')
                 names[key]=name;total+=info.file_size
@@ -171,13 +260,26 @@ def restore_rig(archive_path,destination,*,limits=None):
             expected = [entry['path'] for entry in entries]
             require(len(set(expected))==len(expected) and set(expected)|{'inventory.json'}==set(names.values()),
                     'RIG_ARCHIVE_INVENTORY','Archive and inventory members differ.')
+            made = set()
+            restored_names = _Names()
             for entry in entries:
                 require(set(entry)=={'path','sha256','bytes'},'RIG_ARCHIVE_INVENTORY','Unexpected inventory fields.')
                 name=entry['path'];info=archive.getinfo(name)
                 require(type(entry['bytes']) is int and entry['bytes']==info.file_size,'RIG_ARCHIVE_SIZE','Inventory size mismatch.')
-                target=safe_path(temporary,name);target.parent.mkdir(parents=True,exist_ok=True)
+                _restore_parent(temporary, name, made, restored_names)
+                target=safe_path(temporary,name)
                 digest=hashlib.sha256();written=0
-                with archive.open(name) as source,target.open('xb') as output:
+                try:
+                    output = target.open('xb')
+                except OSError as exc:
+                    if exc.errno not in (errno.EEXIST, errno.ENOTDIR, errno.EISDIR):
+                        raise
+                    other = restored_names.other(name)
+                    raise RigError('RIG_ARCHIVE_COLLISION',
+                                   'Destination cannot hold both %s and %s.' % (other, name),
+                                   expected=other, observed=name) from None
+                restored_names.add(name)
+                with output, archive.open(name) as source:
                     while True:
                         chunk=source.read(1024*1024)
                         if not chunk:break
