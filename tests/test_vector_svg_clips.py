@@ -11,6 +11,48 @@ def document(body):
 
 
 class ClipTests(unittest.TestCase):
+    def test_clipped_opacity_chain_shares_live_span_budget(self):
+        from unittest.mock import patch
+        import vector_svg
+        from rig_errors import RigError
+        rect = '<rect width="10" height="10"/>'
+        frame = f'<defs><clipPath id="c">{rect}</clipPath></defs><g clip-path="url(#c)">'
+        depth = 50
+        chain = '<g opacity=".99">' * depth + rect + '</g>' * depth
+        branches = ('<g opacity=".99">' + rect) * depth + rect + '</g>' * depth
+        with patch.dict(vector_svg.LIMITS, live_spans=12):
+            image = rasterize(document(frame + chain + '</g>'))
+            self.assertEqual(image.getpixel((5, 5))[3], round(255 * .99 ** depth))
+            with self.assertRaises(RigError) as caught:
+                rasterize(document(frame + branches + '</g>'))
+            self.assertEqual(caught.exception.report['code'], 'SVG_LIMIT')
+
+    def test_live_span_limit_includes_merge_output_and_lookahead(self):
+        from unittest.mock import patch
+        import vector_svg
+        from rig_errors import RigError
+        # Two single-span siblings. A single sample needs both inputs and
+        # the result. A second sample keeps both next inputs live as well.
+        for height, limit in (('.0625', 2), ('.125', 4)):
+            with self.subTest(height=height), patch.dict(vector_svg.LIMITS, live_spans=limit):
+                doc = document('<g>' + f'<rect width="10" height="{height}"/>' * 2 + '</g>')
+                canvas = vector_svg._Canvas(10, 10)
+                with self.assertRaises(RigError) as caught:
+                    next(canvas.node_samples(doc.layers[0].node, vector_svg.IDENTITY, 1))
+                self.assertEqual(caught.exception.report['code'], 'SVG_LIMIT')
+
+    def test_live_span_limit_includes_clip_masks(self):
+        from unittest.mock import patch
+        import vector_svg
+        from rig_errors import RigError
+        doc = document('<defs><clipPath id="c"><path d="M0 0h2v1H0Z M4 0h2v1H4Z"/></clipPath></defs>'
+                       '<rect width="1" height=".0625" clip-path="url(#c)"/>')
+        # The paint and final intersection each have just one interval.
+        with patch.dict(vector_svg.LIMITS, live_spans=2):
+            with self.assertRaises(RigError) as caught:
+                rasterize(doc)
+            self.assertEqual(caught.exception.report['code'], 'SVG_LIMIT')
+
     def test_hidden_clip_children_do_not_resolve_references(self):
         for attr in ('visibility="hidden"', 'display="none"'):
             with self.subTest(attr=attr):

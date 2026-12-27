@@ -56,7 +56,8 @@ lengths, `auto` or `100%`. With `auto` or `100%`, the size follows the viewBox.
   values from SVG presentation attributes. Stylesheets can have up to 50,000 selectors and
   share a budget of 200,000 declaration entries with inline styles. Across all fills and strokes,
   drawing can sample up to 4 million curve points, visit 4 million pixel rows including gaps and
-  process 60 million edge crossings. Reports have a 64 MiB budget that counts escaped
+  process 60 million edge crossings. Clipped rendering can hold up to 524,288 scanline
+  intervals at once, including masks and intermediate blends. Reports have a 64 MiB budget that counts escaped
   names each time they appear and reserves space for the other fields in each record.
 - CSS beyond `*`, element, `.class` and `#id` selectors. Geometry uses SVG attributes, with inline
   root width and height also supported. Logical sizes and minimum and maximum dimensions

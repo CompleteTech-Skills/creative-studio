@@ -38,7 +38,7 @@ LIMITS = dict(file_bytes=16 * 1024**2, report_bytes=64 * 1024**2, elements=100_0
               coordinate=1e6, pixels=2**24, pixels_per_side=16384, buffer_pixels=2**26, strip_pixels=65536,
               # Work budgets for one render, so a small hostile file cannot run for hours.
               curve_points=4_000_000, clip_segments=4_000_000, edges=4_000_000, shape_edges=1_000_000, rows=4_000_000,
-              crossings=60_000_000, crossing_batch=65536, painted_pixels=2**31)
+              crossings=60_000_000, crossing_batch=65536, live_spans=524288, painted_pixels=2**31)
 # What a rendered element can use and this module cannot draw.
 UNSUPPORTED_FEATURES = ('blend-mode', 'clip-path', 'conditional', 'dash-pattern', 'filter', 'gradient', 'image',
                         'marker', 'mask', 'nested-svg', 'paint-order', 'pattern', 'root-transform', 'switch',
@@ -1429,10 +1429,33 @@ def _spans(crossings, rule):
             yield left, value
 
 
+class _SpanList(list):
+    """Charge each interval until the last consumer releases this scanline.
+
+    Suspended generators, heapq.merge and groupby can all retain a line
+    after its producer advances. Only append, extend and replace in place.
+    """
+    __slots__ = ('canvas',)
+
+    def __init__(self, canvas):
+        self.canvas = canvas
+
+    def append(self, span):
+        self.canvas.spend('live_spans', 1)
+        super().append(span)
+
+    def extend(self, spans):
+        self.canvas.spend('live_spans', len(spans))
+        super().extend(spans)
+
+    def __del__(self):
+        self.canvas.spent['live_spans'] -= len(self)
+
+
 class _Canvas:
     def __init__(self, width, height):
         self.width, self.height = width, height
-        self.spent = dict(curve_points=0, clip_segments=0, edges=0, rows=0, crossings=0, painted_pixels=0)
+        self.spent = dict(curve_points=0, clip_segments=0, edges=0, rows=0, crossings=0, live_spans=0, painted_pixels=0)
         self.buffers = 0
         self.clip_nodes = 0
 
@@ -1567,13 +1590,15 @@ class _Canvas:
                 following += 1
             crossings = sorted((int(min(right, max(0, x + (sample - start) * slope)) + .5) << 1) + winding
                                for start, last, x, slope, winding in active)
-            spans = [(a >> 1, b >> 1, color) for a, b in _spans(crossings, rule) if a >> 1 < b >> 1]
+            spans = _SpanList(self)
+            for a, b in _spans(crossings, rule):
+                if a >> 1 < b >> 1:
+                    spans.append((a >> 1, b >> 1, color))
             if spans:
                 yield sample, spans
             active = [edge for edge in active if edge[1] > sample + 1]
 
-    @staticmethod
-    def overlay(lower, upper):
+    def overlay(self, lower, upper):
         """Split two scanlines at every paint boundary and blend in document order."""
         def boundaries(spans, index):
             for left, end, color in spans:
@@ -1581,7 +1606,7 @@ class _Canvas:
                 yield end, index, None
 
         colors = [None, None]
-        result = []
+        result = _SpanList(self)
         previous = 0
         for x, index, color in heapq.merge(boundaries(lower, 0), boundaries(upper, 1), key=lambda e: e[0]):
             bottom, top = colors
@@ -1597,16 +1622,35 @@ class _Canvas:
     def node_samples(self, node, matrix, opacity):
         clip = self.compile_clip(node.clip.node, matrix) if node.clip else None
         if isinstance(node, Group):
-            streams = [self.node_samples(child, self.node_matrix(matrix, child), child.opacity)
-                       for child in node.children if child.opacity]
+            children = [child for child in node.children if child.opacity]
+            if len(children) == 1:
+                child = children[0]
+                streams = [self.node_samples(child, self.node_matrix(matrix, child), opacity * child.opacity)]
+                opacity = 1
+            else:
+                streams = [self.node_samples(child, self.node_matrix(matrix, child), child.opacity)
+                           for child in children]
         else:
             streams = [self.paint_samples(edges, rule, paint)
                        for edges, rule, paint in self.shape_paints(node, matrix)]
 
-        if len(streams) == 1 and not clip and opacity == 1:
-            yield from streams[0]
+        samples = streams[0] if len(streams) == 1 else self.merge_samples(streams)
+        if not clip and opacity == 1:
+            yield from samples
             return
+        for sample, spans in samples:
+            if clip:
+                mask = self.clip_spans(clip, sample, self.width * 256)
+                spans = self.intersect(spans, mask)
+            if spans:
+                if opacity < 1:
+                    scaled = _SpanList(self)
+                    for a, b, color in spans:
+                        scaled.append((a, b, tuple(v * opacity for v in color)))
+                    spans = scaled
+                yield sample, spans
 
+    def merge_samples(self, streams):
         # Stable merge preserves sibling order and skips inactive children. Combine
         # adjacent pairs in rounds to avoid rescanning a growing line for every child.
         samples = heapq.merge(*streams, key=lambda item: item[0])
@@ -1617,14 +1661,7 @@ class _Canvas:
                 if len(parts) % 2:
                     merged.append(parts[-1])
                 parts = merged
-            spans = parts[0]
-            if clip:
-                mask = self.clip_spans(clip, sample, self.width * 256)
-                spans = self.intersect(spans, mask)
-            if spans:
-                if opacity < 1:
-                    spans = [(a, b, tuple(v * opacity for v in color)) for a, b, color in spans]
-                yield sample, spans
+            yield sample, parts[0]
 
     def paint_clipped(self, image, node, matrix, opacity):
         """Average only after all children, paints, clips and opacities are resolved."""
@@ -1661,10 +1698,9 @@ class _Canvas:
     def fade(self, image, opacity):
         image.putalpha(image.getchannel('A').point([int(value * opacity + .5) for value in range(256)]))
 
-    @staticmethod
-    def intersect(a, b):
+    def intersect(self, a, b):
         """Intersect sorted spans, retaining any paint carried by the first operand."""
-        result = []
+        result = _SpanList(self)
         i = j = 0
         while i < len(a) and j < len(b):
             left, right = max(a[i][0], b[j][0]), min(a[i][1], b[j][1])
@@ -1696,11 +1732,11 @@ class _Canvas:
         self.spend('crossings', 1)
         edges, children, nested, rule = clip
         if edges is None:
-            spans = []
+            spans = _SpanList(self)
             for child in children:
                 spans.extend(self.clip_spans(child, sample, right))
             spans.sort()
-            merged = []
+            merged = _SpanList(self)
             for left, end in spans:
                 if merged and left <= merged[-1][1]:
                     merged[-1] = (merged[-1][0], max(end, merged[-1][1]))
@@ -1711,7 +1747,9 @@ class _Canvas:
             self.spend('crossings', len(edges))
             crossings = sorted((int(min(right, max(0, x + (sample - first) * slope)) + .5) << 1) + winding
                                for first, last, x, slope, winding in edges if first <= sample < last)
-            spans = [(a >> 1, b >> 1) for a, b in _spans(crossings, rule)]
+            spans = _SpanList(self)
+            for a, b in _spans(crossings, rule):
+                spans.append((a >> 1, b >> 1))
         if nested is not None:
             spans = self.intersect(spans, self.clip_spans(nested, sample, right))
         return spans
