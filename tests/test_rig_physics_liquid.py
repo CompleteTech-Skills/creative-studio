@@ -536,6 +536,18 @@ class LiquidAdmissionAndCacheTests(unittest.TestCase):
                 self.assertEqual(list(Path(name).iterdir()),[])
 
     @unittest.skipUnless(os.name=='posix','Liquid cache inspection requires POSIX')
+    def test_extra_frames_after_inventory_refresh(self):
+        volume='cache/data/fluid_data_0001.vdb'
+        cases=[(volume,'cache/data/fluid_data_0004.vdb','OpenVDB'),
+               (volume,'cache/data/other/volume.vdb','OpenVDB'),
+               ('frame-0000.png','frame-0003.png','PNG'),
+               ('replay-frame-0000.png','replay-frame-0003.png','PNG')]
+        for source,extra,label in cases:
+            with self.subTest(extra=extra),self._cache() as (root,manifest):
+                core._write(root/extra,(root/source).read_bytes())
+                self._reject(root,manifest,label+' frame inventory')
+
+    @unittest.skipUnless(os.name=='posix','Liquid cache inspection requires POSIX')
     def test_swapped_vdb_frames_after_inventory_refresh(self):
         with self._cache() as (root,manifest):
             first,last=[root/f'cache/data/fluid_data_{n:04d}.vdb' for n in (1,3)]

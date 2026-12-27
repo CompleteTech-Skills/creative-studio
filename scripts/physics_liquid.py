@@ -241,8 +241,12 @@ def verify_cache(root, *, expected_world_sha256=None):
             hashes=record.get('png_sha256')
             core.require(type(hashes) is dict and hashes.keys()=={str(frame) for frame in settings['render_frames']},
                 'PHYSICS_CACHE_CORRUPT','Liquid PNG digest inventory differs.')
-            for frame in settings['render_frames']:
-                filename=f'{prefix}frame-{frame:04d}.png'
+            renders={frame:f'{prefix}frame-{frame:04d}.png' for frame in settings['render_frames']}
+            actual_pngs={name for name in reader.names() if '/' not in name and
+                         name.startswith(prefix+'frame-') and name.endswith('.png')}
+            core.require(actual_pngs==set(renders.values()),
+                'PHYSICS_CACHE_CORRUPT','Liquid PNG frame inventory differs for '+prefix+'frame-*.png.')
+            for frame,filename in renders.items():
                 payload=reader.read(filename,4*1024**2)
                 core.require(hashes[str(frame)]==core.digest(payload),
                     'PHYSICS_CACHE_CORRUPT','Liquid PNG digest differs: '+filename)

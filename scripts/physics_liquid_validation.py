@@ -158,9 +158,13 @@ def verify_geometry(reader,world,*,vdb_sha256,bobj_sha256,require_replay=True):
     for label,hashes in (('OpenVDB',vdb_sha256),('BOBJ',bobj_sha256)):
         core.require(type(hashes) is dict and hashes.keys()==frames,
             'PHYSICS_CACHE_CORRUPT','Liquid '+label+' digest inventory differs.')
+    names=reader.names()
     paths={frame:f'cache/mesh/fluid_mesh_{frame+1:04d}.bobj.gz' for frame in native}
-    core.require({name for name in reader.names() if name.startswith('cache/mesh/') and name.endswith('.bobj.gz')}==set(paths.values()),
+    volumes={frame:f'cache/data/fluid_data_{frame+1:04d}.vdb' for frame in native}
+    core.require({name for name in names if name.startswith('cache/mesh/') and name.endswith('.bobj.gz')}==set(paths.values()),
         'PHYSICS_CACHE_CORRUPT','Liquid BOBJ frame inventory differs.')
+    core.require({name for name in names if name.startswith('cache/data/') and name.endswith('.vdb')}==set(volumes.values()),
+        'PHYSICS_CACHE_CORRUPT','Liquid OpenVDB frame inventory differs.')
     replay=validate_samples(core.parse(reader.read('replay-mesh-samples.json',64*1024**2)),world,reverse=True) if require_replay else None
     d=world['components'][0];reports=[];evaluated_digests=set()
     nontrivial=False
@@ -180,7 +184,7 @@ def verify_geometry(reader,world,*,vdb_sha256,bobj_sha256,require_replay=True):
         error=_vertex_error(vertices,sample['vertices'],d['transform']['translation'])
         if replay is not None:
             core.require(replay[frame]==sample,'PHYSICS_CACHE_CORRUPT','Reopening the native cache changed liquid geometry.')
-        volume=f'cache/data/fluid_data_{frame+1:04d}.vdb'
+        volume=volumes[frame]
         data=reader.read(volume,core.MAX_CACHE_BYTES)
         core.require(vdb_sha256[str(frame)]==core.digest(data),
             'PHYSICS_CACHE_CORRUPT','Liquid OpenVDB digest differs: '+volume)
