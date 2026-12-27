@@ -28,12 +28,25 @@ def _display_area(vector):
         return math.inf
 
 
+def _exactly_planar(positions, boundary):
+    # fill_planar_hole reverses this directed boundary before making its fan.
+    points = exact_coordinates(positions[boundary[::-1]])
+    origin = points[0]
+    offsets = [[v - o for v, o in zip(point, origin)] for point in points[1:]]
+    a, b = offsets[:2]
+    normal = [a[(i + 1) % 3] * b[(i + 2) % 3] -
+              a[(i + 2) % 3] * b[(i + 1) % 3] for i in range(3)]
+    return any(normal) and all(sum(n * x for n, x in zip(normal, point)) == 0
+                               for point in offsets[2:])
+
+
 def fill_holes(mesh, max_loop_edges=256, max_hole_area=None):
     """Return (copied mesh, report) after capping eligible boundary loops.
 
     Report entries contain directed boundary vertices (or component edges for
     ambiguous boundaries) and a reason for each skipped component. Area is in
-    squared mesh coordinate units. Caps inherit fill_planar_hole's restrictions.
+    squared mesh coordinate units. Boundaries must be exactly coplanar and caps
+    inherit fill_planar_hole's restrictions.
     """
     require(type(max_loop_edges) is int and max_loop_edges >= 3,
             'MODEL3D_TOPOLOGY_HOLE', 'max_loop_edges must be an integer of at least 3.')
@@ -82,6 +95,8 @@ def fill_holes(mesh, max_loop_edges=256, max_hole_area=None):
         entry = {'boundary': loop}
         if len(loop) > max_loop_edges or len(loop) > 256:
             entry['reason'] = 'edge_limit'
+        elif not _exactly_planar(mesh.positions, loop):
+            entry['reason'] = 'Boundary must be planar.'
         else:
             vector = _area_vector(mesh.positions, loop)
             entry['area'] = _display_area(vector)
@@ -93,7 +108,7 @@ def fill_holes(mesh, max_loop_edges=256, max_hole_area=None):
                     result = fill_planar_hole(result, loop)
                 except RigError as exc:
                     if exc.report['code'] not in ('MODEL3D_TOPOLOGY_HOLE', 'MODEL3D_TOPOLOGY_ATTRIBUTE',
-                                                  'MODEL3D_TOPOLOGY_NORMAL'):
+                                                  'MODEL3D_TOPOLOGY_NORMAL', 'MODEL3D_TOPOLOGY_LIMIT'):
                         raise
                     entry['reason'] = str(exc)
                 else:

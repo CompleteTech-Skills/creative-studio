@@ -3,12 +3,14 @@ import copy
 import sys
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
 import numpy as np
 from rig_models import Mesh
 from model3d_topology import topology_report
 from mesh_repair_holes import fill_holes
+from rig_errors import RigError
 
 
 def box(two=False):
@@ -99,3 +101,27 @@ class BoundaryCaps(unittest.TestCase):
             np.testing.assert_array_equal(candidate.triangles, original.triangles)
             for key in original.attributes:
                 np.testing.assert_array_equal(candidate.attributes[key], original.attributes[key])
+
+    def test_warped_narrow_rim_cannot_exceed_area_limit(self):
+        mesh = box()
+        scale = 2 ** 34
+        mesh.positions *= [1, scale, scale]
+        mesh.positions[4, 2] += 1
+        result, report = fill_holes(mesh, max_hole_area=1.15 * scale)
+        self.assertEqual(report['filled'], [])
+        self.assertTrue(report['skipped'])
+        np.testing.assert_array_equal(result.triangles, mesh.triangles)
+
+    def test_output_budget_skips_later_cap_but_rejects_invalid_input(self):
+        mesh = box(two=True)
+        with patch.dict('model3d_topology.DEFAULT_LIMITS', {'memory_bytes': 25000}):
+            result, report = fill_holes(mesh)
+        self.assertEqual([x['boundary'] for x in report['filled']], [[0, 1, 2, 3]])
+        self.assertEqual(report['skipped'][0]['boundary'], [4, 7, 6, 5])
+        self.assertIn('memory budget', report['skipped'][0]['reason'])
+        self.assertEqual(len(result.triangles), len(mesh.triangles) + 2)
+        np.testing.assert_array_equal(result.triangles[:len(mesh.triangles)], mesh.triangles)
+        with patch.dict('model3d_topology.DEFAULT_LIMITS', {'memory_bytes': 1000}):
+            with self.assertRaises(RigError) as exc:
+                fill_holes(mesh)
+        self.assertEqual(exc.exception.report['code'], 'MODEL3D_TOPOLOGY_LIMIT')
