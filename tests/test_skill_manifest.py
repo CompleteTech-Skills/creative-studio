@@ -50,10 +50,19 @@ class SkillManifestTests(unittest.TestCase):
             with self.subTest(guide=guide):
                 self.assertIn('references/' + guide, links)
 
-    def test_readme_links_stereo_and_midi_contracts(self):
-        links = local_links(read("README.md"))
-        self.assertIn("references/camera3d-stereo-contracts.md", links)
-        self.assertIn("references/midi-contracts.md", links)
+    def test_readme_leads_to_stereo_and_midi_contracts(self):
+        self.assertIn('docs/capabilities.md', local_links(read('README.md')))
+        links = local_links(read('docs/capabilities.md'))
+        self.assertIn('../references/midi-contracts.md', links)
+        self.assertIn('../references/camera3d-stereo-contracts.md', links)
+
+    def test_stereo_validation_is_a_camera_contract(self):
+        cameras = read('docs/capabilities.md').split(
+            '## 3D models, scenes, materials, cameras\n', 1)[1].split('\n## ', 1)[0]
+        rows = [line for line in cameras.splitlines()
+                if '../references/camera3d-stereo-contracts.md' in local_links(line)]
+        self.assertEqual(len(rows), 1)
+        self.assertIn('| Contract only | `camera3d_stereo.py validate --file FILE` |', rows[0])
 
     def test_entry_point_has_no_merge_conflicts(self):
         self.assertNotRegex(self.skill, r"(?m)^(?:<{7}|={7}|>{7})(?: |$)")
