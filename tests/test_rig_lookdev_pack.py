@@ -97,6 +97,59 @@ class PackTests(unittest.TestCase):
             self.assertEqual(caught.exception.report['code'], 'TEXTURE_LIMIT')
             opened.assert_not_called()
 
+    def test_exif_before_image_open(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            src = Path(tmp) / 'source.png'
+            png(src, [[[10, 20, 30]]])
+            original = src.read_bytes()
+            metadata = chunk(b'eXIf', bytes(1024 * 1024))
+            for position in (33, len(original) - 12):
+                with self.subTest(position=position):
+                    src.write_bytes(original[:position] + metadata + original[position:])
+                    self.assert_metadata_limit(src, 2560 * 1024)
+                    self.assert_metadata_limit(src, 3584 * 1024)
+
+    def test_webp_before_image_open(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            src = Path(tmp) / 'source.webp'
+            for kind, options in ((b'VP8 ', {}), (b'VP8L', {'lossless': True}),
+                                  (b'VP8X', {'xmp': b'metadata'})):
+                with self.subTest(kind=kind):
+                    Image.new('RGB', (128, 64)).save(src, **options)
+                    self.assertEqual(src.read_bytes()[12:16], kind)
+                    self.assert_metadata_limit(src, 1024 * 1024)
+                    self.assertEqual(lookdev_pack.read_inputs({'normal': src}, Limits(), 128)[1:], (128, 64))
+            for limits, resolution in ((Limits(pixels=8000), 128), (Limits(), 127),
+                                       (Limits(working_bytes=3 * 1024 * 1024), 128)):
+                with (self.subTest(limits=limits, resolution=resolution),
+                      mock.patch.object(Image, 'open', wraps=Image.open) as opened):
+                    with self.assertRaises(RigError) as caught:
+                        lookdev_pack.read_inputs({'roughness': src, 'metallic': src}, limits, resolution)
+                    self.assertEqual(caught.exception.report['code'], 'TEXTURE_LIMIT')
+                    opened.assert_not_called()
+
+    def test_webp_metadata_budget_and_conversion(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            src = Path(tmp) / 'source.webp'
+            out = Path(tmp) / 'out.png'
+            Image.new('RGB', (1, 1), (10, 20, 30)).save(src, lossless=True, xmp=b'x' * 65536)
+            self.assert_metadata_limit(src, 160 * 1024)
+            result = run('convert-normal', '--input', src, '--direction', 'directx-to-opengl',
+                         '--output', out)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            with Image.open(out) as image:
+                self.assertEqual(image.getpixel((0, 0)), (10, 235, 30, 255))
+
+    def test_unsupported_format_before_image_open(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            src = Path(tmp) / 'source.png'
+            Image.new('RGB', (1, 1)).save(src, format='BMP')
+            with mock.patch.object(Image, 'open', wraps=Image.open) as opened:
+                with self.assertRaises(RigError) as caught:
+                    lookdev_pack.read_inputs({'normal': src}, Limits(), 128)
+                self.assertEqual(caught.exception.report['code'], 'TEXTURE_FORMAT')
+                opened.assert_not_called()
+
     def test_private_png_chunks_before_image_open(self):
         with tempfile.TemporaryDirectory() as tmp:
             src = Path(tmp) / 'source.png'

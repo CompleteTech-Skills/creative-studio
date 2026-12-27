@@ -2,7 +2,8 @@
 
 Prints a JSON receipt with input and output hashes to standard output. Scalar
 inputs use their red channel; at least one input supplies the output dimensions.
-PNG inputs with compressed text or ICC metadata are rejected to bound memory.
+Inputs must be PNG, JPEG or WebP. PNG inputs with compressed text or ICC metadata
+are rejected to bound memory.
 """
 import argparse
 import hashlib
@@ -60,8 +61,11 @@ def metadata_cost(data):
     """Check source depth and budget retained metadata before Image.open."""
     if data.startswith(b'\xff\xd8'):
         return jpeg_metadata_cost(data)
-    if not data.startswith(b'\x89PNG\r\n\x1a\n'):
-        return 0
+    if data.startswith(b'RIFF') and data[8:12] == b'WEBP':
+        # Pillow assembles the encoded stream and copies ICC, EXIF and XMP.
+        return 2 * len(data)
+    require(data.startswith(b'\x89PNG\r\n\x1a\n'), 'TEXTURE_FORMAT',
+            'Inputs must be PNG, JPEG or WebP.')
     require(len(data) >= 33 and data[8:16] == b'\x00\x00\x00\x0dIHDR',
             'TEXTURE_DECODE', 'Invalid PNG header.')
     require(data[24] == 8, 'TEXTURE_FORMAT', 'PNG inputs require 8-bit samples.')
@@ -86,6 +90,10 @@ def metadata_cost(data):
             # Allow for chunk reads and splits, decoded strings and Pillow's
             # string subclass (up to four bytes per character), plus objects.
             cost += 16 * size + 1024
+        elif kind == b'eXIf':
+            # The outer decoder retains prefixed EXIF while the verifier
+            # reads the chunk and constructs its own prefixed copy.
+            cost += 3 * size + 256
         elif kind[1:2].islower():
             # Pillow stores private chunks as (kind, payload[, after_idat]).
             cost += 256 + size
@@ -95,9 +103,42 @@ def metadata_cost(data):
     return cost
 
 
+def input_dimensions(data, role):
+    from PIL import Image
+
+    if data.startswith(b'RIFF') and data[8:12] == b'WEBP':
+        # WebP opens allocate the canvas immediately. Use the pinned Pillow
+        # header reader and defer opening to decode_texture after admission.
+        # WebP always supplies RGB or RGBA.
+        from PIL import WebPImagePlugin
+        get_size = getattr(WebPImagePlugin, '_get_size', None)
+        require(get_size is not None, 'TEXTURE_FORMAT', 'WebP requires Pillow header inspection.')
+        size = get_size(data[:30])
+        require(size is not None and int.from_bytes(data[4:8], 'little') + 8 == len(data),
+                'TEXTURE_DECODE', 'Invalid WebP header.')
+        return size
+
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter('error', Image.DecompressionBombWarning)
+            with Image.open(io.BytesIO(data), formats=("PNG", "JPEG")) as image:
+                if role == 'normal':
+                    require(image.mode in ('RGB', 'RGBA'), 'TEXTURE_FORMAT',
+                            'Normal conversion requires an RGB or RGBA input.')
+                else:
+                    require(image.mode != 'CMYK', 'TEXTURE_FORMAT',
+                            'ORM packing cannot copy red samples from CMYK inputs.')
+                return image.size
+    except RigError:
+        raise
+    except (Image.DecompressionBombWarning, Image.DecompressionBombError) as exc:
+        raise RigError('TEXTURE_LIMIT', 'Input exceeds resolution or pixel limit.') from exc
+    except (OSError, ValueError, SyntaxError) as exc:
+        raise RigError('TEXTURE_DECODE', 'Texture cannot be decoded safely: ' + str(exc)) from exc
+
+
 def read_inputs(paths, limits, max_resolution):
     """Admit the aggregate working set before decoding any raster."""
-    from PIL import Image
     selected = [(role, path) for role, path in paths.items() if path is not None]
     require(selected, 'TEXTURE_PACK', 'At least one input map is required to determine dimensions.')
     payloads = {}
@@ -126,23 +167,7 @@ def read_inputs(paths, limits, max_resolution):
         metadata_bytes += metadata_cost(data)
         require(pixel_cost + metadata_bytes + 2 * total <= limits.working_bytes,
                 'TEXTURE_LIMIT', 'Aggregate working-set budget exceeded.')
-        try:
-            with warnings.catch_warnings():
-                warnings.simplefilter('error', Image.DecompressionBombWarning)
-                with Image.open(io.BytesIO(data)) as image:
-                    width, height = image.size
-                    if role == 'normal':
-                        require(image.mode in ('RGB', 'RGBA'), 'TEXTURE_FORMAT',
-                                'Normal conversion requires an RGB or RGBA input.')
-                    else:
-                        require(image.mode != 'CMYK', 'TEXTURE_FORMAT',
-                                'ORM packing cannot copy red samples from CMYK inputs.')
-        except RigError:
-            raise
-        except (Image.DecompressionBombWarning, Image.DecompressionBombError) as exc:
-            raise RigError('TEXTURE_LIMIT', 'Input exceeds resolution or pixel limit.') from exc
-        except (OSError, ValueError, SyntaxError) as exc:
-            raise RigError('TEXTURE_DECODE', 'Texture cannot be decoded safely: ' + str(exc)) from exc
+        width, height = input_dimensions(data, role)
         require(0 < width <= max_resolution and 0 < height <= max_resolution and width * height <= limits.pixels,
                 'TEXTURE_LIMIT', 'Input exceeds resolution or pixel limit.')
         if dimensions is None:
