@@ -50,6 +50,34 @@ class PianoRollTest(unittest.TestCase):
         self.assertEqual(svg, midi_viz.render_svg(score, width=800))
         self.assertEqual(png, midi_viz.render_png(score, width=800))
 
+    def test_overlapping_pixel_intervals_have_visible_lanes(self):
+        score = self.score()
+        score['tracks'][1]['notes'][1]['pitch'] = 63
+        # Adjacent notes in one track can also round to the same pixel.
+        score['tracks'][0]['notes'].extend([note(2001, 1, 65, velocity=50),
+                                           note(2002, 1, 65, velocity=100)])
+        score['tracks'][0]['notes'].sort(key=lambda item: (item['tick'], item['channel'], item['pitch']))
+        root = ET.fromstring(midi_viz.render_svg(score, width=800))
+        ns = {'s': 'http://www.w3.org/2000/svg'}
+        rects = root.findall('.//s:rect[@class="note"]', ns)
+        image = Image.open(io.BytesIO(midi_viz.render_png(score, width=800))).convert('RGB')
+        for pitch in ('63', '65'):
+            pair = [rect for rect in rects if rect.get('data-pitch') == pitch]
+            self.assertEqual(len(pair), 2)
+            self.assertGreater(int(pair[0].get('height')), 0)
+            self.assertGreater(int(pair[1].get('height')), 0)
+            self.assertNotEqual(pair[0].get('y'), pair[1].get('y'))
+            for rect in pair:
+                x, y = int(rect.get('x')), int(rect.get('y'))
+                self.assertEqual(image.getpixel((x, y)), tuple(bytes.fromhex(rect.get('fill')[1:])))
+
+    def test_many_overlapping_lanes_obey_image_limits(self):
+        score = self.score()
+        score['tracks'][0]['notes'] = [note(i, 1, 60) for i in range(1000)]
+        score['length_ticks'] = 1000000
+        with self.assertRaises(ValueError):
+            midi_viz.render_svg(score, width=256)
+
     def test_bounds_validation_and_xml_characters(self):
         score = self.score()
         score['tracks'][0]['name'] = 'A\ufffe&B'

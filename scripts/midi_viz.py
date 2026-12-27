@@ -6,6 +6,7 @@ A one-tick note remains visible even when the time scale is narrower than a pixe
 The fixed track palette repeats after eight tracks; velocity blends toward white.
 """
 from html import escape
+from heapq import heappop, heappush
 from io import BytesIO
 from itertools import islice
 
@@ -37,11 +38,6 @@ def _layout(sequence, width):
     tracks = sequence['tracks']
     pitches = [note['pitch'] for track in tracks for note in track['notes']]
     low, high = (min(pitches), max(pitches)) if pitches else (60, 72)
-    grid_height = (high - low + 1) * ROW
-    legend_top = TOP + grid_height + 14
-    height = legend_top + len(tracks) * 18 + 8
-    if height > 4096 or width * height > 12000000:
-        raise ValueError('image dimensions exceed the drawing limit')
     bars = list(islice(bar_starts(sequence), MAX_BARS + 1))
     if len(bars) > MAX_BARS:
         raise ValueError('too many measure lines')
@@ -49,22 +45,58 @@ def _layout(sequence, width):
     length = sequence['length_ticks']
     def x(tick):
         return LEFT + (tick * span * 2 + length) // (2 * length)
+
+    # Allocate lanes using pixel intervals, including collisions introduced by rounding.
+    # This also keeps adjacent one-tick notes visible when they land on one pixel.
     notes = []
-    area = len(bars) * grid_height
+    by_pitch = {pitch: [] for pitch in range(low, high + 1)}
     for index, track in enumerate(tracks):
         for note in track['notes']:
             start = min(x(note['tick']), LEFT + span - 1)
-            end = x(note['tick'] + note['duration_ticks'])
-            w = max(1, end - start)
-            y = TOP + (high - note['pitch']) * ROW + 1
-            h = ROW - 2
-            area += w * h
-            if area > MAX_DRAW_AREA:
-                raise ValueError('drawing work exceeds the limit')
-            notes.append((start, y, w, h, _shade(PALETTE[index % len(PALETTE)], note['velocity']),
-                          track['id'], note))
+            end = max(start + 1, x(note['tick'] + note['duration_ticks']))
+            entry = [start, end, 0, _shade(PALETTE[index % len(PALETTE)], note['velocity']),
+                     track['id'], note]
+            notes.append(entry)
+            by_pitch[note['pitch']].append(entry)
+    lane_counts = {}
+    for pitch, entries in by_pitch.items():
+        active, free = [], []
+        count = 0
+        for entry in sorted(entries, key=lambda item: item[0]):
+            while active and active[0][0] <= entry[0]:
+                _, lane = heappop(active)
+                heappush(free, lane)
+            if free:
+                lane = heappop(free)
+            else:
+                lane = count
+                count += 1
+            entry[2] = lane
+            heappush(active, (entry[1], lane))
+        lane_counts[pitch] = max(1, count)
+    grid_height = sum(count * ROW for count in lane_counts.values())
+    legend_top = TOP + grid_height + 14
+    height = legend_top + len(tracks) * 18 + 8
+    if height > 4096 or width * height > 12000000:
+        raise ValueError('image dimensions exceed the drawing limit')
+    offsets = {}
+    y = TOP
+    for pitch in range(high, low - 1, -1):
+        offsets[pitch] = y
+        y += lane_counts[pitch] * ROW
+    area = len(bars) * grid_height
+    if area > MAX_DRAW_AREA:
+        raise ValueError('drawing work exceeds the limit')
+    for entry in notes:
+        start, end, lane, _, _, note = entry
+        entry[1] = offsets[note['pitch']] + lane * ROW + 1
+        entry[2] = end - start
+        entry.insert(3, ROW - 2)
+        area += entry[2] * entry[3]
+        if area > MAX_DRAW_AREA:
+            raise ValueError('drawing work exceeds the limit')
     return dict(width=width, height=height, low=low, high=high, grid_height=grid_height,
-                legend_top=legend_top, bars=[(tick, x(tick)) for tick in bars], notes=notes,
+                legend_top=legend_top, offsets=offsets, bars=[(tick, x(tick)) for tick in bars], notes=notes,
                 tracks=tracks)
 
 
@@ -76,7 +108,7 @@ def render_svg(sequence, width=1000):
            f'viewBox="0 0 {width} {height}">',
            f'<rect width="{width}" height="{height}" fill="#ffffff"/>']
     for pitch in range(layout['high'], layout['low'] - 1, -1):
-        y = TOP + (layout['high'] - pitch) * ROW
+        y = layout['offsets'][pitch]
         out.append(f'<line x1="{LEFT}" y1="{y}" x2="{width - RIGHT}" y2="{y}" stroke="#dddddd"/>')
         out.append(f'<text x="4" y="{y + 11}" font-size="10">{pitch}</text>')
     for tick, x in layout['bars']:
@@ -104,7 +136,7 @@ def render_png(sequence, width=1000):
     image = Image.new('RGB', (width, layout['height']), 'white')
     draw = ImageDraw.Draw(image)
     for pitch in range(layout['high'], layout['low'] - 1, -1):
-        y = TOP + (layout['high'] - pitch) * ROW
+        y = layout['offsets'][pitch]
         draw.line((LEFT, y, width - RIGHT, y), fill='#dddddd')
         draw.text((4, y), str(pitch), fill='black')
     for _, x in layout['bars']:

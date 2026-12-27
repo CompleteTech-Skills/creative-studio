@@ -11,6 +11,9 @@ python scripts/midi_seq.py validate --file examples/midi/night-shift-loop.json
 python scripts/midi_seq.py validate --file SPEC.json --root PROJECT_ROOT
 ```
 
+Piano rolls are available through the Python functions `midi_viz.render_svg` and
+`midi_viz.render_png` (the latter needs Pillow); there is no piano-roll CLI command.
+
 `capabilities` needs only the Python standard library. It lists the names, conventions and limits
 below and what is not built yet.
 
