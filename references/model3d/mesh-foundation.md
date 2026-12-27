@@ -24,6 +24,8 @@ The primitive library provides box, plane, cylinder, cone, sphere and torus with
 
 `model3d_topology` exposes measured reports, face components, explicit cleanup, winding orientation, flat/smooth shading, linear subdivision, and explicit convex supporting-plane hole caps. Cleanup is opt-in and does not merge attribute seams or remove disconnected semantic parts. General hole filling/remeshing and robust self-intersection solving are unavailable. Operations return copies; cases whose attributes/morphs cannot be preserved fail explicitly.
 
+At revision `2438104`, the triangle-contact module and command described by #1212 and its prerequisite #353 are absent. A pair of triangles can cross while sharing an indexed corner without producing a nonmanifold edge, winding, duplicate or degenerate finding in `topology_report`; `test_crossing_at_shared_corner_is_not_a_topology_finding` records that case. The unavailable self-intersection field must not be interpreted as a clean contact report. The triangle-contact prerequisite must land before shared-corner checks, pair-limit command coverage and contact timing can be evaluated.
+
 `model3d_mesh_import.import_mesh` returns a context-managed `MeshImport` owning its private source snapshot. Geometry, weights, skeleton, morphs and clips use the existing native importer. Keep the context alive while using its source paths. The import CLI preserves exact originals under `source/` and writes `source.json` alongside the derived mesh. The export hash inventory covers both.
 
 `import_canonical(library, ref)` reads exact versions through `AssetLibrary.resolve/read_file` and retains the original provenance. It supports #138 runtime geometry and the native #139 GLB/glTF producer's `normalized.glb` payload. Automatic selection of that payload requires native producer provenance. For #139, the adapter checks the inventory and conversion report, reproduces the producer's packing at the reported source scale, and checks the registered GLB with the pinned offline Khronos validator. The returned mesh uses the units already baked into the GLB. A manually registered GLB with the same filename can still be selected explicitly at unit scale. The Blender-produced #139 fixture remains outside this adapter.
@@ -31,6 +33,8 @@ The primitive library provides box, plane, cylinder, cone, sphere and torus with
 Every export reimports the encoded artifact before publication. Nondegenerate faces must remain nondegenerate with the same orientation; face corner coordinate error must remain within 1e-3 of the original face edge span, and mesh/vertex/triangle partitioning must be preserved. Unrepresentable float32 GLB/glTF output fails before publication.
 
 OBJ preserves semantic object/material names, UV0, normals, explicit diffuse color/opacity and raw texture bytes. Unsupported PBR, morphs, tangent/color/secondary-UV/sampler losses are rejected. Referenced materials require explicit metallic=0/roughness=.65; implicit glTF PBR defaults are not reinterpreted. Unreferenced material slots are omitted with an explicit mapping in the export manifest. Native IDs/regions/source-node indices are recorded in the manifest because OBJ cannot carry their native semantics. Geometry-only GLB/glTF exports do not imply preservation of source scene hierarchy or rig channels.
+
+Stanford PLY meshes and vertex-colored point clouds have a separate Python reader and writer; see [PLY files](ply.md).
 
 ## Requirement-to-test traceability
 

@@ -3,10 +3,13 @@
 The retained examples are engineering bindings. These tests never promote a
 valid binding or a parsed native manifest into scene execution or art approval.
 """
+from contextlib import redirect_stderr
 from copy import deepcopy
+import errno
 from fractions import Fraction
 import hashlib
 import importlib.util
+import io
 import json
 import math
 import os
@@ -14,11 +17,13 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import traceback
 import unittest
 from unittest.mock import patch
 
 from jsonschema import Draft202012Validator, FormatChecker
 
+import editor3d_contracts
 from editor3d_contracts import (MAX_DOCUMENT_BYTES, READ_OPERATIONS,
     WRITE_OPERATIONS, contract_hash, generated_files, load_document, migrate_document, schemas,
     validate_contract, validate_project_bundle, validate_runtime_state)
@@ -719,6 +724,222 @@ class ReviewAdmissionRegressions(unittest.TestCase):
         with patch('editor3d_adapters.os.open',side_effect=PermissionError('denied')):
             with self.assertRaises(RigError) as caught:verify_native_reference(reference,ROOT)
         self.assertEqual(caught.exception.report['code'],'EDITOR3D_FILE')
+
+    def assert_document_failure(self, path, name, *, reason=None, **options):
+        """The file cannot be opened, and nothing raised shows its folder."""
+        with self.assertRaises(RigError) as caught:load_document(path, **options)
+        error=caught.exception
+        self.assertEqual((error.report['code'],error.report['stage'],error.report['asset']),('EDITOR3D_FILE','editor3d',name))
+        self.assertTrue(str(error).startswith('Cannot open editor document: '))
+        if reason is not None:self.assertEqual(str(error),'Cannot open editor document: '+reason)
+        self.assertIsNone(error.__cause__);self.assertIsNone(error.__context__)
+        for text in (str(error),repr(error),json.dumps(error.report),''.join(traceback.format_exception(error))):
+            self.assertNotIn('private-folder',text)
+
+    def test_missing_document_reports_reason_without_folder(self):
+        self.assert_document_failure('/nonexistent/private-folder/doc.json','doc.json',reason=os.strerror(errno.ENOENT))
+
+    def test_unusable_document_locations_do_not_show_folder(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root=Path(directory)/'private-folder';root.mkdir()
+            (root/'folder').mkdir();(root/'file.json').write_text('{}')
+            for path,name in ((root/'missing'/'doc.json','doc.json'),(root/'folder','folder'),(root/'file.json'/'doc.json','doc.json')):
+                with self.subTest(name=name):
+                    self.assert_document_failure(path,name);self.assert_document_failure(str(path),name)
+
+    def test_document_system_failures_keep_reason_without_folder(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root=Path(directory)/'private-folder';root.mkdir();path=root/'doc.json';path.write_text('{}')
+            for number in (errno.EACCES,errno.ELOOP,errno.ENOSPC,errno.EIO,errno.EMFILE):
+                for call in ('open','fstat'):
+                    failure=OSError(number,os.strerror(number),str(path))
+                    with self.subTest(errno=errno.errorcode[number],call=call),patch('editor3d_contracts.os.'+call,side_effect=failure):
+                        self.assert_document_failure(path,'doc.json',reason=os.strerror(number))
+            with patch('editor3d_contracts.os.open',side_effect=PermissionError('denied: '+str(path))):
+                self.assert_document_failure(path,'doc.json',reason='PermissionError')
+
+    def test_unrepresentable_document_paths_are_structured(self):
+        # A raw UnicodeEncodeError would carry the whole path in its arguments.
+        self.assert_document_failure('/private-folder/null\0byte.json','null\0byte.json',reason='Invalid file path')
+        failure=UnicodeEncodeError('utf-8','/private-folder/\ud800.json',16,17,'surrogates not allowed')
+        with patch('editor3d_contracts.os.open',side_effect=failure):
+            self.assert_document_failure('/private-folder/\ud800.json','\ud800.json',reason='Invalid file path')
+
+    def test_foreign_document_path_separators_do_not_show_folder(self):
+        for path in (r'Q:\private-folder\doc.json', r'\\private-folder\share\doc.json'):
+            with self.subTest(path=path), \
+                 patch('editor3d_contracts.Path.is_symlink', return_value=False) as is_symlink, \
+                 patch('editor3d_contracts.os.open',
+                       side_effect=FileNotFoundError(errno.ENOENT, 'missing', path)) as open_file:
+                self.assert_document_failure(path, 'doc.json', reason=os.strerror(errno.ENOENT))
+                is_symlink.assert_called_once_with()
+                open_file.assert_called_once()
+
+    @unittest.skipIf(os.name == 'nt', 'exercise foreign mixed-separator paths on a POSIX host')
+    def test_document_auto_path_style_strips_mixed_separator_directories(self):
+        with patch('editor3d_contracts.Path.is_symlink', return_value=False), \
+             patch('editor3d_contracts.os.open', side_effect=FileNotFoundError(errno.ENOENT, 'missing')):
+            for raw, name in ((r'assets/private-folder\doc.json', 'doc.json'),
+                              (r'/assets/private-folder\doc.json', 'doc.json'),
+                              (r'assets/private-folder\.', '')):
+                for path in (raw, Path(raw)):
+                    with self.subTest(path=path):
+                        self.assert_document_failure(path, name, reason=os.strerror(errno.ENOENT))
+
+        path = 'assets/private-folder\\doc\0name.json'
+        self.assert_document_failure(path, 'doc\0name.json', reason='Invalid file path')
+
+    @unittest.skipIf(os.name == 'nt', 'exercise Windows diagnostics on a POSIX host')
+    def test_document_windows_name_must_end_posix_filename(self):
+        cases = ((r'C:/private-folder/\.', ''), (r'assets/private-folder/\.', ''),
+                 ('C:doc.json', 'doc.json'), (r'C:/private-folder\doc.json', 'doc.json'))
+        with tempfile.TemporaryDirectory() as directory:
+            for style in ('auto', 'windows'):
+                for raw, name in cases:
+                    for path in (raw, Path(raw)):
+                        with self.subTest(style=style, path=path), \
+                             patch('editor3d_contracts.Path.is_symlink', return_value=False), \
+                             patch('editor3d_contracts.os.open', side_effect=FileNotFoundError):
+                            self.assert_document_failure(path, name, path_style=style)
+                    with self.subTest(style=style, cli=raw):
+                        self.assert_document_cli_failure(directory, raw, name, '--path-style', style)
+
+    @unittest.skipIf(os.name == 'nt', 'double slash is a UNC path on Windows')
+    def test_double_slash_posix_document_keeps_basename(self):
+        with patch('editor3d_contracts.os.open', side_effect=OSError(errno.ENOENT, 'missing')):
+            for path in ('//private-folder/doc.json', Path('//private-folder/doc.json')):
+                with self.subTest(path=path):
+                    self.assert_document_failure(path, 'doc.json', reason=os.strerror(errno.ENOENT))
+
+    @unittest.skipIf(os.name == 'nt', 'backslash is a path separator on Windows')
+    def test_posix_document_keeps_backslash_in_basename(self):
+        with patch('editor3d_contracts.os.open', side_effect=OSError(errno.ENOENT, 'missing')):
+            for raw in (r'/private-folder/report\2026.json',
+                        r'//private-folder/report\2026.json',
+                        r'private-folder/report\2026.json'):
+                for path in (raw, Path(raw)):
+                    with self.subTest(path=path):
+                        self.assert_document_failure(path, r'report\2026.json', reason=os.strerror(errno.ENOENT),
+                                                     path_style='posix')
+
+    @unittest.skipIf(os.name == 'nt', 'backslash is a path separator on Windows')
+    def test_document_path_style_overrides_posix_diagnostics(self):
+        with patch('editor3d_contracts.Path.is_symlink', return_value=False), \
+             patch('editor3d_contracts.os.open', side_effect=OSError(errno.ENOENT, 'missing')):
+            path = r'//server/share/report\2026.json'
+            self.assert_document_failure(path, r'report\2026.json', path_style='posix')
+            self.assert_document_failure(path, '2026.json', path_style='windows')
+
+    def test_document_posix_override_still_strips_windows_directories(self):
+        # Emulate Windows path diagnostics while keeping pathlib on the test host.
+        with patch('editor3d_contracts.os', wraps=os) as host, \
+             patch('editor3d_contracts.Path.is_symlink', return_value=False):
+            host.name = 'nt'
+            host.open.side_effect = OSError(errno.ENOENT, 'missing')
+            for path in (r'Q:\private-folder\doc.json', r'private-folder\doc.json',
+                         r'//server/share/private-folder\doc.json'):
+                with self.subTest(path=path, entry='Python'):
+                    self.assert_document_failure(path, 'doc.json', path_style='posix')
+                with self.subTest(path=path, entry='CLI'):
+                    with self.assertRaises(RigError) as caught:
+                        editor3d_contracts.main(['--validate', path, '--path-style', 'posix'])
+                    self.assertEqual(caught.exception.report['code'], 'EDITOR3D_FILE')
+                    self.assertEqual(caught.exception.report['asset'], 'doc.json')
+
+    def test_document_admission_errors_keep_their_own_diagnosis(self):
+        # RigError also derives from ValueError and must retain its diagnosis.
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'doc.json'
+            for payload in (b'', b' ' * (MAX_DOCUMENT_BYTES + 1)):
+                with self.subTest(size=len(payload)):
+                    path.write_bytes(payload)
+                    with self.assertRaises(RigError) as caught:
+                        load_document(path)
+                    self.assertEqual(caught.exception.report['code'], 'EDITOR3D_LIMIT')
+            path.write_bytes(b'{}')
+            for target, value, message in (
+                ('editor3d_contracts.Path.is_symlink', True, 'Editor document input must not be a symbolic link.'),
+                ('editor3d_contracts.stat.S_ISREG', False, 'Editor documents must be regular files.'),
+            ):
+                with self.subTest(target=target), patch(target, return_value=value):
+                    with self.assertRaises(RigError) as caught:
+                        load_document(path)
+                    self.assertEqual((caught.exception.report['code'], str(caught.exception)), ('EDITOR3D_FILE', message))
+
+    def test_undecodable_document_bytes_do_not_show_folder(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root=Path(directory)/'private-folder';root.mkdir();path=root/'doc.json'
+            for payload in (b'{"id":"\xff"}',b'{"id":'):
+                with self.subTest(payload=payload):
+                    path.write_bytes(payload)
+                    with self.assertRaises(RigError) as caught:load_document(path)
+                    self.assertEqual(caught.exception.report['code'],'RIG_JSON')
+                    self.assertNotIn('private-folder',json.dumps(caught.exception.report)+''.join(traceback.format_exception(caught.exception)))
+
+    def test_document_cli_failure_does_not_show_folder(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path=Path(directory)/'private-folder'/'doc.json'
+            result=subprocess.run([sys.executable,'scripts/editor3d_contracts.py','--validate',str(path)],cwd=ROOT,capture_output=True,text=True,timeout=30)
+        self.assertEqual(result.returncode,1);self.assertEqual(result.stderr,'')
+        self.assertNotIn('private-folder',result.stdout);self.assertNotIn(Path(directory).name,result.stdout)
+        report=json.loads(result.stdout);self.assertEqual((report['code'],report['asset']),('EDITOR3D_FILE','doc.json'))
+
+    def assert_document_cli_failure(self, directory, path, name, *options):
+        result = subprocess.run([sys.executable, str(ROOT / 'scripts/editor3d_contracts.py'),
+                                 '--validate', path, *options], cwd=directory,
+                                capture_output=True, text=True, timeout=30)
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertEqual(result.stderr, '')
+        report = json.loads(result.stdout)
+        self.assertEqual((report['code'], report['asset']), ('EDITOR3D_FILE', name))
+
+    @unittest.skipIf(os.name == 'nt', 'exercise foreign UNC paths on a POSIX host')
+    def test_document_cli_mixed_unc_path_does_not_show_folder(self):
+        with tempfile.TemporaryDirectory() as directory:
+            for path in (r'//server/share/private-folder\doc.json',
+                         r'//server/share\private-folder\doc.json',
+                         r'//server\share\private-folder\doc.json',
+                         r'/\server/share/private-folder\doc.json'):
+                with self.subTest(path=path):
+                    self.assert_document_cli_failure(directory, path, 'doc.json')
+
+    def test_document_cli_auto_path_style_strips_mixed_separator_directories(self):
+        with tempfile.TemporaryDirectory() as directory:
+            child = Path(directory) / 'child'
+            child.mkdir()
+            for path in (r'assets/private-folder\doc.json', r'./private-folder\doc.json',
+                         r'../private-folder\doc.json'):
+                with self.subTest(path=path):
+                    self.assert_document_cli_failure(child, path, 'doc.json')
+
+    @unittest.skipIf(os.name == 'nt', 'backslash is a path separator on Windows')
+    def test_document_cli_preserves_posix_relative_basename(self):
+        with tempfile.TemporaryDirectory() as directory:
+            child = Path(directory) / 'child'
+            child.mkdir()
+            for path in (r'./report\2026.json', r'../report\2026.json'):
+                with self.subTest(path=path):
+                    self.assert_document_cli_failure(child, path, r'report\2026.json', '--path-style', 'posix')
+
+    @unittest.skipIf(os.name == 'nt', 'exercise ambiguous paths on a POSIX host')
+    def test_document_cli_accepts_explicit_path_styles(self):
+        with tempfile.TemporaryDirectory() as directory:
+            self.assert_document_cli_failure(directory, r'//server/share/report\2026.json',
+                                             r'report\2026.json', '--path-style', 'posix')
+            self.assert_document_cli_failure(directory, r'private-folder/report\2026.json',
+                                             '2026.json', '--path-style', 'windows')
+
+    def test_document_cli_requires_validate_for_path_style(self):
+        for style in ('auto', 'posix', 'windows'):
+            for mode in ([], ['--check']):
+                stderr = io.StringIO()
+                with self.subTest(style=style, mode=mode), redirect_stderr(stderr), \
+                     patch('editor3d_contracts.generated_files', return_value={}) as generate:
+                    with self.assertRaises(SystemExit) as caught:
+                        editor3d_contracts.main([*mode, '--path-style', style])
+                    self.assertEqual(caught.exception.code, 2)
+                    self.assertIn('--path-style requires --validate FILE', stderr.getvalue())
+                    generate.assert_not_called()
 
     def test_invalid_production_structure_is_structured(self):
         with tempfile.TemporaryDirectory() as directory:

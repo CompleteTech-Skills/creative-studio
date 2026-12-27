@@ -16,7 +16,7 @@ from urllib.parse import unquote, urlsplit
 import numpy as np
 
 from rig_contracts import DEFAULT_LIMITS, validate_contract
-from rig_errors import RigError, atomic_bytes, decode_json, require, safe_path, normalize_root
+from rig_errors import MAX_JSON_BYTES, RigError, atomic_bytes, decode_json, require, safe_path, normalize_root
 from rig_math import compose, qmatrix, quaternion, vector
 
 DTYPES = {5120: np.dtype('i1'), 5121: np.dtype('u1'), 5122: np.dtype('<i2'),
@@ -36,6 +36,27 @@ def _index(value, size: int, label: str) -> int:
 def _count(value, label: str, maximum: int) -> int:
     require(type(value) is int and 0 <= value <= maximum, 'RIG_GLTF_COUNT', 'Invalid '+label+' count.', observed=value)
     return value
+
+
+@dataclass(frozen=True)
+class _GltfWriteResult:
+    sha256: str
+    file_bytes: int
+    glb_json_bytes: int | None
+
+
+def _size_warnings(output: _GltfWriteResult) -> dict:
+    """Say when import refuses a written .glb for its size. Other programs can still read it."""
+    if output.glb_json_bytes is None:
+        return {}
+    checks = [('RIG_LIMIT_SOURCE', output.file_bytes, DEFAULT_LIMITS['source_bytes'],
+               'This .glb is {} bytes; import accepts at most {} by default.', 'use smaller images or split the model'),
+              ('RIG_LIMIT_JSON', output.glb_json_bytes, MAX_JSON_BYTES,
+               'The JSON in this .glb is {} bytes; import accepts at most {}.', 'split the model')]
+    found = [dict(code=code, message=text.format(size, maximum)+' Other programs can use the file. '
+                  f'To import it here again, {advice}.', expected=maximum, observed=size)
+             for code, size, maximum, text, advice in checks if size > maximum]
+    return dict(warnings=found) if found else {}
 
 
 @dataclass
@@ -66,7 +87,9 @@ class GltfDocument:
             payload = self.source_reader(target, maximum)
             if target not in self.dependencies:self.dependencies.append(target)
             return payload
-        require(target.stat().st_size <= maximum, 'RIG_LIMIT_SOURCE', 'glTF dependency exceeds its byte budget.')
+        size = target.stat().st_size
+        require(size <= maximum, 'RIG_LIMIT_SOURCE', f'glTF dependency is {size} bytes; its limit is {maximum}.',
+                asset=target.name, expected=maximum, observed=size)
         if target not in self.dependencies:self.dependencies.append(target)
         require(sum(p.stat().st_size for p in self.dependencies) <= self.limits['dependency_bytes'],
                 'RIG_LIMIT_DEPENDENCIES', 'Expanded source dependency inventory exceeds its byte budget.')
@@ -132,7 +155,9 @@ def read_gltf(path: str | Path, limits=None, *, source_reader=None) -> GltfDocum
     require(path.is_file() and not path.is_symlink(), 'RIG_SOURCE', 'Model must be a regular local file.')
     path = path.absolute() if source_reader is not None else normalize_root(path.parent)/path.name
     if source_reader is None:
-        require(path.stat().st_size <= limits['source_bytes'], 'RIG_LIMIT_SOURCE', 'Encoded model exceeds the source byte limit.')
+        size, maximum = path.stat().st_size, limits['source_bytes']
+        require(size <= maximum, 'RIG_LIMIT_SOURCE', f'Encoded model is {size} bytes; the source limit is {maximum}.',
+                asset=path.name, expected=maximum, observed=size)
         raw = path.read_bytes()
     else:
         raw = source_reader(path, limits['source_bytes'])
@@ -391,28 +416,57 @@ class GltfBuilder:
         self.json['accessors'].append(value)
         return len(self.json['accessors'])-1
 
-    def write(self, destination: str | Path) -> None:
+    def write(self, destination: str | Path) -> _GltfWriteResult:
+        """Publish the encoded model and return metadata for that payload."""
         destination = Path(destination)
         self.json['buffers'] = [dict(byteLength=len(self.binary))]
-        if destination.suffix.lower() == '.gltf':
+        suffix = destination.suffix.lower()
+        if suffix == '.gltf':
             # One embedded, local buffer keeps the two-file promotion problem out
             # of the atomic core while remaining ordinary standards-compliant glTF.
-            self.json['buffers'][0]['uri'] = 'data:application/octet-stream;base64,'+base64.b64encode(self.binary).decode('ascii')
-            atomic_bytes(destination, (json.dumps(self.json, separators=(',', ':'), allow_nan=False)+'\n').encode())
+            prefix = 'data:application/octet-stream;base64,'
+            self.json['buffers'][0]['uri'] = prefix
+            # json.dumps escapes to ASCII, so characters are bytes and base64 passes
+            # through unchanged. The size is exact before the data is encoded.
+            size = len(json.dumps(self.json, separators=(',', ':'), allow_nan=False))+4*((len(self.binary)+2)//3)+1
+            if size > MAX_JSON_BYTES:
+                # The GLB has a URI-free, padded JSON chunk and a padded BIN
+                # chunk, each with an eight-byte header, plus the file header.
+                del self.json['buffers'][0]['uri']
+                json_size = len(json.dumps(self.json, separators=(',', ':'), allow_nan=False))
+                json_size += -json_size % 4
+                binary_size = len(self.binary) + (-len(self.binary) % 4)
+                glb_size = 12 + 8 + json_size + 8 + binary_size
+                if json_size <= MAX_JSON_BYTES and glb_size <= DEFAULT_LIMITS['source_bytes']:
+                    correction = 'Export to .glb, which stores images and geometry outside the JSON.'
+                else:
+                    correction = 'Reduce image sizes or split the model into smaller models.'
+                raise RigError('RIG_LIMIT_JSON',
+                               f'The .gltf file would be {size} bytes; import accepts at most {MAX_JSON_BYTES}. '
+                               + correction, asset=destination.name, expected=MAX_JSON_BYTES, observed=size,
+                               correction=correction)
+            self.json['buffers'][0]['uri'] = prefix+base64.b64encode(self.binary).decode('ascii')
+            payload = (json.dumps(self.json, separators=(',', ':'), allow_nan=False)+'\n').encode()
+            glb_json_bytes = None
         else:
-            require(destination.suffix.lower() == '.glb', 'RIG_EXPORT_FORMAT', 'Expected .glb or .gltf destination.')
-            payload = json.dumps(self.json, separators=(',', ':'), allow_nan=False).encode('utf-8')
-            payload += b' '*(-len(payload) % 4)
+            require(suffix == '.glb', 'RIG_EXPORT_FORMAT', 'Expected .glb or .gltf destination.')
+            json_chunk = json.dumps(self.json, separators=(',', ':'), allow_nan=False).encode('utf-8')
+            json_chunk += b' '*(-len(json_chunk) % 4)
+            glb_json_bytes = len(json_chunk)
             binary = bytes(self.binary)+b'\x00'*(-len(self.binary) % 4)
-            chunks = struct.pack('<II', len(payload), 0x4E4F534A)+payload+struct.pack('<II', len(binary), 0x004E4942)+binary
-            atomic_bytes(destination, struct.pack('<4sII', b'glTF', 2, 12+len(chunks))+chunks)
+            chunks = struct.pack('<II', glb_json_bytes, 0x4E4F534A)+json_chunk+struct.pack('<II', len(binary), 0x004E4942)+binary
+            payload = struct.pack('<4sII', b'glTF', 2, 12+len(chunks))+chunks
+        atomic_bytes(destination, payload)
+        return _GltfWriteResult(hashlib.sha256(payload).hexdigest(), len(payload), glb_json_bytes)
 
 
-def _export_geometry(builder: GltfBuilder, geometry, *, weights=None, bone_nodes=None, root_node=None):
+def _export_geometry(builder: GltfBuilder, geometry, *, weights=None, bone_nodes=None, root_node=None,
+                     generate_normals=True, include_materials=True):
     from rig_geometry import vertex_normals
     from rig_models import validate_geometry
     validate_geometry(geometry)
-    builder.json['materials'] = deepcopy(geometry.materials)
+    if include_materials:
+        builder.json['materials'] = deepcopy(geometry.materials)
     if geometry.extensions_used:builder.json['extensionsUsed'] = geometry.extensions_used.copy()
     if geometry.images:
         builder.json['images'] = [dict(name=i.name, mimeType=i.mime_type, bufferView=builder.view(i.data)) for i in geometry.images]
@@ -422,11 +476,15 @@ def _export_geometry(builder: GltfBuilder, geometry, *, weights=None, bone_nodes
     for mesh in geometry.meshes:
         attributes = {'POSITION': builder.accessor(mesh.positions, 'VEC3', target=34962, bounds=True)}
         source_attributes = dict(mesh.attributes)
-        source_attributes.setdefault('NORMAL', vertex_normals(mesh.positions, mesh.triangles))
+        if generate_normals and 'NORMAL' not in source_attributes:
+            source_attributes['NORMAL'] = vertex_normals(mesh.positions, mesh.triangles)
         for name, values in source_attributes.items():
             attributes[name] = builder.accessor(values, 'VEC'+str(values.shape[1]), target=34962)
-        primitive = dict(attributes=attributes, indices=builder.accessor(mesh.triangles.ravel(), 'SCALAR', 5125, target=34963),
-                         material=mesh.material, mode=4)
+        primitive = dict(attributes=attributes,
+                         indices=builder.accessor(mesh.triangles.ravel(), 'SCALAR', 5125, target=34963))
+        if include_materials:
+            primitive['material'] = mesh.material
+        primitive['mode'] = 4
         if mesh.morphs:
             primitive['targets'] = [{key: builder.accessor(values, 'VEC3', target=34962,
                                     bounds=key == 'POSITION') for key, values in target.items()} for target in mesh.morphs.values()]
@@ -453,21 +511,28 @@ def _export_geometry(builder: GltfBuilder, geometry, *, weights=None, bone_nodes
     return mesh_nodes
 
 
+def build_static_gltf(geometry, *, generate_normals=True, include_materials=True):
+    """Build a self-contained glTF document and buffer from unrigged geometry."""
+    builder = GltfBuilder()
+    nodes = _export_geometry(builder, geometry, generate_normals=generate_normals,
+                             include_materials=include_materials)
+    builder.json['scenes'] = [dict(nodes=list(nodes.values()))]
+    builder.json['buffers'] = [dict(byteLength=len(builder.binary))]
+    return builder
+
+
 def export_geometry(geometry, destination: str | Path, *, provenance=None) -> dict:
     """Export actual unrigged input geometry for reproducible import demonstrations."""
-    from rig_errors import sha256
-    builder = GltfBuilder()
-    nodes = _export_geometry(builder, geometry)
-    builder.json['scenes'] = [dict(nodes=list(nodes.values()))]
+    builder = build_static_gltf(geometry)
     if provenance:builder.json['asset']['extras'] = dict(hatchSource=provenance)
-    builder.write(destination)
-    return dict(path=str(destination), sha256=sha256(destination), vertices=geometry.vertex_count, skinned=False)
+    output = builder.write(destination)
+    return dict(path=str(destination), sha256=output.sha256, vertices=geometry.vertex_count, skinned=False,
+                **_size_warnings(output))
 
 
 def export_gltf(rig, destination: str | Path, *, bake=True) -> dict:
     """Export evaluated channels; Blender/IK constraints are not claimed to survive."""
-    from rig_animation import bake_clip, validate_animation
-    from rig_errors import sha256
+    from rig_animation import _check_baked_twist_interpolation, bake_clip, validate_animation
     from rig_models import rig_signature
     from rig_ik import validate_controllers
     from rig_skinning import validate_skin
@@ -495,6 +560,12 @@ def export_gltf(rig, destination: str | Path, *, bake=True) -> dict:
         for track in clip['tracks']:
             path = track['path'];values = np.array(track['values'], dtype=float)
             interpolation = track['interpolation']
+            if bake and path == 'rotation' and interpolation == 'LINEAR':
+                # Check exactly the float32 values written by the accessor.
+                keys = np.asarray(values, dtype=DTYPES[5126]).astype(float)
+                poses = [{'bones': {track['target']: {'rotation': q}}} for q in keys]
+                # Float32 rounding can shift a clamped twist slightly past its limit (radians).
+                _check_baked_twist_interpolation(rig, poses, bone_id=track['target'], tolerance=1e-6)
             if interpolation == 'CUBICSPLINE':
                 values = np.stack([track['in_tangents'], values, track['out_tangents']], axis=1)
             if path == 'weights':kind, node = 'SCALAR', mesh_nodes[track['target']]
@@ -511,9 +582,9 @@ def export_gltf(rig, destination: str | Path, *, bake=True) -> dict:
         sha256=rig_signature(rig.manifest), fixture=rig.manifest['source']['fixture'],
         source_sha256=rig.manifest['source']['sha256'], review_status=rig.manifest['review']['status'],
         authoring_controls='Native/Blender only; exported joint and morph channels are evaluated motion.'))
-    builder.write(destination)
-    receipt = dict(schema_version=1, format=Path(destination).suffix[1:].lower(), path=str(destination), sha256=sha256(destination),
+    output = builder.write(destination)
+    receipt = dict(schema_version=1, format=Path(destination).suffix[1:].lower(), path=str(destination), sha256=output.sha256,
                 rig_sha256=rig_signature(rig.manifest), vertices=rig.geometry.vertex_count,
                 skins=len(rig.weights), joints=len(bones), animations=list(rig.clips), keyframes=key_count,
-                independently_verified=False)
+                independently_verified=False, **_size_warnings(output))
     return validate_contract(receipt, 'RigExportReceipt')

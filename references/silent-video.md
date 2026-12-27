@@ -61,12 +61,58 @@ never rewritten in place. Six strict schemas are retained in
 The job schema defines downstream lifecycle admission; it does not claim the
 persistent scheduler/restart support tracked in #239.
 
+## Color information in PNG frames
+
+A frame may say nothing about its color, or say that it is sRGB. Reading the
+frames refuses anything else, before any encoding, and names the frame index
+and the PNG chunk. Convert such a frame to sRGB first. A truncated `iCCP`
+header or missing profile data triggers the `invalid or unsafe PNG frame`
+error. What counts as sRGB:
+
+| PNG chunk | Accepted value |
+| --- | --- |
+| `sRGB` | any of the four rendering intents |
+| `cICP` | Primaries 1 (BT.709) or 2 (unspecified), transfer 13 (sRGB) or 2 (unspecified), matrix 0 (RGB), range 1 (full) |
+| `gAMA` | 44455 through 46455, inclusive, including values rounded to 0.45 |
+| `cHRM` | 31270, 32900, 64000, 33000, 30000, 60000, 15000, 6000, each give or take 100 |
+| `iCCP` | one profile up to 1 MiB after decompression that changes each RGB channel by at most 2 of 255 when converted to sRGB, across the reference grid and every pixel in the frame |
+| `mDCV`, `mDCv`, `cLLI`, `cLLi` | none, they describe HDR pictures |
+
+Only frames with an `iCCP` chunk require Pillow with Little CMS 2. Install the
+official Pillow wheel with `python -m pip install --only-binary=Pillow -r requirements-delivery.txt`.
+For source builds, install the Little CMS 2 development headers before building
+Pillow. Check the active environment with `python -c "from PIL import features; print(features.check_module('littlecms2'))"`.
+If it prints `False`, reinstall Pillow with Little CMS support. The reader
+reports the frame index and `iCCP` chunk when this dependency is missing.
+
+The ICC reference grid uses all RGB combinations of multiples of 15 from 0
+through 255. The frame comparison uses the decoded pixels in bounded batches.
+Both comparisons use the relative colorimetric intent and the intent declared
+by the profile. A second `iCCP` chunk is refused before the frame is decoded.
+Every one of these chunks in a file must pass, wherever it stands, because
+programs differ in which one they follow. `production.py render` writes `sRGB`.
+The production adapter validates the render before silent frame admission.
+That validation uses its own diagnostics, including Pillow's size-limit error
+for an oversized ICC profile it encounters while opening a PNG.
+
+The encoder never sees these chunks. FFmpeg 4.1 and 4.2.2 ignored them, 6.1.1,
+7.0.2 and 9.0.2 copied most of them into the movie, and 9.0.2 also embedded an
+ICC profile and turned the picture by its EXIF orientation. So the private copy
+that FFmpeg reads holds only the header and the compressed pixels, byte for
+byte. The pixels are used as stored: an EXIF orientation has no effect. The
+source inventory still binds the complete original files.
+
+The movie therefore names no color space, transfer or primaries, and the
+verifier refuses one that does. It doesn't check for an embedded ICC profile or
+HDR metadata, which can only come from another encoder.
+
 ## Verification and publication
 
-The encoder copies each exact input into a private directory after checking
-hashes, file type, decoded dimensions and opaque alpha. POSIX source traversal
-uses directory descriptors and no-follow opens. Unsafe paths, aliases, symlinks,
-nonregular files, missing files and modified source hashes fail. Each source
+The encoder writes the picture of each input into a private directory after
+checking hashes, file type, decoded dimensions, opaque alpha and color. POSIX
+source traversal uses directory descriptors and no-follow opens. Unsafe paths,
+aliases, symlinks, nonregular files, missing files and modified source hashes
+fail. Each source
 inventory is limited to 18,000 frames, 2 GiB encoded total, 64 MiB per file and
 8,847,360 pixels per image; resolution axes cannot exceed 4096. Exact frame rates
 reuse the production rational validator (1–120 fps). Profiles reject odd sizes
@@ -100,13 +146,64 @@ so a mutable source pathname cannot switch between probe and decode. It runs:
 - actual frame enumeration with integer presentation timestamps;
 - `ffmpeg -xerror -err_detect explode` decoding of the complete video.
 
+The current verifier does not walk MP4 boxes or impose a per-box count limit;
+it delegates container inspection to the restricted native demuxers and the
+independent probe and decode checks below. In particular, there is no separate
+`prft` or `styp` box allowance on this branch. The native regression
+`test_dash_with_many_producer_reference_time_boxes` verifies a synthetic DASH
+MP4 with 4,320 `prft` and `moof` boxes. A future MP4 box-counting guard must
+specify and test its own boundary without rejecting that supported case.
+
 All verification commands limit input demuxers to the MOV/MP4 and Matroska/WebM
-families and protocols to local files. They still detect the actual container;
-an edit list disguised as a supported media file is refused before following
-its referenced inputs. Failure transcripts exclude unrelated metadata and
-replace command-owned paths, including a path cut at a UTF-8 capture boundary.
+families and protocols to local files. The verifier also checks the private
+snapshot's file type. For WebM it walks up to 4096 EBML header elements, reads
+at most 64 KiB of element headers and document-type data, and seeks over
+other payloads such as `Void` after checking their extents. The header must
+declare a single document type `webm`. MP4 walks all top-level box extents
+on one open snapshot descriptor. The metadata budget is 4096 boxes and
+64 KiB of headers, file-type data and any inspected sample-table counts.
+After `ftyp`, separate allowances cover one `moof`/`mdat`
+pair, one DASH `styp` segment type, one `sidx` index, and one `prft` producer
+reference time per supported frame, including 64-bit box extents. Each box type
+has its own limit. After `ftyp`, a rejected file may require one eight-byte
+lookahead to classify the next box. The walk seeks past padding and media
+payloads. Extents must fit the captured file. Extended sizes and a final
+size-zero box extending to EOF retain their defined meaning. Partial headers,
+invalid extents, exhausted budgets and repeated
+`ftyp` declarations fail. The single `ftyp` can declare `mp41` or `mp42` as
+its major brand, or list either as a compatible brand with an `isom`, `iso2`
+through `iso9`, or `avc1` major brand. Without `mp41` or `mp42`, a file can
+qualify with an ISO base major brand from that list, or with an `avc1` major
+brand and an ISO base compatible brand from that list. A fragmented file
+qualifies with `moov`, `moof` and `mdat` in that order. A finalized file
+qualifies with an `iso5` through `iso9` major or compatible brand, a nonempty
+`mdat`, and a single top-level `moov` containing a populated sample table in
+one track. The nested walk shares the metadata budget. A standalone DASH
+media segment lacks the required `ftyp`. QuickTime, 3GP and 3G2 major brands
+are rejected even if they list MP4 compatibility. This check trusts the
+declared brands, so relabeling an alternate container can make its declaration
+indistinguishable. An edit list disguised as a supported media file is refused
+before following its referenced inputs. Failure
+transcripts exclude unrelated metadata and replace command-owned paths,
+including a path cut at a UTF-8 capture boundary.
 Their matching spellings also cover POSIX filesystem bytes that decode to
 replacement characters in a native tool's transcript.
+
+Portable box-conformance tests cover padding, media skipping, extended and
+size-zero extents, later conflicting type declarations and both resource
+limits. These are parser checks, without native media claims. The native
+positive regression constructs a one-frame H.264 fragmented MP4 with a
+65536-byte leading `free` box, checks unchanged stream and timeline facts,
+and exercises actual strict decode plus Python and CLI verification. A separate
+native control verifies a final `mdat` whose size is zero (extends to EOF).
+The native suite also verifies an FFmpeg export with 4096 per-frame `prft` boxes
+through the CLI and revalidates the resulting receipt. It verifies fragmented
+H.264 files without an explicit MP4 version brand and a 4096-segment DASH file
+with a `styp` and `sidx` per segment. A finalized hybrid MP4 without a version
+brand is verified and its receipt revalidated. Older FFmpeg versions exercise
+the same top-level layout with an ISO-branded nonfragmented export. A native
+VP9 WebM fixture exercises strict decode and verification with 64 KiB of
+EBML `Void` padding.
 
 It requires exactly one video and zero audio/subtitle/data/attachment streams;
 checks the explicit codec, container, pixel format, resolution, square samples,
@@ -142,6 +239,20 @@ pretend a separate output-file/sidecar pair is an atomic transaction.
 A failed CLI report has `verified:false`; when stream inspection succeeded it
 also includes the observed stream counts and raw proof. No failure is a valid
 success receipt.
+
+### Finished movie publication gap
+
+There is currently no final movie comparison after the input-frame recheck.
+A caller's leftover thread can replace or modify the staged movie after
+verification, so the published movie may differ from the verified receipt.
+Compare the published file with the receipt using `validate_receipt()`; this
+detects a mismatch after publication. The shared final check is pending #417.
+
+Even a future inode, size, timestamps and link-count comparison cannot rule out
+a write after the last comparison and before rename. A write through an open
+memory mapping may leave those attributes unchanged. A same-size write within
+one step of the file clock can also be invisible; clock resolution depends on
+the kernel and filesystem and can be as coarse as a second on older formats.
 
 ## Requirements and evidence
 

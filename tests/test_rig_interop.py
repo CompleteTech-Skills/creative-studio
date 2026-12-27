@@ -1,17 +1,20 @@
 from copy import deepcopy
+import hashlib
 import io
 import json
 import os
 from pathlib import Path
 import struct
 import subprocess
+import sys
 import tempfile
+from types import ModuleType
 import unittest
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 import numpy as np
 from PIL import Image
-from rig_test_helpers import fixture
-from rig_errors import RigError,atomic_json,sha256
+from rig_test_helpers import fixture, single_bone_fixture
+from rig_errors import RigError,atomic_bytes,atomic_json,sha256
 from rig_gltf import export_gltf,export_geometry,read_gltf,GltfBuilder
 from rig_import import load_character_model
 from rig_interop import compare_imported,validate_gltf
@@ -20,7 +23,9 @@ from rig_jobs import create_run, save_rig
 from rig_contracts import DEFAULT_LIMITS
 from rig_skinning import generate_skin_weights, evaluate_deformation
 from rig_skeleton import neutral_pose
+from test_rig_math import chain_skeleton
 from test_rig_skinning import pruning_fixture
+from symlink_fixtures import symlink_or_skip
 
 
 class RigInterchangeTests(unittest.TestCase):
@@ -52,6 +57,108 @@ class RigInterchangeTests(unittest.TestCase):
         with self.assertRaises(RigError):read_gltf(path)
         from rig_contracts import DEFAULT_LIMITS
         with self.assertRaises(RigError):load_character_model(self.rig.root/self.rig.manifest['source']['path'],limits={**DEFAULT_LIMITS,'source_bytes':8})
+    @staticmethod
+    def padded_png(size):
+        """A valid 1x1 PNG of exactly this many bytes; an ancillary chunk holds the padding."""
+        import zlib
+        chunk=lambda kind,data:struct.pack('>I',len(data))+kind+data+struct.pack('>I',zlib.crc32(kind+data))
+        head=b'\x89PNG\r\n\x1a\n'+chunk(b'IHDR',struct.pack('>IIBBBBB',1,1,8,2,0,0,0))
+        tail=chunk(b'IDAT',zlib.compress(b'\0\x10\x20\x30'))+chunk(b'IEND',b'')
+        return head+chunk(b'paDd',bytes(size-len(head)-len(tail)-12))+tail
+    def gltf_of_size(self,export,model,count,size):
+        """Give the model images that make its .gltf exactly this long, and return that export call."""
+        geometry=model.geometry if isinstance(model,RigAsset) else model
+        geometry.meshes[0].name='visage-\u00e9';geometry.textures=[dict(source=0)]
+        path=Path(self.temp.name)/'measure.gltf'
+        def images(total):
+            sizes=[total//count//4*4]*count;sizes[0]+=(total-sum(sizes))//4*4
+            geometry.images=[TextureImage(f'image{i}.png','image/png',self.padded_png(n)) for i,n in enumerate(sizes)]
+        images(1000*count);export(model,path);images(1000*count+(size-path.stat().st_size)*3//4-120)
+        export(model,path)
+        # Only plain ASCII is added, one byte of JSON for each character.
+        geometry.images[0].name='x'*(size-path.stat().st_size)+geometry.images[0].name
+        path.unlink();return lambda destination:export(model,destination)
+    def test_embedded_gltf_is_written_up_to_the_json_limit_and_refused_above_it(self):
+        from rig_errors import MAX_JSON_BYTES
+        for export,model,count in ((export_geometry,self.rig.geometry,1),(export_geometry,self.rig.geometry,14),
+                                   (export_gltf,self.rig,1),(export_gltf,self.rig,14)):
+            with self.subTest(export=export.__name__,images=count):
+                geometry=getattr(model,'geometry',model);path=Path(self.temp.name)/'limit.gltf'
+                write=self.gltf_of_size(export,model,count,MAX_JSON_BYTES);write(path)
+                self.assertEqual(path.stat().st_size,MAX_JSON_BYTES)
+                imported=load_character_model(path)
+                self.assertEqual(len(imported.geometry.images),count)
+                self.assertTrue(all(a.data==b.data for a,b in zip(imported.geometry.images,geometry.images)))
+                before=sha256(path);geometry.images[0].name+='x'
+                with self.assertRaises(RigError) as caught:write(path)
+                report=caught.exception.report
+                self.assertEqual((report['code'],report['asset'],report['expected'],report['observed']),
+                                 ('RIG_LIMIT_JSON','limit.gltf',MAX_JSON_BYTES,MAX_JSON_BYTES+1))
+                for text in (str(MAX_JSON_BYTES),str(MAX_JSON_BYTES+1),'.glb'):self.assertIn(text,report['message'])
+                self.assertIn('.glb',report['correction'])
+                self.assertEqual(sha256(path),before)
+                glb=path.with_suffix('.glb');write(glb)
+                self.assertEqual(load_character_model(glb).geometry.images[0].data,geometry.images[0].data)
+    def test_refused_embedded_gltf_leaves_no_files_and_costs_no_encoding(self):
+        import tracemalloc
+        from rig_errors import MAX_JSON_BYTES
+        builder=GltfBuilder();builder.view(bytes(MAX_JSON_BYTES));parent=Path(self.temp.name)/'exports'
+        tracemalloc.start();self.addCleanup(tracemalloc.stop)
+        with self.assertRaises(RigError) as caught:builder.write(parent/'large.gltf')
+        self.assertEqual(caught.exception.report['code'],'RIG_LIMIT_JSON')
+        self.assertLess(tracemalloc.get_traced_memory()[1],1024*1024)
+        self.assertFalse(parent.exists())
+        builder.write(parent/'large.glb');self.assertEqual(len(read_gltf(parent/'large.glb').buffers[0]),MAX_JSON_BYTES)
+    def test_gltf_refusal_advice_matches_glb_reader_size_limits(self):
+        # Exercise padding in both chunks and JSON escaping without huge fixtures.
+        for binary_length in range(49,53):
+            for name_length in range(4):
+                builder=GltfBuilder();builder.view(bytes(binary_length))
+                builder.json['asset']['generator']='é"'+('x'*name_length)
+                glb=Path(self.temp.name)/'advice.glb';builder.write(glb)
+                raw=glb.read_bytes();json_size=struct.unpack_from('<I',raw,12)[0];file_size=len(raw)
+                for json_limit,source_limit,accepted in ((json_size,file_size,True),
+                        (json_size-1,file_size,False),(json_size,file_size-1,False)):
+                    with self.subTest(binary=binary_length,name=name_length,json_limit=json_limit,source_limit=source_limit):
+                        with patch('rig_gltf.MAX_JSON_BYTES',json_limit), patch('rig_errors.MAX_JSON_BYTES',json_limit), \
+                             patch.dict(DEFAULT_LIMITS,source_bytes=source_limit):
+                            if accepted:
+                                read_gltf(glb)
+                            else:
+                                with self.assertRaises(RigError):read_gltf(glb)
+                            with self.assertRaises(RigError) as caught:builder.write(glb.with_suffix('.gltf'))
+                            report=caught.exception.report
+                            self.assertEqual(report['code'],'RIG_LIMIT_JSON')
+                            for field in ('message','correction'):
+                                if accepted:self.assertIn('.glb',report[field])
+                                else:
+                                    self.assertNotIn('.glb',report[field])
+                                    self.assertIn('split',report[field])
+                                    self.assertIn('image',report[field])
+    def test_gltf_fallback_advice_matches_native_glb_receipt(self):
+        glb = Path(self.temp.name)/'fallback.GLB'
+        for export, model in ((export_geometry, self.rig.geometry), (export_gltf, self.rig)):
+            export(model, glb)
+            raw = glb.read_bytes()
+            size = len(raw)
+            chunk = struct.unpack_from('<I', raw, 12)[0]
+            for limit, maximum, codes in (
+                (size, chunk, []),
+                (size-1, chunk, ['RIG_LIMIT_SOURCE']),
+                (size, chunk-1, ['RIG_LIMIT_JSON']),
+                (size-1, chunk-1, ['RIG_LIMIT_SOURCE', 'RIG_LIMIT_JSON']),
+            ):
+                with (self.subTest(export=export.__name__, codes=codes),
+                      patch.dict(DEFAULT_LIMITS, source_bytes=limit),
+                      patch('rig_gltf.MAX_JSON_BYTES', maximum)):
+                    with self.assertRaises(RigError) as caught:
+                        export(model, glb.with_suffix('.GLTF'))
+                    report = caught.exception.report
+                    self.assertEqual(report['code'], 'RIG_LIMIT_JSON')
+                    self.assertEqual('.glb' in report['correction'], not codes)
+                    receipt = export(model, glb)
+                    self.assertEqual([w['code'] for w in receipt.get('warnings', [])], codes)
+                    self.assertEqual(receipt['sha256'], hashlib.sha256(raw).hexdigest())
     def test_sparse_accessor_and_interleaved_stride(self):
         builder=GltfBuilder();view=builder.view(np.array([[1,2,3,99],[4,5,6,99]],dtype='<f4').tobytes());builder.json['bufferViews'][view]['byteStride']=16
         builder.json['accessors']=[dict(bufferView=view,componentType=5126,count=2,type='VEC3')]
@@ -68,8 +175,92 @@ class RigInterchangeTests(unittest.TestCase):
     def test_self_intersecting_obj_and_symlink_inputs_fail(self):
         path=Path(self.temp.name)/'cross.obj';path.write_text('v 0 0 0\nv 2 2 0\nv 0 2 0\nv 2 0 0\nf 1 2 3 4\n')
         with self.assertRaises(RigError):load_character_model(path)
-        link=Path(self.temp.name)/'alias.glb';link.symlink_to(self.rig.root/self.rig.manifest['source']['path'])
+        link=Path(self.temp.name)/'alias.glb';symlink_or_skip(self,link,self.rig.root/self.rig.manifest['source']['path'])
         with self.assertRaises(RigError):read_gltf(link)
+    def assert_refused(self,call,code,path,maximum,observed):
+        with self.assertRaises(RigError) as caught:call()
+        report=caught.exception.report
+        self.assertEqual((report['code'],report['asset'],report['expected'],report['observed']),(code,path.name,maximum,observed))
+        self.assertIn(str(maximum),report['message']);self.assertIn(str(observed),report['message'])
+    def test_glb_receipt_warns_exactly_when_default_import_refuses_its_size(self):
+        exporters=dict(geometry=lambda path:export_geometry(self.rig.geometry,path),rig=lambda path:export_gltf(self.rig,path))
+        for name,export in exporters.items():
+            path=Path(self.temp.name)/(name+'.glb');self.assertNotIn('warnings',export(path))
+            payload=path.read_bytes();size=len(payload)
+            with self.subTest(exporter=name,limit='at'),patch.dict(DEFAULT_LIMITS,source_bytes=size):
+                self.assertNotIn('warnings',export(path));load_character_model(path)
+            with self.subTest(exporter=name,limit='over'),patch.dict(DEFAULT_LIMITS,source_bytes=size-1):
+                receipt=export(path);warning,=receipt['warnings']
+                self.assertEqual((warning['code'],warning['expected'],warning['observed']),('RIG_LIMIT_SOURCE',size-1,size))
+                self.assertIn(str(size-1),warning['message']);self.assertIn(str(size),warning['message'])
+                # The file is complete, and import takes it once a caller raises the limit.
+                self.assertEqual((path.read_bytes(),receipt['sha256']),(payload,sha256(path)))
+                self.assert_refused(lambda:load_character_model(path),'RIG_LIMIT_SOURCE',path,size-1,size)
+                self.assert_refused(lambda:create_run(path,Path(self.temp.name)/(name+'-run')),'RIG_LIMIT_SOURCE',path,size-1,size)
+                load_character_model(path,limits={**DEFAULT_LIMITS,'source_bytes':size})
+                self.assertNotIn('warnings',export(path.with_suffix('.gltf')))
+    def test_glb_receipt_warns_when_import_refuses_its_json(self):
+        path=Path(self.temp.name)/'names.glb';geometry=deepcopy(self.rig.geometry)
+        geometry.materials[0]['name']='x'*200_000
+        export_geometry(geometry,path);size=struct.unpack_from('<I',path.read_bytes(),12)[0]
+        for maximum in (size,size-1):
+            with self.subTest(maximum=maximum),patch('rig_gltf.MAX_JSON_BYTES',maximum),patch('rig_errors.MAX_JSON_BYTES',maximum):
+                receipt=export_geometry(geometry,path)
+                if maximum==size:
+                    self.assertNotIn('warnings',receipt);load_character_model(path);continue
+                warning,=receipt['warnings']
+                self.assertEqual((warning['code'],warning['expected'],warning['observed']),('RIG_LIMIT_JSON',maximum,size))
+                with self.assertRaises(RigError) as caught:load_character_model(path)
+                self.assertEqual(caught.exception.report['code'],'RIG_LIMIT_JSON')
+    def test_native_export_receipt_describes_its_own_publication_after_replacement(self):
+        from rig_errors import MAX_JSON_BYTES
+        exporters = {'geometry': lambda path: export_geometry(self.rig.geometry, path),
+                     'rig': lambda path: export_gltf(self.rig, path)}
+        for extension in ('.GLB', '.gltf'):
+            replacement = Path(self.temp.name)/('replacement'+extension)
+            export_geometry(self.rig.geometry, replacement)
+            smaller = replacement.read_bytes()
+            json_limit = struct.unpack_from('<I', smaller, 12)[0] if extension == '.GLB' else MAX_JSON_BYTES
+
+            def publish_then_replace(path, payload):
+                atomic_bytes(path, payload)
+                atomic_bytes(path, smaller)
+
+            for name, export in exporters.items():
+                with self.subTest(exporter=name, extension=extension):
+                    path = Path(self.temp.name)/(name+extension)
+                    with (patch.dict(self.rig.geometry.materials[0], name='x'*8193),
+                          patch.dict(DEFAULT_LIMITS, source_bytes=len(smaller)),
+                          patch('rig_gltf.MAX_JSON_BYTES', json_limit),
+                          patch('rig_gltf.atomic_bytes', side_effect=publish_then_replace) as publish):
+                        receipt = export(path)
+                    publish.assert_called_once()
+                    published = publish.call_args.args[1]
+                    self.assertEqual(path.read_bytes(), smaller)
+                    self.assertNotEqual(published, smaller)
+                    self.assertEqual(receipt['sha256'], hashlib.sha256(published).hexdigest())
+                    if extension == '.GLB':
+                        json_size = struct.unpack_from('<I', published, 12)[0]
+                        self.assertEqual(
+                            [(warning['code'], warning['expected'], warning['observed'])
+                             for warning in receipt['warnings']],
+                            [('RIG_LIMIT_SOURCE', len(smaller), len(published)),
+                             ('RIG_LIMIT_JSON', json_limit, json_size)],
+                        )
+                    else:
+                        self.assertNotIn('warnings', receipt)
+    def test_export_command_prints_the_size_warning(self):
+        import rig
+        path=Path(self.temp.name)/'command.glb'
+        with patch('rig_gltf.DEFAULT_LIMITS',{**DEFAULT_LIMITS,'source_bytes':1000}),patch('sys.stdout',new_callable=io.StringIO) as output:
+            self.assertEqual(rig.main(['export','--run-dir',str(self.rig.root),'--destination',str(path)]),0)
+        warning,=json.loads(output.getvalue())['warnings']
+        self.assertEqual((warning['code'],warning['expected'],warning['observed']),('RIG_LIMIT_SOURCE',1000,path.stat().st_size))
+    def test_oversized_dependency_error_names_the_file_and_sizes(self):
+        path=Path(self.temp.name)/'model.gltf';target=path.with_name('data.bin');target.write_bytes(bytes(5000))
+        atomic_json(path,{'asset':{'version':'2.0'},'buffers':[{'uri':'data.bin','byteLength':5000}]})
+        document=read_gltf(path)
+        self.assert_refused(lambda:document.uri('data.bin',4999),'RIG_LIMIT_SOURCE',target,4999,5000)
     @unittest.skipUnless(os.environ.get('HATCH_RIG_INTEROP_TEST')=='1','Enable HATCH_RIG_INTEROP_TEST=1 for independent optional validators.')
     def test_khronos_and_independent_pygltflib_read_actual_skin(self):
         from pygltflib import GLTF2
@@ -78,6 +269,31 @@ class RigInterchangeTests(unittest.TestCase):
         self.assertIs(report['issues']['truncated'], False)
         self.assertEqual(report['asset_sha256'], sha256(path))
         gltf=GLTF2().load(str(path));self.assertGreater(len(gltf.skins[0].joints),0);self.assertGreater(len(gltf.animations[0].channels),0)
+
+    @unittest.skipUnless(os.environ.get('HATCH_RIG_INTEROP_TEST')=='1','Enable HATCH_RIG_INTEROP_TEST=1 for the Node.js viewer test.')
+    def test_rig_viewer_frees_every_comparison_model(self):
+        """Needs Node.js, which this gate installs. A missing one is a failure, not a skip."""
+        from rig_viewer import create_review_ui
+        image = io.BytesIO();Image.new('RGB', (2, 2), (200, 90, 40)).save(image, format='PNG')
+        geometry = self.rig.geometry
+        geometry.images = [TextureImage('fixture.png', 'image/png', image.getvalue())];geometry.textures = [dict(source=0)]
+        geometry.meshes[0].attributes['TEXCOORD_0'] = np.array([[0, 0], [1, 0], [0, 1], [1, 1]], float)
+        geometry.materials[0].update(pbrMetallicRoughness={'baseColorTexture': {'index': 0}}, normalTexture={'index': 0})
+        # Keep the last pose distinct from the first to exercise the non-looping endpoint.
+        self.rig.clips['bend']['loop'] = False
+        for track in self.rig.clips['bend']['tracks']:
+            track['values'][-1] = track['values'][1][:]
+        model, bundle = Path(self.temp.name)/'comparison.glb', Path(self.temp.name)/'viewer'
+        export_gltf(self.rig, model);create_review_ui(self.rig, bundle)
+        # The page finds three.js through its import map. Node.js looks for a package.
+        package = bundle/'node_modules/three';package.mkdir(parents=True)
+        (package/'package.json').write_text('{"name": "three", "type": "module", "main": "index.js"}')
+        (package/'index.js').write_text("export * from '../../vendor/build/three.module.min.js';\n")
+        (bundle/'package.json').write_text('{"type": "module"}')
+        script = Path(__file__).with_name('rig_viewer_comparison.mjs')
+        run = subprocess.run(['node', str(script), str(bundle), str(model)], capture_output=True, text=True, encoding='utf-8', timeout=120)
+        self.assertEqual(run.returncode, 0, run.stderr[-4000:])
+        self.assertEqual(json.loads(run.stdout)['tests'], 10)
 
 
     def eight_influence_rig(self):
@@ -226,8 +442,183 @@ class KhronosReportTests(unittest.TestCase):
                 self.assertEqual(caught.exception.report['code'], 'RIG_VALIDATOR_REPORT')
 
 
+class BrowserBoneSelectionTests(unittest.TestCase):
+    """Run verify_browser without Chromium; the scripted page is not rendering evidence."""
+
+    _TRUTHFUL = object()
+
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name)
+        self._viewer_count = 0
+
+    def verify_with_scripted_page(self, rig, *, viewer_options=None, apply_reduced=True,
+                                  reduced_reply=_TRUTHFUL):
+        from rig_animation import evaluate_animation
+        from rig_browser import verify_browser
+        from rig_viewer import create_review_ui
+        viewer = self.root/f'viewer-{self._viewer_count}'
+        self._viewer_count += 1
+        create_review_ui(rig, viewer, **(viewer_options or {}))
+        review = json.loads((viewer/'review.json').read_text(encoding='utf-8'))
+        reduced_target = review.get('reduced_motion_clip')
+        initial_clip = reduced_target or next(iter(rig.clips))
+        state = {'time': 0., 'clip': initial_clip, 'displayed_clip': initial_clip, 'displayed_time': 0.}
+        page = MagicMock()
+
+        def select_option(selector, value):
+            if selector == '#clip':
+                state['clip'] = value
+                state['displayed_clip'] = value
+                state['time'] = 0.
+                state['displayed_time'] = 0.
+
+        def click(selector):
+            if selector in ('#play', '#step'):
+                state['time'] += .1
+                state['displayed_time'] = state['time']
+
+        def check(selector):
+            if selector == '#reduced':
+                state['clip'] = reduced_target or ''
+                if apply_reduced:
+                    state['displayed_clip'] = state['clip']
+                    state['time'] = 0.
+                    state['displayed_time'] = 0.
+
+        def evaluate(script, argument=None):
+            if 'hatchReview.sample' in script:
+                name, seconds, indices = argument
+                pose = evaluate_animation(rig, rig.clips[name], seconds)['pose']
+                native = evaluate_deformation(rig, pose)
+                return {'meshes': {mesh: native[mesh]['positions'][rows].tolist()
+                                   for mesh, rows in indices.items()}}
+            if 'hatchReview.evaluate' in script:
+                if isinstance(argument, (int, float)):
+                    state['time'] = float(argument)
+                    state['displayed_time'] = float(argument)
+                return None
+            if 'hatchReview.scene.traverse' in script and 'getVertexPosition' in script:
+                if reduced_reply is not self._TRUTHFUL:
+                    return reduced_reply
+                displayed = state['displayed_clip']
+                pose = (evaluate_animation(rig, rig.clips[displayed], state['displayed_time'])['pose']
+                        if displayed in rig.clips else neutral_pose(rig.skeleton))
+                native = evaluate_deformation(rig, pose)
+                return {mesh: native[mesh]['positions'][rows].tolist()
+                        for mesh, rows in argument.items() if mesh in native}
+            return state['time'] if script == 'window.hatchReview.time' else None
+
+        page.select_option.side_effect = select_option
+        page.click.side_effect = click
+        page.check.side_effect = check
+        page.input_value.side_effect = lambda selector: state['clip'] if selector == '#clip' else ''
+        page.evaluate.side_effect = evaluate
+        api = ModuleType('playwright.sync_api')
+        api.sync_playwright = MagicMock()
+        browser = api.sync_playwright.return_value.__enter__.return_value.chromium.launch.return_value
+        browser.new_page.return_value = page
+        browser.version = 'scripted'
+        with patch.dict(sys.modules, {'playwright': ModuleType('playwright'), 'playwright.sync_api': api}):
+            report = verify_browser(rig, viewer)
+        selected = [call.args[1] for call in page.select_option.call_args_list if call.args[0] == '#bone']
+        return report, selected
+
+    def test_single_bone_morph_rig_completes_with_its_only_bone_selected(self):
+        rig = single_bone_fixture(self.root)
+        self.assertEqual([bone['id'] for bone in rig.skeleton['bones']], ['b0'])
+        self.assertEqual({track['path'] for track in rig.clips['billow']['tracks']}, {'weights'})
+        report, selected = self.verify_with_scripted_page(rig)
+        self.assertTrue(report['ok'])
+        self.assertEqual(report['reduced_motion_mode'], 'rest')
+        self.assertLessEqual(report['reduced_motion_max_vertex_error_m'], .01)
+        self.assertGreater(report['compared_vertices'], 0)
+        self.assertEqual(selected, ['b0'])
+
+    def test_missing_or_malformed_reduced_motion_samples_fail_closed(self):
+        rig = single_bone_fixture(self.root)
+        malformed = [
+            None,
+            [],
+            'unexpected',
+            {},
+            {'strip': None},
+            {'strip': 'bad'},
+            {'strip': [[0., 0.]] * 4},
+            {'strip': [[0., 0., 0.], [0., 0.]]},
+            {'strip': [['x', 0., 0.]] * 4},
+            {'strip': [[True, False, 0.]] * 4},
+            {'strip': [[float('nan'), 0., 0.]] * 4},
+        ]
+        for reply in malformed:
+            with self.subTest(reply=reply):
+                with self.assertRaises(RigError) as caught:
+                    self.verify_with_scripted_page(rig, reduced_reply=reply)
+                self.assertEqual(caught.exception.report['code'], 'RIG_BROWSER_REDUCED')
+
+    def test_reduced_motion_checks_actual_displayed_pose_for_rest_and_clip_modes(self):
+        rig = single_bone_fixture(self.root)
+        for mode, options in (('rest', None), ('clip', {'reduced_motion_clip': 'billow'})):
+            with self.subTest(mode=mode):
+                report, _ = self.verify_with_scripted_page(rig, viewer_options=options)
+                self.assertEqual(report['reduced_motion_mode'], mode)
+                self.assertLessEqual(report['reduced_motion_max_vertex_error_m'], .01)
+                with self.assertRaises(RigError) as caught:
+                    self.verify_with_scripted_page(rig, viewer_options=options, apply_reduced=False)
+                self.assertEqual(caught.exception.report['code'], 'RIG_BROWSER_REDUCED')
+
+    def test_longer_skeletons_keep_selecting_the_second_bone_and_empty_ones_fail(self):
+        from rig_browser import inspected_bone
+        for count in (2, 3):
+            with self.subTest(bones=count):
+                self.assertEqual(inspected_bone(chain_skeleton(count)), 'b1')
+        with self.assertRaises(RigError) as caught:
+            inspected_bone({'bones': []})
+        self.assertEqual(caught.exception.report['code'], 'RIG_BROWSER_BONES')
+
+
 class RigExternalIntegrationTests(unittest.TestCase):
     def setUp(self):self.temp=tempfile.TemporaryDirectory();self.addCleanup(self.temp.cleanup);self.rig=fixture(self.temp.name)
+    @unittest.skipUnless(os.environ.get('HATCH_RIG_BLENDER_TEST')=='1','Enable HATCH_RIG_BLENDER_TEST=1 for pinned Blender integration.')
+    def test_blender_inspection_uses_mesh_id_and_object_name_fallback(self):
+        from rig_blender import find_blender
+        worker = Path(__file__).resolve().parents[1] / 'scripts' / 'rig_blender_worker.py'
+        script = Path(self.temp.name) / 'inspect_mesh.py'
+        script.write_text('''import bpy, importlib.util, sys
+spec = importlib.util.spec_from_file_location("worker", sys.argv[-1])
+worker = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(worker)
+bpy.ops.object.select_all(action="SELECT")
+bpy.ops.object.delete(use_global=False)
+for name, mesh_id, x in [("renamed", "stable", 2), ("fallback", None, 4)]:
+    mesh = bpy.data.meshes.new(name + "Data")
+    mesh.from_pydata([(1, 2, 3)], [], [])
+    if mesh_id is not None: mesh["hatchMeshId"] = mesh_id
+    obj = bpy.data.objects.new(name, mesh)
+    bpy.context.scene.collection.objects.link(obj)
+    obj.location.x = x
+report = worker.inspect_scene({"samples": [{"clip": "none", "time": 0, "vertices": {"stable": [0], "fallback": [0]}}]})
+assert report["samples"][0]["meshes"] == {"stable": [[3., 3., -2.]], "fallback": [[5., 3., -2.]]}, report
+''', encoding='utf-8')
+        result = subprocess.run([find_blender(), '--background', '--factory-startup', '--python-exit-code', '1',
+                                 '--python', str(script), '--', str(worker)], capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+    @unittest.skipUnless(os.environ.get('HATCH_RIG_BLENDER_TEST')=='1','Enable HATCH_RIG_BLENDER_TEST=1 for pinned Blender integration.')
+    def test_blender_verified_morph_only_zero_hold(self):
+        from rig_animation import clip_from_poses
+        from rig_blender import export_blender
+        mesh = self.rig.geometry.meshes[0]
+        mesh.morph_defaults = {'blink': .5}
+        mesh.morphs['blink']['POSITION'] *= .01
+        pose = neutral_pose(self.rig.skeleton)
+        pose['morphs'] = {mesh.id: {'blink': 0.}}
+        clip = clip_from_poses(self.rig, 'held', [0., 1.], [pose, pose])
+        self.rig.clips = {'held': clip}
+        report = export_blender(self.rig, Path(self.temp.name)/'morph.blend')
+        self.assertTrue(report['ok'])
+        self.assertTrue(report['reopened'])
+        self.assertEqual(report['compared_vertices'], 3 * len(mesh.positions))
     @unittest.skipUnless(os.environ.get('HATCH_RIG_BLENDER_TEST')=='1','Enable HATCH_RIG_BLENDER_TEST=1 for pinned Blender integration.')
     def test_blender_reopen_has_actual_armature_and_deformation(self):
         from rig_blender import export_blender
@@ -256,3 +647,56 @@ class RigExternalIntegrationTests(unittest.TestCase):
         from rig_browser import verify_browser
         path=Path(self.temp.name)/'viewer';create_review_ui(self.rig,path);report=verify_browser(self.rig,path)
         self.assertTrue(report['ok']);self.assertTrue(report['ui_playback']);self.assertTrue(report['ui_weights'])
+
+    @unittest.skipUnless(os.environ.get('HATCH_RIG_BROWSER_TEST')=='1','Enable HATCH_RIG_BROWSER_TEST=1 for independent Three.js browser integration.')
+    def test_browser_retarget_without_neutral_uses_evaluated_rest_pose(self):
+        from rig_viewer import create_review_ui
+        from rig_browser import verify_browser
+        from rig_retarget import retarget_animation
+        from rig_jobs import save_rig
+        target=fixture(self.temp.name,name='retarget-browser',animated=False)
+        result=retarget_animation(self.rig,target,'bend')
+        target.clips[result['clip']['id']]=result['clip']
+        save_rig(target,operation='retarget-browser-test')
+        self.assertNotIn('neutral',target.clips)
+        path=Path(self.temp.name)/'retarget-viewer';create_review_ui(target,path)
+        report=verify_browser(target,path)
+        self.assertTrue(report['ok']);self.assertTrue(report['ui_reduced_motion'])
+        self.assertEqual(report['reduced_motion_mode'],'rest')
+        self.assertLessEqual(report['reduced_motion_max_vertex_error_m'],.01)
+        self.assertEqual({item['clip'] for item in report['clips']},set(target.clips))
+        # A selector update alone is insufficient: leave the displayed animated
+        # pose unchanged and confirm the independent rest comparison catches it.
+        script=path/'viewer.js';original=script.read_text()
+        broken=original.replace("$('clip').value=target||'';selectClip(target);", "$('clip').value=target||'';")
+        self.assertNotEqual(broken,original);script.write_text(broken)
+        with self.assertRaises(RigError) as caught:
+            verify_browser(target,path)
+        self.assertEqual(caught.exception.report['code'],'RIG_BROWSER_REDUCED')
+
+    @unittest.skipUnless(os.environ.get('HATCH_RIG_BROWSER_TEST')=='1','Enable HATCH_RIG_BROWSER_TEST=1 for independent Three.js browser integration.')
+    def test_browser_reduced_motion_uses_configured_clip_geometry(self):
+        from rig_viewer import create_review_ui
+        from rig_browser import verify_browser
+        from rig_animation import clip_from_poses, evaluate_animation
+        for index, options in enumerate(({'clip_aliases': {'neutral': 'bend'}}, {'reduced_motion_clip': 'bend'})):
+            with self.subTest(options=options):
+                rig=fixture(self.temp.name,name='configured-rig-'+str(index))
+                bent=evaluate_animation(rig,rig.clips['bend'],.5)['pose']
+                rig.clips['bend']=clip_from_poses(rig,'bend',[0.,1.],[bent,bent])
+                if index==0:
+                    rest=neutral_pose(rig.skeleton)
+                    rig.clips['other']=clip_from_poses(rig,'other',[0.,1.],[rest,rest])
+                    del rig.clips['neutral']
+                save_rig(rig,operation='configured-reduced-test')
+                path=Path(self.temp.name)/('configured-'+str(index))
+                create_review_ui(rig,path,**options)
+                report=verify_browser(rig,path)
+                self.assertEqual(report['reduced_motion_mode'],'clip')
+                self.assertLessEqual(report['reduced_motion_max_vertex_error_m'],.01)
+                script=path/'viewer.js';original=script.read_text()
+                broken=original.replace("$('clip').value=target||'';selectClip(target);", "$('clip').value=target||'';")
+                self.assertNotEqual(broken,original);script.write_text(broken)
+                with self.assertRaises(RigError) as caught:
+                    verify_browser(rig,path)
+                self.assertEqual(caught.exception.report['code'],'RIG_BROWSER_REDUCED')

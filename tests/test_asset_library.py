@@ -2,6 +2,7 @@
 from contextlib import closing
 from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
+import errno
 import hashlib
 import json
 import os
@@ -77,6 +78,32 @@ class AssetLibraryTests(unittest.TestCase):
         self.assertEqual(reopened.read_file(reference, self.files[1]['path']), self.license.read_bytes())
         self.assertEqual(hashlib.sha256(reopened.read_file(reference, self.files[0]['path'])).hexdigest(),
                          self.files[0]['sha256'])
+
+    def test_tab_indented_geometry_retains_its_legacy_sealed_format(self):
+        payload = b'\tv 0 0 0\n\tv 1 0 0\n\tv 0 1 0\n\tf 1 2 3\n'
+        self.mesh.write_bytes(payload)
+        # This is the original exact header classification for the same bytes.
+        legacy_file = dict(self.files[0], bytes=len(payload), sha256=hashlib.sha256(payload).hexdigest(),
+                           format='binary', mime_type='application/octet-stream')
+        prior = deepcopy(self.manifest)
+        prior['files'][0] = legacy_file
+        prior['provenance']['sources'][0] = legacy_file
+        sealed = seal(prior)
+        reference = self.register(sealed)
+        self.assertEqual(file_record(self.mesh, legacy_file['path'], 'geometry'), legacy_file)
+        self.assertEqual(self.library.resolve(reference), sealed)
+        self.assertEqual(self.library.read_file(reference, legacy_file['path']), payload)
+
+    def test_legacy_obj_header_is_still_a_header_only_registration(self):
+        payload = b'v \nf \n'
+        self.mesh.write_bytes(payload)
+        record = dict(self.files[0], bytes=len(payload), sha256=hashlib.sha256(payload).hexdigest(),
+                      format='obj', mime_type='model/obj')
+        manifest = deepcopy(self.manifest)
+        manifest['files'][0] = record
+        manifest['provenance']['sources'][0] = record
+        reference = self.register(seal(manifest))
+        self.assertEqual(self.library.read_file(reference, record['path']), payload)
 
     def test_immutable_versions_and_false_latest_are_rejected(self):
         reference = self.register()
@@ -310,7 +337,7 @@ class AssetLibraryTests(unittest.TestCase):
             with self.assertRaises(RigError) as rejection:
                 read_source_bytes(junction / source.name, len(payload))
             self.assertEqual(rejection.exception.report['code'], 'LIBRARY_SYMLINK')
-            self.assertEqual(rejection.exception.report['asset'], str(junction))
+            self.assertEqual(rejection.exception.report['asset'], source.name)
             self.assertEqual(read_source_bytes(source, len(payload)), payload)
 
     def test_public_source_reader_rejects_invalid_bounds_and_nonregular_files(self):
@@ -329,6 +356,31 @@ class AssetLibraryTests(unittest.TestCase):
             os.mkfifo(fifo)
             with self.assertRaises(RigError):
                 read_source_bytes(fifo)
+
+    def test_source_reader_closes_every_descriptor_it_opens(self):
+        payload = self.mesh.read_bytes()
+        refused = OSError(errno.ENOMEM, os.strerror(errno.ENOMEM))
+        opened = []
+        native_open = os.open
+
+        def recorded_open(*args, **kwargs):
+            opened.append(native_open(*args, **kwargs))
+            return opened[-1]
+
+        with patch('os.open', recorded_open):
+            self.assertEqual(read_source_bytes(self.mesh), payload)
+            # POSIX opens a folder and os.fdopen refuses it; Windows can't open it.
+            with self.assertRaises(RigError) as folder:
+                read_source_bytes(self.root)
+            with patch('os.fdopen', side_effect=refused) as stream, self.assertRaises(RigError) as failed:
+                read_source_bytes(self.mesh)
+        stream.assert_called_once()
+        for rejection in (folder, failed):
+            self.assertEqual(rejection.exception.report['code'], 'LIBRARY_SOURCE')
+        self.assertTrue(opened)
+        for descriptor in set(opened):
+            with self.subTest(descriptor=descriptor), self.assertRaises(OSError):
+                os.fstat(descriptor)
 
     def test_replaced_private_root_is_rejected_before_storage_access(self):
         original = self.library.database.read_bytes()

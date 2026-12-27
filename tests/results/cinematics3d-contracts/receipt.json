@@ -36,7 +36,7 @@
     "Pillow": "13.0.0",
     "jsonschema": "4.25.1",
     "numpy": "2.3.5",
-    "python_executable": "/home/complete/.cache/creative-studio-pillow13-venv/bin/python"
+    "python_executable": "<cache-dir>/creative-studio-pillow13-venv/bin/python"
   },
   "checks": [
     {

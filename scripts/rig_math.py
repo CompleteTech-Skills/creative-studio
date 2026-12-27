@@ -182,5 +182,7 @@ def swing_twist(q: Sequence[float], axis=(0., 1., 0.)) -> tuple[np.ndarray, np.n
 
 def signed_twist(q: Sequence[float], axis: Sequence[float]) -> float:
     q = quaternion(q)
+    if q[3] < 0:
+        q = -q
     result = 2 * math.atan2(float(np.dot(q[:3], unit(axis))), q[3])
-    return (result + math.pi) % (2 * math.pi) - math.pi
+    return -math.pi if result >= math.pi else result
