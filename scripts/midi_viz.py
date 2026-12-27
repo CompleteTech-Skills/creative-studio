@@ -6,6 +6,7 @@ A one-tick note remains visible even when the time scale is narrower than a pixe
 The fixed track palette repeats after eight tracks; velocity blends toward white
 while retaining at least a quarter of the track color.
 """
+from collections import Counter
 from html import escape
 from heapq import heappop, heappush
 from io import BytesIO
@@ -18,11 +19,31 @@ PALETTE = ('#2855a6', '#c54040', '#26805e', '#a35c13',
 MAX_BARS = 10000
 MAX_DRAW_AREA = 32000000
 LEFT, RIGHT, TOP, ROW = 48, 16, 24, 14
+LABEL_X = LEFT + 18
 
 
 def _text(value):
     # XML 1.0 excludes these two noncharacters even though the contract permits them.
     return ''.join('\ufffd' if ord(c) in (0xfffe, 0xffff) else c for c in value)
+
+
+def _legend(tracks, width, top):
+    # Reserve one em per character and a margin without requiring Pillow for SVG.
+    capacity = (width - LABEL_X - 8) // 11
+    names = [' '.join(_text(track['name'] or '').split()) for track in tracks]
+    counts = Counter(names)
+    ids = {track['id'] for track in tracks}
+    for number, (track, name) in enumerate(zip(tracks, names), 1):
+        key = track['id']
+        # Pillow's default font can show different Unicode names as identical boxes.
+        label = name if name.isascii() else f'{key} {name}'
+        if not name or counts[name] > 1 or name in ids or name.startswith('#') or len(label) > capacity:
+            label = key
+        if len(label) > capacity:
+            # A one-based track number stays unique even for identical ID suffixes.
+            prefix = f'#{number} ...'
+            label = prefix + key[-(capacity - len(prefix)):]
+        yield top + (number - 1) * 18, PALETTE[(number - 1) % len(PALETTE)], label
 
 
 def _shade(color, velocity):
@@ -108,8 +129,8 @@ def _layout(sequence, width):
         if area > MAX_DRAW_AREA:
             raise ValueError('drawing work exceeds the limit')
     return dict(width=width, height=height, low=low, high=high, grid_height=grid_height,
-                legend_top=legend_top, offsets=offsets, bars=[(tick, x(tick)) for tick in bars], notes=notes,
-                tracks=tracks, onsets=onsets)
+                offsets=offsets, bars=[(tick, x(tick)) for tick in bars], notes=notes,
+                legend=list(_legend(tracks, width, legend_top)), onsets=onsets)
 
 
 def render_svg(sequence, width=1000):
@@ -132,12 +153,10 @@ def render_svg(sequence, width=1000):
                    f'x="{x}" y="{y}" width="{w}" height="{h}" fill="{color}"/>')
     for x, y, h in layout['onsets']:
         out.append(f'<rect class="onset" x="{x}" y="{y}" width="1" height="{h}" fill="#000000"/>')
-    for index, track in enumerate(layout['tracks']):
-        y = layout['legend_top'] + index * 18
-        label = escape(_text(track['name'] or track['id']))
+    for y, color, label in layout['legend']:
         out.append(f'<rect class="legend" x="{LEFT}" y="{y}" width="12" height="12" '
-                   f'fill="{PALETTE[index % len(PALETTE)]}"/>')
-        out.append(f'<text x="{LEFT + 18}" y="{y + 11}" font-size="11">{label}</text>')
+                   f'fill="{color}"/>')
+        out.append(f'<text x="{LABEL_X}" y="{y + 11}" font-family="monospace" font-size="11">{escape(label)}</text>')
     out.append('</svg>')
     return '\n'.join(out)
 
@@ -159,10 +178,9 @@ def render_png(sequence, width=1000):
         draw.rectangle((x, y, x + w - 1, y + h - 1), fill=color)
     for x, y, h in layout['onsets']:
         draw.line((x, y, x, y + h - 1), fill='black')
-    for index, track in enumerate(layout['tracks']):
-        y = layout['legend_top'] + index * 18
-        draw.rectangle((LEFT, y, LEFT + 11, y + 11), fill=PALETTE[index % len(PALETTE)])
-        draw.text((LEFT + 18, y), _text(track['name'] or track['id']), fill='black')
+    for y, color, label in layout['legend']:
+        draw.rectangle((LEFT, y, LEFT + 11, y + 11), fill=color)
+        draw.text((LABEL_X, y), label, fill='black')
     output = BytesIO()
     image.save(output, format='PNG')
     return output.getvalue()

@@ -5,7 +5,7 @@ import unittest
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
-from PIL import Image
+from PIL import Image, ImageDraw
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
 import midi_viz
@@ -13,6 +13,39 @@ from test_midi_contracts import meter, note, sequence, track
 
 
 class PianoRollTest(unittest.TestCase):
+    def test_narrow_legend_labels_match_in_svg_and_png(self):
+        prefix = 'w' * 63
+        cases = [
+            ('left', 'W' * 60 + 'L', 'left'),
+            ('right', 'W' * 60 + 'R', 'right'),
+            ('blank', '   ', 'blank'),
+            ('first', 'Same', 'first'),
+            ('second', ' Same ', 'second'),
+            ('third', 'blank', 'third'),
+            ('solo', 'Flute', 'Flute'),
+            (prefix + 'a', None, '#8 ...wwwwwwwwwa'),
+            (prefix + 'b', None, '#9 ...wwwwwwwwwb'),
+            ('x' + prefix, None, '#10 ...wwwwwwwww'),
+            ('y' + prefix, None, '#11 ...wwwwwwwww'),
+            ('extra', '#10 ...wwwwwwwww', 'extra'),
+            ('keys', '鍵盤', 'keys 鍵盤'),
+        ]
+        tracks = [dict(track(key, note(pitch=60 + i)), name=name)
+                  for i, (key, name, _) in enumerate(cases)]
+        score = sequence(*tracks, length_ticks=480)
+        root = ET.fromstring(midi_viz.render_svg(score, width=256))
+        labels = root.findall('.//{*}text')[-len(cases):]
+        image = Image.open(io.BytesIO(midi_viz.render_png(score, width=256)))
+        for (_, _, expected), label in zip(cases, labels):
+            with self.subTest(expected=expected):
+                self.assertEqual(label.text, expected)
+                x, y = int(label.get('x')), int(label.get('y')) - 11
+                reference = Image.new('RGB', (256 - x, 18), 'white')
+                draw = ImageDraw.Draw(reference)
+                self.assertLess(draw.textbbox((0, 0), expected)[2], reference.width)
+                draw.text((0, 0), expected, fill='black')
+                self.assertEqual(image.crop((x, y, 256, y + 18)).tobytes(), reference.tobytes())
+
     def test_minimum_velocity_retains_each_track_color(self):
         tracks = [track(f'track{i}', note(0, 1, 60 + i, velocity=1))
                   for i in range(8)]
