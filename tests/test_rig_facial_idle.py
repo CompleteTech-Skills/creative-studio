@@ -210,6 +210,34 @@ class FacialIdleTests(unittest.TestCase):
                 self.assertEqual(pose['bones']['eye.left']['rotation'], rest)
                 self.assertEqual(refresh_gaze_eyelids(rig, pose)['morphs']['lid.left']['lift'], .25)
 
+    def test_partial_lock_preserves_tiny_pitch_at_rotated_moving_keys(self):
+        pitch_rest = [.047981570123249925, 0., 0., .9988482211670138]
+        mixed_rest = [.5, .011, .5, .7070212160890224]
+        for rest in (pitch_rest, mixed_rest):
+            rig = fixture()
+            eye = next(b for b in rig.skeleton['bones'] if b['id'] == 'eye.left')
+            eye['rest']['rotation'] = rest
+            rig.manifest['facial']['eyelids'][0]['down_radians'] = 2e-16
+            rig.manifest['controllers']['constraints'] = [dict(
+                schema_version=1, id='pitch-only', bone='eye.left', type='locked', axes=[1, 2])]
+            clip = facial_idle_clip(rig, duration=1.2, seed=0, blink_rate_hz=0,
+                                    saccade_amplitude_deg=3.6e-13)
+            tracks = {t['target']: t for t in clip['tracks']}
+            rotations, lid = tracks['eye.left'], tracks['lid.left']
+            self.assertEqual(rotations['times'], lid['times'])
+            for i in (2, 3):
+                time = lid['times'][i]
+                with self.subTest(rest=rest, time=time):
+                    rotation = rotations['values'][i]
+                    self.assertNotEqual(rotation, rotations['values'][0])
+                    pose = evaluate_animation(rig, clip, time)['pose']
+                    refreshed = refresh_gaze_eyelids(rig, pose)
+                    self.assertAlmostEqual(lid['values'][i][0], refreshed['morphs']['lid.left']['lift'])
+                    if rest == pitch_rest:
+                        self.assertGreater(rotation[0], rest[0])
+                        self.assertEqual(rotation[1:3], [0., 0.])
+                        self.assertEqual(pose['bones']['eye.left']['rotation'], rotation)
+
     def test_moving_eye_playback_matches_baked_lid(self):
         for amplitude, seed, locked in ((3., 0, False), (1e-8, 0, False), (3e-7, 6, True), (1e-8, 6, True)):
             with self.subTest(amplitude=amplitude, locked=locked):

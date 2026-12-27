@@ -72,7 +72,15 @@ def _rotation_delta(rest, rotation) -> np.ndarray:
     if (np.array_equal(rotation, rest) or np.array_equal(rotation, -rest)
             or np.array_equal(rotation, normalized) or np.array_equal(rotation, -normalized)):
         return np.array(IDENTITY_Q)
-    return quaternion(qmul(normalized * [-1., -1., -1., 1.], rotation))
+    rotation = quaternion(rotation)
+    scalar = np.dot(normalized, rotation)
+    if scalar < 0:
+        rotation, scalar = -rotation, -scalar
+    # Inverse rest times rest has zero vector part. Subtract first so
+    # nearly equal products cannot cancel a small local rotation.
+    delta = qmul(normalized * [-1., -1., -1., 1.], rotation - normalized)
+    delta[3] = scalar
+    return quaternion(delta)
 
 
 def _at_swing_limit(rotation: np.ndarray, maximum: float) -> np.ndarray:
@@ -110,7 +118,6 @@ def apply_constraints(skeleton: dict, pose: dict, constraints: list[dict], *, or
             if qangle(delta) > maximum:
                 values['rotation'] = quaternion(qmul(rest_q, _at_swing_limit(delta, maximum))).tolist()
         elif kind == 'locked':
-            if delta[3] < 0:delta = -delta
             # Project in half-angle space. A fixed cutoff on the quaternion
             # vector can erase a retained rotation when playback locks it again.
             v = delta[:3].copy()

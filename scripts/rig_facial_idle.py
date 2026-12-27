@@ -16,8 +16,8 @@ import random
 
 import numpy as np
 
-from rig_animation import validate_animation
-from rig_constraints import apply_constraints
+from rig_animation import evaluate_track, validate_animation
+from rig_constraints import apply_constraints, constraint_order
 from rig_contracts import DEFAULT_LIMITS
 from rig_errors import require
 from rig_facial import apply_expressions, refresh_gaze_eyelids
@@ -127,6 +127,7 @@ def facial_idle_clip(rig, *, duration, fps=24, seed=0, blink_rate_hz=.25,
                 c['type'] not in ('aim', 'copy-rotation') for c in rotation_constraints),
                 'RIG_FACIAL_IDLE_CONSTRAINT',
                 'Eye rotation constraints must be idempotent during playback.')
+        constraints = constraint_order(rig.skeleton, constraints)
     gaze_channels = {(b['mesh'], b['morph']) for b in facial.get('eyelids', [])} if len(darts) > 1 else set()
     key_times = sorted(times)
     remaining = limits['keyframes']
@@ -166,8 +167,7 @@ def facial_idle_clip(rig, *, duration, fps=24, seed=0, blink_rate_hz=.25,
             delta = qmul(axis_angle([1, 0, 0], pitch), axis_angle([0, 1, 0], yaw))
             for eye in eyes:
                 pose = rotate_bone(rig.skeleton, pose, eye, delta)
-            pose, _ = apply_constraints(rig.skeleton, pose, constraints)
-            pose = refresh_gaze_eyelids(rig, pose)
+            pose, _ = apply_constraints(rig.skeleton, pose, constraints, ordered=True)
         poses.append(pose)
     # Timestamp is fixed because this is generated content, not a receipt.
     provenance = dict(schema_version=1, tool_version='1.0.0', operation='Procedural facial idle',
@@ -192,6 +192,18 @@ def facial_idle_clip(rig, *, duration, fps=24, seed=0, blink_rate_hz=.25,
                 reserve(len(key_times))
                 tracks.append(dict(schema_version=1, target=bone['id'], path='rotation',
                                    interpolation='LINEAR', times=key_times, values=values.tolist()))
+    if gaze_channels:
+        # Playback samples the emitted tracks and reapplies eye limits. Even
+        # a rounding change in that second projection can move a sensitive lid.
+        # Convert arrays once so evaluate_track needn't copy them at every key.
+        times = np.asarray(key_times)
+        rotations = [dict(t, times=times, values=np.asarray(t['values'])) for t in tracks]
+        for i, time in enumerate(key_times):
+            pose = neutral_pose(rig.skeleton)
+            for track in rotations:
+                pose['bones'][track['target']] = dict(rotation=evaluate_track(track, time).tolist())
+            pose, _ = apply_constraints(rig.skeleton, pose, constraints, ordered=True)
+            poses[i] = refresh_gaze_eyelids(rig, pose)
     for mesh in rig.geometry.meshes:
         if mesh.id not in gaze_meshes and mesh.id not in blink_curves:
             continue

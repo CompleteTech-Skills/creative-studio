@@ -2,7 +2,7 @@ import math
 import unittest
 import numpy as np
 from test_rig_math import chain_skeleton
-from rig_constraints import apply_constraints, constraint_order
+from rig_constraints import _rotation_delta, apply_constraints, constraint_order
 from rig_errors import RigError
 from rig_ik import match_fk_to_ik, solve_ik
 from rig_math import axis_angle, decompose, qangle, quaternion
@@ -476,6 +476,18 @@ class RigControlTests(unittest.TestCase):
                     self.assertEqual(sum(c['constraint'] == name for c in result.constraints_applied), 1)
                 self.assertTrue(result.converged)
                 if orientation is None:self.assertIsNone(result.orientation_residual_rad)
+
+    def test_tiny_local_rotation_retains_all_components_in_either_sign(self):
+        rest = np.full(4, .5)
+        rotation = rest.copy()
+        rotation[2] = math.nextafter(.5, 0.)
+        # Inverse rest times a negative Z step has local signs (+, -, -).
+        half_step = (.5 - rotation[2]) / 2
+        expected = [half_step, -half_step, -half_step, 1.]
+        for sign in (1, -1):
+            with self.subTest(sign=sign):
+                actual = _rotation_delta(rest, sign * rotation)
+                np.testing.assert_allclose(actual, expected, rtol=1e-14, atol=0.)
 
     def test_rotational_limits_preserve_both_signs_of_stored_and_normalized_rest(self):
         skeleton = chain_skeleton()
