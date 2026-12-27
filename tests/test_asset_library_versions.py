@@ -564,6 +564,27 @@ class CheckedVersionTests(VersionFixture):
         with self.assertRaises(RigError): self.versions.set_collections(first, expected_revision=0, collections=[])
         self.assertEqual(self.library.resolve(first), before)
 
+    def test_deprecation_blocks_exact_selection_and_new_pins_but_keeps_saved_pins(self):
+        first = self.initial()
+        fallback = AssetLibrary(self.root / 'fallback', create=True)
+        self.assertEqual(fallback.register(self.manifest, self.sources), first)
+        resolver = ScopedResolver([('local', self.library), ('fallback', fallback)], project_library='local')
+        self.versions.promote(first, expected_revision=0)
+        binding = resolver.select('triangle', reference=first)
+        resolver.bind('film', 'actor', binding, expected_revision=0)
+        second = self.versions.create(self.newer(first), self.sources, previous=first)
+        self.versions.promote(second, expected_revision=1)
+        self.versions.deprecate(first, expected_revision=2, reason='Retire')
+
+        with self.subTest('no fallback'), self.assertRaisesRegex(RigError, 'Deprecated'):
+            resolver.select('triangle', reference=first)
+        with self.subTest('cached selection'), self.assertRaisesRegex(RigError, 'Deprecated'):
+            resolver.bind('film', 'extra', binding, expected_revision=1)
+        self.assertEqual(resolver.select('triangle')['reference'], second)
+        saved = resolver.bindings('film')
+        self.assertEqual(saved, dict(revision=1, bindings={'actor': binding}))
+        self.assertEqual(resolver.load(saved['bindings']['actor'])['version'], '1.0.0')
+
     def test_project_pins_survive_shared_latest_changes_and_relocation(self):
         first = self.initial(); self.versions.promote(first, expected_revision=0)
         local = AssetLibrary(self.root / 'project', create=True)
@@ -825,6 +846,29 @@ class CheckedVersionTests(VersionFixture):
         plan = migration.preview(manifest, sources, native_path='native.json')
         ref = migration.apply(plan, sources)['reference']
         self.assertEqual(self.library.read_file(ref, receipt.name), receipt.read_bytes())
+
+    def test_bomless_sidecar_dependencies(self):
+        profile = (ROOT / 'profiles/codex-v1.json').read_bytes()
+        mesh = self.manifest['files'][0]
+        migration = LegacyMigration(self.library)
+        complete, inventory = self.native_package(profile)
+        for encoding in ('utf-16-be', 'utf-16-le', 'utf-32-be', 'utf-32-le'):
+            for index, document in enumerate(({'nested': [mesh]}, [mesh])):
+                name = f'receipt-{encoding}-{index}.data'
+                receipt = self.root / name
+                prefix = ' \t\r\n' if index else ''
+                receipt.write_bytes((prefix + json.dumps(document)).encode(encoding))
+                record = file_record(receipt, name)
+                manifest, sources = self.native_package(profile)
+                manifest = self.add_native_file(manifest, sources, record, receipt)
+                with self.subTest(name=name), self.assertRaisesRegex(RigError, 'dependency'):
+                    migration.preview(manifest, sources, native_path='native.json')
+                complete = self.add_native_file(complete, inventory, record, receipt)
+        complete = self.add_native_file(complete, inventory, mesh, self.sources[mesh['path']])
+        plan = migration.preview(complete, inventory, native_path='native.json')
+        ref = migration.apply(plan, inventory)['reference']
+        for name, path in inventory.items():
+            self.assertEqual(self.library.read_file(ref, name), path.read_bytes())
 
     def test_clip_frame_fixture_markers(self):
         clip = json.loads((ROOT / 'examples/production-pilot/clips/luma-idle.json').read_bytes())

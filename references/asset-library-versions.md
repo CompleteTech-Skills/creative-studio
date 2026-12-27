@@ -110,7 +110,9 @@ exact reference fails there. If the version index and durable history disagree
 for that identity, run `recover()` before retrying selection.
 `select` returns a library name and an exact
 reference. `bind` persists the pair in a configured project store using the
-observed revision. `load` follows that pair even when the shared default changes.
+observed revision. Deprecation blocks explicit selection and new bindings
+in that library. `load` still opens existing pins after deprecation or a
+change of default.
 Reopen a relocated store under the same name to keep bindings intact.
 Each write appends one slot change. `bindings(project_id)` replays earlier
 snapshots and subsequent changes, up to 1,024 distinct slots and 4,096

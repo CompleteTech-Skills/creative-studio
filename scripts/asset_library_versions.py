@@ -413,6 +413,11 @@ def _reason(value):
         fail('REASON', 'An explicit bounded reason is required.')
 
 
+def _require_selectable(reference, state):
+    if reference in state['deprecated']:
+        fail('DEPRECATED', 'Deprecated versions cannot be selected for new bindings.')
+
+
 class ScopedResolver:
     """Ordered explicit roots; persisted bindings contain names and exact refs."""
     def __init__(self, libraries, *, project_library=None):
@@ -437,12 +442,14 @@ class ScopedResolver:
         if reference is not None and exact(reference)['id'] != asset_id:
             fail('IDENTITY', 'Exact reference has a different asset identity.')
         for name, library in self.libraries.items():
-            candidates = AssetVersions(library).history(asset_id)
-            if not candidates: continue
-            chosen = exact(reference) if reference is not None else AssetVersions(library).state(asset_id)['promoted']
+            versions = AssetVersions(library)
+            if not versions.history(asset_id): continue
+            state = versions.state(asset_id)
+            chosen = exact(reference) if reference is not None else state['promoted']
             if chosen is None: fail('UNSELECTED', 'Highest precedence library has no explicit promoted version.')
             # A broken shadowing root fails closed, never falls through to a
             # same-named object in another library.
+            _require_selectable(chosen, state)
             library.resolve(chosen)
             return dict(library=name, reference=chosen)
         fail('MISSING', 'Asset is absent from all explicitly configured roots.')
@@ -484,7 +491,12 @@ class ScopedResolver:
         return state
 
     def bind(self, project_id, slot, binding, *, expected_revision):
-        identifier(slot); self.load(binding)
+        identifier(slot)
+        binding = deepcopy(binding)
+        self.load(binding)
+        reference = binding['reference']
+        versions = AssetVersions(self.libraries[binding['library']])
+        _require_selectable(reference, versions.state(reference['id']))
         state = self.bindings(project_id)
         if revision(expected_revision) != state['revision']: fail('CONFLICT', 'Project binding snapshot is stale.')
         if state['revision'] >= MAX_EVENTS: fail('LIMIT', 'Binding history has reached its event budget.')
@@ -493,7 +505,7 @@ class ScopedResolver:
         stream = 'asset-bindings.' + hashlib.sha256(project_id.encode('utf-8')).hexdigest()
         return self.libraries[self.project_library].append_event(
             stream, expected_revision=expected_revision,
-            document=dict(schema_version=2, slot=slot, binding=deepcopy(binding)))
+            document=dict(schema_version=2, slot=slot, binding=binding))
 
 
 class LegacyMigration:
@@ -535,10 +547,11 @@ class LegacyMigration:
                 if fixture and not manifest['provenance']['fixture']:
                     fail('MIGRATION', 'Native fixture status must be retained.')
                 _native_reference_closure(document, records)
-            # Header detection can label BOM-prefixed JSON as binary. Keep
-            # the original format and inspect the same bytes we just hashed.
+            # JSON may be UTF-8, UTF-16 or UTF-32 with or without a BOM.
+            # Allow zero padding around whitespace and the opening delimiter.
+            # Decode the original verified bytes to check the actual encoding.
             elif (records[name]['format'] in ('json', 'gltf') or name.lower().endswith('.json')
-                  or re.match(rb'(?:\xef\xbb\xbf|\xff\xfe|\xfe\xff|\x00\x00\xfe\xff)[\s\x00]*[\[{]', content)):
+                  or re.match(rb'(?:\xef\xbb\xbf|\xff\xfe|\xfe\xff|\x00\x00\xfe\xff)?[ \t\r\n\x00]*[\[{]', content)):
                 _native_reference_closure(decode_json(content), records)
         if records[native_path] not in manifest['provenance']['sources']:
             fail('MIGRATION', 'Original native source must remain provenance evidence.')
