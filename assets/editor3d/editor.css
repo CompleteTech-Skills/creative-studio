@@ -169,6 +169,8 @@ pre {
   right: 15px;
   bottom: 20px;
   padding: 14px;
+  max-height: 30%;
+  overflow: auto;
   background: #51232d;
   border: 1px solid #ec9cae;
   white-space: pre-wrap;

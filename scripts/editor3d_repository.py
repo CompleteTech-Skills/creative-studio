@@ -37,14 +37,26 @@ FORMAT = 1
 MAX_METADATA_BYTES = 4 * 1024 * 1024
 MAX_COMMAND_BYTES = 1024 * 1024
 ARCHIVE_MAX_RATIO = 1000
+MAX_DIRECTORY_DEPTH = 128
+MAX_COMPONENT_BYTES = 255
 DEFAULT_LIMITS = dict(max_revisions=256, max_history=128, max_bytes=1024**3, max_file_bytes=64*1024**2,
                       max_files=10000, autosave_delay=1.0, autosave_interval=2.0)
 _ID = re.compile(r'^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$')
 
 
+def _entry_limit(limits):
+    return 4 * limits['max_files']
+
+
+def _archive_byte_limit(limits):
+    # Each path can occur in both ZIP headers and the receipt. Reserve space
+    # for fixed fields, ZIP framing and DEFLATE overhead separately.
+    path_bytes = (MAX_DIRECTORY_DEPTH + 1) * (MAX_COMPONENT_BYTES + 1)
+    return limits['max_bytes'] + MAX_METADATA_BYTES + (limits['max_files'] + 1) * (3 * path_bytes + 4096)
+
 
 def _archive_snapshot(source):
-    maximum = DEFAULT_LIMITS['max_bytes'] + MAX_METADATA_BYTES + (DEFAULT_LIMITS['max_files'] + 1) * 4096
+    maximum = _archive_byte_limit(DEFAULT_LIMITS)
     def capture(stream):
         stream.seek(0)
         data = stream.read(maximum + 1)
@@ -377,7 +389,7 @@ def _scan(root, limits, *, replacement=None, bound_content=True, reserve_journal
         with os.scandir(directory) as iterator:
             for entry in iterator:
                 entries+=1
-                _require(entries <= limits['max_files']*4, 'LIMIT', 'Repository directory-entry budget exceeded.')
+                _require(entries <= _entry_limit(limits), 'LIMIT', 'Repository directory-entry budget exceeded.')
                 name=portable_name(prefix+entry.name)
                 alias=_portable_alias(name)
                 _require(alias not in aliases, 'PATH', 'Portable path alias collision.')
@@ -386,7 +398,7 @@ def _scan(root, limits, *, replacement=None, bound_content=True, reserve_journal
                          'PATH','Repository contains a symbolic link or junction.')
                 info=entry.stat(follow_symlinks=False)
                 if stat.S_ISDIR(info.st_mode):
-                    _require(len(Path(name).parts) <= 128, 'LIMIT', 'Repository directory depth exceeded.')
+                    _require(len(Path(name).parts) <= MAX_DIRECTORY_DEPTH, 'LIMIT', 'Repository directory depth exceeded.')
                     missing_dirs.discard(name)
                     pending.append((Path(entry.path),name+'/'))
                 else:
@@ -399,7 +411,7 @@ def _scan(root, limits, *, replacement=None, bound_content=True, reserve_journal
     if reserve_journal:
         # Discard moves the journal into failed/ and leaves journal/ in place.
         _require(not missing_dirs.intersection(aliases), 'PATH', 'Conflicting transaction directory.')
-        _require(entries + 1 + len(missing_dirs) <= limits['max_files'] * 4 and len(files) < limits['max_files'],
+        _require(entries + 1 + len(missing_dirs) <= _entry_limit(limits) and len(files) < limits['max_files'],
                  'LIMIT', 'No room for a transaction journal and failure receipt.')
     if replacement is not None:
         name, size = replacement
@@ -408,7 +420,7 @@ def _scan(root, limits, *, replacement=None, bound_content=True, reserve_journal
                  'Checkpoint destination conflicts with an existing entry.')
         # A checkpoint must leave room to discard a pending build.
         reserve = 'failed' in missing_dirs and any(path.startswith('journal/') for path in files)
-        _require(entries + int(not exists) + int(reserve) <= limits['max_files'] * 4 and
+        _require(entries + int(not exists) + int(reserve) <= _entry_limit(limits) and
                  len(files) + int(not exists) <= limits['max_files'] and
                  size <= limits['max_file_bytes'] and
                  total - files.get(name, 0) + size <= limits['max_bytes'],
@@ -1438,7 +1450,7 @@ class EditorRepository:
                     _write_member(archive, 'archive-receipt.json', metadata)
                 stream.flush(); os.fsync(stream.fileno())
                 size = os.fstat(stream.fileno()).st_size
-                maximum = self.limits['max_bytes'] + MAX_METADATA_BYTES + self.limits['max_files'] * 4096
+                maximum = _archive_byte_limit(self.limits)
                 _require(size <= maximum, 'LIMIT', 'Encoded archive exceeds the export byte budget.')
                 stream.seek(0)
                 digest = hashlib.file_digest(stream, 'sha256').hexdigest()
@@ -1476,32 +1488,42 @@ class EditorRepository:
                 _require(0 < len(entries) <= DEFAULT_LIMITS['max_files'] + 1 and
                          payload_bytes <= DEFAULT_LIMITS['max_bytes'], 'LIMIT', 'Archive exceeds resource limits.')
                 names = set()
-                prefixes = {name: (name, is_file) for name, is_file in _METADATA_ROLES.items()}
+                prefixes = {}
+                # HEAD and the envelope fit the metadata allowance. Portable
+                # paths need no JSON escaping and each size/hash pair fits in 128 bytes.
+                receipt_limit = MAX_METADATA_BYTES
                 for entry in entries:
                     name = portable_name(entry.filename)
                     parts = name.split('/')
                     _require(not _WRITE_STAGE.fullmatch(parts[0]) and
                              not (parts[0] == 'journal' and len(parts) > 1 and _WRITE_STAGE.fullmatch(parts[1])),
                              'ARCHIVE', 'Archive contains a private metadata write.')
-                    _require(len(parts) <= 129 and (name.isascii() or entry.flag_bits & 0x800),
+                    _require(len(parts) <= MAX_DIRECTORY_DEPTH + 1 and (name.isascii() or entry.flag_bits & 0x800),
                              'ARCHIVE', 'Unsupported archive path depth or encoding.')
                     for index, part in enumerate(parts, 1):
-                        _require(len(part.encode('utf-8')) <= 255, 'ARCHIVE', 'Archive path component too long.')
+                        _require(len(part.encode('utf-8')) <= MAX_COMPONENT_BYTES, 'ARCHIVE', 'Archive path component too long.')
                         prefix = '/'.join(parts[:index])
                         role = (prefix, index == len(parts))
-                        _require(prefixes.setdefault(_portable_alias(prefix), role) == role,
+                        alias = _portable_alias(prefix)
+                        _require((alias not in _METADATA_ROLES or role == (alias, _METADATA_ROLES[alias])) and
+                                 prefixes.setdefault(alias, role) == role,
                                  'ARCHIVE', 'Conflicting archive path prefixes.')
+                    _require(len(prefixes) <= _entry_limit(DEFAULT_LIMITS) + 1,
+                             'LIMIT', 'Archive directory-entry budget exceeded.')
+                    if name != 'archive-receipt.json':
+                        receipt_limit += len(name.encode('utf-8')) + 128
                     mode = entry.external_attr >> 16
                     _require(name == entry.orig_filename and name not in names and
                              not entry.is_dir() and (mode & 0o170000) in (0,0o100000) and
-                             entry.file_size <= (MAX_METADATA_BYTES if name == 'archive-receipt.json' else DEFAULT_LIMITS['max_file_bytes']) and
+                             (name == 'archive-receipt.json' or entry.file_size <= DEFAULT_LIMITS['max_file_bytes']) and
                              (entry.file_size == 0 or entry.compress_size > 0) and
                              entry.file_size <= max(entry.compress_size, 1)*ARCHIVE_MAX_RATIO,
                              'ARCHIVE', 'Unsafe, duplicate or excessively compressed archive member.')
                     names.add(name)
-                _require('archive-receipt.json' in names and archive.getinfo('archive-receipt.json').file_size <= MAX_METADATA_BYTES,
+                _require('archive-receipt.json' in names and archive.getinfo('archive-receipt.json').file_size <= receipt_limit,
                          'ARCHIVE', 'Missing or excessive archive receipt.')
-                receipt = decode_json(_archive_member(archive, archive.getinfo('archive-receipt.json'), snapshot))
+                receipt = decode_json(_archive_member(archive, archive.getinfo('archive-receipt.json'), snapshot),
+                                      max_bytes=receipt_limit)
                 _require(isinstance(receipt,dict) and set(receipt) == {'schema_version','kind','files','head'} and
                          receipt['schema_version'] == FORMAT and receipt['kind'] == 'editor3d-archive' and
                          isinstance(receipt['files'],dict) and set(receipt['files']) == names - {'archive-receipt.json'},
@@ -1513,6 +1535,9 @@ class EditorRepository:
                     _require(isinstance(value, dict), 'ARCHIVE', 'Archived repository metadata must be an object.')
                     return value
                 limits = _validated_limits(metadata('repository.json')['limits'])
+                # Every distinct prefix becomes a file or directory, except the receipt itself.
+                _require(len(prefixes) - 1 <= _entry_limit(limits),
+                         'LIMIT', 'Archive directory-entry budget exceeded.')
                 _require(len(receipt['files']) <= limits['max_files'] and payload_bytes <= limits['max_bytes'],
                          'LIMIT', 'Archive exceeds configured repository limits.')
                 for name, record in receipt['files'].items():

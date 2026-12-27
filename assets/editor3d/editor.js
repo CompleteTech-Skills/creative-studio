@@ -75,15 +75,17 @@ const overlayState = {
   safe: false,
   thirds: false,
 };
+let previewWarnings = [];
+function showDiagnostics(message) {
+  const messages = message ? [message, ...previewWarnings] : previewWarnings;
+  $("diagnostic").hidden = messages.length === 0;
+  $("diagnostic").textContent = messages.join("\n");
+}
 function diagnostic(error) {
   const text = error?.message || String(error);
   errors.push(text);
-  $("diagnostic").hidden = false;
-  $("diagnostic").textContent = text;
+  showDiagnostics(text);
   $("status").textContent = "Operation rejected; saved state preserved.";
-}
-function clearDiagnostic() {
-  $("diagnostic").hidden = true;
 }
 async function api(path, body) {
   const response = await fetch("/api/" + path, {
@@ -343,7 +345,6 @@ async function commit(commands) {
     });
     const displayed = await install(result);
     if (displayed === false) return;
-    clearDiagnostic();
     $("status").textContent = "Saved revision " + revision;
   } catch (error) {
     if (currentSnapshot === acknowledged) clearPreview();
@@ -612,6 +613,8 @@ function publishRevision(snapshot) {
   $("revision").textContent = "Revision " + revision + " · " + String(sha256).slice(0, 10);
 }
 function displaySnapshot(snapshot, decoded, animations, warnings) {
+  previewWarnings = [];
+  showDiagnostics();
   const recoveringViewport = currentSnapshot?.viewport_state?.available === false;
   previewActive = false;
   selectedBone = null;
@@ -642,8 +645,6 @@ function displaySnapshot(snapshot, decoded, animations, warnings) {
     window.editorReady = false;
     return false;
   }
-  if (recoveringViewport) clearDiagnostic();
-  for (const warning of warnings) diagnostic(warning);
   disposeContent();
   mixers = animations;
   world.background = new THREE.Color(
@@ -692,7 +693,7 @@ function displaySnapshot(snapshot, decoded, animations, warnings) {
           spot: THREE.SpotLight,
         }[l.type];
       if (!ctor) {
-        diagnostic(
+        warnings.push(
           "Area-light preview is unavailable: the native scene light has no area dimensions. No point-light substitute was rendered.",
         );
         continue;
@@ -730,6 +731,9 @@ function displaySnapshot(snapshot, decoded, animations, warnings) {
     visit(object);
   }
   applyNativeState(savedNativeState.nodes);
+  previewWarnings = [...new Set(warnings)];
+  errors.push(...previewWarnings);
+  showDiagnostics();
   setSceneAvailable(true);
   if (recoveringViewport || $("view").value === "camera") setView();
   for (const [id, object] of objects) {
@@ -758,8 +762,7 @@ function displaySnapshot(snapshot, decoded, animations, warnings) {
       0,
     ) +
     " triangles";
-  if ($("diagnostic").hidden)
-    $("status").textContent = "Loaded saved revision " + revision;
+  $("status").textContent = "Loaded saved revision " + revision;
 }
 async function reload(frame = false) {
   const displayed = await install(api("snapshot"));
@@ -864,7 +867,7 @@ for (const kind of ["translation", "rotation", "scale"]) {
     input.type = "number";
     input.step = kind === "rotation" ? "1" : ".01";
     input.setAttribute("aria-label", kind + " " + "XYZ"[i]);
-    input.onchange = () => numeric(kind, i, input.value);
+    input.onchange = () => numeric(kind, i, input.valueAsNumber);
     fields[kind].push(input);
     row.append(input);
   }
@@ -945,9 +948,8 @@ function inspect() {
     2,
   );
 }
-function numeric(kind, index, value) {
+function numeric(kind, index, number) {
   if (!transformSelectionAllowed()) { diagnostic("Selected transforms are read-only in the native viewport."); return; }
-  const number = Number(value);
   if (
     !Number.isFinite(number) ||
     Math.abs(number) > 1e6 ||
@@ -1384,14 +1386,13 @@ async function historyCommand(name) {
   saving = true;
   updateBusy();
   try {
-    const displayed = await install(
+    await install(
       await api(name, {
         expected_revision: revision,
         expected_sha256: sha256,
         transaction_id: crypto.randomUUID(),
       }),
     );
-    if (displayed !== false) clearDiagnostic();
   } catch (e) {
     await refreshAfterRejection(e);
   } finally {
@@ -1615,8 +1616,7 @@ function initialize() {
       reload()
         .then((displayed) => {
           if (displayed === false) return;
-          clearDiagnostic();
-          $("status").textContent = "WebGL restored; saved scene reloaded.";
+          $("status").textContent = "WebGL restored; loaded saved revision " + revision;
         })
         .catch(diagnostic);
     });

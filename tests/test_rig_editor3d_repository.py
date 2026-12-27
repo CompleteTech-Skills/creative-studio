@@ -913,6 +913,41 @@ repo.transact_native(0, 'oversized-interruption', {}, unverified)
         restored = EditorRepository.restore_archive(archive, destination)
         self.assertEqual(self.mesh_x(restored.redo(3, 'redo-restore')), 2)
 
+    # Scale down the per-record ceiling so the combined receipt crosses it
+    # without requiring thousands of file writes on every platform.
+    @patch('editor3d_repository.MAX_METADATA_BYTES', 32 * 1024)
+    def test_archive_round_trips_long_paths_across_revisions(self):
+        from scene3d_contracts import canonical_bytes
+
+        manifest = self.source / 'project.json'
+        project = json.loads(manifest.read_bytes())
+        prefix = ('界' * 40 + '/') * 2
+        (self.source / prefix).mkdir(parents=True)
+        for index in range(24):
+            name = prefix + f'{index}.txt'
+            (self.source / name).write_bytes(b'audit')
+            project['provenance']['inputs'].append(dict(path=name, sha256=hashlib.sha256(b'audit').hexdigest()))
+        manifest.write_bytes(canonical_bytes(project))
+        repo = EditorRepository.create(self.source, self.root / 'long')
+        for revision in range(3):
+            repo.restore_revision(0, revision, f'copy-{revision}')
+        archive = self.root / 'long.zip'
+        repo.archive(archive)
+        restored = EditorRepository.restore_archive(archive, self.root / 'restored-long')
+        self.assertEqual(restored.snapshot(), repo.snapshot())
+
+        # Valid JSON padding cannot expand a receipt arbitrarily.
+        padded = io.BytesIO()
+        with zipfile.ZipFile(archive) as saved, zipfile.ZipFile(padded, 'w') as output:
+            for name in saved.namelist():
+                data = saved.read(name)
+                if name == 'archive-receipt.json':
+                    self.assertGreater(len(data), 32 * 1024)
+                    data += b' ' * (64 * 1024)
+                output.writestr(name, data)
+        with self.assertRaisesRegex(RigError, 'excessive archive receipt'):
+            repo.verify_archive(padded)
+
     def test_archive_restores_repetitive_native_provenance_bytes(self):
         from scene3d_contracts import canonical_bytes
 
@@ -1215,9 +1250,9 @@ else:
         self.assertNotIn(self.root.name, str(caught.exception.report))
         self.assertFalse((self.root / 'bad').exists())
 
-    def test_archive_rejects_conflicting_paths_and_unsafe_members(self):
+    def archive_with_extras(self, repository):
         archive = self.root / 'valid.zip'
-        self.repo.archive(archive)
+        repository.archive(archive)
         with zipfile.ZipFile(archive) as source:
             members = {name: source.read(name) for name in source.namelist()}
         receipt = members.pop('archive-receipt.json')
@@ -1236,6 +1271,27 @@ else:
                 output.writestr('archive-receipt.json', json.dumps(metadata))
             return stream
 
+        return modified
+
+    def test_archive_counts_distinct_payload_entries_before_restore(self):
+        repo = EditorRepository.create(self.source, self.root / 'small', limits={'max_files': 13})
+        modified = self.archive_with_extras(repo)
+        # Only parents of payload files survive extraction (journal/ is empty).
+        parents = {parent for name in repo._all_files() for parent in Path(name).parents if parent != Path('.')}
+        depth = 4 * 13 - 13 - len(parents)
+        for extra in (0, 1):
+            prefix = 'd/' * (depth + extra)
+            archive = modified([prefix + 'first', prefix + 'second'])
+            if extra:
+                with self.assertRaisesRegex(RigError, 'directory-entry budget'):
+                    repo.verify_archive(archive)
+            else:
+                repo.verify_archive(archive)
+                restored = EditorRepository.restore_archive(archive, self.root / 'exact')
+                self.assertEqual(len(list(restored.root.rglob('*'))), 52)
+
+    def test_archive_rejects_conflicting_paths_and_unsafe_members(self):
+        modified = self.archive_with_extras(self.repo)
         self.repo.verify_archive(modified(['plain/sub', 'plain/other']))
         for name in ('journal', 'failed', 'JOURNAL', 'Failed/entry', 'checkpoint.json/file', 'AUTOSAVE.JSON'):
             with self.subTest(name=name):

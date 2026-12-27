@@ -1,5 +1,5 @@
 """Canonical saved graph state, actual world vertices and supported mouse edits."""
-from contextlib import closing
+from contextlib import closing, contextmanager
 from copy import deepcopy
 import json
 import math
@@ -197,6 +197,91 @@ class EditorNativeStateTests(unittest.TestCase):
                             page.close()
                         finally:server.shutdown();server.server_close();thread.join(timeout=5)
             finally:browser.close()
+
+    @contextmanager
+    def plain_editor(self):
+        from playwright.sync_api import sync_playwright
+        from browser_runtime import launch_chromium
+
+        with sync_playwright() as runtime, closing(launch_chromium(runtime)) as browser:
+            repository, _ = self.fixture('plain')
+            with EditorServer(repository, workers=2) as server:
+                thread = threading.Thread(target=server.serve_forever, daemon=True)
+                thread.start()
+                try:
+                    page = browser.new_page()
+                    page.goto(server.url)
+                    page.wait_for_function('() => window.editorReady')
+                    page.locator('[data-id="mesh"]').click()
+                    yield page, repository
+                finally:
+                    server.shutdown()
+                    thread.join(timeout=5)
+
+    @unittest.skipUnless(os.environ.get('HATCH_EDITOR_BROWSER_TEST') == '1', 'Enable actual browser proof explicitly.')
+    def test_invalid_numeric_edits_restore_inspector_without_commands(self):
+        from playwright.sync_api import expect
+
+        with self.plain_editor() as (page, repository):
+            posts = []
+            page.on('request', lambda request: posts.append(request.url) if request.method == 'POST' else None)
+            for label, entry in [('translation X', ''), ('rotation Y', '-'), ('scale Z', '1e')]:
+                field = page.get_by_label(label, exact=True)
+                original = field.input_value()
+                field.fill('')
+                if entry:
+                    field.press_sequentially(entry)
+                field.press('Tab')
+                expect(field).to_have_value(original)
+                expect(page.locator('#diagnostic')).to_be_visible()
+                expect(page.locator('#diagnostic')).to_contain_text('finite value')
+            self.assertEqual(posts, [])
+            self.assertEqual(repository.snapshot()['revision'], 0)
+            field = page.get_by_label('translation X', exact=True)
+            field.fill('0')
+            field.press('Tab')
+            expect(page.locator('#status')).to_have_text('Saved revision 1')
+            expect(page.locator('#diagnostic')).to_be_hidden()
+            expect(field).to_have_value('0')
+            self.assertEqual(len(posts), 1)
+
+    @unittest.skipUnless(os.environ.get('HATCH_EDITOR_BROWSER_TEST') == '1', 'Enable actual browser proof explicitly.')
+    def test_partial_preview_warning_survives_save_history_and_webgl_recovery(self):
+        from unittest.mock import patch
+        from playwright.sync_api import expect
+
+        with patch('editor3d_viewer.MAX_PREVIEW_DECODED_VERTICES', 0), self.plain_editor() as (page, _):
+            warning = page.locator('#diagnostic')
+            status = page.locator('#status')
+
+            def check_warning():
+                expect(warning).to_be_visible()
+                expect(warning).to_contain_text('Decoded geometry exceeds')
+                self.assertTrue(page.evaluate('window.editorReady'))
+
+            page.locator('#name').fill('Renamed mesh')
+            page.locator('#name').press('Tab')
+            expect(status).to_have_text('Saved revision 1')
+            check_warning()
+            page.click('#delete')
+            expect(status).to_have_text('Saved revision 2')
+            expect(warning).to_be_hidden()
+            page.click('#undo')
+            expect(status).to_have_text('Loaded saved revision 3')
+            check_warning()
+            page.evaluate("""() => {
+                window.control = hatchEditor.renderer.getContext().getExtension('WEBGL_lose_context');
+                control.loseContext();
+            }""")
+            expect(warning).to_contain_text('context lost')
+            page.wait_for_timeout(100)
+            page.evaluate('control.restoreContext()')
+            expect(status).to_contain_text('WebGL restored')
+            check_warning()
+            expect(warning).not_to_contain_text('context lost')
+            page.click('#redo')
+            expect(status).to_have_text('Loaded saved revision 4')
+            expect(warning).to_be_hidden()
 
     @unittest.skipUnless(os.environ.get('HATCH_EDITOR_BROWSER_TEST') == '1', 'Enable actual browser proof explicitly.')
     def test_reload_blocks_edits_until_latest_asset_finishes(self):

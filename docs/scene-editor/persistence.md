@@ -147,13 +147,17 @@ directories. Undo and redo also write revisions and can fail at capacity.
 Each revision copies its full native project. On the supplied example, eight
 native files grow by three per scene edit (previous project, new scene and new
 shot). Edit 19 would need 65 files and exceeds the native 64-file allowance.
-With the maximum native file allowance of 4,096, the repository file cap
-stops the same sequence at edit 79. Other budgets may bind sooner.
+For 78 saves alternating single-digit mesh translations, set both native
+project budgets before import. Set `max_files` to 4,096 and `max_bytes` to
+4,194,304 (4 MiB). Raising only `max_files` leaves the example at 1 MiB,
+which stops this sequence around edit 39. With both increases, edit 78
+needs about 3.66 MB in its native snapshot and brings the repository to
+9,956 files. Edit 79 would exceed the 10,000-file repository limit.
 
 Archive the original for its history. A new repository resets editor history
 but retains the native files. To continue the example at its native file
-limit, copy the selected snapshot to a new directory and raise the file
-allowance on that copy. Pass the active scene explicitly whenever the project
+limit, copy the selected snapshot to a new directory and raise both
+budgets on that copy. Pass the active scene explicitly whenever the project
 contains multiple scenes. Keep the original revision untouched.
 
 ```python
@@ -169,7 +173,7 @@ working = Path("continuation-source")
 shutil.copytree(native["root"], working)
 manifest = working / "project.json"
 project = json.loads(manifest.read_bytes())
-project["budgets"]["max_files"] = 256  # raised from 64 for this example
+project["budgets"].update(max_files=4096, max_bytes=4 * 1024**2)
 manifest.write_bytes(canonical_bytes(project))
 continued = EditorRepository.create(working, "continued", scene_path=native["scene_path"])
 ```
