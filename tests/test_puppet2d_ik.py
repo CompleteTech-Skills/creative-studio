@@ -1,0 +1,81 @@
+import math
+import unittest
+
+from scripts.puppet2d_ik import solve_two_link, solve_fabrik
+
+
+class PlanarIKTests(unittest.TestCase):
+    def assert_pose(self, result, lengths, target, tolerance=1e-4):
+        points = result.joints
+        for a, b, length in zip(points, points[1:], lengths):
+            self.assertAlmostEqual(math.dist(a, b), length, places=8)
+        self.assertAlmostEqual(result.residual, math.dist(points[-1], target), places=9)
+        self.assertLessEqual(result.residual, tolerance)
+
+    def test_two_link_mirrors_and_reaches(self):
+        for sign in (1, -1):
+            result = solve_two_link([(0, 0), (2, 0), (4, 0)], (2, 1), bend_sign=sign)
+            self.assert_pose(result, [2, 2], (2, 1))
+            x, y = result.joints[1]
+            self.assertGreater(sign * (2*y - x), 0)
+
+    def test_two_link_root_and_unreachable(self):
+        result = solve_two_link([(0, 0), (2, 0), (4, 0)], (0, 0))
+        self.assert_pose(result, [2, 2], (0, 0))
+        result = solve_two_link([(0, 0), (2, 0), (3, 0)], (0, 0))
+        self.assertAlmostEqual(result.residual, 1)
+        result = solve_two_link([(0, 0), (2, 0), (4, 0)], (10, 0))
+        self.assertAlmostEqual(result.residual, 6)
+
+    def test_fabrik_collinear_and_root(self):
+        chain = [(0, 0), (1, 0), (2, 0), (3, 0), (4, 0)]
+        for target in ((2, 1), (2, 0), (0, 0)):
+            with self.subTest(target=target):
+                self.assert_pose(solve_fabrik(chain, target), [1]*4, target)
+        result = solve_fabrik(chain, (8, 0))
+        self.assertAlmostEqual(result.residual, 4)
+
+    def test_relative_limits_and_unreachable_pin(self):
+        chain = [(0, 0), (1, 0), (2, 0), (3, 0), (4, 0)]
+        limits = [(0, 0)] * 3
+        result = solve_fabrik(chain, (0, 2), limits=limits)
+        self.assertGreater(result.residual, 0)
+        for a, b, c in zip(result.joints, result.joints[1:], result.joints[2:]):
+            u = (b[0]-a[0], b[1]-a[1]); v = (c[0]-b[0], c[1]-b[1])
+            self.assertAlmostEqual(math.atan2(u[0]*v[1]-u[1]*v[0], u[0]*v[0]+u[1]*v[1]), 0)
+        self.assertAlmostEqual(result.residual, math.dist(result.joints[-1], (0, 2)))
+
+    def test_nonzero_limits_and_iteration_budget(self):
+        chain = [(0, 0), (1, 0), (2, 0), (3, 0), (4, 0)]
+        limits = [(0.2, 0.5), (-0.7, -0.3), (0.1, 0.4)]
+        result = solve_fabrik(chain, (10, 1), limits=limits, max_iterations=3)
+        self.assertEqual(result.iterations, 3)
+        for i, (a, b, c) in enumerate(zip(result.joints, result.joints[1:], result.joints[2:])):
+            u = (b[0]-a[0], b[1]-a[1]); v = (c[0]-b[0], c[1]-b[1])
+            angle = math.atan2(u[0]*v[1]-u[1]*v[0], u[0]*v[0]+u[1]*v[1])
+            self.assertGreaterEqual(angle, limits[i][0]-1e-12)
+            self.assertLessEqual(angle, limits[i][1]+1e-12)
+        self.assertAlmostEqual(result.residual, math.dist(result.joints[-1], (10, 1)))
+
+    def test_moving_root_uses_previous_pose(self):
+        pose = [(0, 0), (1, 0), (2, 0), (3, 0), (4, 0)]
+        pin = (2, 1)
+        for root in ((0, 0), (.2, .1), (.4, .2)):
+            result = solve_fabrik(pose, pin, root=root)
+            pose = result.joints
+            self.assertEqual(pose[0], root)
+            self.assert_pose(result, [1]*4, pin)
+
+    def test_invalid_inputs(self):
+        for chain in ([(0, 0), (0, 0), (1, 0)], [(0, 0), (float('nan'), 0), (1, 0)]):
+            for solver in (solve_two_link, solve_fabrik):
+                with self.assertRaises(ValueError):
+                    solver(chain, (1, 1))
+        with self.assertRaises(ValueError):
+            solve_two_link([(0, 0), (1, 0), (2, 0)], (1, 1), bend_sign=0)
+        with self.assertRaises(ValueError):
+            solve_fabrik([(0, 0), (1, 0), (2, 0)], (1, 1), limits=[(1, -1)])
+
+
+if __name__ == '__main__':
+    unittest.main()

@@ -1,0 +1,139 @@
+"""Planar pixel-space IK without a mesh or external dependencies.
+
+Joints are ordered root to tip. Results contain world-space (x, y) tuples and
+an endpoint-to-target residual in pixels. The positive bend sign places the
+elbow to the left of the root-to-target vector in the supplied coordinates.
+FABRIK limits are signed turns from one segment to the next, in radians, in
+[-pi, pi]; there is no absolute root orientation limit. A previous result
+can be passed as joints with a new root to seed a moving-root world pin.
+Constrained FABRIK is iterative and may stop at a local minimum; its residual
+is authoritative even when the iteration budget is exhausted.
+"""
+from dataclasses import dataclass
+import math
+
+
+@dataclass(frozen=True)
+class IKResult:
+    joints: tuple
+    residual: float
+    iterations: int
+
+
+def _point(value):
+    if (not isinstance(value, (tuple, list)) or len(value) != 2 or
+            any(type(x) not in (int, float) or not math.isfinite(x) for x in value)):
+        raise ValueError('points must contain two finite coordinates')
+    return (float(value[0]), float(value[1]))
+
+
+def _input(joints, target, root):
+    if not isinstance(joints, (tuple, list)) or len(joints) < 3:
+        raise ValueError('a chain needs at least two segments')
+    points = tuple(_point(p) for p in joints)
+    target = _point(target)
+    root = points[0] if root is None else _point(root)
+    lengths = [math.dist(a, b) for a, b in zip(points, points[1:])]
+    if any(not math.isfinite(length) or length <= 0 for length in lengths):
+        raise ValueError('segment lengths must be finite and positive')
+    if not math.isfinite(sum(lengths)):
+        raise ValueError('chain length must be finite')
+    return points, target, root, lengths
+
+
+def _unit(dx, dy, fallback=(1.0, 0.0)):
+    length = math.hypot(dx, dy)
+    return (dx / length, dy / length) if length else fallback
+
+
+def _result(points, target, iterations):
+    return IKResult(tuple(points), math.dist(points[-1], target), iterations)
+
+
+def solve_two_link(joints, target, *, bend_sign=1, root=None):
+    """Solve two links analytically, clamping targets outside their reach."""
+    points, target, root, lengths = _input(joints, target, root)
+    if len(lengths) != 2 or type(bend_sign) is not int or bend_sign not in (-1, 1):
+        raise ValueError('two links and a bend sign of +1 or -1 are required')
+    a, b = lengths
+    dx, dy = target[0] - root[0], target[1] - root[1]
+    distance = math.hypot(dx, dy)
+    direction = _unit(dx, dy, _unit(points[1][0]-points[0][0], points[1][1]-points[0][1]))
+    reach = max(abs(a-b), min(a+b, distance))
+    if reach == 0:
+        elbow = (root[0] + a*direction[0], root[1] + a*direction[1])
+        return _result((root, elbow, root), target, 1)
+    along = (reach*reach + a*a - b*b) / (2*reach)
+    height = math.sqrt(max(0.0, a*a - along*along)) * bend_sign
+    elbow = (root[0] + along*direction[0] - height*direction[1],
+             root[1] + along*direction[1] + height*direction[0])
+    tip = (root[0] + reach*direction[0], root[1] + reach*direction[1])
+    return _result((root, elbow, tip), target, 1)
+
+
+def solve_fabrik(joints, target, *, root=None, limits=None, tolerance=1e-5, max_iterations=1000):
+    """Solve a chain using bounded FABRIK, projecting relative joint limits.
+
+    ``limits`` has one (minimum, maximum) pair per internal joint; omitted
+    limits allow all turns. ``root`` translates the seed pose before solving.
+    The returned pose always obeys lengths and limits, even if unreachable.
+    """
+    points, target, root, lengths = _input(joints, target, root)
+    if (type(max_iterations) is not int or max_iterations < 1 or
+            type(tolerance) not in (int, float) or not math.isfinite(tolerance) or tolerance <= 0):
+        raise ValueError('iteration count and tolerance must be positive')
+    if limits is None:
+        limits = [(-math.pi, math.pi)] * (len(lengths)-1)
+    if not isinstance(limits, (list, tuple)) or len(limits) != len(lengths)-1:
+        raise ValueError('one limit pair is required per internal joint')
+    checked = []
+    for limit in limits:
+        lo, hi = _point(limit)
+        if not -math.pi <= lo <= hi <= math.pi:
+            raise ValueError('limits must be ordered within [-pi, pi]')
+        checked.append((lo, hi))
+    points = [(p[0]+root[0]-points[0][0], p[1]+root[1]-points[0][1]) for p in points]
+
+    def forward(candidate):
+        result = [root]
+        previous_angle = None
+        for i, length in enumerate(lengths):
+            dx = candidate[i+1][0]-result[i][0]
+            dy = candidate[i+1][1]-result[i][1]
+            if dx == dy == 0:
+                dx = points[i+1][0]-points[i][0]
+                dy = points[i+1][1]-points[i][1]
+            angle = math.atan2(dy, dx)
+            if previous_angle is not None:
+                turn = (angle-previous_angle+math.pi) % (2*math.pi)-math.pi
+                lo, hi = checked[i-1]
+                angle = previous_angle + max(lo, min(hi, turn))
+            result.append((result[-1][0]+length*math.cos(angle),
+                           result[-1][1]+length*math.sin(angle)))
+            previous_angle = angle
+        return result
+
+    # A perfectly straight seed aimed at the target is a FABRIK fixed point.
+    # Give intermediate joints a small deterministic in-plane displacement.
+    dx, dy = target[0]-root[0], target[1]-root[1]
+    ux, uy = _unit(dx, dy)
+    if all(abs((p[0]-root[0])*uy - (p[1]-root[1])*ux) < 1e-12 for p in points):
+        scale = sum(lengths)*0.01
+        points = [p if i in (0, len(points)-1) else
+                  (p[0]-uy*scale*math.sin(math.pi*i/len(lengths)),
+                   p[1]+ux*scale*math.sin(math.pi*i/len(lengths)))
+                  for i, p in enumerate(points)]
+    best = forward(points)
+    best_error = math.dist(best[-1], target)
+    for iteration in range(1, max_iterations+1):
+        points[-1] = target
+        for i in range(len(lengths)-1, -1, -1):
+            ux, uy = _unit(points[i][0]-points[i+1][0], points[i][1]-points[i+1][1])
+            points[i] = (points[i+1][0]+lengths[i]*ux, points[i+1][1]+lengths[i]*uy)
+        points = forward(points)
+        error = math.dist(points[-1], target)
+        if error < best_error:
+            best, best_error = points[:], error
+        if best_error <= tolerance:
+            break
+    return _result(best, target, iteration)
