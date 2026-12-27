@@ -112,12 +112,15 @@ def import_obj(path: Path, *, scale=1., limits=None, source_reader=None, geometr
         line = raw_line.decode('utf-8')
         if geometry_only:
             check_deadline()
+        if line == FIXTURE_COMMENT:
+            fixture = True
+            continue
+        if geometry_only:
             record = line.partition('#')[0].lstrip()
             fields = record.split()
         else:
             fields = shlex.split(line, comments=True)
         if not fields:
-            fixture = fixture or line.strip() == FIXTURE_COMMENT
             continue
         key, values = fields[0], fields[1:]
         if geometry_only:

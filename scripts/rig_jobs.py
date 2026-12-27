@@ -1,8 +1,9 @@
 """Transactional local rig runs, immutable revisions and bounded resumable steps."""
 from __future__ import annotations
 
-from contextlib import nullcontext
+from contextlib import ExitStack, nullcontext
 from copy import deepcopy
+import os
 from pathlib import Path
 import shutil
 import tempfile
@@ -67,11 +68,37 @@ def _prepare_revision(root, stage, rig, manifest, old, bump):
         if target.exists():require(read_json(target) == old, 'RIG_REVISION_COLLISION', 'Immutable revision was modified.')
         else:
             stage_blob(snapshot, encode_json(old))
-        for name, source in staged_files.items():
-            target = safe_path(root, name)
-            target.parent.mkdir(parents=True, exist_ok=True)
-            _rename_no_replace(source, target)
-    return payload
+    return payload, staged_files
+
+
+def _remove_if_owned(target, original):
+    # A competing writer may have replaced our file before rollback.
+    try:
+        if os.path.samestat(target.lstat(), original):
+            target.unlink()
+    except FileNotFoundError:
+        pass
+
+
+def _publish_revision_files(root, staged_files, rollback):
+    # Even individual run subdirectories can be separate mounts. Finish all
+    # copies before the first exclusive rename, with files closed for Windows.
+    pending = []
+    for name, source in staged_files.items():
+        target = safe_path(root, name)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.NamedTemporaryFile(dir=target.parent, prefix='.rig-save-', delete=False) as output:
+            temporary = Path(output.name)
+            original = os.fstat(output.fileno())
+            rollback.callback(_remove_if_owned, temporary, original)
+            with source.open('rb') as stream:
+                shutil.copyfileobj(stream, output)
+            output.flush()
+            os.fsync(output.fileno())
+        pending.append((temporary, target, original))
+    for temporary, target, original in pending:
+        _rename_no_replace(temporary, target)
+        rollback.callback(_remove_if_owned, target, original)
 
 
 def save_rig(rig: RigAsset, *, bump=True, operation='save') -> dict:
@@ -91,9 +118,13 @@ def save_rig(rig: RigAsset, *, bump=True, operation='save') -> dict:
                                             [*old['provenance']['ancestry'], rig_signature(old)][-1000:])
     # Imports already have a private run. For edits, keep proposed files outside
     # the entire tree that package_rig inventories until all checks pass.
-    with (tempfile.TemporaryDirectory(prefix='.rig-save-', dir=root.parent) if old else nullcontext(root)) as stage:
-        payload = _prepare_revision(root, Path(stage), rig, manifest, old, bump)
-    atomic_bytes(root/'rig.json', payload)
+    with ExitStack() as rollback:
+        with (tempfile.TemporaryDirectory(prefix='.rig-save-', dir=root.parent) if old else nullcontext(root)) as stage:
+            payload, staged_files = _prepare_revision(root, Path(stage), rig, manifest, old, bump)
+            if old:
+                _publish_revision_files(root, staged_files, rollback)
+        atomic_bytes(root/'rig.json', payload)
+        rollback.pop_all()
     rig.manifest = manifest
     if (root/'job.json').exists():
         job=read_json(root/'job.json')

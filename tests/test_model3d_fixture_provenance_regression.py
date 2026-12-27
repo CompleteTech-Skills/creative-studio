@@ -1,8 +1,10 @@
 """The test fixture mark follows a mesh through every step, and never reaches real work."""
 from contextlib import redirect_stdout
 from copy import deepcopy
+import errno
 import io
 import json
+import os
 from pathlib import Path
 import sys
 import tempfile
@@ -15,6 +17,7 @@ import numpy as np
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import model3d_mesh
+from atomic_publish import _rename_no_replace
 from model3d_coordinates import conversion_matrix, transform_geometry
 from model3d_interchange import export_mesh
 from model3d_mesh_asset import build_asset
@@ -249,6 +252,17 @@ class FixtureProvenanceRegression(unittest.TestCase):
                 path = self.root / f'{name}.obj'
                 path.write_bytes(lines.encode())
                 self.assertIs(marked(path), expected)
+
+    def test_obj_marker_requires_an_exact_line_in_both_modes(self):
+        path = self.root / 'triangle.obj'
+        marker = '# hatchSource {"fixture":true}'
+        for line in (marker, '\u00a0' + marker, ' ' + marker, marker + '\t', marker + '\u2028'):
+            path.write_bytes(('\ufeff' + line + '\r\n' + TRIANGLE).encode())
+            for geometry_only in (False, True):
+                with self.subTest(line=line, geometry_only=geometry_only):
+                    imported = import_obj(path, geometry_only=geometry_only)
+                    self.assertIs(imported.report['fixture'], line == marker)
+                    self.assertIs(imported.geometry.fixture, line == marker)
 
     def test_asset_library_obj_conversion_preserves_the_file_mark(self):
         from asset_library_import import ImportPipeline, _inspect_source
@@ -576,6 +590,95 @@ class FixtureProvenanceRegression(unittest.TestCase):
             bend = next(clip for clip in rig.manifest['animations'] if clip['id'] == 'bend')
             self.assertEqual(json.loads(archive.read(bend['path'])), rig.clips['bend'])
         self.assertEqual(run_files(rig.root), before)
+
+    def assert_run_and_package(self, root, expected):
+        self.assertEqual(run_files(root), expected)
+        package = self.root / 'run.zip'
+        package_rig(root, package)
+        with zipfile.ZipFile(package) as archive:
+            self.assertCountEqual(archive.namelist(), [*expected, 'inventory.json'])
+            inventory = json.loads(archive.read('inventory.json'))
+            self.assertEqual({f['path']: f['sha256'] for f in inventory['files']}, expected)
+
+    def test_save_across_mounts_publishes_beside_each_destination(self):
+        rig = self.approved_fixture()
+        before = run_files(rig.root)
+        rig.clips['bend']['fps'] += 1
+        published = []
+
+        def separate_mounts(source, target):
+            if source.parent != target.parent:
+                raise OSError(errno.EXDEV, 'Cross-device rename')
+            _rename_no_replace(source, target)
+            published.append(target.relative_to(rig.root).as_posix())
+
+        with patch('rig_jobs._rename_no_replace', separate_mounts):
+            save_rig(rig)
+        updated = load_rig(rig.root)
+        self.assertEqual(updated.clips['bend'], rig.clips['bend'])
+        self.assertCountEqual([Path(name).parent.as_posix() for name in published],
+                              ['animations', 'rig/revisions'])
+        after = run_files(rig.root)
+        self.assertEqual(after.keys() - before.keys(), set(published))
+        self.assert_run_and_package(rig.root, after)
+
+    def test_save_rolls_back_on_revision_publication_failure(self):
+        rig = self.approved_fixture()
+        before = run_files(rig.root)
+        rig.geometry.meshes[0].name = 'edited strip'
+        rig.weights['strip'].locked = np.array([0], dtype=np.uint32)
+        rig.clips['bend']['fps'] += 1
+
+        def fail_snapshot(source, target):
+            if target.parent == rig.root / 'rig/revisions':
+                raise OSError('snapshot failed')
+            _rename_no_replace(source, target)
+
+        with patch('rig_jobs._rename_no_replace', fail_snapshot), self.assertRaisesRegex(OSError, 'snapshot failed'):
+            save_rig(rig)
+        self.assert_run_and_package(rig.root, before)
+        save_rig(rig)
+        self.assertEqual(load_rig(rig.root).clips['bend'], rig.clips['bend'])
+
+    def test_save_rolls_back_on_manifest_replacement_failure(self):
+        rig = self.approved_fixture()
+        before = run_files(rig.root)
+        rig.clips['bend']['fps'] += 1
+        replace = os.replace
+
+        def fail_manifest(source, target):
+            if target == rig.root / 'rig.json':
+                raise OSError('manifest failed')
+            replace(source, target)
+
+        with patch('os.replace', fail_manifest), self.assertRaisesRegex(OSError, 'manifest failed'):
+            save_rig(rig)
+        self.assert_run_and_package(rig.root, before)
+
+    def test_save_collision_preserves_competing_files_during_rollback(self):
+        rig = self.approved_fixture()
+        before = run_files(rig.root)
+        rig.geometry.meshes[0].name = 'edited strip'
+        rig.clips['bend']['fps'] += 1
+        competing = {}
+
+        def compete(path):
+            atomic_json(path, {'owner': 'another writer'})
+            competing[path.relative_to(rig.root).as_posix()] = sha256(path)
+
+        def race(source, target):
+            if target.parent == rig.root / 'rig/revisions':
+                compete(target)
+            _rename_no_replace(source, target)
+            if target.parent == rig.root / 'animations':
+                # Another writer reuses the vacated temporary name and replaces our clip.
+                if source.parent == target.parent:
+                    compete(source)
+                compete(target)
+
+        with patch('rig_jobs._rename_no_replace', race), self.assertRaises(FileExistsError):
+            save_rig(rig)
+        self.assertEqual(run_files(rig.root), before | competing)
 
     def test_clip_limit_rejection_leaves_no_new_geometry_weights_or_animations(self):
         rig = self.approved_fixture()
