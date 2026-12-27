@@ -257,6 +257,28 @@ class ContractTests(unittest.TestCase):
         value['cage']['vertices'] = 5
         self.rejects(value, 'CAGE', '/cage')
 
+    def test_cage_euler_characteristic_fits_components(self):
+        two_tets = TETRAHEDRON + [tuple(v + 4 for v in face) for face in TETRAHEDRON]
+        tet_and_tri = TETRAHEDRON + [(4, 5, 6), (4, 6, 5)]
+        for faces in (TETRAHEDRON, two_tets, tet_and_tri):
+            validate_contract(surface(faces, edge_creases=[]))
+        # A fifth vertex on a closed tetrahedron gives Euler characteristic 3 with room for one component.
+        extra_tet = surface(TETRAHEDRON, edge_creases=[])
+        extra_tet['cage']['vertices'] = 5
+        self.rejects(extra_tet, 'CAGE', '/cage')
+        with self.assertRaises(RigError):
+            subdivided_counts(extra_tet['cage'], 2)
+        # Nine vertices cannot hold three disjoint components with twelve edges.
+        extra_two_tets = surface(two_tets, edge_creases=[])
+        extra_two_tets['cage']['vertices'] = 9
+        self.rejects(extra_two_tets, 'CAGE', '/cage')
+        # An open square pyramid has one boundary loop and cannot hold two interior vertices (Euler 2 > 1).
+        open_pyramid = [(4, i, (i + 1) % 4) for i in range(4)]
+        validate_contract(surface(open_pyramid, edge_creases=[]))
+        extra_pyramid = surface(open_pyramid, edge_creases=[])
+        extra_pyramid['cage']['vertices'] = 6
+        self.rejects(extra_pyramid, 'CAGE', '/cage')
+
     def test_degree_two_components_have_one_or_two_faces(self):
         pentagon = (0, 1, 2, 3, 4)
         for extra in ([], [(5, 6, 7)]):
@@ -283,11 +305,32 @@ class ContractTests(unittest.TestCase):
         value = report(triangles * 2)
         value['result'].update(triangles=0, quads=3, quad_ratio=1)
         self.rejects(value, 'TOPOLOGY')
+        # A closed pair of triangles plus a pair of quads is valid, while three triangles and one pentagon is not.
+        tri_and_quad = [(0, 1, 2), (0, 2, 1), (3, 4, 5, 6), (3, 6, 5, 4)]
+        valid = report(tri_and_quad)
+        validate_contract(valid)
+        unmatched = deepcopy(valid)
+        unmatched['result'].update(triangles=3, quads=0, ngons=1, quad_ratio=0)
+        self.rejects(unmatched, 'TOPOLOGY', '/result')
+        # One open quad plus a closed 2-sided pentagon cannot be reported as one triangle and two n-gons.
+        mixed = report([(0, 1, 2, 3), (4, 5, 6, 7, 8), (4, 8, 7, 6, 5)])
+        validate_contract(mixed)
+        mixed['result'].update(triangles=1, quads=0, ngons=2, quad_ratio=0)
+        self.rejects(mixed, 'TOPOLOGY', '/result')
 
     def test_crease_ends_leave_two_edges_per_vertex(self):
         star = [dict(vertices=[0, i], weight=.5) for i in (1, 2, 3)]
         validate_contract(surface([(0, 1, 2), (0, 2, 3)], edge_creases=star))
         self.rejects(surface([(0, 1, 2, 3)], edge_creases=star), 'CREASE', '/edge_creases')
+        # A three-edge path on a single quad leaves one edge to close it; a triangle of creases cannot reach vertex 3.
+        path = [dict(vertices=[i, i + 1], weight=.5) for i in range(3)]
+        triangle = [dict(vertices=list(pair), weight=.5) for pair in ((0, 1), (1, 2), (0, 2))]
+        validate_contract(surface([(0, 1, 2, 3)], edge_creases=path))
+        self.rejects(surface([(0, 1, 2, 3)], edge_creases=triangle), 'CREASE', '/edge_creases')
+        # A premature triangle loop also cannot lie on a single pentagon or hexagon, though it fits two triangles.
+        self.rejects(surface([(0, 1, 2, 3, 4)], edge_creases=triangle), 'CREASE', '/edge_creases')
+        self.rejects(surface([(0, 1, 2, 3, 4, 5)], edge_creases=triangle), 'CREASE', '/edge_creases')
+        validate_contract(surface([(0, 1, 2), (3, 4, 5)], edge_creases=triangle))
 
     def test_creases_name_each_edge_and_vertex_once(self):
         crease = lambda a, b, weight=.5: dict(vertices=[a, b], weight=weight)
@@ -388,10 +431,36 @@ class ContractTests(unittest.TestCase):
                                singularity_poles=0, interior_valence4_ratio=None)
         self.rejects(value, 'TOPOLOGY', '/result')
 
+    def test_odd_sided_edges_fit_even_outer_degrees(self):
+        # Four outer vertices can carry at most four even-degree boundary edges, not all six pairs.
+        value = report([(0, 1, 2), (0, 2, 3)])
+        value['result'].update(edges=6, boundary_edges=6, non_manifold_edges=0, interior_vertices=0,
+                               interior_valence4_vertices=0, singularity_poles=0, interior_valence4_ratio=None,
+                               signed_volume_m3=None)
+        self.rejects(value, 'TOPOLOGY', '/result/boundary_edges')
+        # Mixed boundary and odd-sided nonmanifold edges share the same even-degree cap on four outer vertices.
+        mixed = deepcopy(value)
+        mixed['result'].update(triangles=3, face_corners=9, boundary_edges=3, non_manifold_edges=2)
+        self.rejects(mixed, 'TOPOLOGY', '/result')
+        # Even-sided (4-sided) nonmanifold edges do not add odd-degree edges, so four boundary + two 4-sided is valid.
+        four_sided = [(0, 1, 2), (0, 2, 3), (0, 2, 4), (2, 0, 4),
+                      (1, 3, 5), (3, 1, 5), (1, 3, 6), (3, 1, 6)]
+        validate_contract(report(four_sided))
+        # Five outer vertices have max 10 even-degree edges (K5); 8 or 9 leave an impossible 2- or 1-edge complement.
+        k5_gap = report([(0, 1, 2), (0, 2, 3), (0, 3, 4)])
+        k5_gap['result'].update(edges=9, triangles=3, quads=0, face_corners=9, quad_ratio=0, boundary_edges=9,
+                                non_manifold_edges=0, interior_vertices=0, interior_valence4_vertices=0,
+                                singularity_poles=0, interior_valence4_ratio=None)
+        self.rejects(k5_gap, 'TOPOLOGY', '/result/boundary_edges')
+
     def test_regular_vertices_leave_enough_edge_ends_for_poles(self):
         octahedron = [(tip, i, (i + 1) % 4) for tip in (4, 5) for i in range(4)]
         value = report(octahedron)
         validate_contract(value)
+        # One regular vertex leaves 20 ends for five poles (5, 5, 5, 3, 2), but three degree-5 vertices need degree >= 3.
+        one_regular = deepcopy(value)
+        one_regular['result'].update(interior_valence4_vertices=1, singularity_poles=5, interior_valence4_ratio=1 / 6)
+        self.rejects(one_regular, 'TOPOLOGY', '/result/interior_valence4_vertices')
         # Five regular vertices leave four edge ends for the sixth, making it regular too.
         value['result'].update(interior_valence4_vertices=5, singularity_poles=1, interior_valence4_ratio=5 / 6)
         self.rejects(value, 'TOPOLOGY', '/result/interior_valence4_vertices')
@@ -402,6 +471,12 @@ class ContractTests(unittest.TestCase):
         # Fourteen ends split among three poles would require degrees 5, 5 and 4.
         value['result'].update(interior_valence4_vertices=3, singularity_poles=3, interior_valence4_ratio=.5)
         self.rejects(value, 'TOPOLOGY', '/result/interior_valence4_vertices')
+        # Five universal degree-6 poles on seven vertices cannot coexist with two degree-4 regular vertices.
+        crowded = report(octahedron)
+        crowded['result'].update(vertices=7, edges=19, triangles=10, quads=2, face_corners=38, quad_ratio=2 / 12,
+                                 interior_vertices=7, interior_valence4_vertices=2, singularity_poles=5,
+                                 interior_valence4_ratio=2 / 7)
+        self.rejects(crowded, 'TOPOLOGY', '/result/interior_valence4_vertices')
 
     def test_poles_cannot_use_four_when_it_is_the_maximum_valence(self):
         pyramid = report([(0, 1, 2, 3)] + [(4, i, (i + 1) % 4) for i in range(4)])

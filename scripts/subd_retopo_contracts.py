@@ -161,6 +161,169 @@ def _cycle_faces(boundary, interior, faces):
     return fewest <= faces <= most and (boundary >= 6 or faces % 2 == int(boundary > 0))
 
 
+def _euler_fits(vertices, edges, faces, boundary, interior):
+    # Each connected manifold component has Euler characteristic at most 2 if closed
+    # (>= 3 interior vertices and >= 2 faces) and at most 1 if open (>= 3 boundary edges and >= 1 face).
+    euler = vertices - edges + faces
+    if boundary == 0:
+        max_closed = min(vertices // 3, faces // 2)
+        if euler > 2 * max_closed:
+            return False
+        components = max(1, (euler + 1) // 2)
+    else:
+        max_closed = min(interior // 3, (faces - 1) // 2)
+        max_open = min(boundary // 3, faces)
+        if euler > 2 * max_closed + max_open:
+            return False
+        closed = min(max_closed, max(0, euler - 1) // 2)
+        components = closed + max(1, euler - 2 * closed)
+    largest = vertices - 3 * (components - 1)
+    return 2 * edges <= 6 * (components - 1) + largest * (largest - 1)
+
+
+def _creases_fit(cage, pairs, degree):
+    vertices, edges, faces, corners = (int(cage[name]) for name in ('vertices', 'edges', 'faces', 'face_corners'))
+    remaining = edges - len(pairs)
+    unseen = vertices - len(degree)
+    ones = sum(ends == 1 for ends in degree.values())
+    needy = unseen + ones
+    needed = 2 * unseen + ones
+    if (2 if unseen else (1 if ones else 0)) > remaining:
+        return False
+    # Remaining edges cannot reuse pairs already creased inside the needy vertex set.
+    used_in_needy = sum(degree[first] == 1 and degree[second] == 1 for first, second in pairs)
+    if needed > remaining + min(remaining, needy * (needy - 1) // 2 - used_in_needy):
+        return False
+    if edges != vertices:
+        return True
+    # When E = V every vertex has degree two, so each closed cycle of creases is a full component.
+    adjacent = {}
+    for first, second in pairs:
+        adjacent.setdefault(first, []).append(second)
+        adjacent.setdefault(second, []).append(first)
+    seen, cycles, cycle_vertices = set(), 0, 0
+    for start in adjacent:
+        if start in seen:
+            continue
+        stack, size, closed = [start], 0, True
+        seen.add(start)
+        while stack:
+            node = stack.pop()
+            size += 1
+            if len(adjacent[node]) != 2:
+                closed = False
+            for neighbour in adjacent[node]:
+                if neighbour not in seen:
+                    seen.add(neighbour)
+                    stack.append(neighbour)
+        if closed:
+            cycles += 1
+            cycle_vertices += size
+    rest = vertices - cycle_vertices
+    if 0 < rest < 3:
+        return False
+    boundary = 2 * edges - corners
+    components = cycles + int(rest > 0)
+    return components + max(0, components - boundary // 3) <= faces
+
+
+def _is_graphical(runs):
+    # Erdős-Gallai checked at the end of each equal-degree run (and where a run crosses k = d).
+    merged, total = {}, 0
+    for value, count in runs:
+        if count > 0:
+            merged[value] = merged.get(value, 0) + count
+            total += value * count
+    if total % 2:
+        return False
+    items = sorted(merged.items(), reverse=True)
+    vertices = sum(count for _, count in items)
+
+    def holds(k):
+        if k <= 0 or k > vertices:
+            return True
+        lhs, rhs, take_left = 0, k * (k - 1), k
+        for value, count in items:
+            take = min(take_left, count)
+            lhs += take * value
+            take_left -= take
+            rest = count - take
+            if rest:
+                rhs += rest * min(value, k)
+        return lhs <= rhs
+
+    prefix = 0
+    for value, count in items:
+        if prefix < value < prefix + count and not holds(value):
+            return False
+        prefix += count
+        if not holds(prefix):
+            return False
+    return True
+
+
+def _pole_runs(poles, total, max_pole):
+    if poles == 0:
+        return [[]] if total == 0 else []
+    if total < 2 * poles or total > poles * max_pole:
+        return []
+    if total <= 3 * poles or total >= 5 * poles:
+        quotient, remainder = divmod(total, poles)
+        return [[(quotient + 1, remainder), (quotient, poles - remainder)]]
+    if max_pole < 5:
+        return []
+    high_min = (total - 3 * poles + max_pole - 4) // (max_pole - 3)
+    high_max = (total - 2 * poles) // 3
+    if high_min > high_max:
+        return []
+    pivot = (total - 3 * poles + 1) // 2
+    candidates = []
+    for high in sorted({count for count in (pivot - 1, pivot) if high_min <= count <= high_max}):
+        low_sum = min(3 * (poles - high), total - 5 * high)
+        high_sum = total - low_sum
+        qh, rh = divmod(high_sum, high)
+        runs = [(qh + 1, rh), (qh, high - rh)]
+        if poles - high:
+            ql, rl = divmod(low_sum, poles - high)
+            runs.extend([(ql + 1, rl), (ql, poles - high - rl)])
+        candidates.append(runs)
+    return candidates
+
+
+def _valences_fit(vertices, edges, inner, outer, regular, poles, max_pole):
+    vertices, edges, inner, outer, regular, poles, max_pole = (
+        int(vertices), int(edges), int(inner), int(outer), int(regular), int(poles), int(max_pole))
+    remaining = 2 * edges - 4 * regular
+    interior = regular + poles
+    low = max(2 * poles, remaining - outer * (vertices - 1))
+    high = min(poles * max_pole, _max_interior_ends(inner, interior) - 4 * regular, remaining - 2 * outer)
+    if low > high:
+        return False
+    if outer == 0:
+        pole_totals = (remaining,) if low <= remaining <= high else ()
+    else:
+        free = poles + outer
+        if remaining <= 3 * free or remaining >= 5 * free:
+            ideal = (remaining * poles) // free
+        elif remaining <= 3 * poles + 4 * outer:
+            ideal = 3 * poles
+        elif remaining >= 5 * poles + 4 * outer:
+            ideal = 5 * poles
+        else:
+            ideal = remaining - 4 * outer
+        target = min(high, max(low, ideal))
+        pole_totals = sorted({total for total in (target - 1, target, target + 1) if low <= total <= high})
+    for pole_total in pole_totals:
+        outer_runs = []
+        if outer:
+            qo, ro = divmod(remaining - pole_total, outer)
+            outer_runs = [(qo + 1, ro), (qo, outer - ro)]
+        for pole_runs in _pole_runs(poles, pole_total, max_pole):
+            if _is_graphical([(4, regular), *outer_runs, *pole_runs]):
+                return True
+    return False
+
+
 def subdivided_counts(cage, level):
     """Return the exact element counts of a manifold cage after Catmull-Clark subdivision.
 
@@ -183,8 +346,8 @@ def subdivided_counts(cage, level):
           3 * faces <= corners <= faces * vertices and
           vertices <= edges <= corners <= min(2, faces) * edges and
           (edges != vertices or _cycle_faces(boundary, interior, faces)) and
-          2 * edges <= vertices * (vertices - 1), 'CAGE', 'The counts cannot belong to one manifold cage.',
-          asset='/cage')
+          _euler_fits(vertices, edges, faces, boundary, interior),
+          'CAGE', 'The counts cannot belong to one manifold cage.', asset='/cage')
     for _ in range(int(level)):
         vertices, edges, faces, corners = vertices + edges + faces, 2 * edges + corners, corners, 4 * corners
     return dict(vertices=vertices, edges=edges, faces=faces, face_corners=corners)
@@ -193,11 +356,11 @@ def subdivided_counts(cage, level):
 def _surface(value):
     cage = value['cage']
     counts = subdivided_counts(cage, value['level'])
-    vertices, edges = cage['vertices'], cage['edges']
+    vertices, edges = int(cage['vertices']), int(cage['edges'])
     pairs, corner_ids = set(), set()
     degree = Counter()
     for index, crease in enumerate(value['edge_creases']):
-        first, second = crease['vertices']
+        first, second = int(crease['vertices'][0]), int(crease['vertices'][1])
         # One spelling for each edge, so a repeat cannot hide behind the other direction.
         _need(first < second < vertices, 'CREASE', 'Name two vertices of the cage, the lower index first.',
               asset=f'/edge_creases/{index}/vertices')
@@ -205,8 +368,7 @@ def _surface(value):
         pairs.add((first, second))
         degree.update((first, second))
     _need(len(pairs) <= edges, 'CREASE', 'There are more creased edges than edges in the cage.', asset='/edge_creases')
-    extra = sum(max(0, ends - 2) for ends in degree.values())
-    _need(2 * vertices + extra <= 2 * edges, 'CREASE', 'Creases leave too few edges for the other vertices.',
+    _need(_creases_fit(cage, pairs, degree), 'CREASE', 'Creases leave too few edges for the other vertices.',
           asset='/edge_creases')
     for index, crease in enumerate(value['vertex_creases']):
         vertex = crease['vertex']
@@ -225,10 +387,10 @@ def _result(value):
     def check(condition, message, name=''):
         _need(condition, 'TOPOLOGY', message, asset='/result' + name)
 
-    vertices, edges, corners = value['vertices'], value['edges'], value['face_corners']
-    triangles, quads, ngons = value['triangles'], value['quads'], value['ngons']
-    boundary, nonmanifold = value['boundary_edges'], value['non_manifold_edges']
-    interior, regular, poles = (value[name] for name in
+    vertices, edges, corners = int(value['vertices']), int(value['edges']), int(value['face_corners'])
+    triangles, quads, ngons = int(value['triangles']), int(value['quads']), int(value['ngons'])
+    boundary, nonmanifold = int(value['boundary_edges']), int(value['non_manifold_edges'])
+    interior, regular, poles = (int(value[name]) for name in
                                 ('interior_vertices', 'interior_valence4_vertices', 'singularity_poles'))
     faces = triangles + quads + ngons
     ngon_corners = corners - 3 * triangles - 4 * quads
@@ -249,14 +411,19 @@ def _result(value):
     check(2 * open_edges <= outer * (outer - 1),
           'Boundary and nonmanifold edges need distinct outer vertex pairs.', '/interior_vertices')
     check(regular + poles == interior, 'Every interior vertex is either regular or a pole.', '/singularity_poles')
+    # Each face contributes two sides at every vertex, so odd-sided edges have even
+    # degree at every outer vertex: at most 2 * floor((outer - 1) / 2) each.
+    max_odd_edges = outer * ((outer - 1) // 2)
     # Without multi-sided edges, boundary cycles may share vertices but cannot have loose ends.
     if boundary and not nonmanifold:
-        check(3 <= outer <= boundary, 'Boundary edges must form cycles.', '/boundary_edges')
+        check(3 <= outer <= boundary <= max_odd_edges and
+              (outer % 2 == 0 or max_odd_edges - boundary not in (1, 2)),
+              'Boundary edges must form cycles.', '/boundary_edges')
     if nonmanifold:
         # Each face contributes two sides at each vertex. Odd-sided edges
         # therefore form cycles. Each even nonmanifold edge needs >= 4 sides.
         min_odd = max(nonmanifold_sides % 2, 4 * nonmanifold - nonmanifold_sides)
-        max_odd = nonmanifold
+        max_odd = min(nonmanifold, max_odd_edges - boundary)
         if faces % 2 == 0:
             max_odd = min(max_odd, faces * nonmanifold - nonmanifold_sides)
         # Odd edges use at most one vertex each in their cycles. Each
@@ -264,26 +431,25 @@ def _result(value):
         max_odd = min(max_odd, 2 * open_edges - outer - boundary)
         required = max(min_odd, 3 - boundary)
         required += (nonmanifold_sides - required) % 2
+        if outer % 2 and max_odd_edges - (boundary + required) in (1, 2):
+            required += 2
         check(boundary + min_odd == 0 or required <= max_odd,
               'Odd-sided edges must form cycles.')
     elif edges == vertices:
-        check(outer == boundary and _cycle_faces(boundary, interior, faces),
+        odd_corners = 3 * (triangles % 2) + 4 * (quads % 2) + 5 * (ngons % 2)
+        check(outer == boundary and _cycle_faces(boundary, interior, faces) and
+              (odd_corners == boundary if boundary < 6 else odd_corners <= boundary),
               'Each degree-two component needs one or two faces.')
     check(value['signed_volume_m3'] is None or open_edges == 0, 'Only a closed manifold mesh has a volume.',
           '/signed_volume_m3')
     # Each remaining vertex needs at least two distinct neighbours. Only outer vertices
     # may still have valence four. Each interior vertex has one face per incident edge.
-    remaining = 2 * edges - 4 * regular
     max_interior = min(vertices - 1, faces)
     max_pole = 3 if max_interior == 4 else max_interior
-    # With a maximum of five, falling one short of the total forces a four too.
-    forced_four = outer == 0 and ((poles == 1 and remaining == 4) or
-                                  (max_pole == 5 and remaining == 5 * poles - 1))
     check((not regular or max_interior >= 4) and
           4 * regular <= _max_interior_ends(inner, regular) and
           4 * regular + 2 * poles <= _max_interior_ends(inner, interior) and
-          2 * (outer + poles) <= remaining <= outer * (vertices - 1) + poles * max_pole and
-          not forced_four,
+          _valences_fit(vertices, edges, inner, outer, regular, poles, max_pole),
           'This many vertices of valence 4 cannot fit the edge count.', '/interior_valence4_vertices')
     for name, part, total in (('quad_ratio', quads, faces), ('interior_valence4_ratio', regular, interior)):
         ratio = part / total if total else None
