@@ -17,7 +17,36 @@ import numpy as np
 MAX_POINTS = 200_000
 MAX_AXIS = 128
 MAX_WORK = 10_000_000
-_OFFSETS = tuple(product((-1, 0, 1), repeat=3))
+# The computed bin coordinates can round across a boundary. At the 1e12
+# coordinate/radius limit their error is well below one bin, so two bins in
+# each direction conservatively include every point within the radius.
+_OFFSETS = tuple(product(range(-2, 3), repeat=3))
+
+
+def _matrix_shape(value, rows=None):
+    """Validate bounded materialized matrices before allocating a float copy."""
+    if isinstance(value, np.ndarray):
+        if (value.ndim != 2 or value.shape[1:] != (3,)
+                or not 1 <= value.shape[0] <= MAX_POINTS
+                or (rows is not None and value.shape[0] != rows)
+                or value.dtype.kind not in 'fiu'):
+            raise ValueError('invalid matrix shape or type')
+        return value.shape[0]
+    if not isinstance(value, (list, tuple)) or not 1 <= len(value) <= MAX_POINTS:
+        raise ValueError('invalid matrix shape or type')
+    if rows is not None and len(value) != rows:
+        raise ValueError('invalid matrix shape or type')
+    for row in value:
+        if isinstance(row, np.ndarray):
+            if row.shape != (3,) or row.dtype.kind not in 'fiu':
+                raise ValueError('invalid matrix shape or type')
+        elif not isinstance(row, (list, tuple)) or len(row) != 3:
+            raise ValueError('invalid matrix shape or type')
+        for item in row:
+            if not (type(item) in (int, float) or
+                    isinstance(item, np.generic) and item.dtype.kind in 'fiu'):
+                raise ValueError('invalid matrix shape or type')
+    return len(value)
 
 
 def evaluate_mls_field(points, normals, bounds, shape, radius, *, max_work=MAX_WORK):
@@ -26,7 +55,7 @@ def evaluate_mls_field(points, normals, bounds, shape, radius, *, max_work=MAX_W
     ``bounds`` is (minimum, maximum), each a 3-vector; ``shape`` contains
     three counts, each 1..128. A singleton axis samples its minimum. Radius is
     positive, in the same units as points. The preflight work limit counts
-    every candidate point in the 27 neighboring bins, including candidates
+    every candidate point in the 125 neighboring bins, including candidates
     outside the spherical cutoff. It cannot be raised above MAX_WORK.
     """
     try:
@@ -37,6 +66,9 @@ def evaluate_mls_field(points, normals, bounds, shape, radius, *, max_work=MAX_W
     if (len(shape) != 3 or any(x < 1 or x > MAX_AXIS for x in shape)
             or max_work < 1 or max_work > MAX_WORK):
         raise ValueError('grid shape or work limit out of bounds')
+    count = _matrix_shape(points)
+    _matrix_shape(normals, count)
+    _matrix_shape(bounds, 2)
     try:
         radius = float(radius)
         points = np.asarray(points, dtype=np.float64)
@@ -89,12 +121,13 @@ def evaluate_mls_field(points, normals, bounds, shape, radius, *, max_work=MAX_W
         if not candidates:
             continue
         position = np.array([axes[i][index[i]] for i in range(3)])
-        delta = (position - points[candidates]) / radius
+        displacement = position - points[candidates]
+        delta = displacement / radius
         distance2 = np.einsum('ij,ij->i', delta, delta)
         inside = distance2 <= 1.0
         if not np.any(inside):
             continue
         weights = np.exp(-4.0 * distance2[inside])
-        signed = np.einsum('ij,ij->i', delta[inside], normals[np.asarray(candidates)[inside]])
-        field[index] = radius * (np.dot(weights, signed) / weights.sum())
+        signed = np.einsum('ij,ij->i', displacement[inside], normals[np.asarray(candidates)[inside]])
+        field[index] = np.dot(weights / weights.sum(), signed)
     return field

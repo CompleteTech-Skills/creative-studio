@@ -2,6 +2,7 @@
 from pathlib import Path
 import sys
 import unittest
+from unittest.mock import patch
 
 import numpy as np
 
@@ -47,6 +48,37 @@ class FieldTests(unittest.TestCase):
                        dict(bounds=((1, 0, 0), (0, 0, 0))), dict(max_work=1)):
             with self.subTest(kwargs=kwargs), self.assertRaises(ValueError):
                 call(**kwargs)
+
+    def test_rounded_bin_boundary_and_budget(self):
+        p = [[-.3, 0., 0.]]
+        n = [[1., 0., 0.]]
+        bounds = ((-1., 0., 0.), (-.2, 0., 0.))
+        field = evaluate_mls_field(p, n, bounds, (2, 1, 1), .1)
+        self.assertAlmostEqual(field[1, 0, 0], .1)
+        # The endpoint's two-bin-away candidate must also count in preflight.
+        with self.assertRaises(ValueError):
+            evaluate_mls_field(p * 2, n * 2, bounds, (2, 1, 1), .1, max_work=1)
+
+    def test_oversized_inputs_rejected_before_conversion(self):
+        huge = np.broadcast_to(np.float32(0), (100_000_000, 3))
+        p = [[0., 0., 0.]]
+        bounds = ((0., 0., 0.), (0., 0., 0.))
+        asarray = np.asarray
+        def guarded_asarray(value, *args, **kwargs):
+            if value is huge:
+                self.fail('oversized input reached dtype conversion')
+            return asarray(value, *args, **kwargs)
+        for args in ((huge, p, bounds), (p, huge, bounds), (p, p, huge)):
+            with self.subTest(which=next(i for i, x in enumerate(args) if x is huge)):
+                with patch('pointcloud_reconstruct.np.asarray', side_effect=guarded_asarray):
+                    with self.assertRaises(ValueError):
+                        evaluate_mls_field(*args, (1, 1, 1), 1.)
+
+    def test_large_radius_preserves_small_signed_distance(self):
+        field = evaluate_mls_field([[0., 0., 0.]], [[1., 0., 0.]],
+                                   ((1e-30, 0., 0.), (1e-30, 0., 0.)),
+                                   (1, 1, 1), 1e300)
+        self.assertEqual(field[0, 0, 0], 1e-30)
 
     def test_radius_cutoff_and_budget_counts_candidates(self):
         p = np.array([[0., 0., 0.], [.9, .9, .9]])
