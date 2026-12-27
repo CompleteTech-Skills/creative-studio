@@ -74,9 +74,8 @@ def _pose(manifest):
             losses.append({'component': ident, 'kind': 'inferred-artwork',
                            'detail': 'Only the observed component image was exported.'})
     for key, value in manifest.get('extensions', {}).items():
-        if key not in ('palette', 'segmentation_diagnostics', 'fixture', 'fixture_name'):
-            losses.append({'kind': 'unsupported-extension', 'name': key, 'value': value,
-                           'detail': 'Extension metadata, including any layer effects, is not applied.'})
+        losses.append({'kind': 'unsupported-extension', 'name': key, 'value': value,
+                       'detail': 'Extension metadata, including any layer effects, is not applied.'})
     return ({'skeleton': {'spine': '4.1', 'width': manifest['canvas']['width'], 'height': height},
              'bones': bones, 'slots': slots,
              'skins': [{'name': 'default', 'attachments': attachments}], 'animations': {}},

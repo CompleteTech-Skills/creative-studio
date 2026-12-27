@@ -30,10 +30,20 @@ class SpineExportTests(unittest.TestCase):
             if part['id'] in pivots:
                 part['pivot'] = pivots[part['id']]
         annotation['extensions']['layer_effects'] = {'eye': ['blur']}
+        annotation['extensions']['fixture'] = {'layer_effects': {'torso': ['glow']}}
+        annotation['extensions']['fixture_name'] = {'layer_effects': {'eye': ['shadow']}}
         fixture.annotation.write_text(json.dumps(annotation))
         self.run = self.root / 'run'
         self.manifest = create_decomposition(fixture.source, self.run, annotations=fixture.annotation,
                                              origin=FIXTURE_ORIGIN, fixture=True)
+
+    def test_all_extensions_are_reported_with_their_values(self):
+        output = self.root / 'spine'
+        export_spine_json(self.run, output)
+        losses = json.loads((output / 'loss_report.json').read_text())['losses']
+        extensions = {loss['name']: loss['value'] for loss in losses
+                      if loss['kind'] == 'unsupported-extension'}
+        self.assertEqual(extensions, self.manifest['extensions'])
 
     def test_nested_corners_order_and_images(self):
         output = self.root / 'spine'
