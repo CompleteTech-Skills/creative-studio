@@ -451,6 +451,14 @@ class StoryboardTest(unittest.TestCase):
                                     capture_output=True, text=True)
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertTrue((out / 'storyboard.html').is_file())
+            self.shots[0]['focal_length_mm'] = 10**309
+            self.write()
+            invalid_out = self.root / 'invalid-output'
+            result = subprocess.run([sys.executable, str(SCRIPT), str(self.manifest), str(invalid_out)],
+                                    capture_output=True, text=True)
+            self.assertEqual(result.returncode, 1)
+            self.assertRegex(result.stderr, r'^error: focal_length_mm .*10000\n$')
+            self.assertFalse(invalid_out.exists())
         else:
             with self.assertRaisesRegex(ValueError, 'secure input file access is not supported'):
                 self.module.read_storyboard(self.manifest)
@@ -566,14 +574,14 @@ class StoryboardTest(unittest.TestCase):
         for field, value, message in [('duration_frames', True, 'duration_frames'),
                                       ('keyframe', '/tmp/frame.png', 'input root'),
                                       ('focal_length_mm', -1, 'focal_length_mm'),
+                                      ('focal_length_mm', 10**309, 'focal_length_mm'),
+                                      ('focal_length_mm', float('inf'), 'focal_length_mm'),
+                                      ('focal_length_mm', float('nan'), 'focal_length_mm'),
                                       ('dialogue', 'x' * 5000, 'dialogue')]:
-            with self.subTest(field=field):
-                old = self.shots[0][field]
-                self.shots[0][field] = value
+            with self.subTest(field=field, value=value), mock.patch.dict(self.shots[0], {field: value}):
                 self.write()
                 with self.assertRaisesRegex(ValueError, message):
                     self.parse()
-                self.shots[0][field] = old
 
 if __name__ == '__main__':
     unittest.main()

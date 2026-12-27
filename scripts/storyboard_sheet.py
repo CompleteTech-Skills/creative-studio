@@ -32,7 +32,6 @@ from fractions import Fraction
 import html
 import io
 import json
-import math
 import os
 import re
 import stat
@@ -278,8 +277,8 @@ def _read_storyboard_data(data, root_fd):
         if type(frames) is not int or not 1 <= frames <= 10_000_000:
             raise ValueError('duration_frames must be a positive bounded integer')
         focal = shot.get('focal_length_mm')
-        if isinstance(focal, bool) or not isinstance(focal, (int, float)) or not math.isfinite(focal) or not 0 < focal <= 10000:
-            raise ValueError('focal_length_mm must be a positive finite number')
+        if isinstance(focal, bool) or not isinstance(focal, (int, float)) or not 0 < focal <= 10000:
+            raise ValueError('focal_length_mm must be a positive number no greater than 10000')
         movement = _text(shot, 'movement', 300)
         dialogue = _text(shot, 'dialogue', 800)
         action = _text(shot, 'action', 800)
