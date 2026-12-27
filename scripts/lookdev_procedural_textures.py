@@ -76,8 +76,9 @@ def generate_texture_set(kind, *, width=512, height=512, seed=0):
 
     # Central periodic derivatives in the unique domain. Top-down image rows
     # reverse the V axis, hence the positive row derivative in the green channel.
-    dx = (np.roll(field, -1, axis=1) - np.roll(field, 1, axis=1)) * 0.5
-    dy = (np.roll(field, -1, axis=0) - np.roll(field, 1, axis=0)) * 0.5
+    # Scale for each axis's sample spacing, preserving the gain at 65 samples.
+    dx = (np.roll(field, -1, axis=1) - np.roll(field, 1, axis=1)) * (0.5 * (width - 1) / 64)
+    dy = (np.roll(field, -1, axis=0) - np.roll(field, 1, axis=0)) * (0.5 * (height - 1) / 64)
     normal = np.stack((-2*dx, 2*dy, np.ones_like(field)), axis=-1)
     normal /= np.linalg.norm(normal, axis=-1, keepdims=True)
     # Match the previous gain at 65 samples per axis, while measuring each

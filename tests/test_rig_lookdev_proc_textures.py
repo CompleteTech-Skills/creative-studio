@@ -53,6 +53,17 @@ class ProceduralTexturesTests(unittest.TestCase):
             self.assertGreater(np.corrcoef(-dx.ravel(), normals[..., 0].ravel())[0, 1], 0.97)
             self.assertGreater(np.corrcoef(dy.ravel(), normals[..., 1].ravel())[0, 1], 0.97)
 
+    def test_normals_track_both_axes_at_unequal_resolutions(self):
+        for kind in ('brushed_metal', 'woven_fabric'):
+            samples = []
+            for width, height in ((257, 129), (129, 257)):
+                payload = generate_texture_set(kind, width=width, height=height, seed=7)['maps']['normal']
+                with Image.open(io.BytesIO(payload)) as image:
+                    pixels = np.asarray(image, dtype=int)
+                samples.append(pixels[::1 if height == 129 else 2, ::1 if width == 129 else 2])
+            with self.subTest(kind=kind):
+                self.assertLessEqual(np.abs(samples[0] - samples[1]).max(), 2)
+
     def test_seed_repeatability_and_variation(self):
         for kind in ('brushed_metal', 'woven_fabric'):
             a = generate_texture_set(kind, width=64, height=48, seed=2)
