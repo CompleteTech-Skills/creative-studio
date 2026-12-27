@@ -52,6 +52,10 @@ never rewritten. PNG output is a new derivative with its own content hash;
 
 ## UV operations
 
+Colors, UVs, positions, tangents, triangle indices and numeric settings must be
+real numbers that fit a float. Text, true/false and larger whole numbers reject
+with a typed error instead of being converted.
+
 `transform_uv` implements glTF scale → rotation about origin → translation and
 explicit repeat/clamp/mirror/no wrapping. `validate_uvs` handles up to eight UV
 sets, index coverage, degenerate and mirrored triangles, and positive-area
