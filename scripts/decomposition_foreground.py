@@ -41,6 +41,7 @@ MODEL_NAME = 'maskrcnn_resnet50_fpn_coco-bf2d0c1e.pth'
 MODEL_SHA256 = 'bf2d0c1efbc936eeee2bc95a48e80ebc86b891f61b0106485937fc29f9315fc0'
 MODEL_URL = 'https://download.pytorch.org/models/' + MODEL_NAME
 MAX_CANDIDATES = 32
+CANDIDATE_IDS = frozenset(f'candidate-{i}' for i in range(1, MAX_CANDIDATES + 1))
 MAX_PIXELS = 1_500_000
 VERSIONS = {'torch': '2.10.0', 'torchvision': '0.25.0'}
 IMAGE_SUFFIXES = {'.png', '.webp', '.jpg', '.jpeg'}
@@ -591,13 +592,15 @@ SELECTION['properties']['identity_method'] = {'const': SELECTION_IDENTITY}
 
 
 def is_native_selection(record):
-    # Applications also use foreground_analysis. Older selections predate
-    # identity_method but reference the canonical receipt and its digest.
-    return isinstance(record, dict) and (
-        record.get('identity_method') == SELECTION_IDENTITY or
-        record.get('receipt') == RETAINED_RECEIPT or
-        ('receipt_sha256' in record and 'selected_ids' in record)
-    )
+    if not isinstance(record, dict):
+        return False
+    if record.get('identity_method') == SELECTION_IDENTITY or record.get('receipt') == RETAINED_RECEIPT:
+        return True
+    # Applications also store receipt digests and IDs here. A partial
+    # historical record needs at least one native candidate to identify it.
+    identifiers = record.get('selected_ids')
+    return ('receipt_sha256' in record and isinstance(identifiers, list) and
+            any(isinstance(item, str) and item in CANDIDATE_IDS for item in identifiers))
 
 
 def _has_retained_proposal(retained):
