@@ -4,10 +4,13 @@ This contract validates requests and PCM WAV inputs; it does not render audio.
 The JSON schema describes structure, while validate_scene also checks ordering,
 orientation, portable paths and complete WAV decoding.
 """
+from contextlib import contextmanager
 from copy import deepcopy
 import math
+import os
 from pathlib import Path
 import re
+import stat
 import unicodedata
 import wave
 
@@ -101,33 +104,53 @@ def _trajectory(items, listener=False):
                 raise ValueError('forward and up must be independent')
 
 
+@contextmanager
+def regular_input(path):
+    def opener(name, flags):
+        # An idle FIFO would otherwise block before we could inspect it.
+        return os.open(name, flags | getattr(os, 'O_NONBLOCK', 0))
+
+    with open(path, 'rb', opener=opener) as stream:
+        info = os.fstat(stream.fileno())
+        if not stat.S_ISREG(info.st_mode):
+            raise ValueError('input must be a regular file')
+        yield stream, info.st_size
+
+
 def _wav(root, ref, rate):
     existing_relative(ref, profile='scene3d')
     if not ref.lower().endswith('.wav'):
         raise ValueError('wav_ref must name a WAV file')
     try:
-        path = (root / ref).resolve()
-        if not path.is_relative_to(root):
-            raise ValueError('wav_ref escapes the scene directory')
-        size = path.stat().st_size
-        if not 0 < size <= MAX_WAV_BYTES or not path.is_file():
-            raise ValueError('WAV file size exceeds limit')
-        with wave.open(str(path), 'rb') as wav:
-            if wav.getframerate() != rate or wav.getnchannels() not in (1, 2) or wav.getsampwidth() not in (1, 2, 3, 4):
-                raise ValueError('WAV must be mono or stereo PCM at the scene sample rate')
-            frame_size = wav.getnchannels() * wav.getsampwidth()
-            # wave rounds getnframes() down, so inspect the declared chunk size.
-            remaining = wav._data_chunk.chunksize
-            if remaining % frame_size:
-                raise ValueError('WAV data ends in a partial frame')
-            if remaining == 0 or remaining > MAX_WAV_BYTES:
-                raise ValueError('WAV data size exceeds limit or is empty')
-            while remaining:
-                frames = min(4096, remaining // frame_size)
-                data = wav.readframes(frames)
-                if not data or len(data) != frames * frame_size:
-                    raise ValueError('truncated WAV data')
-                remaining -= len(data)
+        path = root
+        for part in ref.split('/'):
+            # References are NFC. Some filesystems list decomposed names
+            # and allow lookups with a different case.
+            with os.scandir(path) as entries:
+                if not any(unicodedata.normalize('NFC', e.name) == part for e in entries):
+                    raise ValueError('wav_ref spelling does not match a directory entry')
+            path = (path / part).resolve()
+            if not path.is_relative_to(root):
+                raise ValueError('wav_ref escapes the scene directory')
+        with regular_input(path) as (stream, size):
+            if not 0 < size <= MAX_WAV_BYTES:
+                raise ValueError('WAV file size exceeds limit')
+            with wave.open(stream, 'rb') as wav:
+                if wav.getframerate() != rate or wav.getnchannels() not in (1, 2) or wav.getsampwidth() not in (1, 2, 3, 4):
+                    raise ValueError('WAV must be mono or stereo PCM at the scene sample rate')
+                frame_size = wav.getnchannels() * wav.getsampwidth()
+                # wave rounds getnframes() down, so inspect the declared chunk size.
+                remaining = wav._data_chunk.chunksize
+                if remaining % frame_size:
+                    raise ValueError('WAV data ends in a partial frame')
+                if remaining == 0 or remaining > MAX_WAV_BYTES:
+                    raise ValueError('WAV data size exceeds limit or is empty')
+                while remaining:
+                    frames = min(4096, remaining // frame_size)
+                    data = wav.readframes(frames)
+                    if not data or len(data) != frames * frame_size:
+                        raise ValueError('truncated WAV data')
+                    remaining -= len(data)
         return size
     except (OSError, EOFError, RuntimeError, wave.Error) as exc:
         raise ValueError(f'cannot decode WAV: {ref}') from exc

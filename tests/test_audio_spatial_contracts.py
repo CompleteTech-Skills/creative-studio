@@ -1,5 +1,6 @@
 import copy
 import json
+import os
 from pathlib import Path
 import subprocess
 import struct
@@ -90,6 +91,45 @@ class SpatialTests(unittest.TestCase):
                     else:
                         with self.assertRaisesRegex(ValueError, 'collision'):
                             self.validate(value)
+
+    def test_single_wav_reference_matches_stored_case(self):
+        # Lookup succeeds as on a case-insensitive volume. Simulate the
+        # spellings returned by directory enumeration independently.
+        folder = self.root / 'Café'
+        folder.mkdir()
+        (self.root / 'source.wav').rename(folder / 'source.wav')
+        value = scene()
+        value['emitters'][0]['wav_ref'] = 'Café/source.wav'
+        for directory, filename, valid in (
+            ('Cafe\u0301', 'source.wav', True),
+            ('café', 'source.wav', False),
+            ('Café', 'Source.wav', False),
+        ):
+            with self.subTest(directory=directory, filename=filename):
+                with patch('os.scandir') as scan:
+                    scan.return_value.__enter__.side_effect = [
+                        [Path(directory)], [Path(filename)]]
+                    if valid:
+                        self.assertTrue(self.validate(value)['valid'])
+                    else:
+                        with self.assertRaisesRegex(ValueError, 'spelling'):
+                            self.validate(value)
+
+    @unittest.skipUnless(hasattr(os, 'mkfifo'), 'requires named pipes')
+    def test_cli_rejects_idle_scene_pipe(self):
+        pipe = self.root / 'pipe'
+        os.mkfifo(pipe)
+        link = self.root / 'scene.json'
+        link.symlink_to(pipe)
+        for path in (pipe, link):
+            with self.subTest(path=path):
+                result = subprocess.run(
+                    [sys.executable, '-S', str(ROOT / 'scripts/audio_spatial.py'),
+                     'validate', '--file', str(path)],
+                    capture_output=True, text=True, timeout=5)
+                self.assertEqual(result.returncode, 1)
+                self.assertIn('regular file', result.stderr)
+                self.assertNotIn('Traceback', result.stderr)
 
     def test_cli_rejects_symlink_loop_cleanly(self):
         source = self.root / 'source.wav'

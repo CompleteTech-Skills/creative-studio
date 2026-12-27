@@ -6,7 +6,7 @@ from pathlib import Path
 import sys
 
 from audio_spatial_contracts import (MAX_RECORD_BYTES, OUTPUT_MODES, SAMPLE_RATES,
-                                     schemas, validate_scene)
+                                     regular_input, schemas, validate_scene)
 
 
 def main():
@@ -21,7 +21,7 @@ def main():
             result = {'kinds': ['spatial-audio-scene'], 'sample_rates': SAMPLE_RATES,
                       'output_modes': OUTPUT_MODES, 'schema': schemas()['spatial-audio-scene.schema.json']}
         else:
-            with args.file.open('rb') as stream:
+            with regular_input(args.file) as (stream, _):
                 data = stream.read(MAX_RECORD_BYTES + 1)
             if len(data) > MAX_RECORD_BYTES:
                 raise ValueError('scene file exceeds size limit')
