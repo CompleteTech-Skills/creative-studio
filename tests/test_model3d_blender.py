@@ -252,7 +252,12 @@ class NamedBlenderPartTests(unittest.TestCase):
 
     def test_source_normals_use_wide_arithmetic_on_interchange_positions(self):
         u = 2**-13
+        s = 2**-21
         cases = [
+            # A valid -Y face below the rig encoder's absolute area cutoff.
+            ('body', np.float32, [[0, 0, 0], [s, 0, 0], [0, 0, s]], [0, -1, 0]),
+            # Even float64 edge subtraction loses the short edge from this origin.
+            ('body', np.float32, [[1, 1, 0], [0, 0, 0], [2**-60, 0, 0]], [0, 0, 1]),
             ('body', np.float16, [[0, 0, 0], [300, 0, 0], [0, 300, 0]], [0, 0, 1]),
             ('fin', np.int16, [[0, 0, 0], [200, 0, 0], [0, 200, 0]], [0, 0, 1]),
             # The two products differ by one, but round to the same float32.
@@ -261,13 +266,13 @@ class NamedBlenderPartTests(unittest.TestCase):
             ('fin', np.float64, [[0, 1024, 0], [1, 1024 + 1.375*u, 0], [2, 1024 + 2*u, u/2]], [u, -1, 0]),
         ]
         self.args['offset_m'] = [1, 0, 0]
-        for part, dtype, points, normal in cases:
-            with self.subTest(dtype=dtype):
+        for index, (part, dtype, points, normal) in enumerate(cases):
+            with self.subTest(dtype=dtype, points=points):
                 geometry = fixture_geometry()
                 mesh = geometry.by_id()[part]
                 mesh.positions = original = np.array(points, dtype=dtype)
                 mesh.triangles = np.array([[0, 1, 2]])
-                destination = self.dest.with_name(dtype.__name__)
+                destination = self.dest.with_name(f'case-{index}')
                 with mock.patch('model3d_blender._run', simulated_blender(geometry)):
                     roundtrip_named_part(geometry, destination, **self.args)
                 document = read_gltf(destination / 'source.glb')
@@ -275,8 +280,21 @@ class NamedBlenderPartTests(unittest.TestCase):
                 attributes = primitive['attributes']
                 np.testing.assert_array_equal(document.accessor(attributes['POSITION']), original.astype(np.float32))
                 np.testing.assert_array_equal(document.accessor(attributes['NORMAL']), [normal] * 3)
+                self.assertEqual(mesh.attributes, {})
                 self.assertIs(mesh.positions, original)
                 np.testing.assert_array_equal(mesh.positions, points)
+
+    def test_source_omits_normals_only_on_mesh_with_cancelling_faces(self):
+        body = self.geometry.by_id()['body']
+        body.positions = np.array([[0, 0, 0], [1, 0, 0], [0, 1, 0], [0, -1, 0], [-1, 0, 0]], float)
+        body.triangles = np.array([[0, 1, 2], [0, 3, 4]])
+        with mock.patch('model3d_blender._run', simulated_blender(self.geometry)):
+            roundtrip_named_part(self.geometry, self.dest, **self.args)
+        document = read_gltf(self.dest / 'source.glb')
+        _, body_primitive = material_for_part(document.json, 'body')
+        _, fin_primitive = material_for_part(document.json, 'fin')
+        self.assertNotIn('NORMAL', body_primitive['attributes'])
+        self.assertIn('NORMAL', fin_primitive['attributes'])
 
     @unittest.skipUnless(np.finfo(np.longdouble).nmant >= 55, 'Requires extended precision.')
     def test_longdouble_winding_is_checked_before_float64_rounding(self):
@@ -425,7 +443,7 @@ class NamedBlenderPartTests(unittest.TestCase):
                     self.args['base_color'], 'Clay', False)
 
     @unittest.skipUnless(os.environ.get('HATCH_RIG_BLENDER_TEST') == '1', 'Enable pinned Blender integration.')
-    def test_native_exports_reject_animation_and_skin_bindings(self):
+    def test_native_exports_reject_animation_skinning_and_instancing(self):
         roundtrip_named_part(self.geometry, self.dest, **self.args)
         changed = self.dest.parent / 'changed.glb'
 
@@ -445,6 +463,13 @@ class NamedBlenderPartTests(unittest.TestCase):
             sampler = dict(input=times, output=values, interpolation='LINEAR')
             channel = dict(sampler=0, target=dict(node=body, path='translation'))
             document['animations'] = [dict(name='move', samplers=[sampler], channels=[channel])]
+
+        def instance_body(document, binary):
+            body = next(node for node in document['nodes'] if node['name'] == 'body')
+            translations = add_accessor(document, binary, struct.pack('<6f', 0, 0, 0, 1, 0, 0), 2, 'VEC3')
+            extension = 'EXT_mesh_gpu_instancing'
+            document.setdefault('extensionsUsed', []).append(extension)
+            body.setdefault('extensions', {})[extension] = {'attributes': {'TRANSLATION': translations}}
 
         def add_skin(document, binary):
             fin = next(i for i, node in enumerate(document['nodes']) if node['name'] == 'fin')
@@ -468,7 +493,7 @@ class NamedBlenderPartTests(unittest.TestCase):
             add_attributes(document, binary)
 
         for filename, edited_part in [('reopened-source.glb', None), ('edited.glb', 'fin')]:
-            for mutation in (animate, bind_skin, add_skin, add_binding, add_attributes):
+            for mutation in (animate, instance_body, bind_skin, add_skin, add_binding, add_attributes):
                 with self.subTest(export=filename, mutation=mutation.__name__):
                     mutate_glb(self.dest / filename, changed, mutation)
                     if mutation is animate:
@@ -478,6 +503,8 @@ class NamedBlenderPartTests(unittest.TestCase):
                         self.assertEqual(track['interpolation'], 'LINEAR')
                         self.assertEqual(track['times'], [0, 1])
                         self.assertEqual(track['values'], [[0, 0, 0], [1, 0, 0]])
+                    elif mutation is instance_body:
+                        self.assertEqual(set(load_character_model(changed).geometry.by_id()), {'body', 'fin'})
                     elif mutation is bind_skin:
                         joint, = load_character_model(changed).weights['body'].joints
                         self.assertTrue(joint.endswith('-fin'))

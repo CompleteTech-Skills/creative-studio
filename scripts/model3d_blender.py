@@ -11,7 +11,7 @@ from atomic_publish import _rename_no_replace
 from rig_blender import _run
 from rig_errors import RigError, atomic_json, require, sha256
 from rig_geometry import MIN_SCENE_EXTENT_M
-from rig_gltf import GltfBuilder, export_geometry, read_gltf
+from rig_gltf import GltfBuilder, build_static_gltf, read_gltf
 from rig_import import load_character_model
 from rig_mesh_precision import exact_coordinates
 from rig_models import Geometry, validate_geometry
@@ -44,6 +44,22 @@ def _oriented_areas(points, triangles):
 def _preserves_winding(before, after, triangles):
     return all(sum(x * y for x, y in zip(a, b)) > 0
                for a, b in zip(_oriented_areas(before, triangles), _oriented_areas(after, triangles)))
+
+
+def _source_mesh(mesh, points):
+    # Sum exact area vectors before rounding so small faces survive cancellation.
+    sums = [[0, 0, 0] for _ in points]
+    for triangle, area in zip(mesh.triangles, _oriented_areas(points, mesh.triangles)):
+        for index in triangle:
+            sums[index] = [a + b for a, b in zip(sums[index], area)]
+    # Bounded float32 positions give nonzero areas of at least 2**-298,
+    # so even their squared lengths fit in float64. Only exact zero is undefined.
+    vectors = np.asarray(sums, dtype=np.float64)
+    lengths = np.linalg.norm(vectors, axis=1)
+    attributes = {}
+    if np.all(lengths > 0):
+        attributes['NORMAL'] = vectors / lengths[:, None]
+    return replace(mesh, positions=points, attributes=attributes)
 
 
 def _require_scene_extent(positions, stage):
@@ -144,6 +160,9 @@ def _verify(path, geometry, part, delta, color, material_name, fixture):
             and all('mesh' in n and type(n.get('extras', {}).get('hatchFixture')) is bool
                     and n['extras']['hatchFixture'] == fixture for n in nodes),
             'MODEL3D_BLENDER_VERIFY', 'Exported node identity or fixture provenance changed.')
+    # Optional instancing can draw multiple copies of a single decoded mesh.
+    require(all('EXT_mesh_gpu_instancing' not in node.get('extensions', {}) for node in nodes),
+            'MODEL3D_BLENDER_VERIFY', 'Named parts cannot use GPU instancing.')
     # Rest faces alone cannot reveal animation, skinning or morph deformation.
     require('animations' not in document and 'skins' not in document
             and all('skin' not in node for node in nodes)
@@ -243,11 +262,11 @@ def roundtrip_named_part(geometry, destination, *, part, offset_m, base_color, f
         before = out / 'reopened-source.glb'
         edited = out / 'edited.blend'
         after = out / 'edited.glb'
-        # The encoder computes normals in the positions' dtype. Widen the
-        # admitted float32 coordinates before edge subtraction and cross products.
-        meshes = [replace(mesh, positions=source_positions[mesh.id].astype(np.float64))
-                  for mesh in geometry.meshes]
-        export_geometry(replace(geometry, meshes=meshes), source, provenance={'fixture': fixture})
+        meshes = [_source_mesh(mesh, source_positions[mesh.id]) for mesh in geometry.meshes]
+        # Leave normals absent when a vertex has no unique area-weighted direction.
+        builder = build_static_gltf(replace(geometry, meshes=meshes), generate_normals=False)
+        builder.json['asset']['extras'] = dict(hatchSource=dict(fixture=fixture))
+        builder.write(source)
         edit = dict(part=part, offset=delta.tolist(), color=color.tolist(), copy_material=shared, material_name=material_name)
         jobs = [dict(mode='model3d-create', input=str(source), output=str(original), fixture=fixture),
                 dict(mode='model3d-edit', input=str(original), output=str(edited), export=str(before), **edit),
