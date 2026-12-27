@@ -94,6 +94,7 @@ Read [3D foundations](references/3d-foundations.md) before authoring separately 
 - **Cloth patterns:** `python scripts/cloth_pattern.py validate --file FILE`; see [cloth pattern contracts](references/cloth-pattern-contracts.md).
 - Use [studio gaffer rigs](references/lookdev-gaffer.md) to size and power lights from a subject's world bounding box.
 - See [Render3D image verification](references/render3d-verification.md) for independent PNG and EXR checks and their evidence limits.
+- [Archive and restore Render3D deliveries](references/render3d-archives.md).
 
 Preserve Y-up/meters/XYZW conventions and all existing 2D semantics; use explicit 2D/3D adapters. Structural validation never proves payload availability, execution or approval. Final cinematic media require independently verified zero audio streams.
 
