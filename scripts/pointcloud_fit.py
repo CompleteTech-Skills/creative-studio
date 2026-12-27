@@ -116,8 +116,21 @@ def fit_plane(positions, *, threshold_m=0.01, iterations=500, seed=0, normals=No
         singular = np.linalg.svd(final_inliers - final_inliers.mean(axis=0), compute_uv=False)
         if singular[0] == 0 or singular[1] <= singular[0] * 1e-12:
             raise ValueError('plane inliers are collinear')
-    alignment = float(np.dot(normal, normals[mask].sum(axis=0))) if normals is not None else 0.
-    if alignment < 0 or (alignment == 0 and normal[np.argmax(np.abs(normal))] < 0):
+    alignment = tolerance = 0.
+    if normals is not None:
+        votes = normals[mask]
+        scale = np.max(np.abs(votes))
+        if scale > 0:
+            # A common scale prevents overflow without changing relative weights.
+            votes /= scale
+            total = [math.fsum(column) for column in votes.T]
+            alignment = math.fsum(component * value for component, value in zip(normal, total))
+            # Allow for rounding in scaling, summation and the dot product,
+            # measured against the vote magnitudes before cancellation.
+            tolerance = 8 * np.finfo(float).eps * np.abs(votes).sum()
+    if abs(alignment) <= tolerance:
+        alignment = normal[np.argmax(np.abs(normal))]
+    if alignment < 0:
         normal = -normal
     offset = -float(np.dot(normal, anchor + centroid))
     # Restoring the anchor or evaluating the equation at large coordinates

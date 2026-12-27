@@ -90,6 +90,27 @@ class PlaneTests(unittest.TestCase):
         self.assertAlmostEqual(result.offset, -2)
         self.assertTrue(result.inlier_mask.all())
 
+    def test_cancelling_normals_use_canonical_sign(self):
+        points = np.array([[x, y, 2.] for x in (0, 1) for y in (0, 1)])
+        a = np.array([np.sqrt(.99), 0., -.1])
+        b = np.array([0., np.sqrt(.96), -.2])
+        normals = np.array([a, b, -a, -b])
+        for order in ([0, 1, 2, 3], [0, 2, 1, 3]):
+            with self.subTest(order=order):
+                result = fit_plane(points[order], normals=normals[order], iterations=1)
+                np.testing.assert_allclose(result.normal, [0, 0, 1], atol=1e-12)
+                self.assertAlmostEqual(result.offset, -2)
+
+    def test_orientation_tolerance_scales_with_normals(self):
+        points = [[x, y, 2.] for x in (0, 1) for y in (0, 1)]
+        for scale in (1e-100, 1., 1e100):
+            for delta, sign in ((np.finfo(float).eps, 1), (1e-10, -1)):
+                with self.subTest(scale=scale, delta=delta):
+                    normals = np.array([[0., 0., z] for z in (-1, -1, 1, 1 - delta)])
+                    result = fit_plane(points, normals=scale * normals, iterations=1)
+                    np.testing.assert_allclose(result.normal, [0, 0, sign], atol=1e-12)
+                    self.assertAlmostEqual(result.offset, -2 * sign)
+
     def test_orientation_uses_refined_inliers(self):
         corners = np.array([[x, y] for x in (-.5, .5) for y in (-.5, .5)])
         points = np.vstack([np.column_stack((corners, np.full(4, z)))
