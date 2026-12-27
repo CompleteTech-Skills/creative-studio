@@ -46,6 +46,35 @@ class AcousticAnalysisTests(unittest.TestCase):
             with self.subTest(samples=samples, rate=rate), self.assertRaises(ValueError):
                 analyze_impulse_response(samples, rate)
 
+    def test_fit_limits_are_inclusive_at_different_scales(self):
+        for scale in (0.25, 1, 1e-200):
+            with self.subTest(scale=scale):
+                result = analyze_impulse_response([3 * scale, scale] + [0] * 100, 1000)
+                self.assertAlmostEqual(result['edt'], 0.006)
+        short = analyze_impulse_response([3, 1.000001] + [0] * 100, 1000)
+        self.assertIsNone(short['edt'])
+
+    def test_fit_uses_first_crossing_of_boundary_plateaus(self):
+        # Remaining energy at samples 1 and 2 is -5 dB, then falls to
+        # the lower limit at sample 3. Only the two endpoints enter the fit.
+        upper = 10 ** -0.5
+        for metric, bottom, expected in (('t20', -25, 0.006), ('t30', -35, 0.004)):
+            lower = 10 ** (bottom / 10)
+            energies = [1 - upper, 0, upper - lower, lower]
+            for scale in (1, 1e200, 1e-200):
+                with self.subTest(metric=metric, scale=scale):
+                    samples = [scale * math.sqrt(e) for e in energies]
+                    result = analyze_impulse_response(samples + [0] * 100, 1000)
+                    self.assertAlmostEqual(result[metric], expected)
+
+    def test_fit_tail_cutoff_is_inclusive(self):
+        for scale in (1, 1e200, 1e-200):
+            with self.subTest(scale=scale):
+                samples = [scale] + [scale * 0.1] * 10
+                self.assertIsNotNone(analyze_impulse_response(samples, 1000)['edt'])
+        loud = analyze_impulse_response([1] + [0.100001] * 10, 1000)
+        self.assertIsNone(loud['edt'])
+
     def test_fit_requires_finite_levels_beyond_both_limits(self):
         result = analyze_impulse_response([1, 0.1, 0.1] + [0] * 100, 1000)
         self.assertIsNone(result['t20'])

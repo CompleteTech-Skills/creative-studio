@@ -12,6 +12,18 @@ No room simulation, filtering or plotting is performed here.
 import math
 
 
+# Subtracting logarithms can shift an exact fit boundary by a few ulps.
+_DB_TOLERANCE = 1e-10
+
+
+def _snap_level(level, upper, lower):
+    if abs(level - upper) <= _DB_TOLERANCE:
+        return upper
+    if abs(level - lower) <= _DB_TOLERANCE:
+        return lower
+    return level
+
+
 def _log_add(a, b):
     """Return the log of a sum from the logs of its nonnegative terms."""
     if a < b:
@@ -59,17 +71,21 @@ def analyze_impulse_response(samples, sample_rate):
 
     tail_count = min(len(energy), max(1, math.ceil(rate * 0.01)))
     tail_db = db_factor * (cumulative[-tail_count] - math.log(tail_count))
-    finite_edc = [(i, level) for i, level in enumerate(edc) if math.isfinite(level)]
     for key, upper, lower in (('edt', 0, -10), ('t20', -5, -25), ('t30', -5, -35)):
         # A fit needs both limits and enough dynamic range beyond the window.
-        if finite_edc[0][1] < upper or finite_edc[-1][1] > lower or tail_db > lower - 10:
+        if tail_db > lower - 10 + _DB_TOLERANCE:
             continue
+        finite_edc = [(i, _snap_level(level, upper, lower))
+                      for i, level in enumerate(edc) if math.isfinite(level)]
+        if finite_edc[0][1] < upper or finite_edc[-1][1] > lower:
+            continue
+
         def crossing(limit):
+            if finite_edc[0][1] == limit:
+                return finite_edc[0][0] / rate
             for (i, level), (j, next_level) in zip(finite_edc, finite_edc[1:]):
                 if level >= limit >= next_level and level != next_level:
                     return (i + (level - limit) / (level - next_level) * (j - i)) / rate
-            # A limit can also coincide with the first finite level.
-            return finite_edc[0][0] / rate
 
         points = [(crossing(upper), upper)]
         points.extend((i / rate, level) for i, level in finite_edc if lower < level < upper)
