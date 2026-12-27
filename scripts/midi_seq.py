@@ -157,15 +157,21 @@ def validate_file(path, root=None):
     return result
 
 
+class _ArgumentParser(argparse.ArgumentParser):
+    def error(self, message):
+        # argparse includes rejected arguments and paths in its diagnostic.
+        raise RigError('MIDI_ARGUMENTS', 'Invalid or missing arguments. See --help.', stage=STAGE)
+
+
 def main(argv=None):
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = _ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest='command', required=True)
     commands.add_parser('capabilities', help='List the contracts, allowed names, limits and conventions.')
     validate = commands.add_parser('validate', help='Validate one record and the files it declares.')
     validate.add_argument('--file', required=True, help='MIDI sequence, synth patch or score arrangement JSON record.')
     validate.add_argument('--root', help='Folder that every referenced path starts from (default: folder of --file).')
-    args = parser.parse_args(argv)
     try:
+        args = parser.parse_args(argv)
         result = capabilities() if args.command == 'capabilities' else validate_file(args.file, args.root)
     except RigError as exc:
         print(json.dumps(dict(ok=False, error=exc.report), indent=2), file=sys.stderr)

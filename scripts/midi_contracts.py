@@ -8,6 +8,7 @@ from __future__ import annotations
 from bisect import bisect_right
 from copy import deepcopy
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP, localcontext
+from fractions import Fraction
 from functools import lru_cache
 import math
 
@@ -459,6 +460,14 @@ def _arrangement(value):
 _SEMANTICS = {SEQUENCE: _sequence, PATCH: _patch, ARRANGEMENT: _arrangement}
 
 
+def _pitch_below_half(pitch, tuning, half):
+    frequency = note_frequency_hz(pitch, tuning)
+    if not math.isclose(frequency, half):
+        return frequency < half
+    # Raising both positive sides to the twelfth power removes the irrational root.
+    return Fraction(_decimal(tuning)) ** 12 * Fraction(2) ** (pitch - A4) < Fraction(half) ** 12
+
+
 def check_arrangement(arrangement, sequence, patches):
     """Check a valid arrangement against its valid sequence and the valid patch of each part, in the order of parts.
 
@@ -487,16 +496,21 @@ def check_arrangement(arrangement, sequence, patches):
                 _check(note['pitch'] in drums, 'DRUM', 'A note of this part has a pitch without a drum in the kit.',
                        place + '/patch', observed=dict(tick=note['tick'], pitch=note['pitch']))
                 last = max(last, clock.sample(note['tick'], rate) + decays[note['pitch']])
-            highest = max((item['tone']['start_hz'] for item in drums.values() if item['tone'] is not None), default=0)
+            highest = max((_decimal(item['tone']['start_hz']) for item in drums.values()
+                           if item['tone'] is not None), default=0)
+            below_half = highest < half
         else:
             release = sample_count(patch['envelope']['release_s'], rate)
             last = max(last, *(clock.sample(note['tick'] + note['duration_ticks'], rate) + release for note in notes),
                        0)
-            highest = max((note_frequency_hz(note['pitch'], patch['a4_hz']) for note in notes), default=0)
-            if patch['filter'] is not None:
-                highest = max(highest, patch['filter']['cutoff_hz'])
-        _check(highest < half, 'FREQUENCY', 'A note, a drum or a filter of this part reaches half the sample rate.',
-               place + '/patch', expected=dict(below_hz=half), observed=highest)
+            pitch = max((note['pitch'] for note in notes), default=None)
+            cutoff = _decimal(patch['filter']['cutoff_hz']) if patch['filter'] is not None else 0
+            below_half = cutoff < half and (pitch is None or _pitch_below_half(pitch, patch['a4_hz'], half))
+            if not below_half:
+                highest = max(cutoff, note_frequency_hz(pitch, patch['a4_hz']) if pitch is not None else 0)
+        if not below_half:
+            _check(False, 'FREQUENCY', 'A note, a drum or a filter of this part reaches half the sample rate.',
+                   place + '/patch', expected=dict(below_hz=half), observed=float(highest))
     samples = length if arrangement['ending'] == LOOP else last
     total = sum(map(len, tracks.values()))
     return dict(samples=samples, duration_s=samples / rate, notes_played=played, notes_left_out=total - played)

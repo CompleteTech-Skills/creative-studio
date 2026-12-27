@@ -463,6 +463,19 @@ class ContractTests(unittest.TestCase):
         skill = (ROOT / 'SKILL.md').read_text(encoding='utf-8')
         self.assertIn('](references/midi-contracts.md)', skill)
 
+    def test_key_signature_export_table(self):
+        guide = GUIDE.read_text(encoding='utf-8').split('### From and to a MIDI file')[1]
+        rows = re.findall(r'^\| `(\w+)` \| ([01]) \| (.+?) \|$', guide, re.M)
+        self.assertEqual(len(rows), len(SCALES))
+        self.assertEqual({name for name, _, _ in rows}, set(SCALES))
+        for name, mode, loss in rows:
+            expected = '1' if name in ('minor', 'harmonic_minor', 'minor_pentatonic') else '0'
+            self.assertEqual(mode, expected, name)
+            self.assertEqual(loss == 'None', name in ('major', 'minor'), name)
+        for tonic, scale in [('C', 'major'), ('A', 'minor'), ('D', 'dorian')]:
+            self.assertEqual(key_sharps(tonic, scale), 0)
+        self.assertIn('signed `key_sharps(tonic, scale)`', guide)
+
     def test_midi_import_rules(self):
         guide = GUIDE.read_text(encoding='utf-8').split('### From and to a MIDI file')[1].split('## ')[0]
         for rule in ('Refuse type 2', 'later tracks', 'last tempo', '120 to 127',
@@ -865,6 +878,22 @@ class CommandTests(unittest.TestCase):
                 value = self.project(song, payload.encode(), sample_rate=44100)
                 self.assertEqual(self.passes(value)['samples'], 4 * 44100 + 7717)
 
+    def test_linked_half_rate_decimal_boundaries(self):
+        for engine, field, pitch, below, above in (
+                ('additive', 'a4_hz', 107, '445.4493590701696523', '445.4493590701696524'),
+                ('subtractive_svf', 'filter/cutoff_hz', 60, '3999.9999999999999', '4000.0000000000001'),
+                ('drum_kit', 'drum_kit/drums/0/tone/start_hz', 36, '3999.9999999999999', '4000.0000000000001')):
+            song = sequence(track('lead', note(pitch=pitch)))
+            template = json.dumps(edit(patch(engine), field, 'TOKEN'))
+            for token in (below, above):
+                with self.subTest(field=field, token=token):
+                    raw = template.replace('"TOKEN"', token).encode()
+                    score = self.project(song, raw, sample_rate=8000)
+                    if token == below:
+                        self.passes(score)
+                    else:
+                        self.fails(score, 'MIDI_FREQUENCY', '/parts/0/patch')
+
     def test_raw_decimal_bounds(self):
         # Sequence tempo bounds (4 to 1000), tested on both sides for root and linked records.
         base_song = json.dumps(sequence())
@@ -1113,13 +1142,22 @@ class CommandTests(unittest.TestCase):
             (self.root / 'sequence.json').symlink_to(self.root / 'real.json')
             self.fails(value, 'RIG_SYMLINK', '/sequence')
 
-    def test_missing_arguments(self):
-        for arguments in ([], ['validate']):
-            with self.subTest(arguments=arguments), contextlib.redirect_stderr(io.StringIO()) as err, \
+    def test_argument_errors_are_private_json(self):
+        for args in ([], ['validate'], [self.root], ['validate', '--file', self.root, '--root', 'My', self.root],
+                     ['validate', '--file', self.root, '--root'], ['capabilities', self.root]):
+            with self.subTest(args=args):
+                report = self.run_cli(*args)
+                self.assertFalse(report['ok'])
+                self.assertEqual(report['error']['code'], 'MIDI_ARGUMENTS')
+                self.assertEqual(report['error']['stage'], 'midi')
+
+    def test_help(self):
+        for args in ([], ['validate'], ['capabilities']):
+            with self.subTest(args=args), contextlib.redirect_stdout(io.StringIO()) as out, \
                     self.assertRaises(SystemExit) as caught:
-                midi_seq.main(arguments)
-            self.assertEqual(caught.exception.code, 2)
-            self.assertIn('required', err.getvalue())
+                midi_seq.main(args + ['--help'])
+            self.assertEqual(caught.exception.code, 0)
+            self.assertIn('--help', out.getvalue())
 
     def test_script(self):
         self.write('record.json', b'{}')

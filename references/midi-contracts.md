@@ -180,9 +180,29 @@ timelines. Refuse any conversion that cannot meet the sequence limits.
 | Set tempo, 24 bits | Convert 60000 to 15000000 microseconds per quarter to `bpm` in `tempo_events`. Refuse values outside that range |
 | First track of a type 1 file | On export, put all tempos, time signatures and keys here. It becomes a track of the sequence only if it also has notes, controllers or programs |
 | Time signature | `time_signatures`. Metronome clicks are not kept. A file whose quarter note does not hold 8 thirty-seconds cannot be held |
-| Key signature | `keys` with `major` or `minor`. The other way, a file only gets the sharps or flats, so `dorian` does not come back |
+| Key signature | `keys` with `major` or `minor`. Export both bytes as described below |
 | End of track | Use the latest end as the initial `length_ticks`, then allow for same-tick hits below |
 | Pitch bend, pressure, lyrics, markers and system messages | No field. Report what was left out |
+
+For a key signature (`FF 59 02 sf mi`), write the signed `key_sharps(tonic, scale)` count
+as the first data byte (`sf`, negative for flats), then the mode byte (`mi`, 0 for major,
+1 for minor). On import, use both bytes to recover the major or minor key. On export,
+report each loss below with its tick, original key and resulting key. Note pitches stay unchanged.
+
+| Scale | Mode byte | Loss to report |
+| --- | --- | --- |
+| `major` | 0 | None |
+| `minor` | 1 | None |
+| `harmonic_minor` | 1 | Minor omits the raised seventh distinction |
+| `major_pentatonic` | 0 | Major loses the five-note restriction |
+| `minor_pentatonic` | 1 | Minor loses the five-note restriction |
+| `dorian` | 0 | Relative major replaces the Dorian tonic and mode |
+| `phrygian` | 0 | Relative major replaces the Phrygian tonic and mode |
+| `lydian` | 0 | Relative major replaces the Lydian tonic and mode |
+| `mixolydian` | 0 | Relative major replaces the Mixolydian tonic and mode |
+
+For example, C major writes `00 00` and A minor writes `00 01`. D Dorian writes
+`00 00` and comes back as C major.
 
 On import, collect tempos, time signatures and keys from every track. Report any in later tracks
 of a type 1 file. Sort by tick, then track number, then order within the track. At each tick keep
