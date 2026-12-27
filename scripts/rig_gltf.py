@@ -582,6 +582,20 @@ def export_gltf(rig, destination: str | Path, *, bake=True) -> dict:
             if interpolation == 'CUBICSPLINE':
                 if path == 'rotation':
                     track = signed_cubic_rotation(track);values = np.array(track['values'], dtype=float)
+                    from rig_animation import _cubic_rotation_safe
+                    # Accessors store float32; validate the curve after the same rounding.
+                    times32 = np.asarray(track['times'], dtype=DTYPES[5126]).astype(float)
+                    keys32 = np.asarray(values, dtype=DTYPES[5126]).astype(float)
+                    ins32 = np.asarray(track['in_tangents'], dtype=DTYPES[5126]).astype(float)
+                    outs32 = np.asarray(track['out_tangents'], dtype=DTYPES[5126]).astype(float)
+                    require(np.all(np.isfinite(times32)) and np.all(np.diff(times32) > 0)
+                            and np.all(np.isfinite(keys32)) and np.all(np.isfinite(ins32))
+                            and np.all(np.isfinite(outs32)), 'RIG_GLTF_CUBIC_ROTATION',
+                            'Cubic rotation is not representable with float32 accessors.')
+                    for i, dt in enumerate(np.diff(times32)):
+                        require(_cubic_rotation_safe(keys32[i], keys32[i+1], dt*outs32[i], dt*ins32[i+1]),
+                                'RIG_GLTF_CUBIC_ROTATION',
+                                'Float32 rounding makes a cubic rotation segment degenerate.')
                 values = np.stack([track['in_tangents'], values, track['out_tangents']], axis=1)
             if path == 'weights':kind, node = 'SCALAR', mesh_nodes[track['target']]
             else:kind, node = ('VEC4' if path == 'rotation' else 'VEC3'), bone_nodes[track['target']]

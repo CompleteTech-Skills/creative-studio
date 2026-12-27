@@ -74,6 +74,59 @@ class RigInterchangeTests(unittest.TestCase):
             if authored:
                 self.assertLess(gltf_sample(doc, sampler, 0)[2], -.9)
 
+    def test_saved_legacy_import_preserves_authored_playback_and_export(self):
+        from rig_animation import evaluate_track
+        from rig_models import load_rig
+        clip = next(iter(self.rig.clips.values()))
+        clip['tracks'] = [dict(schema_version=1, target=self.rig.skeleton['root'], path='rotation',
+            interpolation='CUBICSPLINE', times=[0., 1.],
+            values=[[0, 0, 0, 1], [0, 0, -.6, -.8]],
+            in_tangents=[[0]*4, [0]*4], out_tangents=[[0]*4, [0]*4])]
+        clip['contacts'] = []
+        clip['provenance']['operation'] = 'Imported existing glTF animation'
+        save_rig(self.rig)
+        descriptor = next(d for d in self.rig.manifest['animations'] if d['id'] == clip['id'])
+        stored = (self.rig.root / descriptor['path']).read_bytes()
+        reopened = load_rig(self.rig.root)
+        track = reopened.clips[clip['id']]['tracks'][0]
+        self.assertEqual(track['rotation_signs'], 'authored')
+        self.assertEqual((self.rig.root / descriptor['path']).read_bytes(), stored)
+        expected = np.array([0., 0., -3., 1.]) / np.sqrt(10.)
+        np.testing.assert_allclose(evaluate_track(track, .5), expected)
+        output = Path(self.temp.name) / 'legacy.glb'
+        export_gltf(reopened, output, bake=False)
+        imported = load_character_model(output).clips[clip['id']]['tracks'][0]
+        np.testing.assert_allclose(evaluate_track(imported, .5), expected, atol=1e-6)
+        # Native clips with no import provenance still align.
+        clip['provenance']['operation'] = 'native edit'
+        save_rig(self.rig)
+        native = load_rig(self.rig.root).clips[clip['id']]['tracks'][0]
+        self.assertNotIn('rotation_signs', native)
+        self.assertGreater(evaluate_track(native, .5)[2], 0)
+
+    def test_export_refuses_float32_degenerate_cubic_rotation(self):
+        from rig_animation import evaluate_track
+        clip = next(iter(self.rig.clips.values()))
+        track = dict(schema_version=1, target=self.rig.skeleton['root'], path='rotation',
+            interpolation='CUBICSPLINE', times=[0., 1.],
+            values=[[0, 0, 0, 1], [0, 0, 0, -1]],
+            out_tangents=[[1, 0, 0, -3.99999992], [0]*4],
+            in_tangents=[[0]*4, [-1, 0, 0, -3.99999992]])
+        clip['tracks'] = [track];clip['contacts'] = []
+        self.assertTrue(np.all(np.isfinite(evaluate_track(track, .5))))
+        output = Path(self.temp.name) / 'unsafe.glb'
+        output.write_bytes(b'previous')
+        with self.assertRaises(RigError) as error:
+            export_gltf(self.rig, output, bake=False)
+        self.assertEqual(error.exception.report['code'], 'RIG_GLTF_CUBIC_ROTATION')
+        self.assertEqual(output.read_bytes(), b'previous')
+        # A representable neighbouring curve exports and samples successfully.
+        track['out_tangents'][0][3] = -3.99
+        track['in_tangents'][1][3] = -3.99
+        export_gltf(self.rig, output, bake=False)
+        imported = load_character_model(output).clips[clip['id']]['tracks'][0]
+        np.testing.assert_allclose(evaluate_track(imported, .5), evaluate_track(track, .5), atol=1e-5)
+
     def test_embedded_texture_bytes_and_uv_preserved(self):
         geometry=deepcopy(self.rig.geometry);buffer=io.BytesIO();Image.new('RGBA',(2,2),(255,30,50,255)).save(buffer,format='PNG')
         geometry.images=[TextureImage('fixture.png','image/png',buffer.getvalue())];geometry.textures=[dict(source=0)]

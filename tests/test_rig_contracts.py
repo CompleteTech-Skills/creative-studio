@@ -33,6 +33,17 @@ class RigContractTests(unittest.TestCase):
         self.root = Path(self.temp.name)
         self.rig = fixture(self.root)
 
+    def test_published_rig_schemas_include_authored_rotation_signs(self):
+        generated = schemas()
+        self.assertEqual(len(generated), 9)
+        for name, schema in generated.items():
+            with self.subTest(schema=name):
+                published = json.loads((ROOT / 'profiles' / name).read_text(encoding='utf-8'))
+                self.assertEqual(published, schema)
+        clip = deepcopy(next(iter(self.rig.clips.values())))
+        clip['tracks'][0]['rotation_signs'] = 'authored'
+        Draft202012Validator(json.loads((ROOT / 'profiles' / 'rig-animation.schema.json').read_text(encoding='utf-8'))).validate(clip)
+
     def malformed_controllers(self):
         original = self.rig.manifest['controllers']
         missing = deepcopy(original)

@@ -70,8 +70,12 @@ def _cubic_rotation_flip(track: dict, left: int) -> bool:
     dt = track['times'][left+1] - track['times'][left]
     m0 = dt*np.asarray(track['out_tangents'][left], dtype=float)
     m1 = -dt*np.asarray(track['in_tangents'][left+1], dtype=float)
-    b = -b
-    # Power coefficients of the aligned Hermite curve, in ascending order.
+    return _cubic_rotation_safe(a, -b, m0, m1)
+
+
+def _cubic_rotation_safe(a, b, m0, m1):
+    """Check the whole Hermite segment, including its interior extrema."""
+    # Power coefficients of the Hermite curve, in ascending order.
     coeff = np.array([a, m0, -3*a-2*m0+3*b-m1, 2*a+m0-2*b+m1])
     norm2 = np.zeros(7)
     for i in range(4):

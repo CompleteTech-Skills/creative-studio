@@ -696,4 +696,11 @@ def load_rig(root: str | Path, verify_source: bool = True, *, limits: dict | Non
         require(any(r.get('expected_sha256')==rig_signature(manifest) and r.get('reviewer_kind') in ('human','agent')
                     and set(r.get('dimensions',{}))==set(REVIEW_DIMENSIONS) and all(v['verdict']=='approved' for v in r['dimensions'].values()) for r in receipts),
                 'RIG_REVIEW_MISSING','Approved status requires a matching real visual review receipt.')
+    # Legacy glTF imports predate the per-track marker. Recover it in memory
+    # only after verifying the stored clip and all referenced evidence.
+    for clip in clips.values():
+        if clip['provenance']['operation'] == 'Imported existing glTF animation':
+            for track in clip['tracks']:
+                if track['path'] == 'rotation' and track['interpolation'] == 'CUBICSPLINE':
+                    track.setdefault('rotation_signs', 'authored')
     return RigAsset(manifest, geometry, weights, clips, root, budget.report())
