@@ -94,7 +94,13 @@ def render_rig_preview(rig,destination=None,*,clip=None,time=0.,pose=None,width=
     def fragments(item,triangle):
         nonlocal textured
         mesh,screen,material,base,colors,intensity,texture,sampler=item
-        tri=screen[triangle];x0=max(0,int(np.floor(tri[:,0].min())));x1=min(width-1,int(np.ceil(tri[:,0].max())))
+        # Equivalent faces must use the same arithmetic even across meshes
+        # with different vertex numbering or winding.
+        tri=screen[triangle]
+        order=np.lexsort((tri[:,1],tri[:,0]))
+        triangle=triangle[order]
+        tri=tri[order]
+        x0=max(0,int(np.floor(tri[:,0].min())));x1=min(width-1,int(np.ceil(tri[:,0].max())))
         y0=max(0,int(np.floor(tri[:,1].min())));y1=min(height-1,int(np.ceil(tri[:,1].max())))
         if x1<x0 or y1<y0:return
         a,b,c=tri;den=(b[1]-c[1])*(a[0]-c[0])+(c[0]-b[0])*(a[1]-c[1])
@@ -120,7 +126,7 @@ def render_rig_preview(rig,destination=None,*,clip=None,time=0.,pose=None,width=
                     return (edge>eps) | ((np.abs(edge)<=eps) & inclusive)
                 mask=owns(b,c)&owns(c,a)&owns(a,b)
                 if not np.any(mask):continue
-                z=wa*a[2]+wb*b[2]+wc*c[2]
+                z=a[2]+wb*(b[2]-a[2])+wc*(c[2]-a[2])
                 color=wa[:,:,None]*colors[triangle[0]]+wb[:,:,None]*colors[triangle[1]]+wc[:,:,None]*colors[triangle[2]]
                 alpha=np.full(wa.shape,base[3],dtype=float)
                 if texture is not None:
@@ -128,17 +134,25 @@ def render_rig_preview(rig,destination=None,*,clip=None,time=0.,pose=None,width=
                     coords=uv[0]+wb[:,:,None]*(uv[1]-uv[0])+wc[:,:,None]*(uv[2]-uv[0])
                     u=wrap(coords[:,:,0],sampler.get('wrapS',10497));v=wrap(coords[:,:,1],sampler.get('wrapT',10497))
                     h,w=texture.shape[:2];tx=np.minimum((u*w).astype(int),w-1);ty=np.minimum((v*h).astype(int),h-1)
-                    sample=texture[ty,tx].astype(float)/255
+                    sample=texture[ty,tx].astype(float)
                     # Texture RGB is sRGB; multiply factors and lighting in linear space.
-                    rgb=sample[:,:,:3];rgb=np.where(rgb<=.04045,rgb/12.92,((rgb+.055)/1.055)**2.4)
+                    rgb=sample[:,:,:3]/255;rgb=np.where(rgb<=.04045,rgb/12.92,((rgb+.055)/1.055)**2.4)
                     shade=wa*intensity[triangle[0]]+wb*intensity[triangle[1]]+wc*intensity[triangle[2]]
                     linear=np.clip(rgb*base[:3]*shade[:,:,None],0,1)
                     color=np.where(linear<=.0031308,linear*12.92,1.055*linear**(1/2.4)-.055)*255
-                    alpha*=sample[:,:,3];textured=True
+                    textured=True
                 mode=material.get('alphaMode','OPAQUE')
                 if mode=='MASK':
-                    mask &= alpha>=material.get('alphaCutoff',.5);alpha[:]=1
+                    cutoff=material.get('alphaCutoff',.5)
+                    if texture is not None:
+                        # Compare in texel units, allowing one ULP for product rounding.
+                        mask &= sample[:,:,3]*base[3]>=math.nextafter(cutoff*255,-math.inf)
+                    else:
+                        mask &= alpha>=cutoff
+                    alpha[:]=1
                 elif mode=='OPAQUE':alpha[:]=1
+                elif texture is not None:
+                    alpha*=sample[:,:,3]/255
                 yield (slice(ty0,ty1+1),slice(tx0,tx1+1)),z,mask,color,alpha
 
     for item in opaque:

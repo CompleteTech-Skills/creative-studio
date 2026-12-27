@@ -82,6 +82,43 @@ class TexturePreviewTests(unittest.TestCase):
             pixel=image[49,30]
             self.assertGreater(pixel[0],100);self.assertGreater(pixel[2],100);self.assertEqual(pixel[3],255)
 
+    def test_fractional_mask_cutoff(self):
+        from io import BytesIO
+        from PIL import Image
+        from rig_models import TextureImage
+        data=BytesIO()
+        Image.new('RGBA',(1,1),(255,0,0,200)).save(data,format='PNG')
+        self.geometry.images=[TextureImage('red','image/png',data.getvalue())]
+        self.geometry.meshes=[self.card('front',1,0),self.card('back',0,1)]
+        for factor,visible in ((.6375,0),(.6374999999999999,2)):
+            with self.subTest(factor=factor):
+                pbr=dict(baseColorFactor=[1,1,1,factor],baseColorTexture=dict(index=0))
+                self.geometry.materials=[dict(pbrMetallicRoughness=pbr,alphaMode='MASK'),
+                                         dict(pbrMetallicRoughness=dict(baseColorFactor=[0,0,1,1]))]
+                pixel=self.render()[49,30]
+                self.assertGreater(pixel[visible],200)
+                self.assertEqual(pixel[2-visible],0)
+                self.assertEqual(pixel[3],255)
+
+    def test_coincident_blends_keep_uniform_order(self):
+        self.geometry.materials=[dict(pbrMetallicRoughness=dict(baseColorFactor=color),alphaMode='BLEND')
+                                 for color in ([1,0,0,.5],[0,0,1,.5])]
+        for depths in (.5,[-.3,.2,.7,.2]):
+            a=self.card('a',depths,0)
+            b=self.card('b',depths,1)
+            a.triangles=np.array([[0,1,2]])
+            b.triangles=np.array([[1,2,0]])
+            for meshes in ([a,b],[b,a]):
+                with self.subTest(depths=depths,first=meshes[0].id):
+                    self.geometry.meshes=meshes
+                    image=np.asarray(render_rig_preview(self.rig,width=100,height=100,camera='front',
+                                                        transparent=True,bounds=[[-1]*3,[1]*3]))
+                    pixel=image[55,55]
+                    self.assertGreater(pixel[0],pixel[2])
+                    self.assertGreater(pixel[2],0)
+                    self.assertEqual(pixel[3],191)
+                    self.assertTrue(np.all(image[image[:,:,3]>0]==pixel))
+
     def test_mask_texture_holes_and_cutoff_equality(self):
         self.geometry.materials=[dict(pbrMetallicRoughness=dict(baseColorFactor=[1,1,1,1],baseColorTexture=dict(index=0)),alphaMode='MASK',alphaCutoff=1),
                                  dict(pbrMetallicRoughness=dict(baseColorFactor=[0,0,1,1]))]
