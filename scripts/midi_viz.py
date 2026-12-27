@@ -3,7 +3,8 @@
 render_svg returns XML text; render_png returns PNG bytes. Both validate the
 record, ignore controllers and programs, and use the same integer pixel layout.
 A one-tick note remains visible even when the time scale is narrower than a pixel.
-The fixed track palette repeats after eight tracks; velocity blends toward white.
+The fixed track palette repeats after eight tracks; velocity blends toward white
+while retaining at least a quarter of the track color.
 """
 from html import escape
 from heapq import heappop, heappush
@@ -26,7 +27,8 @@ def _text(value):
 
 def _shade(color, velocity):
     rgb = bytes.fromhex(color[1:])
-    return '#' + ''.join(f'{255 - (255 - component) * velocity // 127:02x}' for component in rgb)
+    strength = 32 + (velocity - 1) * 95 // 126
+    return '#' + ''.join(f'{255 - (255 - component) * strength // 127:02x}' for component in rgb)
 
 
 def _layout(sequence, width):

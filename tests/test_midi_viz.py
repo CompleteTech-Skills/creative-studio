@@ -13,6 +13,21 @@ from test_midi_contracts import meter, note, sequence, track
 
 
 class PianoRollTest(unittest.TestCase):
+    def test_minimum_velocity_retains_each_track_color(self):
+        tracks = [track(f'track{i}', note(0, 1, 60 + i, velocity=1))
+                  for i in range(8)]
+        score = sequence(*tracks, length_ticks=480)
+        root = ET.fromstring(midi_viz.render_svg(score, width=256))
+        ns = {'s': 'http://www.w3.org/2000/svg'}
+        rects = root.findall('.//s:rect[@class="note"]', ns)
+        self.assertEqual(len(rects), 8)
+        colors = [tuple(bytes.fromhex(rect.get('fill')[1:])) for rect in rects]
+        self.assertEqual(len(set(colors)), 8)
+        image = Image.open(io.BytesIO(midi_viz.render_png(score, width=256))).convert('RGB')
+        for rect, color in zip(rects, colors):
+            self.assertGreaterEqual(255 - min(color), 20)
+            self.assertEqual(image.getpixel((int(rect.get('x')), int(rect.get('y')))), color)
+
     def score(self):
         lead = track('lead', note(0, 1920, 60, velocity=127), note(1920, 479, 62, velocity=20),
                      note(2399, 1, 63, velocity=20))
