@@ -107,6 +107,32 @@ class HydrostaticsTests(unittest.TestCase):
                 self.assertAlmostEqual(result.torque[0], torque, delta=torque * 1e-12)
                 self.assertAlmostEqual(result.torque[1], -torque, delta=torque * 1e-12)
 
+    def test_separate_shallow_tips(self):
+        # Two diamond rims share edge (2, 5) above the water. A fan closes
+        # the six outside edges into one shell.
+        vertices = [(0, 0, 0), (1, 1, 0), (1, 0, 1), (0, -1, 1),
+                    (-1, 0, 1), (0, 1, 1), (2, 1, 1), (1, 2, 1),
+                    (0.5, 0.5, 2)]
+        lower = [[(2, 3, 0), (3, 4, 0), (4, 5, 0), (5, 2, 0)],
+                 [(6, 2, 1), (2, 5, 1), (5, 7, 1), (7, 6, 1)]]
+        upper = [(3, 2, 8), (4, 3, 8), (5, 4, 8),
+                 (7, 5, 8), (6, 7, 8), (2, 6, 8)]
+        h = 2**-30
+        volume = 4 * h**3 / 3
+        for first in (0, 1):
+            faces = lower[first] + lower[1-first] + upper
+            for reverse in (False, True):
+                winding = [face[::-1] if reverse else face for face in faces]
+                with self.subTest(first=first, reverse=reverse):
+                    result = hydrostatics(vertices, winding, h, 2, (0, 0, 0), gravity=5)
+                    self.assertAlmostEqual(result.volume, volume, delta=volume * 1e-12)
+                    self.assertAlmostEqual(result.force[2], 10*volume, delta=10*volume * 1e-12)
+                    for actual, expected in zip(result.center_of_buoyancy,
+                                                (0.5, 0.5, 3*h/4)):
+                        self.assertAlmostEqual(actual, expected, delta=expected * 1e-12)
+                    for actual, expected in zip(result.torque, (5*volume, -5*volume, 0)):
+                        self.assertAlmostEqual(actual, expected, delta=volume * 1e-12)
+
     def test_shallow_tetrahedron_tip_all_face_orders_and_windings(self):
         h = 1e-8
         vertices = [(0, 0, 0), (1, 0, 1), (0, 1, 1), (0, 0, 1)]

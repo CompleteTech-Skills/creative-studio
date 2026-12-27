@@ -46,6 +46,34 @@ def _clip(triangle, level):
     return output
 
 
+def _component(neighbors, start):
+    seen, pending = {start}, [start]
+    while pending:
+        for n in neighbors[pending.pop()]:
+            if n not in seen:
+                seen.add(n)
+                pending.append(n)
+    return seen
+
+
+def _integrate_patch(vertices, faces, ref, fully_submerged):
+    # Translate before clipping so small intersections survive large offsets.
+    volumes = []
+    moments = [[], [], []]
+    for face in faces:
+        poly = [_sub(vertices[i], ref) for i in face]
+        if not fully_submerged:
+            poly = _clip(poly, 0.0)
+        for i in range(1, len(poly)-1):
+            a, b, c = poly[0], poly[i], poly[i+1]
+            cross = _cross(b, c)
+            volume = sum(x*y for x, y in zip(a, cross)) / 6
+            volumes.append(volume)
+            for axis in range(3):
+                moments[axis].append(volume * (a[axis] + b[axis] + c[axis]) / 4)
+    return math.fsum(volumes), tuple(math.fsum(axis) for axis in moments)
+
+
 def hydrostatics(vertices, faces, water_level, density, center_of_mass, gravity=9.81):
     """Integrate submerged volume, buoyancy and torque for a closed hull.
 
@@ -84,36 +112,40 @@ def hydrostatics(vertices, faces, water_level, density, center_of_mass, gravity=
         a, b = pair[0][0], pair[1][0]
         neighbors[a].append(b)
         neighbors[b].append(a)
-    seen, pending = {0}, [0]
-    while pending:
-        for n in neighbors[pending.pop()]:
-            if n not in seen:
-                seen.add(n)
-                pending.append(n)
-    if len(seen) != len(faces):
+    if len(_component(neighbors, 0)) != len(faces):
         raise ValueError('mesh must have a single connected shell')
 
-    # A partial hull needs a reference on the water plane so the omitted cap
-    # contributes zero. Keep it above a low hull vertex to avoid cancellation
-    # for shallow cuts. For a fully submerged hull keep it on the hull itself.
-    anchor = min((vertices[i] for face in faces for i in face), key=lambda p: p[2])
     fully_submerged = all(vertices[i][2] <= level for face in faces for i in face)
-    ref = anchor if fully_submerged else (anchor[0], anchor[1], level)
-    # Translate before clipping so small intersections survive large offsets.
-    local_vertices = [_sub(p, ref) for p in vertices]
+    if not fully_submerged:
+        # Only an edge with a strictly submerged segment joins wet faces.
+        # Faces meeting just on the water plane can be capped independently.
+        neighbors = [[] for _ in faces]
+        for (a, u, v), (b, _, _) in edges.values():
+            if min(vertices[u][2], vertices[v][2]) < level:
+                neighbors[a].append(b)
+                neighbors[b].append(a)
+
     volumes = []
     moments = [[], [], []]
-    for face in faces:
-        poly = [local_vertices[i] for i in face]
-        if not fully_submerged:
-            poly = _clip(poly, 0.0)
-        for i in range(1, len(poly)-1):
-            a, b, c = poly[0], poly[i], poly[i+1]
-            cross = _cross(b, c)
-            volume = sum(x*y for x, y in zip(a, cross)) / 6
-            volumes.append(volume)
-            for axis in range(3):
-                moments[axis].append(volume * (a[axis] + b[axis] + c[axis]) / 4)
+    ref = None
+    seen = set()
+    for start, face in enumerate(faces):
+        if start in seen or not neighbors[start]:
+            continue
+        patch = _component(neighbors, start)
+        seen.update(patch)
+        anchor = min((vertices[i] for f in patch for i in faces[f]), key=lambda p: p[2])
+        # A waterline origin makes the missing cap contribute zero. Keep it
+        # near this patch so distant tips cannot spoil small determinants.
+        origin = anchor if fully_submerged else (anchor[0], anchor[1], level)
+        if ref is None:
+            ref = origin
+        volume, moment = _integrate_patch(
+            vertices, (faces[f] for f in patch), origin, fully_submerged)
+        volumes.append(volume)
+        # Shift signed first moments to the first patch's local frame.
+        for axis, offset in enumerate(_sub(origin, ref)):
+            moments[axis].extend((moment[axis], volume * offset))
     signed = math.fsum(volumes)
     if signed == 0:
         return Hydrostatics(0.0, None, (0.0, 0.0, 0.0), (0.0, 0.0, 0.0))
