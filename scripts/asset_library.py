@@ -512,6 +512,20 @@ class AssetLibrary:
                 self._verify_payloads(db, manifest)
             return manifest
 
+    def identity_references(self, identity: str) -> list[AssetRef]:
+        """Verify even an empty history before a scoped lookup can fall through."""
+        with self._connect() as db:
+            self._begin_writer(db)
+            indexed = dict(db.execute('SELECT version,sha256 FROM versions WHERE id=?', (identity,)))
+            if self.storage:
+                manifests, _, _ = self.storage.records()
+                durable = {version: manifest['manifest_sha256']
+                           for (asset_id, version), manifest in manifests.items() if asset_id == identity}
+                if indexed != durable:
+                    _fail('DURABILITY', 'Version index differs from durable history; run recover.')
+            return [AssetRef(id=identity, version=version, sha256=digest)
+                    for version, digest in indexed.items()]
+
     def list_references(self, *, limit: int | float = MAX_VERSIONS) -> list[AssetRef]:
         count = _bounded_integer(limit, 1, MAX_VERSIONS, code='LIMIT', label='Reference limit')
         with self._connect() as db:

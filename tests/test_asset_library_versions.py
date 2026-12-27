@@ -580,6 +580,29 @@ class CheckedVersionTests(VersionFixture):
         self.assertNotIn(str(self.root), json.dumps(reopened.bindings('film')))
         with self.assertRaises(RigError): reopened.bind('film', 'actor', binding, expected_revision=0)
 
+    def test_split_local_registration_blocks_shared_selection(self):
+        first = self.initial()
+        self.versions.promote(first, expected_revision=0)
+        local = AssetLibrary(self.root / 'project', create=True)
+        resolver = ScopedResolver([('project', local), ('shared', self.library)])
+        self.assertEqual(resolver.select('triangle')['library'], 'shared')
+        append = local.storage.append
+
+        def split(record, payloads):
+            append(record, payloads)
+            raise OSError('interrupted before index commit')
+
+        with patch.object(local.storage, 'append', side_effect=split):
+            with self.assertRaisesRegex(OSError, 'interrupted'):
+                local.register(self.manifest, self.sources)
+        for reference in (None, first):
+            with self.subTest(reference=reference), self.assertRaisesRegex(RigError, 'recover'):
+                resolver.select('triangle', reference=reference)
+        local.recover()
+        with self.assertRaisesRegex(RigError, 'no explicit promoted'):
+            resolver.select('triangle')
+        self.assertEqual(resolver.select('triangle', reference=first)['library'], 'project')
+
     def test_scope_shadowing_and_missing_pinned_root_fail_closed(self):
         first = self.initial(); self.versions.promote(first, expected_revision=0)
         local = AssetLibrary(self.root / 'project', create=True)
@@ -780,6 +803,49 @@ class CheckedVersionTests(VersionFixture):
         manifest, sources = self.native_package(b'\xef\xbb\xbf' + rig, 'rig', fixture=True)
         with self.assertRaisesRegex(RigError, 'dependency'):
             LegacyMigration(self.library).preview(manifest, sources, native_path='native.json')
+
+    def add_native_file(self, manifest, sources, record, path):
+        manifest['files'].append(record)
+        manifest['publication']['inventory'].append(record['path'])
+        sources[record['path']] = path
+        return seal(manifest)
+
+    def test_bom_sidecar_dependencies(self):
+        profile = (ROOT / 'profiles/codex-v1.json').read_bytes()
+        mesh = self.manifest['files'][0]
+        migration = LegacyMigration(self.library)
+        for name in ('receipt.data', 'receipt.json'):
+            manifest, sources = self.native_package(profile)
+            receipt = self.root / name
+            receipt.write_bytes(json.dumps({'nested': [mesh]}).encode('utf-8-sig'))
+            manifest = self.add_native_file(manifest, sources, file_record(receipt, name), receipt)
+            with self.subTest(name=name), self.assertRaisesRegex(RigError, 'dependency'):
+                migration.preview(manifest, sources, native_path='native.json')
+        manifest = self.add_native_file(manifest, sources, mesh, self.sources[mesh['path']])
+        plan = migration.preview(manifest, sources, native_path='native.json')
+        ref = migration.apply(plan, sources)['reference']
+        self.assertEqual(self.library.read_file(ref, receipt.name), receipt.read_bytes())
+
+    def test_clip_frame_fixture_markers(self):
+        clip = json.loads((ROOT / 'examples/production-pilot/clips/luma-idle.json').read_bytes())
+        path = ROOT / 'examples/production-pilot/acquisition/luma/decoded/base.png'
+        record = file_record(path, 'frame.png')
+        image = dict(path=record['path'], sha256=record['sha256'], size=[1254, 1254],
+                     provenance=dict(kind='import', fixture=False, origin='original'))
+        frame = dict(start_frame=0, end_frame=1, image=image, pivot=[0, 0], viewpoint=clip['viewpoint'])
+        clip['full_frames'] = [frame, dict(deepcopy(frame), start_frame=1, end_frame=2)]
+        migration = LegacyMigration(self.library)
+        for kind, fixture in [('import', True), ('fixture', False), ('fixture', True)]:
+            clip['full_frames'][1]['image']['provenance'].update(kind=kind, fixture=fixture)
+            manifest, sources = self.native_package(json.dumps(clip).encode(), 'legacy-clip')
+            manifest = self.add_native_file(manifest, sources, record, path)
+            with self.subTest(kind=kind, fixture=fixture), self.assertRaisesRegex(RigError, 'fixture'):
+                migration.preview(manifest, sources, native_path='native.json')
+            self.assertEqual(self.library.list_references(), [])
+        manifest['provenance']['fixture'] = True
+        plan = migration.preview(seal(manifest), sources, native_path='native.json')
+        ref = migration.apply(plan, sources)['reference']
+        self.assertTrue(self.library.resolve(ref)['provenance']['fixture'])
 
     def test_native_fixture_flags_and_rig_origin_are_independent(self):
         rig = json.loads((ROOT / 'examples/rig-3d/humanoid-retarget/rig.json').read_bytes())

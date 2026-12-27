@@ -106,7 +106,9 @@ the attempt. Reload the history before retrying.
 
 `ScopedResolver` takes an ordered list of explicitly named stores. The first
 store containing an identity shadows later stores. A missing default or broken
-exact reference fails there. `select` returns a library name and an exact
+exact reference fails there. If the version index and durable history disagree
+for that identity, run `recover()` before retrying selection.
+`select` returns a library name and an exact
 reference. `bind` persists the pair in a configured project store using the
 observed revision. `load` follows that pair even when the shared default changes.
 Reopen a relocated store under the same name to keep bindings intact.
@@ -121,7 +123,9 @@ slot names use canonical identifiers of at most 64 characters.
 casts, clips and rig documents. It checks the supplied inventory against the
 manifest, requires original source provenance and verifies hash-bound native
 file references in the native object and inventoried JSON documents. Native
-rig and cast fixtures must retain fixture provenance. The adapter checks
+rig and cast fixtures must retain fixture provenance. A clip also requires
+fixture provenance if any full-frame image declares `fixture: true` or
+`kind: fixture`. The adapter checks
 `path` with `sha256` and `receipt_path` with `receipt_sha256` against exact
 inventory names. It does not follow unpaired paths or inspect embedded
 binary dependencies. Native JSON is limited to 32 MiB.

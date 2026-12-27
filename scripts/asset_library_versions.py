@@ -11,7 +11,7 @@ import re
 from os import PathLike
 from typing import Protocol
 
-from asset_library import MAX_VERSIONS, read_source_bytes, validate_legacy_document
+from asset_library import read_source_bytes, validate_legacy_document
 from asset_library_contracts import ID_PATTERN, VERSION_PATTERN, validate
 from asset_library_types import AssetRef, AssetVersion
 from rig_errors import RigError, decode_json, object_hash
@@ -28,7 +28,7 @@ class LifecycleStore(Protocol):
     def inspect(self, reference: AssetRef, *, verify_payloads: bool = True) -> AssetVersion: ...
     def register(self, manifest: AssetVersion, sources: dict[str, str | PathLike[str]], *,
                  expected_identity_refs: list[AssetRef] | None = None) -> AssetRef: ...
-    def list_references(self, *, limit: int = MAX_VERSIONS) -> list[AssetRef]: ...
+    def identity_references(self, identity: str) -> list[AssetRef]: ...
     def append_event(self, stream: str, *, expected_revision: int, document: dict) -> dict: ...
     def events(self, stream: str) -> list[dict]: ...
 
@@ -263,7 +263,7 @@ class AssetVersions:
     def history(self, asset_id):
         """List registered exact references in numeric semantic-version order."""
         asset_id = identifier(asset_id)
-        references = self.library.list_references()
+        references = self.library.identity_references(asset_id)
         matching = (exact(ref) for ref in references if ref['id'] == asset_id)
         return sorted(matching, key=lambda ref: semver(ref['version']))
 
@@ -523,13 +523,22 @@ class LegacyMigration:
             source_hashes[name] = dict(sha256=digest, bytes=len(content))
             if name == native_path:
                 document = validate_legacy_document(kind, content)
-                fixture = (kind == 'legacy-cast' and document['fixture']) or (
-                    kind == 'rig' and (document['source']['fixture']
-                                       or document['source']['origin'] == 'procedural-fixture'))
+                fixture = False
+                if kind == 'legacy-cast':
+                    fixture = document['fixture']
+                elif kind == 'rig':
+                    source = document['source']
+                    fixture = source['fixture'] or source['origin'] == 'procedural-fixture'
+                elif kind == 'legacy-clip':
+                    images = (frame['image']['provenance'] for frame in document['full_frames'])
+                    fixture = any(image['fixture'] or image['kind'] == 'fixture' for image in images)
                 if fixture and not manifest['provenance']['fixture']:
                     fail('MIGRATION', 'Native fixture status must be retained.')
                 _native_reference_closure(document, records)
-            elif records[name]['format'] == 'json':
+            # Header detection can label BOM-prefixed JSON as binary. Keep
+            # the original format and inspect the same bytes we just hashed.
+            elif (records[name]['format'] in ('json', 'gltf') or name.lower().endswith('.json')
+                  or re.match(rb'(?:\xef\xbb\xbf|\xff\xfe|\xfe\xff|\x00\x00\xfe\xff)[\s\x00]*[\[{]', content)):
                 _native_reference_closure(decode_json(content), records)
         if records[native_path] not in manifest['provenance']['sources']:
             fail('MIGRATION', 'Original native source must remain provenance evidence.')
