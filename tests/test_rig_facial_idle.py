@@ -188,14 +188,21 @@ class FacialIdleTests(unittest.TestCase):
         self.assertEqual({t['target']: len(t['times']) for t in clip['tracks']},
                          {'eye.right': 4, 'lid.left': 4})
 
+    def test_unconstrained_eye_keeps_lid_neutral_until_first_dart(self):
+        self.assert_neutral_before_dart([.25, 0., 0., .968245320153937], [])
+
     def test_partial_lock_keeps_rotated_eye_neutral_until_first_dart(self):
+        lock = dict(schema_version=1, id='yaw-only', bone='eye.left', type='locked', axes=[0, 2])
+        self.assert_neutral_before_dart([.5, .011, .5, .7070212160890224], [lock])
+
+    def assert_neutral_before_dart(self, rotation, constraints):
         rig = fixture()
         eye = next(b for b in rig.skeleton['bones'] if b['id'] == 'eye.left')
-        eye['rest']['rotation'] = [.5, .011, .5, .7070212160890224]
-        rest = quaternion(eye['rest']['rotation']).tolist()
+        eye['rest']['rotation'] = rotation
+        rest = quaternion(rotation).tolist()
         rig.manifest['facial']['eyelids'][0]['down_radians'] = 1e-17
-        rig.manifest['controllers']['constraints'] = [dict(
-            schema_version=1, id='yaw-only', bone='eye.left', type='locked', axes=[0, 2])]
+        rig.manifest['controllers']['constraints'] = constraints
+        default = rig.geometry.by_id()['lid.left'].morph_defaults['lift']
         clip = facial_idle_clip(rig, duration=1.2, seed=0, blink_rate_hz=0)
         tracks = {t['target']: t for t in clip['tracks']}
         rotations, lid = tracks['eye.left'], tracks['lid.left']
@@ -204,11 +211,11 @@ class FacialIdleTests(unittest.TestCase):
         for i in (0, 1):
             time = lid['times'][i]
             with self.subTest(time=time):
-                self.assertEqual(lid['values'][i][0], .25)
+                self.assertEqual(lid['values'][i][0], default)
                 self.assertEqual(rotations['values'][i], rest)
                 pose = evaluate_animation(rig, clip, time)['pose']
                 self.assertEqual(pose['bones']['eye.left']['rotation'], rest)
-                self.assertEqual(refresh_gaze_eyelids(rig, pose)['morphs']['lid.left']['lift'], .25)
+                self.assertEqual(refresh_gaze_eyelids(rig, pose)['morphs']['lid.left']['lift'], default)
 
     def test_partial_lock_preserves_tiny_pitch_at_rotated_moving_keys(self):
         pitch_rest = [.047981570123249925, 0., 0., .9988482211670138]
