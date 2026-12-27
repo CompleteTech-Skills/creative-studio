@@ -87,18 +87,28 @@ class SnapshotPaths(unittest.TestCase):
             self.assertEqual((root / 'published/Assets/one.bin').read_bytes(), b'one')
             self.assertEqual((root / 'published/Assets/two.bin').read_bytes(), b'two')
 
-    def test_graph_generated_path_conflict_is_rejected_before_staging(self):
+    def test_graph_path_conflict_requires_automatic_version_to_advance(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             source = root / 'source'
             bundle = build_example(source)
             graph = SceneGraph.from_bundle(bundle, 'example-scene.json')
             digest = hashlib.sha256((source / 'project.json').read_bytes()).hexdigest()
-            with self.assertRaises(RigError):
-                snapshot_project(source, root / 'rejected', graph, scene_path='example-scene.json',
-                                 expected_project_sha256=digest,
-                                 extra_payloads={'versions/example-scene/1.0.1.json/child': b'x'})
-            self.assertEqual(sorted(p.name for p in root.iterdir()), ['source'])
+            child = 'versions/example-scene/1.0.1.json/child'
+            options = dict(scene_path='example-scene.json', expected_project_sha256=digest,
+                           extra_payloads={child: b'x'})
+            for keep in (True, False):
+                with self.subTest(keep_replaced=keep):
+                    before = set(root.iterdir())
+                    with self.assertRaises(RigError) as caught:
+                        snapshot_project(source, root / 'rejected', graph, scene_version='1.0.1',
+                                         keep_replaced=keep, **options)
+                    self.assertEqual(caught.exception.report['code'], 'SCENE3D_SNAPSHOT_PATH')
+                    self.assertEqual(set(root.iterdir()), before)
+                    target = root / f'published-{keep}'
+                    receipt = snapshot_project(source, target, graph, keep_replaced=keep, **options)
+                    self.assertEqual(receipt['active_scene']['version'], '1.0.2')
+                    self.assertEqual((target / child).read_bytes(), b'x')
 
     def test_255_byte_component_and_existing_bytes_survive(self):
         with tempfile.TemporaryDirectory() as temporary:
