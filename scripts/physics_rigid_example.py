@@ -37,10 +37,10 @@ def build_falling_inputs(*,backend='blender',frames=73):
     return world,payloads
 
 
-def build_stack_inputs(*,backend='blender'):
+def build_stack_inputs(*,backend='blender',overlap=0.):
     from physics_backends import canonical,digest
     world,payloads=build_falling_inputs(backend=backend,frames=73)
-    positions={'cube':[0,.5,0],'heavy':[0,1.5,0]}
+    positions={'cube':[0,.5-overlap,0],'heavy':[0,1.5-2*overlap,0]}
     for body in world['bodies']:
         if body['id'] in positions:body['transform']['translation']=positions[body['id']]
     scene=json.loads(payloads['physics-scene.json'])

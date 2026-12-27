@@ -24,6 +24,7 @@ from portable_runs import archive_run, restore_run, migrate, verify_archive
 from source_interface import import_source
 from profile_spec import load_profile
 from review_ui import build_review
+from symlink_fixtures import symlink_or_skip
 
 
 class CapabilityTests(unittest.TestCase):
@@ -35,12 +36,7 @@ class CapabilityTests(unittest.TestCase):
         self.data=build_run(self.root,profile,validate=validate);return self.data
 
     def directory_symlink(self, link, target):
-        try:
-            link.symlink_to(target, target_is_directory=True)
-        except OSError as error:
-            if os.name == 'nt' and getattr(error, 'winerror', None) == 1314:
-                self.skipTest('Windows symlink creation privilege is unavailable: ' + str(error))
-            raise
+        symlink_or_skip(self, link, target, target_is_directory=True)
 
     def test_import_origin_is_distinct_and_source_still_gets_reviewed(self):
         self.build();hatch.repair(self.root,self.data,'jump','Import the approved existing strip.')
