@@ -9,10 +9,14 @@ from __future__ import annotations
 import io
 import math
 import zipfile
+
+import numpy as np
 from xml.sax.saxutils import quoteattr
 
 from model3d_contracts import LIMITS
 from model3d_coordinates import conversion_matrix, transform_geometry
+from model3d_topology import _closed_volume_sign
+from rig_mesh_precision import face_vectors, preserves_face_winding
 from rig_errors import require
 from rig_models import Geometry, validate_geometry
 
@@ -57,6 +61,60 @@ def _color(material):
     return '#' + ''.join(f'{channel(v):02X}' for v in color[:3]) + 'FF'
 
 
+def _material_cost(materials, budget):
+    # Charge the whole table before native validation or deepcopy. The allowance
+    # includes binding sets, container copies, and escaped UTF-8 names.
+    require(isinstance(materials, list), 'MODEL3D_3MF_GEOMETRY', 'Materials must be a list.')
+    cost = 0
+    def visit(value, depth):
+        nonlocal cost
+        require(depth <= 64, 'MODEL3D_3MF_LIMIT', 'Material nesting is too deep.')
+        require(value is None or isinstance(value, (dict, list, tuple, str, int, float, bool)),
+                'MODEL3D_3MF_GEOMETRY', 'Material metadata must be JSON-compatible.')
+        cost += 512 + (24 * len(value) if isinstance(value, str) else 0)
+        require(cost <= budget, 'MODEL3D_3MF_LIMIT', 'Material memory budget exceeded.')
+        if isinstance(value, dict):
+            for key, child in value.items():
+                visit(key, depth + 1)
+                visit(child, depth + 1)
+        elif isinstance(value, (list, tuple)):
+            for child in value:
+                visit(child, depth + 1)
+    visit(materials, 0)
+    return cost
+
+
+def _solid(mesh):
+    triangles = mesh.triangles
+    require(len(triangles) >= 4, 'MODEL3D_3MF_SOLID', 'A solid needs at least four triangles.')
+    _, logs = face_vectors(mesh.positions, triangles)
+    require(np.isfinite(logs).all(), 'MODEL3D_3MF_SOLID', 'Solid faces must have nonzero area.')
+    edges = {}
+    parent = list(range(len(triangles)))
+    def root(i):
+        while parent[i] != i:
+            parent[i] = parent[parent[i]]
+            i = parent[i]
+        return i
+    for face, triangle in enumerate(triangles):
+        a, b, c = (int(v) for v in triangle)
+        for u, v in ((a, b), (b, c), (c, a)):
+            key = (min(u, v), max(u, v))
+            refs = edges.setdefault(key, [])
+            refs.append((face, u < v))
+            require(len(refs) <= 2, 'MODEL3D_3MF_SOLID', 'Solid edges must be paired.')
+    for refs in edges.values():
+        require(len(refs) == 2 and refs[0][1] != refs[1][1],
+                'MODEL3D_3MF_SOLID', 'Solid edges must have opposite paired uses.')
+        parent[root(refs[0][0])] = root(refs[1][0])
+    groups = {}
+    for face in range(len(triangles)):
+        groups.setdefault(root(face), []).append(face)
+    for group in groups.values():
+        require(_closed_volume_sign(mesh.positions, triangles[group]) > 0,
+                'MODEL3D_3MF_SOLID', 'Each closed component must have positive outward volume.')
+
+
 class _BoundedBuffer(io.BytesIO):
     def __init__(self, limit):
         super().__init__(); self.limit = limit
@@ -76,23 +134,34 @@ def write_3mf(geometry: Geometry, *, limits=None) -> bytes:
     budget = _limits(limits)
     require(isinstance(geometry, Geometry), 'MODEL3D_3MF_GEOMETRY', 'Expected Geometry.')
     require(len(geometry.meshes) <= budget['parts'], 'MODEL3D_3MF_LIMIT', 'Part budget exceeded.')
-    native_limits = {k: budget[k] for k in ('vertices', 'triangles', 'memory_bytes')}
-    validate_geometry(geometry, native_limits)
     require(not geometry.images and not geometry.textures and not geometry.samplers and not geometry.extensions_used,
             'MODEL3D_3MF_APPEARANCE', 'Texture resources and extensions are unsupported.')
+    material_cost = _material_cost(geometry.materials, budget['memory_bytes'])
+    metadata_cost = sum(_material_cost([mesh.id, mesh.name, mesh.region], budget['memory_bytes'])
+                        for mesh in geometry.meshes)
+    estimate = (geometry.vertex_count * 512 + geometry.triangle_count * 2560
+                + len(geometry.meshes) * 4096 + material_cost + metadata_cost)
+    require(estimate <= budget['memory_bytes'], 'MODEL3D_3MF_LIMIT', 'Estimated working memory budget exceeded.')
+    native_limits = {k: budget[k] for k in ('vertices', 'triangles', 'memory_bytes')}
+    validate_geometry(geometry, native_limits)
     for mesh in geometry.meshes:
         require(not mesh.morphs and not mesh.morph_defaults and not set(mesh.attributes) - {'NORMAL'},
                 'MODEL3D_3MF_APPEARANCE', 'Morphs and non-normal vertex attributes are unsupported.')
         _name(mesh.name or mesh.id)
+        _solid(mesh)
     used = sorted({mesh.material for mesh in geometry.meshes})
     colors = [_color(geometry.materials[i]) for i in used]
     names = [_name(geometry.materials[i].get('name') or f'material_{i}') for i in used]
-    # Account for conversion copies and ZIP/XML buffers before constructing them.
-    estimate = geometry.vertex_count * 256 + geometry.triangle_count * 128 + len(geometry.meshes) * 2048
-    require(estimate <= budget['memory_bytes'], 'MODEL3D_3MF_LIMIT', 'Estimated working memory budget exceeded.')
     converted = transform_geometry(geometry, conversion_matrix(target_basis='right-handed-z-up', unit_scale=1000),
                                    limits=native_limits)
-    stream = _BoundedBuffer(min(budget['file_bytes'], budget['total_bytes'], budget['memory_bytes'] // 2))
+    for source, target in zip(geometry.meshes, converted.meshes):
+        # The inverse rotation is an exact axis permutation and sign change.
+        canonical = target.positions[:, [0, 2, 1]] * [1, 1, -1]
+        require(preserves_face_winding(source.positions, source.triangles, canonical, target.triangles),
+                'MODEL3D_3MF_SOLID', 'Coordinate conversion collapsed or flipped a face.')
+    # Reserve space for both the ZIP buffer and the returned bytes.
+    remaining = budget['memory_bytes'] - estimate
+    stream = _BoundedBuffer(min(budget['file_bytes'], budget['total_bytes'], remaining // 2))
     with zipfile.ZipFile(stream, 'w', compression=zipfile.ZIP_STORED) as archive:
         def info(name):
             item = zipfile.ZipInfo(name, (1980, 1, 1, 0, 0, 0))

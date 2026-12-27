@@ -70,6 +70,41 @@ class Output(unittest.TestCase):
         self.assertEqual(resources.find(CORE + 'basematerials')[0].get('displaycolor'), '#BC0A00FF')
         self.assertEqual([o.get('pindex') for o in resources.findall(CORE + 'object')], ['0', '0'])
 
+    def test_rejects_invalid_solids(self):
+        for mode in ('open', 'winding', 'inverted', 'degenerate', 'mixed_components'):
+            g = fixture()
+            mesh = g.meshes[0]
+            if mode == 'open':
+                mesh.triangles = mesh.triangles[:-1]
+            elif mode == 'winding':
+                mesh.triangles[0] = mesh.triangles[0, ::-1]
+            elif mode == 'inverted':
+                mesh.triangles = mesh.triangles[:, ::-1]
+            elif mode == 'degenerate':
+                mesh.positions[1] = mesh.positions[0]
+            else:
+                mesh.positions = np.vstack((mesh.positions, mesh.positions + 10))
+                mesh.triangles = np.vstack((mesh.triangles, mesh.triangles[:, ::-1] + 4))
+            with self.subTest(mode=mode), self.assertRaises(RigError):
+                write_3mf(g)
+
+    def test_rejects_conversion_collapse(self):
+        g = fixture()
+        a, b = 1.5000000000000047, 1.5000000000000049
+        g.meshes[0].positions = np.array([[a, 0, 0], [b, 0, 0], [a, 1, 0], [a, 0, 1]])
+        with self.assertRaises(RigError):
+            write_3mf(g)
+
+    def test_material_memory_before_validation(self):
+        g = fixture()
+        g.materials.extend({} for _ in range(10000))
+        with self.assertRaises(RigError):
+            write_3mf(g, limits={'memory_bytes': 65536})
+        g = fixture()
+        g.materials.append({'name': '&' * 10000})
+        with self.assertRaises(RigError):
+            write_3mf(g, limits={'memory_bytes': 65536})
+
     def test_rejections_and_budgets(self):
         for mutate in (lambda g: g.meshes[0].attributes.update(COLOR_0=np.ones((4, 4))),
                        lambda g: g.materials[0].update(alphaMode='BLEND'),
