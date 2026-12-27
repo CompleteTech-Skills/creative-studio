@@ -130,7 +130,7 @@ class DurationNative(unittest.TestCase):
         scale = int.from_bytes(data[scale_start:scale_start+4], 'big')
         units = int.from_bytes(data[scale_start+4:scale_start+4+width], 'big')
         self.assertEqual(Fraction(units, scale), Fraction(3, 24))
-        self.assertIsNone(video._mp4_timing(movie))
+        self.assertEqual(video._inspect_mp4(movie), (True, None))
 
         receipt = video.verify_export(movie, request, root=self.root)
         self.assertIs(receipt['verified'], True)
@@ -168,7 +168,7 @@ class DurationNative(unittest.TestCase):
                         '-c', 'copy', '-movie_timescale', '24000',
                         '-video_track_timescale', '24000', str(movie)],
                        check=True, capture_output=True, timeout=30)
-        self.assertEqual(video._mp4_timing(movie).movie_tick, Fraction(1, 24000))
+        self.assertEqual(video._inspect_mp4(movie)[1].movie_tick, Fraction(1, 24000))
         self.assertTrue(video.verify_export(movie, request)['verified'])
         data = bytearray(movie.read_bytes())
         for box, length in ((b'mvhd', 20), (b'tkhd', 24), (b'elst', 12)):

@@ -58,7 +58,8 @@ def whole_milliseconds(seconds):
 
 
 def timing_boxes(media_scale, media_units, movie_scale, movie_units, *, edit_units=None,
-                 version=0, extended=False, major_brand=b'isom', fragmented=False):
+                 version=0, extended=False, major_brand=b'isom', fragmented=False,
+                 padding=b'', brands=b'mp41', tables=b'', prefix=b'', edit_count=1):
     def box(kind, body):
         size = len(body) + (16 if extended else 8)
         return ((b'\0\0\0\1' + kind + size.to_bytes(8, 'big')) if extended
@@ -70,19 +71,19 @@ def timing_boxes(media_scale, media_units, movie_scale, movie_units, *, edit_uni
     mvhd = box(b'mvhd', dates + movie_scale.to_bytes(4, 'big') + movie_units.to_bytes(width, 'big'))
     tkhd = box(b'tkhd', dates + bytes(8) + movie_units.to_bytes(width, 'big'))
     mdhd = box(b'mdhd', dates + media_scale.to_bytes(4, 'big') + media_units.to_bytes(width, 'big'))
-    edits = (box(b'edts', box(b'elst', flags + (1).to_bytes(4, 'big')
-                             + edit_units.to_bytes(width, 'big') + bytes(width) + b'\0\1\0\0'))
+    edits = (box(b'edts', box(b'elst', flags + edit_count.to_bytes(4, 'big')
+                             + bytes((edit_count-1)*(2*width+4)) + edit_units.to_bytes(width, 'big') + bytes(width) + b'\0\1\0\0'))
              if edit_units is not None else b'')
-    ftyp = box(b'ftyp', major_brand + bytes(4) + b'mp41')
+    ftyp = box(b'ftyp', major_brand + bytes(4) + brands)
     tail = box(b'mdat', b'\0') + box(b'moof', b'') + box(b'mdat', b'\0') if fragmented else b''
-    return ftyp + box(b'moov', mvhd + box(b'trak', tkhd + edits + box(b'mdia', mdhd))) + tail
+    track = box(b'trak', tkhd + edits + box(b'mdia', mdhd + tables))
+    return ftyp + prefix + box(b'moov', padding + mvhd + track) + tail
 
 
 class DurationArithmetic(unittest.TestCase):
     def mp4_matches(self, length, count, fps, tick, media_length, movie_tick, movie_length, edit_length):
         timing = video._MP4Timing(movie_tick, movie_length, movie_length, tick, media_length, edit_length)
-        with patch.object(video, '_mp4_timing', return_value=timing):
-            return video._mp4_duration_matches(None, length, count/fps, tick, 1/(2*fps))
+        return video._mp4_duration_matches(timing, length, count/fps, tick, 1/(2*fps))
 
     def test_lengths_printed_by_real_ffmpeg_versions(self):
         for written, read, rate, count, tick, length in RECORDED:
@@ -172,19 +173,18 @@ class DurationArithmetic(unittest.TestCase):
                 data = timing_boxes(12288, 4096, 1000, 333, edit_units=333,
                                     version=version, extended=bool(version))
                 path.write_bytes(data)
-                self.assertEqual(video._mp4_timing(path), video._MP4Timing(
+                self.assertEqual(video._inspect_mp4(path), (True, video._MP4Timing(
                     Fraction(1, 1000), Fraction(333, 1000), Fraction(333, 1000),
-                    Fraction(1, 12288), Fraction(1, 3), Fraction(333, 1000)))
+                    Fraction(1, 12288), Fraction(1, 3), Fraction(333, 1000))))
                 path.write_bytes(data + data)
-                with self.assertRaises(ValueError):
-                    video._mp4_timing(path)
+                self.assertEqual(video._inspect_mp4(path), (False, None))
             for data in (b'', b'\x00\x00\x00\x20moov'):
                 path.write_bytes(data)
-                self.assertIsNone(video._mp4_timing(path))
-            for data in (timing_boxes(0, 4096, 1000, 333), b'\x00\x00\x00\x0bmoovbad'):
+                self.assertEqual(video._inspect_mp4(path), (False, None))
+            for data in (timing_boxes(0, 4096, 1000, 333), timing_boxes(1, 1, 1, 1)[:20] + b'\x00\x00\x00\x0bmoovbad'):
                 path.write_bytes(data)
                 with self.assertRaises(ValueError):
-                    video._mp4_timing(path)
+                    video._inspect_mp4(path)
 
     def test_coarse_stream_clock_does_not_hide_a_whole_frame(self):
         # Another writer may count one tick per frame. Two ticks are then two frames.
@@ -211,18 +211,21 @@ class DurationArithmetic(unittest.TestCase):
                                         version=version, extended=bool(version), fragmented=True)
                     path.write_bytes(data)
                     with self.subTest(version=version, edit_units=edit_units):
-                        self.assertIsNone(video._mp4_timing(path))
-                        self.assertTrue(video._mp4_duration_matches(path, exact, exact, tick, half))
-                        self.assertTrue(video._mp4_duration_matches(path, exact + 2*tick, exact, tick, half))
-                        self.assertFalse(video._mp4_duration_matches(path, exact - 3*tick, exact, tick, half))
-                        self.assertFalse(video._mp4_duration_matches(path, Fraction(249, 1000), exact, tick, half))
-                        self.assertFalse(video._mp4_duration_matches(path, Fraction(125, 1000), exact, tick, half))
+                        matches, timing = video._inspect_mp4(path)
+                        self.assertTrue(matches)
+                        self.assertIsNone(timing)
+                        self.assertTrue(video._mp4_duration_matches(timing, exact, exact, tick, half))
+                        self.assertTrue(video._mp4_duration_matches(timing, exact + 2*tick, exact, tick, half))
+                        self.assertFalse(video._mp4_duration_matches(timing, exact - 3*tick, exact, tick, half))
+                        self.assertFalse(video._mp4_duration_matches(timing, Fraction(249, 1000), exact, tick, half))
+                        self.assertFalse(video._mp4_duration_matches(timing, Fraction(125, 1000), exact, tick, half))
             # Duplicate moov or truncated trailing box still fails on fragmented files.
             base = timing_boxes(12288, 1536, 1000, 125, fragmented=True)
-            for bad in (base + base, base + b'\x00\x00\x00\x20free'):
-                path.write_bytes(bad)
-                with self.assertRaises(ValueError):
-                    video._mp4_timing(path)
+            path.write_bytes(base + base[20:])  # Omit the second ftyp.
+            with self.assertRaises(ValueError):
+                video._inspect_mp4(path)
+            path.write_bytes(base + b'\x00\x00\x00\x20free')
+            self.assertEqual(video._inspect_mp4(path), (False, None))
 
 
 class DurationInVerifier(unittest.TestCase):
@@ -240,7 +243,7 @@ class DurationInVerifier(unittest.TestCase):
 
     def verify(self, fps, count, length, *, profile='h264-mp4', counted=None, stamps=None,
                media_scale=None, media_units=None, movie_scale=1000, movie_units=None, edit=True,
-               previous_receipt=None, major_brand=b'isom', fragmented=False):
+               previous_receipt=None, major_brand=b'isom', fragmented=False, **boxes):
         fps = Fraction(fps)
         source = video.build_source(self.root, self.names[:count],
                                     {'numerator': fps.numerator, 'denominator': fps.denominator})
@@ -256,7 +259,7 @@ class DurationInVerifier(unittest.TestCase):
                                                    movie_scale, movie_units,
                                                    edit_units=movie_units if edit else None,
                                                    major_brand=major_brand,
-                                                   fragmented=fragmented))
+                                                   fragmented=fragmented, **boxes))
         else:
             tick = Fraction(1, 1000)
             # EBML header with a single DocType element.
@@ -279,6 +282,65 @@ class DurationInVerifier(unittest.TestCase):
             if previous_receipt is not None:
                 return video.validate_receipt(previous_receipt, self.artifact, request)
             return video.verify_export(self.artifact, request)
+
+    def test_verifier_shares_mp4_metadata_budget(self):
+        def box(kind, body=b''):
+            return (8 + len(body)).to_bytes(4, 'big') + kind + body
+
+        original = Path.open
+
+        def observe(path, mode='r', *args, **kwargs):
+            stream = original(path, mode, *args, **kwargs)
+            if mode == 'rb' and path.name == 'artifact.mp4':
+                read = stream.read
+
+                def measure(length=-1):
+                    data = read(length)
+                    # Exclude the two whole-file digest passes.
+                    if length != 1024*1024:
+                        reads.append(len(data))
+                    return data
+
+                stream.read = measure
+            return stream
+
+        # Include finalized ISO movies whose identity and timing walks both
+        # need the moov, trak and mdia children.
+        counts = b''.join(box(kind, bytes(8 if kind == b'stsz' else 4) + b'\0\0\0\1')
+                          for kind in (b'stsd', b'stts', b'stsc', b'stsz', b'stco'))
+        extended = b'\0\0\0\1free' + (16).to_bytes(8, 'big')
+        for finalized in (False, True):
+            tables = box(b'minf', box(b'stbl', counts)) if finalized else b''
+            brand = b'iso5' if finalized else b'mp41'
+            # Ten headers, 12 ftyp bytes, 23 header timing bytes and nine
+            # edit bytes. A finalized table adds seven headers and five counts.
+            headers = 10 + 7*finalized
+            fixed = headers*8 + 12 + 23 + 9 + 20*finalized
+            remaining = video.MAX_CONTAINER_HEADER_BYTES - fixed
+            for limit in ('boxes', 'bytes', 'edits'):
+                for over in (False, True):
+                    brands, padding, edits = brand, b'', 1
+                    if limit == 'boxes':
+                        padding = box(b'free')*(video.MAX_CONTAINER_BOXES - headers + over)
+                    elif limit == 'bytes':
+                        padding = extended*(remaining//16 - 16 + over)
+                        brands += bytes(256 + remaining%16)
+                    else:
+                        padding = box(b'free')
+                        edits += (remaining-8)//4 + over
+                    reads = []
+                    with self.subTest(finalized=finalized, limit=limit, over=over), patch.object(Path, 'open', observe):
+                        options = dict(major_brand=brand, brands=brands, padding=padding,
+                                       tables=tables, prefix=box(b'mdat', b'x'), edit_count=edits)
+                        if over:
+                            with self.assertRaises(ValueError):
+                                self.verify('24', 6, '0.250000', **options)
+                        else:
+                            self.assertTrue(self.verify('24', 6, '0.250000', **options)['verified'])
+                        expected = fixed + len(padding) if limit == 'boxes' else video.MAX_CONTAINER_HEADER_BYTES
+                        self.assertLessEqual(sum(reads), expected)
+                        if not over:
+                            self.assertEqual(sum(reads), expected)
 
     def test_rounded_lengths_verify_and_keep_the_recorded_tolerance(self):
         for fps, count, length in (('24', 5, '0.208008'), ('30', 5, '0.166016'),

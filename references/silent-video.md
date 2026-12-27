@@ -100,14 +100,6 @@ so a mutable source pathname cannot switch between probe and decode. It runs:
 - actual frame enumeration with integer presentation timestamps;
 - `ffmpeg -xerror -err_detect explode` decoding of the complete video.
 
-The current verifier does not walk MP4 boxes or impose a per-box count limit;
-it delegates container inspection to the restricted native demuxers and the
-independent probe and decode checks below. In particular, there is no separate
-`prft` or `styp` box allowance on this branch. The native regression
-`test_dash_with_many_producer_reference_time_boxes` verifies a synthetic DASH
-MP4 with 4,320 `prft` and `moof` boxes. A future MP4 box-counting guard must
-specify and test its own boundary without rejecting that supported case.
-
 All verification commands limit input demuxers to the MOV/MP4 and Matroska/WebM
 families and protocols to local files. The verifier also checks the private
 snapshot's file type. For WebM it walks up to 4096 EBML header elements, reads
@@ -115,7 +107,9 @@ at most 64 KiB of element headers and document-type data, and seeks over
 other payloads such as `Void` after checking their extents. The header must
 declare a single document type `webm`. MP4 walks all top-level box extents
 on one open snapshot descriptor. The metadata budget is 4096 boxes and
-64 KiB of headers, file-type data and any inspected sample-table counts.
+64 KiB of headers, file-type data, timing fields, edit durations and inspected
+sample-table counts. Identity and duration checks share both limits, including
+nested boxes. Each shared header is read once.
 After `ftyp`, separate allowances cover one `moof`/`mdat`
 pair, one DASH `styp` segment type, one `sidx` index, and one `prft` producer
 reference time per supported frame, including 64-bit box extents. Each box type

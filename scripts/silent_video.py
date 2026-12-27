@@ -616,35 +616,8 @@ class _MP4Timing(NamedTuple):
     edit_duration: Fraction | None
 
 
-def _mp4_timing(path):
-    """Read timing declarations, seeking past the encoded samples."""
-    def boxes(stream, start, end):
-        offset = start
-        count = 0
-        while offset < end:
-            count += 1
-            if count > 100000:
-                raise ValueError('too many MP4 boxes')
-            if end - offset < 8:
-                raise ValueError('truncated MP4 box')
-            stream.seek(offset)
-            header = stream.read(8)
-            if len(header) != 8:
-                raise ValueError('truncated MP4 box')
-            size, kind = int.from_bytes(header[:4], 'big'), header[4:]
-            header_size = 8
-            if size == 1:
-                extended = stream.read(8)
-                if len(extended) != 8:
-                    raise ValueError('truncated MP4 box')
-                size, header_size = int.from_bytes(extended, 'big'), 16
-            elif size == 0:
-                size = end - offset
-            if size < header_size or size > end - offset:
-                raise ValueError('invalid MP4 box size')
-            yield kind, offset + header_size, offset + size
-            offset += size
-
+def _read_mp4_timing(movie, children, read_at):
+    """Read timing fields through the same budget as the box headers."""
     def child(boxes, kind, *, optional=False):
         matches = [(start, end) for name, start, end in boxes if name == kind]
         if not matches and optional:
@@ -653,73 +626,59 @@ def _mp4_timing(path):
             raise ValueError('missing or ambiguous MP4 timing box')
         return matches[0]
 
-    def read(stream, start, end, length):
+    def read(start, end, length):
         if end - start < length:
             raise ValueError('truncated MP4 timing box')
-        stream.seek(start)
-        data = stream.read(length)
-        if len(data) != length:
+        data = read_at(start, length)
+        if data is None:
             raise ValueError('truncated MP4 timing box')
         return data
 
-    def version(stream, start, end):
-        value = read(stream, start, end, 1)[0]
+    def version(start, end):
+        value = read(start, end, 1)[0]
         if value not in (0, 1):
             raise ValueError('unknown MP4 timing box version')
         return value
 
-    def header(stream, bounds, *, movie_tick=None):
+    def header(bounds, *, movie_tick=None):
         start, end = bounds
-        v = version(stream, start, end)
+        v = version(start, end)
         width = (4, 8)[v]
         if movie_tick is None:  # mvhd and mdhd each declare their own clock.
             scale_start = start + (12, 20)[v]
-            scale = int.from_bytes(read(stream, scale_start, end, 4), 'big')
+            scale = int.from_bytes(read(scale_start, end, 4), 'big')
             if not scale:
                 raise ValueError('invalid MP4 timescale')
             tick, duration_start = Fraction(1, scale), scale_start + 4
         else:  # tkhd duration is in movie ticks.
             tick, duration_start = movie_tick, start + (20, 28)[v]
-        units = int.from_bytes(read(stream, duration_start, end, width), 'big')
+        units = int.from_bytes(read(duration_start, end, width), 'big')
         if units == (1 << (width * 8)) - 1:
             return tick, None  # Unknown duration.
         return tick, units*tick
 
-    def edits(stream, bounds, movie_tick):
+    def edits(bounds, movie_tick):
         start, end = bounds
-        width = (4, 8)[version(stream, start, end)]
-        count = int.from_bytes(read(stream, start + 4, end, 4), 'big')
+        width = (4, 8)[version(start, end)]
+        count = int.from_bytes(read(start + 4, end, 4), 'big')
         entry_size = 2*width + 4
-        if count > 100000 or end - start != 8 + count*entry_size:
+        if end - start != 8 + count*entry_size:
             raise ValueError('invalid MP4 edit list size')
         if not count:
             return None
-        units = sum(int.from_bytes(read(stream, offset, end, width), 'big')
+        units = sum(int.from_bytes(read(offset, end, width), 'big')
                     for offset in range(start + 8, end, entry_size))
         return units*movie_tick
 
-    with path.open('rb') as stream:
-        top = []
-        try:
-            top.extend(boxes(stream, 0, os.fstat(stream.fileno()).st_size))
-        except ValueError:
-            if any(kind == b'moov' for kind, _, _ in top):
-                raise
-            return None
-        moov = child(top, b'moov', optional=True)
-        # In fragmented MP4s, moov headers describe only the initial movie
-        # (empty or populated), not later moof fragments.
-        if moov is None or any(kind == b'moof' for kind, _, _ in top):
-            return None
-        children = list(boxes(stream, *moov))
-        movie_tick, movie_duration = header(stream, child(children, b'mvhd'))
-        track = list(boxes(stream, *child(children, b'trak')))
-        _, track_duration = header(stream, child(track, b'tkhd'), movie_tick=movie_tick)
-        media = list(boxes(stream, *child(track, b'mdia')))
-        media_tick, media_duration = header(stream, child(media, b'mdhd'))
-        edit = child(track, b'edts', optional=True)
-        edit_list = child(boxes(stream, *edit), b'elst', optional=True) if edit else None
-        edit_duration = edits(stream, edit_list, movie_tick) if edit_list else None
+    movie_boxes = children(*movie)
+    movie_tick, movie_duration = header(child(movie_boxes, b'mvhd'))
+    track = children(*child(movie_boxes, b'trak'))
+    _, track_duration = header(child(track, b'tkhd'), movie_tick=movie_tick)
+    media = children(*child(track, b'mdia'))
+    media_tick, media_duration = header(child(media, b'mdhd'))
+    edit = child(track, b'edts', optional=True)
+    edit_list = child(children(*edit), b'elst', optional=True) if edit else None
+    edit_duration = edits(edit_list, movie_tick) if edit_list else None
     return _MP4Timing(movie_tick, movie_duration, track_duration, media_tick, media_duration, edit_duration)
 
 
@@ -727,9 +686,8 @@ def _track_duration_matches(duration, exact, tick, half_frame):
     return abs(duration - exact) <= min(2*tick, half_frame)
 
 
-def _mp4_duration_matches(path, duration, exact, tick, half_frame):
+def _mp4_duration_matches(timing, duration, exact, tick, half_frame):
     """Check the track and presentation before interpreting ffprobe's summary."""
-    timing = _mp4_timing(path)
     track_matches = _track_duration_matches(duration, exact, tick, half_frame)
     if timing is None:
         return track_matches
@@ -845,7 +803,17 @@ def _mp4_header_matches(header):
 
 
 def _mp4_file_matches(stream, file_size):
-    """Check MP4 identity with bounded reads from one open file."""
+    matches, _ = _scan_mp4(stream, file_size, include_timing=False)
+    return matches
+
+
+def _inspect_mp4(path):
+    with path.open('rb', buffering=0) as stream:
+        return _scan_mp4(stream, os.fstat(stream.fileno()).st_size, include_timing=True)
+
+
+def _scan_mp4(stream, file_size, *, include_timing):
+    """Return identity and optional timing using one metadata budget."""
     offset = 0
     read_bytes = 0
     boxes = 0
@@ -893,21 +861,35 @@ def _mp4_file_matches(stream, file_size):
                     b'stsz': (b'stsz', 8), b'stz2': (b'stsz', 8),
                     b'stco': (b'stco', 4), b'co64': (b'stco', 4)}
 
-    def has_sample_table(offset, boundary, box_path):
+    # Timing and finalized ISO identity follow the same path down to mdia.
+    # Retain each visited parent's extents so those headers count exactly once.
+    visited = {}
+
+    def children(start, boundary):
         nonlocal boxes
-        populated = set()
+        key = (start, boundary)
+        if key in visited:
+            return visited[key]
+        result = []
+        offset = start
         while offset < boundary:
             if boxes >= MAX_CONTAINER_BOXES or boundary - offset < 8:
-                return False
+                raise ValueError('invalid or excessive MP4 boxes')
             header = read_at(offset, 8)
             if header is None:
-                return False
+                raise ValueError('missing MP4 box header')
             boxes += 1
             extent = box_extent(offset, boundary, header)
             if extent is None:
-                return False
+                raise ValueError('invalid MP4 box size')
             payload, offset = extent
-            kind = header[4:8]
+            result.append((header[4:], payload, offset))
+        visited[key] = result
+        return result
+
+    def has_sample_table(start, boundary, box_path):
+        populated = set()
+        for kind, payload, offset in children(start, boundary):
             if box_path:
                 if kind == box_path[0] and has_sample_table(payload, offset, box_path[1:]):
                     return True
@@ -923,12 +905,12 @@ def _mp4_file_matches(stream, file_size):
 
     while offset < file_size:
         if file_size - offset < 8:
-            return False
+            return False, None
         if not found_type and (boxes >= MAX_CONTAINER_BOXES or read_bytes + 8 > MAX_CONTAINER_HEADER_BYTES):
-            return False
+            return False, None
         header = read_at(offset, 8, metadata=False)
         if header is None:
-            return False
+            return False, None
         kind = header[4:8]
         # Each frame can have a moof/mdat pair, a DASH styp and sidx, and a
         # prft producer timestamp. Only their headers use the per-type allowance.
@@ -937,22 +919,22 @@ def _mp4_file_matches(stream, file_size):
         if fragment:
             fragment_boxes[kind] += 1
             if fragment_boxes[kind] > MAX_FRAMES:
-                return False
+                return False, None
         else:
             boxes += 1
             read_bytes += 8
             if boxes > MAX_CONTAINER_BOXES or read_bytes > MAX_CONTAINER_HEADER_BYTES:
-                return False
+                return False, None
         extent = box_extent(offset, file_size, header, metadata=not fragment)
         if extent is None:
-            return False
+            return False, None
         payload, end = extent
         if kind == b'ftyp':
             if found_type or end - payload < 8 or (end - payload) % 4:
-                return False
+                return False, None
             type_data = read_at(payload, end - payload)
             if type_data is None:
-                return False
+                return False, None
             major = type_data[:4]
             compatible = {type_data[index:index + 4] for index in range(8, len(type_data), 4)}
             mp4_versions = {b'mp41', b'mp42'}
@@ -962,14 +944,14 @@ def _mp4_file_matches(stream, file_size):
             explicit_mp4 = major in mp4_versions or (
                 (iso_major or major == b'avc1') and bool(compatible & mp4_versions))
             if not (explicit_mp4 or iso_major or (major == b'avc1' and compatible & iso_bases)):
-                return False
+                return False, None
             # Recordings finalized after fragmentation can retain an ISO 5
             # or later brand. Earlier generic ISO/AVC brands by themselves
             # also describe ordinary 3GP with an overridden major brand.
             finalized_iso = major in fragment_iso_bases or bool(compatible & fragment_iso_bases)
             found_type = True
         elif not found_type and kind not in (b'free', b'skip', b'wide'):
-            return False
+            return False, None
         else:
             if layout_position < len(fragment_layout) and kind == fragment_layout[layout_position]:
                 layout_position += 1
@@ -980,11 +962,22 @@ def _mp4_file_matches(stream, file_size):
                 media_present = True
         offset = end
     if not found_type:
-        return False
-    if explicit_mp4 or layout_position == len(fragment_layout):
-        return True
-    return (finalized_iso and movie_count == 1 and media_present and
-            has_sample_table(*movie, (b'trak', b'mdia', b'minf', b'stbl')))
+        return False, None
+    if include_timing and movie_count > 1:
+        raise ValueError('ambiguous MP4 movie')
+    if not explicit_mp4 and layout_position != len(fragment_layout):
+        if not (finalized_iso and movie_count == 1 and media_present):
+            return False, None
+        try:
+            if not has_sample_table(*movie, (b'trak', b'mdia', b'minf', b'stbl')):
+                return False, None
+        except ValueError:
+            return False, None
+    # Fragment headers describe only the initial movie, not later samples.
+    timing = None
+    if include_timing and movie and not fragment_boxes[b'moof']:
+        timing = _read_mp4_timing(movie, children, read_at)
+    return True, timing
 
 
 def _check_container_header(path, container):
@@ -1078,7 +1071,9 @@ def _verify_snapshot(path, request, root=None, *, ffmpeg=None, ffprobe=None, can
         half_frame = 1/(2*fps)
         if profile['container'] == 'mp4':
             try:
-                duration_matches = _mp4_duration_matches(path, duration, exact, tick, half_frame)
+                mp4_matches, timing = _inspect_mp4(path)
+                # Report identity failures after strict decode, as for WebM.
+                duration_matches = not mp4_matches or _mp4_duration_matches(timing, duration, exact, tick, half_frame)
             except ValueError:
                 duration_matches = False
         else:
@@ -1107,7 +1102,11 @@ def _verify_snapshot(path, request, root=None, *, ffmpeg=None, ffprobe=None, can
         raise ValueError('strict decode diagnostics were truncated')
     if decoded['stderr'].strip():
         raise ValueError('strict decode reported errors')
-    _check_container_header(path, profile['container'])
+    if profile['container'] == 'mp4':
+        if not mp4_matches:
+            raise ValueError('encoded container mismatch')
+    else:
+        _check_container_header(path, profile['container'])
     pixel_checks = []
     if root is not None:
         _snapshot(request, root, None)
