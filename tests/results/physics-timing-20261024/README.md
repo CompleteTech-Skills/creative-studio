@@ -6,9 +6,9 @@ Initial native lifecycle run:46tests PASS36.191seconds, zero skips. Initial timi
 
 `contention.log` preserves a failed static suite: the empty-interpreter discovery test collided with #168's exclusive global slot and returned degraded instead of unavailable. No failure was suppressed; the entire46-test native suite passed after explicit ownership transfer.
 
-Pinned host: /home/complete/.cache/hatch-fleet/rig-py312/bin/python -B
-Blender: /home/complete/.cache/hatch-fleet/blender-4.5.3-linux-x64/blender
-PyBullet interpreter: /home/complete/.cache/hatch-fleet/pybullet311/bin/python
+Pinned host: <cache-dir>/hatch-fleet/rig-py312/bin/python -B
+Blender: <cache-dir>/hatch-fleet/blender-4.5.3-linux-x64/blender
+PyBullet interpreter: <cache-dir>/hatch-fleet/pybullet311/bin/python
 
 Tests use `PYTHONPATH=scripts HATCH_PHYSICS_BACKEND_TEST=1 HATCH_BLENDER=... HATCH_PYBULLET_PYTHON=...` and unittest discovery for `test_rig_physics_backends.py` / `test_physics_timing.py`. Set `HATCH_TIMING_EVIDENCE=/absolute/new/directory/numerical.json` to retain actual sampled caches alongside numerical evidence; the artifact directory must not already exist.
 

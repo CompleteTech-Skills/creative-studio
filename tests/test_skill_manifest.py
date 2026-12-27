@@ -7,7 +7,8 @@ ROOT = Path(__file__).resolve().parents[1]
 # The strictest supported harness refuses a larger entry point at small context sizes.
 MAX_ENTRY_POINT_CHARS = 15_000
 REFERENCE_GUIDES = ('3d-foundations.md', 'cast-production.md', 'lookdev-gaffer.md',
-                    'rig-workflow.md', 'state-selection.md', 'style-selection.md')
+                    'rig-workflow.md', 'state-selection.md', 'style-selection.md',
+                    'vfx2d-bubbles.md')
 LINK = re.compile(r'\]\(([^)\s]+)\)')
 
 
@@ -48,9 +49,20 @@ class SkillManifestTests(unittest.TestCase):
     def test_entry_point_has_no_merge_conflicts(self):
         self.assertNotRegex(self.skill, r"(?m)^(?:<{7}|={7}|>{7})(?: |$)")
 
+    def test_reference_map_links_both_vfx2d_guides(self):
+        reference_map = self.skill.split('## Reference map\n', 1)[1].split('\n## ', 1)[0]
+        links = local_links(reference_map)
+        for guide in ('vfx2d-bubbles.md', 'vfx2d-particles.md'):
+            with self.subTest(guide=guide):
+                self.assertIn('references/' + guide, links)
+
     def test_reference_map_links_continuity_replay_guide(self):
         reference_map = self.skill.split('## Reference map\n', 1)[1].split('\n## ', 1)[0]
         self.assertIn('references/continuity-temporal.md', local_links(reference_map))
+
+    def test_models_link_to_ply_guide(self):
+        models = next(line for line in self.skill.splitlines() if line.startswith('- **Models:**'))
+        self.assertIn('references/model3d/ply.md', local_links(models))
 
     def test_local_links_resolve(self):
         for document in ('SKILL.md', *('references/' + guide for guide in REFERENCE_GUIDES)):

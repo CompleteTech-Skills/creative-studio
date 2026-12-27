@@ -13,6 +13,10 @@ FROZEN={
 
 
 class RigCompatibilityTests(unittest.TestCase):
+    def test_rig_test_requirements_include_xml_parser_for_2d_discovery(self):
+        requirements=(ROOT/'requirements-rig-test.txt').read_text(encoding='utf-8').splitlines()
+        self.assertIn('defusedxml==0.7.1', requirements)
+
     def test_existing_contract_bytes_are_unchanged(self):
         for name,digest in FROZEN.items():self.assertEqual(hashlib.sha256((ROOT/name).read_bytes()).hexdigest(),digest,name)
     def test_archive_imports_preserve_optional_dependency_boundaries(self):
