@@ -166,6 +166,39 @@ class PlaneTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'collinear'):
             fit_plane(np.vstack((line, corners)), threshold_m=.01, seed=4)
 
+    def test_conversion_cannot_turn_a_line_into_a_triangle(self):
+        # Rounding x and y independently gives edges (0, 2) and (2, 4).
+        base = 2**53
+        line = [(base + i, base + i + 1, 0) for i in range(3)]
+        cases = [np.array(line, dtype=np.int64), np.array(line, dtype=np.uint64),
+                 -np.array(line, dtype=np.int64), np.array(line, dtype=object),
+                 [(x, y, 0.) for x, y, _ in line]]
+        if np.finfo(np.longdouble).nmant > np.finfo(np.float64).nmant:
+            cases.append(np.array(line, dtype=np.longdouble))
+        for points in cases:
+            with self.subTest(points=points), self.assertRaisesRegex(ValueError, 'precision'):
+                fit_plane(points, iterations=1)
+
+    def test_exact_large_integer_positions(self):
+        for base, dtype in ((-2**63, np.int64), (2**63, np.uint64)):
+            with self.subTest(base=base):
+                points = np.array([[base, 0, 0], [base + 2048, 0, 0],
+                                   [base, 2048, 0]], dtype=dtype)
+                result = fit_plane(points, iterations=1)
+                np.testing.assert_allclose(result.normal, [0, 0, 1], atol=1e-12)
+                self.assertTrue(result.inlier_mask.all())
+
+    def test_lossy_integer_conversion(self):
+        points = [[0, 0, 0], [1, 0, 0], [0, 1, 0]]
+        for value in (np.int64(2**63 - 1), np.uint64(2**64 - 1), 2**70 + 1):
+            cases = [([[x, y, value] for x, y, _ in points], {}),
+                     (points, {'normals': [[0, 0, value]] * 3}),
+                     (points, {'threshold_m': value})]
+            for positions, options in cases:
+                with self.subTest(value=value, options=options):
+                    with self.assertRaisesRegex(ValueError, 'precision'):
+                        fit_plane(positions, iterations=1, **options)
+
     def test_collinear_and_invalid_inputs(self):
         with self.assertRaises(ValueError):
             fit_plane([[i, 2*i, 3*i] for i in range(20)], threshold_m=.01, seed=0, iterations=100)

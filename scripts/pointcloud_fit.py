@@ -20,13 +20,32 @@ class PlaneFit:
 
 def _real_array(value, message):
     try:
-        array = np.asarray(value)
+        # Type inference on mixed sequences can round integers before we
+        # even request float64. Keep the original scalars for validation.
+        array = np.asarray(value, dtype=None if isinstance(value, np.ndarray) else object)
         if np.iscomplexobj(array) or (array.dtype.kind == 'O' and
                                       any(np.iscomplexobj(item) for item in array.flat)):
             raise ValueError(message)
-        return np.asarray(array, dtype=np.float64)
+        converted = np.asarray(array, dtype=np.float64)
     except (TypeError, ValueError, OverflowError):
         raise ValueError(message) from None
+
+    # NumPy mixed comparisons round the integer too. Compare Python ints
+    # and floats instead, including at the signed and unsigned limits.
+    if array.dtype.kind in 'iu' and array.dtype.itemsize >= 8:
+        large = array[np.abs(converted) >= 2**53]
+        lossy = any(int(item) != float(item) for item in large)
+    elif array.dtype.kind == 'O':
+        lossy = any(
+            (isinstance(item, (int, np.integer)) and int(item) != float(stored))
+            or (isinstance(item, np.longdouble) and item != stored)
+            for item, stored in zip(array.flat, converted.flat)
+        )
+    else:
+        lossy = array.dtype.kind == 'f' and array.dtype.itemsize > 8 and not np.array_equal(array, converted)
+    if lossy:
+        raise ValueError('insufficient precision to represent input as float64')
+    return converted
 
 
 def _rms(distances):
@@ -47,6 +66,8 @@ def fit_plane(positions, *, threshold_m=0.01, iterations=500, seed=0, normals=No
     returned mask and absolute-distance statistics describe the refined plane.
     Normals orient the result by their inlier sum; if absent or inconclusive,
     the largest-magnitude component of the normal is made positive.
+    Integer and extended floating-point values in positions, normals and
+    threshold_m must be exactly representable as float64.
     Raises ValueError for invalid inputs, a degenerate fit, or loss of
     precision in the global equation. Its mask must match exactly and its
     distances must agree within 1e-12 relative plus the smaller of 1e-10 m
@@ -55,12 +76,9 @@ def fit_plane(positions, *, threshold_m=0.01, iterations=500, seed=0, normals=No
     points = _real_array(positions, 'positions must be a finite N x 3 array with N >= 3')
     if points.ndim != 2 or points.shape[1:] != (3,) or len(points) < 3 or not np.isfinite(points).all():
         raise ValueError('positions must be a finite N x 3 array with N >= 3')
-    if isinstance(threshold_m, (bool, np.bool_)) or not np.isscalar(threshold_m) or np.iscomplexobj(threshold_m):
+    if isinstance(threshold_m, (bool, np.bool_)) or not np.isscalar(threshold_m):
         raise ValueError('threshold_m must be finite and positive')
-    try:
-        threshold_m = float(threshold_m)
-    except (TypeError, ValueError, OverflowError):
-        raise ValueError('threshold_m must be finite and positive') from None
+    threshold_m = float(_real_array(threshold_m, 'threshold_m must be finite and positive'))
     if not math.isfinite(threshold_m) or threshold_m <= 0:
         raise ValueError('threshold_m must be finite and positive')
     if isinstance(iterations, bool) or not isinstance(iterations, int) or not 1 <= iterations <= 100000:
