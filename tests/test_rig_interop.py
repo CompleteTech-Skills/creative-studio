@@ -83,6 +83,39 @@ class RigInterchangeTests(unittest.TestCase):
     def test_approved_legacy_native_cubic_keeps_reviewed_motion(self):
         self._check_legacy_import('native edit')
 
+    def test_sidecar_accepts_legacy_cubic_rotation_after_load(self):
+        from export_game_3d import generate_sidecar
+        track = self._antipodal_track([0., 1.], [0.]*4)
+        track['values'][1] = [0, 0, -.6, -.8]
+        clip = next(iter(self.rig.clips.values()))
+        reopened, signature = self._reload_approved_legacy(clip)
+        output = Path(self.temp.name) / 'legacy.glb'
+        export_gltf(reopened, output)
+
+        sidecar = generate_sidecar(reopened, output, 'unity')
+        self.assertEqual(sidecar['source']['rig_sha256'], signature)
+        mapped = next(c for c in sidecar['clips'] if c['id'] == clip['id'])
+        self.assertEqual((mapped['status'], mapped['root_motion']), ('mapped', clip['root_motion']))
+        reopened.clips[clip['id']]['tracks'][0]['rotation_signs'] = 'aligned'
+        with self.assertRaisesRegex(ValueError, 'Clip contents differ'):
+            generate_sidecar(reopened, output, 'unity')
+
+    def test_sidecar_accepts_native_cubic_rotation_before_reload(self):
+        from export_game_3d import generate_sidecar
+        from rig_models import load_rig
+        track = self._antipodal_track([0., 1.], [0.]*4)
+        track['values'][1] = [0, 0, -.6, -.8]
+        save_rig(self.rig)
+        output = Path(self.temp.name) / 'native.glb'
+        export_gltf(self.rig, output)
+
+        sidecar = generate_sidecar(self.rig, output, 'unity')
+        self.assertNotIn('rotation_signs', track)
+        self.assertEqual(sidecar, generate_sidecar(load_rig(self.rig.root), output, 'unity'))
+        track['rotation_signs'] = 'authored'
+        with self.assertRaisesRegex(ValueError, 'Clip contents differ'):
+            generate_sidecar(self.rig, output, 'unity')
+
     def test_legacy_rotation_load_reports_consumed_paths(self):
         from rig_animation import evaluate_track
         from rig_models import load_rig
