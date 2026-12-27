@@ -501,6 +501,78 @@ class EditorNativeStateTests(unittest.TestCase):
                 world = SceneGraph(reopened['scene']).evaluate_base('mesh')['world_matrix']
                 np.testing.assert_allclose(np.asarray(world)[:3, 3], expected, atol=1e-7)
 
+    @unittest.skipUnless(os.environ.get('HATCH_EDITOR_BROWSER_TEST') == '1', 'Enable actual browser proof explicitly.')
+    def test_world_rotation_under_scaled_parent_rejects_shear_and_reopens_rigid(self):
+        from playwright.sync_api import expect
+
+        with self.open_editor('multi-drag') as (page, repository):
+            before = repository.snapshot()
+            original = np.asarray(SceneGraph(before['scene']).evaluate_base('mesh')['world_matrix'])
+            posts = []
+            page.on('request', lambda request: posts.append(request.url) if request.method == 'POST' else None)
+            page.select_option('#view', 'right')
+            page.select_option('#tool', 'rotate')
+            page.fill('#snap', '1')
+            page.locator('#snap').press('Tab')
+            rotate = """degrees => {
+                const {gizmo, camera} = hatchEditor;
+                gizmo.axis = 'Z';
+                gizmo.getHelper().updateMatrixWorld(true);
+                const origin = gizmo.worldPosition.clone();
+                const start = origin.clone();
+                start.z += 1;
+                gizmo.pointerDown({...start.clone().project(camera), button: 0});
+                // In the right view, upward motion rotates around world Z.
+                for (let step = 15; step <= degrees; step += 15) {
+                    const target = start.clone();
+                    target.y += step * Math.PI / 180 * camera.position.distanceTo(origin) / 20;
+                    gizmo.pointerMove({...target.project(camera), button: -1});
+                }
+                gizmo.object.updateMatrixWorld(true);
+                const preview = gizmo.object.matrixWorld.toArray();
+                gizmo.pointerUp({button: 0});
+                return preview;
+            }"""
+            rejected = page.evaluate(rotate, 45)
+            expect(page.locator('#diagnostic')).to_contain_text('would require shear')
+            self.assertEqual(posts, [])
+            np.testing.assert_allclose(np.reshape(rejected, (4, 4)).T, original, atol=1e-7)
+            self.assertEqual(EditorRepository(repository.root).snapshot()['sha256'], before['sha256'])
+
+            preview = page.evaluate(rotate, 90)
+            page.wait_for_function('() => hatchEditor.snapshot.revision === 1')
+            self.assertEqual(len(posts), 1)
+            reopened = EditorRepository(repository.root).snapshot()
+            saved = SceneGraph(reopened['scene']).evaluate_base('mesh')['world_matrix']
+            expected = original.copy()
+            expected[:3, :3] = np.array([[0, -1, 0], [1, 0, 0], [0, 0, 1]]) @ original[:3, :3]
+            np.testing.assert_allclose(np.reshape(preview, (4, 4)).T, expected, atol=1e-7)
+            np.testing.assert_allclose(saved, expected, atol=1e-7)
+
+    @unittest.skipUnless(os.environ.get('HATCH_EDITOR_BROWSER_TEST') == '1', 'Enable actual browser proof explicitly.')
+    def test_scale_locks_local_space_and_restores_move_and_rotate_preference(self):
+        with self.open_editor() as (page, _):
+            def check(mode, space):
+                self.assertEqual(page.locator('#tool').input_value(), mode)
+                self.assertEqual(page.locator('#space').input_value(), space)
+                self.assertEqual(page.locator('#space').is_disabled(), mode == 'scale')
+                self.assertEqual(page.evaluate('[hatchEditor.gizmo.mode, hatchEditor.gizmo.space]'), [mode, space])
+
+            page.select_option('#tool', 'scale')
+            check('scale', 'local')
+            page.evaluate('() => hatchEditor.reload()')
+            check('scale', 'local')
+            page.locator('[data-id="mesh"]').click()
+            page.keyboard.press('s')
+            page.keyboard.press('r')
+            check('rotate', 'world')
+            page.select_option('#space', 'local')
+            page.locator('[data-id="mesh"]').click()
+            page.keyboard.press('s')
+            check('scale', 'local')
+            page.select_option('#tool', 'translate')
+            check('translate', 'local')
+
     @unittest.skipUnless(os.environ.get('HATCH_EDITOR_BROWSER_TEST') == '1', 'Enable actual native-state browser proof explicitly.')
     def test_real_mouse_gizmo_move_saves_and_reopens_native_state(self):
         from playwright.sync_api import sync_playwright

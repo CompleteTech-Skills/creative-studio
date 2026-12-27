@@ -219,16 +219,50 @@ function sameTransform(a, b) {
     a.scale.every((x, i) => close(x, b.scale[i])) &&
     [1, -1].some(sign => a.rotation.every((x, i) => close(x, sign * b.rotation[i])));
 }
+function worldRotationDelta(primary, start) {
+  // TransformControls rotates the local quaternion after removing only the
+  // parent's rotation. Rebuild the requested rotation before applying scale.
+  const rotation = new THREE.Quaternion();
+  if (gizmo.axis) {
+    // rotationAxis is already in parent space. Recover the world handle axis
+    // directly, including the eye-facing and free rotation handles.
+    const axis = new THREE.Vector3();
+    if (gizmo.axis === "XYZE") axis.subVectors(gizmo.pointEnd, gizmo.pointStart).cross(gizmo.eye).normalize();
+    else if (gizmo.axis === "E") axis.copy(gizmo.eye);
+    else {
+      axis[gizmo.axis.toLowerCase()] = 1;
+      if (axis.clone().cross(gizmo.eye).lengthSq() === 0) axis.copy(gizmo.eye);
+    }
+    rotation.setFromAxisAngle(axis, gizmo.rotationAngle);
+  } else {
+    // A programmatic objectChange can supply a rotation without a pointer handle.
+    const parent = primary.parent.getWorldQuaternion(new THREE.Quaternion()).normalize();
+    rotation.copy(parent).multiply(primary.quaternion)
+      .multiply(new THREE.Quaternion().fromArray(start.local.rotation).invert()).multiply(parent.invert());
+  }
+  const pivot = new THREE.Vector3().setFromMatrixPosition(start.world);
+  return new THREE.Matrix4().makeTranslation(pivot)
+    .multiply(new THREE.Matrix4().makeRotationFromQuaternion(rotation))
+    .multiply(new THREE.Matrix4().makeTranslation(pivot.negate()));
+}
 function dragTransforms(current) {
   const primary = objects.get(current.primary);
   if (!primary || (current.primaryObject && primary !== current.primaryObject)) return null;
   primary.updateMatrixWorld(true);
-  const delta = primary.matrixWorld.clone().multiply(current.records.get(current.primary).world.clone().invert());
-  const transforms = new Map([[current.primary, localTransform(primary)]]);
+  const start = current.records.get(current.primary);
+  const worldRotation = gizmo.mode === "rotate" &&
+    (gizmo.space === "world" || gizmo.axis === "E" || gizmo.axis === "XYZE");
+  const delta = worldRotation ? worldRotationDelta(primary, start) :
+    primary.matrixWorld.clone().multiply(start.world.clone().invert());
+  const transforms = new Map();
   for (const [id, record] of current.records) {
-    if (id === current.primary || transformReason(id)) continue;
+    if (transformReason(id)) return null;
     const object = objects.get(id);
     if (!object || (record.object && object !== record.object) || !object.parent) return null;
+    if (id === current.primary && !worldRotation) {
+      transforms.set(id, localTransform(primary));
+      continue;
+    }
     const parent = object.parent.matrixWorld;
     const matrix = parent.clone().invert().multiply(delta).multiply(record.world);
     const position = new THREE.Vector3(), rotation = new THREE.Quaternion(), scale = new THREE.Vector3();
@@ -549,6 +583,7 @@ function setSceneAvailable(available) {
   document.querySelectorAll("nav :is(button,select,input):not(#undo,#redo,#refresh), " +
     ".selection-tools button,#filter,#overlay-controls input,#clip,#play,#time,#show-all")
     .forEach((control) => { control.disabled = !available; });
+  updateTool();
   orbit.enabled = available && $("view").value !== "camera";
   inspect();
 }
@@ -1311,8 +1346,20 @@ function setView() {
   resize();
 }
 $("view").onchange = setView;
-$("tool").onchange = () => gizmo.setMode($("tool").value);
-$("space").onchange = () => gizmo.setSpace($("space").value);
+let preferredSpace = $("space").value;
+function updateTool() {
+  if (drag) cancelDrag();
+  const mode = $("tool").value;
+  $("space").disabled = !sceneAvailable || mode === "scale";
+  $("space").value = mode === "scale" ? "local" : preferredSpace;
+  gizmo.setMode(mode);
+  gizmo.setSpace($("space").value);
+}
+$("tool").onchange = updateTool;
+$("space").onchange = () => {
+  preferredSpace = $("space").value;
+  updateTool();
+};
 function updateTranslationSnap() {
   // TransformControls treats the free handle as world-space even in local mode.
   const local = gizmo.space === "local" && gizmo.axis !== "XYZ";
@@ -1558,24 +1605,25 @@ function initialize() {
           [...current.records].some(([id, record]) => objects.get(id) !== record.object)
         )
           return;
-        // All secondary transforms derive from the primary delta. An identity
-        // delta restores them exactly, without another matrix decomposition.
-        if (sameTransform(localTransform(primary), current.records.get(current.primary).local)) {
+        // No preview means a click. A null preview means the last move was
+        // rejected and the displayed transforms have already been restored.
+        const preview = current.transforms;
+        if (preview === undefined ||
+            (preview && sameTransform(preview.get(current.primary), current.records.get(current.primary).local))) {
           restoreDragTransforms(current);
           refreshSelection();
           return;
         }
         const blocked = [...current.records.keys()].some(id => transformReason(id));
-        const transforms = blocked ? null : dragTransforms(current);
-        if (!transforms) {
+        if (blocked || !preview) {
           restoreDragTransforms(current);
           refreshSelection();
           diagnostic(blocked
             ? "Selected transforms are read-only in the native viewport."
-            : "This multi-object drag would require shear, reflection or a singular transform.");
+            : "This drag would require shear, reflection or a singular transform.");
           return;
         }
-        commit([...transforms].map(([id, transform]) => ({ op: "set-transform", id, transform })));
+        commit([...preview].map(([id, transform]) => ({ op: "set-transform", id, transform })));
       }
     });
     gizmo.addEventListener("objectChange", () => {
@@ -1590,15 +1638,16 @@ function initialize() {
           return;
         }
         snapWorldTranslation();
-        const transforms = dragTransforms(drag);
-        if (transforms) {
-          for (const [id, transform] of transforms) {
-            if (id === drag.primary) continue;
+        // Commit exactly the last preview. A drag can cross unsupported angles
+        // on the way to a representable rotation, so keep listening after rollback.
+        drag.transforms = dragTransforms(drag);
+        if (drag.transforms) {
+          for (const [id, transform] of drag.transforms) {
             const object = objects.get(id);
             setTransform(object, transform);
             object.updateMatrixWorld(true);
           }
-        }
+        } else restoreDragTransforms(drag);
       }
       inspect();
       selectionHelpers.forEach((h) => h.update());
@@ -1684,7 +1733,7 @@ window.addEventListener("keydown", (e) => {
     $("tool").value = { g: "translate", r: "rotate", s: "scale" }[
       e.key.toLowerCase()
     ];
-    gizmo.setMode($("tool").value);
+    updateTool();
   } else if (
     !previewActive && !drag && !gizmo?.dragging && transformSelectionAllowed() &&
     ["ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown"].includes(e.key)

@@ -274,6 +274,8 @@ def run_tests(destination, *, scope='2d', workers=None, directory=TESTS,
     report follow file name order, whichever worker finishes first.
     """
     os.environ['HATCH_DECOMPOSITION_BROWSER_TEST'] = '1'
+    if scope == 'all':
+        os.environ['HATCH_EDITOR_BROWSER_TEST'] = '1'
     workers = default_workers() if workers is None else workers
     started = time.monotonic()
     names = regression_modules(scope, directory)

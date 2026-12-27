@@ -244,6 +244,9 @@ in this viewport. Mixed selections containing such nodes cannot use numeric edit
 gizmos or arrow nudges. The central command boundary also rejects those edits.
 Ordinary transform gestures retain live matrices and commit through the native
 repository, then reload the canonical evaluated result.
+World rotation turns the selection about the first selected root's origin.
+If any root would need local shear, releasing the handle cancels the entire drag.
+Scale always uses Local axes. Move and Rotate restore the previous space setting.
 
 Unexpanded prefab instances have no raw-TRS fallback. Their saved scene remains
 intact, while the viewport returns an explicit native expand-prefab diagnostic

@@ -74,6 +74,7 @@ Some tests stay off until a switch is set to `1`:
 | Switch | What it runs | Also set |
 | --- | --- | --- |
 | `HATCH_DECOMPOSITION_BROWSER_TEST` | Component editor in Chromium; the delivery command sets it itself | |
+| `HATCH_EDITOR_BROWSER_TEST` | Editor3D persistence and viewport tests in Chromium. The delivery command sets it automatically for `--test-scope all` only. | |
 | `HATCH_RIG_INTEROP_TEST` | Khronos glTF Validator | |
 | `HATCH_RIG_BROWSER_TEST` | Three.js playback in Chromium | |
 | `HATCH_RIG_BLENDER_TEST` | Rig and scene round trips in Blender | `HATCH_BLENDER` |
