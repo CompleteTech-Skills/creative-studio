@@ -1,4 +1,5 @@
 import collections
+from fractions import Fraction
 import pathlib
 import sys
 import unittest
@@ -12,6 +13,31 @@ from subd_catmull_clark import subdivide
 
 
 class CatmullClarkTests(unittest.TestCase):
+    def test_zero_level_uses_source_render_counts(self):
+        plane = primitive('plane', normal_mode='flat')
+        self.assertIs(subdivide(plane, levels=0, limits={'vertices': 4}), plane)
+        octagon = editable_mesh([[np.cos(i*np.pi/4), np.sin(i*np.pi/4), 0]
+                                 for i in range(8)], [tuple(range(8))], normal_mode='flat')
+        with self.assertRaises(RigError) as error:
+            subdivide(octagon, levels=0, limits={'vertices': 8, 'triangles': 2})
+        self.assertEqual(error.exception.report['code'], 'MODEL3D_TOPOLOGY_LIMIT')
+
+    def test_concave_planar_fold_is_rejected(self):
+        points = [[0,0,0], [3,0,0], [3,1,0], [1,1,0], [1,3,0], [0,3,0]]
+        for face in (tuple(range(6)), tuple(reversed(range(6)))):
+            with self.subTest(face=face):
+                cage = editable_mesh(points, [face])
+                with self.assertRaises(RigError) as error:
+                    subdivide(cage)
+                self.assertEqual(error.exception.report['code'], 'MODEL3D_TOPOLOGY')
+
+    def test_oversized_crease_is_parameter_error(self):
+        for value in (10**400, Fraction(-1, 10**400)):
+            with self.subTest(value=value):
+                with self.assertRaises(RigError) as error:
+                    subdivide(primitive('box'), creases={(0, 1): value})
+                self.assertEqual(error.exception.report['code'], 'MODEL3D_PARAMETER')
+
     def test_cube_two_levels_is_closed_and_deterministic(self):
         cage = primitive('box', normal_mode='flat')
         result = subdivide(cage, levels=2)

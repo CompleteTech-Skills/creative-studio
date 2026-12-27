@@ -22,13 +22,16 @@ def _edge(a, b):
     return (a, b) if a < b else (b, a)
 
 
-def _admit(v, e, f, corners, mode, limits):
+def _admit(v, e, f, corners, mode, limits, *, rendered=None, triangles=None):
     # Conservative allowance for Python incidence dictionaries, lists, numeric
     # work arrays, both generations, and the native triangulation/validation.
-    rendered = 6 * f if mode == 'flat' else v
+    if rendered is None:
+        rendered = 6 * f if mode == 'flat' else v
+    if triangles is None:
+        triangles = 2 * f
     memory = 2048 * (v + e + f + corners) + 512 * rendered
     require(v <= limits['vertices'] and rendered <= limits['vertices']
-            and 2*f <= limits['triangles'] and memory <= limits['memory_bytes'],
+            and triangles <= limits['triangles'] and memory <= limits['memory_bytes'],
             'MODEL3D_TOPOLOGY_LIMIT', 'Subdivision exceeds vertex, triangle or working memory budget.')
 
 
@@ -78,7 +81,8 @@ def subdivide(cage, *, levels=1, creases=None, limits=None):
     bounds = _limits(limits)
     positions, faces = cage.source_positions, cage.faces
     corners = sum(map(len, faces))
-    _admit(len(positions), corners, len(faces), corners, cage.normal_mode, bounds)
+    _admit(len(positions), corners, len(faces), corners, cage.normal_mode, bounds,
+           rendered=len(cage.mesh.positions), triangles=len(cage.mesh.triangles))
     edges, incident, neighbors = _topology(faces, len(positions))
     require(creases is None or isinstance(creases, dict), 'MODEL3D_PARAMETER', 'Creases must be a mapping.')
     weights = {}
@@ -86,9 +90,15 @@ def subdivide(cage, *, levels=1, creases=None, limits=None):
         require(isinstance(pair, tuple) and len(pair) == 2 and all(type(i) is int for i in pair)
                 and _edge(*pair) in edges and _edge(*pair) not in weights,
                 'MODEL3D_PARAMETER', 'Crease keys must name distinct control edges.')
-        require(isinstance(value, numbers.Real) and not isinstance(value, bool) and math.isfinite(value) and value >= 0,
+        require(isinstance(value, numbers.Real) and not isinstance(value, bool) and value >= 0,
                 'MODEL3D_PARAMETER', 'Crease sharpness must be finite and nonnegative.')
-        weights[_edge(*pair)] = float(value)
+        try:
+            sharpness = float(value)
+        except (OverflowError, ValueError):
+            require(False, 'MODEL3D_PARAMETER', 'Crease sharpness must be finite and nonnegative.')
+        require(math.isfinite(sharpness) and sharpness >= 0,
+                'MODEL3D_PARAMETER', 'Crease sharpness must be finite and nonnegative.')
+        weights[_edge(*pair)] = sharpness
     # Preflight every level before allocating the first generation.
     v, e, f, c = len(positions), len(edges), len(faces), corners
     for _ in range(levels):
@@ -133,7 +143,28 @@ def subdivide(cage, *, levels=1, creases=None, limits=None):
                 mid = edge_index[(a,b)]
                 new_weights[_edge(a, mid)] = value-1
                 new_weights[_edge(b, mid)] = value-1
-        positions = np.asarray(vertex_points+edge_points+face_points)
+        next_positions = np.asarray(vertex_points+edge_points+face_points)
+        # A planar parent defines an unambiguous front. Check both triangles of
+        # every child against it, including at intermediate refinement levels.
+        offset = 0
+        for face in faces:
+            parent = positions[list(face)]
+            scale = np.max(np.ptp(parent, axis=0))
+            require(np.isfinite(scale) and scale > 0, 'MODEL3D_TOPOLOGY',
+                    'Subdivision produced a degenerate face.')
+            local = (parent - parent[0]) / scale
+            normal = np.sum(np.cross(local, np.roll(local, -1, axis=0)), axis=0)
+            length = np.linalg.norm(normal)
+            if length > 1e-12:
+                normal /= length
+                if np.max(np.abs(local @ normal)) <= 1e-8:
+                    for child in child_faces[offset:offset+len(face)]:
+                        quad = (next_positions[list(child)] - parent[0]) / scale
+                        for a, b, c in ((0, 1, 2), (0, 2, 3)):
+                            require(np.dot(np.cross(quad[b]-quad[a], quad[c]-quad[a]), normal) > 1e-12,
+                                    'MODEL3D_TOPOLOGY', 'Subdivision folds a planar face.')
+            offset += len(face)
+        positions = next_positions
         faces = tuple(child_faces)
         weights = new_weights
     # The native polygon triangulator rejects warped quads. Build its render
