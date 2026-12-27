@@ -46,10 +46,15 @@ def carve(terrain, points, *, width, falloff, elevation=0):
         require(length_bound <= step * (10000 - len(samples)), 'Path sampling budget exceeded.')
         subdivisions = max(1, math.ceil(length_bound / step))
         require(len(samples) + subdivisions <= 10000, 'Path sampling budget exceeded.')
+        # Evaluate relative to a so a constant axis stays exact at the bed edge.
+        delta = b - a
+        start_tangent = (b - prev) / 2
+        end_tangent = (nxt - a) / 2
+        quadratic = 3*delta - 2*start_tangent - end_tangent
+        cubic = start_tangent + end_tangent - 2*delta
         for j in range(subdivisions):
             t = j/subdivisions
-            samples.append(.5*((2*a) + (-prev+b)*t + (2*prev-5*a+4*b-nxt)*t*t
-                               + (-prev+3*a-3*b+nxt)*t*t*t))
+            samples.append(a + t*(start_tangent + t*(quadratic + t*cubic)))
     samples.append(p[-1])
     path = np.asarray(samples)
     segments = np.diff(path, axis=0)

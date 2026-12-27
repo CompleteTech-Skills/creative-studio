@@ -47,12 +47,12 @@ class SplineCarveTests(unittest.TestCase):
             self.assertGreater(np.cross(b-a, c-a)[1], 0)
 
     def test_bed_edge_includes_mesh_center_on_both_axes(self):
-        source = Heightfield(width=30, depth=30, resolution=23,
-                             heights=np.ones((23, 23)))
-        for points in ([[-5, .5], [5, .5]], [[.5, -5], [.5, 5]]):
-            with self.subTest(points=points):
-                result, _ = carve(source, points, width=1, falloff=1, elevation=0)
-                self.assertEqual(result.heights[11, 11], 0)
+        for size, n, start, end, offset in ((30, 23, -5, 5, .5), (20, 11, -1.6, .4, .1)):
+            source = Heightfield(width=size, depth=size, resolution=n, heights=np.ones((n, n)))
+            for points in ([[start, offset], [end, offset]], [[offset, start], [offset, end]]):
+                with self.subTest(points=points):
+                    result, _ = carve(source, points, width=2*offset, falloff=1, elevation=0)
+                    self.assertEqual(result.heights[n//2, n//2], 0)
 
     def test_reject_bed_between_grid_rows(self):
         source = Heightfield(width=20, depth=20, resolution=3, heights=np.full((3, 3), 2.0))
