@@ -50,6 +50,147 @@ class ArchiveProvenance(DeliveryFixture):
     def archive_delivery(self):
         archive_render(self.delivery_root, self.archive, request=self.request, snapshot_root=self.snapshot)
 
+    def test_snapshot_alias_check_does_not_expand_every_path_prefix(self):
+        # Snapshot validation runs before its records can be compared to the
+        # archive. Even a nonexistent deeply nested path must be cheap to check.
+        from render3d_contracts import snapshot_hash, validate
+        from unittest.mock import Mock
+        import unicodedata
+        document = json.loads((self.snapshot / 'snapshot.json').read_bytes())
+        first = document['files'][0]
+        deep = 'a/' * 400 + 'file'
+        document.update(files=[dict(first, path=deep)], entrypoint=deep, total_bytes=first['bytes'])
+        document['snapshot_sha256'] = snapshot_hash(document)
+        normalizer = Mock(wraps=unicodedata.normalize)
+        with patch('render3d_contracts.unicodedata', normalize=normalizer):
+            validate(document, 'RenderSnapshot')
+        self.assertLessEqual(sum(len(call.args[1]) for call in normalizer.call_args_list), 2 * len(deep))
+        for other in ('A/other', 'a', 'a/a/A/other'):
+            with self.subTest(other=other):
+                document['files'] = sorted([dict(first, path=path) for path in (deep, other)],
+                                           key=lambda item: item['path'])
+                document['total_bytes'] = 2 * first['bytes']
+                document['snapshot_sha256'] = snapshot_hash(document)
+                with self.assertRaisesRegex(Render3DError, 'Snapshot paths alias'):
+                    validate(document, 'RenderSnapshot')
+
+    def test_source_image_linked_after_inventory_is_rejected_on_copy(self):
+        frame = self.delivery_root / self.result['images'][0]['file']['path']
+        scan = module._inventory
+
+        def link_after_scan(source, *args, **kwargs):
+            records = scan(source, *args, **kwargs)
+            if source == self.delivery_root:
+                os.link(frame, self.root / 'linked-frame')
+            return records
+
+        with patch.object(module, '_inventory', link_after_scan):
+            with self.assertRaisesRegex(Render3DError, 'independently materialized'):
+                self.archive_delivery()
+        self.assertFalse(self.archive.exists())
+
+    def test_replaced_parent_is_rejected_before_creating_descendants(self):
+        self.archive_delivery()
+        pin = module._pin_parent
+        for operation in (archive_render, restore_render):
+            parent = self.root / operation.__name__
+            parent.mkdir()
+
+            def replace(path):
+                if path == parent:
+                    parent.rename(self.root / (parent.name + '-old'))
+                    parent.mkdir()
+                return pin(path)
+
+            source = self.delivery_root if operation is archive_render else self.archive
+            with self.subTest(operation=operation), patch.object(module, '_pin_parent', replace):
+                with self.assertRaisesRegex(Render3DError, 'Destination parent changed'):
+                    operation(source, parent / 'new' / 'delivery')
+                self.assertFalse((parent / 'new').exists())
+
+    def test_creation_checks_materialization_before_copying_images(self):
+        first, second = (self.delivery_root / item['file']['path'] for item in self.result['images'])
+        self.assertEqual(first.read_bytes(), second.read_bytes())
+        second.unlink()
+        os.link(first, second)
+        with self.assertRaisesRegex(Render3DError, 'independently materialized'):
+            self.archive_delivery()
+        self.assertFalse(self.archive.exists())
+        second.unlink()
+        second.write_bytes(first.read_bytes())
+        self.archive_delivery()
+
+    def test_empty_directory_cannot_be_replaced_by_supplied_request(self):
+        for spelling in ('request.json', 'Request.json'):
+            existing = self.delivery_root / spelling
+            existing.mkdir()
+            with self.subTest(spelling=spelling), self.assertRaisesRegex(Render3DError, 'request.json'):
+                self.archive_delivery()
+            self.assertFalse(self.archive.exists())
+            existing.rmdir()
+
+    @unittest.skipUnless(os.name == 'posix', 'POSIX verification workspace')
+    def test_verification_workspace_cannot_be_inside_a_source(self):
+        for source in (self.delivery_root, self.snapshot):
+            source.chmod(0o700)
+            with self.subTest(source=source.name), patch.object(tempfile, 'gettempdir', return_value=str(source)):
+                with patch.object(tempfile, 'TemporaryDirectory', side_effect=AssertionError('staged in input')):
+                    with self.assertRaisesRegex(Render3DError, 'inside either source tree'):
+                        self.archive_delivery()
+            self.assertFalse(self.archive.exists())
+
+    @unittest.skipUnless(os.name == 'posix', 'POSIX no-follow parent walk')
+    def test_linked_ancestors_are_refused_before_read_or_parent_creation(self):
+        self.archive_delivery()
+        alias = self.root / 'alias'
+        alias.symlink_to(self.root, target_is_directory=True)
+        for operation in (
+            lambda: archive_render(alias / self.delivery_root.name, self.root / 'linked.zip',
+                                   request=self.request, snapshot_root=self.snapshot),
+            lambda: archive_render(self.delivery_root, self.root / 'snapshot-link.zip',
+                                   request=self.request, snapshot_root=alias / self.snapshot.name),
+            lambda: restore_render(alias / self.archive.name, self.root / 'restore'),
+            lambda: archive_render(self.delivery_root, alias / 'new' / 'film.zip',
+                                   request=self.request, snapshot_root=self.snapshot),
+            lambda: restore_render(self.archive, alias / 'new' / 'restore'),
+        ):
+            with self.subTest(operation=operation), self.assertRaises(Render3DError):
+                operation()
+        for name in ('linked.zip', 'snapshot-link.zip', 'restore', 'new'):
+            self.assertFalse((self.root / name).exists())
+
+    def test_new_destination_parents_and_invalid_leaf(self):
+        self.archive = self.root / 'archives' / 'film' / 'new.zip'
+        self.archive_delivery()
+        destination = self.root / 'output' / 'film' / 'restored'
+        self.assertEqual(restore_render(self.archive, destination)['decoded_images'], 2)
+        for operation in (archive_render, restore_render):
+            parent = self.root / operation.__name__
+            source = self.delivery_root if operation is archive_render else self.archive
+            with self.subTest(operation=operation), self.assertRaises(Render3DError):
+                operation(source, parent / 'bad\x00name')
+            self.assertFalse(parent.exists())
+
+    def test_historical_image_totals_and_declarations_cannot_contradict_result(self):
+        original = json.loads(self.evidence.read_bytes())
+        for key, wrong in (('decoded_frames', 1), ('decoded_images', 2.0), ('output_bytes', 0),
+                           ('format', 'exr'), ('bit_depth', 16), ('resolution', [1, 1])):
+            report = json.loads(json.dumps(original))
+            target = report if key in report else report['images'][0]
+            target[key] = wrong
+            self.replace_evidence(report)
+            self.archive = self.root / (key + '.zip')
+            with self.subTest(field=key, operation='archive'), self.assertRaisesRegex(
+                    Render3DError, 'verification image inventory differs'):
+                self.archive_delivery()
+            self.assertFalse(self.archive.exists())
+            with patch.object(module, 'verify_delivery'):
+                self.archive_delivery()
+            with self.subTest(field=key, operation='restore'), self.assertRaisesRegex(
+                    Render3DError, 'verification image inventory differs'):
+                restore_render(self.archive, self.root / 'restored')
+            self.assertFalse((self.root / 'restored').exists())
+
     def test_single_misspelling_cannot_use_case_insensitive_lookup(self):
         # Keep canonical files readable on every host, as on a case-insensitive
         # volume, but return only the alternate spelling in each inventory.
@@ -144,8 +285,8 @@ class ArchiveProvenance(DeliveryFixture):
         workspace = module._archive_workspace
 
         @contextmanager
-        def fail_cleanup(parent):
-            with workspace(parent) as path:
+        def fail_cleanup(parent, roots):
+            with workspace(parent, roots) as path:
                 yield path
             raise OSError('workspace cleanup failed')
 
@@ -608,6 +749,22 @@ class ArchiveMemberAdmission(unittest.TestCase):
                 self.assert_rejected('member name was normalized')
                 setattr(self, attribute, name)
 
+    def test_local_names_are_checked_before_inventory_read(self):
+        for name in (self.inventory, self.member):
+            with self.subTest(member=name):
+                self.make_archive()
+                self.patch_headers(name, local_field=(30, b'X'))
+                with patch.object(module, '_read_inventory', side_effect=AssertionError('late name check')):
+                    self.assert_rejected('local name')
+
+    def test_member_disk_numbers_must_match_single_disk_directory(self):
+        for name in (self.inventory, self.member):
+            with self.subTest(member=name):
+                self.make_archive()
+                self.destination = self.root / ('out-' + name.split('/')[-1])
+                self.patch_headers(name, central_field=(34, struct.pack('<H', 1)))
+                self.assert_rejected('single disk')
+
     def test_both_inventory_and_payload_require_supported_flags(self):
         for name in (self.inventory, self.member):
             for flag in (1, 8, 32, 64):
@@ -711,6 +868,16 @@ class ArchiveMemberAdmission(unittest.TestCase):
                 self.member = 'payload/' + name
                 self.make_archive()
                 self.assert_rejected('component')
+
+    def test_creation_bounds_encoded_inventory_before_verification(self):
+        source = self.root / 'source'
+        source.mkdir()
+        (source / ('界' * 30)).write_bytes(b'file')
+        with patch.object(module, 'MAX_INDEX', 240), patch.object(module, 'verify_delivery') as verify:
+            with self.assertRaisesRegex(Render3DError, 'inventory too large'):
+                archive_render(source, self.archive)
+            verify.assert_not_called()
+        self.assertFalse(self.archive.exists())
 
     def test_full_payload_with_long_names_fits_encoded_budget(self):
         source = self.root / 'delivery'

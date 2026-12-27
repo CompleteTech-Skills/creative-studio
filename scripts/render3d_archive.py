@@ -13,9 +13,10 @@ import stat
 import tempfile
 import unicodedata
 import zipfile
-from contextlib import contextmanager
+from contextlib import contextmanager, ExitStack
 from functools import partial, wraps
-from atomic_publish import _rename_no_replace, pinned_directory_fd, private_stage_fd, windows_private_stage
+from atomic_publish import (_rename_no_replace, _validate_publication_path, macos_system_path,
+                            pinned_directory_fd, private_stage_fd, windows_private_stage)
 from portable_paths import is_windows_device_name
 from rig_errors import RigError, atomic_json, decode_json, object_hash, open_payload, portable_name, safe_path
 from render3d_contracts import load, open_regular, require, Render3DError, validate
@@ -87,8 +88,7 @@ def _source_root(path):
     path = Path(path).absolute()
     require(stat.S_ISDIR(_no_links(path.lstat()).st_mode), 'invalid-input',
             'Archive source must be a directory.')
-    # System aliases such as macOS /var can precede the actual input root.
-    return path if os.name == 'nt' else path.parent.resolve() / path.name
+    return macos_system_path(path)
 
 
 @contextmanager
@@ -161,7 +161,7 @@ class _ArchivePaths:
         return number
 
 
-def _inventory(root, root_identity, *, reserve_snapshot=False):
+def _inventory(root, root_identity, *, reserve_snapshot=False, delivery=False):
     result = []
     total = 0
     aliases = _ArchivePaths()
@@ -177,6 +177,8 @@ def _inventory(root, root_identity, *, reserve_snapshot=False):
                 path = relative / entry.name
                 name = _archive_name(path.as_posix())
                 is_directory = stat.S_ISDIR(info.st_mode)
+                if delivery and parent == 0 and entry.name.casefold() == 'request.json':
+                    require(not is_directory, 'invalid-input', 'Delivery request.json must be a file.')
                 number = aliases.add(parent, entry.name, directory=is_directory)
                 if is_directory:
                     pending.append((path, number))
@@ -194,23 +196,28 @@ def _inventory(root, root_identity, *, reserve_snapshot=False):
     return sorted(result, key=lambda record: record['path'])
 
 
-def _copy_payload(root, output, record, root_identity):
+def _copy_payload(root, output, record, root_identity, *, delivery=False):
     with _source_file(root, record['path'], root_identity) as (stream, info):
         require(info.st_size == record['bytes'], 'stale-asset', 'Archive input size changed.')
+        # Validate the opened original, since staging hides hard links.
+        image = delivery and record['path'].startswith(('frames/', 'passes/'))
+        message = 'Result images must be independently materialized files.'
+        require(not image or getattr(info, 'st_nlink', None) == 1, 'corrupt-output', message)
         digest = _stream_payload(stream, record['bytes'], output=output)
+        require(not image or os.fstat(stream.fileno()).st_nlink == 1, 'corrupt-output', message)
     require(digest == record['sha256'], 'stale-asset', 'Archive input changed.')
 
 
-def _copy_file(root, target, record, root_identity):
+def _copy_file(root, target, record, root_identity, *, delivery=False):
     target.parent.mkdir(parents=True, exist_ok=True)
     with target.open('xb') as output:
-        _copy_payload(root, output, record, root_identity)
+        _copy_payload(root, output, record, root_identity, delivery=delivery)
 
 
-def _stage_payload(source, target, *, reserve_snapshot=False):
+def _stage_payload(source, target, *, reserve_snapshot=False, delivery=False):
     root_identity = _identity(_no_links(source.lstat()))
-    for record in _inventory(source, root_identity, reserve_snapshot=reserve_snapshot):
-        _copy_file(source, safe_path(target, record['path']), record, root_identity)
+    for record in _inventory(source, root_identity, reserve_snapshot=reserve_snapshot, delivery=delivery):
+        _copy_file(source, safe_path(target, record['path']), record, root_identity, delivery=delivery)
 
 
 def _recorded_backend(root, request, result):
@@ -230,17 +237,26 @@ def _recorded_backend(root, request, result):
     require(isinstance(evidence, dict) and type(evidence.get('schema_version')) is int and
             all(evidence.get(key) == value for key, value in expected.items()),
             'verification-failed', 'Archived verification identities differ from the delivery.')
-    expected_images = {(item['frame'], item['pass_name']): item['file'] for item in result['images']}
+    expected_images = {(item['frame'], item['pass_name']): item for item in result['images']}
     images = evidence.get('images')
     message = 'Archived verification image inventory differs from the delivery.'
     require(isinstance(images, list) and len(images) == len(expected_images), 'verification-failed', message)
+    totals = dict(decoded_frames=len(result['requested_frames']), decoded_images=len(images),
+                  output_bytes=sum(image['file']['bytes'] for image in result['images']))
+    for key, total in totals.items():
+        if key in evidence:
+            require(type(evidence[key]) is int and evidence[key] == total, 'verification-failed', message)
     for item in images:
         require(isinstance(item, dict) and type(item.get('frame')) is int
                 and isinstance(item.get('pass_name'), str) and type(item.get('bytes')) is int,
                 'verification-failed', message)
-        reference = expected_images.pop((item['frame'], item['pass_name']), None)
-        require(reference is not None and all(item.get(key) == value for key, value in reference.items()),
+        image = expected_images.pop((item['frame'], item['pass_name']), None)
+        require(image is not None and all(item.get(key) == value for key, value in image['file'].items()),
                 'verification-failed', message)
+        for key in ('format', 'bit_depth', 'resolution'):
+            if key in item:
+                require(item[key] == image[key] and object_hash(item[key]) == object_hash(image[key]),
+                        'verification-failed', message)
     return evidence['backend']
 
 
@@ -292,13 +308,59 @@ def _pin_parent(parent):
     return pinned_directory_fd(parent)
 
 
+def _outside_sources(info, roots):
+    require(_identity(info) not in roots, 'ownership', 'Archive cannot be inside either source tree.')
+
+
 @contextmanager
-def _verification_workspace():
+def _destination_parent(destination, roots=()):
+    """Check existing ancestors and create missing parents under the same pin."""
+    _validate_publication_path(destination)
+    if os.name == 'nt':
+        from atomic_windows import validate_destination
+        validate_destination(destination)
+    require(destination.name and '..' not in destination.parts and '\\' not in destination.name,
+            'invalid-input', 'Invalid publication path.')
+    require(not destination.exists() and not destination.is_symlink(), 'ownership', 'Destination exists.')
+    parent = macos_system_path(destination.parent)
+    # Case-insensitive filesystems can expose one directory under different names.
+    # Find the nearest existing ancestor before creating anything.
+    ancestor = parent
+    while True:
+        try:
+            original = ancestor.stat()
+            break
+        except FileNotFoundError:
+            if ancestor == ancestor.parent:
+                raise
+            ancestor = ancestor.parent
+    _outside_sources(original, roots)
+    for directory in ancestor.parents:
+        _outside_sources(directory.stat(), roots)
+
+    with ExitStack() as pins:
+        held = pins.enter_context(_pin_parent(ancestor))
+        current = held.path.stat() if os.name == 'nt' else os.fstat(held)
+        require(_identity(current) == _identity(original), 'ownership', 'Destination parent changed.')
+        for part in parent.relative_to(ancestor).parts:
+            if os.name == 'nt':
+                held = pins.enter_context(held.pin_child(part, create=True))
+            else:
+                os.mkdir(part, dir_fd=held)
+                held = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=held)
+                pins.callback(os.close, held)
+            _outside_sources(held.path.stat() if os.name == 'nt' else os.fstat(held), roots)
+        yield held
+
+
+@contextmanager
+def _verification_workspace(roots=()):
     # The path-based verifier needs a namespace that other users cannot replace.
     # A sticky system temporary directory protects entries owned by this user.
     parent = Path(tempfile.gettempdir()).resolve()
     for directory in (*reversed(parent.parents), parent):
         info = directory.lstat()
+        _outside_sources(info, roots)
         require(stat.S_ISDIR(info.st_mode) and info.st_uid in (0, os.geteuid())
                 and (info.st_mode & stat.S_ISVTX or not info.st_mode & 0o022),
                 'ownership', 'Render archive verification requires a protected temporary directory.')
@@ -307,14 +369,14 @@ def _verification_workspace():
 
 
 @contextmanager
-def _archive_workspace(parent):
+def _archive_workspace(parent, roots):
     if os.name == 'nt':
         with windows_private_stage(parent.path, prefix='.render-archive-',
                                    cleanup_max_entries=2 * MAX_FILES + 2,
                                    cleanup_max_depth=MAX_PATH_BYTES // 2 + 1) as stage:
             yield stage.path
     else:
-        with _verification_workspace() as path:
+        with _verification_workspace(roots) as path:
             yield path
 
 
@@ -333,6 +395,18 @@ def _archive_output(parent, name):
                                       source_dir_fd=stage, destination_dir_fd=parent), None
 
 
+def _encode_inventory(records):
+    # Escaping Unicode can multiply the size of a filename. Enforce the limit
+    # while encoding, before building an oversized JSON string or decoding images.
+    index = bytearray()
+    encoder = json.JSONEncoder(sort_keys=True, separators=(',', ':'))
+    document = dict(schema_version=1, kind='render3d-archive', files=records)
+    for chunk in encoder.iterencode(document):
+        require(len(index) + len(chunk) <= MAX_INDEX, 'storage-exhaustion', 'Archive inventory too large.')
+        index.extend(chunk.encode('ascii'))
+    return index
+
+
 @_translate
 def archive_render(delivery_root,destination,*,request=None,snapshot_root=None):
     """Archive a completed delivery, optionally supplying its request/source.
@@ -343,19 +417,10 @@ def archive_render(delivery_root,destination,*,request=None,snapshot_root=None):
     source = _source_root(delivery_root)
     snapshot = _source_root(snapshot_root) if snapshot_root is not None else None
     destination = Path(destination).absolute()
-    require(not destination.exists() and not destination.is_symlink(), 'ownership', 'Archive destination exists.')
-    parent = destination.parent.resolve()
-    # resolve() can retain alternate spellings on case-insensitive volumes.
     roots = {_identity(root.stat()) for root in (source, snapshot) if root is not None}
-    for ancestor in (parent, *parent.parents):
-        try:
-            identity = _identity(ancestor.stat())
-        except FileNotFoundError:
-            continue
-        require(identity not in roots, 'ownership', 'Archive cannot be inside either source tree.')
-    parent.mkdir(parents=True, exist_ok=True)
-    with _publication() as commit, _pin_parent(parent) as held_parent, _archive_workspace(held_parent) as payload:
-        _stage_payload(source, payload, reserve_snapshot=snapshot is not None)
+    with (_publication() as commit, _destination_parent(destination, roots) as held_parent,
+          _archive_workspace(held_parent, roots) as payload):
+        _stage_payload(source, payload, reserve_snapshot=snapshot is not None, delivery=True)
         if request is not None:
             validate(request, 'RenderRequest')
             request_path = payload / 'request.json'
@@ -368,9 +433,8 @@ def archive_render(delivery_root,destination,*,request=None,snapshot_root=None):
             _stage_payload(snapshot, payload/'snapshot')
         payload_identity = _identity(payload.stat())
         inventory = _inventory(payload, payload_identity)
+        index = _encode_inventory(inventory)
         verify_delivery(payload, inventory)
-        index=json.dumps(dict(schema_version=1,kind='render3d-archive',files=inventory),sort_keys=True,separators=(',',':')).encode()
-        require(len(index)<=MAX_INDEX,'storage-exhaustion','Archive inventory too large.')
         with _archive_output(held_parent, destination.name) as (stream, publish, windows_payload):
             with zipfile.ZipFile(stream, 'w', compression=zipfile.ZIP_STORED, allowZip64=True) as archive:
                 archive.writestr('inventory.json', index)
@@ -410,7 +474,9 @@ def _capture_archive(path):
     # The caller can still write through another descriptor to the same inode.
     # Only the private copy is passed to the ZIP preflight and parser.
     with tempfile.TemporaryFile() as frozen:
-        with open_regular(path, _archive_limit()) as source:
+        with (_pin_parent(path.parent) as parent,
+              open_regular(path if os.name == 'nt' else path.name, _archive_limit(),
+                           dir_fd=None if os.name == 'nt' else parent) as source):
             size = os.fstat(source.fileno()).st_size
             require(size <= _archive_limit(), 'storage-exhaustion', 'Archive exceeds byte budget.')
             remaining = size
@@ -491,6 +557,7 @@ def _validate_member(stream, info, directory_offset):
         require(name.startswith('payload/'), 'invalid-input', 'Archive contains an unlisted entry.')
         _archive_name(name[len('payload/'):])
     mode = info.external_attr >> 16
+    require(info.volume == 0, 'invalid-input', 'Archive must use a single disk.')
     require(not info.is_dir() and stat.S_IFMT(mode) in (0, stat.S_IFREG)
             and not info.external_attr & (0x08 | stat.FILE_ATTRIBUTE_DIRECTORY | stat.FILE_ATTRIBUTE_REPARSE_POINT),
             'invalid-input', 'Archive member must be a regular file.')
@@ -507,7 +574,9 @@ def _validate_member(stream, info, directory_offset):
     member_end = stream.tell() + name_bytes + extra_bytes + info.compress_size
     require(member_end <= directory_offset,
             'invalid-input', 'Archive member extends beyond the payload area.')
-    stream.seek(name_bytes, 1)  # ZipFile.open checks the local spelling against orig_filename.
+    encoding = 'utf-8' if flags & UTF8_FLAG else 'cp437'
+    require(stream.read(name_bytes) == name.encode(encoding),
+            'invalid-input', 'Archive local name differs from its directory entry.')
     require(_local_sizes(stream.read(extra_bytes), (expanded, stored)) == (info.file_size, info.compress_size),
             'invalid-input', 'Archive local sizes differ from its directory entry.')
     return member_end
@@ -620,15 +689,12 @@ def _verified_restore(archive_path, payload):
 @_translate
 def restore_render(archive_path, destination):
     """Restore into a new directory; reject unlisted, aliased or corrupt bytes."""
-    archive_path = Path(archive_path)
+    archive_path = Path(archive_path).absolute()
     destination = Path(destination).absolute()
     info = _no_links(archive_path.lstat())
     require(stat.S_ISREG(info.st_mode), 'invalid-input', 'Archive must be regular.')
     require(info.st_size <= _archive_limit(), 'storage-exhaustion', 'Archive exceeds byte budget.')
-    require(not destination.exists() and not destination.is_symlink(), 'ownership', 'Restore destination exists.')
-    parent = destination.parent.resolve()
-    parent.mkdir(parents=True, exist_ok=True)
-    with _publication() as commit, _pin_parent(parent) as held_parent:
+    with _publication() as commit, _destination_parent(destination) as held_parent:
         if os.name == 'nt':
             with windows_private_stage(held_parent.path, prefix='.render-restore-', cleanup_max_entries=MAX_FILES,
                                        cleanup_max_depth=MAX_PATH_BYTES // 2) as stage:

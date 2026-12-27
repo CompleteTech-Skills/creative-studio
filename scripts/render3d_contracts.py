@@ -9,6 +9,7 @@ from copy import deepcopy
 from contextlib import contextmanager
 from fractions import Fraction
 from functools import lru_cache
+from itertools import pairwise
 from pathlib import Path
 from typing import Protocol
 import math
@@ -230,12 +231,17 @@ def validate(value, kind=None):
     elif kind == 'RenderSnapshot':
         paths = [f['path'] for f in value['files']]
         require(paths == sorted(paths) and len(set(paths)) == len(paths), 'invalid-input', 'Snapshot inventory must be sorted and unique.')
-        aliases = {}
-        for path in paths:
-            for n in range(1, len(path.split('/')) + 1):
-                part = '/'.join(path.split('/')[:n]); key = unicodedata.normalize('NFC', part).casefold()
-                require(key not in aliases or aliases[key] == part, 'invalid-input', 'Snapshot paths alias across platforms.')
-                aliases[key] = part
+        # Group equal folded components together. Only adjacent paths need
+        # comparison, without retaining a separate string for every prefix.
+        folded = sorted((unicodedata.normalize('NFC', path).casefold().split('/'), path)
+                        for path in paths)
+        for (left, first), (right, second) in pairwise(folded):
+            for old, new, original, spelling in zip(left, right, first.split('/'), second.split('/')):
+                if old != new:
+                    break
+                require(original == spelling, 'invalid-input', 'Snapshot paths alias across platforms.')
+            else:
+                raise Render3DError('invalid-input', 'Snapshot paths alias a file and directory.')
         require(value['entrypoint'] in paths, 'missing-asset', 'Snapshot entrypoint is missing.')
         require(sum(f['bytes'] for f in value['files']) == value['total_bytes'], 'invalid-input', 'Snapshot byte count disagrees.')
         require(snapshot_hash(value) == value['snapshot_sha256'], 'stale-asset', 'Snapshot identity differs from its contents.')
@@ -303,11 +309,11 @@ def _settings(value):
 
 
 @contextmanager
-def open_regular(path, limit):
+def open_regular(path, limit, *, dir_fd=None):
     """Open bounded caller-owned bytes without blocking on replaced special files."""
     flags = (os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0)
              | getattr(os, 'O_NONBLOCK', 0) | getattr(os, 'O_BINARY', 0))
-    descriptor = os.open(path, flags)
+    descriptor = os.open(path, flags, dir_fd=dir_fd)
     with os.fdopen(descriptor, 'rb') as stream:
         info = os.fstat(stream.fileno())
         require(stat.S_ISREG(info.st_mode), 'missing-asset', 'Expected a regular file.', path=path)
