@@ -8,6 +8,7 @@ returned torques and saturation flags correspond to the following steps.
 from dataclasses import dataclass
 import math
 from numbers import Real
+import sys
 
 import numpy as np
 
@@ -93,13 +94,18 @@ def track_joint(targets, initial_rotation, initial_angular_velocity, config):
     torques = np.empty((len(targets), 3))
     saturated = np.zeros(len(targets), dtype=bool)
     rotations[0], velocities[0] = q, omega
+    # Lift even the smallest subnormal cap into the normal range so hypot
+    # cannot round a multi-axis excess away at subnormal precision.
+    scale_up = 2.0**52 if 0 < config.max_torque < sys.float_info.min else 1.0
+    scaled_cap = config.max_torque * scale_up
     for i, target in enumerate(targets):
         torque = config.alpha * (config.kp * _error(target, q) - config.kd * omega)
-        magnitude = math.hypot(*torque)
-        if magnitude > config.max_torque:
-            torque = (torque / magnitude) * config.max_torque
+        scaled = torque * scale_up if scale_up != 1.0 else torque
+        magnitude = math.hypot(*scaled)
+        if magnitude > scaled_cap:
+            torque = (scaled / magnitude) * config.max_torque
             # Component rounding can put the scaled vector back above the cap.
-            while math.hypot(*torque) > config.max_torque:
+            while math.hypot(*(torque * scale_up)) > scaled_cap:
                 torque = np.array([math.nextafter(component, 0.0) for component in torque])
             saturated[i] = True
         omega = omega + torque * (config.dt / config.inertia)

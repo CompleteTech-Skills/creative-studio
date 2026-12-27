@@ -22,6 +22,15 @@ class ActiveRagdollTests(unittest.TestCase):
         result = track_joint([[0, 0, 0, 1]], [0, 0, 0, 1], [0, -2e-200, 0], cfg)
         np.testing.assert_allclose(result['rotations'][1], [0, -1e-200, 0, 1], atol=0)
 
+    def test_subnormal_cap_limits_two_axis_torque(self):
+        cap = math.ulp(0.0)
+        cfg = PDConfig(0, 1, cap, 1e-6, 1, 1)
+        for speed in (1., cap):
+            with self.subTest(speed=speed):
+                result = track_joint([[0, 0, 0, 1]], [0, 0, 0, 1], [speed, speed, 0], cfg)
+                self.assertTrue(result['saturated'][0])
+                self.assertLessEqual(math.hypot(*(result['torques'][0] / cap)), 1.)
+
     def test_subnormal_cap_limits_three_axis_torque(self):
         cap = 5e-324
         cfg = PDConfig(0, 1, cap, 1, .01, 1)
