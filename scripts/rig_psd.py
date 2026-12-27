@@ -16,7 +16,7 @@ import math
 import numpy as np
 
 from rig_errors import RigError, require
-from rig_math import qangle, qinverse, qmul, quaternion, signed_twist, unit
+from rig_math import qangle, qinverse, qmul, quaternion, signed_twist, unit, vector
 from rig_skeleton import evaluate_fk
 
 
@@ -60,7 +60,12 @@ def evaluate_correctives(rig, pose: dict, corrective_morphs: list[dict]) -> dict
             valid_range = False
         require(valid_range, 'RIG_PSD_RANGE', 'Activation ramp must have finite increasing endpoints.')
         try:
-            axis = unit(binding['axis']) if 'axis' in binding else None
+            axis = None
+            if 'axis' in binding:
+                direction = vector(binding['axis'])
+                # Prevent overflow in unit's squared norm without rescaling tiny axes.
+                scale = np.max(np.abs(direction))
+                axis = unit(direction / scale if scale > 1 else direction)
         except (TypeError, ValueError, OverflowError) as exc:
             if isinstance(exc, RigError):
                 raise
@@ -81,13 +86,14 @@ def evaluate_correctives(rig, pose: dict, corrective_morphs: list[dict]) -> dict
             angle = qangle(rest, posed)
         else:
             relative = quaternion(qmul(qinverse(rest), posed))
-            # Select one quaternion at the 180-degree sign tie as well.
             if relative[3] == 0:
-                if next((x for x in relative[:3] if x != 0), 0) < 0:
-                    relative = -relative
-                # atan2 distinguishes -0.0 from +0.0 for a pure swing.
-                relative[3] = 0.0
-            angle = signed_twist(relative, axis)
+                # At a half-turn either sign of a nonzero projection gives -pi.
+                # Bound cancellation by the products so a tiny isolated term survives.
+                products = relative[:3] * axis
+                error = 4 * math.ulp(1.) * math.fsum(abs(products))
+                angle = 0. if abs(math.fsum(products)) <= error else -math.pi
+            else:
+                angle = signed_twist(relative, axis)
         if angle <= low:
             weight = 0.
         elif angle >= high:

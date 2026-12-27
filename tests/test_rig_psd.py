@@ -60,6 +60,31 @@ class CorrectiveTests(unittest.TestCase):
                 result = evaluate_correctives(self.rig, pose, [binding])
                 self.assertEqual(result['morphs']['strip']['jaw'], 1.)
 
+    def test_half_turn_projection_distinguishes_cancellation_from_twist(self):
+        component = 1 / math.sqrt(3)
+        for sign in (1, -1):
+            for vector, axis, expected in (
+                    ([component] * 3, [1, 4, -5], 1.),
+                    ([component] * 3, [1, 4, -5.000001], 0.),
+                    ([1., 1e-18, 0.], [0, 1, 0], 0.)):
+                with self.subTest(sign=sign, axis=axis):
+                    binding = {**self.binding, 'axis': axis, 'min_rad': -1., 'max_rad': 0.}
+                    pose = neutral_pose(self.rig.skeleton)
+                    pose['bones']['b1'] = {'rotation': [sign * x for x in vector + [0.]]}
+                    result = evaluate_correctives(self.rig, pose, [binding])
+                    self.assertEqual(result['morphs']['strip']['jaw'], expected)
+
+    def test_large_axis_matches_unit_axis_at_rest_and_in_motion(self):
+        reference = {**self.binding, 'axis': [1, 0, 0]}
+        large = {**self.binding, 'axis': [1e200, 0, 0]}
+        for angle in (0., .5):
+            with self.subTest(angle=angle):
+                pose = self.pose_at(angle)
+                expected = evaluate_correctives(self.rig, pose, [reference])
+                actual = evaluate_correctives(self.rig, pose, [large])
+                self.assertAlmostEqual(actual['morphs']['strip']['jaw'], angle)
+                self.assertEqual(actual['morphs'], expected['morphs'])
+
     def test_shared_mesh_weights_do_not_spread_correctives(self):
         coat = deepcopy(self.mesh)
         coat.id = 'coat'
