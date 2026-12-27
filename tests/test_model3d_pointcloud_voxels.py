@@ -175,6 +175,24 @@ class VoxelTests(unittest.TestCase):
                         out = voxel_downsample(source, 1)
                         np.testing.assert_array_equal(out.attributes['NORMAL'], [[1, 0, 0]])
 
+    def test_normal_cutoff_after_unit_vector_rounding(self):
+        # Mean lengths from the binary inputs are about 9.99989105e-13
+        # and 1.00000563e-12 respectively, before float64 normalization.
+        for pair, cancels in (
+            ([(1, .625, 0), (-1, -.6249999999972188, 0)], True),
+            ([(1, 1, 0), (-1, -.999999999996, 0)], False),
+        ):
+            for normals in (pair, pair[::-1]):
+                with self.subTest(normals=normals):
+                    source = cloud([[0, 0, 0]] * 2, NORMAL=normals)
+                    if cancels:
+                        with self.assertRaisesRegex(ValueError, 'cancel'):
+                            voxel_downsample(source, 1)
+                    else:
+                        out = voxel_downsample(source, 1)
+                        np.testing.assert_allclose(out.attributes['NORMAL'],
+                                                   [[-2**-.5, 2**-.5, 0]], rtol=2e-12)
+
     @unittest.skipUnless(np.finfo(np.longdouble).minexp < -1075, 'needs wider exponent range')
     def test_extended_opposite_normals_cancel(self):
         source = cloud([[0, 0, 0]] * 2)

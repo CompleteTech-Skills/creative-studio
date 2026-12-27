@@ -10,6 +10,7 @@ The caller must convert PLY units to meters first. The conservative scratch budg
 includes the output and is charged per input point, independent of cloud extent.
 """
 from dataclasses import replace
+from decimal import Context, Decimal, localcontext
 from fractions import Fraction
 import math
 import sys
@@ -86,6 +87,32 @@ def _unit_normal(row):
     scaled = tuple(float(x / scale) for x in normal)
     length = math.hypot(*scaled)
     return tuple(x / length for x in scaled)
+
+
+def _mean_normal(normals, rows):
+    mean = _attribute_mean(normals, rows, _unit_normal)
+    length = math.hypot(*mean)
+    # Allow ample room for rounding each unit vector before fsum. Near
+    # cancellation this error can change both the decision and the direction.
+    if length > 2e-12:
+        return [x / length for x in mean]
+
+    # Start again from the original ratios, including extended-precision
+    # inputs. Compare the sum against the scaled cutoff before narrowing.
+    with localcontext(Context(prec=80)):
+        total = [Decimal(0)] * 3
+        for row in rows:
+            vector = []
+            for x in normals[row]:
+                num, den = _ratio(x)
+                vector.append(Decimal(num) / den)
+            norm = sum(x * x for x in vector).sqrt()
+            for axis, x in enumerate(vector):
+                total[axis] += x / norm
+        magnitude = sum(x * x for x in total).sqrt()
+        if magnitude <= Decimal('1e-12') * len(rows):
+            raise ValueError('averaged normals cancel in a voxel')
+        return [float(x / magnitude) for x in total]
 
 
 def _linear_color(row):
@@ -171,11 +198,7 @@ def voxel_downsample(mesh: Mesh, voxel_size_m: float, *, max_scratch_bytes: int 
             raise ValueError('voxel centroid cannot be represented in output')
         points[i] = centroid
         if 'NORMAL' in attrs:
-            normal = _attribute_mean(attrs['NORMAL'], rows, _unit_normal)
-            length = math.hypot(*normal)
-            if length <= 1e-12:
-                raise ValueError('averaged normals cancel in a voxel')
-            result['NORMAL'][i] = [x / length for x in normal]
+            result['NORMAL'][i] = _mean_normal(attrs['NORMAL'], rows)
         if 'COLOR_0' in attrs:
             result['COLOR_0'][i] = _attribute_mean(attrs['COLOR_0'], rows, _linear_color)
     return replace(mesh, positions=points,
