@@ -35,7 +35,7 @@ the implemented rigging and 2D production capabilities.
 
 ## Test environments and gates
 
-The [README matrix](README.md#environments-and-optional-tools) lists every
+The [setup matrix](docs/setup.md#environments-and-optional-tools) lists every
 environment and optional tool. Run each gate in its own environment, on Python
 3.12. A gate passes when its command exits with 0.
 
