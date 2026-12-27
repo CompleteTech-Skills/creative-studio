@@ -211,13 +211,15 @@ def _image_inventory(root, descriptor, passes, limit):
     return actual
 
 
-# Supported PNG ancillary chunks for noninterlaced RGB/RGBA without PLTE:
+# Supported core W3C PNG ancillary chunks for noninterlaced RGB/RGBA without PLTE:
 # (must_precede_idat, unique, exact_length_or_none, min_length).
 # sBIT exact length equals the RGB/RGBA channel count (3 or 4).
+# Extension or nested-container chunks (oFFs, pCAL, sCAL, sTER, eXIf) are
+# rejected as unsupported-feature.
 _PNG_ANCILLARY = {
     b'cHRM': (True, True, 32, 32),
     b'gAMA': (True, True, 4, 4),
-    b'iCCP': (True, True, None, 3),
+    b'iCCP': (True, True, None, 4),
     b'sBIT': (True, True, None, 3),
     b'sRGB': (True, True, 1, 1),
     b'cICP': (True, True, 4, 4),
@@ -225,17 +227,199 @@ _PNG_ANCILLARY = {
     b'cLLI': (True, True, 8, 8),
     b'bKGD': (True, True, 6, 6),
     b'pHYs': (True, True, 9, 9),
-    b'oFFs': (True, True, 9, 9),
-    b'pCAL': (True, True, None, 15),
-    b'sCAL': (True, True, None, 4),
-    b'sTER': (True, True, 1, 1),
-    b'sPLT': (True, False, None, 3),
+    b'sPLT': (True, False, None, 9),
     b'tIME': (False, True, 7, 7),
-    b'eXIf': (False, True, None, 8),
     b'tEXt': (False, False, None, 2),
-    b'zTXt': (False, False, None, 3),
+    b'zTXt': (False, False, None, 4),
     b'iTXt': (False, False, None, 6),
 }
+_PNG_LANG_TAG = re.compile(rb'^(?:[A-Za-z0-9]{1,8}(?:-[A-Za-z0-9]{1,8})*)?$')
+
+
+def _png_keyword(data):
+    """PNG 1-79 byte Latin-1 keyword without leading, trailing or double spaces."""
+    return (
+        1 <= len(data) <= 79
+        and data[0] != 32
+        and data[-1] != 32
+        and b'  ' not in data
+        and all(32 <= byte <= 126 or 161 <= byte <= 255 for byte in data)
+    )
+
+
+def _png_validate_utf8(view, free_bytes):
+    if not len(view):
+        return
+    block = min(len(view), _EXR_TEXT_BLOCK, (free_bytes - 1024) // 5)
+    require(block >= 1, 'system-memory', 'PNG ancillary text exceeds memory budget.')
+    decoder = codecs.getincrementaldecoder('utf-8')('strict')
+    pos = 0
+    while pos < len(view):
+        end = min(len(view), pos + block)
+        try:
+            decoder.decode(view[pos:end], final=(end == len(view)))
+        except UnicodeDecodeError:
+            raise Render3DError('corrupt-output', 'Invalid UTF-8 in PNG ancillary chunk.') from None
+        pos = end
+
+
+def _png_validate_zlib(data_view, payload_len, available_memory, *, nonempty=False, no_nul=False, utf8=False):
+    require(len(data_view) > 0, 'corrupt-output', 'Malformed PNG ancillary compressed stream.')
+    overhead = exr_consumption.ZLIB_DECODER_STATE + (1024 if utf8 else 0)
+    free = available_memory - payload_len - overhead
+    factor = 6 if utf8 else 2
+    step = min(4096 if utf8 else 64 * 1024, free // (factor + 2))
+    require(step >= 1, 'system-memory', 'PNG ancillary decompression exceeds memory budget.')
+    decoder = zlib.decompressobj()
+    utf8_decoder = codecs.getincrementaldecoder('utf-8')('strict') if utf8 else None
+    total = 0
+    pos = 0
+    try:
+        while pos < len(data_view):
+            require(not decoder.eof, 'corrupt-output', 'Malformed PNG ancillary compressed stream.')
+            chunk = data_view[pos:pos + step]
+            pos += len(chunk)
+            while True:
+                out = decoder.decompress(chunk, step)
+                if out:
+                    total += len(out)
+                    require(total <= available_memory, 'system-memory',
+                            'PNG ancillary decompressed payload exceeds memory budget.')
+                    if no_nul:
+                        require(b'\x00' not in out, 'corrupt-output', 'Malformed PNG ancillary text.')
+                    if utf8_decoder is not None:
+                        try:
+                            utf8_decoder.decode(out, final=False)
+                        except UnicodeDecodeError:
+                            raise Render3DError('corrupt-output', 'Invalid UTF-8 in PNG ancillary chunk.') from None
+                del out
+                if not decoder.unconsumed_tail:
+                    break
+                chunk = decoder.unconsumed_tail
+        while not decoder.eof:
+            out = decoder.flush(step)
+            if not out:
+                break
+            total += len(out)
+            require(total <= available_memory, 'system-memory',
+                    'PNG ancillary decompressed payload exceeds memory budget.')
+            if no_nul:
+                require(b'\x00' not in out, 'corrupt-output', 'Malformed PNG ancillary text.')
+            if utf8_decoder is not None:
+                try:
+                    utf8_decoder.decode(out, final=False)
+                except UnicodeDecodeError:
+                    raise Render3DError('corrupt-output', 'Invalid UTF-8 in PNG ancillary chunk.') from None
+            del out
+    except zlib.error:
+        raise Render3DError('corrupt-output', 'Malformed PNG ancillary compressed stream.') from None
+    require(decoder.eof and not decoder.unused_data and not decoder.unconsumed_tail,
+            'corrupt-output', 'Malformed PNG ancillary compressed stream.')
+    if utf8_decoder is not None:
+        try:
+            utf8_decoder.decode(b'', final=True)
+        except UnicodeDecodeError:
+            raise Render3DError('corrupt-output', 'Invalid UTF-8 in PNG ancillary chunk.') from None
+    if nonempty:
+        require(total > 0, 'corrupt-output', 'Malformed PNG ancillary compressed stream.')
+
+
+def _png_ancillary(kind, payload, bit_depth, available_memory, seen_splt):
+    """Validate internal fields, separators and entry sizes of supported PNG ancillary chunks."""
+    if kind == b'gAMA':
+        gamma = struct.unpack('>I', payload)[0]
+        require(0 < gamma <= 0x7fffffff, 'corrupt-output', 'Malformed PNG gAMA chunk.')
+    elif kind == b'cHRM':
+        values = struct.unpack('>8I', payload)
+        require(all(value <= 0x7fffffff for value in values) and values[1] > 0,
+                'corrupt-output', 'Malformed PNG cHRM chunk.')
+    elif kind == b'sRGB':
+        require(payload[0] <= 3, 'corrupt-output', 'Malformed PNG sRGB chunk.')
+    elif kind == b'sBIT':
+        require(all(1 <= value <= bit_depth for value in payload),
+                'corrupt-output', 'Malformed PNG sBIT chunk.')
+    elif kind == b'bKGD':
+        limit = (1 << bit_depth) - 1
+        require(all(value <= limit for value in struct.unpack('>3H', payload)),
+                'corrupt-output', 'Malformed PNG bKGD chunk.')
+    elif kind == b'pHYs':
+        ppux, ppuy, unit = struct.unpack('>IIB', payload)
+        require(ppux <= 0x7fffffff and ppuy <= 0x7fffffff and unit in (0, 1),
+                'corrupt-output', 'Malformed PNG pHYs chunk.')
+    elif kind == b'cICP':
+        _primaries, _transfer, matrix, full_range = payload
+        require(matrix == 0 and full_range in (0, 1), 'corrupt-output', 'Malformed PNG cICP chunk.')
+    elif kind == b'mDCV':
+        *chromas, max_lum, min_lum = struct.unpack('>8H2I', payload)
+        require(all(value <= 50000 for value in chromas) and max_lum >= min_lum,
+                'corrupt-output', 'Malformed PNG mDCV chunk.')
+    elif kind == b'cLLI':
+        max_cll, max_fall = struct.unpack('>2I', payload)
+        require(not (max_cll and max_fall) or max_fall <= max_cll,
+                'corrupt-output', 'Malformed PNG cLLI chunk.')
+    elif kind == b'tIME':
+        year, month, day, hour, minute, second = struct.unpack('>HBBBBB', payload)
+        if month in (4, 6, 9, 11):
+            max_day = 30
+        elif month == 2:
+            max_day = 29 if (year % 4 == 0 and (year % 100 != 0 or year % 400 == 0)) else 28
+        else:
+            max_day = 31
+        require(1 <= month <= 12 and 1 <= day <= max_day
+                and hour <= 23 and minute <= 59 and second <= 60,
+                'corrupt-output', 'Malformed PNG tIME chunk.')
+    elif kind == b'sPLT':
+        sep = payload.find(b'\x00')
+        require(1 <= sep <= 79 and sep + 2 < len(payload) and _png_keyword(payload[:sep]),
+                'corrupt-output', 'Malformed PNG sPLT chunk.')
+        palette_name = payload[:sep]
+        require(palette_name not in seen_splt, 'corrupt-output', 'Duplicate PNG sPLT palette name.')
+        require(len(seen_splt) < 64, 'corrupt-output', 'PNG sPLT chunk count is outside supported bounds.')
+        sample_depth = payload[sep + 1]
+        require(sample_depth in (8, 16), 'corrupt-output', 'Malformed PNG sPLT chunk.')
+        entry_size = 6 if sample_depth == 8 else 10
+        entries_len = len(payload) - (sep + 2)
+        require(entries_len >= entry_size and entries_len % entry_size == 0,
+                'corrupt-output', 'Malformed PNG sPLT chunk.')
+        seen_splt.add(palette_name)
+    elif kind == b'tEXt':
+        sep = payload.find(b'\x00')
+        require(1 <= sep <= 79 and _png_keyword(payload[:sep]),
+                'corrupt-output', 'Malformed PNG tEXt chunk.')
+        require(payload.find(b'\x00', sep + 1) == -1,
+                'corrupt-output', 'Malformed PNG tEXt chunk.')
+    elif kind == b'zTXt':
+        sep = payload.find(b'\x00')
+        require(1 <= sep <= 79 and sep + 2 < len(payload) and _png_keyword(payload[:sep])
+                and payload[sep + 1] == 0,
+                'corrupt-output', 'Malformed PNG zTXt chunk.')
+        _png_validate_zlib(memoryview(payload)[sep + 2:], len(payload), available_memory, no_nul=True)
+    elif kind == b'iCCP':
+        sep = payload.find(b'\x00')
+        require(1 <= sep <= 79 and sep + 2 < len(payload) and _png_keyword(payload[:sep])
+                and payload[sep + 1] == 0,
+                'corrupt-output', 'Malformed PNG iCCP chunk.')
+        _png_validate_zlib(memoryview(payload)[sep + 2:], len(payload), available_memory, nonempty=True)
+    elif kind == b'iTXt':
+        sep1 = payload.find(b'\x00')
+        require(1 <= sep1 <= 79 and sep1 + 3 < len(payload) and _png_keyword(payload[:sep1]),
+                'corrupt-output', 'Malformed PNG iTXt chunk.')
+        comp_flag, comp_method = payload[sep1 + 1], payload[sep1 + 2]
+        require(comp_flag in (0, 1) and (comp_flag == 0 or comp_method == 0),
+                'corrupt-output', 'Malformed PNG iTXt chunk.')
+        sep2 = payload.find(b'\x00', sep1 + 3)
+        view = memoryview(payload)
+        require(sep2 != -1 and _PNG_LANG_TAG.match(view[sep1 + 3:sep2]) is not None,
+                'corrupt-output', 'Malformed PNG iTXt chunk.')
+        sep3 = payload.find(b'\x00', sep2 + 1)
+        require(sep3 != -1, 'corrupt-output', 'Malformed PNG iTXt chunk.')
+        _png_validate_utf8(view[sep2 + 1:sep3], available_memory - len(payload))
+        if comp_flag == 0:
+            require(payload.find(b'\x00', sep3 + 1) == -1,
+                    'corrupt-output', 'Malformed PNG iTXt chunk.')
+            _png_validate_utf8(view[sep3 + 1:], available_memory - len(payload))
+        else:
+            _png_validate_zlib(view[sep3 + 1:], len(payload), available_memory, no_nul=True, utf8=True)
 
 
 def _png(stream, resolution, bit_depth, memory_bytes, pixels=False):
@@ -254,6 +438,7 @@ def _png(stream, resolution, bit_depth, memory_bytes, pixels=False):
     largest_chunk = 0
     idat_started = idat_ended = False
     seen_ancillary = set()
+    seen_splt = set()
     while not ended:
         prefix = stream.read(8)
         require(len(prefix) == 8, 'corrupt-output', 'Truncated PNG chunk.')
@@ -322,7 +507,6 @@ def _png(stream, resolution, bit_depth, memory_bytes, pixels=False):
             crc = zlib.crc32(payload, crc)
             if kind == b'IHDR':
                 width,height,depth,color,compression,filtering,interlace = struct.unpack('>IIBBBBB',payload)
-            del payload
             if idat_started:
                 idat_ended = True
         if idat_started:
@@ -330,6 +514,11 @@ def _png(stream, resolution, bit_depth, memory_bytes, pixels=False):
         checksum = stream.read(4)
         require(len(checksum) == 4, 'corrupt-output', 'Truncated PNG payload.')
         require(crc == struct.unpack('>I', checksum)[0], 'corrupt-output', 'PNG CRC mismatch.')
+        if kind not in (b'IHDR', b'IDAT', b'IEND'):
+            available_ancillary = memory_bytes - (exr_consumption.ZLIB_DECODER_STATE if idat_started else 0)
+            _png_ancillary(kind, payload, bit_depth, available_ancillary, seen_splt)
+        if kind != b'IDAT':
+            del payload
         if kind == b'IHDR':
             require([width,height] == list(resolution) and depth == bit_depth, 'corrupt-output', 'PNG dimensions or precision differ from request.')
             require(color in (2,6) and compression == filtering == interlace == 0,
@@ -347,7 +536,7 @@ def _png(stream, resolution, bit_depth, memory_bytes, pixels=False):
         count+=1
     require(not stream.read(1), 'corrupt-output', 'Unexpected bytes after PNG end.')
     stream.seek(0)
-    del inflater
+    del inflater, seen_ancillary, seen_splt
     # pypng reads whole chunks. Its generators can overlap adjacent inputs,
     # inflated bytes, bytearray copies and packed rows. Sixteen-bit unpacking
     # additionally builds a tuple of Python integers before the typed array.
@@ -493,8 +682,15 @@ def _exr_metadata(attribute, kind, size, read, validate_text, skip):
             check(all(map(math.isfinite, struct.unpack('<2f', data))))
 
 
-def _exr_envelope(stream, resolution, memory_bytes, bit_depth, pixels=False):
-    """Admit only a bounded single-part, non-deep scanline EXR header."""
+def _retained_channels_size(channels):
+    return (
+        _retained_bytes_size(channels)
+        + sum(_retained_bytes_size(item) + _retained_bytes_size(name) for item in channels for name, _ in (item,))
+    )
+
+
+def _exr_header(stream, resolution, memory_bytes, bit_depth, pixels=False):
+    """Parse and admit a bounded scanline EXR header, releasing header-only state on return."""
     # OpenEXR v3.5.4 ImfVersion.h and OpenEXRFileLayout.rst define these
     # little-endian fields. LONG_NAMES (0x400) changes names, not storage.
     prefix = stream.read(8)
@@ -515,11 +711,12 @@ def _exr_envelope(stream, resolution, memory_bytes, bit_depth, pixels=False):
     known_mask = 0
     attribute_count = 0
     retained_names = 0
+    retained_channels = 0
 
     def header_budget(temp_bytes=0, next_custom=0, next_name_bytes=0):
         set_bytes = _set_budget_bytes(seen, len(seen) + next_custom) if (seen or next_custom) else 0
         overhead = 4096 if (seen or next_custom) else 0
-        return retained_names + next_name_bytes + set_bytes + temp_bytes + overhead
+        return retained_names + retained_channels + next_name_bytes + set_bytes + temp_bytes + overhead
 
     def read(size):
         require(stream.tell() + size <= header_limit and header_budget(size) <= header_limit,
@@ -613,7 +810,15 @@ def _exr_envelope(stream, resolution, memory_bytes, bit_depth, pixels=False):
                 decoded_bytes = resolution[0]*resolution[1]*len(channel_names)*(8 if pixels else 4)
                 require(decoded_bytes <= memory_bytes, 'system-memory',
                         'EXR preview arrays exceed memory budget.' if pixels else 'EXR decoded channels exceed memory budget.')
+                if seen:
+                    retained_channels = _retained_channels_size(channels)
+                    require(header_budget(_set_budget_bytes(channel_names, len(channel_names))) <= header_limit,
+                            'system-memory', 'EXR header exceeds verification memory budget.')
             require(bool(channel_names) and stream.tell() == channel_end, 'corrupt-output', 'Malformed EXR channel list.')
+            del channel_names
+            channels = tuple(channels)
+            retained_channels = _retained_channels_size(channels)
+            require(header_budget() <= header_limit, 'system-memory', 'EXR header exceeds verification memory budget.')
         elif attribute == b'compression':
             require(kind == b'compression' and size == 1, 'corrupt-output', 'Malformed EXR compression attribute.')
             compression = read(1)[0]
@@ -634,8 +839,18 @@ def _exr_envelope(stream, resolution, memory_bytes, bit_depth, pixels=False):
     chunks = (height+rows-1)//rows
     require(declared_chunks in (None, chunks), 'corrupt-output', 'EXR chunk count differs from geometry.')
     table_start = stream.tell()
+    require(table_start + chunks*8 <= end, 'corrupt-output', 'Truncated EXR scanline table.')
+    return compression, rows, chunks, channels, retained_channels, table_start, end
+
+
+def _exr_envelope(stream, resolution, memory_bytes, bit_depth, pixels=False):
+    """Admit only a bounded single-part, non-deep scanline EXR header and chunks."""
+    compression, rows, chunks, channels, retained_channels, table_start, end = _exr_header(
+        stream, resolution, memory_bytes, bit_depth, pixels)
+    width, height = int(resolution[0]), int(resolution[1])
+    chunk_budget = memory_bytes - retained_channels
+    require(chunk_budget > 0, 'system-memory', 'EXR compressed chunk exceeds verification memory budget.')
     boundary = table_start + chunks*8
-    require(boundary <= end, 'corrupt-output', 'Truncated EXR scanline table.')
     for _ in range(chunks):
         stream.seek(boundary)
         chunk = stream.read(8)
@@ -650,13 +865,21 @@ def _exr_envelope(stream, resolution, memory_bytes, bit_depth, pixels=False):
         require(len(entry) == 8, 'corrupt-output', 'Truncated EXR scanline table.')
         offset = struct.unpack('<Q', entry)[0]
         require(offset == boundary, 'corrupt-output', 'EXR chunk table contains gaps, aliases or unreferenced bytes.')
-        stream.seek(offset+8)
         boundary = offset+8+length
         require(boundary <= end, 'corrupt-output', 'Truncated EXR pixel payload.')
-        require(length <= memory_bytes, 'system-memory', 'EXR compressed chunk exceeds verification memory budget.')
+        require(length <= chunk_budget, 'system-memory', 'EXR compressed chunk exceeds verification memory budget.')
+        row_count = min(rows, height - line)
+        raw = sum(width * row_count * (2 if kind == 1 else 4) for _, kind in channels)
+        if length == raw:
+            continue
+        require(length > 0 and compression != 0, 'corrupt-output', 'EXR compressed payload is not consumed exactly.')
+        if compression in (1, 4, 6, 7):
+            require(length + exr_consumption.CHUNK_SCRATCH <= chunk_budget,
+                    'system-memory', 'EXR compressed chunk exceeds verification memory budget.')
+        stream.seek(offset+8)
         payload = stream.read(length)
         require(len(payload) == length, 'corrupt-output', 'Truncated EXR pixel payload.')
-        exr_consumption.verify_chunk(payload, compression, resolution[0], min(rows, height - line), channels, memory_bytes)
+        exr_consumption.verify_chunk(payload, compression, width, row_count, channels, chunk_budget)
         del payload
     require(boundary == end, 'corrupt-output', 'Unexpected bytes after EXR chunks.')
     stream.seek(0)

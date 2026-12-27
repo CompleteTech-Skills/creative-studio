@@ -297,11 +297,13 @@ class CodecConsumption(unittest.TestCase):
                     verify_image(self.path, **options)
 
     def test_zip_inflate_working_budget_includes_input_suffix(self):
+        from render3d_verify import _retained_channels_size
         data = self.original('ZIP', depth=32, scalar=True)
         _, payload = chunk(data)
         width, height = self.resolution
-        # Input and copied suffix, two output-sized buffers and zlib state.
-        budget = 2 * len(payload) + 2 * (width * height * 4 + 1) + ZLIB_DECODER_STATE
+        # Retained channel metadata plus input and copied suffix, two output-sized buffers and zlib state.
+        retained = _retained_channels_size(((b'Z', 2),))
+        budget = retained + 2 * len(payload) + 2 * (width * height * 4 + 1) + ZLIB_DECODER_STATE
         options = dict(output=output('exr', 32, passes=['depth']), resolution=self.resolution,
                        pass_name='depth')
         report = verify_image(self.path, memory_bytes=budget, **options)
@@ -437,6 +439,108 @@ class CodecConsumption(unittest.TestCase):
             with self.assertRaisesRegex(Render3DError, 'UTF-8'):
                 verify_image(self.path, **options)
             native.assert_not_called()
+
+    def test_exr_wide_row_with_many_attributes_and_channels_stays_within_budget(self):
+        # 500 five-byte integer attributes plus a 16384x1 uncompressed FLOAT Z
+        # row (65,536 bytes): header-only state must be released before chunk
+        # verification, and retained channel metadata must be deducted from the
+        # remaining chunk budget so the combined peak stays within budget.
+        header = {'compression': OpenEXR.NO_COMPRESSION}
+        for index in range(500):
+            header[f'a{index:04x}'] = index
+        width, height = 16384, 1
+        with OpenEXR.File(header, {'Z': np.zeros((height, width), np.float32)}) as writer:
+            writer.write(str(self.path))
+        data = self.path.read_bytes()
+        options = dict(output=output('exr', 32, passes=['depth']), resolution=[width, height],
+                       pass_name='depth')
+        # 65,536 bytes leaves no room for retained channel descriptors alongside the row.
+        with mock.patch.object(OpenEXR, 'InputFile') as native:
+            with self.assertRaises(Render3DError) as refused:
+                verify_image(self.path, memory_bytes=65536, **options)
+            self.assertEqual(refused.exception.report['category'], 'system-memory')
+            native.assert_not_called()
+
+        def envelope(buf, res, budget):
+            return _exr_envelope(io.BytesIO(buf), res, budget, 32)
+
+        low, high = 1, 1024**2
+        while low < high:
+            middle = (low + high) // 2
+            try:
+                envelope(data, [width, height], middle)
+                high = middle
+            except Render3DError as error:
+                self.assertEqual(error.report['category'], 'system-memory')
+                low = middle + 1
+        # Warm up once before measuring peak allocation.
+        envelope(data, [width, height], low)
+        tracemalloc.start()
+        try:
+            baseline, _ = tracemalloc.get_traced_memory()
+            envelope(data, [width, height], low)
+            _, peak = tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
+        self.assertLessEqual(peak - baseline, low)
+        report = verify_image(self.path, memory_bytes=low, **options)
+        self.assertEqual(report['channels']['Z'], dict(type='float', minimum=0.0, maximum=0.0))
+
+        # Compressible RLE chunk (length < raw) with the same 500 attributes
+        # must also keep its combined peak within the minimum admitted budget.
+        rng = np.random.default_rng(1)
+        rle_values = np.repeat(
+            (rng.integers(0, 100, size=(1, width // 4)) / 100.0).astype(np.float32), 4, axis=1)
+        with OpenEXR.File(dict(header, compression=OpenEXR.RLE_COMPRESSION), {'Z': rle_values}) as writer:
+            writer.write(str(self.path))
+        rle_data = self.path.read_bytes()
+        lo, hi = 1, 1024**2
+        while lo < hi:
+            mid = (lo + hi) // 2
+            try:
+                envelope(rle_data, [width, height], mid)
+                hi = mid
+            except Render3DError as error:
+                self.assertEqual(error.report['category'], 'system-memory')
+                lo = mid + 1
+        envelope(rle_data, [width, height], lo)
+        tracemalloc.start()
+        try:
+            baseline, _ = tracemalloc.get_traced_memory()
+            envelope(rle_data, [width, height], lo)
+            _, rle_peak = tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
+        self.assertLessEqual(rle_peak - baseline, lo)
+
+        # 64 long-named (255-byte) channels with a 256x1 row (65,536 raw bytes):
+        # retained channel storage (~23 KiB) must be deducted from chunk workspace.
+        long_channels = {f'c{i:02d}_' + 'x' * 251: np.zeros((1, 256), np.float32) for i in range(64)}
+        with OpenEXR.File({'compression': OpenEXR.NO_COMPRESSION}, long_channels) as writer:
+            writer.write(str(self.path))
+        ch_data = self.path.read_bytes()
+        with self.assertRaises(Render3DError) as refused:
+            envelope(ch_data, [256, 1], 65536)
+        self.assertEqual(refused.exception.report['category'], 'system-memory')
+        lo, hi = 1, 1024**2
+        while lo < hi:
+            mid = (lo + hi) // 2
+            try:
+                envelope(ch_data, [256, 1], mid)
+                hi = mid
+            except Render3DError as error:
+                self.assertEqual(error.report['category'], 'system-memory')
+                lo = mid + 1
+        self.assertGreater(lo, 65536 + 16384)
+        envelope(ch_data, [256, 1], lo)
+        tracemalloc.start()
+        try:
+            baseline, _ = tracemalloc.get_traced_memory()
+            envelope(ch_data, [256, 1], lo)
+            _, ch_peak = tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
+        self.assertLessEqual(ch_peak - baseline, lo)
 
 
 if __name__ == '__main__':

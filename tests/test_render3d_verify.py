@@ -556,6 +556,121 @@ class ImageVerification(unittest.TestCase):
                             self.assertEqual(caught.exception.report['category'], category)
                             self.assertEqual(caught.exception.report['path'], 'image')
 
+    def test_png_ancillary_payload_fields_and_entry_sizes(self):
+        def chunk(kind, payload):
+            return struct.pack('>I', len(payload)) + kind + payload + struct.pack('>I', zlib.crc32(kind + payload) & 0xffffffff)
+
+        with tempfile.TemporaryDirectory() as temporary:
+            for depth in (8, 16):
+                path = Path(temporary) / f'ancillary-{depth}.png'
+                self.png(path, depth, alpha=False)
+                original = path.read_bytes()
+                opts = dict(output=output(depth=depth, alpha='opaque'), resolution=[3, 2])
+                pre = lambda *chunks: original[:33] + b''.join(chunks) + original[33:]
+                post = lambda *chunks: original[:-12] + b''.join(chunks) + original[-12:]
+
+                # Valid payloads across supported core ancillary chunks must pass both APIs.
+                valid_cases = (
+                    ('valid-text-empty', post(chunk(b'tEXt', b'Author\x00'))),
+                    ('valid-text-post', post(chunk(b'tEXt', b'Comment\x00render'))),
+                    ('valid-ztxt', post(chunk(b'zTXt', b'Comment\x00\x00' + zlib.compress(b'compressed')))),
+                    ('valid-itxt-plain', post(chunk(b'iTXt', b'Title\x00\x00\x00en-US\x00Titre\x00caf\xc3\xa9'))),
+                    ('valid-itxt-compressed', post(chunk(b'iTXt', b'Title\x00\x01\x00en\x00\x00' + zlib.compress('café'.encode('utf-8'))))),
+                    ('valid-iccp', pre(chunk(b'iCCP', b'sRGB\x00\x00' + zlib.compress(b'profile')))),
+                    ('valid-splt-8-and-16', pre(
+                        chunk(b'sPLT', b'p8\x00\x08' + b'\xff\x00\x00\xff\x00\x01'),
+                        chunk(b'sPLT', b'p16\x00\x10' + b'\x00' * 10),
+                    )),
+                    ('valid-chrm-sbit-bkgd-cicp-mdcv-clli-time', pre(
+                        chunk(b'cHRM', struct.pack('>8I', 31270, 32900, 64000, 33000, 30000, 60000, 15000, 6000)),
+                        chunk(b'sBIT', bytes((depth, depth, depth))),
+                        chunk(b'bKGD', struct.pack('>3H', 0, (1 << depth) - 1, 1)),
+                        chunk(b'cICP', bytes((1, 13, 0, 1))),
+                        chunk(b'mDCV', struct.pack('>8H2I', 34000, 16000, 13250, 34500, 7500, 3000, 15635, 16450, 10000000, 50)),
+                        chunk(b'cLLI', struct.pack('>2I', 10000000, 4000000)),
+                    )[:-12] + chunk(b'tIME', struct.pack('>HBBBBB', 2024, 2, 29, 23, 59, 60)) + original[-12:]),
+                )
+                for label, payload in valid_cases:
+                    path.write_bytes(payload)
+                    for decode in (verify_image, decode_image):
+                        with self.subTest(depth=depth, case=label, decode=decode.__name__):
+                            decoded = decode(path, **opts)
+                            report = decoded[0] if decode is decode_image else decoded
+                            self.assertEqual(set(report['channels']), set('RGB'))
+
+                # Malformed ancillary payloads (including tEXt without NUL and
+                # 3-byte sPLT without an entry) must reject in both APIs.
+                invalid_cases = (
+                    ('text-no-nul-post', post(chunk(b'tEXt', b'ab')), 'corrupt-output'),
+                    ('text-no-nul-pre', pre(chunk(b'tEXt', b'ab')), 'corrupt-output'),
+                    ('text-empty-keyword', post(chunk(b'tEXt', b'\x00value')), 'corrupt-output'),
+                    ('text-leading-space-keyword', post(chunk(b'tEXt', b' Key\x00value')), 'corrupt-output'),
+                    ('text-double-space-keyword', post(chunk(b'tEXt', b'A  B\x00value')), 'corrupt-output'),
+                    ('text-long-keyword', post(chunk(b'tEXt', b'k' * 80 + b'\x00v')), 'corrupt-output'),
+                    ('text-nul-in-value', post(chunk(b'tEXt', b'Key\x00a\x00b')), 'corrupt-output'),
+                    ('splt-three-bytes', pre(chunk(b'sPLT', b'a\x00\x08')), 'corrupt-output'),
+                    ('splt-no-entry-16', pre(chunk(b'sPLT', b'a\x00\x10' + b'\x00' * 6)), 'corrupt-output'),
+                    ('splt-partial-entry-8', pre(chunk(b'sPLT', b'a\x00\x08' + b'\x00' * 7)), 'corrupt-output'),
+                    ('splt-bad-depth', pre(chunk(b'sPLT', b'a\x00\x04' + b'\x00' * 6)), 'corrupt-output'),
+                    ('splt-no-nul', pre(chunk(b'sPLT', b'abcdefghi')), 'corrupt-output'),
+                    ('splt-duplicate-name', pre(
+                        chunk(b'sPLT', b'dup\x00\x08' + b'\x00' * 6),
+                        chunk(b'sPLT', b'dup\x00\x08' + b'\x00' * 6),
+                    ), 'corrupt-output'),
+                    ('ztxt-no-nul', post(chunk(b'zTXt', b'abcd')), 'corrupt-output'),
+                    ('ztxt-bad-method', post(chunk(b'zTXt', b'a\x00\x01' + zlib.compress(b'x'))), 'corrupt-output'),
+                    ('ztxt-corrupt-zlib', post(chunk(b'zTXt', b'a\x00\x00notzlib')), 'corrupt-output'),
+                    ('ztxt-trailing-zlib', post(chunk(b'zTXt', b'a\x00\x00' + zlib.compress(b'x') + b'z')), 'corrupt-output'),
+                    ('ztxt-nul-in-text', post(chunk(b'zTXt', b'a\x00\x00' + zlib.compress(b'a\x00b'))), 'corrupt-output'),
+                    ('itxt-no-nuls', post(chunk(b'iTXt', b'abcdef')), 'corrupt-output'),
+                    ('itxt-bad-flag', post(chunk(b'iTXt', b'a\x00\x02\x00\x00\x00')), 'corrupt-output'),
+                    ('itxt-bad-method', post(chunk(b'iTXt', b'a\x00\x01\x01\x00\x00' + zlib.compress(b'x'))), 'corrupt-output'),
+                    ('itxt-bad-lang', post(chunk(b'iTXt', b'a\x00\x00\x00-en\x00\x00x')), 'corrupt-output'),
+                    ('itxt-bad-utf8-plain', post(chunk(b'iTXt', b'a\x00\x00\x00\x00\x00\xff')), 'corrupt-output'),
+                    ('itxt-bad-utf8-compressed', post(chunk(b'iTXt', b'a\x00\x01\x00\x00\x00' + zlib.compress(b'\xff'))), 'corrupt-output'),
+                    ('iccp-bad-method', pre(chunk(b'iCCP', b's\x00\x01' + zlib.compress(b'profile'))), 'corrupt-output'),
+                    ('iccp-empty-profile', pre(chunk(b'iCCP', b's\x00\x00' + zlib.compress(b''))), 'corrupt-output'),
+                    ('iccp-corrupt-zlib', pre(chunk(b'iCCP', b's\x00\x00garbage')), 'corrupt-output'),
+                    ('gama-zero', pre(chunk(b'gAMA', struct.pack('>I', 0))), 'corrupt-output'),
+                    ('chrm-zero-wy', pre(chunk(b'cHRM', struct.pack('>8I', 31270, 0, 64000, 33000, 30000, 60000, 15000, 6000))), 'corrupt-output'),
+                    ('srgb-bad-intent', pre(chunk(b'sRGB', b'\x04')), 'corrupt-output'),
+                    ('sbit-zero', pre(chunk(b'sBIT', bytes((0, depth, depth)))), 'corrupt-output'),
+                    ('sbit-exceeds-depth', pre(chunk(b'sBIT', bytes((depth + 1, depth, depth)))), 'corrupt-output'),
+                    ('phys-bad-unit', pre(chunk(b'pHYs', struct.pack('>IIB', 2835, 2835, 2))), 'corrupt-output'),
+                    ('cicp-bad-matrix', pre(chunk(b'cICP', bytes((1, 13, 1, 1)))), 'corrupt-output'),
+                    ('cicp-bad-range', pre(chunk(b'cICP', bytes((1, 13, 0, 2)))), 'corrupt-output'),
+                    ('mdcv-bad-luminance', pre(chunk(b'mDCV', struct.pack('>8H2I', 34000, 16000, 13250, 34500, 7500, 3000, 15635, 16450, 10, 50))), 'corrupt-output'),
+                    ('clli-fall-gt-cll', pre(chunk(b'cLLI', struct.pack('>2I', 100, 200))), 'corrupt-output'),
+                    ('time-bad-month', post(chunk(b'tIME', struct.pack('>HBBBBB', 2026, 13, 1, 0, 0, 0))), 'corrupt-output'),
+                    ('time-nonleap-feb29', post(chunk(b'tIME', struct.pack('>HBBBBB', 2026, 2, 29, 0, 0, 0))), 'corrupt-output'),
+                    ('time-bad-second', post(chunk(b'tIME', struct.pack('>HBBBBB', 2026, 1, 1, 0, 0, 61))), 'corrupt-output'),
+                    ('unsupported-exif', post(chunk(b'eXIf', b'II*\x00\x08\x00\x00\x00')), 'unsupported-feature'),
+                    ('unsupported-offs', pre(chunk(b'oFFs', struct.pack('>iiB', 0, 0, 0))), 'unsupported-feature'),
+                    ('unsupported-pcal', pre(chunk(b'pCAL', b'a\x00' + b'\x00' * 13)), 'unsupported-feature'),
+                    ('unsupported-scal', pre(chunk(b'sCAL', b'\x011\x001')), 'unsupported-feature'),
+                    ('unsupported-ster', pre(chunk(b'sTER', b'\x00')), 'unsupported-feature'),
+                )
+                if depth == 8:
+                    invalid_cases += (('bkgd-exceeds-8bit', pre(chunk(b'bKGD', struct.pack('>3H', 256, 0, 0))), 'corrupt-output'),)
+                for label, payload, category in invalid_cases:
+                    path.write_bytes(payload)
+                    for decode in (verify_image, decode_image):
+                        with self.subTest(depth=depth, case=label, decode=decode.__name__):
+                            with self.assertRaises(Render3DError) as caught:
+                                decode(path, **opts)
+                            self.assertEqual(caught.exception.report['category'], category)
+                            self.assertEqual(caught.exception.report['path'], 'image')
+
+                # Decompression bomb in zTXt must reject within memory_bytes.
+                bomb = post(chunk(b'zTXt', b'Comment\x00\x00' + zlib.compress(b'a' * (512 * 1024))))
+                path.write_bytes(bomb)
+                for decode in (verify_image, decode_image):
+                    with self.subTest(depth=depth, case='ztxt-bomb', decode=decode.__name__):
+                        with self.assertRaises(Render3DError) as caught:
+                            decode(path, memory_bytes=256 * 1024, **opts)
+                        self.assertEqual(caught.exception.report['category'], 'system-memory')
+                        self.assertEqual(caught.exception.report['path'], 'image')
+
     def test_policy_and_option_errors_preserve_sanitized_diagnostic_path(self):
         with tempfile.TemporaryDirectory() as temporary:
             folder = Path(temporary) / 'private-policy-dir'
