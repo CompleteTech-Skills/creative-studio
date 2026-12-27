@@ -19,7 +19,7 @@
   "fixture": true,
   "review_or_production_approval": false,
   "environment": {
-    "test_interpreter": "/home/complete/.cache/hatch-fleet/rig-py312/bin/python",
+    "test_interpreter": "<cache-dir>/hatch-fleet/rig-py312/bin/python",
     "test_python": "3.12.15",
     "blender": "4.5.3 LTS",
     "khronos_validator": "2.0.0-dev.3.10",
@@ -27,8 +27,8 @@
   },
   "runs": [
     {
-      "command": "HATCH_RIG_INTEROP_TEST=1 HATCH_RIG_BLENDER_TEST=1 HATCH_RIG_BROWSER_TEST=1 PYTHONPATH=scripts:tests /home/complete/.cache/hatch-fleet/rig-py312/bin/python -B -m unittest test_rig_material_validation test_rig_interop test_rig_contracts test_rig_skinning test_rig_compatibility -v",
-      "environment_paths": "Pinned HATCH_BLENDER, HATCH_GLTF_VALIDATOR_ROOT and PLAYWRIGHT_BROWSERS_PATH from /home/complete/.cache/hatch-fleet/environment.sh",
+      "command": "HATCH_RIG_INTEROP_TEST=1 HATCH_RIG_BLENDER_TEST=1 HATCH_RIG_BROWSER_TEST=1 PYTHONPATH=scripts:tests <cache-dir>/hatch-fleet/rig-py312/bin/python -B -m unittest test_rig_material_validation test_rig_interop test_rig_contracts test_rig_skinning test_rig_compatibility -v",
+      "environment_paths": "Pinned HATCH_BLENDER, HATCH_GLTF_VALIDATOR_ROOT and PLAYWRIGHT_BROWSERS_PATH from <cache-dir>/hatch-fleet/environment.sh",
       "exit_code": 0,
       "tests": 41,
       "failures": 0,

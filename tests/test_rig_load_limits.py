@@ -1,4 +1,5 @@
 """Real native-rig admission, aggregate budgets and immutable-source regressions."""
+from concurrent.futures import ThreadPoolExecutor, wait
 from copy import deepcopy
 from contextlib import nullcontext
 import io
@@ -10,6 +11,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+from threading import Event
 import unittest
 from unittest.mock import patch
 import zipfile
@@ -19,11 +21,12 @@ import numpy as np
 from PIL import Image, PngImagePlugin
 
 from rig_errors import RigError, sha256, directory_capability
-from rig_models import (TextureImage, load_rig, rig_signature, save_geometry,
-                        _binary_bundle, _read_bundle, save_weights)
+from rig_models import (TextureImage, load_geometry, load_rig, load_weights, rig_signature, save_geometry,
+                        _binary_bundle, _read_bundle, save_weights, validate_geometry)
 from rig_contracts import DEFAULT_LIMITS
 from rig_load_limits import (JPEG_IMAGE_SEGMENTS, JPEG_LOAD_SEGMENTS, JpegWork,
                              LoadBudget, effective_limits, image_dimensions)
+from rig_skeleton import validate_skeleton
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -33,8 +36,11 @@ class NativeLoadLimitTests(unittest.TestCase):
         from test_rig_gate import GROUPS
         for gate, suite in (("skinning", "test_rig_jpeg_work.py"),
                             ("schema-math", "test_rig_scene3d_track_conversion.py"),
-                            ("animation-ik", "test_rig_constraint_circle.py")):
-            with self.subTest(gate=gate):
+                            ("schema-math", "test_animation3d_poses.py"),
+                            ("animation-ik", "test_rig_constraint_circle.py"),
+                            ("animation-ik", "test_rig_tiny_chain_matching.py"),
+                            ("operations-archive", "test_rig_2d_bridge.py")):
+            with self.subTest(gate=gate, suite=suite):
                 self.assertEqual(GROUPS[gate].count(suite), 1)
 
     def setUp(self):
@@ -136,6 +142,69 @@ class NativeLoadLimitTests(unittest.TestCase):
         self.assert_before_arrays({'source_bytes': source.stat().st_size - 1}, 'RIG_LIMIT_BINARY')
         usage = rig.resource_usage
         self.assert_before_arrays({'dependency_bytes': usage['input_bytes'] - 1}, 'RIG_LIMIT_BINARY')
+
+    def test_corrupt_deflate_blocks_are_structured_for_loader_and_cli(self):
+        # Fixed stored DEFLATE blocks let us damage a specific block regardless
+        # of the zlib version used to run the test. The ZIP CRC describes the
+        # original bytes, while the manifest hash describes the damaged ZIP.
+        manifest_path = self.root / 'rig.json'
+        manifest = json.loads(manifest_path.read_bytes())
+        bundle = self.root / manifest['geometry']['data']['path']
+        with zipfile.ZipFile(bundle) as archive:
+            members = {name: archive.read(name) for name in archive.namelist()}
+        large = io.BytesIO()
+        np.lib.format.write_array(large, np.zeros(100_000, dtype='u1'), allow_pickle=False)
+        members['extra.npy'] = large.getvalue()
+        array_name = next(name for name in members if name.endswith('.npy') and name != 'extra.npy')
+
+        def make_bundle(damaged_name=None, damaged_block=0):
+            local = bytearray()
+            directory = bytearray()
+            for name, data in sorted(members.items()):
+                encoded_name = name.encode('ascii')
+                blocks = [data[i:i + 32768] for i in range(0, len(data), 32768)] or [b'']
+                compressed = bytearray()
+                for index, block in enumerate(blocks):
+                    header = int(index == len(blocks) - 1)
+                    if name == damaged_name and index == damaged_block:
+                        header |= 6  # Reserved DEFLATE block type.
+                    compressed += bytes([header]) + struct.pack('<HH', len(block), len(block) ^ 0xffff) + block
+                crc = zlib.crc32(data)
+                offset = len(local)
+                local += struct.pack('<4s5H3L2H', b'PK\x03\x04', 20, 0, 8, 0, 0,
+                                     crc, len(compressed), len(data), len(encoded_name), 0)
+                local += encoded_name + compressed
+                directory += struct.pack('<4s6H3L5H2L', b'PK\x01\x02', 20, 20, 0, 8, 0, 0,
+                                         crc, len(compressed), len(data), len(encoded_name), 0, 0,
+                                         0, 0, 0, offset) + encoded_name
+            return bytes(local + directory + struct.pack('<4s4H2LH', b'PK\x05\x06', 0, 0,
+                         len(members), len(members), len(directory), len(local), 0))
+
+        def install(payload):
+            bundle.write_bytes(payload)
+            manifest['geometry']['data']['sha256'] = sha256(bundle)
+            manifest_path.write_text(json.dumps(manifest))
+
+        install(make_bundle())
+        self.assertEqual(load_rig(self.root).geometry.vertex_count, 706)
+        from rig_load_limits import scan_bundle
+        for label, name, block in (('metadata', 'metadata.json', 0),
+                                   ('header', array_name, 0), ('late array', 'extra.npy', 2)):
+            with self.subTest(damage=label):
+                install(make_bundle(name, block))
+                if label == 'late array':
+                    # Admission reads the header but the later materialization
+                    # must encounter the damaged block.
+                    scan_bundle(bundle, DEFAULT_LIMITS, LoadBudget(DEFAULT_LIMITS), sha256(bundle))
+                with self.assertRaises(RigError) as caught:
+                    load_rig(self.root)
+                self.assertEqual(caught.exception.report['code'], 'RIG_BINARY')
+                self.assertIsInstance(caught.exception.__cause__, zlib.error)
+                result = subprocess.run([sys.executable, str(ROOT / 'scripts/rig.py'), 'validate',
+                                         '--run-dir', str(self.root)], capture_output=True, text=True)
+                self.assertEqual(result.returncode, 1, result.stderr)
+                self.assertEqual(json.loads(result.stdout)['error']['code'], 'RIG_BINARY')
+                self.assertNotIn('Traceback', result.stderr)
 
     def test_forged_npy_shape_does_not_reach_array_allocator(self):
         stream = io.BytesIO()
@@ -423,6 +492,33 @@ class NativeLoadLimitTests(unittest.TestCase):
         self.assertLessEqual(max_image_segments, JPEG_IMAGE_SEGMENTS)
         self.assertTrue(all(count <= JPEG_LOAD_SEGMENTS for count in per_pass), per_pass)
         self.assertEqual([work.native_fallbacks for work in seen], [200, 200])
+
+    def test_shared_budget_bundle_admission_bounds_marker_heavy_jpegs_and_preserves_rollback(self):
+        rig = load_rig(self.root)
+        stream = io.BytesIO()
+        Image.new('RGB', (23, 19), 'red').save(stream, format='JPEG')
+        original = stream.getvalue()
+        heavy = original[:2] + b'\xff\xfe\x00\x02' * (JPEG_IMAGE_SEGMENTS + 200) + original[2:]
+        rig.geometry.images = [TextureImage('heavy', 'image/jpeg', heavy)]
+        descriptor = save_geometry(self.root, rig.geometry, rig.manifest['limits'])
+        budget = LoadBudget(dict(DEFAULT_LIMITS))
+        before_usage = budget.report()
+        before_files = dict(budget.files)
+
+        with patch.dict(sys.modules, {'simplejpeg': None}):
+            with self.assertRaises(RigError) as caught:
+                load_geometry(self.root, dict(descriptor, vertices=1), {'fps': 24}, budget=budget)
+            self.assertEqual(caught.exception.report['code'], 'RIG_GEOMETRY')
+            self.assertEqual(budget.report(), before_usage)
+            self.assertEqual(budget.files, before_files)
+            self.assertEqual(budget.native_jpeg_work.segments, JPEG_IMAGE_SEGMENTS)
+            self.assertEqual(budget.native_jpeg_work.native_fallbacks, 1)
+
+            loaded = load_geometry(self.root, descriptor, {'fps': 24}, budget=budget)
+        self.assertEqual([image.data for image in loaded.images], [heavy])
+        self.assertEqual(budget.texture_rgba_bytes, 23 * 19 * 4)
+        self.assertLessEqual(budget.native_jpeg_work.segments, JPEG_LOAD_SEGMENTS)
+        self.assertEqual(budget.native_jpeg_work.native_fallbacks, 2)
 
     def test_mismatched_locked_header_rejects_before_array_and_list_allocation(self):
         rig = load_rig(self.root)
@@ -832,6 +928,259 @@ for method in ('json', 'hash', 'bundle'):
                 _read_bundle(path, dict(DEFAULT_LIMITS, archive_files=1))
             self.assertEqual(caught.exception.report['code'], 'RIG_BINARY')
 
+
+class PartialLimitTests(unittest.TestCase):
+    """Direct validators and loaders accept the same partial overrides as load_rig."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.root = ROOT / 'examples/rig-3d/robotic'
+        cls.rig = load_rig(cls.root)
+        # Every public rig_skeleton/rig_models function that takes limits directly.
+        manifest = cls.rig.manifest
+        cls.readers = {
+            'validate_skeleton': lambda limits: validate_skeleton(cls.rig.skeleton, limits),
+            'validate_geometry': lambda limits: validate_geometry(cls.rig.geometry, limits),
+            'load_geometry': lambda limits: load_geometry(cls.root, manifest['geometry'], limits),
+            'load_weights': lambda limits: load_weights(cls.root, manifest['skins'][0], limits),
+        }
+
+    def assert_code(self, code, function, *args):
+        with self.assertRaises(RigError) as caught:
+            function(*args)
+        self.assertEqual(caught.exception.report['code'], code)
+        return caught.exception.report
+
+    def test_every_single_key_override_merges_onto_defaults(self):
+        for name, reader in self.readers.items():
+            for key, value in DEFAULT_LIMITS.items():
+                with self.subTest(reader=name, key=key):
+                    limits = {key: value}
+                    reader(limits)
+                    self.assertEqual(limits, {key: value})
+
+    def test_missing_and_empty_limits_use_defaults(self):
+        for name, reader in self.readers.items():
+            for limits in (None, {}):
+                with self.subTest(reader=name, limits=limits):
+                    reader(limits)
+
+    def test_false_valued_dictionaries_still_enforce_and_validate_overrides(self):
+        class FalseDict(dict):
+            def __bool__(self):
+                return False
+
+        for name, key, code in (
+                ('validate_skeleton', 'bones', 'RIG_LIMIT_BONES'),
+                ('validate_geometry', 'vertices', 'RIG_LIMIT_VERTICES'),
+                ('load_geometry', 'vertices', 'RIG_LIMIT_VERTICES'),
+                ('load_weights', 'vertices', 'RIG_LIMIT_INFLUENCES')):
+            reader = self.readers[name]
+            with self.subTest(reader=name, key=key):
+                self.assert_code(code, reader, FalseDict({key: 1}))
+            with self.subTest(reader=name, key='invented_limit'):
+                report = self.assert_code('RIG_LIMIT', reader, FalseDict(invented_limit=1))
+                self.assertEqual(report['asset'], 'invented_limit')
+
+    def test_whole_number_floats_are_accepted(self):
+        for name, reader in self.readers.items():
+            with self.subTest(reader=name):
+                reader({'bones': 64.0, 'fps': 24.0})
+
+    def test_partial_override_is_enforced_exactly(self):
+        bones = len(self.rig.skeleton['bones'])
+        vertices, triangles = self.rig.geometry.vertex_count, self.rig.geometry.triangle_count
+        for name, key, exact, code in (
+                ('validate_skeleton', 'bones', bones, 'RIG_LIMIT_BONES'),
+                ('validate_geometry', 'vertices', vertices, 'RIG_LIMIT_VERTICES'),
+                ('validate_geometry', 'triangles', triangles, 'RIG_LIMIT_TRIANGLES'),
+                ('load_geometry', 'vertices', vertices, 'RIG_LIMIT_VERTICES'),
+                ('load_weights', 'bones', len(self.rig.manifest['skins'][0]['joints']), 'RIG_LIMIT_BONES')):
+            with self.subTest(reader=name, key=key):
+                self.readers[name]({key: exact})
+                if exact > 1:
+                    self.assert_code(code, self.readers[name], {key: exact - 1})
+
+    def test_omitted_keys_keep_their_default_ceiling(self):
+        with patch.dict(DEFAULT_LIMITS, bones=len(self.rig.skeleton['bones']) - 1):
+            self.assert_code('RIG_LIMIT_BONES', validate_skeleton, self.rig.skeleton, {'fps': 24})
+
+    def test_unknown_keys_are_structured_errors(self):
+        for name, reader in self.readers.items():
+            for key in ('invented_limit', 'Bones', '', 5, None):
+                with self.subTest(reader=name, key=key):
+                    report = self.assert_code('RIG_LIMIT', reader, {'bones': 64, key: 5})
+                    self.assertEqual(report['asset'], str(key))
+
+    def test_unprintable_unknown_keys_are_structured_errors(self):
+        class Unprintable:
+            def __str__(self):
+                raise RuntimeError('cannot format')
+
+        for reader in self.readers.values():
+            for key in (10**5000, Unprintable()):
+                report = self.assert_code('RIG_LIMIT', reader, {key: 1})
+                # Integer conversion may be unlimited on some Python builds.
+                if isinstance(key, Unprintable):
+                    self.assertEqual(report['asset'], '<unprintable limit>')
+                else:
+                    self.assertTrue(report['asset'])
+
+    def test_shared_budget_uses_stricter_admission_limits(self):
+        manifest = self.rig.manifest
+        for loader, descriptor in ((load_geometry, manifest['geometry']),
+                                   (load_weights, manifest['skins'][0])):
+            for limits in ({'memory_bytes': 35 * 1024**2},
+                           {'dependency_bytes': 512 * 1024**2},
+                           {'archive_files': DEFAULT_LIMITS['archive_files'] - 1},
+                           None, {'fps': 24}):
+                with self.subTest(loader=loader.__name__, limits=limits):
+                    original = dict(DEFAULT_LIMITS, memory_bytes=4 * 1024**3)
+                    budget = LoadBudget(original)
+                    loader(self.root, descriptor, limits, budget=budget)
+                    self.assertIs(budget.limits, original)
+                    self.assertEqual(original['memory_bytes'], 4 * 1024**3)
+            for key, code in (('memory_bytes', 'RIG_LIMIT_MEMORY'),
+                              ('dependency_bytes', 'RIG_LIMIT_BINARY'),
+                              ('archive_files', 'RIG_LIMIT_BINARY')):
+                for tighter in ('call', 'budget'):
+                    with self.subTest(loader=loader.__name__, key=key, tighter=tighter):
+                        original = dict(DEFAULT_LIMITS)
+                        budget = LoadBudget(original)
+                        if tighter == 'budget':
+                            original[key] = 1
+                            limits = None
+                        else:
+                            limits = {key: 1}
+                        with self.assertRaises(RigError) as caught:
+                            loader(self.root, descriptor, limits, budget=budget)
+                        self.assertEqual(caught.exception.report['code'], code)
+                        self.assertIs(budget.limits, original)
+
+    def test_shared_budget_checks_existing_usage_before_scanning(self):
+        descriptor = self.rig.manifest['geometry']
+        for key, field, code in (('memory_bytes', 'memory', 'RIG_LIMIT_MEMORY'),
+                                 ('dependency_bytes', 'input_bytes', 'RIG_LIMIT_BINARY')):
+            with self.subTest(key=key):
+                original = dict(DEFAULT_LIMITS)
+                budget = LoadBudget(original)
+                setattr(budget, field, 40 * 1024**2)
+                with patch('rig_load_limits.scan_bundle') as scan:
+                    with self.assertRaises(RigError) as caught:
+                        load_geometry(self.root, descriptor, {key: 35 * 1024**2}, budget=budget)
+                self.assertEqual(caught.exception.report['code'], code)
+                self.assertIs(budget.limits, original)
+                scan.assert_not_called()
+
+    def test_shared_budget_can_load_another_bundle_after_aggregate_rejection(self):
+        manifest = self.rig.manifest
+        first, second = manifest['skins'][:2]
+        geometry = manifest['geometry']
+        first_size, second_size, geometry_size = (
+            (self.root / descriptor['data']['path']).stat().st_size
+            for descriptor in (first, second, geometry))
+        original = dict(DEFAULT_LIMITS, dependency_bytes=first_size + geometry_size)
+        budget = LoadBudget(original)
+        load_weights(self.root, first, budget=budget)
+
+        per_call_cap = original['dependency_bytes'] - 1
+        with self.assertRaises(RigError) as caught:
+            load_geometry(self.root, geometry, {'dependency_bytes': per_call_cap}, budget=budget)
+        self.assertEqual(caught.exception.report['code'], 'RIG_LIMIT_BINARY')
+        self.assertEqual(caught.exception.report['observed'], first_size + geometry_size)
+        self.assertIs(budget.limits, original)
+
+        self.assertEqual(load_weights(self.root, second, budget=budget).mesh, second['mesh'])
+        self.assertEqual(budget.input_bytes, first_size + second_size)
+        self.assertEqual(len(budget.files), 2)
+
+    def test_late_bundle_rejections_preserve_shared_usage_and_inventory(self):
+        manifest = self.rig.manifest
+        first = manifest['skins'][0]
+        geometry = manifest['geometry']
+        original = dict(DEFAULT_LIMITS)
+        budget = LoadBudget(original)
+        load_weights(self.root, first, budget=budget)
+        usage = budget.report()
+        files = dict(budget.files)
+        geometry_size = (self.root / geometry['data']['path']).stat().st_size
+        for loader, descriptor, limits, code in (
+                (load_geometry, geometry, {'archive_files': 1}, 'RIG_LIMIT_BINARY'),
+                (load_geometry, geometry, {'memory_bytes': budget.memory + geometry_size}, 'RIG_LIMIT_MEMORY'),
+                (load_geometry, geometry, {'vertices': 1}, 'RIG_LIMIT_VERTICES'),
+                (load_geometry, dict(geometry, vertices=1), None, 'RIG_GEOMETRY'),
+                (load_weights, dict(first, mesh='wrong-mesh'), None, 'RIG_SKIN')):
+            with self.subTest(loader=loader.__name__, limits=limits, code=code):
+                with self.assertRaises(RigError) as caught:
+                    loader(self.root, descriptor, limits, budget=budget)
+                self.assertEqual(caught.exception.report['code'], code)
+                self.assertEqual(budget.report(), usage)
+                self.assertEqual(budget.files, files)
+                self.assertIs(budget.limits, original)
+
+    def test_overlapping_json_read_preserves_shared_bundle_accounting(self):
+        descriptor = self.rig.manifest['geometry']
+        budget = LoadBudget(DEFAULT_LIMITS)
+        validating = Event()
+        resume_validation = Event()
+        reading = Event()
+
+        def validate_after_overlap(*args):
+            validating.set()
+            if not resume_validation.wait(10):
+                raise AssertionError('Timed out waiting to resume geometry validation.')
+            validate_geometry(*args)
+
+        def read_json(path):
+            reading.set()
+            return budget.json(path)
+
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / 'extra.json'
+            path.write_bytes(b'{"extra": true}')
+            serial = LoadBudget(DEFAULT_LIMITS)
+            load_geometry(self.root, descriptor, budget=serial)
+            serial.json(path)
+
+            with (
+                patch('rig_models.validate_geometry', side_effect=validate_after_overlap),
+                ThreadPoolExecutor(max_workers=2) as pool,
+            ):
+                bundle = pool.submit(load_geometry, self.root, descriptor, budget=budget)
+                try:
+                    self.assertTrue(validating.wait(10))
+                    extra = pool.submit(read_json, path)
+                    self.assertTrue(reading.wait(10))
+                    # An unsynchronized reader can finish while the bundle is staged.
+                    wait([extra], timeout=1)
+                finally:
+                    resume_validation.set()
+                self.assertEqual(bundle.result(timeout=10).vertex_count, descriptor['vertices'])
+                self.assertEqual(extra.result(timeout=10), {'extra': True})
+
+            self.assertEqual(budget.files, serial.files)
+            self.assertEqual(budget.report(), serial.report())
+
+    def test_invalid_values_are_structured_errors(self):
+        for name, reader in self.readers.items():
+            for value in (0, -1, -.5, 1.5, True, False, None, '64', [64], float('nan'), float('inf'), -float('inf')):
+                with self.subTest(reader=name, value=repr(value)):
+                    report = self.assert_code('RIG_LIMIT', reader, {'bones': value})
+                    self.assertEqual(report['asset'], 'bones')
+
+    def test_non_mapping_limits_are_structured_errors(self):
+        for name, reader in self.readers.items():
+            for limits in ([], [('bones', 64)], 'bones', 0, 64, False):
+                with self.subTest(reader=name, limits=limits):
+                    self.assert_code('RIG_LIMIT', reader, limits)
+
+    def test_save_geometry_accepts_partial_limits_and_rejects_before_writing(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            self.assert_code('RIG_LIMIT', save_geometry, root, self.rig.geometry, {'invented_limit': 5})
+            self.assertEqual(list(root.iterdir()), [])
+            descriptor = save_geometry(root, self.rig.geometry, {'fps': 24})
+            self.assertEqual(descriptor['vertices'], self.rig.geometry.vertex_count)
 
 
 if __name__ == '__main__':

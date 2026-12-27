@@ -1069,7 +1069,7 @@
     "recipe_reauthored": false,
     "reconstructed": true,
     "reconstruction_method": "Exact original model and derived assets from pinned transports; no native PNG re-encoding or floating-point authoring.",
-    "restored": "/Users/runner/work/hatch-pet/hatch-pet/delivery-verification/project",
+    "restored": "<local-work-dir>/hatch-pet/hatch-pet/delivery-verification/project",
     "review_freshness": "Original ledger retained verbatim. Historical sampled frames are separate; final render reviews must be revalidated against the current renderer and complete outputs.",
     "scenes": [
       {
