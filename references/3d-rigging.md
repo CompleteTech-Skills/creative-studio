@@ -138,6 +138,17 @@ The viewer downloads a correction bound to the current revision. A later edit ma
 
 FK evaluates parent-to-child TRS without mutating the rest pose. Analytical two-bone IK uses a pole target; FABRIK handles longer chains. Both measure the actual evaluated endpoint, handle unreachable targets and obey bounded iterations. Constraints include hinges, swing/twist, ball limits, locked rotation axes, translation limits, aiming and transform copying, with dependency-cycle rejection.
 
+Hinge and swing/twist limits are rest-relative radians in the ordered range
+`[-pi, pi]`; angular endpoints outside it are rejected, including ranges such
+as 0 to 270 degrees. A quaternion pose does not encode extra revolutions. An
+allowed twist stays within the range, including the equivalent +pi and -pi
+orientations. An outside twist uses the nearest endpoint around the circle. If
+both endpoints are equally distant (within floating-point precision), the
+ordinary clamp of the signed angle in `[-pi, pi)` chooses the endpoint: the
+minimum if the signed angle is below the range, otherwise the maximum. Baking
+and default GLB/glTF export reject a sampled rotation interval when its linear
+quaternion interpolation would leave a twist limit; adjust the clip or bake rate.
+
 Structural validation checks every declared IK chain, even when no clip or contact uses it. Chain IDs must be unique, bone references must exist, the ordered bones must follow direct parent relationships, and an optional target orientation must be a valid unit quaternion. Every evaluated rest-pose segment between consecutive joint origins must be strictly longer than `1e-8` meters, matching the existing solver threshold; positive authored bone head-to-tail lengths alone do not establish this separation. Both two-bone and FABRIK solvers also enforce that same length guard on the supplied runtime pose. GLB/glTF export runs declaration checks before writing output; Blender export uses that same validated native export boundary.
 
 ```bash
