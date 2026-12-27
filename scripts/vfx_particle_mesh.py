@@ -1,0 +1,171 @@
+"""Bounded Voronoi fracture of closed, outward-oriented convex triangle meshes.
+
+Only positions and topology are carried into the shards; source mesh attributes
+and materials are not transferred. Coordinates and velocity use the caller's
+units. This module does not simulate the returned initial velocities.
+"""
+from collections import Counter
+from dataclasses import dataclass
+import math
+
+import numpy as np
+
+from rig_models import Mesh
+
+MAX_SEEDS = 64
+MAX_INPUT_FACES = 4096
+MAX_INTERMEDIATE_FACES = 8192
+MAX_INPUT_VERTICES = 4096
+
+
+@dataclass(frozen=True)
+class DebrisPiece:
+    mesh: Mesh
+    velocity: np.ndarray
+
+
+def _validated(mesh, seeds, impulse):
+    if not isinstance(mesh, Mesh):
+        raise ValueError('Expected a Mesh.')
+    try:
+        p = np.asarray(mesh.positions, dtype=float)
+        raw = np.asarray(mesh.triangles)
+        s = np.asarray(seeds, dtype=float)
+        speed = float(impulse)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise ValueError('Invalid mesh, seeds or impulse.') from exc
+    if (p.ndim != 2 or p.shape[1:] != (3,) or not 4 <= len(p) <= MAX_INPUT_VERTICES
+            or not np.isfinite(p).all() or raw.ndim != 2 or raw.shape[1:] != (3,)
+            or not 4 <= len(raw) <= MAX_INPUT_FACES or raw.dtype.kind not in 'iu'
+            or np.any(raw < 0) or np.any(raw >= len(p))):
+        raise ValueError('Invalid or oversized mesh.')
+    if (s.ndim != 2 or s.shape[1:] != (3,) or not 1 <= len(s) <= MAX_SEEDS
+            or not np.isfinite(s).all() or isinstance(impulse, bool)
+            or not math.isfinite(speed) or speed < 0):
+        raise ValueError('Invalid seeds or impulse.')
+    span = float(np.max(np.ptp(p, axis=0)))
+    if not math.isfinite(span) or span <= 0:
+        raise ValueError('Mesh has no finite extent.')
+    # Work relative to a nearby origin to keep plane tests stable after translation.
+    origin = p.mean(axis=0)
+    p = (p - origin) / span
+    s = (s - origin) / span
+    if not np.isfinite(p).all() or not np.isfinite(s).all():
+        raise ValueError('Coordinates exceed numerical range.')
+    tol = 1e-9
+    if len(np.unique(p, axis=0)) != len(p):
+        raise ValueError('Mesh must use welded vertices.')
+    if len(np.unique(raw)) != len(p):
+        raise ValueError('Mesh contains unused vertices.')
+    edges = Counter((int(a), int(b)) for tri in raw for a, b in zip(tri, np.roll(tri, -1)))
+    if any(count != 1 or edges[(b, a)] != 1 for (a, b), count in edges.items()):
+        raise ValueError('Mesh must be closed and consistently oriented.')
+    faces = p[raw]
+    normals = np.cross(faces[:, 1] - faces[:, 0], faces[:, 2] - faces[:, 0])
+    lengths = np.linalg.norm(normals, axis=1)
+    if np.any(lengths <= tol * tol):
+        raise ValueError('Mesh contains degenerate faces.')
+    normals /= lengths[:, None]
+    for point, normal in zip(faces[:, 0], normals):
+        if np.max((p - point) @ normal) > tol:
+            raise ValueError('Mesh must be outward and convex.')
+        if np.any((s - point) @ normal >= -tol):
+            raise ValueError('Seeds must be strictly inside the mesh.')
+    for i in range(len(s)):
+        if np.any(np.linalg.norm(s[i+1:] - s[i], axis=1) <= tol):
+            raise ValueError('Seeds must be distinct.')
+    return p, raw.astype(int), s, speed, origin, span, tol
+
+
+def _clip(vertices, faces, normal, midpoint, tol):
+    distances = [float(np.dot(v - midpoint, normal)) for v in vertices]
+    distances = [0.0 if abs(d) <= tol else d for d in distances]
+    if max(distances[v] for face in faces for v in face) <= 0:
+        return vertices, faces
+    intersections = {}
+    out = []
+
+    def intersection(a, b):
+        if distances[a] == 0: return a
+        if distances[b] == 0: return b
+        key = tuple(sorted((a, b)))
+        if key not in intersections:
+            t = distances[a] / (distances[a] - distances[b])
+            intersections[key] = len(vertices)
+            vertices.append(vertices[a] + t * (vertices[b] - vertices[a]))
+            distances.append(0.0)
+        return intersections[key]
+
+    for face in faces:
+        poly = []
+        for a, b in zip(face, face[1:] + face[:1]):
+            if distances[a] <= 0:
+                poly.append(a)
+            if (distances[a] < 0 < distances[b]) or (distances[b] < 0 < distances[a]):
+                poly.append(intersection(a, b))
+        poly = [v for i, v in enumerate(poly) if v != poly[i-1]]
+        if len(poly) >= 3:
+            out.append(poly)
+    edges = Counter((a, b) for face in out for a, b in zip(face, face[1:] + face[:1]))
+    boundary = [(b, a) for (a, b), count in edges.items() if edges[(b, a)] == 0 for _ in range(count)]
+    if not boundary:
+        raise ValueError('Clip produced an invalid or empty shard.')
+    successors = dict(boundary)
+    if len(successors) != len(boundary):
+        raise ValueError('Clip produced a non-manifold cap.')
+    start = min(successors)
+    cap = [start]
+    while True:
+        nxt = successors.get(cap[-1])
+        if nxt == start:
+            break
+        if nxt is None or nxt in cap:
+            raise ValueError('Clip produced an open cap.')
+        cap.append(nxt)
+    if len(cap) != len(boundary) or len(cap) < 3:
+        raise ValueError('Clip produced multiple or degenerate caps.')
+    out.append(cap)
+    if len(out) > MAX_INTERMEDIATE_FACES or sum(map(len, out)) > MAX_INTERMEDIATE_FACES * 4:
+        raise ValueError('Intermediate face limit exceeded.')
+    return vertices, out
+
+
+def fracture_convex(mesh, seeds, *, impulse=1.0):
+    """Return one deterministic DebrisPiece per distinct strictly interior seed.
+
+    Input must be one welded, closed, consistently outward convex triangle mesh.
+    Seed count, input size and intermediate polygon growth are bounded. Velocity
+    points from the input vertex centroid toward the seed, scaled by impulse;
+    a seed at that centroid receives zero velocity. Invalid input raises ValueError.
+    """
+    p, triangles, s, speed, origin, span, tol = _validated(mesh, seeds, impulse)
+    pieces = []
+    center = p.mean(axis=0)
+    for i, seed in enumerate(s):
+        vertices = [v.copy() for v in p]
+        faces = [list(tri) for tri in triangles]
+        for j, other in enumerate(s):
+            if i != j:
+                normal = other - seed
+                normal /= np.linalg.norm(normal)
+                vertices, faces = _clip(vertices, faces, normal, (seed + other) / 2, tol)
+        # Compact to referenced vertices. Face-center fans preserve every boundary
+        # edge, including collinear vertices introduced by neighboring cuts.
+        used = sorted({v for face in faces for v in face})
+        remap = {old: new for new, old in enumerate(used)}
+        result = [vertices[k] for k in used]
+        tris = []
+        for face in faces:
+            f = [remap[k] for k in face]
+            if len(f) == 3:
+                tris.append(f)
+            else:
+                c = len(result)
+                result.append(np.mean([result[k] for k in f], axis=0))
+                tris.extend([[a, b, c] for a, b in zip(f, f[1:] + f[:1])])
+        direction = seed - center
+        length = np.linalg.norm(direction)
+        velocity = direction * (speed / length) if length > tol else np.zeros(3)
+        shard = Mesh(f'debris-{i}', np.asarray(result) * span + origin, np.asarray(tris, dtype=int))
+        pieces.append(DebrisPiece(shard, velocity))
+    return pieces
