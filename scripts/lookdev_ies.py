@@ -54,7 +54,8 @@ class Photometry:
 
     def sample_candela(self, theta_deg, phi_deg):
         """Return interpolated candela at vertical theta and periodic azimuth phi."""
-        if not (math.isfinite(theta_deg) and math.isfinite(phi_deg)) or not 0 <= theta_deg <= 180:
+        # Integer azimuths are finite even beyond the range of a float.
+        if not 0 <= theta_deg <= 180 or (not isinstance(phi_deg, int) and not math.isfinite(phi_deg)):
             raise ValueError('angles must be finite and theta must be in 0..180')
         vertical = self.vertical_angles
         if not vertical[0] <= theta_deg <= vertical[-1]:
@@ -66,7 +67,8 @@ class Photometry:
         if len(horizontal) == 1:
             return row_value(self.candela[0])
         if horizontal[-1] in (90, 180):
-            period = 2 * horizontal[-1]
+            # Keep integer offsets exact until the whole turns are removed.
+            period = 2 * int(horizontal[-1])
             phi = abs(phi_deg) % period
             phi = min(phi, period - phi)
         else:
@@ -110,7 +112,11 @@ class Photometry:
 
 
 def parse_ies(text):
-    """Parse a bounded LM-63-1995/2002 string with TILT=NONE and Type C."""
+    """Parse a bounded LM-63-1995/2002 string with TILT=NONE and Type C.
+
+    The multiplier and nonzero candela samples before and after scaling
+    must be normal floats to preserve relative precision.
+    """
     if not isinstance(text, str) or len(text) > MAX_TEXT:
         raise ValueError('IES text is missing or exceeds the size limit')
     lines = text.splitlines()
@@ -142,7 +148,7 @@ def parse_ies(text):
     lamps, lumens, multiplier = integer(0), values[1], values[2]
     nv, nh = integer(3), integer(4)
     photometric, units = integer(5), integer(6)
-    if not (1 <= lamps <= MAX_ANGLES and (lumens == -1 or lumens >= 0) and multiplier > 0
+    if not (1 <= lamps <= MAX_ANGLES and (lumens == -1 or lumens >= 0) and multiplier >= sys.float_info.min
             and 2 <= nv <= MAX_ANGLES and 1 <= nh <= MAX_ANGLES and nv * nh <= MAX_SAMPLES
             and photometric == 1 and units in (1, 2)):
         raise ValueError('invalid counts or unsupported photometry')
@@ -161,13 +167,21 @@ def parse_ies(text):
     if (horizontal[0] != 0 or (nh > 1 and horizontal[-1] not in (90, 180, 360))
             or any(a >= b for a, b in zip(horizontal, horizontal[1:]))):
         raise ValueError('unsupported or nonmonotonic horizontal angles')
-    raw = values[13 + nv + nh:]
+    start = 13 + nv + nh
+    if horizontal[-1] == 360:
+        # A common positive multiplier preserves equality. Float rounding
+        # can hide a discontinuity, so compare the original decimal values.
+        try:
+            if any(Decimal(a) != Decimal(b)
+                   for a, b in zip(tokens[start:start + nv], tokens[-nv:])):
+                raise ValueError('full distribution must be continuous at 360 degrees')
+        except InvalidOperation as exc:
+            raise ValueError('invalid seam sample') from exc
+    raw = values[start:]
     def scale(value):
         scaled = value * multiplier
-        if value < 0 or scaled > MAX_VALUE or (value != 0 and scaled == 0):
+        if value != 0 and (value < sys.float_info.min or not sys.float_info.min <= scaled <= MAX_VALUE):
             raise ValueError('invalid candela sample')
         return scaled
     rows = tuple(tuple(scale(v) for v in raw[i:i + nv]) for i in range(0, len(raw), nv))
-    if nh > 1 and horizontal[-1] == 360 and rows[0] != rows[-1]:
-        raise ValueError('full distribution must be continuous at 360 degrees')
     return Photometry(lines[0].strip(), vertical, horizontal, rows, lamps, lumens)

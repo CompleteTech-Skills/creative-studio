@@ -82,6 +82,17 @@ class IESTests(unittest.TestCase):
             self.assertAlmostEqual(data.sample_candela(45, -45), data.sample_candela(45, 45))
             self.assertAlmostEqual(data.sample_candela(45, 360 - endpoint), 30)
 
+    def test_large_integer_turns(self):
+        for endpoint, expected in ((90, 20), (180, 15), (360, 15)):
+            full = endpoint == 360
+            data = parse_ies(fixture(vertical='0 180',
+                                     horizontal='0 180 360' if full else f'0 {endpoint}',
+                                     counts='2 3' if full else '2 2',
+                                     samples='10 10 30 30 10 10' if full else '10 10 30 30'))
+            for turns in (10**16, -10**16, 10**310, -10**310):
+                with self.subTest(endpoint=endpoint, turns=turns):
+                    self.assertEqual(data.sample_candela(45, 360 * turns + 45), expected)
+
     def test_narrow_reflected_interval(self):
         for endpoint in (90, 180):
             data = parse_ies(fixture(vertical='0 90', horizontal=f'0 1e-14 {endpoint}',
@@ -148,6 +159,22 @@ class IESTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             parse_ies(fixture(vertical='-1e-330 90 180'))
         self.assertEqual(parse_ies(fixture(samples='-0 0e-330 0')).luminous_flux(), 0)
+
+    def test_reject_subnormal_candela(self):
+        for sample, multiplier in (('3e-324', '1e100'), ('1e100', '3e-324'),
+                                   ('3e-224', '1e-100')):
+            with self.subTest(sample=sample, multiplier=multiplier), self.assertRaises(ValueError):
+                parse_ies(fixture(samples=' '.join([sample] * 3), multiplier=multiplier))
+        minimum = str(sys.float_info.min)
+        data = parse_ies(fixture(samples=f'{minimum} 0 0'))
+        self.assertEqual(data.sample_candela(0, 0), sys.float_info.min)
+
+    def test_seam_before_rounding(self):
+        for first, last in (('3e-324', '7e-324'), ('1', '1.0000000000000001')):
+            with self.subTest(first=first), self.assertRaises(ValueError):
+                parse_ies(fixture(horizontal='0 360', counts='3 2', multiplier='1e100',
+                                  samples=f'0 {first} 0 0 {last} 0'))
+        parse_ies(fixture(horizontal='0 360', counts='3 2', samples='0 1 0 0 1.0 0'))
 
     def test_reject_malformed(self):
         cases = [fixture(counts='999999999 1'), fixture(counts='3 0'),
