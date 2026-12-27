@@ -17,6 +17,7 @@ from numbers import Integral, Rational
 _MAX_GRID_BITS = 256 * 1024 * 1024
 _MAX_SCALE_BITS = 16384
 _MAX_ANGLE_DENOMINATOR_BITS = 4096
+_MAX_HEIGHT_DENOMINATOR_BITS = 4096
 _MAX_SLOPE_DIGITS = 4096
 
 
@@ -35,6 +36,14 @@ def _number(value, name):
             raise ValueError(f'{name} must be finite')
     except OverflowError as exc:
         raise ValueError(f'{name} exceeds float range') from exc
+    return value
+
+
+def _height_parameter(value, name):
+    # Explicit heights bypass the grid and recur in exact clearance checks.
+    value = _number(value, name)
+    if value.as_integer_ratio()[1].bit_length() > _MAX_HEIGHT_DENOMINATOR_BITS:
+        raise ValueError(f'{name} precision limit exceeded')
     return value
 
 
@@ -164,8 +173,9 @@ def select_support_sites(vertices, triangles, *, overhang_deg=45, buildplate_y=N
     within float range. Rational inputs retain their exact values.
     The common grid scale is limited to 16384 bits. The grid budget is
     2**28 bits, charging the scale bit length plus 1024 bits per coordinate
-    and radius. Angle denominators may use up to 4096 bits and slope
-    comparisons may refine to 4096 decimal digits before raising ValueError.
+    and radius. The denominators of overhang_deg, tip_gap and an explicit
+    buildplate_y may each use up to 4096 bits. Slope comparisons may refine
+    to 4096 decimal digits before raising ValueError.
     Faces must be consistently wound; downward means dot(normal, -Y) strictly
     exceeds cos(overhang_deg). Connectivity uses shared indexed edges. The plate
     defaults to the minimum vertex Y. Faces touching it are reported separately
@@ -184,7 +194,8 @@ def select_support_sites(vertices, triangles, *, overhang_deg=45, buildplate_y=N
     # Bound the exponent of both tan² and cot² even near the endpoints.
     if angle.as_integer_ratio()[1].bit_length() > _MAX_ANGLE_DENOMINATOR_BITS:
         raise ValueError('angle precision limit exceeded')
-    gap = _number(tip_gap, 'tip_gap')
+    gap = _height_parameter(tip_gap, 'tip_gap')
+    plate = None if buildplate_y is None else _height_parameter(buildplate_y, 'buildplate_y')
     radius = _number(pillar_radius, 'pillar_radius')
     if not 0 <= angle <= 90 or gap < 0 or radius < 0:
         raise ValueError('angle must be in [0, 90], gap and radius nonnegative')
@@ -203,7 +214,8 @@ def select_support_sites(vertices, triangles, *, overhang_deg=45, buildplate_y=N
         points.append(tuple(row))
     if not points:
         raise ValueError('mesh has no vertices')
-    plate = min(p[1] for p in points) if buildplate_y is None else _number(buildplate_y, 'buildplate_y')
+    if plate is None:
+        plate = min(p[1] for p in points)
     if any(p[1] < plate for p in points):
         raise ValueError('mesh extends below buildplate')
     faces = []

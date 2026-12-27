@@ -248,6 +248,28 @@ class SupportSiteTests(unittest.TestCase):
                                       overhang_deg=45 + Fraction(1, 10**80))
         self.assertEqual(result['clusters'], [[0]])
 
+    def test_plate_and_gap_precision_checked_before_vertices(self):
+        def vertices():
+            self.fail('requested a vertex before validating plate and gap')
+            yield (0, 1, 0)
+
+        for name in ('buildplate_y', 'tip_gap'):
+            with self.subTest(name=name), self.assertRaisesRegex(ValueError, name):
+                select_support_sites(vertices(), [], **{name: Fraction(1, 1 << 4096)})
+
+    def test_plate_and_gap_exact_at_precision_limit(self):
+        vertices = [(0, 2, 0), (1, 2, 0), (0, 2, 1)]
+        # The 4096-bit denominator is allowed. Rounding either input to
+        # float before subtraction would turn this clearance into contact.
+        epsilon = Fraction(1, 1 << 60) + Fraction(1, 1 << 4095)
+        for name in ('buildplate_y', 'tip_gap'):
+            options = dict(buildplate_y=1, tip_gap=1)
+            options[name] -= epsilon
+            with self.subTest(name=name):
+                site = select_support_sites(vertices, [(0, 1, 2)], **options)['sites'][0]
+                self.assertEqual(site['status'], 'clear')
+                self.assertEqual(site['clearance'], float(epsilon))
+
     def test_fractional_plate_and_gap(self):
         vertices = [(0, 1, 0), (1, 1, 0), (0, 1, 1)]
         site = select_support_sites(vertices, [(0, 1, 2)],
