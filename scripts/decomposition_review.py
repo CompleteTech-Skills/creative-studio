@@ -15,7 +15,7 @@ import shutil
 import tempfile
 import time
 
-from asset_contracts import hash_object, resolve_ref, sha, strict_keys, text
+from asset_contracts import hash_object, read_input_json, resolve_ref, sha, strict_keys, text
 
 
 MAX_RECEIPT_BYTES = 32 * 1024 * 1024
@@ -180,7 +180,7 @@ def apply_review(root, receipt):
     root = Path(root).resolve()
     core = _core()
     manifest = core.load_decomposition(root)
-    value = copy.deepcopy(receipt) if isinstance(receipt, dict) else _read(receipt)
+    value = copy.deepcopy(receipt) if isinstance(receipt, dict) else read_input_json(receipt, 'decomposition review', MAX_RECEIPT_BYTES)
     _validate_envelope(root, value, manifest)
     if 'restore_revision' in value:
         return restore_revision(root, value['restore_revision'], value['author'], value['note'])
