@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "kind": "lottie-export-profile",
+  "id": "sticker",
+  "version": "1.0.0",
+  "fps": {"numerator": 30, "denominator": 1},
+  "width": 512,
+  "height": 614,
+  "layer_mapping": {"mode": "per-path", "names": [{"rig_id": "mouth", "layer_name": "Mouth"}]},
+  "easing_modes": ["hold", "linear", "cubic-bezier"],
+  "unsupported_features": "reject"
+}

@@ -105,7 +105,7 @@
       },
       {
         "argv": [
-          "/root/.cache/ms-playwright/chromium_headless_shell-1248/chrome-headless-shell-linux64/chrome-headless-shell",
+          "<cache-dir>/ms-playwright/chromium_headless_shell-1248/chrome-headless-shell-linux64/chrome-headless-shell",
           "--version"
         ],
         "exit_code": 0,
@@ -153,7 +153,7 @@
         "2d"
       ],
       "environment": {
-        "HATCH_BROWSER_EXECUTABLE": "/root/.cache/ms-playwright/chromium_headless_shell-1248/chrome-headless-shell-linux64/chrome-headless-shell"
+        "HATCH_BROWSER_EXECUTABLE": "<cache-dir>/ms-playwright/chromium_headless_shell-1248/chrome-headless-shell-linux64/chrome-headless-shell"
       },
       "exit_code": 0,
       "stdout": "Verifying all public bundles, provenance and historical evidence.\nRestoring the production project and verifying portable archive roundtrip.\nRunning the complete 2d regression scope; detailed progress is in tests.log.\n/workspace/scratch/10ec880935b7/hatch-audit-delivery/report.json\n",
