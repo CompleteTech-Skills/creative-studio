@@ -11,6 +11,13 @@ from world_spline_carve import carve
 
 
 class SplineCarveTests(unittest.TestCase):
+    def test_reject_unrepresentable_sampling_steps(self):
+        for depth in (1e-308, 5e-324):
+            source = Heightfield(width=20, depth=depth, resolution=2,
+                                 heights=[[0, 0], [1, 1]])
+            with self.subTest(depth=depth), self.assertRaisesRegex(RigError, 'sampling budget'):
+                carve(source, [[0, 0], [1, 0]], width=1e-309, falloff=1)
+
     def test_reject_unrepresentable_elevations(self):
         source = Heightfield()
         for elevation in (10**400, -(10**400)):

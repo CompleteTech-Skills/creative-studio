@@ -35,12 +35,14 @@ def carve(terrain, points, *, width, falloff, elevation=0):
             and (np.abs(p[:, 1]) <= terrain.depth/2).all(), 'Path exceeds terrain bounds.')
     require((np.linalg.norm(np.diff(p, axis=0), axis=1) > 1e-9).all(), 'Path has empty spans.')
     step = min(terrain.width, terrain.depth) / (terrain.resolution - 1) / 2
+    require(step > 0, 'Path sampling budget exceeded.')
     samples = []
     for i in range(len(p)-1):
         a, b = p[i], p[i+1]
         prev, nxt = p[max(0, i-1)], p[min(len(p)-1, i+2)]
         # Adjacent control spans also bound the endpoint tangents.
         length_bound = np.linalg.norm(b-a) + (np.linalg.norm(b-prev) + np.linalg.norm(nxt-a))/2
+        require(length_bound <= step * (10000 - len(samples)), 'Path sampling budget exceeded.')
         subdivisions = max(1, math.ceil(length_bound / step))
         require(len(samples) + subdivisions <= 10000, 'Path sampling budget exceeded.')
         for j in range(subdivisions):
