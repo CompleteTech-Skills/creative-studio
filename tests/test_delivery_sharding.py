@@ -6,6 +6,7 @@ import re
 import sys
 import tempfile
 import threading
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -85,6 +86,26 @@ class ShardedRegressionTests(unittest.TestCase):
             report, _ = self.run_gate({'test_shard_z.py': body.format(cases['skip'])}, workers=2)
             self.assertTrue(report['ok'], report)
             self.assertEqual(len(report['skipped']), 1)
+
+    def test_only_windows_allows_the_two_posix_particle_skips(self):
+        cases = list(gate._cases(gate.load_module('test_vfx2d_particles.py')))
+        names = {'test_a_missing_parent_that_becomes_a_symlink_is_refused',
+                 'test_missing_parents_are_created_inside_the_pinned_ancestor'}
+        skips = [{'test': case.id(), 'reason': 'requires POSIX'} for case in cases
+                 if case.id().split('.')[-1] in names]
+        self.assertEqual(len(skips), 2)
+        other = {'test': 'test_vfx2d_particles.HostileInputTests.test_existing_output_is_never_replaced',
+                 'reason': 'unexpected'}
+        for system, skipped, unexpected in (('nt', skips, []), ('nt', skips + [other], [other]),
+                                            ('posix', skips, skips)):
+            summary = gate._merge_results([], {}, {}, {})
+            summary['skipped'] = skipped
+            with self.subTest(system=system, skipped=skipped), \
+                    patch.object(gate, 'os', SimpleNamespace(name=system, environ={})), \
+                    patch.object(gate, '_merge_results', return_value=summary):
+                report, _ = self.run_gate({}, workers=1)
+                self.assertEqual(report['unexpected_skips'], unexpected)
+                self.assertEqual(report['ok'], not unexpected)
 
     def test_module_that_cannot_be_imported_fails_the_gate(self):
         report, log = self.run_gate({**self.passing('a'), 'test_shard_z.py': 'import no_such_module_here\n'}, workers=2)
