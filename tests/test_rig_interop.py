@@ -454,7 +454,7 @@ class BrowserBoneSelectionTests(unittest.TestCase):
         self._viewer_count = 0
 
     def verify_with_scripted_page(self, rig, *, viewer_options=None, apply_reduced=True,
-                                  reduced_reply=_TRUTHFUL):
+                                  reduced_reply=_TRUTHFUL, rest_reply=_TRUTHFUL):
         from rig_animation import evaluate_animation
         from rig_browser import verify_browser
         from rig_viewer import create_review_ui
@@ -463,11 +463,13 @@ class BrowserBoneSelectionTests(unittest.TestCase):
         create_review_ui(rig, viewer, **(viewer_options or {}))
         review = json.loads((viewer/'review.json').read_text(encoding='utf-8'))
         reduced_target = review.get('reduced_motion_clip')
-        initial_clip = reduced_target or next(iter(rig.clips))
-        state = {'time': 0., 'clip': initial_clip, 'displayed_clip': initial_clip, 'displayed_time': 0.}
+        initial_clip = reduced_target or next(iter(rig.clips), '')
+        state = {'time': 0., 'clip': initial_clip, 'displayed_clip': initial_clip, 'displayed_time': 0., 'reduced': False, 'expression': ''}
         page = MagicMock()
 
         def select_option(selector, value):
+            if selector == '#expression':
+                state['expression'] = value
             if selector == '#clip':
                 state['clip'] = value
                 state['displayed_clip'] = value
@@ -481,6 +483,7 @@ class BrowserBoneSelectionTests(unittest.TestCase):
 
         def check(selector):
             if selector == '#reduced':
+                state['reduced'] = True
                 state['clip'] = reduced_target or ''
                 if apply_reduced:
                     state['displayed_clip'] = state['clip']
@@ -488,6 +491,12 @@ class BrowserBoneSelectionTests(unittest.TestCase):
                     state['displayed_time'] = 0.
 
         def evaluate(script, argument=None):
+            if 'morphTargetInfluences' in script:
+                return [1. if state['expression'] else 0.]
+            if 'hatchReview.ikTarget' in script:
+                return [0., 0., 0.]
+            if 'hatchReview.solveIK' in script:
+                return {'residual_m': 0.}
             if 'hatchReview.sample' in script:
                 name, seconds, indices = argument
                 pose = evaluate_animation(rig, rig.clips[name], seconds)['pose']
@@ -500,8 +509,9 @@ class BrowserBoneSelectionTests(unittest.TestCase):
                     state['displayed_time'] = float(argument)
                 return None
             if 'hatchReview.scene.traverse' in script and 'getVertexPosition' in script:
-                if reduced_reply is not self._TRUTHFUL:
-                    return reduced_reply
+                reply = reduced_reply if state['reduced'] else rest_reply
+                if reply is not self._TRUTHFUL:
+                    return reply
                 displayed = state['displayed_clip']
                 pose = (evaluate_animation(rig, rig.clips[displayed], state['displayed_time'])['pose']
                         if displayed in rig.clips else neutral_pose(rig.skeleton))
@@ -522,8 +532,62 @@ class BrowserBoneSelectionTests(unittest.TestCase):
         browser.version = 'scripted'
         with patch.dict(sys.modules, {'playwright': ModuleType('playwright'), 'playwright.sync_api': api}):
             report = verify_browser(rig, viewer)
+        if not rig.clips:
+            self.assertFalse(any(call.args[0] == '#clip' for call in page.select_option.call_args_list))
+            self.assertFalse(any(call.args[0] in ('#play', '#step') for call in page.click.call_args_list))
         selected = [call.args[1] for call in page.select_option.call_args_list if call.args[0] == '#bone']
         return report, selected
+
+    def test_clipless_rest_samples_are_compared_and_controls_are_unexercised(self):
+        rig = fixture(self.root, animated=False)
+        report, _ = self.verify_with_scripted_page(rig)
+        self.assertTrue(report['ok'])
+        self.assertGreater(report['compared_vertices'], 0)
+        self.assertEqual(report['clips'], [])
+        self.assertFalse(report['ui_playback'])
+        self.assertFalse(report['ui_frame_step'])
+        self.assertTrue(report['ui_reduced_motion'])
+        native = evaluate_deformation(rig, neutral_pose(rig.skeleton))
+        displaced = {mesh.id: (native[mesh.id]['positions'] + [0.02, 0, 0]).tolist()
+                     for mesh in rig.geometry.meshes}
+        report, _ = self.verify_with_scripted_page(rig, rest_reply=displaced)
+        self.assertFalse(report['ok'])
+        self.assertGreater(report['max_vertex_error_m'], .01)
+
+    def test_clipless_persistent_displacement_reports_both_errors(self):
+        rig = fixture(self.root, animated=False)
+        native = evaluate_deformation(rig, neutral_pose(rig.skeleton))
+        displaced = {mesh.id: (native[mesh.id]['positions'] + [0.02, 0, 0]).tolist()
+                     for mesh in rig.geometry.meshes}
+        report, _ = self.verify_with_scripted_page(
+            rig, rest_reply=displaced, reduced_reply=displaced)
+        self.assertFalse(report['ok'])
+        self.assertFalse(report['ui_reduced_motion'])
+        self.assertAlmostEqual(report['max_vertex_error_m'], .02)
+        self.assertAlmostEqual(report['reduced_motion_max_vertex_error_m'], .02)
+
+    def test_clipless_reduced_displacement_fails_report(self):
+        rig = fixture(self.root, animated=False)
+        native = evaluate_deformation(rig, neutral_pose(rig.skeleton))
+        displaced = {mesh.id: (native[mesh.id]['positions'] + [0.02, 0, 0]).tolist()
+                     for mesh in rig.geometry.meshes}
+        report, _ = self.verify_with_scripted_page(rig, reduced_reply=displaced)
+        self.assertFalse(report['ok'])
+        self.assertFalse(report['ui_reduced_motion'])
+        self.assertEqual(report['max_vertex_error_m'], 0.)
+        self.assertAlmostEqual(report['reduced_motion_max_vertex_error_m'], .02)
+
+    def test_clipless_missing_or_invalid_rest_samples_fail_closed(self):
+        rig = fixture(self.root, animated=False)
+        mesh = rig.geometry.meshes[0]
+        count = min(16, len(mesh.positions))
+        for reply in (None, {}, {mesh.id: []}, {mesh.id: [[0, 0]] * count},
+                      {mesh.id: [[float('nan'), 0, 0]] * count},
+                      {mesh.id: [[True, 0, 0]] * count}):
+            with self.subTest(reply=reply):
+                with self.assertRaises(RigError) as caught:
+                    self.verify_with_scripted_page(rig, rest_reply=reply)
+                self.assertEqual(caught.exception.report['code'], 'RIG_BROWSER_REST')
 
     def test_single_bone_morph_rig_completes_with_its_only_bone_selected(self):
         rig = single_bone_fixture(self.root)
@@ -647,6 +711,22 @@ assert report["samples"][0]["meshes"] == {"stable": [[3., 3., -2.]], "fallback":
         from rig_browser import verify_browser
         path=Path(self.temp.name)/'viewer';create_review_ui(self.rig,path);report=verify_browser(self.rig,path)
         self.assertTrue(report['ok']);self.assertTrue(report['ui_playback']);self.assertTrue(report['ui_weights'])
+
+    @unittest.skipUnless(os.environ.get('HATCH_RIG_BROWSER_TEST')=='1','Enable HATCH_RIG_BROWSER_TEST=1 for independent Three.js browser integration.')
+    def test_browser_clipless_rest_geometry_and_controls(self):
+        from rig_viewer import create_review_ui
+        from rig_browser import verify_browser
+        rig = fixture(self.temp.name, name='clipless', animated=False)
+        path = Path(self.temp.name)/'clipless-viewer'
+        create_review_ui(rig, path)
+        report = verify_browser(rig, path)
+        self.assertTrue(report['ok'])
+        self.assertGreater(report['compared_vertices'], 0)
+        self.assertLessEqual(report['max_vertex_error_m'], .01)
+        self.assertEqual(report['clips'], [])
+        self.assertFalse(report['ui_playback'])
+        self.assertFalse(report['ui_frame_step'])
+        self.assertTrue(report['ui_reduced_motion'])
 
     @unittest.skipUnless(os.environ.get('HATCH_RIG_BROWSER_TEST')=='1','Enable HATCH_RIG_BROWSER_TEST=1 for independent Three.js browser integration.')
     def test_browser_retarget_without_neutral_uses_evaluated_rest_pose(self):
