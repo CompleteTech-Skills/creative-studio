@@ -120,10 +120,24 @@ def _vertex_error(vertices,evaluated,translation):
     return maximum
 
 
+def _surface_digest(vertices,triangles):
+    """Ignore storage order while retaining face multiplicity and winding."""
+    points=[tuple(float(x) or 0. for x in vertex) for vertex in vertices]
+    ordered=sorted(points)
+    # Give coincident points the same label regardless of their original indices.
+    labels={point:i for i,point in enumerate(ordered)}
+    indices=[labels[point] for point in points]
+    faces=[]
+    for i,j,k in triangles:
+        a,b,c=indices[i],indices[j],indices[k]
+        faces.append(min((a,b,c),(b,c,a),(c,a,b)))
+    return core.digest(core.canonical(dict(vertices=ordered,triangles=sorted(faces))))
+
+
 def verify_geometry(reader,world,*,require_replay=True):
     native=validate_samples(core.parse(reader.read('mesh-samples.json',64*1024**2)),world)
     replay=validate_samples(core.parse(reader.read('replay-mesh-samples.json',64*1024**2)),world,reverse=True) if require_replay else None
-    d=world['components'][0];reports=[]
+    d=world['components'][0];reports=[];evaluated_digests=set()
     for frame,sample in native.items():
         path=f'cache/mesh/fluid_mesh_{frame+1:04d}.bobj.gz'
         payload=reader.read(path,16*1024**2)
@@ -140,13 +154,13 @@ def verify_geometry(reader,world,*,require_replay=True):
         data=reader.read(f'cache/data/fluid_data_{frame+1:04d}.vdb',core.MAX_CACHE_BYTES)
         validate_vdb(data)
         # Gzip headers and compression can vary for identical surfaces.
-        geometry_sha256=core.digest(core.canonical(dict(vertices=vertices,triangles=mesh['triangles'])))
+        geometry_sha256=_surface_digest(vertices,mesh['triangles'])
+        evaluated_digests.add(_surface_digest(sample['vertices'],sample['triangles']))
         reports.append(dict(frame=frame,mesh_sha256=core.digest(payload),geometry_sha256=geometry_sha256,
             native_vertex_error=error,**measurements(vertices,mesh['triangles'])))
     core.require(any(r['vertex_count']>8 for r in reports),'PHYSICS_OUTPUT_MISSING','Native liquid never produced a nontrivial surface.')
     core.require(len({r['geometry_sha256'] for r in reports})>1,'PHYSICS_OUTPUT_MISSING','Native liquid mesh did not evolve.')
-    first=native[0]
-    core.require(any(s['vertices']!=first['vertices'] or s['triangles']!=first['triangles'] for s in native.values()),
+    core.require(len(evaluated_digests)>1,
         'PHYSICS_OUTPUT_MISSING','Evaluated liquid mesh did not evolve.')
     return dict(protocol=1,independent_decoder='gzip-BOBJECT',reopened_geometry_verified=bool(require_replay),samples=reports,
         maximum_native_vertex_error=max(r['native_vertex_error'] for r in reports),mass_conservation='not established')

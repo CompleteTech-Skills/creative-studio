@@ -9,6 +9,7 @@ import io
 import os
 import re
 import shutil
+import struct
 import tempfile
 import time
 
@@ -19,6 +20,21 @@ from physics_liquid_validation import verify_geometry
 
 SOLVER_NAME='Blender Mantaflow liquid'
 SOLVER_VERSION='bundled with Blender'
+
+
+def _native_float(value):
+    return struct.unpack('<f',struct.pack('<f',value))[0] or 0.
+
+
+def _expected_inlet(settings):
+    x,y,z=settings['initial_velocity']
+    keys=[]
+    if settings['flow_behavior']=='INFLOW':
+        # Canonical [0, end) maps to enabled Blender frames 1 through end.
+        end=settings['emission_end_frame']
+        keys=[[float(frame),1.] for frame in sorted({1,end})]+[[float(end+1),0.]]
+    return dict(flow_type='LIQUID',flow_behavior=settings['flow_behavior'],use_initial_velocity=True,
+        velocity_coord=[_native_float(v) for v in (x,-z,y)],inflow_keys=keys)
 
 
 def _storage_limit(budgets):
@@ -121,7 +137,9 @@ def verify_cache(root, *, expected_world_sha256=None):
             type(report.get('version')) is str and 'Blender '+report['version']==backend_info['application_version'],
             'PHYSICS_CACHE_CORRUPT','Liquid worker report identity differs.')
         d=world['components'][0]
-        observed=dict(resolution=d['resolution'][0],mesh_scale=settings['mesh_scale'],particle_radius=settings['particle_radius'],
+        observed=dict(inlets={name:_expected_inlet(settings) for name in d['emitters']},
+            surface_distances={name:_native_float(settings['collision_distance']) for name in d['colliders']},
+            resolution=d['resolution'][0],mesh_scale=settings['mesh_scale'],particle_radius=settings['particle_radius'],
             viscosity_enabled=d['viscosity']>0,viscosity=d['viscosity'],cfl=settings['cfl'],
             minimum_substeps=settings['minimum_substeps'],maximum_substeps=settings['maximum_substeps'],boundaries=settings['boundaries'])
         actual=report.get('observed')

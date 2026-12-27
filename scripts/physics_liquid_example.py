@@ -69,5 +69,5 @@ def build_liquid_inputs(*,frames=48,resolution=24,viscosity=0.,moving=False,stat
         size=[3.,3.,3.],resolution=[resolution]*3,density=1000,viscosity=viscosity,temperature=293.15,combustion=False,
         emitters=['inlet'],colliders=[b['id'] for b in world['bodies'] if b['id']!='inlet'],max_secondary_particles=0)]
     validate_contract(world)
-    settings=deepcopy(DEFAULT_SETTINGS);settings.update(emission_end_frame=min(12,frames-1),render_frames=[0,frames//2,frames-1])
+    settings=deepcopy(DEFAULT_SETTINGS);settings.update(emission_end_frame=min(12,frames-1),render_frames=list(dict.fromkeys([0,frames//2,frames-1])))
     return world,payloads,settings

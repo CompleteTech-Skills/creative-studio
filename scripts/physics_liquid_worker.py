@@ -55,6 +55,19 @@ def render(scene,root,settings,prefix):
         bpy.ops.render.render(write_still=True)
 
 
+def observe_inlet(obj):
+    flow=obj.modifiers['Native liquid inlet'].flow_settings
+    keys=[]
+    if obj.animation_data and obj.animation_data.action:
+        path=flow.path_from_id('use_inflow')
+        for curve in obj.animation_data.action.fcurves:
+            if curve.data_path==path:
+                keys.extend(list(point.co) for point in curve.keyframe_points)
+    return dict(flow_type=flow.flow_type,flow_behavior=flow.flow_behavior,
+        use_initial_velocity=flow.use_initial_velocity,velocity_coord=[x or 0. for x in flow.velocity_coord],
+        inflow_keys=keys)
+
+
 def main():
     root=Path(__file__).resolve().parent
     arg=Path(sys.argv[sys.argv.index('--')+1]).resolve()
@@ -110,7 +123,9 @@ def main():
         flow=mod.flow_settings;flow.flow_type='LIQUID';flow.flow_behavior=settings['flow_behavior']
         flow.use_initial_velocity=True;flow.velocity_coord=BASIS.to_3x3()@Vector(settings['initial_velocity'])
         if settings['flow_behavior']=='INFLOW':
-            flow.use_inflow=True;flow.keyframe_insert(data_path='use_inflow',frame=1);flow.keyframe_insert(data_path='use_inflow',frame=settings['emission_end_frame'])
+            flow.use_inflow=True;flow.keyframe_insert(data_path='use_inflow',frame=1)
+            if settings['emission_end_frame']>1:
+                flow.keyframe_insert(data_path='use_inflow',frame=settings['emission_end_frame'])
             flow.use_inflow=False;flow.keyframe_insert(data_path='use_inflow',frame=settings['emission_end_frame']+1)
         obj.hide_render=True
     for identifier in d['colliders']:
@@ -126,7 +141,10 @@ def main():
     ds.use_viscosity=d['viscosity']>0;ds.viscosity_value=d['viscosity']
     ds.cfl_condition=settings['cfl'];ds.timesteps_min=settings['minimum_substeps'];ds.timesteps_max=settings['maximum_substeps']
     for name,value in settings['boundaries'].items():setattr(ds,'use_collision_border_'+name,value)
-    observed=dict(resolution=ds.resolution_max,mesh_scale=ds.mesh_scale,particle_radius=ds.particle_radius,
+    observed=dict(inlets={name:observe_inlet(objects[name]) for name in d['emitters']},
+        surface_distances={name:objects[name].modifiers['Native liquid obstacle'].effector_settings.surface_distance
+                           for name in d['colliders']},
+        resolution=ds.resolution_max,mesh_scale=ds.mesh_scale,particle_radius=ds.particle_radius,
         viscosity_enabled=ds.use_viscosity,viscosity=ds.viscosity_value,cfl=ds.cfl_condition,
         minimum_substeps=ds.timesteps_min,maximum_substeps=ds.timesteps_max,
         boundaries={name:getattr(ds,'use_collision_border_'+name) for name in settings['boundaries']})

@@ -15,7 +15,7 @@ import unittest
 from contextlib import contextmanager
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]/'scripts'))
 import physics_backends as core
-from physics_liquid import simulate,verify_cache
+from physics_liquid import _expected_inlet,simulate,verify_cache
 from physics_liquid_example import build_liquid_inputs
 
 
@@ -95,6 +95,27 @@ class NativeLiquidTests(unittest.TestCase):
 
 
 class LiquidWorkerSampleTests(unittest.TestCase):
+    def test_inlet_observation_uses_native_coordinates_and_keys(self):
+        with patch.dict(sys.modules,bpy=Mock(),mathutils=Mock()):
+            observe=runpy.run_path(str(Path(core.__file__).with_name('physics_liquid_worker.py')))['observe_inlet']
+        flow=Mock(flow_type='LIQUID',flow_behavior='INFLOW',use_initial_velocity=True,
+                  velocity_coord=[.10000000149011612,-3.,2.])
+        flow.path_from_id.return_value='inlet.use_inflow'
+        obj=Mock(modifiers={'Native liquid inlet':SimpleNamespace(flow_settings=flow)})
+        points=[SimpleNamespace(co=(1.,1.)),SimpleNamespace(co=(2.,0.))]
+        obj.animation_data.action.fcurves=[Mock(data_path='location',keyframe_points=points),
+            Mock(data_path='inlet.use_inflow',keyframe_points=points)]
+        settings=dict(flow_behavior='INFLOW',initial_velocity=[.1,2,3],emission_end_frame=1)
+        self.assertEqual(observe(obj),_expected_inlet(settings))
+        flow.path_from_id.assert_called_with('use_inflow')
+        points[-1].co=(3.,0.)
+        self.assertNotEqual(observe(obj),_expected_inlet(settings))
+        obj.animation_data=None
+        settings['flow_behavior']=flow.flow_behavior='GEOMETRY'
+        self.assertEqual(observe(obj),_expected_inlet(settings))
+        flow.use_initial_velocity=False
+        self.assertNotEqual(observe(obj),_expected_inlet(settings))
+
     def test_empty_bobj_rejects_stale_replay(self):
         class Identity:
             def __init__(self,*args):pass
@@ -158,6 +179,9 @@ class LiquidAdmissionAndCacheTests(unittest.TestCase):
             protocol=1,backend='Blender Mantaflow',native_bake=True,version='4.5.3 LTS',build=core.SUPPORTED_BLENDER_BUILD,
             frame_count=3,render_frames=settings['render_frames'],cache_format='OPENVDB+BOBJECT',
             observed=dict(resolution=8,viscosity=0.,viscosity_enabled=False,
+                inlets={'inlet':dict(flow_type='LIQUID',flow_behavior='INFLOW',use_initial_velocity=True,
+                    velocity_coord=[0.,0.,0.],inflow_keys=[[1.,1.],[2.,1.],[3.,0.]])},
+                surface_distances={name:1.5 for name in world['components'][0]['colliders']},
                 **{k:settings[k] for k in ('mesh_scale','particle_radius','cfl','minimum_substeps','maximum_substeps','boundaries')}))
         if report_override is not None:report=report_override
         from PIL import Image
@@ -190,6 +214,23 @@ class LiquidAdmissionAndCacheTests(unittest.TestCase):
         core._write(root/'liquid-cache.json',core.canonical(manifest))
         with self.assertRaisesRegex(core.BackendError,pattern):
             verify_cache(root)
+
+    def test_rehashed_source_settings_must_match_native_observations(self):
+        for field,value in [('collision_distance',.5),('initial_velocity',[1,2,3]),
+                            ('flow_behavior','GEOMETRY'),('emission_end_frame',1)]:
+            with self.subTest(field=field),self._cache() as (root,manifest):
+                path=root/'liquid-settings.json'
+                settings=core.parse(path.read_bytes())
+                settings[field]=value
+                path.write_bytes(core.canonical(settings))
+                manifest['settings_sha256']=core.digest(path.read_bytes())
+                for name in ('liquid-job.json','liquid-report.json'):
+                    path=root/name
+                    record=core.parse(path.read_bytes())
+                    if name=='liquid-job.json':record['settings']=settings
+                    record['settings_sha256']=manifest['settings_sha256']
+                    path.write_bytes(core.canonical(record))
+                self._reject(root,manifest,'native setting')
 
     def test_rehashed_truncated_project(self):
         with self._cache() as (root,manifest):

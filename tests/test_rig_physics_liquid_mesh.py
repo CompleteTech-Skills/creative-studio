@@ -73,6 +73,28 @@ class NativeLiquidMeshTests(unittest.TestCase):
             self.assertEqual(start['mesh_sha256'],core.digest(first))
             self.assertNotEqual(start['geometry_sha256'],end['geometry_sha256'])
 
+    def test_frozen_surface_reordering_is_not_motion(self):
+        vertices=[[x,y,0] for x in range(3) for y in range(3)]
+        triangles=[[0,1,3],[2,4,8],[5,6,7]]
+        first=encoded(vertices,triangles)
+        moved=encoded([[0,0,1]]+vertices[1:],triangles)
+        reference=verify_pair(moved,first)[1]['geometry_sha256']
+        for points,faces in [(vertices,triangles[::-1]),
+                             (vertices,[[b,c,a] for a,b,c in triangles]),
+                             (vertices[::-1],[[8-i for i in face] for face in triangles])]:
+            with self.subTest(faces=faces):
+                reordered=encoded(points,faces)
+                self.assertEqual(verify_pair(moved,reordered)[1]['geometry_sha256'],reference)
+                with self.assertRaisesRegex(core.BackendError,'Native liquid mesh did not evolve'):
+                    verify_pair(first,reordered)
+        # A small decoded displacement still leaves the evaluated surface frozen.
+        fixed=[[x,z,-y] for x,y,z in vertices]
+        with self.assertRaisesRegex(core.BackendError,'Evaluated liquid mesh did not evolve'):
+            verify_pair(first,encoded([[1e-6,0,0]]+vertices[1:],triangles[::-1]),evaluated=[fixed,fixed])
+        flipped=encoded(vertices,[triangles[0][::-1]]+triangles[1:])
+        start,end=verify_pair(first,flipped)
+        self.assertNotEqual(start['geometry_sha256'],end['geometry_sha256'])
+
     def test_frozen_evaluated_surface_rejects_tiny_decoded_motion(self):
         vertices=[[x/8,y/8,0] for x in range(3) for y in range(3)]
         triangles=[[0,1,3],[2,4,8],[5,6,7]]

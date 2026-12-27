@@ -10,6 +10,11 @@ from physics_liquid_settings import admit,validate_settings,schemas
 
 
 class LiquidSettingsTests(unittest.TestCase):
+    def test_two_frame_example_is_admitted(self):
+        world,_,settings=build_liquid_inputs(frames=2)
+        _,checked=admit(world,settings)
+        self.assertEqual(checked['render_frames'],[0,1])
+
     def test_static_and_authored_obstacle_reuse_real_native_source_owner(self):
         for moving in [False,True]:
             world,payloads,settings=build_liquid_inputs(moving=moving)
