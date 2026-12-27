@@ -307,23 +307,25 @@ def trajectory_motion(world, tracks, half_extents, overlapping):
     for root in sorted(set(group.values())):
         close_group(root, intervals)
 
-    # A fast departure can still suggest a detour around a slab. Use that
-    # evidence only for crossings, after fixing the energy groups.
+    # Match Blender's substeps_per_frame. With one step the observed
+    # segment is the entire path, so no detour estimate applies.
+    solver = world['solver']
+    step = solver['fixed_step']['numerator']/solver['fixed_step']['denominator']
+    if round(solver['substeps']*dt/step) == 1:
+        return dt, dict.fromkeys(mass), periods
+
+    # A fast departure can suggest a detour, unless the next interval
+    # itself supplies the push. Establish kinematic reach before looking
+    # ahead so later displacement cannot move the first push earlier.
+    uncertain = 0 if overlapping else first_possible_push(world, tracks, radius, travel)
     for name, distances in chords.items():
         for k, following in enumerate(distances[1:]):
-            travel[name][k] = max(travel[name][k], following + acceleration[name][k]*dt*dt)
-
-    # With a single Bullet step the center travels along the observed
-    # segment. Otherwise an impulse can hide a detour and be relayed to
-    # other bodies before the next output. Keep the overlap exemption for
-    # energy local to the groups above.
-    solver = world['solver']
-    step = solver['fixed_step']['numerator']/solver['fixed_step']['denominator']/solver['substeps']
-    if step < dt:
-        uncertain = 0 if overlapping else first_possible_push(world, tracks, radius, travel)
+            if uncertain is not None and k+1 >= uncertain:
+                break
+            if not force[k+1]:
+                travel[name][k] = max(travel[name][k], following + acceleration[name][k]*dt*dt)
         if uncertain is not None:
-            for name in mass:
-                travel[name][uncertain:] = [math.inf]*(intervals-uncertain)
+            travel[name][uncertain:] = [math.inf]*(intervals-uncertain)
     return dt, travel, periods
 
 
@@ -357,8 +359,15 @@ def box_crossing_frame(track, half, inner, travel):
     from_inside = False
     for k, (start, end) in enumerate(zip(track, track[1:])):
         if pending:
-            pending = [(axis, side) for axis, side in pending
-                       if not can_reach_slab_side(start, end, half, axis, travel[k])]
+            if travel is None:
+                # A straight departure beyond the face exits immediately.
+                # Sliding along it to an edge instead ends the crossing.
+                pending = [(axis, side) for axis, side in pending
+                           if side*end[axis] != half[axis] or
+                           all(abs(end[i]) < half[i] for i in range(3) if i != axis)]
+            else:
+                pending = [(axis, side) for axis, side in pending
+                           if not can_reach_slab_side(start, end, half, axis, travel[k])]
             if not pending:
                 entered = []
             elif any(side*end[axis] > half[axis] for axis, side in pending):
@@ -386,7 +395,7 @@ def box_crossing_frame(track, half, inner, travel):
         # but the original entry still applies if the center only turned back.
         pending = []
         opposite = [(axis, side) for axis, side in leave if (axis, -side) in (entered or entry)]
-        if opposite:
+        if opposite and travel is not None:
             if entered:
                 opposite = [(axis, side) for axis, side in opposite
                             if not can_reach_slab_side(start, end, half, axis, travel[k])]

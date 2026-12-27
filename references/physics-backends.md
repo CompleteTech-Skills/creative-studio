@@ -259,6 +259,11 @@ error of the positions and half extents as contact.
   sample exactly on the opposite face needs a later sample beyond that face
   with too little travel to have reached a side in the meantime.
 
+  With one solver step per frame, the center follows the segment between
+  samples. With multiple steps, the worker estimates whether a detour was
+  possible. A force or kinematic push in the following interval cannot
+  increase the travel allowed for an earlier crossing.
+
   The travel estimate allows for acceleration from rest and for passive impacts
   to transfer a whole contact group's kinetic energy to one body. A moving
   kinematic body can add energy, as can the solver when separating an initial

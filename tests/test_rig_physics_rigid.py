@@ -225,10 +225,43 @@ class TrajectoryCheckTests(unittest.TestCase):
         return path
 
     def test_recorded_tunneling_through_a_thin_slab_is_refused(self):
-        for heights,last in [(self.TUNNEL_24,14),(self.TUNNEL_240,15)]:
-            message,frame=self.drop(heights,shape=.001,slab=(4,.002,4))
+        for heights,step,last in [(self.TUNNEL_24,24,14),(self.TUNNEL_240,240,15)]:
+            message,frame=self.drop(heights,shape=.001,slab=(4,.002,4),step=step)
             self.assertIn('ball passed through static box floor',message)
             self.assertEqual(frame,last)
+
+    def test_next_interval_push_cannot_hide_a_crossing(self):
+        ball=self.body('ball','dynamic',.001,(0,2,0),mass=.001)
+        slab=self.body('slab','static',(4,.002,4),(0,-.001,0))
+        path=[(0,y,0) for y in self.TUNNEL_240[:-1]]+[(4.77,-.47549,0)]
+        push=force(vector=[5,0,0],start=16,end=17)
+        result=self.check([ball,slab],dict(ball=path),forces=[push])
+        self.assertIsNotNone(result)
+        self.assertIn('passed through',result[0])
+        self.assertEqual(result[1],15)
+
+    def test_single_step_cannot_detour_around_a_narrow_slab(self):
+        options=dict(shape=.001,slab=(.05,.002,4),fps=24,step=24)
+        result=self.drop(self.TUNNEL_24,**options)
+        self.assertIsNotNone(result)
+        self.assertIn('passed through',result[0])
+        self.assertEqual(result[1],14)
+        self.assertIsNone(self.drop(self.TUNNEL_24,substeps=10,**options))
+
+    def test_single_step_uses_the_actual_exit_face(self):
+        slab=self.body('slab','static',(4,.25,4),(0,-.125,0))
+        prefix=[(1.875,.5,0),(1.875,-.125,0)]
+        ball=self.body('ball','dynamic',.001,prefix[0])
+        def check(*suffix):
+            return self.check([ball,slab],dict(ball=prefix+list(suffix)),step=24,gravity=(0,0,0))
+        for suffix in [[(1.875,-.375,0)],[(1.875,-.25,0),(2.25,-.375,0)]]:
+            with self.subTest(suffix=suffix):
+                result=check(*suffix)
+                self.assertIsNotNone(result)
+                self.assertIn('passed through',result[0])
+                self.assertEqual(result[1],1)
+        self.assertIsNone(check((2.25,-.375,0)))
+        self.assertIsNone(check((1.875,-.25,0),(2,-.25,0),(2.25,-.375,0)))
 
     def test_touching_float32_stack_does_not_hide_slab_crossing(self):
         bodies=[self.body('floor','static',(4,.002,4),(0,f32(-.001),0)),
@@ -336,8 +369,10 @@ class TrajectoryCheckTests(unittest.TestCase):
                 paths=dict(ball=[(0,y,0) for y in (.2,.2,-.2)],paddle=[(x,.2,0) for x in (-3,0,0)])
                 result=self.check(bodies,paths,fps=1,step=step,gravity=(0,0,0))
                 self.assertEqual(result is None,accepted)
-        paths=dict(ball=[(0,y,0) for y in (.2,-.2,-.2)],paddle=[(x,.2,0) for x in (-3,-3,0)])
-        self.assertIn('passed through',self.check(bodies,paths,fps=1,gravity=(0,0,0))[0])
+        for departure in (0,5):
+            paths=dict(ball=[(0,.2,0),(0,-.2,0),(departure,-.2,0)],
+                       paddle=[(-3,-.2,0),(-3,-.2,0),(0,-.2,0)])
+            self.assertIn('passed through',self.check(bodies,paths,fps=1,gravity=(0,0,0))[0])
 
     def test_separation_impulse_can_hide_a_detour_but_does_not_exempt_distant_bounces(self):
         ball=self.body('ball','dynamic',.01,(0,.2,0))
@@ -937,12 +972,14 @@ class NativeRigidTests(unittest.TestCase):
             return [self.pose(physics.parse((root/'states.json').read_bytes()),k)['translation'][1] for k in range(49)]
 
     def test_real_delayed_force_cannot_hide_earlier_tunneling(self):
-        delayed=force(vector=[.2,0,0],start=30,end=31)
-        with self.assertRaises(physics.BackendError) as raised:
-            self.run_worker(.001,2,[4,.002,4],forces=[delayed])
-        self.assertEqual(raised.exception.report['code'],'PHYSICS_NUMERICAL_INSTABILITY')
-        self.assertEqual(raised.exception.report['last_valid_frame'],15)
-        self.assertEqual(raised.exception.report['body_ids'],['ball','floor'])
+        for start,strength in [(16,5),(30,.2)]:
+            with self.subTest(start=start):
+                delayed=force(vector=[strength,0,0],start=start,end=start+1)
+                with self.assertRaises(physics.BackendError) as raised:
+                    self.run_worker(.001,2,[4,.002,4],forces=[delayed])
+                self.assertEqual(raised.exception.report['code'],'PHYSICS_NUMERICAL_INSTABILITY')
+                self.assertEqual(raised.exception.report['last_valid_frame'],15)
+                self.assertEqual(raised.exception.report['body_ids'],['ball','floor'])
 
     def test_real_tunneling_and_bounce_gain_are_refused(self):
         for options,text,last,ids in [(dict(shape=.001,height=2,slab=[4,.002,4]),'passed through static box floor',15,['ball','floor']),
