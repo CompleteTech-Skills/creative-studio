@@ -112,8 +112,7 @@ def _check_references(paths, entries):
 
 
 def _manifest_references(manifest):
-    # Do not rely only on Path-keyed load accounting: on Windows Path equality
-    # folds case, so two differently spelled references can collapse there.
+    # Check the literal manifest references alongside the paths opened by the loader.
     paths = {'rig.json', 'identity.json', manifest['source']['path'],
              manifest['geometry']['data']['path']}
     paths.update(item['path'] for item in manifest['source']['dependencies'])

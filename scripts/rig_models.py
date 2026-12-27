@@ -597,8 +597,7 @@ def _preflight_load(root, manifest, limits, verify_source, *, max_total_morph_ta
             budget.file(safe_path(root, evidence['path'], exists=True))
     if inspect_admission is not None:
         inventory.update(clip_channels=channels)
-        inspect_admission(frozenset(path.relative_to(root).as_posix() for path in budget.files),
-                          inventory, budget.report(), dict(limits))
+        inspect_admission(budget.relative_paths(root), inventory, budget.report(), dict(limits))
     return budget.report()
 
 
@@ -700,8 +699,5 @@ def load_rig(root: str | Path, verify_source: bool = True, *, limits: dict | Non
                     and set(r.get('dimensions',{}))==set(REVIEW_DIMENSIONS) and all(v['verdict']=='approved' for v in r['dimensions'].values()) for r in receipts),
                 'RIG_REVIEW_MISSING','Approved status requires a matching real visual review receipt.')
     if inspect_paths is not None:
-        paths = {path.relative_to(root).as_posix() for path in budget.files}
-        # Path keys can fold case on Windows. Preserve every receipt spelling.
-        paths.update(item['path'] for receipt in receipts for item in receipt['evidence'])
-        inspect_paths(frozenset(paths))
+        inspect_paths(budget.relative_paths(root))
     return RigAsset(manifest, geometry, weights, clips, root, budget.report())

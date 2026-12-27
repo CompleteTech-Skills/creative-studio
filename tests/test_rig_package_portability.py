@@ -1,7 +1,7 @@
 import hashlib
 from copy import deepcopy
 import json
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 import shutil
 import tempfile
 import unittest
@@ -12,6 +12,7 @@ from rig_test_helpers import fixture
 import rig_package
 import rig_api
 from rig_errors import RigError, atomic_json, sha256, timestamp
+from rig_load_limits import LoadBudget
 from rig_models import rig_signature, save_geometry
 from rig_review import apply_review
 from rig_validation import REVIEW_DIMENSIONS
@@ -30,8 +31,9 @@ class PackagePortabilityTests(unittest.TestCase):
         result = self.root / 'legacy.zip'
         with zipfile.ZipFile(base) as src, zipfile.ZipFile(result, 'w') as dst:
             inventory = json.loads(src.read('inventory.json'))
+            inventory['files'] = [item for item in inventory['files'] if item['path'] not in files]
             for info in src.infolist():
-                if info.filename != 'inventory.json':
+                if info.filename != 'inventory.json' and info.filename not in files:
                     dst.writestr(info, src.read(info))
             for name, data in files.items():
                 dst.writestr(name, data)
@@ -278,6 +280,46 @@ class PackagePortabilityTests(unittest.TestCase):
         self.assertEqual((dest / 'a/b').read_bytes(), b'two')
         self.assertEqual((dest / 'é').read_bytes(), b'x')
         self.assertEqual((dest / 'e\u0301').read_bytes(), b'y')
+
+    def test_restore_counts_referenced_case_variants_with_windows_path_equality(self):
+        (self.root / 'A').write_bytes(b'x')
+        if (self.root / 'a').exists():
+            self.skipTest('Destination cannot hold distinct case names')
+
+        reports = {'reports/A': b'x', 'reports/a': b'yz'}
+        manifest = deepcopy(self.rig.manifest)
+        manifest['validation'].extend(dict(path=name, sha256=hashlib.sha256(data).hexdigest())
+                                      for name, data in reports.items())
+        archive = self.archive_with({**reports, 'rig.json': json.dumps(manifest).encode()})
+        expected_paths = rig_package._manifest_references(manifest)
+        with zipfile.ZipFile(archive) as source:
+            total = sum(source.getinfo(name).file_size for name in expected_paths)
+
+        class WindowsBudget(LoadBudget):
+            # Keep native disk I/O, but use Windows equality for every recorded path.
+            def _record_file_size(self, path, size, **kwargs):
+                return super()._record_file_size(PureWindowsPath(path), size, **kwargs)
+
+        admitted, consumed = [], []
+
+        def inspect_admission(paths, counts, usage, limits):
+            admitted.append((paths, usage['input_bytes']))
+
+        dest = self.root / 'out'
+        with patch('rig_load_limits.LoadBudget', WindowsBudget):
+            rig_package.restore_rig(archive, dest, limits={'dependency_bytes': total})
+            rig = rig_package.load_rig(dest, inspect_paths=consumed.append,
+                                       inspect_admission=inspect_admission)
+            self.assertEqual(admitted, [(expected_paths, total)])
+            self.assertEqual(consumed, [expected_paths])
+            self.assertEqual(rig.resource_usage['input_bytes'], total)
+            with self.assertRaises(RigError) as caught:
+                rig_package.restore_rig(archive, self.root / 'limited',
+                                        limits={'dependency_bytes': total - 1})
+            self.assertEqual(caught.exception.report['code'], 'RIG_LIMIT_BINARY')
+            self.assertEqual(caught.exception.report['observed'], total)
+            self.assertFalse((self.root / 'limited').exists())
+            self.assertFalse(list(self.root.glob('.rig-restore-*')))
 
     def assert_member_conflict(self, first, second):
         archive = self.archive_with({first: b'one', second: b'two'})
