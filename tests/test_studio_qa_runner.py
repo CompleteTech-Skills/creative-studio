@@ -53,6 +53,24 @@ class AtlasMeasurements(unittest.TestCase):
         self.assertEqual(len(end['temporal']['adjacent_delta']), 2)
         self.assertIn('visual', result['evidence_scope'].lower())
 
+    def test_transparent_rgb_counts_as_residue_only(self):
+        p = profile()
+        p['states'][0].update(frames=4, durations=[100] * 4)
+        image = Image.new('RGBA', (48, 24))
+        for column in range(4):
+            image.putpixel((column * 12 + 5, 5), (255, 0, 0, 255))
+        image.putpixel((37, 1), (255, 255, 255, 0))
+
+        loop = measure_atlas(image, p)['states'][0]
+        last = loop['frames'][-1]
+        self.assertEqual(last['transparent_rgb_residue_pixels'], 1)
+        self.assertEqual(last['transparent_rgb_residue_bounds'], [1, 1, 2, 2])
+        temporal = loop['temporal']
+        self.assertEqual(temporal['adjacent_delta'], [0, 0, 0])
+        self.assertEqual(temporal['loop_delta'], 0)
+        self.assertTrue(all(pair['exact'] for pair in temporal['pairwise']))
+        self.assertFalse(any('loop discontinuity' in w for w in loop['temporal_warnings']))
+
     def test_loop_seam_and_single_frame(self):
         p = profile()
         p['states'][1]['frames'] = 1

@@ -64,6 +64,10 @@ def measure_atlas(atlas: Image.Image, profile=None):
             if column < spec['frames']:
                 measurement['frame_index'] = column
                 frames.append(measurement)
+                # The crop is independent of the atlas. Ignore hidden color only for motion.
+                if measurement['transparent_rgb_residue_pixels']:
+                    transparent = cell.getchannel('A').point(lambda alpha: 255 if alpha == 0 else 0)
+                    cell.paste((0, 0, 0, 0), mask=transparent)
                 images.append(cell)
             else:
                 unused.append(measurement)
