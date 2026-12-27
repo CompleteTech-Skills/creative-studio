@@ -108,6 +108,18 @@ class PanoramaTest(unittest.TestCase):
                     pano = cubemap_to_equirectangular(source, 12, 6)
                     np.testing.assert_allclose(pano, value, rtol=1e-14, atol=0)
 
+    def test_float64_constant_extremes(self):
+        limit = np.finfo(np.float64).max
+        pixel = np.array([limit, -limit, np.finfo(np.float64).smallest_subnormal])
+        image = np.broadcast_to(pixel, (6, 12, 3))
+        with np.errstate(over='raise', invalid='raise'):
+            with self.subTest(direction='cube to panorama'):
+                source = {name: pixel.reshape(1, 1, 3) for name in faces(1)}
+                np.testing.assert_array_equal(cubemap_to_equirectangular(source, 12, 6), image)
+            with self.subTest(direction='panorama to cube'):
+                for face in equirectangular_to_cubemap(image, 17).values():
+                    np.testing.assert_array_equal(face, np.broadcast_to(pixel, face.shape))
+
     def test_validation(self):
         source = faces(5)
         for bad in ({k: v for k, v in source.items() if k != '+X'},

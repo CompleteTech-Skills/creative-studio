@@ -57,14 +57,33 @@ def _project(x, y, z):
     return face, u, v
 
 
+def _blend(samples, weights):
+    """Keep each weighted channel within its local range despite rounding."""
+    low = high = samples[0]
+    for sample in samples[1:]:
+        low = np.minimum(low, sample)
+        high = np.maximum(high, sample)
+
+    # Leave headroom for rounded sums at the float64 limit. Scale each
+    # channel independently so a bright channel cannot erase a faint one.
+    magnitude = np.maximum(-low, high)
+    scale = np.where(magnitude > np.finfo(np.float64).max / 4, .25, 1.)
+    result = np.zeros_like(low)
+    for sample, weight in zip(samples, weights):
+        result += (sample * scale) * weight
+    np.clip(result, low * scale, high * scale, out=result)
+    return result / scale
+
+
 def _cube_sample(faces, x, y, z):
     size = faces[0].shape[0]
     face, u, v = _project(x, y, z)
     px, py = (u + 1) * size / 2 - .5, (v + 1) * size / 2 - .5
     ix, iy = np.floor(px).astype(int), np.floor(py).astype(int)
     fx, fy = px - ix, py - iy
-    result = np.zeros((*px.shape, faces[0].shape[2]), dtype=np.float64)
+    samples, weights = [], []
     for dx, dy in ((0, 0), (1, 0), (0, 1), (1, 1)):
+        tap = np.empty((*px.shape, faces[0].shape[2]), dtype=np.float64)
         tx, ty = ix + dx, iy + dy
         weight = (fx if dx else 1-fx) * (fy if dy else 1-fy)
         for f in range(6):
@@ -73,7 +92,7 @@ def _cube_sample(faces, x, y, z):
                 continue
             xx, yy = tx[mask], ty[mask]
             inside = (xx >= 0) & (xx < size) & (yy >= 0) & (yy < size)
-            values = np.empty((len(xx), result.shape[-1]), dtype=np.float64)
+            values = np.empty((len(xx), tap.shape[-1]), dtype=np.float64)
             values[inside] = faces[f][yy[inside], xx[inside]]
             if np.any(~inside):
                 u2 = 2 * (xx[~inside] + .5) / size - 1
@@ -81,7 +100,7 @@ def _cube_sample(faces, x, y, z):
                 adjacent, au, av = _project(*_face_direction(f, u2, v2))
                 ai = np.clip(((au + 1) * size / 2).astype(int), 0, size-1)
                 aj = np.clip(((av + 1) * size / 2).astype(int), 0, size-1)
-                edge = np.empty((len(ai), result.shape[-1]))
+                edge = np.empty((len(ai), tap.shape[-1]))
                 for g in range(6):
                     select = adjacent == g
                     edge[select] = faces[g][aj[select], ai[select]]
@@ -93,7 +112,7 @@ def _cube_sample(faces, x, y, z):
                     # texel on each of its three faces, independent of tie order.
                     cx, cy, cz = _face_direction(f, np.sign(u2[corner]), np.sign(v2[corner]))
                     cx, cy, cz = np.sign(cx), np.sign(cy), np.sign(cz)
-                    average = np.zeros((len(cx), result.shape[-1]), dtype=np.float64)
+                    texels = []
                     for ids, cu, cv in (
                         (np.where(cx > 0, 0, 1), -cz*cx, -cy),
                         (np.where(cy > 0, 2, 3), cx, cz*cy),
@@ -101,13 +120,17 @@ def _cube_sample(faces, x, y, z):
                     ):
                         ci = np.where(cu < 0, 0, size-1)
                         cj = np.where(cv < 0, 0, size-1)
+                        texel = np.empty((len(cx), tap.shape[-1]), dtype=np.float64)
                         for g in range(6):
                             select = ids == g
-                            average[select] += faces[g][cj[select], ci[select]].astype(np.float64) / 3.0
-                    edge[corner] = average
+                            texel[select] = faces[g][cj[select], ci[select]]
+                        texels.append(texel)
+                    edge[corner] = _blend(texels, (1 / 3,) * 3)
                 values[~inside] = edge
-            result[mask] += values * weight[mask, None]
-    return result
+            tap[mask] = values
+        samples.append(tap)
+        weights.append(weight[..., None])
+    return _blend(samples, weights)
 
 
 def cubemap_to_equirectangular(faces_dict, width, height):
@@ -140,15 +163,16 @@ def _pano_sample(image, x, y, z):
     py = (np.pi / 2 - lat) * height / np.pi - .5
     ix, iy = np.floor(px).astype(int), np.floor(py).astype(int)
     fx, fy = px - ix, py - iy
-    result = np.zeros((*px.shape, image.shape[2]), dtype=np.float64)
+    samples, weights = [], []
     for dx, dy in ((0, 0), (1, 0), (0, 1), (1, 1)):
         row = iy + dy
         pole = (row < 0) | (row >= height)
         row = np.where(row < 0, -row-1, np.where(row >= height, 2*height-row-1, row))
         col = (ix + dx + np.where(pole, width // 2, 0)) % width
         weight = (fx if dx else 1-fx) * (fy if dy else 1-fy)
-        result += image[row, col] * weight[..., None]
-    return result
+        samples.append(image[row, col].astype(np.float64, copy=False))
+        weights.append(weight[..., None])
+    return _blend(samples, weights)
 
 
 def equirectangular_to_cubemap(equirect, face_size):
