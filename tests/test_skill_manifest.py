@@ -7,7 +7,8 @@ ROOT = Path(__file__).resolve().parents[1]
 # The strictest supported harness refuses a larger entry point at small context sizes.
 MAX_ENTRY_POINT_CHARS = 15_000
 REFERENCE_GUIDES = ('3d-foundations.md', 'cast-production.md', 'lookdev-gaffer.md',
-                    'rig-workflow.md', 'state-selection.md', 'style-selection.md')
+                    'rig-workflow.md', 'state-selection.md', 'style-selection.md',
+                    'vfx2d-bubbles.md')
 LINK = re.compile(r'\]\(([^)\s]+)\)')
 
 
@@ -42,6 +43,13 @@ class SkillManifestTests(unittest.TestCase):
     def test_reference_guides_are_linked_directly_from_the_entry_point(self):
         links = local_links(self.skill)
         for guide in REFERENCE_GUIDES:
+            with self.subTest(guide=guide):
+                self.assertIn('references/' + guide, links)
+
+    def test_reference_map_links_both_vfx2d_guides(self):
+        reference_map = self.skill.split('## Reference map\n', 1)[1].split('\n## ', 1)[0]
+        links = local_links(reference_map)
+        for guide in ('vfx2d-bubbles.md', 'vfx2d-particles.md'):
             with self.subTest(guide=guide):
                 self.assertIn('references/' + guide, links)
 
