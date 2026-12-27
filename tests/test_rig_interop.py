@@ -397,6 +397,30 @@ class BrowserBoneSelectionTests(unittest.TestCase):
 class RigExternalIntegrationTests(unittest.TestCase):
     def setUp(self):self.temp=tempfile.TemporaryDirectory();self.addCleanup(self.temp.cleanup);self.rig=fixture(self.temp.name)
     @unittest.skipUnless(os.environ.get('HATCH_RIG_BLENDER_TEST')=='1','Enable HATCH_RIG_BLENDER_TEST=1 for pinned Blender integration.')
+    def test_blender_inspection_uses_mesh_id_and_object_name_fallback(self):
+        from rig_blender import find_blender
+        worker = Path(__file__).resolve().parents[1] / 'scripts' / 'rig_blender_worker.py'
+        script = Path(self.temp.name) / 'inspect_mesh.py'
+        script.write_text('''import bpy, importlib.util, sys
+spec = importlib.util.spec_from_file_location("worker", sys.argv[-1])
+worker = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(worker)
+bpy.ops.object.select_all(action="SELECT")
+bpy.ops.object.delete(use_global=False)
+for name, mesh_id, x in [("renamed", "stable", 2), ("fallback", None, 4)]:
+    mesh = bpy.data.meshes.new(name + "Data")
+    mesh.from_pydata([(1, 2, 3)], [], [])
+    if mesh_id is not None: mesh["hatchMeshId"] = mesh_id
+    obj = bpy.data.objects.new(name, mesh)
+    bpy.context.scene.collection.objects.link(obj)
+    obj.location.x = x
+report = worker.inspect_scene({"samples": [{"clip": "none", "time": 0, "vertices": {"stable": [0], "fallback": [0]}}]})
+assert report["samples"][0]["meshes"] == {"stable": [[3., 3., -2.]], "fallback": [[5., 3., -2.]]}, report
+''', encoding='utf-8')
+        result = subprocess.run([find_blender(), '--background', '--factory-startup', '--python-exit-code', '1',
+                                 '--python', str(script), '--', str(worker)], capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+    @unittest.skipUnless(os.environ.get('HATCH_RIG_BLENDER_TEST')=='1','Enable HATCH_RIG_BLENDER_TEST=1 for pinned Blender integration.')
     def test_blender_verified_morph_only_zero_hold(self):
         from rig_animation import clip_from_poses
         from rig_blender import export_blender
