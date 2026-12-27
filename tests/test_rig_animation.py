@@ -28,6 +28,44 @@ class RigAnimationTests(unittest.TestCase):
         np.testing.assert_allclose(evaluate_track(track,1),[1.5,0,0])
         track.update(path='rotation',values=[[0,0,0,1],[0,0,1,0]],in_tangents=[[0]*4]*2,out_tangents=[[0]*4]*2)
         self.assertAlmostEqual(np.linalg.norm(evaluate_track(track,1)),1)
+    def test_cubic_rotation_aligns_right_key_and_incoming_tangent(self):
+        cases = [
+            ([[0, 0, 0, 1], [0, 0, 0, -1]], [[0]*4, [0]*4], [[0]*4, [0]*4]),
+            ([[0, 0, 0, 1], [0, 0, -.6, -.8]],
+             [[0]*4, [.2, -.1, .3, .4]], [[.1, .2, -.1, .05], [0]*4]),
+        ]
+        for values, incoming, outgoing in cases:
+            track = dict(times=[1., 3.5], values=values, in_tangents=incoming,
+                         out_tangents=outgoing, path='rotation', interpolation='CUBICSPLINE')
+            saved = deepcopy(track)
+            a, b = np.asarray(values[0]), -np.asarray(values[1])
+            m0, m1 = np.asarray(outgoing[0]), -np.asarray(incoming[1])
+            for u in (.25, .5, .75):
+                with self.subTest(values=values, u=u):
+                    expected = ((2*u**3-3*u**2+1)*a + (u**3-2*u**2+u)*2.5*m0
+                                + (-2*u**3+3*u**2)*b + (u**3-u**2)*2.5*m1)
+                    expected = expected / np.linalg.norm(expected)
+                    time = 1. + 2.5*u
+                    actual = evaluate_track(track, time)
+                    np.testing.assert_allclose(actual, expected, atol=1e-12)
+                    self.assertAlmostEqual(np.linalg.norm(actual), 1.)
+                    np.testing.assert_array_equal(evaluate_track(track, time), actual)
+            self.assertEqual(track, saved)
+            np.testing.assert_array_equal(evaluate_track(track, 1.), values[0])
+            np.testing.assert_array_equal(evaluate_track(track, 3.5), values[1])
+
+    def test_cubic_rotation_orientation_is_continuous_at_adjacent_keys(self):
+        track = dict(times=[0., 1., 3.5], path='rotation', interpolation='CUBICSPLINE',
+                     values=[[0, 0, 0, 1], [0, 0, 0, -1], [0, 0, -.6, -.8]],
+                     in_tangents=[[0]*4, [0, 0, -.2, 0], [.1, 0, .2, .1]],
+                     out_tangents=[[0, 0, .1, 0], [0, 0, -.2, 0], [0]*4])
+        saved = deepcopy(track)
+        for key in track['times']:
+            at_key = evaluate_track(track, key)
+            for nearby in (key-1e-7, key+1e-7):
+                self.assertLess(qangle(at_key, evaluate_track(track, nearby)), 1e-5)
+        self.assertEqual(track, saved)
+
     def test_slerp_changes_real_pose_and_duplicate_channels_fail(self):
         r=self.rig;pose=evaluate_animation(r,'bend',.25)['pose'];self.assertAlmostEqual(qangle(pose['bones']['b1']['rotation'],[0,0,0,1]),.4)
         bad=deepcopy(r.clips['bend']);bad['tracks'].append(deepcopy(bad['tracks'][0]))
