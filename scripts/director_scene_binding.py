@@ -11,7 +11,6 @@ from dataclasses import replace
 import hashlib
 from pathlib import Path
 import shutil
-import stat
 import tempfile
 
 import numpy as np
@@ -19,7 +18,8 @@ import numpy as np
 from asset_library import read_source_bytes
 from asset_library_contracts import MAX_FILE_BYTES
 from atomic_publish import _rename_no_replace
-from rig_errors import decode_json, require, sha256
+from rig_contracts import validate_contract
+from rig_errors import decode_json, require, safe_path, sha256
 from rig_gltf import export_gltf
 from rig_import import load_character_model
 from rig_math import decompose
@@ -70,14 +70,29 @@ def _write(root, path, value):
 def _copy_native(source, root, actor, budget):
     original = source/('rig-'+actor)
     _check(original.is_dir() and not original.is_symlink(), 'Native rig directory is missing or linked.')
-    paths=[]
-    for path in sorted(original.rglob('*')):
-        _check(not path.is_symlink(), 'Native source contains a symlink.')
-        if path.is_dir():continue
-        _check(stat.S_ISREG(path.stat().st_mode), 'Native source contains a special file.')
-        relative='native/'+actor+'/'+path.relative_to(original).as_posix()
-        _copy_file(path,root/relative,budget);paths.append(relative)
-    rig=load_rig(root/'native'/actor)
+    staged = root/'native'/actor
+    paths = set()
+
+    def capture(name):
+        relative = 'native/'+actor+'/'+name
+        if relative not in paths:
+            _copy_file(safe_path(original, name, exists=True), staged/name, budget)
+            paths.add(relative)
+        return staged/name
+
+    # Follow only references from the captured manifest and its review receipts.
+    manifest = validate_contract(decode_json(capture('rig.json').read_bytes()), 'Rig')
+    capture('identity.json')
+    for item in [manifest['geometry'], *manifest['skins']]:
+        capture(item['data']['path'])
+    for group in (manifest['source']['dependencies'], manifest['animations'], manifest['validation']):
+        for item in group:
+            capture(item['path'])
+    for item in manifest['review']['receipts']:
+        receipt = validate_contract(decode_json(capture(item['path']).read_bytes()), 'RigReviewReceipt')
+        for evidence in receipt['evidence']:
+            capture(evidence['path'])
+    rig = load_rig(staged)
     _check(rig.manifest['id'] == actor, 'Native rig identity differs from the actor.')
     expected=[actor+'-'+shot for shot in ('investigation','establish','discovery')]
     _check(all(name in rig.clips for name in expected), 'Required native shot clips are absent.')
@@ -86,7 +101,7 @@ def _copy_native(source, root, actor, budget):
     clip_refs={clip['id']:_reference(root,'native/'+actor+'/'+clip['path'],'hatch-3d-animation',clip['id'],clip['version']) for clip in clips}
     dependencies=[rig_ref,*clip_refs.values()]
     used={reference['path'] for reference in dependencies}
-    dependencies += [_reference(root,path) for path in paths if path not in used]
+    dependencies += [_reference(root,path) for path in sorted(paths - used)]
     return rig,rig_ref,clip_refs,dependencies
 
 
@@ -171,7 +186,7 @@ def bind_scene_project(performance_root, destination, key_frames):
         scene=decode_json((stage/'source-scene.json').read_bytes())
         validate_document(scene,'scene')
         # Capture once so a later source replacement cannot change verified props.
-        from director_scene import _copy_assets, _verify_actor_geometry
+        from director_scene import KEY_IN_HAND, _copy_assets, _verify_actor_geometry
         with tempfile.TemporaryDirectory(dir=stage) as scratch:
             captured = Path(scratch)/'assets'
             records = _copy_assets(source/'assets', captured)['assets']
@@ -203,7 +218,7 @@ def bind_scene_project(performance_root, destination, key_frames):
         _verify_segments('moss', rigs['moss'])
         poses = []
         for frame, matrix in enumerate(matrices):
-            expected = actor_world @ hands[max(72, frame)]
+            expected = actor_world @ hands[max(72, frame)] @ KEY_IN_HAND
             _check(np.allclose(expected, matrix, atol=1e-7, rtol=0),
                    'Key motion differs from the native hand.right attachment.')
             poses.append(decompose(root_inverse @ matrix))

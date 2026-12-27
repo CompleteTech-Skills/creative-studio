@@ -8,10 +8,15 @@ The two native rig writer-lock files are coordination state and are omitted
 from the immutable asset copy. The builder checks the recorded payload
 inventory (excluding those locks) and matches each native source digest to its
 actor GLB. Both the builder and standalone binder match the working geometry
-to the recorded actor geometry digest. They check the separate identities, identity
+to the recorded actor geometry digest. They also compare positions, triangles,
+material assignments, vertex attributes, morph deltas and default weights with
+the decoded source GLB. They check the separate identities, identity
 hashes, sealed manifests, license and registered library payloads before assigning
 fixture provenance. The original files stay under `assets/`. Animation is saved and
 bound from separate `rig-aster/` and `rig-moss/` working copies.
+The portable project includes each active rig manifest, its identity and the
+payloads and review evidence they reference. Unreferenced working files stay
+out of the project.
 Every copied payload uses the shared reader's
 64 MiB per-file bound; the complete snapshot remains limited to 256 MiB.
 The destination must be new; successful publication uses the shared exclusive
@@ -24,8 +29,10 @@ lifts it; Moss turns and gestures toward the console. The reach is rejected
 if its measured native IK residual exceeds one centimeter. This does not claim
 a general-purpose grasp, collision solver or human-approved acting.
 
-The key stays at its initial tabletop transform through frame71, then follows
-Aster's native `hand.right` world transform from frame72 onward. Ownership is
+Aster raises and turns the wrist before reaching over the bench. The key rests
+flat on the tabletop until frame 72. From pickup onward it follows a fixed
+offset from Aster's native `hand.right` transform, with its upper face against
+the finger pads. Ownership is
 explicitly absent before pickup and assigned to Aster afterward. No ownership
 handoff between characters is claimed. The key transform is sampled from the
 actual rig and converted to root-local tracks for Scene3D playback.

@@ -15,7 +15,9 @@ from rig_import import load_character_model
 from subprocess import CompletedProcess
 import numpy as np
 from director_assets import _generate_assets, LAB_PARTS, _bundle_inventory
-from director_scene import (author_clip, scene_document, evaluate_frame, validate_visibility,
+from rig_math import transform_points
+from rig_skeleton import evaluate_fk
+from director_scene import (KEY_IN_HAND, author_clip, scene_document, evaluate_frame, validate_visibility,
                             _copy_assets, build_performance, _run_blender, _verify_laboratory)
 from rig_animation import evaluate_animation
 from rig_models import load_rig
@@ -93,8 +95,8 @@ class DirectorSceneTests(unittest.TestCase):
         pickup=evaluate_frame(self.rigs,self.scene,72)
         after=evaluate_frame(self.rigs,self.scene,96)
         self.assertIsNone(before['key_owner']);self.assertEqual(pickup['key_owner'],'aster')
-        self.assertEqual(pickup['key_matrix'],pickup['actors']['aster']['bones']['hand.right'])
-        self.assertEqual(after['key_matrix'],after['actors']['aster']['bones']['hand.right'])
+        np.testing.assert_allclose(pickup['key_matrix'], pickup['actors']['aster']['bones']['hand.right'] @ KEY_IN_HAND)
+        np.testing.assert_allclose(after['key_matrix'], after['actors']['aster']['bones']['hand.right'] @ KEY_IN_HAND)
         for frame in [0,59,60,72,119]:validate_visibility(evaluate_frame(self.rigs,self.scene,frame))
         self.assertEqual(before['camera'],'investigation')
 
@@ -106,7 +108,7 @@ class DirectorSceneTests(unittest.TestCase):
         before = evaluate_frame(rigs, self.scene, 0, include_vertices=False)
         pickup = evaluate_frame(rigs, self.scene, 72, include_vertices=False)
         hand = pickup['actors']['aster']['bones']['hand.right']
-        self.assertEqual(before['key_matrix'], hand)
+        np.testing.assert_allclose(before['key_matrix'], hand @ KEY_IN_HAND)
         self.assertAlmostEqual(hand[1][3], 1.35, delta=.01)
 
     def test_shot_segments_match_continuous_native_motion(self):
@@ -115,7 +117,12 @@ class DirectorSceneTests(unittest.TestCase):
                 for time in [0.,.5,2.5]:
                     full=evaluate_animation(rig,actor+'-investigation',time+offset)
                     part=evaluate_animation(rig,actor+'-'+segment,time)
-                    self.assertEqual(full['pose']['bones'],part['pose']['bones'])
+                    # Endpoints return stored keys while interior samples normalize
+                    # rotations during interpolation. Compare the resulting motion.
+                    expected = evaluate_fk(rig.skeleton, full['pose'])
+                    actual = evaluate_fk(rig.skeleton, part['pose'])
+                    for bone in expected:
+                        np.testing.assert_allclose(actual[bone], expected[bone], atol=1e-12, rtol=0)
 
     def test_bad_frame_and_source_links_rejected(self):
         for frame in [-1,121,True,.5]:
@@ -174,15 +181,30 @@ class DirectorSceneTests(unittest.TestCase):
     def test_hips_clear_bench_and_pickup_is_over_tabletop(self):
         _, center, size, _ = next(part for part in LAB_PARTS if part[0] == 'workbench-top')
         low, high = np.array(center) - np.array(size)/2, np.array(center) + np.array(size)/2
-        for frame in (0, 60, 72, 96, 120):
-            sample = evaluate_frame(self.rigs, self.scene, frame)
+        key = load_character_model(self.root/'assets/access-key.glb').geometry.meshes[0]
+        for frame in range(121):
+            sample = evaluate_frame({'aster': self.rigs['aster']}, self.scene, frame)
             hips = np.asarray(sample['actors']['aster']['vertices']['hips'])
             self.assertGreater(hips[:, 2].min(), high[2])
-            if frame == 72:
-                key = np.asarray(sample['key_matrix'])[:3, 3]
-                self.assertTrue(np.all(low[[0, 2]] < key[[0, 2]]))
-                self.assertTrue(np.all(key[[0, 2]] < high[[0, 2]]))
-                self.assertLess(abs(key[1] - 1.10), .01)
+            corners = transform_points(np.asarray(sample['key_matrix']), key.positions)
+            if frame <= 72:
+                self.assertTrue(np.all(low[[0, 2]] < corners[:, [0, 2]]))
+                self.assertTrue(np.all(corners[:, [0, 2]] < high[[0, 2]]))
+                self.assertAlmostEqual(corners[:, 1].min(), high[1], delta=1e-6)
+                self.assertAlmostEqual(corners[:, 1].max(), high[1]+.06, delta=1e-6)
+            else:
+                self.assertGreater(corners[:, 1].min(), high[1])
+            meshes = sample['actors']['aster']['vertices']
+            for finger in ('thumb', 'index', 'middle', 'ring', 'pinky'):
+                points = np.asarray(meshes['finger-'+finger+'-right'])
+                over = np.all((points[:, [0, 2]] >= low[[0, 2]]) &
+                              (points[:, [0, 2]] <= high[[0, 2]]), axis=1)
+                self.assertTrue(np.all(points[over, 1] > high[1]), (frame, finger))
+                if frame >= 72:
+                    pad = points[points[:, 1].argmin()]
+                    self.assertAlmostEqual(pad[1], corners[:, 1].max(), delta=.0001)
+                    self.assertTrue(np.all(pad[[0, 2]] >= corners[:, [0, 2]].min(axis=0)))
+                    self.assertTrue(np.all(pad[[0, 2]] <= corners[:, [0, 2]].max(axis=0)))
 
     def test_replaced_rig_rejected_even_with_updated_inventory(self):
         source = self.root / 'replaced'
@@ -199,10 +221,19 @@ class DirectorSceneTests(unittest.TestCase):
             build_performance(source, self.root / 'bad-source')
 
     def test_builder_rejects_saved_mesh_edit_with_updated_inventory(self):
-        source = self.root / 'edited-assets'
+        for edit in ('positions', 'normals'):
+            with self.subTest(edit=edit):
+                self._check_mesh_edit(edit)
+
+    def _check_mesh_edit(self, edit):
+        source = self.root / ('edited-assets-' + edit)
         shutil.copytree(self.root / 'assets', source)
         rig = load_rig(source / 'rig-moss')
-        rig.geometry.by_id()['torso'].positions[:, 0] += .1
+        torso = rig.geometry.by_id()['torso']
+        if edit == 'positions':
+            torso.positions[:, 0] += .1
+        else:
+            torso.attributes['NORMAL'] *= -1
         save_rig(rig)
         receipt = source / 'assets.json'
         report = json.loads(receipt.read_bytes())

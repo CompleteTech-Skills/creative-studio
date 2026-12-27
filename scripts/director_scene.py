@@ -19,7 +19,7 @@ from rig_errors import RigError, atomic_json, require, sha256, decode_json, obje
 from rig_gltf import export_gltf
 from rig_ik import solve_ik
 from rig_jobs import save_rig
-from rig_math import axis_angle, transform_points
+from rig_math import axis_angle, matrix_quaternion, slerp, transform_points
 from rig_models import load_rig
 from rig_skeleton import neutral_pose, rotate_bone, evaluate_fk
 from rig_skinning import evaluate_deformation
@@ -33,20 +33,34 @@ LOCKS = {'.rig-aster.rig.lock', '.rig-moss.rig.lock'}
 SAMPLES = [0, 36, 72, 96, 119]
 
 
+# Hand X points up, Y along the fingers and Z across the level key.
+# The finger pads extend 23.6 mm below the wrist. The key is 60 mm thick.
+KEY_IN_HAND = np.array([[0., 1., 0., -.05361],
+                        [0., 0., 1., .112],
+                        [1., 0., 0., 0.],
+                        [0., 0., 0., 1.]])
+
+
 def author_clip(rig, actor):
     times = [frame/24 for frame in range(121)]
     poses = []
     chains = {chain['id']: chain for chain in rig.manifest['controllers']['ik']}
+    if actor == 'aster':
+        rest = evaluate_fk(rig.skeleton)['hand.right']
+        level = matrix_quaternion(KEY_IN_HAND[:3, :3].T)
     for time in times:
         pose = neutral_pose(rig.skeleton)
         pose = rotate_bone(rig.skeleton, pose, 'head', axis_angle([0,1,0], .22*math.sin(time*1.5+(1 if actor=='moss' else 0))))
         if actor == 'aster':
-            # Reach to the tabletop, then lift. Existing IK owns the actual pose.
-            amount = min(1., max(0., (time-1.0)/2.0))
-            lift = min(1., max(0., (time-3.0)/1.5))
-            rest = evaluate_fk(rig.skeleton)['hand.right'][:3,3]
-            target = rest*(1-amount) + np.array([.30, 1.10+.25*lift, .37-.17*lift])*amount
-            solved = solve_ik(rig.skeleton, pose, chains['arm.right'], target)
+            # Raise and turn the wrist before crossing the edge of the bench.
+            prepare = min(1., max(0., time-1.))
+            reach = min(1., max(0., time-2.))
+            lift = min(1., max(0., (time-3.)/1.5))
+            raised = rest[:3, 3] + [0., .24*prepare, 0.]
+            height = 1.025 + .03 - KEY_IN_HAND[0, 3]
+            target = raised*(1-reach) + np.array([.30, height+.25*lift, .37-.17*lift])*reach
+            orientation = slerp(matrix_quaternion(rest), level, prepare)
+            solved = solve_ik(rig.skeleton, pose, chains['arm.right'], target, orientation=orientation)
             require(solved.residual_m < .01, 'DIRECTOR_CONTACT', 'Authored reach exceeds one-centimeter residual.', observed=solved.residual_m)
             pose = solved.pose
         else:
@@ -106,7 +120,7 @@ def evaluate_frame(rigs, scene, frame, *, include_vertices=True):
     hand=evaluate_fk(rigs['aster'].skeleton,pickup)['hand.right']
     key=(np.asarray(transforms['aster']['world_matrix'])@hand) if frame<72 else np.asarray(actors['aster']['bones']['hand.right'])
     return dict(frame=frame,time=dict(numerator=frame,denominator=24),nodes=transforms,actors=actors,
-                key_matrix=key.tolist(),key_owner='aster' if frame>=72 else None,camera='wide' if frame<60 else 'investigation')
+                key_matrix=(key @ KEY_IN_HAND).tolist(),key_owner='aster' if frame>=72 else None,camera='wide' if frame<60 else 'investigation')
 
 
 
@@ -196,7 +210,30 @@ def _verify_sources(root, report):
 
 def _verify_actor_geometry(rig, identity):
     from director_assets import geometry_digest
-    require(geometry_digest(rig.geometry) == identity['geometry_sha256'],
+    from rig_import import load_character_model
+
+    # load_rig verified this staged source against the captured actor hash.
+    captured = load_character_model(rig.root/rig.manifest['source']['path']).geometry
+    original = captured.by_id()
+
+    def same_arrays(left, right):
+        return left.keys() == right.keys() and all(
+            np.array_equal(values, right[key]) for key, values in left.items())
+
+    def same_mesh(mesh):
+        source = original[mesh.id]
+        return (np.array_equal(mesh.positions, source.positions)
+                and np.array_equal(mesh.triangles, source.triangles)
+                and mesh.material == source.material
+                and same_arrays(mesh.attributes, source.attributes)
+                and mesh.morph_defaults == source.morph_defaults
+                and mesh.morphs.keys() == source.morphs.keys()
+                and all(same_arrays(fields, source.morphs[name])
+                        for name, fields in mesh.morphs.items()))
+
+    require(geometry_digest(rig.geometry) == identity['geometry_sha256']
+            and rig.geometry.by_id().keys() == original.keys()
+            and all(same_mesh(mesh) for mesh in rig.geometry.meshes),
             'DIRECTOR_SOURCE', 'Working rig geometry differs from the captured actor.')
 
 

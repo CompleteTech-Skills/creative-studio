@@ -11,6 +11,7 @@ from scene3d_evaluate import evaluate_scene
 
 import numpy as np
 
+from director_scene import KEY_IN_HAND
 from director_scene_binding import bind_scene_project
 from director_assets import _generate_assets
 from rig_animation import clip_from_poses,evaluate_animation
@@ -44,7 +45,7 @@ def fixture(root):
     scene.update(nodes=[node('root'),node('aster',parent='root'),node('moss',parent='root'),wide,close],cameras=['wide','investigation'])
     (root/'scene.json').write_text(json.dumps(scene))
     rig=load_rig(root/'rig-aster')
-    matrix=evaluate_fk(rig.skeleton,evaluate_animation(rig,'aster-investigation',3.)['pose'])['hand.right'].tolist()
+    matrix=(evaluate_fk(rig.skeleton,evaluate_animation(rig,'aster-investigation',3.)['pose'])['hand.right'] @ KEY_IN_HAND).tolist()
     return [dict(frame=i,matrix=matrix) for i in range(121)]
 
 
@@ -119,6 +120,35 @@ class SceneBindingTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'rig geometry'):
             bind_scene_project(source, target, self.frames)
         self.assertFalse(target.exists())
+
+    def test_default_morph_with_matching_export_lacks_fixture_provenance(self):
+        source = self.root / 'morphed'
+        shutil.copytree(self.source, source)
+        rig = load_rig(source / 'rig-aster')
+        torso = rig.geometry.by_id()['torso']
+        delta = np.zeros_like(torso.positions)
+        delta[:, 0] = .1
+        torso.morphs['shift'] = {'POSITION': delta}
+        torso.morph_defaults['shift'] = 1.
+        save_rig(rig)
+        export_gltf(rig, source / 'aster-animated.glb')
+        target = self.root / 'morphed-project'
+        with self.assertRaisesRegex(ValueError, 'rig geometry'):
+            bind_scene_project(source, target, self.frames)
+        self.assertFalse(target.exists())
+
+    def test_unreferenced_working_files_stay_private(self):
+        source = self.root / 'notes'
+        shutil.copytree(self.source, source)
+        for name in ('private-notes.txt', 'source/extra.txt'):
+            (source / 'rig-aster' / name).write_text('unrelated')
+        target = self.root / 'clean-project'
+        bind_scene_project(source, target, self.frames)
+        project = load_project(target)['project']
+        for name in ('private-notes.txt', 'source/extra.txt'):
+            self.assertFalse((target / 'native/aster' / name).exists())
+            self.assertNotIn('native/aster/' + name, {r['path'] for r in project['dependency_lock']})
+        load_rig(target / 'native/aster')
 
     def test_whole_actor_replaces_imported_component_binding(self):
         source = self.root / 'component'
