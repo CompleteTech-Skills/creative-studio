@@ -73,6 +73,11 @@ def extract_contours(terrain, contour_interval_m, major_every=5, *, max_levels=M
     n = terrain.resolution
     if levels > max_levels or levels * (n - 1) ** 2 * 2 > max_segments:
         raise ValueError('Contour budget exceeded')
+    # Distinct indices can round to the same float, duplicating paths and
+    # potentially assigning the same elevation to both SVG layers.
+    for index in range(first + 1, last + 1):
+        if level_at(index) <= level_at(index - 1):
+            raise ValueError('Contour levels must be strictly increasing')
     result = []
     for index in range(first, last + 1):
         level = index * contour_interval_m

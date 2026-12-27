@@ -10,6 +10,15 @@ from terrain_contours import extract_contours, render_svg
 
 
 class TerrainContoursTest(unittest.TestCase):
+    def test_repeated_rounded_levels_are_rejected(self):
+        upper = math.nextafter(1.0, math.inf)
+        for low, high in ((1.0, upper), (-upper, -1.0)):
+            with self.subTest(low=low):
+                terrain = Heightfield(width=2, depth=2, resolution=2, elevation=2,
+                                      heights=[[low, low], [high, high]])
+                with self.assertRaisesRegex(ValueError, 'strictly increasing'):
+                    extract_contours(terrain, 2**-54, major_every=2)
+
     def test_rounded_level_bounds_and_budgets(self):
         terrain = Heightfield(width=2, depth=2, resolution=2, elevation=5,
                               heights=[[4.25, 4.25], [4.3, 4.3]])
