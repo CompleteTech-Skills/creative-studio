@@ -1,6 +1,6 @@
 """Real native scene persistence, failure recovery and archive regressions."""
 from copy import deepcopy
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 import hashlib
 import io
 import struct
@@ -825,6 +825,88 @@ repo.transact_native(0, 'oversized-interruption', {}, unverified)
         native=self.repo.root/'revisions/00000000/native/triangle.obj';native.write_bytes(b'corrupt')
         with self.assertRaises(RigError):self.repo.read_file('triangle.obj',view['sha256'])
         with self.assertRaises(RigError):self.repo.snapshot()
+
+    def test_repository_lock_name_boundary(self):
+        archive = self.root / 'source.zip'
+        self.repo.archive(archive)
+        limit = 255 if os.name == 'nt' else os.pathconf(self.root, 'PC_NAME_MAX')
+        operations = {
+            'create': lambda path: EditorRepository.create(self.source, path),
+            'copy': self.repo.save_as,
+            'restore': lambda path: EditorRepository.restore_archive(archive, path),
+        }
+        for name, publish in operations.items():
+            with self.subTest(operation=name):
+                parent = self.root / name
+                # Include a multibyte character on a byte-limited filesystem.
+                suffix = 'é' if sys.platform.startswith('linux') else 'x'
+                length = limit - len('.rig.lock') - 1 - len(suffix.encode())
+                longest = parent / ('a' * length + suffix)
+                published = publish(longest)
+                self.assertEqual(published.checkpoint(0)['revision'], 0)
+                too_long = parent / (longest.name + 'a')
+                with self.assertRaises(RigError) as refused:
+                    publish(too_long)
+                self.assertEqual(refused.exception.report['code'], 'EDITOR3D_DESTINATION')
+                self.assertFalse(too_long.exists())
+
+    def test_export_rejects_case_alias_before_creating_parents(self):
+        alias = self.repo.root.with_name(self.repo.root.name.swapcase())
+        spelling = nullcontext()
+        if not alias.exists():
+            # On case-sensitive volumes preserve the alias spelling, leaving
+            # directory identity checks to the real filesystem.
+            alias.symlink_to(self.repo.root, target_is_directory=True)
+            resolve = Path.resolve
+
+            def preserve_case(path, *args, **kwargs):
+                if path.is_relative_to(alias):
+                    return path
+                return resolve(path, *args, **kwargs)
+
+            spelling = patch.object(Path, 'resolve', preserve_case)
+
+        self.assertTrue(alias.samefile(self.repo.root))
+        revision = alias / 'revisions' / '00000000'
+        with spelling:
+            for path, publish in (
+                (revision / 'backup.zip', self.repo.archive),
+                (revision / 'new' / 'nested' / 'backup.zip', self.repo.archive),
+                (revision / 'copy' / 'nested' / 'project', self.repo.save_as),
+            ):
+                with self.subTest(path=path.relative_to(revision)):
+                    with self.assertRaises(RigError) as refused:
+                        publish(path)
+                    self.assertEqual(refused.exception.report['code'], 'EDITOR3D_DESTINATION')
+                    self.assertFalse(path.exists())
+        self.assertFalse((revision / 'new').exists())
+        self.assertFalse((revision / 'copy').exists())
+        self.repo.archive(self.root / 'outside.zip')
+
+    def test_archive_rechecks_ancestry_before_publication(self):
+        import editor3d_repository as module
+
+        parent = self.root.resolve() / 'exports'
+        parent.mkdir()
+        moved = self.repo.root / 'revisions' / '00000000' / 'moved'
+        verify = EditorRepository.verify_archive
+
+        def redirect(stream):
+            receipt = verify(stream)
+            parent.rename(moved)
+            if os.name == 'nt':
+                subprocess.run(['cmd', '/d', '/c', 'mklink', '/J', str(parent), str(moved)],
+                               check=True, capture_output=True)
+            else:
+                parent.symlink_to(moved, target_is_directory=True)
+            return receipt
+
+        with patch.object(EditorRepository, 'verify_archive', side_effect=redirect), \
+             patch.object(module, 'publish_verified_file', wraps=module.publish_verified_file) as publish, \
+             self.assertRaises(RigError):
+            self.repo.archive(parent / 'backup.zip')
+        publish.assert_not_called()
+        self.assertFalse((moved / 'backup.zip').exists())
 
     def test_save_as_rejects_resolved_descendant_before_creating_parents(self):
         untouched = self.repo._all_files()

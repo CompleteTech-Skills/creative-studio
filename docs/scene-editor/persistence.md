@@ -41,7 +41,10 @@ after journal cleanup. Repositories and archives from development builds that
 lack these fields cannot be verified and are refused. The API still uses the
 canonical inventory hash for `sha256` and exact file reads.
 
-An OS lock serializes writers. Each writer checks the opened directory identity
+An OS lock serializes writers. Creation, Save As and restore check that the
+destination filesystem accepts the sibling lock name `.<folder>.rig.lock`.
+For example, a 255-byte filename limit leaves 245 bytes for the folder name.
+Each writer checks the opened directory identity
 and repository metadata under the lock. Reads check both before and after
 loading data. The viewer checks again before returning a preview, including
 a cache hit. Reopen the project after replacement.
@@ -120,6 +123,9 @@ checkpoint rather than a second mutable source of scene truth.
 `save_as(new_directory)`, `archive(new_zip)` and
 `EditorRepository.restore_archive(zip, new_directory)` preserve all retained
 revisions, source geometry, native references, history and checkpoints.
+Choose a destination outside the source repository for Save As and archive
+export. Both check directory identities before creating missing parents so
+that alternative spellings of the same path cannot bypass this rule.
 Save As checks the destination again after creating its parent and pins that
 parent through publication. On POSIX the private staging helper leaves an
 empty `.editor-copy-*` wrapper beside the copy.

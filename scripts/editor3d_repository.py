@@ -30,7 +30,7 @@ from atomic_publish import (_rename_no_replace, pinned_directory, pinned_directo
                             private_stage_fd, private_stage_fd_supported, private_stage_supported,
                             publish_verified_file, VerifiedFileCleanupError, windows_private_stage_supported)
 from rig_errors import (RigError, decode_json, directory_capability, finite_json,
-                        job_lock, portable_name, safe_path, timestamp, open_payload)
+                        job_lock, job_lock_name, portable_name, safe_path, timestamp, open_payload)
 from scene3d_contracts import load_project
 
 FORMAT = 1
@@ -340,6 +340,20 @@ def _write_metadata(path, value):
     path.parent.mkdir(parents=True, exist_ok=True)
     _replace_metadata(path, _metadata_bytes(value))
     _sync_directory(path.parent)
+
+
+def _check_lock_name(destination, private):
+    """Probe the writer's exact basename in private space on the target volume."""
+    name = job_lock_name(destination)
+    # The probe stays outside the repository and is cleaned up with the stage.
+    try:
+        if isinstance(private, int):
+            os.close(os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=private))
+        else:
+            (Path(private) / name).touch(exist_ok=False)
+    except OSError as exc:
+        raise RigError('EDITOR3D_DESTINATION', 'Cannot create the repository lock name.',
+                       stage='editor3d-repository') from exc
 
 
 def _directory_identity(path):
@@ -659,6 +673,7 @@ class EditorRepository:
         destination.parent.mkdir(parents=True, exist_ok=True)
         destination = destination.parent.resolve(strict=True) / destination.name
         with tempfile.TemporaryDirectory(prefix='.editor-create-', dir=destination.parent) as temporary:
+            _check_lock_name(destination, temporary)
             stage = Path(temporary) / 'repository'; stage.mkdir(mode=0o700)
             revision = stage / 'revisions' / '00000000'; revision.mkdir(parents=True)
             bundle = _copy_closure(Path(source), revision / 'native', limits)
@@ -1404,6 +1419,7 @@ class EditorRepository:
             files = self._all_files()
             self._verify_all()
             _require(not self.recovery(), 'RECOVERY', 'Resolve interrupted transactions before Save As.')
+            self._check_export_ancestry(destination.parent.resolve())
             destination.parent.mkdir(parents=True, exist_ok=True)
             parent = destination.parent.resolve(strict=True)
             destination = parent / destination.name
@@ -1415,7 +1431,7 @@ class EditorRepository:
                 self._copy_windows(destination, identity, files)
             else:
                 self._copy_at(destination, identity, files)
-            self._check_copy_parent(parent, identity)
+            self._check_export_parent(parent, identity)
             return EditorRepository(destination)
 
     def _copy_windows(self, destination, identity, files):
@@ -1423,8 +1439,9 @@ class EditorRepository:
         try:
             validate_destination(destination)
             with pin(destination.parent) as parent:
-                self._check_copy_parent(parent.path, identity)
+                self._check_export_parent(parent.path, identity)
                 with tempfile.TemporaryDirectory(prefix='.editor-copy-', dir=parent.path) as temporary:
+                    _check_lock_name(destination, temporary)
                     stage = Path(temporary) / 'repository'
                     _materialize_inventory(self.root, stage, files, self.limits)
                     EditorRepository(stage)._verify_all()
@@ -1434,12 +1451,21 @@ class EditorRepository:
         except ValueError as exc:
             raise RigError('EDITOR3D_DESTINATION', 'Cannot pin the Save As destination.') from exc
 
-    def _check_copy_parent(self, parent, identity):
+    def _check_export_ancestry(self, parent):
+        # A missing suffix is allowed before mkdir. Compare physical directories
+        # because resolving links can preserve alternate case on the same volume.
+        for ancestor in (parent, *parent.parents):
+            try:
+                info = ancestor.stat()
+            except FileNotFoundError:
+                continue
+            _require((info.st_dev, info.st_ino) != self._root_identity,
+                     'DESTINATION', 'Export must be outside the repository.')
+
+    def _check_export_parent(self, parent, identity):
         _require(_directory_identity(parent) == identity and parent.resolve(strict=True) == parent,
-                 'DESTINATION', 'Save As destination parent changed.')
-        # A case-insensitive filesystem may preserve an alternate spelling.
-        _require(not any(path.samefile(self.root) for path in (parent, *parent.parents)),
-                 'DESTINATION', 'Save As needs a new destination outside the repository.')
+                 'DESTINATION', 'Export destination parent changed.')
+        self._check_export_ancestry(parent)
 
     def _copy_at(self, destination, identity, files):
         # A POSIX directory may move while open. Use the held directories for
@@ -1452,8 +1478,9 @@ class EditorRepository:
         with pinned_directory_fd(destination.parent) as parent:
             held = os.fstat(parent)
             _require((held.st_dev, held.st_ino) == identity, 'DESTINATION', 'Save As destination parent changed.')
-            self._check_copy_parent(destination.parent, identity)
+            self._check_export_parent(destination.parent, identity)
             with private_stage_fd(parent, prefix='.editor-copy-') as private:
+                _check_lock_name(destination, private)
                 os.mkdir('repository', mode=0o700, dir_fd=private)
                 with _stage_directory(private, ('repository',)) as stage:
                     for name, record in files.items():
@@ -1469,7 +1496,7 @@ class EditorRepository:
                                          'HASH', 'Save As copy differs from the verified repository.')
                     for _, _, _, directory in os.fwalk('.', topdown=False, onerror=walk_error, dir_fd=stage):
                         os.fsync(directory)
-                    self._check_copy_parent(destination.parent, identity)
+                    self._check_export_parent(destination.parent, identity)
                     _require(os.path.samestat(os.fstat(stage), os.stat('repository', dir_fd=private, follow_symlinks=False)),
                              'PATH', 'Save As stage changed.')
                     _rename_no_replace('repository', destination.name, source_dir_fd=private, destination_dir_fd=parent)
@@ -1510,6 +1537,7 @@ class EditorRepository:
         with self._writer():
             head = self._verify_all()
             _require(not self.recovery(), 'RECOVERY', 'Resolve interrupted transactions before archive export.')
+            self._check_export_ancestry(destination.parent.resolve())
             destination.parent.mkdir(parents=True, exist_ok=True)
             destination = destination.parent.resolve(strict=True) / destination.name
             _require(not destination.exists() and not destination.is_symlink() and
@@ -1518,6 +1546,7 @@ class EditorRepository:
             if os.name == 'nt':
                 validate_destination(destination)
             parent_identity = _directory_identity(destination.parent)
+            self._check_export_parent(destination.parent, parent_identity)
             files = self._all_files()
             receipt = dict(schema_version=FORMAT, kind='editor3d-archive', files=files, head=head)
             # Keep the writer and verifier on the same open temporary file.
@@ -1537,6 +1566,7 @@ class EditorRepository:
                 digest = hashlib.file_digest(stream, 'sha256').hexdigest()
                 stream.seek(0)
                 _require(self.verify_archive(stream) == receipt, 'HASH', 'Verified archive differs from this export.')
+                self._check_export_parent(destination.parent, parent_identity)
                 try:
                     publication = publish_verified_file(stream.fileno(), destination,
                         expected_sha256=digest, expected_size=size, max_bytes=maximum,
@@ -1671,6 +1701,7 @@ class EditorRepository:
         destination.parent.mkdir(parents=True, exist_ok=True)
         destination = destination.parent.resolve(strict=True) / destination.name
         with tempfile.TemporaryDirectory(prefix='.editor-restore-', dir=destination.parent) as temporary:
+            _check_lock_name(destination, temporary)
             stage = Path(temporary) / 'repository'; stage.mkdir()
             with zipfile.ZipFile(io.BytesIO(snapshot)) as archive:
                 for name, record in receipt['files'].items():
