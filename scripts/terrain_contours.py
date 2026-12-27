@@ -42,6 +42,33 @@ def extract_contours(terrain, contour_interval_m, major_every=5, *, max_levels=M
     if not math.isfinite(low_ratio) or not math.isfinite(high_ratio):
         raise ValueError('Too many contour levels')
     first, last = math.ceil(low_ratio), math.floor(high_ratio)
+    # Division and the multiplication used by the scan can round differently.
+    # Correct both bounds using the latter, before applying the budgets. Limit
+    # the search as very large indices can map many integers to the same float.
+    def level_at(index):
+        try:
+            return index * contour_interval_m
+        except OverflowError:
+            return math.inf if index > 0 else -math.inf
+
+    for _ in range(max_levels + 1):
+        if level_at(first) < lo:
+            first += 1
+        elif level_at(first - 1) >= lo:
+            first -= 1
+        else:
+            break
+    else:
+        raise ValueError('Contour budget exceeded')
+    for _ in range(max_levels + 1):
+        if level_at(last) > hi:
+            last -= 1
+        elif level_at(last + 1) <= hi:
+            last += 1
+        else:
+            break
+    else:
+        raise ValueError('Contour budget exceeded')
     levels = max(0, last - first + 1)
     n = terrain.resolution
     if levels > max_levels or levels * (n - 1) ** 2 * 2 > max_segments:

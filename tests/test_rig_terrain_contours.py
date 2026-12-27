@@ -10,6 +10,32 @@ from terrain_contours import extract_contours, render_svg
 
 
 class TerrainContoursTest(unittest.TestCase):
+    def test_rounded_level_bounds_and_budgets(self):
+        terrain = Heightfield(width=2, depth=2, resolution=2, elevation=5,
+                              heights=[[4.25, 4.25], [4.3, 4.3]])
+        contours = extract_contours(terrain, .1)
+        self.assertEqual(len(contours), 1)
+        self.assertEqual(contours[0]['level'], 4.3)
+        self.assertEqual(contours[0]['points'], [[-1, 4.3, 1], [1, 4.3, 1]])
+        root = ET.fromstring(render_svg(terrain, contours))
+        self.assertEqual(len(root.findall('.//{http://www.w3.org/2000/svg}path')), 1)
+        with self.assertRaises(ValueError):
+            extract_contours(terrain, .1, max_segments=1)
+        two_levels = Heightfield(width=2, depth=2, resolution=2, elevation=5,
+                                 heights=[[4.2, 4.2], [4.3, 4.3]])
+        with self.assertRaises(ValueError):
+            extract_contours(two_levels, .1, max_levels=1)
+
+        negative = Heightfield(width=2, depth=2, resolution=2, elevation=5,
+                               heights=[[-4.3, -4.3], [-4.25, -4.25]])
+        with self.assertRaises(ValueError):
+            extract_contours(negative, .1, max_segments=1)
+
+        below = math.nextafter(4.3, -math.inf)
+        terrain = Heightfield(width=2, depth=2, resolution=2, elevation=5,
+                              heights=[[4.25, 4.25], [below, below]])
+        self.assertEqual(extract_contours(terrain, .1), [])
+
     def test_cone_rings_and_svg(self):
         n = 41
         heights = [[max(0, 8 - math.hypot(x - 20, z - 20) * .5)
