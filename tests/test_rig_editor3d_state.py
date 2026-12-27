@@ -54,6 +54,11 @@ class EditorNativeStateTests(unittest.TestCase):
             free.update(id='free', name='Free mesh', parent=None)
             free['transform']['translation'] = [-2, 0, 0]
             document['nodes'].append(free)
+        elif mode in ('local-free', 'local-grid', 'local-plane'):
+            root['transform']['scale'] = [2, 1, 1]
+            mesh['transform']['rotation'] = [0, 0, math.sin(math.pi / 8), math.cos(math.pi / 8)]
+            if mode == 'local-plane':
+                mesh['transform']['scale'] = [3, 1, 2]
         elif mode in ('nested-grid', 'nested-free'):
             root['transform']['scale'] = [2, 1, 1]
             parent = deepcopy(root)
@@ -507,6 +512,52 @@ class EditorNativeStateTests(unittest.TestCase):
                 reopened = EditorRepository(repository.root).snapshot()
                 world = SceneGraph(reopened['scene']).evaluate_base('mesh')['world_matrix']
                 np.testing.assert_allclose(np.asarray(world)[:3, 3], expected, atol=1e-7)
+
+    @unittest.skipUnless(os.environ.get('HATCH_EDITOR_BROWSER_TEST') == '1', 'Enable actual browser proof explicitly.')
+    def test_local_move_under_nonuniform_scale_constrains_preview_and_reopen(self):
+        diagonal = math.sqrt(.5)
+        # Columns are the child's rotated axes in parent coordinates.
+        axes = np.array([[diagonal, -diagonal, 0], [diagonal, diagonal, 0], [0, 0, 1]])
+        for mode, handle, snap in (('local-free', 'X', 0), ('local-grid', 'X', 1), ('local-plane', 'XZ', 1)):
+            with self.subTest(mode=mode), self.open_editor(mode) as (page, repository):
+                page.select_option('#space', 'local')
+                page.fill('#snap', str(snap))
+                page.locator('#snap').press('Tab')
+                movement, first, repeated = page.evaluate("""handle => {
+                    const {gizmo, camera} = hatchEditor;
+                    const start = gizmo.object.getWorldPosition(camera.position.clone());
+                    camera.position.set(start.x, start.y - 6, start.z + 8);
+                    camera.lookAt(start);
+                    gizmo.axis = handle;
+                    gizmo.getHelper().updateMatrixWorld(true);
+                    const target = start.clone().set(start.x + 2, start.y + .8, start.z - 1);
+                    const pointer = {...target.project(camera), button: -1};
+                    gizmo.pointerDown({...start.project(camera), button: 0});
+                    gizmo.pointerMove(pointer);
+                    const movement = gizmo.pointEnd.clone().sub(gizmo.pointStart).toArray();
+                    const first = gizmo.object.position.toArray();
+                    gizmo.getHelper().updateMatrixWorld(true);
+                    gizmo.pointerMove(pointer);
+                    const repeated = gizmo.object.position.toArray();
+                    gizmo.pointerUp({button: 0});
+                    return [movement, first, repeated];
+                }""", handle)
+                origin = np.array([2., 0., 0.])
+                local = axes.T @ origin
+                offset = axes.T @ (np.array(movement) / [2, 1, 1])
+                for axis in handle:
+                    i = 'XYZ'.index(axis)
+                    local[i] += offset[i]
+                    if snap:
+                        local[i] = round(local[i])
+                expected = axes @ local
+                self.assertGreater(np.linalg.norm(expected - origin), .5)
+                np.testing.assert_allclose(first, expected, atol=1e-7)
+                np.testing.assert_allclose(repeated, expected, atol=1e-7)
+                page.wait_for_function('() => hatchEditor.snapshot.revision === 1')
+                reopened = EditorRepository(repository.root).snapshot()
+                mesh = next(node for node in reopened['scene']['nodes'] if node['id'] == 'mesh')
+                np.testing.assert_allclose(mesh['transform']['translation'], expected, atol=1e-7)
 
     @unittest.skipUnless(os.environ.get('HATCH_EDITOR_BROWSER_TEST') == '1', 'Enable actual browser proof explicitly.')
     def test_free_handle_snap_keeps_the_original_drag_plane(self):

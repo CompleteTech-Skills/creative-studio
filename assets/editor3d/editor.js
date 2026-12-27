@@ -1360,31 +1360,42 @@ $("space").onchange = () => {
   preferredSpace = $("space").value;
   updateTool();
 };
-function updateTranslationSnap() {
-  // TransformControls treats the free handle as world-space even in local mode.
-  const local = gizmo.space === "local" && gizmo.axis !== "XYZ";
-  gizmo.setTranslationSnap(local && translationSnap ? translationSnap : null);
+function translationPlane() {
+  if (gizmo.mode !== "translate" || !gizmo.axis) return null;
+  if (gizmo.space === "world" && gizmo.axis !== "XYZ") return null;
+  // A snapped free move or a local move under nonuniform scale can take
+  // the object off the pointer plane. Keep measuring from the original one.
+  const plane = gizmo.getHelper().getObjectByProperty("isTransformControlsPlane", true);
+  const normal = plane.getWorldDirection(new THREE.Vector3());
+  return new THREE.Plane().setFromNormalAndCoplanarPoint(normal, gizmo.worldPositionStart);
 }
-function applyWorldTranslation() {
-  if (gizmo.mode !== "translate" || !gizmo.axis ||
-      (gizmo.space === "local" && gizmo.axis !== "XYZ")) return;
-  // The pointer intersections are already in world space. Decomposing a
-  // sheared parent into rotation and scale would move even the inactive axes.
-  const target = gizmo.worldPositionStart.clone();
+function applyTranslation(current) {
+  if (gizmo.mode !== "translate" || !gizmo.axis) return;
   let end = gizmo.pointEnd;
-  if (gizmo.axis === "XYZ") {
-    // Snapping the free handle can move its camera-facing plane in depth.
-    // Keep measuring from the original plane across successive previews.
-    const normal = gizmo.camera.getWorldDirection(new THREE.Vector3());
-    const plane = new THREE.Plane().setFromNormalAndCoplanarPoint(normal, target);
-    const hit = gizmo.getRaycaster().ray.intersectPlane(plane, new THREE.Vector3());
-    if (hit) end = hit.sub(target);
+  if (current.plane) {
+    const hit = gizmo.getRaycaster().ray.intersectPlane(current.plane, new THREE.Vector3());
+    if (hit) end = hit.sub(gizmo.worldPositionStart);
+  }
+  const offset = new THREE.Vector3().subVectors(end, gizmo.pointStart);
+
+  // The free handle always moves in world space, even in Local mode.
+  const local = gizmo.space === "local" && gizmo.axis !== "XYZ";
+  const target = gizmo.worldPositionStart.clone();
+  let rotation;
+  if (local) {
+    const start = current.records.get(current.primary);
+    // Undo the entire starting basis, including any shear from ancestors.
+    // Translation and grid spacing use the rotated axes without the object's own scale.
+    offset.applyMatrix3(new THREE.Matrix3().setFromMatrix4(start.world).invert())
+      .multiply(new THREE.Vector3().fromArray(start.local.scale));
+    rotation = new THREE.Quaternion().fromArray(start.local.rotation);
+    target.fromArray(start.local.translation).applyQuaternion(rotation.clone().invert());
   }
   for (const axis of gizmo.axis.toLowerCase()) {
-    target[axis] += end[axis] - gizmo.pointStart[axis];
+    target[axis] += offset[axis];
     if (translationSnap) target[axis] = Math.round(target[axis] / translationSnap) * translationSnap;
   }
-  gizmo.object.position.copy(gizmo.object.parent.worldToLocal(target));
+  gizmo.object.position.copy(local ? target.applyQuaternion(rotation) : gizmo.object.parent.worldToLocal(target));
 }
 $("snap").onchange = () => {
   translationSnap = Number($("snap").value);
@@ -1392,7 +1403,6 @@ $("snap").onchange = () => {
     translationSnap = 0;
     $("snap").value = 0;
   }
-  updateTranslationSnap();
   gizmo.setRotationSnap(translationSnap ? THREE.MathUtils.degToRad(15) : null);
   gizmo.setScaleSnap(translationSnap || null);
 };
@@ -1557,8 +1567,6 @@ function initialize() {
     orbit.minDistance = 0.01;
     gizmo = new TransformControls(camera, renderer.domElement);
     world.add(gizmo.getHelper());
-    gizmo.addEventListener("space-changed", updateTranslationSnap);
-    gizmo.addEventListener("axis-changed", updateTranslationSnap);
     gizmo.addEventListener("dragging-changed", (e) => {
       orbit.enabled = sceneAvailable && $("view").value !== "camera" && !e.value;
       if (e.value) {
@@ -1584,6 +1592,7 @@ function initialize() {
           epoch: loadEpoch,
           primary,
           primaryObject,
+          plane: translationPlane(),
           records: new Map(
             roots()
               .filter((id) => objects.has(id))
@@ -1649,7 +1658,7 @@ function initialize() {
           cancelDrag(false);
           return;
         }
-        applyWorldTranslation();
+        applyTranslation(drag);
         // Commit exactly the last preview. A drag can cross unsupported angles
         // on the way to a representable rotation, so keep listening after rollback.
         drag.transforms = dragTransforms(drag);
