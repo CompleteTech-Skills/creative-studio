@@ -68,6 +68,20 @@ class ThreadTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             external_thread(12, 1.75, 1, resolution=16, max_triangles=count - 1)
 
+    def test_integral_turn_count_rounding(self):
+        for opts in ({}, {'max_triangles': 6208}):
+            with self.subTest(opts=opts):
+                mesh = external_thread(4, 0.7, 2.1, **opts)
+                self.assertEqual(len(mesh.triangles), 6208)
+                self.assertEqual(mesh.positions[:, 1].max(), 2.1 / 1000)
+        with self.assertRaises(ValueError):
+            external_thread(4, 0.7, 2.1, max_triangles=6207)
+
+    def test_zero_radius_root_rejected_before_allocation(self):
+        with patch('opencad_threads.np.empty', side_effect=AssertionError('allocated')):
+            with self.assertRaises(ValueError):
+                external_thread(1.6237976320958225, 1.5, 1.5)
+
 
 if __name__ == '__main__':
     unittest.main()

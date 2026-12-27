@@ -31,14 +31,18 @@ def external_thread(major_diameter_mm, pitch_mm, length_mm, *, resolution=32,
             raise ValueError('Dimensions must be finite numbers in [1e-6, 1e7] mm')
         dimensions.append(float(value))
     diameter, pitch, length = dimensions
-    if diameter / 2 <= 5 * math.sqrt(3) * pitch / 16:
+    if diameter / 2 - math.sqrt(3) * pitch * (5 / 16) <= 0:
         raise ValueError('Thread core must have positive radius')
     if type(resolution) is not int or not 8 <= resolution <= 512:
         raise ValueError('resolution must be an integer from 8 to 512')
     if type(max_triangles) is not int or not 1 <= max_triangles <= 2_000_000:
         raise ValueError('max_triangles must be an integer from 1 to 2000000')
 
-    intervals = math.ceil(length / pitch * resolution)
+    interval_count = length / pitch * resolution
+    nearest = round(interval_count)
+    if nearest > 0 and abs(interval_count - nearest) <= 2 * math.ulp(interval_count):
+        interval_count = nearest
+    intervals = math.ceil(interval_count)
     count = 2 * resolution * (intervals + 1)
     if count > max_triangles:
         raise ValueError('Thread exceeds triangle budget')
