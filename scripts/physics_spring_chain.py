@@ -5,6 +5,7 @@ Each bend limit is a cone about its corresponding world-space rest vector, not
 an authored rig constraint. No root rotation, collision or clip output is implied.
 """
 import math
+from collections.abc import Sequence
 
 import numpy as np
 
@@ -23,7 +24,26 @@ def _number(value, name, low, high):
     return value
 
 
-def _vectors(value, name):
+def _vectors(value, name, limit=None):
+    # Inspect dimensions before conversion or elementwise operations: even a
+    # tiny broadcast view can describe an enormous array.
+    def vector_shape(item):
+        if isinstance(item, np.ndarray):
+            return item.shape == (3,)
+        return (isinstance(item, Sequence) and not isinstance(item, (str, bytes))
+                and len(item) == 3 and all(np.isscalar(x) for x in item))
+
+    if isinstance(value, np.ndarray):
+        valid = (value.shape == (3,) if limit is None else
+                 value.ndim == 2 and value.shape[1:] == (3,)
+                 and 1 <= value.shape[0] <= limit)
+    elif isinstance(value, Sequence) and not isinstance(value, (str, bytes)):
+        valid = (vector_shape(value) if limit is None else
+                 1 <= len(value) <= limit and all(vector_shape(row) for row in value))
+    else:
+        valid = False
+    if not valid:
+        raise ValueError(f'invalid {name} shape')
     try:
         result = np.asarray(value, dtype=np.float64)
     except (TypeError, ValueError, OverflowError) as exc:
@@ -43,12 +63,8 @@ def solve_chain(root_positions, rest_segments, *, fps, substeps, stiffness,
     Gravity is world acceleration. Projection enforces lengths and each cone at
     every substep. Inputs are bounded to keep work and arithmetic finite.
     """
-    roots = _vectors(root_positions, 'root positions')
-    rest = _vectors(rest_segments, 'rest segments')
-    if roots.ndim != 2 or roots.shape[1:] != (3,) or not 1 <= len(roots) <= MAX_FRAMES:
-        raise ValueError('root positions must have shape (1..10000, 3)')
-    if rest.ndim != 2 or rest.shape[1:] != (3,) or not 1 <= len(rest) <= MAX_SEGMENTS:
-        raise ValueError('rest segments must have shape (1..64, 3)')
+    roots = _vectors(root_positions, 'root positions', MAX_FRAMES)
+    rest = _vectors(rest_segments, 'rest segments', MAX_SEGMENTS)
     lengths = np.linalg.norm(rest, axis=1)
     if np.any(lengths < 1e-6) or np.any(lengths > 1e6):
         raise ValueError('invalid rest segment length')
@@ -63,13 +79,14 @@ def solve_chain(root_positions, rest_segments, *, fps, substeps, stiffness,
     damping = _number(damping, 'damping', 0, 1000)
     angle = _number(max_angle_rad, 'max_angle_rad', 0, math.pi)
     gravity = _vectors(gravity, 'gravity')
-    if gravity.shape != (3,):
-        raise ValueError('gravity must have shape (3,)')
     dt = 1.0 / (fps * substeps)
     if stiffness * dt * dt > 1:
         raise ValueError('stiffness exceeds the fixed-step stability bound')
     directions = rest / lengths[:, None]
-    positions = np.vstack((roots[0], roots[0] + np.cumsum(rest, axis=0)))
+    positions = np.empty((len(rest) + 1, 3), dtype=np.float64)
+    positions[0] = roots[0]
+    for i, segment in enumerate(rest):
+        positions[i + 1] = positions[i] + segment
     previous = positions.copy()
     output = np.empty((len(roots), len(rest) + 1, 3), dtype=np.float64)
     output[0] = positions

@@ -3,11 +3,12 @@ import math
 from pathlib import Path
 import sys
 import unittest
+from unittest.mock import patch
 
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
-from physics_spring_chain import solve_chain
+from physics_spring_chain import _vectors, solve_chain
 
 
 class SpringChainTests(unittest.TestCase):
@@ -30,6 +31,44 @@ class SpringChainTests(unittest.TestCase):
         samples = self.solve(roots)
         expected = np.array([[0., 0., 0.], [0., -1., 0.], [0., -2., 0.]])
         np.testing.assert_allclose(samples, np.broadcast_to(expected, samples.shape), atol=1e-12)
+
+    def test_mixed_scale_stationary_chain_starts_at_rest(self):
+        roots = np.tile([-1e6, 0., 0.], (4, 1))
+        rest = np.array([[1e6, 0., 0.], [1e-6, 1e-6, 0.]])
+        samples = solve_chain(roots, rest, **(self.options | dict(
+            stiffness=0., max_angle_rad=0.)))
+        expected = np.array([[-1e6, 0., 0.], [0., 0., 0.], [1e-6, 1e-6, 0.]])
+        np.testing.assert_allclose(samples, np.broadcast_to(expected, samples.shape),
+                                   rtol=0., atol=1e-20)
+
+    def test_oversized_vectors_rejected_before_conversion(self):
+        huge = np.broadcast_to(0., (1_000_000_000, 3))
+        huge_row = np.broadcast_to(0., (1_000_000_000,))
+        cases = [('roots', huge, 10000), ('rest', huge, 64),
+                 ('gravity', huge, None), ('roots', [huge_row], 10000),
+                 ('rest', [huge_row], 64), ('gravity', [huge_row, 0., 0.], None),
+                 ('roots', range(10001), 10000), ('rest', range(65), 64),
+                 ('gravity', range(10000), None)]
+        for name, value, limit in cases:
+            with self.subTest(argument=name), \
+                    patch('physics_spring_chain.np.asarray', side_effect=AssertionError('converted')):
+                with self.assertRaises(ValueError):
+                    _vectors(value, name, limit)
+
+    def test_solver_rejects_oversized_vector_shapes(self):
+        roots = [[0., 0., 0.]]
+        rest = [[0., -1., 0.]]
+        cases = [dict(root_positions=np.broadcast_to(0., (10001, 3))),
+                 dict(rest_segments=np.broadcast_to(0., (65, 3))),
+                 dict(gravity=np.broadcast_to(0., (10001, 3))),
+                 dict(root_positions=[[0.] * 10001]),
+                 dict(rest_segments=[[0.] * 10001]),
+                 dict(gravity=[[0.] * 10001, 0., 0.])]
+        for overrides in cases:
+            args = dict(root_positions=roots, rest_segments=rest, **self.options)
+            args.update(overrides)
+            with self.subTest(argument=next(iter(overrides))), self.assertRaises(ValueError):
+                solve_chain(**args)
 
     def test_translation_followthrough_and_damped_return(self):
         roots = np.zeros((240, 3))
