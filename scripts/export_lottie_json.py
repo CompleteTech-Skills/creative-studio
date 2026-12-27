@@ -120,7 +120,7 @@ def export_lottie(rig, profile):
         if bone['parent'] is None:
             position = [position[i]*fit+offset[i] for i in range(2)]
             sx, sy = sx*fit, sy*fit
-        layer = {'ty': 4, 'ind': indices[bone['id']], 'nm': names.get(bone['id'], bone['id']),
+        layer = {'ty': 4, 'ind': indices[bone['id']], 'nm': names[bone['id']],
                  'ks': _transform(bone['pivot'][:], position, [sx*100, sy*100], rotation),
                  'ip': 0, 'op': 1, 'st': 0, 'sr': 1,
                  'shapes': [_shape(path) for path in reversed(rig['paths']) if path['bone'] == bone['id']]}
