@@ -15,7 +15,7 @@ from unittest import mock
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'scripts'))
 from generate_schemas import build as generated_schemas
-from rig_errors import RigError
+from rig_errors import RigError, decode_json
 import subd_retopo
 from subd_retopo_contracts import (DISPLACEMENT, KINDS, LIMITS, REPORT, SURFACE, check_surface, crease_sharpness,
                                    file_references, schemas, subdivided_counts, validate_contract)
@@ -250,6 +250,12 @@ class ContractTests(unittest.TestCase):
                 value['cage'].update(changes)
                 self.rejects(value, 'CAGE', '/cage')
 
+    def test_cage_reserves_inner_edges_for_interior_vertices(self):
+        value = surface([(0, 1, 2), (2, 1, 3)])
+        validate_contract(value)
+        value['cage']['vertices'] = 5
+        self.rejects(value, 'CAGE', '/cage')
+
     def test_creases_name_each_edge_and_vertex_once(self):
         crease = lambda a, b, weight=.5: dict(vertices=[a, b], weight=weight)
         for creases, asset in (([crease(1, 0)], '/edge_creases/0/vertices'),
@@ -281,7 +287,8 @@ class ContractTests(unittest.TestCase):
         for weight in (*invalid, -.5, 1.01):
             with self.subTest(weight=weight), self.assertRaises(RigError):
                 crease_sharpness(weight)
-        for level in (*invalid, 0, 2.9, 6):
+        rounded = decode_json("5.0000000000000001", mark_rounded_integers=True)
+        for level in (*invalid, 0, 2.9, 6, rounded):
             with self.subTest(level=level), self.assertRaises(RigError):
                 subdivided_counts(cage, level)
         for bad in (None, {}, dict(cage, edges=11), dict(cage, faces=0),
@@ -304,6 +311,26 @@ class ContractTests(unittest.TestCase):
                 validate_contract(report(faces))
         self.assertEqual(count(grid(3, 4, wrap=True))['singularity_poles'], 0)
         self.assertIsNone(count([(0, 1, 2, 3)])['interior_valence4_ratio'])
+
+    def test_inner_edges_can_join_each_interior_pair_only_once(self):
+        value = report([(4, i, (i + 1) % 4) for i in range(4)])
+        validate_contract(value)
+        # Four inner edges can supply only five ends to two interior vertices.
+        for regular in (1, 2):
+            with self.subTest(regular=regular):
+                value['result'].update(vertices=6, interior_vertices=2, interior_valence4_vertices=regular,
+                                       singularity_poles=2 - regular, interior_valence4_ratio=regular / 2)
+                self.rejects(value, 'TOPOLOGY', '/result/interior_valence4_vertices')
+
+    def test_boundary_and_nonmanifold_edges_share_outer_pairs(self):
+        grid_report = report(grid(2, 1))
+        grid_report['result'].update(interior_vertices=3, singularity_poles=3, interior_valence4_ratio=0)
+        self.rejects(grid_report, 'TOPOLOGY', '/result/interior_vertices')
+        # Four outer vertices allow six boundary edges but no additional shared edge.
+        fan = report(TETRAHEDRON + [(4, 5, i) for i in (6, 7, 8)])
+        validate_contract(fan)
+        fan['result'].update(interior_vertices=5, singularity_poles=5)
+        self.rejects(fan, 'TOPOLOGY', '/result/interior_vertices')
 
     def test_regular_vertices_leave_enough_edge_ends_for_poles(self):
         octahedron = [(tip, i, (i + 1) % 4) for tip in (4, 5) for i in range(4)]
@@ -578,6 +605,28 @@ class CommandTests(unittest.TestCase):
             self.assertEqual(self.rejects('SUBD_RETOPO_LIMIT')['asset'], '/surface/bytes')
             self.write(edit(json.loads(self.manifest.read_text(encoding='utf-8')), 'surface/bytes', 700))
             self.rejects('SUBD_RETOPO_SIZE')
+
+    def test_fractional_levels_cannot_round_to_whole_levels(self):
+        exact = json.dumps(surface(level=5.0))
+        for referenced in (False, True):
+            with self.subTest(referenced=referenced):
+                write = (lambda text: self.bind(text.encode())) if referenced else self.write
+                write(exact)
+                self.assertEqual(self.validate()[0], 0)
+                write(exact.replace('5.0', '5.0000000000000001'))
+                self.assertEqual(self.rejects('SUBD_RETOPO_SCHEMA')['asset'], '/level')
+
+    def test_whole_fields_reject_rounded_json_numbers(self):
+        for value, path in ((surface(), 'schema_version'), (surface(), 'edge_creases/0/vertices/1'),
+                            (surface(), 'cage/file/bytes'), (report(), 'target_faces'),
+                            (report(), 'result/edges'), (displacement(), 'image/margin_px')):
+            with self.subTest(path=path):
+                original = value
+                for key in path.split('/'):
+                    original = original[int(key) if key.isdigit() else key]
+                raw = json.dumps(edit(value, path, 'token'))
+                self.write(raw.replace('"token"', f'{original}.0000000000000001'))
+                self.assertEqual(self.rejects('SUBD_RETOPO_SCHEMA')['asset'], '/' + path)
 
     def test_validate_reports_bad_records(self):
         text = json.dumps(surface())

@@ -15,7 +15,7 @@ import unicodedata
 
 from model3d_contracts import IDENTIFIER_PATTERN, LIMITS as MODEL3D_LIMITS, schemas as model3d_schemas
 from rig_contracts import arr, obj, ref
-from rig_errors import RigError, finite_json, portable_name, require
+from rig_errors import RigError, RoundedJsonInteger, finite_json, portable_name, require
 
 VERSION = '1.0.0'
 SURFACE, REPORT, DISPLACEMENT = KINDS = ('subd-surface-spec', 'quad-retopo-report', 'multires-displacement-spec')
@@ -134,8 +134,14 @@ def crease_sharpness(weight):
 
 
 def _whole(value, minimum, maximum):
-    return (isinstance(value, Real) and not isinstance(value, bool) and
+    return (isinstance(value, Real) and not isinstance(value, (bool, RoundedJsonInteger)) and
             minimum <= value <= maximum and value == int(value))
+
+
+def _max_interior_ends(inner, interior):
+    # Only an edge joining two interior vertices contributes a second end,
+    # and each such pair can be joined just once.
+    return inner + min(inner, interior * (interior - 1) // 2)
 
 
 def subdivided_counts(cage, level):
@@ -154,7 +160,9 @@ def subdivided_counts(cage, level):
     # A manifold edge has one or two sides. Every vertex is used, and so has at least two edges.
     # Open borders are disjoint loops of at least three distinct vertices.
     boundary = 2 * edges - corners
+    interior = vertices - boundary
     _need((boundary == 0 or 3 <= boundary <= vertices) and
+          2 * interior <= _max_interior_ends(edges - boundary, interior) and
           3 * faces <= corners <= faces * vertices and
           vertices <= edges <= corners <= min(2, faces) * edges and
           2 * edges <= vertices * (vertices - 1), 'CAGE', 'The counts cannot belong to one manifold cage.',
@@ -215,6 +223,8 @@ def _result(value):
     outer, open_edges = vertices - interior, boundary + nonmanifold
     check(2 <= outer <= 2 * open_edges if open_edges else outer == 0,
           'Interior vertices must agree with the boundary and nonmanifold edges.', '/interior_vertices')
+    check(2 * open_edges <= outer * (outer - 1),
+          'Boundary and nonmanifold edges need distinct outer vertex pairs.', '/interior_vertices')
     check(regular + poles == interior, 'Every interior vertex is either regular or a pole.', '/singularity_poles')
     # Without multi-sided edges, boundary cycles may share vertices but cannot have loose ends.
     if boundary and not nonmanifold:
@@ -230,6 +240,7 @@ def _result(value):
     forced_four = outer == 0 and ((poles == 1 and remaining == 4) or
                                   (max_pole == 5 and remaining == 5 * poles - 1))
     check((not regular or max_interior >= 4) and
+          4 * regular + 2 * poles <= _max_interior_ends(inner, interior) and
           2 * (outer + poles) <= remaining <= outer * (vertices - 1) + poles * max_pole and
           not forced_four,
           'This many vertices of valence 4 cannot fit the edge count.', '/interior_valence4_vertices')
@@ -288,10 +299,24 @@ def check_surface(displacement, surface):
     return displacement
 
 
+@lru_cache(maxsize=1)
+def _validator_class():
+    from jsonschema import Draft202012Validator, validators
+
+    types = Draft202012Validator.TYPE_CHECKER
+
+    def exact_integer(checker, value):
+        return not isinstance(value, RoundedJsonInteger) and types.is_type(value, 'integer')
+
+    return validators.extend(Draft202012Validator, type_checker=types.redefine('integer', exact_integer))
+
+
 def _schema_error(value, schema):
     """Return the first error, followed into the first branch of a nullable field."""
-    from jsonschema import Draft202012Validator
-    error = next(Draft202012Validator(schema).iter_errors(value), None)
+    # The version uses const alone, which compares a rounded float equal to 1.
+    _need(not isinstance(value.get('schema_version'), RoundedJsonInteger), 'SCHEMA',
+          'Expected an exact schema version.', asset='/schema_version')
+    error = next(_validator_class()(schema).iter_errors(value), None)
     while error and error.context:
         error = next(item for item in error.context if item.schema_path[0] == 0)
     return error
