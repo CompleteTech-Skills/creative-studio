@@ -6,21 +6,29 @@ import json
 import os
 from pathlib import Path
 import shutil
+import stat
 import sys
 import tempfile
 import hatch
 import production_workflow as workflow
 from production_audio_dsp import add_mastering_arguments, mastering_settings
+from production_render import path_free_errors, reader_path, resolve_existing
 from rig_errors import RigError
 
 
-def _root(value):
-    path = Path(value).resolve()
-    if path.is_dir():
+def _root(value, *, strict=False):
+    path = resolve_existing(reader_path(value)) if strict else Path(value).resolve()
+    directory = stat.S_ISDIR(path.stat().st_mode) if strict else path.is_dir()
+    if directory:
         return path
     if path.name != 'project.json':
         raise ValueError('--project must identify a project directory or project.json')
     return path.parent
+
+
+@path_free_errors('project location cannot be read')
+def _generation_status(project):
+    return workflow.generation_status(_root(project, strict=True))
 
 
 def _indices(value):
@@ -122,6 +130,8 @@ def dispatch(args):
         if args.exercise_krita:
             result['consumer_exercise'] = exercise_krita(args.destination)
         return result
+    if args.command == 'generation-status':
+        return _generation_status(args.project)
     root = _root(args.project)
     if args.command == 'validate':
         from production_contracts import load_project
@@ -149,8 +159,6 @@ def dispatch(args):
         return workflow.archive_project(root, args.destination)
     if args.command == 'migrate':
         return workflow.migrate_project(root)
-    if args.command == 'generation-status':
-        return workflow.generation_status(root)
     if args.command == 'bind-generation':
         return workflow.bind_generation_run(root, args.binding, args.run_dir, hatch.read(args.requirements))
     if args.command == 'claim':

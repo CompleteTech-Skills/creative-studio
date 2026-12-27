@@ -18,9 +18,10 @@ import time
 import uuid
 import zipfile
 from PIL import Image
-from asset_contracts import check_image, hash_object, strict_keys, text
+from asset_contracts import LocationError, check_image, hash_object, strict_keys, text
 import hatch
 from portable_runs import MAX_ARCHIVE_BYTES, verify_archive
+from production_render import open_regular_file, path_free_errors, reader_path, resolve_existing
 
 WORKFLOW_VERSION = 2
 WORKFLOW_FILE = 'production-workflow.json'
@@ -41,19 +42,19 @@ def file_hash(path):
 
 def safe_path(root, relative):
     if not isinstance(relative, str) or not relative or '\\' in relative or ':' in relative:
-        raise ValueError('production reference must be a portable relative path: ' + str(relative))
+        raise LocationError('production reference must be a portable relative path')
     value = PurePosixPath(relative)
     if value.is_absolute() or '..' in value.parts or '.' == relative or value.as_posix() != relative:
-        raise ValueError('production reference escapes project or is not canonical: ' + relative)
+        raise LocationError('production reference escapes project or is not canonical')
     root = Path(root).resolve()
     target = root.joinpath(*value.parts)
     if not target.resolve().is_relative_to(root):
-        raise ValueError('production reference resolves outside project: ' + relative)
+        raise LocationError('production reference resolves outside project: ' + relative)
     current = root
     for part in value.parts:
         current = current / part
         if current.is_symlink():
-            raise ValueError('production reference contains a symlink: ' + relative)
+            raise LocationError('production reference contains a symlink: ' + relative)
     return target
 
 
@@ -74,16 +75,35 @@ def _new_state(bundle):
                                   'attempts_per_job': 3, 'concurrency': 1}, 'history': []}
 
 
+def _read_workflow(root):
+    path = Path(root) / WORKFLOW_FILE
+    with open_regular_file(path, WORKFLOW_FILE, missing_ok=True) as (stream, _):
+        return None if stream is None else stream.read()
+
+
+def _decode_workflow(payload):
+    value = json.loads(payload.decode('utf-8'))
+    if not isinstance(value, dict):
+        raise ValueError(WORKFLOW_FILE + ' must contain a workflow object')
+    return value
+
+
 def _state(root, bundle=None):
     bundle = _bundle(root, bundle)
-    path = Path(root) / WORKFLOW_FILE
-    value = hatch.read(path) if path.is_file() else _new_state(bundle)
+    payload = _read_workflow(root)
+    value = _new_state(bundle) if payload is None else _decode_workflow(payload)
+    return _validate_state(value, bundle)
+
+
+def _validate_state(value, bundle):
     if value.get('schema_version') != WORKFLOW_VERSION:
         raise ValueError('unsupported production workflow schema; run production migrate explicitly')
     if value.get('project_id') != bundle['project']['id'] or value.get('fixture') is not bundle['project']['fixture']:
         raise ValueError('production workflow project identity or fixture label changed')
     if not isinstance(value.get('reviews'), list) or not isinstance(value.get('generation_bindings'), dict):
         raise ValueError('production workflow needs review history and generation bindings')
+    if not isinstance(value.get('history', []), list):
+        raise ValueError('production workflow history must be an event list')
     limits = value.get('generation_limits')
     if not isinstance(limits, dict) or set(limits) != {'max_calls', 'attempts_per_job', 'concurrency'}:
         raise ValueError('production workflow must retain its generation limits')
@@ -571,7 +591,7 @@ def _bound_runs(root, state):
         data = hatch.manifest(run)
         if data['run_id'] != binding['run_id'] or data['fixture_mode'] is not state['fixture']:
             raise ValueError('bound acquisition identity or fixture label changed')
-        if file_hash(run / 'pet_request.json') != binding['request_sha256']:
+        if hatch.input_digest(run / 'pet_request.json') != binding['request_sha256']:
             raise ValueError('bound original request changed; create a separately identified acquisition')
         if 'director_budget' in state or 'director_budget' in data:
             from director_budget import require_production_budget
@@ -612,9 +632,26 @@ def _generation_report(bundle, state, runs):
             'accounting': 'Every recorded hatch claim counts, including failed or uncertain attempts; repair does not erase call history.'}
 
 
+@path_free_errors('project.json cannot be read')
+def _check_project_manifest(manifest):
+    with open_regular_file(manifest, 'project.json'):
+        pass
+
+
+@path_free_errors('production project cannot be read')
+def _generation_bundle(root, project):
+    from production_contracts import load_project
+    manifest = root / 'project.json'
+    if project is None:
+        return load_project(manifest, verify_hashes=False, allow_missing_assets=True, manifest_only=True)
+    _check_project_manifest(manifest)
+    return _bundle(root, project)
+
+
+@path_free_errors('production generation status cannot be read')
 def generation_status(root, project=None, reconcile=True):
-    root = Path(root).resolve()
-    bundle = _bundle(root, project, verify_hashes=False)
+    root = path_free_errors('project.json cannot be read')(resolve_existing)(reader_path(root))
+    bundle = _generation_bundle(root, project)
     state = _state(root, bundle)
     runs = _bound_runs(root, state)
     if reconcile:
@@ -981,13 +1018,13 @@ def migrate_project(root):
     root = Path(root).resolve()
     with hatch.ownership(root):
         bundle = _bundle(root)
-        path = root / WORKFLOW_FILE
-        if not path.is_file():
+        payload = _read_workflow(root)
+        if payload is None:
             _save(root, _new_state(bundle))
             return {'migrated': False, 'initialized': True, 'schema_version': WORKFLOW_VERSION}
-        old = hatch.read(path)
+        old = _decode_workflow(payload)
         if old.get('schema_version') == WORKFLOW_VERSION:
-            _state(root, bundle)
+            _validate_state(old, bundle)
             return {'migrated': False, 'schema_version': WORKFLOW_VERSION}
         if old.get('schema_version') != 1:
             raise ValueError('only production workflow schema 1 can migrate explicitly to 2')
@@ -999,8 +1036,9 @@ def migrate_project(root):
                 not isinstance(old.get('generation_bindings'), dict)):
             raise ValueError('migration requires intact source identity, review history and acquisition bindings')
         backup = root / ('migration-workflow-v1-' + uuid.uuid4().hex + '.json')
-        shutil.copyfile(path, backup)
-        if file_hash(path) != file_hash(backup):
+        backup.write_bytes(payload)
+        backup_sha256 = file_hash(backup)
+        if hashlib.sha256(payload).hexdigest() != backup_sha256:
             raise ValueError('migration source backup verification failed')
         state = _new_state(bundle)
         state['generation_bindings'] = copy.deepcopy(old['generation_bindings'])
@@ -1009,7 +1047,7 @@ def migrate_project(root):
         state['history'] = copy.deepcopy(old.get('history', []))
         _event(state, 'workflow-migrated', source_schema=1, destination_schema=WORKFLOW_VERSION,
                previous_reviews=copy.deepcopy(old['reviews']), backup=backup.name,
-               backup_sha256=file_hash(backup), review_required=True)
+               backup_sha256=backup_sha256, review_required=True)
         _bound_runs(root, state)
         for key, low, high in (('max_calls', 0, 256), ('attempts_per_job', 1, 100), ('concurrency', 1, 16)):
             value = state['generation_limits'].get(key)
@@ -1059,7 +1097,7 @@ def _import_descriptor(descriptor):
     return value, location
 
 
-def _component_import(root, bundle, character_id, version, component_id, spec, source, new_version, provenance):
+def _component_import(root, bundle, state, character_id, version, component_id, spec, source, new_version, provenance):
     from io import BytesIO
     from production_contracts import load_project
     character = _character(bundle, character_id, version)
@@ -1139,7 +1177,6 @@ def _component_import(root, bundle, character_id, version, component_id, spec, s
         os.replace(candidate, Path(root) / 'project.json')
     finally:
         candidate.unlink(missing_ok=True)
-    state = _state(root, bundle)
     _event(state, 'component-imported', character_id=character_id, previous_version=version,
            new_version=new_version, component_id=component_id, drawing_id=drawing_id,
            source_sha256=source_sha256, image_sha256=image_sha256, provenance_kind=provenance['kind'])
@@ -1164,9 +1201,10 @@ def import_component(root, character_id, version, component_id, descriptor, new_
         bundle = _bundle(root)
         if spec.get('fixture') is not bundle['project']['fixture']:
             raise ValueError('component import must preserve the explicit project fixture label')
+        state = _state(root, bundle)
         provenance = {'kind': 'import', 'origin': spec['origin'], 'fixture': spec['fixture'],
                       **{key: spec[key] for key in ('attribution', 'permissions') if key in spec}}
-        return _component_import(root, bundle, character_id, version, component_id, spec, source,
+        return _component_import(root, bundle, state, character_id, version, component_id, spec, source,
                                  new_version, provenance)
 
 
@@ -1207,7 +1245,7 @@ def adopt_generated_component(root, binding_id, job, character_id, version, comp
                           'acquisition': {'run_id': data['run_id'], 'job': job,
                               'receipt_path': receipt_relative, 'receipt_sha256': receipt_sha256,
                               'model_call': copy.deepcopy(model)}}
-            return _component_import(root, bundle, character_id, version, component_id, spec, source,
+            return _component_import(root, bundle, state, character_id, version, component_id, spec, source,
                                      new_version, provenance)
 
 

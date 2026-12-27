@@ -13,6 +13,11 @@ after renaming `records/READY`, the next writer syncs its directory before
 proceeding. Rerunning `upgrade_storage()` verifies both directions and then records
 the SQLite flag.
 
+The library and its outputs need drives that support atomic exclusive rename.
+If a drive cannot publish without risking replacement, choose folders on other
+suitable drives; publication does not fall back to a replacing rename. See
+[shared publication](atomic-publication.md) for the platform boundary.
+
 ## Publication and failure boundaries
 
 Registration verifies the source files and semantic manifest through the existing

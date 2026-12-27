@@ -48,8 +48,9 @@ class EvidenceScrub(unittest.TestCase):
         self.assertIn(move["relocated"], self.history["files"][review])
         current = stored[move["original"].removeprefix(folder)]
         self.assertEqual(record(review)["evidence_sha256"][current["original_path"]], entry["before"]["sha256"])
-        self.assertEqual(move["sha256"], entry["before"]["sha256"])
-        self.assertEqual(move["scrubbed_sha256"], entry["after"]["sha256"])
+        self.assertEqual(move["original_evidence"], current["original_evidence"])
+        self.assertEqual(move["original_evidence"]["sha256"], entry["before"]["sha256"])
+        self.assertEqual(move["sha256"], entry["after"]["sha256"])
         self.assertIn(RECEIPT, move["path_scrub"])
         self.assertEqual(current["sha256"], entry["after"]["sha256"])
         self.assertEqual(current["bytes"], entry["after"]["bytes"])
