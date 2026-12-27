@@ -22,6 +22,41 @@ class WardrobeWeightsTests(unittest.TestCase):
         return transfer_weights(np.array(points, dtype=float), self.body, self.faces,
                                 self.indices, self.weights, **kwargs)
 
+    def test_integer_midpoint_with_float_body(self):
+        n = 2**53
+        body = np.array([[n, 0, 0], [n+2, 0, 0], [n, 2, 0]], dtype=float)
+        point = np.array([[n+1, 0, 0]], dtype=np.int64)
+        indices, weights = transfer_weights(point, body, self.faces, self.indices, self.weights)
+        np.testing.assert_array_equal(indices[0, :2], [0, 1])
+        np.testing.assert_array_equal(weights[0], [.5, .5, 0, 0])
+
+    def test_face_collapsed_by_float64_screening(self):
+        n = 2**54
+        for dtype in (np.int64, np.uint64, np.longdouble):
+            if dtype == np.longdouble and np.finfo(dtype).nmant < 54:
+                continue
+            with self.subTest(dtype=dtype):
+                body = np.array([[n, 0, 0], [n+2, 0, 0], [n, 2, 0]], dtype=dtype)
+                point = np.array([[n+1, 0, 0]], dtype=dtype)
+                _, weights = transfer_weights(point, body, [[0, 0, 0], [0, 1, 2]],
+                                              self.indices, self.weights, chunk_size=1)
+                np.testing.assert_array_equal(weights[0], [.5, .5, 0, 0])
+
+    def test_integer_nearest_vertex_before_rounding(self):
+        n = 2**53
+        body = np.array([[n, 0, 0], [n+1, 0, 0], [n, 2, 0]], dtype=np.int64)
+        indices, _ = transfer_weights(body[1:2], body, [], self.indices, self.weights, chunk_size=1)
+        self.assertEqual(indices[0, 0], 1)
+
+    def test_complex_inputs_are_rejected_before_conversion(self):
+        for name in ('joint_weights', 'garment_positions', 'body_positions'):
+            inputs = dict(garment_positions=self.body[:1], body_positions=self.body,
+                          triangles=self.faces, joint_indices=self.indices, joint_weights=self.weights)
+            inputs[name] = inputs[name].astype(complex)
+            inputs[name].imag[:] = np.nan
+            with self.subTest(name=name), self.assertRaises(ValueError):
+                transfer_weights(**inputs)
+
     def test_vertex_edge_interior_and_outside_projection(self):
         indices, weights = self.transfer([[0, 0, 1], [.5, 0, 0], [.25, .25, 1], [2, 0, 0]], chunk_size=1)
         dense = np.zeros((4, 2))
