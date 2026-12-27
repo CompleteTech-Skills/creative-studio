@@ -9,8 +9,8 @@
   const canvas = $("canvas"), comparison = $("comparison"), audio = $("audio");
   const stage = document.createElement("canvas"), pinnedStage = document.createElement("canvas");
   for (const item of [canvas, comparison, stage, pinnedStage]) { item.width = width; item.height = height; }
-  const state = {frame: 0, renderedFrame: -1, pinned: null, playing: false, epoch: 0, paintEpoch: 0,
-    startFrame: 0, startTime: 0, animation: null, painting: false};
+  const state = {frame: 0, renderedFrame: -1, pinned: null, playing: false, epoch: 0, paintEpoch: 0, asked: 0,
+    seekTarget: 0, startFrame: 0, startTime: 0, animation: null, painting: false, typing: false};
   const hidden = new Set();
   const images = new Map();
   const imageLimit = Math.max(1, Math.min(64, Math.floor(32 * 1024 * 1024 / (width * height * 4))));
@@ -56,7 +56,9 @@
 
   function inspect(index) {
     const entry = manifest.frames[index];
-    $("frame-number").value = index;
+    // Writing to the focused field would clear its selection, so the next digit would
+    // join the old number. The label beside it always shows the current frame.
+    if (!state.typing && document.activeElement !== $("frame-number")) $("frame-number").value = index;
     $("scrubber").value = index;
     $("frame-label").textContent = `${index} / ${count - 1}`;
     $("caption").textContent = `Frame ${index} · ${(index / fps).toFixed(3)} s`;
@@ -75,10 +77,16 @@
     try {
       let completed;
       do {
-        const epoch = state.paintEpoch, index = state.frame, pinned = state.pinned;
+        const epoch = state.paintEpoch, asked = state.asked, index = state.frame, pinned = state.pinned;
         const mode = $("comparison-mode").value;
-        await compose(index, stage);
-        if (pinned !== null && mode !== "off") await compose(pinned, pinnedStage);
+        try {
+          await compose(index, stage);
+          if (pinned !== null && mode !== "off") await compose(pinned, pinnedStage);
+        } catch (error) {
+          // The reviewer has asked for something newer, so draw that instead. Playback
+          // moving on doesn't count: it stops here and names the missing picture.
+          if (asked === state.asked || state.seekTarget === index) throw error;
+        }
         if (epoch !== state.paintEpoch) continue;
         const context = canvas.getContext("2d");
         context.clearRect(0, 0, width, height); context.globalAlpha = 1; context.drawImage(stage, 0, 0);
@@ -105,7 +113,11 @@
     state.epoch++; state.playing = false;
     cancelAnimationFrame(state.animation); audio.pause(); $("play").textContent = "Play";
   }
-  function setFrame(value) { state.frame = clamp(value); requestPaint(); }
+  function setFrame(value, playback = false) {
+    state.frame = clamp(value);
+    if (!playback) { state.asked++; state.seekTarget = state.frame; }
+    requestPaint();
+  }
 
   async function seekAudio(seconds, epoch) {
     if (!manifest.audio) return;
@@ -163,13 +175,13 @@
     const next = $("audio-enabled").checked
       ? (audio.seeking ? state.frame : Math.floor(audio.currentTime * fps + 1e-7))
       : state.startFrame + Math.floor((now - state.startTime) * fps / 1000);
-    if (next >= count) { setFrame(count - 1); pause(); return; }
-    if (next !== state.frame) setFrame(next);
+    if (next >= count) { setFrame(count - 1, true); pause(); return; }
+    if (next !== state.frame) setFrame(next, true);
     state.animation = requestAnimationFrame(tick);
   }
   async function play() {
     if (state.playing) { pause(); return; }
-    if (state.frame === count - 1) setFrame(0);
+    if (state.frame === count - 1) setFrame(0, true);
     const epoch = ++state.epoch;
     try {
       if ($("audio-enabled").checked) {
@@ -206,12 +218,31 @@
   }
   $("previous").addEventListener("click", () => seek(state.frame - 1));
   $("next").addEventListener("click", () => seek(state.frame + 1));
-  $("frame-number").addEventListener("change", event => seek(event.target.value));
+  // Enter or leaving the field goes to the typed number. Blur and Enter handle it
+  // themselves, because the browser sends no change event when the typed number equals
+  // the one shown before, even if another frame is current by then.
+  const frameNumber = $("frame-number");
+  let committedFrame = null;
+  function applyTyped() {
+    if (!state.typing) return false;
+    state.typing = false; seek(frameNumber.value); frameNumber.value = state.frame;
+    return true;
+  }
+  frameNumber.addEventListener("input", () => { state.typing = true; committedFrame = null; });
+  frameNumber.addEventListener("change", () => { if (applyTyped()) committedFrame = state.frame; });
+  frameNumber.addEventListener("blur", () => {
+    if (!applyTyped() && committedFrame !== state.frame) frameNumber.value = state.renderedFrame < 0 ? state.frame : state.renderedFrame;
+    committedFrame = null;
+  });
+  frameNumber.addEventListener("keydown", event => {
+    if (event.key === "Enter" && applyTyped()) committedFrame = state.frame;
+    if (event.key === "Escape") { state.typing = false; committedFrame = null; frameNumber.blur(); }
+  });
   $("scrubber").addEventListener("input", event => seek(event.target.value));
   $("play").addEventListener("click", () => void play()); $("pin").addEventListener("click", pin);
   $("comparison-mode").addEventListener("change", () => { if (state.pinned === null) state.pinned = state.frame; requestPaint(); });
   $("audio-enabled").addEventListener("change", () => pause());
-  audio.addEventListener("ended", () => { setFrame(count - 1); pause(); });
+  audio.addEventListener("ended", () => { setFrame(count - 1, true); pause(); });
   document.addEventListener("visibilitychange", () => { if (document.hidden) pause(); });
   document.addEventListener("keydown", event => {
     if (["INPUT", "SELECT", "TEXTAREA"].includes(event.target.tagName)) return;

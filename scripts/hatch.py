@@ -147,7 +147,13 @@ def atomic(path, value):
             out.flush()
             os.fsync(out.fileno())
         os.replace(temporary, path)
-    finally:
+    except BaseException:
+        try:
+            temporary.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+    else:
         temporary.unlink(missing_ok=True)
 
 
@@ -423,12 +429,7 @@ def release_budget(root, data, name, *, idempotency_key, outcome, evidence):
     return budget.release(job_for(data, name), idempotency_key=idempotency_key,
                           outcome=outcome, evidence=evidence)
 
-def reconcile(root, data):
-    """Invalidate stale work without ever launching or duplicating generation."""
-    root = Path(root).resolve()
-    budget = _native_budget(root, data, recovery=True)
-    if budget is not None:
-        budget.reconcile()
+def _stale_jobs(root, data):
     stale = set()
     for job in data['jobs']:
         if job['status'] not in ('generated', 'running'):
@@ -444,6 +445,16 @@ def reconcile(root, data):
             valid = False
         if not valid:
             stale |= descendants(data, job['id'])
+    return stale
+
+
+def reconcile(root, data):
+    """Invalidate stale work without ever launching or duplicating generation."""
+    root = Path(root).resolve()
+    budget = _native_budget(root, data, recovery=True)
+    if budget is not None:
+        budget.reconcile()
+    stale = _stale_jobs(root, data)
     changed = False
     for job in data['jobs']:
         if job['id'] not in stale:
@@ -1010,8 +1021,14 @@ def validate(root, data):
     return {'validated': True, 'extracted_states': changed, 'visual_review_required': True}
 
 
-def require_valid(root, data):
-    reconcile(root, data)
+def require_valid(root, data, *, read_only=False):
+    """Require current validation under run ownership without recovery writes in read-only mode."""
+    if read_only:
+        _native_budget(root, data, recovery=True)
+        if _stale_jobs(root, data):
+            raise ValueError('missing or stale deterministic validation')
+    else:
+        reconcile(root, data)
     record = data.get('gates', {}).get('validated')
     if not base_review_current(root, data) or not record or record['hashes'] != artifact_hashes(root):
         raise ValueError('missing or stale deterministic validation')
