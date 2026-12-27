@@ -1,10 +1,22 @@
 #!/usr/bin/env python3
-"""Reject absolute local paths in added lines, or in every tracked text file."""
+"""Check local paths in Git history or restricted folder names in the checkout."""
 
 import argparse
+import hashlib
+import io
+import lzma
+import os
+from pathlib import Path
 import re
+import stat
 import subprocess
 import sys
+import tarfile
+import zipfile
+import zlib
+
+from atomic_publish import pinned_directory_fd
+from portable_paths import existing_relative
 
 
 LOCAL_PATH = re.compile(
@@ -51,7 +63,8 @@ def added_lines(patch):
 
 def report(filename, line_number, fallback):
     location = fallback
-    if filename and SAFE_FILENAME.fullmatch(filename) and not LOCAL_PATH.search(b"/" + filename):
+    if (filename and SAFE_FILENAME.fullmatch(filename) and not LOCAL_PATH.search(b"/" + filename)
+            and not contains_folder(filename)):
         location = filename.decode("ascii")
     print(f"{location}:{line_number}: absolute local path", file=sys.stderr)
 
@@ -77,6 +90,171 @@ def report_paths(merge_base, head):
     return matches
 
 
+# The leading byte limits the number of substrings to hash.
+FOLDER_DIGESTS = {
+    b"h": {
+        11: bytes.fromhex("b84efcb73651c0135fd2ad18183624aad31d47c3b33e512cef92e49b3c76d0e5"),
+        27: bytes.fromhex("5447f13945469931622309522f015e00f3a12fad277c27672bab3bbdfabddb4d"),
+    },
+}
+MAX_EXPANDED = 128 * 1024 * 1024
+
+
+def contains_folder(data):
+    for prefix, digests in FOLDER_DIGESTS.items():
+        start = 0
+        while (start := data.find(prefix, start)) != -1:
+            for length, digest in digests.items():
+                if hashlib.sha256(data[start:start + length]).digest() == digest:
+                    return True
+            start += 1
+    return False
+
+
+def scan_gzip(data, depth):
+    # gzip readers concatenate members. A ZIP reader would then see only the
+    # last central directory, so inspect each member and the joined stream.
+    parts = []
+    remaining = MAX_EXPANDED
+    offset = 0
+    while data.startswith(b"\x1f\x8b", offset):
+        decoder = zlib.decompressobj(16 + zlib.MAX_WBITS)
+        part = io.BytesIO()
+        # Bound the suffix copied into unused_data for each short member.
+        while not decoder.eof:
+            chunk = data[offset:offset + 65536]
+            if not chunk:
+                raise ValueError("incomplete gzip member")
+            offset += len(chunk)
+            expanded = decoder.decompress(chunk, remaining + 1)
+            remaining -= len(expanded)
+            if remaining < 0:
+                raise ValueError("archive limit")
+            part.write(expanded)
+        if part.tell():
+            parts.append(part.getvalue())
+        offset -= len(decoder.unused_data)
+        while data.startswith(b"\0", offset):
+            offset += 1
+    if offset < len(data) and not zipfile.is_zipfile(io.BytesIO(data[offset:])):
+        raise ValueError("unexpected trailing gzip data")
+    if scan_bytes(b"".join(parts), depth):
+        return True
+    return len(parts) > 1 and any(scan_bytes(part, depth) for part in parts)
+
+
+def scan_bytes(data, depth=0):
+    if contains_folder(data):
+        return True
+    if depth > 8 or len(data) > MAX_EXPANDED:
+        raise ValueError("archive limit")
+    stream = io.BytesIO(data)
+    # ZIP detection searches backwards and can select just the last ZIP in a TAR.
+    try:
+        archive = tarfile.open(fileobj=stream, mode="r:")
+    except tarfile.TarError:
+        pass
+    else:
+        with archive:
+            # A concatenated TAR can have additional members past the padding.
+            archive.ignore_zeros = True
+            total = 0
+            for member in archive:
+                if contains_folder(os.fsencode(member.name)):
+                    return True
+                if (member.issym() or member.islnk()) and contains_folder(os.fsencode(member.linkname)):
+                    return True
+                total += member.size
+                if total > MAX_EXPANDED:
+                    raise ValueError("archive limit")
+                if member.isfile() and scan_bytes(archive.extractfile(member).read(), depth + 1):
+                    return True
+
+    # A ZIP can follow a TAR or another ZIP. ZipFile opens the last one,
+    # so probe the prefix before its first local header as well.
+    stream.seek(0)
+    total = 0
+    while zipfile.is_zipfile(stream):
+        stream.seek(0)
+        with zipfile.ZipFile(stream) as archive:
+            start = archive.start_dir
+            for member in archive.infolist():
+                start = min(start, member.header_offset)
+                if contains_folder(member.filename.encode("utf-8")):
+                    return True
+                total += member.file_size
+                if total > MAX_EXPANDED:
+                    raise ValueError("archive limit")
+                if member.file_size and scan_bytes(archive.read(member), depth + 1):
+                    return True
+        if start == 0:
+            break
+        if start < 0 or start >= stream.seek(0, io.SEEK_END):
+            raise ValueError("invalid ZIP offset")
+        stream.truncate(start)
+        stream.seek(0)
+
+    if data.startswith(b"\x1f\x8b"):
+        return scan_gzip(data, depth + 1)
+    return False
+
+
+def read_tracked_payload(path, mode, *, dir_fd=None):
+    before = os.stat(path, dir_fd=dir_fd, follow_symlinks=False)
+    if mode == b"120000" and stat.S_ISLNK(before.st_mode):
+        return os.fsencode(os.readlink(path, dir_fd=dir_fd))
+
+    # Git can check out symlinks as plain files containing their target text.
+    if (not stat.S_ISREG(before.st_mode)
+            or getattr(before, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT):
+        raise ValueError("expected a regular file")
+    flags = (os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+             | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0))
+    with os.fdopen(os.open(path, flags, dir_fd=dir_fd), "rb") as stream:
+        opened = os.fstat(stream.fileno())
+        if not stat.S_ISREG(opened.st_mode) or not os.path.samestat(before, opened):
+            raise ValueError("tracked file changed before opening")
+        return stream.read(MAX_EXPANDED + 1)
+
+
+def tracked_payload(root, path, mode):
+    if os.name == "nt":
+        from atomic_windows import pinned_directory
+
+        existing_relative(path.as_posix())
+        with pinned_directory(root / path.parent):
+            return read_tracked_payload(root / path, mode)
+    with pinned_directory_fd(root / path.parent) as directory:
+        return read_tracked_payload(path.name, mode, dir_fd=directory)
+
+
+def report_tracked():
+    top = subprocess.check_output(["git", "rev-parse", "--show-toplevel"], stderr=subprocess.DEVNULL)
+    root = Path(os.fsdecode(top.removesuffix(b"\n"))).resolve(strict=True)
+    entries = git_output("-C", root, "ls-files", "--stage", "-z").split(b"\0")
+    matches = 0
+    for entry in entries:
+        if not entry:
+            continue
+        metadata, raw = entry.split(b"\t", 1)
+        mode, _, stage = metadata.split()
+        name = os.fsdecode(raw)
+        path = Path(name)
+        if stage != b"0" or path.as_posix() != name or path.anchor or ".." in path.parts:
+            raise ValueError("invalid tracked entry")
+        found = contains_folder(raw)
+        if not found and mode in (b"100644", b"100755", b"120000"):
+            payload = tracked_payload(root, path, mode)
+            if len(payload) > MAX_EXPANDED:
+                raise ValueError("file limit")
+            found = contains_folder(payload) if mode == b"120000" else scan_bytes(payload)
+        if found:
+            # Never echo a path: it could itself contain a private name.
+            print("Tracked file contains a restricted folder name.", file=sys.stderr)
+            matches += 1
+    return matches
+
+
 def is_known_text(line, start):
     prefix = line[:start].lstrip()
     if prefix == BUILD_FLAG:
@@ -87,7 +265,7 @@ def is_known_text(line, start):
     return reviewer is not None and line.startswith(reviewer, start)
 
 
-def report_tracked(commit):
+def report_tracked_text(commit):
     # git grep finds candidate lines and skips binary files. It ends with 1
     # when there are none.
     grep = subprocess.run(
@@ -116,17 +294,26 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("base", nargs="?", help="target branch commit")
     parser.add_argument("head", nargs="?", help="proposed branch commit")
-    parser.add_argument("--tracked", metavar="COMMIT", help="scan every text file of one commit")
+    parser.add_argument("--tracked", nargs="?", const=True, metavar="COMMIT",
+                        help="scan checkout for restricted names, or commit text for local paths")
     args = parser.parse_args()
     if args.tracked is None and args.head is None:
-        parser.error("give a base and a head commit, or --tracked COMMIT")
+        parser.error("give a base and a head commit, or --tracked [COMMIT]")
     if args.tracked is not None and args.base is not None:
         parser.error("--tracked takes no base or head commit")
+
+    if args.tracked is True:
+        try:
+            return 1 if report_tracked() else 0
+        except (OSError, ValueError, EOFError, RuntimeError, zlib.error, lzma.LZMAError,
+                zipfile.BadZipFile, tarfile.TarError, subprocess.CalledProcessError):
+            print("Tracked evidence scan could not complete.", file=sys.stderr)
+            return 2
 
     try:
         if args.tracked is not None:
             commit = git_output("rev-parse", "--verify", "--end-of-options", args.tracked + "^{commit}")
-            return finish(report_tracked(commit))
+            return finish(report_tracked_text(commit))
         base = git_output("rev-parse", "--verify", "--end-of-options", args.base + "^{commit}")
         head = git_output("rev-parse", "--verify", "--end-of-options", args.head + "^{commit}")
         merge_base = git_output("merge-base", base, head)

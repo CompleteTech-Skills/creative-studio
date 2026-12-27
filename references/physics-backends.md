@@ -116,6 +116,50 @@ than the world schema.
   DIRECT admits bounded initial velocities, shifted centers of mass and validated
   positive physical inertia tensors, with native readback and pose conversion.
   Unsupported requests are rejected instead of discarded.
+- Dynamic masses may differ by at most 20:1 across the world. Larger ratios fail
+  with `PHYSICS_MASS_UNSUPPORTED`. Even within this limit, a 0.5 m box dropped
+  2 m or more in Blender could rebound and fall off a 0.2 m box at ratios as low
+  as 6:1 with zero restitution. Smaller steps did not prevent it.
+- Estimated linear travel per solver step may reach at most 2/3 of the combined
+  thickness of a pair of colliders. Larger bounds fail admission with
+  `PHYSICS_TIME_UNSUPPORTED`. A suggested `substeps` value accounts for all
+  pairs, the tighter initial overlap limit, the clock, impulse alignment and
+  resource budgets. Suggestions reserve space for the largest possible PyBullet
+  solver-state document. An actual run enforces the 32 MiB limit on the encoded
+  bytes. Source geometry and animation can impose further limits. Bullet tests contact
+  once per step, so faster travel can skip a thin collider. Speed is bounded from
+  gravity, drop, initial velocity, forces and impulses through the last completed
+  step needed to sample the clip. Force duration follows Blender's baked effector
+  frames or PyBullet's exact step overlap. Swept free-flight bounds skip checks
+  for an isolated dynamic body against static colliders and for pairs of isolated
+  dynamic bodies when there are no kinematic colliders. A possible impact
+  can redirect a body outside its sweep. If any dynamic body could make
+  such contact, all pairs retain their travel checks and the resting
+  shortcut below is disabled. Kinematic motion, spin and
+  speed passed on by collisions are not predicted. Dynamic pairs use a time-based
+  bound, so long resting stacks can be refused conservatively. A stationary
+  sphere or flat box resting on a level static box face is charged only one
+  step of gravity against its support. Its pair check is skipped
+  with another resting body or a free body whose sweep misses it.
+  This requires centered mass, zero initial motion, no applied forces or impulses,
+  no other potential contact at the resting position and no kinematic colliders.
+  Blender also requires clearance from the support edges to allow for
+  single-precision rounding of positions and dimensions. Both this clearance
+  and the swept bounds allow for differences between admitted mesh vertices
+  and the declared primitive.
+  A positive PyBullet `contact_penetration_tolerance` disables this shortcut
+  because the body can fall into its support. Common gravity
+  cancels for pairs with equal linear damping and sleeping disabled when neither
+  body can hit another collider first, no third body can be redirected
+  into the pair and there are no kinematic colliders. PyBullet checks
+  its velocity limit after each step. Admission estimates travel independently of
+  that limit. In measured drops nothing passed
+  through at or below 1/2. Between 1/2 and 2/3 about one drop in six still did.
+  Requested angular velocity is also excluded. PyBullet does not check for missed
+  contacts after the run.
+- The mass ratio and travel limits do not block verification, inspection, seeking or export
+  of existing caches. Existing provenance, integrity, initial overlap and sample checks still apply.
+  A successful cache read does not mean its world meets the new simulation limits.
 - One collider per body with identity local transform, no sensor, group1 and
   mask`0xffffffff`. Both declared friction coefficients must agree and be<=1;
   Blender's single coefficient is not misrepresented as separate static/dynamic
@@ -149,7 +193,10 @@ than the world schema.
   Seed is retained in the immutable identity, but this adapter has no stochastic
   solver control. Quality labels do not secretly retune explicit solver settings.
 - Source bytes<=64MiB and cache/temporary caps<=256MiB. Conservative admission
-  requires at least512MiB host memory plus input/mesh/sample allowances. The
+  requires at least512MiB host memory plus input/mesh/sample allowances. PyBullet
+  writes each body's pose at step zero and every completed step, subject to a
+  32 MiB limit on the encoded solver-state document. Substep suggestions also
+  account for the worst-case encoded size. The
   actual process RSS, elapsed time, output bytes and solver-step count are recorded.
   Log/file count/byte caps, deadlines and cancellation are enforced while running.
   After exit, owned descendants are stopped and final file/log sizes are checked
