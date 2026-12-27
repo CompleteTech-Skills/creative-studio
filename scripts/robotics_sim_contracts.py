@@ -50,8 +50,12 @@ def _check(value, schema, path='$'):
     import re
     def fail(message):
         raise ValueError(f'{path}: {message}')
-    if 'const' in schema and (value != schema['const'] or type(value) is not type(schema['const'])):
-        fail('unexpected value')
+    if 'const' in schema:
+        expected = schema['const']
+        numeric = (isinstance(expected, (int, float)) and not isinstance(expected, bool)
+                   and isinstance(value, (int, float)) and not isinstance(value, bool))
+        if value != expected or (not numeric and type(value) is not type(expected)):
+            fail('unexpected value')
     if 'enum' in schema and value not in schema['enum']:
         fail('unexpected value')
     kind = schema.get('type')
@@ -77,12 +81,14 @@ def _check(value, schema, path='$'):
         if not schema.get('minLength', 0) <= len(value) <= schema.get('maxLength', 10000): fail('invalid string length')
         if 'pattern' in schema and not re.fullmatch(schema['pattern'], value): fail('invalid string')
     elif kind in ('number', 'integer'):
-        if isinstance(value, bool) or not isinstance(value, (int, float)) or (kind == 'integer' and not isinstance(value, int)):
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
             fail('expected ' + kind)
         try:
             if not math.isfinite(value): fail('expected finite number')
         except OverflowError:
             fail('number out of range')
+        if kind == 'integer' and isinstance(value, float) and not value.is_integer():
+            fail('expected integer')
         if value < schema.get('minimum', -math.inf) or value > schema.get('maximum', math.inf) or value <= schema.get('exclusiveMinimum', -math.inf):
             fail('number out of range')
 

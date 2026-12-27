@@ -30,6 +30,31 @@ def dataset():
 
 
 class ContractsTest(unittest.TestCase):
+    def test_numeric_schema_equality_and_integer_dimensions(self):
+        cli = [sys.executable, str(ROOT / 'scripts' / 'robotics_sim.py'), 'validate', '--file']
+        cases = []
+        for value, valid in [(1, True), (1.0, True), (True, False), (1.5, False)]:
+            for factory in (dataset, actuator):
+                record = factory(); record['schema_version'] = value
+                cases.append((record, valid))
+        for field in ('width', 'height'):
+            for value, valid in [(640, True), (640.0, True), (True, False),
+                                 (640.5, False), (float('inf'), False)]:
+                record = dataset(); record['camera']['intrinsics'][field] = value
+                cases.append((record, valid))
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / 'spec.json'
+            for record, valid in cases:
+                with self.subTest(record=record):
+                    if valid:
+                        contracts.validate(record)
+                    else:
+                        with self.assertRaises(ValueError):
+                            contracts.validate(record)
+                    path.write_text(json.dumps(record), encoding='utf-8')
+                    result = subprocess.run(cli + [str(path)], capture_output=True)
+                    self.assertEqual(result.returncode == 0, valid, result.stderr)
+
     def test_valid(self):
         for spec in (actuator(), dataset()):
             contracts.validate(spec)
