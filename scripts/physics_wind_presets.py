@@ -89,8 +89,16 @@ def _vortex_velocity(axis, norm, position, center, speed, falloff):
     tangent = []
     on_axis = True
     for i, j in ((1, 2), (2, 0), (0, 1)):
-        component = axis[i] * offset[j] - axis[j] * offset[i]
+        left, right = axis[i] * offset[j], axis[j] * offset[i]
+        component = left - right
         tangent.append(component)
+        if not component or not on_axis:
+            continue
+        # Rounding an on-axis point can leave a coordinate unchanged, but
+        # cannot move a fixed coordinate or give the products opposite signs.
+        if not axis[i] or not axis[j] or left < 0 < right or right < 0 < left:
+            on_axis = False
+            continue
         bound = abs(axis[i]) * offset_error[j] + abs(axis[j]) * offset_error[i]
         # Rescaling preserves equal magnitudes (including opposite signs).
         # Otherwise each direction error projects onto the other coordinate.

@@ -109,6 +109,22 @@ class WindTests(unittest.TestCase):
                         direction=(1, 0, 0), center=(0, 0, 1e16), speed=4)
         self.assertEqual(v, (0, 0, 4))
 
+    def test_vortex_adjacent_transverse_coordinates(self):
+        x = 1e16
+        above = math.nextafter(x, math.inf)
+        below = math.nextafter(x, -math.inf)
+        for direction, center, position, falloff, expected in (
+            ((0, 0, 1), (x, 0, 0), (above, 0, 0), 0, (0, 4, 0)),
+            ((-1, 0, 0), (0, x, 0), (5, below, 0), 0.5, (0, 0, 2)),
+            ((0, 1, 0), (0, 0, x), (0, 0, above), 0, (4, 0, 0)),
+            ((3, 4, 0), (0, 0, x), (3, 4, below), 0, (-3.2, 2.4, 0)),
+            ((1, 1, 0), (x, x, 0), (above, below, 0), 0, (0, 0, -4)),
+        ):
+            with self.subTest(direction=direction):
+                velocity = sample_wind('radial_vortex', direction=direction, center=center,
+                                       position=position, time=0, speed=4, falloff=falloff)
+                self.assertEqual(velocity, expected)
+
     def test_vortex_rescaled_axis_rounding_and_nearby_offset(self):
         nearby = 2.1 + 2 * math.ulp(2.1)
         for a, b in ((1, 3), (0.1, 0.3)):
