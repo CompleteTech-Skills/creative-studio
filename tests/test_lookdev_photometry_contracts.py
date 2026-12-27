@@ -107,4 +107,23 @@ class PhotometryTests(unittest.TestCase):
             proc = subprocess.run([sys.executable, '-S', script, 'validate', '--file', str(path)], capture_output=True, text=True)
             self.assertNotEqual(proc.returncode, 0)
 
+    def test_cli_rejects_unrepresentable_decimal_exponents(self):
+        from lookdev_photometry import parse_decimal
+        script = str(ROOT / 'scripts' / 'lookdev_photometry.py')
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / 'request.json'
+            for number in ('1e99999999999999999999', '1e-99999999999999999999'):
+                with self.subTest(number=number):
+                    with self.assertRaises(RigError) as error:
+                        parse_decimal(number)
+                    self.assertEqual(error.exception.report['code'], 'PHOTOMETRY_LIMIT')
+                    payload = json.dumps(dict(IES, candela_multiplier='NUMBER')).replace('"NUMBER"', number)
+                    path.write_text(payload, encoding='utf-8')
+                    proc = subprocess.run([sys.executable, '-S', script, 'validate', '--file', str(path)],
+                                          capture_output=True, text=True, timeout=10)
+                    self.assertNotEqual(proc.returncode, 0)
+                    response = json.loads(proc.stderr)
+                    self.assertIs(response['valid'], False)
+                    self.assertIn('supported precision', response['error'])
+
 if __name__ == '__main__': unittest.main()

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Inspect photometry request capabilities or validate a bounded JSON file."""
 import argparse
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 import json
 import os
 import stat
@@ -16,7 +16,10 @@ MAX_BYTES = 1024 * 1024
 def parse_decimal(token):
     # Bound precision and exponent before exact grid arithmetic.
     require(len(token) <= 1024, 'PHOTOMETRY_LIMIT', 'Decimal is too long.')
-    value = Decimal(token)
+    try:
+        value = Decimal(token)
+    except InvalidOperation as exc:
+        raise RigError('PHOTOMETRY_LIMIT', 'Decimal is outside supported precision.') from exc
     require(bounded_decimal(value), 'PHOTOMETRY_LIMIT', 'Decimal is outside supported precision.')
     return value
 
