@@ -43,6 +43,24 @@ assert 'test_rig_lookdev_scopes.py' not in patterns
         ):
             self.assertEqual(groups['schema-math'].count(filename), 1, filename)
 
+    def test_volume_density_runs_only_with_numpy(self):
+        from unittest.mock import patch
+
+        validation = 'test_vfx_volume_fields.py'
+        density = 'test_rig_vfx_volume_fields.py'
+        with patch.object(sys, 'path', [str(ROOT / 'scripts'), *sys.path]):
+            from test_rig_gate import GROUPS
+            from verify_public_delivery import regression_modules
+
+            delivery = regression_modules('2d')
+            self.assertIn(validation, delivery)
+            self.assertNotIn(density, delivery)
+            self.assertEqual(GROUPS['schema-math'].count(density), 1)
+            checks = runpy.run_path(str(ROOT / 'tests' / validation))
+            self.assertIn('ValidationTests', checks)
+            self.assertNotIn('DensityTests', checks)
+            self.assertIn('DensityTests', runpy.run_path(str(ROOT / 'tests' / density)))
+
     def test_spatial_audio_is_registered_only_for_3d(self):
         groups = runpy.run_path(str(ROOT / 'scripts/test_rig_gate.py'))['GROUPS']
         sys.path.insert(0, str(ROOT / 'scripts'))
