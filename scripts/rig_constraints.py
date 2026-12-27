@@ -63,6 +63,14 @@ def clamp_twist(angle: float, minimum: float, maximum: float) -> float:
     return minimum if lower < upper else maximum
 
 
+def _at_swing_limit(rotation: np.ndarray, maximum: float) -> np.ndarray:
+    """Place an over-limit rotation on the boundary along its shortest arc."""
+    # Interpolation can overshoot small limits. Normalize even tiny axes
+    # before axis_angle applies its direction-vector validity check.
+    axis = rotation[:3] if rotation[3] >= 0 else -rotation[:3]
+    return axis_angle(axis / math.hypot(*axis), maximum)
+
+
 def apply_constraints(skeleton: dict, pose: dict, constraints: list[dict], *, ordered=False,
                       frame_diagnostics=nullcontext) -> tuple[dict, list[dict]]:
     """Apply a batch, with optional diagnostic contexts for world frame reads."""
@@ -83,11 +91,12 @@ def apply_constraints(skeleton: dict, pose: dict, constraints: list[dict], *, or
             angle = clamp_twist(signed_twist(twist, axis), c['minimum'], c['maximum'])
             if kind == 'hinge':swing = np.array(IDENTITY_Q)
             elif qangle(swing) > c.get('swing', math.pi):
-                swing = slerp(IDENTITY_Q, swing, c['swing']/qangle(swing))
+                swing = _at_swing_limit(swing, c['swing'])
             values['rotation'] = quaternion(qmul(rest_q, qmul(swing, axis_angle(axis, float(angle))))).tolist()
         elif kind == 'ball':
-            angle = qangle(delta);maximum = c.get('swing', math.pi)
-            if angle > maximum:values['rotation'] = quaternion(qmul(rest_q, slerp(IDENTITY_Q, delta, maximum/angle))).tolist()
+            maximum = c.get('swing', math.pi)
+            if qangle(delta) > maximum:
+                values['rotation'] = quaternion(qmul(rest_q, _at_swing_limit(delta, maximum))).tolist()
         elif kind == 'locked':
             if delta[3] < 0:delta = -delta
             # Project in half-angle space. A fixed cutoff on the quaternion

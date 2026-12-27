@@ -5,7 +5,7 @@ from rig_animation import evaluate_track, evaluate_animation, validate_animation
 from rig_facial import refresh_gaze_eyelids
 from rig_contracts import DEFAULT_LIMITS
 from rig_errors import RigError
-from rig_math import axis_angle, qangle
+from rig_math import axis_angle, qangle, swing_twist
 from rig_skeleton import neutral_pose, rotate_bone
 from test_rig_specializations import eyelid_fixture
 from rig_facial_idle import facial_idle_clip
@@ -142,6 +142,32 @@ class FacialIdleTests(unittest.TestCase):
                     evaluated = evaluate_animation(rig, clip, time)['pose']
                     refreshed = refresh_gaze_eyelids(rig, evaluated)
                     self.assertAlmostEqual(weights[0], refreshed['morphs']['lid.left']['lift'])
+
+    def test_small_swing_limits_keep_baked_lids_in_sync(self):
+        for kind in ('ball', 'swing-twist'):
+            with self.subTest(kind=kind):
+                rig = fixture()
+                rig.manifest['facial']['eyelids'][0]['down_radians'] = .05
+                limit = dict(schema_version=1, id='limit', bone='eye.left', type=kind, swing=.049)
+                if kind == 'swing-twist':
+                    limit.update(axis=[0, 1, 0], minimum=-1., maximum=1.)
+                rig.manifest['controllers']['constraints'] = [limit]
+                clip = facial_idle_clip(rig, duration=1.2, seed=2, blink_rate_hz=0,
+                                        saccade_amplitude_deg=15)
+                tracks = {t['target']: t for t in clip['tracks']}
+                eye, lid = tracks['eye.left'], tracks['lid.left']
+                self.assertEqual(eye['times'], lid['times'])
+                angles = []
+                for time, rotation, weights in zip(eye['times'], eye['values'], lid['values']):
+                    swing = rotation if kind == 'ball' else swing_twist(rotation, limit['axis'])[0]
+                    angles.append(qangle(swing))
+                    with self.subTest(time=time):
+                        self.assertLessEqual(angles[-1], limit['swing'] + 1e-12)
+                        pose = evaluate_animation(rig, clip, time)['pose']
+                        self.assertLess(qangle(rotation, pose['bones']['eye.left']['rotation']), 1e-12)
+                        refreshed = refresh_gaze_eyelids(rig, pose)
+                        self.assertAlmostEqual(weights[0], refreshed['morphs']['lid.left']['lift'], places=12)
+                self.assertAlmostEqual(max(angles), limit['swing'], places=12)
 
     def test_non_idempotent_eye_constraints_are_rejected(self):
         rig = fixture()
