@@ -40,12 +40,12 @@ def _limits(overrides):
     return result
 
 
-def _name(value):
+def _checked_name(value):
     require(isinstance(value, str) and 0 < len(value) <= 4096 and
             all((32 <= ord(c) <= 0xD7FF or
                  0xE000 <= ord(c) <= 0xFFFD or 0x10000 <= ord(c) <= 0x10FFFF) for c in value),
             'MODEL3D_3MF_NAME', 'Names must be bounded valid XML text.')
-    return quoteattr(value)
+    return value
 
 
 def _color(material):
@@ -65,7 +65,8 @@ def _color(material):
 
 def _material_cost(materials, budget):
     # Charge the whole table before native validation or deepcopy. The allowance
-    # includes binding sets, container copies, and escaped UTF-8 names.
+    # includes binding sets, container copies, and one expanded name per
+    # string (up to six characters for &quot; at four bytes each).
     require(isinstance(materials, list), 'MODEL3D_3MF_GEOMETRY', 'Materials must be a list.')
     cost = 0
     def visit(value, depth):
@@ -182,12 +183,17 @@ def write_3mf(geometry: Geometry, *, limits=None) -> bytes:
     require(estimate <= budget['memory_bytes'], 'MODEL3D_3MF_LIMIT', 'Estimated working memory budget exceeded.')
     native_limits = {k: budget[k] for k in ('vertices', 'triangles', 'memory_bytes')}
     validate_geometry(geometry, native_limits)
-    for mesh in geometry.meshes:
-        _name(mesh.name or mesh.id)
-        _solid(mesh)
     used = sorted({mesh.material for mesh in geometry.meshes})
+    object_names = [_checked_name(mesh.name or mesh.id) for mesh in geometry.meshes]
+    material_names = [_checked_name(geometry.materials[i].get('name') or f'material_{i}') for i in used]
+    # Quote only at emission. In addition to the expanded text charged
+    # above, reserve a quoted copy and an encoded copy for the longest name.
+    longest = max(len(name) for name in object_names + material_names)
+    estimate += 2 * (6 * longest + 2) * 4
+    require(estimate <= budget['memory_bytes'], 'MODEL3D_3MF_LIMIT', 'Name memory budget exceeded.')
+    for mesh in geometry.meshes:
+        _solid(mesh)
     colors = [_color(geometry.materials[i]) for i in used]
-    names = [_name(geometry.materials[i].get('name') or f'material_{i}') for i in used]
     matrix = conversion_matrix(target_basis='right-handed-z-up', unit_scale=1000)
     converted = transform_geometry(_conversion_geometry(geometry.meshes), matrix, limits=native_limits)
     for source, target in zip(geometry.meshes, converted.meshes):
@@ -216,12 +222,12 @@ def write_3mf(geometry: Geometry, *, limits=None) -> bytes:
                         'MODEL3D_3MF_LIMIT', 'Model byte budget exceeded.')
                 out.write(data)
             emit(f'<?xml version="1.0" encoding="UTF-8"?><model xmlns="{_MODEL}" unit="millimeter" xml:lang="und"><resources><basematerials id="1">')
-            for name, color in zip(names, colors):
-                emit(f'<base name={name} displaycolor="{color}"/>')
+            for name, color in zip(material_names, colors):
+                emit(f'<base name={quoteattr(name)} displaycolor="{color}"/>')
             emit('</basematerials>')
             indices = {value: index for index, value in enumerate(used)}
-            for index, (source, mesh) in enumerate(zip(geometry.meshes, converted.meshes), 2):
-                emit(f'<object id="{index}" type="model" name={_name(source.name or source.id)} pid="1" pindex="{indices[source.material]}"><mesh><vertices>')
+            for index, (source, mesh, name) in enumerate(zip(geometry.meshes, converted.meshes, object_names), 2):
+                emit(f'<object id="{index}" type="model" name={quoteattr(name)} pid="1" pindex="{indices[source.material]}"><mesh><vertices>')
                 # Round-tripping through float64 can hide a collapsed face or
                 # volume in XML. Keep the exact coordinates checked by _solid.
                 for point in mesh.positions:

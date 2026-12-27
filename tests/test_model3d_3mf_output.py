@@ -210,6 +210,32 @@ class Output(unittest.TestCase):
                 self.assertEqual(error.exception.report['code'], 'MODEL3D_3MF_APPEARANCE')
                 self.assertEqual(str(error.exception), 'Non-normal vertex attributes are unsupported.')
 
+    def test_name_memory_before_quoting(self):
+        # Both quote types force &quot; expansion. The emoji makes the
+        # entire escaped string use four bytes per character.
+        name = '"' * 4094 + "'😀"
+        for field in ('name', 'id', 'material'):
+            mesh = fixture().meshes[0]
+            mesh.id = 'a'
+            g = Geometry([mesh], [{}])
+            if field == 'material':
+                g.materials[0]['name'] = name
+            elif field == 'id':
+                mesh.name = ''
+                mesh.id = name
+            else:
+                mesh.name = name
+            with self.subTest(field=field):
+                with patch('opencad_3mf.quoteattr', side_effect=AssertionError('unexpected quoting')):
+                    with self.assertRaises(RigError) as error:
+                        write_3mf(g, limits={'memory_bytes': 180000})
+                    self.assertEqual(error.exception.report['code'], 'MODEL3D_3MF_LIMIT')
+                data = write_3mf(g, limits={'memory_bytes': 512000})
+                with zipfile.ZipFile(io.BytesIO(data)) as z:
+                    model = ET.fromstring(z.read('3D/3dmodel.model'))
+                tag = 'base' if field == 'material' else 'object'
+                self.assertEqual(model.find('.//' + CORE + tag).get('name'), name)
+
     def test_material_memory_before_validation(self):
         g = fixture()
         g.materials.extend({} for _ in range(10000))
