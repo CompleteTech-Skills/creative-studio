@@ -102,11 +102,32 @@ def render(path, *, beats=(), shots=(), fps=Fraction(24), width=1000, height=240
     def line(kind, x, y1, y2, color):
         draw.line((x, y1, x, y2), fill=color)
         color_hex = '#%02x%02x%02x' % color
-        elements.append(f'<line class="{kind}" x1="{x}" y1="{y1}" x2="{x}" y2="{y2}" stroke="{color_hex}"/>')
+        cap = ' stroke-linecap="square"' if y1 == y2 else ''
+        elements.append(f'<line class="{kind}" x1="{x}" y1="{y1}" x2="{x}" y2="{y2}" stroke="{color_hex}"{cap}/>')
 
     def text(x, y, value):
         draw.text((x, y), value, fill=(0, 0, 0))
         elements.append(f'<text x="{x}" y="{y + 10}" font-size="10">{escape(value)}</text>')
+
+    def shot_label(x, value):
+        # Keep labels on one line, truncate to the canvas, and use the same
+        # measured width to place the SVG and raster text.
+        value = ' '.join(value.split())
+
+        def text_width(label):
+            box = draw.textbbox((0, 0), label)
+            return max(0, box[2]) - min(0, box[0])
+
+        if text_width(value) > width:
+            while value and text_width(value + '...') > width:
+                value = value[:-1]
+            value += '...'
+        length = text_width(value)
+        start = max(0, min(x, width - length))
+        draw.text((start, 24), value, fill=(0, 0, 0))
+        if value:
+            elements.append(f'<text class="shot-label" x="{start}" y="34" font-size="10" '
+                            f'textLength="{length}" lengthAdjust="spacingAndGlyphs">{escape(value)}</text>')
 
     def xpos(time):
         return left + round(time * (right - left) / duration)
@@ -134,7 +155,7 @@ def render(path, *, beats=(), shots=(), fps=Fraction(24), width=1000, height=240
     for time, name in shots:
         x = xpos(time)
         line('shot', x, 70, 85, SHOT_COLOR)
-        text(min(x, width - 40), 24, name)
+        shot_label(x, name)
     for time in (Fraction(0), duration):
         x = xpos(time)
         text(max(0, x - (40 if time else 0)), height - 35, f'{float(time):.3f} s')

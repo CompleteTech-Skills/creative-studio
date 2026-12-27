@@ -61,6 +61,44 @@ class TimelineTests(unittest.TestCase):
         self.assertLessEqual(abs(x - (40 + 37 * 280 / 100)), 1)
         self.assertEqual(image.getpixel((x, int(tall[0].attrib['y1']))), viz.WAVE_COLOR)
 
+    def test_sparse_mono_columns_are_visible_in_both_formats(self):
+        samples = [0] * 100
+        samples[37] = 32767
+        self.make_wav(samples)
+        svg, png = viz.render(self.wav, width=360, height=200)
+        root = ET.fromstring(svg)
+        lines = root.findall('.//{http://www.w3.org/2000/svg}line[@class="wave"]')
+        peak = next(line for line in lines if int(line.attrib['x1']) == 144)
+        self.assertEqual(peak.attrib['y1'], peak.attrib['y2'])
+        self.assertEqual(peak.attrib.get('stroke-linecap'), 'square')
+        baseline = next(line for line in lines if int(line.attrib['x1']) == 40)
+        self.assertEqual(baseline.attrib.get('stroke-linecap'), 'square')
+        image = Image.open(io.BytesIO(png)).convert('RGB')
+        for line in (peak, baseline):
+            self.assertEqual(image.getpixel((int(line.attrib['x1']), int(line.attrib['y1']))),
+                             viz.WAVE_COLOR)
+
+    def test_endpoint_labels_fit_and_distinguish_names(self):
+        self.make_wav([0] * 100)
+        images = []
+        for name in ('Closing credits A', 'Closing credits B', 'Long name ' * 25):
+            svg, png = viz.render(self.wav, shots=[(1, name)], width=360, height=200)
+            root = ET.fromstring(svg)
+            ns = '{http://www.w3.org/2000/svg}'
+            marker = root.find(f'.//{ns}line[@class="shot"]')
+            self.assertEqual(marker.attrib['x1'], '320')
+            label = root.find(f'.//{ns}text[@class="shot-label"]')
+            self.assertIsNotNone(label)
+            x = float(label.attrib['x'])
+            length = float(label.attrib['textLength'])
+            self.assertGreaterEqual(x, 0)
+            self.assertLessEqual(x + length, 360)
+            if len(name) < 30:
+                self.assertEqual(label.text, name)
+                self.assertGreater(length, 40)
+            images.append(Image.open(io.BytesIO(png)).crop((0, 20, 360, 45)).tobytes())
+        self.assertNotEqual(images[0], images[1])
+
     def test_downsample_preserves_single_sample_peak(self):
         samples = [0] * 1000
         samples[501] = -32768
