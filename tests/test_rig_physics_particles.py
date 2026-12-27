@@ -140,6 +140,29 @@ class ParticleTests(unittest.TestCase):
             self.assertEqual(core.canonical(world),original)
         finally:backend.cleanup(prepared)
 
+    def test_integral_fps_binds_supplied_world_before_normalization(self):
+        world,settings,payloads=fixture()
+        world['fps']['numerator']=24.0
+        backend=ParticleBackend()
+        with self.assertRaisesRegex(core.BackendError,'different physical world'):
+            backend.prepare(world,settings,payloads)
+        original=core.canonical(world)
+        settings['world_sha256']=core.digest(original)
+        settings['emitters'][0]['burst']=1.0
+        settings['emitters'][0]['rate']['numerator']=10.0
+        prepared=backend.prepare(world,settings,payloads)
+        self.addCleanup(backend.cleanup,prepared)
+        cache=self.root/'cache'
+        backend.bake(backend.simulate(prepared),cache)
+        verify(cache)
+        self.assertEqual((cache/'world.json').read_bytes(),original)
+        self.assertEqual((cache/'settings.json').read_bytes(),core.canonical(settings))
+        job=core.parse((cache/'worker-job.json').read_bytes())
+        self.assertIs(type(job['world']['fps']['numerator']),int)
+        self.assertEqual(core.canonical(job['settings']),core.canonical(settings))
+        self._rewrite(cache,**{'world.json':job['world']})
+        with self.assertRaisesRegex(core.BackendError,'different physical world'):verify(cache)
+
     def test_cancel_and_step_budget_fail(self):
         import threading
         world,settings,payloads=fixture();backend=ParticleBackend();prepared=backend.prepare(world,settings,payloads)
@@ -425,6 +448,50 @@ class ParticleTests(unittest.TestCase):
                     self.assertEqual(caught.exception.report['code'],'PARTICLE_OUTPUT')
             self._rewrite(cache,**{name:original})
 
+    def test_native_primitive_dimensions_checked_before_source_loading(self):
+        world,settings,_=fixture()
+        world['components'][0]['colliders']=['floor']
+        settings['emitters'][0]['collision']='bounce'
+        for shape in (dict(type='box',size=[1,.0001,1]),dict(type='sphere',radius=1001)):
+            world['bodies'][0]['colliders'][0]['shape']=shape
+            settings['world_sha256']=core.digest(core.canonical(world))
+            with self.assertRaisesRegex(core.BackendError,'out of range'):admit(world,settings)
+
+    def test_referenced_collider_limits_in_prepare_and_rehashed_cache(self):
+        cache=self._cache()
+        job=core.parse((cache/'worker-job.json').read_bytes())
+        world=job['world']
+        world['components'][0]['colliders']=['floor']
+        job['colliders']=world['bodies']
+        helper=(Path(__file__).resolve().parents[1]/'scripts/physics_collision_native.py').read_bytes()
+        report=core.parse((cache/'report.json').read_bytes())
+        identity=dict(distribution='pybullet',version='3.2.7',mode='DIRECT',device='cpu',api_version=202010061,
+            binary_sha256='a'*64,helper_sha256=core.digest(helper))
+        report['collision'].update(backend=identity,queries=report['particle_updates']+report['births'])
+        self._rewrite(cache,**{'physics_collision_native.py':helper,'report.json':report})
+        offset=world['bodies'][0]['colliders'][0]['transform']['translation']
+        for mode in ('bounce','remove'):
+            job['settings']['emitters'][0]['collision']=mode
+            for margin,x,error in [(0,10000,None),(.1,10000,'margin'),(0,10001,'collision offset')]:
+                world['materials'][0]['collision_margin']=margin
+                offset[0]=x
+                self._change_job(cache,job)
+                if error is None:
+                    verify(cache)
+                    continue
+                with self.subTest(mode=mode,error=error,phase='verify'):
+                    with self.assertRaisesRegex(core.BackendError,error):verify(cache)
+                with self.subTest(mode=mode,error=error,phase='prepare'):
+                    backend=ParticleBackend()
+                    with self.assertRaisesRegex(core.BackendError,error):
+                        prepared=backend.prepare(world,job['settings'],fixture()[2])
+                        self.addCleanup(backend.cleanup,prepared)
+        world['components'][0]['colliders']=[]
+        world['materials'][0]['collision_margin']=.1
+        job['settings']['emitters'][0]['collision']='none'
+        job['settings']['world_sha256']=core.digest(core.canonical(world))
+        admit(world,job['settings'])
+
     def test_detached_contact_evidence_without_native_dependency(self):
         # Add one synthetic shallow contact on the final tick to a CPU cache.
         cache=self._cache()
@@ -581,6 +648,11 @@ class ParticleTests(unittest.TestCase):
                 final=result['particles']['samples'][-1]['particles'][0]
                 self.assertAlmostEqual(final['velocity'][1],expected_vy,places=12)
                 _check_history(world,settings,result['particles']['samples'],result['events']['events'],result['report'])
+        job['world']['materials'][1]['collision_margin']=.1
+        fake=self._fake_pybullet([0.,-5.])
+        with patch.dict(sys.modules,{'pybullet':fake}),patch('importlib.metadata.version',return_value='3.2.7'):
+            with self.assertRaisesRegex(ParticleError,'margin'):run(job)
+        job['world']['materials'][1]['collision_margin']=0
         # Missing or non-bullet-product material rejects in the worker.
         job['world']['materials'][0]['combination']='average'
         fake=self._fake_pybullet([0.,-5.])
@@ -602,6 +674,20 @@ class ParticleTests(unittest.TestCase):
                 upward_late=any(pt['velocity'][1]>0 and pt['age']>1 for smp in res['particles']['samples'] for pt in smp['particles'])
                 self.assertEqual(upward_late,expect_upward)
                 _check_history(w,s,res['particles']['samples'],res['events']['events'],res['report'])
+
+    def test_rehashed_solver_time_must_fit_process_duration(self):
+        cache=self._cache()
+        manifest=core.parse((cache/'particle-cache.json').read_bytes())
+        elapsed=manifest['usage']['elapsed_seconds']
+        report=manifest['execution']
+        report['elapsed_seconds']=elapsed
+        self._rewrite(cache,**{'report.json':report})
+        verify(cache)
+        for duration in (elapsed+.01,61):
+            with self.subTest(duration=duration):
+                report['elapsed_seconds']=duration
+                self._rewrite(cache,**{'report.json':report})
+                with self.assertRaisesRegex(core.BackendError,'duration'):verify(cache)
 
     def test_manifest_usage_validation_rejects_failed_or_over_budget_process(self):
         cache=self._cache()

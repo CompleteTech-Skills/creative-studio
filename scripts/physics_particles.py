@@ -45,12 +45,20 @@ def schemas():
 
 
 def admit(world,settings):
+    return _admit_configuration(core.canonical(world),core.canonical(settings))
+
+
+def _admit_configuration(world_data,settings_data):
+    """Bind the supplied documents before normalizing integer fields for execution."""
     from jsonschema import Draft202012Validator
-    world=core._world(world)
-    settings=core.parse(core.canonical(settings))
+    supplied=core.parse(world_data)
+    settings=core.parse(settings_data)
+    core.require(world_data==core.canonical(supplied) and settings_data==core.canonical(settings),
+        'PARTICLE_CACHE','Retained configuration differs from the canonical prepared inputs.')
+    world=core._world(supplied)
     errors=list(Draft202012Validator(next(iter(schemas().values()))).iter_errors(settings))
     core.require(not errors,'PARTICLE_SETTINGS',str(errors[0].message) if errors else 'Invalid settings.')
-    core.require(settings['world_sha256']==core.digest(core.canonical(world)),'PARTICLE_SOURCE_CHANGED','Settings bind a different physical world.')
+    core.require(settings['world_sha256']==core.digest(world_data),'PARTICLE_SOURCE_CHANGED','Settings bind a different physical world.')
     core.require(world['solver']['backend']=='particles-native' and world['solver']['adapter_version']==VERSION and
         set(world['solver']['required_categories'])==({'particles','rigid-body'} if world['bodies'] else {'particles'}),'PARTICLE_BACKEND','Select the versioned particles-native backend.')
     core.require(world['solver']['reproducibility'] in ('not-guaranteed','verified-cache-replay'),
@@ -72,17 +80,25 @@ def admit(world,settings):
         core.require(len(set(c['colliders']))==len(c['colliders']) and set(c['colliders'])<= {b['id'] for b in world['bodies']},
             'PARTICLE_COLLISION_UNSUPPORTED','Collider references must be distinct admitted bodies.')
     for emitter in settings['emitters']:
-        for field in ('rate','start','end'):
-            emitter[field]={k:int(v) for k,v in emitter[field].items()}
-        emitter['burst']=int(emitter['burst'])
         core.require(core._ratio(emitter['start'])<core._ratio(emitter['end']), 'PARTICLE_TIME','Emission end must follow start.')
         core.require((emitter['collision']=='none') == (not components[emitter['component']]['colliders']),
             'PARTICLE_COLLISION_UNSUPPORTED','Collision mode and explicit collider list must agree.')
+    from physics_collision_native import collision_leaves
+    referenced={body for component in components.values() for body in component['colliders']}
+    materials={material['id']:material for material in world['materials']}
     for body in world['bodies']:
         core.require(body['mode']=='static' and len(body['colliders'])==1 and not body['colliders'][0]['sensor'] and
             body['colliders'][0]['group']==1 and body['colliders'][0]['mask']==2**32-1 and
             body['parent'] is None and body['animation'] is None,
             'PARTICLE_UNSUPPORTED','Only static unfiltered nonsensor colliders are supported; coupling is one way.')
+        if body['id'] in referenced:
+            collider=body['colliders'][0]
+            core.require(materials[collider['material']]['collision_margin']==0,
+                'PARTICLE_COLLISION_UNSUPPORTED','Particle contacts require zero collision margin.')
+            try:
+                collision_leaves(collider)
+            except ValueError as exc:
+                raise core.BackendError('PARTICLE_COLLISION_UNSUPPORTED',str(exc)) from exc
     core.require(len(world['bodies'])<=32,'PARTICLE_LIMIT','At most 32 static collider bodies are supported.')
     for force in world['forces']:
         core.require(force['type'] in ('wind','force','drag','turbulence') and set(force['bodies'])<=set(components) and
@@ -173,7 +189,8 @@ class ParticleBackend:
             representation='point masses with separately exported octahedral display geometry')
 
     def prepare(self,world,settings,source_payloads,*,project_manifest='project.json'):
-        world,settings=admit(world,settings)
+        world_data,settings_data=core.canonical(world),core.canonical(settings)
+        world,settings=_admit_configuration(world_data,settings_data)
         source_payloads=dict(source_payloads)
         core.path_name(project_manifest)
         core.require(all(type(v) is bytes for v in source_payloads.values()),'PARTICLE_SOURCE','Supply exact bytes.')
@@ -184,7 +201,7 @@ class ParticleBackend:
             for name,data in source_payloads.items():core._write(sources/name,data)
             job,fixture=_admit_sources(sources,world,settings,project_manifest,set(source_payloads))
             worker=Path(__file__).with_name('physics_particle_worker.py').read_bytes()
-            files={'world.json':core.canonical(world),'settings.json':core.canonical(settings),
+            files={'world.json':world_data,'settings.json':settings_data,
                 'worker.py':worker,'worker-job.json':core.canonical(job)}
             if any(e['collision']!='none' for e in settings['emitters']):
                 files['physics_collision_native.py']=Path(__file__).with_name('physics_collision_native.py').read_bytes()
@@ -216,7 +233,7 @@ class ParticleBackend:
             cancel_token=cancel_token,progress=progress)
         check_cancelled()
         inventory=_check_files(prepared.root,owner['inventory'],outputs=OUTPUTS)
-        particles,events,report=_read_results(prepared.root,owner['world'],owner['settings'])
+        particles,events,report=_read_results(prepared.root,owner['world'],owner['settings'],usage)
         check_cancelled()
         owner['result']=dict(usage=usage,particles=particles,events=events,report=report,inventory=inventory)
         return prepared
@@ -412,7 +429,7 @@ def _check_history(world,settings,samples,events,report):
     _check_collision(report.get('collision'),any(m!='none' for m in modes.values()),pairs,contacts,queries)
 
 
-def _read_results(root,world,settings):
+def _read_results(root,world,settings,usage):
     with core._Reader(root) as reader:
         particles,events,report=(core.parse(reader.read(name,core.MAX_DOCUMENT_BYTES))
             for name in ('particles.json','events.json','report.json'))
@@ -427,6 +444,8 @@ def _read_results(root,world,settings):
         'Invalid event document.')
     _output(type(report) is dict and report.get('ok') is True,'Invalid solver report.')
     _check_history(world,settings,particles['samples'],events['events'],report)
+    _output(report['elapsed_seconds']<=usage['elapsed_seconds']<=world['budgets']['timeout_seconds'],
+        'Solver duration must fit the worker process duration and world timeout.')
     return particles,events,report
 
 
@@ -449,9 +468,7 @@ def _verify_snapshot(root):
         world_data=reader.read('world.json');settings_data=reader.read('settings.json')
         core.require(core.digest(world_data)==manifest['world_sha256'] and core.digest(settings_data)==manifest['settings_sha256'],
             'PARTICLE_CACHE','World/settings identity differs.')
-        world,settings=admit(core.parse(world_data),core.parse(settings_data))
-        core.require(world_data==core.canonical(world) and settings_data==core.canonical(settings),
-            'PARTICLE_CACHE','Retained configuration differs from the canonical prepared inputs.')
+        world,settings=_admit_configuration(world_data,settings_data)
         budget=world['budgets']
         core.require(sum(item['bytes'] for item in manifest['files'])+len(manifest_bytes)<=
             min(budget['cache_bytes'],budget['temporary_bytes'],core.MAX_CACHE_BYTES) and
@@ -462,14 +479,14 @@ def _verify_snapshot(root):
     sources={name[7:] for name in names if name.startswith('inputs/')}
     job,fixture=_admit_sources(root/'inputs',world,settings,manifest['project_manifest'],sources)
     core.require(fixture is manifest['fixture'],'PARTICLE_CACHE','Fixture provenance differs.')
-    particles,events,report=_read_results(root,world,settings)
+    particles,events,report=_read_results(root,world,settings,manifest['usage'])
     from physics_particle_worker import export_obj
     with core._Reader(root) as reader:
         for sample in particles['samples']:
             core.require(reader.read('geometry/frame-%04d.obj'%sample['frame'])==export_obj(sample),
                 'PARTICLE_CACHE','Display geometry differs from evaluated particle states.')
         core.require(reader.read('worker-job.json',core.MAX_DOCUMENT_BYTES)==core.canonical(job),
-            'PARTICLE_CACHE','Worker job differs from exact native inputs.')
+            'PARTICLE_CACHE','Worker job differs from canonical prepared inputs.')
         # Bind retained executable sources to this package; hashes alone are self-consistent only.
         core.require(reader.read('worker.py')==Path(__file__).with_name('physics_particle_worker.py').read_bytes(),
             'PARTICLE_CACHE','Retained worker differs from the package particle worker.')
@@ -513,7 +530,7 @@ def verify(root):
             core.require(len(data)==entry['bytes'] and core.digest(data)==entry['sha256'],
                 'PARTICLE_CACHE','Changed or corrupt particle configuration.')
             configuration[name]=data
-        world,settings=admit(core.parse(configuration['world.json']),core.parse(configuration['settings.json']))
+        world,settings=_admit_configuration(configuration['world.json'],configuration['settings.json'])
         budget=world['budgets']
         core.require(sum(item['bytes'] for item in manifest['files'])+len(manifest_bytes)<=
             min(budget['cache_bytes'],budget['temporary_bytes'],core.MAX_CACHE_BYTES) and

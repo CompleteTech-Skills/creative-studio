@@ -78,6 +78,15 @@ def collision_leaves(collider):
         kind = shape['type']
         if kind not in ('sphere','box','capsule','cylinder','convex-hull','triangle-mesh'):
             raise ValueError('Unsupported collision shape.')
+        radius = shape.get('radius',1.)
+        length = shape.get('height',1.)
+        if type(radius) not in (int,float) or not math.isfinite(radius) or not .001 <= radius <= 1000:
+            raise ValueError('Collision radius is out of range.')
+        if type(length) not in (int,float) or not math.isfinite(length) or not .001 <= length <= 1000:
+            raise ValueError('Collision height is out of range.')
+        half = [float(x)/2 for x in shape['size']] if kind=='box' else [1,1,1]
+        if len(half)!=3 or any(not math.isfinite(x) or not .0005 <= x <= 500 for x in half):
+            raise ValueError('Collision box dimensions are out of range.')
         if kind in ('capsule','cylinder'):
             # Bullet's primitive axis is local +Z. Canonical axes are explicit.
             half = math.sqrt(.5)
@@ -139,16 +148,9 @@ def collision_build_shape(p, client, collider, root):
         shape = entry['shape']
         kind = shape['type']
         types.extend(collision_native_types(p,dict(shape=shape,transform=dict(translation=[0,0,0],rotation=[0,0,0,1]))))
-        radius = shape.get('radius',1.)
-        length = shape.get('height',1.)
-        if type(radius) not in (int,float) or not math.isfinite(radius) or not .001 <= radius <= 1000:
-            raise ValueError('Collision radius is out of range.')
-        if type(length) not in (int,float) or not math.isfinite(length) or not .001 <= length <= 1000:
-            raise ValueError('Collision height is out of range.')
-        radii.append(radius); lengths.append(length)
+        radii.append(shape.get('radius',1.))
+        lengths.append(shape.get('height',1.))
         half = [float(x)/2 for x in shape['size']] if kind=='box' else [1,1,1]
-        if len(half)!=3 or any(not math.isfinite(x) or not .0005 <= x <= 500 for x in half):
-            raise ValueError('Collision box dimensions are out of range.')
         half_extents.append(half)
         files.append(_collision_mesh_file(root,shape) if kind in ('convex-hull','triangle-mesh') else '')
         flags.append(p.GEOM_FORCE_CONCAVE_TRIMESH if kind=='triangle-mesh' else 0)

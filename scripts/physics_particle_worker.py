@@ -57,9 +57,9 @@ def rational(value):
 
 def ratio(value):
     require(type(value) is dict and set(value) == {'numerator', 'denominator'} and
-            type(value['numerator']) is int and type(value['denominator']) is int and
+            all(type(x) is int or type(x) is float and x.is_integer() for x in value.values()) and
             value['denominator'] > 0, 'PARTICLE_TIME', 'Expected an exact rational time.')
-    return Fraction(value['numerator'], value['denominator'])
+    return Fraction(int(value['numerator']), int(value['denominator']))
 
 
 def vector(value):
@@ -290,6 +290,8 @@ class _Contacts:
             material = materials.get(collider.get('material'))
             require(type(material) is dict and material.get('combination') == 'bullet-product',
                     'PARTICLE_COLLISION_MATERIAL', 'Collider requires an admitted bullet-product physical material.')
+            require(material.get('collision_margin') == 0, 'PARTICLE_COLLISION_MATERIAL',
+                    'Particle contacts require zero collision margin.')
             restitution = _positive(material.get('restitution'), 'collider restitution', zero=True)
             require(restitution <= 1, 'PARTICLE_COLLISION_MATERIAL', 'Collider restitution exceeds one.')
             shape = helper.collision_build_shape(p, self.client, collider, root)
