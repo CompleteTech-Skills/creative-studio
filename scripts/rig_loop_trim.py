@@ -10,12 +10,12 @@ Looping clips with net vertical travel are also refused: in-place playback
 does not accumulate any cycle displacement.
 """
 from copy import deepcopy
+from decimal import Decimal
 import math
-
-import numpy as np
+from numbers import Integral, Number, Real
 
 from rig_animation import evaluate_track, validate_animation
-from rig_errors import finite_json, object_hash, require
+from rig_errors import RigError, finite_json, object_hash, require
 
 
 def _copy_clip_value(value):
@@ -24,10 +24,17 @@ def _copy_clip_value(value):
         return {key: _copy_clip_value(item) for key, item in value.items()}
     if isinstance(value, list):
         return [_copy_clip_value(item) for item in value]
-    if isinstance(value, np.floating):
-        return float(value)
-    if isinstance(value, np.integer):
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, Integral):
         return int(value)
+    # Match evaluate_track for real scalars, including NumPy and Fraction.
+    if isinstance(value, (Real, Decimal)):
+        try:
+            return float(value)
+        except (OverflowError, ValueError) as error:
+            raise RigError('RIG_NONFINITE', 'Clip number exceeds playback precision.') from error
+    require(not isinstance(value, Number), 'RIG_SCHEMA', 'Clip numbers must be real.')
     return deepcopy(value)
 
 
@@ -76,9 +83,10 @@ def _check_embedded_track(rig, clip, track):
 
 def extract_root_motion(rig, clip):
     """Return (in-place clip, companion), preserving the initial XZ position."""
-    _check_input(rig, clip, 'embedded')
+    finite_json(clip)  # Bound recursion before copying numbers for schema comparisons.
     result = _copy_clip_value(clip)
-    finite_json(result)  # Check normalized NumPy scalars before moving XZ into the companion.
+    finite_json(result)
+    _check_input(rig, clip, 'embedded')  # Validate original bounds before rounding.
     track = _root_track(rig, result)
     _check_embedded_track(rig, result, track)
     companion = dict(version=1, rig_id=clip['rig_id'], clip_id=clip['id'],

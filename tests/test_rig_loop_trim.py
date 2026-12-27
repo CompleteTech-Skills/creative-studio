@@ -1,4 +1,6 @@
 from copy import deepcopy
+from decimal import Decimal
+from fractions import Fraction
 import json
 import tempfile
 import unittest
@@ -11,6 +13,43 @@ from rig_loop_trim import extract_root_motion, restore_root_motion
 
 
 class RootMotionTests(unittest.TestCase):
+    def test_decimal_key_round_trip_direct_and_json(self):
+        self.track['values'][1][0] = Decimal('3.25')
+        outputs = extract_root_motion(self.rig, self.clip)
+        self.assertIsInstance(self.track['values'][1][0], Decimal)
+        for serialized in (False, True):
+            with self.subTest(serialized=serialized):
+                pair = json.loads(json.dumps(outputs, allow_nan=False)) if serialized else outputs
+                restored = restore_root_motion(self.rig, *pair)
+                self.assertEqual(restored, self.clip)
+                self.assertIsInstance(restored['tracks'][-1]['values'][1][0], float)
+
+    def test_cubic_numbers_use_playback_precision(self):
+        self.track.update(interpolation='CUBICSPLINE',
+                          in_tangents=[[Decimal('1.1'), 0., -1.]] * 3,
+                          out_tangents=[[2., Fraction(1, 3), Fraction(2, 3)]] * 3)
+        self.track['times'][1] = Decimal('0.6')
+        self.track['values'][0][2] = Decimal('-3.1')
+        outputs = extract_root_motion(self.rig, self.clip)
+        for pair in (outputs, json.loads(json.dumps(outputs, allow_nan=False))):
+            restored = restore_root_motion(self.rig, *pair)
+            for time in (.4, .6, .8):
+                np.testing.assert_array_equal(evaluate_track(restored['tracks'][-1], time),
+                                              evaluate_track(self.track, time))
+
+    def test_complex_tangent_rejected_before_extraction(self):
+        self.track.update(interpolation='CUBICSPLINE',
+                          in_tangents=[[1j, 0., -1.]] * 3,
+                          out_tangents=[[2., 0., 3.]] * 3)
+        with self.assertRaises(RigError):
+            extract_root_motion(self.rig, self.clip)
+
+    def test_decimal_overflow_rejected_before_extraction(self):
+        self.track['values'][1][0] = Decimal('1e500')
+        with self.assertRaises(RigError) as caught:
+            extract_root_motion(self.rig, self.clip)
+        self.assertEqual(caught.exception.report['code'], 'RIG_NONFINITE')
+
     def test_step_loop_uses_serialized_endpoint_precision(self):
         self.clip.update(duration=.6, loop=True, tracks=[self.track])
         self.track.update(interpolation='STEP', times=[0., .3, np.float32(.6)],
