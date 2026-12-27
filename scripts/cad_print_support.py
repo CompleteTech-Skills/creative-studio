@@ -14,6 +14,12 @@ from fractions import Fraction
 from numbers import Integral, Rational
 
 
+_MAX_GRID_BITS = 256 * 1024 * 1024
+_MAX_SCALE_BITS = 16384
+_MAX_ANGLE_DENOMINATOR_BITS = 4096
+_MAX_SLOPE_DIGITS = 4096
+
+
 def _number(value, name):
     if isinstance(value, bool) or not isinstance(value, (Rational, float)):
         raise ValueError(f'{name} must be a finite rational or float')
@@ -37,10 +43,23 @@ def _integer_grid(points, radius):
     """Use one exact scale for face normals, centroids and disk comparisons."""
     # Rational denominators need a common multiple. A further factor of three
     # makes every triangle centroid integral in the same units.
-    denominator = radius.as_integer_ratio()[1]
+    # Every magnitude is below 2**1024. Reserve that much headroom for
+    # each scaled coordinate and the radius before building any grid rows.
+    scale_bits = min(_MAX_SCALE_BITS, _MAX_GRID_BITS // (3 * len(points) + 1) - 1024)
+
+    def extend(denominator, value):
+        divisor = value.as_integer_ratio()[1]
+        if divisor.bit_length() > scale_bits:
+            raise ValueError('grid bit limit exceeded')
+        combined = math.lcm(denominator, divisor)
+        if (3 * combined).bit_length() > scale_bits:
+            raise ValueError('grid bit limit exceeded')
+        return combined
+
+    denominator = extend(1, radius)
     for point in points:
         for value in point:
-            denominator = math.lcm(denominator, value.as_integer_ratio()[1])
+            denominator = extend(denominator, value)
     scale = 3 * denominator
 
     def units(value):
@@ -65,6 +84,8 @@ def _atan_inverse(n):
 
 def _slope_bounds(angle, digits):
     """Bracket tan² with guard digits, evaluating only angles up to pi/4."""
+    if digits > _MAX_SLOPE_DIGITS:
+        raise ValueError('angle precision limit exceeded')
     with localcontext(Context(prec=digits + 16)):
         # Machin's formula lets pi track the precision needed by the mesh.
         pi = 16 * _atan_inverse(5) - 4 * _atan_inverse(239)
@@ -141,6 +162,10 @@ def select_support_sites(vertices, triangles, *, overhang_deg=45, buildplate_y=N
 
     Coordinates, angles, gaps and radii accept finite floats and rationals
     within float range. Rational inputs retain their exact values.
+    The common grid scale is limited to 16384 bits. The grid budget is
+    2**28 bits, charging the scale bit length plus 1024 bits per coordinate
+    and radius. Angle denominators may use up to 4096 bits and slope
+    comparisons may refine to 4096 decimal digits before raising ValueError.
     Faces must be consistently wound; downward means dot(normal, -Y) strictly
     exceeds cos(overhang_deg). Connectivity uses shared indexed edges. The plate
     defaults to the minimum vertex Y. Faces touching it are reported separately
@@ -156,6 +181,9 @@ def select_support_sites(vertices, triangles, *, overhang_deg=45, buildplate_y=N
     max_checks = _limit(max_checks, 'max_checks')
     max_vertices = _limit(max_vertices, 'max_vertices')
     angle = _number(overhang_deg, 'overhang_deg')
+    # Bound the exponent of both tan² and cot² even near the endpoints.
+    if angle.as_integer_ratio()[1].bit_length() > _MAX_ANGLE_DENOMINATOR_BITS:
+        raise ValueError('angle precision limit exceeded')
     gap = _number(tip_gap, 'tip_gap')
     radius = _number(pillar_radius, 'pillar_radius')
     if not 0 <= angle <= 90 or gap < 0 or radius < 0:

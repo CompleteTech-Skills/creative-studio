@@ -4,12 +4,46 @@ import sys
 import unittest
 from fractions import Fraction
 from pathlib import Path
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
 from cad_print_support import select_support_sites
 
 
 class SupportSiteTests(unittest.TestCase):
+    def test_grid_budget_counts_all_coordinates_and_radius(self):
+        vertices = [(1, 1, 1), (2, 1, 1), (1, 1, 2)]
+        faces = [(0, 1, 2)]
+        # Ten grid values with room for a six-bit scale. Either denominator
+        # fits alone, but the combined scale of 3 * 5 * 7 needs seven bits.
+        with patch('cad_print_support._MAX_GRID_BITS', 10 * (1024 + 6), create=True):
+            select_support_sites(vertices, faces, pillar_radius=Fraction(1, 5))
+            with self.assertRaisesRegex(ValueError, 'grid'):
+                select_support_sites(vertices, faces, pillar_radius=Fraction(1, 32))
+            vertices[-1] = (Fraction(1, 7), 1, 2)
+            select_support_sites(vertices, faces)
+            with self.assertRaisesRegex(ValueError, 'grid'):
+                select_support_sites(vertices, faces, pillar_radius=Fraction(1, 5))
+
+    def test_grid_scale_limit_on_small_mesh(self):
+        vertices = [(1, 1, 1), (2, 1, 1), (1, 1, 2)]
+        with self.assertRaisesRegex(ValueError, 'grid'):
+            select_support_sites(vertices, [(0, 1, 2)], pillar_radius=1 + Fraction(1, 2**20000))
+
+    def test_angle_precision_limit_near_endpoints(self):
+        vertices = [(1, 1, 1), (2, 1, 1), (1, 1, 2)]
+        epsilon = Fraction(1, 10**500100)
+        for angle in (90 - epsilon, epsilon):
+            with self.subTest(near_90=angle > 45), self.assertRaisesRegex(ValueError, 'angle precision'):
+                select_support_sites(vertices, [(0, 1, 2)], overhang_deg=angle)
+
+    def test_angle_refinement_limit(self):
+        vertices = [(0, 1, 0), (1, 2, 0), (0, 1, 1)]
+        with patch('cad_print_support._MAX_SLOPE_DIGITS', 32, create=True):
+            with self.assertRaisesRegex(ValueError, 'angle precision'):
+                select_support_sites(vertices, [(0, 1, 2)],
+                                     overhang_deg=45 + Fraction(1, 10**80))
+
     def test_thin_face_is_invariant_under_cyclic_rotation(self):
         vertices = [(1, 2, 1), (0, 2, 0), (1e-17, 2, 0)]
         for face in ((0, 1, 2), (1, 2, 0), (2, 0, 1)):
