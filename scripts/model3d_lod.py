@@ -417,7 +417,7 @@ def _prepare(mesh, weld_tolerance, source_info=None, protected=()):
 
 
 def _quadrics(data, seam_weight):
-    """Area-weighted plane quadrics per shared position, plus planes that hold attribute seams."""
+    """Return area-weighted plane quadrics and the junctions of attribute seams."""
     faces, points = data.faces, data.points
     corners = points[faces]
     cross = np.cross(corners[:, 1] - corners[:, 0], corners[:, 2] - corners[:, 0])
@@ -447,7 +447,23 @@ def _quadrics(data, seam_weight):
             size = np.sqrt((side * side).sum(axis=1))
             add(ends, side / np.where(size > 0, size, 1)[:, None], points[ends[:, 0]],
                 np.where(size > 0, squared * seam_weight, 0))
-    return result
+    # A continuous fan is cut into sectors by the seamed spokes, even
+    # when disconnected sectors reuse the same value. Count each channel
+    # separately so a second chart cannot hide a junction.
+    fixed = np.zeros(len(points), dtype=bool)
+    if seam.any():
+        left, right = one[seam], other[seam]
+        starts, ends = faces.ravel()[left], faces.ravel()[right]
+        for name in CARRIED:
+            if name not in data.mesh.attributes:
+                continue
+            values = np.asarray(data.mesh.attributes[name])
+            at_start = (values[wedges[left]] != values[wedges[after(right)]]).any(axis=1)
+            at_end = (values[wedges[right]] != values[wedges[after(left)]]).any(axis=1)
+            split = at_start | at_end
+            degree = np.bincount(np.concatenate([starts[split], ends[split]]), minlength=len(points))
+            fixed |= degree > 2
+    return result, fixed
 
 
 def _collapse(data, target, limit, seam_weight):
@@ -456,7 +472,9 @@ def _collapse(data, target, limit, seam_weight):
     Only a vertex inside the surface is ever removed, and only onto an existing neighbor, so
     boundaries, positions and attribute values stay exact. Returns shared and wedge faces.
     """
-    quadrics = _quadrics(data, seam_weight).tolist()
+    matrices, fixed = _quadrics(data, seam_weight)
+    quadrics = matrices.tolist()
+    del matrices
     points = data.points.tolist()
     faces, wedges = data.faces.tolist(), data.wedges.tolist()
     alive = [True] * len(faces)
@@ -465,7 +483,7 @@ def _collapse(data, target, limit, seam_weight):
         for vertex in face:
             incident[vertex].append(index)
     movable = [bool(item) for item in incident]
-    for vertex in data.locked.tolist():
+    for vertex in data.locked.tolist() + np.flatnonzero(fixed).tolist():
         movable[vertex] = False
     attributes = {name: np.asarray(data.mesh.attributes[name], dtype=np.float64).tolist()
                   for name in CARRIED if name in data.mesh.attributes}
@@ -513,13 +531,16 @@ def _collapse(data, target, limit, seam_weight):
         moves = {}
         for f in shared:
             face, wedge = faces[f], wedges[f]
-            # Each opposite vertex loses one corner. Its UV/color group must
-            # still occur on a surviving face, even at zero seam weight.
+            # The sector on this side must continue across at least one
+            # adjacent edge. The same values elsewhere in the fan may
+            # belong to a disconnected sector at v or the opposite corner.
             if attributes:
                 opposite = a if a in face else b
                 group = wedge[face.index(opposite)]
-                if not any(g != f and wedges[g][faces[g].index(opposite)] == group
-                           for g in incident[opposite]):
+                if not any(g != f and opposite in faces[g]
+                           and wedges[g][faces[g].index(opposite)] == group
+                           and wedges[g][faces[g].index(vertex)] == wedge[face.index(vertex)]
+                           for vertex in (u, v) for g in incident[vertex]):
                     return None
             here, there = wedge[face.index(u)], wedge[face.index(v)]
             if moves.setdefault(here, there) != there:
@@ -555,13 +576,6 @@ def _collapse(data, target, limit, seam_weight):
                 if first and first * second <= 0:
                     return None  # The texture would fold over or vanish.
             result.append((f, moved, corner))
-        if len(moves) == 2:
-            # A destination group can also lose its last face unless a
-            # replacement corner takes its place.
-            surviving = {wedges[f][faces[f].index(v)] for f in around_v if f not in shared}
-            surviving.update(corner[face.index(v)] for _, face, corner in result)
-            if not surviving.issuperset(moves.values()):
-                return None
         return shared, result
 
     for a, b in _pairs(data.faces)[0].tolist():
@@ -893,7 +907,7 @@ def export_lods(chain, destination, *, name, version='1.0.0', format='glb', sour
         levels = []
         for index, (geometry, measured) in enumerate(zip(chain.levels, chain.record['levels'])):
             export_mesh(geometry, stage / f'lod{index}', format=format, limits=limits,
-                        source_snapshot=None if index else source_snapshot)
+                        source_snapshot=None if index else source_snapshot, preserve_coincidence=True)
             levels.append(dict(measured, file=payload(f'lod{index}/model.{format}')))
         entry = source_snapshot.provenance['source_entry'] if source_snapshot is not None else None
         record = validate_lods(dict(
@@ -943,7 +957,8 @@ def main(argv=None):
         with import_snapshot(args.file, scale=args.scale, blender=args.blender) as snapshot:
             operation = 'generate'
             model = snapshot.model
-            require(model.skeleton is None and not model.weights and not model.clips, 'MODEL3D_LOD_ATTRIBUTE',
+            require(model.skeleton is None and not model.weights and not model.clips
+                    and not model.report.get('blender', {}).get('assigned_animation'), 'MODEL3D_LOD_ATTRIBUTE',
                     'Skinned or animated models need a skin-aware simplifier.', stage='lod')
             chain = generate_lods(model.geometry, ratios=args.ratios,
                                   crease_angle_rad=math.radians(args.crease_angle_deg), seam_weight=args.seam_weight,

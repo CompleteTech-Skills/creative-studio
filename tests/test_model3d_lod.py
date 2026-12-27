@@ -218,6 +218,32 @@ class SimplifyTests(LodCase):
         self.assertEqual(len(reduced.triangles), 4)
         self.assertEqual(sum(reduced.attributes['COLOR_0'][reduced.triangles, 1].ravel()), 2)
 
+    def test_alternating_sectors_keep_four_way_junction(self):
+        points = np.array([[0., 0, 0], [0, 0, 1], [1, 0, 1], [1, 0, 0],
+                           [.1, 0, .1], [.1, 0, .1], [0, 0, 0]])
+        faces = np.array([[0, 1, 4], [1, 2, 5], [2, 3, 4], [3, 6, 5]])
+        colors = np.array([[1., 0, 0, 1]] * 5 + [[0., 1, 0, 1]] * 2)
+        for channel in lod.CARRIED:
+            with self.subTest(channel=channel):
+                attrs = {channel: colors if channel == 'COLOR_0' else colors[:, :2]}
+                mesh = Mesh('junction', points, faces, attributes=attrs)
+                chain = generate_lods(Geometry([mesh], [MATERIAL]), ratios=(.5,), seam_weight=0.)
+                reduced = chain.levels[1].meshes[0]
+                self.assertEqual(edge_uses(reduced), edge_uses(mesh))
+                np.testing.assert_array_equal(reduced.attributes[channel][reduced.triangles],
+                                              attrs[channel][faces])
+
+    def test_disconnected_color_at_destination_cannot_replace_lost_sector(self):
+        # The red corner of face 0 would disappear. Face 4 also has red
+        # at the destination, but a green sector separates the two.
+        points = np.array([[0., 0, 0], [0, 0, 1], [1, 0, 1], [1, 0, 0],
+                           [.1, 0, .1], [.1, 0, .1], [0, 0, 0], [0, 0, -1]])
+        faces = np.array([[0, 1, 4], [1, 2, 5], [2, 3, 5], [3, 6, 5], [0, 3, 7]])
+        colors = np.array([[1., 0, 0, 1]] * 5 + [[0., 1, 0, 1]] * 2 + [[1., 0, 0, 1]])
+        mesh = Mesh('rim', points, faces, attributes={'COLOR_0': colors})
+        chain = generate_lods(Geometry([mesh], [MATERIAL]), ratios=(.6,), seam_weight=0.)
+        self.assertEqual(edge_uses(chain.levels[1].meshes[0]), edge_uses(mesh))
+
     def test_collapse_preserves_split_at_opposite_rim_corner(self):
         points = np.array([[0., 0, 0], [0, 0, 1], [1, 0, 1], [1, 0, 0], [.1, 0, .1], [0, 0, 1]])
         faces = np.array([[0, 5, 4], [1, 2, 4], [2, 3, 4], [3, 0, 4]])
@@ -583,6 +609,20 @@ class PublishTests(LodCase):
             self.assertTrue(all(uses[edge[::-1]] == 1 for edge in uses))
         self.assertEqual([level['target_ratio'] for level in record['levels']], [1., .6, .3])
 
+    def test_export_refuses_rounded_shell_pinch(self):
+        points = np.vstack([np.zeros(3), np.eye(3)])
+        faces = np.array([[0, 1, 2], [0, 2, 3], [0, 3, 1], [1, 3, 2]])
+        mesh = Mesh('shells', np.vstack([points, -points - [1e-7, 0, 0]]) + [16., 0, 0],
+                    np.vstack([faces, faces[:, ::-1] + 4]))
+        chain = generate_lods(Geometry([mesh], [MATERIAL]))
+        self.assertTrue(chain.record['levels'][0]['meshes'][0]['two_manifold'])
+        for fmt in ('glb', 'gltf'):
+            with self.subTest(fmt=fmt):
+                destination = self.root / fmt
+                self.refuses('MODEL3D_EXPORT_ROUNDTRIP',
+                             lambda: export_lods(chain, destination, name='shells', format=fmt))
+                self.assertEqual(list(self.root.iterdir()), [])
+
     def test_export_refuses_edits_since_measurement(self):
         for edit in ('source', 'level', 'record'):
             with self.subTest(edit=edit):
@@ -668,11 +708,38 @@ class PublishTests(LodCase):
         with mock.patch.object(lod, 'generate_lods', side_effect=AssertionError('started before checking')):
             self.fails('MODEL3D_LOD_ATTRIBUTE', '--file', rigged, '--destination', self.root / 'out')
             for field in ('skeleton', 'clips', 'weights'):
-                model = mock.Mock(skeleton=None, clips={}, weights={})
+                model = mock.Mock(skeleton=None, clips={}, weights={}, report={})
                 setattr(model, field, {'item': 1})
                 with mock.patch('rig_source_snapshot.import_snapshot') as snapshot:
                     snapshot.return_value.__enter__.return_value.model = model
                     self.fails('MODEL3D_LOD_ATTRIBUTE', '--file', rigged, '--destination', self.root / 'out')
+
+    if os.environ.get('HATCH_BLENDER'):
+        def test_packed_active_action_without_nla_is_refused(self):
+            source = self.root / 'keyed.blend'
+            static = self.root / 'static.blend'
+            destination = self.root / 'out'
+            script = """
+import bpy, sys
+cube = bpy.data.objects['Cube']
+for frame in (1, 10):
+    cube.location.x = frame
+    cube.keyframe_insert(data_path='location', frame=frame)
+assert cube.animation_data.action and not cube.animation_data.nla_tracks
+bpy.ops.file.pack_all()
+bpy.ops.wm.save_as_mainfile(filepath=sys.argv[-2])
+cube.animation_data.action.use_fake_user = True
+cube.animation_data_clear()
+bpy.ops.wm.save_as_mainfile(filepath=sys.argv[-1])
+"""
+            subprocess.run([os.environ['HATCH_BLENDER'], '--background', '--factory-startup',
+                            '--disable-autoexec', '--python-exit-code', '1', '--python-expr', script,
+                            '--', str(source), str(static)], check=True, capture_output=True, timeout=120)
+            self.fails('MODEL3D_LOD_ATTRIBUTE', '--file', source, '--destination', destination)
+            self.assertFalse(destination.exists())
+            # A saved but unassigned action does not animate the model.
+            status, result = self.invoke('--file', static, '--destination', destination)
+            self.assertEqual(status, 0, result)
 
     def test_coarser_levels_never_gain_triangles_per_mesh(self):
         for segments in (12, 16):

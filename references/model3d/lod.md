@@ -40,7 +40,9 @@ These never change:
 - Nonmanifold edges, vertices that join separate fans of triangles, and edges with
   conflicting winding. They are counted, not repaired.
 - The layout of UV and color seams. Vertices can slide along a seam but not leave it.
-  `--seam-weight` sets how strongly a seam also keeps its shape.
+  Junctions with more than two branches in a UV or color channel stay fixed,
+  even when separate sectors reuse the same values. `--seam-weight` sets how
+  strongly a seam also keeps its shape.
 
 A collapse that would turn a face over, fold a UV chart, or join separate parts of the
 surface is refused. A closed 2-manifold source therefore gives closed 2-manifold levels.
@@ -104,4 +106,5 @@ error limit is refused.
   thickness, its sides can cross while `watertight` and `two_manifold` remain true.
   These flags measure connectivity. The error measures shape, excluding texture stretching.
 - Measurements are taken before the file is written. The exporter then allows a relative
-  coordinate change of up to 1e-3 of an edge, as for every Model3D export.
+  coordinate change of up to 1e-3 of an edge. Export fails if rounding changes
+  which corners coincide exactly within a mesh.

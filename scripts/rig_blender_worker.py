@@ -32,6 +32,17 @@ def activate_clip(name):
     return matched
 
 
+def has_assigned_animation():
+    # Unassigned actions can be saved as assets. Check the animation
+    # owners themselves before clearing actions for NLA-only export.
+    for block in bpy.data.user_map():
+        for owner in (block, getattr(block, 'node_tree', None)):
+            data = getattr(owner, 'animation_data', None)
+            if data and (data.action or data.drivers or any(track.strips for track in data.nla_tracks)):
+                return True
+    return False
+
+
 def inspect_scene(job):
     armatures=[o for o in bpy.data.objects if o.type=='ARMATURE']
     meshes=[o for o in bpy.data.objects if o.type=='MESH']
@@ -169,6 +180,7 @@ def main():
                 raise ValueError('Pack all external texture images into the Blender file before portable import.')
     else:raise ValueError('Unsupported fixed worker mode')
     report=inspect_scene(job)
+    if mode=='import':report['assigned_animation']=has_assigned_animation()
     if mode=='render':report['render']=render_scene(job)
     if job.get('export'):
         # Export one track group per clip; all tracks must be enabled for the exporter inventory.

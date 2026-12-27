@@ -104,7 +104,14 @@ def _obj_payloads(geometry, limits):
     return payloads
 
 
-def export_mesh(geometry: Geometry, destination: str | Path, *, format='glb', limits=None, editable=None, source_snapshot=None):
+def _corner_classes(corners):
+    """Label each corner by the first corner at exactly the same position."""
+    _, first, inverse = np.unique(corners.reshape(-1, 3), axis=0, return_index=True, return_inverse=True)
+    return first[inverse.ravel()]
+
+
+def export_mesh(geometry: Geometry, destination: str | Path, *, format='glb', limits=None, editable=None,
+                source_snapshot=None, preserve_coincidence=False):
     """Publish standalone native geometry as model.glb/.gltf or model.obj+MTL.
 
     No skin, animation, hierarchy or source polygon topology is implied by a
@@ -165,6 +172,9 @@ def export_mesh(geometry: Geometry, destination: str | Path, *, format='glb', li
             require(len(before.positions) == len(after.positions), 'MODEL3D_EXPORT_ROUNDTRIP', 'Encoded artifact lost vertices.')
             original_corners = _positions(before)[before.triangles]
             encoded_corners = _positions(after)[after.triangles]
+            if preserve_coincidence:
+                require(np.array_equal(_corner_classes(original_corners), _corner_classes(encoded_corners)),
+                        'MODEL3D_EXPORT_ROUNDTRIP', 'Encoded precision changed which mesh corners coincide.')
             span = np.max(np.abs(original_corners[:, 1:]-original_corners[:, :1]), axis=(1, 2))
             error = np.max(np.abs(original_corners-encoded_corners), axis=(1, 2))
             require(np.all(error <= span*1e-3), 'MODEL3D_EXPORT_ROUNDTRIP',
