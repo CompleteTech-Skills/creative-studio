@@ -7,10 +7,12 @@ are float32 RGBA, with finite nonnegative scene-linear values.
 from __future__ import annotations
 
 from dataclasses import dataclass
+from decimal import Decimal
 import hashlib
 import io
 import json
 import math
+from numbers import Real
 import os
 from pathlib import Path
 import re
@@ -19,6 +21,7 @@ import warnings
 import secrets
 import sys
 import ctypes
+import errno
 
 from lookdev_contracts import canonical_bytes, portable_path
 from rig_errors import RigError, require
@@ -74,10 +77,40 @@ def _size(width, height, limits, multiplier=96):
 
 
 def _finite(value, low=None, high=None, name="value"):
-    require(type(value) in (int, float) and math.isfinite(value), "TEXTURE_NUMBER", name + " must be finite.")
+    # Comparing is exact; converting a whole number beyond the float range raises OverflowError.
+    require(type(value) in (int, float) and abs(value) <= sys.float_info.max,
+            "TEXTURE_NUMBER", name + " must be a finite number that fits a float.")
     require((low is None or value >= low) and (high is None or value <= high),
             "TEXTURE_NUMBER", name + " is outside its supported range.")
     return float(value)
+
+
+def _numbers(value, code, name, dtype=None, *, max_elements, max_rows=None):
+    """Array of real numbers. NumPy alone would also read "1" and True as 1."""
+    np = _np()
+    try:
+        # Buffer views retain their native dtype and shape without boxing their contents.
+        if isinstance(value, np.ndarray):
+            native = value
+        elif isinstance(value, bytes):
+            native = None
+        else:
+            try:
+                native = np.asarray(memoryview(value))
+            except TypeError:
+                native = None
+        if native is not None:
+            require(native.size <= max_elements and (max_rows is None or native.ndim == 0 or native.shape[0] <= max_rows),
+                    code, name + " exceeds its supported size.")
+        if native is not None and native.dtype.kind != "O":
+            real = native.dtype.kind in "iuf"
+        else:
+            real = all(issubclass(kind, (Real, Decimal)) and kind not in (bool, np.timedelta64)
+                       for kind in set(map(type, np.asarray(value, object).ravel())))
+        if real:
+            with np.errstate(over="ignore"): return np.asarray(value, dtype)
+    except (OverflowError, ValueError): pass
+    raise RigError(code, name + " must be real numbers in equal-length rows, each fitting a float.")
 
 
 def srgb_to_linear(array):
@@ -383,13 +416,13 @@ def verify_texture_document(document, payload, *, limits=Limits()):
 def encode_png(pixels, *, encoding="data", limits=Limits()):
     from PIL import Image
     np = _np()
-    require(isinstance(pixels, np.ndarray) and pixels.ndim == 3 and pixels.shape[2] in (3, 4),
-            "TEXTURE_PIXELS", "Expected an RGB/RGBA pixel array.")
+    require(isinstance(pixels, np.ndarray) and pixels.dtype.kind in "biuf" and pixels.ndim == 3 and pixels.shape[2] in (3, 4),
+            "TEXTURE_PIXELS", "Expected a numeric RGB/RGBA pixel array.")
     _size(int(pixels.shape[1]), int(pixels.shape[0]), limits)
     require(np.isfinite(pixels).all() and (pixels >= 0).all() and (pixels <= 1).all(),
             "TEXTURE_PIXELS", "PNG export requires explicit [0,1] display/data values; HDR clipping is not implicit.")
     require(encoding in ("srgb", "linear-srgb", "data"), "TEXTURE_ENCODING", "Invalid encoding.")
-    converted = pixels.copy()
+    converted = pixels.astype(np.float32) if np.issubdtype(pixels.dtype, np.integer) else pixels.copy()
     if encoding == "srgb": converted[:, :, :3] = linear_to_srgb(converted[:, :, :3])
     output = io.BytesIO()
     Image.fromarray(np.rint(converted * 255).astype(np.uint8)).save(output, format="PNG", compress_level=9)
@@ -414,7 +447,7 @@ def procedural_maps(kind, *, width=256, height=256, seed=0, scale=1.0, frequency
     frequency = _finite(frequency, 0.01, 1024, "frequency")
     variation = _finite(variation, 0, 1, "variation")
     turbulence = _finite(turbulence, 0, 1, "turbulence")
-    low, high = np.asarray(color_low, np.float32), np.asarray(color_high, np.float32)
+    low, high = (_numbers(color, "TEXTURE_COLOR", "Color components", np.float32, max_elements=3) for color in (color_low, color_high))
     require(low.shape == high.shape == (3,) and np.isfinite(low).all() and np.isfinite(high).all()
             and (low >= 0).all() and (high <= 1).all() and (high >= low).all(),
             "TEXTURE_COLOR", "Colors must be ordered linear RGB values in [0,1].")
@@ -461,7 +494,7 @@ def procedural_maps(kind, *, width=256, height=256, seed=0, scale=1.0, frequency
 
 def normal_from_height(values, *, strength=1.0, wrap="repeat"):
     np = _np()
-    require(isinstance(values, np.ndarray) and values.ndim == 2 and min(values.shape) >= 1
+    require(isinstance(values, np.ndarray) and values.dtype.kind in "biuf" and values.ndim == 2 and min(values.shape) >= 1
             and values.size <= 4*1024*1024 and max(values.shape)<=16384 and np.isfinite(values).all()
             and (values>=0).all() and (values<=1).all(), "TEXTURE_HEIGHT", "Expected bounded normalized finite height values.")
     values = values.astype(np.float64)
@@ -537,8 +570,8 @@ def pack_channels(textures, *, channels=("r", "r", "r"), limits=Limits()):
 def transform_uv(uv, *, scale=(1,1), offset=(0,0), rotation=0.0, wrap="repeat"):
     """glTF KHR_texture_transform order: scale, rotate around origin, translate."""
     np = _np()
-    values = np.asarray(uv, np.float64)
-    scale, offset = np.asarray(scale, np.float64), np.asarray(offset, np.float64)
+    values, scale, offset = (_numbers(value, "TEXTURE_UV", name, np.float64, max_elements=limit, max_rows=rows) for value, name, limit, rows in
+                             ((uv, "UVs", 2_000_000, 1_000_000), (scale, "UV scale", 2, 2), (offset, "UV offset", 2, 2)))
     require(values.ndim==2 and values.shape[1]==2 and len(values)<=1_000_000 and scale.shape==offset.shape==(2,)
             and np.isfinite(values).all() and np.isfinite(scale).all() and np.isfinite(offset).all(),
             "TEXTURE_UV", "UV transform requires bounded finite Nx2 UVs and 2D scale/offset.")
@@ -562,7 +595,7 @@ def validate_uvs(uv_sets, triangles, *, tangents=None, max_pairs=1_000_000):
     """
     np = _np()
     require(type(max_pairs) is int and 0<=max_pairs<=1_000_000, "TEXTURE_LIMIT", "Invalid pair-work bound.")
-    faces=np.asarray(triangles)
+    faces=_numbers(triangles,"TEXTURE_UV","Triangle indices",max_elements=300_000,max_rows=100_000)
     require(faces.ndim==2 and faces.shape[1]==3 and len(faces)<=100_000 and np.issubdtype(faces.dtype,np.integer)
             and (faces>=0).all(), "TEXTURE_UV", "Expected bounded nonnegative integer triangle indices.")
     require(isinstance(uv_sets,(list,tuple)) and len(uv_sets)<=8, "TEXTURE_UV", "At most eight UV sets are supported.")
@@ -667,7 +700,7 @@ def validate_uvs(uv_sets, triangles, *, tangents=None, max_pairs=1_000_000):
 
     vertex_count = None
     for index, values in enumerate(uv_sets):
-        values = np.asarray(values, np.float64)
+        values = _numbers(values, "TEXTURE_UV", "UVs", np.float64, max_elements=2_000_000, max_rows=1_000_000)
         require(values.ndim==2 and values.shape[1]==2 and len(values)<=1_000_000 and np.isfinite(values).all()
                 and (not faces.size or int(faces.max())<len(values)), "TEXTURE_UV", "UV set does not cover finite mesh vertices.")
         if vertex_count is None:
@@ -679,7 +712,7 @@ def validate_uvs(uv_sets, triangles, *, tangents=None, max_pairs=1_000_000):
         except FloatingPointError as exc:
             raise RigError("TEXTURE_UV", "UV overlap arithmetic exceeded the finite numeric range.") from exc
     if tangents is not None:
-        tangent=np.asarray(tangents,np.float64)
+        tangent=_numbers(tangents,"TEXTURE_TANGENT","Tangents",np.float64,max_elements=4*(vertex_count or 0),max_rows=vertex_count or 0)
         require(vertex_count is not None and tangent.shape==(vertex_count,4) and np.isfinite(tangent).all()
                 and np.allclose(np.linalg.norm(tangent[:,:3],axis=1),1,atol=1e-5)
                 and np.isin(tangent[:,3],(-1,1)).all(),"TEXTURE_TANGENT","Tangents require unit XYZ and +/-1 handedness.")
@@ -687,7 +720,7 @@ def validate_uvs(uv_sets, triangles, *, tangents=None, max_pairs=1_000_000):
 
 
 def project_uvs(positions, *, mode="planar", axis="z"):
-    np=_np();vertices=np.asarray(positions,np.float64)
+    np=_np();vertices=_numbers(positions,"TEXTURE_UV","Positions",np.float64,max_elements=3_000_000,max_rows=1_000_000)
     require(vertices.ndim==2 and vertices.shape[1]==3 and len(vertices)<=1_000_000 and np.isfinite(vertices).all(),
             "TEXTURE_UV","Expected bounded finite positions.")
     require(mode in ("planar","cylindrical","spherical") and axis in "xyz" and len(axis)==1,
@@ -722,6 +755,54 @@ def atlas_udim(tiles, *, limits=Limits()):
             "columns":columns,"rows":rows}
 
 
+def _destination_failure(number, code, action):
+    """Typed error for an errno; the operating system's own text would show the local path."""
+    if number==errno.EEXIST:return RigError("TEXTURE_EXISTS","Destination already exists.")
+    if number==errno.ENAMETOOLONG:
+        return RigError("TEXTURE_PATH","Destination name or path is too long for this file system.")
+    if number==errno.EILSEQ:
+        return RigError("TEXTURE_PATH","Destination name can't be encoded on this file system.")
+    return RigError(code,f"{action}: {os.strerror(number)}.")
+
+
+def _entry_mode(path, *, dir_fd=None, defer_long=False):
+    """Look up an entry without following links. Leave length errors for an opted-in retry."""
+    try:
+        return os.lstat(path, dir_fd=dir_fd).st_mode
+    except ValueError:
+        return None
+    except OSError as error:
+        number = error.errno
+        # CPython maps Windows ERROR_FILENAME_EXCED_RANGE to ENOENT.
+        if getattr(error, "winerror", None) == 206:
+            number = errno.ENAMETOOLONG
+        elif isinstance(error, (FileNotFoundError, NotADirectoryError)):
+            return None
+        elif defer_long and number == errno.ENAMETOOLONG:
+            raise
+    raise _destination_failure(number, "TEXTURE_PATH", "Destination can't be checked") from None
+
+
+def _check_destination(destination):
+    """Validate path components and check that the ancestors are real directories."""
+    if os.name == 'nt' and any(len(part) > 255 for part in destination.parts):
+        raise RigError("TEXTURE_PATH", "Destination names must be at most 255 characters long.") from None
+    encodable = True
+    try:
+        # Windows' own encoding lets lone surrogates through; UTF-8 gives every platform one answer.
+        for part in destination.parts:
+            os.fsencode(part)
+            part.encode("utf-8")
+    except UnicodeEncodeError:
+        encodable = False
+    if not encodable:
+        raise RigError("TEXTURE_PATH", "Destination names must be encodable as file names.") from None
+    for part in destination.parents:
+        mode = _entry_mode(part)
+        if mode is None or not stat.S_ISDIR(mode):
+            raise RigError("TEXTURE_PATH", "Destination parents must be existing real directories.") from None
+
+
 def publish_texture(source, destination, *, role, encoding, attribution, license_id, operations=(), limits=Limits()):
     """Exclusive immutable source package. Existing/racing paths are never replaced.
 
@@ -735,24 +816,54 @@ def publish_texture(source, destination, *, role, encoding, attribution, license
     require(len(finite_ops)<=65536,"TEXTURE_LIMIT","Operation metadata exceeds its budget.")
     texture=decode_texture(source,role=role,encoding=encoding,limits=limits)
     destination=Path(destination).absolute();parent=destination.parent
+    # Exclusive rename takes a C string: a null byte would publish a shortened name.
+    if "\0" in destination.name:
+        raise RigError("TEXTURE_PATH", "Destination name must not contain a null byte.") from None
     # Reject every parent symlink before creating files. Publication callers own
     # this parent; the returned receipt makes later byte verification explicit.
-    for part in (parent,*parent.parents):
-        require(not part.is_symlink() and part.is_dir(),"TEXTURE_PATH","Destination parents must be existing real directories.")
-    require(not destination.exists() and not destination.is_symlink(),"TEXTURE_EXISTS","Destination already exists.")
+    _check_destination(destination)
+    if not destination.name:
+        raise RigError("TEXTURE_EXISTS", "Destination already exists.") from None
+    supported = os.name == 'posix' and (sys.platform.startswith('linux') or sys.platform == 'darwin')
+    # A searchable directory need not be readable. Classify the leaf before
+    # opening its parent. Defer full-path length failures only if publication
+    # can retry the lookup relative to the parent descriptor.
+    length_error = None
+    try:
+        mode = _entry_mode(destination, defer_long=supported)
+    except OSError as error:
+        length_error = _destination_failure(error.errno, "TEXTURE_PATH", "Destination can't be checked")
+    else:
+        if mode is not None:
+            raise RigError("TEXTURE_EXISTS", "Destination already exists.") from None
     receipt={"schema_version":1,"generator_version":VERSION,"source":{"sha256":texture.source_sha256,"bytes":len(source),
              "file":"source.bin","format":texture.format,"width":texture.width,"height":texture.height,"role":role,"encoding":encoding},
              "attribution":attribution,"license":license_id,"operations":list(operations),"review_status":"unreviewed"}
-    require(os.name == 'posix' and (sys.platform.startswith('linux') or sys.platform == 'darwin'),
-            'TEXTURE_PLATFORM', 'Safe texture-package publication currently requires Linux/macOS; use the asset-library owner on other systems.')
-    fd = os.open(parent.anchor, os.O_RDONLY | os.O_DIRECTORY)
+    if not supported:
+        raise RigError('TEXTURE_PLATFORM', 'Safe texture-package publication currently requires Linux/macOS; '
+                       'use the asset-library owner on other systems.') from None
     stage_name = '.texture-stage-' + secrets.token_hex(16)
+    fd = None
     stage_fd = None
     created = False
+    primary = None
     try:
-        for part in parent.parts[1:]:
-            child = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
-            os.close(fd);fd = child
+        try:
+            fd = os.open(parent.anchor, os.O_RDONLY | os.O_DIRECTORY)
+            for part in parent.parts[1:]:
+                previous_fd = fd
+                fd = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=previous_fd)
+                os.close(previous_fd)
+        except OSError:
+            if length_error is None:
+                raise
+        else:
+            length_error = None
+        if length_error is not None:
+            # Opening the parent failed before the deferred lookup could run.
+            raise length_error from None
+        if _entry_mode(destination.name, dir_fd=fd) is not None:
+            raise RigError("TEXTURE_EXISTS", "Destination already exists.") from None
         os.mkdir(stage_name, mode=0o700, dir_fd=fd);created = True
         stage_fd = os.open(stage_name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
         for name, data in (('source.bin', source), ('receipt.json', canonical_bytes(receipt))):
@@ -772,21 +883,38 @@ def publish_texture(source, destination, *, role, encoding, attribution, license
             operation.restype = ctypes.c_int
             status = operation(fd, os.fsencode(stage_name), fd, os.fsencode(destination.name), 4)
         else:
-            raise RigError('TEXTURE_PLATFORM', 'Atomic relative no-replace publication is unavailable.')
+            raise RigError('TEXTURE_PLATFORM', 'Atomic relative no-replace publication is unavailable.') from None
         if status:
-            error=ctypes.get_errno()
-            raise OSError(error, os.strerror(error), str(destination))
+            raise _destination_failure(ctypes.get_errno(), 'TEXTURE_PUBLISH',
+                                       'Texture package could not be published') from None
         created = False
         os.fsync(fd)
+    except BaseException as error:
+        primary = error
+        raise
     finally:
+        cleanup_failed = False
         if stage_fd is not None:
             if created:
                 for name in ('source.bin','receipt.json'):
                     try:os.unlink(name,dir_fd=stage_fd)
                     except FileNotFoundError:pass
-            os.close(stage_fd)
-        if created:os.rmdir(stage_name,dir_fd=fd)
-        os.close(fd)
+                    except OSError:cleanup_failed = True
+            try:os.close(stage_fd)
+            except OSError:cleanup_failed = True
+        if created:
+            try:os.rmdir(stage_name,dir_fd=fd)
+            except OSError:cleanup_failed = True
+        if fd is not None:
+            try:os.close(fd)
+            except OSError:cleanup_failed = True
+        if cleanup_failed:
+            if isinstance(primary, RigError):
+                message = str(primary) + ' Staging cleanup was incomplete.'
+                primary.args = (message,)
+                primary.report['message'] = message
+            else:
+                raise RigError('TEXTURE_PUBLISH', 'Staging cleanup was incomplete.') from None
 
     return receipt
 
