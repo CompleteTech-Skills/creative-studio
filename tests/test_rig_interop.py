@@ -1,4 +1,5 @@
 from copy import deepcopy
+import hashlib
 import io
 import json
 import os
@@ -13,7 +14,7 @@ from unittest.mock import MagicMock, patch
 import numpy as np
 from PIL import Image
 from rig_test_helpers import fixture, single_bone_fixture
-from rig_errors import RigError,atomic_json,sha256
+from rig_errors import RigError,atomic_bytes,atomic_json,sha256
 from rig_gltf import export_gltf,export_geometry,read_gltf,GltfBuilder
 from rig_import import load_character_model
 from rig_interop import compare_imported,validate_gltf
@@ -134,6 +135,30 @@ class RigInterchangeTests(unittest.TestCase):
                                     self.assertNotIn('.glb',report[field])
                                     self.assertIn('split',report[field])
                                     self.assertIn('image',report[field])
+    def test_gltf_fallback_advice_matches_native_glb_receipt(self):
+        glb = Path(self.temp.name)/'fallback.GLB'
+        for export, model in ((export_geometry, self.rig.geometry), (export_gltf, self.rig)):
+            export(model, glb)
+            raw = glb.read_bytes()
+            size = len(raw)
+            chunk = struct.unpack_from('<I', raw, 12)[0]
+            for limit, maximum, codes in (
+                (size, chunk, []),
+                (size-1, chunk, ['RIG_LIMIT_SOURCE']),
+                (size, chunk-1, ['RIG_LIMIT_JSON']),
+                (size-1, chunk-1, ['RIG_LIMIT_SOURCE', 'RIG_LIMIT_JSON']),
+            ):
+                with (self.subTest(export=export.__name__, codes=codes),
+                      patch.dict(DEFAULT_LIMITS, source_bytes=limit),
+                      patch('rig_gltf.MAX_JSON_BYTES', maximum)):
+                    with self.assertRaises(RigError) as caught:
+                        export(model, glb.with_suffix('.GLTF'))
+                    report = caught.exception.report
+                    self.assertEqual(report['code'], 'RIG_LIMIT_JSON')
+                    self.assertEqual('.glb' in report['correction'], not codes)
+                    receipt = export(model, glb)
+                    self.assertEqual([w['code'] for w in receipt.get('warnings', [])], codes)
+                    self.assertEqual(receipt['sha256'], hashlib.sha256(raw).hexdigest())
     def test_sparse_accessor_and_interleaved_stride(self):
         builder=GltfBuilder();view=builder.view(np.array([[1,2,3,99],[4,5,6,99]],dtype='<f4').tobytes());builder.json['bufferViews'][view]['byteStride']=16
         builder.json['accessors']=[dict(bufferView=view,componentType=5126,count=2,type='VEC3')]
@@ -152,6 +177,90 @@ class RigInterchangeTests(unittest.TestCase):
         with self.assertRaises(RigError):load_character_model(path)
         link=Path(self.temp.name)/'alias.glb';symlink_or_skip(self,link,self.rig.root/self.rig.manifest['source']['path'])
         with self.assertRaises(RigError):read_gltf(link)
+    def assert_refused(self,call,code,path,maximum,observed):
+        with self.assertRaises(RigError) as caught:call()
+        report=caught.exception.report
+        self.assertEqual((report['code'],report['asset'],report['expected'],report['observed']),(code,path.name,maximum,observed))
+        self.assertIn(str(maximum),report['message']);self.assertIn(str(observed),report['message'])
+    def test_glb_receipt_warns_exactly_when_default_import_refuses_its_size(self):
+        exporters=dict(geometry=lambda path:export_geometry(self.rig.geometry,path),rig=lambda path:export_gltf(self.rig,path))
+        for name,export in exporters.items():
+            path=Path(self.temp.name)/(name+'.glb');self.assertNotIn('warnings',export(path))
+            payload=path.read_bytes();size=len(payload)
+            with self.subTest(exporter=name,limit='at'),patch.dict(DEFAULT_LIMITS,source_bytes=size):
+                self.assertNotIn('warnings',export(path));load_character_model(path)
+            with self.subTest(exporter=name,limit='over'),patch.dict(DEFAULT_LIMITS,source_bytes=size-1):
+                receipt=export(path);warning,=receipt['warnings']
+                self.assertEqual((warning['code'],warning['expected'],warning['observed']),('RIG_LIMIT_SOURCE',size-1,size))
+                self.assertIn(str(size-1),warning['message']);self.assertIn(str(size),warning['message'])
+                # The file is complete, and import takes it once a caller raises the limit.
+                self.assertEqual((path.read_bytes(),receipt['sha256']),(payload,sha256(path)))
+                self.assert_refused(lambda:load_character_model(path),'RIG_LIMIT_SOURCE',path,size-1,size)
+                self.assert_refused(lambda:create_run(path,Path(self.temp.name)/(name+'-run')),'RIG_LIMIT_SOURCE',path,size-1,size)
+                load_character_model(path,limits={**DEFAULT_LIMITS,'source_bytes':size})
+                self.assertNotIn('warnings',export(path.with_suffix('.gltf')))
+    def test_glb_receipt_warns_when_import_refuses_its_json(self):
+        path=Path(self.temp.name)/'names.glb';geometry=deepcopy(self.rig.geometry)
+        geometry.materials[0]['name']='x'*200_000
+        export_geometry(geometry,path);size=struct.unpack_from('<I',path.read_bytes(),12)[0]
+        for maximum in (size,size-1):
+            with self.subTest(maximum=maximum),patch('rig_gltf.MAX_JSON_BYTES',maximum),patch('rig_errors.MAX_JSON_BYTES',maximum):
+                receipt=export_geometry(geometry,path)
+                if maximum==size:
+                    self.assertNotIn('warnings',receipt);load_character_model(path);continue
+                warning,=receipt['warnings']
+                self.assertEqual((warning['code'],warning['expected'],warning['observed']),('RIG_LIMIT_JSON',maximum,size))
+                with self.assertRaises(RigError) as caught:load_character_model(path)
+                self.assertEqual(caught.exception.report['code'],'RIG_LIMIT_JSON')
+    def test_native_export_receipt_describes_its_own_publication_after_replacement(self):
+        from rig_errors import MAX_JSON_BYTES
+        exporters = {'geometry': lambda path: export_geometry(self.rig.geometry, path),
+                     'rig': lambda path: export_gltf(self.rig, path)}
+        for extension in ('.GLB', '.gltf'):
+            replacement = Path(self.temp.name)/('replacement'+extension)
+            export_geometry(self.rig.geometry, replacement)
+            smaller = replacement.read_bytes()
+            json_limit = struct.unpack_from('<I', smaller, 12)[0] if extension == '.GLB' else MAX_JSON_BYTES
+
+            def publish_then_replace(path, payload):
+                atomic_bytes(path, payload)
+                atomic_bytes(path, smaller)
+
+            for name, export in exporters.items():
+                with self.subTest(exporter=name, extension=extension):
+                    path = Path(self.temp.name)/(name+extension)
+                    with (patch.dict(self.rig.geometry.materials[0], name='x'*8193),
+                          patch.dict(DEFAULT_LIMITS, source_bytes=len(smaller)),
+                          patch('rig_gltf.MAX_JSON_BYTES', json_limit),
+                          patch('rig_gltf.atomic_bytes', side_effect=publish_then_replace) as publish):
+                        receipt = export(path)
+                    publish.assert_called_once()
+                    published = publish.call_args.args[1]
+                    self.assertEqual(path.read_bytes(), smaller)
+                    self.assertNotEqual(published, smaller)
+                    self.assertEqual(receipt['sha256'], hashlib.sha256(published).hexdigest())
+                    if extension == '.GLB':
+                        json_size = struct.unpack_from('<I', published, 12)[0]
+                        self.assertEqual(
+                            [(warning['code'], warning['expected'], warning['observed'])
+                             for warning in receipt['warnings']],
+                            [('RIG_LIMIT_SOURCE', len(smaller), len(published)),
+                             ('RIG_LIMIT_JSON', json_limit, json_size)],
+                        )
+                    else:
+                        self.assertNotIn('warnings', receipt)
+    def test_export_command_prints_the_size_warning(self):
+        import rig
+        path=Path(self.temp.name)/'command.glb'
+        with patch('rig_gltf.DEFAULT_LIMITS',{**DEFAULT_LIMITS,'source_bytes':1000}),patch('sys.stdout',new_callable=io.StringIO) as output:
+            self.assertEqual(rig.main(['export','--run-dir',str(self.rig.root),'--destination',str(path)]),0)
+        warning,=json.loads(output.getvalue())['warnings']
+        self.assertEqual((warning['code'],warning['expected'],warning['observed']),('RIG_LIMIT_SOURCE',1000,path.stat().st_size))
+    def test_oversized_dependency_error_names_the_file_and_sizes(self):
+        path=Path(self.temp.name)/'model.gltf';target=path.with_name('data.bin');target.write_bytes(bytes(5000))
+        atomic_json(path,{'asset':{'version':'2.0'},'buffers':[{'uri':'data.bin','byteLength':5000}]})
+        document=read_gltf(path)
+        self.assert_refused(lambda:document.uri('data.bin',4999),'RIG_LIMIT_SOURCE',target,4999,5000)
     @unittest.skipUnless(os.environ.get('HATCH_RIG_INTEROP_TEST')=='1','Enable HATCH_RIG_INTEROP_TEST=1 for independent optional validators.')
     def test_khronos_and_independent_pygltflib_read_actual_skin(self):
         from pygltflib import GLTF2
