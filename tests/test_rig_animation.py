@@ -1,4 +1,5 @@
 from copy import deepcopy
+from fractions import Fraction
 import math
 import tempfile
 import unittest
@@ -475,6 +476,23 @@ class RigAnimationTests(unittest.TestCase):
         del clip['contacts'][0]['orientation']
         positional=retarget_animation(source,target,clip)['clip']
         self.assertNotIn('orientation',positional['contacts'][0])
+
+    def test_fractional_contact_handoff_and_final_frame(self):
+        clip = deepcopy(self.rig.clips['neutral'])
+        handoff = Fraction(3, 10)
+        clip['duration'] = Fraction(11, 10)
+        first = dict(schema_version=1, id='first', chain='arm', start=0, end=handoff,
+                     target=[0., 2., 0.], kind='hand')
+        held = dict(first, id='held', start=handoff, end=clip['duration'], target=[1., 1., 0.])
+        clip['contacts'] = [first, held]
+
+        for time, expected in ((math.nextafter(float(handoff), 0.), first),
+                               (float(handoff), held), (2., held)):
+            with self.subTest(time=time):
+                result = evaluate_animation(self.rig, clip, time)
+                self.assertEqual([row['id'] for row in result['contacts']], [expected['id']])
+                hand = evaluate_fk(self.rig.skeleton, result['pose'])['b2'][:3, 3]
+                np.testing.assert_allclose(hand, expected['target'], atol=1e-6)
 
     def test_contact_reports_unsatisfied_orientation_after_limits(self):
         rig=self.rig

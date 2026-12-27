@@ -81,7 +81,9 @@ def evaluate_track(track: dict, time: float) -> np.ndarray:
 
 
 def contact_is_active(contact: dict, time: float, duration: float) -> bool:
-    return contact['start'] <= time < contact['end'] or (time == duration and contact['end'] == duration)
+    start, end = float(contact['start']), float(contact['end'])
+    time, duration = float(time), float(duration)
+    return start <= time < end or time == end == duration
 
 
 def evaluate_animation(rig: RigAsset, clip: dict | str, time: float, *, loop=False,
