@@ -16,6 +16,7 @@ if __name__ == '__main__' and sys.argv[1:2] == ['export-aseprite']:
     raise SystemExit(export_game_2d(sys.argv[1:]))
 
 from PIL import Image
+from asset_contracts import InputFileError
 from profile_spec import profile_for_run, profile_hash, indexed_frames
 from compose_atlas import compose_from_frames, save_outputs
 from render_animation_previews import save_preview
@@ -114,4 +115,7 @@ def main():
     print(json.dumps({'ok':True,'profile_id':result['profile_id'],'output_dir':str(Path(args.output_dir).resolve()),'integration_verified':False},indent=2))
 
 if __name__=='__main__':
-    main()
+    try:
+        main()
+    except InputFileError as exc:
+        raise SystemExit(str(exc)) from None

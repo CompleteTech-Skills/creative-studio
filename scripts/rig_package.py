@@ -15,6 +15,7 @@ from atomic_publish import _rename_no_replace, _validate_publication_path
 from rig_contracts import merge_limits
 from rig_errors import RigError, MAX_JSON_BYTES, atomic_bytes, decode_json, job_lock, open_payload, portable_name, require, safe_path, sha256
 from rig_models import load_rig, rig_signature
+from rig_zip import zip_read_scope, open_zip_reader
 
 
 # Bound cleanup recursion on Python versions where shutil.rmtree is recursive.
@@ -261,6 +262,21 @@ def package_rig(root, destination):
                 expanded_bytes=total, rig_sha256=inventory['rig_sha256'])
 
 
+def _restore_read_scope(path, member=None, compression=None):
+    return zip_read_scope(path, member=member, compression=compression,
+                          code='RIG_ARCHIVE_FORMAT', codec_code='RIG_ARCHIVE_CODEC', stage='restore')
+
+
+def _open_restore_member(archive, name, archive_path):
+    with _restore_read_scope(archive_path, name, archive.getinfo(name).compress_type):
+        return archive.open(name)
+
+
+def _read_restore_member(archive, source, name, size, archive_path):
+    with _restore_read_scope(archive_path, name, archive.getinfo(name).compress_type):
+        return source.read(size)
+
+
 def restore_rig(archive_path,destination,*,limits=None):
     limits=merge_limits(limits);archive_path=Path(archive_path);destination=Path(destination).absolute()
     _validate_publication_path(destination)
@@ -270,22 +286,26 @@ def restore_rig(archive_path,destination,*,limits=None):
     destination.parent.mkdir(parents=True,exist_ok=True)
     temporary=Path(tempfile.mkdtemp(prefix='.rig-restore-',dir=destination.parent))
     try:
-        with zipfile.ZipFile(archive_path) as archive:
+        with open_zip_reader(archive_path, code='RIG_ARCHIVE_FORMAT', codec_code='RIG_ARCHIVE_CODEC', stage='restore') as archive:
             infos=archive.infolist();names={};total=0
             require(len(infos)<=limits['archive_files'],'RIG_ARCHIVE_LIMIT','Archive contains too many entries.')
             for info in infos:
+                if not 0 <= info.header_offset < archive.start_dir:
+                    raise RigError('RIG_ARCHIVE_FORMAT', 'ZIP member offset is outside the archive.',
+                                   stage='restore', asset=info.filename, preserved=str(archive_path),
+                                   correction='Use a complete ZIP archive.')
                 require(info.orig_filename==info.filename and not info.is_dir(),'RIG_ARCHIVE_PATH','Only regular file entries are accepted.')
                 name=portable_name(info.filename);key=name
                 require(key not in names,'RIG_ARCHIVE_COLLISION','Duplicate archive member.')
                 mode=stat.S_IFMT(info.external_attr>>16)
-                require(mode in (0,stat.S_IFREG) and not info.flag_bits&1,'RIG_ARCHIVE_TYPE','Links, special files and encrypted entries are unsupported.')
+                require(mode in (0,stat.S_IFREG) and not info.flag_bits & (1 | 0x20 | 0x40),'RIG_ARCHIVE_TYPE','Links, special files and unsupported ZIP features are refused.')
                 names[key]=name;total+=info.file_size
                 require(total<=limits['archive_bytes'],'RIG_ARCHIVE_LIMIT','Expanded archive exceeds its byte budget.')
             require('inventory.json' in names.values(),'RIG_ARCHIVE_INVENTORY','Archive inventory is missing or uses an aliased name.')
             require(archive.getinfo('inventory.json').file_size <= MAX_JSON_BYTES,
                     'RIG_ARCHIVE_INVENTORY', 'Package inventory exceeds its JSON byte budget.')
-            with archive.open('inventory.json') as source:
-                inventory = decode_json(source.read(MAX_JSON_BYTES + 1))
+            with _open_restore_member(archive, 'inventory.json', archive_path) as source:
+                inventory = decode_json(_read_restore_member(archive, source, 'inventory.json', MAX_JSON_BYTES + 1, archive_path))
             require(isinstance(inventory, dict) and
                     set(inventory) == {'schema_version', 'kind', 'rig_sha256', 'files'} and
                     type(inventory['schema_version']) is int and inventory['schema_version'] == 1 and
@@ -336,14 +356,15 @@ def restore_rig(archive_path,destination,*,limits=None):
                         raise
                     _collision(parent, parent_node, name.rsplit('/', 1)[-1], name)
                 parent_node.children[name.rsplit('/', 1)[-1]].created = True
-                with output, archive.open(name) as source:
+                with output, _open_restore_member(archive, name, archive_path) as source:
                     while True:
-                        chunk=source.read(1024*1024)
+                        chunk=_read_restore_member(archive, source, name, 1024*1024, archive_path)
                         if not chunk:break
                         written+=len(chunk);require(written<=entry['bytes'],'RIG_ARCHIVE_SIZE','Expanded file exceeds inventory.')
                         output.write(chunk);digest.update(chunk)
                 require(digest.hexdigest()==entry['sha256'],'RIG_ARCHIVE_HASH','Restored bytes failed their hash.',asset=name)
-        rig=load_rig(temporary);require(rig_signature(rig.manifest)==inventory['rig_sha256'],'RIG_ARCHIVE_HASH','Restored rig signature differs.')
+        rig=load_rig(temporary)
+        require(rig_signature(rig.manifest)==inventory['rig_sha256'],'RIG_ARCHIVE_HASH','Restored rig signature differs.')
         _rename_no_replace(temporary,destination)
         return dict(path=str(destination),rig_sha256=inventory['rig_sha256'],files=len(entries),verified=True)
     finally:

@@ -261,6 +261,21 @@ class PackagePortabilityTests(unittest.TestCase):
         extract.assert_not_called()
         self.assertFalse(list(self.root.glob('.rig-restore-*')))
 
+    def test_damaged_legacy_member_header_reports_relative_name(self):
+        archive = self.archive_with({'Old/a': b'one', 'old/b': b'two'})
+        with zipfile.ZipFile(archive) as source:
+            offset = source.getinfo('Old/a').header_offset
+        with archive.open('r+b') as stream:
+            stream.seek(offset)
+            stream.write(b'BAD!')
+        dest = self.root / 'out'
+        with self.assertRaises(RigError) as caught:
+            rig_package.restore_rig(archive, dest, limits={'fps': 24})
+        self.assertEqual(caught.exception.report['code'], 'RIG_ARCHIVE_FORMAT')
+        self.assertEqual(caught.exception.report['asset'], 'Old/a')
+        self.assertFalse(dest.exists())
+        self.assertFalse(list(self.root.glob('.rig-restore-*')))
+
     def test_partial_and_unknown_limits(self):
         archive = self.archive_with({})
         rig_package.restore_rig(archive, self.root / 'out', limits={'fps': 24})
