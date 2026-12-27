@@ -1209,6 +1209,16 @@ class RealSceneImportTests(unittest.TestCase):
         self.assertEqual(before, {p.name: p.read_bytes() for p in self.root.glob('source.*')})
         self.assertTrue((out/'imports/imported/1.0.0/preview.png').is_file())
 
+    def test_opaque_skinned_import_reopens_at_16_mib(self):
+        source = self.root/'opaque.glb'
+        export_gltf(rig_fixture(self.root, name='original'), source)
+        validation = dict(ok=True, issues=dict(numErrors=0, numWarnings=0))
+        with patch('rig_interop.validate_gltf', return_value=validation):
+            imported = self.do_import(source, limits=dict(memory_bytes=16*1024**2))
+        reopened = resolve_import(self.library, imported.library_reference)
+        self.assertEqual(reopened.asset, imported.asset)
+        self.assertEqual(reopened.report['material_preview']['textures'], 'base-color-only')
+
     def test_skinned_import_keeps_png16_when_preview_workspace_is_limited(self):
         from io import BytesIO
         from PIL import Image

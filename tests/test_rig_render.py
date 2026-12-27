@@ -159,9 +159,31 @@ class TexturePreviewTests(unittest.TestCase):
                 self.assertGreater(image[49,30,2],200)
                 self.assertGreater(image[49,70,0],200)
 
+    def test_texture_budget_is_independent_of_mesh_order(self):
+        from io import BytesIO
+        from PIL import Image
+        from rig_models import TextureImage
+        self.set_png16(0,(b'\0'+b'\xff\xff'*1024)*1024,1024,1024)
+        data=BytesIO()
+        Image.new('RGBA',(2048,2048),(0,0,255,255)).save(data,format='PNG')
+        self.geometry.images.insert(0,TextureImage('blue','image/png',data.getvalue()))
+        self.geometry.textures=[dict(source=i) for i in range(2)]
+        self.geometry.materials=[dict(alphaMode='BLEND',pbrMetallicRoughness=dict(
+            baseColorTexture=dict(index=i),baseColorFactor=[1,1,1,.5])) for i in range(2)]
+        self.rig.manifest['limits']['memory_bytes']=184*1024**2
+        front=self.card('front',1,0);back=self.card('back',0,1)
+        frames=[]
+        for meshes in ([back,front],[front,back]):
+            self.geometry.meshes=meshes
+            frame=render_rig_preview(self.rig,width=256,height=256,camera='front',_allow_texture_fallback=True)
+            self.assertEqual(frame.info['texture_shading'],'base-color-texture')
+            self.assertNotIn('texture_fallback',frame.info)
+            frames.append(np.asarray(frame))
+        np.testing.assert_array_equal(*frames)
+
     def test_png16_decoder_workspace_counts_toward_budget(self):
         self.set_png16(6,bytes(64*(1+64*8)),64,64)
-        self.rig.manifest['limits']['memory_bytes']=2800000
+        self.rig.manifest['limits']['memory_bytes']=800000
         with self.assertRaises(RigError) as error:
             self.render()
         self.assertEqual(error.exception.report['code'],'RIG_LIMIT_TEXTURE')
@@ -256,16 +278,16 @@ class TexturePreviewTests(unittest.TestCase):
         self.assertGreater(first[49,40,0],0);self.assertGreater(first[49,40,2],0)
 
     def test_tight_memory_budget_tiles_textured_opaque_and_blend(self):
-        for mode in ('OPAQUE','BLEND'):
+        for mode,frame_bytes in (('OPAQUE',64*64*32),('MASK',64*64*32),('BLEND',64*64*256)):
             with self.subTest(mode=mode):
                 self.geometry.materials=[dict(pbrMetallicRoughness=dict(baseColorTexture=dict(index=0)),alphaMode=mode)]
                 self.geometry.meshes=[self.card('card',0,0)]
                 self.rig.manifest['limits']['memory_bytes']=10000000
                 expected=np.asarray(render_rig_preview(self.rig,width=64,height=64,camera='front',transparent=True))
-                self.rig.manifest['limits']['memory_bytes']=1100000
+                self.rig.manifest['limits']['memory_bytes']=frame_bytes+50000
                 actual=np.asarray(render_rig_preview(self.rig,width=64,height=64,camera='front',transparent=True))
                 np.testing.assert_array_equal(actual,expected)
-                self.rig.manifest['limits']['memory_bytes']=1048576
+                self.rig.manifest['limits']['memory_bytes']=frame_bytes
                 with self.assertRaises(RigError) as error:
                     render_rig_preview(self.rig,width=64,height=64,camera='front')
                 self.assertEqual(error.exception.report['code'],'RIG_RENDER_BUDGET')

@@ -40,7 +40,10 @@ def render_rig_preview(rig,destination=None,*,clip=None,time=0.,pose=None,width=
     # Reserve space for frame arrays, geometry/deformation and bounded shading tiles.
     mesh_bytes=sum(m.positions.nbytes + m.triangles.nbytes + sum(a.nbytes for a in m.attributes.values()) + sum(a.nbytes for morph in m.morphs.values() for a in morph.values()) for m in rig.geometry.meshes)
     mesh_bytes+=sum(sum(getattr(w,k).nbytes for k in ('indices','weights','inverse_bind','locked') if hasattr(w,k)) for w in getattr(rig,'weights',{}).values())
-    fixed=(width*height*256 + mesh_bytes*8 + 256*sum(len(m.triangles) for m in rig.geometry.meshes)
+    # RGBA, depth and output copies need no depth-peeling or compositing arrays.
+    has_blend=any(rig.geometry.materials[m.material].get('alphaMode')=='BLEND' for m in rig.geometry.meshes)
+    frame_bytes=width*height*(256 if has_blend else 32)
+    fixed=(frame_bytes + mesh_bytes*8 + 256*sum(len(m.triangles) for m in rig.geometry.meshes)
            + sum(len(image.data) for image in rig.geometry.images) + _reserved_bytes)
     budget=rig.manifest['limits']['memory_bytes']
     require(fixed+1024<=budget,'RIG_RENDER_BUDGET','Preview exceeds its estimated processing memory budget.')
@@ -81,16 +84,25 @@ def render_rig_preview(rig,destination=None,*,clip=None,time=0.,pose=None,width=
             require(len(data)<=rig.manifest['limits']['source_bytes'] and 0<pixels<=16_777_216,
                     'RIG_LIMIT_TEXTURE','Texture exceeds the source or pixel limit.')
             png16=data.startswith(b'\x89PNG') and data[24]==16
-            planned[index]=png16
             workspace=160*pixels+2*len(data) if png16 else 16*pixels
-            peak=max(peak,texture_bytes+workspace)
-            texture_bytes+=pixels*(8 if png16 else 4)
+            retained=pixels*(8 if png16 else 4)
+            planned[index]=(png16,workspace,retained)
+    # Release the largest temporary workspaces first, breaking ties by image index.
+    def decode_priority(index):
+        _,workspace,retained=planned[index]
+        return retained-workspace,index
+    decode_order=sorted(planned,key=decode_priority)
+    for index in decode_order:
+        _,workspace,retained=planned[index]
+        peak=max(peak,texture_bytes+workspace)
+        texture_bytes+=retained
     fallback=fixed+peak+1024>budget
     if fallback:
         require(_allow_texture_fallback,'RIG_LIMIT_TEXTURE','Decoded textures exceed the memory budget.')
-        bindings.clear();planned.clear();texture_bytes=0
+        bindings.clear();decode_order.clear();texture_bytes=0
     textures={}
-    for index,png16 in planned.items():
+    for index in decode_order:
+        png16,_,_=planned[index]
         check_deadline()
         data=rig.geometry.images[index].data
         if png16:
