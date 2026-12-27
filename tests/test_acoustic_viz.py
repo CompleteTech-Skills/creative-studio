@@ -46,6 +46,27 @@ class AcousticAnalysisTests(unittest.TestCase):
             with self.subTest(samples=samples, rate=rate), self.assertRaises(ValueError):
                 analyze_impulse_response(samples, rate)
 
+    def test_fit_requires_finite_levels_beyond_both_limits(self):
+        result = analyze_impulse_response([1, 0.1, 0.1] + [0] * 100, 1000)
+        self.assertIsNone(result['t20'])
+        self.assertIsNone(result['t30'])
+
+    def test_fit_interpolates_between_finite_levels(self):
+        # The EDC crosses both T20 limits between samples; no sample is in
+        # the fitting window. A finite tail still reaches below the window.
+        result = analyze_impulse_response([1, 0.01, 0.0001] + [0] * 100, 1000)
+        self.assertIsNotNone(result['t20'])
+        self.assertIsNotNone(result['t30'])
+
+    def test_tiny_positive_energy_has_finite_logarithms(self):
+        tiny = 2.0 ** -537
+        result = analyze_impulse_response([1, 1, 1, tiny], 1000)
+        self.assertTrue(math.isfinite(result['edc_db'][-1]))
+        result = analyze_impulse_response([1] + [0] * 79 + [tiny], 1000)
+        for key in ('c50', 'c80'):
+            self.assertTrue(math.isfinite(result[key]))
+            self.assertAlmostEqual(result[key], -10 * math.log10(tiny ** 2))
+
 
 if __name__ == '__main__':
     unittest.main()

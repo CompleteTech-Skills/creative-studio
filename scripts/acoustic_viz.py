@@ -42,19 +42,28 @@ def analyze_impulse_response(samples, sample_rate):
     for i in range(len(energy) - 1, -1, -1):
         total += energy[i]
         cumulative[i] = total
-    edc = [10 * math.log10(value / total) if value else -math.inf for value in cumulative]
+    log_total = math.log10(total)
+    edc = [10 * (math.log10(value) - log_total) if value else -math.inf for value in cumulative]
     result['edc_db'] = edc
 
     tail_count = min(len(energy), max(1, math.ceil(rate * 0.01)))
     tail_mean = sum(energy[-tail_count:]) / tail_count
     tail_db = 10 * math.log10(tail_mean) if tail_mean else -math.inf
+    finite_edc = [(i, level) for i, level in enumerate(edc) if math.isfinite(level)]
     for key, upper, lower in (('edt', 0, -10), ('t20', -5, -25), ('t30', -5, -35)):
         # A fit needs both limits and enough dynamic range beyond the window.
-        if edc[-1] > lower or tail_db > lower - 10:
+        if finite_edc[0][1] < upper or finite_edc[-1][1] > lower or tail_db > lower - 10:
             continue
-        points = [(i / rate, level) for i, level in enumerate(edc) if lower <= level <= upper]
-        if len(points) < 2:
-            continue
+        def crossing(limit):
+            for (i, level), (j, next_level) in zip(finite_edc, finite_edc[1:]):
+                if level >= limit >= next_level and level != next_level:
+                    return (i + (level - limit) / (level - next_level) * (j - i)) / rate
+            # A limit can also coincide with the first finite level.
+            return finite_edc[0][0] / rate
+
+        points = [(crossing(upper), upper)]
+        points.extend((i / rate, level) for i, level in finite_edc if lower < level < upper)
+        points.append((crossing(lower), lower))
         mean_t = sum(t for t, _ in points) / len(points)
         mean_db = sum(level for _, level in points) / len(points)
         variance = sum((t - mean_t) ** 2 for t, _ in points)
@@ -69,5 +78,5 @@ def analyze_impulse_response(samples, sample_rate):
             continue
         early = sum(energy[:boundary])
         late = sum(energy[boundary:])
-        result[key] = 10 * math.log10(early / late) if late else math.inf
+        result[key] = 10 * (math.log10(early) - math.log10(late)) if late else math.inf
     return result
