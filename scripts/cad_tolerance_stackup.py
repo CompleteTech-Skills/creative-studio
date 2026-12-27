@@ -37,16 +37,33 @@ def _standardized_gap(gap, spread):
         return math.inf if gap > 0 else -math.inf
 
 
-def _round_subnormal_rss(variance):
-    # Subnormal floats are integer multiples of the smallest positive float.
+def _round_rss(variance, unit):
+    # Floats in the selected exponent range are integer multiples of unit.
     # Compare squared values to avoid rounding the square root prematurely.
-    unit = Fraction(math.ulp(0.0))
+    unit = Fraction(unit)
     squared_units = variance / unit ** 2
     lower = math.isqrt(squared_units.numerator // squared_units.denominator)
     midpoint_squared = Fraction((2 * lower + 1) ** 2, 4)
     if squared_units > midpoint_squared or (squared_units == midpoint_squared and lower % 2):
         lower += 1
     return float(lower * unit)
+
+
+def _scaled_tail_ppm(z):
+    # Keep 32 extra exponent bits until both tails have been added.
+    scale = 1_000_000 * 2**32
+    if z < 37:
+        return (scale / 2) * math.erfc(z / math.sqrt(2))
+    if z > 40:
+        return 0.0
+    # Laplace's continued fraction for the Mills ratio. At z >= 37,
+    # six levels bound the relative truncation error by 6! / z**12.
+    denominator = z
+    for level in range(6, 0, -1):
+        denominator = z + level / denominator
+    half_exponential = math.exp(-z*z / 4)
+    return (scale * half_exponential / (math.sqrt(2 * math.pi) * denominator)
+            * half_exponential)
 
 
 def analyze_1d(contributors, *, min_gap, max_gap, cpk_target=None,
@@ -102,9 +119,13 @@ def analyze_1d(contributors, *, min_gap, max_gap, cpk_target=None,
         if scale:
             scaled_std = math.sqrt(variance_exact / scale ** 2)
             spread = scale * Fraction(scaled_std)
-        std = float(spread)
-        if scale and std <= sys.float_info.min:
-            std = _round_subnormal_rss(variance_exact)
+        if variance_exact >= (1 << 2046):
+            # At or above 2**1023 the float spacing is fixed up to overflow.
+            std = _round_rss(variance_exact, math.ulp(sys.float_info.max))
+        elif scale and spread <= sys.float_info.min:
+            std = _round_rss(variance_exact, math.ulp(0.0))
+        else:
+            std = float(spread)
         if not all(math.isfinite(x) for x in (mean, wc_min, wc_max, std)):
             raise ValueError('stack exceeds finite numerical range')
         lower_gap_exact = mean_exact - Fraction(low)
@@ -119,8 +140,7 @@ def analyze_1d(contributors, *, min_gap, max_gap, cpk_target=None,
             upper_z = _standardized_gap(upper_gap_exact, spread)
             gap = min(lower_gap_exact, upper_gap_exact)
             cpk = float(gap / (3 * spread))
-            reject_ppm = 500_000 * (math.erfc(lower_z / math.sqrt(2)) +
-                                    math.erfc(upper_z / math.sqrt(2)))
+            reject_ppm = math.ldexp(_scaled_tail_ppm(lower_z) + _scaled_tail_ppm(upper_z), -32)
             if target is None:
                 cpk_pass = None
             else:

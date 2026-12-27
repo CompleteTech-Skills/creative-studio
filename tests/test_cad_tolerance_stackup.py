@@ -17,6 +17,31 @@ class LinearStackupTests(unittest.TestCase):
                 self.assertAlmostEqual(result['cpk'] / 1e307, sign * (20 / 3))
                 self.assertEqual(result['reject_ppm'], 0 if sign > 0 else 1_000_000)
 
+    def test_rss_at_overflow_boundary(self):
+        maximum = int(sys.float_info.max)
+        midpoint = maximum + int(math.ulp(sys.float_info.max)) // 2
+        for k in (maximum // 25, midpoint // 25, midpoint // 25 + 1):
+            with self.subTest(k=k):
+                items = [dict(name='a', nominal=0, sensitivity=1, lower=-7*k, upper=0),
+                         dict(name='b', nominal=0, sensitivity=1, lower=0, upper=24*k)]
+                limits = dict(min_gap=-7*k, max_gap=24*k, tolerance_sigma=0.5)
+                if 25*k < midpoint:
+                    self.assertEqual(analyze_1d(items, **limits)['rss_std'], sys.float_info.max)
+                else:
+                    with self.assertRaises(ValueError):
+                        analyze_1d(items, **limits)
+
+    def test_subnormal_gaussian_reject_ppm(self):
+        item = dict(name='x', nominal=0, sensitivity=1, lower=-3, upper=3)
+        # Reference from the normal density times the Mills ratio, expanded
+        # through 19 inverse-square terms using 64-digit decimal arithmetic.
+        expected = 5.947831208939308e-320
+        for low, high, ppm in [(-38.6, 38.6, expected), (-40, 38.6, expected / 2),
+                               (-38.6, 40, expected / 2)]:
+            with self.subTest(low=low, high=high):
+                result = analyze_1d([item], min_gap=low, max_gap=high)
+                self.assertAlmostEqual(result['reject_ppm'], ppm, delta=math.ulp(0.0))
+
     def test_subnormal_rss_rounds_exact_variance(self):
         tiny = math.ulp(0.0)
         def item(name, sensitivity):
