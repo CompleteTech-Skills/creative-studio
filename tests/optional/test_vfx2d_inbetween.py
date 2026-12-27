@@ -142,6 +142,34 @@ class InbetweenTests(unittest.TestCase):
         np.testing.assert_array_equal(alpha.sum(axis=1), np.ones(8))
         np.testing.assert_array_equal(alpha.sum(axis=0), [0, 0, 0, 4, 4, 0, 0, 0])
 
+    def test_translated_opaque_stroke_keeps_interior_and_total(self):
+        a = Image.new('RGBA', (8, 1))
+        b = Image.new('RGBA', (8, 1))
+        ImageDraw.Draw(a).line((0, 0, 2, 0), fill=(40, 30, 20, 255))
+        ImageDraw.Draw(b).line((5, 0, 7, 0), fill=(40, 30, 20, 255))
+        alpha = np.asarray(vfx2d_inbetween.interpolate(a, b, .5))[0, :, 3]
+        np.testing.assert_array_equal(alpha[3:5], [255, 255])
+        self.assertEqual(int(alpha.sum()), 765)
+
+    def test_half_unit_total_rounds_to_even_without_changing_opaque_pixel(self):
+        for start in (1, 2):
+            a = Image.new('RGBA', (2, 1), (40, 30, 20, 255))
+            b = a.copy()
+            a.putpixel((0, 0), (40, 30, 20, start))
+            b.putpixel((0, 0), (40, 30, 20, start + 1))
+            alpha = np.asarray(vfx2d_inbetween.interpolate(a, b, .5))[0, :, 3]
+            self.assertEqual(alpha[1], 255)
+            self.assertEqual(int(alpha.sum()), round(255 + start + .5))
+
+    def test_faint_vertical_translation_keeps_each_column(self):
+        a = Image.new('RGBA', (8, 8))
+        b = Image.new('RGBA', (8, 8))
+        ImageDraw.Draw(a).line((0, 0, 7, 0), fill=(40, 30, 20, 1))
+        ImageDraw.Draw(b).line((0, 7, 7, 7), fill=(40, 30, 20, 1))
+        alpha = np.asarray(vfx2d_inbetween.interpolate(a, b, .5))[:, :, 3]
+        np.testing.assert_array_equal(alpha.sum(axis=0), np.ones(8))
+        np.testing.assert_array_equal(alpha.sum(axis=1), [0, 0, 0, 4, 4, 0, 0, 0])
+
     def test_disabling_alignment_does_not_move_matching_masks(self):
         a = Image.new('RGBA', (8, 8))
         b = Image.new('RGBA', (8, 8))

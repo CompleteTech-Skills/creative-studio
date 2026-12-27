@@ -153,12 +153,17 @@ def interpolate(a, b, t, align_centroids=True):
     output = np.empty((h, w, 4), dtype=np.uint8)
     output[:, :, :3] = np.rint(np.clip(rgb, 0, 255)).astype(np.uint8)
     if translated:
-        # Carry fractional coverage forward so rounding stays local while the
-        # rounded total is preserved across the whole canvas.
-        values = np.clip(alpha, 0, 255)
-        cumulative = np.rint(np.cumsum(values.ravel()))
-        rounded = np.diff(cumulative, prepend=0).reshape(values.shape)
-        output[:, :, 3] = rounded.astype(np.uint8)
+        # Traverse along the motion so each stationary row or column keeps
+        # its coverage. Round only the remainders: ties to even on full
+        # sums could turn an exact 255 into a difference of 256.
+        order = 'F' if abs(v0 - y0) > abs(u0 - x0) else 'C'
+        values = np.clip(alpha, 0, 255).ravel(order=order)
+        whole = np.floor(values)
+        # Include the whole total parity so half-unit totals round to even.
+        parity = whole.sum() % 2
+        cumulative = np.rint(parity + np.cumsum(values - whole))
+        extras = np.diff(cumulative, prepend=parity).clip(0, 1)
+        output[:, :, 3] = (whole + extras).reshape(alpha.shape, order=order)
     else:
         output[:, :, 3] = np.rint(alpha).astype(np.uint8)
     output[output[:, :, 3] == 0, :3] = 0
