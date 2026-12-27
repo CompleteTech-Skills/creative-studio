@@ -270,6 +270,16 @@ class TrueTypeTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'damaged'):
             self.read(data)
 
+    def test_directory_loads_close_descriptors(self):
+        descriptors = pathlib.Path('/proc/self/fd')
+        with tempfile.TemporaryDirectory() as folder:
+            before = len(list(descriptors.iterdir())) if descriptors.is_dir() else None
+            for _ in range(5):
+                with self.assertRaises(ValueError):
+                    load_font(folder, 'A')
+            if before is not None:
+                self.assertEqual(len(list(descriptors.iterdir())), before)
+
     def test_oversized(self):
         with self.assertRaisesRegex(ValueError, 'size|large|limit'):
             self.read(bytes(17 * 1024 * 1024))

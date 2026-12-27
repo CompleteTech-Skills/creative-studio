@@ -318,13 +318,16 @@ class _Reader:
                 return contours, phantoms
 
 
+def _open_nonblocking(path, flags):
+    return os.open(path, flags | getattr(os, 'O_NONBLOCK', 0))
+
+
 def load_font(path, characters):
     """Read requested characters, returning Font(name, sha256, unit, widths, outlines)."""
     try:
         if not isinstance(characters, str) or len(characters) > MAX_CHARS:
             raise ValueError('character count exceeds limit')
-        fd = os.open(path, os.O_RDONLY | getattr(os, 'O_NONBLOCK', 0) | getattr(os, 'O_BINARY', 0))
-        with os.fdopen(fd, 'rb') as source:
+        with open(os.fspath(path), 'rb', opener=_open_nonblocking) as source:
             info = os.fstat(source.fileno())
             if not stat.S_ISREG(info.st_mode):
                 raise ValueError('font must be a regular local file')
