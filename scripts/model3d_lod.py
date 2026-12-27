@@ -28,6 +28,7 @@ try:
     import numpy as np
     from model3d_interchange import export_mesh
     from model3d_topology import _limits
+    from rig_mesh_precision import face_vectors
     from rig_models import Geometry, Mesh, validate_geometry
 except ImportError:
     if __name__ != '__main__':
@@ -54,16 +55,18 @@ _SEARCH = 400_000   # Triangle pieces one direction of the error search may visi
 
 # Measured topology -----------------------------------------------------------------------------
 
-def _weld(points, tolerance):
-    """Map every point to the first point within tolerance; exactly equal points always merge."""
-    _, first, inverse = np.unique(points + 0., axis=0, return_index=True, return_inverse=True)
-    owner = first[inverse.reshape(-1)]
-    if tolerance <= 0:
-        return owner
+def _exact_owners(points):
+    """Map equal source positions to their first occurrence before any change of scale."""
+    _, first, inverse = np.unique(points, axis=0, return_index=True, return_inverse=True)
+    return first[inverse.reshape(-1)]
+
+
+def _nearby_owners(points, owner, tolerance):
+    """Look up nearby distinct positions and check their distances in meters."""
     unique = np.unique(owner)
     # Cells are far wider than the tolerance, so only a point that shares a cell with another
     # point, or lies within tolerance of one that does, needs the exact comparison.
-    cell = 64 * tolerance
+    cell = 256 * tolerance
     corners = np.array([[x, y, z] for x in (-1, 1) for y in (-1, 1) for z in (-1, 1)]) * tolerance
     keys = np.floor((points[unique][:, None] + corners) / cell).astype(np.int64)
     keys = (keys * np.array([73856093, 19349663, 83492791], dtype=np.int64)).sum(axis=2)
@@ -279,7 +282,7 @@ class _Welded:
     owner: np.ndarray       # Source vertex that holds the shared position.
     faces: np.ndarray       # Shared positions, without triangles that welding closed.
     wedges: np.ndarray      # Source vertex that holds the shared position and attributes.
-    source: np.ndarray      # Unit-scale corners of every source triangle.
+    source: np.ndarray      # Corners of every source triangle in meters.
     surface: _Surface
     topology: dict
     boundary: np.ndarray
@@ -318,7 +321,12 @@ def _source_topology(mesh):
     """Measure exact source borders before any approximate joins."""
     _check_attributes(mesh)
     mesh = _referenced_mesh(mesh)
-    points = np.asarray(mesh.positions, dtype=np.float64)
+    original = np.asarray(mesh.positions)
+    with np.errstate(over='ignore', invalid='ignore'):
+        points = original.astype(np.float64, copy=False)
+        require(original.dtype.kind in 'iuf' and np.array_equal(original, points.astype(original.dtype, copy=False)),
+                'MODEL3D_LOD_NUMERIC', 'Mesh positions must be exactly representable in float64.',
+                asset=mesh.id, stage='lod')
     low = points.min(axis=0)
     with np.errstate(over='ignore', invalid='ignore'):
         scale = float(np.linalg.norm(points.max(axis=0) - low))
@@ -327,7 +335,7 @@ def _source_topology(mesh):
             and np.abs(points).max() < 1e12 * scale and 1e-9 <= scale <= 1e9, 'MODEL3D_LOD_NUMERIC',
             'A mesh must be between 1e-9 and 1e9 meters across and not far smaller than its distance from the origin.',
             asset=mesh.id, stage='lod')
-    exact = _weld(points, 0)
+    exact = _exact_owners(points)
     faces = exact[mesh.triangles]
     valid = (faces != np.roll(faces, -1, axis=1)).all(axis=1)
     require(valid.any(), 'MODEL3D_LOD_EMPTY', 'Every triangle of the mesh is closed at the weld tolerance.',
@@ -348,19 +356,19 @@ def _shared_borders(sources):
     return [indices[mask] for indices, mask in zip(vertices, masks)]
 
 
-def _join_facets(source, tolerance, protected, positions):
+def _join_facets(source, tolerance_m, protected, positions):
     """Only stitch split corners that together form a single closed fan."""
-    points, exact, faces = source.local, source.exact, source.faces
+    exact, faces = source.exact, source.faces
     boundary, locked = source.boundary, source.locked
-    if not tolerance or not len(boundary):
+    if not tolerance_m or not len(boundary):
         return exact, locked
-    candidate = _weld(points, tolerance)
+    candidate = _nearby_owners(positions, exact, tolerance_m)
     if np.array_equal(candidate, exact):
         return exact, locked
 
     # Only simple border vertices can participate. Never close a short edge
     # of a triangle or attach a loose corner to an existing interior vertex.
-    degree = np.bincount(boundary.ravel(), minlength=len(points))
+    degree = np.bincount(boundary.ravel(), minlength=len(positions))
     rejected = degree != 2
     # Shared edges must remain boundaries, even when stitching would hide both rims.
     if len(protected):
@@ -368,17 +376,12 @@ def _join_facets(source, tolerance, protected, positions):
     proposed = candidate[faces]
     repeated = proposed == np.roll(proposed, -1, axis=1)
     rejected[faces[repeated]] = True
-    blocked = np.zeros(len(points), dtype=bool)
+    blocked = np.zeros(len(positions), dtype=bool)
     blocked[candidate[rejected[exact]]] = True
 
     # Reject whole groups that would move a border or create a pinch,
     # winding conflict or nonmanifold edge. Undoing a join can expose
     # another border, so recheck once and fall back to exact joins if needed.
-    def vectors(indices):
-        # Use original positions so normalization cannot hide a flattened face.
-        a, b, c = positions[indices].transpose(1, 0, 2)
-        return np.cross(b - a, c - a)
-
     for _ in range(2):
         owner = np.where(blocked[candidate], exact, candidate)
         moved = owner[owner != exact]
@@ -389,9 +392,10 @@ def _join_facets(source, tolerance, protected, positions):
         joined = owner[faces]
         changed = (joined != faces).any(axis=1)
 
-        before = vectors(faces[changed])
-        after = vectors(joined[changed])
-        invalid = (before != 0).any(axis=1) & ((before * after).sum(axis=1) <= 0)
+        before, logs, err_before = face_vectors(positions, faces[changed], with_errors=True)
+        after, _, err_after = face_vectors(positions, joined[changed], with_errors=True)
+        # Refuse uncertain turns as well as flattened and reversed faces.
+        invalid = np.isfinite(logs) & ((before * after).sum(axis=1) <= 3 * (err_before + err_after))
         if invalid.any():
             blocked[joined[changed][invalid]] = True
             continue
@@ -408,24 +412,33 @@ def _check_attributes(mesh):
             correction='Remove them, or rebuild tangents from the normals and UVs of the finished levels.')
 
 
+def _meter_points(mesh, low, scale):
+    # Keep distances in meters. Only subtract a large common offset on
+    # axes where the whole source interval lies within a factor of two
+    # of its minimum, so subtraction is exact (Sterbenz's lemma).
+    offset = np.where(np.abs(low) >= 2 * scale, low, 0.)
+    return np.asarray(mesh.positions, dtype=np.float64) - offset
+
+
 def _prepare(mesh, weld_tolerance, source_info=None, protected=()):
     source_info = source_info or _source_topology(mesh)
     mesh = source_info.mesh
     low, scale, local = source_info.low, source_info.scale, source_info.local
     valid, faces = source_info.valid, source_info.faces
     topology, boundary = source_info.topology, source_info.boundary
-    tolerance = min(weld_tolerance / scale, 1e-5)
-    # Unit coordinates divided by the grid width must fit signed int64,
-    # including the corner offsets. Also catch underflow to exact zero.
-    require(not weld_tolerance or tolerance >= 2.**-68, 'MODEL3D_LOD_POLICY',
+    tolerance_m = min(weld_tolerance, 1e-5 * scale)
+    # Meter coordinates are at most three diagonals from zero. Dividing
+    # by 256 tolerances must fit signed int64 even at the grid corners.
+    require(not weld_tolerance or tolerance_m / scale >= 2.**-68, 'MODEL3D_LOD_POLICY',
             'Weld tolerance is too small for this mesh. Increase it or use zero for exact joins.', stage='lod')
-    owner, locked = _join_facets(source_info, tolerance, protected, np.asarray(mesh.positions, dtype=np.float64))
+    positions = _meter_points(mesh, low, scale)
+    owner, locked = _join_facets(source_info, tolerance_m, protected, positions)
     names = [name for name in CARRIED if name in mesh.attributes]
     keys = np.concatenate([owner[:, None].astype(np.float64),
                            *(np.asarray(mesh.attributes[name], dtype=np.float64) + 0. for name in names)], axis=1)
     _, first, inverse = np.unique(keys, axis=0, return_index=True, return_inverse=True)
     wedge = first[inverse.reshape(-1)]
-    source = local[mesh.triangles]
+    source = positions[mesh.triangles]
     return _Welded(mesh, low, scale, local, owner, owner[faces], wedge[mesh.triangles][valid], source,
                    _Surface(source), topology, boundary, locked, set(map(int, protected)))
 
@@ -437,6 +450,15 @@ def _quadrics(data, seam_weight):
     cross = np.cross(corners[:, 1] - corners[:, 0], corners[:, 2] - corners[:, 0])
     length = np.sqrt((cross * cross).sum(axis=1))
     normal = cross / np.where(length > 0, length, 1)[:, None]
+    # Unit-scale crosses have O(epsilon) absolute error. Recover direction
+    # and area from the source when that can cost half the significant bits.
+    small = length <= math.sqrt(sys.float_info.epsilon)
+    if small.any():
+        vectors, logs = face_vectors(np.asarray(data.mesh.positions), faces[small])
+        size = np.hypot.reduce(vectors, axis=1)
+        normal[small] = vectors / np.where(size > 0, size, 1)[:, None]
+        with np.errstate(under='ignore'):
+            length[small] = size * np.exp(logs - 2 * math.log(data.scale))
     result = np.zeros((len(points), 11))
 
     def add(vertices, planes, origins, weights):
@@ -498,6 +520,7 @@ def _collapse(data, target, limit, seam_weight):
     quadrics = matrices.tolist()
     del matrices
     points = data.points.tolist()
+    positions = np.asarray(data.mesh.positions, dtype=np.float64).tolist()
     faces, wedges = data.faces.tolist(), data.wedges.tolist()
     alive = [True] * len(faces)
     incident = [[] for _ in points]
@@ -533,7 +556,7 @@ def _collapse(data, target, limit, seam_weight):
         return ay * bz - az * by, az * bx - ax * bz, ax * by - ay * bx
 
     def quality(face, area):
-        p, q, r = (points[i] for i in face)
+        p, q, r = (positions[i] for i in face)
         total = math.dist(p, q) ** 2 + math.dist(q, r) ** 2 + math.dist(r, p) ** 2
         return area / total if total else 0.
 
@@ -557,8 +580,11 @@ def _collapse(data, target, limit, seam_weight):
                                     for f in around_u for i in faces[f]):
             return None
         a, b = common - {u, v}
+        # A triangular rim already has all its edges. The opposite face
+        # may belong to another material, invisible to incident[v].
         if (any(a in faces[f] and b in faces[f] for f in around_u)
-                and any(a in faces[f] and b in faces[f] for f in around_v)):
+                and ((v in data.shared and a in data.shared and b in data.shared)
+                     or any(a in faces[f] and b in faces[f] for f in around_v))):
             return None
         moves = {}
         for f in shared:
@@ -593,12 +619,17 @@ def _collapse(data, target, limit, seam_weight):
                 return None
             moved, corner = list(face), list(wedge)
             moved[slot], corner[slot] = v, moves[wedge[slot]]
-            before = cross(*(points[i] for i in face))
-            now = cross(*(points[i] for i in moved))
+            # Subtract neighbors directly in meters. Unit coordinates
+            # can lose a small altitude against a distant mesh minimum.
+            before = cross(*(positions[i] for i in face))
+            now = cross(*(positions[i] for i in moved))
             old, new = math.hypot(*before), math.hypot(*now)
             if before[0] * now[0] + before[1] * now[1] + before[2] * now[2] < _TURN * old * new:
                 return None
-            if new == 0 or quality(moved, new) < min(_SLIVER, quality(face, old)):
+            # Below the rounding noise of a cross product, neither
+            # direction is reliable enough to authorize a collapse.
+            old_quality = quality(face, old)
+            if old_quality <= 32 * sys.float_info.epsilon or quality(moved, new) < min(_SLIVER, old_quality):
                 return None
             for chart in charts:
                 p, q, r = (chart[i] for i in wedge)
@@ -665,12 +696,9 @@ def split_normals_by_angle(mesh, angle_rad=CREASE_ANGLE):
     require(type(angle_rad) in (int, float) and 0 <= angle_rad <= math.pi, 'MODEL3D_LOD_POLICY',
             'The crease angle must be between 0 and pi radians.', stage='lod')
     mesh = _referenced_mesh(mesh)
-    points = np.asarray(mesh.positions, dtype=np.float64)
-    low = points.min(axis=0)
-    points = (points - low) / (np.abs(points - low).max() or 1)
-    faces = _weld(np.asarray(mesh.positions), 0)[mesh.triangles]
-    corners = points[faces]
-    cross = np.cross(corners[:, 1] - corners[:, 0], corners[:, 2] - corners[:, 0])
+    points = np.asarray(mesh.positions)
+    faces = _exact_owners(points)[mesh.triangles]
+    cross, logs = face_vectors(points, faces)
     size = np.hypot.reduce(cross, axis=1)
     normal = cross / np.where(size > 0, size, 1)[:, None]
     _, _, one, other, consistent = _pairs(faces)
@@ -681,10 +709,22 @@ def split_normals_by_angle(mesh, angle_rad=CREASE_ANGLE):
     labels = _fans(faces, one[smooth], other[smooth])
     total = np.zeros((len(labels), 3))
     weights = np.zeros(len(labels))
+    corners = points[faces].astype(np.longdouble)
+
+    def scaled_edge(i, j):
+        edge = corners[:, j] - corners[:, i]
+        scale = np.max(np.abs(edge), axis=1)
+        scale[scale == 0] = 1
+        return np.asarray(edge / scale[:, None], dtype=np.float64), np.asarray(np.log(scale), dtype=np.float64)
+
     for i in range(3):
-        a = corners[:, (i + 1) % 3] - corners[:, i]
-        b = corners[:, (i + 2) % 3] - corners[:, i]
-        angle = np.arctan2(size, (a * b).sum(axis=1))
+        a, log_a = scaled_edge(i, (i + 1) % 3)
+        b, log_b = scaled_edge(i, (i + 2) % 3)
+        # Restore the robust cross magnitude at the same scale as the
+        # dot product, even when a direct cross would cancel to zero.
+        with np.errstate(under='ignore'):
+            area = size * np.exp(logs - log_a - log_b)
+        angle = np.arctan2(area, (a * b).sum(axis=1))
         group = labels.reshape(-1, 3)[:, i]
         np.add.at(total, group, normal * angle[:, None])
         np.add.at(weights, group, np.where(size > 0, angle, 0.))
@@ -726,11 +766,11 @@ def _rebuild(data, faces, wedges, crease):
 
 def _measure(data, mesh, limit):
     """Compare one reduced mesh with its source: topology, boundary and surface distance."""
-    points = (np.asarray(mesh.positions, dtype=np.float64) - data.origin) / data.scale
-    faces = _weld(np.asarray(mesh.positions), 0)[mesh.triangles]
+    points = _meter_points(mesh, data.origin, data.scale)
+    faces = _exact_owners(np.asarray(mesh.positions))[mesh.triangles]
     topology, boundary, _ = _topology(faces)
     corners = points[mesh.triangles]
-    floor = min(_FLOOR, limit / 4)
+    floor = min(_FLOOR, limit / 4) * data.scale
     forward = _directed(data.source, _Surface(corners), floor)
     backward = _directed(corners, data.surface, floor)
 
@@ -739,8 +779,8 @@ def _measure(data, mesh, limit):
 
     preserved = outline(np.asarray(mesh.positions), boundary) == outline(np.asarray(data.mesh.positions), data.boundary)
     return dict(topology, open_boundary_preserved=preserved,
-                max_error_m=max(forward[0], backward[0]) * data.scale,
-                error_bound_m=max(forward[1], backward[1]) * data.scale)
+                max_error_m=max(forward[0], backward[0]),
+                error_bound_m=max(forward[1], backward[1]))
 
 
 def _qem_level(data, ratio, settings):

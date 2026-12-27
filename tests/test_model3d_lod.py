@@ -233,6 +233,17 @@ class SimplifyTests(LodCase):
             for (a, b), count in uses.items():
                 self.assertEqual((count, uses[b, a]), (1, 1))
 
+    def test_split_tetrahedron_keeps_distinct_faces_and_volume(self):
+        points = np.array([[0., 0, 0], [1, 0, 0], [0, 1, 0], [.25, .25, .01]])
+        cap = Mesh('cap', points, np.array([[0, 1, 3], [1, 2, 3], [2, 0, 3]]))
+        base = Mesh('base', points[:3], np.array([[0, 2, 1]]), material=1)
+        chain = generate_lods(Geometry([cap, base], [MATERIAL, MATERIAL]), ratios=(.5,))
+        for level in chain.levels:
+            faces = {frozenset(map(tuple, face)) for mesh in level.meshes
+                     for face in mesh.positions[mesh.triangles]}
+            self.assertEqual(len(faces), 4)
+            self.assertGreater(sum(volume(mesh) for mesh in level.meshes), 0.)
+
     def test_shared_positions_do_not_enlarge_a_primitive_error_limit(self):
         faces = np.array([[i, (i + 1) % 4, 4] for i in range(4)])
         points = np.array([[0., 0, 0], [1, 0, 0], [1, 1, 0], [0, 1, 0], [.5, .5, .5]])
@@ -271,6 +282,29 @@ class SimplifyTests(LodCase):
                 mesh = Mesh('split', points, faces)
                 chain = generate_lods(Geometry([mesh], [MATERIAL]), ratios=(.9,))
                 self.assertEqual(edge_uses(chain.levels[1].meshes[0]), edge_uses(mesh))
+
+    def test_stitch_cannot_reverse_a_thin_face(self):
+        # The determinant changes from +1 to -0.2. Both products in
+        # the original cross round to the same float64 value.
+        n = 150000000
+        points = np.array([[.6, -.6, 0], [n, n - 1, 0], [n + 1, n, 0], [0, 0, 4], [0, 0, 0]])
+        faces = np.array([[4, 1, 2], [0, 2, 3], [0, 3, 1], [1, 3, 2]])
+        mesh = Mesh('split', points, faces)
+        chain = generate_lods(Geometry([mesh], [MATERIAL]), ratios=(.9,), weld_tolerance_m=1.)
+        self.assertEqual(edge_uses(chain.levels[1].meshes[0]), edge_uses(mesh))
+
+    def test_mixed_scale_collapse_cannot_turn_a_face_over(self):
+        # Only the move onto vertex 2 preserves the UV orientation, but
+        # it would take the apex across edge 0-1. The distant triangle
+        # makes the apex appear to lie on that edge at unit scale.
+        points = np.array([[0., 0, 0], [1, 0, 0], [.5, 1, 0], [.5, -1e-8, 0],
+                           [0, -2**28, 0], [1, -2**28, 0], [0, -2**28, 1]])
+        uv = points[:, :2].copy()
+        uv[3] = [.5, 2.]
+        faces = np.array([[0, 1, 3], [1, 2, 3], [2, 0, 3], [4, 5, 6]])
+        mesh = Mesh('fan', points, faces, attributes={'TEXCOORD_0': uv})
+        chain = generate_lods(Geometry([mesh], [MATERIAL]), ratios=(.5,), weld_tolerance_m=0.)
+        self.assertEqual(edge_uses(chain.levels[1].meshes[0]), edge_uses(mesh))
 
     def test_close_shells_do_not_share_a_tip(self):
         points = np.vstack([np.zeros(3), np.eye(3)])
@@ -520,6 +554,28 @@ class SimplifyTests(LodCase):
 
 
 class MeasurementTests(LodCase):
+    def test_mixed_scale_weld_uses_meter_distances(self):
+        # Subtracting the minimum z rounds the first gap to zero and the
+        # second to one unit in the last place, just below its tolerance.
+        triangle = np.array([[0., 0, 0], [1, 0, 0], [0, 1, 0]])
+        faces = np.array([[0, 1, 2], [3, 5, 4], [6, 7, 8]])
+        for gap, tolerance in ((1e-8, 1e-10), (7e-8, 6e-8)):
+            with self.subTest(gap=gap):
+                points = np.vstack([triangle, triangle + [0, 0, gap], triangle - [0, 0, 2**28]])
+                mesh = Mesh('sheets', points, faces)
+                chain = generate_lods(Geometry([mesh], [MATERIAL]), ratios=(.5,), weld_tolerance_m=tolerance)
+                self.assertEqual(edge_uses(chain.levels[1].meshes[0]), edge_uses(mesh))
+
+    def test_mixed_scale_bound_covers_a_missing_sheet(self):
+        triangle = np.array([[0., 0, 0], [1, 0, 0], [0, 1, 0]])
+        gap = 1e-8
+        points = np.vstack([triangle, triangle - [0, 0, 2**28], triangle + [0, 0, gap]])
+        full = Mesh('sheets', points, np.array([[0, 1, 2], [3, 4, 5], [6, 8, 7]]))
+        reduced = Mesh('sheets', points[:6], full.triangles[:2])
+        for source, level in ((full, reduced), (reduced, full)):
+            result = lod._measure(lod._prepare(source, 0.), level, .05)
+            self.assertGreaterEqual(result['error_bound_m'], gap)
+
     def test_distance_matches_known_and_sampled_values(self):
         sheet = grid(6)
         corners = sheet.positions[sheet.triangles] / 10
@@ -587,6 +643,29 @@ class MeasurementTests(LodCase):
         np.testing.assert_array_equal(result.positions, mesh.positions)
         np.testing.assert_allclose(result.attributes['NORMAL'], np.ones((3, 3)) / math.sqrt(3))
 
+    def test_thin_triangle_normal_keeps_positive_determinant(self):
+        n = 150000000
+        points = np.array([[0., 0, 0], [n, n - 1, 0], [n + 1, n, 0]])
+        mesh = Mesh('thin', points, np.array([[0, 1, 2]]))
+        normals = split_normals_by_angle(mesh).attributes['NORMAL']
+        np.testing.assert_allclose(normals, [[0., 0., 1.]] * 3)
+
+    def test_mixed_scale_quadric_keeps_small_face_area(self):
+        points = np.array([[0., 0, 0], [1, 0, 0], [0, 1e-8, 0],
+                           [0, -2**28, 0], [1, -2**28, 0], [0, -2**28, 1]])
+        mesh = Mesh('thin', points, np.array([[0, 1, 2], [3, 4, 5]]))
+        data = lod._prepare(mesh, 0.)
+        matrices, *_ = lod._quadrics(data, 0.)
+        np.testing.assert_allclose(matrices[:3, -1] * data.scale**2, 5e-9, atol=0.)
+
+    def test_mixed_scale_corner_weights_use_local_edges(self):
+        points = np.array([[0., 0, 0], [1e-8, 0, 0], [0, 1e-8, 0], [1e-8, 0, 1e-8],
+                           [-2**28, 0, 0], [-2**28, 1, 0], [-2**28, 0, 1]])
+        mesh = Mesh('fold', points, np.array([[0, 1, 2], [1, 0, 3], [4, 5, 6]]))
+        result = split_normals_by_angle(mesh, math.pi)
+        # At the origin the +Z face spans 90 degrees and the +Y face 45.
+        np.testing.assert_allclose(result.attributes['NORMAL'][0], np.array([0., 1., 2.]) / math.sqrt(5))
+
     def test_tiny_corner_normal_follows_the_face(self):
         mesh = Mesh('thin', np.array([[0., 0, 0], [1, 0, 0], [1, 0, 5e-10]]), np.array([[0, 1, 2]]))
         result = split_normals_by_angle(mesh)
@@ -647,6 +726,11 @@ class RefusalTests(LodCase):
         self.refuses('RIG_LIMIT_MEMORY', lambda: generate_lods(geometry, limits=dict(memory_bytes=20_000)))
         with mock.patch.object(lod, 'MAX_TRIANGLES', 11):
             self.refuses('RIG_LIMIT_TRIANGLES', lambda: generate_lods(geometry))
+
+    def test_inexact_float64_positions_are_refused(self):
+        points = np.array([[2**54, 0, 0], [2**54 + 1, 0, 0], [2**54, 100000, 0]], dtype=np.int64)
+        geometry = Geometry([Mesh('thin', points, np.array([[0, 1, 2]]))], [MATERIAL])
+        self.refuses('MODEL3D_LOD_NUMERIC', lambda: generate_lods(geometry, weld_tolerance_m=0.))
 
     def test_shapes_without_a_usable_size_are_refused(self):
         face = np.array([[0, 1, 2]])

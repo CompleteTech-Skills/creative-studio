@@ -31,8 +31,9 @@ before writing files.
    UV or color values at one position stay separate.
 2. Quadric-error edge collapse removes the cheapest vertex next. A vertex always moves onto
    an existing neighbor, so every position, UV and color in a level also occurs in the source.
-   A collapse cannot add an edge between two shared border positions.
-   This keeps two materials from adding the same diagonal across a common rim.
+   A collapse cannot add an edge between two shared border positions or flatten a
+   three-face cap onto a fully shared triangular rim. This keeps two materials
+   from creating the same diagonal or face.
 3. Normals are rebuilt last, and split where faces meet at more than `--crease-angle-deg`
    (35 degrees). The authored normals are not used.
 
@@ -76,8 +77,9 @@ and angles in radians. Each level lists its file with size and SHA-256, its coun
 same measurements for every mesh:
 
 - `max_error_m` is the largest distance found between the two surfaces, searched in both
-  directions, also inside triangles. `error_bound_m` is a proven upper limit for that
-  distance. It is usually higher by up to 0.4% of the mesh diagonal, or 1% of the error,
+  directions, also inside triangles. Weld distances and surface errors use coordinates
+  in meters, independent of the simplifier's unit scale. `error_bound_m` is a proven
+  upper limit for that distance. It is usually higher by up to 0.4% of the mesh diagonal, or 1% of the error,
   because the search stops there. The error limit is applied to `error_bound_m`.
 - `watertight` means zero `boundary_edges`. `two_manifold` means zero `nonmanifold_edges`
   and `pinch_vertices`. Each level is measured with exactly coincident corners
@@ -101,6 +103,8 @@ error limit is refused.
 ## Limits
 
 - Morph targets, tangents, skins and animation are refused, not dropped silently.
+- Referenced positions must be exactly representable as 64-bit floats. This matters
+  for Python inputs with large integers or extended-precision coordinates.
 - At most 500,000 source triangles. The default vertex limit is 1,000,000 per level,
   so a source with three separate vertices per triangle fits at most 333,333 triangles.
   The source estimate of 3,500 bytes per triangle plus 600 bytes per vertex must also
