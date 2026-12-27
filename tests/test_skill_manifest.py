@@ -42,9 +42,12 @@ class SkillManifestTests(unittest.TestCase):
 
     def test_reference_guides_are_linked_directly_from_the_entry_point(self):
         links = local_links(self.skill)
-        for guide in REFERENCE_GUIDES:
+        for guide in (*REFERENCE_GUIDES, 'lookdev-cube-lut.md'):
             with self.subTest(guide=guide):
                 self.assertIn('references/' + guide, links)
+
+    def test_entry_point_has_no_merge_conflicts(self):
+        self.assertNotRegex(self.skill, r"(?m)^(?:<{7}|={7}|>{7})(?: |$)")
 
     def test_reference_map_links_both_vfx2d_guides(self):
         reference_map = self.skill.split('## Reference map\n', 1)[1].split('\n## ', 1)[0]
@@ -54,8 +57,10 @@ class SkillManifestTests(unittest.TestCase):
                 self.assertIn('references/' + guide, links)
 
     def test_single_models_entry_links_all_model_guides(self):
+        foundations = self.skill.split("## 3D document foundations\n", 1)[1].split("\n## ", 1)[0]
         entries = [line for line in self.skill.splitlines() if line.startswith("- **Models:**")]
         self.assertEqual(len(entries), 1)
+        self.assertIn(entries[0], foundations.splitlines())
         links = local_links(entries[0])
         for guide in ("model3d-contracts.md", "model3d/mesh-foundation.md", "model3d/ply.md",
                       "model3d/blender-named-parts.md", "model3d/collider-vertex-limit-status.md"):
@@ -65,6 +70,17 @@ class SkillManifestTests(unittest.TestCase):
     def test_reference_map_links_continuity_replay_guide(self):
         reference_map = self.skill.split('## Reference map\n', 1)[1].split('\n## ', 1)[0]
         self.assertIn('references/continuity-temporal.md', local_links(reference_map))
+
+    def test_foundations_link_pbr_preset_guide(self):
+        foundations = self.skill.split('## 3D document foundations\n', 1)[1].split('\n## ', 1)[0]
+        entries = [line for line in self.skill.splitlines() if line.startswith('- **Materials**')]
+        self.assertEqual(len(entries), 1)
+        self.assertIn(entries[0], foundations.splitlines())
+        self.assertIn('references/pbr-material-presets.md', local_links(entries[0]))
+
+    def test_models_link_to_ply_guide(self):
+        models = next(line for line in self.skill.splitlines() if line.startswith('- **Models:**'))
+        self.assertIn('references/model3d/ply.md', local_links(models))
 
     def test_local_links_resolve(self):
         for document in ('SKILL.md', *('references/' + guide for guide in REFERENCE_GUIDES)):
