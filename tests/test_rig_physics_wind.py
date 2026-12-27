@@ -55,6 +55,23 @@ class WindTests(unittest.TestCase):
                         direction=(1, 0, 0), center=(1e16, 0, 0), speed=4)
         self.assertAlmostEqual(math.hypot(*v), 4)
 
+    def test_vortex_resolves_transverse_offset_with_large_coordinates(self):
+        for direction, position, expected in (
+            ((1, 0, 0), (1e12, .001, 0), (0, 0, 4)),
+            ((0, 1, 0), (0, 1e12, .001), (4, 0, 0)),
+            ((0, 0, 1), (.001, 0, 1e12), (0, 4, 0)),
+        ):
+            for center in ((0, 0, 0), tuple(1e12 * x for x in direction)):
+                with self.subTest(direction=direction, center=center):
+                    self.assertEqual(sample_wind('radial_vortex', position=position, time=0,
+                                                 direction=direction, center=center, speed=4),
+                                     expected)
+
+        # Uncertainty in z affects the y tangent only.
+        v = sample_wind('radial_vortex', position=(0, .001, 1e16), time=0,
+                        direction=(1, 0, 0), center=(0, 0, 1e16), speed=4)
+        self.assertEqual(v, (0, 0, 4))
+
     def test_smooth_seeded_variation_and_spatial_change(self):
         for kind in ('gusting_wind', 'turbulence_noise'):
             args = dict(direction=(1, 2, 3), speed=3, amplitude=2, period=4, seed=71)

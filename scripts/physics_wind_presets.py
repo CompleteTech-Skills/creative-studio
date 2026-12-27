@@ -86,14 +86,15 @@ def sample_wind(preset, *, position, time, direction, speed, center=(0, 0, 0),
         a, b, c = offset
         tangent = (y*c-z*b, z*a-x*c, x*b-y*a)
         distance = math.hypot(*tangent)
-        # Bound coordinate rounding after projecting it perpendicular to the axis.
-        # Along-axis uncertainty alone cannot make a point appear off-axis.
-        ea, eb, ec = (math.ulp(v) / 2 + math.ulp(o) / 2
-                      for v, o in zip(p, origin))
-        coordinate_error = math.hypot(abs(y)*ec + abs(z)*eb,
-                                      abs(z)*ea + abs(x)*ec,
-                                      abs(x)*eb + abs(y)*ea)
-        if distance <= coordinate_error + 8 * math.ulp(1.0) * max(map(abs, offset)):
+        # Allow for coordinate rounding and relative error in subtraction,
+        # normalization and multiplication. Project each bound only into
+        # the cross-product components that use that coordinate.
+        relative_error = 8 * math.ulp(1.0)
+        ea, eb, ec = (math.ulp(v) / 2 + math.ulp(o) / 2 + relative_error * abs(d)
+                      for v, o, d in zip(p, origin, offset))
+        if (abs(tangent[0]) <= abs(y)*ec + abs(z)*eb and
+                abs(tangent[1]) <= abs(z)*ea + abs(x)*ec and
+                abs(tangent[2]) <= abs(x)*eb + abs(y)*ea):
             return (0.0, 0.0, 0.0)
         velocity = tuple(speed * v / distance for v in tangent)
     else:
