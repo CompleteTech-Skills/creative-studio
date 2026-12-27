@@ -5,7 +5,7 @@ positive step in degrees up to 360. Cross-field constraints are checked by
 validate_spec after schema validation.
 """
 from copy import deepcopy
-from decimal import Decimal, MAX_EMAX, MIN_EMIN, localcontext
+from decimal import Decimal, MAX_EMAX, localcontext
 
 from jsonschema import Draft202012Validator, validators
 from rig_errors import RigError, RoundedJsonInteger, finite_json
@@ -104,11 +104,12 @@ def validate_spec(spec):
     if kind == 'sheet-nest-spec':
         margin = spec['edge_margin_mm']
         if isinstance(margin, Decimal):
-            # Decimal arithmetic otherwise rounds to the default 28 digits.
-            with localcontext() as context:
-                context.prec = max(28, len(margin.as_tuple().digits) + 1)
-                context.Emax, context.Emin = MAX_EMAX, MIN_EMIN
-                double_margin = margin * 2
+            # Double at exponent zero to avoid underflow even at the smallest
+            # parsed exponents. Allow one extra digit for a carry.
+            sign, digits, exponent = margin.as_tuple()
+            with localcontext(prec=len(digits) + 1, Emax=MAX_EMAX, clamp=0):
+                doubled = Decimal((sign, digits, 0)) * 2
+            double_margin = Decimal((sign, doubled.as_tuple().digits, exponent))
         else:
             double_margin = margin * 2
         if double_margin >= spec['width_mm'] or double_margin >= spec['height_mm']:

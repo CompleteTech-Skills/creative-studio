@@ -1,4 +1,5 @@
 import copy
+from decimal import MIN_EMIN
 import json
 from pathlib import Path
 import subprocess
@@ -103,6 +104,22 @@ class Contracts(unittest.TestCase):
                 code, result = self.run_raw(json.dumps(spec).replace(old, new))
                 self.assertEqual(code, 0 if valid else 2, result)
                 self.assertEqual(result['ok'], valid)
+
+    def test_sheet_margin_below_arithmetic_range(self):
+        # Decimal accepts exponents below the arithmetic range at precision 28.
+        exponent = MIN_EMIN - 101
+        sheet = json.dumps(SHEET).replace('"edge_margin_mm": 0', f'"edge_margin_mm": 1e{exponent}')
+        for dimension, original in [('width_mm', 100), ('height_mm', 80)]:
+            for multiple in (1, 2, 3):
+                with self.subTest(dimension=dimension, multiple=multiple):
+                    contents = sheet.replace(f'"{dimension}": {original}',
+                                             f'"{dimension}": {multiple}e{exponent}')
+                    code, result = self.run_raw(contents)
+                    if multiple == 3:
+                        self.assertEqual(code, 0, result)
+                    else:
+                        self.assertEqual(code, 2, result)
+                        self.assertEqual(result['error']['code'], 'CAD_CAM_SHEET_AREA')
 
     def test_capabilities(self):
         result = subprocess.run([sys.executable, str(CLI), 'capabilities'], capture_output=True, text=True)
