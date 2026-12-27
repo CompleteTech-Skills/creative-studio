@@ -74,6 +74,20 @@ class BoundaryTests(unittest.TestCase):
         self.assertEqual(edge['ease_fraction'], 0)
         self.assertAlmostEqual(edge['numerical_slack_m'], .0004)
 
+    def test_ease_at_zero_ease_tolerance_boundary(self):
+        def rectangle(width):
+            return [[0, 0], [width, 0], [width, .02], [0, .02]]
+
+        a = make_panel('a', rectangle(.010))
+        for width, allowance, expected_slack in ((.0105, 0, .0005), (.0106, .1, 0)):
+            with self.subTest(width=width):
+                b = make_panel('b', rectangle(width))
+                value = pattern(a, b, seams=[seam('join', 'a', 0, 'b', 0, flip=False, ease=allowance)])
+                edge = self.run_sample(value)['stitches'][0]['edges'][0]
+                self.assertAlmostEqual(edge['numerical_slack_m'], expected_slack)
+                expected_ease = 0 if expected_slack else (width - .010) / .010
+                self.assertAlmostEqual(edge['ease_fraction'], expected_ease)
+
     def test_limit_is_checked_before_sample_allocation(self):
         value = pattern(make_panel('a', target=.001))
         validate_contract(value)

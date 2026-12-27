@@ -110,10 +110,11 @@ can pair a vertex with itself. Each pair of edges uses equal subdivisions based 
 edge and the smaller panel target, so neither side exceeds that target. The fractions along each
 paired edge match, including on eased edges; actual distances along them differ when lengths differ.
 
-Length differences at most the contract's 0.5 mm tolerance are reported as numerical slack,
-with zero ease; larger differences are reported as the full relative length difference and zero
-slack. The input's maximum ease is an allowance, not a measurement of intent. Rounded lengths
-and deliberate ease within the tolerance cannot be distinguished from the record alone.
+Length differences within the contract's 0.5 mm tolerance, including its rounding margin, are
+reported as numerical slack with zero ease; larger differences are reported as the full relative
+length difference and zero slack. The input's maximum ease is an allowance, not a measurement of
+intent. Rounded lengths and deliberate ease within the tolerance cannot be distinguished from the
+record alone.
 
 Before allocating sample arrays the sampler bounds the sum of contour vertices and a
 conservative count of stitch entries to `max_samples` (at most one million), raising `ValueError`

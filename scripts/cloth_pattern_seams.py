@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import math
 
-from cloth_pattern_contracts import LENGTH_TOLERANCE_M, dart_edges, seam_edges
+from cloth_pattern_contracts import dart_edges, lengths_within_allowance, seam_edges
 
 # Bounds both output vertices and stitch entries, before allocating either.
 MAX_SAMPLES = 1_000_000
@@ -88,7 +88,7 @@ def sample_boundaries(pattern, *, max_samples=MAX_SAMPLES):
             if flipped:
                 right.reverse()
             difference = abs(la - lb)
-            slack = difference if difference <= LENGTH_TOLERANCE_M else 0.0
+            slack = difference if lengths_within_allowance((la, lb), 0) else 0.0
             group['edges'].append({'a': left, 'b': right, 'lengths_m': (la, lb),
                                    'ease_fraction': 0.0 if slack else difference / min(la, lb),
                                    'numerical_slack_m': slack})
