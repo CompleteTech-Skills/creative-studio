@@ -228,7 +228,7 @@ class WardrobeContractTests(unittest.TestCase):
         self.rejects(edit(LOADOUT, 'slots/hat', entry('hat', 'hat')), 'WARDROBE_SCHEMA')
         self.rejects(edit(LOADOUT, 'slots', [entry('hat', 'hat')]), 'WARDROBE_SCHEMA')
         with tempfile.TemporaryDirectory() as directory:
-            path = Path(directory) / 'loadout.json'
+            path = Path(directory).resolve() / 'loadout.json'
             path.write_text(json.dumps(LOADOUT), encoding='utf-8')
             self.assertEqual(read_contract(path), LOADOUT)
             slot = '"helmet": ' + json.dumps(LOADOUT['slots']['helmet'])
@@ -243,9 +243,27 @@ class WardrobeContractTests(unittest.TestCase):
             path.write_text('[' * 100_000, encoding='utf-8')
             self.rejects(path, 'RIG_JSON', read_contract)
 
+    def test_read_contract_bounds_reads_even_if_the_file_grows(self):
+        stream = BytesIO(b' ' * 128)
+        with patch.object(rig_errors, 'MAX_JSON_BYTES', 64), patch.object(
+                rig_errors, 'open_payload', return_value=nullcontext((stream, None))) as opened:
+            self.rejects('outfits/daily.json', 'RIG_LIMIT_JSON', read_contract)
+        opened.assert_called_once_with(Path('outfits'), 'daily.json', profile='scene3d')
+        self.assertEqual(stream.tell(), 65)
+
+    def test_read_contract_reports_missing_file_without_local_folder(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory).resolve() / 'missing.json'
+            with self.assertRaises(RigError) as caught:
+                read_contract(path)
+        report = caught.exception.report
+        self.assertEqual(report['code'], 'RIG_MISSING_ASSET')
+        self.assertEqual(report['asset'], path.name)
+        self.assertNotIn(path.parent.name, json.dumps(report))
+
     def test_read_contract_validates_a_well_formed_json_file(self):
         with tempfile.TemporaryDirectory() as directory:
-            path = Path(directory) / 'loadout.json'
+            path = Path(directory).resolve() / 'loadout.json'
             path.write_text(json.dumps(dict(LOADOUT, schema_version=2)), encoding='utf-8')
             self.rejects(path, 'WARDROBE_SCHEMA', read_contract)
 

@@ -9,12 +9,13 @@ from __future__ import annotations
 from copy import deepcopy
 from functools import lru_cache
 import math
-from pathlib import PurePosixPath
+from pathlib import Path, PurePosixPath
 import unicodedata
 
+import rig_errors
 from model3d_contracts import IDENTIFIER_PATTERN, LIMITS as MODEL3D_LIMITS, schemas as model3d_schemas
 from rig_contracts import COORDINATES, arr, obj, ref
-from rig_errors import RigError, finite_json, portable_name, read_json, require
+from rig_errors import RigError, finite_json, portable_name, require
 
 VERSION = '1.0.0'
 KINDS = ('wardrobe-item', 'wardrobe-loadout')
@@ -156,7 +157,10 @@ def validate_contract(value):
 
 def read_contract(path):
     """Read and validate one document; a repeated JSON key, such as a slot listed twice, is an error."""
-    return validate_contract(read_json(path))
+    path = Path(path)
+    with rig_errors.open_payload(path.parent, path.name, profile='scene3d') as (stream, _):
+        payload = stream.read(rig_errors.MAX_JSON_BYTES + 1)
+    return validate_contract(rig_errors.decode_json(payload))
 
 
 def check_loadout_items(loadout, items):
