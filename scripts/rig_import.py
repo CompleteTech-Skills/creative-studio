@@ -653,5 +653,10 @@ def load_character_model(path: str | Path, *, scale=1., limits=None, blender=Non
         from rig_blender import import_blend
         return import_blend(path, scale=scale, limits=limits, executable=blender)
     require(suffix in ('.gltf', '.glb'), 'RIG_FORMAT', 'Supported model inputs are GLB, glTF, OBJ and Blender.')
-    return _gltf_model(path, scale=scale, limits=limits, source_reader=source_reader,
-                       _animation_targets=_animation_targets)
+    try:
+        return _gltf_model(path, scale=scale, limits=limits, source_reader=source_reader,
+                           _animation_targets=_animation_targets)
+    except RigError:
+        raise
+    except (AttributeError, TypeError, ValueError, KeyError, IndexError, OverflowError, RecursionError) as exc:
+        raise RigError('RIG_GLTF_DECODE', 'Malformed glTF data: ' + type(exc).__name__) from None
