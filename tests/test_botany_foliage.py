@@ -28,6 +28,26 @@ class BladeTextureTests(unittest.TestCase):
         self.assertEqual(box, ovate['normal'].getchannel('A').getbbox())
         self.assertEqual(box, ovate['subsurface'].getbbox())
 
+    def test_ovate_is_wider_toward_the_base(self):
+        alpha = self.make()['alpha']
+        # The blade runs from y=0.075 to y=0.925; compare matching quarters.
+        upper = sum(alpha.crop((0, 27, 96, 28)).get_flattened_data())
+        lower = sum(alpha.crop((0, 68, 96, 69)).get_flattened_data())
+        self.assertGreater(lower, upper)
+        # The requested width remains the maximum, within raster resolution.
+        self.assertGreaterEqual(alpha.getbbox()[2] - alpha.getbbox()[0], 62)
+
+    def test_vein_width_limits_independently(self):
+        base = dict(shape='ovate', size=16, length=0.85, width=0.65, vein_count=2)
+        for name in ('midrib_width', 'secondary_width'):
+            for value in (1e-200, math.nextafter(1e-6, 0.0)):
+                with self.subTest(name=name, value=value), self.assertRaises(ValueError):
+                    botany_foliage.generate_blade_textures(**base, **{name: value})
+            for value in (1e-6, 0.1):
+                with self.subTest(name=name, value=value):
+                    maps = botany_foliage.generate_blade_textures(**base, **{name: value})
+                    self.assertIsNotNone(maps['alpha'].getbbox())
+
     def test_normals_and_premultiplied_edges(self):
         maps = self.make()
         self.assertEqual(maps['albedo'].mode, 'RGBa')

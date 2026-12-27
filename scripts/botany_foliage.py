@@ -19,7 +19,7 @@ def generate_blade_textures(*, shape, size, length, width, vein_count,
     """Rasterize an ovate or lanceolate blade, returning four aligned maps.
 
     Sizes are bounded to 16..512 pixels. Dimensions are in (0, 1], vein
-    widths in (0, 0.1], and 1..32 pairs of secondary veins are supported.
+    widths in [1e-6, 0.1], and 1..32 pairs of secondary veins are supported.
     Pillow is loaded only when generation is requested.
     """
     if shape not in ('ovate', 'lanceolate'):
@@ -34,9 +34,13 @@ def generate_blade_textures(*, shape, size, length, width, vein_count,
         if (isinstance(value, bool) or not isinstance(value, (int, float))
                 or not math.isfinite(value) or not 0 < value <= maximum):
             raise ValueError(f'{name} must be finite and in (0, {maximum}]')
+    for name, value in (('midrib_width', midrib_width),
+                        ('secondary_width', secondary_width)):
+        if value < 1e-6:
+            raise ValueError(f'{name} must be at least 1e-6')
     from PIL import Image
 
-    # Power profile gives both shapes smooth, pointed tips and mirror symmetry.
+    # Warp ovate length so its full-width peak lies toward the base.
     exponent = 0.7 if shape == 'ovate' else 1.5
     top = (1 - length) / 2
     starts = [(i + 1) / (vein_count + 2) * 0.78 for i in range(vein_count)]
@@ -47,7 +51,8 @@ def generate_blade_textures(*, shape, size, length, width, vein_count,
             for sy in (0.125, 0.375, 0.625, 0.875):
                 t = ((row + sy) / size - top) / length
                 if 0 < t < 1:
-                    half = width * 0.5 * math.sin(math.pi * t) ** exponent
+                    profile_t = t ** 1.5 if shape == 'ovate' else t
+                    half = width * 0.5 * math.sin(math.pi * profile_t) ** exponent
                     for sx in (0.125, 0.375, 0.625, 0.875):
                         covered += abs((col + sx) / size - 0.5) <= half
             a = round(covered * 255 / 16)
