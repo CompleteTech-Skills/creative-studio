@@ -66,7 +66,10 @@ def evaluate_correctives(rig, pose: dict, corrective_morphs: list[dict]) -> dict
         bone = bones[bone_id]
         rest = quaternion(bone['rest']['rotation'], strict=True)
         posed = quaternion(pose['bones'].get(bone_id, {}).get('rotation', rest), strict=True)
-        if axis is None:
+        if (posed == rest).all() or (posed == -rest).all():
+            # Exact rest rotations must not acquire twist through roundoff.
+            angle = 0.
+        elif axis is None:
             angle = qangle(rest, posed)
         else:
             relative = quaternion(qmul(qinverse(rest), posed))
@@ -85,6 +88,7 @@ def evaluate_correctives(rig, pose: dict, corrective_morphs: list[dict]) -> dict
                       (angle / 2 - low / 2) / (high / 2 - low / 2))
         prepared.append((mesh_id, morph, weight))
     result = deepcopy(pose)
+    result['morphs'] = result['morphs'].copy()
     for mesh_id, morph, weight in prepared:
         weights = result['morphs'].get(mesh_id, {}).copy()
         weights[morph] = weight

@@ -6,7 +6,7 @@ import unittest
 import numpy as np
 from test_rig_skinning import bound_fixture
 from rig_errors import RigError
-from rig_math import axis_angle
+from rig_math import axis_angle, qmul
 from rig_psd import evaluate_correctives
 from rig_skeleton import neutral_pose, rotate_bone
 from rig_skinning import evaluate_deformation
@@ -68,6 +68,31 @@ class CorrectiveTests(unittest.TestCase):
         np.testing.assert_allclose(actual['coat']['positions'], base['coat']['positions'])
         np.testing.assert_allclose(actual['strip']['positions'][:2] - base['strip']['positions'][:2],
                                    self.delta[:2] * .5, atol=1e-12)
+
+    def test_shared_bones_and_morphs_remain_independent(self):
+        pose = neutral_pose(self.rig.skeleton)
+        pose['bones'] = pose['morphs'] = {}
+        result = evaluate_correctives(self.rig, pose, [self.binding])
+        self.assertEqual(result['bones'], {})
+        self.assertEqual(pose['bones'], {})
+        self.assertEqual(result['morphs']['strip']['jaw'], 0.)
+        evaluate_deformation(self.rig, result)
+
+    def test_rest_twist_is_zero_even_with_narrow_ramp(self):
+        rest = [0.1, 0.11, 0.2, 0.9684523736353792]
+        self.rig.skeleton['bones'][1]['rest']['rotation'] = rest
+        binding = {**self.binding, 'axis': [0, 1, 0], 'max_rad': 1e-17}
+        for rotation in (None, rest, [-x for x in rest]):
+            pose = neutral_pose(self.rig.skeleton)
+            if rotation is not None:
+                pose['bones']['b1'] = {'rotation': rotation}
+            with self.subTest(rotation=rotation):
+                self.assertEqual(evaluate_correctives(self.rig, pose, [binding])['morphs']['strip']['jaw'], 0.)
+
+        pose = neutral_pose(self.rig.skeleton)
+        pose['bones']['b1'] = {'rotation': qmul(rest, axis_angle([0, 1, 0], 1e-12)).tolist()}
+        binding['max_rad'] = 2e-12
+        self.assertAlmostEqual(evaluate_correctives(self.rig, pose, [binding])['morphs']['strip']['jaw'], .5, delta=1e-4)
 
     def test_local_rest_rotation_and_unsigned_distance(self):
         bone = self.rig.skeleton['bones'][1]
