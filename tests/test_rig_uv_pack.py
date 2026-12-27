@@ -1,0 +1,84 @@
+import copy
+import io
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+import numpy as np
+from PIL import Image
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
+from rig_models import Geometry, Mesh, TextureImage
+from rig_gltf import read_gltf
+from uv_diagnostics import inspect_uvs
+from uv_pack import pack_atlas, export_atlas
+
+
+def fixture():
+    meshes, images, textures, materials = [], [], [], []
+    for i, (w, h) in enumerate([(4, 6), (7, 3), (5, 5), (3, 4)]):
+        image = Image.new('RGBA', (w, h))
+        for y in range(h):
+            for x in range(w):
+                image.putpixel((x, y), (i * 40, x * 20, y * 20, 255))
+        buf = io.BytesIO(); image.save(buf, format='PNG')
+        images.append(TextureImage(str(i), 'image/png', buf.getvalue()))
+        textures.append({'source': i, 'sampler': 0})
+        materials.append({'pbrMetallicRoughness': {'baseColorTexture': {'index': i}}})
+        meshes.append(Mesh(str(i), np.array([[0., 0., 0.], [1., 0., 0.], [1., 1., 0.], [0., 1., 0.]]),
+                           np.array([[0, 1, 2], [0, 2, 3]]), i,
+                           {'TEXCOORD_0': np.array([[0., 0.], [1., 0.], [1., 1.], [0., 1.]])}))
+    return Geometry(meshes, materials, images, textures, [{'wrapS': 33071, 'wrapT': 33071}])
+
+
+class AtlasTests(unittest.TestCase):
+    def test_pack_and_readback(self):
+        source = fixture(); original = copy.deepcopy(source)
+        packed, rects = pack_atlas(source, (24, 24), 2)
+        again, rects2 = pack_atlas(source, (24, 24), 2)
+        self.assertEqual(rects, rects2)
+        self.assertEqual(packed.images[0].data, again.images[0].data)
+        for a, b in zip(source.meshes, original.meshes):
+            np.testing.assert_array_equal(a.attributes['TEXCOORD_0'], b.attributes['TEXCOORD_0'])
+            self.assertEqual(a.material, b.material)
+        image = Image.open(io.BytesIO(packed.images[0].data)).convert('RGBA')
+        for i, (x, y, w, h) in enumerate(rects):
+            self.assertGreaterEqual(x, 2); self.assertGreaterEqual(y, 2)
+            self.assertLessEqual(x+w+2, 24); self.assertLessEqual(y+h+2, 24)
+            self.assertEqual(image.getpixel((x, y)), (i*40, 0, 0, 255))
+            self.assertEqual(image.getpixel((x+w-1, y+h-1)), (i*40, (w-1)*20, (h-1)*20, 255))
+            self.assertEqual(image.getpixel((x-1, y)), (0, 0, 0, 0))
+            for x2, y2, w2, h2 in rects[i+1:]:
+                self.assertTrue(x+w+4 <= x2 or x2+w2+4 <= x or y+h+4 <= y2 or y2+h2+4 <= y)
+        merged = Mesh('combined', np.concatenate([m.positions for m in packed.meshes]),
+                      np.concatenate([m.triangles + i*4 for i, m in enumerate(packed.meshes)]),
+                      attributes={'TEXCOORD_0': np.concatenate([m.attributes['TEXCOORD_0'] for m in packed.meshes])})
+        self.assertEqual(inspect_uvs(merged)['overlapping_triangle_pairs'], 0)
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td)/'atlas.glb'; png = Path(td)/'atlas.png'
+            self.assertEqual(export_atlas(source, (24, 24), 2, path, png), rects)
+            self.assertEqual(png.read_bytes(), packed.images[0].data)
+            doc = read_gltf(path)
+            buffer, offset, length, _ = doc.view(doc.json['images'][0]['bufferView'])
+            image = Image.open(io.BytesIO(buffer[offset:offset+length])).convert('RGBA')
+            self.assertEqual(len(doc.json['materials']), 1)
+            for i, part in enumerate(doc.json['meshes']):
+                uv = doc.accessor(part['primitives'][0]['attributes']['TEXCOORD_0'])
+                x, y, w, h = rects[i]
+                np.testing.assert_allclose(uv, np.array([[x,y],[x+w,y],[x+w,y+h],[x,y+h]])/24, atol=1e-7)
+                # Sample just inside opposite corners using glTF's upper-left UV origin.
+                for j, expected in [(0, (i*40, 0, 0, 255)), (2, (i*40, (w-1)*20, (h-1)*20, 255))]:
+                    u, v = uv[j]; px = min(x+w-1, max(x, int(u*24))); py = min(y+h-1, max(y, int(v*24)))
+                    self.assertEqual(image.getpixel((px, py)), expected)
+
+    def test_rejections(self):
+        with self.assertRaisesRegex(ValueError, 'fit'): pack_atlas(fixture(), (5, 5), 2)
+        g = fixture(); g.samplers.append({'wrapS': 10497}); g.textures[1]['sampler'] = 1
+        with self.assertRaisesRegex(ValueError, 'sampler'): pack_atlas(g, (24, 24), 2)
+        g = fixture(); g.materials[0]['normalTexture'] = {'index': 0}
+        with self.assertRaisesRegex(ValueError, 'material'): pack_atlas(g, (24, 24), 2)
+        g = fixture(); g.meshes[0].attributes['TEXCOORD_0'][0, 0] = -0.1
+        with self.assertRaisesRegex(ValueError, 'UV'): pack_atlas(g, (24, 24), 2)
+
+if __name__ == '__main__': unittest.main()

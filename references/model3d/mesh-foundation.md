@@ -102,3 +102,22 @@ shared borders do not count. The count is per mesh and does not compare separate
 meshes. Dense overlaps can still require quadratic pair comparisons. The command
 uses the default 1024 by 1024 resolution and reports diagnostics, not a UV quality
 approval or an unwrap.
+
+## Base-color atlas packing
+
+`uv_pack.pack_atlas(geometry, (width, height), padding_px)` returns a new
+`Geometry` and pixel rectangles `(left, top, width, height)` in mesh order.
+`uv_pack.export_atlas(geometry, size, padding_px, glb_path, png_path)` writes
+that geometry as a GLB and the same PNG separately. Pillow and the rigging
+requirements are needed. The source geometry and images are left unchanged.
+
+The deterministic shelf layout retains each whole PNG at its original size,
+including when the mesh uses only part of its texture. Each image receives the
+requested transparent padding on every side. glTF UVs and PNG coordinates both
+start at the upper left. This is rectangle packing, not a UV unwrap or baking.
+UVs must be present and within the unit square; the packer checks them with
+`inspect_uvs`. Materials must have compatible identical non-texture properties,
+PNG base-color textures using TEXCOORD_0, and identical clamp-to-edge samplers.
+Other texture channels, transforms, extensions and incompatible samplers are
+rejected. Transparent gutters do not replicate edge colors or guarantee freedom
+from filtering or mipmap bleed; review the result for the intended renderer.
