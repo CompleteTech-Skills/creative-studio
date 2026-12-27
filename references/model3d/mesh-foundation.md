@@ -24,7 +24,11 @@ The primitive library provides box, plane, cylinder, cone, sphere and torus with
 
 `model3d_topology` exposes measured reports, face components, explicit cleanup, winding orientation, flat/smooth shading, linear subdivision, and explicit convex supporting-plane hole caps. Cleanup is opt-in and does not merge attribute seams or remove disconnected semantic parts. General hole filling/remeshing and robust self-intersection solving are unavailable. Operations return copies; cases whose attributes/morphs cannot be preserved fail explicitly.
 
-`model3d_lod` reduces a mesh to measured LOD tiers; see [LOD tiers](lod.md).
+`model3d_topology.split_normals_by_angle(mesh, crease_angle_deg=30.0)` recomputes unit normals for smooth face fans. Neighboring faces link across an edge when their normals differ by at most the given angle plus a 0.0001-degree tolerance. An isolated sharp edge can stay shared in a closed fan when its faces reconnect through other links. At 30 degrees, a 32-segment cylinder has flat caps and a smooth wall. The split preserves corner positions, triangle order, UVs, colors, position morphs and the material slot. Matching vertices stay shared within a smooth region, so a smooth sphere keeps its indexing and unwelded faces can become compact. Fans that meet only at one vertex keep that vertex shared when their area-weighted normals agree. Exactly two open edges at the same positions can smooth together if no other edge uses those positions. This lets a UV seam keep separate vertices with equal normals and keeps ambiguous contacts between shells separate. Zero-area faces never join two smooth regions. Vertices used by no measurable face retain separate indices and keep their supplied normal direction, or use +Y without a usable normal. Tangents and directional morphs are rejected. Separate meshes never smooth together.
+
+Splitting is off by default. `--crease-angle-deg 30` on the `primitive` and `import` commands, or `export_mesh(..., crease_angle_deg=30)`, applies it to the encoded copy only. `editable.json` and `source/` keep the unsplit source. The manifest records the angle with round-trip precision and states the comparison tolerance. Flat primitives reject the option.
+
+See [LOD tiers](lod.md) for measured mesh reduction with `model3d_lod`.
 
 At revision `2438104`, the triangle-contact module and command described by #1212 and its prerequisite #353 are absent. A pair of triangles can cross while sharing an indexed corner without producing a nonmanifold edge, winding, duplicate or degenerate finding in `topology_report`; `test_crossing_at_shared_corner_is_not_a_topology_finding` records that case. The unavailable self-intersection field must not be interpreted as a clean contact report. The triangle-contact prerequisite must land before shared-corner checks, pair-limit command coverage and contact timing can be evaluated.
 
@@ -44,11 +48,11 @@ Stanford PLY meshes and vertex-colored point clouds have a separate Python reade
 |---|---|
 | Six real primitives, indexed triangulation, original polygon loops, flat/smooth normals, analytic volumes/winding and allocation boundaries | test_model3d_primitives.py |
 | Duplicate/degenerate/isolation/edge/component measurements, explicit seam-safe cleanup/orientation/subdivision/hole cap | test_model3d_topology.py |
+| Crease splitting, smooth-surface indexing, UV seams, degenerate faces and the export flag | test_model3d_crease_normals.py |
 | Basis/unit/pivot roundtrips, reflection, normal/tangent morph math and converted real three-format outputs | test_model3d_coordinates.py |
 | Genuine OBJ/MTL/GLB/glTF output, material/UV/normal/source-byte preservation, unsupported loss rejection and destination races | test_model3d_interchange.py |
 | Native immutable snapshots, invalid inputs/resources and retained real rig/skin/morph/clip identity | test_model3d_mesh_import.py |
 | Operational commands, editable-source hash manifest, actual import/export and structured negative cases | test_model3d_mesh_cli.py |
-| Edge collapse to half and a fifth, exact boundaries and seams, measured and bounded surface error, hash-bound LOD records | test_model3d_lod.py |
 | Independent in-process pygltflib accessor decoding of six transformed primitives in both GLB/glTF, counts/positions/indices/normals/materials | test_model3d_independent.py |
 
 These are engineering fixtures and numerical checks, not aesthetic approval. Optional backend execution, current shared tangent/material/codec/matrix/resource-limit integration, current-head CI, and fresh independent review remain separate release gates.

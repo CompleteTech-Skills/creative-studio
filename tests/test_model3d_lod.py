@@ -807,6 +807,23 @@ class RefusalTests(LodCase):
 
 
 class PublishTests(LodCase):
+    def test_crease_export_checks_uv_seams_after_splitting_normals(self):
+        # Two faces meet at a right angle. One end of the hinge has a UV
+        # seam and the other needs a new vertex for the sharp normal.
+        points = np.array([[0., 0, 0], [1, 0, 0], [0, 1, 0], [0, 0, 1], [1, 0, 0]])
+        uv = np.array([[0., 0], [1, 0], [0, 1], [0, 1], [.5, 0]])
+        mesh = Mesh('hinge', points, np.array([[0, 1, 2], [0, 3, 4]]), attributes={'TEXCOORD_0': uv})
+        geometry = Geometry([mesh], [MATERIAL])
+        options = dict(crease_angle_deg=30, preserve_coincidence=True)
+        manifest = lod.export_mesh(geometry, self.root / 'sharp', **options)
+        self.assertEqual(manifest['vertices'], 6)
+        self.assertEqual(geometry.vertex_count, 5)
+
+        uv[4, 0] = 1. - 1e-8  # Float32 encoding would erase the seam.
+        destination = self.root / 'rounded'
+        self.refuses('MODEL3D_EXPORT_ROUNDTRIP', lambda: lod.export_mesh(geometry, destination, **options))
+        self.assertFalse(destination.exists())
+
     def test_obj_uv_split_lost_to_rounding_is_refused(self):
         source = self.root / 'square.obj'
         source.write_text('v 0 0 0\nv 1 0 0\nv 1 1 0\nv 0 1 0\n'

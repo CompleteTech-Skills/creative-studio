@@ -118,7 +118,7 @@ def build_asset(root, geometry, *, asset_id, version, category, sources, provena
     require(geometry in inventory and len({r['path'] for r in inventory}) == len(inventory),
             'MODEL3D_INVENTORY', 'Exact geometry and unique file paths are required in inventory.')
     root = Path(root).resolve()
-    cache = Path.home()/'.cache'/'hatch-fleet'/'tmp'; cache.mkdir(parents=True,exist_ok=True)
+    cache = Path.home()/'.cache'/'creative-studio'/'tmp'; cache.mkdir(parents=True,exist_ok=True)
     with tempfile.TemporaryDirectory(prefix='model3d-builder-',dir=cache) as temporary:
         snapshot = _Snapshot(root,temporary,selected_limits)
         # Capture every supplied asset/source/evidence record via the same strict

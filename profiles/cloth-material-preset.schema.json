@@ -1,0 +1,140 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Hatch cloth-material-preset v1",
+  "description": "Structural validation only; runtime also checks outlines, seams, tacks, places, IDs and paths.",
+  "$defs": {
+    "file": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "path": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 1024,
+          "pattern": "^(?!(?:[aA][uU][xX]|[cC][oO][mM]1|[cC][oO][mM]2|[cC][oO][mM]3|[cC][oO][mM]4|[cC][oO][mM]5|[cC][oO][mM]6|[cC][oO][mM]7|[cC][oO][mM]8|[cC][oO][mM]9|[cC][oO][nN]|[cC][oO][nN][iI][nN]\\$|[cC][oO][nN][oO][uU][tT]\\$|[lL][pP][tT]1|[lL][pP][tT]2|[lL][pP][tT]3|[lL][pP][tT]4|[lL][pP][tT]5|[lL][pP][tT]6|[lL][pP][tT]7|[lL][pP][tT]8|[lL][pP][tT]9|[nN][uU][lL]|[pP][rR][nN])(?:[./]|(?![\\s\\S])))[^/\\\\:<>\"|?*\\x00-\\x1f\\x7f\\ud800-\\udfff]*[^/\\\\:<>\"|?*\\x00-\\x1f\\x7f\\ud800-\\udfff .](?:/(?!(?:[aA][uU][xX]|[cC][oO][mM]1|[cC][oO][mM]2|[cC][oO][mM]3|[cC][oO][mM]4|[cC][oO][mM]5|[cC][oO][mM]6|[cC][oO][mM]7|[cC][oO][mM]8|[cC][oO][mM]9|[cC][oO][nN]|[cC][oO][nN][iI][nN]\\$|[cC][oO][nN][oO][uU][tT]\\$|[lL][pP][tT]1|[lL][pP][tT]2|[lL][pP][tT]3|[lL][pP][tT]4|[lL][pP][tT]5|[lL][pP][tT]6|[lL][pP][tT]7|[lL][pP][tT]8|[lL][pP][tT]9|[nN][uU][lL]|[pP][rR][nN])(?:[./]|(?![\\s\\S])))[^/\\\\:<>\"|?*\\x00-\\x1f\\x7f\\ud800-\\udfff]*[^/\\\\:<>\"|?*\\x00-\\x1f\\x7f\\ud800-\\udfff .])*(?![\\s\\S])"
+        },
+        "sha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}(?![\\s\\S])"
+        },
+        "bytes": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 268435456
+        }
+      },
+      "required": [
+        "path",
+        "sha256",
+        "bytes"
+      ]
+    }
+  },
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "schema_version": {
+      "type": "integer",
+      "const": 1
+    },
+    "kind": {
+      "const": "cloth-material-preset"
+    },
+    "id": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}(?![\\s\\S])"
+    },
+    "version": {
+      "type": "string",
+      "maxLength": 64,
+      "pattern": "^(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)(?![\\s\\S])"
+    },
+    "conventions": {
+      "const": {
+        "stretch": "strain-per-tension-per-width",
+        "shear": "shear-force-per-width-per-radian",
+        "bend": "moment-per-width-per-curvature",
+        "air_drag": "half-times-1.225-kg-per-m3-times-area-times-normal-speed-squared",
+        "collision": "from-the-middle-of-the-cloth-to-a-body-or-to-the-middle-of-another-layer"
+      }
+    },
+    "areal_density_g_per_m2": {
+      "type": "number",
+      "minimum": 1,
+      "maximum": 10000.0,
+      "description": "Mass of one square meter."
+    },
+    "warp_stretch_compliance_m_per_n": {
+      "type": "number",
+      "minimum": 0,
+      "maximum": 1,
+      "description": "Strain per tension along the warp threads, in meters per newton; 0 does not stretch."
+    },
+    "weft_stretch_compliance_m_per_n": {
+      "type": "number",
+      "minimum": 0,
+      "maximum": 1,
+      "description": "Strain per tension along the weft threads, in meters per newton; 0 does not stretch."
+    },
+    "shear_stiffness_n_per_m": {
+      "type": "number",
+      "minimum": 0,
+      "maximum": 1000000.0,
+      "description": "Shear force per width for a shear angle of one radian."
+    },
+    "bend_stiffness_n_m": {
+      "type": "number",
+      "minimum": 0,
+      "maximum": 1000.0,
+      "description": "Bending moment per width, divided by curvature. Used for the angle between two triangles."
+    },
+    "air_drag_coefficient": {
+      "type": "number",
+      "minimum": 0,
+      "maximum": 10,
+      "description": "For the speed square to the cloth, without unit. A flat plate has about 1.2."
+    },
+    "collision_thickness_m": {
+      "type": "number",
+      "minimum": 1e-05,
+      "maximum": 0.1,
+      "description": "Distance to keep between the middle of the cloth and a body, and between the middles of two layers."
+    },
+    "extensions": {
+      "type": "array",
+      "minItems": 0,
+      "maxItems": 32,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "namespace": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}(?![\\s\\S])"
+          },
+          "payload": {
+            "$ref": "#/$defs/file"
+          }
+        },
+        "required": [
+          "namespace",
+          "payload"
+        ]
+      }
+    }
+  },
+  "required": [
+    "schema_version",
+    "kind",
+    "id",
+    "version",
+    "conventions",
+    "areal_density_g_per_m2",
+    "warp_stretch_compliance_m_per_n",
+    "weft_stretch_compliance_m_per_n",
+    "shear_stiffness_n_per_m",
+    "bend_stiffness_n_m",
+    "air_drag_coefficient",
+    "collision_thickness_m"
+  ]
+}

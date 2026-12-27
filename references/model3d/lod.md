@@ -14,7 +14,7 @@ or OBJ file, or a packed `.blend` file. The destination must be new. It receives
 is also printed. Failures print a JSON error to stderr and exit with status 2.
 
 From Python, `generate_lods(geometry, ratios=(.5, .2))` returns the levels and their
-measurements, `export_lods` publishes them, and `split_normals_by_angle(mesh, angle_rad)`
+measurements, `export_lods` publishes them, and `model3d_lod.split_normals_by_angle(mesh, angle_rad)`
 rebuilds normals on its own. The normal helper also refuses morph targets and tangents.
 LOD0 shares the input geometry. If you edit the source, a level's mesh data or the
 measurements, generate the chain again before export. Export checks for these changes

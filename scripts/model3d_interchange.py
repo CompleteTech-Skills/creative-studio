@@ -120,14 +120,27 @@ def _corner_classes(geometry, channel=None):
 
 
 def export_mesh(geometry: Geometry, destination: str | Path, *, format='glb', limits=None, editable=None,
-                source_snapshot=None, preserve_coincidence=False):
+                source_snapshot=None, crease_angle_deg=None, preserve_coincidence=False):
     """Publish standalone native geometry as model.glb/.gltf or model.obj+MTL.
 
     No skin, animation, hierarchy or source polygon topology is implied by a
     Geometry value. Callers with those records must use their owning exporter.
     Native identities are additionally recorded in the hash-bound manifest;
     OBJ itself has object/material names rather than native mesh identifiers.
+    crease_angle_deg splits normals in the encoded copy only; editable and
+    source_snapshot still refer to the supplied, unsplit geometry.
+    preserve_coincidence rejects encoding changes to coincident corners
+    and their UV or color seams, including across meshes.
     """
+    manifest, _ = _export_mesh(geometry, destination, format=format, limits=limits, editable=editable,
+                               source_snapshot=source_snapshot, crease_angle_deg=crease_angle_deg,
+                               report_topology=False, preserve_coincidence=preserve_coincidence)
+    return manifest
+
+
+def _export_mesh(geometry, destination, *, format, limits=None, editable=None, source_snapshot=None,
+                 crease_angle_deg, report_topology, preserve_coincidence=False):
+    """Measure the CLI report on the same render copy before publication."""
     require(limits is None or isinstance(limits, dict), 'MODEL3D_EXPORT_LIMIT', 'Limits must be a mapping.')
     overrides = limits or {}
     require(not set(overrides)-set(DEFAULT_LIMITS), 'MODEL3D_EXPORT_LIMIT', 'Unknown limit name.')
@@ -137,7 +150,23 @@ def export_mesh(geometry: Geometry, destination: str | Path, *, format='glb', li
                 and math.isfinite(value) and value == int(value),
                 'MODEL3D_EXPORT_LIMIT', 'Limits must be finite positive whole numbers.', asset=key)
         limits[key] = int(value)
-    validate_geometry(geometry, limits)
+    source_geometry = geometry
+    crease_limitations = []
+    if crease_angle_deg is not None:
+        require(editable is None or getattr(editable, 'normal_mode', None) == 'smooth', 'MODEL3D_PARAMETER',
+                'A crease angle applies to smooth normals; flat faces are already split.')
+        from model3d_topology import CREASE_TOLERANCE_DEG, split_geometry_normals
+        geometry = split_geometry_normals(geometry, crease_angle_deg, limits=limits)
+        angle = str(float(crease_angle_deg)).removesuffix('.0')
+        crease_limitations.append(f'Render vertices use a crease angle of {angle} degrees. '
+                                  f'The angle comparison allows a tolerance of {CREASE_TOLERANCE_DEG:g} degrees. '
+                                  'The split applies to the encoded copy.')
+    else:
+        validate_geometry(geometry, limits)
+    topology = None
+    if report_topology:
+        from model3d_topology import topology_report
+        topology = [topology_report(mesh) for mesh in geometry.meshes]
     require(format in ('obj', 'glb', 'gltf'), 'MODEL3D_EXPORT_FORMAT', 'Choose obj, glb or gltf.')
     require(geometry.vertex_count*2000 + geometry.triangle_count*500
             + sum(len(i.data)*2 for i in geometry.images) <= limits['memory_bytes'],
@@ -152,7 +181,8 @@ def export_mesh(geometry: Geometry, destination: str | Path, *, format='glb', li
     editable_bytes = None
     if editable is not None:
         from model3d_primitives import EditableMesh
-        require(isinstance(editable, EditableMesh) and len(geometry.meshes) == 1 and geometry.meshes[0] is editable.mesh,
+        require(isinstance(editable, EditableMesh) and len(source_geometry.meshes) == 1
+                and source_geometry.meshes[0] is editable.mesh,
                 'MODEL3D_EXPORT_TOPOLOGY', 'Editable source must own this exact render mesh.')
         from model3d_mesh_contracts import validate_editable
         editable_record = validate_editable(dict(schema_version=1, kind='hatch-model3d-editable-topology',
@@ -219,7 +249,7 @@ def export_mesh(geometry: Geometry, destination: str | Path, *, format='glb', li
             # publication. A context-owned snapshot is read again defensively;
             # caller mutation cannot turn a receipt into unverified provenance.
             from model3d_validation import _open_payload
-            require(source_snapshot.model.geometry is geometry,
+            require(source_snapshot.model.geometry is source_geometry,
                     'MODEL3D_SOURCE', 'Source snapshot must own the exported geometry.')
             records = source_snapshot.source_records
             require(isinstance(records, list) and 0 < len(records) <= limits['archive_files'],
@@ -265,12 +295,13 @@ def export_mesh(geometry: Geometry, destination: str | Path, *, format='glb', li
                       exported_material_slots=[dict(slot=i,name=_name(geometry.materials[i].get('name'),f'material_{i}'))
                                                for i in sorted({m.material for m in geometry.meshes})],
                       limitations=['Standalone Geometry has no scene hierarchy, skin or animation authority.']
+                      + crease_limitations
                       +(['OBJ retains diffuse color/opacity/UV0 only; native IDs remain in this manifest.',
                          'Unreferenced material slots and images are not emitted to OBJ/MTL; source slot names remain in this manifest.'] if format=='obj' else []))
         from model3d_mesh_contracts import validate_export
         manifest = validate_export(manifest)
         (stage/'manifest.json').write_text(json.dumps(manifest,indent=2,ensure_ascii=False,allow_nan=False)+'\n', encoding='utf-8')
         _rename_no_replace(stage, destination)
-        return manifest
+        return manifest, topology
     finally:
         if stage.exists():shutil.rmtree(stage)
