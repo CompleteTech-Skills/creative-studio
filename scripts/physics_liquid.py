@@ -165,8 +165,27 @@ def simulate(world, source_payloads, destination, *, settings, executable=None, 
         'PHYSICS_INPUTS','Liquid sources must be a bounded byte mapping.')
     core._paths(source_payloads)
     core.path_name(project_manifest)
+    budgets=world['budgets']
+    limit=_storage_limit(budgets)
+    input_bytes=sum(map(len,source_payloads.values()))
+    staged=input_bytes
+    core.require(staged<=limit and all(len(v)<=budgets['bake_file_bytes'] for v in source_payloads.values()),
+        'PHYSICS_RESOURCE_LIMIT','Liquid inputs exceed admitted storage limits.')
     destination=core._new_destination(destination)
     stage=Path(tempfile.mkdtemp(prefix='.'+destination.name+'.liquid-',dir=destination.parent))
+    def write_artifact(name,payload,*,replace=False):
+        nonlocal staged
+        path=stage/name
+        # The simulation has added native outputs since the initial host writes.
+        if replace:
+            staged=core._tree_size(stage)-path.stat().st_size
+        core.require(staged+len(payload)<=limit and len(payload)<=budgets['bake_file_bytes'],
+            'PHYSICS_RESOURCE_LIMIT','Liquid output exceeds admitted storage limits.')
+        if replace:
+            path.unlink()
+        core._write(path,payload)
+        staged+=len(payload)
+
     try:
         backend=core.BlenderBackend(executable);identity=backend._discover()
         identity={**identity,'solver_name':SOLVER_NAME,'solver_version':SOLVER_VERSION}
@@ -176,11 +195,11 @@ def simulate(world, source_payloads, destination, *, settings, executable=None, 
         bundle,meshes,_,_=core._source_admission(stage/'inputs',world,project_manifest)
         core.require(set(bundle['inventory'])==set(source_payloads),'PHYSICS_INPUTS','Source mapping must equal native dependency closure.')
         worker=Path(__file__).with_name('physics_liquid_worker.py').read_bytes()
-        core._write(stage/'worker.py',worker)
-        core._write(stage/'world.json',core.canonical(world));core._write(stage/'liquid-settings.json',core.canonical(settings))
+        write_artifact('worker.py',worker)
+        write_artifact('world.json',core.canonical(world));write_artifact('liquid-settings.json',core.canonical(settings))
         job=dict(protocol=1,mode='simulate',expected_blend_sha256=None,world=world,settings=settings,meshes=meshes,
             worker_sha256=core.digest(worker),world_sha256=core.digest(core.canonical(world)),settings_sha256=core.digest(core.canonical(settings)))
-        core._write(stage/'liquid-job.json',core.canonical(job))
+        write_artifact('liquid-job.json',core.canonical(job))
         command=[backend.executable,'--background','--factory-startup','--disable-autoexec','--threads',str(min(2,world['budgets']['cpu_workers'])),
             '--python-exit-code','2','--python',str(stage/'worker.py'),'--',str(stage/'liquid-job.json')]
         deadline=time.monotonic()+min(180,world['budgets']['timeout_seconds'])
@@ -188,15 +207,17 @@ def simulate(world, source_payloads, destination, *, settings, executable=None, 
         for mode in ['simulate','reopen']:
             if mode=='reopen':
                 job.update(mode=mode,expected_blend_sha256=core.digest((stage/'scene.blend').read_bytes()))
-                (stage/'liquid-job.json').unlink();core._write(stage/'liquid-job.json',core.canonical(job))
+                write_artifact('liquid-job.json',core.canonical(job),replace=True)
             resources.append(core._run_process(command,stage,timeout=core._remaining(deadline),
                 memory_bytes=min(2*1024**3,world['budgets']['memory_bytes']),
-                output_bytes=_storage_limit(world['budgets']),cancel_token=cancel_token,label=mode))
+                output_bytes=limit,cancel_token=cancel_token,label=mode))
         with core._Reader(stage) as reader:verify_geometry(reader,world)
         manifest=dict(protocol=1,kind='hatch-native-liquid-cache',world_sha256=job['world_sha256'],
             settings_sha256=job['settings_sha256'],files=core._inventory(stage),backend=identity,resources=resources,project_manifest=project_manifest)
         manifest_bytes=core.canonical(manifest)
-        core.require(len(manifest_bytes)+sum(x['bytes'] for x in manifest['files'])<=_storage_limit(world['budgets']) and
+        total=len(manifest_bytes)+sum(x['bytes'] for x in manifest['files'])
+        # verify_cache copies the retained inputs to a private source directory.
+        core.require(total<=limit and total+input_bytes<=budgets['temporary_bytes'] and
             all(x['bytes']<=world['budgets']['bake_file_bytes'] for x in manifest['files']),
             'PHYSICS_RESOURCE_LIMIT','Liquid output exceeds admitted storage limits.')
         core._write(stage/'liquid-cache.json',manifest_bytes)

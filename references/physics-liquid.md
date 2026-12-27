@@ -6,12 +6,15 @@ saves its native project and caches, reopens the project in another process,
 and compares all output frames with the original evaluated geometry and an
 independent gzip BOBJ mesh decoder. `verify CACHE_DIRECTORY` checks the full
 artifact inventory, source identities and those retained comparisons without
-running Blender. Hashes establish integrity, not authenticated provenance.
+running Blender. OpenVDB checks cover the archive header, grid descriptors,
+metadata bounds and data ranges. Voxel buffers are not decoded.
+Hashes establish integrity, not authenticated provenance.
 
 This separate adapter admits one unrotated cubic water domain with 8–64 cells
 per side, 2–64 zero-origin output frames, actual sphere/box source meshes,
 static obstacles, or authored translating kinematic obstacles. It records
 native adaptive CFL timing separately from the common world output interval.
+The step budget must cover every baked frame at the maximum native substep count.
 Density is fixed at normalized water settings; viscosity, initial inlet
 velocity, emission interval and explicit domain boundaries have bounded
 settings. Spray, foam, bubbles, dynamic rigid-fluid feedback, external force

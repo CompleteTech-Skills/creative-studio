@@ -24,6 +24,19 @@ class LiquidSettingsTests(unittest.TestCase):
                 if moving:self.assertEqual(meshes['paddle']['motion']['keys'][0]['value'],[-.5,.45,0])
                 self.assertEqual(set(bundle['inventory']),set(payloads))
 
+    def test_step_budget_covers_every_baked_frame_at_maximum_substeps(self):
+        world,_,settings=build_liquid_inputs()
+        for minimum,maximum in [(1,4),(4,4),(2,7)]:
+            settings.update(minimum_substeps=minimum,maximum_substeps=maximum)
+            for steps in (48,48*maximum-1):
+                world['budgets']['steps']=steps
+                with self.subTest(minimum=minimum,maximum=maximum,steps=steps):
+                    with self.assertRaises(core.BackendError) as error:
+                        admit(world,settings)
+                    self.assertEqual(error.exception.report['code'],'PHYSICS_RESOURCE_LIMIT')
+            world['budgets']['steps']=48*maximum
+            admit(world,settings)
+
     def test_render_timing_and_allocation_settings_fail_closed(self):
         _,_,base=build_liquid_inputs()
         for key,value in [('render_frames',[0,48]),('render_frames',[0,0]),('render_size',True),('mesh_scale',3),

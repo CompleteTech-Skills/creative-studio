@@ -1,8 +1,86 @@
 """Independent actual liquid geometry checks shared by run and cache admission."""
 import math
+import re
+import struct
 
 import physics_backends as core
 from physics_liquid_mesh import decode_bobj,canonical_vertices,measurements,LiquidMeshError
+
+
+def validate_vdb(data):
+    """Check the seekable OpenVDB 12 archive emitted by Blender 4.5.3.
+
+    Follow Archive::write and GridDescriptor::writeStreamPos. Topology and
+    voxel buffers remain opaque, including empty grids with no leaf buffers.
+    """
+    pos=0
+    limit=len(data)
+
+    def check(condition):
+        core.require(condition,'PHYSICS_CACHE_CORRUPT','Malformed native OpenVDB liquid data.')
+
+    def take(size):
+        nonlocal pos
+        check(size<=limit-pos)
+        pos+=size
+        return memoryview(data)[pos-size:pos]
+
+    def uint():
+        return struct.unpack('<I',take(4))[0]
+
+    def name():
+        size=uint()
+        check(0<size<=1024)
+        value=bytes(take(size))
+        check(b'\0' not in value)
+        return value
+
+    def metadata():
+        count=uint()
+        check(count<=256)
+        keys=set()
+        for _ in range(count):
+            key=name()
+            check(key not in keys)
+            keys.add(key)
+            name()  # metadata type
+            take(uint())
+
+    check(struct.unpack('<QIIIB',take(21))==(0x56444220,224,12,0,1))
+    check(re.fullmatch(rb'[a-fA-F0-9]{8}(-[a-fA-F0-9]{4}){3}-[a-fA-F0-9]{12}',take(36)))
+    metadata()
+    grids=uint()
+    check(1<=grids<=64)
+    names=set()
+    for _ in range(grids):
+        grid=name()
+        check(grid not in names)
+        names.add(grid)
+        tree=name()
+        check(re.fullmatch(rb'Tree_(float|vec3s|int32|ptdataidx32)_5_4_3(_HalfFloat)?',tree))
+        check(uint()==0)  # Mantaflow writes independent grids, no instance parent.
+        start,blocks,end=struct.unpack('<qqq',take(24))
+        check(pos==start<blocks<=end<=len(data))
+        limit=blocks
+        check(uint() in (0,1,2,3,4,6))  # active mask with optional ZIP or Blosc
+        metadata()
+        check(name()==b'UniformScaleMap')
+        take(5*3*8)  # ScaleMap serializes five Vec3d values.
+        check(uint()==1)  # TreeBase buffer count
+        width=12 if tree.startswith(b'Tree_vec3s_') else 4
+        take(width)  # root background
+        tiles,children=uint(),uint()
+        take(tiles*(12+width+1))  # coordinates, value, active flag
+        # Point grids prefix their buffers with a uint16 pass count, even if empty.
+        prefix=2 if tree.startswith(b'Tree_ptdataidx32_') else 0
+        check(blocks+prefix<=end)
+        if children:
+            check(children*12<=blocks-pos)  # at least one coordinate per child
+        else:
+            check(pos==blocks and blocks+prefix==end)
+        limit=len(data)
+        pos=end
+    check(pos==len(data))
 
 
 def validate_samples(value,world,*,reverse=False):
@@ -44,7 +122,7 @@ def verify_geometry(reader,world,*,require_replay=True):
         if replay is not None:
             core.require(replay[frame]==sample,'PHYSICS_CACHE_CORRUPT','Reopening the native cache changed liquid geometry.')
         data=reader.read(f'cache/data/fluid_data_{frame+1:04d}.vdb',core.MAX_CACHE_BYTES)
-        core.require(len(data)>=64 and data[:8]==b' BDV\x00\x00\x00\x00','PHYSICS_CACHE_CORRUPT','Missing or malformed native liquid data container.')
+        validate_vdb(data)
         # Gzip headers and compression can vary for identical surfaces.
         geometry_sha256=core.digest(core.canonical(dict(vertices=vertices,triangles=mesh['triangles'])))
         reports.append(dict(frame=frame,mesh_sha256=core.digest(payload),geometry_sha256=geometry_sha256,

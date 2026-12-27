@@ -87,6 +87,10 @@ def admit(world, settings):
     ids={b['id'] for b in world['bodies']};roles=d['emitters']+d['colliders']
     core.require(1<=len(ids)<=16 and d['id'] not in ids and set(roles)==ids and len(roles)==len(set(roles)),
         'PHYSICS_LIQUID_UNSUPPORTED','Each native source body needs a unique role and domain id must be distinct.')
+    settings=validate_settings(settings,frames)
+    # The native cache bakes frames 1 through frames, including the first frame.
+    core.require(frames*settings['maximum_substeps']<=budgets['steps'],
+        'PHYSICS_RESOURCE_LIMIT','Liquid adaptive substeps exceed the step budget.')
     cells=d['resolution'][0]**3
     core.require(budgets['memory_bytes']>=512*1024**2 and budgets['cpu_workers']>=1 and
         budgets['cache_bytes']<=core.MAX_CACHE_BYTES and budgets['temporary_bytes']<=core.MAX_CACHE_BYTES and
@@ -106,4 +110,4 @@ def admit(world, settings):
         core.require(all(.001<=x<=1000 for x in dims),'PHYSICS_LIQUID_SETTINGS','Liquid source dimensions must be .001..1000 meters.')
         core.require(c['transform']==dict(translation=[0,0,0],rotation=[0,0,0,1]) and not c['sensor'] and c['group']==1 and c['mask']==2**32-1,
             'PHYSICS_LIQUID_UNSUPPORTED','Liquid sources require identity nonsensor unfiltered collider transforms.')
-    return world,validate_settings(settings,frames)
+    return world,settings

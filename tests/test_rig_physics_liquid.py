@@ -47,6 +47,9 @@ class NativeLiquidTests(unittest.TestCase):
             report_data=core.parse((root/'liquid-report.json').read_bytes())
             report_data['observed']['resolution']+=1
             mutations['liquid-report.json']=core.canonical(report_data)
+            for frame,cut in [(1,64),(2,-1)]:
+                relative=f'cache/data/fluid_data_{frame:04d}.vdb'
+                mutations[relative]=(root/relative).read_bytes()[:cut]
             png=(root/'frame-0000.png').read_bytes()
             ihdr=struct.pack('>II',50000,50000)+png[24:29]
             mutations['frame-0000.png']=png[:16]+ihdr+struct.pack('>I',zlib.crc32(b'IHDR'+ihdr))+png[33:]
@@ -255,6 +258,66 @@ class LiquidAdmissionAndCacheTests(unittest.TestCase):
                 path.write_bytes(path.read_bytes()+b' ')
                 with self.assertRaisesRegex(core.BackendError,'storage limits'):
                     verify_cache(root)
+
+    @unittest.skipUnless(os.name=='posix','Liquid staging requires POSIX')
+    def test_storage_checked_before_inputs_worker_and_initial_job(self):
+        world,payloads,settings=build_liquid_inputs()
+        inputs=sum(map(len,payloads.values()))
+        worker=Path(core.__file__).with_name('physics_liquid_worker.py').stat().st_size
+        world['budgets']['temporary_bytes']=inputs+worker
+        before_job=inputs+worker+len(core.canonical(world))+len(core.canonical(settings))
+        for limit,expected in [(1024,0),(inputs+worker-1,len(payloads)),(before_job,len(payloads)+3)]:
+            world['budgets']['temporary_bytes']=limit
+            with self.subTest(limit=limit),tempfile.TemporaryDirectory() as name, \
+                    patch.object(core.BlenderBackend,'_discover',return_value={}), \
+                    patch.object(core,'_run_process',side_effect=AssertionError('worker started')), \
+                    patch.object(core,'_write',wraps=core._write) as write:
+                with self.assertRaises(core.BackendError) as error:
+                    simulate(world,payloads,Path(name)/'out',settings=settings)
+                self.assertEqual(error.exception.report['code'],'PHYSICS_RESOURCE_LIMIT')
+                self.assertEqual(write.call_count,expected)
+                self.assertEqual(list(Path(name).iterdir()),[])
+
+    @unittest.skipUnless(os.name=='posix','Liquid staging requires POSIX')
+    def test_reopen_charges_only_job_growth_against_current_stage(self):
+        world,payloads,settings=build_liquid_inputs()
+        world['budgets']['temporary_bytes']=200000
+        def process(command,stage,*,label,output_bytes,**kwargs):
+            if label=='reopen':
+                self.assertEqual(core._tree_size(stage),output_bytes)
+                raise RuntimeError('reopen reached')
+            core._write(stage/'scene.blend',b'placeholder')
+            job=(stage/'liquid-job.json').read_bytes()
+            replacement=dict(core.parse(job),mode='reopen',expected_blend_sha256='0'*64)
+            growth=len(core.canonical(replacement))-len(job)
+            core._write(stage/'padding',bytes(output_bytes-core._tree_size(stage)-growth+excess))
+            return {}
+        for excess in (1,0):
+            with self.subTest(excess=excess),tempfile.TemporaryDirectory() as name, \
+                    patch.object(core.BlenderBackend,'_discover',return_value={}), \
+                    patch.object(core,'_run_process',process),patch.object(core,'_write',wraps=core._write) as write:
+                expected=self.assertRaises(core.BackendError) if excess else self.assertRaisesRegex(RuntimeError,'reopen reached')
+                with expected:
+                    simulate(world,payloads,Path(name)/'out',settings=settings)
+                self.assertEqual(sum(c.args[0].name=='liquid-job.json' for c in write.call_args_list),2-excess)
+
+    @unittest.skipUnless(os.name=='posix','Liquid staging requires POSIX')
+    def test_simulate_reserves_source_copy_for_verification(self):
+        world,payloads,settings=build_liquid_inputs()
+        world['budgets']['temporary_bytes']=200000
+        def process(command,stage,*,label,output_bytes,**kwargs):
+            if label=='simulate':
+                core._write(stage/'scene.blend',b'placeholder')
+            else:
+                remaining=output_bytes-core._tree_size(stage)
+                core._write(stage/'padding',bytes(remaining-sum(map(len,payloads.values()))))
+            return {}
+        with tempfile.TemporaryDirectory() as name,patch.object(core.BlenderBackend,'_discover',return_value={}), \
+                patch.object(core,'_run_process',process),patch('physics_liquid.verify_geometry'), \
+                patch('physics_liquid.verify_cache') as verify:
+            with self.assertRaisesRegex(core.BackendError,'output exceeds admitted storage'):
+                simulate(world,payloads,Path(name)/'out',settings=settings)
+            verify.assert_not_called()
 
     def test_simulate_counts_manifest_before_writing(self):
         world,payloads,settings=build_liquid_inputs(frames=3,resolution=8)
