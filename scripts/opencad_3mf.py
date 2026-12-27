@@ -130,7 +130,9 @@ def _solid(mesh):
     for face in range(len(triangles)):
         groups.setdefault(root(face), []).append(face)
     for group in groups.values():
-        require(_closed_volume_sign(mesh.positions, triangles[group]) > 0,
+        # The volume helper scales every supplied position, so keep indices local.
+        vertex_ids, inverse = np.unique(triangles[group], return_inverse=True)
+        require(_closed_volume_sign(mesh.positions[vertex_ids], inverse.reshape(-1, 3)) > 0,
                 'MODEL3D_3MF_SOLID', 'Each closed component must have positive outward volume.')
 
 

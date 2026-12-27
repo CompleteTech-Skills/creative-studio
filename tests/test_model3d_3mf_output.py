@@ -12,6 +12,7 @@ import numpy as np
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
 from rig_errors import RigError
 from rig_models import Geometry, Mesh
+from model3d_topology import _closed_volume_sign
 from opencad_3mf import write_3mf
 
 CORE = '{http://schemas.microsoft.com/3dmanufacturing/core/2015/02}'
@@ -71,6 +72,19 @@ class Output(unittest.TestCase):
         resources = root.find(CORE + 'resources')
         self.assertEqual(resources.find(CORE + 'basematerials')[0].get('displaycolor'), '#BC0A00FF')
         self.assertEqual([o.get('pindex') for o in resources.findall(CORE + 'object')], ['0', '0'])
+
+    def test_volume_checks_only_scan_component_vertices(self):
+        g = fixture()
+        g.meshes = g.meshes[:1]
+        mesh = g.meshes[0]
+        count = 32
+        mesh.positions = np.vstack([mesh.positions + [5 * i, 0, 0] for i in range(count)])
+        mesh.triangles = np.vstack([mesh.triangles + 4 * i for i in range(count)])
+        with patch("opencad_3mf._closed_volume_sign", wraps=_closed_volume_sign) as volume:
+            write_3mf(g)
+        # Each tetrahedron is checked before and after coordinate conversion.
+        rows = [len(call.args[0]) for call in volume.call_args_list]
+        self.assertEqual(rows, [4] * (2 * count))
 
     def test_rejects_invalid_solids(self):
         for mode in ('open', 'winding', 'inverted', 'degenerate', 'mixed_components'):
