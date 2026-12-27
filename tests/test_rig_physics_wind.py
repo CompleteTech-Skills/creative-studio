@@ -139,6 +139,14 @@ class WindTests(unittest.TestCase):
                     self.assertEqual(sample_wind('radial_vortex', position=offset, **args),
                                      expected)
 
+        # Both the position and the rescaled direction round independently.
+        for direction in ((3, 7, 0), (2.01, 4.69, 0)):
+            for y, expected in ((1.89, (0, 0, 0)), (1.890001, (0, 0, 4))):
+                with self.subTest(direction=direction, y=y):
+                    velocity = sample_wind('radial_vortex', position=(0.81, y, 0),
+                                           direction=direction, speed=4, time=0)
+                    self.assertEqual(velocity, expected)
+
     def test_vortex_cutoff_is_invariant_under_exact_rescaling(self):
         # Two steps are within the rounding bound for this axis. The next
         # step must produce the same full-speed tangent at every scale.

@@ -76,12 +76,9 @@ def _norm(vector):
 
 
 def _vortex_velocity(axis, norm, position, center, speed, falloff):
-    # Measure rounding at a common scale so proportional axes have identical
-    # component ratios. Convert the half-ulps back to the determinant's scale
-    # and cap relative error for ratios that underflow or become subnormal.
-    scale = max(map(abs, axis))
-    axis_error = tuple(min(Fraction(math.ulp(d / scale)) * scale / 2,
-                           abs(d) / (1 << 53)) for d in axis)
+    # A half-ulp of a normalized ratio can miss rounding in the original
+    # direction. Use the binary64 relative bound at every axis scale.
+    axis_error = tuple(abs(d) / (1 << 53) for d in axis)
     # Subtraction and normalization can both lose the small transverse
     # displacement. Form the determinants exactly from the supplied floats.
     offset = tuple(Fraction(p) - Fraction(c) for p, c in zip(position, center))
