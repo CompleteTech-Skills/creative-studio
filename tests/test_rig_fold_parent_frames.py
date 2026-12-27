@@ -5,6 +5,7 @@ import unittest
 
 import numpy as np
 
+from rig_animation import clip_from_poses, evaluate_animation
 from rig_errors import RigError
 from rig_ik import solve_ik, validate_chain
 from rig_math import qmatrix, qmul
@@ -113,6 +114,81 @@ class FoldParentFrameTests(unittest.TestCase):
         self.assertAlmostEqual(result.residual_m, measured, delta=1e-15)
         self.assertLess(measured, 1e-12)
         self.assertTrue(result.converged, result.report())
+
+    def test_extreme_parent_axis_exchange_has_local_witness(self):
+        parent = (np.array([1., 2., 3., 4.]) / math.sqrt(30.)).tolist()
+        for magnitude in (1., 1e155, 5e307):
+            with self.subTest(magnitude=magnitude):
+                skeleton, pose, declaration = self.closed_parent_case(
+                    'two-bone', [3*magnitude, 2*magnitude, magnitude], parent,
+                    [0., 0., 0., 1.], [1/magnitude]*3)
+                reference = deepcopy(pose)
+                reference['bones']['b1'].update(
+                    rotation=quaternion([0., 0., 1.], math.pi/2), scale=[1.5, 2/3, 1.])
+                witness = evaluate_fk(skeleton, reference)
+                target = witness['b1'][:3, 3]
+                pole = witness['b2'][:3, 3]
+                result = solve_ik(skeleton, pose, declaration, target, pole=pole)
+                self.assertTrue(result.converged, result.report())
+                observed = evaluate_fk(skeleton, result.pose)
+                for name in declaration['bones']:
+                    np.testing.assert_allclose(observed[name][:3, 3], witness[name][:3, 3],
+                                               rtol=0, atol=1e-12)
+
+    def test_extreme_parent_native_contact_and_skin(self):
+        parent = (np.array([1., 2., 3., 4.]) / math.sqrt(30.)).tolist()
+        for magnitude in (1., 1e155, 5e307):
+            with self.subTest(magnitude=magnitude):
+                count = 37
+                skeleton = chain_skeleton(count + 4)
+                for bone in skeleton['bones'][1:count + 2]:
+                    bone['rest']['translation'] = [0., 0., 0.]
+                pose = neutral_pose(skeleton)
+                factor = magnitude ** (1/count)
+                for index in range(1, count + 1):
+                    pose['bones'][f'b{index}'] = dict(scale=[factor]*3)
+                pose['bones'][f'b{count}'].update(rotation=parent,
+                                                   scale=[3*factor, 2*factor, factor])
+                root, mid, end = (f'b{count+i}' for i in (1, 2, 3))
+                pose['bones'][root] = dict(translation=[0., 0., 0.])
+                pose['bones'][mid] = dict(translation=[1/magnitude]*3)
+                pose['bones'][end] = dict(translation=[-1/magnitude]*3)
+                reference = deepcopy(pose)
+                reference['bones'][root].update(rotation=quaternion([0, 0, 1], math.pi/2),
+                                                scale=[1.5, 2/3, 1.])
+                witness = evaluate_fk(skeleton, reference)
+                target, pole = witness[root][:3, 3], witness[mid][:3, 3]
+                declaration = chain(3)
+                declaration.update(bones=[root, mid, end], solver='two-bone', pole=pole.tolist())
+                rig = skinned_rig(skeleton)
+                rig.manifest.update(id='fixture', controllers=dict(ik=[declaration], constraints=[]))
+                mesh = rig.geometry.meshes[0]
+                mesh.positions[:] = [.1, 0., .1]
+                skin = rig.weights[mesh.id]
+                skin.joints = [root]
+                skin.inverse_bind = np.array([np.eye(4)])
+                skin.indices[:] = 0
+                expected_skin = evaluate_deformation(rig, reference)[mesh.id]['positions'] / magnitude
+                direct = solve_ik(skeleton, pose, declaration, target, pole=pole)
+                contact = dict(schema_version=1, id='hold', chain=declaration['id'], start=0.,
+                               end=1., kind='hand', target=target.tolist())
+                clip = clip_from_poses(rig, 'fold', [0., 1.], [pose, pose], contacts=[contact])
+                animation = evaluate_animation(rig, clip, .5)
+                self.assertTrue(direct.converged, direct.report())
+                self.assertTrue(animation['contacts'][0]['converged'])
+                for observed_pose in (direct.pose, animation['pose']):
+                    observed = evaluate_fk(skeleton, observed_pose)
+                    for name in declaration['bones']:
+                        np.testing.assert_allclose(observed[name][:3, 3], witness[name][:3, 3],
+                                                   rtol=0, atol=1e-11)
+                    actual_skin = evaluate_deformation(rig, observed_pose)[mesh.id]['positions'] / magnitude
+                    np.testing.assert_allclose(actual_skin, expected_skin, rtol=0, atol=1e-11)
+
+    def test_invalid_parent_scale_is_rejected(self):
+        skeleton, pose, declaration = self.closed_parent_case(
+            'two-bone', [3., 0., 1.], [0., 0., 0., 1.], [0., 0., 0., 1.], [1., 1., 1.])
+        with self.assertRaises(RigError):
+            solve_ik(skeleton, pose, declaration, [0., 0., 0.], pole=[1., 0., 0.])
 
     def test_small_attainable_turn_is_rigid(self):
         identity = [0., 0., 0., 1.]

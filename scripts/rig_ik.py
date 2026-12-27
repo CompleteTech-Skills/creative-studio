@@ -100,8 +100,11 @@ def _fold_parent_axis_turns(parent_axes, seed, source, target, direction_toleran
 
 def _fold_axis_permutations(root, seed, source):
     """Permute local axes when their world directions retain all pairwise angles."""
-    lengths = np.linalg.norm(root, axis=0)
-    axes = root / lengths
+    # Only ratios of column lengths are needed; keep even near-maximum
+    # columns bounded before taking their Euclidean lengths.
+    normalized = root / np.max(np.abs(root))
+    lengths = np.array([math.hypot(*normalized[:, i]) for i in range(3)])
+    axes = normalized / lengths
     gram = axes.T @ axes
     coordinates = np.linalg.solve(axes, source)
     scales = np.asarray(seed['scale'])
@@ -156,7 +159,13 @@ def _fold_root_transform(parent, root, seed, source, target, target_resolution):
     # The measured turn uses a linear solve. Allow its conditioning to amplify
     # arithmetic roundoff, but cap the error even for poorly resolved frames.
     eps = np.finfo(float).eps
-    parent_axes = np.linalg.svd(parent)
+    # A shared scale cancels from the relative solve and bounds both the
+    # elimination operands and the products that precede it.
+    magnitude = max(float(np.max(np.abs(parent))), float(np.max(np.abs(root))))
+    require(math.isfinite(magnitude) and magnitude > 0, 'RIG_SINGULAR_TRANSFORM',
+            'Closed-chain pole steering needs finite invertible transforms.')
+    relative_parent, relative_root = parent / magnitude, root / magnitude
+    parent_axes = np.linalg.svd(relative_parent)
     stretches = parent_axes[1]
     require(stretches[-1] > 0, 'RIG_SINGULAR_TRANSFORM',
             'Closed-chain pole steering needs an invertible parent transform.')
@@ -194,8 +203,8 @@ def _fold_root_transform(parent, root, seed, source, target, target_resolution):
             if exc.report['code'] == 'RIG_SINGULAR_TRANSFORM':
                 return math.inf
             raise
-        world = parent @ local_frame
-        turn = np.linalg.solve(scaled_root.T, (world / column_scales).T).T
+        world = relative_parent @ local_frame
+        turn = np.linalg.solve(scaled_root.T, (world / (column_scales / magnitude)).T).T
         if np.linalg.det(turn) > 0 and np.max(np.abs(turn.T @ turn - identity)) <= roundoff:
             axis = turn @ source
             if pole_matches(axis):
@@ -205,7 +214,7 @@ def _fold_root_transform(parent, root, seed, source, target, target_resolution):
     def try_world_turn(rotation):
         value = np.eye(4)
         try:
-            value[:3, :3] = np.linalg.solve(parent, rotation @ root)
+            value[:3, :3] = np.linalg.solve(relative_parent, rotation @ relative_root)
             oriented = decompose(value)
         except RigError as exc:
             if exc.report['code'] in ('RIG_SHEAR', 'RIG_SINGULAR_TRANSFORM'):
@@ -235,7 +244,7 @@ def _fold_root_transform(parent, root, seed, source, target, target_resolution):
     perpendicular = np.eye(3) - parallel
     x, y, z = direction
     cross = np.array([[0., -z, y], [z, 0., -x], [-y, x, 0.]])
-    constant, cosine, sine = (np.linalg.solve(parent, part @ swing @ root)
+    constant, cosine, sine = (np.linalg.solve(relative_parent, part @ swing @ relative_root)
                               for part in (parallel, perpendicular, cross))
     # Uniform rescaling leaves all zero dot-product conditions unchanged and
     # avoids overflow while forming polynomial coefficients.
