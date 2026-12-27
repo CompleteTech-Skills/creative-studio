@@ -35,6 +35,14 @@ class SkillManifestTests(unittest.TestCase):
                 self.assertEqual(len(entries), 1)
                 self.assertIn(f'python scripts/{script}.py validate --file FILE', entries[0])
 
+    def test_acoustic_contract_lists_validator_and_guide_together(self):
+        contracts = read('docs/capabilities.md').split('## Other contracts\n', 1)[1].split('\n## ', 1)[0]
+        rows = [line for line in contracts.splitlines()
+                if '../references/acoustic-contracts.md' in local_links(line)]
+        self.assertEqual(len(rows), 1)
+        self.assertIn('| Contract only |', rows[0])
+        self.assertIn('acoustic.py validate --file FILE', rows[0])
+
     def test_entry_point_fits_the_smallest_read_budget(self):
         # Count UTF-16 units, as the harness does; these documents contain no CJK text.
         size = len(self.skill.encode('utf-16-le')) // 2
@@ -84,6 +92,14 @@ class SkillManifestTests(unittest.TestCase):
             for target in links:
                 with self.subTest(document=document, target=target):
                     self.assertTrue((ROOT / document).parent.joinpath(target).is_file())
+
+    def test_foundations_link_cloth_and_render3d_guides_once(self):
+        foundations = self.skill.partition('\n## 3D document foundations\n')[2].partition('\n## ')[0]
+        links = local_links(foundations)
+        for guide in ('references/cloth-pattern-contracts.md', 'references/render3d-archives.md',
+                      'references/render3d-verification.md'):
+            with self.subTest(guide=guide):
+                self.assertEqual(links.count(guide), 1)
 
 
 if __name__ == '__main__':
