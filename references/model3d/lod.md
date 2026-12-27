@@ -108,6 +108,7 @@ error limit is refused.
 - Morph targets, tangents, skins and animation are refused, not dropped silently.
 - Each triangle must have three distinct positions, even when its corners use
   different vertex indices. A repeated position would make edge counts ambiguous.
+- A mesh with a second UV set (`TEXCOORD_1`) must also have `TEXCOORD_0`.
 - Referenced positions, UVs and colors must be exactly representable as 64-bit floats.
   This matters for Python inputs with large integers or extended-precision values.
 - At most 500,000 source triangles. The default vertex limit is 1,000,000 per level,

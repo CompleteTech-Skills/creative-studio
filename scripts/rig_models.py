@@ -275,6 +275,8 @@ def validate_geometry(geometry: Geometry, limits: dict | None = None) -> None:
                 'RIG_VERTICES', 'Mesh positions must be nonempty finite Nx3 arrays.', asset=mesh.id)
         require(f.ndim == 2 and f.shape[1] == 3 and len(f) > 0 and f.dtype.kind in 'iu'
                 and f.min() >= 0 and f.max() < len(v), 'RIG_TRIANGLES', 'Triangle indices are invalid.', asset=mesh.id)
+        require('TEXCOORD_1' not in mesh.attributes or 'TEXCOORD_0' in mesh.attributes,
+                'RIG_ATTRIBUTE', f'Mesh {mesh.id} has TEXCOORD_1 but is missing TEXCOORD_0.', asset=mesh.id)
         material = _material_index(mesh.material, len(geometry.materials), mesh.id, code='RIG_MATERIAL')
         for coord in bindings[material]:
             require(coord in (0, 1) and 'TEXCOORD_' + str(coord) in mesh.attributes, 'RIG_TEXTURE_UV',
@@ -597,14 +599,14 @@ def _preflight_load(root, manifest, limits, verify_source, *, max_total_morph_ta
             budget.file(safe_path(root, evidence['path'], exists=True))
     if inspect_admission is not None:
         inventory.update(clip_channels=channels)
-        inspect_admission(frozenset(path.relative_to(root).as_posix() for path in budget.files),
-                          inventory, budget.report(), dict(limits))
+        inspect_admission(budget.relative_paths(root), inventory, budget.report(), dict(limits))
     return budget.report()
 
 
 def load_rig(root: str | Path, verify_source: bool = True, *, limits: dict | None = None,
              expected_manifest_sha256: str | None = None,
-             max_total_morph_targets: int | None = None, inspect_admission=None) -> RigAsset:
+             max_total_morph_targets: int | None = None, inspect_admission=None,
+             inspect_paths=None) -> RigAsset:
     """Load using restrictive caller caps without modifying source/review identity.
 
     Aggregate admission precedes every NumPy allocation. Limits cover native input
@@ -613,6 +615,8 @@ def load_rig(root: str | Path, verify_source: bool = True, *, limits: dict | Non
     A trusted inspection adapter may supply an admission callback to check the
     consumed relative paths and reserve its own work from header counts before
     materialization. The callback runs on the caller's immutable snapshot.
+    inspect_paths receives consumed paths after validation without requesting
+    admission statistics.
     """
     from rig_load_limits import LoadBudget, effective_limits
     if max_total_morph_targets is not None:
@@ -696,4 +700,6 @@ def load_rig(root: str | Path, verify_source: bool = True, *, limits: dict | Non
         require(any(r.get('expected_sha256')==rig_signature(manifest) and r.get('reviewer_kind') in ('human','agent')
                     and set(r.get('dimensions',{}))==set(REVIEW_DIMENSIONS) and all(v['verdict']=='approved' for v in r['dimensions'].values()) for r in receipts),
                 'RIG_REVIEW_MISSING','Approved status requires a matching real visual review receipt.')
+    if inspect_paths is not None:
+        inspect_paths(budget.relative_paths(root))
     return RigAsset(manifest, geometry, weights, clips, root, budget.report())

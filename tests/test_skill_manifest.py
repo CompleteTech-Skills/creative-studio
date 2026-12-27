@@ -56,13 +56,28 @@ class SkillManifestTests(unittest.TestCase):
             with self.subTest(guide=guide):
                 self.assertIn('references/' + guide, links)
 
+    def test_single_models_entry_links_all_model_guides(self):
+        foundations = self.skill.split("## 3D document foundations\n", 1)[1].split("\n## ", 1)[0]
+        entries = [line for line in self.skill.splitlines() if line.startswith("- **Models:**")]
+        self.assertEqual(len(entries), 1)
+        self.assertIn(entries[0], foundations.splitlines())
+        links = local_links(entries[0])
+        for guide in ("model3d-contracts.md", "model3d/mesh-foundation.md", "model3d/lod.md",
+                      "model3d/ply.md", "model3d/blender-named-parts.md",
+                      "model3d/collider-vertex-limit-status.md"):
+            with self.subTest(guide=guide):
+                self.assertEqual(links.count("references/" + guide), 1)
+
     def test_reference_map_links_continuity_replay_guide(self):
         reference_map = self.skill.split('## Reference map\n', 1)[1].split('\n## ', 1)[0]
         self.assertIn('references/continuity-temporal.md', local_links(reference_map))
 
     def test_foundations_link_pbr_preset_guide(self):
         foundations = self.skill.split('## 3D document foundations\n', 1)[1].split('\n## ', 1)[0]
-        self.assertIn('references/pbr-material-presets.md', local_links(foundations))
+        entries = [line for line in self.skill.splitlines() if line.startswith('- **Materials**')]
+        self.assertEqual(len(entries), 1)
+        self.assertIn(entries[0], foundations.splitlines())
+        self.assertIn('references/pbr-material-presets.md', local_links(entries[0]))
 
     def test_models_link_to_lod_and_ply_guides(self):
         models = next(line for line in self.skill.splitlines() if line.startswith('- **Models:**'))

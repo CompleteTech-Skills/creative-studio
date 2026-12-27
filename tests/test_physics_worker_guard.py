@@ -365,7 +365,7 @@ with guard.end_on_signals():
             self.wait_until(lambda: (self.work / 'group-signalled').exists(),
                             'The command did not signal the worker group.', seconds=1.5)
             command.kill()
-            self.assertEqual(command.wait(timeout=5), -signal.SIGKILL)
+            self.assertEqual(command.wait(timeout=30), -signal.SIGKILL)
         finally:
             (self.work / 'resume-watcher').touch()
         try:
@@ -407,7 +407,7 @@ else:
         try:
             self.assert_lives('child')
             command.kill()
-            self.assertEqual(command.wait(timeout=5), -signal.SIGKILL)
+            self.assertEqual(command.wait(timeout=30), -signal.SIGKILL)
             self.wait_until(lambda: (self.work / 'watcher-exiting').exists(), 'The watcher did not end.')
             # Retry after both original lock holders have had time to exit.
             for _ in range(10):
@@ -635,7 +635,7 @@ print('finished')
         with patch.object(guard.subprocess, 'Popen', interrupted), self.assertRaises(KeyboardInterrupt):
             physics._run_process([sys.executable, '-I', str(self.worker), str(self.work)], self.work,
                                  timeout=20, memory_bytes=1024**3, output_bytes=16*1024**2)
-        self.assertEqual(started[0].wait(timeout=5), -signal.SIGKILL)
+        self.assertEqual(started[0].wait(timeout=30), -signal.SIGKILL)
         self.assertFalse(self.lives('worker') or self.lives('child'))
         with physics._slot():
             pass

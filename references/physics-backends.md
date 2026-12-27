@@ -221,7 +221,9 @@ An observer keeps the slot occupied until live members of the worker's process
 group have exited, including helpers that closed the inherited lock descriptor.
 New commands receive `PHYSICS_BUSY` during that wait. Launch and execution share
 a deadline, and discovery within a simulation or replay also counts against the
-operation deadline. Importing the adapters leaves signal handling to the caller.
+operation deadline. Blender version discovery has a 30-second cold-start allowance;
+a shorter remaining operation deadline takes precedence. A discovery timeout reports
+the effective allowance and keeps the `PHYSICS_TIMEOUT` code. Importing the adapters leaves signal handling to the caller.
 See `scripts/physics_worker_guard.py`.
 
 A child that leaves the worker's process group holds the slot for as long as it
@@ -250,10 +252,24 @@ finally:
     backend.cleanup(prepared)
 ```
 
+Animation export writes and verifies its exact file inventory through pinned
+POSIX directory descriptors immediately before exclusive publication. It refuses
+where descriptor staging is unavailable, including Windows. If the destination
+parent is moved during export, publication remains in the pinned parent. The
+success report gives the requested destination separately; its destination is null
+if that path no longer identifies the published directory. A cleanup diagnostic
+on a success report means publication committed but cleanup failed; do not retry
+the export as though it had failed. The private stage does not isolate hostile
+processes running as the same user. Animation export retains an empty
+`.physics-export-*` wrapper after success or failure when cleanup succeeds; it
+may retain contents if cleanup fails. The outer name is never removed because it
+could have been replaced. A demo can include this wrapper beside its animation.
+The other physics publishers retain their existing path-based publication behavior.
+
 The destination parent must exist, and each destination must be new. Complete
 staging precedes the reviewed exclusive native rename. A destination or dangling
-link created by another writer survives unchanged; only the attempt's own stage
-is removed. Prepared attempts execute once. Cancellation, timeout or failed
+link created by another writer survives unchanged. Other publishers remove only
+their own stage. Prepared attempts execute once. Cancellation, timeout or failed
 output requires a fresh preparation; partial output is never presented as a
 checkpoint. Failed process diagnostics include bounded stdout/stderr tails and
 the owned workspace for inspection until explicit cleanup.

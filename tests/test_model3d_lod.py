@@ -45,6 +45,13 @@ def grid(size, *, mesh_id='grid', offset=0., height=0., uv=False):
     return Mesh(mesh_id, points, np.array(faces), attributes={'TEXCOORD_0': points[:, [0, 2]] / size} if uv else {})
 
 
+def channel_attributes(name, values):
+    """Keep UV sets contiguous without adding seams or winding in the first set."""
+    if name == 'TEXCOORD_1':
+        return {'TEXCOORD_0': np.zeros((len(values), 2)), name: values}
+    return {name: values}
+
+
 def seamed_sphere(segments=32, rings=16):
     """A closed sphere whose UV chart opens along one meridian and at both poles."""
     points, charts, faces = [], [], []
@@ -102,7 +109,7 @@ class SimplifyTests(LodCase):
         for name in ('TEXCOORD_0', 'TEXCOORD_1'):
             for scale in (1., 2.**-600, 2.**600):
                 with self.subTest(name=name, scale=scale):
-                    mesh = Mesh('fan', points, faces, attributes={name: uv * scale})
+                    mesh = Mesh('fan', points, faces, attributes=channel_attributes(name, uv * scale))
                     reduced = generate_lods(Geometry([mesh], [MATERIAL]), ratios=(.5,)).levels[1].meshes[0]
                     # All source faces wind clockwise. Check in exact integer units.
                     for face in reduced.attributes[name][reduced.triangles] / (t * scale):
@@ -136,7 +143,7 @@ class SimplifyTests(LodCase):
             with self.subTest(name=name):
                 values = np.ones((6, 4 if name == 'COLOR_0' else 2))
                 values[5, 0] = 0.
-                mesh = Mesh('tip', points, faces, attributes={name: values})
+                mesh = Mesh('tip', points, faces, attributes=channel_attributes(name, values))
                 chain = generate_lods(Geometry([mesh], [MATERIAL]), ratios=(.5,), seam_weight=0.)
                 reduced = chain.levels[1].meshes[0]
                 # Faces connect across an edge only if both corner values match.
@@ -368,7 +375,7 @@ class SimplifyTests(LodCase):
         colors = np.array([[1., 0, 0, 1]] * 5 + [[0., 1, 0, 1]] * 2)
         for channel in lod.CARRIED:
             with self.subTest(channel=channel):
-                attrs = {channel: colors if channel == 'COLOR_0' else colors[:, :2]}
+                attrs = channel_attributes(channel, colors if channel == 'COLOR_0' else colors[:, :2])
                 mesh = Mesh('junction', points, faces, attributes=attrs)
                 chain = generate_lods(Geometry([mesh], [MATERIAL]), ratios=(.5,), seam_weight=0.)
                 reduced = chain.levels[1].meshes[0]
@@ -804,6 +811,14 @@ class RefusalTests(LodCase):
         geometry = Geometry([Mesh('thin', points, np.array([[0, 1, 2]]))], [MATERIAL])
         self.refuses('MODEL3D_LOD_NUMERIC', lambda: generate_lods(geometry, weld_tolerance_m=0.))
 
+    def test_second_uv_set_requires_the_first_on_the_same_mesh(self):
+        first = grid(3, uv=True)
+        second = grid(3, mesh_id='second', offset=4., uv=True)
+        second.attributes['TEXCOORD_1'] = second.attributes.pop('TEXCOORD_0')
+        geometry = Geometry([first, second], [MATERIAL])
+        error = self.refuses('RIG_ATTRIBUTE', lambda: generate_lods(geometry))
+        self.assertEqual(error['asset'], second.id)
+
     def test_inexact_float64_seam_is_refused_before_grouping(self):
         points = np.array([[0., 0, 0], [1, 0, 0], [1, 1, 0], [0, 1, 0], [1, 1, 0]])
         faces = np.array([[0, 1, 2], [0, 4, 3]])
@@ -818,7 +833,7 @@ class RefusalTests(LodCase):
             values['COLOR_0'] = color
         for name, channel in values.items():
             with self.subTest(name=name):
-                mesh = Mesh('square', points, faces, attributes={name: channel})
+                mesh = Mesh('square', points, faces, attributes=channel_attributes(name, channel))
                 geometry = Geometry([mesh], [MATERIAL])
                 self.refuses('MODEL3D_LOD_NUMERIC', lambda: generate_lods(geometry, ratios=(.5,)))
 
