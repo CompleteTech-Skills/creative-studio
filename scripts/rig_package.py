@@ -34,7 +34,7 @@ def _package_entries(root, limits):
         require(visited <= limits['archive_files'] * 2, 'RIG_ARCHIVE_LIMIT',
                 'Archive directory traversal exceeds its entry budget.')
         require(not path.is_symlink(), 'RIG_ARCHIVE_SYMLINK',
-                'Symlinks cannot enter a rig package.', asset=str(path))
+                'Symlinks cannot enter a rig package.', asset=path.relative_to(root).as_posix())
         if path.is_dir():
             continue
         relative = portable_name(path.relative_to(root).as_posix())
