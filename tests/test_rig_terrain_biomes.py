@@ -10,6 +10,17 @@ from terrain_biomes import classify_biomes
 
 
 class TerrainBiomesTest(unittest.TestCase):
+    def test_wet_snow_transition_weights_sum_to_one(self):
+        heights = np.tile([0, 31, 40], (3, 1))
+        terrain = Heightfield(width=200, depth=200, resolution=3,
+                              elevation=40, heights=heights)
+        streams = np.zeros((3, 3))
+        streams[1, 1] = 1
+        result = classify_biomes(terrain, streams, np.zeros((3, 3)))
+        np.testing.assert_allclose(result['weights'].sum(axis=-1), 1, atol=1e-10)
+        np.testing.assert_allclose(result['weights'][1, 1], [0, .5, 0, .5])
+        self.assertAlmostEqual(result['densities']['vegetation'][1, 1], .125)
+
     def test_rectangular_cliff_banks_and_peak(self):
         n = 9
         heights = np.zeros((n, n))

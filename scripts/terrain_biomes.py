@@ -83,8 +83,9 @@ def classify_biomes(terrain, stream_mask, lake_depth):
     # Steep rock takes precedence; the other channels share its remainder.
     rock = 0.97 * _smoothstep(25, 45, slope)
     snow = _smoothstep(0.65, 0.9, elevation)
-    sand = _smoothstep(0.35, 0.85, moisture) * (1 - snow)
-    meadow = (1 - snow) * (1 - sand)
+    wetness = _smoothstep(0.35, 0.85, moisture)
+    sand = (1 - snow) * wetness
+    meadow = (1 - snow) * (1 - wetness)
     remaining = 1 - rock
     weights = np.stack((rock, remaining * sand, remaining * meadow,
                         remaining * snow), axis=-1)
