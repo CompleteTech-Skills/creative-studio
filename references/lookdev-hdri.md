@@ -11,6 +11,11 @@ python scripts/lookdev_hdri_gen.py generate --preset physical_sky_day --name noo
   --parameter sun_elevation_degrees=60 --parameter turbidity=4
 ```
 
+The standalone Python function `studio_softbox_3point(width, height)` keeps its original
+panel positions and returns top-down RGB rows for `encode_rgbe(image)`. These functions
+accept arbitrary aspect ratios up to 32,767 pixels wide and 1,048,576 pixels total.
+Use the versioned preset below to reproduce a generated report.
+
 Success prints a JSON report, failure prints a JSON error to stderr and exits with status 2.
 An option that cannot be parsed, such as `--width abc`, prints plain usage text instead,
 also with status 2.

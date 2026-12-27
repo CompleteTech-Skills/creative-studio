@@ -67,9 +67,22 @@ class SkillManifestTests(unittest.TestCase):
             "references/lookdev-gaffer.md",
             "references/lookdev-hdri.md",
             "references/render3d-verification.md",
+            "references/render3d-archives.md",
+            "references/model3d/blender-named-parts.md",
         ):
             with self.subTest(guide=guide):
                 self.assertIn(guide, links)
+
+    def test_single_models_entry_links_all_model_guides(self):
+        foundations = self.skill.split("## 3D document foundations\n", 1)[1].split("\n## ", 1)[0]
+        entries = [line for line in self.skill.splitlines() if line.startswith("- **Models:**")]
+        self.assertEqual(len(entries), 1)
+        self.assertIn(entries[0], foundations.splitlines())
+        links = local_links(entries[0])
+        for guide in ("model3d-contracts.md", "model3d/mesh-foundation.md", "model3d/ply.md",
+                      "model3d/blender-named-parts.md", "model3d/collider-vertex-limit-status.md"):
+            with self.subTest(guide=guide):
+                self.assertIn("references/" + guide, links)
 
     def test_reference_map_links_continuity_replay_guide(self):
         reference_map = self.skill.split('## Reference map\n', 1)[1].split('\n## ', 1)[0]
@@ -77,7 +90,10 @@ class SkillManifestTests(unittest.TestCase):
 
     def test_foundations_link_pbr_preset_guide(self):
         foundations = self.skill.split('## 3D document foundations\n', 1)[1].split('\n## ', 1)[0]
-        self.assertIn('references/pbr-material-presets.md', local_links(foundations))
+        entries = [line for line in self.skill.splitlines() if line.startswith('- **Materials**')]
+        self.assertEqual(len(entries), 1)
+        self.assertIn(entries[0], foundations.splitlines())
+        self.assertIn('references/pbr-material-presets.md', local_links(entries[0]))
 
     def test_models_link_to_ply_guide(self):
         models = next(line for line in self.skill.splitlines() if line.startswith('- **Models:**'))
@@ -90,6 +106,14 @@ class SkillManifestTests(unittest.TestCase):
             for target in links:
                 with self.subTest(document=document, target=target):
                     self.assertTrue((ROOT / document).parent.joinpath(target).is_file())
+
+    def test_foundations_link_cloth_and_render3d_guides_once(self):
+        foundations = self.skill.partition('\n## 3D document foundations\n')[2].partition('\n## ')[0]
+        links = local_links(foundations)
+        for guide in ('references/cloth-pattern-contracts.md', 'references/render3d-archives.md',
+                      'references/render3d-verification.md'):
+            with self.subTest(guide=guide):
+                self.assertEqual(links.count(guide), 1)
 
 
 if __name__ == '__main__':
