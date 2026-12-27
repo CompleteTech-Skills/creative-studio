@@ -372,6 +372,14 @@ def _png16_pass(raw,width,height,bpp,check_deadline):
     return reconstructed.reshape(-1).view('>u2').reshape(height,width,bpp//2)
 
 
+def texture_rgba8(image, data):
+    """Convert an opened texture to RGBA8, preserving grayscale PNG cutouts."""
+    # Pillow expands packed grayscale samples to L but leaves tRNS in IHDR units.
+    if image.format == 'PNG' and data[25] == 0 and data[24] in (2, 4) and 'transparency' in image.info:
+        image.info['transparency'] *= 255 // ((1 << data[24]) - 1)
+    return image.convert('RGBA')
+
+
 def decode_texture(data, *, role, encoding, limits=Limits()):
     """Decode exact supplied bytes, with budget admission before raster allocation.
 
@@ -424,7 +432,7 @@ def decode_texture(data, *, role, encoding, limits=Limits()):
                         scalar = np.array(image, dtype=np.float32) / (65535 if image.mode != "F" else 1)
                         pixels = np.stack((scalar, scalar, scalar, np.ones_like(scalar)), axis=-1)
                     else:
-                        pixels = np.array(image.convert("RGBA"), dtype=np.float32) / 255
+                        pixels = np.array(texture_rgba8(image, data), dtype=np.float32) / 255
         except RigError: raise
         except (OSError, ValueError, SyntaxError, Image.DecompressionBombWarning, Image.DecompressionBombError) as exc:
             raise RigError("TEXTURE_DECODE", "Texture cannot be decoded safely: " + str(exc)) from exc

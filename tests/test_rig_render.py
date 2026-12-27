@@ -3,7 +3,7 @@ import tempfile
 import unittest
 import numpy as np
 from rig_test_helpers import fixture
-from rig_render import render_rig_preview,render_frame_sequence
+from rig_render import render_rig_preview,render_frame_sequence,render_pose_sheet
 from rig_errors import RigError,sha256
 
 
@@ -140,24 +140,47 @@ class TexturePreviewTests(unittest.TestCase):
         card.attributes['TEXCOORD_0']=self.uv.astype(np.uint8)
         np.testing.assert_array_equal(self.render(),expected)
 
-    def set_png16(self,color,raster,width=2,height=1,interlace=0):
+    def set_png(self,color,raster,width=2,height=1,interlace=0,*,depth=16,key=None):
         import struct,zlib
         from rig_models import TextureImage
         def chunk(kind,data):
             return struct.pack('>I',len(data))+kind+data+struct.pack('>I',zlib.crc32(kind+data))
-        header=struct.pack('>IIBBBBB',width,height,16,color,0,0,interlace)
-        data=(b'\x89PNG\r\n\x1a\n'+chunk(b'IHDR',header)+chunk(b'IDAT',zlib.compress(raster))
+        header=struct.pack('>IIBBBBB',width,height,depth,color,0,0,interlace)
+        transparency=b'' if key is None else chunk(b'tRNS',struct.pack('>H',key))
+        data=(b'\x89PNG\r\n\x1a\n'+chunk(b'IHDR',header)+transparency+chunk(b'IDAT',zlib.compress(raster))
               +chunk(b'IEND',b''))
         self.geometry.images=[TextureImage('hi','image/png',data)]
         self.geometry.materials=[dict(pbrMetallicRoughness=dict(baseColorTexture=dict(index=0)))]
         self.geometry.meshes=[self.card('front',1,0)]
 
+    def test_grayscale_png_mask_reveals_backing_only_at_transparency_key(self):
+        # Each row contains the keyed sample followed by a different gray.
+        for depth,key,row in ((1,1,b'\x80'),(2,3,b'\xd0'),(2,1,b'\x70'),
+                              (4,15,b'\xf5'),(4,5,b'\x5f'),(8,85,b'\x55\xff')):
+            with self.subTest(depth=depth,key=key):
+                self.set_png(0,b'\0'+row,depth=depth,key=key)
+                self.geometry.materials[0]['alphaMode']='MASK'
+                self.geometry.materials.append(dict(pbrMetallicRoughness=dict(baseColorFactor=[0,0,1,1])))
+                self.geometry.meshes.append(self.card('back',0,1))
+                hole,solid=self.render()[49,[30,70]]
+                self.assertEqual(hole.tolist(),[0,0,238,255])
+                self.assertEqual(len(set(solid[:3])),1)
+                self.assertEqual(solid[3],255)
+
+    def test_lookdev_grayscale_png_key_matches_expanded_texel(self):
+        from lookdev_textures import decode_texture
+        for depth,row in ((2,b'\x70'),(4,b'\x1f')):
+            with self.subTest(depth=depth):
+                self.set_png(0,b'\0'+row,depth=depth,key=1)
+                texture=decode_texture(self.geometry.images[0].data,role='base-color',encoding='srgb')
+                self.assertEqual(texture.pixels[0,:,3].tolist(),[0,1])
+
     def test_png16_grayscale_and_blend(self):
-        self.set_png16(0,b'\0'+np.array([32768,65535],'>u2').tobytes())
+        self.set_png(0,b'\0'+np.array([32768,65535],'>u2').tobytes())
         gray=self.render()[49,30]
         self.assertTrue(115<gray[0]<125)
         self.assertEqual(len(set(gray[:3])),1)
-        self.set_png16(4,b'\0'+np.array([65535,255,65535,65280],'>u2').tobytes())
+        self.set_png(4,b'\0'+np.array([65535,255,65535,65280],'>u2').tobytes())
         self.geometry.materials[0]['alphaMode']='BLEND'
         self.assertEqual(self.render()[49,[30,70],3].tolist(),[1,254])
 
@@ -166,7 +189,7 @@ class TexturePreviewTests(unittest.TestCase):
         for interlace in (0,1):
             with self.subTest(interlace=interlace):
                 # Adam7 puts these two pixels in separate passes.
-                self.set_png16(6,b'\0'+red[0].tobytes()+bytes(interlace)+red[1].tobytes(),interlace=interlace)
+                self.set_png(6,b'\0'+red[0].tobytes()+bytes(interlace)+red[1].tobytes(),interlace=interlace)
                 self.geometry.materials[0].update(alphaMode='MASK',alphaCutoff=1)
                 self.geometry.materials.append(dict(pbrMetallicRoughness=dict(baseColorFactor=[0,0,1,1])))
                 self.geometry.meshes.append(self.card('back',0,1))
@@ -178,7 +201,7 @@ class TexturePreviewTests(unittest.TestCase):
         from io import BytesIO
         from PIL import Image
         from rig_models import TextureImage
-        self.set_png16(0,(b'\0'+b'\xff\xff'*1024)*1024,1024,1024)
+        self.set_png(0,(b'\0'+b'\xff\xff'*1024)*1024,1024,1024)
         data=BytesIO()
         Image.new('RGBA',(2048,2048),(0,0,255,255)).save(data,format='PNG')
         self.geometry.images.insert(0,TextureImage('blue','image/png',data.getvalue()))
@@ -197,7 +220,7 @@ class TexturePreviewTests(unittest.TestCase):
         np.testing.assert_array_equal(*frames)
 
     def test_png16_decoder_workspace_counts_toward_budget(self):
-        self.set_png16(6,bytes(64*(1+64*8)),64,64)
+        self.set_png(6,bytes(64*(1+64*8)),64,64)
         self.rig.manifest['limits']['memory_bytes']=800000
         with self.assertRaises(RigError) as error:
             self.render()
@@ -299,8 +322,55 @@ class TexturePreviewTests(unittest.TestCase):
         self.geometry.meshes=[back,front]; second=self.render()
         np.testing.assert_array_equal(first,second)
         pixel=first[45,45];self.assertTrue(155<=pixel[0]<=165);self.assertTrue(75<=pixel[2]<=85);self.assertTrue(190<=pixel[3]<=192)
+    def test_pose_sheet_checks_memory_before_allocation(self):
+        from unittest.mock import patch
+        self.geometry.materials=[{}]
+        self.geometry.meshes=[self.card('front',0,0)]
+        self.rig.manifest['limits']['memory_bytes']=140000
+        with patch('rig_render.Image.new',side_effect=AssertionError('sheet allocated')), self.assertRaises(RigError) as error:
+            render_pose_sheet(self.rig,Path(self.temp.name)/'sheet.png',cell=64)
+        self.assertEqual(error.exception.report['code'],'RIG_RENDER_BUDGET')
+
+    def test_pose_sheet_reserves_rgb_storage_during_texture_decode(self):
+        from io import BytesIO
+        from PIL import Image
+        from rig_models import TextureImage
+        from unittest.mock import patch
+        data=BytesIO()
+        Image.new('RGBA',(128,128),'red').save(data,format='PNG')
+        self.geometry.images=[TextureImage('red','image/png',data.getvalue())]
+        self.geometry.materials=[dict(pbrMetallicRoughness=dict(baseColorTexture=dict(index=0)))]
+        self.geometry.meshes=[self.card('front',0,0)]
+        # 128 KiB frame + 256 KiB decode fit alone. The 192x190 RGB sheet
+        # needs another 142.5 KiB in Pillow's four-byte pixel storage.
+        self.rig.manifest['limits']['memory_bytes']=512*1024
+        frame=render_rig_preview(self.rig,width=64,height=64)
+        self.assertEqual(frame.info['texture_shading'],'base-color-texture')
+        frame.close()
+        target=Path(self.temp.name)/'sheet.png'
+        with patch('rig_render.rig_signature',return_value='signature'), self.assertRaises(RigError) as error:
+            render_pose_sheet(self.rig,target,cell=64)
+        self.assertEqual(error.exception.report['code'],'RIG_LIMIT_TEXTURE')
+        self.assertFalse(target.exists())
+
+    def test_pose_sheet_closes_each_cell_before_rendering_another(self):
+        from PIL import Image
+        from unittest.mock import patch
+        self.rig.clips['second']={'duration':1}
+        pictures=[]
+        def render(*args,**kwargs):
+            if pictures:
+                with self.assertRaises(ValueError):
+                    pictures[-1].getpixel((0,0))
+            pictures.append(Image.new('RGBA',(64,64),'red'))
+            return pictures[-1]
+        with patch('rig_render.render_rig_preview',render), patch('rig_render.rig_signature',return_value='signature'):
+            render_pose_sheet(self.rig,Path(self.temp.name)/'sheet.png',cell=64)
+        self.assertEqual(len(pictures),2)
+        with self.assertRaises(ValueError):
+            pictures[-1].getpixel((0,0))
+
     def test_pose_sheet_reports_textured_and_untextured(self):
-        from rig_render import render_pose_sheet
         from unittest.mock import patch
         self.geometry.materials=[dict(pbrMetallicRoughness=dict(baseColorTexture=dict(index=0)))]
         self.geometry.meshes=[self.card('front',0,0)]

@@ -57,16 +57,12 @@ def _minimum_alpha(factor,cutoff,maximum):
     return min(maximum+1,math.ceil(maximum*Fraction(str(cutoff))/Fraction(str(factor))))
 
 
-def render_rig_preview(rig,destination=None,*,clip=None,time=0.,pose=None,width=512,height=512,
-                       camera='three-quarter',transparent=False,skeleton=False,bounds=None, deadline=None, _reserved_bytes=0,
-                       _allow_texture_fallback=False):
+def _check_render_size(width,height):
     require(type(width) is int and type(height) is int and 64<=width<=2048 and 64<=height<=2048,
             'RIG_RENDER_SIZE','Use dimensions from 64 to 2048 pixels.')
-    require(camera in ('front','side','back','three-quarter'),'RIG_CAMERA','Unknown camera view.')
-    if deadline is None:deadline=clock.monotonic()+rig.manifest['limits'].get('timeout_seconds',30)
-    def check_deadline():
-        require(clock.monotonic()<deadline,'RIG_RENDER_TIMEOUT','Frame processing exceeded its deadline.')
-    check_deadline()
+
+
+def _preview_budget(rig,width,height,reserved_bytes):
     # Reserve space for frame arrays, geometry/deformation and bounded shading tiles.
     mesh_bytes=sum(m.positions.nbytes + m.triangles.nbytes + sum(a.nbytes for a in m.attributes.values()) + sum(a.nbytes for morph in m.morphs.values() for a in morph.values()) for m in rig.geometry.meshes)
     mesh_bytes+=sum(sum(getattr(w,k).nbytes for k in ('indices','weights','inverse_bind','locked') if hasattr(w,k)) for w in getattr(rig,'weights',{}).values())
@@ -74,9 +70,22 @@ def render_rig_preview(rig,destination=None,*,clip=None,time=0.,pose=None,width=
     has_blend=any(rig.geometry.materials[m.material].get('alphaMode')=='BLEND' for m in rig.geometry.meshes)
     frame_bytes=width*height*(256 if has_blend else 32)
     fixed=(frame_bytes + mesh_bytes*8 + 256*sum(len(m.triangles) for m in rig.geometry.meshes)
-           + sum(len(image.data) for image in rig.geometry.images) + _reserved_bytes)
+           + sum(len(image.data) for image in rig.geometry.images) + reserved_bytes)
     budget=rig.manifest['limits']['memory_bytes']
     require(fixed+1024<=budget,'RIG_RENDER_BUDGET','Preview exceeds its estimated processing memory budget.')
+    return budget,fixed,has_blend
+
+
+def render_rig_preview(rig,destination=None,*,clip=None,time=0.,pose=None,width=512,height=512,
+                       camera='three-quarter',transparent=False,skeleton=False,bounds=None, deadline=None, _reserved_bytes=0,
+                       _allow_texture_fallback=False):
+    _check_render_size(width,height)
+    require(camera in ('front','side','back','three-quarter'),'RIG_CAMERA','Unknown camera view.')
+    if deadline is None:deadline=clock.monotonic()+rig.manifest['limits'].get('timeout_seconds',30)
+    def check_deadline():
+        require(clock.monotonic()<deadline,'RIG_RENDER_TIMEOUT','Frame processing exceeded its deadline.')
+    check_deadline()
+    budget,fixed,has_blend=_preview_budget(rig,width,height,_reserved_bytes)
     if pose is None:pose=evaluate_animation(rig,clip,time)['pose'] if clip else neutral_pose(rig.skeleton)
     evaluated=evaluate_deformation(rig,pose,normals=True)
     all_points=np.concatenate([v['positions'] for v in evaluated.values()])
@@ -139,8 +148,9 @@ def render_rig_preview(rig,destination=None,*,clip=None,time=0.,pose=None,width=
             from lookdev_textures import png16_samples
             textures[index],_=png16_samples(data,check_deadline)
         else:
+            from lookdev_textures import texture_rgba8
             with Image.open(io.BytesIO(data)) as image:
-                textures[index]=np.asarray(image.convert('RGBA')).copy()
+                textures[index]=np.asarray(texture_rgba8(image,data)).copy()
 
     thresholds={}; textured=False; opaque=[]; blended=[]
     for mesh in rig.geometry.meshes:
@@ -309,7 +319,13 @@ def render_rig_preview(rig,destination=None,*,clip=None,time=0.,pose=None,width=
 
 def render_pose_sheet(rig,destination,*,cell=320):
     clips=list(rig.clips);require(clips,'RIG_RENDER_ANIMATION','Pose sheet needs executable animations.')
-    columns=3;rows=math.ceil(len(clips)/columns);sheet=Image.new('RGB',(columns*cell,rows*(cell+50)+76),(13,21,32))
+    _check_render_size(cell,cell)
+    columns=3;rows=math.ceil(len(clips)/columns)
+    width=columns*cell;height=rows*(cell+50)+76
+    # Pillow keeps RGB pixels in four bytes. The full sheet stays live during decoding.
+    sheet_bytes=width*height*4
+    _preview_budget(rig,cell,cell,sheet_bytes)
+    sheet=Image.new('RGB',(width,height),(13,21,32))
     draw=ImageDraw.Draw(sheet)
     try:
         font=ImageFont.truetype('DejaVuSans.ttf',18);title=ImageFont.truetype('DejaVuSans.ttf',25)
@@ -320,9 +336,13 @@ def render_pose_sheet(rig,destination,*,cell=320):
     for i,name in enumerate(clips):
         t=.75 if 'blink' in name else .32 if 'wing' in name else .5 if name in ('head-turn','gaze') else .65 if name in ('walk','trot','tail-wag') else 1.
         t=min(t,rig.clips[name]['duration']);x=(i%columns)*cell;y=76+(i//columns)*(cell+50)
-        picture=render_rig_preview(rig,clip=name,time=t,width=cell,height=cell)
-        if picture.info.get('texture_shading')=='base-color-texture':texture_shading='base-color-texture'
-        sheet.paste(picture.convert('RGB'),(x,y));draw.text((x+14,y+cell+10),name.replace('-',' ').title()+f'  ·  {t:.2f}s',font=font,fill='#d8e6ee')
+        picture=render_rig_preview(rig,clip=name,time=t,width=cell,height=cell,_reserved_bytes=sheet_bytes)
+        try:
+            if picture.info.get('texture_shading')=='base-color-texture':texture_shading='base-color-texture'
+            sheet.paste(picture,(x,y))
+        finally:
+            picture.close()
+        draw.text((x+14,y+cell+10),name.replace('-',' ').title()+f'  ·  {t:.2f}s',font=font,fill='#d8e6ee')
         samples.append(dict(clip=name,time=t))
     destination=Path(destination);destination.parent.mkdir(parents=True,exist_ok=True);sheet.save(destination)
     return dict(path=str(destination),sha256=sha256(destination),rig_sha256=rig_signature(rig.manifest),samples=samples,
