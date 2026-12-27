@@ -85,20 +85,24 @@ class _Surface:
             return np.column_stack([linear,texel[:,3]/65535])
         return np.column_stack([_LINEAR[texel[:,:3]],texel[:,3]/255])
 
-    def minified(self,gradient):
-        """Tell whether one pixel step crosses more than one texel of this triangle."""
-        step=gradient*self.pixels.shape[1::-1]
-        return bool(np.linalg.norm(step,axis=1).max()>1)
-
-    def sample(self,uv,minified):
-        """Return linear RGB and coverage for Nx2 coordinates, without mipmaps."""
-        height,width=self.pixels.shape[:2];x=uv[:,0]*width;y=uv[:,1]*height
-        if self.sampler.get('minFilter' if minified else 'magFilter') in _NEAREST_FILTERS:value=self._texels(np.floor(x),np.floor(y))
+    def sample(self,texels,divisor,gradient):
+        """Sample in texel space, deferring division until the texel lookup."""
+        minified=np.linalg.norm(gradient,axis=1).max()>1
+        x,y=texels.T
+        sx,sy=divisor
+        if self.sampler.get('minFilter' if minified else 'magFilter') in _NEAREST_FILTERS:
+            value=self._texels(np.floor(x/sx),np.floor(y/sy))
         else:
-            x=x-.5;y=y-.5;x0=np.floor(x);y0=np.floor(y);fx=(x-x0)[:,None];fy=(y-y0)[:,None]
-            # Interpolate differences so constant alpha stays exact at the MASK cutoff.
-            top=self._texels(x0,y0);top+=(self._texels(x0+1,y0)-top)*fx
-            bottom=self._texels(x0,y0+1);bottom+=(self._texels(x0+1,y0+1)-bottom)*fx
+            # Start at the nearer texel center. Compute the shorter distance
+            # before dividing so even a small contribution to alpha survives.
+            def neighbors(position,scale):
+                center=np.floor(position/scale)
+                offset=position-(center+.5)*scale
+                return center,center+np.sign(offset),(np.abs(offset)/scale)[:,None]
+            x0,x1,fx=neighbors(x,sx)
+            y0,y1,fy=neighbors(y,sy)
+            top=self._texels(x0,y0);top+=(self._texels(x1,y0)-top)*fx
+            bottom=self._texels(x0,y1);bottom+=(self._texels(x1,y1)-bottom)*fx
             value=top+(bottom-top)*fy
         return value*self.factor
 
@@ -154,10 +158,7 @@ def _decode_png16(data,size,key):
     mode={2:'RGB',4:'LA',6:'RGBA'}[data[25]]
     channels=len(mode);interlace=data[28]
     raw=bytearray()
-    try:
-        _verify_png_raster(data,size,filtered=raw)
-    except zlib.error as exc:
-        raise RigError('RIG_TEXTURE_DECODE','Invalid 16-bit PNG raster.') from exc
+    _verify_png_raster(data,size,filtered=raw)
     plane=np.empty(len(raw)-width*height*channels,dtype=np.uint8)
     pixels=np.empty((height,width,4),dtype='>u2')
     lanes=pixels.view(np.uint8).reshape(height,width,4,2)
@@ -190,23 +191,34 @@ def _decode_rgba(data,size):
     try:
         with warnings.catch_warnings():
             warnings.simplefilter('error',Image.DecompressionBombWarning)
-            opened=Image.open(io.BytesIO(data))
+            with Image.open(io.BytesIO(data)) as image:
+                # Exact agreement keeps the per-image and aggregate admission valid.
+                require(image.size==size,'RIG_LIMIT_TEXTURE','Opened texture dimensions differ from its admitted header.')
+                require(getattr(image,'n_frames',1)==1,'RIG_TEXTURE_FORMAT','Expected a static texture.')
+                if _multichannel_png16(data):return _decode_png16(data,size,image.info.get('transparency'))
+                if image.format=='PNG':_verify_png_raster(data,size)
+                return _convert_rgba(image)
+    except RigError:
+        raise
     except (Image.DecompressionBombError,Image.DecompressionBombWarning) as exc:
         raise RigError('RIG_LIMIT_TEXTURE','Texture exceeds Pillow decoding safeguards.') from exc
-    with opened as image:
-        # Exact agreement keeps both the per-image and aggregate admission valid.
-        require(image.size==size,'RIG_LIMIT_TEXTURE','Opened texture dimensions differ from its admitted header.')
-        if _multichannel_png16(data):return _decode_png16(data,size,image.info.get('transparency'))
-        if not image.mode.startswith('I'):return np.asarray(image.convert('RGBA'))
-        # Pillow clips 16-bit grayscale instead of scaling it to eight bits.
-        gray=np.asarray(image)
-        pixels=np.empty((*gray.shape,4),dtype=np.uint8)
-        red=pixels[:,:,0]
-        np.right_shift(gray,8,out=red,casting='unsafe')
-        pixels[:,:,1]=pixels[:,:,2]=red
-        pixels[:,:,3]=gray!=image.info.get('transparency',-1)
-        pixels[:,:,3]*=255
-        return pixels
+    except MemoryError as exc:
+        raise RigError('RIG_RENDER_BUDGET','Texture working-memory allocation failed.') from exc
+    except (OSError,ValueError,SyntaxError,zlib.error) as exc:
+        raise RigError('RIG_TEXTURE_DECODE','Texture pixels or container cannot be decoded.') from exc
+
+
+def _convert_rgba(image):
+    if not image.mode.startswith('I'):return np.asarray(image.convert('RGBA'))
+    # Pillow clips 16-bit grayscale instead of scaling it to eight bits.
+    gray=np.asarray(image)
+    pixels=np.empty((*gray.shape,4),dtype=np.uint8)
+    red=pixels[:,:,0]
+    np.right_shift(gray,8,out=red,casting='unsafe')
+    pixels[:,:,1]=pixels[:,:,2]=red
+    pixels[:,:,3]=gray!=image.info.get('transparency',-1)
+    pixels[:,:,3]*=255
+    return pixels
 
 
 def _load_surfaces(rig,*,sizes=None,memory_bytes=None):
@@ -233,14 +245,17 @@ def _triangle_window(tri,width,height):
     return (slice(y0,y1+1),slice(x0,x1+1)),den
 
 
-def _coverage(tri,window,den):
+def _coverage(tri,window,den,*,precise_depth=False):
     """Compute weights and view depth at image-space pixel centers in the window."""
     a,b,c=tri
     ys,xs=np.mgrid[window];xs=xs+.5;ys=ys+.5
     wa=((b[1]-c[1])*(xs-c[0])+(c[0]-b[0])*(ys-c[1]))/den
     wb=((c[1]-a[1])*(xs-c[0])+(a[0]-c[0])*(ys-c[1]))/den;wc=1-wa-wb
     inside=(wa>=-1e-7)&(wb>=-1e-7)&(wc>=-1e-7)
-    return (wa,wb,wc),wa*a[2]+wb*b[2]+wc*c[2],inside
+    # Preserve a constant depth exactly, including on an untextured occluder.
+    # Entirely flat previews retain their original arithmetic and float32 buffer.
+    z=a[2]+wb*(b[2]-a[2])+wc*(c[2]-a[2]) if precise_depth else wa*a[2]+wb*b[2]+wc*c[2]
+    return (wa,wb,wc),z,inside
 
 
 def _textured_coverage(tri,width,height,available_bytes):
@@ -250,7 +265,7 @@ def _textured_coverage(tri,width,height,available_bytes):
     pixels=(rows.stop-rows.start)*(columns.stop-columns.start)
     require(pixels*_TEXTURED_TRIANGLE_BYTES_PER_PIXEL<=available_bytes,'RIG_RENDER_BUDGET',
             'Triangle rasterization exceeds the remaining processing memory budget.')
-    return window,*_coverage(tri,window,den)
+    return window,*_coverage(tri,window,den,precise_depth=True)
 
 
 def _owned_pixels(tri,window):
@@ -270,19 +285,35 @@ def _owned_pixels(tri,window):
 def _shade_textured(surface,tri,intensity,uv,vertex_color,weights,window,mask):
     """Return linear lit RGB and coverage for the selected pixels of one triangle."""
     weights=np.column_stack([w[mask] for w in weights])
-    # Use a consistent origin and solve once for the UV change per screen pixel.
-    # A zero gradient then stays zero along an entire nearest-texel boundary.
+    # Use the same screen-space origin for every cyclic ordering. Defer
+    # division until after interpolation: e.g. 45.5 * (1/78) * 12 rounds
+    # below texel 7 even though 45.5 * 12 / 78 is exactly 7.
     order=np.lexsort((tri[:,1],tri[:,0]))
-    xy=tri[order,:2];uv=uv[order]
-    gradient=np.linalg.solve(xy[1:]-xy[0],uv[1:]-uv[0])
+    xy=tri[order,:2]
+    (ax,ay),(bx,by)=xy[1:]-xy[0]
+    area=ax*by-ay*bx
+    require(area!=0,'RIG_TEXTURE_UV','Cannot interpolate a degenerate projection.')
+    adjugate=np.array([[by,-ay],[-bx,ax]])*np.sign(area)
+    area=abs(area)
     rows,columns=np.nonzero(mask)
     dx=columns+window[1].start+.5-xy[0,0]
     dy=rows+window[0].start+.5-xy[0,1]
-    coords=uv[0]+dx[:,None]*gradient[0]+dy[:,None]*gradient[1]
-    value=surface.sample(coords,surface.minified(gradient))
+
+    def interpolate(values):
+        origin=values[0]
+        delta=values[1:]-origin
+        slopes=adjugate@delta
+        # Leave constant channels exact even when the screen area is fractional.
+        divisor=np.where(np.any(delta!=0,axis=0),area,1.)
+        numerator=origin*divisor+dx[:,None]*slopes[0]+dy[:,None]*slopes[1]
+        return numerator,divisor,slopes
+
+    texels,divisor,slopes=interpolate(uv[order]*surface.pixels.shape[1::-1])
+    require(np.isfinite(texels).all(),'RIG_TEXTURE_UV','Texture interpolation overflow.')
+    value=surface.sample(texels,divisor,slopes/area)
     if vertex_color is not None:
-        vertex_color=np.asarray(vertex_color,dtype=np.float64)
-        value*=vertex_color[0]+weights[:,1:]@(vertex_color[1:]-vertex_color[0])
+        channels,divisor,_=interpolate(np.asarray(vertex_color,dtype=np.float64)[order])
+        value*=np.clip(channels/divisor,0,1)
     return np.clip(value[:,:3]*(weights@intensity)[:,None],0,1),value[:,3]
 
 
@@ -322,7 +353,7 @@ def _draw_flat(rgba,depth,tri,colors,alpha,available_bytes):
 
 
 def _draw_flat_tile(rgba,depth,tri,colors,alpha,den,window):
-    (wa,wb,wc),z,inside=_coverage(tri,window,den);region=depth[window];mask=inside&(z>region)
+    (wa,wb,wc),z,inside=_coverage(tri,window,den,precise_depth=depth.dtype==np.float64);region=depth[window];mask=inside&(z>region)
     if not np.any(mask):return
     color=wa[:,:,None]*colors[0]+wb[:,:,None]*colors[1]+wc[:,:,None]*colors[2]
     rgba[window][:,:,:3][mask]=np.clip(color[mask],0,255).astype(np.uint8)
@@ -420,6 +451,13 @@ def _preview_buffers(rig,width,height,textured,texture_bytes,retained_frame_byte
     depth_type=np.dtype(np.float64 if textured else np.float32)
     live_bytes=(retained_frame_bytes+texture_bytes+width*height*(4+depth_type.itemsize)
                 +rig.geometry.vertex_count*_PREVIEW_BYTES_PER_VERTEX)
+    # Normal generation precedes the framebuffer. Its two gathered edges,
+    # cross product and NumPy temporaries scale with faces, not vertices.
+    if textured:
+        faces=max(len(mesh.triangles) for mesh in rig.geometry.meshes)
+        evaluation_bytes=rig.geometry.vertex_count*_PREVIEW_BYTES_PER_VERTEX+faces*128
+        require(retained_frame_bytes+texture_bytes+evaluation_bytes<=memory_bytes,
+                'RIG_RENDER_BUDGET','Deformation exceeds the processing memory budget.')
     available_bytes=memory_bytes-live_bytes
     require(available_bytes>=0,'RIG_RENDER_BUDGET','Preview buffers exceed the processing memory budget.')
     return depth_type,available_bytes
@@ -532,6 +570,7 @@ def render_frame_sequence(rig,destination,*,clip,fps=12,width=256,height=256,cam
     texture_bytes=_cache_bytes(rig,sizes)
     require(count*width*height*4*3+rig.geometry.vertex_count*_PREVIEW_BYTES_PER_VERTEX+texture_bytes<=rig.manifest['limits']['memory_bytes'],
             'RIG_RENDER_BUDGET','Frame sequence exceeds its estimated processing memory budget.')
+    _preview_buffers(rig,width,height,bool(sizes),texture_bytes,(count-1)*width*height*4,_memory_budget(rig))
     surfaces=_load_surfaces(rig,sizes=sizes);destination.mkdir(parents=True);frames=[];images=[]
     lower=np.full(3,np.inf);upper=np.full(3,-np.inf);deadline=clock.monotonic()+rig.manifest['limits']['timeout_seconds']
     for i in range(count):

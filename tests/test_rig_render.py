@@ -109,6 +109,13 @@ class RigTextureRenderTests(unittest.TestCase):
                 rig.geometry.meshes[0].attributes['TEXCOORD_0'][:]=.5
                 self.assertTrue(np.all(self.render(rig)[13:113,14:114,3]==255))
 
+    def test_constant_uv_avoids_round_trip_through_triangle_area(self):
+        # The projected area at 77px rounds (3 * area) / area below 3.
+        rig=card_rig((0,texture([CLEAR]*3+[RED]*3),dict(alphaMode='MASK')))
+        rig.geometry.meshes[0].attributes['TEXCOORD_0'][:,0]=.5
+        image=render_rig_preview(rig,width=77,height=77,camera='front',transparent=True)
+        self.assertTrue(np.all(np.asarray(image)[10:66,10:66,3]==255))
+
     def test_nearest_mask_boundary_is_straight_for_every_cyclic_order(self):
         for axis,image in enumerate((texture([CLEAR,RED,RED,RED]),texture([CLEAR],[RED],[RED],[RED]))):
             rig=card_rig((0,image,dict(alphaMode='MASK')))
@@ -122,6 +129,43 @@ class RigTextureRenderTests(unittest.TestCase):
                     lines=alpha.T if axis==0 else alpha
                     self.assertTrue(np.all(lines[:19]==0))
                     self.assertTrue(np.all(lines[19:]==255))
+
+    def test_nearest_mask_on_nonbinary_texel_boundary(self):
+        # The center of column 56 is 45.5 pixels into a 78-pixel card.
+        # Its exact texel coordinate is 45.5 * 12 / 78 = 7.
+        for axis in (0,1):
+            row=[CLEAR]*7+[RED]*5
+            image=texture(row) if axis==0 else texture(*[[pixel] for pixel in row])
+            rig=card_rig((0,image,dict(alphaMode='MASK')))
+            with self.subTest(axis=axis):
+                alpha=np.asarray(render_rig_preview(rig,width=100,height=100,camera='front',
+                                                    transparent=True))[10:88,11:89,3]
+                lines=alpha.T if axis==0 else alpha
+                self.assertTrue(np.all(lines[:45]==0))
+                self.assertTrue(np.all(lines[45:]==255))
+
+    def test_mask_varying_vertex_alpha_at_cutoff_near_clear_edge(self):
+        for reverse in (False,True):
+            alpha=np.array([0.,1.,1.,0.])
+            if reverse:alpha=1-alpha
+            for cutoff,expected in ((1/156,255),(1/156+1e-12,0)):
+                rig=card_rig((0,texture([RED]),dict(alphaMode='MASK',alphaCutoff=cutoff)))
+                mesh=rig.geometry.meshes[0]
+                mesh.attributes['COLOR_0']=np.column_stack([np.ones((4,3)),alpha])
+                for shift in range(3):
+                    mesh.triangles=np.roll(mesh.triangles,1,axis=1)
+                    with self.subTest(reverse=reverse,cutoff=cutoff,shift=shift):
+                        out=render_rig_preview(rig,width=100,height=100,camera='front',transparent=True)
+                        self.assertTrue(np.all(np.asarray(out)[10:88,88 if reverse else 11,3]==expected))
+
+    def test_mask_bilinear_ramp_at_cutoff(self):
+        # At 48.5 pixels into the card, the red texel has weight 1/78.
+        for cutoff,expected in ((1/78,255),(1/78+1e-12,0)):
+            rig=card_rig((0,texture([CLEAR,RED,CLEAR,CLEAR]),dict(alphaMode='MASK',alphaCutoff=cutoff)),
+                         sampler=dict(magFilter=9729))
+            with self.subTest(cutoff=cutoff):
+                out=render_rig_preview(rig,width=100,height=100,camera='front',transparent=True)
+                self.assertTrue(np.all(np.asarray(out)[10:88,59,3]==expected))
 
     def test_mask_combines_texel_and_material_alpha_at_cutoff(self):
         pbr=dict(baseColorFactor=[1,1,1,.75])
@@ -235,6 +279,16 @@ class RigTextureRenderTests(unittest.TestCase):
         self.assertColor(self.render(card_rig(back,front),bounds=bounds)[63,64],[*lit(BLUE),255])
         self.assertColor(self.render(card_rig(front,(0.0000015,*back[1:])),bounds=bounds)[63,64],
                          [*encoded((linear(RED[:3])*128+linear(BLUE[:3])*127)/255*LIGHT),255])
+
+    def test_blend_distinguishes_adjacent_constant_depths(self):
+        bounds=[[-1,-1,-2],[1,1,2]]
+        for base in (None,texture([BLUE])):
+            with self.subTest(textured_base=base is not None):
+                front=(float(np.nextafter(1.,2.)),texture([RED]),dict(alphaMode='BLEND'))
+                rig=card_rig((1.,base,{}),front)
+                image=self.render(rig,bounds=bounds)
+                self.assertTrue(np.all(image[14:112,15:113,2]<50))
+                self.assertTrue(np.all(image[14:112,15:113,0]>150))
 
     def test_blend_alpha_that_underflows_in_storage_leaves_no_color(self):
         faint=(0,texture([BLUE]),dict(alphaMode='BLEND',pbrMetallicRoughness=dict(baseColorFactor=[1,1,1,1e-50])))
@@ -383,6 +437,43 @@ class RigTextureRenderTests(unittest.TestCase):
             self.assertEqual(caught.exception.report['code'],'RIG_RENDER_BUDGET')
             self.assertFalse(output.exists())
             decode.assert_not_called()
+
+    def test_native_texture_decode_diagnostics(self):
+        good=texture([RED])
+        # Pillow can display a PNG despite a bad IDAT checksum.
+        damaged=bytearray(good)
+        damaged[-13]^=1
+        jpeg=io.BytesIO()
+        Image.new('RGB',(8,8)).save(jpeg,format='JPEG')
+        for data in (bytes(damaged),good[:33],jpeg.getvalue()[:-8]):
+            with self.subTest(size=len(data)):
+                rig=card_rig((0,data,{}))
+                with self.assertRaises(RigError) as caught:self.render(rig)
+                self.assertEqual(caught.exception.report['code'],'RIG_TEXTURE_DECODE')
+
+    def test_native_texture_requires_a_static_image(self):
+        stream=io.BytesIO()
+        Image.new('RGBA',(2,2),RED).save(stream,format='PNG',save_all=True,
+                                         append_images=[Image.new('RGBA',(2,2),BLUE)])
+        rig=card_rig((0,stream.getvalue(),{}))
+        with self.assertRaises(RigError) as caught:self.render(rig)
+        self.assertEqual(caught.exception.report['code'],'RIG_TEXTURE_FORMAT')
+
+    def test_texture_allocation_failure_is_a_memory_refusal(self):
+        rig=card_rig((0,texture([RED]),{}))
+        with patch.object(Image.Image,'convert',side_effect=MemoryError),self.assertRaises(RigError) as caught:
+            self.render(rig)
+        self.assertEqual(caught.exception.report['code'],'RIG_RENDER_BUDGET')
+
+    def test_normal_workspace_admitted_before_deformation(self):
+        rig=card_rig((0,texture([RED]),dict(alphaMode='BLEND')))
+        mesh=rig.geometry.meshes[0]
+        mesh.triangles=np.tile(mesh.triangles,(5000,1))
+        # Just the two N x 3 float64 edge arrays would exceed this cap.
+        with patch.object(rig_render,'evaluate_deformation',side_effect=AssertionError('allocated')):
+            with self.assertRaises(RigError) as caught:
+                render_rig_preview(rig,width=64,height=64,memory_bytes=400000)
+        self.assertEqual(caught.exception.report['code'],'RIG_RENDER_BUDGET')
 
     def test_texture_budget_fails_before_decoding(self):
         rig=card_rig((0,texture([RED]),{}),(.1,texture([BLUE]),{}))
