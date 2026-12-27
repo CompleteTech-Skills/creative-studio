@@ -1,6 +1,7 @@
 import sys
 import unittest
 from pathlib import Path
+from unittest.mock import PropertyMock, patch
 
 from PIL import Image
 
@@ -18,7 +19,7 @@ class PaletteTests(unittest.TestCase):
     def test_exact_alpha_transparency_and_no_cascade(self):
         image = strip([(255, 0, 0, 128), (0, 255, 0, 255), (2, 3, 4, 0), (4, 5, 6, 42)])
         swapped = relight.palette_swap(image, {'#ff0000': '#00ff00', '#00ff00': '#0000ff'})
-        self.assertEqual(list(swapped.get_flattened_data()), [(0, 255, 0, 128), (0, 0, 255, 255), (0, 0, 0, 0), (4, 5, 6, 42)])
+        self.assertEqual([swapped.getpixel((x, 0)) for x in range(4)], [(0, 255, 0, 128), (0, 0, 255, 255), (0, 0, 0, 0), (4, 5, 6, 42)])
         self.assertEqual(image.getpixel((0, 0)), (255, 0, 0, 128))
 
     def test_nearest_tie_uses_lowest_source_color_independent_of_order(self):
@@ -79,6 +80,21 @@ class LightingTests(unittest.TestCase):
         for kwargs in ({'highlight': 1.1}, {'ambient': (0, -1, 0)}, {'ramp': ()}, {'ramp': (0.5, 0.4)}, {'shininess': 0}):
             with self.subTest(kwargs=kwargs), self.assertRaises(ValueError):
                 relight.relight(image, image, (0, 0, 1), **kwargs)
+
+
+class PillowCompatibilityTests(unittest.TestCase):
+    def test_operations_when_flattened_data_is_unavailable(self):
+        image = strip([(100, 0, 0, 128), (7, 8, 9, 0)])
+        normals = strip([(128, 128, 255, 255)] * 2)
+        with patch.object(Image.Image, 'get_flattened_data', new_callable=PropertyMock,
+                          side_effect=AttributeError, create=True):
+            swapped = relight.palette_swap(image, {'#640000': '#008000'})
+            lit = relight.relight(image, normals, (0, 0, 1), ramp=(1,),
+                                  ambient=(0, 0, 0), highlight=0)
+        self.assertEqual([swapped.getpixel((x, 0)) for x in range(2)],
+                         [(0, 128, 0, 128), (0, 0, 0, 0)])
+        self.assertEqual([lit.getpixel((x, 0)) for x in range(2)],
+                         [(100, 0, 0, 128), (0, 0, 0, 0)])
 
 
 if __name__ == '__main__':

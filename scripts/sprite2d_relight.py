@@ -27,6 +27,10 @@ def _hex(value):
     return tuple(int(value[index:index + 2], 16) for index in (1, 3, 5))
 
 
+def _pixel_data(image):
+    return image.get_flattened_data() if hasattr(image, 'get_flattened_data') else image.getdata()
+
+
 def palette_swap(image, palette, *, mode='exact'):
     """Replace RGB swatches, preserving alpha; unmatched exact pixels stay unchanged.
 
@@ -48,7 +52,7 @@ def palette_swap(image, palette, *, mode='exact'):
     sources = sorted(colors)
     cache = {}
     pixels = []
-    for r, g, b, alpha in image.get_flattened_data():
+    for r, g, b, alpha in _pixel_data(image):
         if not alpha:
             pixels.append((0, 0, 0, 0))
             continue
@@ -113,7 +117,7 @@ def relight(albedo, normals, light, *, ramp=(0.0, 0.5, 1.0),
     halfway = (direction[0], direction[1], direction[2] + 1)
     halfway = _unit(halfway, 'halfway') if any(halfway) else None
     pixels = []
-    for (r, g, b, alpha), (nx, ny, nz, _) in zip(albedo.get_flattened_data(), normals.get_flattened_data()):
+    for (r, g, b, alpha), (nx, ny, nz, _) in zip(_pixel_data(albedo), _pixel_data(normals)):
         if not alpha:
             pixels.append((0, 0, 0, 0))
             continue
