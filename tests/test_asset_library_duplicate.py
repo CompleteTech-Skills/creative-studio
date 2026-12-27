@@ -1,9 +1,11 @@
 """Exact asset duplication, canonical closure and publication recovery."""
+from contextlib import closing
 from copy import deepcopy
 import hashlib
 import json
 import os
 from pathlib import Path
+import sqlite3
 import subprocess
 import sys
 import threading
@@ -12,7 +14,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from asset_library import AssetLibrary
+from asset_library import INDEX_SCHEMA, AssetLibrary
 from asset_library_contracts import seal
 from asset_library_versions import AssetVersions
 from rig_errors import RigError
@@ -34,6 +36,31 @@ class DuplicateTests(unittest.TestCase):
         identity.update(id=asset_id, slug=asset_id, name='Independent duplicate',
                         created_at='2026-11-13T00:00:00Z')
         return identity
+
+    def test_legacy_duplicate_requires_upgrade_and_survives_index_rebuild(self):
+        root = self.fixture.root / 'legacy'
+        root.mkdir(mode=0o700)
+        database = root / 'library.sqlite3'
+        database.touch(mode=0o600)
+        with closing(sqlite3.connect(database)) as db, db:
+            db.executescript(INDEX_SCHEMA)
+        library = AssetLibrary(root)
+        versions = AssetVersions(library)
+        source = library.register(self.fixture.manifest, self.fixture.sources)
+        identity = self.identity()
+        with self.assertRaises(RigError) as error:
+            versions.duplicate(source, identity=identity)
+        self.assertEqual(error.exception.report['code'], 'LIBRARY_DURABILITY')
+        self.assertEqual(versions.history(identity['id']), [])
+        self.assertFalse(library.storage_status()['durable'])
+
+        AssetLibrary(root).upgrade_storage()
+        copy = versions.duplicate(source, identity=identity)
+        database.unlink()
+        AssetLibrary.rebuild_index(root)
+        restored = AssetLibrary(root).resolve(copy)
+        self.assertIn(source, restored['provenance']['parents'])
+        self.assertEqual(restored['files'], self.fixture.manifest['files'])
 
     def test_exact_payload_and_required_closure_retain_provenance_without_selection(self):
         dependency = deepcopy(self.fixture.manifest)

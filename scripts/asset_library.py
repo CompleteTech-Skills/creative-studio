@@ -534,7 +534,8 @@ class AssetLibrary:
         exact-byte store (optional dependency resolution is a later policy).
         Supply the identity's observed references to require that exact history
         at publication. An empty list requires a previously unused identity.
-        An observed nonempty source history can also be guarded in that transaction.
+        Supplying a nonempty source history for duplication requires canonical
+        storage and guards that history in the same transaction.
         """
         manifest = cast(AssetVersion, load_manifest(canonical_bytes(manifest)))
         if not isinstance(sources, dict):
@@ -582,6 +583,8 @@ class AssetLibrary:
         with self._connect() as db:
             self._begin_writer(db)
             if source_history is not None:
+                if self.storage is None:
+                    _fail('DURABILITY', 'Upgrade legacy storage before duplicating assets.')
                 source_id = expected_source_refs[0]['id']
                 current = set(db.execute('SELECT id,version,sha256 FROM versions WHERE id=?', (source_id,)))
                 if current != source_history:

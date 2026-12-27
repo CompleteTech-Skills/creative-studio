@@ -189,7 +189,9 @@ migration. Storage publication and recovery remain covered by the storage suite.
 
 `AssetVersions(library).duplicate(reference, identity=new_identity,
 version='1.0.0')` publishes an independent identity from an exact registered
-version in the same canonical library. Supply the complete new `AssetIdentity`,
+version in the same canonical library. On a legacy SQLite library, run
+`library.upgrade_storage()` first or duplication fails with `LIBRARY_DURABILITY`.
+Supply the complete new `AssetIdentity`,
 including a different ID and explicit creation time. Kind, subtype and original
 attribution must remain unchanged; licensing, allowed uses, provider/source
 receipts and fixture status are retained. This is copying, not generation.
