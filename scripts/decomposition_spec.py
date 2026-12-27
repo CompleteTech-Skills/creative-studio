@@ -135,6 +135,10 @@ MANIFEST_SCHEMA = obj({'schema_version': {'type': 'integer', 'const': 1}, 'kind'
     'artifacts': {'type': 'object', 'additionalProperties': HASH}, 'extensions': EXTENSIONS})
 
 
+# Optional for manual runs and selections made before the receipt was pinned.
+MANIFEST_SCHEMA['properties']['foreground']['properties']['selection_receipt_sha256'] = HASH
+
+
 def schemas():
     from decomposition_analysis import schemas as analysis_schemas
     return {**analysis_schemas(), 'decomposition.schema.json': {'$schema': 'https://json-schema.org/draft/2020-12/schema',

@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import shutil
 import struct
 import sys
 import tempfile
@@ -300,6 +301,7 @@ class ForegroundContracts(unittest.TestCase):
         home = Path(self.temp.name)
         legacy_id = 'character-' + self.receipt['source']['asset']['sha256'][:12]
         def use_historical_record(run, manifest):
+            del manifest['foreground']['selection_receipt_sha256']
             annotation_path = run / manifest['annotation']['path']
             canonical = json.loads(annotation_path.read_text())
             for item in (manifest, canonical):
@@ -537,9 +539,34 @@ class ForegroundContracts(unittest.TestCase):
             self.assertEqual(item['extensions']['foreground_analysis'], edited)
 
     @requires_foreground_publication
-    def test_stripped_selection_records_rejected(self):
+    def test_proposal_cannot_occupy_manual_run_evidence_directory(self):
+        home = Path(self.temp.name)
+        run = home / 'manual'
+        original = create_decomposition(self.root / 'source/original.png', run, background='alpha')
+        destination = run / fg.RETAINED_DIRECTORY
+        versions = {'torch': '2.10.0+cpu', 'torchvision': '0.25.0+cpu'}
+        with patch.object(fg, 'capabilities', return_value={'available': True, 'versions': versions}), \
+             patch.object(fg, '_weight', return_value=Path('unused')), \
+             patch.object(fg.subprocess, 'run', side_effect=self.proposal_worker) as worker:
+            with self.assertRaisesRegex(ValueError, 'sibling'):
+                fg.propose(run / original['source']['path'], destination, weights='unused',
+                           enabled=True, origin='Synthetic source', score_threshold=.81)
+            worker.assert_not_called()
+        self.assertFalse(destination.exists())
+        self.assertEqual(load_decomposition(run), original)
+        export_decomposition(run, home / 'manual.zip')
+        self.propose_synthetically(home / fg.RETAINED_DIRECTORY)
+
+    @requires_foreground_publication
+    def test_selection_receipt_bound_to_foreground(self):
         run = Path(self.temp.name) / 'selected'
         manifest = fg.select(self.root, ['candidate-1'], run)
+        self.assertEqual(manifest['foreground']['selection_receipt_sha256'], sha(run / fg.RETAINED_RECEIPT))
+        manifest['foreground']['selection_receipt_sha256'] = '0' * 64
+        save_manifest(run, manifest, transactional=False)
+        self.assert_load_and_export_reject(run, 'foreground selection receipt')
+
+    def strip_selection_records(self, run, manifest):
         path = run / manifest['annotation']['path']
         annotation = json.loads(path.read_bytes())
         for item in (manifest, annotation):
@@ -547,11 +574,29 @@ class ForegroundContracts(unittest.TestCase):
         fg.atomic_json(path, annotation)
         manifest['annotation']['sha256'] = sha(path)
         save_manifest(run, manifest, transactional=False)
+
+    @requires_foreground_publication
+    def test_stripped_historical_records_rejected_with_retained_artifacts(self):
+        run = Path(self.temp.name) / 'historical'
+        manifest = fg.select(self.root, ['candidate-1'], run)
+        del manifest['foreground']['selection_receipt_sha256']
+        self.strip_selection_records(run, manifest)
         self.assert_load_and_export_reject(run, 'foreground selection')
         (run / fg.RETAINED_RECEIPT).unlink()
         self.assert_load_and_export_reject(run, 'foreground selection')
         (run / fg.RETAINED_DIRECTORY / 'overlay.png').unlink()
         (run / fg.RETAINED_DIRECTORY / 'source/original.png').unlink()
+        self.assert_load_and_export_reject(run, 'foreground selection')
+
+    @requires_foreground_publication
+    def test_stripped_selection_records_rejected(self):
+        run = Path(self.temp.name) / 'selected'
+        manifest = fg.select(self.root, ['candidate-1'], run)
+        correction = json.loads((run / manifest['annotation']['path']).read_bytes())
+        correction['foreground_mask']['runs'] = [[y, 0, 2] for y in range(6)]
+        manifest = rebuild_from_annotation(run, correction)
+        self.strip_selection_records(run, manifest)
+        shutil.rmtree(run / fg.RETAINED_DIRECTORY)
         self.assert_load_and_export_reject(run, 'foreground selection')
 
     @requires_foreground_publication
@@ -693,6 +738,7 @@ class ForegroundContracts(unittest.TestCase):
         annotation = json.loads(annotation_path.read_text())
         for record in (manifest, annotation):
             record['extensions']['foreground_analysis']['receipt_sha256'] = sha(receipt_path)
+        manifest['foreground']['selection_receipt_sha256'] = sha(receipt_path)
         fg.atomic_json(annotation_path, annotation)
         manifest['annotation']['sha256'] = sha(annotation_path)
         save_manifest(run, manifest, transactional=False)

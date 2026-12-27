@@ -853,6 +853,8 @@ def rebuild_from_annotation(root, annotation, reason='Component correction', aut
     if mask.tobytes() != old_mask.tobytes():
         info = {'method': 'manually-corrected-mask', 'confidence': 1.0, 'review_required': True,
                 'warnings': ['Foreground mask was manually corrected; review source membership and matte edges.']}
+    if native_selection:
+        info['selection_receipt_sha256'] = previous['extensions']['foreground_analysis']['receipt_sha256']
     stage = Path(tempfile.mkdtemp(prefix='.' + root.name + '-decomposition-edit-', dir=root.parent))
     journal = root.parent / ('.' + root.name + '.decomposition-transaction.json')
     try:

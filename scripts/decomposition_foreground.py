@@ -441,6 +441,17 @@ def _publish_run(stage_fd, name, parent_fd, destination):
         raise ValueError('foreground output was published, but the requested destination moved') from exc
 
 
+def _check_proposal_destination(parent_fd, destination):
+    if destination.name.casefold() != RETAINED_DIRECTORY.casefold():
+        return
+    try:
+        os.stat('decomposition.json', dir_fd=parent_fd, follow_symlinks=False)
+    except FileNotFoundError:
+        return
+    raise ValueError('foreground-analysis is reserved for selection evidence; '
+                     'choose a sibling directory of the decomposition run')
+
+
 def propose(source, destination, *, weights, enabled=False, origin, fixture=False,
             score_threshold=.7, max_seconds=120):
     if enabled is not True:
@@ -464,6 +475,7 @@ def propose(source, destination, *, weights, enabled=False, origin, fixture=Fals
         raise ValueError('proposal destination must be new')
     try:
         with pinned_directory(destination.parent) as parent_fd, private_stage(parent_fd, prefix='.foreground-') as (_, stage_fd), directory_capability(stage_fd) as capability:
+            _check_proposal_destination(parent_fd, destination)
             stage = capability.path / 'payload'
             stage.mkdir()
             (stage / 'source').mkdir(); (stage / 'masks').mkdir()
@@ -500,6 +512,7 @@ def propose(source, destination, *, weights, enabled=False, origin, fixture=Fals
             public = capability.path / 'proposal'
             public.mkdir()
             published, _ = _capture_snapshot(stage, public)
+            _check_proposal_destination(parent_fd, destination)
             _publish_run(stage_fd, 'proposal', parent_fd, destination)
             return published
     except subprocess.TimeoutExpired as exc:
@@ -621,13 +634,16 @@ def verify_selection(root, manifest, annotation):
     record = annotation.get('extensions', {}).get('foreground_analysis', missing)
     manifest_record = manifest.get('extensions', {}).get('foreground_analysis', missing)
     retained = root / RETAINED_DIRECTORY
-    if not (is_native_selection(record) or is_native_selection(manifest_record)
+    receipt_pin = manifest.get('foreground', {}).get('selection_receipt_sha256')
+    if not (receipt_pin is not None or is_native_selection(record) or is_native_selection(manifest_record)
             or _has_retained_proposal(retained)):
         return
     validate_structure(record, SELECTION, 'foreground selection')
     validate_structure(manifest_record, SELECTION, 'manifest foreground selection')
     if record != manifest_record:
         raise ValueError('foreground selection lineage disagrees with canonical annotation')
+    if receipt_pin is not None and receipt_pin != record['receipt_sha256']:
+        raise ValueError('foreground selection receipt disagrees with validated foreground')
     receipt_path = safe_path(root, RETAINED_RECEIPT)
     receipt_bytes = _record_bytes(receipt_path, MAX_RESPONSE_BYTES)
     if hashlib.sha256(receipt_bytes).hexdigest() != record['receipt_sha256']:
@@ -723,6 +739,7 @@ def select(root, identifiers, destination, *, name=None):
         check_foreground_review_size(annotation_path, canonical)
         result['annotation']['sha256'] = _safe_sha(annotation_path)
         result['extensions']['foreground_analysis'] = record
+        result['foreground']['selection_receipt_sha256'] = receipt_hash
         save_manifest(run, result, transactional=False)
         package._inventory(run)
         result = load_decomposition(run)

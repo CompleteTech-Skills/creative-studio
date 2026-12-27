@@ -105,6 +105,10 @@ The selected run retains the original source, proposal receipt, all candidate
 masks and overlay in `foreground-analysis/`. Its annotation records the digest
 of the validated receipt bytes and the selected IDs. Current native selections
 carry `identity_method: source-mask-selected-ids-v1` in `extensions.foreground_analysis`.
+The validation signature covers the receipt digest in
+`foreground.selection_receipt_sha256`, which survives mask corrections.
+Keep new proposals in a sibling directory of the run. The run's
+`foreground-analysis/` directory is reserved for selection evidence.
 Readers also check historical receipt references and retained proposal files.
 Unrelated application data under the same key remains editable. The
 `ambiguous_overlap` record gives the unresolved pixel count, source-space runs
