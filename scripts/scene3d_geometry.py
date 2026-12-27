@@ -6,6 +6,7 @@ import numpy as np
 from scene3d_graph import require
 
 MAX_TRIANGLES = 200000
+MAX_VERTEX_COORDINATE = 1_000_000
 MIN_TRIANGLE_CROSS = 1e-12
 
 
@@ -48,7 +49,7 @@ class Mesh:
             f = np.asarray(self.triangles)
         except (TypeError,ValueError,OverflowError):
             require(False,'Triangles must be integer triples.','SCENE3D_GEOMETRY')
-        require(v.ndim == 2 and v.shape[1] == 3 and 3 <= len(v) <= 200000 and np.isfinite(v).all() and (np.abs(v)<=1000000).all(),
+        require(v.ndim == 2 and v.shape[1] == 3 and 3 <= len(v) <= 200000 and np.isfinite(v).all() and (np.abs(v)<=MAX_VERTEX_COORDINATE).all(),
                 'Invalid or excessive mesh vertices.', 'SCENE3D_GEOMETRY')
         require(f.ndim == 2 and f.shape[1] == 3 and 1 <= len(f) <= budget and f.dtype.kind in 'iu'
                 and f.min() >= 0 and f.max() < len(v), 'Invalid or excessive triangle indices.', 'SCENE3D_GEOMETRY')
@@ -149,29 +150,43 @@ def _closing_segment_intersects(points):
     return False
 
 
+def _should_weld_profile(profile):
+    # Compare and count points at mesh precision. Native NumPy arithmetic can
+    # overflow or round a mixed-precision comparison to the narrower type.
+    points = [(float(r), float(y)) for r, y in profile]
+    if len(points) < 4 or len(set(points[:-1])) < 3:
+        return False
+    first, previous, last = points[0], points[-2], points[-1]
+    if first == last:
+        return True
+    if first[0] == 0 or last[0] == 0:
+        return False
+    # Keep an invalid endpoint visible to Mesh.validate.
+    if max(last[0], abs(last[1])) > MAX_VERTEX_COORDINATE:
+        return False
+
+    # A long profile must not hide a real gap across its thin dimension.
+    for coordinates in zip(*points):
+        if abs(coordinates[0] - coordinates[-1]) > 1e-12 * (max(coordinates) - min(coordinates)):
+            return False
+    # Snapping past the previous point can flip a band even when its
+    # triangles have nonzero area and it misses every other edge.
+    if sum((a - b) * (c - b) for a, b, c in zip(first, previous, last)) <= 0:
+        return False
+    return not _closing_segment_intersects(points[:-1])
+
+
 def revolve(profile, segments=24, *, closed=None):
-    """Weld a repeated seam with a valid band, guarding approximate welds against intersections."""
+    """Weld repeated endpoints on profiles with at least three distinct points.
+
+    Off the axis, allow roundoff up to 1e-12 of each coordinate's span
+    if the closing band stays valid. Pass closed=False to retain any gap.
+    """
     count(segments,'segments')
-    profile=list(profile)
+    profile = [(r, y) for r, y in profile]
     require(len(profile) >= 2 and all(math.isfinite(r) and math.isfinite(y) and r >= 0 for r,y in profile), 'Invalid revolution profile.')
     require(closed is None or closed is False, 'Closure must be automatic or explicitly open.')
-    # A repeated endpoint closes a profile with at least three distinct points.
-    weld_seam = False
-    if closed is None and len(profile) >= 4 and len({tuple(p) for p in profile[:-1]}) >= 3:
-        first_radius, first_height = profile[0]
-        last_radius, last_height = profile[-1]
-        if first_radius == 0 or last_radius == 0:
-            # Each distinct point on the axis is its own cap center.
-            weld_seam = first_radius == last_radius == 0 and first_height == last_height
-        else:
-            # Cast before subtracting so fixed-width scalars cannot wrap.
-            radii = [float(radius) for radius, _ in profile]
-            heights = [float(height) for _, height in profile]
-            tolerance = 1e-12 * max(max(radii) - min(radii), max(heights) - min(heights))
-            weld_seam = (abs(radii[0] - radii[-1]) <= tolerance
-                         and abs(heights[0] - heights[-1]) <= tolerance)
-            if weld_seam and (radii[0], heights[0]) != (radii[-1], heights[-1]):
-                weld_seam = not _closing_segment_intersects(list(zip(radii[:-1], heights[:-1])))
+    weld_seam = closed is None and _should_weld_profile(profile)
     vertices = []
 
     def add_ring(radius, y):

@@ -296,6 +296,22 @@ class GeometryTests(unittest.TestCase):
         self.assertEqual((len(mesh.vertices),len(mesh.triangles)),(32,48))
         self.assertEqual(mesh,revolve(profile,8))
 
+    def test_mixed_precision_axis_heights_keep_distinct_centers(self):
+        # NumPy compares these heights at float32 precision, but the mesh stores both.
+        profile = [(0,np.float32(1)),(2,1),(2,1+1e-8),(0,1+1e-8)]
+        for points in (profile, profile[::-1]):
+            with self.subTest(points=points):
+                self.assertEqual(revolve(points, 8), revolve(points, 8, closed=False))
+
+    def test_thin_open_profiles_keep_the_gap_in_the_short_dimension(self):
+        profiles = [
+            [(1,0),(1000,0),(1000,1e-10),(1,1e-10)],
+            [(1,0),(1,1000),(1+1e-10,1000),(1+1e-10,0)],
+        ]
+        for profile in profiles:
+            with self.subTest(profile=profile):
+                self.assertEqual(revolve(profile, 8), revolve(profile, 8, closed=False))
+
     def test_profile_gap_is_translation_invariant_and_can_be_forced_open(self):
         elevated=[(1,500000),(2,500000),(2,500000.000001),(1,500000.00000025)]
         for profile in (elevated,[(r,y-500000) for r,y in elevated]):
@@ -316,6 +332,8 @@ class GeometryTests(unittest.TestCase):
     def test_approximate_seam_keeps_open_band_when_welding_would_degenerate(self):
         cases = {
             'height gap': ([(1,0),(2,0),(2,100),(1,5e-13),(1,5e-11)], (40,64)),
+            # The closing edge keeps its direction but becomes too short.
+            'shortened band': ([(1,0),(2,0),(2,100),(1,5e-13),(1,-5e-11)], (40,64)),
             'radius gap': ([(1,0),(2,0),(2,100),(1+5e-13,0),(1+5e-11,0)], (40,64)),
             'axis fan': ([(5e-7,-900000),(2,-900000),(2,900000),(0,-900000),(2e-6,-900000)], (33,48)),
         }
@@ -329,6 +347,7 @@ class GeometryTests(unittest.TestCase):
     def test_approximate_seam_stays_open_when_closing_band_intersects_profile(self):
         profiles = {
             'first band overlap': [(1,0),(2,0),(3,0),(1,1e-12)],
+            'first band overlap within tolerance': [(1,0),(2,0),(2,2),(3,2),(3,0),(1,-1e-12)],
             'last band overlap': [(1,0),(1,2),(.5,0),(2,0),(1,-1e-12)],
             'crossing': [(1,0),(1,-1),(1+4e-13,1),(3,1),(3,0),(1+1e-12,0)],
             'nonadjacent touch': [(1,0),(1,2),(2,1),(2,0),(3,1),(3,0),(1,-1e-12)],
@@ -338,9 +357,44 @@ class GeometryTests(unittest.TestCase):
                 open_mesh = revolve(profile, 8, closed=False)
                 self.assertEqual(revolve(profile, 8), open_mesh)
 
+    def test_approximate_seam_cannot_reverse_the_last_band(self):
+        profile = [(1,0),(101,0),(101,100),(1,2e-11),(1,5e-11)]
+        self.assertEqual(revolve(profile, 8), revolve(profile, 8, closed=False))
+
+    def test_approximate_seam_cannot_hide_out_of_bounds_coordinates(self):
+        limit = 1_000_000
+        outside = math.nextafter(limit, math.inf)
+        profiles = [
+            [(limit,0),(1,0),(1,1),(outside,0)],
+            [(1,limit),(1,0),(2,0),(1,outside)],
+            [(1,-limit),(1,0),(2,0),(1,-outside)],
+        ]
+        for profile in profiles:
+            for closed in (None, False):
+                with self.subTest(profile=profile, closed=closed), self.assertRaises(RigError):
+                    revolve(profile, 8, closed=closed)
+
     def test_closed_deque_profile(self):
         profile=[(1,0),(2,0),(1,1),(1,0)]
         self.assertEqual(revolve(deque(profile),8),revolve(profile,8))
+
+    def test_profile_coordinates_need_not_be_hashable(self):
+        for height in (0, 1):
+            with self.subTest(height=height):
+                points = [(1,0),(2,0),(2,1),(1,height)]
+                arrays = [(np.array(r), np.array(y)) for r,y in points]
+                self.assertEqual(revolve(arrays, 8), revolve(points, 8))
+
+    def test_profile_iterator_can_reuse_a_point_buffer(self):
+        profile = [(1,0),(2,0),(1,1),(1,0)]
+
+        def points():
+            point = []
+            for pair in profile:
+                point[:] = pair
+                yield point
+
+        self.assertEqual(revolve(points(), 8), revolve(profile, 8))
 
     def test_invalid_dimensions_and_profiles_rejected(self):
         for kwargs in (dict(width=0),dict(width=float('nan')),dict(no_such_parameter=1)):
