@@ -1,0 +1,230 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Hatch tolerance-stackup-spec v1",
+  "description": "Structural validation only; runtime checks datums, zones, directions, sizes, limits and files.",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "schema_version": {
+      "type": "integer",
+      "const": 1
+    },
+    "kind": {
+      "const": "tolerance-stackup-spec"
+    },
+    "id": {
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9_-]{0,63}(?![\\s\\S])"
+    },
+    "version": {
+      "type": "string",
+      "pattern": "^(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)(?![\\s\\S])"
+    },
+    "conventions": {
+      "const": {
+        "unit": "meter",
+        "axes": "right-handed-x-right-y-up-z-forward",
+        "gap": "sum-of-sign-times-length-along-gap_direction",
+        "negative_gap": "interference",
+        "minus_tol_m": "amount-below-nominal-as-a-positive-number",
+        "distributions": "independent-and-symmetric-about-the-middle-of-the-limits",
+        "normal": "limits-at-three-standard-deviations-and-not-cut-off"
+      }
+    },
+    "gap_direction": {
+      "type": "array",
+      "items": {
+        "type": "number",
+        "minimum": -1,
+        "maximum": 1
+      },
+      "minItems": 3,
+      "maxItems": 3,
+      "description": "Direction in which the gap is measured. A vector of length 1, within 0.00001."
+    },
+    "contributors": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "id": {
+            "type": "string",
+            "pattern": "^[a-z][a-z0-9_-]{0,63}(?![\\s\\S])"
+          },
+          "part_id": {
+            "anyOf": [
+              {
+                "type": "string",
+                "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}(?![\\s\\S])"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Part that has this dimension. Null when it belongs to no part."
+          },
+          "nominal_m": {
+            "type": "number",
+            "minimum": 0,
+            "maximum": 1000,
+            "description": "Length without its sign. 0 for an offset that should not exist."
+          },
+          "plus_tol_m": {
+            "type": "number",
+            "minimum": 0,
+            "maximum": 0.1,
+            "description": "How far the length may exceed nominal_m."
+          },
+          "minus_tol_m": {
+            "type": "number",
+            "minimum": 0,
+            "maximum": 0.1,
+            "description": "How far the length may fall below nominal_m, as a positive number."
+          },
+          "sign": {
+            "type": "integer",
+            "enum": [
+              1,
+              -1
+            ],
+            "description": "1 where the chain runs along direction, -1 against it."
+          },
+          "direction": {
+            "type": "array",
+            "items": {
+              "type": "number",
+              "minimum": -1,
+              "maximum": 1
+            },
+            "minItems": 3,
+            "maxItems": 3,
+            "description": "Line along which the length is measured. A vector of length 1, within 0.00001."
+          },
+          "distribution": {
+            "enum": [
+              "normal",
+              "uniform",
+              "triangular"
+            ]
+          }
+        },
+        "required": [
+          "id",
+          "part_id",
+          "nominal_m",
+          "plus_tol_m",
+          "minus_tol_m",
+          "sign",
+          "direction",
+          "distribution"
+        ]
+      },
+      "minItems": 1,
+      "maxItems": 256
+    },
+    "min_gap_m": {
+      "anyOf": [
+        {
+          "type": "number",
+          "minimum": -1000,
+          "maximum": 1000
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "Smallest gap that works. Null when there is no limit."
+    },
+    "max_gap_m": {
+      "anyOf": [
+        {
+          "type": "number",
+          "minimum": -1000,
+          "maximum": 1000
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "Largest gap that works. Null when there is no limit."
+    },
+    "cpk_target": {
+      "type": "number",
+      "minimum": 0.01,
+      "maximum": 10,
+      "description": "Smallest Cpk of the gap that passes."
+    },
+    "sample_count": {
+      "type": "integer",
+      "minimum": 2,
+      "maximum": 100000,
+      "description": "Assemblies in a Monte-Carlo run."
+    },
+    "seed": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 4294967295,
+      "description": "The only source of randomness."
+    },
+    "extensions": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "namespace": {
+            "type": "string",
+            "pattern": "^[a-z][a-z0-9_-]{0,63}(?![\\s\\S])"
+          },
+          "payload": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "path": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 1024,
+                "pattern": "^(?!/)(?!.*(?:^|/) )(?!.*[\\\\:\\x00-\\x1f*?\"<>|])(?!.*//)(?!.*(?:^|/)\\.{1,2}(?:/|(?![\\s\\S])))(?!.*[. ](?:/|(?![\\s\\S])))(?!(?:[^/]+/)*(?:[cC][oO][nN]|[pP][rR][nN]|[aA][uU][xX]|[nN][uU][lL]|[cC][oO][nN][iI][nN]\\$|[cC][oO][nN][oO][uU][tT]\\$|[cC][oO][mM][1-9\u00b9\u00b2\u00b3]|[lL][pP][tT][1-9\u00b9\u00b2\u00b3])(?:[.]|/|(?![\\s\\S])))[^/]+(?:/[^/]+)*(?![\\s\\S])"
+              },
+              "sha256": {
+                "type": "string",
+                "pattern": "^[0-9a-f]{64}(?![\\s\\S])"
+              },
+              "bytes": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 268435456
+              }
+            },
+            "required": [
+              "path",
+              "sha256",
+              "bytes"
+            ]
+          }
+        },
+        "required": [
+          "namespace",
+          "payload"
+        ]
+      },
+      "minItems": 0,
+      "maxItems": 32
+    }
+  },
+  "required": [
+    "schema_version",
+    "kind",
+    "id",
+    "version",
+    "conventions",
+    "gap_direction",
+    "contributors",
+    "min_gap_m",
+    "max_gap_m",
+    "cpk_target",
+    "sample_count",
+    "seed"
+  ]
+}

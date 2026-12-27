@@ -1,0 +1,369 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Hatch gdt-feature-spec v1",
+  "description": "Structural validation only; runtime checks datums, zones, directions, sizes, limits and files.",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "schema_version": {
+      "type": "integer",
+      "const": 1
+    },
+    "kind": {
+      "const": "gdt-feature-spec"
+    },
+    "id": {
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9_-]{0,63}(?![\\s\\S])"
+    },
+    "version": {
+      "type": "string",
+      "pattern": "^(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)(?![\\s\\S])"
+    },
+    "conventions": {
+      "const": {
+        "unit": "meter",
+        "axes": "right-handed-x-right-y-up-z-forward",
+        "plane_normal": "out-of-the-material",
+        "size": "diameter",
+        "diametral_zone": "tolerance_m-is-the-diameter-around-the-axis",
+        "other_zones": "tolerance_m-is-the-full-width",
+        "datums": "primary-secondary-tertiary",
+        "datum_size": "regardless-of-feature-size"
+      }
+    },
+    "part_id": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}(?![\\s\\S])",
+      "description": "The one part that has these features."
+    },
+    "features": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "id": {
+            "type": "string",
+            "pattern": "^[a-z][a-z0-9_-]{0,63}(?![\\s\\S])"
+          },
+          "datum_label": {
+            "anyOf": [
+              {
+                "enum": [
+                  "A",
+                  "B",
+                  "C",
+                  "D",
+                  "E",
+                  "F",
+                  "G",
+                  "H",
+                  "J",
+                  "K",
+                  "L",
+                  "M",
+                  "N",
+                  "P",
+                  "R",
+                  "S",
+                  "T",
+                  "U",
+                  "V",
+                  "W",
+                  "X",
+                  "Y",
+                  "Z"
+                ]
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Letter of this feature as a datum. Null when it is none."
+          },
+          "geometry": {
+            "oneOf": [
+              {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "type": {
+                    "const": "plane"
+                  },
+                  "origin_m": {
+                    "type": "array",
+                    "items": {
+                      "type": "number",
+                      "minimum": -1000,
+                      "maximum": 1000
+                    },
+                    "minItems": 3,
+                    "maxItems": 3,
+                    "description": "Any point of the plane."
+                  },
+                  "normal": {
+                    "type": "array",
+                    "items": {
+                      "type": "number",
+                      "minimum": -1,
+                      "maximum": 1
+                    },
+                    "minItems": 3,
+                    "maxItems": 3,
+                    "description": "Points out of the material. A vector of length 1, within 0.00001."
+                  }
+                },
+                "required": [
+                  "type",
+                  "origin_m",
+                  "normal"
+                ]
+              },
+              {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "type": {
+                    "const": "cylindrical_face"
+                  },
+                  "surface": {
+                    "enum": [
+                      "hole",
+                      "shaft"
+                    ],
+                    "description": "hole is an inner surface. shaft is an outer one, such as a pin."
+                  },
+                  "origin_m": {
+                    "type": "array",
+                    "items": {
+                      "type": "number",
+                      "minimum": -1000,
+                      "maximum": 1000
+                    },
+                    "minItems": 3,
+                    "maxItems": 3,
+                    "description": "Middle of one end, on the axis."
+                  },
+                  "axis": {
+                    "type": "array",
+                    "items": {
+                      "type": "number",
+                      "minimum": -1,
+                      "maximum": 1
+                    },
+                    "minItems": 3,
+                    "maxItems": 3,
+                    "description": "Points along the axis from origin_m to the other end. A vector of length 1, within 0.00001."
+                  },
+                  "length_m": {
+                    "type": "number",
+                    "minimum": 1e-06,
+                    "maximum": 1000,
+                    "description": "Distance between the two ends."
+                  },
+                  "diameter": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "properties": {
+                      "nominal_m": {
+                        "type": "number",
+                        "minimum": 1e-06,
+                        "maximum": 1000,
+                        "description": "Diameter in the CAD model. It may lie outside the limits, as for many fits."
+                      },
+                      "minimum_m": {
+                        "type": "number",
+                        "minimum": 1e-06,
+                        "maximum": 1000,
+                        "description": "Smallest diameter that passes."
+                      },
+                      "maximum_m": {
+                        "type": "number",
+                        "minimum": 1e-06,
+                        "maximum": 1000,
+                        "description": "Largest diameter that passes. At least minimum_m."
+                      }
+                    },
+                    "required": [
+                      "nominal_m",
+                      "minimum_m",
+                      "maximum_m"
+                    ]
+                  }
+                },
+                "required": [
+                  "type",
+                  "surface",
+                  "origin_m",
+                  "axis",
+                  "length_m",
+                  "diameter"
+                ]
+              }
+            ]
+          },
+          "control_frames": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "characteristic": {
+                  "enum": [
+                    "flatness",
+                    "perpendicularity",
+                    "parallelism",
+                    "concentricity",
+                    "true_position",
+                    "profile_surface"
+                  ]
+                },
+                "zone": {
+                  "enum": [
+                    "diametral",
+                    "bilateral",
+                    "unilateral"
+                  ]
+                },
+                "tolerance_m": {
+                  "type": "number",
+                  "minimum": 0,
+                  "maximum": 0.1,
+                  "description": "Diameter of a diametral zone, or full width of any other zone. 0 needs MMC or LMC."
+                },
+                "unilateral_side": {
+                  "anyOf": [
+                    {
+                      "enum": [
+                        "adds_material",
+                        "removes_material"
+                      ]
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "description": "Where the whole width of a unilateral zone lies. Null for every other zone."
+                },
+                "material_modifier": {
+                  "enum": [
+                    "MMC",
+                    "LMC",
+                    "RFS"
+                  ],
+                  "description": "RFS means that the tolerance does not depend on the size."
+                },
+                "datums": {
+                  "type": "array",
+                  "items": {
+                    "enum": [
+                      "A",
+                      "B",
+                      "C",
+                      "D",
+                      "E",
+                      "F",
+                      "G",
+                      "H",
+                      "J",
+                      "K",
+                      "L",
+                      "M",
+                      "N",
+                      "P",
+                      "R",
+                      "S",
+                      "T",
+                      "U",
+                      "V",
+                      "W",
+                      "X",
+                      "Y",
+                      "Z"
+                    ]
+                  },
+                  "minItems": 0,
+                  "maxItems": 3,
+                  "description": "Primary, secondary and tertiary. Empty for flatness."
+                }
+              },
+              "required": [
+                "characteristic",
+                "zone",
+                "tolerance_m",
+                "unilateral_side",
+                "material_modifier",
+                "datums"
+              ]
+            },
+            "minItems": 0,
+            "maxItems": 16
+          }
+        },
+        "required": [
+          "id",
+          "datum_label",
+          "geometry",
+          "control_frames"
+        ]
+      },
+      "minItems": 1,
+      "maxItems": 256
+    },
+    "extensions": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "namespace": {
+            "type": "string",
+            "pattern": "^[a-z][a-z0-9_-]{0,63}(?![\\s\\S])"
+          },
+          "payload": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "path": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 1024,
+                "pattern": "^(?!/)(?!.*(?:^|/) )(?!.*[\\\\:\\x00-\\x1f*?\"<>|])(?!.*//)(?!.*(?:^|/)\\.{1,2}(?:/|(?![\\s\\S])))(?!.*[. ](?:/|(?![\\s\\S])))(?!(?:[^/]+/)*(?:[cC][oO][nN]|[pP][rR][nN]|[aA][uU][xX]|[nN][uU][lL]|[cC][oO][nN][iI][nN]\\$|[cC][oO][nN][oO][uU][tT]\\$|[cC][oO][mM][1-9\u00b9\u00b2\u00b3]|[lL][pP][tT][1-9\u00b9\u00b2\u00b3])(?:[.]|/|(?![\\s\\S])))[^/]+(?:/[^/]+)*(?![\\s\\S])"
+              },
+              "sha256": {
+                "type": "string",
+                "pattern": "^[0-9a-f]{64}(?![\\s\\S])"
+              },
+              "bytes": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 268435456
+              }
+            },
+            "required": [
+              "path",
+              "sha256",
+              "bytes"
+            ]
+          }
+        },
+        "required": [
+          "namespace",
+          "payload"
+        ]
+      },
+      "minItems": 0,
+      "maxItems": 32
+    }
+  },
+  "required": [
+    "schema_version",
+    "kind",
+    "id",
+    "version",
+    "conventions",
+    "part_id",
+    "features"
+  ]
+}

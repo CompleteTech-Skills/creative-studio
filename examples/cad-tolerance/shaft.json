@@ -1,0 +1,176 @@
+{
+  "schema_version": 1,
+  "kind": "gdt-feature-spec",
+  "id": "bearing-shaft",
+  "version": "1.0.0",
+  "conventions": {
+    "unit": "meter",
+    "axes": "right-handed-x-right-y-up-z-forward",
+    "plane_normal": "out-of-the-material",
+    "size": "diameter",
+    "diametral_zone": "tolerance_m-is-the-diameter-around-the-axis",
+    "other_zones": "tolerance_m-is-the-full-width",
+    "datums": "primary-secondary-tertiary",
+    "datum_size": "regardless-of-feature-size"
+  },
+  "part_id": "shaft",
+  "features": [
+    {
+      "id": "bearing-seat",
+      "datum_label": "A",
+      "geometry": {
+        "type": "cylindrical_face",
+        "surface": "shaft",
+        "origin_m": [
+          0,
+          0,
+          -0.01
+        ],
+        "axis": [
+          0,
+          0,
+          1
+        ],
+        "length_m": 0.04,
+        "diameter": {
+          "nominal_m": 0.008,
+          "minimum_m": 0.007986,
+          "maximum_m": 0.007995
+        }
+      },
+      "control_frames": []
+    },
+    {
+      "id": "shoulder",
+      "datum_label": "B",
+      "geometry": {
+        "type": "plane",
+        "origin_m": [
+          0,
+          0,
+          0.03
+        ],
+        "normal": [
+          0,
+          0,
+          -1
+        ]
+      },
+      "control_frames": [
+        {
+          "characteristic": "perpendicularity",
+          "zone": "bilateral",
+          "tolerance_m": 2e-05,
+          "unilateral_side": null,
+          "material_modifier": "RFS",
+          "datums": [
+            "A"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "flat",
+      "datum_label": "C",
+      "geometry": {
+        "type": "plane",
+        "origin_m": [
+          0.0035,
+          0,
+          -0.004
+        ],
+        "normal": [
+          1,
+          0,
+          0
+        ]
+      },
+      "control_frames": [
+        {
+          "characteristic": "parallelism",
+          "zone": "bilateral",
+          "tolerance_m": 5e-05,
+          "unilateral_side": null,
+          "material_modifier": "RFS",
+          "datums": [
+            "A"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "collar",
+      "datum_label": null,
+      "geometry": {
+        "type": "cylindrical_face",
+        "surface": "shaft",
+        "origin_m": [
+          0,
+          0,
+          0.03
+        ],
+        "axis": [
+          0,
+          0,
+          1
+        ],
+        "length_m": 0.005,
+        "diameter": {
+          "nominal_m": 0.014,
+          "minimum_m": 0.0138,
+          "maximum_m": 0.014
+        }
+      },
+      "control_frames": [
+        {
+          "characteristic": "concentricity",
+          "zone": "diametral",
+          "tolerance_m": 5e-05,
+          "unilateral_side": null,
+          "material_modifier": "RFS",
+          "datums": [
+            "A"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "cross-pin-hole",
+      "datum_label": null,
+      "geometry": {
+        "type": "cylindrical_face",
+        "surface": "hole",
+        "origin_m": [
+          0,
+          -0.007,
+          0.0325
+        ],
+        "axis": [
+          0,
+          1,
+          0
+        ],
+        "length_m": 0.014,
+        "diameter": {
+          "nominal_m": 0.002,
+          "minimum_m": 0.002,
+          "maximum_m": 0.00206
+        }
+      },
+      "control_frames": [
+        {
+          "characteristic": "true_position",
+          "zone": "diametral",
+          "tolerance_m": 0.0001,
+          "unilateral_side": null,
+          "material_modifier": "RFS",
+          "datums": [
+            "A",
+            "B",
+            "C"
+          ]
+        }
+      ]
+    }
+  ]
+}

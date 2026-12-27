@@ -1,0 +1,69 @@
+{
+  "schema_version": 1,
+  "kind": "tolerance-stackup-spec",
+  "id": "end-play",
+  "version": "1.0.0",
+  "conventions": {
+    "unit": "meter",
+    "axes": "right-handed-x-right-y-up-z-forward",
+    "gap": "sum-of-sign-times-length-along-gap_direction",
+    "negative_gap": "interference",
+    "minus_tol_m": "amount-below-nominal-as-a-positive-number",
+    "distributions": "independent-and-symmetric-about-the-middle-of-the-limits",
+    "normal": "limits-at-three-standard-deviations-and-not-cut-off"
+  },
+  "gap_direction": [
+    0,
+    0,
+    1
+  ],
+  "contributors": [
+    {
+      "id": "housing-depth",
+      "part_id": "housing",
+      "nominal_m": 0.02,
+      "plus_tol_m": 0.0001,
+      "minus_tol_m": 0,
+      "sign": 1,
+      "direction": [
+        0,
+        0,
+        1
+      ],
+      "distribution": "normal"
+    },
+    {
+      "id": "bearing-width",
+      "part_id": "bearing",
+      "nominal_m": 0.007,
+      "plus_tol_m": 0,
+      "minus_tol_m": 0.00012,
+      "sign": -1,
+      "direction": [
+        0,
+        0,
+        1
+      ],
+      "distribution": "uniform"
+    },
+    {
+      "id": "spacer-length",
+      "part_id": "spacer",
+      "nominal_m": 0.0127,
+      "plus_tol_m": 5e-05,
+      "minus_tol_m": 5e-05,
+      "sign": -1,
+      "direction": [
+        0,
+        0,
+        1
+      ],
+      "distribution": "triangular"
+    }
+  ],
+  "min_gap_m": 5e-05,
+  "max_gap_m": 0.0006,
+  "cpk_target": 1.33,
+  "sample_count": 20000,
+  "seed": 7
+}
