@@ -62,10 +62,25 @@ def _family(kind):
             'lookdev' if kind in lookdev_contracts.KINDS else None)
 
 
+def _manifest_limit(family):
+    """Return the owner's source byte limit and error code for a manifest family."""
+    return {
+        'asset-library': (asset_library_contracts.MAX_MANIFEST_BYTES, 'LIBRARY_LIMIT'),
+        'director': (director_contracts.MAX_BYTES, 'DIRECTOR_LIMIT'),
+        'lookdev': (lookdev_contracts.MAX_RESOURCE_BYTES, 'LOOKDEV_LIMIT'),
+        'scene3d': (scene3d_contracts.MAX_DOCUMENT_BYTES, 'SCENE3D_CONTRACT'),
+    }.get(family)
+
+
 def _decode_manifest(payload):
-    """Decode JSON normally; re-decode Scene3D manifests with rounding markers."""
+    """Decode JSON normally; check the owner's byte limit and Scene3D rounding."""
     value = decode_json(payload)
     family = _family(value.get('kind')) if isinstance(value, dict) else None
+    limit = _manifest_limit(family)
+    if limit is not None:
+        max_bytes, code = limit
+        require(len(payload) <= max_bytes, code, f'Manifest exceeds the {max_bytes}-byte bound.',
+                stage='studio-graph')
     if family == 'scene3d':
         value = decode_json(payload, mark_rounded_integers=True)
     return value, family

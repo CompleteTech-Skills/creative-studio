@@ -75,6 +75,27 @@ class ProfileTests(unittest.TestCase):
             with self.subTest(mutation=mutate), self.assertRaisesRegex(ValueError, 'invalid profile:'):
                 load_profile(p)
 
+    def test_huge_integers_report_the_usual_field_errors(self):
+        cases = (
+            ('anchor', 'invalid profile: idle: anchor must contain two normalized coordinates'),
+            ('min_motion', 'invalid profile: idle: min_motion must be a finite nonnegative number'),
+            ('dpi', 'invalid profile: dpi must be 72..300'),
+            ('cell_mm', 'invalid profile: cell_mm must be 5..100'),
+        )
+        for field, message in cases:
+            for value in (10**400, -(10**400)):
+                with self.subTest(field=field, sign=1 if value > 0 else -1):
+                    p = self.raw()
+                    if field == 'anchor':
+                        p['states'][0]['alignment']['anchor'][0] = value
+                    elif field == 'min_motion':
+                        p['states'][0]['validation'][field] = value
+                    else:
+                        p['export'].setdefault('options', {})[field] = value
+                    with self.assertRaises(ValueError) as error:
+                        load_profile(p)
+                    self.assertEqual(str(error.exception), message)
+
     def test_derivation_cycle_rejected(self):
         p = self.raw()
         p['states'][1]['allowed_derivations'] = [{'kind': 'horizontal-mirror', 'source': 'running-left', 'requires_explicit_approval': True}]
@@ -103,6 +124,20 @@ class ProfileTests(unittest.TestCase):
 class PreparationTests(unittest.TestCase):
     def prepare(self, run, *args):
         return subprocess.run([sys.executable, str(ROOT / 'scripts/prepare_pet_run.py'), '--output-dir', str(run), '--profile', str(ROOT / 'examples/web-status.json'), '--pet-name', 'Fixture', *args], capture_output=True, text=True, encoding='utf-8')
+
+    def test_revise_profile_reports_huge_anchor_as_json_error(self):
+        with tempfile.TemporaryDirectory(prefix='hatch-profile-test-') as td:
+            run = Path(td) / 'run'
+            result = subprocess.run([sys.executable, str(ROOT / 'scripts/hatch.py'), 'prepare', '--run-dir', str(run), '--pet-name', 'Fixture', '--profile', str(ROOT / 'examples/web-status.json')], capture_output=True, text=True, encoding='utf-8')
+            self.assertEqual(result.returncode, 0, result.stderr)
+            profile = json.loads((run / 'profile.json').read_text(encoding='utf-8'))
+            name = profile['states'][0]['id']
+            profile['states'][0]['alignment']['anchor'][0] = 10**400
+            path = Path(td) / 'invalid.json'
+            path.write_text(json.dumps(profile), encoding='utf-8')
+            result = subprocess.run([sys.executable, str(ROOT / 'scripts/hatch.py'), 'revise-profile', '--run-dir', str(run), '--profile', str(path)], capture_output=True, text=True, encoding='utf-8')
+            self.assertEqual(result.returncode, 1)
+            self.assertEqual(json.loads(result.stderr), {'ok': False, 'error': f'invalid profile: {name}: anchor must contain two normalized coordinates'})
 
     def test_constraints_and_style_survive_prompt_rebuild(self):
         with tempfile.TemporaryDirectory(prefix='hatch-profile-test-') as td:
