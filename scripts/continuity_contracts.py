@@ -446,10 +446,21 @@ def references(value):
     return [found[key] for key in sorted(found)]
 
 
+def _reference_path(root, relative):
+    """Reject links and Windows reparse points in each dependency component."""
+    path = root
+    for part in portable_path(relative).split('/'):
+        path /= part
+        info = path.lstat()
+        if stat.S_ISLNK(info.st_mode) or getattr(info, 'st_file_attributes', 0) & 0x400:
+            raise ValueError('CONTINUITY_PATH: dependency symlink or reparse point is forbidden')
+    return path
+
+
 def verify_references(root, value, *, maximum_bytes=MAX_DEPENDENCY_BYTES):
     """Verify regular native files by bytes. This is not geometry/visual inspection.
 
-    Symlinks at every dependency component are rejected; stable open-handle and
+    Symlinks and reparse points at every dependency component are rejected; stable open-handle and
     final path identities detect observed replacement. Arbitrary hostile ancestor
     renames are not a filesystem sandbox and are outside this local API guarantee.
     """
@@ -461,11 +472,7 @@ def verify_references(root, value, *, maximum_bytes=MAX_DEPENDENCY_BYTES):
     result = []
     for item in references(value):
         relative = portable_path(item['path'])
-        path = root
-        for part in relative.split('/'):
-            path /= part
-            if path.is_symlink():
-                raise ValueError('CONTINUITY_PATH: dependency symlink is forbidden')
+        path = _reference_path(root, relative)
         flags = (os.O_RDONLY | getattr(os, 'O_BINARY', 0) | getattr(os, 'O_NOFOLLOW', 0)
                  | getattr(os, 'O_NONBLOCK', 0))
         fd = os.open(path, flags)

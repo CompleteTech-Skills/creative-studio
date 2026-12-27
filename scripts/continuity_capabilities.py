@@ -24,7 +24,7 @@ import time
 
 from continuity_contracts import (ID, SHA, SEMVER, TEXT, PATH, STAMP, VERSION,
     arr, obj, enum, nullable, ref, integer, canonical_bytes, digest,
-    portable_path, verify_references, _read_regular_bytes, MAX_DEPENDENCY_BYTES)
+    portable_path, verify_references, _read_regular_bytes, _reference_path, MAX_DEPENDENCY_BYTES)
 from rig_errors import RigError, decode_json
 
 OUTCOMES = ('executed', 'supported_fallback', 'partial', 'blocked_missing_capability',
@@ -127,9 +127,11 @@ def validate(value, kind):
     from jsonschema import Draft202012Validator
     value = deepcopy(value)
     schema = {'$defs':definitions(), '$ref':'#/$defs/'+kind}
-    errors = list(Draft202012Validator(schema).iter_errors(value))
-    if errors:
-        if kind == 'execution-result' and any(list(error.path)[:1] == ['evidence'] for error in errors):
+    errors = Draft202012Validator(schema).iter_errors(value)
+    first = next(errors, None)
+    if first is not None:
+        if kind == 'execution-result' and (list(first.path)[:1] == ['evidence'] or
+                any(list(error.path)[:1] == ['evidence'] for error in errors)):
             raise CapabilityRefusal('CONTINUITY_CAPABILITY_EVIDENCE', 'integrity',
                                     'Execution evidence references did not match their contract')
         raise ValueError('CONTINUITY_CAPABILITY_SCHEMA: document does not match its schema')
@@ -337,12 +339,7 @@ class ReferencePass:
         self.hash_passes=0
 
     def _fingerprint(self, pointer):
-        path=self.root/portable_path(pointer['path'])
-        current=self.root
-        for part in pointer['path'].split('/'):
-            current/=part
-            if current.is_symlink():
-                raise ValueError('CONTINUITY_CAPABILITY_PATH: reference symlink is forbidden')
+        path=_reference_path(self.root, pointer['path'])
         value=path.stat(follow_symlinks=False)
         return (value.st_dev,value.st_ino,value.st_size,value.st_mtime_ns,value.st_ctime_ns)
 

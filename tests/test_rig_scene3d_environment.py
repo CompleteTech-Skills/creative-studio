@@ -1,6 +1,7 @@
 """Real generated geometry, spatial limits and immutable save/reopen regressions."""
-from collections import Counter
+from collections import Counter, deque
 from copy import deepcopy
+from fractions import Fraction
 import json
 import hashlib
 import math
@@ -8,11 +9,12 @@ import os
 from pathlib import Path
 import tempfile
 import unittest
+from unittest.mock import patch
 import numpy as np
-from model3d_topology import orient_mesh
+from model3d_topology import orient_mesh, topology_report
 from rig_errors import RigError
 from rig_models import Mesh as TopologyMesh
-from scene3d_geometry import Mesh, primitive, wall, extrude, curve, polygon
+from scene3d_geometry import Mesh, primitive, revolve, wall, extrude, curve, polygon
 from scene3d_terrain import Heightfield, scatter
 from scene3d_environment import plan, create_environment, create_environments, apply_recipe, apply_recipes, load_meshes, fingerprint
 from scene3d_contracts import load_project, canonical_bytes
@@ -44,6 +46,335 @@ class GeometryTests(unittest.TestCase):
             volume=np.einsum('ij,ij->i',v[f[:,0]],np.cross(v[f[:,1]],v[f[:,2]])).sum()/6
             self.assertAlmostEqual(volume,10)
         with self.assertRaises(RigError):polygon([[0,0],[2,2],[0,2],[2,0]])
+
+    def test_polygon_holes_cut_through_concave_caps_and_form_closed_inner_walls(self):
+        outer = [[0,0],[12,0],[12,8],[8,8],[8,5],[0,5]]
+        elbow = [[1,1],[4,1],[4,2],[2,2],[2,4],[1,4]]
+        window = [[9,4],[11,4],[11,7],[9,7]]
+        offset = np.array([9500,-9000])
+        for rings in ((outer, elbow, window), (outer[::-1], window[::-1], elbow),
+                      (outer, elbow[::-1], window)):
+            points, *holes = [(ring + offset).tolist() for ring in rings]
+            planar = primitive('polygon', points=points, holes=holes)
+            solid = primitive('extrude', points=points, holes=holes, height=2)
+            vertices = np.array(solid.vertices) - [offset[0],0,offset[1]]
+            faces = np.array(solid.triangles)
+            tris = vertices[faces]
+            normals = np.cross(tris[:,1]-tris[:,0], tris[:,2]-tris[:,0])
+            for y, sign in ((0,-1), (2,1)):
+                cap = normals[(tris[:,:,1] == y).all(axis=1),1]
+                self.assertTrue((cap*sign > 0).all())
+                self.assertAlmostEqual(cap.sum()/2, sign*(72-5-6))
+            volume = np.einsum('ij,ij->i',tris[:,0],normals).sum()/6
+            self.assertAlmostEqual(volume, 122)
+            edges = Counter((a,b) for tri in faces for a,b in zip(tri, np.roll(tri,-1)))
+            for (a,b), uses in edges.items():
+                self.assertEqual((uses,edges[b,a]), (1,1))
+
+            # Shoot vertical rays through the cutouts, the notch, and solid cap.
+            cap = (np.array(planar.vertices)[:,[0,2]] - offset)[planar.triangles]
+            for pos, covered in (([1.5,3],False), ([3,1.5],False), ([10,6],False),
+                                 ([5,7],False), ([3,3],True), ([9,2],True)):
+                side = np.roll(cap,-1,axis=1) - cap
+                delta = pos-cap
+                crosses = side[:,:,0]*delta[:,:,1] - side[:,:,1]*delta[:,:,0]
+                self.assertEqual(bool((crosses <= 0).all(axis=1).any()), covered)
+
+    def test_obj_import_shares_cap_corners_around_holes(self):
+        from rig_import import load_character_model
+
+        outer = [[0,0],[4,0],[4,4],[0,4]]
+        hole = [[1,1],[3,1],[3,3],[1,3]]
+        # Each cap shares eight corners. Each of eight walls adds four at creases.
+        for kind, count in (('polygon', 8), ('extrude', 48)):
+            with self.subTest(kind=kind), tempfile.TemporaryDirectory() as temp:
+                source = primitive(kind, points=outer, holes=[hole])
+                path = Path(temp) / 'profile.obj'
+                path.write_bytes(source.obj())
+                mesh = load_character_model(path).geometry.meshes[0]
+                self.assertNotIn('TEXCOORD_0', mesh.attributes)
+                self.assertEqual(len(mesh.positions), count)
+                np.testing.assert_array_equal(mesh.positions[mesh.triangles],
+                                              np.asarray(source.vertices)[source.triangles])
+
+    def test_micrometer_through_hole_preserves_cap_area_and_closed_volume(self):
+        outer = [[0,0], [40e-6,0], [40e-6,40e-6], [0,40e-6]]
+        hole = [[2e-6,2e-6], [38e-6,2e-6], [38e-6,38e-6], [2e-6,38e-6]]
+        area = 3.04e-10
+        height = 20e-6
+        for kind in ('polygon', 'extrude'):
+            with self.subTest(kind=kind):
+                dimensions = {'height': height} if kind == 'extrude' else {}
+                mesh = primitive(kind, points=outer, holes=[hole], **dimensions)
+                triangles = np.asarray(mesh.vertices)[mesh.triangles]
+                normals = np.cross(triangles[:,1]-triangles[:,0], triangles[:,2]-triangles[:,0])
+                caps = [(0,1)] if kind == 'polygon' else [(0,-1), (height,1)]
+                for y, sign in caps:
+                    cap = normals[(triangles[:,:,1] == y).all(axis=1),1]
+                    self.assertEqual(len(cap), 8)
+                    self.assertTrue((sign*cap > 0).all())
+                    self.assertTrue(math.isclose(sign*sum(cap)/2, area, rel_tol=1e-12))
+                if kind == 'extrude':
+                    self.assertEqual(len(triangles), 32)
+                    edges = Counter((a,b) for face in mesh.triangles
+                                    for a,b in zip(face, face[1:]+face[:1]))
+                    for (a,b), uses in edges.items():
+                        self.assertEqual((uses, edges[b,a]), (1,1))
+                    volume = np.einsum('ij,ij->i', triangles[:,0], normals).sum()/6
+                    self.assertTrue(math.isclose(volume, area*height, rel_tol=1e-12))
+
+    def test_holes_strictly_inside_diagonal_edges_at_small_clearance(self):
+        small_outline = [[0,0], [80e-6,0], [0,80e-6]]
+        small_hole = [[20e-6,59e-6], [20e-6,30e-6], [40e-6,30e-6]]
+        distant_outline = [[9900,9900], [9924,9900], [9900,9909]]
+        # At z=9902 the exact crossing rounds down to this interior x.
+        distant_hole = [[9918 + 2/3,9902], [9914,9901], [9915,9903]]
+        for outline, hole, height, area in (
+            (small_outline, small_hole, 20e-6, 2.91e-9),
+            (distant_outline, distant_hole, 2, 103 + 5/6),
+        ):
+            for kind in ('polygon', 'extrude'):
+                with self.subTest(kind=kind, origin=outline[0]):
+                    dimensions = {'height': height} if kind == 'extrude' else {}
+                    mesh = primitive(kind, points=outline, holes=[hole], **dimensions)
+                    vertices = np.asarray(mesh.vertices) - [outline[0][0], 0, outline[0][1]]
+                    triangles = vertices[mesh.triangles]
+                    normals = np.cross(triangles[:,1]-triangles[:,0], triangles[:,2]-triangles[:,0])
+                    caps = [(0,1)] if kind == 'polygon' else [(0,-1), (height,1)]
+                    for y, sign in caps:
+                        cap = sign*normals[(triangles[:,:,1] == y).all(axis=1),1]
+                        self.assertEqual(len(cap), 6)
+                        self.assertTrue((cap > 1e-12).all())
+                        self.assertTrue(math.isclose(sum(cap)/2, area, rel_tol=1e-12))
+                    if kind == 'extrude':
+                        edges = Counter((a,b) for face in mesh.triangles
+                                        for a,b in zip(face, face[1:]+face[:1]))
+                        self.assertTrue(all(n == edges[b,a] == 1 for (a,b),n in edges.items()))
+                        volume = np.einsum('ij,ij->i', triangles[:,0], normals).sum()/6
+                        self.assertTrue(math.isclose(volume, area*height, rel_tol=1e-12))
+
+        for kind in ('polygon', 'extrude'):
+            for tip in ([9916,9903], [math.nextafter(distant_hole[0][0], math.inf),9902]):
+                with self.subTest(kind=kind, tip=tip), self.assertRaisesRegex(
+                    RigError, 'Polygon rings touch or intersect'
+                ):
+                    primitive(kind, points=distant_outline, holes=[[tip, *distant_hole[1:]]])
+
+    def test_hole_bridge_can_pass_close_to_an_adjacent_corner(self):
+        from scene3d_geometry import _bridge_holes
+        outline = [[0,0], [80e-6,0], [80e-6,80e-6], [0,80e-6]]
+        hole = [[39e-6,39e-6], [34e-6,35e-6], [8e-6,39e-6]]
+        # The closest bridge runs along x=z. The next hole corner is above
+        # that line by a micrometre in z and does not overlap the bridge.
+        boundary = _bridge_holes(outline+hole, [[0,1,2,3], [4,5,6]])
+        self.assertEqual(boundary, [0,4,5,6,4,0,1,2,3])
+
+    def test_float_scaled_holes_keep_nondegenerate_caps(self):
+        rings = ([[0,0],[5,0],[5,4],[0,4]], [[2,3],[4,3],[4,2]], [[3,2],[2,1],[3,1]])
+        # At 0.1 an exact sliver falls below the mesh area floor. At 35.6
+        # and at translated scale 133.3, float cross products cancel to zero
+        # for ears whose exact areas can exceed the floor.
+        for scale, offset in ((0.1,0), (0.37,0), (0.01,0), (35.6,0), (133.3,0.1)):
+            points, *holes = [(np.asarray(ring)*scale + [offset,-offset]).tolist() for ring in rings]
+            for kind in ('polygon', 'extrude'):
+                with self.subTest(kind=kind, scale=scale, offset=offset):
+                    mesh = primitive(kind, points=points, holes=holes)
+                    triangles = np.asarray(mesh.vertices)[mesh.triangles]
+                    normals = np.cross(triangles[:,1]-triangles[:,0], triangles[:,2]-triangles[:,0])
+                    caps = [(0,1)] if kind == 'polygon' else [(0,-1), (1,1)]
+                    for y, sign in caps:
+                        oriented = sign*normals[(triangles[:,:,1] == y).all(axis=1),1]
+                        self.assertEqual(len(oriented), 12)
+                        self.assertTrue((oriented > 1e-12).all())
+                        self.assertTrue(math.isclose(sum(oriented)/2, 18.5*scale**2, rel_tol=1e-12))
+                    self.assertEqual(mesh.obj().count(b'\nf '), len(mesh.triangles))
+                    if kind == 'extrude':
+                        edges = Counter((a,b) for face in mesh.triangles for a,b in zip(face, face[1:]+face[:1]))
+                        self.assertTrue(all(n == edges[b,a] == 1 for (a,b),n in edges.items()))
+
+    def test_triangulation_distinguishes_turns_lost_to_roundoff(self):
+        from scene3d_geometry import _oriented_area2
+        # The two cross-product terms round to the same float, although their
+        # exact difference is one square grid unit.
+        n, step = 2**27, 2.0**-18
+        a = (0., 0.)
+        b = ((n+1)*step, n*step)
+        c = (n*step, (n-1)*step)
+        self.assertEqual(b[0]*c[1], b[1]*c[0])
+        self.assertEqual(_oriented_area2(a,b,c), -step**2)
+        self.assertEqual(_oriented_area2(a,c,b), step**2)
+        self.assertEqual(_oriented_area2(a,b,(2*b[0],2*b[1])), 0)
+
+    def test_exactly_collinear_ring_corner_is_rejected_despite_roundoff(self):
+        outer = [[-1000,-1000],[4000,-1000],[4000,9500],[-1000,9500]]
+        # The first three vertices lie on z = 3*x. The rounded cross product
+        # at the middle vertex can exceed the corner limit in magnitude.
+        ring = [[-15*2.0**-44,-45*2.0**-44],[1000,3000],[3000,9000],[0,1000]]
+        for kind in ('polygon', 'extrude'):
+            for points, holes in ((outer, [ring]), (ring, [])):
+                with self.subTest(kind=kind, has_hole=bool(holes)):
+                    with self.assertRaises(RigError) as caught:
+                        primitive(kind, points=points, holes=holes)
+                    self.assertEqual(caught.exception.report['code'], 'SCENE3D_EDIT')
+                    self.assertEqual(str(caught.exception), 'Polygon has a collinear or repeated corner.')
+
+    def test_thin_hole_survives_ring_area_cancellation(self):
+        points = [[-100,-120],[5000,-120],[5000,6000],[-100,6000]]
+        step = 2.0**-15
+        hole = [[0,0],[4096+step,4096],[4096,4096-step]]
+        # The cross products at the origin round to the same float, but their
+        # exact difference is above the ring area floor.
+        expected_area2 = 2*5100*6120 - Fraction(step)**2
+        for winding in (hole, hole[::-1]):
+            for start in range(len(hole)):
+                ring = winding[start:] + winding[:start]
+                for kind in ('polygon', 'extrude'):
+                    with self.subTest(kind=kind, ring=ring):
+                        mesh = primitive(kind, points=points, holes=[ring])
+                        vertices = [tuple(map(Fraction, p)) for p in mesh.vertices]
+                        caps = [(0,1)] if kind == 'polygon' else [(0,-1), (1,1)]
+                        for height, sign in caps:
+                            areas = []
+                            for face in mesh.triangles:
+                                (ax,ay,az), (bx,by,bz), (cx,cy,cz) = (vertices[i] for i in face)
+                                if ay == by == cy == height:
+                                    areas.append(sign*((bz-az)*(cx-ax) - (bx-ax)*(cz-az)))
+                            self.assertEqual(len(areas), 7)
+                            self.assertTrue(all(area > 0 for area in areas))
+                            self.assertEqual(sum(areas), expected_area2)
+                        self.assertEqual(mesh.obj().count(b'\nf '), len(mesh.triangles))
+                        if kind == 'extrude':
+                            edges = Counter((a,b) for face in mesh.triangles
+                                            for a,b in zip(face, face[1:]+face[:1]))
+                            self.assertTrue(all(n == edges[b,a] == 1 for (a,b),n in edges.items()))
+
+    def test_hole_free_caps_preserve_exact_orientation(self):
+        step = 2.0**-44
+        points = [[-43*step,-132*step],[0,9000],[3000,9000],[1000,3000]]
+        ring = [tuple(map(Fraction, p)) for p in points]
+        expected = sum(z*u - x*v for (x,z),(u,v) in zip(ring, ring[1:]+ring[:1]))
+        # Cancellation reverses the rounded turn at the reflex corner.
+        # Rotate to try clipping the triangle containing that corner first, too.
+        for start in (0, 2):
+            for kind in ('polygon', 'extrude'):
+                with self.subTest(kind=kind, start=start):
+                    mesh = primitive(kind, points=points[start:]+points[:start])
+                    vertices = [tuple(map(Fraction, p)) for p in mesh.vertices]
+                    caps = [(0,1)] if kind == 'polygon' else [(0,-1), (1,1)]
+                    for height, sign in caps:
+                        areas = []
+                        for face in mesh.triangles:
+                            (ax,ay,az), (bx,by,bz), (cx,cy,cz) = (vertices[i] for i in face)
+                            if ay == by == cy == height:
+                                areas.append(sign*((bz-az)*(cx-ax) - (bx-ax)*(cz-az)))
+                        self.assertEqual(len(areas), 2)
+                        self.assertTrue(all(area > 0 for area in areas))
+                        self.assertEqual(sum(areas), expected)
+
+    def test_profile_area_floors_use_exact_values_near_cutoff(self):
+        from scene3d_geometry import _signed_area2
+
+        step = 2.0**-32
+        # These exact doubled areas straddle 1e-10. Float cross products
+        # put each on the opposite side of the cutoff.
+        for grid, span, above_floor in ((1844674407, 2049, False), (1844674408, 2050, True)):
+            a = [0,0]
+            b = [grid*step, grid*step]
+            c = [(grid+span)*step, (grid+span+1)*step]
+            with self.subTest(above_floor=above_floor):
+                self.assertEqual(_signed_area2([a,b,c]) > 1e-10, above_floor)
+            points = [a,b,c,[0,1]]
+            for kind in ('polygon', 'extrude'):
+                with self.subTest(kind=kind, above_floor=above_floor):
+                    if above_floor:
+                        primitive(kind, points=points).validate()
+                    else:
+                        with self.assertRaisesRegex(RigError, 'Polygon has a collinear or repeated corner'):
+                            primitive(kind, points=points)
+
+    def test_cap_triangle_floor_uses_exact_area_when_clipping_holes(self):
+        from scene3d_geometry import _usable_cap_triangle
+
+        step = 2.0**-35
+        grid, span = 1180591620, 2076
+        a = [0,0]
+        b = [grid*step, grid*step]
+        c = [(grid+span)*step, (grid+span+1)*step]
+        # Rounded area is above 1e-12, but exact area is grid*step**2.
+        self.assertFalse(_usable_cap_triangle(a,b,c,1e-12))
+
+    def test_polygon_profile_limits_fail_at_corner_cap_and_wall_validation(self):
+        points = [[0,0],[1,0],[1,1],[0,1]]
+        short_edge = [[0.25,0.25],[0.250000005,0.25],[0.75,0.75],[0.25,0.75]]
+        small_turn = [[0.499996,0.499996],[0.500004,0.499996],
+                      [0.500004,0.500004],[0.499996,0.500004]]
+        narrow_gap = [[0.25,1e-13],[0.75,1e-13],[0.75,0.5],[0.25,0.5]]
+        for kind in ('polygon', 'extrude'):
+            cases = ((short_edge, 'Polygon has a collinear or repeated corner.'),
+                     (small_turn, 'Polygon has a collinear or repeated corner.'),
+                     (narrow_gap, 'Polygon cannot be triangulated without degeneracy.'))
+            for hole, message in cases:
+                with self.subTest(kind=kind, first_corner=hole[0]):
+                    with self.assertRaises(RigError) as caught:
+                        primitive(kind, points=points, holes=[hole])
+                    self.assertEqual(caught.exception.report['code'], 'SCENE3D_EDIT')
+                    self.assertEqual(str(caught.exception), message)
+
+        hole = [[0.25,0.25],[0.75,0.25],[0.75,0.75],[0.25,0.75]]
+        with self.assertRaises(RigError) as caught:
+            primitive('extrude', points=points, holes=[hole], height=1.5e-12)
+        self.assertEqual(caught.exception.report['code'], 'SCENE3D_GEOMETRY')
+        self.assertEqual(str(caught.exception), 'Degenerate geometry.')
+
+    def test_polygon_hole_validation_and_shared_vertex_budget(self):
+        outer = [[0,0],[8,0],[8,8],[0,8]]
+        hole = [[2,2],[5,2],[5,5],[2,5]]
+        invalid = {
+            'list required': None, 'malformed corner': [[[1,1],[3],[1,3]]],
+            'nonfinite': [[[1,1],[float('inf'),1],[2,3]]],
+            'non-numeric': [[[1,1],['bad',1],[2,3]]],
+            'numeric string': [[[1,1],['3',1],[2,3]]],
+            'boolean': [[[True,1],[3,1],[2,3]]],
+            'large integer': [[[1,1],[10**400,1],[2,3]]],
+            'coordinate bound': [[[1,1],[10001,1],[2,3]]],
+            'self-crossing': [[[1,1],[4,4],[1,4],[4,1]]],
+            'collinear corner': [[[1,1],[2,1],[3,1],[2,3]]],
+            'repeated corner': [[[1,1],[2,1],[2,1],[2,3]]],
+            'outside': [[[9,1],[10,1],[10,3]]],
+            'outline vertex contact': [[[0,0],[2,1],[1,2]]],
+            'outline edge contact': [[[0,2],[2,2],[2,3]]],
+            'outline crossing': [[[1,1],[1,3],[-1,2]]],
+            'nested': [hole, [[3,3],[4,3],[4,4]]],
+            'enclosing existing hole': [[[3,3],[4,3],[4,4]], hole],
+            'overlapping holes': [hole, [[3,3],[6,3],[6,6]]],
+            'touching holes': [hole, [[5,5],[6,5],[6,6]]],
+            'coincident holes': [hole, hole],
+        }
+        # Each corner of this triangle is inside the concave outline, but an
+        # edge crosses its notch.
+        notch = [[0,0],[8,0],[8,8],[5,8],[5,3],[3,3],[3,8],[0,8]]
+        for kind in ('polygon','extrude'):
+            for case, holes in invalid.items():
+                with self.subTest(kind=kind, case=case), self.assertRaises(RigError):
+                    plan(recipe('primitive', kind=kind, dimensions=dict(points=outer, holes=holes)))
+            with self.assertRaises(RigError):
+                primitive(kind, points=notch, holes=[[[1,1],[7,6],[1,6]]])
+        for n in (253,254):
+            outline = [[10*math.cos(2*math.pi*i/n),10*math.sin(2*math.pi*i/n)] for i in range(n)]
+            if n == 253:
+                self.assertEqual(len(polygon(outline, holes=[[[0,0],[1,0],[0,1]]]).triangles), 256)
+            else:
+                with self.assertRaises(RigError):
+                    polygon(outline, holes=[[[0,0],[1,0],[0,1]]])
+
+    def test_empty_polygon_holes_preserve_legacy_obj_bytes(self):
+        outline = [[0,0],[3,0],[3,1],[1,1],[1,3],[0,3]]
+        cases = ((outline, '512efe795232479b93956f88f71d0ad729b57c99d3b6f8d580c62daf2c4b3f66'),
+                 (outline[::-1], 'ba068cb40a9ecff6b833b207a4783c8ff3cddf46c4f06a6e3732164d9f492556'))
+        for points, expected in cases:
+            self.assertEqual(hashlib.sha256(extrude(points,2,holes=[]).obj()).hexdigest(), expected)
+            self.assertEqual(extrude(points,2,holes=[]).obj(), extrude(points,2).obj())
+            self.assertEqual(polygon(points,holes=[]).obj(), polygon(points).obj())
 
     def test_integer_json_vertices_emit_finite_unit_normals(self):
         mesh=Mesh([[0,0,0],[1,0,0],[0,1,0]],[[0,1,2]])
@@ -166,9 +497,9 @@ class GeometryTests(unittest.TestCase):
             self.assertTrue((np.einsum('ij,ij->i',normals,corners.mean(axis=1)-v.mean(axis=0))>0).all())
 
     def test_closed_shapes_need_no_outward_reorientation(self):
-        # The plane and polygon are open surfaces; the pipe keeps an unwelded profile seam.
+        # The plane and polygon are open surfaces.
         square=[[0,0],[1,0],[1,1],[0,1]]
-        shapes={kind:primitive(kind) for kind in ('box','cylinder','cone','sphere','capsule','torus','ramp','stairs','beam','platform','door','window')}
+        shapes={kind:primitive(kind) for kind in ('box','cylinder','cone','sphere','capsule','torus','ramp','stairs','pipe','beam','platform','door','window')}
         shapes.update(extrude=extrude(square),reversed_extrude=extrude(square[::-1]),curve=curve([[0,0,0],[1,1,0],[2,1,1]]),
                       wall=wall(2,2,.2,[dict(x=.5,y=.5,width=.5,height=.5)]))
         for kind,shape in shapes.items():
@@ -232,6 +563,169 @@ class GeometryTests(unittest.TestCase):
         y=np.array(mesh.vertices)[1:-1].reshape(-1,16,3)[:,0,1]
         self.assertEqual(len(y),6)
         self.assertEqual(sum(abs(y)<1e-9),2)
+
+    def assert_watertight(self,mesh,volume):
+        native=TopologyMesh('mesh',np.array(mesh.vertices,float),np.array(mesh.triangles))
+        report=topology_report(native)
+        self.assertEqual(report['duplicate_positions'],0)
+        for defect in ('boundary_edges','nonmanifold_edges','inconsistent_edges','degenerate_faces','isolated_vertices'):
+            self.assertEqual(report[defect],[],defect)
+        self.assertEqual(len(report['face_components']),1)
+        oriented=orient_mesh(native,outward=True)
+        a,b,c=(oriented.positions[oriented.triangles[:,i]] for i in range(3))
+        self.assertAlmostEqual(np.einsum('ij,ij->i',a,np.cross(b,c)).sum()/6,volume)
+        return native,oriented
+
+    def test_pipe_is_watertight_and_already_outward(self):
+        for options in ({},dict(segments=3),dict(radius=.15,inner_radius=.1,height=4.5,segments=17)):
+            with self.subTest(options=options):
+                segments=options.get('segments',24);outer=options.get('radius',1)
+                inner=options.get('inner_radius',outer*.75);height=options.get('height',2)
+                area=segments/2*math.sin(2*math.pi/segments)*(outer**2-inner**2)
+                mesh=primitive('pipe',**options)
+                self.assertEqual((len(mesh.vertices),len(mesh.triangles)),(4*segments,8*segments))
+                native,oriented=self.assert_watertight(mesh,area*height)
+                np.testing.assert_array_equal(oriented.triangles,native.triangles)
+
+    def test_closed_custom_profiles_weld_the_seam(self):
+        # Pappus: a regular n-gon sweep has area*centroid_radius*n*sin(2*pi/n) volume.
+        sweep=24*math.sin(2*math.pi/24)
+        triangle=[(1,0),(2,0),(1,1),(1,0)]
+        circle=[(2+.5*math.cos(2*math.pi*i/8),.5*math.sin(2*math.pi*i/8)) for i in range(9)]
+        straight_join=[(2,0),(3,0),(3,1),(1,1),(1,0),(2,1e-12)]
+        self.assertNotEqual(circle[0],circle[-1])  # Only rounding separates the seam.
+        cases=dict(triangle=(triangle,.5*4/3*sweep),reversed=(triangle[::-1],.5*4/3*sweep),
+                   rounded=(circle,.5*8*.25*math.sin(math.pi/4)*2*sweep),
+                   straight_join=(straight_join,4*sweep),
+                   axis=([(0,0),(1,-1),(1,1),(0,0)],2/3*sweep))
+        for name,(profile,volume) in cases.items():
+            with self.subTest(name=name):
+                self.assert_watertight(revolve(profile),volume)
+
+    def test_open_profiles_keep_every_ring(self):
+        for profile in ([(1,0),(1,1)],[(1,0),(2,1),(1,2)],[(1,0),(2,0),(2,1),(1,1e-6)],[(1,0),(1,1),(1,0)],[(1,0),(1,1),(1,0),(1,1),(1,0)]):
+            with self.subTest(profile=profile):
+                mesh=revolve(profile,8)
+                self.assertEqual((len(mesh.vertices),len(mesh.triangles)),(8*len(profile),16*(len(profile)-1)))
+
+    def test_thin_cylinder_keeps_both_cap_centers_and_volume(self):
+        radius=1000; height=1e-9; segments=24
+        profile=[(0,-height/2),(radius,-height/2),(radius,height/2),(0,height/2)]
+        expected=segments/2*math.sin(2*math.pi/segments)*radius**2*height
+        for source, mesh in (('primitive',primitive('cylinder',radius=radius,height=height,segments=segments)),
+                             ('profile',revolve(profile,segments))):
+            with self.subTest(source=source):
+                centers=[v for v in mesh.vertices if v[0]==0 and v[2]==0]
+                self.assertEqual(centers,[[0,-height/2,0],[0,height/2,0]])
+                v=np.array(mesh.vertices); f=np.array(mesh.triangles)
+                volume=np.einsum('ij,ij->i',v[f[:,0]],np.cross(v[f[:,1]],v[f[:,2]])).sum()/6
+                self.assertTrue(math.isclose(volume,expected,rel_tol=1e-12))
+
+    def test_numpy_integer_profile_gap_keeps_every_ring(self):
+        profile=[[1,-64],[2,-64],[2,64],[1,64]]
+        mesh=revolve(np.array(profile,dtype=np.int8),8)
+        self.assertEqual((len(mesh.vertices),len(mesh.triangles)),(32,48))
+        self.assertEqual(mesh,revolve(profile,8))
+
+    def test_mixed_precision_axis_heights_keep_distinct_centers(self):
+        # NumPy compares these heights at float32 precision, but the mesh stores both.
+        profile = [(0,np.float32(1)),(2,1),(2,1+1e-8),(0,1+1e-8)]
+        for points in (profile, profile[::-1]):
+            with self.subTest(points=points):
+                self.assertEqual(revolve(points, 8), revolve(points, 8, closed=False))
+
+    def test_thin_open_profiles_keep_the_gap_in_the_short_dimension(self):
+        profiles = [
+            [(1,0),(1000,0),(1000,1e-10),(1,1e-10)],
+            [(1,0),(1,1000),(1+1e-10,1000),(1+1e-10,0)],
+        ]
+        for profile in profiles:
+            with self.subTest(profile=profile):
+                self.assertEqual(revolve(profile, 8), revolve(profile, 8, closed=False))
+
+    def test_profile_gap_is_translation_invariant_and_can_be_forced_open(self):
+        elevated=[(1,500000),(2,500000),(2,500000.000001),(1,500000.00000025)]
+        for profile in (elevated,[(r,y-500000) for r,y in elevated]):
+            with self.subTest(profile=profile):
+                self.assertEqual(len(revolve(profile,8).vertices),32)
+        nearly_closed=[(10000,0),(20000,0),(20000,10000),(10000,1e-9)]
+        self.assertEqual(len(revolve(nearly_closed,8).vertices),24)
+        self.assertEqual(len(revolve(nearly_closed,8,closed=False).vertices),32)
+
+    def test_near_axis_gap_stays_open_in_both_directions(self):
+        profile=[(0,0),(10000,1),(0,2),(1e-9,0)]
+        for points in (profile,profile[::-1]):
+            with self.subTest(points=points):
+                mesh=revolve(points,24)
+                self.assertEqual(mesh,revolve(points,24,closed=False))
+                self.assertEqual((len(mesh.vertices),len(mesh.triangles)),(50,72))
+
+    def test_approximate_seam_keeps_open_band_when_welding_would_degenerate(self):
+        cases = {
+            'height gap': ([(1,0),(2,0),(2,100),(1,5e-13),(1,5e-11)], (40,64)),
+            # The closing edge keeps its direction but becomes too short.
+            'shortened band': ([(1,0),(2,0),(2,100),(1,5e-13),(1,-5e-11)], (40,64)),
+            'radius gap': ([(1,0),(2,0),(2,100),(1+5e-13,0),(1+5e-11,0)], (40,64)),
+            'axis fan': ([(5e-7,-900000),(2,-900000),(2,900000),(0,-900000),(2e-6,-900000)], (33,48)),
+        }
+        for name, (profile, counts) in cases.items():
+            with self.subTest(name=name):
+                open_mesh = revolve(profile, 8, closed=False)
+                mesh = revolve(profile, 8)
+                self.assertEqual((len(mesh.vertices), len(mesh.triangles)), counts)
+                self.assertEqual(mesh, open_mesh)
+
+    def test_approximate_seam_stays_open_when_closing_band_intersects_profile(self):
+        profiles = {
+            'first band overlap': [(1,0),(2,0),(3,0),(1,1e-12)],
+            'first band overlap within tolerance': [(1,0),(2,0),(2,2),(3,2),(3,0),(1,-1e-12)],
+            'last band overlap': [(1,0),(1,2),(.5,0),(2,0),(1,-1e-12)],
+            'crossing': [(1,0),(1,-1),(1+4e-13,1),(3,1),(3,0),(1+1e-12,0)],
+            'nonadjacent touch': [(1,0),(1,2),(2,1),(2,0),(3,1),(3,0),(1,-1e-12)],
+        }
+        for contact, profile in profiles.items():
+            with self.subTest(contact=contact):
+                open_mesh = revolve(profile, 8, closed=False)
+                self.assertEqual(revolve(profile, 8), open_mesh)
+
+    def test_approximate_seam_cannot_reverse_the_last_band(self):
+        profile = [(1,0),(101,0),(101,100),(1,2e-11),(1,5e-11)]
+        self.assertEqual(revolve(profile, 8), revolve(profile, 8, closed=False))
+
+    def test_approximate_seam_cannot_hide_out_of_bounds_coordinates(self):
+        limit = 1_000_000
+        outside = math.nextafter(limit, math.inf)
+        profiles = [
+            [(limit,0),(1,0),(1,1),(outside,0)],
+            [(1,limit),(1,0),(2,0),(1,outside)],
+            [(1,-limit),(1,0),(2,0),(1,-outside)],
+        ]
+        for profile in profiles:
+            for closed in (None, False):
+                with self.subTest(profile=profile, closed=closed), self.assertRaises(RigError):
+                    revolve(profile, 8, closed=closed)
+
+    def test_closed_deque_profile(self):
+        profile=[(1,0),(2,0),(1,1),(1,0)]
+        self.assertEqual(revolve(deque(profile),8),revolve(profile,8))
+
+    def test_profile_coordinates_need_not_be_hashable(self):
+        for height in (0, 1):
+            with self.subTest(height=height):
+                points = [(1,0),(2,0),(2,1),(1,height)]
+                arrays = [(np.array(r), np.array(y)) for r,y in points]
+                self.assertEqual(revolve(arrays, 8), revolve(points, 8))
+
+    def test_profile_iterator_can_reuse_a_point_buffer(self):
+        profile = [(1,0),(2,0),(1,1),(1,0)]
+
+        def points():
+            point = []
+            for pair in profile:
+                point[:] = pair
+                yield point
+
+        self.assertEqual(revolve(points(), 8), revolve(profile, 8))
 
     def test_invalid_dimensions_and_profiles_rejected(self):
         for kwargs in (dict(width=0),dict(width=float('nan')),dict(no_such_parameter=1)):
@@ -351,6 +845,65 @@ class EnvironmentTests(unittest.TestCase):
         with self.assertRaises(RigError):plan(recipe(width=1,door_width=2))
         with self.assertRaises(RigError):plan(dict(recipe(),budget=2))
         with self.assertRaises(RigError):plan(recipe('caves'))
+
+    def test_saved_extrusion_retains_hole_recipe_and_reopened_mesh(self):
+        dimensions = dict(points=[[10,10],[18,10],[18,18],[10,18]],
+                          holes=[[[12,12],[16,12],[16,16],[12,16]]], height=2)
+        r = recipe('primitive', kind='extrude', dimensions=dimensions)
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp) / 'saved'
+            create_environment(root, r)
+            bundle = load_project(root)
+            path = bundle['project']['scenes'][-1]['path']
+            scene = bundle['documents'][path]
+            stored = root / scene['metadata']['generator_recipe_test']
+            self.assertEqual(json.loads(stored.read_bytes()), r)
+            mesh = load_meshes(root, path)['test-mesh']
+            triangles = np.asarray(mesh['vertices'])[mesh['triangles']]
+            normals = np.cross(triangles[:,1]-triangles[:,0], triangles[:,2]-triangles[:,0])
+            self.assertAlmostEqual(np.einsum('ij,ij->i', triangles[:,0], normals).sum()/6, 96)
+            invalid = deepcopy(r)
+            invalid['parameters']['dimensions']['holes'][0][0] = [10,10]
+            destination = Path(temp) / 'invalid'
+            with self.assertRaises(RigError):
+                apply_recipe(root, destination, path, invalid)
+            self.assertFalse(destination.exists())
+            self.assertEqual(load_project(root)['inventory'], bundle['inventory'])
+
+    def test_regenerating_distant_hole_free_profiles_corrects_legacy_winding(self):
+        points = [[9900,9900], [9899.999975,9899.999998], [9899.999999,9899.999975]]
+        # Legacy face orders from main. Both versions use the shared-normal OBJ writer.
+        fixtures = (
+            ('polygon', (0,), [[2,0,1]], 'mesh-e0106f620f65580b8e497f91a19f17b3',
+             'mesh-fba92b616760e8e562957f81009c2d4c'),
+            ('extrude', (0,1), [[2,1,0],[5,3,4],[4,3,0],[1,4,0],[5,4,1],[2,5,1],[3,5,2],[0,3,2]],
+             'mesh-44f131e8f6924f94131a94a340228dae', 'mesh-245a7ff054b003f50e5171064de308b4'),
+        )
+        for kind, levels, legacy_faces, legacy_id, corrected_id in fixtures:
+            with self.subTest(kind=kind), tempfile.TemporaryDirectory() as temp:
+                source = Path(temp) / 'legacy'
+                output = Path(temp) / 'regenerated'
+                r = recipe('primitive', kind=kind, dimensions={'points': points})
+                legacy_mesh = Mesh([[x,y,z] for y in levels for x,z in points], legacy_faces)
+                with patch('scene3d_environment.primitive', return_value=legacy_mesh):
+                    create_environment(source, r)
+
+                original = load_project(source)
+                source_path = original['project']['scenes'][-1]['path']
+                apply_recipe(source, output, source_path, r)
+                updated = load_project(output)
+                for bundle, expected_id in ((original, legacy_id), (updated, corrected_id)):
+                    path = bundle['project']['scenes'][-1]['path']
+                    node = next(n for n in bundle['documents'][path]['nodes'] if n['id'] == 'test-mesh')
+                    self.assertEqual(node['asset']['id'], expected_id)
+                self.assertEqual(load_project(source)['inventory'], original['inventory'])
+
+                output_path = updated['project']['scenes'][-1]['path']
+                reopened = load_meshes(output, output_path)['test-mesh']
+                triangles = np.asarray(reopened['vertices'])[reopened['triangles']]
+                top = triangles[(triangles[:,:,1] == levels[-1]).all(axis=1)]
+                self.assertEqual(len(top), 1)
+                self.assertGreater(np.cross(top[0,1]-top[0,0], top[0,2]-top[0,0])[1], 0)
 
     def test_publication_requires_recipe_ids_that_fit_scene_metadata_and_nodes(self):
         r=recipe('primitive',kind='box',dimensions={})

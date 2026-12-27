@@ -179,6 +179,15 @@ class NativeRigidTests(unittest.TestCase):
     def pose(states,frame,body='ball'):
         return next(item for item in states['samples'][frame]['bodies'] if item['id']==body)
 
+    def test_real_stack_at_the_allowed_overlap_settles_without_a_jump(self):
+        from physics_rigid_example import build_stack_inputs
+        for backend in ['blender','pybullet']:
+            states,_=self.run_world(backend,*build_stack_inputs(backend=backend,overlap=.001))
+            for identifier,height in [('cube',.5),('heavy',1.5)]:
+                heights=[self.pose(states,frame,identifier)['translation'][1] for frame in range(73)]
+                self.assertLess(max(heights),height+.001)
+                self.assertAlmostEqual(heights[-1],height,delta=.001)
+
     def test_real_simultaneous_falling_objects_scene(self):
         from physics_rigid_example import build_falling_inputs
         world,payloads=build_falling_inputs()
@@ -219,6 +228,21 @@ class NativeRigidTests(unittest.TestCase):
                     self.assertAlmostEqual(self.pose(states,6)['translation'][1],3,delta=1e-5)
                     observed.append(x)
                 self.assertAlmostEqual(observed[0]/observed[1],2,delta=.01)
+
+    def test_real_blender_force_pulse_follows_baked_frames(self):
+        for substeps in (1, 10):
+            with self.subTest(substeps=substeps):
+                world, payloads = build_inputs()
+                world['gravity'] = [0, 0, 0]
+                world['frame_range']['end'] = 5
+                world['solver'].update(fixed_step=dict(numerator=1, denominator=24), substeps=substeps)
+                world['forces'] = [force(vector=[7.2, 0, 0], start=1, end=2)]
+                states, _ = self.run_world('blender', world, payloads)
+                x = [self.pose(states, frame)['translation'][0] for frame in range(5)]
+                self.assertAlmostEqual(x[1], 0, delta=1e-5)
+                self.assertAlmostEqual(x[2], 7.2 * (substeps+1) / (2*substeps*24**2), delta=1e-5)
+                for frame in (3, 4):
+                    self.assertAlmostEqual(x[frame]-x[frame-1], 7.2/24**2, delta=1e-5)
 
     def test_real_direct_impulse_torque_initial_velocity_and_custom_inertia(self):
         for kind,vector in [('impulse',[1,0,0]),('angular-impulse',[0,0,.1]),('torque',[0,0,.1])]:
@@ -294,10 +318,13 @@ class NativeRigidTests(unittest.TestCase):
         self.assertEqual(report['actual_bodies'][0]['native_margin'],0)
         self.assertEqual(report['rigid_controls']['bodies'][0]['collision']['dimensions'],[.5,.5,.5])
         world,payloads=build_inputs(backend='pybullet');world['gravity']=[0,0,0]
+        # Keep the impulse's first-step travel within admission so it reaches the native check.
+        world['solver']['substeps']=2
         world['forces']=[force('impulse',[200,0,0],end=1)]
         with self.assertRaises(physics.BackendError) as raised:self.run_world('pybullet',world,payloads)
         self.assertEqual(raised.exception.report['code'],'PHYSICS_NUMERICAL_INSTABILITY')
         self.assertEqual(raised.exception.report['limit'],50)
+        self.assertEqual(raised.exception.report['solver_step'],1)
         world,payloads=build_inputs(backend='pybullet');world['bodies'][0]['linear_velocity']=[.1,0,0]
         world['solver']['stability']=dict(max_linear_velocity=.001)
         with self.assertRaises(physics.BackendError) as raised:self.run_world('pybullet',world,payloads)

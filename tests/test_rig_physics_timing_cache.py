@@ -3,6 +3,7 @@ from fractions import Fraction
 from pathlib import Path
 import shutil
 import sys
+import tarfile
 import tempfile
 import unittest
 
@@ -16,6 +17,32 @@ class NativeTimingCacheTests(unittest.TestCase):
         for backend in ['blender','pybullet']:
             report=physics.verify_cache(root/(backend+'-demo/cache'))
             self.assertEqual(report['status'],'hash-and-contract-verified')
+
+    def test_predecessor_blender_cache_with_excessive_native_overlap_is_refused(self):
+        # A real Blender 4.5.3 bake with the 2e5264dc adapter and the
+        # large-offset box/floor from BlenderInitialOverlapTests. The archive
+        # omits launcher logs/config and scrubs diagnostic output paths.
+        fixture = Path(__file__).parent/'fixtures'/'blender-initial-overlap.tar.gz'
+        with tempfile.TemporaryDirectory() as directory:
+            cache = Path(directory)/'cache'
+            with tarfile.open(fixture, 'r:gz') as archive:
+                archive.extractall(cache, filter='data')
+            world = physics.parse((cache/'world.json').read_bytes())
+            physics.BlenderBackend().validate_scene(world)
+            export = Path(directory)/'export'
+            operations = (
+                (physics.verify_cache, (cache,)),
+                (physics.inspect_cache, (cache, 0)),
+                (physics.inspect_time, (cache, Fraction(0))),
+                (physics.export_animation, (cache, export)),
+            )
+            for operation, arguments in operations:
+                with self.subTest(operation=operation.__name__):
+                    with self.assertRaises(physics.BackendError) as raised:
+                        operation(*arguments)
+                    self.assertEqual(raised.exception.report['code'], 'PHYSICS_INITIAL_OVERLAP')
+                    self.assertIn('ball and floor start 0.000390626 m inside each other in Blender', str(raised.exception))
+            self.assertFalse(export.exists())
 
     def test_rebound_solver_cache_cannot_disagree_with_output_and_unknown_worker_cannot_downgrade(self):
         source=Path(__file__).resolve().parents[1]/'tests/results/physics-timing-20261024/executed/artifacts/30000-1001-0'

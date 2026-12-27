@@ -29,6 +29,25 @@ def _id(value):
     return value
 
 
+def _existing_directory(path, label):
+    """Resolve aliases to an existing directory without exposing its host path.
+
+    Raising after the handler, not inside it, keeps the native exception and its
+    filename out of ``__context__`` as well as out of the message. Symlink loops
+    are RuntimeError before Python 3.13 and OSError from then on.
+    """
+    try:
+        resolved = Path(path).resolve(strict=True)
+        if resolved.is_dir():
+            # Stat through the directory itself: statting its entry alone does
+            # not require search permission on POSIX.
+            os.stat(os.path.join(resolved, '.'))
+            return resolved
+    except (OSError, RuntimeError):
+        pass
+    raise ValueError(f'CONTINUITY_PATH: {label} must already exist as an accessible directory')
+
+
 def _sha(value):
     import re
     if not isinstance(value, str) or re.fullmatch('[0-9a-f]{64}', value) is None:
@@ -50,27 +69,16 @@ class IdentityRegistry:
 
     def __init__(self, path, *, asset_root):
         requested = Path(path)
-        self.path = requested.parent.resolve(strict=True) / requested.name
-        self.asset_root = Path(asset_root).resolve(strict=True)
-        parent = self.path.parent
-        if not parent.is_dir():
-            raise ValueError('CONTINUITY_PATH: registry parent must already exist')
-        for candidate in (self.path, *self.path.parents):
-            if candidate.is_symlink():
-                raise ValueError('CONTINUITY_PATH: registry paths cannot traverse symlinks')
-        for suffix in ('-journal', '-wal', '-shm'):
-            sidecar = Path(str(self.path) + suffix)
-            if sidecar.is_symlink() or (sidecar.exists() and not sidecar.is_file()):
-                raise ValueError('CONTINUITY_PATH: unsafe SQLite sidecar')
-        created = not self.path.exists()
-        if not created:
-            status = self.path.stat(follow_symlinks=False)
-            if not stat.S_ISREG(status.st_mode) or status.st_size > MAX_DB_BYTES:
-                raise ValueError('CONTINUITY_LIMIT: invalid or oversized registry')
-        else:
-            descriptor = os.open(self.path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
-            os.close(descriptor)
-        self.db = sqlite3.connect(self.path, timeout=5, isolation_level=None)
+        parent = _existing_directory(requested.parent, 'registry parent')
+        self.path = parent / requested.name
+        self.asset_root = _existing_directory(asset_root, 'asset root')
+        created = self._claim_database_file()
+        try:
+            self.db = sqlite3.connect(self.path, timeout=5, isolation_level=None)
+        except sqlite3.OperationalError:
+            self.db = None
+        if self.db is None:
+            raise ValueError('CONTINUITY_PATH: registry database cannot be opened')
         # The constructor owns this handle until all initialization succeeds.
         # Transaction rollback alone does not close a sqlite3.Connection.
         try:
@@ -99,9 +107,17 @@ class IdentityRegistry:
                 self.db.execute('CREATE TABLE IF NOT EXISTS revisions (id TEXT PRIMARY KEY, identity_id TEXT NOT NULL REFERENCES identities(id), version TEXT NOT NULL, hash TEXT NOT NULL REFERENCES contents(hash), review BLOB NOT NULL, deprecated INTEGER NOT NULL DEFAULT 0, UNIQUE(identity_id, version))')
                 self.db.execute('CREATE TABLE IF NOT EXISTS projects (id TEXT PRIMARY KEY, document BLOB NOT NULL, hash TEXT NOT NULL)')
                 self.db.execute('CREATE TABLE IF NOT EXISTS history (sequence INTEGER PRIMARY KEY, action TEXT NOT NULL, subject TEXT NOT NULL, details BLOB NOT NULL)')
+        except sqlite3.Error as exc:
+            self.db.close()
+            code = getattr(exc, 'sqlite_errorcode', None)
+            if code is None or (code & 0xff) not in (sqlite3.SQLITE_READONLY, sqlite3.SQLITE_CANTOPEN, sqlite3.SQLITE_PERM):
+                raise
         except BaseException:
             self.db.close()
             raise
+        else:
+            return
+        raise ValueError('CONTINUITY_PATH: registry database cannot be accessed during initialization')
 
     def close(self):
         self.db.close()
@@ -111,6 +127,29 @@ class IdentityRegistry:
 
     def __exit__(self, *args):
         self.close()
+
+    def _claim_database_file(self):
+        """Admit a safe existing database or create an empty one; return created."""
+        try:
+            for candidate in (self.path, *self.path.parents):
+                if candidate.is_symlink():
+                    raise ValueError('CONTINUITY_PATH: registry paths cannot traverse symlinks')
+            for suffix in ('-journal', '-wal', '-shm'):
+                sidecar = Path(str(self.path) + suffix)
+                if sidecar.is_symlink() or (sidecar.exists() and not sidecar.is_file()):
+                    raise ValueError('CONTINUITY_PATH: unsafe SQLite sidecar')
+            if self.path.exists():
+                status = self.path.stat(follow_symlinks=False)
+                if not stat.S_ISREG(status.st_mode) or status.st_size > MAX_DB_BYTES:
+                    raise ValueError('CONTINUITY_LIMIT: invalid or oversized registry')
+                return False
+            descriptor = os.open(self.path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+            os.close(descriptor)
+            return True
+        except OSError as exc:
+            # strerror describes the failure without the filename OSError carries.
+            reason = exc.strerror or 'operating system error'
+        raise ValueError(f'CONTINUITY_PATH: registry database cannot be accessed or created: {reason}')
 
     @contextmanager
     def _transaction(self):
@@ -130,16 +169,18 @@ class IdentityRegistry:
         self.db.execute('INSERT INTO history(action,subject,details) VALUES (?,?,?)',
                         (action, subject, canonical_bytes(details)))
 
+    _LIMIT_QUERIES = {
+        'identities': 'SELECT count(*) FROM identities',
+        'drafts': 'SELECT count(*) FROM drafts',
+        'contents': 'SELECT count(*) FROM contents',
+        'revisions': 'SELECT count(*) FROM revisions',
+        'projects': 'SELECT count(*) FROM projects',
+    }
+
     def _limit(self, table):
-        queries = {
-            'identities': 'SELECT count(*) FROM identities',
-            'drafts': 'SELECT count(*) FROM drafts',
-            'revisions': 'SELECT count(*) FROM revisions',
-            'projects': 'SELECT count(*) FROM projects',
-        }
-        if not isinstance(table, str) or table not in queries:
-            raise ValueError('CONTINUITY_ID: invalid registry table')
-        if self.db.execute(queries[table]).fetchone()[0] >= MAX_RECORDS:
+        if not isinstance(table, str) or table not in self._LIMIT_QUERIES:
+            raise ValueError(f'CONTINUITY_LIMIT: unknown registry table {table!r}')
+        if self.db.execute(self._LIMIT_QUERIES[table]).fetchone()[0] >= MAX_RECORDS:
             raise ValueError('CONTINUITY_LIMIT: too many registry records')
 
     def create_identity(self, document):

@@ -109,6 +109,21 @@ class TextureIntegrityTests(unittest.TestCase):
                     export_geometry(imported.geometry, output, provenance=dict(fixture=True))
                     self.assertEqual(load_character_model(output).geometry.images[0].data, data)
 
+    def test_damaged_png_color_profile_keeps_the_texture_decode_code(self):
+        good = image_bytes('RGBA')
+        def with_profile(data, after_pixels):
+            chunk = png_chunk(b'iCCP', data)
+            return good[:-12] + chunk + good[-12:] if after_pixels else good[:33] + chunk + good[33:]
+        for after_pixels in (False, True):
+            for data in (b'', b'n\0', b'n\0\1'):
+                damaged = with_profile(data, after_pixels)
+                with self.subTest(data=data, after_pixels=after_pixels):
+                    self.assert_rejected(self.model(damaged), 'RIG_TEXTURE_DECODE')
+                    self.assert_rejected(self.obj(damaged, '.png'), 'RIG_TEXTURE_DECODE')
+            valid = with_profile(b'n\0\0' + zlib.compress(b'profile' * 20), after_pixels)
+            with self.subTest(valid_after_pixels=after_pixels):
+                self.assertEqual(load_character_model(self.model(valid)).geometry.images[0].data, valid)
+
     def test_truncated_jpeg_is_rejected_in_all_gltf_storage_forms(self):
         data = image_bytes(fmt='JPEG');self.assertEqual(data[-2:], b'\xff\xd9')
         damaged = data[:-2]

@@ -128,16 +128,30 @@ class NativeVerificationTests(unittest.TestCase):
         self.license = self.root / 'license.txt'
         self.license.write_bytes(b'Engineering test fixture. CC0-1.0.\n')
 
-    def import_asset(self, source=None, *, category='prop', scale=2):
+    def import_asset(self, source=None, *, category='prop', scale=2, asset_id='triangle'):
         if source is None:
             source = import_fixture.NativeImportTests.external_source(SimpleNamespace(root=self.root))
             document = json.loads(source.read_bytes())
             document['nodes'][0]['translation'] = [3, -1, 2]
             source.write_text(json.dumps(document), encoding='utf-8')
-        identity = dict(import_fixture.IDENTITY, kind=category)
+        identity = dict(import_fixture.IDENTITY, id=asset_id, slug=asset_id, kind=category)
         return ImportPipeline(self.library).import_asset(
             source, identity=identity, version='1.0.0', metadata=import_fixture.METADATA,
             license_file=self.license, fixture=True, unit_scale=scale)
+
+    def test_geometry_only_obj_cannot_verify_as_material(self):
+        source = self.root / 'triangle.obj'
+        source.write_bytes(b'v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n')
+        with self.subTest(category='prop'):
+            reference = self.import_asset(source)
+            report = validate_asset(self.library, reference)
+            self.assertEqual(report['authored_materials'], 0)
+            self.assertEqual(report['capabilities'], ['mesh'])
+        with self.subTest(category='material'):
+            reference = self.import_asset(source, category='material', asset_id='triangle-material')
+            with self.assertRaises(RigError) as error:
+                validate_asset(self.library, reference)
+            self.assertEqual(error.exception.report['code'], 'ASSET_TECHNICAL_CATEGORY')
 
     def test_textured_import_reopens_and_verifies_without_library_changes(self):
         reference = self.import_asset()

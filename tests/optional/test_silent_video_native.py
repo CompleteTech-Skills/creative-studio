@@ -63,6 +63,36 @@ class SilentMedia(core.SilentContracts):
         for key in ('source_manifest_sha256', 'request_sha256'):
             self.assertRegex(receipt[key], r'^[0-9a-f]{64}$')
 
+    def test_dash_with_many_producer_reference_time_boxes(self):
+        # A distinct synthetic inventory is sufficient: root=None verifies the
+        # artifact without claiming comparisons against actual source pixels.
+        frame_count = 4320
+        source = deepcopy(self.source)
+        template = source['frames'][0]
+        source['frames'] = [dict(template, index=i, path='frame-%05d.png' % i)
+                            for i in range(frame_count)]
+        request = video.make_request(source)
+        output = self.root / 'dash-prft.mp4'
+        self.ffmpeg('-f', 'lavfi', '-i', 'color=c=red:s=64x48:r=24',
+                    '-frames:v', str(frame_count), '-pix_fmt', 'yuv420p',
+                    '-vf', 'setsar=1', '-c:v', 'libx264', '-threads', '1',
+                    '-bf', '0', '-g', '1', '-movflags', '+dash+frag_every_frame',
+                    '-write_prft', 'wallclock', output)
+        # Count actual top-level boxes, rather than occurrences in media data.
+        counts = {}
+        with output.open('rb') as stream:
+            while header := stream.read(8):
+                self.assertEqual(len(header), 8)
+                size, kind = struct.unpack('>I4s', header)
+                self.assertGreaterEqual(size, 8)
+                counts[kind] = counts.get(kind, 0) + 1
+                stream.seek(size - 8, os.SEEK_CUR)
+        self.assertEqual(counts.get(b'prft'), frame_count)
+        self.assertEqual(counts.get(b'moof'), frame_count)
+        receipt = video.verify_export(output, request)
+        self.assert_receipt(receipt, output)
+        self.assertEqual(receipt['frame_count'], frame_count)
+
     def test_actual_h264_all_required_rates_and_adjacent_wav(self):
         with wave.open(str(self.root / 'speech.wav'), 'wb') as audio:
             audio.setparams((1, 2, 48000, 0, 'NONE', 'not compressed'))
@@ -97,6 +127,244 @@ class SilentMedia(core.SilentContracts):
         video.encode(request, self.root, output)
         self.assert_receipt(video.verify_export(output, request, root=self.root), output)
         self.independent_decode(output)
+
+    def test_actual_webm_with_ebml_void_passes_silent_verifier(self):
+        request = video.make_request(self.source, profile='vp9-webm')
+        original = self.root / 'unpadded.webm'
+        output = self.root / 'padded.webm'
+        video.encode(request, self.root, original)
+        data = original.read_bytes()
+        # FFmpeg writes a one-byte size for the EBML header of this fixture.
+        ebml = b'\x1a\x45\xdf\xa3'
+        self.assertEqual(data[:4], ebml)
+        self.assertGreaterEqual(data[4], 0x80)
+        header_end = 5 + (data[4] & 0x7f)
+        void = core.ebml_element(b'\xec', b'\0' * (64 * 1024))
+        output.write_bytes(core.ebml_element(ebml, data[5:header_end] + void) + data[header_end:])
+        self.assertEqual(self.independent_probe(output)['streams'], self.independent_probe(original)['streams'])
+        self.independent_decode(output)
+        self.assert_receipt(video.verify_export(output, request, root=self.root), output)
+
+    def test_finalized_hybrid_mp4_without_version_brand_verifies_and_revalidates(self):
+        output = self.root / 'finalized.mp4'
+        muxer_help = subprocess.check_output(
+            [shutil.which('ffmpeg'), '-hide_banner', '-h', 'muxer=mp4'], timeout=30)
+        if b'hybrid_fragmented' in muxer_help:
+            muxer_options = ('-movflags', '+hybrid_fragmented+default_base_moof', '-frag_duration', '83000')
+        else:
+            # Older FFmpeg can produce the same finalized top-level layout
+            # with a populated movie box after the media box.
+            muxer_options = ('-brand', 'iso5')
+        self.ffmpeg('-framerate', '24', '-i', self.root / '%06d.png',
+                    '-an', '-vf', 'setsar=1', '-c:v', 'libx264', '-pix_fmt', 'yuv420p',
+                    '-bf', '0', *muxer_options, output)
+        data = bytearray(output.read_bytes())
+        size, kind = struct.unpack_from('>I4s', data)
+        self.assertEqual(kind, b'ftyp')
+        self.assertEqual(data[8:12], b'iso5')
+        # Older muxers also declare mp41. Preserve the file's absolute chunk
+        # offsets by replacing the version brand in place.
+        for index in range(16, size, 4):
+            if data[index:index + 4] in (b'mp41', b'mp42'):
+                data[index:index + 4] = b'iso6'
+        output.write_bytes(data)
+        kinds = self.mp4_top_level_kinds(output)
+        self.assertNotIn(b'moof', kinds)
+        self.assertLess(kinds.index(b'mdat'), kinds.index(b'moov'))
+        probe = self.independent_probe(output)
+        self.assertNotIn('mp41', probe['format']['tags']['compatible_brands'])
+        self.assertNotIn('mp42', probe['format']['tags']['compatible_brands'])
+        self.assertEqual(int(probe['streams'][0]['nb_read_frames']), len(self.paths))
+        self.independent_decode(output)
+        receipt = video.verify_export(output, self.request, root=self.root)
+        self.assert_receipt(receipt, output)
+        self.assert_receipt(video.validate_receipt(receipt, output, self.request, root=self.root), output)
+
+    def test_actual_fragmented_mp4_without_version_brand_passes_silent_verifier(self):
+        source = video.build_source(self.root, self.paths[:1], fps=self.source['fps'], origin='synthetic')
+        request = video.make_request(source)
+        for major in ('iso5', 'avc1'):
+            with self.subTest(major=major):
+                output = self.root / (major + '.mp4')
+                self.ffmpeg('-framerate', '24', '-i', self.root / '%06d.png', '-frames:v', '1',
+                            '-an', '-vf', 'setsar=1', '-c:v', 'libx264', '-pix_fmt', 'yuv420p',
+                            '-movflags', '+dash+frag_every_frame+skip_trailer', '-brand', major, output)
+                # Older FFmpeg adds mp41. Fragment and index offsets are relative,
+                # and skip_trailer omits the absolute random-access offsets.
+                data = output.read_bytes()
+                size, kind = struct.unpack_from('>I4s', data)
+                self.assertEqual(kind, b'ftyp')
+                brands = [data[i:i + 4] for i in range(16, size, 4)
+                          if data[i:i + 4] not in (b'mp41', b'mp42')]
+                output.write_bytes(core.mp4_box(b'ftyp', data[8:16] + b''.join(brands)) + data[size:])
+                probe = self.independent_probe(output)
+                tags = probe['format']['tags']
+                self.assertEqual(tags['major_brand'], major)
+                self.assertIn('iso6', tags['compatible_brands'])
+                self.assertNotIn('mp41', tags['compatible_brands'])
+                self.assertNotIn('mp42', tags['compatible_brands'])
+                self.assertEqual([(s['codec_type'], s['codec_name'], s['nb_read_frames']) for s in probe['streams']],
+                                 [('video', 'h264', '1')])
+                self.independent_decode(output)
+                receipt = video.verify_export(output, request, root=self.root)
+                self.assert_receipt(receipt, output)
+                self.assertEqual(receipt['frame_count'], 1)
+                self.assertEqual(receipt['decode']['exit_status'], 0)
+
+    def test_actual_fragmented_mp4_with_large_leading_free_passes_public_verifier(self):
+        source = video.build_source(self.root, self.paths[:1], fps=self.source['fps'], origin='synthetic')
+        request = video.make_request(source)
+        original = self.root / 'fragmented-control.mp4'
+        output = self.root / 'fragmented-leading-free.mp4'
+        self.ffmpeg('-framerate', '24', '-i', self.root / '%06d.png', '-frames:v', '1',
+                    '-an', '-vf', 'setsar=1', '-c:v', 'libx264', '-pix_fmt', 'yuv420p',
+                    '-movflags', '+default_base_moof+frag_keyframe+empty_moov', '-brand', 'avc1', original)
+        # Fragment offsets are relative to moof; the leading padding does not
+        # move media relative to its fragment's declared base.
+        output.write_bytes(core.mp4_box(b'free', b'\0' * 65528) + original.read_bytes())
+        control = self.independent_probe(original)
+        observed = self.independent_probe(output)
+        self.assertEqual(observed['streams'], control['streams'])
+        self.independent_decode(output)
+        control_receipt = video.verify_export(original, request, root=self.root)
+        receipt = video.verify_export(output, request, root=self.root)
+        self.assert_receipt(receipt, output)
+        self.assertEqual(receipt['frame_count'], 1)
+        self.assertEqual(receipt['timeline']['stdout'], control_receipt['timeline']['stdout'])
+        for stage in ('probe', 'timeline', 'decode'):
+            self.assertEqual(receipt[stage]['exit_status'], 0)
+        request_path = self.root / 'fragmented-request.json'
+        request_path.write_text(json.dumps(request), encoding='utf-8')
+        result = subprocess.run(
+            [sys.executable, str(Path(video.__file__).resolve()), 'verify-export',
+             str(output), '--request', str(request_path), '--root', str(self.root), '--require-silent'],
+            capture_output=True, text=True, timeout=30)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assert_receipt(json.loads(result.stdout), output)
+
+    def test_actual_mp4_final_media_size_zero_passes_public_verifier(self):
+        original = self.root / 'sized-media-control.mp4'
+        output = self.root / 'media-to-eof.mp4'
+        video.encode(self.request, self.root, original)
+        data = bytearray(original.read_bytes())
+        offset = 0
+        while offset < len(data):
+            size, kind = struct.unpack_from('>I4s', data, offset)
+            self.assertGreaterEqual(size, 8)
+            if kind == b'mdat':
+                self.assertEqual(offset + size, len(data))
+                data[offset:offset + 4] = b'\0' * 4
+                break
+            offset += size
+        else:
+            self.fail('control has no final media box')
+        output.write_bytes(data)
+        self.independent_decode(output)
+        receipt = video.verify_export(output, self.request, root=self.root)
+        self.assert_receipt(receipt, output)
+        self.assertEqual(receipt['decode']['exit_status'], 0)
+
+    def make_native_fragmented_mp4(self, count, movflags, *muxer_options):
+        frame = self.root / 'fragment-template.png'
+        Image.new('RGB', (32, 32), 'black').save(frame)
+        pixels = frame.read_bytes()
+        paths = []
+        for index in range(count):
+            name = f'fragment-{index:06d}.png'
+            (self.root / name).write_bytes(pixels)
+            paths.append(name)
+        source = video.build_source(self.root, paths,
+                                    fps={'numerator': 24, 'denominator': 1}, origin='synthetic')
+        request = video.make_request(source)
+        output = self.root / 'fragmented.mp4'
+        self.ffmpeg('-framerate', '24', '-i', self.root / 'fragment-%06d.png',
+                    '-an', '-c:v', 'libx264', '-pix_fmt', 'yuv420p',
+                    '-vf', 'setsar=1', '-bf', '0',
+                    '-movflags', movflags, *muxer_options, output)
+        probe = self.independent_probe(output)
+        self.assertEqual(len(probe['streams']), 1)
+        self.assertEqual(int(probe['streams'][0]['nb_read_frames']), count)
+        self.independent_decode(output)
+        return output, request
+
+    def mp4_top_level_kinds(self, output):
+        kinds = []
+        with output.open('rb') as stream:
+            while header := stream.read(8):
+                size, kind = struct.unpack('>I4s', header)
+                self.assertGreaterEqual(size, 8)
+                kinds.append(kind)
+                stream.seek(size - 8, os.SEEK_CUR)
+        return kinds
+
+    def test_native_per_frame_fragmented_mp4_exceeding_base_box_budget(self):
+        output, request = self.make_native_fragmented_mp4(2048, 'empty_moov+default_base_moof+frag_every_frame')
+        self.assert_receipt(video.verify_export(output, request, root=self.root), output)
+
+    def test_native_dash_mp4_with_per_segment_types_and_indexes_exceeding_base_box_budget(self):
+        count = video.MAX_CONTAINER_BOXES
+        output, request = self.make_native_fragmented_mp4(count, '+dash+frag_every_frame+skip_trailer')
+        # Each FFmpeg index starts a segment. Insert the segment type before the
+        # index to preserve both the index-relative and fragment-relative offsets.
+        styp = core.mp4_box(b'styp', b'msdh' + b'\0' * 4 + b'msdhmsix')
+        data = output.read_bytes()
+        segments = bytearray()
+        offset = 0
+        while offset < len(data):
+            size, kind = struct.unpack_from('>I4s', data, offset)
+            self.assertGreaterEqual(size, 8)
+            if kind == b'sidx':
+                segments.extend(styp)
+            segments.extend(data[offset:offset + size])
+            offset += size
+        output.write_bytes(segments)
+        kinds = self.mp4_top_level_kinds(output)
+        self.assertEqual([kinds.count(kind) for kind in (b'styp', b'sidx', b'moof', b'mdat')], [count] * 4)
+        self.independent_decode(output)
+        receipt = video.verify_export(output, request, root=self.root)
+        self.assert_receipt(receipt, output)
+        self.assertEqual(receipt['frame_count'], count)
+
+    def test_native_mp4_with_per_frame_producer_reference_times_exceeding_base_box_budget(self):
+        count = video.MAX_CONTAINER_BOXES
+        output, request = self.make_native_fragmented_mp4(
+            count, '+empty_moov+default_base_moof+frag_every_frame', '-write_prft', 'wallclock')
+        kinds = self.mp4_top_level_kinds(output)
+        self.assertEqual([kinds.count(kind) for kind in (b'prft', b'moof', b'mdat')], [count] * 3)
+
+        request_path = self.root / 'fragmented-request.json'
+        request_path.write_text(json.dumps(request), encoding='utf-8')
+        result = subprocess.run(
+            [sys.executable, str(Path(video.__file__).resolve()), 'verify-export',
+             str(output), '--request', str(request_path), '--root', str(self.root), '--require-silent'],
+            capture_output=True, text=True, timeout=30)
+        receipt = json.loads(result.stdout) if result.stdout else {}
+        self.assertEqual(result.returncode, 0, receipt.get('error', result.stderr))
+        self.assert_receipt(receipt, output)
+        self.assertEqual(receipt['frame_count'], count)
+        accepted = video.validate_receipt(receipt, output, request, root=self.root)
+        self.assert_receipt(accepted, output)
+
+    def test_distinct_containers_with_shared_probe_family_are_rejected(self):
+        cases = (('vp9-webm', '.webm', 'matroska', '.mkv'),
+                 ('h264-mp4', '.mp4', 'mov', '.mov'),
+                 ('h264-mp4', '.mp4', '3gp', '.3gp'),
+                 ('h264-mp4', '.mp4', '3g2', '.3g2'))
+        for profile, extension, other_muxer, other_extension in cases:
+            with self.subTest(profile=profile, actual=other_muxer):
+                request = video.make_request(self.source, profile=profile)
+                expected = self.root / ('expected-' + other_muxer + extension)
+                other = self.root / ('other' + other_extension)
+                video.encode(request, self.root, expected)
+                self.assert_receipt(video.verify_export(expected, request, root=self.root), expected)
+                self.ffmpeg('-i', expected, '-map', '0:v:0', '-c:v', 'copy', '-f', other_muxer, other)
+                self.independent_decode(other)
+                self.assertEqual(self.independent_probe(other)['format']['format_name'],
+                                 self.independent_probe(expected)['format']['format_name'])
+                with self.assertRaisesRegex(ValueError, 'encoded container mismatch') as caught:
+                    video.verify_export(other, request, root=self.root)
+                self.assertIs(caught.exception.evidence['verified'], False)
+                self.assertEqual(caught.exception.evidence['audio_stream_count'], 0)
 
     def test_zero_valued_aac_track_is_not_silent_delivery(self):
         silent = self.root / 'video.mp4'

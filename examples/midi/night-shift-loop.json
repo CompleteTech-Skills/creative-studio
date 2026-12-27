@@ -1,0 +1,80 @@
+{
+  "schema_version": 1,
+  "kind": "score-arrangement-spec",
+  "id": "night-shift-loop",
+  "version": "1.0.0",
+  "conventions": {
+    "time_zero": "sample-0-is-tick-0",
+    "level": "1-is-full-scale",
+    "pan": "left-squared-plus-right-squared-is-the-voice-squared",
+    "controllers_and_programs": "not-applied-unless-a-field-says-otherwise"
+  },
+  "sequence": {
+    "path": "night-shift.json",
+    "sha256": "7b0916ac2b03e1cd3945f2355783982482beed60f072095cb2da3bea159e03b5",
+    "bytes": 7173
+  },
+  "parts": [
+    {
+      "track": "bell",
+      "channel": null,
+      "patch": {
+        "path": "bell.json",
+        "sha256": "a66cf0b31402de26f283f4f4233fcd26cfd1d01643350010511f38660bbaa0bd",
+        "bytes": 713
+      },
+      "gain_db": -8,
+      "pan": 0.25
+    },
+    {
+      "track": "pluck",
+      "channel": null,
+      "patch": {
+        "path": "pluck.json",
+        "sha256": "d359efe1d5069ff9413e011431d642a9885175f00afdde05536de1dba4ebb0da",
+        "bytes": 708
+      },
+      "gain_db": -10,
+      "pan": -0.4
+    },
+    {
+      "track": "organ",
+      "channel": null,
+      "patch": {
+        "path": "organ.json",
+        "sha256": "38aa391502ae5556ef45cdaf5af785ddb574c85c78543390c271cb5d4b41b2e1",
+        "bytes": 866
+      },
+      "gain_db": -16,
+      "pan": 0
+    },
+    {
+      "track": "bass",
+      "channel": null,
+      "patch": {
+        "path": "bass.json",
+        "sha256": "e6e85d1852265af7de569cf3adbebe22c1d10a8c3e9256e4302e08354fb047d4",
+        "bytes": 727
+      },
+      "gain_db": -9,
+      "pan": 0
+    },
+    {
+      "track": "drums",
+      "channel": null,
+      "patch": {
+        "path": "kit.json",
+        "sha256": "e86d8a21add35643e6c60980e1d520ed996748369069a29cfd43f07cb4358a63",
+        "bytes": 1059
+      },
+      "gain_db": -6,
+      "pan": 0
+    }
+  ],
+  "sample_rate": 48000,
+  "sample_format": "int16",
+  "output_mode": "stereo",
+  "ending": "loop",
+  "peak_dbfs": -1,
+  "seed": 1152
+}

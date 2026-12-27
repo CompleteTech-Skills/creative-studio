@@ -50,6 +50,21 @@ class RigHttpTests(unittest.TestCase):
         self.assertEqual(code,400,value)
         self.assertEqual(value['error']['code'],'RIG_OPERATION_SCHEMA')
 
+    def test_duplicate_key_with_lone_surrogate_returns_json_diagnostic(self):
+        self.assertIsNone(self.server.continuity)
+        connection = http.client.HTTPConnection('127.0.0.1', self.server.server_port, timeout=10)
+        self.addCleanup(connection.close)
+        connection.request('POST', '/v1/rig-jobs', b'{"\\ud800": 1, "\\ud800": 2}', {
+            'Authorization': 'Bearer ' + self.server.token, 'Content-Type': 'application/json'})
+        response = connection.getresponse()
+        data = response.read()
+        self.assertEqual(response.status, 400)
+        self.assertEqual(response.getheader('Content-Type'), 'application/json')
+        self.assertIn(b'\\ud800', data)
+        error = json.loads(data)['error']
+        self.assertEqual(error['code'], 'RIG_JSON_DUPLICATE')
+        self.assertEqual(error['message'], 'Duplicate JSON key: \ud800')
+
     def test_malformed_or_non_ascii_authorization_returns_structured_401(self):
         for header in ('Bearer café','Basic credentials','Bearer wrong','', 'Bearer '+'a'*4097):
             with self.subTest(header=header[:40]):

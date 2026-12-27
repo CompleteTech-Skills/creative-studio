@@ -44,7 +44,11 @@ Deterministic scripts preserve motion, validate provenance, compose the atlas, a
 
 ## Animation3D foundation
 
-Validate separately versioned animation documents with `python scripts/animation3d.py validate --file FILE`; inspect supported operations with `python scripts/animation3d.py capabilities`. The [foundation guide](references/3d-animation-contracts.md) covers exact rational time, strict contracts and native rig channel sampling. Full timeline, scene evaluation and cinematic rendering remain downstream work.
+Validate separately versioned animation documents with `python scripts/animation3d.py validate --file FILE`; inspect supported operations with `python scripts/animation3d.py capabilities`. The [foundation guide](references/3d-animation-contracts.md) covers exact rational time, strict contracts, native rig channel sampling and [playing node tracks in a Scene3D shot](references/3d-animation-contracts.md#play-node-tracks-in-a-scene3d-shot). Full timeline, scene evaluation and cinematic rendering remain downstream work.
+
+## 2D vector rig contracts
+
+The [2D vector rig contracts](references/vector-rig2d-contracts.md) describe a puppet of cubic Bezier paths on SVG group bones, a Lottie export profile and a 9-slice UI pack. `python scripts/vector_rig2d.py validate --file FILE` checks one document. Nothing is bound, morphed, exported or drawn yet.
 
 ## Model3D contract and payload verification
 
@@ -70,7 +74,11 @@ Run `python scripts/model3d.py mesh capabilities` for supported boundaries or
 for eighteen real format roundtrips. Original import bytes remain in exported
 source inventories; fixture checks do not grant production-art approval.
 
+The additive [PBR material presets](references/pbr-material-presets.md) contract records sources and estimates for physical material values and checks their bounds. `python scripts/pbr_library_contracts.py validate --file PRESET` checks one preset. It renders nothing, and the preset library itself is not included yet.
+
 The additive [cinematic authoring contracts](references/cinematics3d-contracts.md) define versioned effect stacks, immutable references and explicit capability admission. These are authoring contracts; effect execution and final silent cinematic delivery remain separate acceptance work.
+
+The [typography and signage contracts](references/typography-contracts.md) define records for lettering on a line or curve, beveled 3D letters and engraved, raised or cut-out signs. `python scripts/typography.py validate --file FILE` checks one. No letter, mesh or plate is made yet.
 
 ## Explicit silent video exports
 
@@ -93,6 +101,8 @@ python scripts/rig.py review-ui --run-dir output/character --destination output/
 Read the [complete 3D guide](references/3d-rigging.md) for fitting uncertainty, corrections, animation authoring, APIs, state mapping, render/export commands and tool setup. Inspect the [acceptance report](references/3d-rigging-acceptance.md) and [retained demonstration evidence](examples/rig-3d/acceptance.json). The three character demonstrations each contain six real motions; a mechanical fixture and two proportion-changing retargets add coverage. Their source meshes are labelled procedural engineering fixtures, with production-art approval pending.
 
 The 3D contracts are additive. Existing Codex atlas geometry/timing, 2D profiles/playback, decomposition and the 416-state catalog retain their original contracts. Selected actual clips map to catalog definitions; missing anatomy or animation remains explicit. Blender, WebGL and the optional 3D Python packages are unnecessary for ordinary 2D use.
+
+The [MIDI contracts](references/midi-contracts.md) define records for a piece of music as notes, for synthetic instruments and for an arrangement of both. `python scripts/midi_seq.py validate --file FILE` checks one with the records it links to. No MIDI file is read and no sound is made yet, and silent video stays without audio.
 
 The additive [Scene3D contract foundation](references/scene3d-contracts.md) defines strict project, scene, shot, asset and prefab documents, verifies actual dependency bytes, and evaluates static hierarchical transforms with explicit Blender/glTF conversions. It preserves production v1. The [Scene3D service](references/scene3d-service.md) adds transactional hierarchy editing, real GLB/glTF import, immutable nested prefabs and complete dependency snapshots through CLI/API. Interactive editing, scene geometry construction and scene rendering remain separate work; included geometry is an engineering fixture.
 
@@ -163,9 +173,17 @@ python scripts/validate_atlas.py assets/pet/spritesheet.webp
 
 That check does not recreate generation provenance or prove current app integration. New runs use the review and packaging gates described in [the workflow](references/workflow.md).
 
+## Cloth patterns
+
+The additive [cloth pattern contracts](references/cloth-pattern-contracts.md) define records for flat sewing patterns, their seams and tacks, and cloth materials. `python scripts/cloth_pattern.py validate --file PATTERN.json` checks one. No panel is meshed, sewn or draped yet.
+
 ## Optional image analysis
 
 [Resumable decomposition analysis](references/decomposition-analysis.md) can run a local OpenCV human face/eye detector or validate externally supplied proposals. It preserves original pixels and pending review. The local detector produces coarse photographic regions, not complete semantic character segmentation; the existing offline manual route remains available.
+
+## Layered SVG artwork
+
+`python scripts/vector_svg.py inspect --file ART.svg` lists the top-level layers of an SVG, and `render --file ART.svg --output ART.png` draws them, or one `--layer ID`, to an aligned transparent PNG at any DPI or pixel size. Scripts, DOCTYPEs and external references are refused, and so is artwork it cannot draw exactly, such as gradients and text. See [layered SVG artwork](references/vector-svg.md).
 
 ## Character state library
 
@@ -259,10 +277,13 @@ For other applications, see [profiles and exports](references/profiles-and-expor
 The revised pipeline adds [explicit imports and structured identity](references/sources-and-identity.md), [source-bound extraction annotations and a local review desk](references/extraction-and-review.md), [portable archives and operational budgets](references/portability-and-operations.md), and [bounded state-machine playback](references/playback-and-extensions.md). Exported files, local adapter tests and external integrations are reported separately; these examples do not establish live integrations.
 
 ```powershell
+python -m pip install -r requirements-delivery.txt
 python scripts/doctor.py
 python scripts/demonstrate.py --all --output-dir output/capability-demos
-python -m unittest discover -s tests -v
+python scripts/test_rig_gate.py compatibility
 ```
+
+These are the 2D commands. [Environments and optional tools](#environments-and-optional-tools) lists what 3D work and each external tool add.
 
 Each demonstration produces real inspectable files, a review desk and `acceptance.json`. All demonstrations are explicitly synthetic fixtures, with no model calls or live installation. [Traceability and validation](references/traceability.md) maps every requirement to evidence.
 
@@ -312,7 +333,7 @@ For a complete model-free regression demonstration:
 ```bash
 python scripts/production_regression_demo.py --output-dir output/production-fixture --movie
 python scripts/production.py --help
-python -m unittest discover -s tests -v
+python scripts/test_rig_gate.py compatibility
 ```
 
 The synthetic demonstration covers three scenes and individually drawn full-frame overrides as well as layered acting. Its generated acceptance records are explicitly synthetic. The local preview supports scrubbing, stepping, audio seeking, track visibility and pinned comparisons; exact final timing comes from offline frames and PCM. The supported editor handoff exports PNG/WAV and layered OpenRaster snapshots for Krita. An adapter roundtrip is reported separately from actually running an available Krita installation.
@@ -384,11 +405,14 @@ flowchart LR
 | `scripts/extract_strip_frames.py` | Conservative slots, shared viewport/scale, masking and hash provenance |
 | `scripts/inspect_frames.py` | Exact files/provenance, geometry, temporal and consistency measurements |
 | `scripts/compose_atlas.py` | Builds the `1536×1872` PNG + WebP atlas |
+| `scripts/export_game_2d.py` | Aseprite and TexturePacker JSON for an existing atlas, whose pixels stay unchanged |
 | `scripts/validate_atlas.py` | Checks geometry, used and unused cells, and transparency |
 | `scripts/make_contact_sheet.py` | Lays out every frame on one sheet for a human-eye check |
 | `scripts/render_animation_previews.py` | Renders one GIF per row so motion can be judged |
 | `scripts/export_assets.py` | Frames, atlas, stills, GIF/WebP and bounded browser state-machine playback |
+| `scripts/vfx2d_bubbles.py` | Draws speech, thought and shout [bubbles](references/vfx2d-bubbles.md) with fitted text and a tail pointing to the speaker, as SVG and PNG |
 | `scripts/asset_exporters.py` | Printable cards, flipbooks, boards, stimuli, Xcursor and craft grids |
+| `scripts/vfx2d_particles.py` | Draws seeded dust, spark, sparkle, smoke and speed-line [effect strips](references/vfx2d-particles.md) |
 | `scripts/demonstrate.py` | Original capability demonstrations plus selected character-state fixture workflows |
 | `scripts/demonstrate_states.py` | Five catalog-to-profile import, extraction, review and export demonstrations |
 | `scripts/production.py` | Project/cast validation, coverage, generation bindings, versioned imports, scoped reviews, impact, rendering and archive CLI |
@@ -397,9 +421,11 @@ flowchart LR
 | `scripts/production_demo.py` / `production_regression_demo.py` | Retained production-art pilot and separate model-free regression scenes |
 | `scripts/production_sources.py` / `production_bundle.py` | Exact source transport and verified complete-project bundle transport |
 | `scripts/character_decomposition.py` | Source-preserving character import, semantic component extraction, deterministic reconstruction and validation |
+| `scripts/vfx2d_compositor.py` | Adds a ground shadow, a rim light and a glow to a [transparent drawing](references/vfx2d-compositor.md) |
 | `scripts/decomposition_masks.py` / `scripts/decomposition_spec.py` | Bounded source-space masks and strict extensible character contracts |
 | `scripts/decomposition_review.py` | Source-bound component corrections, review evidence and revision restoration |
 | `scripts/decomposition_package.py` / `scripts/decomposition_reuse.py` | Validated portable layer packages and provenance-tracked forward generation inputs |
+| `scripts/sprite2d_isotiles.py` | [16/47-tile auto-tile atlases and 2:1 isometric tile packs](references/sprite2d-isotiles.md) with exact seam checks and Tiled/Godot metadata |
 
 **Design principles**
 
@@ -410,9 +436,35 @@ flowchart LR
 
 More detail lives in [`SKILL.md`](SKILL.md), [`references/animation-rows.md`](references/animation-rows.md), [`references/codex-pet-contract.md`](references/codex-pet-contract.md) and [`references/qa-rubric.md`](references/qa-rubric.md).
 
-Run `python -m unittest discover -s tests -v` for the complete local regression suite, including model-free reconstruction checks against retained non-fixture pilot sources. These tests do not call imagegen or confer artwork approval. `python tests/fixture_workflow.py --output-dir C:/work/hatch-fixture-demo --profile examples/web-status.json` creates a clearly labeled legacy demonstration without calling imagegen or installing a pet.
+### Environments and optional tools
 
-For the existing 2D suite, use a separate environment with `requirements-delivery.txt` and a local Playwright Chromium binary, then run `HATCH_DECOMPOSITION_BROWSER_TEST=1 python scripts/test_rig_gate.py compatibility`. For complete discovery including the optional 3D tests, install `requirements-test.txt` and `requirements-rig-test.txt` in another environment and run `python -m unittest discover -s tests -v`. These environments have different pinned dependency versions; do not combine the delivery and rig requirement files. Install Chromium separately inside **each** environment with its own `python -m playwright install chromium`; the pinned Playwright versions require different browser builds. Set `HATCH_DECOMPOSITION_BROWSER_TEST=1` when running either suite to opt into the decomposition browser regression. Blender, the Khronos validator and opt-in browser checks have separate setup and release gates in [the 3D guide](references/3d-rigging.md); an optional-tool skip is not an interoperability pass. The standalone `scripts/doctor.py` reports local capabilities without requiring browser tools.
+Install only the row you need. Ordinary 2D use needs no 3D package, Blender, Node or browser. The tested Python is 3.12, except where a row says otherwise.
+
+| Use | Install with `python -m pip install` | What it adds |
+| --- | --- | --- |
+| **Minimal 2D**: hatch, export and test the 2D pipeline | `-r requirements-delivery.txt` | Pillow, jsonschema and the Playwright package |
+| **3D commands**: `rig.py`, `model3d.py` and other 3D scripts | `"Pillow>=10.1" -r requirements-rig.txt` | NumPy, jsonschema and strict JPEG checks |
+| **Full 3D rigging and contract suite** | `-r requirements-rig-test.txt` | The 3D packages, Pillow, Playwright and pygltflib |
+| **Render3D image verification and `--test-scope all`** | `-r requirements-render3d-test.txt` | The rig test packages plus OpenEXR and pypng |
+| Optional [image analysis](references/decomposition-analysis.md) | `-r requirements-analysis.txt` | OpenCV |
+| Optional [PyBullet physics worker](references/physics-backends.md) | `-r requirements-physics-pybullet.txt`, on Python 3.11 | PyBullet and its own NumPy |
+
+Give each row its own virtual environment. `requirements-delivery.txt` and `requirements-rig-test.txt` pin different versions, so pip cannot install them together. `requirements-test.txt` only lists the oldest 2D versions; no gate uses it, and it has no 3D packages.
+
+These external tools are optional, and pip does not install them:
+
+| Tool | Tested version | Needed for | Setup |
+| --- | --- | --- | --- |
+| Blender | 4.5.3 LTS | `.blend` import and export, Blender renders, physics | [Checksum and install guide](tools/rig/README.md), then set `HATCH_BLENDER` |
+| Node.js with the Khronos glTF Validator | Node 22, validator 2.0.0-dev.3.10 | Independent glTF checks; Node alone also runs some 2D tests | `npm ci --ignore-scripts --prefix tools/rig` |
+| Playwright Chromium | The build each Playwright version selects | Browser previews and browser tests | `python -m playwright install chromium`, in **each** environment |
+| FFmpeg and ffprobe | No fixed version | Movies and silent video | On `PATH` |
+| Krita | No fixed version | One native editor test | On `PATH`, or set `HATCH_KRITA_EXECUTABLE` |
+| OpenSCAD, FreeCAD, CadQuery/OCP, OpenUSD (`usd-core`) | None yet | Planned CAD and USD work; no command or gate here runs them | Nothing to install |
+
+`python scripts/doctor.py` and `python scripts/rig.py doctor` report what is installed. [Test environments and gates](CONTRIBUTING.md#test-environments-and-gates) gives gate commands and links to the remaining CI checks and their setup. The tests do not call imagegen or confer artwork approval, and a skipped optional tool is not an interoperability pass.
+
+`python tests/fixture_workflow.py --output-dir C:/work/hatch-fixture-demo --profile examples/web-status.json` creates a clearly labeled legacy demonstration without calling imagegen or installing a pet.
 
 See [contributor and triage guidance](CONTRIBUTING.md) for evidence terminology,
 label governance and the separation between local tests, CI and production review.

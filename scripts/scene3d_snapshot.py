@@ -1,8 +1,9 @@
 """Materialize complete Scene3D dependency snapshots to a new owned destination.
 
 This is a portable immutable snapshot, not a replacement for editor autosave or
-project revision storage. Existing scene/shot versions are retained exactly;
-edited versions receive new identities before any project is published.
+project revision storage. Existing scene/shot versions are retained exactly
+unless the caller leaves out the versions its edit replaces; edited versions
+receive new identities before any project is published.
 """
 from __future__ import annotations
 
@@ -10,31 +11,169 @@ from contextlib import contextmanager, ExitStack
 from copy import deepcopy
 import errno
 import hashlib
+from itertools import count
 import os
+import re
 from pathlib import Path
 import stat
 import sys
 import tempfile
+import unicodedata
 import zipfile
 
 from asset_library import read_source_bytes
 from atomic_publish import (_rename_no_replace, pinned_directory, pinned_directory_fd, private_stage,
                             private_stage_fd, private_stage_fd_supported, private_stage_supported,
                             windows_private_stage, windows_private_stage_supported)
-from rig_errors import RigError, timestamp, decode_json, directory_capability, open_payload, open_payload_at
-from scene3d_contracts import (all_refs, canonical_bytes, load_project, load_project_at,
-                               portable_path, validate_document)
+from rig_errors import RigError, timestamp, directory_capability, open_payload, open_payload_at
+from scene3d_contracts import (MANIFEST_KINDS, all_refs, canonical_bytes, decode_manifest,
+                               load_project, load_project_at, portable_path, validate_document)
 from scene3d_graph import require
 
 
 def version_patch(version):
-    major, minor, patch = map(int, version.split('.'))
-    return f'{major}.{minor}.{patch+1}'
+    _version_key(version)
+    major, minor, patch = version.split('.')
+    prefix = patch.rstrip('9')
+    patch = (prefix[:-1] + str(int(prefix[-1]) + 1) if prefix else '1') + '0' * (len(patch) - len(prefix))
+    return f'{major}.{minor}.{patch}'
+
+
+def _version_key(version):
+    require(type(version) is str and re.fullmatch(r'(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)', version) is not None,
+            'Version must be a numeric major.minor.patch.')
+    return tuple((len(part), part) for part in version.split('.'))
+
+
+def _next_version(references, identifier, files):
+    """Select an automatic version and an available portable manifest path."""
+    version = version_patch(max((r['version'] for r in references if r['id'] == identifier), key=_version_key))
+    # Snapshot paths are already NFC, as required by the loader.
+    occupied = {path.casefold() for path in files}
+    directories = {}
+    for path in sorted(files):
+        parent = path.rpartition('/')[0]
+        while parent and parent.casefold() not in directories:
+            directories[parent.casefold()] = parent
+            parent = parent.rpartition('/')[0]
+    for index in count():
+        root = 'versions' if index == 0 else f'versions-{index}'
+        parent = f'{root}/{identifier}'
+        if root not in occupied and parent not in occupied:
+            parent = directories.get(parent, f'{directories.get(root, root)}/{identifier}')
+            break
+    occupied.update(directories)
+    # The usual filename is ASCII, so characters and bytes count the same.
+    while len(version) + len('.json') <= 255:
+        path = f'{parent}/{version}.json'
+        if path.casefold() not in occupied:
+            return version, path
+        version = version_patch(version)
+    stem = 'version-' + hashlib.sha256(version.encode('ascii')).hexdigest()
+    for index in count():
+        filename = stem if index == 0 else f'{stem}-{index}'
+        path = f'{parent}/{filename}.json'
+        if path.casefold() not in occupied:
+            return version, path
+
+
+@contextmanager
+def _writing_snapshot():
+    try:
+        yield
+    except OSError as exc:
+        if exc.errno == errno.ENAMETOOLONG or getattr(exc, 'winerror', None) == 206:
+            raise RigError('SCENE3D_DESTINATION', 'A snapshot path is too long to publish.',
+                           stage='scene3d-snapshot') from exc
+        raise
 
 
 def _file_reference(document, payload, path):
     return dict(kind=document['kind'], id=document['id'], version=document['version'],
                 path=path, sha256=hashlib.sha256(payload).hexdigest())
+
+
+def _prepare_document(document):
+    if isinstance(document, bytes):
+        require(document, 'Manifest bytes cannot be empty.')
+        return decode_manifest(document), document
+    return document, canonical_bytes(document)
+
+
+def _load_payload_documents(roots, documents, files, check_version):
+    """Discover available typed payloads before allocating new versions."""
+    pending = list(roots)
+    while pending:
+        for reference in all_refs(pending.pop()):
+            path = reference['path']
+            # Missing paths may be generated by this edit. Check them when
+            # building the lock after the new scene and shots are in place.
+            if reference.get('kind') not in MANIFEST_KINDS or path in documents or path not in files:
+                continue
+            require(path.endswith('.json'), 'Scene3D manifests must use .json filenames.')
+            payload = files[path]
+            require(hashlib.sha256(payload).hexdigest() == reference['sha256'], 'Dependency hash mismatch: ' + path)
+            document = decode_manifest(payload, expected=reference)
+            check_version(document)
+            documents[path] = document
+            pending.append(document)
+
+
+def _reachable(project, documents):
+    """Every path the project needs, following each document it leads to."""
+    paths, pending = set(), [project]
+    while pending:
+        for reference in all_refs(pending.pop()):
+            path = reference['path']
+            if path not in paths:
+                paths.add(path)
+                if path in documents:
+                    pending.append(documents[path])
+    return paths
+
+
+def _leave_out_replaced(project, documents, replaced):
+    """Drop unneeded replaced manifests; return every path still needed.
+
+    A scene and its shots refer to each other, so ``replaced`` goes as a whole or,
+    when anything that stays refers to one of them, stays as a whole.
+    """
+    # A filename and digest cannot prove who authored a provenance input.
+    # Preserve these inputs, including history from older snapshots.
+    lists = ('scenes', 'shots', 'dependency_lock')
+    # An independent lock (for example, evidence) can name the same bytes.
+    without = project.copy()
+    for field in lists:
+        without[field] = [r for r in project[field] if r != replaced.get(r['path'])]
+    needed = _reachable(without, documents)
+    if needed & replaced.keys():
+        needed = _reachable(project, documents)
+    else:
+        project.update({field: without[field] for field in lists})
+    for path in documents.keys() - needed:
+        del documents[path]
+    return needed
+
+
+def _validate_snapshot_paths(paths):
+    """Reject inventories that cannot be stored as portable file trees."""
+    folded_paths = {}
+    for path in paths:
+        parts = portable_path(path).split('/')
+        require(all(len(part.encode('utf-8')) <= 255 for part in parts),
+                'Snapshot path component exceeds 255 UTF-8 bytes.', 'SCENE3D_SNAPSHOT_PATH')
+        for i in range(1, len(parts) + 1):
+            prefix = '/'.join(parts[:i])
+            folded = unicodedata.normalize('NFC', prefix).casefold()
+            is_file = i == len(parts)
+            previous = folded_paths.get(folded)
+            if previous is not None:
+                require(previous[1] == is_file, 'Snapshot file path is also a directory.',
+                        'SCENE3D_SNAPSHOT_PATH')
+                require(not is_file and previous[0] == prefix,
+                        'Snapshot contains portable path aliases.', 'SCENE3D_SNAPSHOT_PATH')
+            else:
+                folded_paths[folded] = (prefix, is_file)
 
 
 def _admit_destination(destination):
@@ -170,17 +309,18 @@ def _publish_snapshot_fd(destination, parent_identity, files, expected, legacy_p
         stage = stack.enter_context(_stage_directory(private, ('project',)))
         identity = os.fstat(stage)
         for path, payload in sorted(files.items()):
-            *parts, name = portable_path(path).split('/')
-            with _stage_directory(stage, parts, create=True) as directory:
-                flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
-                fd = os.open(name, flags, 0o666, dir_fd=directory)
-                try:
-                    with os.fdopen(fd, 'wb', closefd=False) as stream:
-                        stream.write(payload)
-                        stream.flush()
-                        os.fsync(fd)
-                finally:
-                    os.close(fd)
+            with _writing_snapshot():
+                *parts, name = portable_path(path).split('/')
+                with _stage_directory(stage, parts, create=True) as directory:
+                    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
+                    fd = os.open(name, flags, 0o666, dir_fd=directory)
+                    try:
+                        with os.fdopen(fd, 'wb', closefd=False) as stream:
+                            stream.write(payload)
+                            stream.flush()
+                            os.fsync(fd)
+                    finally:
+                        os.close(fd)
         _verify_snapshot_contracts_fd(stage, expected, legacy_prefix)
         _snapshot_readback_fd(stage, expected)
         try:
@@ -205,14 +345,21 @@ def _publish_snapshot_fd(destination, parent_identity, files, expected, legacy_p
 
 def snapshot_project(source_root, destination, graph=None, *, scene_path=None,
                      scene_version=None, project_version=None, derived_documents=None,
-                     extra_payloads=None, max_bytes=1024**3, expected_project_sha256=None):
+                     extra_payloads=None, max_bytes=1024**3, expected_project_sha256=None,
+                     keep_replaced=True):
     """Copy and revalidate actual source bytes, then exclusively publish a closure.
 
     New scene versions coexist with original scene/shot versions. The return value
     selects the new scene explicitly; no hidden mutable ``latest`` binding exists.
-    Additional derived documents must already reference complete input payloads.
+    Derived documents can pin manifests generated by the same save.
     Graph edits require the exact source project digest used to prepare the graph.
+
+    ``keep_replaced=False`` is for callers that keep the source themselves. It leaves
+    out the scene and shot versions this edit replaces, unless something else in the
+    project refers to them. Existing provenance inputs remain. The new scene and
+    project then name the SHA256 of their source in ``provenance.tool``.
     """
+    require(type(keep_replaced) is bool, 'Keeping replaced versions must be true or false.')
     require(type(max_bytes) is int and 0 < max_bytes <= 1024**3, 'Invalid snapshot byte budget.')
     require(expected_project_sha256 is None or type(expected_project_sha256) is str and
             len(expected_project_sha256) == 64 and all(c in '0123456789abcdef' for c in expected_project_sha256),
@@ -243,6 +390,8 @@ def snapshot_project(source_root, destination, graph=None, *, scene_path=None,
         total += len(payload)
         require(total <= max_bytes, 'Snapshot byte budget exceeded.', 'SCENE3D_SNAPSHOT_LIMIT')
         files[path] = payload
+    # Linked 2D files and additional payloads are never left out.
+    removable = set(files) - {'project.json'} - set(extra_payloads or {})
     legacy = bundle['project']['linked_2d_project']
     legacy_prefix = None
     if legacy is not None:
@@ -268,6 +417,7 @@ def snapshot_project(source_root, destination, graph=None, *, scene_path=None,
                                 'Legacy archive content failed exact-byte verification.', 'SCENE3D_LEGACY_SOURCE')
                         require(path not in files or files[path] == payload, 'Legacy/project path collision.')
                         files[path] = payload
+                        removable.discard(path)
                         require(sum(map(len, files.values())) <= max_bytes, 'Legacy closure exceeds snapshot byte budget.')
         except (ValueError, OSError, zipfile.BadZipFile) as exc:
             if isinstance(exc, RigError):
@@ -278,12 +428,19 @@ def snapshot_project(source_root, destination, graph=None, *, scene_path=None,
     project = deepcopy(bundle['project'])
     active_scene = None
     additions = []
-    def add_document(document, path=None):
-        if isinstance(document, bytes):
-            require(0 < len(document) <= 16*1024*1024, 'Manifest bytes exceed the document bound.')
-            payload = document
-            document = validate_document(decode_json(payload))
-        else:
+    replaced = {}
+
+    def check_supplied_version(document):
+        if keep_replaced or document['kind'] not in ('scene3d-scene', 'scene3d-shot'):
+            return
+        versions = [d['version'] for d in bundle['documents'].values()
+                    if d['kind'] == document['kind'] and d['id'] == document['id']]
+        if versions:
+            require(_version_key(document['version']) > max(map(_version_key, versions)),
+                    'Compact supplied version must exceed every registered version.', 'SCENE3D_IMMUTABLE')
+
+    def add_document(document, path=None, *, payload=None):
+        if payload is None:
             payload = canonical_bytes(document)
         path = path or 'versions/'+document['id']+'/'+document['version']+'.json'
         portable_path(path)
@@ -308,16 +465,16 @@ def snapshot_project(source_root, destination, graph=None, *, scene_path=None,
         require(path not in files or files[path] == payload, 'Additional payload conflicts with original bytes.',
                 'SCENE3D_IMMUTABLE')
         files[path] = payload
-    combined_derived = graph.derived_documents() if graph is not None else {}
-    for path, document in (derived_documents or {}).items():
-        if path in combined_derived:
-            prior = combined_derived[path]
-            prior_payload = prior if isinstance(prior, bytes) else canonical_bytes(prior)
-            payload = document if isinstance(document, bytes) else canonical_bytes(document)
-            require(prior_payload == payload, 'Conflicting derived document.')
-        combined_derived[path] = document
-    for path, document in combined_derived.items():
-        add_document(document, path)
+    graph_derived = graph.derived_documents() if graph is not None else {}
+    combined_derived = {path: _prepare_document(document) for path, document in graph_derived.items()}
+    for path, supplied in (derived_documents or {}).items():
+        document, payload = _prepare_document(supplied)
+        require(path not in combined_derived or combined_derived[path][1] == payload, 'Conflicting derived document.')
+        combined_derived[path] = document, payload
+    for path, (document, payload) in combined_derived.items():
+        check_supplied_version(document)
+        add_document(document, path, payload=payload)
+    _load_payload_documents((documents[r['path']] for r in additions), documents, files, check_supplied_version)
     if graph is not None:
         require(scene_path in bundle['documents'] and bundle['documents'][scene_path]['kind'] == 'scene3d-scene',
                 'Select the exact original scene for this edit.')
@@ -325,7 +482,19 @@ def snapshot_project(source_root, destination, graph=None, *, scene_path=None,
         replacement = graph.document()
         require(replacement['id'] == original['id'] and replacement['version'] == original['version'],
                 'Edited working document must retain its original identity/version until snapshot promotion.')
-        replacement['version'] = scene_version or version_patch(original['version'])
+        _load_payload_documents([replacement], documents, files, check_supplied_version)
+        scene_versions = [d for d in documents.values()
+                          if d['kind'] == 'scene3d-scene' and d['id'] == original['id']]
+        if keep_replaced and scene_version == '':
+            scene_version = None
+        if scene_version is not None and not keep_replaced:
+            highest = max((d['version'] for d in scene_versions), key=_version_key)
+            require(_version_key(scene_version) > _version_key(highest),
+                    'Compact scene version must exceed every registered version of the scene.', 'SCENE3D_IMMUTABLE')
+        if scene_version is None:
+            replacement['version'], replacement_path = _next_version(scene_versions, original['id'], files)
+        else:
+            replacement['version'], replacement_path = scene_version, None
         require(replacement['version'] != original['version'], 'Edited scene needs a new immutable version.',
                 'SCENE3D_IMMUTABLE')
         replacement['provenance']['origin'] = 'derived'
@@ -343,9 +512,13 @@ def snapshot_project(source_root, destination, graph=None, *, scene_path=None,
         if replacement['provenance']['fixture']:
             project['provenance']['fixture'] = True
             project['status'] = 'fixture'
-        replacement['provenance']['inputs'].append(dict(path=scene_path,
-                                                     sha256=bundle['inventory'][scene_path]['sha256']))
-        active_scene = add_document(replacement)
+        original_sha256 = bundle['inventory'][scene_path]['sha256']
+        if keep_replaced:
+            replacement['provenance']['inputs'].append(dict(path=scene_path, sha256=original_sha256))
+        else:
+            replacement['provenance']['tool'] += ' from sha256:'+original_sha256
+        replaced[scene_path] = _file_reference(original, files[scene_path], scene_path)
+        active_scene = add_document(replacement, replacement_path)
         project['scenes'].append(active_scene)
         # Existing shots remain valid against the retained old scene; new exact
         # shot versions bind the edited scene without overwriting their originals.
@@ -354,25 +527,38 @@ def snapshot_project(source_root, destination, graph=None, *, scene_path=None,
             if old_shot['scene']['path'] != scene_path:
                 continue
             shot = deepcopy(old_shot)
-            shot['version'] = version_patch(shot['version'])
+            shot['version'], shot_path = _next_version(
+                (d for d in documents.values() if d['kind'] == 'scene3d-shot'), shot['id'], files)
             shot['scene'] = deepcopy(active_scene)
-            project['shots'].append(add_document(shot))
+            project['shots'].append(add_document(shot, shot_path))
+            replaced[reference['path']] = reference
     original_project = files['project.json']
-    history = 'history/project-'+hashlib.sha256(original_project).hexdigest()+'.json'
-    files[history] = original_project
+    original_project_sha256 = hashlib.sha256(original_project).hexdigest()
     project['version'] = project_version or version_patch(project['version'])
     project['modified_at'] = timestamp()
     require(project['version'] != bundle['project']['version'], 'Snapshot needs a new project version.', 'SCENE3D_IMMUTABLE')
     project['provenance']['origin'] = 'derived'
     project['provenance']['tool'] = 'scene3d-complete-dependency-snapshot-v1'
-    project['provenance']['inputs'].append(dict(path=history, sha256=hashlib.sha256(original_project).hexdigest()))
+    if keep_replaced:
+        history = 'history/project-'+original_project_sha256+'.json'
+        files[history] = original_project
+        project['provenance']['inputs'].append(dict(path=history, sha256=original_project_sha256))
+    else:
+        project['provenance']['tool'] += ' from sha256:'+original_project_sha256
     project['dependency_lock'].extend(additions)
+    left_out = {}
+    if not keep_replaced:
+        for path in sorted(removable - _leave_out_replaced(project, documents, replaced)):
+            payload = files.pop(path)
+            left_out[path] = dict(bytes=len(payload), sha256=hashlib.sha256(payload).hexdigest())
     # Lock any exact references added by expanded prefabs or imported assets.
     locked = {(r['kind'], r['id'], r['version']): r for r in project['dependency_lock']}
     for document in [project, *documents.values()]:
         for r in all_refs(document):
             if 'kind' not in r:
                 continue
+            if r['kind'] in MANIFEST_KINDS:
+                require(r['path'] in documents, 'Missing regular dependency: ' + r['path'])
             key = (r['kind'], r['id'], r['version'])
             require(key not in locked or locked[key] == r, 'Conflicting dependency version in snapshot.',
                     'SCENE3D_IMMUTABLE')
@@ -383,9 +569,10 @@ def snapshot_project(source_root, destination, graph=None, *, scene_path=None,
     total = sum(map(len, files.values()))
     require(total <= min(max_bytes, project['budgets']['max_bytes']) and len(files) <= project['budgets']['max_files'],
             'Snapshot exceeds project file/byte budgets.', 'SCENE3D_SNAPSHOT_LIMIT')
+    _validate_snapshot_paths(files)
     def snapshot_receipt():
         return dict(destination=str(destination), project_sha256=hashlib.sha256(files['project.json']).hexdigest(),
-                    project_version=project['version'], active_scene=active_scene,
+                    project_version=project['version'], active_scene=active_scene, left_out=left_out,
                     inventory={path: dict(bytes=len(payload), sha256=hashlib.sha256(payload).hexdigest())
                                for path, payload in sorted(files.items())},
                     status='complete-byte-and-contract-verified', production_approved=False)
@@ -456,12 +643,13 @@ def snapshot_project(source_root, destination, graph=None, *, scene_path=None,
             info = stage.stat()
             identity = (info.st_dev, info.st_ino)
         for path, payload in sorted(files.items()):
-            target = stage / portable_path(path)
-            target.parent.mkdir(parents=True, exist_ok=True)
-            with target.open('xb') as stream:
-                stream.write(payload)
-                stream.flush()
-                os.fsync(stream.fileno())
+            with _writing_snapshot():
+                target = stage / portable_path(path)
+                target.parent.mkdir(parents=True, exist_ok=True)
+                with target.open('xb') as stream:
+                    stream.write(payload)
+                    stream.flush()
+                    os.fsync(stream.fileno())
         verified = load_project(stage)
         if legacy_prefix is not None:
             from production_contracts import load_project as load_legacy_project

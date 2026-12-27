@@ -46,6 +46,21 @@ class SourceSnapshot:
         self.close()
 
 
+def _claim_name(spellings, name):
+    """Refuse a file or folder name that differs from an earlier one only in case or Unicode form."""
+    level, parts = spellings, name.split('/')
+    for depth, part in enumerate(parts):
+        key = unicodedata.normalize('NFC', part).casefold()
+        kept, inside = level.setdefault(key, (part, {}))
+        if kept != part:
+            raise RigError('RIG_PATH', 'Two source names differ only in letter case or Unicode form. '
+                           'They can be one name on Windows or macOS.', asset=name,
+                           expected='/'.join((*parts[:depth], kept)), observed='/'.join(parts[:depth+1]),
+                           correction='Use one spelling for this file or folder in the model and on disk, '
+                                      'or rename one of the two.')
+        level = inside
+
+
 def import_snapshot(path, *, scale=1., limits=None, blender=None):
     """Import one frozen local closure, preserving source bytes and identities.
 
@@ -72,9 +87,13 @@ def import_snapshot(path, *, scale=1., limits=None, blender=None):
     root_identity = (source_info.st_dev, source_info.st_ino)
     temporary = tempfile.TemporaryDirectory(prefix='rig-source-')
     root = Path(temporary.name).resolve()
-    records, aliases = {}, {}
+    records, spellings = {}, {}
     total = 0
     read_bytes = 0
+
+    def check_size(name, size, maximum, code, message):
+        require(size <= maximum, code, f'{message} It is {size} bytes; the limit is {maximum}.',
+                asset=name, expected=maximum, observed=size)
 
     def capture(source, maximum, *, code='RIG_LIMIT_SOURCE',
                 message='Source exceeds its encoded-byte budget.', allow_empty=False):
@@ -84,16 +103,14 @@ def import_snapshot(path, *, scale=1., limits=None, blender=None):
             name = source.relative_to(source_root).as_posix()
         except ValueError as exc:
             raise RigError('RIG_PATH', 'Source dependency escapes the entry directory.') from exc
-        alias = unicodedata.normalize('NFC', name).casefold()
-        require(alias not in aliases or aliases[alias] == name,
-                'RIG_PATH', 'Source closure contains colliding portable paths.', asset=name)
+        _claim_name(spellings, name)
         target = root/name
         if name not in records:
             require(len(records) < limits['archive_files'], 'RIG_LIMIT_FILES', 'Source closure exceeds its file budget.')
             with open_payload(source_root, name, root_identity=root_identity) as (stream, info):
                 require(allow_empty or info.st_size > 0,
                         'RIG_LIMIT_SOURCE', 'Source must contain bytes.', asset=name)
-                require(info.st_size <= min(maximum, limits['source_bytes']), code, message, asset=name)
+                check_size(name, info.st_size, min(maximum, limits['source_bytes']), code, message)
                 require(info.st_size <= limits['dependency_bytes'] - total,
                         'RIG_LIMIT_DEPENDENCIES', 'Source closure exceeds its encoded-byte budget.', asset=name)
                 require(info.st_size <= limits['memory_bytes']//3,
@@ -107,11 +124,10 @@ def import_snapshot(path, *, scale=1., limits=None, blender=None):
                         digest.update(chunk);output.write(chunk)
                 require(count == info.st_size, 'RIG_SOURCE_CHANGED', 'Source size changed during capture.', asset=name)
             total += count
-            aliases[alias] = name
             records[name] = dict(path=name, bytes=count, sha256=digest.hexdigest())
         size = records[name]['bytes']
         require(allow_empty or size > 0, 'RIG_LIMIT_SOURCE', 'Source must contain bytes.', asset=name)
-        require(size <= maximum, code, message, asset=name)
+        check_size(name, size, maximum, code, message)
         read_bytes += size
         require(read_bytes * 3 <= limits['memory_bytes'], 'RIG_LIMIT_MEMORY', 'Aggregate parser source reads exceed their encoded memory budget.')
         return target.read_bytes()

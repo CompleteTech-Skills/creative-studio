@@ -1,4 +1,4 @@
-# GLB/glTF continuity inspection
+# GLB/glTF and saved rig continuity inspection
 
 This slice of issue #114 uses the canonical rig importer's glTF reader,
 preflight, and model importer. It provides read-only engineering evidence for
@@ -38,17 +38,53 @@ names. The receipt reports distance in meters and as a fraction of observed
 height. Landmark names are authored. Optional variant references are separately
 verified evidence pointers. They confer no approval.
 
+## Saved native rigs
+
+Supply a `hatch-3d-rig` source reference to the saved `rig.json` with its
+manifest ID and version. Dependencies are the files the native loader consumes
+under that rig directory. Include `identity.json`, the original source and its
+dependencies, the geometry and skin bundles, animation clips, validation
+records, review receipts, and the evidence referenced by those receipts. Supply
+each consumed path once. History and other project files outside that inventory
+stay on disk. A rig restored through the native ZIP API uses the same inspection
+request and pin rules.
+
+The inspector bounds the total size of the saved-rig pins by its dependency
+byte and memory budgets during capture, before returning an inspection, and
+before returning a comparison. The native loader combines the request and
+manifest limits and applies `source_bytes` to the original model.
+Saved-rig variant references are checked as a separate group under the
+inspector's dependency byte and memory budgets, including on rechecks.
+The native preflight checks the consumed inventory and reserves capacity for
+geometry analysis and receipt projection before the loader materializes arrays.
+The receipt reports the combined estimate in `native_analysis_admission`. The
+native loader accounts for image framing and clip limits in its load estimate.
+This path reports the saved rest hierarchy, inverse binds, weights, and geometry
+of the pinned rig. It inventories saved animation channels. Target validity and
+playback are unverified. The source directory and its parent require read access.
+The inspector creates its copy in temporary storage and rechecks source pins
+before returning. Production artwork approval requires a separate review.
+
 ## What the receipts measure
 
 Receipts retain selected scene hierarchy and transforms, geometry measurements,
-array fingerprints, imported skin joints and bind data, material inputs,
+array fingerprints, skin joints and bind data, material inputs,
 texture hashes, sampler and UV bindings, morphs, and source extension and
-animation-channel inventories. Skin records carry the canonical importer's
-method. `imported` identifies a source skin carried into the normalized model.
-`rigid` identifies a binding synthesized by the importer for an unskinned
-instance in a scene with a skeleton. The inverse bind matrices use the
-normalized importer rest space. Software hashes identify selected on-disk
-implementations, including the native JPEG verifier.
+animation-channel inventories.
+
+For direct GLB/glTF inspection, `imported` means the importer carried a source
+skin into the normalized model. `rigid` means the importer synthesized a
+binding for an unskinned instance in a scene with a skeleton.
+
+Saved rigs report the stored skin method. Weights can be generated after
+import, as in the robotic example, so `rigid` alone cannot tell you whether
+the importer created the binding.
+
+Each skin record's `inverse_bind_space`
+identifies the space used by its inverse bind matrices. GLB/glTF matrices use
+normalized importer rest space. Saved-rig matrices use saved native rest space.
+Software hashes identify selected on-disk implementations, including the
+native JPEG verifier.
 
 Public observations use stable node, primitive, and bone indices. They retain
 typed core shader fields, validated extension texture bindings, sampler settings, and
@@ -60,16 +96,20 @@ Texture slot color spaces describe portable glTF semantics. Their UV binding
 uses the texture transform coordinate set when specified, otherwise the base
 coordinate set or glTF default of zero. Optional extensions outside supported coverage yield partial
 evidence. Recognized material extensions with semantics beyond the projected
-fields also yield partial material coverage. The native reader rejects
+fields also yield partial material coverage. Saved rigs count retained material, texture,
+sampler and texture-binding extension occurrences during admission. Unobserved
+extensions at these locations keep material identity unknown. The native reader rejects
 unsupported required extensions.
 
 The comparison reports main-file byte identity and full closure byte identity.
 It measures triangle surfaces, attributes and morphs, height-normalized
 surfaces, and materials and textures. `observed_material_identity` compares the
 projected material fields, texture bytes, sampler settings, and the slot at
-each source node and primitive index. A position-only change leaves those
-assignments intact. `material_identity` uses that result within the supported
-profile and is `null` if either input's material coverage is partial. The surface fingerprint uses coordinates
+each source node and primitive index for GLB/glTF, or at each saved mesh
+index for a native rig. A position-only change leaves those assignments
+intact. Both material identity fields are `null` when comparing a saved rig
+with a GLB/glTF file. Within a format, `material_identity` is `null` if either
+input's material coverage is partial. The surface fingerprint uses coordinates
 quantized to 1e-9 meters and is independent of winding and triangle order.
 Separate index fingerprints preserve connectivity evidence, including
 distinctions between shared indices and coincident vertices.
@@ -143,6 +183,6 @@ geometry and texture changes, partial material-extension comparison, exact
 external closure acceptance and missing pin rejection, and aggregate image
 capacity acceptance and rejection. The shared rig interoperability gate
 registers the inspection suite. Hosted probe evidence and independent
-Khronos Validator, Blender, and Three.js observations remain follow-up work. Native `rig.json`, owner capability registration, rig compatibility and
-facial classification, renderer-specific outputs, and production artwork
-review are outside this slice.
+Khronos Validator, Blender, and Three.js observations remain follow-up work.
+Owner capability registration, rig compatibility and facial classification,
+renderer-specific outputs, and production artwork review also remain open.

@@ -29,6 +29,7 @@ jobs:
             requirements-rig.txt
       - run: python -m pip install -r requirements-rig-test.txt
       - run: python -m unittest discover -s tests -p '*lookdev*py' -v
+      - run: python -m unittest discover -s tests -p test_rig_groom_textures.py -v
   physical-surfaces:
     runs-on: [self-hosted, linux, x64, cs-linux]
     timeout-minutes: 30

@@ -74,6 +74,13 @@ Identical bytes share a blob while distinct manifests retain their own provenanc
 The registry is the library authority, not a competing native rig or production
 version authority. There is no separate search index in this slice.
 
+Use local folders for the library, jobs folder and search index. SQLite requires
+file locks that some network drives do not preserve. Windows device namespace
+paths such as `\\?\` are rejected before creating a library. Share paths use
+an empty-authority SQLite URI, but opening a real Windows share has not been
+verified here. Search and managed index jobs are not part of this slice; their
+owners must integrate the shared URI helper and verify existing shared indexes.
+
 The asset search command proposed in #1216 is not available on this baseline.
 The `SearchIndex` module (#501) and the managed asset operations and index-job
 interface on which that command depends are absent. The existing SQLite storage
@@ -100,6 +107,15 @@ the actual search and job contracts.
 - `annotations(ref)` and `update_annotations(ref, expected_revision=..., tags=...,
   favorite=..., note=...)` use compare-and-swap revisions. A stale writer fails;
   annotations cannot alter a version digest or source/provenance content.
+
+Failures are `RigError` reports that never show a local path. A missing or
+unreadable root reports `LIBRARY_ROOT` and an absent or unopenable database
+reports `LIBRARY_DATABASE`, so callers no longer see `FileNotFoundError` or
+`FileExistsError` when opening or creating a library. `LIBRARY_SOURCE` gives the
+system's reason, and `asset` holds only the source file's own name when the path
+can be converted. Logical file paths inside a version stay complete. Database
+open and staged index SQLite failures report the SQLite error name when available,
+without exposing the original SQLite diagnostic.
 
 JSON Schema integer values retain their mathematical meaning: finite whole
 floating spellings such as `43.0` are accepted for byte counts and revision

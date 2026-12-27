@@ -83,6 +83,10 @@ MODULE_SECONDS = WINDOWS_MODULE_SECONDS if os.name == 'nt' else POSIX_MODULE_SEC
 OPTIONAL_NATIVE_KRITA = (
     'test_production_adapter.ProductionAdapterTests.'
     'test_actual_local_krita_import_export_and_layer_roundtrip')
+WINDOWS_POSIX_ONLY_PARTICLE_TESTS = (
+    'test_vfx2d_particles.HostileInputTests.test_a_missing_parent_that_becomes_a_symlink_is_refused',
+    'test_vfx2d_particles.HostileInputTests.test_missing_parents_are_created_inside_the_pinned_ancestor',
+)
 WINDOWS_NO_FIFO = (
     'test_style_catalog.CatalogIntegrityTests.'
     'test_loader_rejects_named_pipes_without_blocking')
@@ -291,8 +295,10 @@ def run_tests(destination, *, scope='2d', workers=None, directory=TESTS,
         _write_tests_log(destination / 'tests.log', names, logs, results, summary, seconds)
     skipped = summary['skipped']
     allowed = {OPTIONAL_NATIVE_KRITA}
-    if os.name == 'nt' and not hasattr(os, 'mkfifo'):
-        allowed.add(WINDOWS_NO_FIFO)
+    if os.name == 'nt':
+        allowed.update(WINDOWS_POSIX_ONLY_PARTICLE_TESTS)
+        if not hasattr(os, 'mkfifo'):
+            allowed.add(WINDOWS_NO_FIFO)
     unexpected = [item for item in skipped if item['test'] not in allowed]
     return {'ok': summary['ok'] and not unexpected, 'scope': scope,
             'run': summary['run'], 'failures': len(summary['failures']),

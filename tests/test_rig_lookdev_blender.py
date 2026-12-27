@@ -6,11 +6,13 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+from types import SimpleNamespace
 import unittest
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
 from lookdev_contracts import Registry, canonical_bytes, content_hash
-from lookdev_blender import _features, _validate_plan, gltf_material, material_plan
+from lookdev_blender import _features, _schema_check, _validate_plan, apply_displacement, gltf_material, material_plan
 from rig_errors import RigError
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -88,12 +90,38 @@ class BlenderMaterialAdmissionTests(unittest.TestCase):
 
     def test_bad_physical_values_reject_even_with_recomputed_digest(self):
         for key, value in [('roughness', -1), ('metallic', True), ('ior', 0), ('opacity', 2),
+                           ('metallic', 10**400), ('ior', -10**400), ('base_color', [0, 10**400, 0, 1]),
                            ('base_color', [0, 0, 0]), ('double_sided', 1), ('alpha_mode', 'OPAQUE\n')]:
             altered = plan(surface_resource())
             altered['surface'][key] = value
             altered['sha256'] = content_hash({k: v for k, v in altered.items() if k != 'sha256'})
-            with self.subTest(key=key), self.assertRaises(RigError):
+            with self.subTest(key=key), self.assertRaises(RigError) as caught:
                 _validate_plan(altered)
+            self.assertEqual(caught.exception.report['code'], 'LOOKDEV_BLENDER_PLAN')
+        # The plan digest already refuses these; the field check must not depend on that.
+        for value in (float('nan'), float('inf')):
+            with self.subTest(value=value), self.assertRaises(RigError):
+                _schema_check(value, {'type': 'number', 'minimum': 0}, {})
+
+    def test_displacement_settings_are_typed_before_the_mesh_is_read(self):
+        # Setting checks need no Blender. The mesh has no UVs, so valid settings stop at the next check.
+        mesh = SimpleNamespace(type='MESH', modifiers=(), data=SimpleNamespace(shape_keys=None, uv_layers=()))
+        valid = {'enabled': True, 'scale_meters': 0.1, 'midlevel': 0.5, 'max_subdivision': 1}
+        def code(limits=None, **changes):
+            with mock.patch('lookdev_blender._bpy'), self.assertRaises(RigError) as caught:
+                apply_displacement(mesh, None, {**valid, **changes}, **(limits or {}))
+            return caught.exception.report['code']
+        for value in (10**400, -10**400, True, '1', None, float('inf'), float('-inf'), float('nan'), 100.5):
+            for field in ('scale_meters', 'midlevel', 'max_subdivision'):
+                with self.subTest(field=field, value_type=type(value).__name__):
+                    self.assertEqual(code(**{field: value}), 'LOOKDEV_DISPLACEMENT')
+        for value in (10**400, True, '1', None, float('inf'), float('nan'), 0):
+            for limit in ('max_vertices', 'max_extent_meters'):
+                with self.subTest(limit=limit, value_type=type(value).__name__):
+                    self.assertEqual(code({limit: value}), 'LOOKDEV_DISPLACEMENT')
+        for changes in ({}, {'scale_meters': 100}, {'scale_meters': -100.0}, {'scale_meters': 0, 'midlevel': 1}):
+            with self.subTest(changes=changes):
+                self.assertEqual(code(**changes), 'LOOKDEV_DISPLACEMENT_UV')
 
     def test_recomputed_digest_cannot_move_plan_to_unsupported_engine(self):
         sss = {'weight': 0.8, 'radius_meters': [0.1, 0.2, 0.3], 'color': [0.2, 0.3, 0.4], 'method': 'random-walk'}
