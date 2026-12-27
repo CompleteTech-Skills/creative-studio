@@ -72,6 +72,21 @@ class HydrostaticsTests(unittest.TestCase):
         self.assertAlmostEqual(result.volume, 7 / 6)
         self.assertVectorAlmostEqual(result.center_of_buoyancy, (15 / 28, 15 / 28, 11 / 28))
 
+    def test_deeply_submerged_small_tetrahedron(self):
+        s = 0.00009
+        vertices = [(0, 0, 0), (s, 0, 0), (0, s, 0), (0, 0, s)]
+        faces = [(0, 2, 1), (0, 1, 3), (0, 3, 2), (1, 2, 3)]
+        for winding in (faces, [face[::-1] for face in faces]):
+            with self.subTest(winding=winding):
+                at_top = hydrostatics(vertices, winding, s, 1, (0, 0, 0))
+                deep = hydrostatics(vertices, winding, 10000, 1, (0, 0, 0))
+                self.assertAlmostEqual(deep.volume, s**3 / 6, delta=s**3 * 1e-14)
+                for value, expected, baseline in zip(
+                        deep.center_of_buoyancy, (s/4, s/4, s/4),
+                        at_top.center_of_buoyancy):
+                    self.assertAlmostEqual(value, expected, delta=s * 1e-12)
+                    self.assertAlmostEqual(value, baseline, delta=s * 1e-12)
+
 
 if __name__ == '__main__':
     unittest.main()

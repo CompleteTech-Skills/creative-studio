@@ -92,9 +92,12 @@ def hydrostatics(vertices, faces, water_level, density, center_of_mass, gravity=
     if len(seen) != len(faces):
         raise ValueError('mesh must have a single connected shell')
 
-    # The reference lies on the water plane: the missing planar cap has zero
-    # signed tetrahedral volume and moment, including at exact waterline vertices.
-    ref = (vertices[faces[0][0]][0], vertices[faces[0][0]][1], level)
+    # A partial hull needs a reference on the water plane so the omitted cap
+    # contributes zero. For a closed submerged hull, keep it near the hull to
+    # avoid cancellation when the water plane is far above it.
+    anchor = vertices[faces[0][0]]
+    fully_submerged = all(vertices[i][2] <= level for face in faces for i in face)
+    ref = anchor if fully_submerged else (anchor[0], anchor[1], level)
     volumes = []
     moments = [[], [], []]
     for face in faces:
