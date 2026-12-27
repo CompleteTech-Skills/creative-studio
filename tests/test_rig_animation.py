@@ -28,6 +28,22 @@ class RigAnimationTests(unittest.TestCase):
         np.testing.assert_allclose(evaluate_track(track,1),[1.5,0,0])
         track.update(path='rotation',values=[[0,0,0,1],[0,0,1,0]],in_tangents=[[0]*4]*2,out_tangents=[[0]*4]*2)
         self.assertAlmostEqual(np.linalg.norm(evaluate_track(track,1)),1)
+    def test_cubic_rotation_exact_dot_sign(self):
+        from rig_animation import signed_cubic_rotation
+        # The first four products cancel in pairs. Moving one component
+        # by one representable step must still select the correct arc.
+        for last, sign in [(-.1, 1), (math.nextafter(-.1, -1.), -1),
+                           (math.nextafter(-.1, 0.), 1)]:
+            with self.subTest(last=last):
+                a, b = [.5]*4, [.7, .1, -.7, last]
+                track = dict(times=[0., 1.], values=[a, b], path='rotation',
+                             interpolation='CUBICSPLINE', in_tangents=[[0]*4]*2,
+                             out_tangents=[[0]*4]*2)
+                right = sign*np.array(b)
+                expected = a + right
+                np.testing.assert_allclose(evaluate_track(track, .5), expected/np.linalg.norm(expected))
+                np.testing.assert_array_equal(signed_cubic_rotation(track)['values'][1], right)
+
     def test_cubic_rotation_aligns_right_key_and_incoming_tangent(self):
         cases = [
             ([[0, 0, 0, 1], [0, 0, 0, -1]], [[0]*4, [0]*4], [[0]*4, [0]*4]),

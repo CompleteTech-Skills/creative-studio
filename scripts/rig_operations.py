@@ -4,7 +4,7 @@ from pathlib import Path
 import numpy as np
 from rig_errors import atomic_json, read_json, require, safe_path, sha256
 from rig_jobs import run_step, save_rig, configure_limits, next_version
-from rig_models import load_rig, rig_signature
+from rig_models import load_rig, rig_signature, with_rotation_signs
 
 
 STATUSES={'analyze':'geometry-analyzed','auto':'skeleton-generated','weights':'weights-generated','validate':'structurally-valid',
@@ -105,6 +105,11 @@ def mutate(root,operation,parameters=None):
                 authored=parameters['keyframes'];clip=clip_from_poses(rig,parameters['id'],[k['time'] for k in authored],[k['pose'] for k in authored],
                     fps=parameters.get('fps',24),loop=parameters.get('loop',False),contacts=parameters.get('contacts'),events=parameters.get('events'))
             validate_animation(rig,clip)
+            # A pre-policy file lacks the markers restored by load_rig. Compare
+            # the whole document so a new edit can reuse the same identifier.
+            stored = rig.clips.get(clip['id'])
+            if stored is not None and with_rotation_signs(clip, 'authored') == stored:
+                clip = stored
             if parameters.get('reduce'):clip=reduce_keys(clip,tolerance=parameters['reduce'])
             rig.clips[clip['id']]=clip;save_rig(rig,operation='author-animation');result=dict(clip=clip['id'],tracks=len(clip['tracks']))
         elif operation=='retarget':

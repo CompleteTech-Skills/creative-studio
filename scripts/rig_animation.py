@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from copy import deepcopy
+from fractions import Fraction
 import math
 from pathlib import Path
 import numpy as np
@@ -65,7 +66,12 @@ def _cubic_rotation_flip(track: dict, left: int) -> bool:
     if track.get('rotation_signs') == 'authored':
         return False
     a, b = np.asarray(track['values'][left:left+2], dtype=float)
-    if np.dot(a, b) >= 0:
+    dot = np.dot(a, b)
+    # For unit keys the sum of absolute products is at most one (plus
+    # validation tolerance). Allow for four products and three additions.
+    if abs(dot) <= 8 * math.ulp(1.):
+        dot = sum(Fraction(float(x)) * Fraction(float(y)) for x, y in zip(a, b))
+    if dot >= 0:
         return False
     dt = track['times'][left+1] - track['times'][left]
     m0 = dt*np.asarray(track['out_tangents'][left], dtype=float)

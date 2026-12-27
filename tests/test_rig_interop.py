@@ -110,6 +110,32 @@ class RigInterchangeTests(unittest.TestCase):
         self.assertEqual(native['rotation_signs'], 'aligned')
         self.assertGreater(evaluate_track(native, .5)[2], 0)
 
+    def test_animate_file_preserves_legacy_cubic_signs(self):
+        from rig import dispatch, parser
+        from rig_animation import evaluate_track
+        from rig_models import load_rig
+        track = self._antipodal_track([0., 1.], [0.]*4)
+        track['values'][1] = [0, 0, -.6, -.8]
+        clip = next(iter(self.rig.clips.values()))
+        reopened, _ = self._reload_approved_legacy(clip)
+        descriptor = next(d for d in reopened.manifest['animations'] if d['id'] == clip['id'])
+        root = reopened.root
+
+        def animate(path):
+            dispatch(parser().parse_args(['animate', '--run-dir', str(root), '--file', str(path)]))
+            return load_rig(root).clips[clip['id']]['tracks'][0]
+
+        restored = animate(root / descriptor['path'])
+        self.assertEqual(restored['rotation_signs'], 'authored')
+        np.testing.assert_allclose(evaluate_track(restored, .5), np.array([0, 0, -3, 1])/np.sqrt(10))
+        # A new unmarked document can reuse the same clip ID.
+        clip['provenance']['operation'] = 'new native edit'
+        path = Path(self.temp.name) / 'new.json'
+        atomic_json(path, clip)
+        new = animate(path)
+        self.assertEqual(new['rotation_signs'], 'aligned')
+        np.testing.assert_allclose(evaluate_track(new, .5), np.array([0, 0, 1, 3])/np.sqrt(10))
+
     def test_approved_legacy_cubic_cancelling_tangents(self):
         from rig_animation import evaluate_track
         track = self._antipodal_track([0., 3.], [1e-8, 0., 0., 1e8])

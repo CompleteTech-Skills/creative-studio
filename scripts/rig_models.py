@@ -602,6 +602,14 @@ def _preflight_load(root, manifest, limits, verify_source, *, max_total_morph_ta
     return budget.report()
 
 
+def with_rotation_signs(clip: dict, default: str) -> dict:
+    """Supply missing cubic rotation policies without changing the source clip."""
+    tracks = [dict(t, rotation_signs=default)
+              if t['path'] == 'rotation' and t['interpolation'] == 'CUBICSPLINE'
+              and 'rotation_signs' not in t else t for t in clip['tracks']]
+    return dict(clip, tracks=tracks)
+
+
 def load_rig(root: str | Path, verify_source: bool = True, *, limits: dict | None = None,
              expected_manifest_sha256: str | None = None,
              max_total_morph_targets: int | None = None, inspect_admission=None) -> RigAsset:
@@ -698,8 +706,5 @@ def load_rig(root: str | Path, verify_source: bool = True, *, limits: dict | Non
                 'RIG_REVIEW_MISSING','Approved status requires a matching real visual review receipt.')
     # Before sign alignment all stored cubic tracks used authored signs.
     # Restore that policy in memory after checking the original evidence.
-    for clip in clips.values():
-        for track in clip['tracks']:
-            if track['path'] == 'rotation' and track['interpolation'] == 'CUBICSPLINE':
-                track.setdefault('rotation_signs', 'authored')
+    clips = {key: with_rotation_signs(clip, 'authored') for key, clip in clips.items()}
     return RigAsset(manifest, geometry, weights, clips, root, budget.report())

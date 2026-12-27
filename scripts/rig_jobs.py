@@ -12,7 +12,7 @@ from atomic_publish import _rename_no_replace
 from rig_contracts import COORDINATES, DEFAULT_LIMITS, valid_import_scale, validate_contract
 from rig_errors import (VERSION, RigError, atomic_bytes, atomic_json, job_lock,
                         object_hash, read_json, require, safe_path, sha256, slug, timestamp, normalize_root)
-from rig_models import RigAsset, load_rig, rig_signature, save_geometry, save_weights
+from rig_models import RigAsset, load_rig, rig_signature, save_geometry, save_weights, with_rotation_signs
 
 
 def provenance(operation, inputs=None, ancestry=None):
@@ -44,10 +44,7 @@ def save_rig(rig: RigAsset, *, bump=True, operation='save') -> dict:
         require(key == clip['id'], 'RIG_ANIMATION_ID', 'Clip dictionary key differs from its identifier.')
         validate_contract(clip, 'AnimationClip')
         # Bind the interpolation policy to the clip digest without editing caller data.
-        tracks = [dict(t, rotation_signs='aligned')
-                  if t['path'] == 'rotation' and t['interpolation'] == 'CUBICSPLINE'
-                  and 'rotation_signs' not in t else t for t in clip['tracks']]
-        clip = dict(clip, tracks=tracks)
+        clip = with_rotation_signs(clip, 'aligned')
         digest = object_hash(clip);name = f'animations/{slug(key)}-{digest}.json'
         target = safe_path(root, name)
         if not target.exists():atomic_json(target, clip)
