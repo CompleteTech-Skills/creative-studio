@@ -1048,7 +1048,7 @@ class _Builder:
         """Return the clip and its expanded height, including geometry nodes."""
         if value.lower() == 'none':
             return None, 0
-        match = re.fullmatch(r"""url\(\s*(?:'#([^'\s]+)'|"#([^"\s]+)"|#([^()'"\s]+))\s*\)""", value, re.I)
+        match = re.fullmatch(r"""url\(\s*(?:'#([^'\s]+)'|"#([^"\s]+)"|#([^()'"\s]+))\s*\)""", value, re.I | re.ASCII)
         if not match:
             raise _InvalidClip('unsupported clip')
         try:

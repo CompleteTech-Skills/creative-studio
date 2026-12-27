@@ -237,6 +237,20 @@ class ClipTests(unittest.TestCase):
                 self.assertEqual([image.getpixel((x, 5))[3] for x in (2, 7)], [255, 0])
                 self.assertIsNotNone(doc.layers[order.index(3)].node.clip)
 
+    def test_nonbreaking_space_is_part_of_clip_id(self):
+        short = '<clipPath id="c"/>'
+        full = '<clipPath id="c&#160;"><rect width="5" height="10"/></clipPath>'
+        for ref in ('url(#c&#160;)', 'url(#c%C2%A0)', "url('#c&#160;')", 'url(&quot;#c&#160;&quot;)'):
+            shape = f'<rect width="10" height="10" clip-path="{ref}"/>'
+            with self.subTest(ref=ref, present=False):
+                doc = document(f'<defs>{short}</defs>{shape}')
+                self.assertEqual([item.feature for item in omitted(doc)], ['clip-path'])
+            with self.subTest(ref=ref, present=True):
+                doc = document(f'<defs>{short}{full}</defs>{shape}')
+                self.assertFalse(omitted(doc))
+                image = rasterize(doc)
+                self.assertEqual([image.getpixel((x, 5))[3] for x in (2, 7)], [255, 0])
+
     def test_quoted_clip_fragments(self):
         for ref in ("url('#frame(1)')", "url(&quot;#frame(1)&quot;)", 'url(#frame%281%29)'):
             with self.subTest(ref=ref):
