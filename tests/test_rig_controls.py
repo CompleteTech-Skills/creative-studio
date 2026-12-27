@@ -509,6 +509,58 @@ class RigControlTests(unittest.TestCase):
                     expected = rotation if limit['type'] == 'ball' else normalized
                     np.testing.assert_array_equal(actual, expected)
 
+    def test_position_limits_precede_aim_across_contact_release(self):
+        from rig_animation import clip_from_poses, evaluate_animation
+        from rig_models import Geometry, RigAsset
+
+        specs = [dict(id='b0', parent=None, head=[0, 0, 0], tail=[0, 1, 0]),
+                 dict(id='b1', parent='b0', head=[0, 1, 0], tail=[0, 2, 0]),
+                 dict(id='b2', parent='b1', head=[0, 2, 0], tail=[0, 3, 0]),
+                 dict(id='copy', parent='b0', head=[1, 0, 0], tail=[1, 1, 0]),
+                 dict(id='source', parent='b0', head=[4, 0, 0], tail=[4, 1, 0]),
+                 dict(id='target', parent='b0', head=[4, 2, 0], tail=[4, 3, 0]),
+                 dict(id='child', parent='copy', head=[1, 1, 0], tail=[1, 2, 0])]
+        skeleton = skeleton_from_heads([dict(s, role=s['id']) for s in specs])
+        chain = ik_chain()
+        contact = dict(schema_version=1, id='hold', chain='limb', start=0., end=.5,
+                       target=[0, 2, 0], kind='hand')
+        snapshots = []
+        for reverse in (False, True):
+            ids = ['a', 'b', 'c'] if not reverse else ['z', 'y', 'x']
+            controls = [dict(schema_version=1, id=ids[0], bone='copy', type='copy-position',
+                             target='source', influence=.5),
+                        dict(schema_version=1, id=ids[1], bone='copy', type='translation',
+                             axes=[0], minimum=0., maximum=.5),
+                        dict(schema_version=1, id=ids[2], bone='copy', type='aim',
+                             target='target', axis=[0, 1, 0])]
+            if reverse: controls.reverse()
+            rig = RigAsset(dict(id='test', skeleton=skeleton,
+                                controllers=dict(ik=[chain], constraints=controls)), Geometry([]))
+            pose = neutral_pose(skeleton)
+            clip = clip_from_poses(rig, 'release', [0., 1.], [pose, pose], contacts=[contact])
+            frames = []
+            for time in (.499999, .5):
+                sample = evaluate_animation(rig, clip, time)
+                world = evaluate_fk(skeleton, sample['pose'])
+                np.testing.assert_allclose(world['copy'][:3, 3], [1.5, 0, 0], atol=1e-10)
+                direction = world['target'][:3, 3] - world['copy'][:3, 3]
+                direction /= np.linalg.norm(direction)
+                np.testing.assert_allclose(world['copy'][:3, 1], direction, atol=1e-10)
+                residual = np.linalg.norm(world['b2'][:3, 3] - contact['target'])
+                self.assertLess(residual, 1e-8)
+                if time < .5:
+                    self.assertAlmostEqual(sample['contacts'][0]['residual_m'], residual, places=10)
+                else:
+                    self.assertEqual(sample['contacts'], [])
+                frames.append((world, residual))
+            for name in world:
+                np.testing.assert_allclose(frames[0][0][name], frames[1][0][name], atol=1e-10)
+            snapshots.append(frames)
+        for before, after in zip(*snapshots):
+            for name in before[0]:
+                np.testing.assert_allclose(before[0][name], after[0][name], atol=1e-10)
+            self.assertAlmostEqual(before[1], after[1], places=10)
+
     def test_hinge_and_prismatic_limits_act_on_actual_pose(self):
         skeleton = chain_skeleton();pose = rotate_bone(skeleton, neutral_pose(skeleton), 'b1', axis_angle([1, 0, 0], 1.2))
         pose['bones']['b1']['translation'] = [0, 3, 0]
