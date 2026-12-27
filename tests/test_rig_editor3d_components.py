@@ -207,13 +207,54 @@ class EditorImportedComponentTests(unittest.TestCase):
         self.assertTrue(all(value['viewport_nodes'][identifier]['format']=='geometry' for identifier in self.expected))
 
     def test_unknown_component_mapping_is_explicitly_unavailable(self):
-        snapshot = self.repository.snapshot()
-        identifier = next(iter(self.expected))
-        node = next(node for node in snapshot['scene']['nodes'] if node['id'] == identifier)
-        node['metadata']['source_component'] = 'missing-native-component'
-        value = preview_snapshot(self.repository, snapshot)
-        self.assertEqual(value['viewport_nodes'][identifier]['format'], 'unavailable')
-        self.assertIn('component', value['viewport_nodes'][identifier]['message'].lower())
+        identifiers = list(self.expected)
+        self.assertEqual(len(identifiers), 2)
+        for mutated, sibling in ((identifiers[0], identifiers[1]), (identifiers[1], identifiers[0])):
+            with self.subTest(mutated=mutated, sibling=sibling):
+                snapshot = self.repository.snapshot()
+                node = next(node for node in snapshot['scene']['nodes'] if node['id'] == mutated)
+                node['metadata']['source_component'] = 'missing-native-component'
+                value = preview_snapshot(self.repository, snapshot)
+                self.assertEqual(value['viewport_nodes'][mutated]['format'], 'unavailable')
+                self.assertIn('component', value['viewport_nodes'][mutated]['message'].lower())
+                self.assertEqual(value['viewport_nodes'][sibling]['format'], 'geometry')
+                self.assertEqual({mesh['id'] for mesh in value['viewport_nodes'][sibling]['meshes']},
+                                 set(self.expected[sibling]))
+
+    def test_per_node_component_failures_do_not_break_or_overbudget_valid_siblings(self):
+        from unittest.mock import patch
+        identifiers = list(self.expected)
+        self.assertEqual(len(identifiers), 2)
+        base_snapshot = self.repository.snapshot()
+        source_nodes = {
+            node['id']: node['metadata']['source_node']
+            for node in base_snapshot['scene']['nodes']
+            if node['id'] in self.expected
+        }
+        mutations = (
+            ('pose_binding', lambda node, _sibling_id: node.__setitem__('pose_binding', {'clip': 'idle'}), 'pose-bound'),
+            ('pose_bindings', lambda node, _sibling_id: node.__setitem__('pose_bindings', [{'clip': 'idle'}]), 'pose-bound'),
+            ('stale_source_sha', lambda node, _sibling_id: node['metadata'].__setitem__('source_asset_sha256', '0' * 64), 'stale'),
+            ('unknown_source_node', lambda node, _sibling_id: node['metadata'].__setitem__('source_node', 999), 'semantic node'),
+            ('mismatched_source_node', lambda node, sibling_id: node['metadata'].__setitem__('source_node', source_nodes[sibling_id]), 'mismatch'),
+            ('unhashable_component', lambda node, _sibling_id: node['metadata'].__setitem__('source_component', ['bad']), 'component'),
+        )
+        for mutated, sibling in ((identifiers[0], identifiers[1]), (identifiers[1], identifiers[0])):
+            for label, mutate, expected_text in mutations:
+                with self.subTest(label=label, mutated=mutated, sibling=sibling):
+                    snapshot = self.repository.snapshot()
+                    node = next(item for item in snapshot['scene']['nodes'] if item['id'] == mutated)
+                    mutate(node, sibling)
+                    # Budget holds only the example triangle (3) plus the single
+                    # valid sibling component (3), so counting the ineligible
+                    # node in planned vertices would reject the valid sibling.
+                    with patch('editor3d_viewer.MAX_PREVIEW_VERTICES', 6):
+                        value = preview_snapshot(self.repository, snapshot)
+                    self.assertEqual(value['viewport_nodes'][mutated]['format'], 'unavailable')
+                    self.assertIn(expected_text, value['viewport_nodes'][mutated]['message'].lower())
+                    self.assertEqual(value['viewport_nodes'][sibling]['format'], 'geometry')
+                    self.assertEqual({mesh['id'] for mesh in value['viewport_nodes'][sibling]['meshes']},
+                                     set(self.expected[sibling]))
 
     @unittest.skipUnless(os.environ.get('HATCH_EDITOR_BROWSER_TEST') == '1', 'Enable actual component browser validation explicitly.')
     def test_actual_browser_matches_canonical_component_counts_and_all_world_vertices(self):
