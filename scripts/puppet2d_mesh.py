@@ -13,7 +13,7 @@ import math
 MAX_PIXELS = 1024 * 1024
 MAX_TRIANGLES = 100000
 MAX_BONES = 256
-MAX_COORDINATE = 1000000
+MAX_COORDINATE = MAX_PIXELS
 
 
 @dataclass(frozen=True)
@@ -99,9 +99,18 @@ def bind_vertices(vertices, bones):
         distances = []
         for index, ((hx, hy), (tx, ty)) in enumerate(segments):
             dx, dy = tx - hx, ty - hy
+            px, py = x - hx, y - hy
             length2 = dx * dx + dy * dy
-            t = max(0.0, min(1.0, ((x - hx) * dx + (y - hy) * dy) / length2)) if length2 else 0.0
-            distances.append((math.hypot(x - (hx + t * dx), y - (hy + t * dy)), index))
+            if not length2:
+                distance = math.hypot(px, py)
+            else:
+                projection = px * dx + py * dy
+                if px * dy == py * dx and 0 <= projection <= length2:
+                    distance = 0.0
+                else:
+                    t = max(0.0, min(1.0, projection / length2))
+                    distance = math.hypot(x - (hx + t * dx), y - (hy + t * dy))
+            distances.append((distance, index))
         closest = sorted(distances)[:4]
         if closest[0][0] == 0:
             hits = [index for distance, index in closest if distance == 0]

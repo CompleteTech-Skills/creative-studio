@@ -64,9 +64,27 @@ class MeshTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             mesh.build_mesh(self.image(['##']), 1, max_triangles=2)
 
+    def test_largest_image_edge_can_be_bound(self):
+        for size in ((mesh.MAX_PIXELS, 1), (1, mesh.MAX_PIXELS)):
+            image = Image.new('RGBA', size)
+            image.putpixel((size[0] - 1, size[1] - 1), (1, 2, 3, 255))
+            result = mesh.build_mesh(image, triangle_size_px=mesh.MAX_PIXELS)
+            self.assertIn(size, result.vertices)
+            self.assertEqual(mesh.bind_vertices(result.vertices, [((0, 0), (0, 0))]),
+                             (((0, 1.0),),) * 4)
+
 
 
 class BindingTests(unittest.TestCase):
+    def test_crossing_segments_share_exact_hit(self):
+        bones = [((0, 1), (22, 1)), ((15, 0), (15, 2))]
+        self.assertEqual(mesh.bind_vertices([(15, 1)], bones),
+                         (((0, 0.5), (1, 0.5)),))
+
+    def test_collinear_outside_segment_is_not_a_hit(self):
+        bones = [((0, 0), (1, 0)), ((2, -1), (2, 1)), ((1, 0), (1, 0))]
+        self.assertEqual(mesh.bind_vertices([(2, 0)], bones), (((1, 1.0),),))
+
     def test_weights_on_bone_ties_and_normalization(self):
         vertices = [(0, 0), (1, 1), (8, 4)]
         bones = [((0, 0), (0, 2)), ((2, 0), (2, 2)), ((0, 0), (0, 0)),
