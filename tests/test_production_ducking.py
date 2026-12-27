@@ -3,6 +3,7 @@ import copy
 import math
 import sys
 import unittest
+from fractions import Fraction
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
@@ -76,6 +77,18 @@ class DuckingTests(unittest.TestCase):
         output, _ = duck_effects([[0.0]] * 12000, [[1.0]] * 12000,
                                  state=resumed, **kwargs)
         self.assertGreater(output[-1][0], .999)
+
+    def test_zero_threshold_is_rejected(self):
+        for threshold in (0, Fraction(1, 10**400)):
+            with self.subTest(threshold=threshold), self.assertRaisesRegex(ValueError, 'threshold'):
+                duck_effects([[0.5]], [[1.0]], 48000, threshold=threshold)
+
+    def test_silence_releases_when_detector_decay_rounds_away(self):
+        tiny = math.ulp(0.0)
+        _, (envelope, detector) = duck_effects(
+            [[0.0]], [[1.0]], 48000, threshold=tiny, state=(1.0, 2 * tiny))
+        self.assertLessEqual(detector, tiny)
+        self.assertLess(envelope, 1.0)
 
     def test_invalid_inputs(self):
         args = ([[.5]], [[.5, -.5]], 1000)

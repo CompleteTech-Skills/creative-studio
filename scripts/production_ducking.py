@@ -6,7 +6,7 @@ from numbers import Real
 def _number(value, name, *, minimum=0, strict=False):
     if (isinstance(value, bool) or not isinstance(value, Real)
             or not math.isfinite(value) or value < minimum
-            or (strict and value == minimum)):
+            or (strict and float(value) == minimum)):
         raise ValueError(f"invalid {name}")
     return float(value)
 
@@ -39,8 +39,9 @@ def duck_effects(dialogue, effects, sample_rate, *, attack_ms=20, release_ms=200
     """Return (ducked effects, state) without changing either input.
 
     Inputs are frame-major sequences of finite samples; each stream must have a
-    fixed, nonzero channel count, which may differ between streams. Threshold is
-    compared with the exponentially averaged RMS across channels and time, using
+    fixed, nonzero channel count, which may differ between streams. The threshold
+    must be finite and strictly positive as a float so silence can trigger release.
+    The detector compares it with RMS averaged across channels and time using
     a 10 ms mean-square time constant. The binary detector drives an envelope
     with exponential attack/release time constants in milliseconds. State is a
     pair (normalized envelope, detector RMS), reusable for the next aligned
@@ -51,7 +52,7 @@ def duck_effects(dialogue, effects, sample_rate, *, attack_ms=20, release_ms=200
     attack = _number(attack_ms, 'attack_ms', strict=True)
     release = _number(release_ms, 'release_ms', strict=True)
     reduction = _number(duck_db, 'duck_db')
-    threshold = _number(threshold, 'threshold')
+    threshold = _number(threshold, 'threshold', strict=True)
     if isinstance(state, (tuple, list)) and len(state) == 2:
         envelope = _number(state[0], 'state')
         detector = _number(state[1], 'state')
@@ -79,7 +80,11 @@ def duck_effects(dialogue, effects, sample_rate, *, attack_ms=20, release_ms=200
         # Scale before squaring so finite high-amplitude inputs cannot overflow.
         peak = max(map(abs, voice))
         rms = peak * math.sqrt(sum((sample / peak) ** 2 for sample in voice) / len(voice)) if peak else 0.0
-        detector = math.hypot(detector_old * detector, detector_new * rms)
+        decayed = detector_old * detector
+        # In silence, rounding can hold a subnormal RMS above a tiny threshold.
+        if not peak and decayed == detector:
+            decayed = 0.0
+        detector = math.hypot(decayed, detector_new * rms)
         target = 1.0 if detector > threshold else 0.0
         coeff = attack_coeff if target > envelope else release_coeff
         envelope = coeff * envelope + (1.0 - coeff) * target
