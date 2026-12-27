@@ -8,6 +8,7 @@ visibility or occlusion. Shadow-only objects are retained without a mesh LOD
 selection. No scene loading, mesh processing or renderer integration occurs.
 """
 from collections.abc import Mapping, Set
+import math
 
 import camera3d_math
 
@@ -19,7 +20,8 @@ def select_frame(optics, render, world, bounds, *, shadow_casters=frozenset()):
     """Return decisions in sorted node-ID order, with height in raster pixels.
 
     ``shadow_casters`` is a set of node IDs to retain when outside the frustum.
-    Visible nodes use LOD0 at >=256 px, LOD1 at >=64 px, otherwise LOD2.
+    Visible nodes use LOD0 at >=256 px, LOD1 at >=64 px, otherwise LOD2,
+    allowing a few raster-height floating-point units at each threshold.
     Invisible nodes report zero height and either ``culled`` or ``shadow-only``.
     """
     if not isinstance(bounds, Mapping) or len(bounds) > MAX_BATCH_SIZE:
@@ -29,6 +31,7 @@ def select_frame(optics, render, world, bounds, *, shadow_casters=frozenset()):
     if not isinstance(shadow_casters, Set) or not shadow_casters <= bounds.keys():
         raise ValueError('camera3d LOD shadow casters must be a set of supplied node IDs')
     projection = camera3d_math.projection_matrix(optics, render)
+    tolerance = 4 * math.ulp(float(render['height']))
     decisions = {}
     for node in sorted(bounds):
         box = bounds[node]
@@ -42,6 +45,6 @@ def select_frame(optics, render, world, bounds, *, shadow_casters=frozenset()):
         else:
             # Plane intersection tolerances can put a vertex just outside the raster.
             height = max(0.0, min(render['height'], rect[3]) - max(0.0, rect[1]))
-            tier = 'LOD0' if height >= 256 else 'LOD1' if height >= 64 else 'LOD2'
+            tier = 'LOD0' if height >= 256 - tolerance else 'LOD1' if height >= 64 - tolerance else 'LOD2'
             decisions[node] = dict(visible=True, screen_height_px=height, lod=tier)
     return decisions

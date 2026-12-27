@@ -55,6 +55,18 @@ class FrustumLODTests(unittest.TestCase):
         result = self.select({'clip': box(-1, -400, -2, 1, 400, -1)})
         self.assertEqual(result['clip']['screen_height_px'], 512)
 
+    def test_translated_thresholds_and_values_below(self):
+        self.optics['projection'] = dict(type='orthographic', orthographic_height_m=15,
+            shift_x=0, shift_y=0, near_clip_m=.1, far_clip_m=100)
+        for pixels, expected, lower in ((64, 'LOD1', 'LOD2'), (256, 'LOD0', 'LOD1')):
+            for y in ((-5.5, -5, 0) if pixels == 64 else (-5.5, -5, -4)):
+                with self.subTest(pixels=pixels, y=y):
+                    height_m = pixels / 32
+                    result = self.select({'exact': box(-1, y, -2, 1, y + height_m, -1),
+                                          'below': box(-1, y, -2, 1, y + height_m - 0.00001, -1)})
+                    self.assertEqual(result['exact']['lod'], expected)
+                    self.assertEqual(result['below']['lod'], lower)
+
     def test_enclosure_and_near_intersection(self):
         for projection in ('perspective', 'orthographic'):
             if projection == 'orthographic':
