@@ -561,6 +561,11 @@ class DopesheetTests(unittest.TestCase):
                 marks = next(lane.marks for lane in chart.lanes if lane.label == 'actor')
                 self.assertEqual([(m.label, m.start, m.end) for m in marks if m.kind == 'full_frame'],
                                  expected)
+                contacts = [('hand', 23, 47)]
+                if mode == 'once':
+                    contacts.append(('foot', 27, 47))
+                self.assertCountEqual([(m.label, m.start, m.end) for m in marks if m.kind == 'contact'],
+                                      contacts)
 
     def test_cli_standalone_hold_keeps_authored_intervals(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -586,12 +591,13 @@ class DopesheetTests(unittest.TestCase):
         ]:
             with self.subTest(completion=completion):
                 clip = dict(self.hold_clip(), mode='once', completion=completion)
+                clip['contacts'].append({'start_frame': 2, 'end_frame': 11, 'kind': 'foot'})
                 marks = ds.from_production([scene], [clip]).lanes[0].marks
                 self.assertCountEqual([(m.label, m.start, m.end) for m in marks if m.kind == 'full_frame'],
                                       expected)
                 self.assertCountEqual([(m.label, m.start, m.end) for m in marks if m.kind == 'contact'],
-                                      [('hand', 3, 15 if completion == 'exit' else 27),
-                                       ('foot', 7, 27 if completion == 'hold' else 15)])
+                                      [('hand', 3, 27), ('foot', 5, 14),
+                                       ('foot', 7, 15 if completion == 'return-to-start' else 27)])
                 self.assertEqual([m.start for m in marks if m.kind == 'marker'], [3])
 
     def test_full_frame_drawings_repeat_and_clip_on_the_instance_lane(self):

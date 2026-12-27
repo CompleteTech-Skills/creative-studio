@@ -120,9 +120,9 @@ def placed_intervals(records, base, end, clip):
             continue
         start = base + first
         finish = min(base + stop, limit)
-        # A longer one-shot can freeze the last pose or return to frame zero.
+        # Exit changes visibility but keeps sampling the last pose.
         returns = completion == 'return-to-start' and first == 0
-        if finish == boundary and (completion == 'hold' or returns):
+        if finish == boundary and (completion in ('hold', 'exit') or returns):
             finish = end
         if start < finish:
             yield record, start, finish
@@ -147,13 +147,8 @@ def visible_spans(start, end, changes):
 
 def placed_drawings(clip, base, end, visibility):
     """Apply actor visibility to the sampled drawings, independently of contacts."""
-    if clip.get('completion') == 'exit':
-        # Exit hides the actor but leaves the pose sampled. An instance
-        # visibility track can therefore reveal that pose again after exit.
-        if visibility:
-            clip = dict(clip, completion='hold')
-        else:
-            end = min(end, base + clip['duration_frames'])
+    if clip.get('completion') == 'exit' and not visibility:
+        end = min(end, base + clip['duration_frames'])
     for drawing, start, stop in placed_intervals(clip.get('full_frames', []), base, end, clip):
         for left, right in visible_spans(start, stop, visibility):
             yield drawing, left, right

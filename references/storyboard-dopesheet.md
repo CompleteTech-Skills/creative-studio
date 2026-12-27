@@ -35,11 +35,15 @@ The drawing active at zero lasts until the placement ends or the actor exits,
 whichever comes first. For example, a 12-frame hold with `exit` completion
 placed at `[3, 27)` shows the drawing at `[3, 15)` and keeps the full placement bar.
 Standalone clips show all authored intervals and keys.
-When a `once` placement outlasts its source, contacts and drawings follow its
-completion setting. They hold the last pose, return to the first pose, or
-end at exit.
-An instance's `tracks.root.visible` step track overrides the default visibility,
-including exit. Drawing bars then cover only the visible parts of the placement.
+When a `once` placement outlasts its source, `hold` and `exit` keep the last
+pose. Contacts active on the last frame continue to the placement end, even
+while the actor is hidden. With `return-to-start`, contacts and drawings
+return to frame zero instead.
+
+By default, `exit` hides the actor when the source ends. An instance's
+`tracks.root.visible` step track can override this and reveal the retained
+pose again. Drawing bars cover only the visible parts of the placement.
+
 Shot boundaries appear on the Cuts lane. An explicit placement cut
 appears on the instance lane at the placement start, even in a standalone scene.
 
