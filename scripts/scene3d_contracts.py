@@ -711,6 +711,16 @@ def read_document(path):
     return validate_document(decode_json(data, mark_rounded_integers=True))
 
 
+def decode_manifest(payload, *, expected=None):
+    """Validate bounded Scene3D bytes and match a typed reference, when given."""
+    require(len(payload) <= MAX_DOCUMENT_BYTES, 'Document exceeds 16 MiB.')
+    is_shot = expected is not None and expected['kind'] == 'scene3d-shot'
+    document = validate_document(decode_json(payload, mark_rounded_integers=is_shot))
+    if expected is not None:
+        _reference_identity(document, expected)
+    return document
+
+
 def load_project(root, name='project.json'):
     """Read-only closure verification. Files must remain stable during this call.
 
@@ -816,10 +826,7 @@ def _load_project(name, open_file, file_size=None):
                     _legacy_reference(payload, expected)
                 return
         require(path.endswith('.json'), 'Scene3D manifests must use .json filenames.')
-        is_shot = expected is not None and expected.get('kind') == 'scene3d-shot'
-        document = validate_document(decode_json(payload, mark_rounded_integers=is_shot))
-        if expected and expected.get('kind') in MANIFEST_KINDS:
-            _reference_identity(document, expected)
+        document = decode_manifest(payload, expected=expected)
         require(depth == 0 or document['kind'] != 'scene3d-project', 'Nested Scene3D project manifests are unsupported.')
         documents[path] = document
         identity = (document['kind'], document['id'], document['version'])
