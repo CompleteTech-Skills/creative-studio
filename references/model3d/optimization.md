@@ -25,8 +25,13 @@ one mesh by the triangle count on the other. Check both directions.
 With 128 reduced vertices or more, the default reverse pass allows 15,625
 source triangles. For 16,128 source triangles, set `--pair-budget 2064384`
 to keep 128 samples. Lowering the sample count can miss more detail.
-Exceeding the budget raises `MODEL3D_LOD_METRIC_BUDGET`. The report records
-both settings in `policy` and actual sample counts in each part comparison.
+
+The silhouette check also has a work limit. `pixel_budget` (`--pixel-budget`,
+1 to 20,000,000, default 4,000,000) caps raster tests for each mesh in each
+view. The check counts pixels in each triangle's projected bounding box,
+including repeated visits where triangles overlap. Exceeding either work
+limit raises `MODEL3D_LOD_METRIC_BUDGET`. The report records the sample cap
+and both work limits in `policy` and actual sample counts in each comparison.
 
 Supported simplification is smooth untextured position-only geometry. Existing
 normals require the explicit `regenerate_normals=True` policy. UVs, tangents,
@@ -34,7 +39,8 @@ colors, morphs, skins, animation and textured meshes need a richer backend and
 are rejected. Distinct named meshes/material slots never merge. Intentional
 open boundaries remain fixed with identical boundary edges. Optional
 `protected_vertices={mesh_id: [indices]}` pins source attachment/feature vertices
-exactly; impossible combinations reject rather than move protected geometry.
+exactly. Input positions must be exactly representable as float64, including
+any protected coordinates supplied in a wider floating-point type.
 Hard edges and facial semantics are not inferred from an unannotated mesh.
 
 The remesher checks consistent manifold edges, vertex links, duplicate/degenerate
@@ -58,9 +64,11 @@ silhouette guarantee or artistic approval. Metric inputs require nonflat stable
 canonical geometry; unsupported numerical ranges fail with a structured code.
 
 `export_lods` checks the report against the immutable receipt captured at
-generation and verifies retained mesh and material hashes. Before staging, it
-rejects images or textures on any level or the optional source snapshot,
-even if no material references them. It applies the
+generation. It verifies mesh order and fingerprints, materials, samplers and
+extension declarations on every level, the optional source snapshot and the
+reloaded native source. Images and textures are rejected even if no material
+references them. The snapshot must also be free of skinning, skeletons and
+animation, as required by the CLI. The exporter applies the
 recorded native limits to every GLB/glTF/OBJ export. The staged native source
 is reloaded with the same limits (including `archive_bytes` and `archive_files`)
 and its mesh hashes are compared before anything is published, so a source
@@ -71,7 +79,8 @@ Existing destinations are preserved.
 `invalidated_derivatives` checks each dependency against the current mesh hash.
 It returns IDs with missing or mismatched meshes and keeps rebuilt previews
 valid across native reloads by hashing positions as little-endian float64 and
-indices as little-endian uint32. The caller handles material and source
+indices as little-endian uint32. Attributes and morphs use their portable
+native storage types. The caller handles material and source
 dependency invalidation, revisions, registry publication, archives and review
 decisions.
 

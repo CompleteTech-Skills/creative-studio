@@ -187,7 +187,12 @@ def vertex_cluster_remesh(mesh: Mesh, *, cell_size, source_version, limits=None,
     require(not mesh.attributes and not mesh.morphs and not mesh.morph_defaults,
             'MODEL3D_REMESH_ATTRIBUTE','Position-only smooth remeshing cannot preserve authored attributes or morphs.')
     # Normalize numerical geometry for stable degeneracy/face-direction checks.
-    v=np.array(v,dtype=np.float64,copy=True);f=np.array(f,dtype=np.int64,copy=True)
+    with np.errstate(over='ignore',under='ignore'):
+        positions64=np.array(v,dtype=np.float64,copy=True)
+    require(v.dtype.kind!='f' or v.dtype.itemsize<=8 or np.array_equal(v,positions64),
+            'MODEL3D_REMESH_INPUT','Positions must be exactly representable as float64.')
+    v=positions64
+    f=np.array(f,dtype=np.int64,copy=True)
     source_mesh=Mesh(mesh.id,v,f)
     require(not _degenerate(source_mesh).any(), 'MODEL3D_REMESH_TOPOLOGY',
             'Degenerate input triangles must be repaired explicitly first.')

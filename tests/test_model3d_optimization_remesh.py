@@ -124,6 +124,17 @@ class Remesh(unittest.TestCase):
         np.testing.assert_array_equal(result.mesh.positions.view(np.uint64),positions.view(np.uint64))
         self.assertEqual(result.report['max_vertex_displacement'],0.)
         self.assertEqual(result.report['rms_vertex_displacement'],0.)
+    def test_protected_positions_require_lossless_conversion(self):
+        mesh=self.sphere()
+        mesh.positions=mesh.positions.astype(np.longdouble)
+        mesh.positions[0,1]=np.nextafter(np.longdouble(1),np.longdouble(2))
+        if mesh.positions[0,1]!=np.longdouble(float(mesh.positions[0,1])):
+            with self.assertRaisesRegex(RigError,'float64'):
+                vertex_cluster_remesh(mesh,cell_size=.3,source_version='v',protected_vertices=[0])
+        else:
+            result=vertex_cluster_remesh(mesh,cell_size=.3,source_version='v',protected_vertices=[0])
+            np.testing.assert_array_equal(mesh.positions[0],result.mesh.positions[0])
+
     def test_displacement_reports_actual_world_coordinate_differences(self):
         mesh=self.sphere();mesh.positions+=1e9
         result=vertex_cluster_remesh(mesh,cell_size=.3,source_version='v1')

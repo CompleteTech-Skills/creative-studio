@@ -15,9 +15,8 @@ import tempfile
 import shutil
 import numpy as np
 from atomic_publish import _rename_no_replace
-from rig_contracts import DEFAULT_LIMITS
 from rig_errors import require
-from rig_models import Geometry, validate_geometry, save_geometry, load_geometry
+from rig_models import Geometry, validate_geometry, save_geometry, load_geometry, _portable_vertex_data
 from model3d_topology import topology_report, clean_mesh, orient_mesh, _limits
 from model3d_optimization_remesh import vertex_cluster_remesh
 
@@ -28,11 +27,16 @@ def mesh_hash(mesh):
     h.update(json.dumps([mesh.id,mesh.name,mesh.region,mesh.material,mesh.source_node,
                          mesh.morph_defaults],sort_keys=True,allow_nan=False).encode())
     # Match the on-disk representation used by rig_models.save_geometry.
+    triangles=np.asarray(mesh.triangles)
+    require(triangles.dtype.kind in 'iu' and (not triangles.size or
+            (triangles.min()>=0 and triangles.max()<=np.iinfo(np.uint32).max)),
+            'MODEL3D_LOD_INPUT','Triangle indices must fit native uint32 storage.')
     arrays=[('positions',np.asarray(mesh.positions,dtype='<f8')),
-            ('triangles',np.asarray(mesh.triangles,dtype='<u4'))]
+            ('triangles',triangles.astype('<u4',copy=False))]
     arrays += [('attribute:'+k,v) for k,v in sorted(mesh.attributes.items())]
     arrays += [('morph:'+n+':'+k,v) for n,t in sorted(mesh.morphs.items()) for k,v in sorted(t.items())]
     for key,a in arrays:
+        a=_portable_vertex_data(a,mesh.id+':'+key)
         h.update(json.dumps([key,a.dtype.str,a.shape]).encode());h.update(a.tobytes(order='C'))
     return h.hexdigest()
 
@@ -66,6 +70,7 @@ def repair_mesh(mesh, *, policy, limits=None):
 
 DEFAULT_SAMPLES = 128
 DEFAULT_PAIR_BUDGET = 2_000_000
+DEFAULT_PIXEL_BUDGET = 4_000_000
 
 
 def _sample_distance(source,target,samples,pair_budget):
@@ -74,19 +79,26 @@ def _sample_distance(source,target,samples,pair_budget):
     pairs=len(idx)*len(target.triangles)
     require(pairs<=pair_budget,'MODEL3D_LOD_METRIC_BUDGET','Distance pair budget exceeded.',
             expected=pair_budget,observed=pairs,correction='Increase pair_budget or reduce samples.')
-    tri=target.positions[target.triangles].astype(float);a,b,c=tri[:,0],tri[:,1],tri[:,2]
+    tri=target.positions[target.triangles];a,b,c=tri[:,0],tri[:,1],tri[:,2]
     ab=b-a;ac=c-a;n=np.cross(ab,ac);den=np.einsum('ij,ij->i',n,n)
     require(np.all(den>0) and np.isfinite(den).all(),'MODEL3D_LOD_NUMERIC','Distance metric requires stable triangles.')
     distances=[]
     for p in source.positions[idx]:
-        ap=p-a;plane=p-(np.einsum('ij,ij->i',ap,n)/den)[:,None]*n
-        u=np.cross(b-a,plane-a);v=np.cross(c-b,plane-b);w=np.cross(a-c,plane-c)
-        inside=(np.einsum('ij,ij->i',u,n)>=0)&(np.einsum('ij,ij->i',v,n)>=0)&(np.einsum('ij,ij->i',w,n)>=0)
-        best=np.where(inside,np.sum((plane-p)**2,axis=1),np.inf)
+        # Work in local offsets. Adding a projection back to a distant
+        # world origin can round the closest point to the sample itself.
+        ap=p-a
+        height=np.einsum('ij,ij->i',ap,n)
+        inside=np.ones(len(tri),dtype=bool)
+        best=np.full(len(tri),np.inf)
         for x,y in ((a,b),(b,c),(c,a)):
-            edge=y-x;d=np.einsum('ij,ij->i',edge,edge)
-            t=np.clip(np.einsum('ij,ij->i',p-x,edge)/d,0,1)
-            best=np.minimum(best,np.sum((x+t[:,None]*edge-p)**2,axis=1))
+            edge=y-x
+            delta=p-x
+            # The normal component of delta has no effect on this side test.
+            inside &= np.einsum('ij,ij->i',np.cross(edge,delta),n)>=0
+            d=np.einsum('ij,ij->i',edge,edge)
+            t=np.clip(np.einsum('ij,ij->i',delta,edge)/d,0,1)
+            best=np.minimum(best,np.sum((delta-t[:,None]*edge)**2,axis=1))
+        best[inside]=np.minimum(best[inside],height[inside]**2/den[inside])
         distances.append(float(np.sqrt(best.min())))
     return max(distances),len(idx)
 
@@ -99,7 +111,8 @@ def _silhouette(mesh,axes,bounds,resolution,pixel_budget):
     for t in uv[mesh.triangles]:
         low=np.maximum(0,np.floor(t.min(axis=0)).astype(int));high=np.minimum(resolution-1,np.ceil(t.max(axis=0)).astype(int))
         operations+=int(np.prod(high-low+1))
-        require(operations<=pixel_budget,'MODEL3D_LOD_METRIC_BUDGET','Silhouette raster budget exceeded.')
+        require(operations<=pixel_budget,'MODEL3D_LOD_METRIC_BUDGET','Silhouette raster budget exceeded.',
+                expected=pixel_budget,observed=operations,correction='Increase pixel_budget within its allowed range.')
         x,y=np.meshgrid(np.arange(low[0],high[0]+1)+.5,np.arange(low[1],high[1]+1)+.5)
         signs=[]
         for a,b in zip(t,np.roll(t,-1,axis=0)):signs.append((b[0]-a[0])*(y-a[1])-(b[1]-a[1])*(x-a[0]))
@@ -108,13 +121,15 @@ def _silhouette(mesh,axes,bounds,resolution,pixel_budget):
     return mask
 
 
-def compare_meshes(source,target,*,samples=DEFAULT_SAMPLES,resolution=64,pair_budget=DEFAULT_PAIR_BUDGET,pixel_budget=4_000_000):
+def compare_meshes(source,target,*,samples=DEFAULT_SAMPLES,resolution=64,pair_budget=DEFAULT_PAIR_BUDGET,pixel_budget=DEFAULT_PIXEL_BUDGET):
     """Symmetric sampled vertex-to-surface distance; three orthographic pixel IoUs."""
     require(type(samples) is int and 1<=samples<=1024 and type(resolution) is int and 8<=resolution<=256,
             'MODEL3D_LOD_METRIC','Metric samples/resolution exceed bounded ranges.')
     for v in (pair_budget,pixel_budget):require(type(v) is int and 1<=v<=20_000_000,'MODEL3D_LOD_METRIC_BUDGET','Invalid metric work budget.')
     # Canonical geometry bounds ensure numerically stable metric units and raster indices.
+    source,target=copy.copy(source),copy.copy(target)
     for m in (source,target):
+        m.positions=np.asarray(m.positions,dtype=np.float64)
         require(np.max(np.abs(m.positions))<=1e10 and np.min(np.ptp(m.positions,axis=0))>=1e-10,
                 'MODEL3D_LOD_NUMERIC','Metrics support finite nonflat geometry in bounded canonical coordinates.')
     forward,n=_sample_distance(source,target,samples,pair_budget);reverse,k=_sample_distance(target,source,samples,pair_budget)
@@ -144,13 +159,41 @@ def _untextured(geometry):
     return not geometry.images and not geometry.textures
 
 
+def _require_unrigged(model):
+    require(not model.skeleton and not model.weights and not model.clips,'MODEL3D_LOD_ATTRIBUTE','Rigged/animated input requires a skin-aware simplifier.')
+
+
+def _metadata_hashes(geometry):
+    # JSON normalizes native tuples to arrays on disk. Preserve the existing
+    # material fingerprint and bind the other retained glTF resources too.
+    hashes={}
+    for key in ('materials','samplers','extensions_used'):
+        data=json.dumps(getattr(geometry,key),sort_keys=True,allow_nan=False).encode()
+        hashes[key+'_sha256']=hashlib.sha256(data).hexdigest()
+    return hashes
+
+
+def _verify_geometry(geometry,expected_meshes,report):
+    require(_untextured(geometry),'MODEL3D_LOD_CHANGED','Images or textures added after measurement.')
+    try:
+        # A new wide coordinate can round to the old float64 fingerprint.
+        # Recheck the remesher's exact storage requirement before hashing.
+        for mesh in geometry.meshes:
+            _portable_vertex_data(mesh.positions,mesh.id+':positions')
+        matches=([(m.id,mesh_hash(m)) for m in geometry.meshes]==expected_meshes and
+                 all(report[key]==digest for key,digest in _metadata_hashes(geometry).items()))
+    except (TypeError,ValueError,OverflowError,RecursionError,AttributeError):
+        matches=False
+    require(matches,'MODEL3D_LOD_CHANGED','Mesh data, part order or material resources differ from measurement.')
+
+
 def generate_lods(geometry,*,cell_sizes,source_version,regenerate_normals=False,max_distance=.1,min_silhouette_iou=.85,
-                  samples=DEFAULT_SAMPLES,pair_budget=DEFAULT_PAIR_BUDGET,
+                  samples=DEFAULT_SAMPLES,pair_budget=DEFAULT_PAIR_BUDGET,pixel_budget=DEFAULT_PIXEL_BUDGET,
                   budgets=None,per_part=None,protected_vertices=None,limits=None):
     """Generate LOD0 plus explicit increasing grid sizes. Reject unmet budgets/quality.
 
     Each distance direction per mesh allows up to samples vertices and pair_budget
-    vertex-triangle comparisons.
+    vertex-triangle comparisons. Each mesh view allows pixel_budget raster tests.
     Mesh/material identities and independent parts remain.
     Simplification supports smooth untextured position-only geometry; NORMAL may
     be replaced only under regenerate_normals=True. UV/hard-edge/morph data reject.
@@ -161,7 +204,7 @@ def generate_lods(geometry,*,cell_sizes,source_version,regenerate_normals=False,
             and all(a<b for a,b in zip(cell_sizes,cell_sizes[1:])), 'MODEL3D_LOD_POLICY','Supply 2–5 strictly increasing positive cell sizes.')
     require(type(max_distance) in (int,float) and 0<=max_distance<=1e100 and math.isfinite(max_distance)
             and type(min_silhouette_iou) in (int,float) and 0<=min_silhouette_iou<=1,'MODEL3D_LOD_POLICY','Invalid distance/silhouette thresholds.')
-    require(isinstance(budgets or {},dict) and set(budgets or {})<= {'vertices','triangles','materials','texture_pixels'},'MODEL3D_LOD_BUDGET','Unknown budget.')
+    require(budgets is None or (isinstance(budgets,dict) and set(budgets)<= {'vertices','triangles','materials','texture_pixels'}),'MODEL3D_LOD_BUDGET','Unknown budget.')
     require(per_part is None or isinstance(per_part,dict),'MODEL3D_LOD_BUDGET','Part budgets must be a mapping.')
     require(protected_vertices is None or isinstance(protected_vertices,dict),'MODEL3D_LOD_POLICY','Protected vertices must be a mesh mapping.')
     protected_vertices=dict(protected_vertices or {})
@@ -182,7 +225,7 @@ def generate_lods(geometry,*,cell_sizes,source_version,regenerate_normals=False,
             candidate=copy.deepcopy(m)
             if regenerate_normals and set(candidate.attributes)<={'NORMAL'}:candidate.attributes={}
             reduced=vertex_cluster_remesh(candidate,cell_size=size,source_version=source_version,limits=limits,protected_vertices=protected_vertices.get(m.id,()))
-            comparison=compare_meshes(m,reduced.mesh,samples=samples,pair_budget=pair_budget)
+            comparison=compare_meshes(m,reduced.mesh,samples=samples,pair_budget=pair_budget,pixel_budget=pixel_budget)
             require(comparison['sampled_surface_distance_max']<=max_distance and all(v['iou']>=min_silhouette_iou for v in comparison['silhouettes'].values()),'MODEL3D_LOD_QUALITY','LOD exceeds explicit measured quality thresholds.',asset=m.id)
             part_budget=per_part.get(m.id,{})
             require(len(reduced.mesh.positions)<=part_budget.get('vertices',limits['vertices']) and len(reduced.mesh.triangles)<=part_budget.get('triangles',limits['triangles']),'MODEL3D_LOD_BUDGET','Part exceeds its budget.',asset=m.id)
@@ -191,7 +234,16 @@ def generate_lods(geometry,*,cell_sizes,source_version,regenerate_normals=False,
         require(result.vertex_count<=budgets.get('vertices',limits['vertices']) and result.triangle_count<=budgets.get('triangles',limits['triangles']),'MODEL3D_LOD_BUDGET','LOD exceeds hard asset budget.')
         require(result.triangle_count<levels[-1].triangle_count,'MODEL3D_LOD_REDUCTION','Each requested LOD must actually reduce triangle count; choose different explicit cells.')
         levels.append(result);reports.append(dict(level=len(levels)-1,cell_size=size,vertices=result.vertex_count,triangles=result.triangle_count,parts=parts))
-    report=dict(schema_version=1,kind='hatch-model3d-lods',source_version=source_version,source_meshes={m.id:mesh_hash(m) for m in geometry.meshes},policy=dict(samples=samples,pair_budget=pair_budget,max_distance_m=float(max_distance),min_silhouette_iou=float(min_silhouette_iou),regenerate_normals=regenerate_normals,budgets=dict(budgets),per_part=copy.deepcopy(per_part),protected_vertices={k:list(v) for k,v in protected_vertices.items()},native_limits=dict(limits)),materials_sha256=hashlib.sha256(json.dumps(geometry.materials,sort_keys=True,allow_nan=False).encode()).hexdigest(),levels=reports,source_preserved=True,limitations=['Smooth position-only remeshing; no texture/UV/hard-edge/morph simplification.','Self-intersection measurements unavailable; source orientation/manifold/boundary gates execute.','Registry publication and nonmesh dependency invalidation remain with owning lifecycle service.'])
+    policy=dict(samples=samples,pair_budget=pair_budget,pixel_budget=pixel_budget,
+                max_distance_m=float(max_distance),min_silhouette_iou=float(min_silhouette_iou),
+                regenerate_normals=regenerate_normals,budgets=dict(budgets),per_part=copy.deepcopy(per_part),
+                protected_vertices={k:list(v) for k,v in protected_vertices.items()},native_limits=dict(limits))
+    report=dict(schema_version=1,kind='hatch-model3d-lods',source_version=source_version,
+                source_meshes={m.id:mesh_hash(m) for m in geometry.meshes},policy=policy,
+                **_metadata_hashes(geometry),levels=reports,source_preserved=True,
+                limitations=['Smooth position-only remeshing; no texture/UV/hard-edge/morph simplification.',
+                             'Self-intersection measurements unavailable; source orientation/manifold/boundary gates execute.',
+                             'Registry publication and nonmesh dependency invalidation remain with owning lifecycle service.'])
     return LODResult(tuple(levels),report,_receipt(report))
 
 
@@ -206,16 +258,15 @@ def export_lods(result,destination,*,format='glb',source_snapshot=None):
     require(unchanged,'MODEL3D_LOD_CHANGED','LOD report changed after measurement.')
     report=json.loads(result.receipt)
     limits=report['policy']['native_limits']
-    require(len(result.levels)==len(report['levels'])+1 and report['source_meshes']=={m.id:mesh_hash(m) for m in result.levels[0].meshes},'MODEL3D_LOD_CHANGED','Source LOD changed after measurement.')
+    require(len(result.levels)==len(report['levels'])+1,'MODEL3D_LOD_CHANGED','LOD count changed after measurement.')
+    # JSON object keys are sorted. The part list retains the measured mesh order.
+    source_meshes=[(p['mesh'],report['source_meshes'][p['mesh']]) for p in report['levels'][0]['parts']]
+    _verify_geometry(result.levels[0],source_meshes,report)
     for level,record in zip(result.levels[1:],report['levels']):
-        require({p['mesh']:p['sha256'] for p in record['parts']}=={m.id:mesh_hash(m) for m in level.meshes},'MODEL3D_LOD_CHANGED','Measured LOD changed before export.')
-    for level in result.levels:
-        require(_untextured(level),'MODEL3D_LOD_CHANGED','Images or textures added after measurement.')
-        require(hashlib.sha256(json.dumps(level.materials,sort_keys=True,allow_nan=False).encode()).hexdigest()==report['materials_sha256'],'MODEL3D_LOD_CHANGED','Measured materials changed before export.')
+        _verify_geometry(level,[(p['mesh'],p['sha256']) for p in record['parts']],report)
     if source_snapshot is not None:
-        source=source_snapshot.model.geometry
-        require(_untextured(source) and report['source_meshes']=={m.id:mesh_hash(m) for m in source.meshes}
-                and source.materials==result.levels[0].materials,'MODEL3D_LOD_CHANGED','Original snapshot differs from measured source.')
+        _require_unrigged(source_snapshot.model)
+        _verify_geometry(source_snapshot.model.geometry,source_meshes,report)
     destination=Path(destination);destination.parent.mkdir(parents=True,exist_ok=True)
     stage=Path(tempfile.mkdtemp(prefix='.model3d-lod-',dir=destination.parent))
     try:
@@ -226,8 +277,7 @@ def export_lods(result,destination,*,format='glb',source_snapshot=None):
         # save_geometry only validates the in-memory geometry. Reload the staged bundle with the
         # recorded limits, as a later reader would, so archive_bytes/archive_files are enforced too.
         stored=load_geometry(stage,descriptor,limits)
-        require([mesh_hash(m) for m in stored.meshes]==[mesh_hash(m) for m in result.levels[0].meshes]
-                and stored.materials==result.levels[0].materials,'MODEL3D_LOD_CHANGED','Staged native source differs from measured source.')
+        _verify_geometry(stored,source_meshes,report)
         (stage/'source.json').write_text(json.dumps(descriptor,sort_keys=True,indent=2)+'\n')
         (stage/'lods.json').write_bytes(result.receipt)
         _rename_no_replace(stage,destination)
@@ -250,13 +300,15 @@ def main():
                    help='Distance samples per mesh direction (1–1024, default %(default)s).')
     p.add_argument('--pair-budget',type=int,default=DEFAULT_PAIR_BUDGET,
                    help='Vertex-triangle pairs per mesh direction (1–20000000, default %(default)s).')
+    p.add_argument('--pixel-budget',type=int,default=DEFAULT_PIXEL_BUDGET,
+                   help='Raster tests per mesh per view (1–20000000, default %(default)s).')
     a=p.parse_args()
     try:
         with import_snapshot(a.input) as snapshot:
             model=snapshot.model
-            require(not model.skeleton and not model.weights and not model.clips,'MODEL3D_LOD_ATTRIBUTE','Rigged/animated input requires a skin-aware simplifier.')
+            _require_unrigged(model)
             result=generate_lods(model.geometry,cell_sizes=a.cells,source_version=a.source_version,
-                samples=a.samples,pair_budget=a.pair_budget,
+                samples=a.samples,pair_budget=a.pair_budget,pixel_budget=a.pixel_budget,
                 regenerate_normals=a.regenerate_normals,max_distance=a.max_distance,min_silhouette_iou=a.min_silhouette_iou)
             export_lods(result,a.destination,format=a.format,source_snapshot=snapshot)
         print(json.dumps(result.report,sort_keys=True));return 0
