@@ -117,15 +117,15 @@ def extract_contours(terrain, contour_interval_m, major_every=5, *, max_levels=M
                         key = ('e', *sorted((va, vb)))
                         bx, bz = xs[vb[0]], zs[vb[1]]
                         delta = values[b] - values[a]
-                        if (ax != bx and ax == -bx) or (az != bz and az == -bz):
-                            # On even grids the origin bisects an edge. Sum
-                            # the height residual before dividing to retain
-                            # crossings just off that midpoint.
+                        t = (level - values[a]) / delta
+                        # On edges bisected by the origin, interpolate from
+                        # the midpoint only when it is closer than endpoint a.
+                        # Near a, the midpoint residual can round to ±delta.
+                        if t > 0.25 and ((ax != bx and ax == -bx) or (az != bz and az == -bz)):
                             t = math.fsum((level, level, -values[a], -values[b])) / delta
                             point = (bx * t if ax != bx else ax,
                                      bz * t if az != bz else az)
                         else:
-                            t = (level - values[a]) / delta
                             point = (ax + t * (bx - ax), az + t * (bz - az))
                     nodes.setdefault(key, point)
                     crossings[edge] = key

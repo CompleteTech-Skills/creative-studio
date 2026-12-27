@@ -89,6 +89,27 @@ class TerrainContoursTest(unittest.TestCase):
         line, = extract_contours(terrain, 2)
         self.assertEqual(line['points'], [[-2**-53, 0, -2], [-2**-53, 0, 2]])
 
+    def test_even_grid_corner_crossings_survive_extraction_and_svg(self):
+        inner = math.nextafter(1.0, 0.0)
+        for sign in (1, -1):
+            # Mirror the corner and invert the heights to exercise both
+            # edge directions at positive and negative levels.
+            heights = [[-4 * sign] * 2 for _ in range(2)]
+            corner = 0 if sign == 1 else 1
+            heights[corner][corner] = sign * (1 + 2**-52)
+            terrain = Heightfield(width=2, depth=2, resolution=2, elevation=4,
+                                  heights=heights)
+            line, = [c for c in extract_contours(terrain, 1) if c['level'] == sign]
+            expected = [(-sign, -sign * inner), (-sign * inner, -sign)]
+            with self.subTest(level=sign, output='meters'):
+                self.assertCountEqual([(x, z) for x, _, z in line['points']], expected)
+            with self.subTest(level=sign, output='svg'):
+                root = ET.fromstring(render_svg(terrain, [line]))
+                tokens = root.find('.//{*}path').get('d').split()
+                self.assertEqual(tokens[::3], ['M', 'L'])
+                self.assertCountEqual([(float(x), float(z))
+                                       for x, z in zip(tokens[1::3], tokens[2::3])], expected)
+
     def test_tiny_centered_rings_survive_extraction_and_svg(self):
         epsilon = 2**-52
         radius = epsilon / 5
