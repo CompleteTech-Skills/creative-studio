@@ -73,7 +73,12 @@ def validate_bookmarks(value):
     for item in value['bookmarks']:
         if not all(_finite(n) for key in ('position', 'target', 'up') for n in item[key]) or not _finite(item['fov_deg']):
             raise ValueError('camera values must be finite')
-        direction = [float(t) - float(p) for p, t in zip(item['position'], item['target'])]
+        try:
+            direction = [float(t - p) if isinstance(t, int) and isinstance(p, int)
+                         else float(t) - float(p)
+                         for p, t in zip(item['position'], item['target'])]
+        except OverflowError:
+            direction = [math.inf]
         if not all(math.isfinite(n) for n in direction):
             # Opposite large coordinates can overflow on subtraction.
             scale = max(abs(n) for key in ('position', 'target') for n in item[key])

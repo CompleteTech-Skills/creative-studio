@@ -1,3 +1,4 @@
+import json
 import pathlib
 import sys
 import unittest
@@ -40,6 +41,21 @@ class ReviewBookmarksTest(unittest.TestCase):
         data = {'schema_version': 1, 'bookmarks': [
             bookmark(position=[1e308, 0, 0], target=[1e308, 1e-100, 0], up=[0, 0, 1]),
             bookmark(position=[1e308, 0, 0], target=[-1e308, 0, 0])]}
+        self.assertEqual(review.loads_bookmarks(review.dumps_bookmarks(data)), data)
+
+    def test_integer_camera_direction_preserves_precision(self):
+        position = [9007199254740993, 0, 0]
+        target = [9007199254740994, 1, 0]
+        for up in ([1, 1, 0], [-1, -1, 0]):
+            data = {'schema_version': 1, 'bookmarks': [bookmark(position=position, target=target, up=up)]}
+            with self.subTest(up=up), self.assertRaisesRegex(ValueError, 'parallel'):
+                review.loads_bookmarks(json.dumps(data))
+        data = {'schema_version': 1, 'bookmarks': [bookmark(position=position, target=target, up=[1, 0, 0])]}
+        self.assertEqual(review.loads_bookmarks(review.dumps_bookmarks(data)), data)
+
+    def test_integer_camera_direction_overflow(self):
+        data = {'schema_version': 1, 'bookmarks': [
+            bookmark(position=[10**308, 0, 0], target=[-(10**308), 0, 0], up=[0, 1, 0])]}
         self.assertEqual(review.loads_bookmarks(review.dumps_bookmarks(data)), data)
 
     def test_invalid_camera(self):
