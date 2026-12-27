@@ -1,0 +1,80 @@
+import copy
+import math
+import random
+import sys
+import unittest
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
+import synthetic_domain_rand as sampler
+import camera3d_math
+
+
+class SamplingTests(unittest.TestCase):
+    def setUp(self):
+        self.spec = {
+            'tabletop': {'min': [-2, 0, -2], 'max': [2, 0, 2]},
+            'hero': {'min': [-0.4, 0, -0.4], 'max': [0.4, 1, 0.4]},
+            'distractors': [{'id': str(i), 'size': [0.3, 0.5, 0.4]} for i in range(8)],
+            'materials': {'paint': {'roughness': [0.1, 0.9], 'albedo': [[0.1, 0.4], [0.2, 0.6], [0.3, 0.8]]}},
+            'camera': {'target': [0, 0.5, 0], 'radius': [3, 5], 'height': [1.5, 3]},
+        }
+
+    def sample(self, frame):
+        return sampler.sample_frame(self.spec, seed=42, frame_index=frame)
+
+    def test_determinism_access_order_and_global_random(self):
+        original = copy.deepcopy(self.spec)
+        random.seed(991)
+        state = random.getstate()
+        frames = {i: self.sample(i) for i in [4, 0, 7, 2]}
+        self.assertEqual(state, random.getstate())
+        self.assertEqual(frames, {i: self.sample(i) for i in [2, 7, 0, 4]})
+        self.assertEqual(original, self.spec)
+        self.assertNotEqual(frames[0], sampler.sample_frame(self.spec, seed=43, frame_index=0))
+        self.assertEqual(frames[0]['frame_index'], 0)
+        self.assertEqual(frames[0]['seed'], 42)
+
+    def test_camera_materials_and_collision(self):
+        positions = set()
+        for frame in range(20):
+            result = self.sample(frame)
+            cam = result['camera']
+            positions.add(tuple(cam['translation']))
+            expected = camera3d_math.look_at(cam['translation'], self.spec['camera']['target'])
+            self.assertTrue(all(abs(a-b) < 1e-10 for a, b in zip(cam['rotation'], expected)))
+            self.assertEqual(cam['scale'], [1, 1, 1])
+            values = result['materials']['paint']
+            self.assertTrue(0.1 <= values['roughness'] <= 0.9)
+            for value, bounds in zip(values['albedo'], self.spec['materials']['paint']['albedo']):
+                self.assertTrue(bounds[0] <= value <= bounds[1])
+            boxes = [self.spec['hero']]
+            for obj in result['distractors']:
+                box = obj['bounds']
+                self.assertEqual(box['min'][1], 0)
+                self.assertTrue(all(-2 <= box[edge][axis] <= 2 for edge in ('min', 'max') for axis in (0, 2)))
+                self.assertEqual(obj['translation'], [(a+b)/2 for a,b in zip(box['min'], box['max'])])
+                for other in boxes:
+                    self.assertTrue(any(box['max'][i] <= other['min'][i] or other['max'][i] <= box['min'][i] for i in range(3)))
+                boxes.append(box)
+        self.assertGreater(len(positions), 1)
+
+    def test_impossible_and_invalid(self):
+        spec = copy.deepcopy(self.spec)
+        spec['distractors'] = [{'id': 'huge', 'size': [10, 1, 10]}]
+        with self.assertRaisesRegex(ValueError, 'place|fit'):
+            sampler.sample_frame(spec, seed=1, frame_index=0, max_attempts=4)
+        spec['distractors'] = [{'id': str(i), 'size': [4, 1, 4]} for i in range(2)]
+        with self.assertRaisesRegex(ValueError, 'place|fit'):
+            sampler.sample_frame(spec, seed=1, frame_index=0, max_attempts=4)
+        for bad in (-1, 1.2, True):
+            with self.assertRaises(ValueError):
+                sampler.sample_frame(self.spec, seed=1, frame_index=bad)
+        spec = copy.deepcopy(self.spec)
+        spec['materials']['paint']['roughness'] = [0.1, math.inf]
+        with self.assertRaises(ValueError):
+            sampler.sample_frame(spec, seed=1, frame_index=0)
+
+
+if __name__ == '__main__':
+    unittest.main()
