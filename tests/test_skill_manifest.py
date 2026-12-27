@@ -74,6 +74,12 @@ class SkillManifestTests(unittest.TestCase):
         self.assertIn('references/botany-contracts.md', local_links(section))
         self.assertIn('python scripts/botany.py validate --file', section)
 
+    def test_plant_validation_in_capabilities(self):
+        rows = [line for line in read('docs/capabilities.md').splitlines()
+                if '../references/botany-contracts.md' in local_links(line)]
+        self.assertEqual(len(rows), 1)
+        self.assertIn('| Contract only | `botany.py validate --file FILE` |', rows[0])
+
     def test_local_links_resolve(self):
         for document in ('SKILL.md', *('references/' + guide for guide in REFERENCE_GUIDES)):
             links = local_links(read(document))
@@ -81,6 +87,14 @@ class SkillManifestTests(unittest.TestCase):
             for target in links:
                 with self.subTest(document=document, target=target):
                     self.assertTrue((ROOT / document).parent.joinpath(target).is_file())
+
+    def test_foundations_link_cloth_and_render3d_guides_once(self):
+        foundations = self.skill.partition('\n## 3D document foundations\n')[2].partition('\n## ')[0]
+        links = local_links(foundations)
+        for guide in ('references/cloth-pattern-contracts.md', 'references/render3d-archives.md',
+                      'references/render3d-verification.md'):
+            with self.subTest(guide=guide):
+                self.assertEqual(links.count(guide), 1)
 
 
 if __name__ == '__main__':
