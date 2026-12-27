@@ -8,13 +8,33 @@ from lookdev_ies import parse_ies
 
 
 def fixture(vertical='0 90 180', horizontal='0', samples='10 10 10',
-            counts='3 1', multiplier='1', version='2002'):
+            counts='3 1', multiplier='1', version='2002', dimensions='1 1 1'):
     return (f'IESNA:LM-63-{version}\n[TEST] inline\nTILT=NONE\n'
-            f'1 1000 {multiplier} {counts} 1 2 1 1 1\n'
+            f'1 1000 {multiplier} {counts} 1 2 {dimensions}\n'
             f'1 1 10\n{vertical}\n{horizontal}\n{samples}\n')
 
 
 class IESTests(unittest.TestCase):
+    def test_signed_opening_dimensions(self):
+        for version in ('1995', '2002'):
+            for dimensions in ('-1 0 0', '-1 -2 0', '1 2 -3', '-1 -2 -3'):
+                with self.subTest(version=version, dimensions=dimensions):
+                    data = parse_ies(fixture(version=version, dimensions=dimensions))
+                    self.assertAlmostEqual(data.luminous_flux(), 40 * math.pi, places=9)
+        for fields in ('-1 1 10', '1 -1 10', '1 1 -10'):
+            with self.subTest(fields=fields), self.assertRaises(ValueError):
+                parse_ies(fixture().replace('1 1 10\n', fields + '\n'))
+
+    def test_nearly_coincident_vertical_angles(self):
+        data = parse_ies(fixture(vertical='0 29 29.000000000000004 90',
+                                 counts='4 1', samples='10 10 10 10'))
+        self.assertAlmostEqual(data.luminous_flux(), 20 * math.pi, places=9)
+        data = parse_ies(fixture(vertical='0 29 29.000000000000004 90',
+                                 counts='4 1', samples='10 0 20 10'))
+        self.assertTrue(math.isfinite(data.luminous_flux()))
+        with self.assertRaises(ValueError):
+            parse_ies(fixture(vertical='0 5e-324 90', samples='10 10 10'))
+
     def test_constant_intensity_all_symmetries(self):
         for angles, rows in [('0', 1), ('0 90', 2), ('0 180', 2), ('0 180 360', 3)]:
             with self.subTest(angles=angles):

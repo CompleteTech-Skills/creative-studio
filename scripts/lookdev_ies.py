@@ -52,17 +52,19 @@ class Photometry:
 
     def luminous_flux(self):
         """Integrate the interpolated distribution over the sphere, in lumens."""
-        vertical = [math.radians(x) for x in self.vertical_angles]
+        vertical = self.vertical_angles
         integrated = []
         for row in self.candela:
             parts = []
             for a, b, va, vb in zip(vertical, vertical[1:], row, row[1:]):
-                mid, half = (a + b) / 2, (b - a) / 2
+                half = math.radians(b - a) / 2
+                mid = math.radians(a) + half
                 # Avoid cancellation for closely spaced angles.
-                difference = (half**3 / 3 - half**5 / 30 + half**7 / 840
-                              if half < 0.001 else math.sin(half) - half * math.cos(half))
+                difference_over_half = (half**2 / 3 - half**4 / 30 + half**6 / 840
+                                        if half < 0.001 else
+                                        (math.sin(half) - half * math.cos(half)) / half)
                 parts.append((va + vb) * math.sin(mid) * math.sin(half)
-                             + (vb - va) / (b - a) * 2 * math.cos(mid) * difference)
+                             + (vb - va) * math.cos(mid) * difference_over_half)
             integrated.append(math.fsum(parts))
         if len(integrated) == 1:
             return 2 * math.pi * integrated[0]
@@ -100,14 +102,17 @@ def parse_ies(text):
             and 2 <= nv <= MAX_ANGLES and 1 <= nh <= MAX_ANGLES and nv * nh <= MAX_SAMPLES
             and photometric == 1 and units in (1, 2)):
         raise ValueError('invalid counts or unsupported photometry')
-    if any(v < 0 for v in values[7:13]):
-        raise ValueError('invalid dimensions or ballast fields')
+    # Signed dimensions encode luminous opening shapes in both versions.
+    # Geometry is not needed for the photometric calculations.
+    if any(v < 0 for v in values[10:13]):
+        raise ValueError('invalid ballast or power fields')
     if len(values) != 13 + nv + nh + nv * nh:
         raise ValueError('declared counts do not match numeric data')
     vertical = tuple(values[13:13 + nv])
     horizontal = tuple(values[13 + nv:13 + nv + nh])
     if (vertical[0] not in (0, 90) or vertical[-1] not in (90, 180)
-            or any(a >= b for a, b in zip(vertical, vertical[1:]))):
+            or any(a >= b or math.radians(b - a) / 2 == 0
+                   for a, b in zip(vertical, vertical[1:]))):
         raise ValueError('unsupported or nonmonotonic vertical angles')
     if (horizontal[0] != 0 or (nh > 1 and horizontal[-1] not in (90, 180, 360))
             or any(a >= b for a, b in zip(horizontal, horizontal[1:]))):
