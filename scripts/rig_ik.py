@@ -118,7 +118,7 @@ def _fold_axis_permutations(root, seed, source):
     axes = normalized / lengths
     gram = axes.T @ axes
     coordinates = np.linalg.solve(axes, source)
-    scales = np.asarray(seed['scale'])
+    scales = vector(seed['scale'])
     for order in permutations(range(3)):
         indices = list(order)
         for signs in product((1., -1.), repeat=3):
@@ -257,7 +257,7 @@ def _fold_root_transform(parent, frames, descendants, seed, source, target, targ
             if not np.isfinite(candidate).all():
                 return math.inf
         local_frame = local[:3, :3]
-        local_scale = np.asarray(oriented['scale'])
+        local_scale = vector(oriented['scale'])
         world = relative_parent @ (local_frame / local_scale)
         # Combine both ratios by exponent so neither intermediate can overflow
         # or quantize a small column before it reaches the solve.

@@ -26,6 +26,21 @@ def closed(solver, *, parent_scale, first, origin=(0.,0.,0.), root_scale=(1.,1.,
 
 
 class FoldReview(unittest.TestCase):
+    def test_large_integer_and_float_root_scales_reach_same_pole(self):
+        # A quarter turn about X preserves the first parent. The second
+        # requires exchanging the X and Y columns and adjusting their scales.
+        for parent, pole in (([2, 1, 1], [2, 0, 1]), ([2, 3, 4], [3, 2, 0])):
+            for scale in (10**20, 1e20):
+                with self.subTest(parent=parent, scale=scale):
+                    skeleton, pose, declaration = closed(
+                        'two-bone', parent_scale=parent, root_scale=[scale, 1, 1],
+                        first=[1e-20, 1, 0])
+                    result = solve_ik(skeleton, pose, declaration, [0, 0, 0], pole=pole)
+                    self.assertTrue(result.converged, result.report())
+                    world = evaluate_fk(skeleton, result.pose)
+                    np.testing.assert_allclose(world['b2'][:3, 3], pole, atol=1e-12, rtol=0.)
+                    np.testing.assert_allclose(world['b3'][:3, 3], 0., atol=1e-12, rtol=0.)
+
     def test_mixed_extreme_root_scales_preserve_rigid_pole(self):
         skeleton, pose, declaration = closed(
             'two-bone', parent_scale=[1., 1., 1.],
