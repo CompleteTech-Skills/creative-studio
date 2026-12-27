@@ -1,0 +1,78 @@
+import collections
+import pathlib
+import sys
+import unittest
+
+import numpy as np
+
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1] / 'scripts'))
+from model3d_primitives import editable_mesh, primitive
+from rig_errors import RigError
+from subd_catmull_clark import subdivide
+
+
+class CatmullClarkTests(unittest.TestCase):
+    def test_cube_two_levels_is_closed_and_deterministic(self):
+        cage = primitive('box', normal_mode='flat')
+        result = subdivide(cage, levels=2)
+        self.assertEqual((len(result.source_positions), len(result.faces)), (98, 96))
+        edges = collections.Counter(tuple(sorted((a, b))) for f in result.faces
+                                    for a, b in zip(f, f[1:] + f[:1]))
+        self.assertTrue(all(n == 2 for n in edges.values()))
+        self.assertTrue(all(len(f) == 4 for f in result.faces))
+        self.assertLess(np.max(np.abs(result.source_positions)), .5)
+        again = subdivide(cage, levels=2)
+        np.testing.assert_array_equal(result.source_positions, again.source_positions)
+        self.assertEqual(result.faces, again.faces)
+
+    def test_open_quad_boundary_rule(self):
+        patch = editable_mesh([[0,0,0],[1,0,0],[1,1,0],[0,1,0]], [(0,1,2,3)])
+        result = subdivide(patch)
+        self.assertEqual((len(result.source_positions), len(result.faces)), (9, 4))
+        np.testing.assert_allclose(result.source_positions[0], [.125,.125,0])
+        self.assertTrue(any(np.allclose(p, [.5,0,0]) for p in result.source_positions))
+
+    def test_mixed_polygons_ignore_triangulation_diagonals(self):
+        cage = editable_mesh([[0,0,0],[1,0,0],[2,0,0],[2,1,0],[1,1,0],[0,1,0]],
+                             [(0,1,4,5),(1,2,3),(1,3,4)])
+        result = subdivide(cage)
+        self.assertEqual((len(result.source_positions), len(result.faces)), (17, 10))
+
+    def test_creases_and_decay(self):
+        cage = primitive('box')
+        edges = {tuple(sorted((a,b))): 2.0 for f in cage.faces for a,b in zip(f, f[1:]+f[:1])}
+        hard = subdivide(cage, levels=2, creases=edges)
+        smooth = subdivide(cage, levels=2)
+        np.testing.assert_allclose(hard.source_positions[:8], cage.source_positions)
+        self.assertLess(np.linalg.norm(smooth.source_positions[0]), np.linalg.norm(hard.source_positions[0]))
+        half = subdivide(cage, creases={e: .5 for e in edges})
+        one = subdivide(cage, creases={e: 1. for e in edges})
+        np.testing.assert_allclose(half.source_positions[0], (subdivide(cage).source_positions[0]+one.source_positions[0])/2)
+
+    def test_warped_child_quads_and_explicit_edge_blend(self):
+        cage = editable_mesh([[0,0,0],[2,0,0],[0,2,0],[0,0,1]],
+                             [(0,2,1),(0,1,3),(1,2,3),(2,0,3)])
+        smooth = subdivide(cage)
+        hard = subdivide(cage, creases={(0,1): 1})
+        half = subdivide(cage, creases={(0,1): .5})
+        # Edge points follow vertices in lexicographic edge order.
+        np.testing.assert_allclose(hard.source_positions[4], [1,0,0])
+        np.testing.assert_allclose(half.source_positions[4],
+                                   (hard.source_positions[4]+smooth.source_positions[4])/2)
+        self.assertEqual(len(subdivide(cage, levels=2).faces), 48)
+
+    def test_rejects_limits_and_nonmanifold(self):
+        cage = primitive('box')
+        with self.assertRaises(RigError) as e:
+            subdivide(cage, levels=20)
+        self.assertEqual(e.exception.report['code'], 'MODEL3D_TOPOLOGY_LIMIT')
+        with self.assertRaises(RigError) as e:
+            subdivide(cage, limits={'memory_bytes': 1000})
+        self.assertEqual(e.exception.report['code'], 'MODEL3D_TOPOLOGY_LIMIT')
+        bow = editable_mesh([[0,0,0],[1,0,0],[0,1,0],[-1,0,0],[0,-1,0]], [(0,1,2),(0,3,4)])
+        with self.assertRaises(RigError):
+            subdivide(bow)
+
+
+if __name__ == '__main__':
+    unittest.main()
