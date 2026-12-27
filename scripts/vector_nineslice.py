@@ -67,12 +67,14 @@ def _sides(value, size, name):
     return value
 
 
-def _png_without_text(data):
+def _png_for_decode(data):
     # Pillow merges arbitrary text keywords into image.info, even during
     # pixel loading. Omit text on both sides of IDAT before decoding.
     offset = 8
     start = 0
     filtered = bytearray()
+    before_idat = True
+    transparency = None
     while offset + 12 <= len(data):
         length, kind = struct.unpack_from('>I4s', data, offset)
         end = offset + 12 + length
@@ -80,6 +82,10 @@ def _png_without_text(data):
             raise ValueError('Truncated PNG chunk.')
         if kind == b'cICP':
             raise ValueError('PNG cICP color declarations are not supported.')
+        if kind == b'IDAT':
+            before_idat = False
+        if kind == b'tRNS' and before_idat:
+            transparency = data[offset + 8:end - 4]
         if kind in (b'tEXt', b'zTXt', b'iTXt'):
             crc, = struct.unpack_from('>I', data, end - 4)
             if zlib.crc32(data[offset + 4:end - 4]) != crc:
@@ -89,17 +95,21 @@ def _png_without_text(data):
         if kind == b'IEND':
             break
         offset = end
-    if not start:
-        return data
-    filtered.extend(data[start:])
-    return filtered
+    if start:
+        filtered.extend(data[start:])
+        data = filtered
+    return data, transparency
 
 
-def _prepare_png_conversion(data, info):
+def _prepare_png_conversion(data, info, transparency):
     # Read IHDR because Pillow can discard low bytes and create false stretch bands.
     depth, color_type = data[24:26]
     if depth == 16:
         raise ValueError('16-bit PNG samples are not supported.')
+    # Pillow can mistake a palette alpha table ending in 0x0a for a
+    # single transparent index. Restore every entry before conversion.
+    if color_type == 3 and transparency is not None:
+        info['transparency'] = transparency
     # Pillow expands 2- and 4-bit gray pixels to L but keeps the original
     # tRNS sample. Match the expanded pixels before converting to RGBA.
     if color_type == 0 and depth in (2, 4) and 'transparency' in info:
@@ -128,7 +138,7 @@ def _load(source):
                 data = stream.read(MAX_BYTES + 1)
             if len(data) > MAX_BYTES:
                 raise ValueError('PNG file exceeds the byte limit.')
-            data = _png_without_text(data)
+            data, transparency = _png_for_decode(data)
             with Image.open(io.BytesIO(data), formats=['PNG']) as png:
                 _size(png.size)
                 if getattr(png, 'n_frames', 1) != 1:
@@ -145,7 +155,7 @@ def _load(source):
                     color_type = data[25]
                     if data[12:16] != b'IHDR' or color_type not in (2, 3, 6) or colorspace != 'RGB':
                         raise ValueError('PNG ICC profile must match RGB or palette pixels.')
-                _prepare_png_conversion(data, png.info)
+                _prepare_png_conversion(data, png.info, transparency)
                 image = png.convert('RGBA')
         except (OSError, UnidentifiedImageError) as exc:
             raise ValueError('Cannot read the PNG.') from exc

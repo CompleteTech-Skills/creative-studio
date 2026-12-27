@@ -64,6 +64,21 @@ class NineSliceTests(unittest.TestCase):
                                      (27, 42, 65, 255))
             self.assertIs(meta['css'].get('fill'), True)
 
+    def test_palette_transparency_in_all_outputs(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source = root / 'source.png'
+            image = Image.new('P', (4, 4), 0)
+            image.putpalette([20, 40, 60, 80, 100, 120])
+            image.putpixel((0, 0), 1)
+            image.save(source, transparency=bytes([0, 10]))
+            meta = ns.pack_nineslice(source, root / 'out', margins=(1, 1, 1, 1))
+            for name in ['frame.png', 'frame.9.png', *meta['previews']]:
+                with self.subTest(name=name), Image.open(root / 'out' / name) as output:
+                    offset = 1 if name == 'frame.9.png' else 0
+                    self.assertEqual(output.getpixel((offset, offset)), (80, 100, 120, 10))
+                    self.assertEqual(output.getpixel((offset + 1, offset)), (20, 40, 60, 0))
+
     def test_low_depth_gray_transparency_in_all_outputs(self):
         for depth, key in [(2, 2), (4, 15)]:
             with self.subTest(depth=depth), tempfile.TemporaryDirectory() as tmp:
