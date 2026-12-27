@@ -115,6 +115,30 @@ class VoxelTests(unittest.TestCase):
         result = voxel_downsample(int_cloud([0, 2**53]), 2**53 + 1)
         np.testing.assert_array_equal(result.positions[:, 0], [2**52])
 
+    def test_mixed_list_preserves_adjacent_cells(self):
+        base = 2**53
+        points = [[base, 0.0, 0], [base + 1, 0.0, 0]]
+        source = Mesh('scan', points, np.empty((0, 3), dtype=np.int64))
+        with self.assertRaisesRegex(ValueError, 'represented'):
+            voxel_downsample(source, 1)
+
+    def test_mixed_rows_reject_invalid_scalars_before_indexing(self):
+        for value in (True, np.timedelta64(1, 's'), 2**2048):
+            source = Mesh('scan', [[value, 0.0, 0]], np.empty((0, 3), dtype=np.int64))
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                voxel_downsample(source, 1)
+
+    def test_centroid_rounds_only_after_summing(self):
+        base = 2**53
+        points = [[base + x, 0, 0] for x in (1, 1, 1, 5)]
+        mixed = [(x, 0.0, 0) for x, _, _ in points]
+        for positions in (np.array(points, dtype=np.int64), mixed,
+                          [[float(base + 2), 0, 0], [base + 1, 0, 0]]):
+            with self.subTest(positions=positions):
+                source = Mesh('scan', positions, np.empty((0, 3), dtype=np.int64))
+                result = voxel_downsample(source, 8)
+                np.testing.assert_array_equal(result.positions, [[base + 2, 0, 0]])
+
     def test_repeated_boundary_points_are_stable_on_second_pass(self):
         source = cloud([[9.5, 0, 0]] + [[10, 0, 0]] * 11)
         first = voxel_downsample(source, 1)

@@ -10,7 +10,9 @@ The caller must convert PLY units to meters first. The conservative scratch budg
 includes the output and is charged per input point, independent of cloud extent.
 """
 from dataclasses import replace
+from fractions import Fraction
 import math
+import sys
 
 import numpy as np
 
@@ -18,8 +20,8 @@ from model3d_contracts import LIMITS
 from rig_models import Mesh
 
 MAX_SCRATCH_BYTES = 256 * 1024 * 1024
-# Includes dictionary over-allocation, keys and integer objects, accumulator
-# lists and floats, sorted key references, and fully attributed output arrays.
+# Includes dictionary over-allocation, keys and integer objects, row indices,
+# attribute means, sorted key references, and fully attributed output arrays.
 # The fixed allowance covers array headers and temporary ratio arithmetic.
 _BYTES_PER_POINT = 1536
 _SCRATCH_OVERHEAD = 65536
@@ -48,16 +50,30 @@ def _matrix(value, rows, width, message):
     for row in value:
         if isinstance(row, np.ndarray) and (row.shape != (width,) or row.dtype.kind not in 'fiu'):
             raise ValueError(message)
-        if (not isinstance(row, (list, tuple, np.ndarray)) or len(row) != width
-                or any(not isinstance(x, (int, float, np.integer, np.floating)) for x in row)):
+        if not isinstance(row, (list, tuple, np.ndarray)) or len(row) != width:
             raise ValueError(message)
-    try:
-        result = np.asarray(value)
-    except (ValueError, TypeError, OverflowError):
-        raise ValueError(message) from None
-    if result.shape != (rows, width) or result.dtype.kind not in 'fiu':
-        raise ValueError(message)
-    return result
+        for x in row:
+            if isinstance(x, np.generic):
+                if x.dtype.kind not in 'fiu':
+                    raise ValueError(message)
+            elif type(x) is int:
+                if not -sys.float_info.max <= x <= sys.float_info.max:
+                    raise ValueError(message)
+            elif type(x) is not float:
+                raise ValueError(message)
+    # A common NumPy dtype can round integers in mixed rows before indexing.
+    return value
+
+
+def _centroid(positions, rows):
+    # Keep exact sums local to one cell so even extended-precision ratios
+    # only use temporary storage. Round once, after division by the count.
+    totals = [0, 0, 0]
+    for row in rows:
+        for axis, x in enumerate(positions[row]):
+            num, den = _ratio(x)
+            totals[axis] += num if den == 1 else Fraction(num, den)
+    return [float(total / len(rows)) for total in totals]
 
 
 def voxel_downsample(mesh: Mesh, voxel_size_m: float, *, max_scratch_bytes: int = MAX_SCRATCH_BYTES) -> Mesh:
@@ -102,7 +118,7 @@ def voxel_downsample(mesh: Mesh, voxel_size_m: float, *, max_scratch_bytes: int 
     cells = {}
     for i in range(count):
         original = positions[i]
-        if not all(np.isfinite(x) for x in original):
+        if not all(isinstance(x, int) or np.isfinite(x) for x in original):
             raise ValueError('positions must be finite')
         key = []
         for x in original:
@@ -111,10 +127,9 @@ def voxel_downsample(mesh: Mesh, voxel_size_m: float, *, max_scratch_bytes: int 
                 raise ValueError('voxel index is outside signed 64-bit range')
             key.append(index)
         key = tuple(key)
-        point = tuple(float(x) for x in original)
-        if not all(math.isfinite(x) for x in point):
+        if not all(math.isfinite(float(x)) for x in original):
             raise ValueError('positions cannot be represented in output')
-        values = list(point)
+        values = []
         if 'NORMAL' in attrs:
             normal = tuple(float(x) for x in attrs['NORMAL'][i])
             scale = max(abs(x) for x in normal)
@@ -129,22 +144,12 @@ def voxel_downsample(mesh: Mesh, voxel_size_m: float, *, max_scratch_bytes: int 
                 raise ValueError('linear colors must be finite and in [0, 1]')
             values.extend(color)
         if key not in cells:
-            cells[key] = (1, point, [0.0] * 3, [0.0] * 3, values[3:])
+            cells[key] = ([i], values)
         else:
-            n, reference, offsets, compensation, mean = cells[key]
-            n += 1
-            for axis in range(3):
-                delta = point[axis] - reference[axis]
-                # Dividing separately avoids overflow for opposite offsets.
-                difference = delta - offsets[axis]
-                update = (difference / n if math.isfinite(difference)
-                          else delta / n - offsets[axis] / n)
-                adjusted = update - compensation[axis]
-                total = offsets[axis] + adjusted
-                compensation[axis] = (total - offsets[axis]) - adjusted
-                offsets[axis] = total
-            mean = [a + (b - a) / n for a, b in zip(mean, values[3:])]
-            cells[key] = (n, reference, offsets, compensation, mean)
+            rows, mean = cells[key]
+            rows.append(i)
+            for j, value in enumerate(values):
+                mean[j] += (value - mean[j]) / len(rows)
 
     points = np.empty((len(cells), 3), dtype=np.float64)
     result = {}
@@ -153,20 +158,20 @@ def voxel_downsample(mesh: Mesh, voxel_size_m: float, *, max_scratch_bytes: int 
     if 'COLOR_0' in attrs:
         result['COLOR_0'] = np.empty((len(cells), 4), dtype=np.float64)
     for i, key in enumerate(sorted(cells)):
-        _, reference, offsets, _, mean = cells[key]
-        values = [a + b for a, b in zip(reference, offsets)] + mean
-        if any(_cell_index(x, size_num, size_den) != index for x, index in zip(values[:3], key)):
+        rows, mean = cells[key]
+        centroid = _centroid(positions, rows)
+        if any(_cell_index(x, size_num, size_den) != index for x, index in zip(centroid, key)):
             raise ValueError('voxel centroid cannot be represented in output')
-        points[i] = values[:3]
-        offset = 3
+        points[i] = centroid
+        offset = 0
         if 'NORMAL' in attrs:
-            normal = values[offset:offset + 3]
+            normal = mean[:3]
             length = math.hypot(*normal)
             if length <= 1e-12:
                 raise ValueError('averaged normals cancel in a voxel')
             result['NORMAL'][i] = [x / length for x in normal]
             offset += 3
         if 'COLOR_0' in attrs:
-            result['COLOR_0'][i] = values[offset:offset + 4]
+            result['COLOR_0'][i] = mean[offset:]
     return replace(mesh, positions=points,
                    triangles=np.empty((0, 3), dtype=np.int64), attributes=result)
