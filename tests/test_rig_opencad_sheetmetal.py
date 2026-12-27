@@ -62,6 +62,15 @@ class SheetMetalTests(unittest.TestCase):
                 self.assertEqual(float(root.attrib['height'][:-2]), width)
                 self.assertEqual(float(root.attrib['viewBox'].split()[3]), width)
 
+    def test_rejects_bends_rounded_onto_edge_or_each_other(self):
+        # Each straight clears the setback tolerance but can disappear
+        # when added to the accumulated length with zero bend allowance.
+        for tail in ((Flange(0.10000000000015),),
+                     (Flange(0.2000000000003, 90, 'down'), Flange(10))):
+            with self.subTest(tail=tail), self.assertRaises(ValueError):
+                unfold(SheetMetalSpec(0.1, 0, 5, (Flange(6000, 90, 'up'), *tail),
+                                      k_factor=0))
+
     def test_invalid_inputs(self):
         valid = (Flange(20, 90, 'up'), Flange(20))
         bad = [SheetMetalSpec(0, 2, 5, valid), SheetMetalSpec(1, -1, 5, valid),

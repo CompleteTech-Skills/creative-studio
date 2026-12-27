@@ -115,6 +115,12 @@ def unfold(spec: SheetMetalSpec) -> FlatPattern:
                               setback, allowance, deduction))
             position += allowance
         _number(position, 'developed length')
+    # A positive straight can round away at the accumulated length.
+    previous_x = 0.0
+    for bend in bends:
+        if not previous_x < bend.x_mm < position:
+            raise ValueError('bend positions must increase strictly inside the strip')
+        previous_x = bend.x_mm
     outline = ((0, 0), (position, 0), (position, width), (0, width))
     return FlatPattern(position, width, outline, tuple(bends))
 
