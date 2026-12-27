@@ -115,6 +115,45 @@ class Output(unittest.TestCase):
                            + a[2] * (b[0]*c[1] - b[1]*c[0]))
             self.assertGreater(determinant, 0)
 
+    def test_conversion_ignores_unbudgeted_state(self):
+        class Cache:
+            def __deepcopy__(self, memo):
+                raise AssertionError('copied unused state')
+
+        class CachedDict(dict):
+            pass
+
+        for owner in ('geometry', 'mesh', 'attributes', 'material'):
+            g = fixture()
+            mesh = g.meshes[0]
+            mesh.attributes = CachedDict(NORMAL=np.tile([0., 0., 1.], (4, 1)))
+            g.materials[0] = CachedDict(g.materials[0])
+            with self.subTest(owner=owner):
+                target = {'geometry': g, 'mesh': mesh, 'attributes': mesh.attributes,
+                          'material': g.materials[0]}[owner]
+                target.cache = Cache()
+                self.assertEqual(write_3mf(g, limits={'memory_bytes': 65536}), write_3mf(fixture()))
+
+    def test_arrays_checked_before_validation(self):
+        for field, invalid in (
+                ('positions', [[0.] * 100000] * 4),
+                ('triangles', [[0] * 100000] * 4),
+                ('positions', np.zeros((4, 4))),
+                ('triangles', np.zeros((4, 3), dtype=float)),
+                ('positions', np.zeros((4, 3), dtype=object)),
+                ('NORMAL', np.zeros((5, 3))),
+                ('NORMAL', np.zeros((4, 3), dtype=complex))):
+            g = fixture()
+            if field == 'NORMAL':
+                g.meshes[1].attributes[field] = invalid
+            else:
+                setattr(g.meshes[1], field, invalid)
+            with self.subTest(field=field, dtype=getattr(invalid, 'dtype', None)), patch(
+                    'opencad_3mf.validate_geometry', side_effect=AssertionError('unexpected validation')):
+                with self.assertRaises(RigError) as error:
+                    write_3mf(g, limits={'memory_bytes': 65536})
+                self.assertEqual(error.exception.report['code'], 'MODEL3D_3MF_GEOMETRY')
+
     def test_source_node_checked_before_copy(self):
         g = fixture()
         g.meshes[1].source_node = 7

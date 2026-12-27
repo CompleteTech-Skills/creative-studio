@@ -20,7 +20,7 @@ from model3d_coordinates import conversion_matrix, transform_geometry
 from model3d_topology import _closed_volume_sign
 from rig_mesh_precision import face_vectors, preserves_face_winding
 from rig_errors import require
-from rig_models import Geometry, validate_geometry
+from rig_models import Geometry, Mesh, validate_geometry
 
 _MODEL = 'http://schemas.microsoft.com/3dmanufacturing/core/2015/02'
 _CONTENT = b'''<?xml version="1.0" encoding="UTF-8"?>
@@ -86,6 +86,23 @@ def _material_cost(materials, budget):
     return cost
 
 
+def _check_array(values, kinds):
+    # Native validation calls asarray, so check the row cost without coercion.
+    require(type(values) is np.ndarray and values.ndim == 2 and values.shape[1] == 3
+            and values.dtype.kind in kinds, 'MODEL3D_3MF_GEOMETRY',
+            'Expected numeric Nx3 NumPy arrays with integer triangle indices.')
+
+
+def _conversion_geometry(meshes):
+    # transform_geometry deep-copies its input. Leave caller-owned metadata
+    # and caches behind. One empty material satisfies native validation.
+    parts = []
+    for index, mesh in enumerate(meshes):
+        attributes = {'NORMAL': mesh.attributes['NORMAL']} if mesh.attributes else {}
+        parts.append(Mesh(str(index), mesh.positions, mesh.triangles, attributes=attributes))
+    return Geometry(parts, [{}])
+
+
 def _solid(mesh):
     triangles = mesh.triangles
     require(len(triangles) >= 4, 'MODEL3D_3MF_SOLID', 'A solid needs at least four triangles.')
@@ -131,7 +148,9 @@ def write_3mf(geometry: Geometry, *, limits=None) -> bytes:
 
     Limits can lower the Model3D ceilings for parts, vertices, triangles,
     memory, member bytes, and total package bytes. Material and mesh order in
-    the input determines stable resource IDs. Unsupported appearances fail.
+    the input determines stable resource IDs. Positions and normals must be
+    real numeric Nx3 NumPy arrays and triangles must be integer Nx3 NumPy
+    arrays. Unsupported appearances fail.
     """
     budget = _limits(limits)
     require(isinstance(geometry, Geometry), 'MODEL3D_3MF_GEOMETRY', 'Expected Geometry.')
@@ -139,6 +158,8 @@ def write_3mf(geometry: Geometry, *, limits=None) -> bytes:
     require(not geometry.images and not geometry.textures and not geometry.samplers and not geometry.extensions_used,
             'MODEL3D_3MF_APPEARANCE', 'Texture resources and extensions are unsupported.')
     for mesh in geometry.meshes:
+        _check_array(mesh.positions, 'fiu')
+        _check_array(mesh.triangles, 'iu')
         require(type(mesh.source_node) is int, 'MODEL3D_3MF_GEOMETRY',
                 'Mesh source_node must be an integer.')
         require(not mesh.morphs and not mesh.morph_defaults,
@@ -147,6 +168,10 @@ def write_3mf(geometry: Geometry, *, limits=None) -> bytes:
         require(isinstance(attributes, Mapping) and
                 (not attributes or (len(attributes) == 1 and 'NORMAL' in attributes)),
                 'MODEL3D_3MF_APPEARANCE', 'Non-normal vertex attributes are unsupported.')
+        if attributes:
+            _check_array(attributes['NORMAL'], 'fiu')
+            require(attributes['NORMAL'].shape == mesh.positions.shape, 'MODEL3D_3MF_GEOMETRY',
+                    'Expected one normal per vertex.')
     material_cost = _material_cost(geometry.materials, budget['memory_bytes'])
     metadata_cost = sum(_material_cost([mesh.id, mesh.name, mesh.region], budget['memory_bytes'])
                         for mesh in geometry.meshes)
@@ -161,8 +186,8 @@ def write_3mf(geometry: Geometry, *, limits=None) -> bytes:
     used = sorted({mesh.material for mesh in geometry.meshes})
     colors = [_color(geometry.materials[i]) for i in used]
     names = [_name(geometry.materials[i].get('name') or f'material_{i}') for i in used]
-    converted = transform_geometry(geometry, conversion_matrix(target_basis='right-handed-z-up', unit_scale=1000),
-                                   limits=native_limits)
+    matrix = conversion_matrix(target_basis='right-handed-z-up', unit_scale=1000)
+    converted = transform_geometry(_conversion_geometry(geometry.meshes), matrix, limits=native_limits)
     for source, target in zip(geometry.meshes, converted.meshes):
         # The inverse rotation is an exact axis permutation and sign change.
         canonical = target.positions[:, [0, 2, 1]] * [1, 1, -1]
@@ -193,8 +218,8 @@ def write_3mf(geometry: Geometry, *, limits=None) -> bytes:
                 emit(f'<base name={name} displaycolor="{color}"/>')
             emit('</basematerials>')
             indices = {value: index for index, value in enumerate(used)}
-            for index, mesh in enumerate(converted.meshes, 2):
-                emit(f'<object id="{index}" type="model" name={_name(mesh.name or mesh.id)} pid="1" pindex="{indices[mesh.material]}"><mesh><vertices>')
+            for index, (source, mesh) in enumerate(zip(geometry.meshes, converted.meshes), 2):
+                emit(f'<object id="{index}" type="model" name={_name(source.name or source.id)} pid="1" pindex="{indices[source.material]}"><mesh><vertices>')
                 # Round-tripping through float64 can hide a collapsed face or
                 # volume in XML. Keep the exact coordinates checked by _solid.
                 for point in mesh.positions:
