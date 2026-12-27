@@ -66,8 +66,22 @@ def sample_gait(*, path, legs, pattern, times, stride_duration, duty_factor,
     phases = _PHASES[pattern]
     ground = ground_height if ground_height is not None else lambda x, z: 0.
 
+    def touchdown(leg, cycle):
+        return (cycle - phases[leg]) * stride
+
+    def release(leg, cycle):
+        return touchdown(leg, cycle) + duty * stride
+
+    def cycle_at(leg, time):
+        cycle = math.floor(time / stride + phases[leg])
+        while time < touchdown(leg, cycle):
+            cycle -= 1
+        while time >= touchdown(leg, cycle + 1):
+            cycle += 1
+        return cycle
+
     def anchor(leg, cycle):
-        time = (cycle - phases[leg]) * stride
+        time = touchdown(leg, cycle)
         x, z = _pair(path(time), 'path result')
         dx, dz = offsets[leg]
         x, z = x + dx, z + dz
@@ -76,17 +90,16 @@ def sample_gait(*, path, legs, pattern, times, stride_duration, duty_factor,
     samples = []
     for time in times:
         targets, stance = {}, {}
-        for leg, phase_offset in phases.items():
-            phase_time = time / stride + phase_offset
-            cycle = math.floor(phase_time)
-            phase = phase_time - cycle
-            planted = phase < duty
+        for leg in phases:
+            cycle = cycle_at(leg, time)
+            end_stance = release(leg, cycle)
+            planted = time < end_stance
             start = anchor(leg, cycle)
             if planted:
                 target = start
             else:
                 end = anchor(leg, cycle + 1)
-                u = (phase - duty) / (1 - duty)
+                u = (time - end_stance) / (touchdown(leg, cycle + 1) - end_stance)
                 progress = u - math.sin(2 * math.pi * u) / (2 * math.pi)
                 x = start[0] + (end[0] - start[0]) * progress
                 z = start[2] + (end[2] - start[2]) * progress
@@ -98,12 +111,12 @@ def sample_gait(*, path, legs, pattern, times, stride_duration, duty_factor,
 
     contacts = []
     first, last = times[0], times[-1]
-    for leg, phase_offset in phases.items():
-        first_cycle = math.floor(first / stride + phase_offset)
-        last_cycle = math.floor(last / stride + phase_offset)
+    for leg in phases:
+        first_cycle = cycle_at(leg, first)
+        last_cycle = cycle_at(leg, last)
         for cycle in range(first_cycle, last_cycle + 1):
-            start = (cycle - phase_offset) * stride
-            end = start + duty * stride
+            start = touchdown(leg, cycle)
+            end = release(leg, cycle)
             clipped_start, clipped_end = max(start, first), min(end, last)
             if clipped_start < clipped_end:
                 contacts.append({'leg': leg, 'start': clipped_start,

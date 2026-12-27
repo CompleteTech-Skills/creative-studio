@@ -53,6 +53,30 @@ class ProceduralGaitTests(unittest.TestCase):
             x, y, z = contact['target']
             self.assertAlmostEqual(y, ground(x, z))
 
+    def test_stance_matches_contacts_at_cycle_boundaries(self):
+        for pattern, stride, duty in [('trot', 1., .6), ('walk', .3, .6)]:
+            phases = {'FL': 0., 'HR': .25 if pattern == 'walk' else 0.,
+                      'FR': .5, 'HL': .75 if pattern == 'walk' else .5}
+            boundaries = []
+            for offset in phases.values():
+                for cycle in range(-3, 8):
+                    start = (cycle - offset) * stride
+                    for boundary in (start, start + duty * stride):
+                        boundaries.extend((math.nextafter(boundary, -math.inf),
+                                           boundary,
+                                           math.nextafter(boundary, math.inf)))
+            times = sorted(set(boundaries))
+            result = self.sample(pattern=pattern, stride_duration=stride,
+                                 duty_factor=duty, times=times)
+            for sample in result['samples'][1:-1]:
+                for leg, planted in sample['stance'].items():
+                    matching = [c for c in result['contacts']
+                                if c['leg'] == leg and c['start'] <= sample['time'] < c['end']]
+                    with self.subTest(pattern=pattern, time=sample['time'], leg=leg):
+                        self.assertEqual(planted, bool(matching))
+                        if matching:
+                            self.assertEqual(sample['targets'][leg], matching[0]['target'])
+
     def test_swing_endpoints_midpoint_and_clipped_contacts(self):
         result = self.sample(path=lambda t: (t, 0),
                              times=[.2, .6, .8, 1., 1.2])
