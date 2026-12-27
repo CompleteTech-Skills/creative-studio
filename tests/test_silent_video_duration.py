@@ -58,7 +58,7 @@ def whole_milliseconds(seconds):
 
 
 def timing_boxes(media_scale, media_units, movie_scale, movie_units, *, edit_units=None,
-                 version=0, extended=False, major_brand=b'isom'):
+                 version=0, extended=False, major_brand=b'isom', fragmented=False):
     def box(kind, body):
         size = len(body) + (16 if extended else 8)
         return ((b'\0\0\0\1' + kind + size.to_bytes(8, 'big')) if extended
@@ -74,7 +74,8 @@ def timing_boxes(media_scale, media_units, movie_scale, movie_units, *, edit_uni
                              + edit_units.to_bytes(width, 'big') + bytes(width) + b'\0\1\0\0'))
              if edit_units is not None else b'')
     ftyp = box(b'ftyp', major_brand + bytes(4) + b'mp41')
-    return ftyp + box(b'moov', mvhd + box(b'trak', tkhd + edits + box(b'mdia', mdhd)))
+    tail = box(b'mdat', b'\0') + box(b'moof', b'') + box(b'mdat', b'\0') if fragmented else b''
+    return ftyp + box(b'moov', mvhd + box(b'trak', tkhd + edits + box(b'mdia', mdhd))) + tail
 
 
 class DurationArithmetic(unittest.TestCase):
@@ -200,6 +201,29 @@ class DurationArithmetic(unittest.TestCase):
         self.assertTrue(self.mp4_matches(summary, 3, fps, tick, exact, movie_tick, summary, None))
         self.assertFalse(self.mp4_matches(summary, 3, fps, tick, exact, movie_tick, summary, summary))
 
+    def test_fragmented_mp4_with_initial_samples_uses_strict_probe_check(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory)/'fragmented.mp4'
+            fps, tick, exact, half = Fraction(24), Fraction(1, 12288), Fraction(6, 24), Fraction(1, 48)
+            for version in (0, 1):
+                for edit_units in (None, 125):
+                    data = timing_boxes(12288, 1536, 1000, 125, edit_units=edit_units,
+                                        version=version, extended=bool(version), fragmented=True)
+                    path.write_bytes(data)
+                    with self.subTest(version=version, edit_units=edit_units):
+                        self.assertIsNone(video._mp4_timing(path))
+                        self.assertTrue(video._mp4_duration_matches(path, exact, exact, tick, half))
+                        self.assertTrue(video._mp4_duration_matches(path, exact + 2*tick, exact, tick, half))
+                        self.assertFalse(video._mp4_duration_matches(path, exact - 3*tick, exact, tick, half))
+                        self.assertFalse(video._mp4_duration_matches(path, Fraction(249, 1000), exact, tick, half))
+                        self.assertFalse(video._mp4_duration_matches(path, Fraction(125, 1000), exact, tick, half))
+            # Duplicate moov or truncated trailing box still fails on fragmented files.
+            base = timing_boxes(12288, 1536, 1000, 125, fragmented=True)
+            for bad in (base + base, base + b'\x00\x00\x00\x20free'):
+                path.write_bytes(bad)
+                with self.assertRaises(ValueError):
+                    video._mp4_timing(path)
+
 
 class DurationInVerifier(unittest.TestCase):
     """The same rule through verify_export, with synthetic probe transcripts."""
@@ -209,14 +233,14 @@ class DurationInVerifier(unittest.TestCase):
         self.addCleanup(temporary.cleanup)
         self.root = Path(temporary.name)
         self.names = []
-        for index in range(5):
+        for index in range(6):
             self.names.append('%d.png' % index)
             Image.new('RGB', (64, 48), (index*40, 60, 90)).save(self.root/self.names[-1])
         self.artifact = self.root/'synthetic.bin'
 
     def verify(self, fps, count, length, *, profile='h264-mp4', counted=None, stamps=None,
-               media_scale=None, media_units=None, movie_scale=1000, edit=True, previous_receipt=None,
-               major_brand=b'isom'):
+               media_scale=None, media_units=None, movie_scale=1000, movie_units=None, edit=True,
+               previous_receipt=None, major_brand=b'isom', fragmented=False):
         fps = Fraction(fps)
         source = video.build_source(self.root, self.names[:count],
                                     {'numerator': fps.numerator, 'denominator': fps.denominator})
@@ -224,13 +248,15 @@ class DurationInVerifier(unittest.TestCase):
         settings = video.PROFILES[profile]
         if settings['container'] == 'mp4':
             tick = Fraction(1, media_scale) if media_scale else mp4_tick(fps)
-            movie_units = round(Fraction(length)*movie_scale)
+            if movie_units is None:
+                movie_units = round(Fraction(length)*movie_scale)
             if media_units is None:
                 media_units = round(count/fps/tick)
             self.artifact.write_bytes(timing_boxes(tick.denominator, media_units,
                                                    movie_scale, movie_units,
                                                    edit_units=movie_units if edit else None,
-                                                   major_brand=major_brand))
+                                                   major_brand=major_brand,
+                                                   fragmented=fragmented))
         else:
             tick = Fraction(1, 1000)
             # EBML header with a single DocType element.
@@ -284,6 +310,31 @@ class DurationInVerifier(unittest.TestCase):
         self.assertTrue(self.verify('24', 5, '0.209000', edit=False)['verified'])
         with self.assertRaisesRegex(ValueError, 'presentation duration mismatch'):
             self.verify('24', 5, '0.209000', media_units=2556, edit=False)
+
+    def test_fragmented_mp4_with_initial_samples_verifies_and_revalidates(self):
+        # Six 24 fps frames split across three initial moov samples (1536 ticks,
+        # 125 ms) and a later moof fragment, with exact full probe duration.
+        for edit in (False, True):
+            partial = dict(media_units=1536, movie_units=125, edit=edit, fragmented=True)
+            with self.subTest(edit=edit):
+                receipt = self.verify('24', 6, '0.250000', **partial)
+                self.assertIs(receipt['verified'], True)
+                self.assertEqual(Fraction(**receipt['duration']), Fraction(6, 24))
+                self.assertEqual(Fraction(**receipt['timebase_tolerance']), Fraction(2, 12288))
+                rechecked = self.verify('24', 6, '0.250000', **partial, previous_receipt=receipt)
+                self.assertEqual(rechecked, receipt)
+                for bad_length in ('0.249000', '0.125000'):
+                    with self.assertRaisesRegex(ValueError, 'presentation duration mismatch'):
+                        self.verify('24', 6, bad_length, **partial)
+        # Without fragments, the same partial moov headers are still refused.
+        with self.assertRaisesRegex(ValueError, 'presentation duration mismatch'):
+            self.verify('24', 6, '0.250000', media_units=1536, movie_units=125, edit=False,
+                        fragmented=False)
+        # Fragmented movies without full container timing get no extra millisecond.
+        partial_five = dict(media_units=1536, movie_units=125, edit=True, fragmented=True)
+        self.assertTrue(self.verify('24', 5, '0.208333', **partial_five)['verified'])
+        with self.assertRaisesRegex(ValueError, 'presentation duration mismatch'):
+            self.verify('24', 5, '0.208008', **partial_five)
 
     def test_exact_millisecond_cut_is_refused(self):
         self.assertTrue(self.verify('25', 5, '0.200000')['verified'])

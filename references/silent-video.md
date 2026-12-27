@@ -170,8 +170,10 @@ clock. The movie and track headers may store either adjacent value of the movie
 clock. When ffprobe reports that movie-header value, the verifier accepts its
 rounding after checking the media duration. An edit list must also agree with
 the expected duration within half a frame. A probe may report that edit length
-rounded to the stream clock. When independent media timing is unavailable,
-the probe summary must pass the strict two-tick and half-frame checks.
+rounded to the stream clock. When independent full-movie media timing is
+unavailable (including fragmented MP4s whose `moov` headers cover only initial
+samples), the probe summary must pass the strict two-tick and half-frame
+checks.
 The order is presentation order, so H.264 B-frame decode reordering is valid.
 Absent `nb_frames` is harmless: actual counted/decoded frames are mandatory.
 When `root` is supplied, original hashes are rechecked and three representative

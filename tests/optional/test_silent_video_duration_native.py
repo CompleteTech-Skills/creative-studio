@@ -87,6 +87,59 @@ class DurationNative(unittest.TestCase):
         self.assertEqual(Fraction(**receipt['timebase_tolerance']), Fraction(2, 120))
         self.assertTrue(video.validate_receipt(receipt, movie, request)['verified'])
 
+    def test_fragmented_mp4_with_initial_samples_verifies_and_revalidates(self):
+        movie = self.root/'fragmented-initial.mp4'
+        request = self.request(6, 24)
+        subprocess.run(['ffmpeg', '-v', 'error', '-threads', '1', '-framerate', '24',
+                        '-i', str(self.root/'%06d.png'), '-frames:v', '6', '-vf', 'setsar=1',
+                        '-c:v', 'libx264', '-crf', '18', '-threads', '1', '-pix_fmt', 'yuv420p',
+                        '-bf', '0', '-g', '3', '-sc_threshold', '0',
+                        '-movflags', '+frag_keyframe', str(movie)],
+                       check=True, capture_output=True, timeout=30)
+        data = movie.read_bytes()
+
+        def boxes(start, end):
+            offset = start
+            found = []
+            while offset < end:
+                size = int.from_bytes(data[offset:offset+4], 'big')
+                kind = data[offset+4:offset+8]
+                header = 8
+                if size == 1:
+                    size = int.from_bytes(data[offset+8:offset+16], 'big')
+                    header = 16
+                elif size == 0:
+                    size = end - offset
+                found.append((kind, offset + header, offset + size))
+                offset += size
+            return found
+
+        top = boxes(0, len(data))
+        kinds = [kind for kind, _, _ in top]
+        self.assertIn(b'moov', kinds)
+        self.assertIn(b'moof', kinds)
+        self.assertLess(kinds.index(b'mdat'), kinds.index(b'moof'))
+        moov = next((s, e) for k, s, e in top if k == b'moov')
+        trak = next((s, e) for k, s, e in boxes(*moov) if k == b'trak')
+        mdia = next((s, e) for k, s, e in boxes(*trak) if k == b'mdia')
+        mdhd_start, _ = next((s, e) for k, s, e in boxes(*mdia) if k == b'mdhd')
+        version = data[mdhd_start]
+        self.assertIn(version, (0, 1))
+        width = (4, 8)[version]
+        scale_start = mdhd_start + (12, 20)[version]
+        scale = int.from_bytes(data[scale_start:scale_start+4], 'big')
+        units = int.from_bytes(data[scale_start+4:scale_start+4+width], 'big')
+        self.assertEqual(Fraction(units, scale), Fraction(3, 24))
+        self.assertIsNone(video._mp4_timing(movie))
+
+        receipt = video.verify_export(movie, request, root=self.root)
+        self.assertIs(receipt['verified'], True)
+        self.assertEqual(receipt['frame_count'], 6)
+        self.assertEqual(Fraction(**receipt['duration']), Fraction(6, 24))
+        revalidated = video.validate_receipt(receipt, movie, request, root=self.root)
+        self.assertIs(revalidated['verified'], True)
+        self.assertEqual(revalidated['duration'], receipt['duration'])
+
     def test_every_length_exports_and_neighbouring_lengths_are_refused(self):
         for fps, counts in (('24', (5, 7, 8)), ('30', (4, 5)), ('90', (7, 8)),
                             ('120', (1, 2, 3, 5)), ('24000/1001', (1, 5)), ('30000/1001', (6,))):

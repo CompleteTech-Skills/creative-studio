@@ -668,7 +668,7 @@ def _mp4_timing(path):
             raise ValueError('unknown MP4 timing box version')
         return value
 
-    def header(stream, bounds, *, movie_tick=None, fragmented):
+    def header(stream, bounds, *, movie_tick=None):
         start, end = bounds
         v = version(stream, start, end)
         width = (4, 8)[v]
@@ -681,11 +681,11 @@ def _mp4_timing(path):
         else:  # tkhd duration is in movie ticks.
             tick, duration_start = movie_tick, start + (20, 28)[v]
         units = int.from_bytes(read(stream, duration_start, end, width), 'big')
-        if units == (1 << (width * 8)) - 1 or fragmented and units == 0:
-            return tick, None  # Unknown duration or an unfinished fragment header.
+        if units == (1 << (width * 8)) - 1:
+            return tick, None  # Unknown duration.
         return tick, units*tick
 
-    def edits(stream, bounds, movie_tick, fragmented):
+    def edits(stream, bounds, movie_tick):
         start, end = bounds
         width = (4, 8)[version(stream, start, end)]
         count = int.from_bytes(read(stream, start + 4, end, 4), 'big')
@@ -696,7 +696,7 @@ def _mp4_timing(path):
             return None
         units = sum(int.from_bytes(read(stream, offset, end, width), 'big')
                     for offset in range(start + 8, end, entry_size))
-        return None if fragmented and units == 0 else units*movie_tick
+        return units*movie_tick
 
     with path.open('rb') as stream:
         top = []
@@ -707,19 +707,19 @@ def _mp4_timing(path):
                 raise
             return None
         moov = child(top, b'moov', optional=True)
-        if moov is None:
+        # In fragmented MP4s, moov headers describe only the initial movie
+        # (empty or populated), not later moof fragments.
+        if moov is None or any(kind == b'moof' for kind, _, _ in top):
             return None
-        fragmented = any(kind == b'moof' for kind, _, _ in top)
         children = list(boxes(stream, *moov))
-        movie_tick, movie_duration = header(stream, child(children, b'mvhd'), fragmented=fragmented)
+        movie_tick, movie_duration = header(stream, child(children, b'mvhd'))
         track = list(boxes(stream, *child(children, b'trak')))
-        _, track_duration = header(stream, child(track, b'tkhd'), movie_tick=movie_tick,
-                                   fragmented=fragmented)
+        _, track_duration = header(stream, child(track, b'tkhd'), movie_tick=movie_tick)
         media = list(boxes(stream, *child(track, b'mdia')))
-        media_tick, media_duration = header(stream, child(media, b'mdhd'), fragmented=fragmented)
+        media_tick, media_duration = header(stream, child(media, b'mdhd'))
         edit = child(track, b'edts', optional=True)
         edit_list = child(boxes(stream, *edit), b'elst', optional=True) if edit else None
-        edit_duration = edits(stream, edit_list, movie_tick, fragmented) if edit_list else None
+        edit_duration = edits(stream, edit_list, movie_tick) if edit_list else None
     return _MP4Timing(movie_tick, movie_duration, track_duration, media_tick, media_duration, edit_duration)
 
 
