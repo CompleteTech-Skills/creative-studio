@@ -215,6 +215,8 @@ jobs:
         with:
           node-version: '22.16.0'
       - run: npm ci --ignore-scripts --prefix tools/rig
+      - run: node tests/editor3d_orthographic_resize.mjs
+      - run: node tests/editor3d_pbr_defaults.mjs
       - name: Editor3D repository and native browser persistence
         run: |
           python -c 'from pathlib import Path; from playwright.sync_api import sync_playwright; playwright = sync_playwright().start(); assert Path(playwright.chromium.executable_path).is_file(); playwright.stop()'

@@ -3,7 +3,11 @@ import fs from 'node:fs';
 import * as THREE from '../assets/rig-viewer/vendor/build/three.module.min.js';
 
 const source = fs.readFileSync(new URL('../assets/editor3d/editor.js', import.meta.url), 'utf8');
-const body = source.slice(source.indexOf('function resize() {'), source.indexOf('function cancelDrag()'));
+const start = source.indexOf('function resize(');
+const end = source.indexOf('function restoreDragTransforms(');
+assert.ok(start >= 0, 'Missing resize in editor.js');
+assert.ok(end > start, 'Expected restoreDragTransforms after resize in editor.js');
+const body = source.slice(start, end);
 const viewport = {clientWidth: 1000, clientHeight: 500};
 const renderer = {setPixelRatio() {}, setSize() {}};
 const native = new THREE.OrthographicCamera(-2, 2, 2, -2, 0.1, 100);

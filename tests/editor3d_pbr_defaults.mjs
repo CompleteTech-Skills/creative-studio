@@ -5,7 +5,11 @@ import { GLTFLoader } from '../tools/rig/node_modules/three/examples/jsm/loaders
 
 // Exercise both actual editor assetObject branches with Three.js and GLTFLoader.
 const source = fs.readFileSync(new URL('../assets/editor3d/editor.js', import.meta.url), 'utf8');
-const body = source.slice(source.indexOf('function materialFromNative('), source.indexOf('async function install('));
+const start = source.indexOf('function materialFromNative(');
+const end = source.indexOf('function setSceneAvailable(');
+assert.ok(start >= 0, 'Missing materialFromNative in editor.js');
+assert.ok(end > start, 'Expected setSceneAvailable after materialFromNative in editor.js');
+const body = source.slice(start, end);
 const assetObject = new Function('THREE', 'GLTFLoader', 'mixers', body + ';return assetObject;')(THREE, GLTFLoader, []);
 const positions = new Float32Array([0,0,0, 1,0,0, 0,1,0]);
 function glb(material) {
