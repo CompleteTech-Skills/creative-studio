@@ -179,6 +179,15 @@ class NativeRigidTests(unittest.TestCase):
     def pose(states,frame,body='ball'):
         return next(item for item in states['samples'][frame]['bodies'] if item['id']==body)
 
+    def test_real_stack_at_the_allowed_overlap_settles_without_a_jump(self):
+        from physics_rigid_example import build_stack_inputs
+        for backend in ['blender','pybullet']:
+            states,_=self.run_world(backend,*build_stack_inputs(backend=backend,overlap=.001))
+            for identifier,height in [('cube',.5),('heavy',1.5)]:
+                heights=[self.pose(states,frame,identifier)['translation'][1] for frame in range(73)]
+                self.assertLess(max(heights),height+.001)
+                self.assertAlmostEqual(heights[-1],height,delta=.001)
+
     def test_real_simultaneous_falling_objects_scene(self):
         from physics_rigid_example import build_falling_inputs
         world,payloads=build_falling_inputs()

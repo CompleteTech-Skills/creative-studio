@@ -116,15 +116,17 @@ than the world schema.
   DIRECT admits bounded initial velocities, shifted centers of mass and validated
   positive physical inertia tensors, with native readback and pose conversion.
   Unsupported requests are rejected instead of discarded.
-- Dynamic masses may differ by at most20:1 across the world; more fails with
-  `PHYSICS_MASS_UNSUPPORTED`. The bound does not make every impact inside it exact:
-  in Blender a0.5m box dropped2m or more could rebound and fall off a0.2m box at
-  ratios as low as6:1 even with zero restitution; smaller steps did not prevent it.
-- One solver step may carry a body across at most2/3 of the combined thickness of
-  it and any collider it could meet; otherwise admission fails with
-  `PHYSICS_TIME_UNSUPPORTED`. The message names a `substeps` value when the
-  travel and resource bounds guarantee it will suffice. Source resource
-  estimates can impose further limits. Bullet tests contact
+- Dynamic masses may differ by at most 20:1 across the world. Larger ratios fail
+  with `PHYSICS_MASS_UNSUPPORTED`. Even within this limit, a 0.5 m box dropped
+  2 m or more in Blender could rebound and fall off a 0.2 m box at ratios as low
+  as 6:1 with zero restitution. Smaller steps did not prevent it.
+- Estimated linear travel per solver step may reach at most 2/3 of the combined
+  thickness of a pair of colliders. Larger bounds fail admission with
+  `PHYSICS_TIME_UNSUPPORTED`. A suggested `substeps` value accounts for all
+  pairs, the tighter initial overlap limit, the clock, impulse alignment and
+  resource budgets. Suggestions reserve space for the largest possible PyBullet
+  solver-state document. An actual run enforces the 32 MiB limit on the encoded
+  bytes. Source geometry and animation can impose further limits. Bullet tests contact
   once per step, so faster travel can skip a thin collider. Speed is bounded from
   gravity, drop, initial velocity, forces and impulses through the last completed
   step needed to sample the clip. Force duration follows Blender's baked effector
@@ -135,18 +137,20 @@ than the world schema.
   bound, so long resting stacks can be refused conservatively. A stationary
   sphere or flat box resting on a level static box face is charged only one
   step of gravity against its support. Two such bodies skip their pair check.
-  This requires centered mass, no applied forces or impulses, no other potential
-  contact at the resting position and no kinematic colliders. Common gravity
+  This requires centered mass, zero initial motion, no applied forces or impulses,
+  no other potential contact at the resting position and no kinematic colliders.
+  A positive PyBullet `contact_penetration_tolerance` disables this shortcut
+  because the body can fall into its support. Common gravity
   cancels for pairs with equal linear damping and sleeping disabled when neither
   body can hit another collider first and there are no kinematic colliders. PyBullet checks
   its velocity limit after each step. Admission estimates travel independently of
   that limit. In measured drops nothing passed
-  through at or below1/2; between1/2 and2/3 about one drop in six still did.
-  Requested angular velocity is also excluded; PyBullet does not check for missed
+  through at or below 1/2. Between 1/2 and 2/3 about one drop in six still did.
+  Requested angular velocity is also excluded. PyBullet does not check for missed
   contacts after the run.
-- The new simulation limits do not block verification, inspection, seeking or export
-  of existing caches. Existing provenance, integrity and sample checks still apply;
-  a successful cache read does not mean its world meets the new simulation limits.
+- The mass ratio and travel limits do not block verification, inspection, seeking or export
+  of existing caches. Existing provenance, integrity, initial overlap and sample checks still apply.
+  A successful cache read does not mean its world meets the new simulation limits.
 - One collider per body with identity local transform, no sensor, group1 and
   mask`0xffffffff`. Both declared friction coefficients must agree and be<=1;
   Blender's single coefficient is not misrepresented as separate static/dynamic
@@ -157,6 +161,25 @@ than the world schema.
   which PyBullet reports separately. An actual box control stored0.05m in the
   native property yet retained the original resting height on both backends.
   Property readback is therefore not misrepresented as extra physical separation.
+- Bodies may not start inside each other. The solver pushes an overlapping pair
+  apart at a fifth of the depth per solver step (Blender; about.08 in DIRECT) and
+  the bodies keep that speed, so finer steps throw them harder. A pair with at least
+  one dynamic body fails with `PHYSICS_INITIAL_OVERLAP`, which names both bodies and
+  the depth, when it starts deeper than0.25m/s times the solver step (10.4mm at24,
+  1.04mm at240 and0.104mm at2400 steps per second) or deeper than a tenth of the
+  thinner collider. That keeps the push of one pair to about .05m/s; pushes add up
+  along a stack. At coarse steps, correcting the overlaps can raise the top by roughly
+  the sum of those overlaps. An explicit DIRECT `contact_penetration_tolerance` is allowed on top,
+  because the solver leaves that depth alone. Exact contact passes. The depth is exact
+  for spheres and boxes at any rotation. Kinematic bodies count at their starting pose
+  only, and two bodies that are both static or kinematic are not compared.
+  Before baking, Blender also checks the stored starting poses and single-precision
+  collision dimensions. Those dimensions come from the mesh bounds, and the
+  colliders are centered on the object origins. Rounding at large offsets can
+  turn an admitted pose into an excessive overlap and cause the bake to be refused.
+  Admission allows a small floating-point rounding allowance at the pair's geometric
+  scale. Poses from a settled run are not a resting start: a tall DIRECT stack may
+  be refused on restart. To continue the motion, use a longer original run.
 - Explicit body mass is authoritative; material density does not override it.
   Seed is retained in the immutable identity, but this adapter has no stochastic
   solver control. Quality labels do not secretly retune explicit solver settings.
@@ -239,6 +262,10 @@ geometry through their actual owners and checks that the retained worker request
 contains that exact geometry. Internal receipt/request/report object shapes and
 their backend/module observations must agree. Schema-valid integral JSON lengths
 are canonicalized before file I/O; malformed records return structured failures.
+Older caches whose starting overlaps exceed the current limit fail verification,
+frame and time inspection, and export. Blender cache reads apply the same native
+overlap check to the retained starting sample and verified mesh data. DIRECT-to-Blender
+replay also verifies the source cache first, so it cannot replay an affected cache.
 Receipts are unsigned local evidence,
 not cryptographic reviewer identity or a fresh solver execution. A consumer must
 not reinterpret a supplied cache's receipt as human/production-art approval.
@@ -275,6 +302,19 @@ HATCH_PHYSICS_BACKEND_TEST=1 python -m unittest discover -s tests -p test_rig_ph
 
 Set the actual Blender and optional interpreter paths first. Without the explicit
 gate, real integration cases are reported as skips; they cannot establish readiness.
+
+On POSIX, processes of one user that use the same system temporary directory
+share the default worker slot. On Windows, the default slot is per process. A
+second concurrent worker using the same slot fails with `PHYSICS_BUSY`. Tests can
+set `HATCH_PHYSICS_SLOT_ROOT` to an absolute, private, user-owned directory of
+their own (created if only the last component is missing). On POSIX, each directory
+traversed when resolving the slot path, including intermediate symlink targets,
+must be owned by the user or root. Writable shared ancestors must be sticky and
+protect the next entry, including symlinks. On Windows, arrange private
+ACLs on the directory and its ancestors; this check does not validate ACLs.
+Unsafe paths and lock files fail with `PHYSICS_LOCK`. Leave it unset for
+production runs: separate slot roots do not
+exclude each other.
 [The dedicated workflow](../.github/workflows/physics-backends.yml) installs both
 real backends, enables those cases, executes fresh probes and both demonstrations,
 and retains the actual native sources/caches/logs rather than successful badges.
