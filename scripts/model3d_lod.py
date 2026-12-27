@@ -286,8 +286,59 @@ class _Welded:
     locked: np.ndarray
 
 
-def _join_facets(points, tolerance, exact, faces, boundary, locked):
+@dataclass
+class _Source:
+    low: np.ndarray
+    scale: float
+    local: np.ndarray
+    exact: np.ndarray
+    valid: np.ndarray
+    faces: np.ndarray
+    topology: dict
+    boundary: np.ndarray
+    locked: np.ndarray
+
+
+def _source_topology(mesh):
+    """Measure exact source borders before any approximate joins."""
+    _check_attributes(mesh)
+    points = np.asarray(mesh.positions, dtype=np.float64)
+    low = points.min(axis=0)
+    with np.errstate(over='ignore', invalid='ignore'):
+        scale = float(np.linalg.norm(points.max(axis=0) - low))
+        local = (points - low) / scale if scale else points
+    require(math.isfinite(scale) and scale > 0 and np.isfinite(local).all()
+            and np.abs(points).max() < 1e12 * scale and 1e-9 <= scale <= 1e9, 'MODEL3D_LOD_NUMERIC',
+            'A mesh must be between 1e-9 and 1e9 meters across and not far smaller than its distance from the origin.',
+            asset=mesh.id, stage='lod')
+    exact = _weld(points, 0)
+    faces = exact[mesh.triangles]
+    valid = (faces != np.roll(faces, -1, axis=1)).all(axis=1)
+    require(valid.any(), 'MODEL3D_LOD_EMPTY', 'Every triangle of the mesh is closed at the weld tolerance.',
+            asset=mesh.id, stage='lod')
+    faces = faces[valid]
+    return _Source(low, scale, local, exact, valid, faces, *_topology(faces))
+
+
+def _shared_borders(meshes, sources):
+    """An exact boundary edge occurs at most once per mesh, regardless of winding."""
+    borders = [source.boundary for source in sources]
+    if sum(bool(len(border)) for border in borders) < 2:
+        return [()] * len(meshes)
+    corners = np.concatenate([np.asarray(mesh.positions, dtype=np.float64)[edges]
+                              for mesh, edges in zip(meshes, borders)])
+    _, ids = np.unique(corners.reshape(-1, 3), axis=0, return_inverse=True)
+    edges = np.sort(ids.reshape(-1, 2), axis=1)
+    _, inverse, counts = np.unique(edges, axis=0, return_inverse=True, return_counts=True)
+    shared = counts[inverse.ravel()] > 1
+    masks = np.split(shared, np.cumsum([len(border) for border in borders[:-1]]))
+    return [border[mask].ravel() for border, mask in zip(borders, masks)]
+
+
+def _join_facets(source, tolerance, protected, positions):
     """Only stitch split corners that together form a single closed fan."""
+    points, exact, faces = source.local, source.exact, source.faces
+    boundary, locked = source.boundary, source.locked
     if not tolerance or not len(boundary):
         return exact, locked
     candidate = _weld(points, tolerance)
@@ -298,6 +349,9 @@ def _join_facets(points, tolerance, exact, faces, boundary, locked):
     # of a triangle or attach a loose corner to an existing interior vertex.
     degree = np.bincount(boundary.ravel(), minlength=len(points))
     rejected = degree != 2
+    # Shared edges must remain boundaries, even when stitching would hide both rims.
+    if len(protected):
+        rejected[protected] = True
     proposed = candidate[faces]
     repeated = proposed == np.roll(proposed, -1, axis=1)
     rejected[faces[repeated]] = True
@@ -307,12 +361,28 @@ def _join_facets(points, tolerance, exact, faces, boundary, locked):
     # Reject whole groups that would move a border or create a pinch,
     # winding conflict or nonmanifold edge. Undoing a join can expose
     # another border, so recheck once and fall back to exact joins if needed.
+    def vectors(indices):
+        # Use original positions so normalization cannot hide a flattened face.
+        a, b, c = positions[indices].transpose(1, 0, 2)
+        return np.cross(b - a, c - a)
+
     for _ in range(2):
         owner = np.where(blocked[candidate], exact, candidate)
         moved = owner[owner != exact]
         if not len(moved):
             break
-        _, _, unsafe = _topology(owner[faces])
+        # Recheck after each rollback. Undoing one group can change the
+        # orientation of a face that also uses another proposed group.
+        joined = owner[faces]
+        changed = (joined != faces).any(axis=1)
+
+        before = vectors(faces[changed])
+        after = vectors(joined[changed])
+        invalid = (before != 0).any(axis=1) & ((before * after).sum(axis=1) <= 0)
+        if invalid.any():
+            blocked[joined[changed][invalid]] = True
+            continue
+        _, _, unsafe = _topology(joined)
         if not np.isin(moved, unsafe).any():
             return owner, unsafe
         blocked[unsafe] = True
@@ -325,26 +395,17 @@ def _check_attributes(mesh):
             correction='Remove them, or rebuild tangents from the normals and UVs of the finished levels.')
 
 
-def _prepare(mesh, weld_tolerance):
-    _check_attributes(mesh)
-    points = np.asarray(mesh.positions, dtype=np.float64)
-    low = points.min(axis=0)
-    with np.errstate(over='ignore', invalid='ignore'):
-        scale = float(np.linalg.norm(points.max(axis=0) - low))
-        local = (points - low) / scale if scale else points
-    require(math.isfinite(scale) and scale > 0 and np.isfinite(local).all()
-            and np.abs(points).max() < 1e12 * scale and 1e-9 <= scale <= 1e9, 'MODEL3D_LOD_NUMERIC',
-            'A mesh must be between 1e-9 and 1e9 meters across and not far smaller than its distance from the origin.',
-            asset=mesh.id, stage='lod')
-    # LOD0 and the reference outline describe the actual source before stitching.
-    exact = _weld(points, 0)
-    faces = exact[mesh.triangles]
-    valid = (faces != np.roll(faces, -1, axis=1)).all(axis=1)
-    require(valid.any(), 'MODEL3D_LOD_EMPTY', 'Every triangle of the mesh is closed at the weld tolerance.',
-            asset=mesh.id, stage='lod')
-    faces = faces[valid]
-    topology, boundary, locked = _topology(faces)
-    owner, locked = _join_facets(local, min(weld_tolerance / scale, 1e-5), exact, faces, boundary, locked)
+def _prepare(mesh, weld_tolerance, source_info=None, protected=()):
+    source_info = source_info or _source_topology(mesh)
+    low, scale, local = source_info.low, source_info.scale, source_info.local
+    valid, faces = source_info.valid, source_info.faces
+    topology, boundary = source_info.topology, source_info.boundary
+    tolerance = min(weld_tolerance / scale, 1e-5)
+    # Unit coordinates divided by the grid width must fit signed int64,
+    # including the corner offsets. Also catch underflow to exact zero.
+    require(not weld_tolerance or tolerance >= 2.**-68, 'MODEL3D_LOD_POLICY',
+            'Weld tolerance is too small for this mesh. Increase it or use zero for exact joins.', stage='lod')
+    owner, locked = _join_facets(source_info, tolerance, protected, np.asarray(mesh.positions, dtype=np.float64))
     names = [name for name in CARRIED if name in mesh.attributes]
     keys = np.concatenate([owner[:, None].astype(np.float64),
                            *(np.asarray(mesh.attributes[name], dtype=np.float64) + 0. for name in names)], axis=1)
@@ -551,7 +612,7 @@ def split_normals_by_angle(mesh, angle_rad=CREASE_ANGLE):
     faces = _weld(np.asarray(mesh.positions), 0)[mesh.triangles]
     corners = points[faces]
     cross = np.cross(corners[:, 1] - corners[:, 0], corners[:, 2] - corners[:, 0])
-    size = np.sqrt((cross * cross).sum(axis=1))
+    size = np.hypot.reduce(cross, axis=1)
     normal = cross / np.where(size > 0, size, 1)[:, None]
     _, _, one, other, consistent = _pairs(faces)
     first, second = normal[one // 3], normal[other // 3]
@@ -560,14 +621,24 @@ def split_normals_by_angle(mesh, angle_rad=CREASE_ANGLE):
     smooth = consistent & (flat | ((first * second).sum(axis=1) >= math.cos(angle_rad) - 1e-9))
     labels = _fans(faces, one[smooth], other[smooth])
     total = np.zeros((len(labels), 3))
+    weights = np.zeros(len(labels))
     for i in range(3):
         a = corners[:, (i + 1) % 3] - corners[:, i]
         b = corners[:, (i + 2) % 3] - corners[:, i]
         angle = np.arctan2(size, (a * b).sum(axis=1))
-        np.add.at(total, labels.reshape(-1, 3)[:, i], normal * angle[:, None])
-    length = np.sqrt((total * total).sum(axis=1))
-    # Only corners of zero-area faces reach the fallback; they are invisible but need unit normals.
-    total = np.where(length[:, None] > 1e-9, total / np.where(length > 1e-9, length, 1)[:, None], [0., 1., 0.])
+        group = labels.reshape(-1, 3)[:, i]
+        np.add.at(total, group, normal * angle[:, None])
+        np.add.at(weights, group, np.where(size > 0, angle, 0.))
+    length = np.hypot.reduce(total, axis=1)
+    stable = length > 1e-9 * weights
+    total[stable] /= length[stable, None]
+    # Opposing contributions can cancel. Use the first valid incident face,
+    # reserving the arbitrary unit vector for fans with no direction.
+    fallback = ~stable[labels] & np.repeat(size > 0, 3)
+    total[~stable] = [0., 1., 0.]
+    if fallback.any():
+        groups, first = np.unique(labels[fallback], return_index=True)
+        total[groups] = normal[np.flatnonzero(fallback)[first] // 3]
     keys = np.stack([np.asarray(mesh.triangles).reshape(-1), labels], axis=1)
     _, seen, inverse = np.unique(keys, axis=0, return_index=True, return_inverse=True)
     rank = np.argsort(np.argsort(seen))  # Number vertices in the order the triangles use them.
@@ -748,7 +819,11 @@ def generate_lods(geometry, *, ratios=RATIOS, crease_angle_rad=CREASE_ANGLE, sea
     # A 200,000-triangle sphere peaks near 600 MB, Python included.
     require(geometry.triangle_count * 3500 + geometry.vertex_count * 600 <= limits['memory_bytes'], 'RIG_LIMIT_MEMORY',
             'LOD generation would exceed the memory budget.', stage='lod')
-    meshes = [_prepare(mesh, settings['weld_tolerance_m']) for mesh in geometry.meshes]
+    sources = [_source_topology(mesh) for mesh in geometry.meshes]
+    borders = _shared_borders(geometry.meshes, sources)
+    meshes = [_prepare(mesh, settings['weld_tolerance_m'], source, protected)
+              for mesh, source, protected in zip(geometry.meshes, sources, borders)]
+    del sources, borders
     levels, records = [geometry], []
     tool = dict(name='creative-studio', version=VERSION)
 

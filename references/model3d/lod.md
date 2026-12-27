@@ -24,8 +24,10 @@ before writing files.
 
 1. Exactly coincident corners share a position. For STL-style facets, nearby corners
    can also join if they form one closed fan without closing a triangle or moving a
-   remaining border. The distance limit is the smaller of `--weld-tolerance` (one
-   micrometer by default) and a hundred-thousandth of the mesh diagonal. Different
+   remaining border. Exact borders shared by meshes stay fixed. Joins that flatten
+   or reverse a valid face are refused. The distance limit is the smaller of `--weld-tolerance` (one
+   micrometer by default) and a hundred-thousandth of the mesh diagonal. Use zero for exact joins.
+   Positive tolerances below 2⁻⁶⁸ times the mesh diagonal are refused. Different
    UV or color values at one position stay separate.
 2. Quadric-error edge collapse removes the cheapest vertex next. A vertex always moves onto
    an existing neighbor, so every position, UV and color in a level also occurs in the source.

@@ -164,6 +164,27 @@ class SimplifyTests(LodCase):
         changed = Mesh('left', points, left.triangles[1:])
         self.assertFalse(lod._measure(lod._prepare(left, 1e-6), changed, .05)['open_boundary_preserved'])
 
+    def test_thin_prism_keeps_both_material_rims(self):
+        points = np.array([[x, y, z] for z in (0., 5e-7) for x, y in ((0, 0), (1, 0), (0, 1))])
+        caps = Mesh('caps', points, np.array([[0, 2, 1], [3, 4, 5]]))
+        sides = Mesh('sides', points, np.array([[0, 1, 4], [0, 4, 3], [1, 2, 5], [1, 5, 4],
+                                                [2, 0, 3], [2, 3, 5]]), material=1)
+        chain = generate_lods(Geometry([caps, sides], [MATERIAL, MATERIAL]))
+        for level in chain.levels:
+            uses = edge_uses(level.meshes[0]) + edge_uses(level.meshes[1])
+            self.assertEqual(len(uses), 24)
+            for (a, b), count in uses.items():
+                self.assertEqual((count, uses[b, a]), (1, 1))
+
+    def test_stitch_cannot_flatten_or_reverse_a_face(self):
+        faces = np.array([[4, 1, 2], [0, 2, 3], [0, 3, 1], [1, 3, 2]])
+        for y in (0., -2e-7):
+            with self.subTest(y=y):
+                points = np.array([[.5, y, 0], [0, 0, 0], [1, 0, 0], [0, 0, 1], [.5, 5e-7, 0]])
+                mesh = Mesh('split', points, faces)
+                chain = generate_lods(Geometry([mesh], [MATERIAL]), ratios=(.9,))
+                self.assertEqual(edge_uses(chain.levels[1].meshes[0]), edge_uses(mesh))
+
     def test_close_shells_do_not_share_a_tip(self):
         points = np.vstack([np.zeros(3), np.eye(3)])
         faces = np.array([[0, 1, 2], [0, 2, 3], [0, 3, 1], [1, 3, 2]])
@@ -447,6 +468,16 @@ class MeasurementTests(LodCase):
         np.testing.assert_allclose(squared, exact, rtol=1e-12)
         self.assertEqual(len(nearest), 200)
 
+    def test_tiny_corner_normal_follows_the_face(self):
+        mesh = Mesh('thin', np.array([[0., 0, 0], [1, 0, 0], [1, 0, 5e-10]]), np.array([[0, 1, 2]]))
+        result = split_normals_by_angle(mesh)
+        np.testing.assert_allclose(result.attributes['NORMAL'], [[0., -1., 0.]] * 3)
+
+    def test_cancelled_normals_use_an_incident_face(self):
+        mesh = Mesh('double', np.eye(3), np.array([[0, 1, 2], [0, 2, 1]]))
+        result = split_normals_by_angle(mesh, math.pi)
+        np.testing.assert_allclose(np.abs(result.attributes['NORMAL']), np.ones((3, 3)) / math.sqrt(3))
+
     def test_crease_angle_splits_only_sharp_edges(self):
         box = primitive('box').geometry().meshes[0]
         sharp = split_normals_by_angle(box)
@@ -566,6 +597,22 @@ class PublishTests(LodCase):
                 destination = self.root / edit
                 self.refuses('MODEL3D_LOD_INPUT', lambda: export_lods(chain, destination, name='box'))
                 self.assertFalse(destination.exists())
+
+    def test_tiny_weld_tolerance_returns_private_json(self):
+        mesh = Mesh('open', np.array([[0., 0, 0], [1, 1, 1], [.5, .2, .5]]), np.array([[0, 1, 2]]))
+        lod.export_mesh(Geometry([mesh], [MATERIAL]), self.root / 'input')
+        result = subprocess.run([sys.executable, str(ROOT / 'scripts/model3d_lod.py'),
+                                 '--file', str(self.root / 'input/model.glb'), '--destination', str(self.root / 'out'),
+                                 '--weld-tolerance', '1e-310'], capture_output=True, text=True)
+        self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertEqual(json.loads(result.stderr)['error']['code'], 'MODEL3D_LOD_POLICY')
+        self.assertNotIn(self.root.name, result.stderr)
+
+    def test_skill_links_to_lod_guide(self):
+        skill = (ROOT / 'SKILL.md').read_text(encoding='utf-8')
+        models = next(line for line in skill.splitlines() if line.startswith('- **Models:**'))
+        self.assertIn('(references/model3d/lod.md)', models)
+        self.assertLess(len(skill), 15000)
 
     def test_parser_errors_are_private_json_and_help_still_works(self):
         source = self.root / 'part.glb'
