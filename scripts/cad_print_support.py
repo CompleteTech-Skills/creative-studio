@@ -25,21 +25,41 @@ def _limit(value, name):
     return int(value)
 
 
+def _projection_grid(points, radius):
+    """Use exact integer XZ units for all disk and triangle comparisons."""
+    # Float denominators are powers of two. A further factor of three
+    # makes every triangle centroid integral in the same units.
+    denominator = radius.as_integer_ratio()[1]
+    for x, _, z in points:
+        denominator = max(denominator, x.as_integer_ratio()[1], z.as_integer_ratio()[1])
+    scale = 3 * denominator
+
+    def units(value):
+        numerator, divisor = value.as_integer_ratio()
+        return numerator * (scale // divisor)
+
+    return [(units(x), units(z)) for x, _, z in points], units(radius), scale
+
+
 def _near_projection(point, triangle, radius):
-    """Whether a disk intersects a triangle's XZ projection, including edges."""
-    p = (point[0], point[2])
-    q = [(v[0], v[2]) for v in triangle]
+    """Test a closed disk against a projected triangle on the integer grid."""
+    x, z = point
+    radius2 = radius * radius
     signs = []
-    best = math.inf
-    for a, b in zip(q, q[1:] + q[:1]):
-        dx, dz = b[0] - a[0], b[1] - a[1]
-        signs.append(dx * (p[1] - a[1]) - dz * (p[0] - a[0]))
+    for (ax, az), (bx, bz) in zip(triangle, triangle[1:] + triangle[:1]):
+        dx, dz = bx - ax, bz - az
+        px, pz = x - ax, z - az
+        # Each vertex is visited once, including collapsed edge endpoints.
+        if px * px + pz * pz <= radius2:
+            return True
+        cross = dx * pz - dz * px
+        signs.append(cross)
         length2 = dx * dx + dz * dz
-        t = max(0.0, min(1.0, ((p[0] - a[0]) * dx + (p[1] - a[1]) * dz) / length2)) if length2 else 0.0
-        best = min(best, (p[0] - a[0] - t * dx) ** 2 + (p[1] - a[1] - t * dz) ** 2)
-    area = (q[1][0]-q[0][0])*(q[2][1]-q[0][1]) - (q[1][1]-q[0][1])*(q[2][0]-q[0][0])
-    inside = area != 0 and (all(s >= 0 for s in signs) or all(s <= 0 for s in signs))
-    return inside or best <= radius * radius
+        if 0 < px * dx + pz * dz < length2 and cross * cross <= radius2 * length2:
+            return True
+    # Boundary contacts were handled above. Strict signs exclude projections
+    # that collapse to a line or point.
+    return min(signs) > 0 or max(signs) < 0
 
 
 def select_support_sites(vertices, triangles, *, overhang_deg=45, buildplate_y=None,
@@ -126,14 +146,15 @@ def select_support_sites(vertices, triangles, *, overhang_deg=45, buildplate_y=N
     candidates = [i for i in selected if i not in contact_set]
     if len(candidates) > max_samples or len(candidates) * len(faces) > max_checks:
         raise ValueError('sampling work limit exceeded')
+    projected, grid_radius, scale = _projection_grid(points, radius)
     sites = []
     for idx in candidates:
         tri = [points[i] for i in faces[idx]]
         # Exact height arithmetic preserves flat faces and lets the comparison
         # round upward, so a touching surface cannot be skipped by rounding.
         height = sum((Fraction.from_float(p[1]) for p in tri), Fraction()) / 3
-        center = (sum(p[0] for p in tri) / 3, float(height),
-                  sum(p[2] for p in tri) / 3)
+        xz = tuple(sum(projected[i][axis] for i in faces[idx]) // 3 for axis in (0, 1))
+        center = (xz[0] / scale, float(height), xz[1] / scale)
         exact_tip = height - Fraction.from_float(gap)
         try:
             tip = float(exact_tip)
@@ -146,9 +167,11 @@ def select_support_sites(vertices, triangles, *, overhang_deg=45, buildplate_y=N
         highest = plate
         if tip > plate:
             for other, face in enumerate(faces):
-                triangle = [points[i] for i in face]
-                low, high = min(p[1] for p in triangle), max(p[1] for p in triangle)
-                if high > plate and low <= tip_upper and _near_projection(center, triangle, radius):
+                heights = [points[i][1] for i in face]
+                high = max(heights)
+                if high <= plate or min(heights) > tip_upper:
+                    continue
+                if _near_projection(xz, [projected[i] for i in face], grid_radius):
                     blockers.append(other)
                     highest = max(highest, min(high, tip))
         status = 'insufficient_clearance' if tip <= plate else ('obstructed' if blockers else 'clear')

@@ -9,6 +9,39 @@ from cad_print_support import select_support_sites
 
 
 class SupportSiteTests(unittest.TestCase):
+    def test_tangent_edge_and_one_float_separation(self):
+        # The first edge touches the disk at (3, 4), 21/23 along the edge.
+        for z, blockers in ((-2, [1]), (math.nextafter(-2, math.inf), [])):
+            with self.subTest(z=z):
+                vertices = [(-1, 3, -1), (2, 3, -1), (-1, 3, 2),
+                            (-81, 1, 67), (11, 1, z), (11, 1, 10)]
+                site = select_support_sites(vertices, [(0, 1, 2), (3, 4, 5)],
+                                            buildplate_y=0, tip_gap=.25,
+                                            pillar_radius=5)['sites'][0]
+                self.assertEqual(site['blocking_faces'], blockers)
+                self.assertEqual(site['status'], 'obstructed' if blockers else 'clear')
+                self.assertEqual(site['clearance'], 1.75 if blockers else 2.75)
+
+    def test_projected_vertex_contact_and_separation(self):
+        # A vertical triangle projects to a segment with a repeated endpoint.
+        for z, blockers in ((0, [1]), (1e-9, [])):
+            with self.subTest(z=z):
+                vertices = [(-1, 3, -1), (2, 3, -1), (-1, 3, 2),
+                            (5, 1, z), (5, 2, z), (5, 1, 1)]
+                site = select_support_sites(vertices, [(0, 1, 2), (3, 4, 5)],
+                                            buildplate_y=0, tip_gap=.25,
+                                            pillar_radius=5)['sites'][0]
+                self.assertEqual(site['blocking_faces'], blockers)
+
+    def test_zero_radius_uses_unrounded_centroid(self):
+        # The float 1/3 lies just to the left of the exact centroid.
+        x = 1 / 3
+        vertices = [(-1, 3, -1), (2, 3, -1), (0, 3, 2),
+                    (x, 1, -1), (x, 1, 1), (x, 2, 0)]
+        site = select_support_sites(vertices, [(0, 1, 2), (3, 4, 5)],
+                                    buildplate_y=0, tip_gap=.25)['sites'][0]
+        self.assertEqual(site['blocking_faces'], [])
+
     def test_touching_and_separated_ledges(self):
         for height, expected in ((1.15, 'obstructed'), (1.150001, 'clear')):
             with self.subTest(height=height):
