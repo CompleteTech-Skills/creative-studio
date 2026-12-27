@@ -64,7 +64,8 @@ def _check(value, schema, path):
 
     kind = schema.get('type')
     matches = {'object': lambda v: type(v) is dict, 'array': lambda v: type(v) is list,
-               'integer': lambda v: type(v) is int, 'number': lambda v: type(v) in (int, float),
+               'integer': lambda v: type(v) is int or (type(v) is float and v.is_integer()),
+               'number': lambda v: type(v) in (int, float),
                'string': lambda v: type(v) is str, 'boolean': lambda v: type(v) is bool}
     if kind and not matches[kind](value):
         fail(f'expected {kind}')

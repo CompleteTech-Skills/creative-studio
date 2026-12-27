@@ -6,6 +6,8 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from jsonschema import Draft202012Validator
+
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'scripts'))
 from terrain_hydrology_contracts import validate, schemas
@@ -32,6 +34,37 @@ class ContractsTest(unittest.TestCase):
             validate(copy.deepcopy(request))
         self.assertEqual(len(schemas()), 3)
         validate(dict(EROSION, grid_width=2048, grid_height=2048, droplet_count=10000000))
+
+    def test_integer_schema_and_runtime_agree(self):
+        for fixture, fields in ((EROSION, ('schema_version', 'grid_width', 'grid_height',
+                                          'droplet_count', 'seed')),
+                                (WATERSHED, ('schema_version', 'grid_width', 'grid_height',
+                                             'min_stream_accumulation')),
+                                (BIOME, ('schema_version',))):
+            schema = schemas()[fixture['kind']]
+            for field in fields:
+                for value in (float(fixture[field]), True, 1.5):
+                    request = dict(fixture, **{field: value})
+                    with self.subTest(kind=fixture['kind'], field=field, value=value):
+                        valid = Draft202012Validator(schema).is_valid(request)
+                        if valid:
+                            self.assertIs(validate(request), request)
+                        else:
+                            self.invalid(request)
+                for value in (float('inf'), float('-inf'), float('nan')):
+                    with self.subTest(kind=fixture['kind'], field=field, value=value):
+                        self.invalid(dict(fixture, **{field: value}))
+
+    def test_cli_accepts_integral_json_numbers(self):
+        cli = str(ROOT / 'scripts' / 'terrain_hydrology.py')
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'request.json'
+            for request in (dict(EROSION, grid_width=2.0),
+                            dict(EROSION, schema_version=1.0)):
+                path.write_text(json.dumps(request), encoding='utf-8')
+                result = subprocess.run([sys.executable, '-S', cli, 'validate', '--file', str(path)],
+                                        capture_output=True, text=True)
+                self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_bounds(self):
         for field, value in [('grid_width', 1), ('grid_height', 2049),
