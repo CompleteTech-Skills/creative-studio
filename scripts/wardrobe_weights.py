@@ -147,7 +147,7 @@ def transfer_weights(garment_positions, body_positions, triangles, joint_indices
         combined = {}
         for vertex, factor in zip(best_vertices, best_bary):
             for joint, weight in zip(indices[vertex], weights[vertex]):
-                value = Fraction(factor) * Fraction.from_float(float(weight))
+                value = Fraction(factor) * Fraction(*weight.as_integer_ratio())
                 if value > 0:
                     key = int(joint)
                     combined[key] = combined.get(key, Fraction(0)) + value

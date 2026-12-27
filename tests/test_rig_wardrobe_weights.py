@@ -37,6 +37,23 @@ class WardrobeWeightsTests(unittest.TestCase):
         np.testing.assert_array_equal(out_i[0], [1, 2, 3, 0])
         np.testing.assert_allclose(out_w[0], [2/7, 2/7, 2/7, 1/7])
 
+    @unittest.skipUnless(np.finfo(np.longdouble).nmant > np.finfo(float).nmant,
+                         'longdouble has no extra precision')
+    def test_longdouble_weights_rank_before_rounding(self):
+        indices = [[0, 1, 2, 3], [0, 1, 2, 4], [0, 1, 2, 3]]
+        weights = np.full((3, 4), .25, dtype=np.longdouble)
+        delta = np.longdouble(2) ** -60
+        weights[1, 0] -= delta
+        weights[1, 3] += delta
+
+        # At the midpoint joint 4 outweighs joint 3 by just half the delta.
+        i, w = transfer_weights([[.5, 0, 0]], self.body, self.faces, indices, weights)
+        np.testing.assert_array_equal(i[0], [1, 2, 0, 4])
+        np.testing.assert_allclose(w[0], [2/7, 2/7, 2/7, 1/7])
+
+        i, _ = transfer_weights([[1, 0, 0]], self.body, [], indices, weights)
+        np.testing.assert_array_equal(i[0], [4, 1, 2, 0])
+
     def test_equal_distance_faces_and_degenerate_fallback(self):
         body = np.vstack([self.body, self.body + [0, 0, 2]])
         faces = [[0, 1, 2], [3, 4, 5]]
