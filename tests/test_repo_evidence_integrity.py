@@ -20,17 +20,21 @@ from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'scripts'))
+from asset_library_contracts import portable_path as asset_path
 from portable_paths import existing_relative
+from production_delivery import BUNDLES
 from production_sources import _path as delivery_path
+
+# The documented assistant:/root reviewer and its sub-agents are IDs.
+REVIEWER = re.compile(r'(?<![\w.-])assistant:/root', re.IGNORECASE)
+WEB_URL = re.compile(r"""\bhttps?://[^\s<>"'`]+""", re.IGNORECASE)
 
 # Match paths in prose as well as standalone values, without matching URL paths.
 LOCAL_PATH = re.compile(
     r'(?<![\w./\\-])(?:'
-    # The documented assistant:/root reviewer and its sub-agents are IDs.
-    r'(?:(?<!\bassistant:)/root'
-    r'|/(?:home|Users|tmp|var|opt|mnt|private|Volumes|etc|usr|workspace))'
+    r'/(?:root|home|Users|tmp|var|opt|mnt|private|Volumes|etc|usr|workspace)'
     # Allow prose delimiters without treating a filename extension as a full stop.
-    r"(?=$|[/\s,;:!?)}\]>\"'`’”]|\.(?!\w))"
+    r"(?=$|[/\s,;:!?)}\]>\"'`’”…–—]|\.(?!\w))"
     r'|[A-Za-z]:[/\\]|\\\\[^\\\s]+\\'
     r"|(?<!:)//[^/\\\s<>\"'`]+/[^/\\\s<>\"'`]+"
     r"|file:(?://[^/\\\s<>\"'`]*/|/(?!/))"
@@ -64,13 +68,17 @@ def parse_finite_json(text):
 
 
 def contains_local_path(value):
-    if isinstance(value, str):
-        return bool(LOCAL_PATH.search(value))
     stack = [value]
     while stack:
         current = stack.pop()
         if isinstance(current, str):
-            if ('/' in current or '\\' in current) and LOCAL_PATH.search(current):
+            if '/' not in current and '\\' not in current:
+                continue
+            if '://' in current:
+                current = WEB_URL.sub(' ', current)
+            if ':/' in current:
+                current = REVIEWER.sub('reviewer', current)
+            if LOCAL_PATH.search(current):
                 return True
         elif isinstance(current, dict):
             stack.extend(current.keys())
@@ -80,54 +88,137 @@ def contains_local_path(value):
     return False
 
 
+def field(record, *keys):
+    for key in keys:
+        if not isinstance(record, dict):
+            return None
+        record = record.get(key)
+    return record
+
+
+def path_records(records, location, *keys, kind='file'):
+    """Keep a bad entry local so subsequent inventory entries are still checked."""
+    if not isinstance(records, list):
+        yield Reference(None, location)
+        return
+    for index, record in enumerate(records):
+        yield Reference(field(record, *keys), f'{location}[{index}].{".".join(keys)}', kind)
+
+
+def bundle_parts(index):
+    """Only parts are retained files. Original file paths are logical names."""
+    files, parts = field(index, 'files'), field(index, 'parts')
+    if not isinstance(files, list) or not files or not isinstance(parts, list):
+        raise ValueError('invalid source inventory')
+    paths = [field(part, 'path') for part in parts]
+    if any(not isinstance(path, str) or not path.startswith('parts/') for path in paths):
+        raise ValueError('invalid source part')
+    referenced = set()
+    for record in files:
+        items = field(record, 'parts')
+        if not isinstance(items, list) or not all(isinstance(item, str) for item in items):
+            raise ValueError('invalid part references')
+        referenced.update(items)
+    if len(paths) != len(referenced) or set(paths) != referenced:
+        raise ValueError('inconsistent part inventory')
+    return paths
+
+
+def evidence_paths(item):
+    # Use numeric positions even for mapping keys, which may contain private text.
+    stack = [(item, 'traceability')]
+    while stack:
+        item, location = stack.pop()
+        if isinstance(item, dict):
+            if 'artifact_id' in item and 'path' in item:
+                yield Reference(item['path'], location + '.path')
+            item, location = list(item.values()), location + '.value'
+        if isinstance(item, list):
+            for index in reversed(range(len(item))):
+                stack.append((item[index], f'{location}[{index}]'))
+
+
 def manifest_references(name, value):
     """Yield fields whose formats explicitly describe retained files or bundles."""
     if not isinstance(value, dict):
+        if name in ('manifest.json', 'rig.json', 'delivery-manifest.json', 'acceptance.json',
+                    'sources-index.json'):
+            yield Reference(None, 'manifest')
         return
-    if name == 'manifest.json' and (value.get('kind') == 'asset-library-version'
-                                    or value.get('package') == 'three'):
-        for index, record in enumerate(value['files']):
-            yield Reference(record['path'], f'files[{index}].path')
-    elif name == 'rig.json' and value.get('kind') == 'hatch-3d-rig':
+    kind = value.get('kind')
+    if kind == 'asset-library-version' or (name == 'manifest.json' and value.get('package') == 'three'):
+        yield from path_records(value.get('files') or None, 'files', 'path',
+                                kind='asset' if kind == 'asset-library-version' else 'file')
+    elif kind == 'hatch-3d-physics-cache':
+        yield from path_records(value.get('files'), 'files', 'path')
+    elif kind == 'hatch-asset-library-baseline-evidence':
+        yield from path_records(field(value, 'preservation', 'files'), 'preservation.files',
+                                'retained_relative_path')
+    elif name == 'historical-index.json':
+        prefix, files = value.get('archive_prefix'), value.get('files')
+        if not isinstance(prefix, str) or not prefix.endswith('/') or not isinstance(files, dict):
+            yield Reference(None, 'archive_prefix')
+            return
+        for index, path in enumerate(files):
+            yield Reference(prefix + path, f'files[{index}]', 'repository')
+    elif kind in ('public-production-render-evidence', 'model3d-asset'):
+        yield from path_records(value.get('files'), 'files', 'path', kind='repository')
+        if kind == 'model3d-asset':
+            yield from path_records(value.get('sources'), 'sources', 'file', 'path', kind='repository')
+            yield Reference(field(value, 'geometry', 'path'), 'geometry.path', 'repository')
+            yield from path_records(value.get('mesh_details', []), 'mesh_details',
+                                    'geometry', 'path', kind='repository')
+    elif kind == 'hatch-3d-rig':
         yield Reference('identity.json', 'identity.json')
-        yield Reference(value['source']['path'], 'source.path')
-        for index, record in enumerate(value['source']['dependencies']):
-            yield Reference(record['path'], f'source.dependencies[{index}].path')
-        yield Reference(value['geometry']['data']['path'], 'geometry.data.path')
-        for index, record in enumerate(value['skins']):
-            yield Reference(record['data']['path'], f'skins[{index}].data.path')
+        yield Reference(field(value, 'source', 'path'), 'source.path')
+        yield from path_records(field(value, 'source', 'dependencies'), 'source.dependencies', 'path')
+        yield Reference(field(value, 'geometry', 'data', 'path'), 'geometry.data.path')
+        yield from path_records(value.get('skins'), 'skins', 'data', 'path')
         for section in ('animations', 'validation'):
-            for index, record in enumerate(value[section]):
-                yield Reference(record['path'], f'{section}[{index}].path')
-        for index, record in enumerate(value['review']['receipts']):
-            yield Reference(record['path'], f'review.receipts[{index}].path', 'rig-review')
+            yield from path_records(value.get(section), section, 'path')
+        yield from path_records(field(value, 'review', 'receipts'), 'review.receipts', 'path',
+                                kind='rig-review')
+    elif name == 'sources-index.json':
+        try:
+            for index, path in enumerate(bundle_parts(value)):
+                yield Reference(path, f'parts[{index}].path')
+        except ValueError:
+            yield Reference(None, 'parts')
     elif name == 'delivery-manifest.json':
         for section in ('project_files', 'supporting_files', 'public_files'):
-            for index, record in enumerate(value.get(section, [])):
-                yield Reference(record['path'], f'{section}[{index}].path')
-        for index, record in enumerate(value.get('bundles', {}).values()):
-            yield Reference(record['path'], f'bundles[{index}].path', 'bundle')
+            yield from path_records(value.get(section, []), section, 'path')
+        bundles = value.get('bundles', {})
+        if not isinstance(bundles, dict):
+            yield Reference(None, 'bundles')
+            return
+        for index, (role, record) in enumerate(bundles.items()):
+            path = field(record, 'path')
+            if kind == 'hatch-public-production-delivery' and path != BUNDLES.get(role):
+                path = None
+            yield Reference(path, f'bundles[{index}].path', 'bundle')
         # History is a logical file inside the reviews transport bundle.
     elif name == 'acceptance.json':
         # Scene render paths in the production fixture receipt refer to its
         # original generated output, which was not retained in the repository.
         if 'performance_evidence' in value:
             yield Reference(value['performance_evidence'], 'performance_evidence')
-        for index, fixture in enumerate(value.get('fixtures', [])):
-            for artifact_index, path in enumerate(fixture.get('artifacts', {}).values()):
-                yield Reference(path, f'fixtures[{index}].artifacts[{artifact_index}]')
-            if 'archive' in fixture and 'path' in fixture['archive']:
-                yield Reference(fixture['archive']['path'], f'fixtures[{index}].archive.path')
-        def evidence_paths(item, location):
-            if isinstance(item, dict):
-                if 'artifact_id' in item and 'path' in item:
-                    yield Reference(item['path'], location + '.path')
-                for index, child in enumerate(item.values()):
-                    yield from evidence_paths(child, f'{location}.value[{index}]')
-            elif isinstance(item, list):
-                for index, child in enumerate(item):
-                    yield from evidence_paths(child, f'{location}[{index}]')
-        yield from evidence_paths(value.get('traceability', []), 'traceability')
+        fixtures = value.get('fixtures', [])
+        if not isinstance(fixtures, list):
+            yield Reference(None, 'fixtures')
+            fixtures = []
+        for index, fixture in enumerate(fixtures):
+            if not isinstance(fixture, dict):
+                yield Reference(None, f'fixtures[{index}]')
+                continue
+            artifacts = fixture.get('artifacts', {})
+            if not isinstance(artifacts, dict):
+                yield Reference(None, f'fixtures[{index}].artifacts')
+            else:
+                for artifact_index, path in enumerate(artifacts.values()):
+                    yield Reference(path, f'fixtures[{index}].artifacts[{artifact_index}]')
+            if 'archive' in fixture:
+                yield Reference(field(fixture, 'archive', 'path'), f'fixtures[{index}].archive.path')
+        yield from evidence_paths(value.get('traceability', []))
 
 
 def tracked_files(root):
@@ -137,37 +228,48 @@ def tracked_files(root):
         if entry:
             metadata, name = entry.split(b'\t', 1)
             mode, _, stage = metadata.split()
-            if stage == b'0':
-                result[os.fsdecode(name)] = mode.decode('ascii')
+            result[os.fsdecode(name)] = mode.decode('ascii') if stage == b'0' else 'unmerged'
     return result
 
 
+def regular_evidence_file(root, name):
+    relative = Path(name)
+    if relative.anchor or '..' in relative.parts or not relative.parts:
+        return False
+    current = root
+    for index, part in enumerate(relative.parts):
+        current = current / part
+        info = current.lstat()
+        # Windows junctions may have directory mode even though they redirect reads.
+        if getattr(info, 'st_file_attributes', 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+            return False
+        expected = stat.S_ISREG if index == len(relative.parts) - 1 else stat.S_ISDIR
+        if not expected(info.st_mode):
+            return False
+    return current.resolve() == root.resolve() / relative
+
+
 def reference_exists(base, path, directory=False, *, root=ROOT, tracked=None, delivery=False):
-    if not isinstance(path, str) or '\0' in path:
+    if not isinstance(path, str):
         return False
     try:
-        root = root.resolve()
-        target = delivery_path(base, path) if delivery or directory else base.resolve() / existing_relative(path)
-        if not target.is_relative_to(root) or target.resolve() != target:
-            return False
+        # Check the original spelling and every component before any resolution,
+        # including the manifest's parent and the bundle's index.
+        target = base / existing_relative(path)
+        file = target / 'sources-index.json' if directory else target
+        name = file.relative_to(root).as_posix()
         if tracked is None:
             tracked = tracked_files(root)
-        if directory:
-            if not target.is_dir() or not reference_exists(target, 'sources-index.json', root=root,
-                                                          tracked=tracked, delivery=True):
-                return False
-            index = parse_finite_json((target / 'sources-index.json').read_text(encoding='utf-8'))
-            if not isinstance(index['files'], list) or not isinstance(index['parts'], list):
-                return False
-            parts = [part['path'] for part in index['parts']]
-            referenced = [part for record in index['files'] for part in record['parts']]
-            if not set(referenced).issubset(set(parts)):
-                return False
-            return all(reference_exists(target, part, root=root, tracked=tracked, delivery=True)
-                       for part in parts)
-        name = target.relative_to(root).as_posix()
-        return tracked.get(name) in ('100644', '100755') and target.is_file()
-    except (OSError, ValueError, RuntimeError, KeyError, TypeError):
+        if tracked.get(name) not in ('100644', '100755') or not regular_evidence_file(root, name):
+            return False
+        if delivery or directory:
+            delivery_path(base, path)
+        if not directory:
+            return True
+        index = parse_finite_json(file.read_text(encoding='utf-8'))
+        return all(reference_exists(target, part, root=root, tracked=tracked, delivery=True)
+                   for part in bundle_parts(index))
+    except (OSError, ValueError, RuntimeError):
         return False
 
 
@@ -176,68 +278,59 @@ def rig_review_references(base, reference):
     location = reference.location.removesuffix('.path') + '.evidence'
     try:
         receipt = parse_finite_json((base / reference.path).read_text(encoding='utf-8'))
-        for index, record in enumerate(receipt['evidence']):
-            yield Reference(record['path'], f'{location}[{index}].path')
-    except (OSError, ValueError, KeyError, TypeError):
+    except (OSError, ValueError, RuntimeError):
         yield Reference(None, location)
-
-
-def regular_evidence_file(root, name):
-    relative = Path(name)
-    if relative.anchor or '..' in relative.parts:
-        return False
-    current = root
-    for part in relative.parts[:-1]:
-        current = current / part
-        if not stat.S_ISDIR(current.lstat().st_mode):
-            return False
-    path = root / relative
-    return stat.S_ISREG(path.lstat().st_mode) and path.resolve() == root.resolve() / relative
+        return
+    yield from path_records(field(receipt, 'evidence'), location, 'path')
 
 
 def audit_file(root, name, mode='100644', tracked=None):
     """Check one tracked working-tree file without following symlinks."""
     path = root / name
+    label = name if name.isprintable() and not contains_local_path(name) else 'evidence file'
     problems = []
     try:
+        if mode == 'unmerged':
+            return [f'{label}: unmerged index entry']
         if mode not in ('100644', '100755') or not regular_evidence_file(root, name):
-            return [f'{name}: not a regular contained file']
+            return [f'{label}: not a regular contained file']
         value = parse_finite_json(path.read_text(encoding='utf-8'))
     except (OSError, ValueError, RuntimeError):
-        return [f'{name}: invalid or unreadable JSON']
+        return [f'{label}: invalid or unreadable JSON']
     if contains_local_path(value):
-        problems.append(f'{name}: absolute local path')
-    try:
-        for reference in manifest_references(path.name, value):
-            if not reference_exists(path.parent, reference.path, reference.kind == 'bundle',
-                                    root=root, tracked=tracked, delivery=path.name == 'delivery-manifest.json'):
-                problems.append(f'{name}: missing or invalid reference at {reference.location}')
-            elif reference.kind == 'rig-review':
-                for evidence in rig_review_references(path.parent, reference):
-                    if not reference_exists(path.parent, evidence.path, root=root, tracked=tracked):
-                        problems.append(f'{name}: missing or invalid reference at {evidence.location}')
-    except (KeyError, TypeError, AttributeError):
-        problems.append(f'{name}: malformed file reference')
+        problems.append(f'{label}: absolute local path')
+    manifest_root = path.parent
+    # save_rig stores the previous root manifest unchanged in rig/revisions.
+    if field(value, 'kind') == 'hatch-3d-rig' and manifest_root.parts[-2:] == ('rig', 'revisions'):
+        manifest_root = manifest_root.parent.parent
+    for reference in manifest_references(path.name, value):
+        base = root if reference.kind == 'repository' else manifest_root
+        relative = reference.path
+        if reference.kind == 'asset' and isinstance(relative, str):
+            try:
+                relative = asset_path(relative)
+            except ValueError:
+                relative = None
+        if not reference_exists(base, relative, reference.kind == 'bundle', root=root, tracked=tracked,
+                                delivery=path.name in ('delivery-manifest.json', 'sources-index.json')):
+            problems.append(f'{label}: missing or invalid reference at {reference.location}')
+        elif reference.kind == 'rig-review':
+            for evidence in rig_review_references(base, reference):
+                if not reference_exists(base, evidence.path, root=root, tracked=tracked):
+                    problems.append(f'{label}: missing or invalid reference at {evidence.location}')
     return problems
 
 
 if os.environ.get('AUDIT_RETAINED_JSON') == '1':
     class RepositoryEvidenceIntegrity(unittest.TestCase):
         def test_tracked_evidence(self):
-            entries = subprocess.check_output(['git', 'ls-files', '--stage', '-z', '--',
-                                               'examples', 'tests/results'], cwd=ROOT)
-            paths = []
-            for entry in entries.split(b'\0'):
-                if entry:
-                    metadata, name = entry.split(b'\t', 1)
-                    name = os.fsdecode(name)
-                    if name.endswith('.json'):
-                        paths.append((name, metadata.split()[0].decode('ascii')))
+            tracked = tracked_files(ROOT)
+            paths = sorted(name for name in tracked if name.startswith(('examples/', 'tests/results/'))
+                           and name.lower().endswith('.json'))
             self.assertTrue(paths, 'no tracked JSON evidence found')
             problems = []
-            tracked = tracked_files(ROOT)
-            for name, mode in sorted(paths):
-                problems.extend(audit_file(ROOT, name, mode, tracked))
+            for name in paths:
+                problems.extend(audit_file(ROOT, name, tracked[name], tracked))
             if problems:
                 self.fail('\n' + '\n'.join(problems))
 
@@ -392,6 +485,10 @@ class EvidenceAuditBehavior(unittest.TestCase):
             }), encoding='utf-8')
             tracked = dict.fromkeys(files, '100644')
             self.assertEqual(audit_file(root, name, tracked=tracked), [])
+            snapshot = 'rig/revisions/old.json'
+            (root / snapshot).parent.mkdir(parents=True)
+            (root / snapshot).write_bytes((root / name).read_bytes())
+            self.assertEqual(audit_file(root, snapshot, tracked=tracked), [])
             for relative, location in files.items():
                 with self.subTest(relative=relative):
                     path = root / relative
@@ -400,6 +497,8 @@ class EvidenceAuditBehavior(unittest.TestCase):
                     try:
                         self.assertIn(f'{name}: missing or invalid reference at {location}',
                                       audit_file(root, name, tracked=tracked))
+                        self.assertIn(f'{snapshot}: missing or invalid reference at {location}',
+                                      audit_file(root, snapshot, tracked=tracked))
                     finally:
                         path.write_bytes(content)
 
@@ -428,6 +527,7 @@ class EvidenceAuditBehavior(unittest.TestCase):
                 'performance_evidence': 'render\0.png',
                 'fixtures': [{'artifacts': {'unresolvable': 'blocked.json', 'missing': 'missing.json'}}],
             }), encoding='utf-8')
+            (root / 'blocked.json').touch()
             resolve = type(root).resolve
 
             def resolve_path(path, *args, **kwargs):
@@ -436,7 +536,7 @@ class EvidenceAuditBehavior(unittest.TestCase):
                 return resolve(path, *args, **kwargs)
 
             with patch.object(type(root), 'resolve', resolve_path):
-                self.assertEqual(audit_file(root, name, tracked={}), [
+                self.assertEqual(audit_file(root, name, tracked={'blocked.json': '100644'}), [
                     f'{name}: missing or invalid reference at performance_evidence',
                     f'{name}: missing or invalid reference at fixtures[0].artifacts[0]',
                     f'{name}: missing or invalid reference at fixtures[0].artifacts[1]',
@@ -477,6 +577,154 @@ class EvidenceAuditBehavior(unittest.TestCase):
             git('rm', '--cached', 'mesh.obj', 'bundle/parts/one.bin')
             self.assertFalse(reference_exists(root, 'mesh.obj', root=root))
             self.assertFalse(reference_exists(root, 'bundle', True, root=root))
+
+    def test_url_paths_and_prose_boundaries(self):
+        for text in ('See https://[2001:db8::1]/tmp/render.png', 'http://example.invalid/?next=/tmp',
+                     'https://example.invalid/download:/tmp/a', 'assistant:/root' + '/agent'):
+            with self.subTest(text=text):
+                self.assertFalse(contains_local_path(text))
+        for text in ('See https://example.invalid and /tmp…', 'output:/tmp—retry',
+                     'https://example.invalid (/tmp)', 'non-assistant:/root' + '/render'):
+            with self.subTest(text=text):
+                self.assertTrue(contains_local_path(text))
+
+    def test_retained_inventories_use_their_declared_base(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder).resolve()
+            base = root / 'examples'
+            base.mkdir()
+            local = {'path': 'payload.bin'}
+            repo = {'path': 'examples/payload.bin'}
+            cases = [
+                ('cache.json', {'kind': 'hatch-3d-physics-cache', 'files': [local]}),
+                ('evidence-index.json', {'kind': 'hatch-asset-library-baseline-evidence',
+                                         'preservation': {'files': [{'retained_relative_path': 'payload.bin'}]}}),
+                ('historical-index.json', {'archive_prefix': 'examples/', 'files': {'payload.bin': {}}}),
+                ('provenance.json', {'kind': 'public-production-render-evidence', 'files': [repo]}),
+                ('model.json', {'kind': 'model3d-asset', 'sources': [{'file': repo}],
+                                'files': [repo], 'geometry': repo}),
+                ('sources-index.json', {'kind': 'hatch-production-sources',
+                                        'files': [{'parts': ['parts/payload.bin']}],
+                                        'parts': [{'path': 'parts/payload.bin'}]}),
+            ]
+            (base / 'parts').mkdir()
+            for name, value in cases:
+                with self.subTest(name=name):
+                    (base / name).write_text(json.dumps(value), encoding='utf-8')
+                    path = 'examples/' + ('parts/' if name == 'sources-index.json' else '') + 'payload.bin'
+                    tracked = {path: '100644'}
+                    self.assertTrue(audit_file(root, 'examples/' + name, tracked=tracked))
+                    (root / path).touch()
+                    self.assertTrue(audit_file(root, 'examples/' + name, tracked={}))
+                    self.assertEqual(audit_file(root, 'examples/' + name, tracked=tracked), [])
+                    (root / path).unlink()
+
+    def test_malformed_records_do_not_hide_later_references(self):
+        cases = [
+            ('manifest.json', {'package': 'three', 'files': [{}, {'path': 'missing'}]},
+             ['files[0].path', 'files[1].path']),
+            ('delivery-manifest.json', {'project_files': [None], 'bundles': {'x': {'path': 'missing'}}},
+             ['project_files[0].path', 'bundles[0].path']),
+            ('acceptance.json', {'fixtures': [{'archive': {}}, {'artifacts': {'item': 'missing'}}]},
+             ['fixtures[0].archive.path', 'fixtures[1].artifacts[0]']),
+            ('rig.json', {'kind': 'hatch-3d-rig', 'geometry': {'data': {'path': 'missing'}}},
+             ['source.path', 'geometry.data.path']),
+        ]
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder).resolve()
+            for name, data, fields in cases:
+                with self.subTest(name=name):
+                    (root / name).write_text(json.dumps(data), encoding='utf-8')
+                    problems = audit_file(root, name, tracked={})
+                    for field in fields:
+                        self.assertIn(f'{name}: missing or invalid reference at {field}', problems)
+
+    def test_rig_review_invalid_json_or_records_are_local_findings(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            path = root / 'review.json'
+            ref = Reference(path.name, 'review.receipts[0].path', 'rig-review')
+            for text in ('[' * 2000 + ']' * 2000, '{"evidence":{}}', '{"evidence":[{},{"path":"next"}]}'):
+                with self.subTest(start=text[:20]):
+                    path.write_text(text, encoding='utf-8')
+                    findings = list(rig_review_references(root, ref))
+                    self.assertIsNone(findings[0].path)
+                    if 'next' in text:
+                        self.assertEqual(findings[1].path, 'next')
+
+    def test_references_do_not_resolve_through_directory_links(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder).resolve()
+            (root / 'real').mkdir()
+            (root / 'real/item').touch()
+            try:
+                (root / 'alias').symlink_to(root / 'real', target_is_directory=True)
+            except (OSError, NotImplementedError):
+                self.skipTest('Directory symlinks unavailable')
+            tracked = dict.fromkeys(('real/item', 'alias/item'), '100644')
+            for delivery in (False, True):
+                with self.subTest(delivery=delivery):
+                    self.assertFalse(reference_exists(root / 'alias', 'item', root=root,
+                                                      tracked=tracked, delivery=delivery))
+
+    def test_bundle_requires_an_exact_part_inventory(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder).resolve()
+            bundle = root / 'bundle'
+            (bundle / 'parts').mkdir(parents=True)
+            (bundle / 'parts/one.bin').touch()
+            tracked = dict.fromkeys(('bundle/sources-index.json', 'bundle/parts/one.bin'), '100644')
+            for files, parts in (([], []), ([{'parts': {}}], []), ([{'parts': []}], ['parts/one.bin']),
+                                 ([{'parts': ['sources-index.json']}], ['sources-index.json']),
+                                 ([{'parts': ['parts/one.bin']}], ['parts/one.bin'] * 2)):
+                with self.subTest(files=files, parts=parts):
+                    (bundle / 'sources-index.json').write_text(json.dumps({
+                        'files': files, 'parts': [{'path': part} for part in parts],
+                    }), encoding='utf-8')
+                    self.assertFalse(reference_exists(root, 'bundle', True, root=root, tracked=tracked))
+
+    def test_asset_library_path_policy_applies_to_tracked_files(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder).resolve()
+            (root / 'bad name.obj').touch()
+            (root / 'manifest.json').write_text(json.dumps({
+                'kind': 'asset-library-version', 'files': [{'path': 'bad name.obj'}],
+            }), encoding='utf-8')
+            self.assertTrue(audit_file(root, 'manifest.json', tracked={'bad name.obj': '100644'}))
+
+    def test_delivery_cannot_substitute_another_tracked_bundle(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder).resolve()
+            name = 'delivery-manifest.json'
+            (root / name).write_text(json.dumps({
+                'kind': 'hatch-public-production-delivery',
+                'bundles': {'reviews': {'path': 'audio-source-bundle'}},
+            }), encoding='utf-8')
+            index = 'audio-source-bundle/sources-index.json'
+            (root / index).parent.mkdir()
+            (root / index).write_text('{"files":[{"parts":[]}],"parts":[]}', encoding='utf-8')
+            self.assertIn(f'{name}: missing or invalid reference at bundles[0].path',
+                          audit_file(root, name, tracked={index: '100644'}))
+
+    def test_diagnostics_hide_untrusted_names_and_keys(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder).resolve()
+            name = 'examples/bad@/tmp/private/acceptance.json'
+            (root / name).parent.mkdir(parents=True)
+            (root / name).write_text(json.dumps({
+                'traceability': {'/tmp/private': {'artifact_id': 1, 'path': '/tmp/private'}},
+            }), encoding='utf-8')
+            problems = audit_file(root, name, tracked={})
+            self.assertNotIn('/tmp/private', '\n'.join(problems))
+            self.assertIn('traceability.value[0].path', problems[-1])
+
+    def test_unmerged_evidence_cannot_pass_as_a_regular_index_entry(self):
+        entries = b'100644 abc 2\texamples/a.json\x00100644 def 3\texamples/a.json\x00'
+        with patch.object(subprocess, 'check_output', return_value=entries):
+            tracked = tracked_files(ROOT)
+        name = 'examples/a.json'
+        self.assertEqual(audit_file(ROOT, name, tracked[name], tracked),
+                         [f'{name}: unmerged index entry'])
 
     def test_scan_is_opt_in(self):
         env = dict(os.environ)
