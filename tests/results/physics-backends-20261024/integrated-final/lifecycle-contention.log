@@ -60,7 +60,7 @@ The above exception was the direct cause of the following exception:
 Traceback (most recent call last):
   File "/tmp/hatch-physics168/scripts/physics_backends.py", line 456, in _slot
     manager.__enter__()
-  File "/home/complete/.local/share/mise/installs/python/3.12.15/lib/python3.12/contextlib.py", line 137, in __enter__
+  File "<local-work-dir>/.local/share/mise/installs/python/3.12.15/lib/python3.12/contextlib.py", line 137, in __enter__
     return next(self.gen)
            ^^^^^^^^^^^^^^
   File "/tmp/hatch-physics168/scripts/rig_errors.py", line 176, in job_lock
@@ -81,7 +81,7 @@ Traceback (most recent call last):
   File "/tmp/hatch-physics168/scripts/physics_backends.py", line 472, in _run_process
     with _slot(), stdout.open('wb') as out, stderr.open('wb') as err:
          ^^^^^^^
-  File "/home/complete/.local/share/mise/installs/python/3.12.15/lib/python3.12/contextlib.py", line 137, in __enter__
+  File "<local-work-dir>/.local/share/mise/installs/python/3.12.15/lib/python3.12/contextlib.py", line 137, in __enter__
     return next(self.gen)
            ^^^^^^^^^^^^^^
   File "/tmp/hatch-physics168/scripts/physics_backends.py", line 458, in _slot

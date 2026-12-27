@@ -205,6 +205,24 @@ The actual typed records are `CapabilityReport`, `ResourceEstimate`,
 runtime contracts. There is no competing scene, asset or durable job scheduler.
 The existing native OS job lock supplies bounded cross-process ownership.
 
+On POSIX, `SIGTERM` and `SIGHUP` on the command line stop the worker and remove
+its workspace, like Ctrl+C. The exit status reflects the signal. After a hard
+kill, a watcher ends the worker's process group and the workspace stays on disk.
+An observer keeps the slot occupied until live members of the worker's process
+group have exited, including helpers that closed the inherited lock descriptor.
+New commands receive `PHYSICS_BUSY` during that wait. Launch and execution share
+a deadline, and discovery within a simulation or replay also counts against the
+operation deadline. Importing the adapters leaves signal handling to the caller.
+See `scripts/physics_worker_guard.py`.
+
+A child that leaves the worker's process group holds the slot for as long as it
+retains the worker lock. A container that doesn't reap orphaned processes can
+accumulate defunct guard processes. On Windows the slot is per process, and
+the job object ends the Blender version-check worker
+and any children that joined the job. A command or worker can still exit during
+the brief interval between process creation and job assignment, leaving a
+process outside the job.
+
 ```python
 from physics_backends import BlenderBackend
 from physics_backend_example import build_inputs

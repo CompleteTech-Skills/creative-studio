@@ -21,7 +21,7 @@
       "README.md"
     ],
     "collector_union": "All current-main/source GROUPS set memberships preserved;compatibility retainsAnimation exclusion",
-    "legacy_evidence": "All originalsource receipts unchanged"
+    "legacy_evidence": "The source receipts were unchanged at tested merge f95b2345. On 2026-12-25 local paths were redacted in the retained Cinematics3D, silent-video and media foundations receipts. See tests/results/local-path-scrub-20261225/receipt.json."
   },
   "tests": {
     "focused": {
@@ -80,8 +80,8 @@
     }
   },
   "environment": {
-    "core_python": "/home/complete/.cache/hatch-coordination-20261112/rig-test-py312/bin/python",
-    "analysis_python": "/home/complete/.cache/hatch-coordination-20261112/analysis-venv/bin/python",
+    "core_python": "<cache-dir>/hatch-coordination-20261112/rig-test-py312/bin/python",
+    "analysis_python": "<cache-dir>/hatch-coordination-20261112/analysis-venv/bin/python",
     "media_binaries": {
       "ffmpeg": "ffmpeg version n9.0.2 Copyright (c) 2000-2026 the FFmpeg developers",
       "ffprobe": "ffprobe version n9.0.2 Copyright (c) 2007-2026 the FFmpeg developers"
