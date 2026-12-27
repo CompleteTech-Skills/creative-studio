@@ -6,6 +6,7 @@ consistency. It never opens a mesh or rig, and it does not fit or deform anythin
 """
 from __future__ import annotations
 
+from collections.abc import Mapping
 from copy import deepcopy
 from functools import lru_cache
 import math
@@ -122,6 +123,31 @@ def _loadout(value):
             _rotation(entry['offset'], slot)
 
 
+def _check_paths(files, *, allow_shared=False):
+    """Check one project tree, including the spelling and type of every parent."""
+    root = {}
+    for item in files:
+        path = item['path']
+        parts = path.split('/')
+        directory = root
+        for index, part in enumerate(parts):
+            key = unicodedata.normalize('NFC', part.casefold())
+            reference = item if index == len(parts) - 1 else None
+            if key in directory:
+                spelling, previous, children = directory[key]
+                _need(spelling == part, 'PATH', 'Use one spelling for each file and directory.',
+                      asset=path, observed=spelling)
+                _need((previous is None) == (reference is None), 'PATH',
+                      'A declared file cannot also be a directory.', asset=path)
+                _need(reference is None or (allow_shared and previous == reference), 'PATH',
+                      'Shared files must have identical references.' if allow_shared else
+                      'File paths must be distinct ignoring case.', asset=path)
+            else:
+                children = {}
+                directory[key] = (part, reference, children)
+            directory = children
+
+
 def validate_contract(value):
     """Validate strict shape and internal consistency; never read the files it names."""
     finite_json(value)
@@ -133,23 +159,36 @@ def validate_contract(value):
     except ImportError as exc:
         raise RigError('WARDROBE_DEPENDENCY', 'Install requirements-rig.txt for contract validation.',
                        stage='wardrobe') from exc
-    error = next(Draft202012Validator(schemas()[kind + '.schema.json']).iter_errors(value), None)
+    validator = Draft202012Validator(schemas()[kind + '.schema.json'])
+    try:
+        error = next(validator.iter_errors(value), None)
+    except ValueError as exc:
+        # Formatting an out-of-range integer can exceed Python's digit limit.
+        raise RigError('WARDROBE_SCHEMA', 'Number exceeds the supported range.', stage='wardrobe') from exc
     if error:
-        raise RigError('WARDROBE_SCHEMA', error.message[:2048], stage='wardrobe',
+        # Only a missing field's name comes from the schema. Other messages
+        # can repeat private paths supplied in a field name or value.
+        message = f'The value violates the {error.validator} constraint.'
+        expected = {error.validator: error.validator_value}
+        if error.validator == 'required':
+            message, expected = error.message, None
+        elif error.validator == 'additionalProperties':
+            message, expected = 'Unknown field.', list(error.schema['properties'])
+        raise RigError('WARDROBE_SCHEMA', message, stage='wardrobe', expected=expected,
                        asset='/' + '/'.join(map(str, error.absolute_path)))
+    _need(not isinstance(value['schema_version'], rig_errors.RoundedJsonInteger), 'SCHEMA',
+          'The schema version must be exactly 1.', asset='/schema_version')
     (_item if kind == 'wardrobe-item' else _loadout)(value)
-    files, paths = file_references(value), {}
+    files = file_references(value)
     for item in files:
         path = item['path']
+        _need(not isinstance(item['bytes'], rig_errors.RoundedJsonInteger), 'SCHEMA',
+              'The byte count must be an exact integer.', asset=path)
         _need(path == unicodedata.normalize('NFC', path), 'PATH', 'Paths must use Unicode NFC.', asset=path)
         portable_name(path, profile='scene3d')
-        alias = PurePosixPath(unicodedata.normalize('NFC', path.casefold()))
-        _need(alias not in paths, 'PATH', 'File paths must be distinct ignoring case.', asset=path)
-        paths[alias] = path
-    for alias, path in paths.items():
-        for parent in alias.parents:
-            _need(parent not in paths, 'PATH', 'A declared file cannot also be a directory.',
-                  asset=path, observed=paths.get(parent))
+        _need(all(len(part.encode('utf-8')) <= 255 for part in path.split('/')), 'PATH',
+              'A path component exceeds 255 UTF-8 bytes.', asset=path)
+    _check_paths(files)
     _need(sum(item['bytes'] for item in files) <= LIMITS['total_bytes'], 'LIMIT',
           'Declared files exceed the total size limit.', expected=LIMITS['total_bytes'])
     return value
@@ -160,7 +199,7 @@ def read_contract(path):
     path = Path(path)
     with rig_errors.open_payload(path.parent, path.name, profile='scene3d') as (stream, _):
         payload = stream.read(rig_errors.MAX_JSON_BYTES + 1)
-    return validate_contract(rig_errors.decode_json(payload))
+    return validate_contract(rig_errors.decode_json(payload, mark_rounded_integers=True))
 
 
 def check_loadout_items(loadout, items):
@@ -172,8 +211,9 @@ def check_loadout_items(loadout, items):
     """
     validate_contract(loadout)
     _need(loadout['kind'] == 'wardrobe-loadout', 'KIND', 'Expected a wardrobe loadout.')
-    _need(set(items) == set(loadout['slots']), 'ITEMS', 'Supply exactly one item for each occupied slot.',
-          expected=sorted(loadout['slots']), observed=sorted(map(str, items)))
+    _need(isinstance(items, Mapping) and items.keys() == loadout['slots'].keys(), 'ITEMS',
+          'Supply a mapping with one item for each occupied slot.', expected=sorted(loadout['slots']))
+    files = file_references(loadout)
     for slot, entry in loadout['slots'].items():
         item = validate_contract(items[slot])
         _need(item['kind'] == 'wardrobe-item', 'KIND', 'Expected a wardrobe item.', asset=slot)
@@ -181,4 +221,6 @@ def check_loadout_items(loadout, items):
                                 ('slot_id', slot), ('archetype', loadout['rig']['archetype'])):
             _need(item[field] == expected, 'MISMATCH', 'Item does not match the loadout: ' + field,
                   asset=slot, expected=expected, observed=item[field])
+        files.extend(file_references(item))
+    _check_paths(files, allow_shared=True)
     return loadout

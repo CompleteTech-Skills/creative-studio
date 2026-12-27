@@ -197,6 +197,17 @@ class WardrobeContractTests(unittest.TestCase):
                 extension = dict(namespace='studio.notes', payload=payload)
                 self.rejects(dict(item, extensions=[extension]), 'WARDROBE_PATH')
 
+    def test_portable_directories_have_one_spelling_and_bounded_components(self):
+        item = edit(ITEM, 'mesh/path', 'items/\u0390/helmet.glb')
+        for folder in ('ITEMS/\u0390', 'items/\u03aa\u0301'):
+            with self.subTest(folder=folder):
+                extension = dict(namespace='notes', payload=record(folder + '/notes.json'))
+                self.rejects(dict(item, extensions=[extension]), 'WARDROBE_PATH')
+        validate_contract(edit(ITEM, 'mesh/path', 'items/' + 'é' * 125 + 'a.glb'))
+        for path in ('items/' + 'é' * 126 + '.glb', 'x' * 256 + '/helmet.glb'):
+            with self.subTest(path=path):
+                self.rejects(edit(ITEM, 'mesh/path', path), 'WARDROBE_PATH')
+
     def test_windows_devices_are_rejected_in_every_reference(self):
         validate_contract(edit(ITEM, 'mesh/path', 'items/NULL .glb'))
         extension = dict(namespace='studio.notes', payload=record('notes.json'))
@@ -267,6 +278,20 @@ class WardrobeContractTests(unittest.TestCase):
             path.write_text(json.dumps(dict(LOADOUT, schema_version=2)), encoding='utf-8')
             self.rejects(path, 'WARDROBE_SCHEMA', read_contract)
 
+    def test_readers_reject_fractional_versions_and_byte_counts_that_round_to_integers(self):
+        read = guide_example('read_loadout_manifests')
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory).resolve() / 'record.json'
+            for value, count in ((ITEM, 20480), (LOADOUT, 40960), (LOADOUT, 1024)):
+                for field, integer in (('schema_version', 1), ('bytes', count)):
+                    with self.subTest(field=field, count=count):
+                        token = f'"{field}": {integer}'
+                        text = json.dumps(value).replace(token, token + '.00000000000000001')
+                        path.write_text(text, encoding='utf-8')
+                        self.rejects(path, 'WARDROBE_SCHEMA', read_contract)
+                        if value is LOADOUT:
+                            self.rejects(path.name, 'WARDROBE_SCHEMA', lambda name: read(path.parent, name))
+
     def test_items_must_fit_the_loadout_that_names_them(self):
         items = {'helmet': ITEM}
         self.assertIs(check_loadout_items(LOADOUT, items), LOADOUT)
@@ -281,6 +306,42 @@ class WardrobeContractTests(unittest.TestCase):
         self.rejects(ITEM, 'WARDROBE_KIND', lambda value: check_loadout_items(value, {}))
         self.rejects(dict(LOADOUT, schema_version=2), 'WARDROBE_SCHEMA',
                      lambda value: check_loadout_items(value, items))
+
+    def test_loadout_and_items_must_agree_on_the_same_file_tree(self):
+        loadout = edit(LOADOUT, 'slots/belt', entry('rope-belt', 'belt'))
+        belt = dict(ITEM, id='rope-belt', slot_id='belt')
+
+        def check(item):
+            return check_loadout_items(loadout, {'helmet': ITEM, 'belt': item})
+
+        # Two different items can intentionally share the same mesh.
+        self.assertIs(check(belt), loadout)
+        for field, value in (('bytes', 1), ('sha256', 'b' * 64), ('path', 'items/HELMET.glb'),
+                             ('path', 'items/helmet.glb/inner.glb'), ('path', 'items/belt.json/belt.glb'),
+                             ('path', 'milo/rig.json/belt.glb')):
+            with self.subTest(field=field, value=value):
+                self.rejects(edit(belt, 'mesh/' + field, value), 'WARDROBE_PATH', check)
+        blocker = dict(namespace='notes', payload=record('milo'))
+        self.rejects(dict(belt, extensions=[blocker]), 'WARDROBE_PATH', check)
+
+    def test_items_must_be_a_mapping_even_for_an_empty_loadout(self):
+        for items in (None, ['helmet'], [ITEM], 'helmet', []):
+            with self.subTest(items=items):
+                loadout = LOADOUT if items != [] else dict(LOADOUT, slots={})
+                self.rejects(items, 'WARDROBE_ITEMS', lambda value: check_loadout_items(loadout, value))
+
+    def test_invalid_schema_reports_do_not_echo_rejected_paths(self):
+        path = '/private/example/invalid.glb'
+        for value in (edit(ITEM, 'mesh/path', path), dict(LOADOUT, **{path: 0})):
+            with self.subTest(kind=value['kind']):
+                with self.assertRaises(RigError) as caught:
+                    validate_contract(value)
+                self.assertNotIn(path, json.dumps(caught.exception.report))
+
+    def test_oversized_python_numbers_still_raise_a_contract_error(self):
+        for value, field in ((ITEM, 'fit_padding_m'), (LOADOUT, 'slots/helmet/offset/rotation/3')):
+            with self.subTest(field=field):
+                self.rejects(edit(value, field, 10 ** 5000), 'WARDROBE_SCHEMA')
 
     def test_skill_links_directly_to_wardrobe_guide(self):
         skill = (ROOT / 'SKILL.md').read_text(encoding='utf-8')
@@ -365,6 +426,14 @@ class WardrobeContractTests(unittest.TestCase):
             for prefix in ('rig/manifest/', 'slots/helmet/item/manifest/'):
                 self.rejects(edit(loadout, prefix + 'bytes', 1), 'WARDROBE_BYTES', read)
                 self.rejects(edit(loadout, prefix + 'sha256', 'f' * 64), 'WARDROBE_HASH', read)
+            # Matching identity and digest alone cannot establish a native rig.
+            write_manifest(rig_manifest, {field: rig[field] for field in ('id', 'version', 'archetype')})
+            self.rejects(loadout, 'RIG_SCHEMA', read)
+            write_manifest(rig_manifest, rig)
+            payload = json.dumps(ITEM).replace('20480', '20480.000000000000001').encode('utf-8')
+            (root / item_manifest['path']).write_bytes(payload)
+            item_manifest.update(bytes=len(payload), sha256=sha256(payload).hexdigest())
+            self.rejects(loadout, 'WARDROBE_SCHEMA', read)
 
     def test_generated_schemas_are_registered_valid_and_independent(self):
         from jsonschema import Draft202012Validator

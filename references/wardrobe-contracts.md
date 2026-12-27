@@ -8,13 +8,19 @@ Resizing, skin weights, clearance and equipping are separate work.
 Choose one explicit project root. Every wardrobe path is relative to that root, including
 the loadout's rig and item manifests, each item's mesh, and extension payloads in either
 record. For example, `items/helmet.json` refers to `items/helmet.glb` from the project root.
-Use portable NFC paths. Within a record, paths must be unique ignoring case, and no file
-may serve as a directory for another file. The caller must
-verify the byte count and SHA-256 before using a referenced file. When opening `rig.json`,
-also validate it as a native rig and compare its `id`, `version` and `archetype` with the
-loadout's `rig` entry. `check_loadout_items` checks items against the declared archetype.
+Use portable NFC paths with at most 255 UTF-8 bytes per component. Give each directory
+one spelling, including its capitalization. Within a record, file paths must be unique
+ignoring case. Across the loadout and its items, `check_loadout_items` allows a shared
+file only if the path, byte count and SHA-256 agree. A file cannot also be a directory.
 
-This example checks the loadout and its referenced JSON manifests.
+The caller must verify the exact byte count and SHA-256 before using a referenced file.
+When opening `rig.json`, also validate the native rig manifest and compare its `id`,
+`version` and `archetype` with the loadout's `rig` entry. `check_loadout_items` checks
+items against the declared archetype.
+
+This example checks the loadout and its referenced JSON manifests. It leaves the rig's
+dependent files to the native rig loader. The decoder marks fractions that round to
+integers so wardrobe validation can reject them in schema versions and byte counts.
 
 ```python
 from hashlib import sha256
@@ -34,13 +40,13 @@ def read_pinned_manifest(project_root, reference):
             'Manifest byte count does not match.', asset=path)
     require(sha256(payload).hexdigest() == reference['sha256'], 'WARDROBE_HASH',
             'Manifest SHA-256 does not match.', asset=path)
-    return decode_json(payload)
+    return decode_json(payload, mark_rounded_integers=True)
 
 
 def read_loadout_manifests(project_root, loadout_path):
     with open_payload(project_root, loadout_path, profile='scene3d') as (stream, _):
         payload = stream.read(MAX_JSON_BYTES + 1)
-    loadout = validate_contract(decode_json(payload))
+    loadout = validate_contract(decode_json(payload, mark_rounded_integers=True))
     require(loadout['kind'] == 'wardrobe-loadout', 'WARDROBE_KIND', 'Expected a wardrobe loadout.')
     rig_ref = loadout['rig']
     rig = validate_rig_contract(read_pinned_manifest(project_root, rig_ref['manifest']), 'Rig')
