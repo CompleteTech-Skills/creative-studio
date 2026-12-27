@@ -127,6 +127,25 @@ class FourBarTests(unittest.TestCase):
             with self.subTest(branch=branch), self.assertRaisesRegex(ValueError, 'precision'):
                 solve_four_bar((1, 0), (2 + e, e), 1 + 2**-52, 3.5, 3.5, 0, branch)
 
+    def test_fixed_span_overflow(self):
+        # The ground link spans twice the moving link length. The crank
+        # ends at the origin and the other two links form an equilateral triangle.
+        length = 1e308
+        for ux, uy, angle in ((1, 0, 0), (0, 1, math.pi / 2)):
+            a = (-length * ux, -length * uy)
+            d = (length * ux, length * uy)
+            for branch, side in (('elbow_up', 1), ('elbow_down', -1)):
+                with self.subTest(angle=angle, branch=branch):
+                    result = solve_four_bar(a, d, length, length, length, angle, branch)
+                    if angle == 0:
+                        self.assertEqual(result.input_pivot, (0, 0))
+                    else:
+                        self.assertLess(math.hypot(*result.input_pivot) / length, 2e-12)
+                    x, y = result.output_pivot
+                    height = side * math.sqrt(3) / 2
+                    self.assertAlmostEqual(x / length, ux / 2 - uy * height, delta=2e-12)
+                    self.assertAlmostEqual(y / length, uy / 2 + ux * height, delta=2e-12)
+
     def test_center_separation_overflow(self):
         for branch, side in (('elbow_up', 1), ('elbow_down', -1)):
             with self.subTest(branch=branch):
@@ -157,6 +176,8 @@ class FourBarTests(unittest.TestCase):
 
     def test_diagnostics(self):
         cases = [((0, 0), (3, 0), (1, 1, 1), math.pi, 'unreachable'),
+                 ((-1e308, 0), (1e308, 0), (1e308, 4e307, 4e307), 0, 'unreachable'),
+                 ((-1e308, 0), (1e308, 0), (1e308, 5e307, 5e307), 0, 'singular'),
                  ((0, 0), (3, 0), (1, 1, 1), 0, 'singular'),
                  ((0, 0), (2, 0), (1, 2, 1), 0, 'singular'),
                  ((0, 0), (1.5, 0), (1, 3, 1), 0, 'unreachable'),

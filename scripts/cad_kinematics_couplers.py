@@ -69,11 +69,12 @@ def _intersection(a, d, crank, theta, coupler, rocker, scale, side):
         length = Decimal.from_float(crank)
         # Rounding trig functions before subtraction can rotate a short
         # center gap or change the height at a nearly tangent intersection.
-        displacement = tuple(length * v for v in _crank_direction(theta))
-        pivot = tuple(Decimal.from_float(start) + delta
-                      for start, delta in zip(a, displacement))
-        vx, vy = ((Decimal.from_float(end) - Decimal.from_float(start) - delta) / unit
-                  for start, end, delta in zip(a, d, displacement))
+        direction = _crank_direction(theta)
+        # Round only after translation so a long crank can end exactly at zero.
+        pivot = tuple(length.fma(v, Decimal.from_float(start))
+                      for start, v in zip(a, direction))
+        vx, vy = ((Decimal.from_float(end) - Decimal.from_float(start) - length * v) / unit
+                  for start, end, v in zip(a, d, direction))
         r, s = Decimal.from_float(coupler) / unit, Decimal.from_float(rocker) / unit
         distance = (vx * vx + vy * vy).sqrt()
         tol = Decimal.from_float(64 * sys.float_info.epsilon)
@@ -132,9 +133,11 @@ def solve_four_bar(fixed_input, fixed_output, input_length, coupler_length,
     # Work in a translated, dimensionless frame to avoid squared-length
     # overflow and make the tolerance relative to the linkage dimensions.
     dx, dy = d[0] - a[0], d[1] - a[1]
-    if not math.isfinite(dx) or not math.isfinite(dy):
-        raise ValueError("linkage coordinates exceed the finite numeric range")
     scale = max(abs(dx), abs(dy), crank, coupler, rocker)
+    # The fixed span can exceed float range even when both moving pivots
+    # fit. Only cap the scale: _intersection subtracts the pivots in Decimal.
+    if not math.isfinite(scale):
+        scale = sys.float_info.max
     cos_theta, sin_theta = math.cos(theta), math.sin(theta)
     crank_x, crank_y = crank * cos_theta, crank * sin_theta
     bx, by = crank_x / scale, crank_y / scale
