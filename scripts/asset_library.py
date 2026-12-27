@@ -61,8 +61,14 @@ def _fail(code: str, message: str, path: str | Path | None = None) -> NoReturn:
 
 def _os_reason(exc: Exception) -> str:
     """Describe a host failure without its text, which can hold a local path."""
-    number = exc.errno if isinstance(exc, OSError) else None
-    return os.strerror(number) if type(number) is int else type(exc).__name__
+    if isinstance(exc, OSError):
+        from atomic_publish import _publication_diagnostic
+        diagnostic = _publication_diagnostic(exc)
+        if diagnostic is not None:
+            return diagnostic
+        number = exc.errno
+        return os.strerror(number) if type(number) is int else type(exc).__name__
+    return type(exc).__name__
 
 
 def _os_fail(code: str, message: str, exc: Exception) -> NoReturn:
