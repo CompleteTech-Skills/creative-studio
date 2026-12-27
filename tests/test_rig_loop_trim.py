@@ -94,6 +94,19 @@ class RootMotionTests(unittest.TestCase):
         restored = restore_root_motion(self.rig, stationary, motion)
         self.assertEqual(restored['tracks'][-1], stationary['tracks'][-1])
 
+    def test_numpy_coordinates_and_tangents_round_trip(self):
+        for mode in ('LINEAR', 'CUBICSPLINE'):
+            with self.subTest(mode=mode):
+                self.track['interpolation'] = mode
+                self.track['values'][1][0] = np.float64(3.0)
+                self.track['values'][2][2] = np.float64(4.0)
+                if mode == 'CUBICSPLINE':
+                    self.track['in_tangents'] = [[np.float64(1), 0., -1.]] * 3
+                    self.track['out_tangents'] = [[2., 0., np.float64(3)]] * 3
+                before = deepcopy(self.clip)
+                stationary, motion = extract_root_motion(self.rig, self.clip)
+                self.assertEqual(restore_root_motion(self.rig, stationary, motion), before)
+
     def test_absent_root_track(self):
         self.clip['tracks'].pop()
         stationary, motion = extract_root_motion(self.rig, self.clip)
@@ -126,7 +139,7 @@ class RootMotionTests(unittest.TestCase):
         with self.assertRaises(RigError) as caught:
             restore_root_motion(self.rig, contacted, motion)
         self.assertIn('CONTACT', caught.exception.report['code'])
-        for values in ([], [[0, 0]] * 2, [[float('nan'), 0]] * 3):
+        for values in ([], [[0, 0]] * 2, [[float('nan'), 0]] * 3, [[True, 0]] * 3):
             bad = deepcopy(motion)
             bad['track']['values'] = values
             with self.subTest(values=values), self.assertRaises(RigError):

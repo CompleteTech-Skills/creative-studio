@@ -89,7 +89,8 @@ def restore_root_motion(rig, clip, companion):
             rows = data.get(field)
             require(isinstance(rows, list) and len(rows) == len(track['times'])
                     and all(isinstance(row, list) and len(row) == 2
-                            and all(type(x) in (int, float) and math.isfinite(x) for x in row)
+                            and all(isinstance(x, (int, float)) and not isinstance(x, bool)
+                                    and math.isfinite(x) for x in row)
                             for row in rows), code, 'Invalid root motion samples or tangents.')
             source_rows = _root_track(rig, clip)[field]
             track[field] = [[horizontal[0], value[1], horizontal[1]]
