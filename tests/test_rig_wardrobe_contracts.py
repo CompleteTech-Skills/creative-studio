@@ -25,6 +25,19 @@ def loadout(*items):
 
 
 class WardrobeTests(unittest.TestCase):
+    def test_windows_device_names_in_reference_paths(self):
+        for factory, ref in ((item, 'mesh'), (loadout, 'rig')):
+            for path in ('meshes/COM¹.glb', 'rig/LPT².json', 'com³/file.glb', 'dir/lpt¹.extra.json'):
+                with self.subTest(ref=ref, path=path):
+                    record = factory()
+                    record[ref]['path'] = path
+                    with self.assertRaises(RigError) as error:
+                        validate_contract(record)
+                    self.assertEqual(error.exception.report['code'], 'WARDROBE_PATH')
+            record = factory()
+            record[ref]['path'] = 'meshes/COM⁴.glb'
+            self.assertIs(validate_contract(record), record)
+
     def test_valid_examples_and_schema_copies(self):
         a, b = item(), item('cape', 'cape', 'skinned_transfer')
         for x in (a, b, loadout(a, b)):

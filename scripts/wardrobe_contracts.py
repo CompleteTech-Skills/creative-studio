@@ -77,7 +77,7 @@ def validate_contract(value):
                        asset='/' + '/'.join(map(str, error.absolute_path)))
     ref = value['mesh' if kind == ITEM else 'rig']
     try:
-        path = portable_name(ref['path'])
+        path = portable_name(ref['path'], profile='scene3d')
     except RigError:
         raise RigError('WARDROBE_PATH', 'Reference path must be portable.', stage=STAGE) from None
     _check(path == ref['path'] == unicodedata.normalize('NFC', path), 'PATH', 'Reference path must be canonical.')
