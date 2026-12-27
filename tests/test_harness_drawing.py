@@ -32,6 +32,17 @@ class HarnessDrawingTests(unittest.TestCase):
         self.assertGreater(result[0]['required_length_m'], result[0]['routed_length_m'])
         json.dumps(result, allow_nan=False)
 
+    def test_rounded_margin_accepts_equality_and_reports_short_wire(self):
+        origin = [0, 0, 0]
+        wires = [
+            dict(self.wires[0], path_m=[origin, [0.102, 0, 0]]),
+            dict(self.wires[1], path_m=[origin, [math.nextafter(0.102, 0.0), 0, 0]]),
+        ]
+        endpoints = {wire['wire_id']: [origin, [0.1, 0, 0]] for wire in wires}
+        failures = check_tension(wires, {'closed': endpoints, 'open': endpoints})
+        self.assertEqual([(row['wire_id'], row['pose']) for row in failures],
+                         [('W2', 'closed'), ('W2', 'open')])
+
     def test_invalid_coordinates_and_missing_pose_data(self):
         for point in ([0, 0], [0, 0, math.nan], [0, math.inf, 0], [0, '1', 0], [True, 0, 0]):
             with self.subTest(point=point), self.assertRaises(ValueError):

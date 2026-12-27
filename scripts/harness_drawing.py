@@ -69,7 +69,7 @@ def check_tension(wires, poses):
     """Return each wire/pose failing 1.02 times the endpoint chord in meters.
 
     Exactly two named poses and endpoint pairs for every wire are required.
-    Equality passes; no rounding is applied before the comparison.
+    Allow one floating-point step below the computed margin for roundoff.
     """
     lengths = _lengths(wires)
     if not isinstance(poses, dict) or len(poses) != 2:
@@ -87,7 +87,7 @@ def check_tension(wires, poses):
             required = chord * 1.02
             if not math.isfinite(required):
                 raise ValueError('required length is not finite')
-            if required > length:
+            if length < math.nextafter(required, 0.0):
                 failures.append({'wire_id': wire['wire_id'], 'pose': pose,
                                  'chord_m': chord, 'required_length_m': required,
                                  'routed_length_m': length})
