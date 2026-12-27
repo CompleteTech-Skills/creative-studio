@@ -34,6 +34,18 @@ def records(text):
 
 
 class SliceTests(unittest.TestCase):
+    def test_integer_cut_at_quarter_height_of_longdouble_box(self):
+        geometry = box()
+        mesh = geometry.meshes[0]
+        mesh.positions = mesh.positions.astype(np.longdouble)
+        # At this magnitude longdouble values are two units apart.
+        bottom = 1 << (np.finfo(np.longdouble).nmant + 1)
+        mesh.positions[:4, 2] = np.longdouble(bottom)
+        mesh.positions[4:, 2] = np.longdouble(bottom) + 4
+        loop, = slice_geometry(geometry, bottom + 1)
+        self.assertCountEqual(loop, [(3, -4), (5, -4), (3, -2), (5, -2),
+                                     (3.5, -4), (3.5, -2), (3, -3.5), (5, -3.5)])
+
     def test_int64_box_straddles_large_cut(self):
         geometry = box()
         mesh = geometry.meshes[0]

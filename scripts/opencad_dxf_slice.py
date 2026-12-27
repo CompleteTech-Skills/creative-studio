@@ -44,6 +44,14 @@ def slice_geometry(geometry, z):
         segments = set()
         plane_edges = defaultdict(list)
 
+        def side(index):
+            height = positions[index, 2].item()
+            # longdouble.item() can retain a NumPy scalar that rounds integer cuts.
+            if isinstance(height, np.longdouble):
+                height = Fraction(*height.as_integer_ratio())
+                return (height > cut) - (height < cut)
+            return (height > z) - (height < z)
+
         def vertex(index):
             key = ('v', index, index)
             nodes[key] = tuple(map(float, positions[index, :2]))
@@ -70,9 +78,7 @@ def slice_geometry(geometry, z):
             indices = [int(i) for i in face]
             if len(set(indices)) != 3:
                 raise ValueError(f'degenerate triangle in mesh {mesh.id}')
-            # Python scalars compare integer and floating heights without NumPy promotion.
-            heights = (positions[i, 2].item() for i in indices)
-            signs = [int(height > z) - int(height < z) for height in heights]
+            signs = [side(i) for i in indices]
             zeros = [i for i, s in zip(indices, signs) if s == 0]
             if len(zeros) == 3:
                 raise ValueError(f'coplanar triangle in mesh {mesh.id}')
