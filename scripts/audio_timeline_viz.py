@@ -11,16 +11,21 @@ frame labels round the exact frame position to the nearest integer.
 Shot names use two rows with pointers at the marker positions. If both
 rows fill, a numbered key lists shots in time order with seconds. Long
 entries are shortened and the last cell counts any omitted names.
+PNG uses ASCII escapes for non-ASCII characters and doubles backslashes.
+WAV files may contain up to 32 MiB of PCM plus 64 KiB of overhead.
+The data payload must start within the first 64 KiB.
 """
 from fractions import Fraction
 from html import escape
 from itertools import islice
 import io
+import os
 import wave
 
 from PIL import Image, ImageDraw
 
 MAX_AUDIO_BYTES = 32 * 1024 * 1024
+MAX_HEADER_BYTES = 64 * 1024
 MAX_FRAMES = 4_000_000
 MAX_MARKERS = 10_000
 MAX_PIXELS = 4_000_000
@@ -50,20 +55,35 @@ def _fraction(value):
     return number
 
 
+class _WaveStream(io.BufferedReader):
+    # wave skips unknown chunks by seeking. Check the absolute position
+    # on every header read so skipped bytes count against the budget too.
+    reading_header = True
+
+    def read(self, size=-1):
+        if self.reading_header and (size < 0 or self.tell() + size > MAX_HEADER_BYTES):
+            raise ValueError('oversized WAV header')
+        return super().read(size)
+
+
 def _read_pcm(path):
     try:
-        with wave.open(str(path), 'rb') as source:
-            channels = source.getnchannels()
-            size = source.getsampwidth()
-            rate = source.getframerate()
-            frames = source.getnframes()
-            if (source.getcomptype() != 'NONE' or not 1 <= channels <= 8 or
-                    size not in (1, 2, 3, 4) or not 1 <= rate <= 384000 or
-                    not 1 <= frames <= MAX_FRAMES or frames * channels * size > MAX_AUDIO_BYTES):
-                raise ValueError('unsupported or oversized PCM WAV')
-            raw = source.readframes(frames)
-            if len(raw) != frames * channels * size:
-                raise ValueError('truncated PCM WAV')
+        with _WaveStream(io.FileIO(str(path), 'r')) as stream:
+            if os.fstat(stream.fileno()).st_size > MAX_AUDIO_BYTES + MAX_HEADER_BYTES:
+                raise ValueError('oversized WAV file')
+            with wave.open(stream, 'rb') as source:
+                stream.reading_header = False
+                channels = source.getnchannels()
+                size = source.getsampwidth()
+                rate = source.getframerate()
+                frames = source.getnframes()
+                if (source.getcomptype() != 'NONE' or not 1 <= channels <= 8 or
+                        size not in (1, 2, 3, 4) or not 1 <= rate <= 384000 or
+                        not 1 <= frames <= MAX_FRAMES or frames * channels * size > MAX_AUDIO_BYTES):
+                    raise ValueError('unsupported or oversized PCM WAV')
+                raw = source.readframes(frames)
+                if len(raw) != frames * channels * size:
+                    raise ValueError('truncated PCM WAV')
     except (wave.Error, EOFError) as exc:
         raise ValueError('invalid PCM WAV') from exc
     return raw, frames, channels, size, rate
@@ -120,19 +140,29 @@ def render(path, *, beats=(), shots=(), fps=Fraction(24), width=1000, height=240
         cap = ' stroke-linecap="square"' if y1 == y2 else ''
         elements.append(f'<line class="{kind}" x1="{x}" y1="{y1}" x2="{x}" y2="{y2}" stroke="{color_hex}"{cap}/>')
 
+    def png_text(value):
+        # Pillow's bundled font has limited coverage. Escape before fitting
+        # so each original character and its escape are shortened together.
+        return value.replace('\\', '\\\\').encode('ascii', 'backslashreplace').decode('ascii')
+
     def text_width(label):
-        box = draw.textbbox((0, 0), label)
+        box = draw.textbbox((0, 0), png_text(label))
         return max(0, box[2]) - min(0, box[0])
 
     def fit(value, limit):
         if text_width(value) > limit:
-            while value and text_width(value + '...') > limit:
-                value = value[:-1]
-            value += '...'
+            low, high = 0, len(value)
+            while low + 1 < high:
+                mid = (low + high) // 2
+                if text_width(value[:mid] + '...') <= limit:
+                    low = mid
+                else:
+                    high = mid
+            value = value[:low] + '...'
         return value, text_width(value)
 
     def label(kind, x, y, value, length):
-        draw.text((x, y), value, fill=(0, 0, 0))
+        draw.text((x, y), png_text(value), fill=(0, 0, 0))
         elements.append(f'<text class="{kind}" x="{x}" y="{y + 10}" font-size="10" '
                         f'textLength="{length}" lengthAdjust="spacingAndGlyphs">{escape(value)}</text>')
 

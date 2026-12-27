@@ -100,6 +100,61 @@ class TimelineTests(unittest.TestCase):
             images.append(Image.open(io.BytesIO(png)).crop((0, 20, 360, 45)).tobytes())
         self.assertNotEqual(images[0], images[1])
 
+    def test_unicode_labels_are_distinct_in_png_and_preserved_in_svg(self):
+        self.make_wav([0] * 100)
+        for count, kind in ((1, 'shot-label'), (3, 'shot-key')):
+            with self.subTest(kind=kind):
+                crops = []
+                for name in ('Scene 東', 'Scene 西'):
+                    shots = [(1, name)] + [(1, 'Other')] * (count - 1)
+                    svg, png = viz.render(self.wav, shots=shots, width=360)
+                    label = ET.fromstring(svg).find(f'.//{{*}}text[@class="{kind}"]')
+                    self.assertTrue(label.text.endswith(name))
+                    x = int(label.get('x'))
+                    y = int(label.get('y')) - 10
+                    length = int(label.get('textLength'))
+                    self.assertLessEqual(x + length, 360)
+                    image = Image.open(io.BytesIO(png))
+                    crops.append(image.crop((0, y, 360, y + 14)).tobytes())
+                self.assertTrue(crops[0] != crops[1], 'PNG labels are identical')
+
+    def test_unicode_fit_keeps_whole_escapes(self):
+        self.make_wav([0] * 100)
+        svg, png = viz.render(self.wav, shots=[(1, '\\' + '東' * 255)], width=200)
+        label = ET.fromstring(svg).find('.//{*}text[@class="shot-label"]')
+        self.assertRegex(label.text, r'^\\東+\.\.\.$')
+        expected = r'\\' + r'\u6771' * label.text.count('東') + '...'
+        row = Image.new('RGB', (200, 14), 'white')
+        draw = ImageDraw.Draw(row)
+        x = int(label.get('x'))
+        self.assertLessEqual(x + draw.textbbox((0, 0), expected)[2], 200)
+        draw.text((x, 0), expected, fill='black')
+        actual = Image.open(io.BytesIO(png)).crop((0, 24, 200, 38))
+        self.assertEqual(actual.tobytes(), row.tobytes())
+
+    def test_total_size_checked_before_wave_open(self):
+        self.make_wav([0])
+        with self.wav.open('r+b') as stream:
+            stream.truncate(34 * 1024 * 1024)
+        with patch.object(wave, 'open', wraps=wave.open) as reader:
+            with self.assertRaises(ValueError):
+                viz.render(self.wav)
+            reader.assert_not_called()
+
+    def test_metadata_scan_limit_with_one_frame(self):
+        self.make_wav([0])
+        original = self.wav.read_bytes()
+        for chunks in (b'JUNK' + bytes(4), (b'JUNK' + bytes(4)) * 8192,
+                       b'JUNK' + struct.pack('<I', 65536) + bytes(65536)):
+            with self.subTest(metadata_bytes=len(chunks)):
+                body = original[8:12] + chunks + original[12:]
+                self.wav.write_bytes(b'RIFF' + struct.pack('<I', len(body)) + body)
+                if len(chunks) == 8:
+                    self.assertEqual(viz._read_pcm(self.wav)[0], bytes(2))
+                else:
+                    with self.assertRaises(ValueError):
+                        viz.render(self.wav)
+
     def assert_label_pixels(self, image, label):
         x = int(label.get('x'))
         y = int(label.get('y')) - 10
