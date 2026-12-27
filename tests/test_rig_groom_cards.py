@@ -26,6 +26,31 @@ def guide(**changes):
 
 
 class GroomCardsTests(unittest.TestCase):
+    def test_float32_tube_length_collapse(self):
+        for section in ('tube4', 'tube6'):
+            for y in (0, 4096):
+                with self.subTest(section=section, y=y):
+                    case = guide(cross_section=section, segments=1, twist_rad=0,
+                                 width_profile=[0.2, 0.1],
+                                 control_points=[[0, y + i * .00005, 0] for i in range(4)])
+                    if y:
+                        with self.assertRaises(ValueError):
+                            groom_cards.generate_geometry(case)
+                    else:
+                        groom_cards.generate_geometry(case)
+
+    def test_tube_twist_sampling(self):
+        for section, sides in (('tube4', 4), ('tube6', 6)):
+            for direction in (-1, 1):
+                with self.subTest(section=section, direction=direction):
+                    case = guide(cross_section=section, segments=1,
+                                 width_profile=[0.2, 0.2],
+                                 twist_rad=direction * 2 * math.pi / sides)
+                    with self.assertRaises(ValueError):
+                        groom_cards.generate_geometry(case)
+                    case['segments'] = 4
+                    groom_cards.generate_geometry(case)
+
     def test_float32_tube_ring_collapse(self):
         for section in ('tube4', 'tube6'):
             for x in (0, 4096):

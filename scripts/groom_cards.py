@@ -8,6 +8,8 @@ for evaluation. Width samples are linearly interpolated at equally spaced
 root-to-tip parameters; widths are full ribbon width or tube diameter.
 Twist is the total radians applied linearly from root to tip. Sampling is
 uniform in spline parameter, not arc length. Tube seams duplicate vertices.
+For tubes, twist per segment must be less than one cross-section side angle;
+increase segments when a guide exceeds that limit.
 """
 from __future__ import annotations
 
@@ -71,6 +73,8 @@ def generate_geometry(guide):
         raise ValueError('Invalid controls, widths or twist')
     if np.any(np.linalg.norm(np.diff(points, axis=0), axis=1) <= 1e-12):
         raise ValueError('Repeated controls are unusable')
+    if sides > 1 and abs(twist) / segments >= 2 * math.pi / sides:
+        raise ValueError('Tube twist requires more segments')
 
     positions = []
     uv = []
@@ -131,6 +135,12 @@ def generate_geometry(guide):
         relative = rings - rings[:, :1]
         area = np.cross(relative, np.roll(relative, -1, axis=1)).sum(axis=1)
         tangents = np.asarray(tangents)
+        # Compare ring centers along the local guide direction after float32
+        # conversion. A taper can leave nonzero faces even if its length vanishes.
+        centers = rings.mean(axis=1)
+        direction = tangents[:-1] + tangents[1:]
+        if np.any(np.sum(np.diff(centers, axis=0) * direction, axis=1) <= 0):
+            raise ValueError('Guide produces collapsed float32 tube length')
         edges = np.roll(rings, -1, axis=1) - rings
         turns = np.cross(edges, np.roll(edges, -1, axis=1))
         if (np.any(np.sum(area * tangents, axis=1) <= 0)
