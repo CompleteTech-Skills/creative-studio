@@ -88,9 +88,38 @@ class EdgeTests(unittest.TestCase):
                 validate_contract(seq)
         for events in (b'\x00\xf0\x02\x7d\x01',
                        b'\x00\xf0\x01\x7d\x00\xf7\x01\x01',
+                       b'\x00\xf0\x01\x7d\x00\xc0\x05\x00\xf7\x01\xf7',
                        b'\x00\xf0\x01\x7d\x00\xf0\x01\xf7'):
             with self.subTest(events=events), self.assertRaises(ValueError):
                 self.read(smf(events + end, fmt=0))
+
+    def test_unknown_chunks_preserve_track_order(self):
+        extra = b'JUNK' + struct.pack('>I', 4) + b'MTrk'
+        music = b'\x00\xc0\x05\x01\xff\x2f\x00'
+        for data in (smf(music, fmt=0), smf(END, music)):
+            with self.subTest(data=data):
+                expected, _ = self.read(data)
+                chunks = data[14:].replace(b'MTrk', extra + b'MTrk')
+                seq, notices = self.read(data[:14] + chunks + extra)
+                self.assertEqual(seq, expected)
+                self.assertEqual(notices, [dict(kind='unknown-chunks-omitted',
+                                                count=data.count(b'MTrk') + 1)])
+
+    def test_chunk_bounds_and_track_count(self):
+        data = smf(b'\x01\xff\x2f\x00', fmt=0)
+        for invalid in (data + b'JUNK', data + b'JUNK\x00\x00\x00\x02x',
+                        data + data[14:], data + data[:14],
+                        smf(b'\x01\xff\x2f\x00', END)[:-12] + b'JUNK\x00\x00\x00\x00'):
+            with self.subTest(data=invalid), self.assertRaises(ValueError):
+                self.read(invalid)
+
+    def test_replaced_names_report_displaced_ticks_without_text(self):
+        names = (b'\x00\xff\x03\x05Alpha\x00\xff\x03\x04Beta'
+                 b'\x02\xff\x03\x05Gamma\x01\xff\x03\x05Delta')
+        seq, notices = self.read(smf(names + END, fmt=0))
+        self.assertEqual(seq['tracks'][0]['name'], 'Delta')
+        self.assertEqual(notices, [dict(kind='track-name-omitted', track=0, tick=t)
+                                   for t in (0, 0, 2)])
 
     def test_discarded_conductor_name_notice(self):
         conductor = b'\x00\xff\x03\x06Secret\x00\xff\x51\x03\x07\xa1\x20\x01\xff\x2f\x00'

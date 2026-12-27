@@ -84,11 +84,21 @@ def read_smf(path):
     notices, tracks = [], []
     maps = {'tempo_events': [], 'time_signatures': [], 'keys': []}
     total, length = 0, 0
-    for track_index in range(count):
-        if source.take(4) != b'MTrk':
-            _fail('Expected a track chunk.')
+    skipped = 0
+    while source.pos < len(source.data):
+        tag = source.take(4)
         size = int.from_bytes(source.take(4), 'big')
-        reader = _Reader(source.take(size))
+        chunk = source.take(size)
+        if tag == b'MThd':
+            _fail('Duplicate MIDI header.')
+        if tag != b'MTrk':
+            skipped += 1
+            continue
+        track_index = len(tracks)
+        if track_index >= count:
+            _fail('Too many track chunks.')
+        reader = _Reader(chunk)
+        name_tick = None
         track = dict(id=f'track-{track_index + 1}', name=None, notes=[], controls=[], programs=[])
         active = {}
         same_tick_hits = {}
@@ -120,6 +130,8 @@ def read_smf(path):
             else:
                 status, data_first = first, None
             if 0x80 <= status <= 0xef:
+                if sysex_open:
+                    _fail('Channel event interrupts system exclusive message.')
                 running = status
                 kind, channel = status >> 4, status & 15
                 n = 1 if kind in (0xc, 0xd) else 2
@@ -189,7 +201,10 @@ def read_smf(path):
                     clean = ''.join(' ' if ord(c) < 32 or 127 <= ord(c) <= 159 or ord(c) in (0x2028, 0x2029) or 0xd800 <= ord(c) <= 0xdfff else c for c in name).strip()[:128].strip() or None
                     if decode_changed or clean != name:
                         notice('track-name-changed')
+                    if name_tick is not None:
+                        notices.append(dict(kind='track-name-omitted', track=track_index, tick=name_tick))
                     track['name'] = clean
+                    name_tick = tick
                 else:
                     notice('meta-event-omitted')
                 if meta in (0x51, 0x58, 0x59) and fmt == 1 and track_index:
@@ -212,8 +227,10 @@ def read_smf(path):
             _fail('Unfinished system exclusive message.')
         length = max(length, tick)
         tracks.append((track, active))
-    if source.pos != len(source.data):
-        _fail('Unexpected data after tracks.')
+    if len(tracks) != count:
+        _fail('Missing track chunks.')
+    if skipped:
+        notices.append(dict(kind='unknown-chunks-omitted', count=skipped))
     for name, entries in maps.items():
         entries.sort(key=lambda item: item['tick'])
         merged = []

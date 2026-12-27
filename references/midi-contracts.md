@@ -170,7 +170,9 @@ input events and the sequence event limit. Input paths must not contain `..`
 components. It raises a path-free `ValueError`
 for malformed or unsupported input. Notices describe discarded or changed data,
 including dangling notes and conflicting map events. Track names use UTF-8 with
-replacement for invalid bytes. Missing tempo or meter at tick 0 becomes 120 bpm
+replacement for invalid bytes. The last name wins. Notices identify displaced
+names by track and tick. The reader skips unknown chunks by their declared
+length and reports the number skipped. Missing tempo or meter at tick 0 becomes 120 bpm
 or 4/4 respectively. Type 1 track 0 without musical events is omitted unless
 it is needed to provide the required track. This reader does not serialize,
 quantize or make audio. `midi_seq.py` remains a record-validation CLI.
