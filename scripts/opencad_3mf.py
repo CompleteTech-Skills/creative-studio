@@ -136,6 +136,9 @@ def write_3mf(geometry: Geometry, *, limits=None) -> bytes:
     require(len(geometry.meshes) <= budget['parts'], 'MODEL3D_3MF_LIMIT', 'Part budget exceeded.')
     require(not geometry.images and not geometry.textures and not geometry.samplers and not geometry.extensions_used,
             'MODEL3D_3MF_APPEARANCE', 'Texture resources and extensions are unsupported.')
+    for mesh in geometry.meshes:
+        require(not mesh.morphs and not mesh.morph_defaults,
+                'MODEL3D_3MF_APPEARANCE', 'Morphs are unsupported.')
     material_cost = _material_cost(geometry.materials, budget['memory_bytes'])
     metadata_cost = sum(_material_cost([mesh.id, mesh.name, mesh.region], budget['memory_bytes'])
                         for mesh in geometry.meshes)
@@ -145,8 +148,8 @@ def write_3mf(geometry: Geometry, *, limits=None) -> bytes:
     native_limits = {k: budget[k] for k in ('vertices', 'triangles', 'memory_bytes')}
     validate_geometry(geometry, native_limits)
     for mesh in geometry.meshes:
-        require(not mesh.morphs and not mesh.morph_defaults and not set(mesh.attributes) - {'NORMAL'},
-                'MODEL3D_3MF_APPEARANCE', 'Morphs and non-normal vertex attributes are unsupported.')
+        require(not set(mesh.attributes) - {'NORMAL'},
+                'MODEL3D_3MF_APPEARANCE', 'Non-normal vertex attributes are unsupported.')
         _name(mesh.name or mesh.id)
         _solid(mesh)
     used = sorted({mesh.material for mesh in geometry.meshes})
@@ -159,6 +162,7 @@ def write_3mf(geometry: Geometry, *, limits=None) -> bytes:
         canonical = target.positions[:, [0, 2, 1]] * [1, 1, -1]
         require(preserves_face_winding(source.positions, source.triangles, canonical, target.triangles),
                 'MODEL3D_3MF_SOLID', 'Coordinate conversion collapsed or flipped a face.')
+        _solid(target)
     # Reserve space for both the ZIP buffer and the returned bytes.
     remaining = budget['memory_bytes'] - estimate
     stream = _BoundedBuffer(min(budget['file_bytes'], budget['total_bytes'], remaining // 2))

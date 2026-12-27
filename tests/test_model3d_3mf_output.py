@@ -3,6 +3,7 @@ import io
 import sys
 import unittest
 import zipfile
+from unittest.mock import patch
 from pathlib import Path
 from xml.etree import ElementTree as ET
 
@@ -89,11 +90,25 @@ class Output(unittest.TestCase):
                 write_3mf(g)
 
     def test_rejects_conversion_collapse(self):
-        g = fixture()
         a, b = 1.5000000000000047, 1.5000000000000049
-        g.meshes[0].positions = np.array([[a, 0, 0], [b, 0, 0], [a, 1, 0], [a, 0, 1]])
-        with self.assertRaises(RigError):
-            write_3mf(g)
+        for points in ([[a, 0, 0], [b, 0, 0], [a, 1, 0], [a, 0, 1]],
+                       [[0, 0, a], [1, 0, a], [0, 1, a], [1, 1, b]]):
+            g = fixture()
+            g.meshes[0].positions = np.array(points)
+            with self.subTest(points=points), self.assertRaises(RigError):
+                write_3mf(g)
+
+    def test_morphs_rejected_before_validation(self):
+        for field in ('morphs', 'morph_defaults'):
+            g = fixture()
+            if field == 'morphs':
+                g.meshes[0].morphs['m'] = {'POSITION': np.zeros((4, 3))}
+            else:
+                g.meshes[0].morph_defaults = {str(i): 0 for i in range(100000)}
+            with self.subTest(field=field), patch('opencad_3mf.validate_geometry') as validate:
+                with self.assertRaises(RigError):
+                    write_3mf(g, limits={'memory_bytes': 65536})
+                validate.assert_not_called()
 
     def test_material_memory_before_validation(self):
         g = fixture()
