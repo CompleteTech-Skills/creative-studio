@@ -1,11 +1,13 @@
 """Procedural texture sets: exact repeat, fixed pixels, real records and safe failures."""
 import contextlib
+from decimal import Context, Decimal, Inexact, localcontext
 import errno
 import hashlib
 import io
 import json
 import os
 from pathlib import Path
+import runpy
 import subprocess
 import sys
 import tempfile
@@ -200,9 +202,38 @@ class PixelTests(unittest.TestCase):
             for name, code in (('roughness', roughness), ('metallic', metallic), ('height', height)):
                 self.assertEqual(np.unique(decode(maps[name])).tolist(), [code])
 
+    def test_first_synthesis_ignores_decimal_traps(self):
+        _, expected = proc.synthesize('grid_tile')
+        with localcontext() as context:
+            context.traps[Inexact] = True
+            # Load a fresh module so earlier tests cannot warm any conversion cache.
+            fresh = runpy.run_path(proc.__file__)
+            _, actual = fresh['synthesize']('grid_tile')
+        self.assertEqual({key: item.pixels_sha256 for key, item in actual.items()},
+                         {key: item.pixels_sha256 for key, item in expected.items()})
+
+    def test_srgb_thresholds_match_the_inverse_curve(self):
+        expected = []
+        with localcontext(Context(prec=80, traps=[])):
+            for code in range(1, 256):
+                encoded = Decimal(2 * code - 1) / 510
+                if encoded <= Decimal('0.04045'):
+                    linear = encoded / Decimal('12.92')
+                else:
+                    linear = ((encoded + Decimal('0.055')) / Decimal('1.055')) ** Decimal('2.4')
+                expected.append(float(linear))
+        self.assertEqual(proc._SRGB_THRESHOLDS, tuple(expected))
+
+    def test_srgb_threshold_ties_take_the_higher_code(self):
+        for code in (1, 10, 11, 128, 255):
+            boundary = proc._SRGB_THRESHOLDS[code - 1]
+            color = [np.nextafter(boundary, 0), boundary, np.nextafter(boundary, 1)]
+            _, maps = small('grid_tile', color_low=color, color_high=color)
+            self.assertEqual(decode(maps['base_color'])[0, 0].tolist(), [code - 1, code, code])
+
     def test_srgb_codes_match_the_shared_conversion(self):
         values = np.linspace(0, 1, 100_003)
-        codes = np.searchsorted(np.array(proc._srgb_thresholds()), values, side='right')
+        codes = np.searchsorted(proc._SRGB_THRESHOLDS, values, side='right')
         np.testing.assert_array_equal(codes, np.rint(linear_to_srgb(values) * 255))
 
     def test_weave_follows_over_under_and_step(self):

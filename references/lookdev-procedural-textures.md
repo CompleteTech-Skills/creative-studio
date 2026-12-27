@@ -78,10 +78,15 @@ compares them with the first ones. `edge_delta` is the largest difference, in 8-
 and a set with a value other than 0 is not written. The first and last columns of an image
 are neighbors in the tiled texture, not copies.
 
-A recipe gives the same pixels on every platform, because the pixels depend only on
-integer hashing and on operations that IEEE 754 rounds exactly. `pixels_sha256` in the
-report is the digest of the raw pixels. The PNG digest in the records is repeatable with
-the same Pillow build, but another build may compress the same pixels differently.
+A recipe gives the same pixels on every platform. Patterns use integer hashing and
+correctly rounded IEEE 754 arithmetic. To convert linear colors to 8-bit sRGB, the
+generator compares each channel with 255 fixed binary64 thresholds. These are the
+linear values halfway between adjacent codes in sRGB space. A value exactly on a
+threshold takes the higher code.
+
+`pixels_sha256` in the report is the digest of the raw pixels. The PNG digest in the
+records is repeatable with the same Pillow build, but another build may compress the
+same pixels differently.
 
 The records hold the whole recipe as JSON in `description`, and its SHA-256 in
 `provenance.source_hashes`. Only `created_at` comes from the clock, unless `--created-at`
