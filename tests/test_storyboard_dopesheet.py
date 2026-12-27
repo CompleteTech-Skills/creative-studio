@@ -28,9 +28,57 @@ class DopesheetTests(unittest.TestCase):
                     'id': 'seq', 'version': '1.0.0', 'shots': [shot], 'markers': [],
                     'fps': {'numerator': 24, 'denominator': 1}, 'total_frames': 8}
         chart = ds.from_animation3d_sequence(sequence)
-        self.assertEqual([lane.label for lane in chart.lanes], ['Layer: background', 'background'])
+        self.assertEqual([lane.label for lane in chart.lanes], ['Layer: background', 'background / Layer: background'])
         mark, = chart.lanes[0].marks
         self.assertEqual((mark.label, mark.start, mark.end), ('walk', 2, 6))
+
+    def test_instance_key_paints_above_clip_and_contact(self):
+        instance = {'id': 'Milo', 'tracks': {'mouth': {'keys': [{'frame': 92}]}},
+                    'clips': [{'clip': 'idle@1', 'start_frame': 84, 'end_frame': 144}]}
+        scene = {'shots': [{'duration_frames': 144, 'instances': [instance]}]}
+        clip = {'id': 'idle', 'version': '1', 'duration_frames': 60,
+                'contacts': [{'start_frame': 4, 'end_frame': 12}]}
+        chart = ds.from_production([scene], [clip])
+        svg = ds.to_svg(chart)
+        marks = ET.fromstring(svg).findall('.//{*}g/*[@data-kind]')
+        self.assertEqual([(m.get('data-kind'), m.get('data-frame')) for m in marks],
+                         [('clip', '84'), ('contact', '88'), ('key', '92')])
+        self.assertIn(svg, ds.to_html(chart))
+
+    def test_sequence_overlapping_placements_have_distinct_rows(self):
+        walk = {'id': 'a', 'actor_id': 'Milo', 'layer_id': 'base', 'enabled': True,
+                'start_frame': 0, 'duration_frames': 24, 'clip': {'id': 'walk'}}
+        placements = [dict(walk, id='later', start_frame=24),
+                      walk, dict(walk, id='b', layer_id='upper', clip={'id': 'wave'}),
+                      dict(walk, id='c', clip={'id': 'blend'})]
+        seq = {'total_frames': 48, 'shots': [{'start_frame': 0, 'clip_placements': placements}]}
+        root = ET.fromstring(ds.to_svg(ds.from_animation3d_sequence(seq)))
+        bars = root.findall('.//*[@data-kind="clip"][@data-frame="0"]')
+        self.assertEqual(len({bar.get('y') for bar in bars}), 3)
+        self.assertEqual(len(root.findall('{*}g')), 3)
+        for group in root.findall('{*}g'):
+            title = group.find('*[@data-frame="0"]/{*}title').text
+            label = group.find('{*}text').text
+            self.assertIn('Milo', label)
+            self.assertIn('upper' if 'wave' in title else 'base', label)
+
+    def test_sequence_inline_keys_use_shot_and_placement_origins(self):
+        override = {'id': 'turn', 'keys': [{'time': {'frame': 3, 'subframe_ticks': 500000}}]}
+        weight = {'id': 'fade', 'keys': [{'time': {'frame': 1, 'subframe_ticks': 125000}}]}
+        placement = {'id': 'p', 'layer_id': 'base', 'clip': {'id': 'walk'},
+                     'start_frame': 17, 'duration_frames': 7, 'weight_track': weight}
+        seq = {'total_frames': 24, 'shots': [
+            {'id': 'a', 'start_frame': 0, 'duration_frames': 8},
+            {'id': 'b', 'start_frame': 8, 'duration_frames': 8,
+             'actor_overrides': {'Milo': [override]}},
+            {'id': 'c', 'start_frame': 16, 'duration_frames': 8,
+             'clip_placements': [placement, dict(placement, id='off', enabled=False)]}]}
+        root = ET.fromstring(ds.to_svg(ds.from_animation3d_sequence(seq)))
+        keys = root.findall('.//*[@data-kind="key"]')
+        self.assertEqual([k.get('data-frame') for k in keys], ['23/2', '145/8'])
+        for key, track, x in zip(keys, ('turn', 'fade'), (575, 906.25)):
+            self.assertIn(track, key.find('{*}title').text)
+            self.assertEqual(float(key.get('points').split(',')[0]), ds.LEFT + x)
 
     def test_component_named_keys_and_sibling(self):
         def component(frame):

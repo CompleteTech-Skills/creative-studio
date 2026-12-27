@@ -160,14 +160,19 @@ def from_rig_clip(clip, fps=None):
     return chart
 
 
+def add_track_keys(lane, track, origin, label):
+    for key in track.get('keys', []):
+        time = key['time']
+        offset = Fraction(time['frame']) + Fraction(time.get('subframe_ticks', 0), 1_000_000)
+        add(lane, 'key', origin + offset, label=label)
+
+
 def from_animation3d_clip(clip):
     chart = Chart(end=number(clip['duration_frames']))
     for track in clip.get('tracks', []):
         lane = chart.lane(track['id'])
         add(lane, 'clip', 0, chart.end, clip.get('name', clip.get('id', 'clip')))
-        for key in track.get('keys', []):
-            time = key['time']
-            add(lane, 'key', Fraction(time['frame']) + Fraction(time.get('subframe_ticks', 0), 1000000), label='key')
+        add_track_keys(lane, track, 0, 'key')
     for event in clip.get('events', []):
         add(chart.lane('Events'), event['type'], event['frame'], label=event.get('name', event['type']))
     for contact in clip.get('contacts', []):
@@ -177,17 +182,43 @@ def from_animation3d_clip(clip):
 
 def from_animation3d_sequence(sequence):
     chart = Chart(end=number(sequence['total_frames']))
+    placements = []
     for index, shot in enumerate(sequence['shots']):
         if index and sequence['shots'][index - 1].get('transition_to_next', {'type': 'cut'})['type'] == 'cut':
             add(chart.lane('Cuts'), 'cut', shot['start_frame'], label=shot['id'])
+        for actor, tracks in shot.get('actor_overrides', {}).items():
+            for track in tracks:
+                if track.get('keys'):
+                    label = f"{actor} / Override: {track['id']}"
+                    add_track_keys(chart.lane(label), track, shot['start_frame'], label)
         for placement in shot.get('clip_placements', []):
-            if not placement.get('enabled', True):
-                continue
-            start = placement['start_frame']
-            ref = placement['clip']
-            lane = placement.get('actor_id') or f"Layer: {placement['layer_id']}"
-            add(chart.lane(lane), 'clip', start, start + placement['duration_frames'],
-                ref.get('id', placement.get('id', 'clip')) if isinstance(ref, dict) else ref)
+            if placement.get('enabled', True):
+                if len(placements) >= MAX_MARKS:
+                    raise ValueError('Too many chart marks')
+                placements.append(placement)
+
+    # Process spans in time order so a row can be reused as soon as it ends.
+    row_ends = {}
+    for placement in sorted(placements, key=lambda p: p['start_frame']):
+        start = placement['start_frame']
+        end = start + placement['duration_frames']
+        actor = placement.get('actor_id')
+        label = f"Layer: {placement['layer_id']}" if 'layer_id' in placement else ''
+        if actor:
+            label = f'{actor} / {label}' if label else actor
+        ends = row_ends.setdefault(label, [])
+        row = next((i for i, stop in enumerate(ends) if stop <= start), len(ends))
+        if row == len(ends):
+            ends.append(end)
+        else:
+            ends[row] = end
+        lane = chart.lane(label if row == 0 else f'{label} ({row + 1})')
+        ref = placement['clip']
+        add(lane, 'clip', start, end,
+            ref.get('id', placement.get('id', 'clip')) if isinstance(ref, dict) else ref)
+        if 'weight_track' in placement:
+            track = placement['weight_track']
+            add_track_keys(lane, track, start, f"Weight: {track['id']}")
     for event in sequence.get('markers', []):
         add(chart.lane('Events'), event['type'], event['frame'], label=event.get('name', event['type']))
     return chart
@@ -219,7 +250,8 @@ def to_svg(chart):
         group = ET.SubElement(root, 'g', {'class': 'lane', 'data-lane': str(index)})
         ET.SubElement(group, 'text', {'class': 'lane-label', 'x': '5', 'y': str(y + 5)}).text = xml_text(lane.label)
         ET.SubElement(group, 'line', {'x1': str(LEFT), 'x2': str(LEFT + PLOT_WIDTH), 'y1': str(y), 'y2': str(y), 'stroke': '#ddd'})
-        for mark in lane.marks:
+        # SVG paints later elements on top and gives them pointer priority.
+        for mark in sorted(lane.marks, key=lambda m: (m.end is None, m.kind != 'clip')):
             attrs = {'data-kind': xml_text(mark.kind), 'data-frame': show(mark.start)}
             if mark.end is not None:
                 attrs['data-end'] = show(mark.end)

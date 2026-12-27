@@ -26,10 +26,18 @@ instance keys, ownership changes and clip-local keys, events and contact
 intervals are offset from their respective shot and placement origins. Looped
 production clips repeat their supplied local marks and intervals within each
 placement. Shot boundaries are cuts. Animation3D sequence placement and shot
-positions are already sequence-relative. Placements without an actor use a
-separate lane for each layer. Standalone clips keep clip-local
-frames including subframe ticks. Sequence references are shown as spans: their
-external clip and scene records are not sampled or expanded. Rig clips use
+positions are already sequence-relative. The chart groups enabled
+placements by actor and layer, or by layer alone when the actor is absent.
+Overlapping placements in the same group use additional numbered rows.
+
+The chart treats inline `actor_overrides` keys as offsets from the shot start
+and `weight_track` keys as offsets from the placement start. Both use sequence
+frames, independent of source clip playback. Standalone clips keep clip-local
+frames. All three track types preserve subframe ticks at one million ticks per
+frame. Sequence references appear as spans without loading external clips or
+scenes.
+
+Rig clips use
 seconds multiplied by their frame rate exactly, using decimal input values;
 `from_rig_clip` can accept a rational output rate override. Terminal boundaries
 are displayed as boundaries, not additional rendered frames.
