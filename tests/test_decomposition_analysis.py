@@ -41,7 +41,7 @@ class AnalysisTests(unittest.TestCase):
 
     def test_response_number_that_overflows_to_infinity_is_refused(self):
         job = self.prepare()
-        response = self.response(job)
+        response = analysis_response(job)
         response['annotation']['extensions'] = {'measured': 0.25}
         path = self.home / 'overflow.json'
         path.write_text(json.dumps(response).replace('0.25', '1e999'), encoding='utf-8')
@@ -654,7 +654,7 @@ class AnalysisTests(unittest.TestCase):
             job = analysis.prepare(self.root, 'opencv-haar', enabled=True)
         folder = self.root / 'analysis-jobs' / job['job']
         fixed = folder / 'worker-response.json'
-        response = self.response(job)
+        response = analysis_response(job)
         response['model'] = model
         response['evidence']['execution'] = 'local'
         atomic_json(fixed, response)
@@ -759,7 +759,7 @@ class AnalysisTests(unittest.TestCase):
                 job = analysis.prepare(self.root, 'opencv-haar', enabled=True)
             folder = self.root / 'analysis-jobs' / job['job']
             fixed = folder / 'worker-response.json'
-            response = self.response(job)
+            response = analysis_response(job)
             response['model'] = model
             response['evidence']['execution'] = 'local'
             atomic_json(fixed, response)
