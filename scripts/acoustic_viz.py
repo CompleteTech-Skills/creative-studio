@@ -12,6 +12,15 @@ No room simulation, filtering or plotting is performed here.
 import math
 
 
+def _log_add(a, b):
+    """Return the log of a sum from the logs of its nonnegative terms."""
+    if a < b:
+        a, b = b, a
+    if a == -math.inf:
+        return a
+    return a + math.log1p(math.exp(b - a))
+
+
 def analyze_impulse_response(samples, sample_rate):
     """Analyze a finite, nonempty sequence of mono samples at *sample_rate* Hz.
 
@@ -36,19 +45,20 @@ def analyze_impulse_response(samples, sample_rate):
     if peak == 0:
         return result
     result['direct_sample'] = direct
-    energy = [(value / peak) ** 2 for value in values[direct:]]
-    cumulative = [0.0] * len(energy)
-    total = 0.0
+    log_peak = math.log(peak)
+    energy = [2 * (math.log(abs(value)) - log_peak) if value else -math.inf
+              for value in values[direct:]]
+    cumulative = [-math.inf] * len(energy)
+    total = -math.inf
     for i in range(len(energy) - 1, -1, -1):
-        total += energy[i]
+        total = _log_add(total, energy[i])
         cumulative[i] = total
-    log_total = math.log10(total)
-    edc = [10 * (math.log10(value) - log_total) if value else -math.inf for value in cumulative]
+    db_factor = 10 / math.log(10)
+    edc = [db_factor * (value - total) for value in cumulative]
     result['edc_db'] = edc
 
     tail_count = min(len(energy), max(1, math.ceil(rate * 0.01)))
-    tail_mean = sum(energy[-tail_count:]) / tail_count
-    tail_db = 10 * math.log10(tail_mean) if tail_mean else -math.inf
+    tail_db = db_factor * (cumulative[-tail_count] - math.log(tail_count))
     finite_edc = [(i, level) for i, level in enumerate(edc) if math.isfinite(level)]
     for key, upper, lower in (('edt', 0, -10), ('t20', -5, -25), ('t30', -5, -35)):
         # A fit needs both limits and enough dynamic range beyond the window.
@@ -76,7 +86,9 @@ def analyze_impulse_response(samples, sample_rate):
         boundary = math.ceil(rate * seconds)
         if len(energy) < boundary:
             continue
-        early = sum(energy[:boundary])
-        late = sum(energy[boundary:])
-        result[key] = 10 * (math.log10(early) - math.log10(late)) if late else math.inf
+        early = -math.inf
+        for value in energy[:boundary]:
+            early = _log_add(early, value)
+        late = cumulative[boundary] if boundary < len(energy) else -math.inf
+        result[key] = db_factor * (early - late) if late != -math.inf else math.inf
     return result

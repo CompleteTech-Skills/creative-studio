@@ -67,6 +67,16 @@ class AcousticAnalysisTests(unittest.TestCase):
             self.assertTrue(math.isfinite(result[key]))
             self.assertAlmostEqual(result[key], -10 * math.log10(tiny ** 2))
 
+    def test_energy_below_square_range_and_extreme_peak(self):
+        for peak, tiny in ((1.0, 2.0 ** -538), (1e308, 5e-324)):
+            with self.subTest(peak=peak, tiny=tiny):
+                result = analyze_impulse_response([peak] + [0] * 79 + [tiny, tiny], 1000)
+                one_sample_db = 20 * (math.log10(tiny) - math.log10(peak))
+                self.assertAlmostEqual(result['edc_db'][-1], one_sample_db, places=9)
+                self.assertAlmostEqual(result['edc_db'][-2], one_sample_db + 10 * math.log10(2), places=9)
+                for key in ('c50', 'c80'):
+                    self.assertAlmostEqual(result[key], -one_sample_db - 10 * math.log10(2), places=9)
+
 
 if __name__ == '__main__':
     unittest.main()
