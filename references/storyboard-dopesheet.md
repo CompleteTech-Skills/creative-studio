@@ -29,12 +29,17 @@ contacts and full-frame drawings are relative to the placement start.
 Each active `full_frames` override has its own bar on the instance lane. Hover over
 the bar to see the image path and frame interval. Looped clips repeat their
 local marks and intervals, trimming the last repeat at the placement end.
-A placed `hold` samples local frame zero for the entire placement. Only contacts
-and drawings active at zero span the placement. Frame-zero keys and entry
-events appear once. Standalone clips show all authored intervals and keys.
+A placed `hold` samples local frame zero for the entire placement. Contacts
+active at zero span the placement. Frame-zero keys and entry events appear once.
+The drawing active at zero lasts until the placement ends or the actor exits,
+whichever comes first. For example, a 12-frame hold with `exit` completion
+placed at `[3, 27)` shows the drawing at `[3, 15)` and keeps the full placement bar.
+Standalone clips show all authored intervals and keys.
 When a `once` placement outlasts its source, contacts and drawings follow its
 completion setting. They hold the last pose, return to the first pose, or
 end at exit.
+An instance's `tracks.root.visible` step track overrides the default visibility,
+including exit. Drawing bars then cover only the visible parts of the placement.
 Shot boundaries appear on the Cuts lane. An explicit placement cut
 appears on the instance lane at the placement start, even in a standalone scene.
 

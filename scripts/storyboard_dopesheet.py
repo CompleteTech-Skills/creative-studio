@@ -9,6 +9,7 @@ import heapq
 import html
 import json
 import re
+from bisect import bisect_right
 from dataclasses import dataclass, field
 from fractions import Fraction
 from pathlib import Path
@@ -129,6 +130,35 @@ def placed_intervals(records, base, end, clip):
             yield record, boundary, end
 
 
+def visible_spans(start, end, changes):
+    """Intersect a drawing with the instance's step track in chart frames."""
+    index = bisect_right(changes, start, key=lambda change: change[0])
+    visible = not index or changes[index - 1][1]
+    while index < len(changes) and changes[index][0] < end:
+        frame, value = changes[index]
+        if value != visible:
+            if visible:
+                yield start, frame
+            start, visible = frame, value
+        index += 1
+    if visible:
+        yield start, end
+
+
+def placed_drawings(clip, base, end, visibility):
+    """Apply actor visibility to the sampled drawings, independently of contacts."""
+    if clip.get('completion') == 'exit':
+        # Exit hides the actor but leaves the pose sampled. An instance
+        # visibility track can therefore reveal that pose again after exit.
+        if visibility:
+            clip = dict(clip, completion='hold')
+        else:
+            end = min(end, base + clip['duration_frames'])
+    for drawing, start, stop in placed_intervals(clip.get('full_frames', []), base, end, clip):
+        for left, right in visible_spans(start, stop, visibility):
+            yield drawing, left, right
+
+
 def from_production(scenes, clips=()):
     chart = Chart()
     lookup = {str(c['id']) + '@' + str(c['version']): c for c in clips}
@@ -139,8 +169,11 @@ def from_production(scenes, clips=()):
             add(chart.lane('Cuts'), 'cut', origin, label=shot['id'])
         for instance in shot.get('instances', []):
             lane = chart.lane(instance['id'], 'Instance')
-            for frame in keys(instance.get('tracks', {})):
+            tracks = instance.get('tracks', {})
+            for frame in keys(tracks):
                 add(lane, 'key', origin + frame, label='instance key')
+            visibility = [(origin + key['frame'], key['value'])
+                          for key in tracks.get('root', {}).get('visible', {}).get('keys', [])]
             for placement in instance.get('clips', []):
                 start, end = placement['start_frame'], placement['end_frame']
                 add(lane, 'clip', origin + start, origin + end, placement['clip'])
@@ -154,8 +187,7 @@ def from_production(scenes, clips=()):
                     raise ValueError('Clip duration must be positive')
                 clip_keys = list(keys(clip.get('tracks', {}))) + list(keys(clip.get('root', {})))
                 contacts, events = clip.get('contacts', []), clip.get('events', [])
-                full_frames = clip.get('full_frames', [])
-                if not (clip_keys or contacts or full_frames or events):
+                if not (clip_keys or contacts or clip.get('full_frames') or events):
                     continue
                 loop = clip.get('mode') == 'loop'
                 hold = clip.get('mode') == 'hold'
@@ -172,7 +204,7 @@ def from_production(scenes, clips=()):
                         label = ' / '.join(contact[k] for k in ('kind', 'component', 'anchor', 'target')
                                            if k in contact)
                         add(lane, 'contact', a, b, label or 'contact')
-                    for drawing, a, b in placed_intervals(full_frames, base, origin + end, clip):
+                    for drawing, a, b in placed_drawings(clip, base, origin + end, visibility):
                         add(lane, 'full_frame', a, b, drawing['image']['path'])
                     for event in events:
                         if base + event['frame'] < limit and (not hold or event['frame'] == 0):

@@ -527,6 +527,41 @@ class DopesheetTests(unittest.TestCase):
                     f'contact: hand (30–{end})', f'full_frame: first.png (30–{end})',
                     'key: clip key (30)', 'marker: entered (30)'])
 
+    def test_exit_hold_ends_drawing_without_shortening_placement(self):
+        clip = dict(self.hold_clip(), completion='exit')
+        for end, drawing_end in [(9, 9), (15, 15), (27, 15)]:
+            with self.subTest(end=end):
+                placement = {'clip': 'reg-hold@1.0.0', 'start_frame': 3, 'end_frame': end}
+                scene = {'shots': [{'duration_frames': 30, 'instances': [
+                    {'id': 'actor', 'clips': [placement]}]}]}
+                chart = ds.from_production([scene], [clip])
+                svg = ds.to_svg(chart)
+                self.assertIn(svg, ds.to_html(chart))
+                root = ET.fromstring(svg)
+                self.assertEqual(root.find('.//*[@data-kind="clip"]').get('data-end'), str(end))
+                self.assertEqual(root.find('.//*[@data-kind="contact"]').get('data-end'), str(end))
+                drawings = root.findall('.//*[@data-kind="full_frame"]')
+                self.assertEqual([m.findtext('{*}title') for m in drawings],
+                                 [f'full_frame: first.png (3–{drawing_end})'])
+
+    def test_exit_drawings_follow_shot_visibility_override(self):
+        visible = {'interpolation': 'step', 'keys': [
+            {'frame': 0, 'value': True}, {'frame': 12, 'value': False}, {'frame': 18, 'value': True}]}
+        actor = {'id': 'actor', 'tracks': {'root': {'visible': visible}},
+                 'clips': [{'clip': 'reg-hold@1.0.0', 'start_frame': 3, 'end_frame': 27}]}
+        scene = {'shots': [{'id': 'intro', 'duration_frames': 20},
+                           {'id': 'action', 'duration_frames': 30, 'instances': [actor]}]}
+        for mode, expected in [
+            ('hold', [('first.png', 23, 32), ('first.png', 38, 47)]),
+            ('once', [('first.png', 23, 27), ('later.png', 27, 32), ('later.png', 38, 47)]),
+        ]:
+            with self.subTest(mode=mode):
+                clip = dict(self.hold_clip(), mode=mode, completion='exit')
+                chart = ds.from_production([scene], [clip])
+                marks = next(lane.marks for lane in chart.lanes if lane.label == 'actor')
+                self.assertEqual([(m.label, m.start, m.end) for m in marks if m.kind == 'full_frame'],
+                                 expected)
+
     def test_cli_standalone_hold_keeps_authored_intervals(self):
         with tempfile.TemporaryDirectory() as directory:
             base = Path(directory)
