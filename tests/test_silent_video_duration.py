@@ -59,7 +59,8 @@ def whole_milliseconds(seconds):
 
 def timing_boxes(media_scale, media_units, movie_scale, movie_units, *, edit_units=None,
                  version=0, extended=False, major_brand=b'isom', fragmented=False,
-                 padding=b'', brands=b'mp41', tables=b'', prefix=b'', edit_count=1):
+                 padding=b'', brands=b'mp41', tables=b'', prefix=b'', edit_count=1,
+                 edit_entries=None, composition_offset=None):
     def box(kind, body):
         size = len(body) + (16 if extended else 8)
         return ((b'\0\0\0\1' + kind + size.to_bytes(8, 'big')) if extended
@@ -71,9 +72,18 @@ def timing_boxes(media_scale, media_units, movie_scale, movie_units, *, edit_uni
     mvhd = box(b'mvhd', dates + movie_scale.to_bytes(4, 'big') + movie_units.to_bytes(width, 'big'))
     tkhd = box(b'tkhd', dates + bytes(8) + movie_units.to_bytes(width, 'big'))
     mdhd = box(b'mdhd', dates + media_scale.to_bytes(4, 'big') + media_units.to_bytes(width, 'big'))
-    edits = (box(b'edts', box(b'elst', flags + edit_count.to_bytes(4, 'big')
-                             + bytes((edit_count-1)*(2*width+4)) + edit_units.to_bytes(width, 'big') + bytes(width) + b'\0\1\0\0'))
-             if edit_units is not None else b'')
+    edits = b''
+    if edit_entries is None and edit_units is not None:
+        edit_entries = [(0, 0, 1)]*(edit_count-1) + [(edit_units, 0, 1)]
+    if edit_entries is not None:
+        entries = b''.join(duration.to_bytes(width, 'big') + start.to_bytes(width, 'big', signed=True)
+                           + (rate << 16).to_bytes(4, 'big', signed=True)
+                           for duration, start, rate in edit_entries)
+        edits = box(b'edts', box(b'elst', flags + len(edit_entries).to_bytes(4, 'big') + entries))
+    if composition_offset is not None:
+        ctts = box(b'ctts', flags + (1).to_bytes(4, 'big') + (1).to_bytes(4, 'big')
+                   + composition_offset.to_bytes(4, 'big', signed=bool(version)))
+        tables += box(b'minf', box(b'stbl', ctts))
     ftyp = box(b'ftyp', major_brand + bytes(4) + brands)
     tail = box(b'mdat', b'\0') + box(b'moof', b'') + box(b'mdat', b'\0') if fragmented else b''
     track = box(b'trak', tkhd + edits + box(b'mdia', mdhd + tables))
@@ -82,7 +92,8 @@ def timing_boxes(media_scale, media_units, movie_scale, movie_units, *, edit_uni
 
 class DurationArithmetic(unittest.TestCase):
     def mp4_matches(self, length, count, fps, tick, media_length, movie_tick, movie_length, edit_length):
-        timing = video._MP4Timing(movie_tick, movie_length, movie_length, tick, media_length, edit_length)
+        intervals = () if edit_length is None else ((Fraction(0), edit_length),)
+        timing = video._MP4Timing(movie_tick, movie_length, movie_length, tick, media_length, edit_length, intervals)
         return video._mp4_duration_matches(timing, length, count/fps, tick, 1/(2*fps))
 
     def test_lengths_printed_by_real_ffmpeg_versions(self):
@@ -175,7 +186,7 @@ class DurationArithmetic(unittest.TestCase):
                 path.write_bytes(data)
                 self.assertEqual(video._inspect_mp4(path), (True, video._MP4Timing(
                     Fraction(1, 1000), Fraction(333, 1000), Fraction(333, 1000),
-                    Fraction(1, 12288), Fraction(1, 3), Fraction(333, 1000))))
+                    Fraction(1, 12288), Fraction(1, 3), Fraction(333, 1000), ((0, Fraction(333, 1000)),))))
                 path.write_bytes(data + data)
                 self.assertEqual(video._inspect_mp4(path), (False, None))
             for data in (b'', b'\x00\x00\x00\x20moov'):
@@ -312,10 +323,10 @@ class DurationInVerifier(unittest.TestCase):
         for finalized in (False, True):
             tables = box(b'minf', box(b'stbl', counts)) if finalized else b''
             brand = b'iso5' if finalized else b'mp41'
-            # Ten headers, 12 ftyp bytes, 23 header timing bytes and nine
+            # Ten headers, 12 ftyp bytes, 23 header timing bytes and 17
             # edit bytes. A finalized table adds seven headers and five counts.
             headers = 10 + 7*finalized
-            fixed = headers*8 + 12 + 23 + 9 + 20*finalized
+            fixed = headers*8 + 12 + 23 + 17 + 20*finalized
             remaining = video.MAX_CONTAINER_HEADER_BYTES - fixed
             for limit in ('boxes', 'bytes', 'edits'):
                 for over in (False, True):
@@ -326,8 +337,8 @@ class DurationInVerifier(unittest.TestCase):
                         padding = extended*(remaining//16 - 16 + over)
                         brands += bytes(256 + remaining%16)
                     else:
-                        padding = box(b'free')
-                        edits += (remaining-8)//4 + over
+                        brands += bytes(remaining%12)
+                        edits += remaining//12 + over
                     reads = []
                     with self.subTest(finalized=finalized, limit=limit, over=over), patch.object(Path, 'open', observe):
                         options = dict(major_brand=brand, brands=brands, padding=padding,
@@ -367,6 +378,63 @@ class DurationInVerifier(unittest.TestCase):
         self.assertEqual(Fraction(**legacy['timebase_tolerance']), Fraction(2, 120))
         rechecked = self.verify('120', 3, '0.030000', **timing, previous_receipt=legacy)
         self.assertEqual(rechecked, legacy)
+
+    def test_trimmed_presentation_verifies_and_revalidates(self):
+        # At 25 fps each stored frame spans 512 media ticks. Present five of six.
+        for version in (0, 1):
+            for start in (512, 0):
+                with self.subTest(version=version, start=start):
+                    options = dict(media_scale=12800, media_units=3072, version=version,
+                                   edit_entries=[(200, start, 1)])
+                    receipt = self.verify('25', 5, '0.200000', **options)
+                    self.assertTrue(receipt['verified'])
+                    self.assertEqual(receipt['frame_count'], 5)
+                    self.assertEqual(Fraction(**receipt['duration']), Fraction(1, 5))
+                    self.assertEqual(self.verify('25', 5, '0.200000', **options,
+                                                 previous_receipt=receipt), receipt)
+
+    def test_trim_requires_media_for_the_selected_interval(self):
+        for version in (0, 1):
+            for units in (2556, 2560, 3069):
+                with self.subTest(version=version, units=units), \
+                     self.assertRaisesRegex(ValueError, 'presentation duration mismatch'):
+                    self.verify('25', 5, '0.200000', media_units=units, version=version,
+                                edit_entries=[(200, 512, 1)])
+        # Surplus media requires an edit that actually selects the presentation.
+        for entries in ([], [(200, -1, 1)], [(200, 512, 0)], [(200, 512, 2)]):
+            with self.subTest(entries=entries), \
+                 self.assertRaisesRegex(ValueError, 'presentation duration mismatch'):
+                self.verify('25', 5, '0.200000', media_units=3072, edit_entries=entries)
+        with self.assertRaisesRegex(ValueError, 'presentation duration mismatch'):
+            self.verify('25', 5, '0.200000', media_units=3072, edit=False)
+
+    def test_trim_checks_each_media_interval(self):
+        # Show the last two frames, then the first three.
+        entries = [(80, 2048, 1), (120, 0, 1)]
+        self.assertTrue(self.verify('25', 5, '0.200000', media_units=3072, edit_entries=entries)['verified'])
+        with self.assertRaisesRegex(ValueError, 'presentation duration mismatch'):
+            self.verify('25', 5, '0.200000', media_units=2560, edit_entries=entries)
+
+        # Only the second segment is rounded. Its rounding must not shift
+        # the end of the first segment away from the end of the media.
+        for ms in (83, 84):
+            entries = [(125, 1536, 1), (ms, 0, 1)]
+            options = dict(edit_entries=entries, movie_units=125+ms)
+            with self.subTest(ms=ms):
+                self.assertTrue(self.verify('24', 5, '0.208333', media_units=3072, **options)['verified'])
+                with self.assertRaisesRegex(ValueError, 'presentation duration mismatch'):
+                    self.verify('24', 5, '0.208333', media_units=3068, **options)
+
+    def test_trim_accounts_for_composition_delay_and_movie_rounding(self):
+        # FFmpeg offsets the first presentation time when encoding B-frames.
+        # Only the extra 512 ticks skip a frame. The edit can round either way.
+        for length, units in (('0.208008', 208), ('0.209000', 209)):
+            for skip in (0, 512):
+                options = dict(composition_offset=1024, edit_entries=[(units, 1024+skip, 1)])
+                with self.subTest(length=length, skip=skip):
+                    self.assertTrue(self.verify('24', 5, length, media_units=2560+skip, **options)['verified'])
+                    with self.assertRaisesRegex(ValueError, 'presentation duration mismatch'):
+                        self.verify('24', 5, length, media_units=2556+skip, **options)
 
     def test_correct_movie_header_cannot_hide_a_shortened_media_header(self):
         self.assertTrue(self.verify('24', 5, '0.209000', edit=False)['verified'])

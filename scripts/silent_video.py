@@ -767,6 +767,7 @@ class _MP4Timing(NamedTuple):
     media_tick: Fraction
     media_duration: Fraction | None
     edit_duration: Fraction | None
+    edit_intervals: tuple[tuple[Fraction, Fraction], ...] = ()  # Media start and duration in seconds.
 
 
 def _read_mp4_timing(movie, children, read_at):
@@ -810,18 +811,52 @@ def _read_mp4_timing(movie, children, read_at):
             return tick, None  # Unknown duration.
         return tick, units*tick
 
-    def edits(bounds, movie_tick):
-        start, end = bounds
-        width = (4, 8)[version(start, end)]
+    def composition_origin(media):
+        # FFmpeg shifts the first H.264 presentation timestamp for B-frame
+        # reordering. elst uses this composition clock, while mdhd is a span.
+        boxes = media
+        for kind in (b'minf', b'stbl'):
+            bounds = child(boxes, kind, optional=True)
+            if bounds is None:
+                return 0
+            boxes = children(*bounds)
+        ctts = child(boxes, b'ctts', optional=True)
+        if ctts is None:
+            return 0
+        start, end = ctts
+        v = version(start, end)
         count = int.from_bytes(read(start + 4, end, 4), 'big')
-        entry_size = 2*width + 4
-        if end - start != 8 + count*entry_size:
+        if end - start != 8 + count*8:
+            raise ValueError('invalid MP4 composition time table size')
+        if not count:
+            return 0
+        samples, offset = struct.unpack(('>II', '>Ii')[v], read(start + 8, end, 8))
+        if not samples:
+            raise ValueError('invalid MP4 composition time entry')
+        return offset
+
+    def edits(bounds, movie_tick, media_tick, media):
+        if not bounds:
+            return None, ()
+        start, end = bounds
+        entry = struct.Struct(('>Iii', '>Qqi')[version(start, end)])
+        count = int.from_bytes(read(start + 4, end, 4), 'big')
+        if end - start != 8 + count*entry.size:
             raise ValueError('invalid MP4 edit list size')
         if not count:
-            return None
-        units = sum(int.from_bytes(read(offset, end, width), 'big')
-                    for offset in range(start + 8, end, entry_size))
-        return units*movie_tick
+            return None, ()
+        data = read(start + 8, end, count*entry.size)
+        segments = [segment for segment in entry.iter_unpack(data) if segment[0]]
+        duration = sum(length for length, _, _ in segments)*movie_tick
+        # Only ordinary rate-one selections can explain surplus stored media.
+        # Empty edits (-1), dwells and rate changes retain the strict check.
+        if not segments or any(start < 0 or rate != (1 << 16) for _, start, rate in segments):
+            return duration, ()
+        origin = composition_origin(media)
+        if any(start < origin for _, start, _ in segments):
+            raise ValueError('MP4 edit precedes media')
+        return duration, tuple(((start-origin)*media_tick, length*movie_tick)
+                               for length, start, _ in segments)
 
     movie_boxes = children(*movie)
     movie_tick, movie_duration = header(child(movie_boxes, b'mvhd'))
@@ -831,12 +866,32 @@ def _read_mp4_timing(movie, children, read_at):
     media_tick, media_duration = header(child(media, b'mdhd'))
     edit = child(track, b'edts', optional=True)
     edit_list = child(children(*edit), b'elst', optional=True) if edit else None
-    edit_duration = edits(edit_list, movie_tick) if edit_list else None
-    return _MP4Timing(movie_tick, movie_duration, track_duration, media_tick, media_duration, edit_duration)
+    edit_duration, intervals = edits(edit_list, movie_tick, media_tick, media)
+    return _MP4Timing(movie_tick, movie_duration, track_duration, media_tick, media_duration,
+                      edit_duration, intervals)
 
 
 def _track_duration_matches(duration, exact, tick, half_frame):
     return abs(duration - exact) <= min(2*tick, half_frame)
+
+
+def _mp4_media_matches(timing, exact, half_frame):
+    if not timing.edit_intervals:
+        return _track_duration_matches(timing.media_duration, exact, timing.media_tick, half_frame)
+
+    # A single edit presents the full request. For multiple edits, undo
+    # movie-clock rounding separately so one edit cannot shift another's end.
+    frame = 2*half_frame
+    required = exact
+    for start, length in timing.edit_intervals:
+        if len(timing.edit_intervals) == 1:
+            length = exact
+        else:
+            whole_frames = round(length/frame)*frame
+            if whole_frames and abs(length - whole_frames) < timing.movie_tick:
+                length = whole_frames
+        required = max(required, start + length)
+    return required - timing.media_duration <= min(2*timing.media_tick, half_frame)
 
 
 def _mp4_duration_matches(timing, duration, exact, tick, half_frame):
@@ -844,8 +899,7 @@ def _mp4_duration_matches(timing, duration, exact, tick, half_frame):
     track_matches = _track_duration_matches(duration, exact, tick, half_frame)
     if timing is None:
         return track_matches
-    if timing.media_duration is not None and not _track_duration_matches(
-            timing.media_duration, exact, timing.media_tick, half_frame):
+    if timing.media_duration is not None and not _mp4_media_matches(timing, exact, half_frame):
         return False
     # Beyond the normal track tolerance, the serialized movie duration must
     # be one of the two adjacent values of the movie clock.
