@@ -71,6 +71,13 @@ def convolve(dry, impulse, *, block_size=1024, max_partitions=_MAX_PARTITIONS):
     # Spectra, ring, accumulator, FFT temporaries and time-domain scratch.
     estimated = 16 * bins * (partitions * (channels * channels + channels)
                              + 4 * channels + channels * channels) + 64 * block * channels
+    # PocketFFT may use Bluestein even for a real transform. Bound its complex
+    # chirp and padded convolution workspace using a power of two, which is an
+    # upper bound on the backend's choice of fast length >= 2*n-1. Reserve
+    # extra complex buffers and allow for all impulse paths to be active.
+    n = 2 * block
+    padded = 1 << (2 * n - 2).bit_length()
+    estimated += 16 * (2 * n + 3 * padded) * channels * channels
     if estimated > _MAX_WORK_BYTES:
         raise ValueError('partition working storage exceeds limit')
 

@@ -2,6 +2,7 @@
 import sys
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 import numpy as np
 
@@ -10,6 +11,15 @@ from acoustic_convolve import convolve
 
 
 class AcousticConvolveTests(unittest.TestCase):
+    def test_fft_workspace_rejected_before_transform(self):
+        with patch('numpy.fft.rfft') as rfft:
+            with self.assertRaisesRegex(ValueError, 'working storage'):
+                convolve([1.0], [1.0], block_size=1500007)
+            rfft.assert_not_called()
+
+    def test_prime_block_matches_reference(self):
+        self.assert_reference(np.arange(51.0), np.arange(23.0), 17)
+
     def assert_reference(self, dry, rir, block):
         result = convolve(dry, rir, block_size=block)
         if dry.ndim == 1:
