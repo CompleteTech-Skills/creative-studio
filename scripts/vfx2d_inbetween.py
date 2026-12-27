@@ -83,6 +83,27 @@ def _sample(array, x, y, outside, np, links=None):
     return result
 
 
+def _pixel_shift(value):
+    """Ignore centroid roundoff when identifying whole-pixel shifts."""
+    nearest = round(value)
+    return nearest if abs(value - nearest) < 1e-10 else value
+
+
+def _ink_corners(alpha, dx, dy, np):
+    """Return the four contributing ink classes in bilinear sampling order."""
+    # Keep transparent, faint and core pixels distinct. At an integral
+    # coordinate floor and ceil repeat the only contributing neighbor.
+    h, w = alpha.shape
+    ink = (alpha > 0).astype(np.uint8) + (alpha >= 128)
+    dx, dy = _pixel_shift(dx), _pixel_shift(dy)
+    x0, x1 = math.floor(dx), math.ceil(dx)
+    y0, y1 = math.floor(dy), math.ceil(dy)
+    left, top = max(0, -x0), max(0, -y0)
+    padded = np.pad(ink, ((top, max(0, y1)), (left, max(0, x1))))
+    return tuple(padded[y:y+h, x:x+w]
+                 for y in (top+y0, top+y1) for x in (left+x0, left+x1))
+
+
 def _footprints(visible, np, links=None):
     """Label connected ink, including the whole pixels between fractional edges."""
     # Give each horizontal run a label, then join overlapping runs in
@@ -323,10 +344,7 @@ def interpolate(a, b, t, align_centroids=True):
         blended += weight * _sample(rgba, x, y, 0, np, links)
         if not translated:
             visible = data[:, :, 3] > 0
-            # Compare both visible ink and the opaque core. A faint wash
-            # across the canvas must not hide changes to the silhouette.
-            layers = np.stack((visible, data[:, :, 3] >= 128), axis=-1)
-            support.append(_sample(layers, x, y, 0, np))
+            support.append(_ink_corners(data[:, :, 3], dx, dy, np))
             # Cover every bilinear sampling neighbor, including outside the canvas.
             left, right = max(1, math.ceil(-dx)), max(1, math.ceil(dx))
             top, bottom = max(1, math.ceil(-dy)), max(1, math.ceil(dy))
@@ -344,11 +362,19 @@ def interpolate(a, b, t, align_centroids=True):
             extended += weight * _sample(rgba, x, y, 0, np)
 
     if not translated:
-        # Both samples must contain ink. Two empty samples can still be
-        # inside the interpolated silhouette.
+        # Equal averages can be a coincidence at a single frame. Compare
+        # the contributing corners and leave empty regions to the SDF.
         first, second = support
-        shared = (first[:, :, 0] > 0) & (second[:, :, 0] > 0)
-        shared &= np.isclose(first, second, rtol=0, atol=1e-9).all(axis=2)
+        shared = np.logical_or.reduce(first)
+        for start, end in zip(first, second):
+            shared &= start == end
+        # Fractional centroid motion gives the two filters different
+        # weights along that axis. Only a constant pattern there is aligned.
+        tl, tr, bl, br = first
+        if _pixel_shift(motion[0]) % 1:
+            shared &= (tl == tr) & (bl == br)
+        if _pixel_shift(motion[1]) % 1:
+            shared &= (tl == bl) & (tr == br)
         blended[~shared] = extended[~shared]
 
     alpha = blended[:, :, 3]

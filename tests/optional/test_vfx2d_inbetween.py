@@ -275,6 +275,22 @@ class InbetweenTests(unittest.TestCase):
                     for x in (2, 4):
                         self.assertEqual(result.getpixel((x, 0)), a.getpixel((x, 0)))
 
+    def test_equal_bilinear_averages_do_not_flash_on_changing_edges(self):
+        # The dots contribute from opposite corners at (2, 2). With a
+        # fractional centroid shift they can also have equal weights in
+        # the same corner at (3, 2), despite sampling different positions.
+        for start, pixel in ((3, (2, 2)), (4, (3, 2))):
+            for background, ink in ((0, 255), (0, 96), (1, 255)):
+                a = Image.new('RGBA', (12, 12), (40, 50, 60, background))
+                b = a.copy()
+                for image, dots in ((a, (1, 5)), (b, (start, 9))):
+                    for d in dots:
+                        image.putpixel((d, d), (255, 0, 0, ink))
+                for t in (.499, .5, .501):
+                    with self.subTest(pixel=pixel, background=background, ink=ink, t=t):
+                        result = vfx2d_inbetween.interpolate(a, b, t)
+                        self.assertEqual(result.getpixel(pixel)[3], 0)
+
     def test_changed_mask_still_uses_distance_over_faint_ink(self):
         a = Image.new('RGBA', (7, 1), (40, 50, 60, 1))
         a.putpixel((3, 0), (20, 30, 40, 255))
