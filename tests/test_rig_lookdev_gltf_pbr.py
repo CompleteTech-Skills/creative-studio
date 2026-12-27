@@ -64,6 +64,28 @@ class GltfPbrTests(unittest.TestCase):
             with self.subTest(transform=transform), self.assertRaises(RigError):
                 translate_material(effective(s), mesh_to_world=transform)
 
+    def test_double_sided_volume_is_unsupported_but_thin_surface_is_supported(self):
+        s = default_surface()
+        s.update(transmission=1, double_sided=True, volume={'thickness_meters': 0.1,
+                 'attenuation_distance_meters': 2, 'attenuation_color': [1, 1, 1]})
+        with self.assertRaises(RigError) as error:
+            translate_material(effective(s), mesh_to_world=[[1, 0, 0], [0, 1, 0], [0, 0, 1]])
+        self.assertIn('Double-sided', str(error.exception))
+        del s['volume']
+        mat, used = translate_material(effective(s))
+        self.assertTrue(mat['doubleSided'])
+        self.assertEqual(used, ['KHR_materials_transmission'])
+
+    def test_strict_policy_rejects_fallback_and_approximations(self):
+        for field, value in (('fallback', 'bake'), ('fallback', 'explicit-approximation'),
+                             ('allow_approximations', True)):
+            resolved = effective()
+            resolved['render_policy'][field] = value
+            with self.subTest(field=field, value=value):
+                with self.assertRaises(RigError) as error:
+                    translate_material(resolved)
+                self.assertIn('Strict rendering', str(error.exception))
+
     def test_inherited_required_features_and_policy_validation(self):
         base = resource_material()
         base['render_policy']['required_features'].append('iridescence')

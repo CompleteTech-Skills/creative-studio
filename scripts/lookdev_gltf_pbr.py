@@ -8,7 +8,7 @@ from copy import deepcopy
 import math
 import sys
 
-from lookdev_contracts import _surface_checks, definitions
+from lookdev_contracts import _policy_checks, _surface_checks, definitions
 from rig_errors import RigError, finite_json, require
 
 
@@ -43,6 +43,7 @@ def translate_material(effective, *, mesh_to_world=None):
                         .iter_errors(effective['render_policy']), None)
     if policy_error:
         raise RigError('LOOKDEV_GLTF_INPUT', 'Invalid render policy: ' + policy_error.message)
+    _policy_checks(effective['render_policy'])
     missing = set(effective['render_policy']['required_features']) - SUPPORTED_FEATURES
     require(not missing, 'LOOKDEV_GLTF_UNSUPPORTED',
             'Unsupported required features: ' + ', '.join(sorted(missing)))
@@ -72,6 +73,8 @@ def translate_material(effective, *, mesh_to_world=None):
     if volume is not None:
         require(s.get('transmission', 0) > 0 and volume['thickness_meters'] > 0,
                 'LOOKDEV_GLTF_UNSUPPORTED', 'Volume needs transmission and explicit positive thickness in meters.')
+        require(not s['double_sided'], 'LOOKDEV_GLTF_UNSUPPORTED',
+                'Double-sided shading is unsupported for positive-thickness volume.')
         require(isinstance(mesh_to_world, (list, tuple)) and len(mesh_to_world) == 3 and
                 all(isinstance(row, (list, tuple)) and len(row) == 3 for row in mesh_to_world) and
                 all(type(v) in (int, float) and -sys.float_info.max <= v <= sys.float_info.max
