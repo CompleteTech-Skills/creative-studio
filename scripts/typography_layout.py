@@ -1,0 +1,192 @@
+"""Layout of validated built-in typography records in metres.
+
+``layout`` returns glyph contours, CCW triangles, ink bounds and an SVG path.
+It accepts records already checked by typography_contracts.validate_contract.
+File fonts, bent glyphs and 3D extrusion are deliberately outside this API.
+"""
+from bisect import bisect_right
+from functools import lru_cache
+import math
+
+from typography_builtin import glyph
+from typography_caps import triangulate_rings
+
+# Original font-specific optical adjustments, in ems. All other pairs are zero.
+KERNING = {('A', 'V'): -.08, ('A', 'W'): -.06, ('A', 'Y'): -.08,
+           ('T', 'A'): -.06, ('T', 'o'): -.04, ('V', 'A'): -.08,
+           ('W', 'A'): -.06, ('Y', 'A'): -.08, ('Y', 'o'): -.05}
+
+
+@lru_cache(maxsize=95)
+def _geometry(ch):
+    advance, rings = glyph(ch)
+    # The cell tracer retains straight intermediate vertices; the cap helper
+    # requires strictly non-collinear corners.
+    clean = []
+    for ring in rings:
+        ring = tuple((round(x*100), round(y*100)) for x,y in ring)
+        clean.append(tuple(p for i, p in enumerate(ring)
+                           if (p[0]-ring[i-1][0])*(ring[(i+1)%len(ring)][1]-p[1]) !=
+                              (p[1]-ring[i-1][1])*(ring[(i+1)%len(ring)][0]-p[0])))
+    if not clean:
+        return advance, (), ()
+    vertices, faces, boundaries = triangulate_rings(clean)
+    vertices = [(x/100, y/100) for x,y in vertices]
+    return advance, tuple(tuple(vertices[i] for i in b) for b in boundaries), tuple(
+        tuple(vertices[i] for i in face) for face in faces)
+
+
+def _width(text, size, tracking):
+    return size * (sum(glyph(ch)[0] for ch in text) +
+                   sum(tracking + KERNING.get((a, b), 0) for a, b in zip(text, text[1:])))
+
+
+def _lines(text, width, size, tracking):
+    result = []
+    for paragraph in text.split('\n'):
+        remaining = paragraph
+        while width is not None and _width(remaining, size, tracking) > width + 1e-9:
+            candidates = [i for i, ch in enumerate(remaining) if ch == ' ' and i > 0
+                          and _width(remaining[:i], size, tracking) <= width + 1e-9]
+            if not candidates:
+                raise ValueError('A word exceeds the line width.')
+            cut = candidates[-1]
+            result.append((remaining[:cut], True))
+            remaining = remaining[cut+1:]
+            if not remaining.strip(' '):
+                remaining = ''
+                break
+        if remaining or not result or not paragraph:
+            result.append((remaining, False))
+        elif result:
+            line, _ = result[-1]
+            result[-1] = (line, False)
+    return result
+
+
+def _bezier(points, t):
+    u = 1-t
+    return tuple(u**3*points[0][i]+3*u*u*t*points[1][i]+3*u*t*t*points[2][i]+t**3*points[3][i] for i in (0,1))
+
+
+def _derivative(points, t):
+    u = 1-t
+    return tuple(3*(u*u*(points[1][i]-points[0][i])+2*u*t*(points[2][i]-points[1][i])+t*t*(points[3][i]-points[2][i])) for i in (0,1))
+
+
+def _integral(points, end):
+    # Adaptive Simpson integration handles nonuniform parameter speeds even on
+    # a perfectly straight cubic, where flatness-based subdivision fails.
+    def f(t): return math.hypot(*_derivative(points, t))
+    def recurse(a, b, fa, fm, fb, whole, tol, depth):
+        m = (a+b)/2; l = (a+m)/2; r = (m+b)/2
+        fl, fr = f(l), f(r)
+        left = (m-a)*(fa+4*fl+fm)/6
+        right = (b-m)*(fm+4*fr+fb)/6
+        delta = left+right-whole
+        if depth == 0 or abs(delta) <= 15*tol:
+            return left+right+delta/15
+        return recurse(a,m,fa,fl,fm,left,tol/2,depth-1)+recurse(m,b,fm,fr,fb,right,tol/2,depth-1)
+    if end == 0: return 0.0
+    a, b, c = f(0), f(end/2), f(end)
+    return recurse(0,end,a,b,c,end*(a+4*b+c)/6,1e-11,16)
+
+
+class _Path:
+    def __init__(self, curve):
+        self.curve = curve
+        self.kind = curve['type']
+        if self.kind == 'arc':
+            self.length = curve['radius_m'] * abs(math.radians(curve['sweep_deg']))
+            return
+        points = curve['points_m']
+        self.parts = ([points[i:i+4] for i in range(0, len(points)-1, 3)] if self.kind == 'cubic_bezier'
+                      else [points[i:i+2] for i in range(len(points)-1)])
+        self.ends = [0.0]
+        for part in self.parts:
+            length = _integral(part, 1) if self.kind == 'cubic_bezier' else math.dist(*part)
+            self.ends.append(self.ends[-1]+length)
+        self.length = self.ends[-1]
+
+    def sample(self, distance):
+        if self.kind == 'arc':
+            c = self.curve; sign = 1 if c['sweep_deg'] > 0 else -1
+            angle = math.radians(c['start_deg']) + sign*distance/c['radius_m']
+            return ((c['radius_m']*math.cos(angle), c['radius_m']*math.sin(angle)),
+                    (-sign*math.sin(angle), sign*math.cos(angle)))
+        index = min(bisect_right(self.ends, distance)-1, len(self.parts)-1)
+        part = self.parts[index]; d = distance-self.ends[index]
+        if self.kind == 'polyline':
+            length = self.ends[index+1]-self.ends[index]
+            tangent = tuple((part[1][i]-part[0][i])/length for i in (0,1))
+            return tuple(part[0][i]+d*tangent[i] for i in (0,1)), tangent
+        lo, hi = 0., 1.
+        for _ in range(38):
+            mid = (lo+hi)/2
+            if _integral(part, mid) < d: lo = mid
+            else: hi = mid
+        t = (lo+hi)/2
+        point = _bezier(part, t); deriv = _derivative(part, t); length = math.hypot(*deriv)
+        return point, (deriv[0]/length, deriv[1]/length)
+
+
+def layout(record):
+    """Place a validated layout record; raise ValueError for unsupported or unfitting requests."""
+    if record['font']['source'] != 'builtin:geometric-sans':
+        raise ValueError('File fonts are not supported by this layout.')
+    curve = record['curve']
+    if curve['type'] != 'none' and curve['glyph_fit'] != 'rigid':
+        raise ValueError('Bent glyph placement is not supported.')
+    size, tracking, width = record['size_m'], record['tracking_em'], record['line_width_m']
+    path = _Path(curve) if curve['type'] != 'none' else None
+    lines = _lines(record['text'], width, size, tracking)
+    output = []; all_points = []
+    for line_no, (text, wrapped) in enumerate(lines):
+        length = _width(text, size, tracking)
+        if path and length > path.length + 1e-9:
+            raise ValueError('Text exceeds the curve length.')
+        alignment = record['alignment']
+        available = path.length if path else length
+        offset = (available-length)/2 if alignment == 'center' else (available-length if alignment == 'right' else 0)
+        if not path and alignment == 'center': offset = -length/2
+        if not path and alignment == 'right': offset = -length
+        extra = 0
+        if alignment == 'justify':
+            if path and len(text) > 1: extra = (path.length-length)/(len(text)-1)
+            elif not path and wrapped and text.count(' '): extra = (width-length)/text.count(' ')
+        cursor = offset
+        for i, ch in enumerate(text):
+            advance, contours, triangles = _geometry(ch)
+            advance *= size
+            if path:
+                distance = cursor+advance/2
+                if distance < 0 or distance > path.length:
+                    raise ValueError('Glyph midpoint is outside the curve.')
+                center, tangent = path.sample(distance)
+                origin = (center[0]-tangent[0]*advance/2, center[1]-tangent[1]*advance/2)
+            else:
+                tangent = (1., 0.); origin = (cursor, -line_no*record['leading_em']*size)
+                center = (origin[0]+advance/2, origin[1])
+            def transform(p):
+                x, y = p[0]*size, p[1]*size
+                return (origin[0]+x*tangent[0]-y*tangent[1], origin[1]+x*tangent[1]+y*tangent[0])
+            rings = [[transform(p) for p in ring] for ring in contours]
+            faces = [[transform(p) for p in face] for face in triangles]
+            points = [p for ring in rings for p in ring]; all_points.extend(points)
+            bounds = _bounds(points)
+            output.append(dict(character=ch, line=line_no, origin=origin, center=center,
+                               advance=advance, contours=rings, triangles=faces, bounds=bounds))
+            cursor += advance
+            if i+1 < len(text):
+                cursor += size*(tracking+KERNING.get((ch,text[i+1]), 0))
+                if path or (alignment == 'justify' and ch == ' '): cursor += extra
+    commands = []
+    for item in output:
+        for ring in item['contours']:
+            commands.append('M ' + ' L '.join(f'{x:.12g} {y:.12g}' for x,y in ring) + ' Z')
+    return dict(glyphs=output, bounds=_bounds(all_points), svg_path=' '.join(commands))
+
+
+def _bounds(points):
+    return (min(x for x,y in points), min(y for x,y in points),
+            max(x for x,y in points), max(y for x,y in points)) if points else None
