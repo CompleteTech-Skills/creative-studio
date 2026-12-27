@@ -53,30 +53,53 @@ def _overlaps(a, b):
     return True
 
 
-def _sqrt_ratio(ratio):
-    """Keep the mantissa near one even when the ratio is subnormal."""
-    n, d = ratio.as_integer_ratio()
-    exponent = (n.bit_length() - d.bit_length()) // 2
-    scaled = (n << max(0, -2 * exponent)) / (d << max(0, 2 * exponent))
-    return math.ldexp(math.sqrt(scaled), exponent)
+def _stretch_mean(a, b):
+    """Round (sqrt(a) + sqrt(b)) / 2 once, with 0 < a <= b."""
+    def compare(target):
+        # Compare sqrt(a) + sqrt(b) with a nonnegative target by
+        # isolating the radical 2*sqrt(a*b) before squaring again.
+        remainder = target**2 - a - b
+        return 1 if remainder < 0 else 4*a*b - remainder**2
+
+    # The mean lies between sqrt(b)/2 and sqrt(b). Find the spacing
+    # of binary64 values at the mean, including the subnormal range.
+    exponent = (b.numerator.bit_length() - b.denominator.bit_length()) // 2
+    while compare(Fraction(2)**(exponent + 1)) < 0:
+        exponent -= 1
+    shift = max(-1074, exponent - 52)
+    unit = Fraction(2)**shift
+
+    # Separate integer square roots bound the mean within one unit.
+    lower = (math.isqrt(a // unit**2) + math.isqrt(b // unit**2)) // 2
+    if compare(2 * (lower + 1) * unit) >= 0:
+        lower += 1
+    side = compare((2 * lower + 1) * unit)
+    if side > 0 or (side == 0 and lower % 2):
+        lower += 1
+    return math.ldexp(lower, shift)
 
 
-def _stats(values):
-    if not values:
+def _stats(ordered, mean):
+    if not ordered:
         return None
-    ordered = sorted(values)
     mid = len(ordered) // 2
-    median = ordered[mid]
-    if len(ordered) % 2 == 0:
-        median = (Fraction(ordered[mid-1]) + Fraction(ordered[mid])) / 2
-    # The extrema also catch any positive stretch that rounds to zero or overflows.
     try:
-        result = dict(min=float(ordered[0]), median=float(median), max=float(ordered[-1]))
+        result = dict(min=mean(ordered[0], ordered[0]),
+                      median=mean(ordered[(len(ordered) - 1) // 2], ordered[mid]),
+                      max=mean(ordered[-1], ordered[-1]))
     except OverflowError:
         require(False, 'UV_INVALID', 'UV statistics exceed the numeric range.')
     require(0 < result['min'] and result['max'] < math.inf,
             'UV_INVALID', 'UV statistics are outside the numeric range.')
     return result
+
+
+def _density(stretch_squared, pixels):
+    # Scale before taking the fourth root to retain subnormal stretch precision.
+    n, d = stretch_squared.as_integer_ratio()
+    exponent = (n.bit_length() - d.bit_length()) // 4
+    scaled = (n << max(0, -4 * exponent)) / (d << max(0, 4 * exponent))
+    return math.ldexp(math.sqrt(math.sqrt(scaled) * pixels), exponent)
 
 
 def inspect_uvs(mesh, texture_resolution=(1024, 1024)):
@@ -125,7 +148,7 @@ def inspect_uvs(mesh, texture_resolution=(1024, 1024)):
                                     [max(p[d] for p in points) for d in range(2)]], vertices=len(indices)))
     referenced = {i for tri in triangles for i in tri}
     outside = sum(any(x < 0 or x > 1 for x in uvs[i]) for i in referenced)
-    areas, density, flipped, deg_uv, deg_3d = [], [], 0, 0, 0
+    squared_stretches, flipped, deg_uv, deg_3d = [], 0, 0, 0
     uv_triangles, boxes = [], []
     for tri in triangles:
         t = [uvs[i] for i in tri]
@@ -135,21 +158,10 @@ def inspect_uvs(mesh, texture_resolution=(1024, 1024)):
         a, b, c = (positions[i] for i in tri)
         components = [_cross(*[(p[j], p[k]) for p in (a, b, c)])
                       for j, k in ((1, 2), (2, 0), (0, 1))]
-        scale = max(map(abs, components))
-        deg_3d += scale == 0
-        if signed and scale:
-            # Scale before converting to float so even determinants smaller
-            # than the smallest subnormal still contribute to the norm.
-            norm = math.hypot(*(float(component / scale) for component in components))
-            stretch = abs(signed) / scale / Fraction(norm)
-            try:
-                value = _sqrt_ratio(stretch) * math.sqrt(texture_resolution[0]*texture_resolution[1])
-            except OverflowError:
-                require(False, 'UV_INVALID', 'UV measurements exceed the numeric range.')
-            require(0 < value < math.inf,
-                    'UV_INVALID', 'UV measurements are outside the numeric range.')
-            areas.append(stretch)
-            density.append(value)
+        surface_squared = sum(component**2 for component in components)
+        deg_3d += surface_squared == 0
+        if signed and surface_squared:
+            squared_stretches.append(signed**2 / surface_squared)
         uv_triangles.append(t)
         boxes.append((min(p[0] for p in t), min(p[1] for p in t), max(p[0] for p in t), max(p[1] for p in t)))
     # Grid dimensions are bounded, as are entries per triangle. A pair is
@@ -195,9 +207,17 @@ def inspect_uvs(mesh, texture_resolution=(1024, 1024)):
                     if boxes[a][2] <= boxes[b][0] or boxes[b][2] <= boxes[a][0] or boxes[a][3] <= boxes[b][1] or boxes[b][3] <= boxes[a][1]:
                         continue
                     overlaps += _overlaps(uv_triangles[a], uv_triangles[b])
+    # Density increases with stretch, so both statistics use the same faces.
+    squared_stretches.sort()
+    pixels = texture_resolution[0] * texture_resolution[1]
+
+    def density_mean(a, b):
+        return (_density(a, pixels) + _density(b, pixels)) / 2
+
     return dict(id=mesh.id, status='ok', islands=islands,
                 out_of_range_ratio=outside/len(referenced) if referenced else 0.0,
                 flipped_triangles=flipped, degenerate_uv_triangles=deg_uv,
                 degenerate_3d_triangles=deg_3d, overlapping_triangle_pairs=overlaps,
-                area_stretch=_stats(areas), texel_density_px_per_m=_stats(density),
+                area_stretch=_stats(squared_stretches, _stretch_mean),
+                texel_density_px_per_m=_stats(squared_stretches, density_mean),
                 texture_resolution=list(texture_resolution))

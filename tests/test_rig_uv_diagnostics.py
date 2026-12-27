@@ -159,6 +159,41 @@ class UVTests(unittest.TestCase):
                     inspect_uvs(mesh)
                 self.assertEqual(error.exception.report['code'], 'UV_INVALID')
 
+    def test_tilted_stretch_rounds_ties_to_even(self):
+        s = 2.**-1074
+        # The cross product (0, -5, 12) has length exactly 13.
+        mesh = Mesh('tilted', np.array([[0., 0, 0], [1, 0, 0], [0, 12, 5]]),
+                    np.array([[0, 1, 2]]),
+                    attributes={'TEXCOORD_0': np.array([[0., 0], [6.5, 0], [0, s]])})
+        with self.subTest(stretch='0.5s'):
+            with self.assertRaises(RigError) as error:
+                inspect_uvs(mesh)
+            self.assertEqual(error.exception.report['code'], 'UV_INVALID')
+        for width in (19.5, 32.5):
+            with self.subTest(width=width):
+                mesh.attributes['TEXCOORD_0'][1, 0] = width
+                self.assertEqual(inspect_uvs(mesh)['area_stretch'],
+                                 dict(min=2*s, median=2*s, max=2*s))
+
+        mesh.positions = np.vstack((mesh.positions, [1., 0, 0]))
+        mesh.triangles = np.array([[0, 1, 2], [0, 3, 2]])
+        mesh.attributes['TEXCOORD_0'] = np.array([[0., 0], [26., 0], [0, s], [39., 0]])
+        self.assertEqual(inspect_uvs(mesh)['area_stretch'],
+                         dict(min=2*s, median=2*s, max=3*s))
+
+    def test_tilted_stretch_normal_and_overflow_midpoints(self):
+        mesh = Mesh('tilted', np.array([[0., 0, 0], [1, 0, 0], [0, 12, 5]]),
+                    np.array([[0, 1, 2]]),
+                    attributes={'TEXCOORD_0': np.array([[0, 0], [13*(2**53 + 1), 0], [0, 1]])})
+        self.assertEqual(inspect_uvs(mesh)['area_stretch']['median'], 2**53)
+        mesh.positions[1, 0] = 2.**-970
+        mesh.attributes['TEXCOORD_0'][1, 0] = 13*(2**54 - 2)
+        self.assertEqual(inspect_uvs(mesh)['area_stretch']['max'], sys.float_info.max)
+        mesh.attributes['TEXCOORD_0'][1, 0] += 13
+        with self.assertRaises(RigError) as error:
+            inspect_uvs(mesh)
+        self.assertEqual(error.exception.report['code'], 'UV_INVALID')
+
     def test_subnormal_stretch_median(self):
         s = 2.**-1074
         mesh = square()
