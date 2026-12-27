@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Measure a transparent PNG for advisory 2D-to-3D look development.
+"""Measure a transparent 8-bit RGBA PNG for advisory 2D-to-3D look development.
 
 Pixels with alpha greater than zero are foreground, each counted once without
 alpha weighting. Bounds use Pillow's (left, top, right, bottom) pixel-edge
@@ -60,6 +60,19 @@ def extract_reference(path, identity_palette=None):
         suggested.append({'name': name, 'hex': color, 'linear_srgb': linear, 'source': 'identity'})
 
     data = _read_bounded(path, MAX_SOURCE_BYTES)
+    # Pillow presents 16-bit RGBA PNGs as 8-bit RGBA, losing faint alpha.
+    if (len(data) < 33 or data[:8] != b'\x89PNG\r\n\x1a\n' or
+            data[8:16] != b'\x00\x00\x00\rIHDR' or
+            data[24] != 8 or data[25] != 6):
+        raise ValueError('reference must be a single-frame 8-bit RGBA PNG')
+    # Pillow can replace the initial header with a subsequent IHDR.
+    offset, kind = 8, b''
+    while kind != b'IEND' and offset + 8 <= len(data):
+        length = int.from_bytes(data[offset:offset + 4], 'big')
+        kind = data[offset + 4:offset + 8]
+        if kind == b'IHDR' and offset != 8:
+            raise ValueError('reference PNG has more than one IHDR header')
+        offset += length + 12
     with Image.open(io.BytesIO(data), formats=('PNG',)) as image:
         if image.format != 'PNG' or image.mode != 'RGBA' or getattr(image, 'n_frames', 1) != 1:
             raise ValueError('reference must be a single-frame RGBA PNG')
@@ -89,7 +102,7 @@ def extract_reference(path, identity_palette=None):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('reference', help='single-frame RGBA PNG')
+    parser.add_argument('reference', help='single-frame 8-bit RGBA PNG')
     parser.add_argument('--palette-json', help='JSON file containing the identity.palette mapping')
     args = parser.parse_args()
     try:

@@ -1,8 +1,10 @@
 import json
 import subprocess
+import struct
 import sys
 import tempfile
 import unittest
+import zlib
 from pathlib import Path
 from unittest.mock import patch
 
@@ -52,6 +54,31 @@ class ExtractTests(unittest.TestCase):
         result = extract_reference(self.save(image))
         self.assertEqual([v['hex'] for v in result['histogram']], ['#0000FF', '#00FF00'])
         self.assertEqual([v['hex'] for v in result['suggested_colors']], ['#0000FF', '#00FF00'])
+
+    def test_16_bit_rgba_is_rejected_before_alpha_is_lost(self):
+        def chunk(kind, data):
+            return (struct.pack('>I', len(data)) + kind + data +
+                    struct.pack('>I', zlib.crc32(kind + data)))
+
+        header = struct.pack('>IIBBBBB', 1, 2, 16, 6, 0, 0, 0)
+        # Opaque red followed by blue with alpha 1/65535.
+        pixels = (b'\x00' + struct.pack('>4H', 65535, 0, 0, 65535) +
+                  b'\x00' + struct.pack('>4H', 0, 0, 65535, 1))
+        signature = b'\x89PNG\r\n\x1a\n'
+        ihdr = chunk(b'IHDR', header)
+        rest = chunk(b'IDAT', zlib.compress(pixels)) + chunk(b'IEND', b'')
+        self.path.write_bytes(signature + ihdr + rest)
+        with Image.open(self.path) as image:
+            self.assertEqual(image.mode, 'RGBA')
+            self.assertEqual(image.getpixel((0, 1))[3], 0)
+        with self.assertRaisesRegex(ValueError, '8-bit RGBA'):
+            extract_reference(self.path)
+
+        # A second IHDR can cause Pillow to replace the header it first read.
+        first_header = struct.pack('>IIBBBBB', 1, 2, 8, 6, 0, 0, 0)
+        self.path.write_bytes(signature + chunk(b'IHDR', first_header) + ihdr + rest)
+        with self.assertRaisesRegex(ValueError, 'IHDR'):
+            extract_reference(self.path)
 
     def test_empty_rejected(self):
         with self.assertRaisesRegex(ValueError, 'visible'):
