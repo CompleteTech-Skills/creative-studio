@@ -180,9 +180,15 @@ class ContractTests(unittest.TestCase):
     def test_conventions_are_fixed(self):
         for record in RECORDS:
             for name in record()['conventions']:
-                for new in ('feet', KeyError):
+                for new in ('feet', True, None, KeyError):
                     with self.subTest(record=record, name=name, new=new):
                         self.rejects(edit(record(), 'conventions/' + name, new), 'ACOUSTIC_SCHEMA', '/conventions')
+            with self.subTest(record=record, extra='alice'):
+                self.rejects(edit(record(), 'conventions/alice', 1), 'ACOUSTIC_SCHEMA', '/conventions')
+        self.rejects(edit(table(), 'conventions/bands_hz/0', True), 'ACOUSTIC_SCHEMA', '/conventions')
+        self.rejects(edit(table(), 'conventions/bands_hz/0', Decimal('125')), 'ACOUSTIC_SCHEMA', '/conventions')
+        self.rejects(edit(room(), 'conventions/speed_of_sound_m_s', Decimal('343.0')), 'ACOUSTIC_SCHEMA',
+                     '/conventions')
         self.assertEqual(CONVENTIONS['acoustic-room-spec']['unit'], COORDINATES['unit'])
         # The axes of these records are those of Scene3D.
         self.assertEqual((COORDINATES['handedness'], COORDINATES['up'], COORDINATES['forward']), ('right', '+Y', '+Z'))
@@ -890,6 +896,91 @@ class CommandTests(unittest.TestCase):
             self.passes(value)
         value['room'] = self.write('room.json', payload.replace(b'0.25', b'1e-9999999999999999999999'))
         self.fails(value, 'ACOUSTIC_LIMIT', '/room#/source/position_m')
+
+    def test_binaural_direct_arrival_subtracts_json_decimal_coordinates(self):
+        # At 48 kHz, an offset of 0.3719621088 m along +Z gives 53.5000000012 ear-path frames,
+        # so 54 frames (0.001125 s, indices 0-53) must fail and 55 frames (indices 0-54) must pass,
+        # regardless of whether the room is near the origin or translated by 900000 m.
+        for shift, source_token in ((0, b'0.3719621088'), (900000, b'900000.3719621088')):
+            place = room(geometry=box((4, 3, 5), (0, 0, shift - 1)),
+                         source=dict(position_m=[1, 1, shift + 0.5]),
+                         listener=dict(position_m=[1, 1, shift], forward=[0, 0, 1], up=[0, 1, 0]))
+            value = self.project(place=place, mode='binaural_hrtf', sample_rate=48000, duration_s=.001125)
+            room_bytes = (self.root / 'room.json').read_bytes().replace(
+                f'{shift + 0.5}'.encode(), source_token, 1)
+            value['room'] = self.write('room.json', room_bytes)
+            with self.subTest(shift=shift, frames=54):
+                self.fails(value, 'ACOUSTIC_DURATION', '/duration_s')
+            with self.subTest(shift=shift, frames=55):
+                self.passes(dict(value, duration_s=55 / 48000))
+        # Also test coordinate precision bounding in binaural mode for both source and listener.
+        place = room(geometry=box((5, 3, 5), (-1, 0, -1)), source=dict(position_m=[0.25, 1, 1]),
+                     listener=dict(position_m=[3, 1.5, 1.25], forward=[0, 0, 1], up=[0, 1, 0]))
+        value = self.project(place=place, mode='binaural_hrtf')
+        payload = (self.root / 'room.json').read_bytes()
+        for token in (b'0e-9999999999999999999999', b'1e-400'):
+            with self.subTest(binaural_token=token):
+                value['room'] = self.write('room.json', payload.replace(b'0.25', token, 1))
+                self.passes(value)
+        for marker, asset in ((b'0.25', '/room#/source/position_m'), (b'1.25', '/room#/listener/position_m')):
+            with self.subTest(binaural_limit=asset):
+                value['room'] = self.write('room.json', payload.replace(marker, b'1e-9999999999999999999999', 1))
+                self.fails(value, 'ACOUSTIC_LIMIT', asset)
+
+    def test_conventions_use_json_decimal_tokens(self):
+        # Material table bands_hz.
+        table_bytes = (EXAMPLES / 'standard-materials.json').read_bytes()
+        for target, replacement, valid in (
+                (b'[125,', b'[125.000000000000001,', False),
+                (b'[125,', b'[124.999999999999999,', False),
+                (b'4000]', b'4000.0000000000001]', False),
+                (b'[125,', b'[125.0,', True),
+                (b'[125,', b'[1.25e2,', True)):
+            with self.subTest(kind='acoustic-material-table', replacement=replacement):
+                candidate = table_bytes.replace(target, replacement, 1)
+                if valid:
+                    self.passes(candidate, 'table.json')
+                else:
+                    self.fails(candidate, 'ACOUSTIC_SCHEMA', '/conventions', 'table.json')
+        # Linked material table with perturbed band frequency.
+        with self.subTest(linked='material_table'):
+            bad_table = self.write('table.json', table_bytes.replace(b'[125,', b'[125.000000000000001,', 1))
+            self.fails(dict(room('concrete'), material_table=bad_table), 'ACOUSTIC_SCHEMA',
+                       '/material_table#/conventions')
+        # Room speed_of_sound_m_s.
+        self.write('standard-materials.json', table_bytes)
+        room_bytes = (EXAMPLES / 'voice-booth.json').read_bytes()
+        for replacement, valid in (
+                (b'343.00000000000001', False),
+                (b'342.99999999999999', False),
+                (b'343', True),
+                (b'3.43e2', True)):
+            with self.subTest(kind='acoustic-room-spec', replacement=replacement):
+                candidate = room_bytes.replace(b'343.0', replacement, 1)
+                if valid:
+                    self.passes(candidate, 'room.json')
+                else:
+                    self.fails(candidate, 'ACOUSTIC_SCHEMA', '/conventions', 'room.json')
+        # Linked room with perturbed speed of sound.
+        with self.subTest(linked='room'):
+            bad_room = self.write('voice-booth.json', room_bytes.replace(b'343.0', b'343.00000000000001', 1))
+            impulse_bytes = (EXAMPLES / 'voice-booth-foa.json').read_bytes()
+            linked_impulse = json.loads(impulse_bytes.decode())
+            linked_impulse['room'] = bad_room
+            self.fails(linked_impulse, 'ACOUSTIC_SCHEMA', '/room#/conventions', 'impulse.json')
+        # Impulse bands_hz.
+        self.write('voice-booth.json', room_bytes)
+        impulse_bytes = (EXAMPLES / 'voice-booth-foa.json').read_bytes()
+        for target, replacement, valid in (
+                (b'[125,', b'[125.000000000000001,', False),
+                (b'4000]', b'3999.9999999999999]', False),
+                (b'[125,', b'[125.0,', True)):
+            with self.subTest(kind='room-impulse-spec', replacement=replacement):
+                candidate = impulse_bytes.replace(target, replacement, 1)
+                if valid:
+                    self.passes(candidate, 'impulse.json')
+                else:
+                    self.fails(candidate, 'ACOUSTIC_SCHEMA', '/conventions', 'impulse.json')
 
     def test_wav_size_uses_duration_as_written_in_json(self):
         # These JSON decimals parse to the same binary float, but straddle the half-frame boundary.

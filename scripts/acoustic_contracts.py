@@ -236,6 +236,18 @@ def _compare_number(left, right):
     return 1 if smaller else -1
 
 
+def _equal_json(left, right):
+    if isinstance(left, bool) or isinstance(right, bool):
+        return type(left) is type(right) and left == right
+    if isinstance(left, (int, float)) and isinstance(right, (int, float)):
+        return _compare_number(left, right) == 0
+    if isinstance(left, list) and isinstance(right, list):
+        return len(left) == len(right) and all(_equal_json(a, b) for a, b in zip(left, right))
+    if isinstance(left, dict) and isinstance(right, dict):
+        return left.keys() == right.keys() and all(_equal_json(left[k], right[k]) for k in left)
+    return type(left) is type(right) and left == right
+
+
 def _log_reflection(absorption):
     """Keep the exact decimal complement near 1 even when binary rounding or underflow would distort it."""
     if isinstance(absorption, AcousticJsonFloat) and absorption >= .5:
@@ -419,43 +431,54 @@ def check_impulse(impulse, room, table):
             _check(found - tolerance <= stated <= found + tolerance, 'RT60',
                    'This is not the time that follows from the room.', f'/predicted_rt60/{name}/{band}',
                    expected=found, observed=stated)
-    delay = _last_direct_distance(room, impulse['output_mode']) / SPEED_OF_SOUND_M_S
+    delta = _decimal_offset(room)
+    delay = _last_direct_distance(delta, room['listener'], impulse['output_mode']) / SPEED_OF_SOUND_M_S
     rate = impulse['sample_rate']
     frames = sample_count(impulse['duration_s'], rate)
     if impulse['output_mode'] == 'binaural_hrtf':
         fits = math.floor(delay * rate + .5) < frames
     else:
-        fits = _center_arrival_fits(room, frames, rate)
+        fits = _center_arrival_fits(delta, frames, rate)
     _check(fits, 'DURATION',
            'The response ends before all direct arrivals fit.', '/duration_s',
            expected=dict(above=delay), observed=impulse['duration_s'])
 
 
-def _center_arrival_fits(room, frames, rate):
-    def position(name):
-        # Bound the work even if a tiny JSON token has an enormous negative exponent.
-        tokens = map(_decimal_token, room[name]['position_m'])
-        try:
-            return tuple(Context(prec=len(t), Emin=-LIMITS['record_bytes'], traps=[Inexact]).create_decimal(t)
-                         for t in tokens)
-        except Inexact:
-            raise RigError('ACOUSTIC_LIMIT', 'Coordinate precision exceeds the record budget.',
-                           stage=STAGE, asset=f'/room#/{name}/position_m') from None
+def _position_decimals(room, name):
+    # Bound the work even if a tiny JSON token has an enormous negative exponent.
+    tokens = map(_decimal_token, room[name]['position_m'])
+    try:
+        values = tuple(Context(prec=len(t), Emin=-LIMITS['record_bytes'], traps=[Inexact]).create_decimal(t)
+                       for t in tokens)
+    except Inexact:
+        raise RigError('ACOUSTIC_LIMIT', 'Coordinate precision exceeds the record budget.',
+                       stage=STAGE, asset=f'/room#/{name}/position_m') from None
+    return tuple(v if v else Decimal(0) for v in values)
 
-    source, listener = position('source'), position('listener')
-    places = max(0, *(-v.as_tuple().exponent for v in source + listener))
+
+def _decimal_offset(room):
+    source, listener = _position_decimals(room, 'source'), _position_decimals(room, 'listener')
+    nonzero = [v for v in source + listener if v]
+    top = max((v.adjusted() for v in nonzero), default=0)
+    bottom = min((v.as_tuple().exponent for v in nonzero), default=0)
+    # Keep every digit from the largest integer place to the finest fractional place exact.
+    with localcontext(Context(prec=max(10, top - bottom + 10), Emin=-LIMITS['record_bytes'])):
+        return tuple(a - b for a, b in zip(source, listener))
+
+
+def _center_arrival_fits(delta, frames, rate):
+    places = max((max(0, -v.as_tuple().exponent) for v in delta if v), default=0)
     # Coordinates are bounded by 10^6 and twice the rate by 10^6. Allow 30
     # integer digits for the scaled sum of squares plus all fractional digits.
-    with localcontext(Context(prec=30 + 2 * places)):
+    with localcontext(Context(prec=30 + 2 * places, Emin=-2 * LIMITS['record_bytes'] - 30)):
         # A tie at frames - 1/2 rounds to the first missing frame. Compare
         # squares to avoid rounding the square root or the propagation time.
-        squared = sum((a - b) ** 2 for a, b in zip(source, listener))
+        squared = sum(d * d for d in delta)
         return squared * (2 * rate) ** 2 < ((2 * frames - 1) * int(SPEED_OF_SOUND_M_S)) ** 2
 
 
-def _last_direct_distance(room, mode):
-    listener = room['listener']
-    offset = tuple(source - center for source, center in zip(room['source']['position_m'], listener['position_m']))
+def _last_direct_distance(delta, listener, mode):
+    offset = tuple(float(value) for value in delta)
     distance = math.hypot(*offset)
     if mode != 'binaural_hrtf':
         return distance
@@ -489,8 +512,17 @@ def _schema_check(value, kind):
         if validator.is_type(instance, 'number') and _compare_number(instance, high) > 0:
             yield ValidationError('Value is above the maximum.')
 
+    def const(validator, expected, instance, schema):
+        if not _equal_json(instance, expected):
+            yield ValidationError('Value does not match the constant.')
+
+    def enum_validator(validator, options, instance, schema):
+        if not any(_equal_json(instance, option) for option in options):
+            yield ValidationError('Value is not one of the allowed choices.')
+
     validator = validators.extend(
-        Draft202012Validator, validators=dict(minimum=minimum, maximum=maximum),
+        Draft202012Validator,
+        validators=dict(minimum=minimum, maximum=maximum, const=const, enum=enum_validator),
         type_checker=strict)(schemas()[kind + '.schema.json'])
     try:
         error = next(validator.iter_errors(value), None)
