@@ -76,11 +76,12 @@ def _norm(vector):
 
 
 def _vortex_velocity(axis, norm, position, center, speed, falloff):
-    # Subnormal ulps are disproportionately large relative to the supplied
-    # value. Rescaling such an axis must preserve its exact component ratios.
-    axis_error = tuple(min(Fraction(math.ulp(d)) / 2,
-                           abs(d) / (1 << 53)) if d else 0
-                       for d in axis)
+    # Measure rounding at a common scale so proportional axes have identical
+    # component ratios. Convert the half-ulps back to the determinant's scale
+    # and cap relative error for ratios that underflow or become subnormal.
+    scale = max(map(abs, axis))
+    axis_error = tuple(min(Fraction(math.ulp(d / scale)) * scale / 2,
+                           abs(d) / (1 << 53)) for d in axis)
     # Subtraction and normalization can both lose the small transverse
     # displacement. Form the determinants exactly from the supplied floats.
     offset = tuple(Fraction(p) - Fraction(c) for p, c in zip(position, center))
