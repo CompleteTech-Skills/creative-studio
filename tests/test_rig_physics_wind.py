@@ -1,0 +1,68 @@
+"""Numerical wind samples, independent of any solver or native backend."""
+import json
+import math
+from pathlib import Path
+import random
+import subprocess
+import sys
+import unittest
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
+from physics_wind_presets import sample_wind
+
+
+class WindTests(unittest.TestCase):
+    def sample(self, kind, **kwargs):
+        return sample_wind(kind, position=(0, 0, 0), time=0, **kwargs)
+
+    def test_steady_normalizes_and_falls_off_in_metres(self):
+        self.assertEqual(self.sample('steady_breeze', direction=(3, 0, 0), speed=6), (6, 0, 0))
+        value = sample_wind('steady_breeze', position=(3, 4, 0), time=0,
+                            direction=(3, 0, 0), speed=6, falloff=0.2)
+        self.assertAlmostEqual(value[0], 3)
+
+    def test_vortex_axis_center_and_tangent(self):
+        args = dict(direction=(0, 2, 0), speed=4, center=(1, 0, 0))
+        self.assertEqual(sample_wind('radial_vortex', position=(1, 5, 0), time=0, **args), (0, 0, 0))
+        v = sample_wind('radial_vortex', position=(2, 0, 0), time=0, **args)
+        self.assertAlmostEqual(v[0], 0)
+        self.assertAlmostEqual(v[1], 0)
+        self.assertAlmostEqual(v[2], -4)
+
+    def test_smooth_seeded_variation_and_spatial_change(self):
+        for kind in ('gusting_wind', 'turbulence_noise'):
+            args = dict(direction=(1, 2, 3), speed=3, amplitude=2, period=4, seed=71)
+            at = lambda p, t: sample_wind(kind, position=p, time=t, **args)
+            a, b, c = at((1, 2, 3), 1), at((1, 2, 3), 1.00001), at((1, 2, 3), 2)
+            self.assertLess(math.dist(a, b), .001)
+            self.assertGreater(math.dist(a, c), .001)
+            self.assertNotEqual(a, at((2, 2, 3), 1))
+            self.assertNotEqual(a, sample_wind(kind, position=(1, 2, 3), time=1, **{**args, 'seed': 72}))
+        self.assertNotEqual(at((1, 2, 3), 1), at((1, 2, 3), 5))
+
+    def test_fresh_process_reproducibility_and_no_global_random(self):
+        code = """import json, sys
+sys.path.insert(0, 'scripts')
+from physics_wind_presets import sample_wind
+print(json.dumps([sample_wind(k, position=(1,2,3), time=1.2, direction=(1,1,0), speed=2, amplitude=1, period=3, seed=99) for k in ('gusting_wind','turbulence_noise')]))"""
+        root = Path(__file__).resolve().parents[1]
+        first = subprocess.check_output([sys.executable, '-c', code], cwd=root)
+        self.assertEqual(json.loads(first), json.loads(subprocess.check_output([sys.executable, '-c', code], cwd=root)))
+        random.seed(42)
+        state = random.getstate()
+        self.sample('turbulence_noise', direction=(1, 0, 0), speed=1, seed=4)
+        self.assertEqual(state, random.getstate())
+
+    def test_invalid_inputs(self):
+        for kind in ('steady_breeze', 'gusting_wind', 'radial_vortex', 'turbulence_noise'):
+            with self.subTest(kind=kind), self.assertRaises(ValueError):
+                self.sample(kind, direction=(0, 0, 0), speed=1)
+        for period in (0, -1, float('inf'), float('nan')):
+            with self.subTest(period=period), self.assertRaises(ValueError):
+                self.sample('gusting_wind', direction=(1, 0, 0), speed=1, period=period)
+        with self.assertRaises(ValueError):
+            self.sample('unknown', direction=(1, 0, 0), speed=1)
+
+
+if __name__ == '__main__':
+    unittest.main()
