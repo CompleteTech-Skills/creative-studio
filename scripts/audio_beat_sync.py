@@ -73,20 +73,27 @@ def estimate_beats(path):
     lag = low + int(np.argmax(corr[low:high + 1]))
     if corr[lag] <= 0:
         return empty
+    # Preserve onsets at half the strongest period so a two-beat correlation
+    # peak cannot suppress the beats needed to disambiguate the tempo.
+    separation_lag = lag / 2 if lag / 2 >= low else lag
     # Find strong local onsets, enforcing separation relative to the tempo.
     candidates = np.flatnonzero((flux[1:-1] >= flux[:-2]) & (flux[1:-1] > flux[2:])
                                 & (flux[1:-1] >= flux.max() * 0.08)) + 1
     chosen = []
     for idx in candidates[np.argsort(flux[candidates])[::-1]]:
-        if all(abs(int(idx) - other) >= lag * 0.45 for other in chosen):
+        if all(abs(int(idx) - other) >= separation_lag * 0.45 for other in chosen):
             chosen.append(int(idx))
     # Refine to the first significant sample in the local transient, using the
     # original origin (the STFT was padded by one frame).
     amplitude = np.max(np.abs(signal), axis=1)
     times = []
-    for idx in sorted(chosen):
-        center = idx * _HOP - _FRAME + _FRAME // 2
+    centers = [idx * _HOP - _FRAME + _FRAME // 2 for idx in sorted(chosen)]
+    for i, center in enumerate(centers):
         left, right = max(0, center - _FRAME), min(len(signal), center + _FRAME)
+        if i:
+            left = max(left, (centers[i - 1] + center) // 2)
+        if i + 1 < len(centers):
+            right = min(right, (center + centers[i + 1]) // 2)
         segment = amplitude[left:right]
         if not len(segment):
             continue
@@ -97,8 +104,25 @@ def estimate_beats(path):
     if len(times) < 3:
         return empty
     intervals = np.diff(times)
-    expected = lag * _HOP / rate
-    good = intervals[(intervals > expected * 0.8) & (intervals < expected * 1.2)]
-    if len(good) < 2:
+    # Compare positive local correlation peaks with the observed intervals.
+    # Break ties by correlation strength, retaining the original preference.
+    lags = [candidate for candidate in range(low, high + 1)
+            if corr[candidate] > 0
+            and (candidate == low or corr[candidate] >= corr[candidate - 1])
+            and (candidate == high or corr[candidate] >= corr[candidate + 1])]
+    # Include both rounding choices for half the strongest lag, even when
+    # neither is itself a local maximum of a noisy correlation envelope.
+    lags = sorted(set(lags) | {candidate for candidate in (lag // 2, (lag + 1) // 2)
+                               if low <= candidate <= high and corr[candidate] > 0})
+    best = []
+    best_score = (0, 0.0)
+    for candidate in lags:
+        expected = candidate * _HOP / rate
+        good = intervals[(intervals > expected * 0.8) & (intervals < expected * 1.2)]
+        score = (len(good), corr[candidate])
+        if score > best_score:
+            best, best_score = good, score
+    if len(best) < 2:
         return empty
+    good = best
     return {'status': 'ok', 'bpm': 60.0 / float(np.median(good)), 'beat_times_s': times}

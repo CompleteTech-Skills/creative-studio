@@ -36,6 +36,28 @@ class BeatSyncTests(unittest.TestCase):
                 self.assertEqual(len(result['beat_times_s']), len(times))
                 np.testing.assert_allclose(result['beat_times_s'], times, atol=0.015)
 
+    def test_half_tempo_autocorrelation_peak(self):
+        rate = 32000
+        clicks = 4384 + 16000 * np.arange(20)
+        samples = np.zeros(rate * 11, dtype=np.int16)
+        samples[clicks] = 20000
+        result = estimate_beats(self.write_wav(samples, rate))
+        self.assertEqual(result['status'], 'ok')
+        self.assertAlmostEqual(result['bpm'], 120, delta=1)
+        np.testing.assert_allclose(result['beat_times_s'], clicks / rate, atol=0.015)
+
+    def test_fast_clicks_have_distinct_ordered_times(self):
+        rate = 8000
+        clicks = 1096 + 2400 * np.arange(33)
+        samples = np.zeros(rate * 11, dtype=np.int16)
+        samples[clicks] = 20000
+        result = estimate_beats(self.write_wav(samples, rate))
+        self.assertEqual(result['status'], 'ok')
+        self.assertAlmostEqual(result['bpm'], 200, delta=1)
+        times = result['beat_times_s']
+        self.assertTrue(np.all(np.diff(times) > 0))
+        np.testing.assert_allclose(times, clicks / rate, atol=0.015)
+
     def test_silence_is_explicit(self):
         result = estimate_beats(self.write_wav(np.zeros(16000, dtype=np.int16), 16000))
         self.assertEqual(result['status'], 'insufficient_signal')
