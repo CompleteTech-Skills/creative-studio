@@ -92,7 +92,13 @@ def solve_chain(root_positions, rest_segments, *, fps, substeps, stiffness,
     output[0] = positions
     decay = math.exp(-(drag + damping) * dt)
     cosine, sine = math.cos(angle), math.sin(angle)
+    # Reprojecting the initial pose can turn roundoff into Verlet velocity.
+    at_rest = not gravity.any()
     for frame in range(1, len(roots)):
+        if at_rest and np.array_equal(roots[frame], roots[0]):
+            output[frame] = positions
+            continue
+        at_rest = False
         for step in range(1, substeps + 1):
             root = (roots[frame] if step == substeps else
                     roots[frame - 1] + (roots[frame] - roots[frame - 1]) * (step / substeps))

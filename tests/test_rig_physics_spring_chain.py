@@ -32,6 +32,22 @@ class SpringChainTests(unittest.TestCase):
         expected = np.array([[0., 0., 0.], [0., -1., 0.], [0., -2., 0.]])
         np.testing.assert_allclose(samples, np.broadcast_to(expected, samples.shape), atol=1e-12)
 
+    def test_unlocked_chain_preserves_rest_until_root_moves(self):
+        root = (-7., -24., 0.)
+        rest = [(7., 24., 0.)] + [(0., 1., 0.)] * 39
+        options = dict(fps=1, substeps=1, stiffness=1., drag=0., damping=0.,
+                       gravity=(0., 0., 0.), max_angle_rad=math.pi)
+        moved = (-6., -24., 0.)
+        samples = solve_chain([root] * 66 + [moved] * 2, rest, **options)
+        expected = np.array([root] + [(0., y, 0.) for y in range(40)])
+        np.testing.assert_array_equal(samples[:66], np.broadcast_to(expected, samples[:66].shape))
+        immediate = solve_chain([root, moved, moved], rest, **options)
+        np.testing.assert_array_equal(samples[65:], immediate)
+
+    def test_stationary_root_allows_gravity_to_act(self):
+        samples = self.solve(np.zeros((2, 3)), gravity=(1., 0., 0.))
+        self.assertGreater(samples[1, 1, 0], 0.)
+
     def test_mixed_scale_stationary_chain_starts_at_rest(self):
         roots = np.tile([-1e6, 0., 0.], (4, 1))
         rest = np.array([[1e6, 0., 0.], [1e-6, 1e-6, 0.]])
