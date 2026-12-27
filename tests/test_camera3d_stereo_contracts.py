@@ -28,6 +28,21 @@ def pano(**changes):
 
 
 class StereoContractsTests(unittest.TestCase):
+    def test_unrepresentable_decimal_is_a_validation_error(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'spec.json'
+            for exponent in ('99999999999999999999', '-99999999999999999999'):
+                with self.subTest(exponent=exponent):
+                    payload = json.dumps(rig()).replace('0.063', '1e' + exponent)
+                    path.write_text(payload, encoding='utf-8')
+                    with self.assertRaises(ValueError):
+                        contracts.load(path)
+                    result = subprocess.run([sys.executable, '-S', str(CLI), 'validate',
+                                             '--file', str(path)], capture_output=True, text=True)
+                    self.assertEqual(result.returncode, 1)
+                    self.assertIn('Validation failed:', result.stderr)
+                    self.assertNotIn('Traceback', result.stderr)
+
     def test_valid_rigs_and_rejections(self):
         for mode in ('off_axis', 'parallel'):
             contracts.validate(rig(projection_mode=mode))

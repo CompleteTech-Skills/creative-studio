@@ -5,7 +5,7 @@ Equirectangular eyes are 2:1, VR180 eyes are square, and cube faces are square.
 Budgets count six cube faces or two stereo eyes, including anaglyph inputs.
 """
 from copy import deepcopy
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 import json
 
 from camera3d_contracts import _problem, _read_payload
@@ -52,7 +52,10 @@ class _JsonFloat(float):
     """Keep the original decimal for admission checks on JSON numbers."""
     def __new__(cls, token):
         value = super().__new__(cls, token)
-        value.exact = Decimal(token)
+        try:
+            value.exact = Decimal(token)
+        except InvalidOperation as exc:
+            raise ValueError('JSON number cannot be represented as a decimal') from exc
         return value
 
     def __lt__(self, other):
