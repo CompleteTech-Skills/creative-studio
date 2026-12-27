@@ -19,6 +19,10 @@ from physics_liquid_validation import verify_geometry
 
 SOLVER_NAME='Blender Mantaflow liquid'
 SOLVER_VERSION='bundled with Blender'
+BAKE_CLAIMS=dict(
+    numerical_clock='native adaptive CFL; no rigid fixed-step equivalence claimed',
+    coupling='authored kinematic obstacle to liquid only; no liquid-to-rigid feedback',
+    mass_conservation='not guaranteed or certified')
 
 
 def _native_float(value):
@@ -84,6 +88,14 @@ def _source_mesh_digest(mesh):
     # from_pydata stores local coordinates as float32. Motion belongs to the object.
     vertices=[[_native_float(x) for x in v] for v in mesh['vertices']]
     return core.digest(core.canonical(dict(vertices=vertices,triangles=mesh['triangles'])))
+
+
+def _bake_job(world,settings,meshes,worker,project_manifest,inventory):
+    # The world identifies the scene, but the root project also carries credits.
+    return dict(protocol=1,mode='simulate',expected_blend_sha256=None,world=world,settings=settings,meshes=meshes,
+        project_manifest=project_manifest,source_inventory_sha256=core.digest(core.canonical(inventory)),
+        worker_sha256=core.digest(worker),world_sha256=core.digest(core.canonical(world)),
+        settings_sha256=core.digest(core.canonical(settings)))
 
 
 def _baked_project_digest(report,blend):
@@ -181,9 +193,8 @@ def verify_cache(root, *, expected_world_sha256=None):
             raise core.BackendError('PHYSICS_CACHE_CORRUPT','Malformed retained native project: '+str(exc)) from exc
         job=reader.read('liquid-job.json',32*1024**2)
         report=core.parse(reader.read('liquid-report.json',1024*1024))
-        expected=dict(protocol=1,mode='reopen',expected_blend_sha256=_baked_project_digest(report,blend),
-            world=world,settings=settings,meshes=meshes,worker_sha256=core.digest(worker),
-            world_sha256=manifest['world_sha256'],settings_sha256=manifest['settings_sha256'])
+        bake_job=_bake_job(world,settings,meshes,worker,manifest['project_manifest'],bundle['inventory'])
+        expected=dict(bake_job,mode='reopen',expected_blend_sha256=_baked_project_digest(report,blend))
         core.require(job==core.canonical(expected) and reader.read('worker.py')==worker,'PHYSICS_CACHE_CORRUPT','Liquid worker or source job differs.')
         d=world['components'][0]
         replay=core.parse(reader.read('replay-report.json',1024*1024))
@@ -192,13 +203,14 @@ def verify_cache(root, *, expected_world_sha256=None):
             replay.get('blend_sha256')==expected['expected_blend_sha256'] and
             core.canonical(replay.get('frames'))==core.canonical(list(range(world['frame_range']['end']))),
             'PHYSICS_CACHE_CORRUPT','Liquid replay binding differs.')
-        bake_job=dict(expected,mode='simulate',expected_blend_sha256=None)
         core.require(type(report) is dict and type(report.get('protocol')) is int and report['protocol']==1 and
             report.get('job_sha256')==core.digest(core.canonical(bake_job)) and
             report.get('backend')=='Blender Mantaflow' and report.get('world_sha256')==manifest['world_sha256'] and
             report.get('settings_sha256')==manifest['settings_sha256'] and report.get('native_bake') is True and
             type(report.get('version')) is str and 'Blender '+report['version']==backend_info['application_version'],
             'PHYSICS_CACHE_CORRUPT','Liquid worker report identity differs.')
+        for key,value in BAKE_CLAIMS.items():
+            core.require(report.get(key)==value,'PHYSICS_CACHE_CORRUPT','Liquid bake report differs: '+key)
         mesh_hashes={name:_source_mesh_digest(mesh) for name,mesh in meshes.items()}
         cage=_expected_domain_cage(d)
         for record,filename,phase in ((report,'mesh-samples.json','Bake'),(replay,'replay-mesh-samples.json','Reopened')):
@@ -275,15 +287,18 @@ def simulate(world, source_payloads, destination, *, settings, executable=None, 
     world,settings=admit(world,settings)
     core.require(os.name=='posix' and hasattr(os,'O_NOFOLLOW'),'PHYSICS_PLATFORM_UNSUPPORTED',
         'Trusted cache admission currently supports POSIX; Windows native execution is not advertised.')
-    core.require(type(source_payloads) is dict and 1<=len(source_payloads)<=core.MAX_FILES-32 and
-        all(type(v) is bytes for v in source_payloads.values()) and sum(len(v) for v in source_payloads.values())<=core.MAX_INPUT_BYTES,
+    core.require(type(source_payloads) is dict,'PHYSICS_INPUTS','Liquid sources must be a dictionary.')
+    # Keep the checked paths and immutable bytes together across discovery.
+    source_payloads=source_payloads.copy()
+    core.require(1<=len(source_payloads)<=core.MAX_FILES-32 and all(type(v) is bytes for v in source_payloads.values()),
         'PHYSICS_INPUTS','Liquid sources must be a bounded byte mapping.')
+    input_bytes=sum(map(len,source_payloads.values()))
+    core.require(input_bytes<=core.MAX_INPUT_BYTES,'PHYSICS_INPUTS','Liquid sources exceed the input byte limit.')
     core._paths(source_payloads)
     core.path_name(project_manifest)
     budgets=world['budgets']
     deadline=started+min(180,budgets['timeout_seconds'])
     limit=_storage_limit(budgets)
-    input_bytes=sum(map(len,source_payloads.values()))
     staged=input_bytes
     core.require(staged<=limit and all(len(v)<=budgets['bake_file_bytes'] for v in source_payloads.values()),
         'PHYSICS_RESOURCE_LIMIT','Liquid inputs exceed admitted storage limits.')
@@ -309,15 +324,13 @@ def simulate(world, source_payloads, destination, *, settings, executable=None, 
         core._remaining(deadline)
         identity={**identity,'solver_name':SOLVER_NAME,'solver_version':SOLVER_VERSION}
         for name,payload in source_payloads.items():
-            core.path_name(name);core.require(type(payload) is bytes,'PHYSICS_INPUTS','Source payload must be bytes.')
             core._write(stage/'inputs'/name,payload)
         bundle,meshes,_,_=core._source_admission(stage/'inputs',world,project_manifest)
         core.require(set(bundle['inventory'])==set(source_payloads),'PHYSICS_INPUTS','Source mapping must equal native dependency closure.')
         worker=Path(__file__).with_name('physics_liquid_worker.py').read_bytes()
         write_artifact('worker.py',worker)
         write_artifact('world.json',core.canonical(world));write_artifact('liquid-settings.json',core.canonical(settings))
-        job=dict(protocol=1,mode='simulate',expected_blend_sha256=None,world=world,settings=settings,meshes=meshes,
-            worker_sha256=core.digest(worker),world_sha256=core.digest(core.canonical(world)),settings_sha256=core.digest(core.canonical(settings)))
+        job=_bake_job(world,settings,meshes,worker,project_manifest,bundle['inventory'])
         write_artifact('liquid-job.json',core.canonical(job))
         command=[backend.executable,'--background','--factory-startup','--disable-autoexec','--threads',str(min(2,world['budgets']['cpu_workers'])),
             '--python-exit-code','2','--python',str(stage/'worker.py'),'--',str(stage/'liquid-job.json')]

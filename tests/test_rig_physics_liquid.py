@@ -19,7 +19,7 @@ import unittest
 from contextlib import contextmanager
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]/'scripts'))
 import physics_backends as core
-from physics_liquid import _expected_inlet,_expected_location_curves,_native_float,simulate,verify_cache
+from physics_liquid import BAKE_CLAIMS,_expected_inlet,_expected_location_curves,_native_float,simulate,verify_cache
 from physics_liquid_example import build_liquid_inputs
 from physics_liquid_mesh import canonical_vertices,decode_bobj
 from test_rig_physics_liquid_mesh import encoded,vdb_container
@@ -204,6 +204,8 @@ class LiquidWorkerSampleTests(unittest.TestCase):
             self.assertEqual(report['job_sha256'],core.digest(core.canonical(job)))
             self.assertEqual(report['samples_sha256'],core.digest(payload))
             self.assertEqual(report['blend_sha256'],core.digest(b'final save'))
+            for key,value in BAKE_CLAIMS.items():
+                self.assertEqual(report[key],value)
             self.assertEqual(report['vdb_sha256'],{str(i):core.digest(bytes([i])) for i in range(3)})
             self.assertEqual(report['bobj_sha256'],{str(i):core.digest(bytes([i+6])) for i in range(3)})
             self.assertEqual(report['png_sha256'],{str(i):core.digest(bytes([i+3])) for i in (2,0)})
@@ -343,7 +345,7 @@ class LiquidAdmissionAndCacheTests(unittest.TestCase):
         world_bytes=core.canonical(world);settings_bytes=core.canonical(settings)
         world_hash=core.digest(world_bytes);settings_hash=core.digest(settings_bytes)
         for name,payload in payloads.items():core._write(root/'inputs'/name,payload)
-        _,meshes,_,_=core._source_admission(root/'inputs',world,'project.json')
+        bundle,meshes,_,_=core._source_admission(root/'inputs',world,'project.json')
         core._write(root/'world.json',world_bytes);core._write(root/'liquid-settings.json',settings_bytes)
         worker=Path(core.__file__).with_name('physics_liquid_worker.py').read_bytes()
         # Structural fixture for the container reader only.
@@ -354,6 +356,7 @@ class LiquidAdmissionAndCacheTests(unittest.TestCase):
         blend+=block(b'DNA1',b'SDNANAME')+block(b'ENDB')
         core._write(root/'scene.blend',blend);core._write(root/'worker.py',worker)
         job=dict(protocol=1,mode='reopen',expected_blend_sha256=core.digest(blend),world=world,settings=settings,
+            project_manifest='project.json',source_inventory_sha256=core.digest(core.canonical(bundle['inventory'])),
             meshes=meshes,worker_sha256=core.digest(worker),world_sha256=world_hash,settings_sha256=settings_hash)
         core._write(root/'liquid-job.json',core.canonical(job))
         self._sample_files(root,world['components'][0])
@@ -404,6 +407,7 @@ class LiquidAdmissionAndCacheTests(unittest.TestCase):
             samples_sha256=core.digest((root/'mesh-samples.json').read_bytes()),
             initial_source_transforms=transforms,source_mesh_sha256=mesh_hashes,
             protocol=1,backend='Blender Mantaflow',native_bake=True,version='4.5.3 LTS',build=core.SUPPORTED_BLENDER_BUILD,
+            **BAKE_CLAIMS,
             frame_count=3,render_frames=settings['render_frames'],cache_format='OPENVDB+BOBJECT',
             observed=dict(gravity=[_native_float(v) for v in world['gravity']],
                 fps=world['fps']['numerator'],fps_base=_native_float(world['fps']['denominator']),
@@ -629,6 +633,67 @@ class LiquidAdmissionAndCacheTests(unittest.TestCase):
             self._reject(root,manifest,'worker report identity')
 
     @unittest.skipUnless(os.name=='posix','Liquid cache inspection requires POSIX')
+    def test_project_credits_bind_both_worker_reports(self):
+        with self._cache() as (root,manifest):
+            path=root/'inputs/project.json'
+            project=core.parse(path.read_bytes())
+            project['provenance']['attribution']='Revised fixture credits'
+            path.write_bytes(core.canonical(project))
+            self._reject(root,manifest,'source job')
+
+            # Refresh the job, then just the replay report. Both workers must
+            # have received the exact same source inventory.
+            job_path=root/'liquid-job.json'
+            job=core.parse(job_path.read_bytes())
+            bundle,_,_,_=core._source_admission(root/'inputs',job['world'],'project.json')
+            job['source_inventory_sha256']=core.digest(core.canonical(bundle['inventory']))
+            job_path.write_bytes(core.canonical(job))
+            self._reject(root,manifest,'replay binding')
+            replay_path=root/'replay-report.json'
+            replay=core.parse(replay_path.read_bytes())
+            replay['job_sha256']=core.digest(job_path.read_bytes())
+            replay_path.write_bytes(core.canonical(replay))
+            self._reject(root,manifest,'worker report identity')
+
+    @unittest.skipUnless(os.name=='posix','Liquid staging requires POSIX')
+    def test_staged_jobs_bind_project_path_and_complete_inventory(self):
+        world,payloads,settings=build_liquid_inputs(frames=3,resolution=8)
+        project='pour.json'
+        payloads[project]=payloads.pop('project.json')
+        inventory={name:dict(bytes=len(data),sha256=core.digest(data)) for name,data in payloads.items()}
+        jobs=[]
+        def process(command,stage,*,label,**kwargs):
+            jobs.append(core.parse((stage/'liquid-job.json').read_bytes()))
+            if label=='simulate':
+                staged_project(stage)
+                return {}
+            raise RuntimeError('reopen reached')
+        with tempfile.TemporaryDirectory() as name,patch.object(core.BlenderBackend,'_discover',return_value={}), \
+                patch.object(core,'_run_process',process),self.assertRaisesRegex(RuntimeError,'reopen reached'):
+            simulate(world,payloads,Path(name)/'out',settings=settings,project_manifest=project)
+        self.assertEqual([job['mode'] for job in jobs],['simulate','reopen'])
+        for job in jobs:
+            with self.subTest(mode=job['mode']):
+                self.assertEqual(job.get('project_manifest'),project)
+                self.assertEqual(job.get('source_inventory_sha256'),core.digest(core.canonical(inventory)))
+
+    @unittest.skipUnless(os.name=='posix','Liquid cache inspection requires POSIX')
+    def test_bake_claims_required_after_inventory_refresh(self):
+        with self._cache() as (root,manifest):
+            path=root/'liquid-report.json'
+            original=core.parse(path.read_bytes())
+            for field,conflict in [('numerical_clock','fixed step'),('coupling','two-way'),('mass_conservation','certified')]:
+                for value in (None,conflict):
+                    with self.subTest(field=field,value=value):
+                        report=original.copy()
+                        if value is None:
+                            report.pop(field,None)
+                        else:
+                            report[field]=value
+                        path.write_bytes(core.canonical(report))
+                        self._reject(root,manifest,field)
+
+    @unittest.skipUnless(os.name=='posix','Liquid cache inspection requires POSIX')
     def test_moving_project_cannot_replace_baseline_after_rehashing_reopen(self):
         with self._cache() as (root,_),self._cache(moving=True) as (moving,_):
             substitute_project(root,moving)
@@ -677,11 +742,12 @@ class LiquidAdmissionAndCacheTests(unittest.TestCase):
         (inputs/'project.json').write_bytes(core.canonical(project))
         (root/'world.json').write_bytes(core.canonical(world))
         manifest['world_sha256']=core.digest(core.canonical(world))
-        _,meshes,_,_=core._source_admission(inputs,world,'project.json')
+        bundle,meshes,_,_=core._source_admission(inputs,world,'project.json')
         for name in ('liquid-job.json','liquid-report.json'):
             path=root/name
             record=core.parse(path.read_bytes())
-            if name=='liquid-job.json':record.update(world=world,meshes=meshes)
+            if name=='liquid-job.json':
+                record.update(world=world,meshes=meshes,source_inventory_sha256=core.digest(core.canonical(bundle['inventory'])))
             record['world_sha256']=manifest['world_sha256']
             path.write_bytes(core.canonical(record))
         self._refresh_report_jobs(root)
@@ -845,11 +911,12 @@ class LiquidAdmissionAndCacheTests(unittest.TestCase):
             (inputs/'project.json').write_bytes(core.canonical(project))
             (root/'world.json').write_bytes(core.canonical(world))
             manifest['world_sha256']=core.digest(core.canonical(world))
-            _,meshes,_,_=core._source_admission(inputs,world,'project.json')
+            bundle,meshes,_,_=core._source_admission(inputs,world,'project.json')
             for name in ('liquid-job.json','liquid-report.json'):
                 path=root/name
                 record=core.parse(path.read_bytes())
-                if name=='liquid-job.json':record.update(world=world,meshes=meshes)
+                if name=='liquid-job.json':
+                    record.update(world=world,meshes=meshes,source_inventory_sha256=core.digest(core.canonical(bundle['inventory'])))
                 record['world_sha256']=manifest['world_sha256']
                 path.write_bytes(core.canonical(record))
             self._refresh_report_jobs(root)
@@ -1172,6 +1239,23 @@ runpy.run_module('physics_liquid',run_name='__main__')
                 simulate(world,payloads,Path(name)/'out',settings=settings,cancel_token=token)
             self.assertEqual(error.exception.report['code'],'PHYSICS_CANCELLED')
             self.assertTrue(token.is_set())
+            self.assertEqual(list(Path(name).iterdir()),[])
+
+    @unittest.skipUnless(os.name=='posix','Liquid staging requires POSIX')
+    def test_discovery_cannot_replace_checked_inputs(self):
+        world,payloads,settings=build_liquid_inputs()
+        original=payloads.copy()
+        limit=world['budgets']['temporary_bytes']=sum(map(len,original.values()))
+        def discover(**kwargs):
+            payloads['inlet.obj']=bytes(limit+1)
+            return {}
+        with tempfile.TemporaryDirectory() as name,patch.object(core.BlenderBackend,'_discover',side_effect=discover), \
+                patch.object(core,'_write',wraps=core._write) as write:
+            with self.assertRaises(core.BackendError) as error:
+                simulate(world,payloads,Path(name)/'out',settings=settings)
+            # Only the original inputs fit. The worker file would exceed the limit.
+            self.assertEqual({c.args[0].name:c.args[1] for c in write.call_args_list},original)
+            self.assertEqual(error.exception.report['code'],'PHYSICS_RESOURCE_LIMIT')
             self.assertEqual(list(Path(name).iterdir()),[])
 
     @unittest.skipUnless(os.name=='posix','Liquid staging requires POSIX')

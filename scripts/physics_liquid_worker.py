@@ -36,6 +36,10 @@ def write_samples_and_report(root,job,samples,report):
     report['png_sha256']={str(frame):file_sha256(root/f'{prefix}frame-{frame:04d}.png')
                           for frame in job['settings']['render_frames']}
     if not replay:
+        report.update(
+            numerical_clock='native adaptive CFL; no rigid fixed-step equivalence claimed',
+            coupling='authored kinematic obstacle to liquid only; no liquid-to-rigid feedback',
+            mass_conservation='not guaranteed or certified')
         # Report keys use output frames. Mantaflow numbers its files from one.
         frames=range(job['world']['frame_range']['end'])
         report['vdb_sha256']={str(frame):file_sha256(root/f'cache/data/fluid_data_{frame+1:04d}.vdb')
@@ -152,7 +156,8 @@ def main():
     arg=Path(sys.argv[sys.argv.index('--')+1]).resolve()
     if arg!=root/'liquid-job.json':raise ValueError('Unexpected liquid job path.')
     job=json.loads(arg.read_bytes())
-    fields={'protocol','mode','expected_blend_sha256','world','settings','meshes','worker_sha256','world_sha256','settings_sha256'}
+    fields={'protocol','mode','expected_blend_sha256','world','settings','meshes','worker_sha256','world_sha256','settings_sha256',
+            'project_manifest','source_inventory_sha256'}
     if set(job)!=fields or job['protocol']!=1:raise ValueError('Invalid liquid worker protocol.')
     if hashlib.sha256(Path(__file__).read_bytes()).hexdigest()!=job['worker_sha256']:raise ValueError('Worker source changed.')
     for key in ['world','settings']:
@@ -261,9 +266,7 @@ def main():
         blend_sha256=blend_hash,domain_cage=cage,
         initial_source_transforms=transforms,source_mesh_sha256=mesh_hashes,
         native_bake=True,frame_count=frames,cache_format='OPENVDB+BOBJECT',observed=observed,
-        world_sha256=job['world_sha256'],settings_sha256=job['settings_sha256'],render_frames=settings['render_frames'],
-        numerical_clock='native adaptive CFL; no rigid fixed-step equivalence claimed',
-        coupling='authored kinematic obstacle to liquid only; no liquid-to-rigid feedback',mass_conservation='not guaranteed or certified')
+        world_sha256=job['world_sha256'],settings_sha256=job['settings_sha256'],render_frames=settings['render_frames'])
     write_samples_and_report(root,job,samples,report)
 
 

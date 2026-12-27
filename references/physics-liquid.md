@@ -7,7 +7,10 @@ and compares all output frames with the original evaluated geometry and an
 independent gzip BOBJ mesh decoder. `verify CACHE_DIRECTORY` checks the full
 artifact inventory, source identities and those retained comparisons without
 running Blender. Each worker report records SHA-256 digests of its canonical
-job, mesh sample file and each review PNG it rendered. The bake report also
+job, mesh sample file and each review PNG it rendered. Both jobs include the
+Scene3D project path and a digest of every admitted source path, byte count
+and file hash, including the project itself. Verification rebuilds that
+inventory from the retained inputs. The bake report also
 records a digest for every OpenVDB file and compressed BOBJ mesh. Verification
 checks the exact sets of frames and the retained bytes against these reports.
 Motion checks use decoded surfaces, so changing gzip metadata cannot establish
@@ -24,6 +27,8 @@ This separate adapter admits one unrotated cubic water domain with 8–64 cells
 per side, 2–64 zero-origin output frames, actual sphere/box source meshes,
 static obstacles, or authored translating kinematic obstacles. It records
 native adaptive CFL timing separately from the common world output interval.
+Verification requires the bake report to describe that clock, one-way
+obstacle coupling and the lack of a mass conservation guarantee.
 The step budget must cover every baked frame at the maximum native substep count.
 Density is fixed at normalized water settings; viscosity, initial inlet
 velocity, emission interval and explicit domain boundaries have bounded
