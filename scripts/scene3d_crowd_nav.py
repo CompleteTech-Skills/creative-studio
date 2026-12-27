@@ -9,6 +9,7 @@ also mean that the selected resolution cannot represent a passage.
 """
 from dataclasses import dataclass
 from fractions import Fraction
+from functools import cache
 import heapq
 import math
 
@@ -112,14 +113,13 @@ def route(start, goal, bounds, obstacles, *, cell_size=1.0, clearance=0.0):
     if start == goal:
         return RouteResult('ok', (start,), 0.0)
 
+    @cache
+    def coordinate(axis, index):
+        # Match grid_position by rounding only the final world coordinate.
+        return float(origin[axis] + index * step)
+
     def point(node):
-        x, z = x0 + node[0]*cell_size, z0 + node[1]*cell_size
-        # A large offset can overflow before adding a negative origin.
-        if not math.isfinite(x):
-            x = float(origin[0] + node[0]*step)
-        if not math.isfinite(z):
-            z = float(origin[1] + node[1]*step)
-        return min(x1, x), min(z1, z)
+        return coordinate(0, node[0]), coordinate(1, node[1])
 
     def shortcut_clear(a, b):
         pa, na = a

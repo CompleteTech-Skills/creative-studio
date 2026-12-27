@@ -71,6 +71,20 @@ class NavigationTests(unittest.TestCase):
                 detour = route(start, goal, (.1, 0, .31, .2), walls[:1], cell_size=.2)
                 self.assertEqual(detour.path, (start, (.1, .2), goal))
 
+    def test_exact_grid_edge_stays_clear_of_wall(self):
+        # Index 3 is exactly .1. Rounding 3 * .1 first moves it onto the wall.
+        face = .10000000000000003
+        for a, bounds, wall in (
+                ((.1, 0), (-.2, 0, .2, .1), box(face, 0, .2, .1)),
+                ((0, .1), (0, -.2, .1, .2), box(0, face, .1, .2))):
+            b = (.1, .1)
+            for start, goal in ((a, b), (b, a)):
+                with self.subTest(start=start, goal=goal):
+                    result = route(start, goal, bounds, [wall], cell_size=.1)
+                    self.assertEqual(result.status, 'ok')
+                    self.assertEqual(result.path, (start, goal))
+                    self.assertEqual(result.grid_cost, .1)
+
     def test_exact_boundary_row_allows_detour(self):
         a, b = (0, .6), (.7, .6)
         walls = [box(.3, .6, .4, 1.5)]
