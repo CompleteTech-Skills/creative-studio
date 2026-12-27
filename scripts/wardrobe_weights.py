@@ -85,7 +85,10 @@ def transfer_weights(garment_positions, body_positions, triangles, joint_indices
     body = np.asarray(body_positions, dtype=float)
     faces = np.asarray(triangles)
     indices = np.asarray(joint_indices)
-    weights = np.asarray(joint_weights, dtype=float)
+    # Match validate_skin by summing floating-point rows in their source precision.
+    weights = np.asarray(joint_weights)
+    if weights.dtype.kind != 'f':
+        weights = weights.astype(float)
     if (garment.ndim != 2 or garment.shape[1] != 3 or not np.isfinite(garment).all()
             or body.ndim != 2 or body.shape[1] != 3 or not len(body) or not np.isfinite(body).all()):
         raise ValueError('positions must be finite N by 3 arrays and body cannot be empty')
@@ -99,7 +102,7 @@ def transfer_weights(garment_positions, body_positions, triangles, joint_indices
             or (indices.size and indices.min() < 0)):
         raise ValueError('source influences must be matching arrays of nonnegative joint indices')
     if (not np.isfinite(weights).all() or np.any(weights < 0)
-            or not np.allclose(weights.sum(axis=1), 1, rtol=0, atol=1e-6)):
+            or float(np.max(np.abs(weights.sum(axis=1) - 1))) > 1e-4):
         raise ValueError('source weights must be finite, nonnegative, and normalized')
 
     result_i = np.zeros((len(garment), 4), dtype=indices.dtype)

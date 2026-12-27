@@ -7,7 +7,8 @@ import numpy as np
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
 from wardrobe_weights import transfer_weights
 from rig_models import Mesh, SkinWeights
-from rig_skinning import deform_mesh
+from rig_skinning import deform_mesh, validate_skin
+from test_rig_skinning import bound_fixture
 
 
 class WardrobeWeightsTests(unittest.TestCase):
@@ -156,6 +157,34 @@ class WardrobeWeightsTests(unittest.TestCase):
         i, _ = transfer_weights([[.2, .2, 0]], body, faces, indices, np.ones((6, 1)),
                                 chunk_size=np.uint8(128))
         self.assertEqual(i[0, 0], 0)
+
+    def test_transfer_normalizes_rows_accepted_by_validate_skin(self):
+        rig = bound_fixture()
+        mesh = rig.geometry.meshes[0]
+        skin = rig.weights[mesh.id]
+        skin.weights[0, 0] = .99995
+        skin.weights[2, 0] = 1.00005
+        validate_skin(skin, mesh, rig.skeleton)
+        for faces in (mesh.triangles, []):
+            with self.subTest(faces=faces):
+                indices, weights = transfer_weights(mesh.positions[[0, 2]], mesh.positions,
+                                                    faces, skin.indices, skin.weights)
+                np.testing.assert_array_equal(indices[:, 0], [0, 1])
+                np.testing.assert_array_equal(weights, [[1, 0, 0, 0], [1, 0, 0, 0]])
+
+    def test_transfer_checks_row_sums_in_skin_precision(self):
+        rig = bound_fixture()
+        mesh = rig.geometry.meshes[0]
+        skin = rig.weights[mesh.id]
+        skin.weights = skin.weights.astype(np.float16)
+        skin.indices[0, 1] = 1
+        # The half-precision sum rounds to one, but the promoted sum does not.
+        skin.weights[0, :2] = [.5, .499755859375]
+        validate_skin(skin, mesh, rig.skeleton)
+        indices, weights = transfer_weights(mesh.positions[:1], mesh.positions, mesh.triangles,
+                                            skin.indices, skin.weights)
+        np.testing.assert_array_equal(indices[0, :2], [0, 1])
+        np.testing.assert_allclose(weights[0], [2048/4095, 2047/4095, 0, 0])
 
     def test_invalid_inputs(self):
         for weights in (np.zeros((3, 2)), np.full((3, 2), np.nan), np.array([[1., -1], [1, 0], [1, 0]]), np.full((3, 2), .2)):
