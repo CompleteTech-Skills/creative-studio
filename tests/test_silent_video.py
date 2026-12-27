@@ -21,7 +21,7 @@ from unittest.mock import patch
 import wave
 import zlib
 
-from PIL import Image
+from PIL import Image, ImageCms
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
 import silent_video as video
@@ -893,7 +893,8 @@ class SilentContracts(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, 'invalid or unsafe PNG frame'):
                     video._image(path.read_bytes())
         # A complete chunk in the same place is still accepted, pixels unchanged.
-        build(b'name\x00\x00' + zlib.compress(b'profile'))
+        profile = ImageCms.ImageCmsProfile(ImageCms.createProfile('sRGB')).tobytes()
+        build(b'name\x00\x00' + zlib.compress(profile))
         self.assertEqual(video._image(path.read_bytes()).tobytes(), video._image(frame).tobytes())
 
     def test_mismatched_frame_dimensions_are_rejected(self):

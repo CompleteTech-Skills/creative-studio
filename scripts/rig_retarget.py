@@ -50,7 +50,7 @@ def retarget_pose(source, target, pose: dict, profile: dict) -> dict:
     return _retarget_pose(source, target, pose, profile, baking=False)
 
 
-def _retarget_pose(source, target, pose, profile, *, baking):
+def _retarget_pose(source, target, pose, profile, *, baking, rest_cache=None):
     validate_contract(profile, 'RetargetProfile')
     require(profile['source_rig']==source.manifest['id'] and profile['target_rig']==target.manifest['id'],
             'RIG_RETARGET_ID','Retarget calibration targets different character identities.')
@@ -61,6 +61,7 @@ def _retarget_pose(source, target, pose, profile, *, baking):
     src_bones = {b['id']: b for b in source.skeleton['bones']};dst_bones = {b['id']: b for b in target.skeleton['bones']}
     require(set(mapping) <= set(src_bones) and set(reverse) <= set(dst_bones), 'RIG_RETARGET_MAPPING', 'Retarget mapping references missing joints.')
     source_world = evaluate_fk(source.skeleton, pose);result = neutral_pose(target.skeleton, pose['id']+'-retargeted')
+    rest = {} if rest_cache is None else rest_cache
     # Only ancestors of mapped joints are needed to compute local rotations.
     # A sibling later in the list must not force an unrelated branch through
     # FK before constraints or baking can change it.
@@ -89,6 +90,21 @@ def _retarget_pose(source, target, pose, profile, *, baking):
         if 'translation' in incoming:
             scale = profile['root_scale'] if name == target.skeleton['root'] else bone['length']/src_bones[original]['length']
             delta = np.asarray(incoming['translation'])-src_bones[original]['rest']['translation']
+            if parent:
+                source_parent = src_bones[original]['parent']
+                # FK applies each parent's full linear transform to local offsets.
+                if source_parent:
+                    source_rest = rest.get('source')
+                    if source_rest is None:
+                        source_rest = rest['source'] = evaluate_fk(source.skeleton)
+                    source_linear = source_rest[source_parent][:3, :3]
+                else:
+                    source_linear = np.eye(3)
+                target_rest = rest.get('target')
+                if target_rest is None:
+                    target_rest = rest['target'] = evaluate_fk(target.skeleton)
+                target_linear = target_rest[parent][:3, :3]
+                delta = np.linalg.solve(target_linear, source_linear @ delta)
             values['translation'] = (np.asarray(bone['rest']['translation'])+delta*scale).tolist()
         if 'scale' in incoming:
             values['scale'] = (np.asarray(bone['rest']['scale'])*np.asarray(incoming['scale'])/src_bones[original]['rest']['scale']).tolist()
@@ -141,13 +157,16 @@ def retarget_animation(source, target, clip: dict | str, *, profile=None, partia
     validate_animation(source, clip)
     profile = profile or build_retarget_profile(source, target, partial=partial)
     times = np.linspace(0, clip['duration'], max(2, int(np.ceil(clip['duration']*clip['fps']))+1)).tolist()
+    rest_cache = {}
     poses = [];source_error = 0.
     for t in times:
         evaluated = evaluate_animation(source, clip, t, _validated=True)
         source_error = max(source_error, max((r['residual_m'] for r in evaluated['contacts']), default=0.))
-        poses.append(_retarget_pose(source, target, evaluated['pose'], profile, baking=True))
+        poses.append(_retarget_pose(source, target, evaluated['pose'], profile, baking=True, rest_cache=rest_cache))
     source_chains = {c['id']: c for c in source.manifest['controllers']['ik']}
-    target_chains = target.manifest['controllers']['ik'];sr, tr = evaluate_fk(source.skeleton), evaluate_fk(target.skeleton)
+    target_chains = target.manifest['controllers']['ik']
+    sr = rest_cache.get('source') or evaluate_fk(source.skeleton)
+    tr = rest_cache.get('target') or evaluate_fk(target.skeleton)
     contacts, omissions = [], profile['omissions'].copy()
     for contact in clip['contacts']:
         source_chain = source_chains[contact['chain']]
