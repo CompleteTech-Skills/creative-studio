@@ -87,13 +87,16 @@ class ShardedRegressionTests(unittest.TestCase):
             self.assertTrue(report['ok'], report)
             self.assertEqual(len(report['skipped']), 1)
 
-    def test_only_windows_allows_the_two_posix_particle_skips(self):
+    def test_only_windows_allows_platform_specific_particle_and_clip_skips(self):
         cases = list(gate._cases(gate.load_module('test_vfx2d_particles.py')))
         names = {'test_a_missing_parent_that_becomes_a_symlink_is_refused',
                  'test_missing_parents_are_created_inside_the_pinned_ancestor'}
         skips = [{'test': case.id(), 'reason': 'requires POSIX'} for case in cases
                  if case.id().split('.')[-1] in names]
-        self.assertEqual(len(skips), 2)
+        clips = list(gate._cases(gate.load_module('test_vector_clip2d_contracts.py')))
+        skips.extend({'test': case.id(), 'reason': 'no symlink privilege'} for case in clips
+                     if case.id().endswith('.test_symbolic_links_and_link_loops_are_refused'))
+        self.assertEqual(len(skips), 3)
         other = {'test': 'test_vfx2d_particles.HostileInputTests.test_existing_output_is_never_replaced',
                  'reason': 'unexpected'}
         for system, skipped, unexpected in (('nt', skips, []), ('nt', skips + [other], [other]),

@@ -1,6 +1,7 @@
 """2D vector puppet clip contract: keys, easing, poses, the rig it names, hostile documents and the command."""
 import contextlib
 from copy import deepcopy
+import errno
 import io
 import json
 from pathlib import Path
@@ -472,12 +473,36 @@ class CommandTests(unittest.TestCase):
                 report = self.rejects('VECTOR_CLIP2D_FILE')
                 self.assertEqual('Permission denied' in report['message'], isinstance(error, OSError))
 
+    def test_cli_refuses_symbolic_links_before_opening(self):
+        for option, linked in (('--file', self.document), ('--rig', self.rig)):
+            with self.subTest(option=option), \
+                    mock.patch.object(Path, 'is_symlink', autospec=True, side_effect=lambda path: path == linked), \
+                    mock.patch.object(vector_clip2d, 'open_payload', wraps=vector_clip2d.open_payload) as opened:
+                report = self.rejects('VECTOR_CLIP2D_FILE', None, '--rig', str(self.rig))
+                self.assertIn(option, report['message'])
+                self.assertEqual(opened.call_args_list, [] if option == '--file' else [
+                    mock.call(self.root, self.document.name)])
+
+    def test_symlink_setup_reports_unsupported_links_and_propagates_io_errors(self):
+        privilege = OSError()
+        privilege.winerror = 1314
+        for error in (privilege, OSError(errno.ENOTSUP, 'unsupported'), NotImplementedError()):
+            with mock.patch.object(Path, 'symlink_to', side_effect=error), self.assertRaises(unittest.SkipTest):
+                self.test_symbolic_links_and_link_loops_are_refused()
+        with mock.patch.object(Path, 'symlink_to', side_effect=PermissionError()), self.assertRaises(PermissionError):
+            self.test_symbolic_links_and_link_loops_are_refused()
+
     def test_symbolic_links_and_link_loops_are_refused(self):
         for name, target in (('linked.json', 'clip.json'), ('loop', 'loop')):
             try:
                 (self.root / name).symlink_to(target)
-            except OSError:
-                return  # The delivery gate counts a skip as a failure, and some Windows accounts cannot link.
+            except NotImplementedError:
+                self.skipTest('Symbolic links are unavailable on this platform.')
+            except OSError as exc:
+                # Windows may lack symlink privileges (1314) or filesystem support (1, 50).
+                if exc.errno in (errno.ENOSYS, errno.ENOTSUP) or getattr(exc, 'winerror', None) in (1, 50, 1314):
+                    self.skipTest('Creating symbolic links is unsupported or requires a Windows privilege.')
+                raise
             self.rejects('VECTOR_CLIP2D_FILE', self.root / name)
         self.rejects('VECTOR_CLIP2D_FILE', self.root / 'loop/clip.json')
 
