@@ -31,6 +31,22 @@ class CatmullClarkTests(unittest.TestCase):
                     subdivide(cage)
                 self.assertEqual(error.exception.report['code'], 'MODEL3D_TOPOLOGY')
 
+    def test_nearly_planar_concave_fold_is_rejected(self):
+        points = [[0,0,0], [3,0,0], [3,1,0], [1,1,1e-6], [1,3,0], [0,3,0]]
+        for face in (tuple(range(6)), tuple(reversed(range(6)))):
+            with self.subTest(face=face):
+                cage = editable_mesh(points, [face], normal_mode='flat')
+                with self.assertRaises(RigError) as error:
+                    subdivide(cage)
+                self.assertEqual(error.exception.report['code'], 'MODEL3D_TOPOLOGY')
+
+    def test_thin_rectangle_has_valid_child_triangles(self):
+        cage = editable_mesh([[0,0,0], [1,0,0], [1,4e-12,0], [0,4e-12,0]],
+                             [(0,1,2,3)], normal_mode='flat')
+        result = subdivide(cage)
+        self.assertEqual(len(result.faces), 4)
+        self.assertEqual(len(result.mesh.triangles), 8)
+
     def test_oversized_crease_is_parameter_error(self):
         for value in (10**400, Fraction(-1, 10**400)):
             with self.subTest(value=value):

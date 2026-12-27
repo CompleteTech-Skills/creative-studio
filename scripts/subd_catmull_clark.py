@@ -144,8 +144,8 @@ def subdivide(cage, *, levels=1, creases=None, limits=None):
                 new_weights[_edge(a, mid)] = value-1
                 new_weights[_edge(b, mid)] = value-1
         next_positions = np.asarray(vertex_points+edge_points+face_points)
-        # A planar parent defines an unambiguous front. Check both triangles of
-        # every child against it, including at intermediate refinement levels.
+        # Parents within the native planarity tolerance define a front. Check
+        # both child triangles, including at intermediate refinement levels.
         offset = 0
         for face in faces:
             parent = positions[list(face)]
@@ -157,11 +157,19 @@ def subdivide(cage, *, levels=1, creases=None, limits=None):
             length = np.linalg.norm(normal)
             if length > 1e-12:
                 normal /= length
-                if np.max(np.abs(local @ normal)) <= 1e-8:
+                if np.max(np.abs(local @ normal)) <= 1e-5:
                     for child in child_faces[offset:offset+len(face)]:
-                        quad = (next_positions[list(child)] - parent[0]) / scale
+                        quad = next_positions[list(child)]
                         for a, b, c in ((0, 1, 2), (0, 2, 3)):
-                            require(np.dot(np.cross(quad[b]-quad[a], quad[c]-quad[a]), normal) > 1e-12,
+                            triangle = quad[[a, b, c]]
+                            extent = np.max(np.ptp(triangle, axis=0))
+                            require(np.isfinite(extent) and extent > 0, 'MODEL3D_TOPOLOGY',
+                                    'Subdivision produced a degenerate triangle.')
+                            local_triangle = (triangle - triangle[0]) / extent
+                            cross = np.cross(local_triangle[1], local_triangle[2])
+                            require(np.linalg.norm(cross) > 1e-12, 'MODEL3D_TOPOLOGY',
+                                    'Subdivision produced a degenerate triangle.')
+                            require(np.dot(cross, normal) > 0,
                                     'MODEL3D_TOPOLOGY', 'Subdivision folds a planar face.')
             offset += len(face)
         positions = next_positions
