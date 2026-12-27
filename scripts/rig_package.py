@@ -12,7 +12,7 @@ import zipfile
 import unicodedata
 import errno
 from atomic_publish import _rename_no_replace, _validate_publication_path
-from rig_contracts import merge_limits
+from rig_contracts import DEFAULT_LIMITS, merge_limits
 from rig_errors import RigError, MAX_JSON_BYTES, atomic_bytes, decode_json, job_lock, open_payload, portable_name, require, safe_path, sha256
 from rig_models import load_rig, rig_signature
 from rig_zip import zip_read_scope, open_zip_reader
@@ -281,9 +281,14 @@ def _read_restore_member(archive, source, name, size, archive_path):
 
 def restore_rig(archive_path,destination,*,limits=None):
     require(limits is None or isinstance(limits, dict), 'RIG_LIMIT', 'Limits must be an object.')
-    # Snapshot once so the loader sees only the overrides validated for this restore.
-    overrides = None if limits is None else dict(limits)
-    archive_limits = merge_limits(overrides)
+    # Snapshot once so ZIP checks and the loader use the same caller settings.
+    loader_limits = None if limits is None else dict(limits)
+    archive_limits = merge_limits(loader_limits)
+    # The outer ZIP can exceed the loader's maxima for native bundles.
+    if loader_limits:
+        for key in ('archive_files', 'archive_bytes'):
+            if key in loader_limits:
+                loader_limits[key] = min(archive_limits[key], DEFAULT_LIMITS[key])
     archive_path=Path(archive_path);destination=Path(destination).absolute()
     _validate_publication_path(destination)
     require(archive_path.is_file() and not archive_path.is_symlink(),'RIG_ARCHIVE','Archive must be a regular file.')
@@ -369,7 +374,7 @@ def restore_rig(archive_path,destination,*,limits=None):
                         written+=len(chunk);require(written<=entry['bytes'],'RIG_ARCHIVE_SIZE','Expanded file exceeds inventory.')
                         output.write(chunk);digest.update(chunk)
                 require(digest.hexdigest()==entry['sha256'],'RIG_ARCHIVE_HASH','Restored bytes failed their hash.',asset=name)
-        rig = load_rig(temporary, limits=overrides)
+        rig = load_rig(temporary, limits=loader_limits)
         require(rig_signature(rig.manifest)==inventory['rig_sha256'],'RIG_ARCHIVE_HASH','Restored rig signature differs.')
         _rename_no_replace(temporary,destination)
         return dict(path=str(destination),rig_sha256=inventory['rig_sha256'],files=len(entries),verified=True)

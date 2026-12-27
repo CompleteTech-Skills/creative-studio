@@ -11,6 +11,7 @@ import zipfile
 from rig_test_helpers import fixture
 import rig_package
 import rig_api
+from rig_contracts import DEFAULT_LIMITS
 from rig_errors import RigError, atomic_json, sha256, timestamp
 from rig_load_limits import LoadBudget
 from rig_models import rig_signature, save_geometry
@@ -450,6 +451,24 @@ class PackagePortabilityTests(unittest.TestCase):
         self.assertEqual(caught.exception.report['asset'], 'Old/a')
         self.assertFalse(dest.exists())
         self.assertFalse(list(self.root.glob('.rig-restore-*')))
+
+    def test_restore_accepts_above_default_archive_allowances(self):
+        archive = self.archive_with({})
+        for key, limits in (
+            ('archive_files', {'archive_files': 10001}),
+            ('archive_bytes', dict(DEFAULT_LIMITS, archive_bytes=DEFAULT_LIMITS['archive_bytes'] + 1,
+                                   archive_files=100)),
+        ):
+            with self.subTest(key=key):
+                dest = self.root / key
+                expected = dict(limits)
+                expected[key] = DEFAULT_LIMITS[key]
+                with patch.object(rig_package, 'load_rig', wraps=rig_package.load_rig) as load:
+                    result = rig_package.restore_rig(archive, dest, limits=limits)
+                self.assertTrue(result['verified'])
+                self.assertTrue((dest / 'rig.json').is_file())
+                self.assertEqual(load.call_args.kwargs['limits'], expected)
+                self.assertEqual(limits[key], DEFAULT_LIMITS[key] + 1)
 
     def test_restore_enforces_partial_animation_limit_before_publication(self):
         class FalseDict(dict):
