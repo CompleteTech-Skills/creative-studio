@@ -8,7 +8,7 @@ import sys
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
-DOCUMENTS = ('README.md', 'CONTRIBUTING.md')
+DOCUMENTS = ('README.md', 'CONTRIBUTING.md', 'docs/setup.md')
 ANCHOR = re.compile(r'\]\((?!\w+://)([^)#\s]*)#([^)\s]+)\)')
 # Tools that no command or gate runs yet; the matrix must not present it as usable.
 PLANNED = ('OpenSCAD', 'FreeCAD', 'CadQuery/OCP', '`usd-core`')
@@ -46,7 +46,7 @@ def usage(script):
 
 class DependencyDocumentTests(unittest.TestCase):
     def setUp(self):
-        self.matrix = section('README.md', '### Environments and optional tools')
+        self.matrix = section('docs/setup.md', '## Environments and optional tools')
         self.gates = section('CONTRIBUTING.md', '## Test environments and gates')
 
     def test_links_to_sections_resolve(self):
@@ -56,7 +56,8 @@ class DependencyDocumentTests(unittest.TestCase):
             self.assertTrue(links, document)
             for path, anchor in links:
                 with self.subTest(document=document, anchor=anchor):
-                    self.assertIn(anchor, anchors(read(path or document)))
+                    target = (Path(document).parent / path) if path else Path(document)
+                    self.assertIn(anchor, anchors((ROOT / target).read_text(encoding='utf-8')))
 
     def test_named_environments_exist_and_stay_separate(self):
         named = set(re.findall(r'requirements[\w-]*\.txt', self.matrix + self.gates))
@@ -68,7 +69,7 @@ class DependencyDocumentTests(unittest.TestCase):
         minimal, full = pins('requirements-delivery.txt'), pins('requirements-rig-test.txt')
         self.assertFalse({'numpy', 'pygltflib', 'simplejpeg'} & set(minimal))
         self.assertTrue([name for name in minimal if full.get(name, minimal[name]) != minimal[name]],
-                        'the pins agree now, so README.md can stop keeping these environments apart')
+                        'the pins agree now, so docs/setup.md can stop keeping these environments apart')
 
     def test_every_gate_and_scope_is_documented_as_it_runs(self):
         gates = set(re.search(r'\{([^}]+)\}', usage('test_rig_gate.py')).group(1).split(','))
@@ -130,14 +131,14 @@ class DependencyDocumentTests(unittest.TestCase):
         self.assertIn('HATCH_DECOMPOSITION_BROWSER_TEST=1 python scripts/test_rig_gate.py compatibility', self.gates)
         self.assertRegex(self.gates, r'(?i)component editor skips with its switch off')
         self.assertRegex(self.gates, r'(?i)missing Chromium is an error')
-        self.assertNotRegex(read('README.md'), r'python -m unittest discover -s tests(?: -v)?\s*\n```')
+        self.assertNotRegex(read('README.md') + read('docs/setup.md'), r'python -m unittest discover -s tests(?: -v)?\s*\n```')
 
     def test_all_scope_and_optional_workflows(self):
         self.assertIn('`tests/test_*.py` file directly in `tests/`', self.gates)
         self.assertIn('`tests/optional/`', self.gates)
         for workflow in ('rig-3d.yml', 'lookdev-pbr.yml', 'physics-backends.yml',
                          'scene3d-service.yml', 'silent-video.yml', 'decomposition-analysis.yml',
-                         'render3d-verification.yml', 'atomic-windows.yml'):
+                         'render3d-verification.yml', 'filesystem-publication.yml'):
             self.assertIn('.github/workflows/' + workflow, self.gates)
         for command in ('generate_schemas.py', 'generate_rig_templates.py'):
             self.assertIn('python scripts/' + command + ' --check', self.gates)
