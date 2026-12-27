@@ -19,6 +19,7 @@ class OptimizationDocumentationTests(unittest.TestCase):
         entries = [line for line in skill.splitlines() if line.startswith("- **Models:**")]
         self.assertEqual(len(entries), 1)
         models = entries[0]
+        self.assertIn("](references/model3d/ply.md)", models)
         self.assertIn("](references/model3d/collider-vertex-limit-status.md)", models)
         self.assertIn("python scripts/model3d_optimization.py", models)
         self.assertIn("](references/model3d/optimization.md)", models)
