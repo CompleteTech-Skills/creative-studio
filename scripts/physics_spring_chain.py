@@ -117,6 +117,8 @@ def solve_chain(root_positions, rest_segments, *, fps, substeps, stiffness,
                     if not tangent.any():
                         axis = np.eye(3)[np.argmin(np.abs(direction))]
                         tangent = axis - np.dot(axis, direction) * direction
+                    # A subnormal norm can lose most of its precision.
+                    tangent /= np.max(np.abs(tangent))
                     unit = cosine * direction + sine * (tangent / math.hypot(*tangent))
                 predicted[i + 1] = predicted[i] + lengths[i] * unit
             positions = predicted

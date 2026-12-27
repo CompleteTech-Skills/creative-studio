@@ -111,6 +111,18 @@ class SpringChainTests(unittest.TestCase):
         np.testing.assert_allclose(samples[-1, 1], [1e6, 0., 3e-7],
                                    rtol=0., atol=1e-15)
 
+    def test_subnormal_tangent_preserves_length_and_bend(self):
+        s = math.ulp(0.)
+        roots = [[0., 0., 0.], [2., s, s]]
+        options = self.options | dict(substeps=1)
+        samples = solve_chain(roots, [[1., 0., 0.]], **options)
+        segment = samples[-1, 1] - samples[-1, 0]
+        bend = math.atan2(math.hypot(*segment[1:]), segment[0])
+        with self.subTest('length'):
+            self.assertAlmostEqual(math.hypot(*segment), 1., delta=1e-12)
+        with self.subTest('angle'):
+            self.assertAlmostEqual(bend, options['max_angle_rad'], delta=1e-12)
+
     def test_near_antiparallel_diagonal_cone(self):
         rest = np.array([[1., 1., 0.]])
         roots = np.array([[0., 0., 0.], [2., 2., -2e-12]])
