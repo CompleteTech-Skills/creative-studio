@@ -26,6 +26,15 @@ class FourBarResult:
     output_angle: float
 
 
+def _scaled_gap(end, start, displacement, scale):
+    # Sum before scaling so cancellation preserves the direction of short gaps.
+    try:
+        return math.fsum((end, -start, -displacement)) / scale
+    except OverflowError:
+        # A power-of-two reduction leaves room for all three terms.
+        return math.fsum((end / 4, -start / 4, -displacement / 4)) / (scale / 4)
+
+
 def solve_four_bar(fixed_input, fixed_output, input_length, coupler_length,
                    output_length, input_angle, branch):
     """Solve a four-bar in the XY plane, with angles measured from +X.
@@ -61,37 +70,41 @@ def solve_four_bar(fixed_input, fixed_output, input_length, coupler_length,
         raise ValueError("linkage coordinates exceed the finite numeric range")
     scale = max(abs(dx), abs(dy), crank, coupler, rocker)
     cos_theta, sin_theta = math.cos(theta), math.sin(theta)
-    bx = crank / scale * cos_theta
-    by = crank / scale * sin_theta
-    vx, vy = dx / scale - bx, dy / scale - by
+    crank_x, crank_y = crank * cos_theta, crank * sin_theta
+    bx, by = crank_x / scale, crank_y / scale
+    vx = _scaled_gap(d[0], a[0], crank_x, scale)
+    vy = _scaled_gap(d[1], a[1], crank_y, scale)
     distance = math.hypot(vx, vy)
     r, s = coupler / scale, rocker / scale
     tol = 64 * sys.float_info.epsilon
     if distance <= tol:
         raise FourBarError('coincident_centers')
-    outer, inner = r + s, abs(r - s)
+    radius_delta = (coupler - rocker) / scale
+    outer, inner = r + s, abs(radius_delta)
     if distance > outer + tol or distance < inner - tol:
         raise FourBarError('unreachable')
     if abs(distance - outer) <= tol or abs(distance - inner) <= tol:
         raise FourBarError('singular')
 
     # Heron's factored expression is stable close to either toggle.
-    along = (distance + (r - s) * (r + s) / distance) / 2
+    along = (distance + radius_delta * outer / distance) / 2
     height = math.sqrt((outer - distance) * (outer + distance) *
                        (distance - inner) * (distance + inner)) / (2 * distance)
     ux, uy = vx / distance, vy / distance
     side = 1 if branch == 'elbow_up' else -1
     cx = bx + along * ux - side * height * uy
     cy = by + along * uy + side * height * ux
-    b = (a[0] + bx * scale, a[1] + by * scale)
+    b = (a[0] + crank_x, a[1] + crank_y)
     c = (a[0] + cx * scale, a[1] + cy * scale)
     if not all(math.isfinite(v) for v in (*b, *c)):
         raise ValueError("linkage coordinates exceed the finite numeric range")
     # Check the world-space vectors against both the local solution and the
     # requested lengths: either construction or coordinate rounding can lose
     # precision, and lengths alone cannot detect a change in direction.
-    # Normalize the crank by its own length. A subnormal crank / scale
-    # can erase a component in both the local and rescaled world vectors.
+    # Check the local crank separately because a subnormal component
+    # can lose precision even when the world pivot is accurate.
+    if math.hypot(bx * scale / crank - cos_theta, by * scale / crank - sin_theta) > 2e-12:
+        raise ValueError("insufficient precision for normalized crank")
     actual = tuple(((q[0] - p[0]) / unit, (q[1] - p[1]) / unit)
                    for p, q, unit in ((a, b, crank), (b, c, scale), (d, c, scale)))
     expected = ((cos_theta, sin_theta), (cx - bx, cy - by),
@@ -104,7 +117,13 @@ def solve_four_bar(fixed_input, fixed_output, input_length, coupler_length,
             raise ValueError("insufficient precision for world coordinates")
     # Use normalized vectors for the orientation test to avoid overflow.
     (ix, iy), (kx, ky), (ox, oy) = actual
-    vx, vy = kx - ox, ky - oy  # fixed output minus input pivot
+    # Compare the returned centers directly. Subtracting the two normalized
+    # links can itself rotate a short gap even when both lengths are correct.
+    world_vx = _scaled_gap(d[0], b[0], 0.0, scale)
+    world_vy = _scaled_gap(d[1], b[1], 0.0, scale)
+    if math.hypot(world_vx - vx, world_vy - vy) / distance > 2e-12:
+        raise ValueError("insufficient precision for center separation")
+    vx, vy = world_vx, world_vy
     vlen, klen = math.hypot(vx, vy), math.hypot(kx, ky)
     if (vlen == 0 or klen == 0 or
             side * ((vx / vlen) * (ky / klen) -

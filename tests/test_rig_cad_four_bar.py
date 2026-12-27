@@ -37,6 +37,43 @@ class FourBarTests(unittest.TestCase):
                     with self.subTest(offset=offset, scale=scale, i=i, branch=branch):
                         self.check_linkage(a, d, lengths, i*math.tau/72, branch)
 
+    def test_close_centers_perpendicular_bisector(self):
+        e = 2**-43
+        for origin, gap in ((0, e), (-1, e + 2**-54)):
+            b = origin + 1
+            for branch, side in (('elbow_up', 1), ('elbow_down', -1)):
+                with self.subTest(origin=origin, branch=branch):
+                    result = self.check_linkage((origin, 0), (b + gap, gap),
+                                                (1, 3.5, 3.5), 0, branch)
+                    offset = side * math.sqrt((3.5**2 - gap**2 / 2) / 2)
+                    expected = (b + gap / 2 - offset, gap / 2 + offset)
+                    self.assertLess(math.dist(result.output_pivot, expected), 2e-12)
+
+    def test_close_centers_unequal_radii(self):
+        gap = 2**-43
+        r, s = 3.5 + gap / 4, 3.5
+        for branch in ('elbow_up', 'elbow_down'):
+            with self.subTest(branch=branch):
+                result = self.check_linkage((0, 0), (1 + gap, 0), (1, r, s), 0, branch)
+                # The radius difference is exactly one quarter of the gap.
+                self.assertAlmostEqual(result.output_pivot[0], 1 + gap / 2 + (r + s) / 8,
+                                       delta=2e-12)
+
+    def test_rounded_center_direction_loss(self):
+        e = 2**-43
+        for branch in ('elbow_up', 'elbow_down'):
+            with self.subTest(branch=branch), self.assertRaisesRegex(ValueError, 'precision'):
+                solve_four_bar((1, 0), (2 + e, e), 1 + 2**-52, 3.5, 3.5, 0, branch)
+
+    def test_center_separation_overflow(self):
+        for branch, side in (('elbow_up', 1), ('elbow_down', -1)):
+            with self.subTest(branch=branch):
+                result = solve_four_bar((0, 0), (1e308, 0), 1e308,
+                                        1.5e308, 1.5e308, math.pi, branch)
+                x, y = result.output_pivot
+                self.assertAlmostEqual(x / 1e308, 0, delta=2e-12)
+                self.assertAlmostEqual(y / 1e308, side * math.sqrt(1.25), delta=2e-12)
+
     def test_near_toggle_both_branches(self):
         for branch in ('elbow_up', 'elbow_down'):
             self.check_linkage((0, 0), (1-1e-9, 0), (1, 1, 1), math.pi, branch)
