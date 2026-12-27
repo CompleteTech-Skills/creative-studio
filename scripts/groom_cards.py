@@ -171,6 +171,12 @@ def generate_geometry(guide):
     direction = tangents[:-1] + tangents[1:]
     if np.any(np.sum(np.diff(centers, axis=0) * direction, axis=1) <= 0):
         raise ValueError('Guide loses length in float32')
+    # Opposite edges can cross even when both triangles retain their winding.
+    # Use rows so the last tube edge ends at the duplicated seam vertex.
+    for a in range(sides):
+        for b in range(sides):
+            if _segments_intersect(rows[:-1, a], rows[:-1, a+1], rows[1:, b], rows[1:, b+1]):
+                raise ValueError('Guide produces crossing float32 perimeter edges')
     if sides == 1:
         if _segments_intersect(rows[:-1, 0], rows[1:, 0], rows[:-1, 1], rows[1:, 1]):
             raise ValueError('Guide produces crossing float32 ribbon edges')

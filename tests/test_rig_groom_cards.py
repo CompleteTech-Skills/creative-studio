@@ -91,6 +91,38 @@ class GroomCardsTests(unittest.TestCase):
             point[1] += 2**-21
         groom_cards.generate_geometry(case)
 
+    def test_float32_perimeter_crossing(self):
+        for section, width in (('tube4', 3.25), ('tube6', 2.25)):
+            with self.subTest(section=section):
+                case = guide(cross_section=section, segments=1, twist_rad=0,
+                             width_profile=[width, width],
+                             control_points=[[4, 4, 4], [4, 4.5, 4],
+                                             [4, 5.00000001, 4.5], [4, 5.00000001, 5]])
+                with self.assertRaisesRegex(ValueError, 'crossing'):
+                    groom_cards.generate_geometry(case)
+                groom_cards.generate_geometry(dict(case, width_profile=[1.5, 1.5]))
+
+    def test_float32_ribbon_width_crossing(self):
+        # Only the larger lateral offset survives float32 rounding at x=4.
+        for offset in (1e-7, 1e-6):
+            x = 4 + offset
+            case = guide(segments=1, twist_rad=math.pi, width_profile=[3.25, 3.25],
+                         control_points=[[4, 4, 4], [4, 4.5, 4], [x, 5, 4.5], [x, 5, 5]])
+            if offset == 1e-7:
+                with self.assertRaisesRegex(ValueError, 'crossing'):
+                    groom_cards.generate_geometry(case)
+            else:
+                groom_cards.generate_geometry(case)
+
+    def test_float32_perimeter_crossing_at_seam(self):
+        # The closing edge of the root meets the first edge of the tip.
+        case = guide(cross_section='tube4', segments=1, twist_rad=0,
+                     width_profile=[2.25, 2.25],
+                     control_points=[[4, 4, 4], [4, 4.5, 4],
+                                     [4.25, 5.00000001, 3.5], [4.25, 5.00000001, 3]])
+        with self.assertRaisesRegex(ValueError, 'crossing'):
+            groom_cards.generate_geometry(case)
+
     def test_float32_tube_length_collapse(self):
         for section in ('tube4', 'tube6'):
             for y in (0, 4096):
