@@ -12,16 +12,19 @@ import shutil
 import struct
 import subprocess
 import tempfile
+from types import SimpleNamespace
 
 import numpy as np
 
 from rig_contracts import DEFAULT_LIMITS
 from rig_errors import RigError, decode_json, require
 from rig_import import load_character_model
+from rig_gltf import scene_graph
 from rig_interop import validate_gltf
 
 _PROFILES = frozenset(('quantize', 'meshopt', 'draco'))
-_CODECS = frozenset(('KHR_draco_mesh_compression', 'EXT_meshopt_compression'))
+_CODECS = frozenset(('KHR_draco_mesh_compression', 'EXT_meshopt_compression',
+                     'KHR_meshopt_compression'))
 _MAX_BYTES = DEFAULT_LIMITS['source_bytes']
 
 
@@ -60,10 +63,20 @@ def _decoded(path, doc):
     require(not has_codec(doc), 'MODEL3D_COMPRESS_CORRESPONDENCE',
             'A decoder for the compressed geometry is required for comparison.')
     try:
+        scenes = doc.get('scenes', [])
+        require(isinstance(scenes, list) and len(scenes) == 1,
+                'MODEL3D_COMPRESS_CORRESPONDENCE', 'Exactly one scene is required for comparison.')
+        _, _, order = scene_graph(SimpleNamespace(json=doc))
+        nodes, meshes = doc.get('nodes', []), doc.get('meshes', [])
+        referenced = {nodes[i]['mesh'] for i in order if 'mesh' in nodes[i]}
+        require(referenced == set(range(len(meshes))), 'MODEL3D_COMPRESS_CORRESPONDENCE',
+                'Every mesh must be reachable in the scene.')
         geometry = load_character_model(path).geometry
     except (RigError, ValueError, KeyError, IndexError, TypeError) as exc:
         raise RigError('MODEL3D_COMPRESS_CORRESPONDENCE', 'Geometry could not be decoded for comparison.') from exc
     require(bool(geometry.meshes), 'MODEL3D_COMPRESS_CORRESPONDENCE', 'No comparable mesh geometry was decoded.')
+    require(not any(mesh.morphs for mesh in geometry.meshes), 'MODEL3D_COMPRESS_CORRESPONDENCE',
+            'Morph targets cannot yet be compared.')
     return geometry
 
 
@@ -84,7 +97,8 @@ def compress_glb(source, *, profile='quantize', tolerance_m=0.001, timeout=120):
     """Return (GLB bytes, measurements); never publish an unverified output.
 
     Comparison requires matching mesh partitions and triangle index order. The
-    caller must use canonical meter-space unrigged GLBs. A topology-preserving
+    caller must use canonical meter-space unrigged GLBs without morph targets,
+    with one scene containing every mesh. A topology-preserving
     index order is the correspondence contract, not a general remeshing match.
     """
     require(isinstance(profile, str) and profile in _PROFILES, 'MODEL3D_COMPRESS_PROFILE', 'Unknown compression profile.')

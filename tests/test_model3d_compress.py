@@ -1,5 +1,7 @@
 """Offline compression gate tests with real GLBs and a local fake CLI."""
+import json
 import os
+import struct
 from pathlib import Path
 import sys
 import tempfile
@@ -17,6 +19,26 @@ from model3d_compress import compress_glb
 def make_glb(path, delta=0., triangles=((0, 1, 2),)):
     positions = np.array([[0., 0., 0.], [1. + delta, 0., 0.], [0., 1., 0.]])
     export_geometry(Geometry([Mesh('part', positions, np.array(triangles))], [{}]), path)
+
+
+def edit_glb(path, edit):
+    raw = path.read_bytes()
+    length = struct.unpack_from('<I', raw, 12)[0]
+    doc = json.loads(raw[20:20+length])
+    edit(doc)
+    payload = json.dumps(doc).encode()
+    payload += b' ' * (-len(payload) % 4)
+    tail = raw[20+length:]
+    path.write_bytes(struct.pack('<4sII', b'glTF', 2, 20 + len(payload) + len(tail)) +
+                     struct.pack('<II', len(payload), 0x4e4f534a) + payload + tail)
+
+
+def make_morph_glb(path, weight):
+    positions = np.array([[0., 0., 0.], [1., 0., 0.], [0., 1., 0.]])
+    delta = np.array([[0., 0., .1], [0., 0., 0.], [0., 0., 0.]])
+    mesh = Mesh('part', positions, np.array([[0, 1, 2]]),
+                morphs={'move': {'POSITION': delta}}, morph_defaults={'move': weight})
+    export_geometry(Geometry([mesh], [{}]), path)
 
 
 @unittest.skipIf(os.name == 'nt', 'Executable script fixture requires POSIX')
@@ -99,6 +121,46 @@ class CompressionTests(unittest.TestCase):
         self.output.write_bytes(struct.pack('<4sII', b'glTF', 2, 20 + len(payload) + len(tail)) +
                                 struct.pack('<II', len(payload), 0x4e4f534a) + payload + tail)
         self.assert_code('MODEL3D_COMPRESS_CORRESPONDENCE')
+
+    def test_optional_meshopt_fallback_rejected_on_both_sides(self):
+        for codec in ('EXT_meshopt_compression', 'KHR_meshopt_compression'):
+            for side in ('source', 'output'):
+                with self.subTest(codec=codec, side=side):
+                    make_glb(self.source)
+                    make_glb(self.output)
+                    def add_codec(doc):
+                        view = doc['bufferViews'][0]
+                        view['extensions'] = {codec: {
+                            'buffer': view['buffer'], 'byteOffset': view.get('byteOffset', 0),
+                            'byteLength': view['byteLength'], 'byteStride': 12,
+                            'count': 3, 'mode': 'ATTRIBUTES'}}
+                        doc['extensionsUsed'] = [codec]
+                    edit_glb(getattr(self, side), add_codec)
+                    self.assert_code('MODEL3D_COMPRESS_CORRESPONDENCE')
+
+    def test_morph_default_weight_change_rejected_on_both_sides(self):
+        make_morph_glb(self.source, 1.)
+        make_morph_glb(self.output, 0.)
+        self.assert_code('MODEL3D_COMPRESS_CORRESPONDENCE')
+        make_glb(self.source)
+        self.assert_code('MODEL3D_COMPRESS_CORRESPONDENCE')
+        make_glb(self.output)
+        make_morph_glb(self.source, 1.)
+        self.assert_code('MODEL3D_COMPRESS_CORRESPONDENCE')
+
+    def test_extra_scene_or_unreachable_mesh_rejected_on_both_sides(self):
+        def add_mesh(doc, extra_scene):
+            doc['meshes'].append(doc['meshes'][0].copy())
+            doc['nodes'].append({'mesh': 1})
+            if extra_scene:
+                doc['scenes'].append({'nodes': [len(doc['nodes']) - 1]})
+        for extra_scene in (True, False):
+            for side in ('source', 'output'):
+                with self.subTest(extra_scene=extra_scene, side=side):
+                    make_glb(self.source)
+                    make_glb(self.output)
+                    edit_glb(getattr(self, side), lambda doc: add_mesh(doc, extra_scene))
+                    self.assert_code('MODEL3D_COMPRESS_CORRESPONDENCE')
 
     def test_invalid_parameters_rejected(self):
         for kwargs in ({'timeout': 0}, {'timeout': 121}, {'tolerance_m': float('nan')},
