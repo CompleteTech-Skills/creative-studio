@@ -1,0 +1,279 @@
+"""Additive subdivision, retopology and displacement v1 contracts; importing them loads no numeric backend.
+
+A subdivision spec binds a control cage to its creases and an output budget. A
+retopology report records what was counted on a mesh. A displacement spec binds
+the surfaces and the encoding of a bake. Validation checks shape, bounds and
+internal consistency. It never reads a mesh, and a declared count is a claim.
+"""
+from __future__ import annotations
+
+from copy import deepcopy
+from functools import lru_cache
+import unicodedata
+
+from model3d_contracts import IDENTIFIER_PATTERN, LIMITS as MODEL3D_LIMITS, schemas as model3d_schemas
+from rig_contracts import arr, obj, ref
+from rig_errors import RigError, finite_json, portable_name, require
+
+VERSION = '1.0.0'
+SURFACE, REPORT, DISPLACEMENT = KINDS = ('subd-surface-spec', 'quad-retopo-report', 'multires-displacement-spec')
+OPERATIONS = ('catmull-clark-subdivision', 'quad-retopology', 'multires-displacement-bake')
+UV_BOUNDARIES = ('none', 'edge_only', 'edge_and_corner')
+BIT_DEPTHS = ('float32_exr', 'uint16_png')
+# A quad renders as two triangles, so the Model3D triangle ceiling allows half as many faces.
+LIMITS = dict(levels=5, faces=MODEL3D_LIMITS['triangles'] // 2, vertices=MODEL3D_LIMITS['vertices'],
+              memory_bytes=MODEL3D_LIMITS['memory_bytes'], creases=65536, image_size=8192, margin_px=256)
+BUDGET = ('faces', 'vertices', 'memory_bytes')
+RATIO_TOLERANCE = 1e-9
+
+
+def _need(condition, code, message, **details):
+    prefix = '' if code.startswith('MODEL3D_') else 'SUBD_RETOPO_'
+    require(condition, prefix + code, message, stage='subd-retopo', **details)
+
+
+def _nullable(schema):
+    return {'anyOf': [schema, {'type': 'null'}]}
+
+
+@lru_cache(maxsize=1)
+def _definitions():
+    # One portable path and digest contract rather than an independent policy.
+    file = model3d_schemas()['model3d.schema.json']['$defs']['file']['properties']
+    file = obj({name: file[name] for name in ('path', 'sha256', 'bytes')})
+    identifier = dict(type='string', pattern=IDENTIFIER_PATTERN)
+    version = dict(type='string', maxLength=64,
+                   pattern=r'^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(?![\s\S])')
+    label = dict(type='string', minLength=1, maxLength=1024,
+                 pattern=r'^[^\x00-\x1f\x7f\ud800-\udfff]+(?![\s\S])')
+    unit = dict(type='number', minimum=0, maximum=1)
+
+    def whole(maximum, minimum=0):
+        return dict(type='integer', minimum=minimum, maximum=maximum)
+
+    def document(kind, fields):
+        fields = dict(schema_version={'const': 1}, kind={'const': kind}, id=identifier, version=version, **fields)
+        # The Model3D extension list: later work can attach payloads without a new version.
+        return obj(dict(fields, extensions=arr(obj(dict(namespace=identifier, payload=ref('file'))), 0, 32)),
+                   list(fields))
+
+    vertex = whole(LIMITS['vertices'] - 1)
+    # The first level turns every face corner into a face, so no cage may have more corners than that ceiling.
+    surface = document(SURFACE, dict(
+        cage=obj(dict(file=ref('file'), vertices=whole(LIMITS['vertices'], 3), edges=whole(LIMITS['faces'], 3),
+                      faces=whole(LIMITS['faces'], 1), face_corners=whole(LIMITS['faces'], 3))),
+        level=whole(LIMITS['levels'], 1),
+        edge_creases=arr(obj(dict(vertices=arr(vertex, 2, 2), weight=unit)), 0, LIMITS['creases']),
+        vertex_creases=arr(obj(dict(vertex=vertex, weight=unit)), 0, LIMITS['creases']),
+        uv_boundary={'enum': list(UV_BOUNDARIES)},
+        limits=obj({name: whole(LIMITS[name], 1) for name in BUDGET})))
+
+    faces, sides = MODEL3D_LIMITS['triangles'], 3 * MODEL3D_LIMITS['triangles']
+    report = document(REPORT, dict(
+        source=ref('file'), output=_nullable(ref('file')),
+        tools=arr(obj(dict(name=label, version=_nullable(label))), 1, 32),
+        target_faces=_nullable(whole(LIMITS['faces'], 1)), symmetry_axis={'enum': ['x', 'y', 'z', None]},
+        preserve_sharp=_nullable(dict(type='boolean')),
+        status={'enum': ['completed', 'failed']},
+        result=_nullable(obj(dict(
+            vertices=whole(LIMITS['vertices'], 3), edges=whole(sides, 3), triangles=whole(faces), quads=whole(faces),
+            ngons=whole(faces), face_corners=whole(sides, 3), boundary_edges=whole(sides),
+            non_manifold_edges=whole(sides), interior_vertices=whole(LIMITS['vertices']),
+            interior_valence4_vertices=whole(LIMITS['vertices']), singularity_poles=whole(LIMITS['vertices']),
+            quad_ratio=unit, interior_valence4_ratio=_nullable(unit),
+            signed_volume_m3=_nullable(dict(type='number', minimum=-1e27, maximum=1e27)))))))
+
+    displacement = document(DISPLACEMENT, dict(
+        base_cage=ref('file'), surface=ref('file'), sculpt=ref('file'),
+        channels={'enum': ['height', 'vector']}, space={'enum': ['tangent', 'object']},
+        bit_depth={'enum': list(BIT_DEPTHS)}, scale_m=dict(type='number', minimum=1e-9, maximum=1e6), midlevel=unit,
+        image=obj(dict(width=whole(LIMITS['image_size'], 1), height=whole(LIMITS['image_size'], 1),
+                       margin_px=whole(LIMITS['margin_px'])))))
+    return dict(file=file, documents=dict(zip(KINDS, (surface, report, displacement))))
+
+
+def schemas():
+    """Fresh Draft 2020-12 schemas; callers cannot mutate the canonical definitions."""
+    definitions = deepcopy(_definitions())
+    return {kind + '.schema.json': {
+        '$schema': 'https://json-schema.org/draft/2020-12/schema', 'title': 'Hatch ' + kind.replace('-', ' ') + ' v1',
+        'description': 'Structural validation only; runtime checks counts, budgets, consistency and exact payloads.',
+        '$defs': {'file': deepcopy(definitions['file'])}, **document}
+        for kind, document in definitions['documents'].items()}
+
+
+def file_references(value):
+    """Return the payloads a structurally valid document declares, in document order."""
+    files = [value['cage']['file']] if value['kind'] == SURFACE else [
+        value[name] for name in ('source', 'output', 'base_cage', 'surface', 'sculpt') if name in value]
+    files += [item['payload'] for item in value.get('extensions', [])]
+    return [item for item in files if item is not None]
+
+
+def crease_sharpness(weight):
+    """Convert a 0 to 1 crease weight to OpenSubdiv and OpenUSD sharpness, where 10 never softens.
+
+    This is Blender's mapping for its crease_edge and crease_vert attributes.
+    """
+    return 10 * weight * weight
+
+
+def subdivided_counts(cage, level):
+    """Return the exact element counts of a manifold cage after Catmull-Clark subdivision.
+
+    Every face corner becomes one quad, so only the first level depends on the face sizes.
+    """
+    vertices, edges, faces, corners = (int(cage[name]) for name in ('vertices', 'edges', 'faces', 'face_corners'))
+    for _ in range(int(level)):
+        vertices, edges, faces, corners = vertices + edges + faces, 2 * edges + corners, corners, 4 * corners
+    return dict(vertices=vertices, edges=edges, faces=faces, face_corners=corners)
+
+
+def _surface(value):
+    cage = value['cage']
+    vertices, edges, faces, corners = (cage[name] for name in ('vertices', 'edges', 'faces', 'face_corners'))
+    # A manifold edge has one or two sides. Every vertex is used, and so has at least two edges.
+    _need(3 * faces <= corners and vertices <= edges <= corners <= 2 * edges and
+          2 * edges <= vertices * (vertices - 1), 'CAGE', 'The counts cannot belong to one manifold cage.',
+          asset='/cage')
+    pairs, corner_ids = set(), set()
+    for index, crease in enumerate(value['edge_creases']):
+        first, second = crease['vertices']
+        # One spelling for each edge, so a repeat cannot hide behind the other direction.
+        _need(first < second < vertices, 'CREASE', 'Name two vertices of the cage, the lower index first.',
+              asset=f'/edge_creases/{index}/vertices')
+        _need((first, second) not in pairs, 'CREASE', 'Each edge may have one crease.', asset=f'/edge_creases/{index}')
+        pairs.add((first, second))
+    _need(len(pairs) <= edges, 'CREASE', 'There are more creased edges than edges in the cage.', asset='/edge_creases')
+    for index, crease in enumerate(value['vertex_creases']):
+        vertex = crease['vertex']
+        _need(vertex < vertices, 'CREASE', 'Name a vertex of the cage.', asset=f'/vertex_creases/{index}/vertex')
+        _need(vertex not in corner_ids, 'CREASE', 'Each vertex may have one crease.', asset=f'/vertex_creases/{index}')
+        corner_ids.add(vertex)
+    counts = subdivided_counts(cage, value['level'])
+    for name in ('faces', 'vertices'):
+        limit = value['limits'][name]
+        _need(counts[name] <= limit, 'MODEL3D_TOPOLOGY_LIMIT', f'The subdivided surface exceeds its {name} budget.',
+              asset='/limits/' + name, expected=limit, observed=counts[name])
+
+
+def _result(value):
+    def check(condition, message, name=''):
+        _need(condition, 'TOPOLOGY', message, asset='/result' + name)
+
+    vertices, edges, corners = value['vertices'], value['edges'], value['face_corners']
+    triangles, quads, ngons = value['triangles'], value['quads'], value['ngons']
+    boundary, nonmanifold = value['boundary_edges'], value['non_manifold_edges']
+    interior, regular, poles = (value[name] for name in
+                                ('interior_vertices', 'interior_valence4_vertices', 'singularity_poles'))
+    faces = triangles + quads + ngons
+    spare = corners - 3 * triangles - 4 * quads
+    check(faces > 0 and (spare >= 5 * ngons if ngons else spare == 0), 'Face corners must agree with the face counts.')
+    check(boundary + nonmanifold <= edges, 'A defect count exceeds its element count.')
+    # Each corner starts one side. Inner edges have two sides, boundary edges one, nonmanifold edges three or more.
+    spare = corners - (2 * edges - boundary + nonmanifold)
+    check(spare >= 0 if nonmanifold else spare == 0, 'Face and edge counts cannot belong to one mesh.')
+    # An interior vertex touches no boundary or nonmanifold edge, and each of those edges has two ends.
+    outer, open_edges = vertices - interior, boundary + nonmanifold
+    check(2 <= outer <= 2 * open_edges if open_edges else outer == 0,
+          'Interior vertices must agree with the boundary and nonmanifold edges.', '/interior_vertices')
+    check(regular + poles == interior, 'Every interior vertex is either regular or a pole.', '/singularity_poles')
+    check(value['signed_volume_m3'] is None or open_edges == 0, 'Only a closed manifold mesh has a volume.',
+          '/signed_volume_m3')
+    # The valences sum to 2 * edges; a used vertex has at least two edges and a regular one has four.
+    check(vertices + regular <= edges and (regular < vertices or edges == 2 * vertices),
+          'This many vertices of valence 4 cannot fit the edge count.', '/interior_valence4_vertices')
+    for name, part, total in (('quad_ratio', quads, faces), ('interior_valence4_ratio', regular, interior)):
+        ratio = part / total if total else None
+        check(value[name] is None if ratio is None else
+              value[name] is not None and abs(value[name] - ratio) <= RATIO_TOLERANCE,
+              'A ratio must follow from its counts, and is null when there is nothing to count.', '/' + name)
+
+
+def _report(value):
+    completed, output = value['status'] == 'completed', value['output']
+    _need((value['result'] is not None) == completed, 'STATUS', 'Exactly the completed runs have a result.',
+          asset='/result')
+    # Without a target the run only audits its source, and the result describes that mesh.
+    _need((output is not None) == (completed and value['target_faces'] is not None), 'OUTPUT',
+          'Exactly the completed runs with a target have an output.', asset='/output')
+    audit = value['target_faces'] is None
+    _need(not audit or value['symmetry_axis'] is None, 'OUTPUT', 'An audit cannot request symmetry.',
+          asset='/symmetry_axis')
+    _need(audit == (value['preserve_sharp'] is None), 'OUTPUT',
+          'Exactly the runs with a target say whether sharp edges are kept.', asset='/preserve_sharp')
+    if completed:
+        _result(value['result'])
+
+
+def _displacement(value):
+    _need(value['channels'] == 'vector' or value['space'] == 'tangent', 'ENCODING',
+          'A height is measured along the surface normal, so its space is tangent.', asset='/space')
+    _need(value['bit_depth'] != 'float32_exr' or value['midlevel'] == 0, 'ENCODING',
+          'Float pixels hold signed values, so their midlevel is 0.', asset='/midlevel')
+
+
+_SEMANTICS = dict(zip(KINDS, (_surface, _report, _displacement)))
+# These files play different parts in one run, so none may stand in for another.
+_SEPARATE = {REPORT: ('source', 'output'), DISPLACEMENT: ('base_cage', 'surface', 'sculpt')}
+
+
+def check_surface(displacement, surface):
+    """Check that a displacement spec and the subdivision spec it names use the same cage.
+
+    The caller still has to compare the subdivision spec with its declared SHA-256.
+    """
+    for value, kind in ((displacement, DISPLACEMENT), (surface, SURFACE)):
+        validate_contract(value)
+        _need(value['kind'] == kind, 'KIND', 'Expected a different kind of document.', expected=kind)
+    base, cage = displacement['base_cage'], surface['cage']['file']
+    _need((base['sha256'], base['bytes']) == (cage['sha256'], cage['bytes']), 'SURFACE',
+          'The subdivision spec describes another cage.', asset='/surface')
+    return displacement
+
+
+def _schema_error(value, schema):
+    """Return the first error, followed into the first branch of a nullable field."""
+    from jsonschema import Draft202012Validator
+    error = next(Draft202012Validator(schema).iter_errors(value), None)
+    while error and error.context:
+        error = next(item for item in error.context if item.schema_path[0] == 0)
+    return error
+
+
+def validate_contract(value):
+    """Validate strict shape and internal consistency; never read files or run an operation."""
+    finite_json(value)
+    kind = value.get('kind') if isinstance(value, dict) else None
+    _need(isinstance(kind, str) and kind in KINDS, 'KIND', 'Expected a versioned subdivision or retopology document.',
+          expected=list(KINDS))
+    try:
+        error = _schema_error(value, schemas()[kind + '.schema.json'])
+    except ImportError as exc:
+        raise RigError('SUBD_RETOPO_DEPENDENCY', 'Install requirements-rig.txt for contract validation.',
+                       stage='subd-retopo') from exc
+    if error:
+        # Library messages repeat the rejected value or field name, which may be a local path.
+        # Only a missing field's name comes from the schema.
+        message, expected = 'This value is not valid here.', {error.validator: error.validator_value}
+        if error.validator in ('required', 'pattern'):
+            message, expected = error.message if error.validator == 'required' else message, None
+        elif error.validator == 'additionalProperties':
+            message, expected = 'This object has an unknown field.', list(error.schema['properties'])
+        raise RigError('SUBD_RETOPO_SCHEMA', message, stage='subd-retopo', expected=expected,
+                       asset='/' + '/'.join(map(str, error.absolute_path)))
+    _SEMANTICS[kind](value)
+    files, aliases = {}, {}
+    for item in file_references(value):
+        path = portable_name(item['path'])
+        alias = unicodedata.normalize('NFC', path).casefold()
+        _need(path == unicodedata.normalize('NFC', path) and aliases.setdefault(alias, path) == path, 'PATH',
+              'Paths must use Unicode NFC and must not case-collide.', asset=path)
+        _need(files.setdefault(path, item) == item, 'HASH_CONFLICT', 'Conflicting records for the same path.',
+              asset=path)
+    separate = [value[name]['path'] for name in _SEPARATE.get(kind, ()) if value[name] is not None]
+    _need(len(set(separate)) == len(separate), 'PATH', 'Each of these files needs its own path.',
+          expected=list(_SEPARATE.get(kind, ())))
+    _need(sum(item['bytes'] for item in files.values()) <= MODEL3D_LIMITS['total_bytes'], 'LIMIT',
+          'Declared payloads exceed the total file limit.', expected=MODEL3D_LIMITS['total_bytes'])
+    return value
