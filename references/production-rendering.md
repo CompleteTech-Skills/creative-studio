@@ -106,24 +106,25 @@ Movie creation runs the available FFmpeg with one encoder thread, explicit H.264
 
 ## Loudness and peak limiting
 
-A render never changes the level of its mix unless you ask. Add either option to `render` to master the final mix:
+Mastering is optional. Add either option to `render` to master the final mix. For the pilot example, restore the project first.
 
 ```bash
+python scripts/production_sources.py restore-pilot --destination output/milo-luma
 python scripts/production.py render \
-  --project examples/production-pilot/project.json \
+  --project output/milo-luma \
   --scene seed-exchange \
   --destination work/seed-exchange --target-lufs -16.0 --ceiling-dbfs -1.0
 ```
 
 `--target-lufs` (-40 to -5) applies one gain to the whole mix. `--ceiling-dbfs` (-20 to 0, default -1 when only a target is given) limits its peaks and works alone. The limiter receives the unclipped sum of overlapping tracks. It has a 3 dB soft knee, starts about 5 ms before a peak, recovers over about 32 ms and gives both channels the same gain. The ceiling uses a true-peak measurement at four times the sample rate. A meter with finer oversampling can read above that ceiling, especially on bright or noisy sounds. Brief noise bursts can differ by more than 1 dB.
 
-The written file is measured again before it is accepted. It must be within 1 LU of the target and at or below the ceiling. A ceiling can make the target unreachable for a mix with a few loud hits in near silence. A very quiet mix can also hit the 40 dB gain limit. Digital silence passes through unchanged. A requested target fails if the mix contains sound and its loudness is undefined, for example when every measurement block falls below the meter's absolute gate.
+The processor measures each written file. For audible mixes it accepts a result only within 1 LU of any requested target and at or below the ceiling. If the bounded gain search finds no such result under the ceiling, it returns `AUDIO_TARGET_UNREACHABLE`. A ceiling can make the target unreachable for a mix with a few loud hits in near silence. A very quiet mix can also hit the 40 dB gain limit. Digital silence passes through unchanged. A requested target fails if the mix contains sound and its loudness is undefined, for example when every measurement block falls below the meter's absolute gate.
 
-The renderer checks the one-hour mastering limit, WAV size and project `max_work_bytes` before drawing any frames. If mastering fails after frames have been drawn, the renderer discards the staged WAV and keeps the frames for reuse. Retrying in a previously completed folder can return its manifest to `partial` until a successful render completes it again.
+Before drawing any frames for a mastered render, the renderer checks the one-hour limit, the project’s `max_work_bytes` budget, the track count and sample rates, and the size of each output WAV. If mastering fails after frames have been drawn, the renderer discards the staged WAV and keeps the frames for reuse. Retrying in a previously completed folder can return its manifest to `partial` until a successful render completes it again.
 
-`audio.mastering` in the manifest records the settings, gain, largest reduction, levels before and after, and how many samples the plain mix would have clipped. For a scene, only the assembled mix is mastered; the WAVs of its shots are not. Render again without the options to get the plain mix back.
+`audio.mastering` in the manifest records the settings, gain, largest reduction, levels before and after, and how many samples the plain mix would have clipped. For a scene, only the assembled mix is mastered. Each shot keeps its plain WAV. Render again without the options to get the plain mix back.
 
-The standalone `measure` and `master` commands need only Python. Both accept uncompressed signed 16-bit PCM WAV files with one or two channels, sample rates from 8 to 192 kHz, a file size of at most 512 MiB, and a duration of at most one hour.
+The standalone `measure` and `master` commands need only Python. The `master` command requires a new destination and writes the PCM audio without extra metadata chunks. Both accept uncompressed signed 16-bit PCM WAV files with one or two channels, sample rates from 8 to 192 kHz, a file size of at most 512 MiB, and a duration of at most one hour.
 
 ```bash
 python scripts/production_audio_dsp.py measure --input work/seed-exchange/audio.wav

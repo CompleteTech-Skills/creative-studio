@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import argparse
 from array import array
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager, suppress
 import io
 import json
 import math
@@ -361,6 +361,7 @@ def master(signal, path, settings):
               'The mix cannot reach the loudness target because its loudness is undefined. '
               'Supply audio with measurable loudness or use a peak ceiling alone.', expected=target)
         target = None
+
     def attempt(gain_db, margin):
         gain = 10 ** (gain_db / 20)
         edges = _envelope(peaks, gain, ceiling - margin)
@@ -370,15 +371,15 @@ def master(signal, path, settings):
         level, loudness = after['true_peak_dbtp'], after['lufs_approx']
         safe = level is None or level <= ceiling
         error = 0.0 if target is None else math.inf if loudness is None else target - loudness
-        return edges, after, level, loudness, safe, error
+        return min(edges), after, level, loudness, safe, error
 
     gain_db = 0.0 if target is None else target - before['lufs_approx']
     # Start a little lower: other meters interpolate peaks slightly differently.
     margin, tried = .1, None
-    lower = upper = best = None
+    lower = upper = best = drop = None
     for passes in range(1, MAX_PASSES + 1):
         gain_db = round(min(gain_db, MAX_GAIN_DB), 2)
-        edges, after, level, loudness, safe, error = attempt(gain_db, margin)
+        min_edge, after, level, loudness, safe, error = attempt(gain_db, margin)
         if safe and abs(error) <= TOLERANCE_LU and (best is None or abs(error) < best[0]):
             best = abs(error), gain_db, margin
         if passes == MAX_PASSES:
@@ -386,8 +387,18 @@ def master(signal, path, settings):
         if not safe:
             margin += level - ceiling + .01
             # Changing the limiter invalidates the previous gain measurements.
-            lower = upper = tried = None
+            lower = upper = tried = drop = None
             continue
+        # Keep an interval to revisit if the upward search fails. Even the
+        # first gain can admit quiet blocks. A loss beyond the largest gain
+        # reduction suggests the gate has already moved on that first pass.
+        if error > TOLERANCE_LU and loudness is not None:
+            if tried is None:
+                predicted = before['lufs_approx'] + gain_db
+                if predicted - loudness > -_decibels(min_edge / UNITY) + AIM_LU:
+                    drop = target - before['lufs_approx'] - TOLERANCE_LU, gain_db, loudness
+            elif tried[0] < gain_db and tried[1] > loudness:
+                drop = tried[0], gain_db, loudness
         if abs(error) <= AIM_LU or gain_db == MAX_GAIN_DB and error > 0:
             break
 
@@ -412,16 +423,35 @@ def master(signal, path, settings):
             gain_db += max(10.0, (MAX_GAIN_DB - gain_db) / 2)
         else:
             gain_db += error / min(1.0, max(.2, slope))
+    if best is None and safe and error > TOLERANCE_LU and drop is not None:
+        # Approach the drop from below, within the same pass budget. Keep
+        # the original failure diagnostic unless a measured pass succeeds.
+        left, right, low_level = drop
+        while passes < MAX_PASSES and right - left > .01:
+            mid = round((left + right) / 2, 2)
+            if not left < mid < right:
+                break
+            probe = attempt(mid, margin)
+            passes += 1
+            _, _, _, probe_loudness, probe_safe, probe_error = probe
+            if probe_safe and abs(probe_error) <= TOLERANCE_LU:
+                gain_db = mid
+                min_edge, after, level, loudness, safe, error = probe
+                break
+            if probe_loudness is not None and probe_loudness > low_level:
+                left = mid
+            else:
+                right = mid
     if best is not None and (not safe or abs(error) > best[0]):
         _, gain_db, margin = best
-        edges, after, level, loudness, safe, error = attempt(gain_db, margin)
+        min_edge, after, level, loudness, safe, error = attempt(gain_db, margin)
         passes += 1
     _need(safe, 'AUDIO_CEILING_UNREACHABLE', 'The limiter could not hold the requested peak ceiling.',
           expected=ceiling, observed=_rounded(level))
     message = ('The mix cannot reach the loudness target below the peak ceiling. '
                'Choose a lower target or a higher ceiling.')
     if gain_db == MAX_GAIN_DB and error > TOLERANCE_LU:
-        if min(edges) == UNITY:
+        if min_edge == UNITY:
             message = (f'The mix cannot reach the loudness target within the {MAX_GAIN_DB:g} dB gain limit. '
                        'Choose a lower target.')
         elif before['lufs_approx'] + MAX_GAIN_DB < target - TOLERANCE_LU:
@@ -431,7 +461,7 @@ def master(signal, path, settings):
           message, expected=target, observed=_rounded(loudness))
     return {'version': VERSION, 'processor_sha256': processor_sha256(),
             **settings, 'normalized': target is not None, 'gain_db': gain_db,
-            'max_reduction_db': _rounded(-_decibels(min(edges) / UNITY)), 'passes': passes,
+            'max_reduction_db': _rounded(-_decibels(min_edge / UNITY)), 'passes': passes,
             'before': _public(before), 'after': _public(after)}
 
 
@@ -471,7 +501,10 @@ def _with_wave(path, use):
     name = path.name
     failure = 'The input is missing, linked, not a regular file or cannot be read.'
     try:
-        root = path.parent.resolve()
+        # Resolving a missing or non-directory component followed by ".."
+        # can otherwise turn an invalid request into a different, valid input.
+        _need(path.parent.is_dir(), 'AUDIO_INPUT', failure)
+        root = path.parent.resolve(strict=True)
         with open_payload(root, name) as (stream, info):
             _need(info.st_size <= MAX_BYTES, 'AUDIO_LIMIT', 'The input exceeds the WAV size limit.',
                   expected=MAX_BYTES, observed=info.st_size)
@@ -515,14 +548,29 @@ def measure_wav(path):
                                             'levels': measure(signal), 'listened': False})
 
 
+@contextmanager
+def audio_stage(parent):
+    """Keep each WAV private until publication, preserving the outcome on cleanup errors."""
+    directory = tempfile.TemporaryDirectory(prefix='.audio-', dir=parent)
+    try:
+        yield Path(directory.name) / 'mix.wav'
+    finally:
+        # A failed cleanup cannot undo a rename or replace a processing error.
+        with suppress(OSError):
+            directory.cleanup()
+
+
 def master_wav(path, destination, *, target_lufs=None, ceiling_dbfs=None):
     """Write a mastered copy to a new file; the input is never changed."""
-    from atomic_publish import _rename_no_replace
+    from atomic_publish import _rename_no_replace, _validate_publication_path
     settings = mastering_settings(target_lufs, ceiling_dbfs)
     _need(settings is not None, 'AUDIO_SETTINGS', 'Give a loudness target, a peak ceiling or both.')
     destination = Path(destination)
-    _need('\0' not in os.fspath(destination), 'AUDIO_DESTINATION',
-          'The destination path must not contain a null character.')
+    try:
+        encoded = _validate_publication_path(destination)
+    except ValueError:
+        encoded = None
+    _need(encoded is not None, 'AUDIO_DESTINATION', 'The destination path cannot be encoded or contains a null byte.')
 
     def output_error():
         return RigError('AUDIO_OUTPUT', 'The mastered file could not be written; nothing was published.',
@@ -533,8 +581,7 @@ def master_wav(path, destination, *, target_lufs=None, ceiling_dbfs=None):
             _need(not os.path.lexists(destination), 'AUDIO_DESTINATION',
                   'The destination already exists; choose a new path.')
             destination.parent.mkdir(parents=True, exist_ok=True)
-            folder = stack.enter_context(tempfile.TemporaryDirectory(prefix='.audio-', dir=destination.parent))
-            stage = Path(folder) / 'mastered.wav'
+            stage = stack.enter_context(audio_stage(destination.parent))
             receipt = master(signal, stage, settings)
             return stage, {'ok': True, **_shape(signal), 'sha256': sha256(stage),
                            'mastering': receipt, 'listened': False}
@@ -553,8 +600,15 @@ def master_wav(path, destination, *, target_lufs=None, ceiling_dbfs=None):
     raise output_error()
 
 
+class _AudioArgumentParser(argparse.ArgumentParser):
+    def error(self, message):
+        # argparse can include local paths in its diagnostic.
+        raise RigError('AUDIO_USAGE', 'Invalid audio arguments. Run with --help for usage.',
+                       stage='production-audio')
+
+
 def main(argv=None):
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = _AudioArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest='command', required=True)
     levels = commands.add_parser('measure', help='Report the levels of a 16-bit PCM WAV.')
     levels.add_argument('--input', required=True)
@@ -562,8 +616,8 @@ def main(argv=None):
     copy.add_argument('--input', required=True)
     copy.add_argument('--destination', required=True, help='New WAV file; an existing one is never replaced.')
     add_mastering_arguments(copy)
-    args = parser.parse_args(argv)
     try:
+        args = parser.parse_args(argv)
         if args.command == 'measure':
             result = measure_wav(args.input)
         else:
@@ -577,9 +631,15 @@ def main(argv=None):
 
 
 def add_mastering_arguments(parser):
-    parser.add_argument('--target-lufs', type=float,
+    def level(value):
+        try:
+            return float(value)
+        except ValueError:
+            raise argparse.ArgumentTypeError('expected a numeric audio level') from None
+
+    parser.add_argument('--target-lufs', type=level,
                         help='Normalize to this integrated loudness, for example -16.0.')
-    parser.add_argument('--ceiling-dbfs', type=float,
+    parser.add_argument('--ceiling-dbfs', type=level,
                         help='Limit 4x-oversampled peaks to this level '
                              f'(default {DEFAULT_CEILING_DBFS} when a target is given).')
 

@@ -353,6 +353,16 @@ class AudioDspTests(unittest.TestCase):
             self.assertLessEqual(levels['true_peak_dbtp'], -6.0)
             self.assertEqual(3, result['passes'])
 
+    def test_normalization_can_back_off_when_the_initial_gain_admits_a_quiet_tail(self):
+        clicks = [0] * (10 * RATE)
+        clicks[400::800] = [325] * 100
+        source = write_wav(self.home / 'tail.wav', clicks + [0] * RATE + [2, -2] * (6 * RATE))
+        output = self.home / 'tail-mastered.wav'
+        result = dsp.master_wav(source, output, target_lufs=-27.4, ceiling_dbfs=-1)['mastering']
+        self.assertEqual(result['after'], dsp.measure_wav(output)['levels'])
+        self.assertAlmostEqual(-27.4, result['after']['lufs_approx'], delta=1)
+        self.assertLessEqual(result['after']['true_peak_dbtp'], -1)
+
     def test_normalization_continues_when_limiting_absorbs_part_of_a_gain_step(self):
         period = RATE // 5
         values = [value if index % period < period // 10 else round(value / 15)
@@ -423,6 +433,59 @@ class AudioDspTests(unittest.TestCase):
                 'master', '--input', source, '--destination', output, '--ceiling-dbfs', '-1'))
         self.assertEqual([source], list(self.home.iterdir()))
         self.assertTrue(dsp.master_wav(source, output, ceiling_dbfs=-1)['ok'])
+
+    def test_mix_rechecks_sources_before_replacing_previous_audio(self):
+        tracks = self.tracks()[:1]
+        output = self.home / 'audio.wav'
+        output.write_bytes(b'previous')
+        master = dsp.master
+
+        def edit_after_processing(*args):
+            receipt = master(*args)
+            write_wav(self.home / tracks[0]['file']['path'], [0] * (RATE + 1))
+            return receipt
+
+        with patch.object(dsp, 'master', edit_after_processing), self.assertRaisesRegex(ValueError, 'changed'):
+            self.mix(output.name, tracks, mastering={'ceiling_dbfs': -1})
+        self.assertEqual(b'previous', output.read_bytes())
+        self.assertFalse(list(self.home.glob('.audio-*')))
+
+    def test_stage_cleanup_preserves_publication_and_refusal(self):
+        source = write_wav(self.home / 'source.wav', [1, -1] * RATE)
+        tracks = [{'file': {'path': source.name, 'sha256': file_hash(source)}}]
+        cleanup = tempfile.TemporaryDirectory.cleanup
+
+        def cleanup_error(stage):
+            cleanup(stage)
+            raise OSError('cleanup failed')
+
+        with patch.object(tempfile.TemporaryDirectory, 'cleanup', cleanup_error):
+            for name, write in (
+                ('standalone.wav', lambda path, **settings: dsp.master_wav(source, path, **settings)),
+                ('mix.wav', lambda path, **settings: self.mix(path.name, tracks, mastering=settings)),
+            ):
+                output = self.home / name
+                with self.subTest(name=name, case='refused'), self.assertRaises(RigError) as caught:
+                    write(output, target_lufs=-16)
+                self.assertEqual('AUDIO_TARGET_UNREACHABLE', caught.exception.report['code'])
+                self.assertFalse(output.exists())
+                with self.subTest(name=name, case='published'):
+                    result = write(output, ceiling_dbfs=-1)
+                    self.assertEqual(file_hash(output), result['sha256'])
+
+    def test_invalid_input_parent_cannot_select_a_different_file(self):
+        source = write_wav(self.home / 'source.wav', [1, -1])
+        for parent in (self.home / 'missing', source):
+            with self.subTest(parent=parent.name):
+                invalid = parent / '..' / source.name
+                if not invalid.is_file():
+                    self.assertEqual('AUDIO_INPUT', self.failure('measure', '--input', invalid))
+
+    def test_bad_command_arguments_return_private_json_errors(self):
+        for args in (('measure', '--bad', self.home), ('master', '--input', 'in.wav',
+                      '--destination', 'out.wav', '--target-lufs', self.home)):
+            with self.subTest(command=args[0]):
+                self.assertEqual('AUDIO_USAGE', self.failure(*args))
 
     def test_early_refusal_preserves_existing_partial(self):
         source = write_wav(self.home / 'quiet.wav', tone(440, 3, 1))
@@ -553,6 +616,15 @@ class AudioDspTests(unittest.TestCase):
                     dsp.master_wav(source, self.home / name, ceiling_dbfs=-1)
                 self.assertEqual('AUDIO_DESTINATION', caught.exception.report['code'])
                 self.assertEqual([source], list(self.home.iterdir()))
+
+    def test_unencodable_destination_is_rejected_before_staging(self):
+        source = write_wav(self.home / 'source.wav', [1, -1])
+        with (patch.object(os, 'fsencode', side_effect=UnicodeError('invalid filename')),
+              patch.object(dsp.tempfile, 'TemporaryDirectory', side_effect=AssertionError('staged')),
+              self.assertRaises(RigError) as caught):
+            dsp.master_wav(source, self.home / 'out.wav', ceiling_dbfs=-1)
+        self.assertEqual('AUDIO_DESTINATION', caught.exception.report['code'])
+        self.assertEqual([source], list(self.home.iterdir()))
 
     def test_command_reports_levels_and_never_replaces_a_file(self):
         source, output = write_wav(self.home / 'in.wav', tone(440, 3000, 1)), self.home / 'out.wav'
@@ -717,6 +789,24 @@ class ProductionMasteringTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, 'mastering processor'):
                     _render_artifacts(self.project, shot, target, bundle=bundle)
 
+    def test_missing_or_changed_mastering_settings_invalidate_cached_audio(self):
+        from production_workflow import _cached_render_freshness
+
+        bundle = load_project(self.project / 'project.json')
+        shot, scene = self.project / 'shot', self.project / 'scene'
+        render_shot(bundle, 'first', shot, mastering={'target_lufs': -16})
+        render_scene(bundle, 'scene-one', scene, mastering={'ceiling_dbfs': -1})
+        for folder in (shot, scene):
+            manifest = self.manifest(folder)
+            if folder == shot:
+                del manifest['audio']['mastering']
+            else:
+                manifest['audio']['mastering']['ceiling_dbfs'] = -20
+            (folder / 'render-manifest.json').write_bytes(canonical(manifest))
+        stale = _cached_render_freshness(self.project, bundle)['affected_renders']
+        self.assertEqual({'shot/render-manifest.json', 'scene/render-manifest.json'},
+                         {item['path'] for item in stale})
+
     def test_scene_render_is_mastered_only_on_request(self):
         plain, mastered = self.home / 'plain', self.home / 'mastered'
         self.assertEqual(0, self.command('--scene', 'scene-one', '--destination', str(plain))[0])
@@ -737,6 +827,16 @@ class ProductionMasteringTests(unittest.TestCase):
         self.assertEqual({'rendered_frames': 0, 'reused_frames': 6}, repeated['operation'])
         self.assertEqual(before['audio'], repeated['audio'])
 
+    def test_render_numeric_errors_do_not_echo_paths(self):
+        import production
+        for option in ('--target-lufs', '--ceiling-dbfs'):
+            errors = io.StringIO()
+            with self.subTest(option=option), contextlib.redirect_stderr(errors):
+                with self.assertRaises(SystemExit) as caught:
+                    production.build_parser().parse_args(['render', option, str(self.home)])
+                self.assertEqual(2, caught.exception.code)
+                self.assertNotIn(self.home.name, errors.getvalue())
+
     def test_an_unreachable_shot_target_keeps_the_rendered_frames(self):
         output = self.home / 'shot'
         status, errors = self.command('--shot', 'first', '--destination', str(output), '--target-lufs', '99')
@@ -746,6 +846,7 @@ class ProductionMasteringTests(unittest.TestCase):
         status, errors = self.command('--shot', 'first', '--destination', str(output),
                                       '--target-lufs', '-5', '--ceiling-dbfs', '-20')
         self.assertEqual(2, status)
+        self.assertEqual('AUDIO_TARGET_UNREACHABLE', json.loads(errors.splitlines()[-1])['code'])
         self.assertIn('cannot reach the loudness target', errors)
         self.assertIn('peak ceiling', errors)
         self.assertIn('higher ceiling', errors)
@@ -764,6 +865,7 @@ class ProductionMasteringTests(unittest.TestCase):
         status, errors = self.command('--scene', 'scene-one', '--destination', str(output),
                                       '--target-lufs', '-5', '--ceiling-dbfs', '-20')
         self.assertEqual(2, status)
+        self.assertEqual('AUDIO_TARGET_UNREACHABLE', json.loads(errors.splitlines()[-1])['code'])
         self.assertIn('cannot reach the loudness target', errors)
         partial = self.manifest(output)
         self.assertEqual('partial', partial['status'])
@@ -802,6 +904,43 @@ class ProductionMasteringTests(unittest.TestCase):
         with (patch('production_render._lock_output', side_effect=AssertionError('entered render')),
               self.assertRaisesRegex(ValueError, '512 MiB')):
             render_scene(bundle, 'scene-one', output, mastering={'ceiling_dbfs': -1})
+        self.assertFalse(output.exists())
+
+    def test_mastering_preflights_every_track_and_the_combined_track_count(self):
+        bundle = load_project(self.project / 'project.json')
+        tracks = bundle['shots']['first']['audio']
+        second = bundle['shots']['second']
+        bundle['scenes'][0]['shots'] = [bundle['shots']['first'], second]
+        other = write_wav(self.project / 'other.wav', [1, -1], rate=48000)
+        other_track = {**tracks[1], 'file': {'path': other.name, 'sha256': file_hash(other)}}
+        first = tracks[0]
+        for name, render, identifier, shot_tracks, scene_tracks, problem in (
+            ('mixed-shot', render_shot, 'first', [first, other_track], [], 'rate mismatch'),
+            ('mixed-scene', render_scene, 'scene-one', [first], [other_track], 'rate mismatch'),
+            ('track-count', render_scene, 'scene-one', [first] * 17, [first] * 16, 'at most 32'),
+        ):
+            with self.subTest(case=name):
+                tracks[:] = [{**track, 'id': f'cue-{i}'} for i, track in enumerate(shot_tracks)]
+                second['audio'] = [{**track, 'id': f'other-{i}'} for i, track in enumerate(scene_tracks)]
+                output = self.home / name
+                with (patch('production_render._lock_output', side_effect=AssertionError('entered render')),
+                      self.assertRaisesRegex(ValueError, problem)):
+                    render(bundle, identifier, output, mastering={'ceiling_dbfs': -1})
+                self.assertFalse(output.exists())
+
+    def test_render_rejects_a_truncated_header_without_a_traceback(self):
+        cue = self.project / 'cue.wav'
+        cue.write_bytes(b'RIFF')
+        path = self.project / 'scene-one.json'
+        scene = json.loads(path.read_text('utf-8'))
+        for track in scene['shots'][0]['audio']:
+            track['file']['sha256'] = file_hash(cue)
+        path.write_bytes(canonical(scene) + b'\n')
+        refresh_project_hashes(self.project)
+        output = self.home / 'damaged'
+        status, errors = self.command('--shot', 'first', '--destination', str(output), '--ceiling-dbfs', '-1')
+        self.assertEqual(2, status)
+        self.assertIn('invalid PCM WAV', errors)
         self.assertFalse(output.exists())
 
     def test_mastering_work_counts_against_the_render_budget(self):

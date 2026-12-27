@@ -310,8 +310,14 @@ def _settings(bundle, shot):
 
 
 def _wave_info(root, reference, expected_rate=None):
+    path, digest, info, _ = _inspect_wave(root, reference, expected_rate)
+    return path, digest, info
+
+
+def _inspect_wave(root, reference, expected_rate):
     path = safe_path(root, reference["path"])
-    if not path.is_file() or path.stat().st_size > MAX_AUDIO_BYTES:
+    metadata = path.stat() if path.is_file() else None
+    if metadata is None or metadata.st_size > MAX_AUDIO_BYTES:
         raise ValueError("audio file missing or larger than 512 MiB: " + reference["path"])
     digest = file_hash(path)
     if reference.get("sha256") and reference["sha256"] != digest:
@@ -332,23 +338,33 @@ def _wave_info(root, reference, expected_rate=None):
                 source.setpos(info["sample_count"]-1)
                 if len(source.readframes(1)) != info["channels"]*info["sample_width"]:
                     raise ValueError("truncated audio PCM payload: " + reference["path"])
-    except wave.Error as exc:
+    except (wave.Error, EOFError, RuntimeError) as exc:
         raise ValueError("invalid PCM WAV: " + reference["path"]) from exc
-    return path, digest, info
+    return path, digest, info, _audio_fingerprint(metadata)
 
 
 def _audio_rate(root, track):
     return _wave_info(root, track["file"])[2]["sample_rate"] if track is not None else 48000
 
 
-def _preflight_mastering(bundle, track, frame_count, fps, mastering, available_bytes):
+def _preflight_mastering(bundle, shots, frame_count, fps, mastering, available_bytes):
     if mastering is None:
         return None
     from production_audio_dsp import mastering_settings
 
     if mastering_settings(**mastering) is None:
         return None
-    rate = _audio_rate(bundle["root"], track)
+    if sum(len(shot.get("audio", [])) for shot in shots) > MAX_AUDIO_TRACKS:
+        raise ValueError("at most 32 audio tracks may be mixed")
+    rate = None
+    for shot in shots:
+        tracks = shot.get("audio", [])
+        for track in tracks:
+            rate = _wave_info(bundle["root"], track["file"], rate)[2]["sample_rate"]
+        # Silent children still produce plain 48 kHz stereo WAVs.
+        if len(shots) > 1:
+            _mix_sample_count(shot["duration_frames"], fps, rate if tracks else 48000, 2)
+    rate = rate or 48000
     _mix_sample_count(frame_count, fps, rate, 2, mastering=True, available_bytes=available_bytes)
     return rate
 
@@ -480,7 +496,7 @@ def render_shot(bundle, shot_id, output_dir, *, resume=True, max_frames=None,
                 raise ValueError("destination belongs to a different project/shot or render kind")
 
     check_owner()
-    audio_rate = _preflight_mastering(bundle, next(iter(shot.get("audio", [])), None), duration,
+    audio_rate = _preflight_mastering(bundle, [shot], duration,
                                      settings["fps"], mastering, remaining)
     output_dir.mkdir(parents=True, exist_ok=True)
     with _lock_output(safe_path(output_dir, ".render.lock")):
@@ -671,6 +687,8 @@ def validate_render(output_dir, *, require_complete=True):
         expected = sample_at_frame(manifest["frame_count"], audio["sample_rate"], manifest["fps"])
         if info["sample_count"] != expected or any(info[key] != audio[key] for key in info):
             raise ValueError("offline audiovisual duration/channel/rate/sample count mismatch")
+        if audio.get("mix_sha256") != _mix_hash(audio):
+            raise ValueError("mixed audio sources or mastering settings differ from the mix hash")
     fps = fps_fraction(manifest["fps"])
     duration = Fraction(manifest["frame_count"], 1)/fps
     return {"ok": True, "kind": "offline-frame-and-pcm-validation", "frame_count": len(frames),
@@ -775,13 +793,7 @@ def render_scene(bundle, scene_id, output_dir, *, resume=True, track_layers=True
     remaining = budget - resources["combined_work_bytes"]
     if remaining < 0:
         raise ValueError("combined scene/shot manifest work estimate exceeds max_work_bytes; split the scene or reduce layers")
-    first_track = next((track for shot in scene["shots"] for track in shot.get("audio", [])), None)
-    audio_rate = _preflight_mastering(bundle, first_track, count, settings["fps"], mastering, remaining)
-    if audio_rate is not None:
-        # Each shot also writes a plain stereo WAV, including silent shots at 48 kHz.
-        for shot in scene["shots"]:
-            shot_rate = _audio_rate(bundle["root"], next(iter(shot.get("audio", [])), None))
-            _mix_sample_count(shot["duration_frames"], settings["fps"], shot_rate, 2)
+    audio_rate = _preflight_mastering(bundle, scene["shots"], count, settings["fps"], mastering, remaining)
     output_dir.mkdir(parents=True, exist_ok=True)
     with _lock_output(safe_path(output_dir, ".scene.lock")):
         has_checkpoint = _check_scene_destination(output_dir, bundle["project"]["id"], scene_id)
@@ -948,6 +960,22 @@ def _mix_sample_count(frame_count, fps, sample_rate, channels, *, mastering=Fals
     return count
 
 
+def _mix_hash(audio):
+    """Bind the recorded mix inputs, including the opt-in mastering settings."""
+    identity = {key: audio[key] for key in ("sources", "frame_count", "fps", "sample_rate", "channels")}
+    if "mastering" in audio:
+        receipt = audio["mastering"]
+        if not isinstance(receipt, dict) or not {"target_lufs", "ceiling_dbfs"} <= receipt.keys():
+            raise ValueError("incomplete audio mastering settings")
+        identity["mastering"] = {key: receipt[key] for key in ("target_lufs", "ceiling_dbfs")}
+    return object_hash(identity)
+
+
+def _audio_fingerprint(info):
+    fields = info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns
+    return fields if os.name == "nt" else fields + (info.st_ctime_ns,)
+
+
 def mix_audio(root, tracks, output, frame_count, fps, sample_rate=48000, channels=2, *, mastering=None):
     """Mix signed 16-bit WAV in 4096-sample blocks with integer frame offsets.
 
@@ -956,8 +984,8 @@ def mix_audio(root, tracks, output, frame_count, fps, sample_rate=48000, channel
     clipping is counted. Silence is explicitly padded to the exact shot duration.
     With ``mastering`` settings, the unclipped sum is normalized and limited instead.
     """
+    from production_audio_dsp import audio_stage, master, mastering_settings, raw_signal
     if mastering is not None:
-        from production_audio_dsp import master, mastering_settings, raw_signal
         mastering = mastering_settings(**mastering)
     if type(frame_count) is not int or not 1 <= frame_count <= MAX_RENDER_FRAMES:
         raise ValueError("audio frame count exceeds positive render bounds")
@@ -971,7 +999,7 @@ def mix_audio(root, tracks, output, frame_count, fps, sample_rate=48000, channel
         reference = track.get("file", track.get("audio", track.get("source")))
         if not isinstance(reference, dict):
             raise ValueError("audio track requires a hash-bound audio source")
-        path, digest, info = _wave_info(root, reference, sample_rate)
+        path, digest, info, fingerprint = _inspect_wave(root, reference, sample_rate)
         start = track.get("start", track.get("start_frame", 0))
         source_start = track.get("source_start", track.get("source_start_frame", 0))
         end = track.get("end", track.get("end_frame", start+track.get("duration_frames", frame_count-start)))
@@ -985,16 +1013,19 @@ def mix_audio(root, tracks, output, frame_count, fps, sample_rate=48000, channel
             raise ValueError("audio gain must be finite and within 0–4")
         gain = Fraction(str(gain))
         prepared.append({"path": path, "relative_path": reference["path"], "sha256": digest,
+                         "fingerprint": fingerprint,
                          "info": info, "start_sample": sample_at_frame(start, sample_rate, fps),
                          "end_sample": sample_at_frame(end, sample_rate, fps), "source_sample": offset,
                          "gain": gain, "id": track.get("id", "audio-" + str(len(prepared)))})
     output = Path(output)
     output.parent.mkdir(parents=True, exist_ok=True)
     clipped = 0
-    with tempfile.TemporaryDirectory(prefix=".audio-", dir=output.parent) as folder, ExitStack() as stack:
-        temporary = Path(folder) / "mix.wav"
+    with audio_stage(output.parent) as temporary, ExitStack() as stack:
         for entry in prepared:
-            entry["stream"] = stack.enter_context(wave.open(str(entry["path"]), "rb"))
+            stream = stack.enter_context(entry["path"].open("rb"))
+            if _audio_fingerprint(os.fstat(stream.fileno())) != entry["fingerprint"]:
+                raise ValueError("audio source changed before mixing: " + entry["relative_path"])
+            entry["stream"] = stack.enter_context(wave.open(stream, "rb"))
         if mastering is None:
             destination = stack.enter_context(wave.open(str(temporary), "wb"))
             destination.setnchannels(channels)
@@ -1043,15 +1074,18 @@ def mix_audio(root, tracks, output, frame_count, fps, sample_rate=48000, channel
         if mastering is not None:
             mastered = master(raw_signal(bus, "i", channels, sample_rate, count), temporary, mastering)
         stack.close()
+        digest = file_hash(temporary)
+        for entry in prepared:
+            path = safe_path(root, entry["relative_path"])
+            if _audio_fingerprint(path.stat()) != entry["fingerprint"]:
+                raise ValueError("audio source changed during mixing: " + entry["relative_path"])
         temporary.replace(output)
     sources = [{"id": e["id"], "path": e["relative_path"], "sha256": e["sha256"],
                 "start_sample": e["start_sample"], "end_sample": e["end_sample"],
                 "source_sample": e["source_sample"],
                 "gain": {"numerator": e["gain"].numerator, "denominator": e["gain"].denominator},
                 **e["info"]} for e in prepared]
-    identity = {"sources": sources, "frame_count": frame_count,
-                "fps": fps, "sample_rate": sample_rate, "channels": channels}
-    result = {"path": output.name, "sha256": file_hash(output), "sample_rate": sample_rate,
+    result = {"path": output.name, "sha256": digest, "sample_rate": sample_rate,
               "channels": channels, "sample_width": 2, "sample_count": count,
               "fps": fps, "frame_count": frame_count, "sources": sources,
               "clipped_samples": clipped,
@@ -1060,8 +1094,7 @@ def mix_audio(root, tracks, output, frame_count, fps, sample_rate=48000, channel
         # The limiter clips nothing; keep how many samples the plain mix would have clipped.
         result["clipped_samples"] = 0
         result["mastering"] = {**mastered, "unmastered_clipped_samples": clipped}
-        identity["mastering"] = mastering
-    result["mix_sha256"] = object_hash(identity)
+    result["mix_sha256"] = _mix_hash(result)
     return result
 
 

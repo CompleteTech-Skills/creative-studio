@@ -11,6 +11,7 @@ import tempfile
 import hatch
 import production_workflow as workflow
 from production_audio_dsp import add_mastering_arguments, mastering_settings
+from rig_errors import RigError
 
 
 def _root(value):
@@ -299,7 +300,10 @@ def main(argv=None):
             print(json.dumps(result, sort_keys=True, indent=2))
         return 0
     except (ValueError, OSError, KeyError, TypeError) as exc:
-        print(json.dumps({'error': str(exc), 'command': args.command, 'provider_called': False}), file=sys.stderr)
+        report = {'error': str(exc), 'command': args.command, 'provider_called': False}
+        if isinstance(exc, RigError) and exc.report['stage'] == 'production-audio':
+            report['code'] = exc.report['code']
+        print(json.dumps(report), file=sys.stderr)
         return 2
 
 
