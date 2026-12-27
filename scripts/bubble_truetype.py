@@ -84,44 +84,47 @@ def _mapping(cmap, codes):
             candidates.append((fmt, _slice(cmap, off, length)))
     result = {}
     codes = sorted(codes)
-    for fmt, sub in sorted(candidates, key=lambda item: item[0], reverse=True):
-        if fmt == 12:
-            n = _u32(sub, 12)
-            _slice(sub, 16, n*12)
-            previous = -1
-            for i in range(n):
-                start, end, glyph = struct.unpack_from('>III', sub, 16+i*12)
-                if start > end or start <= previous or end > 0x10ffff:
-                    raise ValueError('damaged font: invalid cmap group')
-                previous = end
-                for code in codes[bisect_left(codes, start):bisect_right(codes, end)]:
-                    if code not in result:
-                        result[code] = glyph + code - start
-        else:
-            segx2 = _u16(sub, 6)
-            if not segx2 or segx2 % 2:
+    if not candidates:
+        return result
+    # Use one map for the whole font. Prefer format 12, then directory order.
+    fmt, sub = max(candidates, key=lambda item: item[0])
+    if fmt == 12:
+        n = _u32(sub, 12)
+        _slice(sub, 16, n*12)
+        previous = -1
+        for i in range(n):
+            start, end, glyph = struct.unpack_from('>III', sub, 16+i*12)
+            if start > end or start <= previous or end > 0x10ffff:
+                raise ValueError('damaged font: invalid cmap group')
+            previous = end
+            for code in codes[bisect_left(codes, start):bisect_right(codes, end)]:
+                result[code] = glyph + code - start
+    else:
+        segx2 = _u16(sub, 6)
+        if not segx2 or segx2 % 2:
+            raise ValueError('damaged font: invalid cmap segments')
+        n = segx2 // 2
+        ends, starts, deltas, offsets = 14, 16+2*n, 16+4*n, 16+6*n
+        _slice(sub, offsets, 2*n)
+        previous = -1
+        for i in range(n):
+            end, start = _u16(sub, ends+2*i), _u16(sub, starts+2*i)
+            delta, offset = _s16(sub, deltas+2*i), _u16(sub, offsets+2*i)
+            if start > end or start <= previous:
                 raise ValueError('damaged font: invalid cmap segments')
-            n = segx2 // 2
-            ends, starts, deltas, offsets = 14, 16+2*n, 16+4*n, 16+6*n
-            _slice(sub, offsets, 2*n)
-            previous = -1
-            for i in range(n):
-                end, start = _u16(sub, ends+2*i), _u16(sub, starts+2*i)
-                delta, offset = _s16(sub, deltas+2*i), _u16(sub, offsets+2*i)
-                if start > end or start <= previous:
-                    raise ValueError('damaged font: invalid cmap segments')
-                previous = end
-                for code in codes[bisect_left(codes, start):bisect_right(codes, end)]:
-                    if code not in result:
-                        glyph = _u16(sub, offsets+2*i+offset+2*(code-start)) if offset else code
-                        if not offset or glyph:
-                            result[code] = (glyph + delta) & 0xffff
+            previous = end
+            for code in codes[bisect_left(codes, start):bisect_right(codes, end)]:
+                glyph = _u16(sub, offsets+2*i+offset+2*(code-start)) if offset else code
+                if not offset or glyph:
+                    result[code] = (glyph + delta) & 0xffff
     return result
 
 
-def _rings(contours):
+def _rings(contours, origin_x):
     rings = []
     for raw in contours:
+        if origin_x:
+            raw = [(x - origin_x, y, on) for x, y, on in raw]
         points = []
         for point, after in zip(raw, raw[1:] + raw[:1]):
             points.append(point)
@@ -261,8 +264,6 @@ class _Reader:
                 contours.append([(axes[0][i], axes[1][i], bool(flags[i]&1)) for i in range(first, end+1)])
                 first = end+1
             return contours, phantoms
-        if count != -1:
-            raise ValueError('damaged font: invalid contour count')
         at, contours, all_points = 10, [], []
         first_component = True
         has_instructions = False
@@ -333,8 +334,9 @@ def load_font(path, characters):
                 raise ValueError('damaged font: glyph index out of range')
             if glyph not in cached:
                 contours, phantoms = reader.outline(glyph)
-                advance = phantoms[1][0] - phantoms[0][0]
-                cached[glyph] = advance, _rings(contours)
+                # Component attachment uses raw coordinates until assembly is complete.
+                origin_x = phantoms[0][0]
+                cached[glyph] = phantoms[1][0] - origin_x, _rings(contours, origin_x)
             widths[char], outlines[char] = cached[glyph]
         return Font(Path(path).name, hashlib.sha256(data).hexdigest(), reader.unit, widths, outlines)
     except (struct.error, IndexError, OverflowError, StopIteration) as exc:

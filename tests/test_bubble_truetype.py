@@ -24,7 +24,19 @@ def compound(target=1, count=2):
         pack('HHhh', 0x23 if i < count - 1 else 3, target, i * 100, 0) for i in range(count))
 
 
-def font(glyphs, fmt=12, *, code=65, array=None, metrics=None, vertical=None):
+def subtable(glyph, fmt, code, array=None):
+    if fmt == 12:
+        sub = pack('HHIII', 12, 0, 28, 0, 1) + pack('III', code, code, glyph)
+    else:
+        extra = b'' if array is None else pack('H', array)
+        sub = (pack('HHHHHHH', 4, 32 + len(extra), 0, 4, 4, 1, 0) +
+               pack('HHH', code, 65535, 0) + pack('HH', code, 65535) +
+               pack('HH', (glyph-code) % 65536, 1) +
+               pack('HH', 4 if extra else 0, 0) + extra)
+    return sub
+
+
+def font(glyphs, fmt=12, *, code=65, array=None, metrics=None, vertical=None, first_map=b''):
     offsets = [0]
     for glyph in glyphs:
         offsets.append(offsets[-1] + len(glyph))
@@ -34,17 +46,15 @@ def font(glyphs, fmt=12, *, code=65, array=None, metrics=None, vertical=None):
     wide = len(metrics)//2 - len(glyphs) if metrics else len(glyphs)
     struct.pack_into('>H', hhea, 34, wide)
     maxp = pack('IH', 0x10000, len(glyphs))
-    if fmt == 12:
-        sub = pack('HHIII', 12, 0, 28, 0, 1) + pack('III', code, code, len(glyphs)-1)
-    else:
-        extra = b'' if array is None else pack('H', array)
-        sub = (pack('HHHHHHH', 4, 32 + len(extra), 0, 4, 4, 1, 0) +
-               pack('HHH', code, 65535, 0) + pack('HH', code, 65535) +
-               pack('HH', (len(glyphs)-1-code) % 65536, 1) +
-               pack('HH', 4 if extra else 0, 0) + extra)
+    sub = subtable(len(glyphs)-1, fmt, code, array)
+    cmap = pack('HH', 0, 2 if first_map else 1)
+    if first_map:
+        cmap += pack('HHI', 0, 3, 20)
+    cmap += pack('HHI', 3, 10 if fmt == 12 else 1, len(cmap)+8+len(first_map))
+    cmap += first_map + sub
     tables = {b'head': bytes(head), b'hhea': bytes(hhea), b'maxp': maxp,
               b'hmtx': metrics or pack('Hh', 500, 0) * len(glyphs), b'loca': pack('I' * len(offsets), *offsets),
-              b'glyf': b''.join(glyphs), b'cmap': pack('HHHHI', 0, 1, 3, 10 if fmt == 12 else 1, 12) + sub}
+              b'glyf': b''.join(glyphs), b'cmap': cmap}
     if vertical:
         tables[b'vhea'] = bytes(34) + pack('H', len(glyphs))
         tables[b'vmtx'] = vertical
@@ -71,6 +81,27 @@ class TrueTypeTests(unittest.TestCase):
             self.assertEqual(len(result.outlines['A']), 2)
             self.assertEqual(result.outlines['A'][1].start[0] - result.outlines['A'][0].start[0], 100)
 
+    def test_negative_composite_counts(self):
+        expected = self.read(font([b'', simple(), compound()]))
+        for count in (-2, -32768):
+            glyph = pack('h', count) + compound()[2:]
+            self.assertEqual(self.read(font([b'', simple(), glyph])).outlines, expected.outlines)
+
+    def test_horizontal_origin(self):
+        result = self.read(font([b'', simple()], metrics=pack('HhHh', 400, 0, 500, 20)))
+        ring, = result.outlines['A']
+        self.assertEqual(ring.start, (20, 0))
+        self.assertEqual(ring.steps, ((120, 0), (20, 100), (20, 0)))
+        self.assertEqual(result.widths['A'], 500)
+
+    def test_origin_shifts_controls_and_implied_midpoint(self):
+        curved = bytearray(simple())
+        curved[15:17] = bytes([0x32, 0x26])  # Two consecutive off-curve points.
+        result = self.read(font([b'', curved], metrics=pack('HhHh', 400, 0, 500, -15)))
+        ring, = result.outlines['A']
+        self.assertEqual(ring.start, (-15, 0))
+        self.assertEqual(ring.steps, ((85, 0, 35, 50), (-15, 100, -15, 0)))
+
     def test_padded_components_share_buffer(self):
         padded = simple()[:12] + pack('H', 4096) + bytes(4096) + simple()[14:] + bytes(1024**2)
         data = font([b'', padded, compound(count=16)])
@@ -92,10 +123,12 @@ class TrueTypeTests(unittest.TestCase):
     def test_nested_use_my_metrics(self):
         inner = compound()[:10] + pack('HHhh', 0x223, 1, 0, 0) + compound()[-8:]
         outer = compound()[:10] + pack('HHhh', 0x203, 2, 0, 0)
-        metrics = b''.join(pack('Hh', width, 0) for width in (400, 500, 600, 700))
-        for parent, expected in ((outer, 500), (compound(2, 1), 700)):
+        metrics = b''.join(pack('Hh', width, bearing) for width, bearing in
+                           ((400, 0), (500, 20), (600, 30), (700, -10)))
+        for parent, expected, x in ((outer, 500, 20), (compound(2, 1), 700, -10)):
             result = self.read(font([b'', simple(), inner, parent], metrics=metrics))
             self.assertEqual(result.widths['A'], expected)
+            self.assertEqual(result.outlines['A'][0].start, (x, 0))
 
     def test_header_only_space(self):
         for tail in (b'', pack('H', 2) + bytes(2)):
@@ -105,6 +138,22 @@ class TrueTypeTests(unittest.TestCase):
         for tail in (bytes(1), pack('H', 1)):
             with self.assertRaises(ValueError):
                 self.read(font([b'', bytes(10) + tail], code=32), ' ')
+
+    def test_single_unicode_map(self):
+        glyphs = [b'', simple()]
+        first = subtable(1, 4, 65)
+        # Directory order breaks ties, but format 12 takes precedence.
+        for fmt, present, missing in ((4, 'A', '0042'), (12, 'B', '0041')):
+            with self.subTest(fmt=fmt):
+                data = font(glyphs, fmt, code=66, first_map=first)
+                self.assertEqual(self.read(data, present).widths[present], 500)
+                with self.assertRaisesRegex(ValueError, missing):
+                    self.read(data, 'AB')
+
+    def test_zero_entry_blocks_fallback(self):
+        data = font([b'', simple()], 4, first_map=subtable(1, 4, 65, array=0))
+        with self.assertRaisesRegex(ValueError, 'no character'):
+            self.read(data)
 
     def test_format4_zero(self):
         glyphs = [b'', simple()]
@@ -120,8 +169,8 @@ class TrueTypeTests(unittest.TestCase):
             glyph = compound()[:-8] + pack('HHHHh', 9, 1, parent, child, 8192)
             return self.read(font([b'', simple(), glyph], metrics=metrics, vertical=vertical))
 
-        for parent, child, start in ((0, 3, (10, 0)), (4, 0, (570, 0)),
-                                     (3, 4, (-270, 0)), (5, 6, (0, 540)), (6, 5, (0, -910))):
+        for parent, child, start in ((0, 3, (40, 0)), (4, 0, (600, 0)),
+                                     (3, 4, (-240, 0)), (5, 6, (30, 540)), (6, 5, (30, -910))):
             with self.subTest(parent=parent, child=child):
                 rings = attach(parent, child).outlines['A']
                 self.assertEqual(rings[1].start, start)
@@ -132,7 +181,7 @@ class TrueTypeTests(unittest.TestCase):
 
     def test_shared_advance_and_synthesized_vertical_phantoms(self):
         metrics = pack('Hhhh', 500, 0, -15, 30)
-        for parent, child, expected in ((4, 3, (455, 0)), (5, 6, (0, 1000))):
+        for parent, child, expected in ((4, 3, (485, 0)), (5, 6, (30, 1000))):
             glyph = compound()[:-8] + pack('HHHH', 1, 1, parent, child)
             result = self.read(font([b'', simple(), glyph], metrics=metrics))
             self.assertEqual(result.outlines['A'][1].start, expected)
