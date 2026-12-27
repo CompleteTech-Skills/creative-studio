@@ -88,6 +88,25 @@ class HydrostaticsTests(unittest.TestCase):
                     self.assertAlmostEqual(value, expected, delta=s * 1e-12)
                     self.assertAlmostEqual(value, baseline, delta=s * 1e-12)
 
+    def test_translated_shallow_tip_preserves_volume_and_torque(self):
+        offset, h = 2**27, 1e-8
+        tip = (offset, offset, 0)
+        vertices = [tip, (offset+1, offset, 1), (offset, offset+1, 1),
+                    (offset, offset, 1)]
+        faces = [(1, 2, 3), (0, 2, 1), (0, 3, 2), (0, 1, 3)]
+        volume = h**3 / 6
+        # The reported horizontal center rounds to the tip, but the arm is h/4.
+        torque = volume * h / 4
+        for winding in (faces, [face[::-1] for face in faces]):
+            with self.subTest(winding=winding):
+                result = hydrostatics(vertices, winding, h, 1, tip, gravity=1)
+                self.assertAlmostEqual(result.volume, volume, delta=volume * 1e-12)
+                x, y, z = result.center_of_buoyancy
+                self.assertEqual((x, y), tip[:2])
+                self.assertAlmostEqual(z, 3*h/4, delta=h * 1e-12)
+                self.assertAlmostEqual(result.torque[0], torque, delta=torque * 1e-12)
+                self.assertAlmostEqual(result.torque[1], -torque, delta=torque * 1e-12)
+
     def test_shallow_tetrahedron_tip_all_face_orders_and_windings(self):
         h = 1e-8
         vertices = [(0, 0, 0), (1, 0, 1), (0, 1, 1), (0, 0, 1)]

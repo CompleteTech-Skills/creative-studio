@@ -99,12 +99,16 @@ def hydrostatics(vertices, faces, water_level, density, center_of_mass, gravity=
     anchor = min((vertices[i] for face in faces for i in face), key=lambda p: p[2])
     fully_submerged = all(vertices[i][2] <= level for face in faces for i in face)
     ref = anchor if fully_submerged else (anchor[0], anchor[1], level)
+    # Translate before clipping so small intersections survive large offsets.
+    local_vertices = [_sub(p, ref) for p in vertices]
     volumes = []
     moments = [[], [], []]
     for face in faces:
-        poly = _clip([vertices[i] for i in face], level)
+        poly = [local_vertices[i] for i in face]
+        if not fully_submerged:
+            poly = _clip(poly, 0.0)
         for i in range(1, len(poly)-1):
-            a, b, c = (_sub(p, ref) for p in (poly[0], poly[i], poly[i+1]))
+            a, b, c = poly[0], poly[i], poly[i+1]
             cross = _cross(b, c)
             volume = sum(x*y for x, y in zip(a, cross)) / 6
             volumes.append(volume)
@@ -114,6 +118,8 @@ def hydrostatics(vertices, faces, water_level, density, center_of_mass, gravity=
     if signed == 0:
         return Hydrostatics(0.0, None, (0.0, 0.0, 0.0), (0.0, 0.0, 0.0))
     volume = abs(signed)
-    cob = tuple(ref[i] + math.fsum(moments[i]) / signed for i in range(3))
+    local_cob = tuple(math.fsum(axis) / signed for axis in moments)
+    arm = _sub(local_cob, _sub(center, ref))
+    cob = tuple(r + x for r, x in zip(ref, local_cob))
     force = (0.0, 0.0, density * gravity * volume)
-    return Hydrostatics(volume, cob, force, _cross(_sub(cob, center), force))
+    return Hydrostatics(volume, cob, force, _cross(arm, force))
