@@ -14,6 +14,26 @@ FROZEN={
 
 
 class RigCompatibilityTests(unittest.TestCase):
+    def test_numpy_scope_tests_are_only_in_lookdev_discovery(self):
+        sys.path.insert(0, str(ROOT / 'scripts'))
+        from verify_public_delivery import regression_modules
+        name = 'test_rig_lookdev_scopes.py'
+        self.assertIn(ROOT / 'tests' / name, list((ROOT / 'tests').glob('*lookdev*py')))
+        self.assertNotIn(name, regression_modules('2d'))
+        self.assertNotIn('test_lookdev_scopes.py', regression_modules('2d'))
+        code = '''import runpy, sys, unittest
+from unittest.mock import patch
+sys.argv = ['test_rig_gate.py', 'compatibility']
+patterns = []
+with patch.object(unittest.defaultTestLoader, 'discover', side_effect=lambda *a, **kw: patterns.append(kw['pattern']) or unittest.TestSuite()), patch.object(unittest.TextTestRunner, 'run', return_value=unittest.TestResult()):
+ try: runpy.run_path('scripts/test_rig_gate.py', run_name='__main__')
+ except SystemExit as exc: assert exc.code == 0
+assert 'test_lookdev_scopes.py' not in patterns
+assert 'test_rig_lookdev_scopes.py' not in patterns
+'''
+        process = subprocess.run([sys.executable, '-c', code], cwd=ROOT, capture_output=True, text=True)
+        self.assertEqual(process.returncode, 0, process.stdout + process.stderr)
+
     def test_schema_math_includes_material_and_track_contracts_once(self):
         groups = runpy.run_path(str(ROOT / 'scripts/test_rig_gate.py'))['GROUPS']
         for filename in (
