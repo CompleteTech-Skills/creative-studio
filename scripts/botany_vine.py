@@ -42,6 +42,12 @@ def _closest_edge(p, a, b):
     return _add(a, _mul(edge, _dot(_sub(p, a), edge) / _dot(edge, edge)))
 
 
+def _edge_roundoff(*dots):
+    # The edge predicates subtract products of dot products. Allow for
+    # rounding in both the dot products and their subsequent multiplication.
+    return 16 * math.ulp(1.0) * max(map(abs, dots)) ** 2
+
+
 def _closest(p, a, b, c):
     # Closest point on a triangle, including its edges and vertices.
     ab, ac, ap = _sub(b, a), _sub(c, a), _sub(p, a)
@@ -53,17 +59,17 @@ def _closest(p, a, b, c):
     if d3 >= 0 and d4 <= d3:
         return b
     vc = d1*d4 - d3*d2
-    if vc <= 0 and d1 >= 0 and d3 <= 0:
+    if vc <= _edge_roundoff(d1, d2, d3, d4) and d1 >= 0 and d3 <= 0:
         return _closest_edge(p, a, b)
     cp = _sub(p, c)
     d5, d6 = _dot(ab, cp), _dot(ac, cp)
     if d6 >= 0 and d5 <= d6:
         return c
     vb = d5*d2 - d1*d6
-    if vb <= 0 and d2 >= 0 and d6 <= 0:
+    if vb <= _edge_roundoff(d1, d2, d5, d6) and d2 >= 0 and d6 <= 0:
         return _closest_edge(p, a, c)
     va = d3*d6 - d5*d4
-    if va <= 0 and d4-d3 >= 0 and d5-d6 >= 0:
+    if va <= _edge_roundoff(d3, d4, d5, d6) and d4-d3 >= 0 and d5-d6 >= 0:
         return _closest_edge(p, b, c)
     denom = 1 / (va + vb + vc)
     return _add(a, _add(_mul(ab, vb*denom), _mul(ac, vc*denom)))

@@ -78,6 +78,29 @@ class VineTests(unittest.TestCase):
                         for actual, expected in zip(node[0], position):
                             self.assertAlmostEqual(actual, expected)
 
+    def test_skewed_shared_edge_roundoff(self):
+        first = ((0, 0, 0), (1, 0, 0), (3, 1, 0))
+        second = ((1, 0, 0), (0, 0, 0), (1, 0, 1))
+        for scale in (0.1, 1, 10):
+            for i in range(3):
+                for j in range(3):
+                    a = tuple(tuple(scale*x for x in v) for v in first[i:] + first[:i])
+                    b = tuple(tuple(scale*x for x in v) for v in second[j:] + second[:j])
+                    for faces, normal in (([a, b], (0, 0, 1)), ([b, a], (0, 1, 0))):
+                        with self.subTest(scale=scale, i=i, j=j, normal=normal):
+                            node = grow_vines(faces, [(0.1*scale, 0, 0)], steps=0,
+                                              search_radius_m=4*scale)[0][0]
+                            self.assertEqual(node[1], normal)
+                            for actual, expected in zip(node[0], (0.1*scale, 0.05*normal[1], 0.05*normal[2])):
+                                self.assertAlmostEqual(actual, expected)
+
+            # A point clearly inside the first face must still beat the edge.
+            a = tuple(tuple(scale*x for x in v) for v in first)
+            b = tuple(tuple(scale*x for x in v) for v in second)
+            node = grow_vines([b, a], [(0.1*scale, 1e-9*scale, 0)], steps=0,
+                              search_radius_m=4*scale)[0][0]
+            self.assertEqual(node[1], (0, 0, 1))
+
     def test_roots_are_spaced_after_projection(self):
         result = grow_vines(wall(), roots=[(0, -.05, 1), (0, -.15, 1)], steps=1, min_spacing_m=.1)
         self.assertEqual(len(result), 1)
