@@ -58,6 +58,38 @@ class StreamingGlbTests(unittest.TestCase):
         self.assertEqual(self.path.read_bytes(), b'original')
         self.assertEqual(list(self.path.parent.iterdir()), [self.path])
 
+    def test_callback_cannot_change_encoded_buffer_length(self):
+        self.path.write_bytes(b'original')
+        doc = self.document(8)
+        def mutate(_offset):
+            doc['buffers'][0]['byteLength'] = 4
+        with self.assertRaises(ValueError):
+            write_glb(self.path, doc, [b'abcd'], on_segment=mutate)
+        self.assertEqual(self.path.read_bytes(), b'original')
+        self.assertEqual(list(self.path.parent.iterdir()), [self.path])
+
+    def test_generator_can_resize_reused_bytearray(self):
+        def segments():
+            data = bytearray(b'abcd')
+            yield data
+            data.clear()
+            data.extend(b'e')
+            yield data
+        write_glb(self.path, self.document(5), segments())
+        self.assertEqual(GLTF2().load_binary(str(self.path)).binary_blob(), b'abcde\0\0\0')
+
+    def test_segment_views_are_released_on_callback_error(self):
+        data = bytearray(b'abcd')
+        def fail(_offset):
+            raise RuntimeError('callback failed')
+        try:
+            write_glb(self.path, self.document(4), [data], on_segment=fail)
+        except RuntimeError as error:
+            self.assertEqual(str(error), 'callback failed')
+            data.clear()  # The traceback still holds the writer's stack frame.
+        else:
+            self.fail('callback did not fail')
+
     def test_limits_and_invalid_lengths_leave_destination_untouched(self):
         self.path.write_bytes(b'old')
         cases = [({'max_segment_bytes': 2}, [b'abc'], 3),

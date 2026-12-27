@@ -40,34 +40,36 @@ def write_glb(destination, document, segments, *, max_segment_bytes=1024 * 1024,
     json_padded = (json_size + 3) & ~3
     if json_size > max_json_bytes or json_padded > GLB_MAX:
         raise ValueError('JSON exceeds its limit')
+    buffers = json.loads(encoded).get('buffers')
+    if (not isinstance(buffers, list) or not buffers or not isinstance(buffers[0], dict)
+            or 'uri' in buffers[0] or type(buffers[0].get('byteLength')) is not int):
+        raise ValueError('first buffer must be URI-free and match assembled byte length')
+    declared_size = buffers[0]['byteLength']
     path = Path(destination)
     with tempfile.TemporaryFile(mode='w+b') as spool:
         size = 0
         for segment in segments:
             if not isinstance(segment, (bytes, bytearray, memoryview)):
                 raise TypeError('segments must be bytes-like')
-            view = memoryview(segment)
-            if not view.c_contiguous:
-                raise ValueError('segments must be contiguous')
-            view = view.cast('B')
-            if len(view) > max_segment_bytes:
-                raise ValueError('segment exceeds its limit')
-            padding = -size % 4
-            offset = size + padding
-            next_size = offset + len(view)
-            padded_bin = (next_size + 3) & ~3
-            total = 28 + json_padded + padded_bin
-            if next_size > max_bin_bytes or padded_bin > GLB_MAX or total > min(max_total_bytes, GLB_MAX):
-                raise ValueError('GLB exceeds its size limit')
-            if on_segment is not None:
-                on_segment(offset)
-            spool.write(b'\0' * padding)
-            spool.write(view)
-            size = next_size
-        buffers = document.get('buffers')
-        if (not isinstance(buffers, list) or not buffers or not isinstance(buffers[0], dict)
-                or 'uri' in buffers[0] or type(buffers[0].get('byteLength')) is not int
-                or buffers[0]['byteLength'] != size):
+            with memoryview(segment) as raw_view:
+                if not raw_view.c_contiguous:
+                    raise ValueError('segments must be contiguous')
+                with raw_view.cast('B') as view:
+                    if len(view) > max_segment_bytes:
+                        raise ValueError('segment exceeds its limit')
+                    padding = -size % 4
+                    offset = size + padding
+                    next_size = offset + len(view)
+                    padded_bin = (next_size + 3) & ~3
+                    total = 28 + json_padded + padded_bin
+                    if next_size > max_bin_bytes or padded_bin > GLB_MAX or total > min(max_total_bytes, GLB_MAX):
+                        raise ValueError('GLB exceeds its size limit')
+                    if on_segment is not None:
+                        on_segment(offset)
+                    spool.write(b'\0' * padding)
+                    spool.write(view)
+                    size = next_size
+        if declared_size != size:
             raise ValueError('first buffer must be URI-free and match assembled byte length')
         bin_padded = (size + 3) & ~3
         total = 28 + json_padded + bin_padded
