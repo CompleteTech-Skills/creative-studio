@@ -124,6 +124,44 @@ class CameraOptics(unittest.TestCase):
             self.assertTrue(evidence['saved_and_reopened'])
             self.assertGreater(evidence['dof_pixel_difference'], .01)
 
+    # Defined only where it can run, so it never adds a skipped test.
+    if os.environ.get('HATCH_CAMERA3D_BLENDER_TEST') == '1':
+        def test_actual_blender_applies_a_camera_without_jsonschema(self):
+            from rig_blender import find_blender
+            program = '''
+import json, sys
+from pathlib import Path
+sys.modules['jsonschema'] = None  # absent even if this Blender has an extra site directory
+root = Path(sys.argv[sys.argv.index('--') + 1])
+sys.path.insert(0, str(root / 'scripts'))
+import bpy
+from camera3d_blender import apply_camera, camera_world
+load = lambda name: json.loads((root / 'examples/camera3d' / name).read_text())
+optics, render = load('optics.json'), load('render.json')
+scene = bpy.context.scene
+scene.render.engine = 'CYCLES'
+world = camera_world(load('main-camera.json'))
+camera = apply_camera(scene, optics, render, world_matrix=world)
+assert scene.camera == camera
+assert abs(camera.data.lens - optics['projection']['focal_length_mm']) < 1e-4
+optics['projection']['focal_length_mm'] = True
+try:
+    apply_camera(scene, optics, render, world_matrix=world)
+except ValueError as exc:
+    assert 'camera3d schema' in str(exc), exc
+else:
+    raise AssertionError('invalid optics were applied')
+print('CAMERA3D_WITHOUT_JSONSCHEMA_OK')
+'''
+            with tempfile.TemporaryDirectory() as temp:
+                script = Path(temp) / 'check.py'
+                script.write_text(program, encoding='utf-8')
+                result = subprocess.run([find_blender(), '--background', '--factory-startup', '--disable-autoexec',
+                                         '--python-exit-code', '1', '--python', str(script), '--', str(ROOT)],
+                                        capture_output=True, text=True, timeout=180)
+            self.assertEqual(result.returncode, 0, (result.stdout + result.stderr)[-12000:])
+            self.assertIn('CAMERA3D_WITHOUT_JSONSCHEMA_OK', result.stdout)
+
 
 if __name__ == '__main__':
     unittest.main()
