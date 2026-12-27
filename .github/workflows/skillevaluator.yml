@@ -1,103 +1,45 @@
-name: SkillEvaluator Tier 1
+name: SkillEvaluator Tier 1 (advisory)
 on:
-  # A scan holds a self-hosted Linux runner for about 14 minutes, so pull requests run it
-  # only when they change the check itself. Remove this filter before making the check
-  # required: a filtered check never reports on other pull requests and would block them.
-  pull_request:
-    paths:
-      - .github/workflows/skillevaluator.yml
-      - .github/scripts/skillevaluator_gate.py
   push:
     branches: [main]
   workflow_dispatch:
-concurrency:
-  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || format('run-{0}', github.run_id) }}
-  cancel-in-progress: true
+  pull_request:
 permissions:
   contents: read
-defaults:
-  run:
-    shell: bash --noprofile --norc -eo pipefail {0}
-env:
-  # advisory: report a failed or incomplete scan without failing the job.
-  # enforce: fail the job unless Tier 1 passes. Change this once #562 to #566 are merged,
-  # remove the pull_request path filter, then add "SkillEvaluator Tier 1" to the required
-  # checks on main.
-  # A repository variable would not work: fork pull requests cannot read it.
-  TIER1_MODE: advisory
-  TIER1_MIN_SCORE: '80'
-  # The evaluator compares the folder name with the name in SKILL.md, so check out
-  # into the documented installation name, not the repository name.
-  SKILL_NAME: hatch-pet
-  # Published by NVIDIA on PyPI. It needs no API key or Docker, and downloads its own
-  # checksum-verified SkillSpector and Gitleaks.
-  SKILLEVALUATOR: skillevaluator==1.5.0
 jobs:
-  tier1:
-    name: SkillEvaluator Tier 1
-    runs-on: [self-hosted, linux, x64, cs-linux]
-    # The security scanner alone may take 20 minutes before it reports itself incomplete.
-    timeout-minutes: 45
+  skillevaluator:
+    name: SkillEvaluator Tier 1 (advisory)
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
-          path: ${{ env.SKILL_NAME }}
+          path: hatch-pet
+      - name: Check out the pinned SkillEvaluator CI redactor
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          repository: NVIDIA/SkillEvaluator
+          ref: 29deb79c358789b415f474922db81139fb5b1f3e # v1.5.0
+          persist-credentials: false
+          path: skillevaluator-ci-tools
+          sparse-checkout: /ci/secret_redaction.py
+          sparse-checkout-cone-mode: false
       - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7
         with:
           python-version: '3.12'
-      - name: Scan the complete skill
-        id: scan
-        working-directory: ${{ env.SKILL_NAME }}
+      - name: Install pinned SkillEvaluator
+        run: python -m pip install 'skillevaluator[security]==1.5.0'
+      - name: Run advisory scans
+        working-directory: hatch-pet
         env:
-          PYTHONSAFEPATH: '1'
-          NO_COLOR: '1'
-          # The evaluator checks a scanner's checksum only when it downloads it, so never
-          # reuse a copy that an earlier job left on the runner.
-          SKILLEVALUATOR_RUNTIME_DIR: ${{ runner.temp }}/skillevaluator-runtime
-        run: |
-          reports="$RUNNER_TEMP/skillevaluator"
-          scanner="$RUNNER_TEMP/skillevaluator-venv"
-          umask 077
-          rm -rf "$reports" "$RUNNER_TEMP/skillevaluator-public" "$RUNNER_TEMP/skillevaluator-runtime" "$scanner"
-          mkdir -p "$reports"
-          if ! { python -m venv "$scanner" &&
-                 "$scanner/bin/python" -m pip install --only-binary :all: "$SKILLEVALUATOR"
-               } > "$reports/console.log" 2>&1; then
-            # Nothing was scanned. The verdict step says so and never reports a pass.
-            echo "status=unavailable" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-          waivers=()
-          # The evaluator reads reviewed exceptions only when they are passed.
-          if [[ -f pii-waivers.yaml ]]; then
-            waivers=(--pii-waivers pii-waivers.yaml)
-          fi
-          status=0
-          PATH="$scanner/bin:$PATH" skillevaluator \
-            validate . --type skill --profile default --tiers 1 -c --no-llm \
-            -r json,markdown,sarif -o "$reports" --min-score "$TIER1_MIN_SCORE" "${waivers[@]}" \
-            >> "$reports/console.log" 2>&1 || status=$?
-          echo "status=$status" >> "$GITHUB_OUTPUT"
-      - name: Check the evidence and apply the verdict
-        id: verdict
-        env:
-          SCAN_STATUS: ${{ steps.scan.outputs.status }}
-        working-directory: ${{ env.SKILL_NAME }}
-        run: python -I .github/scripts/skillevaluator_gate.py "$RUNNER_TEMP/skillevaluator" "$SCAN_STATUS" "$TIER1_MODE" "$RUNNER_TEMP/skillevaluator-public"
-      # Publish the aggregate summary and privacy-filtered finding index.
-      # Raw reports and logs stay in the job's private temporary directory.
-      - name: Retain the summary and finding index
-        if: ${{ !cancelled() && steps.verdict.outputs.bundle_ready == 'true' }}
+          SKILLEVALUATOR_CI_REDACTION: ${{ github.workspace }}/skillevaluator-ci-tools/ci/secret_redaction.py
+        run: python scripts/skillevaluator_ci.py
+      - name: Upload reports
+        if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
-          name: skillevaluator-tier1-${{ github.run_id }}-${{ github.run_attempt }}
-          path: |
-            ${{ runner.temp }}/skillevaluator-public/summary.json
-            ${{ runner.temp }}/skillevaluator-public/summary.md
-            ${{ runner.temp }}/skillevaluator-public/findings.json
-          if-no-files-found: error
+          name: skillevaluator-tier1-${{ github.sha }}
+          path: ${{ runner.temp }}/skillevaluator-reports/
+          if-no-files-found: ignore
           retention-days: 30
-      - name: Remove raw scan evidence
-        if: ${{ always() }}
-        run: rm -rf "$RUNNER_TEMP/skillevaluator" "$RUNNER_TEMP/skillevaluator-public" "$RUNNER_TEMP/skillevaluator-runtime" "$RUNNER_TEMP/skillevaluator-venv"
