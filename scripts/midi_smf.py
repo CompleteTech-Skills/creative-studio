@@ -141,8 +141,7 @@ def read_smf(path):
 
         def finish(key, end):
             start, velocity = active.pop(key)
-            duration = max(1, end - start)
-            note = dict(tick=start, duration_ticks=duration, channel=key[0], pitch=key[1], velocity=velocity)
+            note = dict(tick=start, duration_ticks=end - start, channel=key[0], pitch=key[1], velocity=velocity)
             track['notes'].append(note)
             if end == start:
                 same_tick_hits[key] = note
@@ -270,6 +269,7 @@ def read_smf(path):
         if sysex_open:
             _fail('Unfinished system exclusive message.')
         length = max(length, tick)
+        track['notes'] = [note for note in track['notes'] if not note.get('discard')]
         tracks.append((track, active))
     if len(tracks) != count:
         _fail('Missing track chunks.')
@@ -289,8 +289,15 @@ def read_smf(path):
         maps['tempo_events'].insert(0, dict(tick=0, bpm=120))
     if not maps['time_signatures'] or maps['time_signatures'][0]['tick']:
         maps['time_signatures'].insert(0, dict(tick=0, numerator=4, denominator=4))
-    # Same-tick releases need one tick; extend the end only when necessary.
-    latest_hit = max((n['tick'] + n['duration_ticks'] for track, _ in tracks for n in track['notes'] if not n.get('discard')), default=0)
+    # Wait until same-tick replacements have been discarded before extending hits.
+    latest_hit = 0
+    for track_index, (track, _) in enumerate(tracks):
+        for note in track['notes']:
+            if note['duration_ticks'] == 0:
+                note['duration_ticks'] = 1
+                notices.append(dict(kind='note-duration-extended', track=track_index, tick=note['tick'],
+                                    channel=note['channel'], pitch=note['pitch']))
+                latest_hit = max(latest_hit, note['tick'] + 1)
     if latest_hit > length:
         length = latest_hit
         notices.append(dict(kind='length-extended', tick=length))
@@ -303,7 +310,6 @@ def read_smf(path):
                 track['notes'].append(dict(tick=start, duration_ticks=length - start, channel=channel, pitch=pitch, velocity=velocity))
             else:
                 notices.append(dict(kind='dangling-note-omitted', tick=start, track=track['id'], channel=channel, pitch=pitch))
-        track['notes'] = [note for note in track['notes'] if not note.get('discard')]
         track['notes'].sort(key=lambda note: (note['tick'], note['channel'], note['pitch']))
     result_tracks = [t for i, (t, _) in enumerate(tracks) if fmt == 0 or i != 0 or t['notes'] or t['controls'] or t['programs']]
     if not result_tracks:

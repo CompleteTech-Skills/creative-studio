@@ -393,6 +393,8 @@ class EdgeTests(unittest.TestCase):
         self.assertEqual(seq['tracks'][0]['notes'][0]['velocity'], 80)
         self.assertEqual(len(seq['tracks'][0]['notes']), 1)
         self.assertTrue(any(x['kind'] == 'duplicate-tempo_events' for x in notices))
+        self.assertEqual([n for n in notices if n['kind'] == 'note-duration-extended'],
+                         [dict(kind='note-duration-extended', track=1, tick=0, channel=0, pitch=60)])
 
     def test_empty_track_and_file_limits(self):
         with self.assertRaises(ValueError):
@@ -400,11 +402,36 @@ class EdgeTests(unittest.TestCase):
         with mock.patch.object(midi_smf, 'MAX_BYTES', 10), self.assertRaises(ValueError):
             self.read(smf(END, fmt=0))
 
+    def test_same_tick_hit_before_silence(self):
+        hit = b'\x00\x90\x3c\x40\x00\x80\x3c\x00\x60\xff\x2f\x00'
+        one_tick = b'\x00\x90\x3c\x40\x01\x80\x3c\x00\x5f\xff\x2f\x00'
+        seq, notices = self.read(smf(hit, fmt=0))
+        native, unchanged = self.read(smf(one_tick, fmt=0))
+        self.assertEqual(seq, native)
+        self.assertEqual(seq['length_ticks'], 96)
+        self.assertEqual(seq['tracks'][0]['notes'][0]['duration_ticks'], 1)
+        self.assertEqual(unchanged, [])
+        self.assertEqual(notices, [dict(kind='note-duration-extended', track=0, tick=0, channel=0, pitch=60)])
+
     def test_trailing_hit_extends_end(self):
         seq, notices = self.read(smf(b'\x00\x90\x3c\x40\x00\x80\x3c\x00' + END, fmt=0))
         validate_contract(seq)
         self.assertEqual(seq['length_ticks'], 1)
-        self.assertTrue(any(x['kind'] == 'length-extended' for x in notices))
+        self.assertCountEqual(notices, [dict(kind='note-duration-extended', track=0, tick=0, channel=0, pitch=60),
+                                        dict(kind='length-extended', tick=1)])
+
+    def test_trailing_hits_extend_end_once(self):
+        hits = b'\x03\x99\x24\x40\x00\x24\x00\x00\x92\x3d\x40\x00\x82\x3d\x00'
+        seq, notices = self.read(smf(END, hits + END, division=24))
+        validate_contract(seq)
+        self.assertEqual(seq['length_ticks'], 7)
+        self.assertEqual([n['duration_ticks'] for n in seq['tracks'][0]['notes']], [1, 1])
+        self.assertCountEqual(notices, [
+            dict(kind='ppqn-rescaled', source_ppqn=24, result_ppqn=48),
+            dict(kind='note-duration-extended', track=1, tick=6, channel=9, pitch=36),
+            dict(kind='note-duration-extended', track=1, tick=6, channel=2, pitch=61),
+            dict(kind='length-extended', tick=7),
+        ])
 
 
 if __name__ == '__main__':

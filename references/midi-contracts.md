@@ -227,6 +227,10 @@ of a type 1 file. Sort by tick, then track number, then order within the track. 
 only the last tempo, last time signature and last key, reporting discarded entries. Supply the
 defaults above for tempo and meter missing at tick 0.
 
+For each same-tick hit it keeps, the reader extends the duration from zero to one tick and
+emits a `note-duration-extended` notice with the zero-based source `track`, sequence `tick`,
+`channel` and `pitch`. This applies even when silence follows the hit.
+
 If a same-tick hit starts at the latest track end, extend the sequence by one tick for all such
 hits and report the extension. For example, if the hit and track both end at tick 1920, set `length_ticks` to 1921.
 Refuse the file if that would exceed 268435455 ticks or 3600 seconds. Use the resulting length
