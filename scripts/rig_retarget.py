@@ -7,7 +7,7 @@ from rig_animation import clip_from_poses, evaluate_animation, validate_animatio
 from rig_constraints import apply_constraints
 from rig_contracts import validate_contract
 from rig_errors import require
-from rig_math import EPS, decompose, qinverse, qmul, quaternion
+from rig_math import decompose, qinverse, qmul, quaternion
 from rig_skeleton import bone_world, evaluate_fk, hierarchy_order, neutral_pose
 
 
@@ -61,15 +61,22 @@ def _retarget_pose(source, target, pose, profile, *, baking):
     src_bones = {b['id']: b for b in source.skeleton['bones']};dst_bones = {b['id']: b for b in target.skeleton['bones']}
     require(set(mapping) <= set(src_bones) and set(reverse) <= set(dst_bones), 'RIG_RETARGET_MAPPING', 'Retarget mapping references missing joints.')
     source_world = evaluate_fk(source.skeleton, pose);result = neutral_pose(target.skeleton, pose['id']+'-retargeted')
-    # Only earlier transforms can be read while mapping the final joint.
-    # Wait for constraints before placing that joint and the remaining branches.
-    target_world, target_rotation = {}, {}
+    # Only ancestors of mapped joints are needed to compute local rotations.
+    # A sibling later in the list must not force an unrelated branch through
+    # FK before constraints or baking can change it.
     order = hierarchy_order(target.skeleton)
-    last_mapped = next((i for i in reversed(range(len(order))) if order[i] in reverse), -1)
-    for index, name in enumerate(order[:last_mapped + 1]):
+    ancestors = set()
+    for name in reversed(order):
+        parent = dst_bones[name]['parent']
+        if parent is not None and (name in reverse or name in ancestors):
+            ancestors.add(parent)
+
+    target_world, target_rotation = {}, {}
+    for name in order:
         bone = dst_bones[name]
         if name not in reverse:
-            target_world[name] = bone_world(bone, result['bones'].get(name, {}), target_world.get(bone['parent']))
+            if name in ancestors:
+                target_world[name] = bone_world(bone, {}, target_world.get(bone['parent']))
             continue
         original = reverse[name]
         world_q = qmul(decompose(source_world[original])['rotation'], profile['orientation_offsets'][original])
@@ -85,7 +92,7 @@ def _retarget_pose(source, target, pose, profile, *, baking):
             values['translation'] = (np.asarray(bone['rest']['translation'])+delta*scale).tolist()
         if 'scale' in incoming:
             values['scale'] = (np.asarray(bone['rest']['scale'])*np.asarray(incoming['scale'])/src_bones[original]['rest']['scale']).tolist()
-        if index != last_mapped:
+        if name in ancestors:
             target_world[name] = bone_world(bone, values, target_world.get(parent))
     assigned_morphs = set()
     for source_mesh, weights in pose.get('morphs', {}).items():
@@ -111,27 +118,19 @@ def _retarget_pose(source, target, pose, profile, *, baking):
                 assigned_morphs.add(key)
                 result['morphs'].setdefault(mesh.id, {})[morph] = amount
     constrained, _ = apply_constraints(target.skeleton, result, target.manifest['controllers']['constraints'])
-    # Animation checks unmapped branches after baking can omit near-rest scales.
-    # Standalone poses need every skipped branch checked here, even with no mapping.
-    start = max(last_mapped, 0)
-    stop = last_mapped + 1 if baking else len(order)
-    needed = set(order[start:stop])
-    for name in reversed(order):
-        if name in needed and dst_bones[name]['parent']:
-            needed.add(dst_bones[name]['parent'])
+    if baking:
+        # The clip may omit near-rest channels. Validate the actual samples below.
+        return constrained
 
-    # Reuse cached ancestors unless constraints changed them or their parents.
+    # Check every branch of the returned pose. A changed local transform
+    # invalidates the cached world transforms of all its descendants.
     updated = set()
     for name in order:
-        if name not in needed:
-            continue
         bone = dst_bones[name]
         parent = bone['parent']
         values = constrained['bones'].get(name, {})
         if name in target_world and parent not in updated and values == result['bones'].get(name, {}):
             continue
-        if baking and 'scale' in values and np.all(np.isfinite(values['scale'])) and np.any(np.asarray(values['scale']) <= EPS):
-            values = dict(values, scale=bone['rest']['scale'])
         target_world[name] = bone_world(bone, values, target_world.get(parent))
         updated.add(name)
     return constrained
@@ -170,13 +169,11 @@ def retarget_animation(source, target, clip: dict | str, *, profile=None, partia
         contacts.append(value)
     result = clip_from_poses(target, clip['id']+'-retargeted', times, poses, fps=clip['fps'], loop=clip['loop'],
         contacts=contacts, events=clip['events'], root_motion=clip['root_motion'], provenance=clip['provenance'])
-    has_unmapped_joints = len(profile['mapping']) < len(target.skeleton['bones'])
     target_error = 0.
     for t in times:
         evaluated = evaluate_animation(target, result, t, _validated=True)
-        if has_unmapped_joints:
-            # The pose pass can skip unmapped joints. Check them after baking and constraints.
-            evaluate_fk(target.skeleton, evaluated['pose'])
+        # Even a fully mapped clip can change during baking or constraint solving.
+        evaluate_fk(target.skeleton, evaluated['pose'])
         target_error = max(target_error, max((r['residual_m'] for r in evaluated['contacts']), default=0.))
     return dict(clip=result, profile=profile, report=dict(source_contact_max_error_m=source_error,
                 target_contact_max_error_m=target_error, root_scale=profile['root_scale'], omissions=omissions,

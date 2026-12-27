@@ -227,6 +227,28 @@ class RigAnimationTests(unittest.TestCase):
         self.assertFalse(any(track['path'] == 'scale' for track in baked['tracks']))
         evaluate_fk(target.skeleton, evaluate_animation(target, baked, .5)['pose'])
 
+    def test_retarget_bakes_tiny_scale_before_a_mapped_sibling(self):
+        source = self.rig
+        target = fixture(self.temp.name, name='tiny-sibling')
+        for rig in (source, target):
+            sibling = rig.skeleton['bones'][2]
+            sibling['parent'] = 'b0'
+            sibling['rest']['translation'] = [0., 2., 0.]
+        target.skeleton['bones'][1]['rest']['scale'] = [5e-10]*3
+        pose = neutral_pose(source.skeleton)
+        pose['bones']['b1'] = dict(scale=[.1]*3)
+        clip = clip_from_poses(source, 'shrink', [0., 1.], [pose, pose], fps=1)
+        for order in ('first', 'last'):
+            with self.subTest(tiny_leaf=order):
+                profile = build_retarget_profile(source, target)
+                with self.assertRaises(RigError) as caught:
+                    retarget_pose(source, target, pose, profile)
+                self.assertEqual(caught.exception.report['code'], 'RIG_SINGULAR_TRANSFORM')
+                baked = retarget_animation(source, target, clip, profile=profile)['clip']
+                self.assertFalse(any(t['path'] == 'scale' for t in baked['tracks']))
+                evaluate_fk(target.skeleton, evaluate_animation(target, baked, 0.)['pose'])
+            target.skeleton['bones'].reverse()
+
     def _partial_chain(self):
         source = self.rig
         target = fixture(self.temp.name, name='partial-target')
@@ -266,22 +288,54 @@ class RigAnimationTests(unittest.TestCase):
         sibling.update(id='sibling', role='sibling')
         source.skeleton['bones'].append(sibling)
         chain = target.skeleton['bones']
+        clip = clip_from_poses(source, 'rotated', [0., 1.], [rotated, rotated], fps=1)
+        lock = dict(schema_version=1, id='terminal-lock', bone=terminal, type='locked')
         for position in (len(chain), len(source.skeleton['bones']) - 1):
-            with self.subTest(position=position), np.errstate(over='ignore'):
-                target.skeleton['bones'] = chain[:position] + [deepcopy(sibling)] + chain[position:]
-                profile = build_retarget_profile(source, target, partial=True)
+            target.skeleton['bones'] = chain[:position] + [deepcopy(sibling)] + chain[position:]
+            profile = build_retarget_profile(source, target, partial=True)
+            target.manifest['controllers']['constraints'] = []
+            with self.subTest(position=position, locked=False), np.errstate(over='ignore'):
                 with self.assertRaises(RigError) as caught:
                     retarget_pose(source, target, rotated, profile)
                 self.assertEqual(caught.exception.report['code'], 'RIG_NONFINITE')
                 self.assertEqual(caught.exception.report['asset'], chain[-1]['id'])
 
-        # The skipped branch must use the locked ancestor, even though the
-        # final mapped sibling has a different parent.
+            target.manifest['controllers']['constraints'] = [lock]
+            with self.subTest(position=position, locked=True), np.errstate(over='ignore'):
+                result = retarget_pose(source, target, rotated, profile)
+                evaluate_fk(target.skeleton, result)
+            with self.subTest(position=position, baking=True), np.errstate(over='ignore'):
+                baked = retarget_animation(source, target, clip, profile=profile)['clip']
+                evaluate_fk(target.skeleton, evaluate_animation(target, baked, 0.)['pose'])
+
+    def test_retarget_rechecks_changed_branch_with_every_joint_mapped(self):
+        source, target, pose, rotated, terminal = self._partial_chain()
+        # Make the dangerous rotation the rest orientation. Locking the joint
+        # now causes overflow instead of preventing it.
+        bones = target.skeleton['bones']
+        tip = bones[-1]['id']
+        source_bones = source.skeleton['bones']
+        source_bones.extend(deepcopy(bones[len(source_bones):]))
+        pose['bones'][terminal]['rotation'] = [0., 0., 0., 1.]
+        for rig in (source, target):
+            joint = next(b for b in rig.skeleton['bones'] if b['id'] == terminal)
+            joint['rest']['rotation'] = rotated['bones'][terminal]['rotation']
+            sibling = deepcopy(bones[1])
+            sibling.update(id='sibling', role='sibling')
+            rig.skeleton['bones'].append(sibling)
+            validate_skeleton(rig.skeleton)
+        profile = build_retarget_profile(source, target)
+        clip = clip_from_poses(source, 'straight', [0., 1.], [pose, pose], fps=1)
+        evaluate_fk(target.skeleton, retarget_pose(source, target, pose, profile))
         target.manifest['controllers']['constraints'] = [
             dict(schema_version=1, id='terminal-lock', bone=terminal, type='locked'),
         ]
-        result = retarget_pose(source, target, rotated, profile)
-        evaluate_fk(target.skeleton, result)
+        for operation, sample in ((retarget_pose, pose), (retarget_animation, clip)):
+            with self.subTest(operation=operation.__name__), np.errstate(over='ignore'):
+                with self.assertRaises(RigError) as caught:
+                    operation(source, target, sample, profile=profile)
+                self.assertEqual(caught.exception.report['code'], 'RIG_NONFINITE')
+                self.assertEqual(caught.exception.report['asset'], tip)
 
     def test_partial_retarget_locks_rotation_before_unmapped_suffix_fk(self):
         source, target, pose, rotated, terminal = self._partial_chain()
