@@ -310,20 +310,42 @@ class UnsupportedStagingTests(unittest.TestCase):
         self.dest = self.root / 'out'
 
     def assert_export_error(self, code):
-        with patch.object(atomic_publish, 'private_stage_fd_supported', return_value=False):
-            with self.assertRaises(physics.BackendError) as error:
-                physics.export_animation(CACHE, self.dest)
+        with self.assertRaises(physics.BackendError) as error:
+            physics.export_animation(CACHE, self.dest)
         self.assertEqual(error.exception.report['code'], code)
 
+    def assert_staging_rejected(self, expected_errno, export_code):
+        def build_files():
+            self.fail('Unsupported staging must reject the destination before serialization')
+
+        with patch.object(atomic_publish, 'private_stage_fd_supported', return_value=False):
+            with self.assertRaises(OSError) as error:
+                publication.publish_checked_directory(self.dest, build_files)
+            self.assertEqual(error.exception.errno, expected_errno)
+
+            # Only hosts that can read the retained cache reach publication.
+            if os.open in os.supports_dir_fd and hasattr(os, 'O_NOFOLLOW'):
+                self.assert_export_error(export_code)
+
+    def test_unsupported_cache_reads_precede_destination_checks(self):
+        if os.open in os.supports_dir_fd:
+            self.enterContext(patch.object(os, 'supports_dir_fd', os.supports_dir_fd - {os.open}))
+        with patch.object(publication, 'publish_checked_directory') as publish:
+            self.assert_export_error('PHYSICS_PLATFORM_UNSUPPORTED')
+            self.assertEqual(list(self.root.iterdir()), [])
+            self.dest.mkdir()
+            self.assert_export_error('PHYSICS_PLATFORM_UNSUPPORTED')
+            publish.assert_not_called()
+
     def test_unsupported_descriptor_staging_creates_nothing(self):
-        self.assert_export_error('PHYSICS_PUBLICATION_UNAVAILABLE')
+        self.assert_staging_rejected(errno.ENOTSUP, 'PHYSICS_PUBLICATION_UNAVAILABLE')
         self.assertEqual(list(self.root.iterdir()), [])
 
     def test_existing_directory_is_preserved(self):
         self.dest.mkdir()
         marker = self.dest / 'existing'
         marker.write_bytes(b'keep')
-        self.assert_export_error('PHYSICS_DESTINATION_EXISTS')
+        self.assert_staging_rejected(errno.EEXIST, 'PHYSICS_DESTINATION_EXISTS')
         self.assertEqual(marker.read_bytes(), b'keep')
         self.assertEqual(list(self.root.iterdir()), [self.dest])
 
@@ -334,6 +356,6 @@ class UnsupportedStagingTests(unittest.TestCase):
             if getattr(exc, 'winerror', None) == 1314:
                 self.skipTest('Windows symlink privilege unavailable')
             raise
-        self.assert_export_error('PHYSICS_DESTINATION_EXISTS')
+        self.assert_staging_rejected(errno.EEXIST, 'PHYSICS_DESTINATION_EXISTS')
         self.assertEqual(os.readlink(self.dest), 'missing')
         self.assertEqual(list(self.root.iterdir()), [self.dest])
