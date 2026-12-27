@@ -571,14 +571,31 @@ def _validated_response(root, identifier, response):
     return normalized
 
 
+def _is_fixed_worker_response(path, expected):
+    """Match the fixed worker receipt, expanding a Windows 8.3 leaf without following links."""
+    if sys.platform != 'win32':
+        return path == expected
+    if not path.name:
+        return False
+    import ntpath
+    from asset_library import _windows_long_leaf_path, _windows_source_path
+    expanded = _windows_long_leaf_path(os.fspath(path))
+    leaf = ntpath.basename(expanded)
+    candidate = path.with_name(leaf) if leaf and leaf not in ('.', '..') else path
+    return _windows_source_path(os.fspath(candidate)) == _windows_source_path(os.fspath(expected))
+
+
 def ingest(root, identifier, response_path):
     job = _job(root, identifier)
     status(root, identifier)
     path = Path(response_path)
     path = resolve_input_parent(path, 'analysis response') / path.name
     request = _record_json(job / 'request.json')
-    if request['backend'] == 'opencv-haar' and path != job.resolve() / 'worker-response.json':
-        raise ValueError('local responses must come from the fixed worker; use external backend for imports')
+    if request['backend'] == 'opencv-haar':
+        expected = job.resolve() / 'worker-response.json'
+        if not _is_fixed_worker_response(path, expected):
+            raise ValueError('local responses must come from the fixed worker; use external backend for imports')
+        path = expected
     try:
         payload = _record_bytes(path)
     except (OSError, ValueError):

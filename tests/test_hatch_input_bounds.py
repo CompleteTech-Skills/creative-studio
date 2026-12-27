@@ -1784,6 +1784,81 @@ class HatchInputBoundsTests(unittest.TestCase):
             if noaccess.exists():
                 noaccess.chmod(0o700)
 
+    def test_status_and_resume_handle_symlink_loops_at_package_and_install_paths(self):
+        run = self.home / 'loop-status-run'
+        package = self.home / 'loop-status-package'
+        target = self.home / 'loop-status-install'
+        with in_process_scripts():
+            data = build_run(run)
+            record_fixture_review(run, data)
+            hatch.package(run, data, package)
+            hatch.install(run, data, package, target, allow_fixture=True)
+
+        for command in ('status', 'resume'):
+            code, output, errors = self.cli(command, '--run-dir', run)
+            self.assertEqual(code, 0, errors)
+            self.assertEqual(errors, '')
+            result = json.loads(output)
+            self.assertTrue(result['packaged'])
+            self.assertTrue(result['installed'])
+
+        saved_target = self.home / 'loop-status-install-saved'
+        saved_package = self.home / 'loop-status-package-saved'
+
+        target.rename(saved_target)
+        try:
+            target.symlink_to(target.name, target_is_directory=True)
+            with self.assertRaises(InputFileError) as caught:
+                hatch.verify_package(target)
+            self.assertEqual(str(caught.exception), 'package receipt folder cannot be resolved safely')
+            self.assertIsNone(caught.exception.__cause__)
+            self.assertNotIn(str(self.home), str(caught.exception))
+            for command in ('status', 'resume'):
+                with self.subTest(location='installed', command=command):
+                    code, output, errors = self.cli(command, '--run-dir', run)
+                    self.assertEqual(code, 0, errors)
+                    self.assertEqual(errors, '')
+                    self.assertNotIn('Traceback', output + errors)
+                    self.assertNotIn(str(self.home), errors)
+                    result = json.loads(output)
+                    self.assertTrue(result['packaged'])
+                    self.assertFalse(result['installed'])
+        finally:
+            if target.is_symlink():
+                try:
+                    target.unlink()
+                except PermissionError:
+                    target.rmdir()
+            if saved_target.exists() and not target.exists():
+                saved_target.rename(target)
+
+        package.rename(saved_package)
+        try:
+            package.symlink_to(package.name, target_is_directory=True)
+            with self.assertRaises(InputFileError) as caught:
+                hatch.verify_package(package)
+            self.assertEqual(str(caught.exception), 'package receipt folder cannot be resolved safely')
+            self.assertIsNone(caught.exception.__cause__)
+            self.assertNotIn(str(self.home), str(caught.exception))
+            for command in ('status', 'resume'):
+                with self.subTest(location='packaged', command=command):
+                    code, output, errors = self.cli(command, '--run-dir', run)
+                    self.assertEqual(code, 0, errors)
+                    self.assertEqual(errors, '')
+                    self.assertNotIn('Traceback', output + errors)
+                    self.assertNotIn(str(self.home), errors)
+                    result = json.loads(output)
+                    self.assertFalse(result['packaged'])
+                    self.assertFalse(result['installed'])
+        finally:
+            if package.is_symlink():
+                try:
+                    package.unlink()
+                except PermissionError:
+                    package.rmdir()
+            if saved_package.exists() and not package.exists():
+                saved_package.rename(package)
+
     def test_guide_declares_reader_and_recovery_scope(self):
         guide = (ROOT / 'references/portability-and-operations.md').read_text(encoding='utf-8')
         scope = next(paragraph for paragraph in guide.split('\n\n') if 'nonfinite numbers' in paragraph)

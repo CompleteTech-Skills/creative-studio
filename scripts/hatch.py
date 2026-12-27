@@ -20,8 +20,8 @@ from PIL import Image
 from profile_spec import load_profile, parse_profile_bytes
 from asset_contracts import (MAX_SOURCE_BYTES, REVIEW_DIMENSIONS, check_image, extraction_projection,
     generation_projection, hash_object, input_entry_exists, parse_input_json, read_input_at,
-    read_input_bytes, read_input_json, read_input_object, require_input_object, resolve_ref, versions,
-    write_input_copy)
+    read_input_bytes, read_input_json, read_input_object, require_input_object, resolve_input_parent,
+    resolve_ref, versions, write_input_copy)
 
 SCRIPTS = Path(__file__).resolve().parent
 SCHEMA = 3
@@ -1266,7 +1266,7 @@ _NO_RECEIPT_HASH = object()
 def verify_package(package, *, payload=None, expected_hash=_NO_RECEIPT_HASH,
                    mismatch='package receipt hash differs from recorded hash',
                    metadata=None):
-    package = Path(package).resolve()
+    package = resolve_input_parent(Path(package) / 'receipt.json', 'package receipt')
     if payload is None:
         payload = _package_receipt_bytes(package)
     if expected_hash is not _NO_RECEIPT_HASH and hashlib.sha256(payload).hexdigest() != expected_hash:

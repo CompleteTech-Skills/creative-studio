@@ -656,5 +656,147 @@ class AnalysisTests(unittest.TestCase):
         self.assertFalse((self.root/'analysis-jobs').exists())
         self.assertTrue(load_decomposition(self.root)['validation']['ok'])
 
+    def test_local_worker_ingest_normalizes_windows_short_leaf_and_keeps_fixed_read(self):
+        import ctypes
+        from types import SimpleNamespace
+
+        model = {'provider': 'synthetic-fixture', 'name': 'none', 'version': 'short-leaf-v1',
+                 'files': [], 'identity_evidence': 'Synthetic short-leaf fixture; no model execution'}
+        with mock.patch.object(analysis, '_model', return_value=model):
+            job = analysis.prepare(self.root, 'opencv-haar', enabled=True)
+        folder = self.root / 'analysis-jobs' / job['job']
+        fixed = folder / 'worker-response.json'
+        response = self.response(job)
+        response['model'] = model
+        response['evidence']['execution'] = 'local'
+        atomic_json(fixed, response)
+
+        other = folder / 'other-response.json'
+        atomic_json(other, response)
+        outside = self.home / 'worker-response.json'
+        atomic_json(outside, response)
+
+        fixed_resolved = fixed.resolve()
+        outside_resolved = outside.resolve()
+        alias = folder.resolve() / 'WORKER~1.JSO'
+        redirected_alias = folder.resolve() / 'REDIR~1.JSO'
+
+        def fake_long_path(path, buffer, size):
+            supplied = Path(path)
+            if supplied == alias:
+                buffer.value = str(fixed_resolved)
+            elif supplied == redirected_alias:
+                buffer.value = str(outside_resolved)
+            else:
+                buffer.value = path
+            return len(buffer.value)
+
+        real_windll = getattr(ctypes, 'WinDLL', None)
+
+        class FakeKernel:
+            GetLongPathNameW = mock.Mock(side_effect=fake_long_path)
+
+            def __getattr__(self, name):
+                if real_windll is None:
+                    raise AttributeError(name)
+                return getattr(real_windll('kernel32', use_last_error=True), name)
+
+        kernel = FakeKernel()
+        with (mock.patch.object(analysis, 'sys', SimpleNamespace(platform='win32')),
+              mock.patch('ctypes.WinDLL', return_value=kernel, create=True)):
+            with self.assertRaisesRegex(ValueError, 'fixed worker'):
+                analysis.ingest(self.root, job['job'], other)
+            with self.assertRaisesRegex(ValueError, 'fixed worker'):
+                analysis.ingest(self.root, job['job'], outside)
+            with self.assertRaisesRegex(ValueError, 'fixed worker'):
+                analysis.ingest(self.root, job['job'], redirected_alias)
+
+            external_link = self.home / 'link-to-worker.json'
+            try:
+                external_link.symlink_to(fixed)
+            except (OSError, NotImplementedError):
+                can_symlink = False
+            else:
+                can_symlink = True
+                with self.assertRaisesRegex(ValueError, 'fixed worker'):
+                    analysis.ingest(self.root, job['job'], external_link)
+
+            if can_symlink:
+                # Replacing the fixed worker file with a link after job verification
+                # must still be rejected by the no-follow reader.
+                original_status = analysis.status
+                swapped = False
+
+                def swap_fixed_to_link(root, identifier):
+                    nonlocal swapped
+                    result = original_status(root, identifier)
+                    if not swapped:
+                        swapped = True
+                        fixed.unlink()
+                        fixed.symlink_to(outside)
+                    return result
+
+                try:
+                    with (mock.patch.object(analysis, 'status', side_effect=swap_fixed_to_link),
+                          self.assertRaisesRegex(ValueError, 'bounded regular JSON file')):
+                        analysis.ingest(self.root, job['job'], alias)
+                    self.assertTrue(swapped)
+                finally:
+                    if fixed.is_symlink():
+                        fixed.unlink()
+                    if not fixed.exists():
+                        atomic_json(fixed, response)
+
+            seen = []
+            original_record_bytes = analysis._record_bytes
+
+            def record_fixed_read(path, *args, **kwargs):
+                seen.append(Path(path))
+                return original_record_bytes(path, *args, **kwargs)
+
+            with mock.patch.object(analysis, '_record_bytes', side_effect=record_fixed_read):
+                ingested = analysis.ingest(self.root, job['job'], alias)
+            self.assertEqual(ingested['status'], 'proposed')
+            self.assertIn(fixed_resolved, seen)
+            self.assertNotIn(alias, seen)
+
+    if os.name == 'nt':
+        def test_local_worker_ingest_accepts_native_windows_short_leaf_name(self):
+            import ctypes
+            from ctypes import wintypes
+
+            model = {'provider': 'synthetic-fixture', 'name': 'none', 'version': 'native-short-v1',
+                     'files': [], 'identity_evidence': 'Synthetic native short-leaf fixture; no model execution'}
+            with mock.patch.object(analysis, '_model', return_value=model):
+                job = analysis.prepare(self.root, 'opencv-haar', enabled=True)
+            folder = self.root / 'analysis-jobs' / job['job']
+            fixed = folder / 'worker-response.json'
+            response = self.response(job)
+            response['model'] = model
+            response['evidence']['execution'] = 'local'
+            atomic_json(fixed, response)
+            other = folder / 'another-long-response.json'
+            atomic_json(other, response)
+
+            get_short_path = ctypes.WinDLL('kernel32', use_last_error=True).GetShortPathNameW
+            get_short_path.argtypes = [wintypes.LPCWSTR, wintypes.LPWSTR, wintypes.DWORD]
+            get_short_path.restype = wintypes.DWORD
+
+            def short_alias(target):
+                buffer = ctypes.create_unicode_buffer(32768)
+                length = get_short_path(str(target), buffer, len(buffer))
+                self.assertTrue(0 < length < len(buffer), ctypes.get_last_error())
+                return target.with_name(Path(buffer.value).name)
+
+            other_alias = short_alias(other)
+            with self.assertRaisesRegex(ValueError, 'fixed worker'):
+                analysis.ingest(self.root, job['job'], other_alias)
+
+            alias = short_alias(fixed)
+            if alias != fixed:
+                self.assertTrue(alias.samefile(fixed))
+            ingested = analysis.ingest(self.root, job['job'], alias)
+            self.assertEqual(ingested['status'], 'proposed')
+
 
 if __name__=='__main__':unittest.main()
