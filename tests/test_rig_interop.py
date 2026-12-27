@@ -6,12 +6,14 @@ import os
 from pathlib import Path
 import struct
 import subprocess
+import sys
 import tempfile
+from types import ModuleType
 import unittest
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 import numpy as np
 from PIL import Image
-from rig_test_helpers import fixture
+from rig_test_helpers import fixture, single_bone_fixture
 from rig_errors import RigError,atomic_bytes,atomic_json,sha256
 from rig_gltf import export_gltf,export_geometry,read_gltf,GltfBuilder
 from rig_import import load_character_model
@@ -21,7 +23,9 @@ from rig_jobs import create_run, save_rig
 from rig_contracts import DEFAULT_LIMITS
 from rig_skinning import generate_skin_weights, evaluate_deformation
 from rig_skeleton import neutral_pose
+from test_rig_math import chain_skeleton
 from test_rig_skinning import pruning_fixture
+from symlink_fixtures import symlink_or_skip
 
 
 class RigInterchangeTests(unittest.TestCase):
@@ -171,7 +175,7 @@ class RigInterchangeTests(unittest.TestCase):
     def test_self_intersecting_obj_and_symlink_inputs_fail(self):
         path=Path(self.temp.name)/'cross.obj';path.write_text('v 0 0 0\nv 2 2 0\nv 0 2 0\nv 2 0 0\nf 1 2 3 4\n')
         with self.assertRaises(RigError):load_character_model(path)
-        link=Path(self.temp.name)/'alias.glb';link.symlink_to(self.rig.root/self.rig.manifest['source']['path'])
+        link=Path(self.temp.name)/'alias.glb';symlink_or_skip(self,link,self.rig.root/self.rig.manifest['source']['path'])
         with self.assertRaises(RigError):read_gltf(link)
     def assert_refused(self,call,code,path,maximum,observed):
         with self.assertRaises(RigError) as caught:call()
@@ -265,6 +269,31 @@ class RigInterchangeTests(unittest.TestCase):
         self.assertIs(report['issues']['truncated'], False)
         self.assertEqual(report['asset_sha256'], sha256(path))
         gltf=GLTF2().load(str(path));self.assertGreater(len(gltf.skins[0].joints),0);self.assertGreater(len(gltf.animations[0].channels),0)
+
+    @unittest.skipUnless(os.environ.get('HATCH_RIG_INTEROP_TEST')=='1','Enable HATCH_RIG_INTEROP_TEST=1 for the Node.js viewer test.')
+    def test_rig_viewer_frees_every_comparison_model(self):
+        """Needs Node.js, which this gate installs. A missing one is a failure, not a skip."""
+        from rig_viewer import create_review_ui
+        image = io.BytesIO();Image.new('RGB', (2, 2), (200, 90, 40)).save(image, format='PNG')
+        geometry = self.rig.geometry
+        geometry.images = [TextureImage('fixture.png', 'image/png', image.getvalue())];geometry.textures = [dict(source=0)]
+        geometry.meshes[0].attributes['TEXCOORD_0'] = np.array([[0, 0], [1, 0], [0, 1], [1, 1]], float)
+        geometry.materials[0].update(pbrMetallicRoughness={'baseColorTexture': {'index': 0}}, normalTexture={'index': 0})
+        # Keep the last pose distinct from the first to exercise the non-looping endpoint.
+        self.rig.clips['bend']['loop'] = False
+        for track in self.rig.clips['bend']['tracks']:
+            track['values'][-1] = track['values'][1][:]
+        model, bundle = Path(self.temp.name)/'comparison.glb', Path(self.temp.name)/'viewer'
+        export_gltf(self.rig, model);create_review_ui(self.rig, bundle)
+        # The page finds three.js through its import map. Node.js looks for a package.
+        package = bundle/'node_modules/three';package.mkdir(parents=True)
+        (package/'package.json').write_text('{"name": "three", "type": "module", "main": "index.js"}')
+        (package/'index.js').write_text("export * from '../../vendor/build/three.module.min.js';\n")
+        (bundle/'package.json').write_text('{"type": "module"}')
+        script = Path(__file__).with_name('rig_viewer_comparison.mjs')
+        run = subprocess.run(['node', str(script), str(bundle), str(model)], capture_output=True, text=True, encoding='utf-8', timeout=120)
+        self.assertEqual(run.returncode, 0, run.stderr[-4000:])
+        self.assertEqual(json.loads(run.stdout)['tests'], 10)
 
 
     def eight_influence_rig(self):
@@ -413,6 +442,67 @@ class KhronosReportTests(unittest.TestCase):
                 self.assertEqual(caught.exception.report['code'], 'RIG_VALIDATOR_REPORT')
 
 
+class BrowserBoneSelectionTests(unittest.TestCase):
+    """Run verify_browser without Chromium; the scripted page is not rendering evidence."""
+
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name)
+
+    def verify_with_scripted_page(self, rig):
+        from rig_animation import evaluate_animation
+        from rig_browser import verify_browser
+        from rig_viewer import create_review_ui
+        create_review_ui(rig, self.root/'viewer')
+        state = {'time': 0.}
+        page = MagicMock()
+        page.input_value.return_value = ''
+
+        def click(selector):
+            if selector in ('#play', '#step'):
+                state['time'] += .1
+
+        def evaluate(script, argument=None):
+            if 'hatchReview.sample' in script:
+                name, seconds, indices = argument
+                pose = evaluate_animation(rig, rig.clips[name], seconds)['pose']
+                native = evaluate_deformation(rig, pose)
+                return {'meshes': {mesh: native[mesh]['positions'][rows].tolist()
+                                   for mesh, rows in indices.items()}}
+            return state['time'] if script == 'window.hatchReview.time' else None
+
+        page.click.side_effect = click
+        page.evaluate.side_effect = evaluate
+        api = ModuleType('playwright.sync_api')
+        api.sync_playwright = MagicMock()
+        browser = api.sync_playwright.return_value.__enter__.return_value.chromium.launch.return_value
+        browser.new_page.return_value = page
+        browser.version = 'scripted'
+        with patch.dict(sys.modules, {'playwright': ModuleType('playwright'), 'playwright.sync_api': api}):
+            report = verify_browser(rig, self.root/'viewer')
+        selected = [call.args[1] for call in page.select_option.call_args_list if call.args[0] == '#bone']
+        return report, selected
+
+    def test_single_bone_morph_rig_completes_with_its_only_bone_selected(self):
+        rig = single_bone_fixture(self.root)
+        self.assertEqual([bone['id'] for bone in rig.skeleton['bones']], ['b0'])
+        self.assertEqual({track['path'] for track in rig.clips['billow']['tracks']}, {'weights'})
+        report, selected = self.verify_with_scripted_page(rig)
+        self.assertTrue(report['ok'])
+        self.assertGreater(report['compared_vertices'], 0)
+        self.assertEqual(selected, ['b0'])
+
+    def test_longer_skeletons_keep_selecting_the_second_bone_and_empty_ones_fail(self):
+        from rig_browser import inspected_bone
+        for count in (2, 3):
+            with self.subTest(bones=count):
+                self.assertEqual(inspected_bone(chain_skeleton(count)), 'b1')
+        with self.assertRaises(RigError) as caught:
+            inspected_bone({'bones': []})
+        self.assertEqual(caught.exception.report['code'], 'RIG_BROWSER_BONES')
+
+
 class RigExternalIntegrationTests(unittest.TestCase):
     def setUp(self):self.temp=tempfile.TemporaryDirectory();self.addCleanup(self.temp.cleanup);self.rig=fixture(self.temp.name)
     @unittest.skipUnless(os.environ.get('HATCH_RIG_BLENDER_TEST')=='1','Enable HATCH_RIG_BLENDER_TEST=1 for pinned Blender integration.')
@@ -458,3 +548,56 @@ class RigExternalIntegrationTests(unittest.TestCase):
         from rig_browser import verify_browser
         path=Path(self.temp.name)/'viewer';create_review_ui(self.rig,path);report=verify_browser(self.rig,path)
         self.assertTrue(report['ok']);self.assertTrue(report['ui_playback']);self.assertTrue(report['ui_weights'])
+
+    @unittest.skipUnless(os.environ.get('HATCH_RIG_BROWSER_TEST')=='1','Enable HATCH_RIG_BROWSER_TEST=1 for independent Three.js browser integration.')
+    def test_browser_retarget_without_neutral_uses_evaluated_rest_pose(self):
+        from rig_viewer import create_review_ui
+        from rig_browser import verify_browser
+        from rig_retarget import retarget_animation
+        from rig_jobs import save_rig
+        target=fixture(self.temp.name,name='retarget-browser',animated=False)
+        result=retarget_animation(self.rig,target,'bend')
+        target.clips[result['clip']['id']]=result['clip']
+        save_rig(target,operation='retarget-browser-test')
+        self.assertNotIn('neutral',target.clips)
+        path=Path(self.temp.name)/'retarget-viewer';create_review_ui(target,path)
+        report=verify_browser(target,path)
+        self.assertTrue(report['ok']);self.assertTrue(report['ui_reduced_motion'])
+        self.assertEqual(report['reduced_motion_mode'],'rest')
+        self.assertLessEqual(report['reduced_motion_max_vertex_error_m'],.01)
+        self.assertEqual({item['clip'] for item in report['clips']},set(target.clips))
+        # A selector update alone is insufficient: leave the displayed animated
+        # pose unchanged and confirm the independent rest comparison catches it.
+        script=path/'viewer.js';original=script.read_text()
+        broken=original.replace("$('clip').value=target||'';selectClip(target);", "$('clip').value=target||'';")
+        self.assertNotEqual(broken,original);script.write_text(broken)
+        with self.assertRaises(RigError) as caught:
+            verify_browser(target,path)
+        self.assertEqual(caught.exception.report['code'],'RIG_BROWSER_REDUCED')
+
+    @unittest.skipUnless(os.environ.get('HATCH_RIG_BROWSER_TEST')=='1','Enable HATCH_RIG_BROWSER_TEST=1 for independent Three.js browser integration.')
+    def test_browser_reduced_motion_uses_configured_clip_geometry(self):
+        from rig_viewer import create_review_ui
+        from rig_browser import verify_browser
+        from rig_animation import clip_from_poses, evaluate_animation
+        for index, options in enumerate(({'clip_aliases': {'neutral': 'bend'}}, {'reduced_motion_clip': 'bend'})):
+            with self.subTest(options=options):
+                rig=fixture(self.temp.name,name='configured-rig-'+str(index))
+                bent=evaluate_animation(rig,rig.clips['bend'],.5)['pose']
+                rig.clips['bend']=clip_from_poses(rig,'bend',[0.,1.],[bent,bent])
+                if index==0:
+                    rest=neutral_pose(rig.skeleton)
+                    rig.clips['other']=clip_from_poses(rig,'other',[0.,1.],[rest,rest])
+                    del rig.clips['neutral']
+                save_rig(rig,operation='configured-reduced-test')
+                path=Path(self.temp.name)/('configured-'+str(index))
+                create_review_ui(rig,path,**options)
+                report=verify_browser(rig,path)
+                self.assertEqual(report['reduced_motion_mode'],'clip')
+                self.assertLessEqual(report['reduced_motion_max_vertex_error_m'],.01)
+                script=path/'viewer.js';original=script.read_text()
+                broken=original.replace("$('clip').value=target||'';selectClip(target);", "$('clip').value=target||'';")
+                self.assertNotEqual(broken,original);script.write_text(broken)
+                with self.assertRaises(RigError) as caught:
+                    verify_browser(rig,path)
+                self.assertEqual(caught.exception.report['code'],'RIG_BROWSER_REDUCED')

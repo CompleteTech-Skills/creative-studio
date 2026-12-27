@@ -460,11 +460,13 @@ class GltfBuilder:
         return _GltfWriteResult(hashlib.sha256(payload).hexdigest(), len(payload), glb_json_bytes)
 
 
-def _export_geometry(builder: GltfBuilder, geometry, *, weights=None, bone_nodes=None, root_node=None):
+def _export_geometry(builder: GltfBuilder, geometry, *, weights=None, bone_nodes=None, root_node=None,
+                     generate_normals=True, include_materials=True):
     from rig_geometry import vertex_normals
     from rig_models import validate_geometry
     validate_geometry(geometry)
-    builder.json['materials'] = deepcopy(geometry.materials)
+    if include_materials:
+        builder.json['materials'] = deepcopy(geometry.materials)
     if geometry.extensions_used:builder.json['extensionsUsed'] = geometry.extensions_used.copy()
     if geometry.images:
         builder.json['images'] = [dict(name=i.name, mimeType=i.mime_type, bufferView=builder.view(i.data)) for i in geometry.images]
@@ -474,11 +476,15 @@ def _export_geometry(builder: GltfBuilder, geometry, *, weights=None, bone_nodes
     for mesh in geometry.meshes:
         attributes = {'POSITION': builder.accessor(mesh.positions, 'VEC3', target=34962, bounds=True)}
         source_attributes = dict(mesh.attributes)
-        source_attributes.setdefault('NORMAL', vertex_normals(mesh.positions, mesh.triangles))
+        if generate_normals and 'NORMAL' not in source_attributes:
+            source_attributes['NORMAL'] = vertex_normals(mesh.positions, mesh.triangles)
         for name, values in source_attributes.items():
             attributes[name] = builder.accessor(values, 'VEC'+str(values.shape[1]), target=34962)
-        primitive = dict(attributes=attributes, indices=builder.accessor(mesh.triangles.ravel(), 'SCALAR', 5125, target=34963),
-                         material=mesh.material, mode=4)
+        primitive = dict(attributes=attributes,
+                         indices=builder.accessor(mesh.triangles.ravel(), 'SCALAR', 5125, target=34963))
+        if include_materials:
+            primitive['material'] = mesh.material
+        primitive['mode'] = 4
         if mesh.morphs:
             primitive['targets'] = [{key: builder.accessor(values, 'VEC3', target=34962,
                                     bounds=key == 'POSITION') for key, values in target.items()} for target in mesh.morphs.values()]
@@ -505,11 +511,19 @@ def _export_geometry(builder: GltfBuilder, geometry, *, weights=None, bone_nodes
     return mesh_nodes
 
 
+def build_static_gltf(geometry, *, generate_normals=True, include_materials=True):
+    """Build a self-contained glTF document and buffer from unrigged geometry."""
+    builder = GltfBuilder()
+    nodes = _export_geometry(builder, geometry, generate_normals=generate_normals,
+                             include_materials=include_materials)
+    builder.json['scenes'] = [dict(nodes=list(nodes.values()))]
+    builder.json['buffers'] = [dict(byteLength=len(builder.binary))]
+    return builder
+
+
 def export_geometry(geometry, destination: str | Path, *, provenance=None) -> dict:
     """Export actual unrigged input geometry for reproducible import demonstrations."""
-    builder = GltfBuilder()
-    nodes = _export_geometry(builder, geometry)
-    builder.json['scenes'] = [dict(nodes=list(nodes.values()))]
+    builder = build_static_gltf(geometry)
     if provenance:builder.json['asset']['extras'] = dict(hatchSource=provenance)
     output = builder.write(destination)
     return dict(path=str(destination), sha256=output.sha256, vertices=geometry.vertex_count, skinned=False,
@@ -518,7 +532,7 @@ def export_geometry(geometry, destination: str | Path, *, provenance=None) -> di
 
 def export_gltf(rig, destination: str | Path, *, bake=True) -> dict:
     """Export evaluated channels; Blender/IK constraints are not claimed to survive."""
-    from rig_animation import bake_clip, validate_animation
+    from rig_animation import _check_baked_twist_interpolation, bake_clip, validate_animation
     from rig_models import rig_signature
     from rig_ik import validate_controllers
     from rig_skinning import validate_skin
@@ -546,6 +560,12 @@ def export_gltf(rig, destination: str | Path, *, bake=True) -> dict:
         for track in clip['tracks']:
             path = track['path'];values = np.array(track['values'], dtype=float)
             interpolation = track['interpolation']
+            if bake and path == 'rotation' and interpolation == 'LINEAR':
+                # Check exactly the float32 values written by the accessor.
+                keys = np.asarray(values, dtype=DTYPES[5126]).astype(float)
+                poses = [{'bones': {track['target']: {'rotation': q}}} for q in keys]
+                # Float32 rounding can shift a clamped twist slightly past its limit (radians).
+                _check_baked_twist_interpolation(rig, poses, bone_id=track['target'], tolerance=1e-6)
             if interpolation == 'CUBICSPLINE':
                 values = np.stack([track['in_tangents'], values, track['out_tangents']], axis=1)
             if path == 'weights':kind, node = 'SCALAR', mesh_nodes[track['target']]
