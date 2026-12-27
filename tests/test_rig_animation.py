@@ -54,6 +54,16 @@ class RigAnimationTests(unittest.TestCase):
             np.testing.assert_array_equal(evaluate_track(track, 1.), values[0])
             np.testing.assert_array_equal(evaluate_track(track, 3.5), values[1])
 
+    def test_cubic_rotation_falls_back_for_entire_degenerate_segment(self):
+        track = dict(times=[0., 1.], path='rotation', interpolation='CUBICSPLINE',
+                     values=[[0, 0, 0, 1], [0, 0, .8, -.6]],
+                     in_tangents=[[0]*4, [0, 0, -4.8, -6.4]],
+                     out_tangents=[[0, 0, 8, 0], [0]*4])
+        expected = np.array([0, 0, 2, 1])/np.sqrt(5)
+        np.testing.assert_allclose(evaluate_track(track, .5), expected)
+        for t in (.499999, .500001):
+            self.assertLess(qangle(expected, evaluate_track(track, t)), 1e-4)
+
     def test_cubic_rotation_orientation_is_continuous_at_adjacent_keys(self):
         track = dict(times=[0., 1., 3.5], path='rotation', interpolation='CUBICSPLINE',
                      values=[[0, 0, 0, 1], [0, 0, 0, -1], [0, 0, -.6, -.8]],

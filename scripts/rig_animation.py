@@ -60,6 +60,44 @@ def validate_animation(rig: RigAsset, clip: dict) -> dict:
     return dict(tracks=len(seen), keyframes=keys, contacts=len(clip['contacts']))
 
 
+def _cubic_rotation_flip(track: dict, left: int) -> bool:
+    """Choose one sign for the entire segment, rejecting degenerate alignment."""
+    if track.get('rotation_signs') == 'authored':
+        return False
+    a, b = np.asarray(track['values'][left:left+2], dtype=float)
+    if np.dot(a, b) >= 0:
+        return False
+    dt = track['times'][left+1] - track['times'][left]
+    m0 = dt*np.asarray(track['out_tangents'][left], dtype=float)
+    m1 = -dt*np.asarray(track['in_tangents'][left+1], dtype=float)
+    b = -b
+    # Power coefficients of the aligned Hermite curve, in ascending order.
+    coeff = np.array([a, m0, -3*a-2*m0+3*b-m1, 2*a+m0-2*b+m1])
+    norm2 = np.zeros(7)
+    for i in range(4):
+        norm2 += np.convolve(coeff[:, i], coeff[:, i])
+    roots = np.polynomial.polynomial.polyroots(np.polynomial.polynomial.polyder(norm2))
+    candidates = [0., 1.] + [float(r.real) for r in roots
+                              if abs(r.imag) < 1e-7 and 0 < r.real < 1]
+    scale = max(1., float(np.linalg.norm(coeff)))
+    return all(np.linalg.norm(np.polynomial.polynomial.polyval(u, coeff)) > 1e-10*scale
+               for u in candidates)
+
+
+def signed_cubic_rotation(track: dict) -> dict:
+    """Return an export copy with the same segment choices as evaluation."""
+    result = deepcopy(track)
+    if track.get('rotation_signs') == 'authored':
+        return result
+    sign = 1
+    for i in range(len(track['values'])):
+        if i and _cubic_rotation_flip(track, i-1):
+            sign = -sign
+        for field in ('values', 'in_tangents', 'out_tangents'):
+            result[field][i] = (sign*np.asarray(track[field][i])).tolist()
+    return result
+
+
 def evaluate_track(track: dict, time: float) -> np.ndarray:
     times = track['times'];values = np.asarray(track['values'], dtype=float)
     require(math.isfinite(time), 'RIG_NONFINITE', 'Animation time must be finite.')
@@ -71,7 +109,7 @@ def evaluate_track(track: dict, time: float) -> np.ndarray:
     if track['interpolation'] == 'CUBICSPLINE':
         a, b = values[left], values[right]
         out_tangent = np.asarray(track['out_tangents'][left]);in_tangent = np.asarray(track['in_tangents'][right])
-        if track['path'] == 'rotation' and np.dot(a, b) < 0:
+        if track['path'] == 'rotation' and _cubic_rotation_flip(track, left):
             b = -b;in_tangent = -in_tangent
         result = (2*u**3-3*u**2+1)*a+(u**3-2*u**2+u)*dt*out_tangent+(-2*u**3+3*u**2)*b+(u**3-u**2)*dt*in_tangent
         return quaternion(result) if track['path'] == 'rotation' else result

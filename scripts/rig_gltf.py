@@ -545,7 +545,7 @@ def export_geometry(geometry, destination: str | Path, *, provenance=None) -> di
 
 def export_gltf(rig, destination: str | Path, *, bake=True) -> dict:
     """Export evaluated channels; Blender/IK constraints are not claimed to survive."""
-    from rig_animation import _check_baked_twist_interpolation, bake_clip, validate_animation
+    from rig_animation import _check_baked_twist_interpolation, bake_clip, signed_cubic_rotation, validate_animation
     from rig_models import rig_signature
     from rig_ik import validate_controllers
     from rig_skinning import validate_skin
@@ -580,6 +580,8 @@ def export_gltf(rig, destination: str | Path, *, bake=True) -> dict:
                 # Float32 rounding can shift a clamped twist slightly past its limit (radians).
                 _check_baked_twist_interpolation(rig, poses, bone_id=track['target'], tolerance=1e-6)
             if interpolation == 'CUBICSPLINE':
+                if path == 'rotation':
+                    track = signed_cubic_rotation(track);values = np.array(track['values'], dtype=float)
                 values = np.stack([track['in_tangents'], values, track['out_tangents']], axis=1)
             if path == 'weights':kind, node = 'SCALAR', mesh_nodes[track['target']]
             else:kind, node = ('VEC4' if path == 'rotation' else 'VEC3'), bone_nodes[track['target']]

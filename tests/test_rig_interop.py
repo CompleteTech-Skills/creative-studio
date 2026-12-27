@@ -40,6 +40,40 @@ class RigInterchangeTests(unittest.TestCase):
             doc=read_gltf(output).json;attrs=doc['meshes'][0]['primitives'][0]['attributes']
             self.assertIn('JOINTS_0',attrs);self.assertIn('WEIGHTS_0',attrs);self.assertIn('inverseBindMatrices',doc['skins'][0])
             self.assertGreater(len(doc['animations'][0]['channels']),0)
+    def test_cubic_rotation_import_and_export_match_signed_gltf_playback(self):
+        from rig_animation import evaluate_track
+        clip = next(iter(self.rig.clips.values()))
+        target = self.rig.skeleton['root']
+        track = dict(schema_version=1, target=target, path='rotation', interpolation='CUBICSPLINE',
+                     times=[0., .5, 1.], values=[[0, 0, 0, 1], [0, 0, -.6, -.8], [0, 0, .8, .6]],
+                     in_tangents=[[0]*4, [.1, 0, .2, .3], [0, .1, .2, 0]],
+                     out_tangents=[[0]*4, [.2, .1, 0, .1], [0]*4])
+        clip['tracks'] = [track]
+        clip['contacts'] = []
+        def gltf_sample(doc, sampler, segment):
+            triples = doc.accessor(sampler['output']).reshape(-1, 3, 4)
+            a, m0 = triples[segment, 1], triples[segment, 2]
+            b, m1 = triples[segment+1, 1], triples[segment+1, 0]
+            result = .5*a + .125*.5*m0 + .5*b - .125*.5*m1
+            return result/np.linalg.norm(result)
+        for authored in (True, False):
+            if authored:track['rotation_signs'] = 'authored'
+            else:track.pop('rotation_signs', None)
+            saved = deepcopy(track)
+            output = Path(self.temp.name)/('signed-%s.glb' % authored)
+            export_gltf(self.rig, output, bake=False)
+            self.assertEqual(track, saved)
+            doc = read_gltf(output);sampler = doc.json['animations'][0]['samplers'][0]
+            imported = next(iter(load_character_model(output).clips.values()))['tracks'][0]
+            self.assertEqual(imported['rotation_signs'], 'authored')
+            for segment in (0, 1):
+                expected = gltf_sample(doc, sampler, segment)
+                for actual in (evaluate_track(track, .25 + segment*.5),
+                               evaluate_track(imported, .25 + segment*.5)):
+                    self.assertAlmostEqual(abs(np.dot(actual, expected)), 1., places=6)
+            if authored:
+                self.assertLess(gltf_sample(doc, sampler, 0)[2], -.9)
+
     def test_embedded_texture_bytes_and_uv_preserved(self):
         geometry=deepcopy(self.rig.geometry);buffer=io.BytesIO();Image.new('RGBA',(2,2),(255,30,50,255)).save(buffer,format='PNG')
         geometry.images=[TextureImage('fixture.png','image/png',buffer.getvalue())];geometry.textures=[dict(source=0)]
