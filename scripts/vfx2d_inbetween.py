@@ -73,6 +73,103 @@ def _sample(array, x, y, outside, np):
     return result
 
 
+def _round_alpha(alpha, np):
+    """Round pixels and both sets of line sums within their floors and ceilings."""
+    values = np.clip(alpha, 0, 255)
+    whole = np.floor(values)
+    fractions = values - whole
+    if not fractions.any():
+        return whole
+
+    # Add a slack pixel per line so every row and column has integral sum.
+    # The corner then controls whether the original total rounds up or down.
+    h, w = values.shape
+    grid = np.empty((h + 1, w + 1))
+    grid[:h, :w] = fractions
+    grid[:h, w] = (-fractions.sum(axis=1)) % 1
+    grid[h, :w] = (-fractions.sum(axis=0)) % 1
+    total = fractions.sum()
+    grid[h, w] = total % 1
+    round_up = round(values.sum()) > whole.sum() + math.floor(total)
+
+    # Fractional pixels are edges between row and column vertices. Every
+    # nonempty vertex has at least two edges since its sum is integral.
+    # Follow edges until a vertex repeats, then transfer equal amounts
+    # around the even cycle. At least one edge becomes integral each time.
+    stride = w + 1
+    corner = grid.size - 1
+    weights = grid.ravel().tolist()
+    adjacent = [[] for _ in range(h + 1 + stride)]
+    epsilon = 1e-9
+    for edge in np.flatnonzero((grid > epsilon) & (grid < 1 - epsilon)).tolist():
+        row, col = divmod(edge, stride)
+        adjacent[row].append(edge)
+        adjacent[h + 1 + col].append(edge)
+
+    position = [-1] * len(adjacent)
+    for start in range(h + 1):
+        path = [start]
+        edges = []
+        position[start] = 0
+        while path:
+            vertex = path[-1]
+            neighbors = adjacent[vertex]
+            incoming = edges[-1] if edges else None
+            while neighbors:
+                # Leave the incoming edge available for later cycles.
+                index = -2 if neighbors[-1] == incoming else -1
+                if len(neighbors) < -index:
+                    break
+                edge = neighbors[index]
+                if epsilon < weights[edge] < 1 - epsilon:
+                    break
+                del neighbors[index]
+            if not neighbors or neighbors == [incoming]:
+                position[path.pop()] = -1
+                if edges:
+                    # A dangling edge is possible only from accumulated
+                    # floating-point error. Retire it at both endpoints.
+                    weights[incoming] = round(weights[incoming])
+                    edges.pop()
+                continue
+
+            other = h + 1 + edge % stride if vertex <= h else edge // stride
+            edges.append(edge)
+            begin = position[other]
+            if begin < 0:
+                position[other] = len(path)
+                path.append(other)
+                continue
+
+            plus, minus = edges[begin::2], edges[begin+1::2]
+            # Prefer the smaller adjustment unless the corner dictates
+            # the direction needed for the nearest (ties-to-even) total.
+            forward = min(1 - max(weights[i] for i in plus), min(weights[i] for i in minus))
+            backward = min(1 - max(weights[i] for i in minus), min(weights[i] for i in plus))
+            if corner in plus:
+                reverse = not round_up
+            elif corner in minus:
+                reverse = round_up
+            else:
+                reverse = backward < forward
+            if reverse:
+                plus, minus = minus, plus
+            amount = backward if reverse else forward
+            for index in plus:
+                weights[index] += amount
+            for index in minus:
+                weights[index] -= amount
+            # Retain the prefix up to the first saturated edge.
+            while epsilon < weights[edges[begin]] < 1 - epsilon:
+                begin += 1
+            for node in path[begin+1:]:
+                position[node] = -1
+            del path[begin+1:]
+            del edges[begin:]
+
+    return whole + np.rint(np.asarray(weights).reshape(grid.shape)[:h, :w])
+
+
 def interpolate(a, b, t, align_centroids=True):
     """Morph two same-sized RGBA Pillow images at a finite time in [0, 1]."""
     import numpy as np
@@ -154,24 +251,7 @@ def interpolate(a, b, t, align_centroids=True):
     output = np.empty((h, w, 4), dtype=np.uint8)
     output[:, :, :3] = np.rint(np.clip(rgb, 0, 255)).astype(np.uint8)
     if translated:
-        # Traverse along the fractional shift when only one axis has one;
-        # otherwise follow the larger displacement. Round only remainders:
-        # ties to even on full
-        # sums could turn an exact 255 into a difference of 256.
-        shift_x, shift_y = t * (u0 - x0), t * (v0 - y0)
-        fractional_x = not math.isclose(shift_x, round(shift_x), rel_tol=0, abs_tol=1e-9)
-        fractional_y = not math.isclose(shift_y, round(shift_y), rel_tol=0, abs_tol=1e-9)
-        if fractional_x != fractional_y:
-            order = 'F' if fractional_y else 'C'
-        else:
-            order = 'F' if abs(v0 - y0) > abs(u0 - x0) else 'C'
-        values = np.clip(alpha, 0, 255).ravel(order=order)
-        whole = np.floor(values)
-        # Include the whole total parity so half-unit totals round to even.
-        parity = whole.sum() % 2
-        cumulative = np.rint(parity + np.cumsum(values - whole))
-        extras = np.diff(cumulative, prepend=parity).clip(0, 1)
-        output[:, :, 3] = (whole + extras).reshape(alpha.shape, order=order)
+        output[:, :, 3] = _round_alpha(alpha, np)
     else:
         output[:, :, 3] = np.rint(alpha).astype(np.uint8)
     output[output[:, :, 3] == 0, :3] = 0

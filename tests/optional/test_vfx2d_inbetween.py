@@ -184,6 +184,39 @@ class InbetweenTests(unittest.TestCase):
                 np.testing.assert_array_equal(coverage, [0]*4 + [1]*8 + [0]*4)
                 self.assertEqual(int(alpha.sum()), 8)
 
+    def test_fractional_motion_on_both_axes_preserves_stroke_coverage(self):
+        for transpose in (False, True):
+            with self.subTest(transpose=transpose):
+                a = Image.new('RGBA', (17, 2))
+                b = Image.new('RGBA', a.size)
+                ImageDraw.Draw(a).line((0, 0, 7, 0), fill=(40, 30, 20, 1))
+                ImageDraw.Draw(b).line((9, 1, 16, 1), fill=(40, 30, 20, 1))
+                if transpose:
+                    a = a.transpose(Image.Transpose.TRANSPOSE)
+                    b = b.transpose(Image.Transpose.TRANSPOSE)
+                alpha = np.asarray(vfx2d_inbetween.interpolate(a, b, .5))[:, :, 3]
+                if transpose:
+                    alpha = alpha.T
+                self.assertEqual(int(alpha.sum()), 8)
+                np.testing.assert_array_equal(alpha.sum(axis=1), [4, 4])
+                coverage = alpha.sum(axis=0)
+                np.testing.assert_array_equal(coverage[5:12], [1] * 7)
+                self.assertEqual(int(coverage[4] + coverage[12]), 1)
+
+    def test_matching_masks_balance_nonuniform_opacity_in_both_dimensions(self):
+        rng = np.random.default_rng(1400)
+        for t in (.25, .5, .75):
+            with self.subTest(t=t):
+                a, b = rng.integers(1, 10, size=(2, 12, 15, 4), dtype=np.uint8)
+                expected = (1 - t) * a[:, :, 3] + t * b[:, :, 3]
+                result = vfx2d_inbetween.interpolate(Image.fromarray(a), Image.fromarray(b), t)
+                alpha = np.asarray(result)[:, :, 3]
+                self.assertEqual(int(alpha.sum()), round(expected.sum()))
+                for actual, target in ((alpha, expected),
+                                       (alpha.sum(axis=0), expected.sum(axis=0)),
+                                       (alpha.sum(axis=1), expected.sum(axis=1))):
+                    self.assertTrue(np.all(np.abs(actual - target) < 1))
+
     def test_stationary_antialiased_edge_without_alignment(self):
         a = Image.new('RGBA', (2, 1))
         a.putpixel((0, 0), (20, 30, 40, 255))
