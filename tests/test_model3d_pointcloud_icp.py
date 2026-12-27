@@ -65,6 +65,15 @@ class PointCloudICPTests(unittest.TestCase):
         np.testing.assert_array_equal(indices, [0])
         np.testing.assert_array_equal(distances, [1])
 
+    def test_complex_controls_are_rejected(self):
+        triangle = np.eye(3)
+        for name, real in (('trim_quantile', 1.), ('tolerance', 0.01)):
+            for imaginary in (0., 2., float('inf')):
+                scalar = np.complex128(complex(real, imaginary))
+                for value in (scalar, np.array(scalar, dtype=object)):
+                    with self.subTest(name=name, value=value), self.assertRaises(ValueError):
+                        pointcloud_icp.register(triangle, triangle, **{name: value})
+
     def test_complex_clouds_and_initial_transforms_are_rejected(self):
         triangle = np.array([[0., 0., 0.], [1., 0., 0.], [0., 1., 0.]])
         for imaginary in (0., float('inf')):

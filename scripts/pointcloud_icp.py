@@ -52,13 +52,16 @@ def register(source, target, *, initial_transform=None, trim_quantile=1.0,
     """
     import numpy as np
 
-    def real_array(value):
+    def reject_complex(value):
         array = np.asarray(value)
         if (np.iscomplexobj(array) or
                 (array.dtype.kind == 'O' and
                  any(isinstance(item, (complex, np.complexfloating)) for item in array.flat))):
             raise ValueError('complex values are not supported')
-        return np.asarray(array, dtype=np.float64)
+        return array
+
+    def real_array(value):
+        return np.asarray(reject_complex(value), dtype=np.float64)
 
     def cloud(value, name):
         try:
@@ -75,8 +78,8 @@ def register(source, target, *, initial_transform=None, trim_quantile=1.0,
     if isinstance(max_iterations, bool) or not isinstance(max_iterations, int) or not 1 <= max_iterations <= 10000:
         raise ValueError('max_iterations must be an integer in [1, 10000]')
     try:
-        trim_quantile = float(trim_quantile)
-        tolerance = float(tolerance)
+        trim_quantile = float(reject_complex(trim_quantile))
+        tolerance = float(reject_complex(tolerance))
     except (TypeError, ValueError, OverflowError) as exc:
         raise ValueError('invalid trim_quantile or tolerance') from exc
     if not math.isfinite(trim_quantile) or not 0 < trim_quantile <= 1:
