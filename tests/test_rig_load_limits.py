@@ -380,7 +380,6 @@ class NativeLoadLimitTests(unittest.TestCase):
                 self.assertEqual([image.data for image in reopened.geometry.images], images)
 
     def test_compressed_200_member_marker_heavy_rig_bounds_work_and_reopens(self):
-        import simplejpeg
         rig = load_rig(self.root)
         stream = io.BytesIO()
         Image.new('RGB', (31, 17), 'red').save(stream, format='JPEG')
@@ -414,8 +413,7 @@ class NativeLoadLimitTests(unittest.TestCase):
             return real_charge(work, image_segments)
 
         with patch.object(JpegWork, 'charge', tracked_charge), \
-                patch.object(simplejpeg, 'decode_jpeg_header', wraps=simplejpeg.decode_jpeg_header) as header, \
-                patch.object(simplejpeg, 'decode_jpeg', side_effect=AssertionError('pixel decode invoked')), \
+                patch.dict(sys.modules, {'simplejpeg': None}), \
                 patch('PIL.Image.open', side_effect=AssertionError('Pillow decoder invoked')):
             reopened = load_rig(self.root)
 
@@ -424,7 +422,7 @@ class NativeLoadLimitTests(unittest.TestCase):
         self.assertEqual(len(per_pass), 2)  # preflight + live load
         self.assertLessEqual(max_image_segments, JPEG_IMAGE_SEGMENTS)
         self.assertTrue(all(count <= JPEG_LOAD_SEGMENTS for count in per_pass), per_pass)
-        self.assertEqual(header.call_count, 400)  # 200 images x 2 passes
+        self.assertEqual([work.native_fallbacks for work in seen], [200, 200])
 
     def test_mismatched_locked_header_rejects_before_array_and_list_allocation(self):
         rig = load_rig(self.root)

@@ -58,7 +58,7 @@ _JPEG_STOP = bytes(marker in _JPEG_FRAMES or marker in (0, 0xd8, 0xd9, 0xda)
 
 
 def _native_frame_offset(payload: bytes, cursor: int) -> int:
-    """Follow segment lengths in bounded blocks when simplejpeg is absent.
+    """Follow native segment lengths in bounded blocks after the marker caps.
 
     Each byte points to its successor if it starts a marker, or to itself
     at a frame, error or block exit. Doubling the jumps in parallel finds
@@ -67,6 +67,11 @@ def _native_frame_offset(payload: bytes, cursor: int) -> int:
     """
     stop = np.frombuffer(_JPEG_STOP, dtype=np.uint8)
     while cursor + 4 <= len(payload):
+        # A fill run before a nonempty marker can span many blocks.
+        # Skip it once, retaining the last FF as the marker prefix.
+        if payload.startswith(b'\xff\xff', cursor):
+            cursor = _JPEG_FILL.match(payload, cursor).end() - 1
+            continue
         empty = _JPEG_EMPTY_RUN.match(payload, cursor)
         if empty:
             cursor = empty.end()
@@ -107,25 +112,6 @@ def _jpeg_frame_dimensions(payload: bytes, cursor: int) -> tuple[int, int]:
     require(precision in (8, 12, 16) and width > 0 and height > 0 and components in (1, 3, 4)
             and length == 8 + 3 * components, 'RIG_TEXTURE_FORMAT', 'Unsupported JPEG frame dimensions.')
     return width, height
-
-
-def _native_jpeg_dimensions(payload: bytes, cursor: int, jpeg_work: JpegWork) -> tuple[int, int]:
-    """Read only JPEG framing after the Python marker caps."""
-    jpeg_work.native_fallbacks += 1
-    try:
-        import simplejpeg
-    except ImportError:
-        frame = _native_frame_offset(payload, cursor)
-        return _jpeg_frame_dimensions(payload, frame + 2)
-    try:
-        height, width, _, _ = simplejpeg.decode_jpeg_header(payload, strict=True)
-    except (ValueError, RuntimeError, MemoryError, OverflowError, KeyError) as exc:
-        raise RigError('RIG_TEXTURE_FORMAT',
-                       'Invalid or unsupported JPEG frame header: ' + str(exc)[:200]) from exc
-    require(type(width) is int and type(height) is int and 0 < width <= 0x7fffffff and 0 < height <= 0x7fffffff,
-            'RIG_TEXTURE_FORMAT', 'Unsupported JPEG frame dimensions.')
-    return width, height
-
 
 
 def effective_limits(declared: dict, requested: dict | None) -> dict:
@@ -286,7 +272,11 @@ def image_dimensions(payload: bytes, jpeg_work: JpegWork | None = None) -> tuple
     dimensions = None
     while cursor < len(payload):
         if jpeg_work.native_compatibility and jpeg_work.exceeded(segments):
-            return _native_jpeg_dimensions(payload, cursor, jpeg_work)
+            # Keep the same SOF profile regardless of decoder availability
+            # or how many markers earlier images consumed.
+            jpeg_work.native_fallbacks += 1
+            frame = _native_frame_offset(payload, cursor)
+            return _jpeg_frame_dimensions(payload, frame + 2)
         require(payload[cursor] == 0xff, 'RIG_TEXTURE_FORMAT', 'Invalid JPEG header marker.')
         cursor = _JPEG_FILL.match(payload, cursor).end()
         require(cursor < len(payload), 'RIG_TEXTURE_FORMAT', 'Incomplete JPEG marker.')

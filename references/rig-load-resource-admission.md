@@ -38,7 +38,7 @@ reopening or re-statting its path for that charge. Replacing `rig.json` with a
 smaller file after capture cannot lower the captured manifest's input or memory
 estimate; the optional manifest pin continues to verify the captured raw bytes.
 
-Before the first NumPy array allocation, admission inspects the complete native
+Before materializing any bundle array, admission inspects the complete native
 geometry/skin bundles and all retained JSON inputs. It measures actual NPY
 shape/dtype/payload lengths, mesh/influence/morph counts, clip timing/key counts,
 encoded files and PNG/JPEG dimensions. Manifest-declared vertex counts alone do
@@ -61,14 +61,14 @@ all intervening markers and the first start-of-scan marker. Excess is reported a
 `RIG_LIMIT_JPEG_SEGMENTS` with the relevant count and limit; these limits can
 reject unusually marker-heavy valid JPEGs. Native bundle preflight and loading
 preserve compatibility with saved rigs while bounding the Python marker walk to
-the same 4,096 markers per image and 16,384 per pass: each distinct image member
-is scanned once per bundle pass, and when either marker threshold is reached,
-probing uses the strict header reader in `simplejpeg` when available.
-Without it, NumPy follows marker lengths in blocks of up to 32 KiB, starting
-at the first uncounted marker. Neither path decodes pixels. Each image reference
-still incurs its decoded texture charge, and existing expanded archive and
-memory limits continue to apply. All probes skip large metadata segments by
-length and skip fill runs efficiently.
+the same 4,096 markers per image and 16,384 per pass. Each distinct image member
+is scanned once per bundle pass. At either threshold, the probe skips runs of
+empty markers and uses NumPy scratch arrays to follow segment lengths in blocks
+of up to 32 KiB from the first uncounted marker. Native probes always stop at
+the frame and use the same dimension checks regardless of installed decoders.
+Each image reference still incurs its decoded texture charge. Existing expanded
+archive and memory limits continue to apply. All probes skip large metadata
+segments by length and skip fill runs efficiently.
 
 All geometry, attributes, morphs, skins, clips and retained review JSON share
 one budget; per-file admission cannot waive the aggregate. Header-derived RGBA capacity counts even when the encoded PNG is tiny. JSON and NPY input sizes are

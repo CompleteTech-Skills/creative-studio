@@ -6,7 +6,6 @@ import zipfile
 from unittest.mock import patch
 import numpy as np
 from PIL import Image
-import simplejpeg
 import unittest
 from pathlib import Path
 
@@ -90,24 +89,42 @@ class JpegWorkTests(unittest.TestCase):
 
         heavy = real_jpeg((29, 19), comments=JPEG_IMAGE_SEGMENTS + 200)
         work_single = JpegWork(native_compatibility=True)
-        with patch.object(simplejpeg, 'decode_jpeg_header', wraps=simplejpeg.decode_jpeg_header) as header, \
-                patch.object(simplejpeg, 'decode_jpeg', side_effect=AssertionError('pixels decoded')):
-            self.assertEqual(image_dimensions(heavy, work_single), (29, 19))
+        self.assertEqual(image_dimensions(heavy, work_single), (29, 19))
         self.assertEqual(work_single.segments, JPEG_IMAGE_SEGMENTS)
         self.assertEqual(work_single.native_fallbacks, 1)
-        self.assertEqual(header.call_count, 1)
 
         work_pass = JpegWork(native_compatibility=True)
-        with patch.object(simplejpeg, 'decode_jpeg_header', wraps=simplejpeg.decode_jpeg_header) as header, \
-                patch.object(simplejpeg, 'decode_jpeg', side_effect=AssertionError('pixels decoded')):
-            for _ in range(10):
-                self.assertEqual(image_dimensions(heavy, work_pass), (29, 19))
+        for _ in range(10):
+            self.assertEqual(image_dimensions(heavy, work_pass), (29, 19))
         self.assertEqual(work_pass.segments, JPEG_LOAD_SEGMENTS)
         self.assertEqual(work_pass.native_fallbacks, 10)
-        self.assertEqual(header.call_count, 10)
         with self.assertRaises(RigError) as caught:
             work_pass.charge(1)
         self.assertEqual(caught.exception.report['code'], 'RIG_LIMIT_JPEG_SEGMENTS')
+
+    def test_native_frame_profile_is_independent_of_marker_count(self):
+        # One baseline MCU with uncommon horizontal sampling factors
+        # (3, 1, 1). Each of its five blocks codes zero DC and EOB.
+        table = b'\x01' + bytes(16)
+        baseline = (b'\xff\xdb\x00\x43\x00' + b'\x01' * 64 +
+                    b'\xff\xc0\x00\x11\x08\x00\x08\x00\x18\x03\x01\x31\x00\x02\x11\x00\x03\x11\x00'
+                    b'\xff\xc4\x00\x26\x00' + table + b'\x10' + table +
+                    b'\xff\xda\x00\x0c\x03\x01\x00\x02\x00\x03\x00\x00\x3f\x00\x00\x3f\xff\xd9')
+        with Image.open(io.BytesIO(b'\xff\xd8' + baseline)) as image:
+            image.load()
+            self.assertEqual(image.size, (24, 8))
+        for frame, size in ((FRAME, (16, 16)), (baseline, (24, 8))):
+            for count in (0, JPEG_IMAGE_SEGMENTS):
+                with self.subTest(size=size, comments=count):
+                    data = b'\xff\xd8' + b'\xff\xfe\x00\x02' * count + frame
+                    self.assertEqual(image_dimensions(data, JpegWork(native_compatibility=True)), size)
+
+    def test_native_bulk_probe_skips_long_fill_without_repeated_block_walks(self):
+        data = b'\xff\xd8' + SEG * JPEG_IMAGE_SEGMENTS + b'\xff' * 500_000 + FRAME
+        with patch.dict(sys.modules, {'simplejpeg': None}), \
+                patch('rig_load_limits.np.arange', wraps=np.arange) as blocks:
+            self.assertEqual(image_dimensions(data, JpegWork(native_compatibility=True)), (16, 16))
+        self.assertLessEqual(blocks.call_count, 1)
 
     def test_native_compatibility_rejects_malformed_after_threshold(self):
         base = real_jpeg((29, 19), comments=0)

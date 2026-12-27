@@ -991,6 +991,25 @@ class ContinuityInspectionTests(unittest.TestCase):
         self.assertEqual(json.loads(result.stdout)['native_diagnostic'],
                          dict(code='RIG_LIMIT_JPEG_SEGMENTS', expected=4096, observed=4097))
 
+    def test_direct_continuity_shares_jpeg_budget_across_image_records(self):
+        from unittest.mock import patch
+        from rig_errors import RigError
+
+        path, builder = gltf(self.root)
+        stream = io.BytesIO()
+        Image.new('RGB', (8, 8)).save(stream, format='JPEG')
+        data = stream.getvalue()
+        scan = data.index(b'\xff\xda')
+        view = builder.view(data[:scan] + b'\xff\xfe\x00\x02' * 3500 + data[scan:])
+        builder.json['images'] = [dict(mimeType='image/jpeg', bufferView=view) for _ in range(5)]
+        builder.write(path)
+        with patch('rig_import.load_character_model') as native, self.assertRaises(RigError) as error:
+            inspect_asset(self.root, pointer(self.root, path))
+        native.assert_not_called()
+        self.assertEqual(error.exception.report['code'], 'RIG_LIMIT_JPEG_SEGMENTS')
+        self.assertEqual(error.exception.report['expected'], 16384)
+        self.assertEqual(error.exception.report['observed'], 16385)
+
     def test_saved_rig_continuity_enforces_jpeg_marker_limits_before_decode(self):
         from unittest.mock import patch
         from rig_errors import RigError
