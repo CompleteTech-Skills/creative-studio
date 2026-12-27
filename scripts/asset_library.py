@@ -11,11 +11,14 @@ import hashlib
 import json
 import math
 import os
-from pathlib import Path
+from pathlib import Path, PurePath, PureWindowsPath
+import random
 import re
+import shutil
 import sqlite3
 import stat
 import sys
+import tempfile
 from typing import BinaryIO, Iterator, Literal, NoReturn, Protocol, TypeVar, cast
 
 from asset_library_types import (AssetAnnotations, AssetFile, AssetFormat, AssetRef, AssetVersion,
@@ -232,6 +235,57 @@ def file_record(source: _SourcePath, path: str, role: str = 'source',
                      bytes=len(payload), format=fmt, mime_type=mime, required=required)
 
 
+def sqlite_file_uri(path: PurePath) -> str:
+    """Return an absolute SQLite file URI without an authority for shares."""
+    if isinstance(path, PureWindowsPath) and path.anchor.startswith(('\\\\?\\', '\\\\.\\')):
+        _fail('PATH', 'Windows device namespace paths are not supported for SQLite.')
+    uri = path.as_uri()
+    if isinstance(path, PureWindowsPath) and path.drive.startswith('\\\\'):
+        return 'file:////' + uri[len('file://'):]
+    return uri
+
+
+# Omit vowels and 'l' in multi-character names to avoid Windows devices
+# such as CON, NUL, COM1 and LPT1. PRN is excluded separately.
+_STAGE_ALPHABET = 'bcdfghjkmnpqrstvwxyz0123456789_-'
+_SINGLE_STAGE_ALPHABET = _STAGE_ALPHABET + 'aeioul'
+
+
+def _stage_names(length: int) -> Iterator[str]:
+    """Exhaust small name spaces without repeating occupied candidates."""
+    rng = random.SystemRandom()
+    if length == 1:
+        yield from rng.sample(_SINGLE_STAGE_ALPHABET, len(_SINGLE_STAGE_ALPHABET))
+    elif length == 2:
+        for first in rng.sample(_STAGE_ALPHABET, len(_STAGE_ALPHABET)):
+            for second in rng.sample(_STAGE_ALPHABET, len(_STAGE_ALPHABET)):
+                yield first + second
+    else:
+        for _ in range(256):
+            yield ''.join(rng.choices(_STAGE_ALPHABET, k=length))
+
+
+def _create_stage(destination: Path) -> Path:
+    """Try the destination's SQLite pathname budget before longer names."""
+    name = destination.name
+    size = len(name.encode('utf-16-le')) // 2 if os.name == 'nt' else len(os.fsencode(name))
+    excluded = {name.rstrip(' .').casefold(), name.casefold(), 'prn'}
+
+    # Each ASCII character occupies one byte or UTF-16 unit. A shorter stage
+    # could let SQLite initialize a database it cannot reopen after rename.
+    for length in range(size, size + 17):
+        for candidate in _stage_names(length):
+            if candidate in excluded:
+                continue
+            stage = destination.with_name(candidate)
+            try:
+                stage.mkdir(mode=0o700)
+            except FileExistsError:
+                continue
+            return stage
+    _fail('ROOT', 'No free staging directory name.')
+
+
 class AssetLibrary:
     """Canonical v1 registry; exact references never silently select latest.
 
@@ -242,17 +296,106 @@ class AssetLibrary:
     """
     def __init__(self, root: _SourcePath, *, create: bool = False) -> None:
         try:
-            self.root = Path(root).absolute()
+            destination = Path(root).absolute()
+            sqlite_file_uri(destination)  # Reject device paths before mkdir.
             if create:
-                self.root.mkdir(mode=0o700, parents=False, exist_ok=False)
+                if destination.exists() or destination.is_symlink():
+                    _fail('ROOT', 'Library creation requires a new directory.')
+                self.root = _create_stage(destination)
+            else:
+                self.root = destination
+        except RigError:
+            raise
         except (OSError, ValueError) as exc:
             _os_fail('ROOT', 'Library root could not be ' + ('created' if create else 'located'), exc)
+
+        self._root_identity = self._private_root_identity()
+        if not create:
+            self._initialize(False)
+            return
+
+        # READY precedes the durability transaction. Keep both private until
+        # the final connection has committed and closed.
+        from atomic_publish import _rename_no_replace
+        stage = self.root
+        try:
+            self._initialize(True)
+            if self._private_root_identity() != self._root_identity:
+                _fail('ROOT', 'Library directory was replaced.')
+            try:
+                _rename_no_replace(stage, destination)
+            except (OSError, ValueError) as exc:
+                _os_fail('ROOT', 'Library root could not be published', exc)
+        except BaseException:
+            try:
+                if self._private_root_identity() == self._root_identity:
+                    shutil.rmtree(stage)
+            except (RigError, OSError):
+                # Preserve the original error if the stage vanished or cleanup failed.
+                pass
+            raise
+
+        self.root = destination
+        self.database = destination / 'library.sqlite3'
+        self.storage.root = destination / 'records'
+        try:
+            with self._connect() as db:
+                db.execute('DROP TABLE IF EXISTS creation_stage')
+        except RigError:
+            # Publication already succeeded; destination is openable even if
+            # clearing the stage marker is interrupted.
+            pass
+
+    def _private_root_identity(self) -> tuple[int, int]:
         info = _lstat(self.root, 'ROOT', 'Library root is missing or unreadable')
         if not stat.S_ISDIR(info.st_mode) or stat.S_ISLNK(info.st_mode) or getattr(info, 'st_file_attributes', 0) & 0x400:
             _fail('ROOT', 'Library root must be an owned private directory.')
         if sys.platform != 'win32' and (info.st_uid != os.geteuid() or info.st_mode & 0o077):
             _fail('ROOT', 'Library root must be owned by this user with mode 0700.')
-        self._root_identity = (info.st_dev, info.st_ino)
+        return info.st_dev, info.st_ino
+
+    def _is_stage_path(self, stage_name: str) -> bool:
+        if self.root.name not in ('', '.', '..'):
+            candidate = self.root.parent / stage_name
+            try:
+                info = candidate.lstat()
+            except FileNotFoundError:
+                pass
+            except (OSError, ValueError) as exc:
+                _os_fail('ROOT', 'Library directory could not be verified', exc)
+            else:
+                if (info.st_dev, info.st_ino) == self._root_identity:
+                    return True
+            if '..' not in self.root.parts:
+                return False
+        try:
+            resolved = self.root.resolve(strict=True)
+        except (OSError, RuntimeError) as exc:
+            _os_fail('ROOT', 'Library directory could not be verified', exc)
+        try:
+            info = (resolved.parent / stage_name).lstat()
+        except FileNotFoundError:
+            return False
+        except (OSError, ValueError) as exc:
+            _os_fail('ROOT', 'Library directory could not be verified', exc)
+        return (info.st_dev, info.st_ino) == self._root_identity
+
+    def _reject_unpublished_stage(self, db: sqlite3.Connection, durable_required: bool) -> None:
+        if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='creation_stage'").fetchone():
+            return
+        rows = db.execute('SELECT name FROM creation_stage LIMIT 2').fetchall()
+        if len(rows) != 1 or not isinstance(rows[0][0], str):
+            _fail('ROOT', 'Library directory is an incomplete stage.')
+        stage_name = rows[0][0]
+        # Only probe sibling names the creator can generate. In particular a
+        # drive-relative name on Windows can escape the parent without a slash.
+        alphabet = _SINGLE_STAGE_ALPHABET if len(stage_name) == 1 else _STAGE_ALPHABET
+        if not stage_name or stage_name == 'prn' or any(c not in alphabet for c in stage_name):
+            _fail('ROOT', 'Library directory is an incomplete stage.')
+        if not durable_required or self._is_stage_path(stage_name):
+            _fail('ROOT', 'Library directory is not yet published.')
+
+    def _initialize(self, create: bool) -> None:
         self.database = self.root / 'library.sqlite3'
         if create:
             try:
@@ -261,12 +404,23 @@ class AssetLibrary:
             except OSError as exc:
                 _os_fail('DATABASE', 'Library database could not be created', exc)
             with self._connect(initial=True) as db:
+                db.execute('BEGIN IMMEDIATE')
+                db.execute('CREATE TABLE creation_stage(name TEXT NOT NULL)')
+                db.execute('INSERT INTO creation_stage VALUES(?)', (self.root.name,))
+                db.commit()
                 db.executescript(INDEX_SCHEMA)
         with self._connect() as db:
+            # An opener can reach the empty file before the creator's first
+            # commit. Read the marker and schema in one shared snapshot so it
+            # cannot mistake a later staged schema for a legacy library.
+            db.execute('BEGIN')
+            durable_required = self._durable_flag(db)
+            if not create:
+                self._reject_unpublished_stage(db, durable_required)
             if db.execute('SELECT version FROM settings').fetchall() != [(1,)]:
                 _fail('VERSION', 'Unsupported library storage schema.')
+            db.commit()
             db.execute('CREATE TABLE IF NOT EXISTS asset_events(stream TEXT NOT NULL, revision INTEGER NOT NULL, document BLOB NOT NULL, PRIMARY KEY(stream,revision))')
-            durable_required = self._durable_flag(db)
         from asset_library_storage import Storage
         self.storage: Storage | None
         with _typed_io('Canonical storage marker is unreadable'):
@@ -300,11 +454,12 @@ class AssetLibrary:
         if sys.platform != 'win32' and (info.st_uid != os.geteuid() or info.st_mode & 0o077):
             _fail('DATABASE', 'Library database must remain private to its owner.')
         # mode=rw prevents accidental recreation of a removed library database.
-        uri = self.database.as_uri() + '?mode=rw'
+        uri = sqlite_file_uri(self.database) + '?mode=rw'
         try:
             db = sqlite3.connect(uri, uri=True, timeout=5)
         except sqlite3.Error as exc:
             raise RigError('LIBRARY_DATABASE', 'Library database could not be opened: ' + _sqlite_reason(exc)) from None
+        completed = False
         try:
             db.execute('PRAGMA trusted_schema=OFF')
             db.execute('PRAGMA foreign_keys=ON')
@@ -312,10 +467,15 @@ class AssetLibrary:
             db.execute('PRAGMA journal_mode=DELETE')
             db.execute('PRAGMA synchronous=FULL')
             with db: yield db
-        except sqlite3.DatabaseError as exc:
-            raise RigError('LIBRARY_STORAGE', 'Library database operation failed: ' + str(exc)) from exc
+            completed = True
+        except sqlite3.Error:
+            raise RigError('LIBRARY_STORAGE', 'Library database operation failed.') from None
         finally:
-            db.close()
+            try:
+                db.close()
+            except sqlite3.Error:
+                if completed:
+                    raise RigError('LIBRARY_STORAGE', 'Library database could not be closed.') from None
 
     def _begin_writer(self, db: sqlite3.Connection) -> None:
         """Acquire the writer lock before observing another handle's migration."""
@@ -634,7 +794,6 @@ class AssetLibrary:
         Existing database files are never replaced by this operation. Use
         recover() to rebuild query rows in an existing usable SQLite database.
         """
-        import tempfile
         from atomic_publish import _rename_no_replace
         from asset_library_storage import Storage, _sync_directory
         root = Path(root).absolute()
@@ -760,8 +919,6 @@ class AssetLibrary:
     @_typed_io('Library backup could not be completed')
     def backup(self, destination):
         """Publish a complete portable private library at a new destination."""
-        import shutil
-        import tempfile
         from atomic_publish import _rename_no_replace
         from asset_library_storage import Storage, _sync_directory
         stage = None
