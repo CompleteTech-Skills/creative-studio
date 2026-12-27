@@ -46,6 +46,8 @@ class WorkflowTests(unittest.TestCase):
         job = WORKFLOWS['rig-3d.yml'].split('  compatibility-2d:', 1)[1].split('  schema-math:', 1)[0]
         self.assertRegex(job, r"if: github\.event_name == 'pull_request'\n +run: python scripts/"
                               r'verify_public_delivery\.py --destination "\$RUNNER_TEMP/compatibility-2d" --tests --test-scope 2d ')
+        self.assertIn("\n    env:\n", job)
+        self.assertIn("\n      HATCH_DECOMPOSITION_BROWSER_TEST: '1'\n", job)      # a skipped browser test fails the script
         self.assertNotRegex(job, r'tee (?!"\$RUNNER_TEMP/)')      # the script stops when the checkout changes
         self.assertIn("(matrix.os != 'ubuntu-latest' || github.event_name != 'pull_request') "
                       "&& '--tests --test-scope 2d' || ''", WORKFLOWS['public-delivery.yml'])
