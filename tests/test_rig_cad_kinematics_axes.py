@@ -61,6 +61,34 @@ class AxisTests(unittest.TestCase):
         sparse = cylinder(.01, [-.01, .01], count=3)
         self.assertEqual(find_revolute_axes(Geometry([mesh('a', sparse), mesh('b', sparse)])), [])
 
+    def test_tilted_flat_ring_against_pin(self):
+        angle = np.deg2rad(5)
+        rotation = np.array([[1, 0, 0], [0, np.cos(angle), -np.sin(angle)],
+                             [0, np.sin(angle), np.cos(angle)]])
+        flat = cylinder(.01, [0]) @ rotation.T
+        pin = cylinder(.0098, [-.003, .003])
+        self.assertEqual(find_revolute_axes(Geometry([mesh('flat', flat), mesh('pin', pin)])), [])
+
+    def test_disconnected_meshed_ears_do_not_bridge_gap(self):
+        count = 64
+        def surface(levels):
+            vertices = cylinder(.01, levels, count=count)
+            faces = []
+            for k in range(len(levels) - 1):
+                for i in range(count):
+                    a, b = k * count + i, k * count + (i + 1) % count
+                    faces.extend([(a, b, a + count), (b, b + count, a + count)])
+            return vertices, np.array(faces)
+        low, low_faces = surface([-.03, -.02])
+        high, high_faces = surface([.02, .03])
+        ears = Mesh('ears', np.concatenate([low, high]),
+                    np.concatenate([low_faces, high_faces + len(low)]))
+        for levels, expected in [([-.015, .015], 0), ([-.035, .035], 1)]:
+            vertices, faces = surface(levels)
+            pin = Mesh('pin', vertices * np.array([.98, .98, 1]), faces)
+            with self.subTest(levels=levels):
+                self.assertEqual(len(find_revolute_axes(Geometry([ears, pin]))), expected)
+
     def test_limits_and_distant_parts(self):
         geometry, _, _ = fixture()
         geometry.meshes.append(mesh('distant', geometry.meshes[1].positions + 10))

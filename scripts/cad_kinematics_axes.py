@@ -39,6 +39,10 @@ def _fit(points, direction):
     bins = np.floor((angles + np.pi) * (12 / (2 * np.pi))).astype(int) % 12
     if len(np.unique(bins)) < 10:
         return None
+    # A tilted planar ring must not acquire thickness from a borrowed axis.
+    _, plane_axes = np.linalg.eigh(relative.T @ relative)
+    if np.ptp(relative @ plane_axes[:, 0]) < radius * .05:
+        return None
     axial = relative @ direction
     lo, hi = float(axial.min()), float(axial.max())
     if hi - lo < radius * .05:
@@ -76,12 +80,50 @@ def _sections(points, direction):
                 fits.append(fit)
     return fits
 
+def _components(mesh, vertex_count, sampled_indices):
+    """Label samples by full-mesh connectivity, or group a point cloud."""
+    triangles = np.asarray(mesh.triangles)
+    if triangles.size == 0:
+        return np.zeros(len(sampled_indices), dtype=int)
+    # Do not join components when topology cannot be processed safely.
+    if (vertex_count > 1_000_000 or triangles.ndim != 2 or
+            triangles.shape[1] != 3 or len(triangles) > 2_000_000 or
+            not np.issubdtype(triangles.dtype, np.integer) or
+            np.any(triangles < 0) or np.any(triangles >= vertex_count)):
+        return None
+    parent = np.arange(vertex_count)
+
+    def root(index):
+        while parent[index] != index:
+            parent[index] = parent[parent[index]]
+            index = parent[index]
+        return index
+
+    for a, b, c in triangles:
+        root_a = root(a)
+        for vertex in (b, c):
+            root_b = root(vertex)
+            if root_a != root_b:
+                parent[root_b] = root_a
+    return np.array([root(index) for index in sampled_indices])
+
+
+def _component_sections(points, labels, direction):
+    fits = []
+    for label in np.unique(labels):
+        part = points[labels == label]
+        if len(part) >= 12:
+            fits.extend(_sections(part, direction))
+    return fits
+
+
 def find_revolute_axes(geometry, *, max_pairs=4096, max_vertices=4096, proximity_m=.001):
     """Return deterministic candidate dictionaries, capped by pairs and vertices.
 
     At most 256 meshes and ``max_pairs`` ordered input pairs are examined. Large
     meshes are sampled uniformly by index to ``max_vertices`` per part. Limits
-    are explicit because sampling and truncation can miss real joints.
+    are explicit because sampling and truncation can miss real joints. Meshed
+    parts over one million vertices or two million triangles are skipped.
     """
     if type(max_pairs) is not int or not 0 <= max_pairs <= 4096:
         raise ValueError('max_pairs must be an integer from 0 to 4096')
@@ -101,20 +143,26 @@ def find_revolute_axes(geometry, *, max_pairs=4096, max_vertices=4096, proximity
         if not np.isfinite(points).all():
             prepared.append(None)
             continue
-        prepared.append((points, points.min(axis=0), points.max(axis=0)))
+        labels = _components(mesh, len(values), indices)
+        if labels is None:
+            prepared.append(None)
+            continue
+        prepared.append((points, labels, points.min(axis=0), points.max(axis=0)))
     result = []
     for i, j in itertools.islice(itertools.combinations(range(len(meshes)), 2), max_pairs):
         if prepared[i] is None or prepared[j] is None:
             continue
-        a, amin, amax = prepared[i]
-        b, bmin, bmax = prepared[j]
+        a, alabels, amin, amax = prepared[i]
+        b, blabels, bmin, bmax = prepared[j]
         if np.any(amin > bmax + proximity_m) or np.any(bmin > amax + proximity_m):
             continue
         # Keep only vertices near the other part's bounds. Padding accommodates
         # pin clearance and neighboring sections without admitting distant geometry.
         padding = max(proximity_m, .2 * max(np.max(amax - amin), np.max(bmax - bmin)))
-        aa = a[np.all((a >= bmin - padding) & (a <= bmax + padding), axis=1)]
-        bb = b[np.all((b >= amin - padding) & (b <= amax + padding), axis=1)]
+        amask = np.all((a >= bmin - padding) & (a <= bmax + padding), axis=1)
+        bmask = np.all((b >= amin - padding) & (b <= amax + padding), axis=1)
+        aa, aa_labels = a[amask], alabels[amask]
+        bb, bb_labels = b[bmask], blabels[bmask]
         if len(aa) < 12 or len(bb) < 12:
             continue
         directions = []
@@ -126,7 +174,8 @@ def find_revolute_axes(geometry, *, max_pairs=4096, max_vertices=4096, proximity
         for direction in directions:
             if direction[np.argmax(np.abs(direction))] < 0:
                 direction = -direction
-            for fa, fb in itertools.product(_sections(aa, direction), _sections(bb, direction)):
+            for fa, fb in itertools.product(_component_sections(aa, aa_labels, direction),
+                                             _component_sections(bb, bb_labels, direction)):
                 pa, ra, ea, alo, ahi = fa
                 pb, rb, eb, blo, bhi = fb
                 if abs(ra - rb) > .1 * max(ra, rb):
