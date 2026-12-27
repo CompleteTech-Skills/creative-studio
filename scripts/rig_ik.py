@@ -99,11 +99,20 @@ def _fold_parent_axis_turns(parent_axes, seed, source, target, direction_toleran
             yield dict(rotation=rotation.tolist(), scale=seed['scale'])
 
 
+def _fold_scale_columns(matrix, numerator, denominator):
+    """Multiply columns by ratios without overflowing intermediate ratios."""
+    n, ne = np.frexp(numerator)
+    d, de = np.frexp(denominator)
+    with np.errstate(over='ignore', under='ignore', invalid='ignore'):
+        return np.ldexp(matrix * (n / d), ne - de)
+
+
 def _fold_axis_permutations(root, seed, source):
     """Permute local axes when their world directions retain all pairwise angles."""
     # Only ratios of column lengths are needed; keep even near-maximum
     # columns bounded before taking their Euclidean lengths.
-    normalized = root / np.max(np.abs(root))
+    column_scales = np.max(np.abs(root), axis=0)
+    normalized = root / column_scales
     lengths = np.array([math.hypot(*normalized[:, i]) for i in range(3)])
     axes = normalized / lengths
     gram = axes.T @ axes
@@ -120,8 +129,9 @@ def _fold_axis_permutations(root, seed, source):
             # Match the original world column lengths with local scales. The
             # resulting rigid turn can still be followed by a parent symmetry.
             rotation = quaternion(qmul(seed['rotation'], matrix_quaternion(permutation)))
-            reoriented = dict(rotation=rotation.tolist(),
-                              scale=(scales[indices] * (lengths / lengths[indices])).tolist())
+            adjusted = _fold_scale_columns(scales[indices] * (lengths / lengths[indices]),
+                                           column_scales, column_scales[indices])
+            reoriented = dict(rotation=rotation.tolist(), scale=adjusted.tolist())
             yield reoriented, axes @ (permutation @ coordinates)
 
 
@@ -160,12 +170,11 @@ def _fold_root_transform(parent, root, seed, source, target, target_resolution):
     # The measured turn uses a linear solve. Allow its conditioning to amplify
     # arithmetic roundoff, but cap the error even for poorly resolved frames.
     eps = np.finfo(float).eps
-    # A shared scale cancels from the relative solve and bounds both the
-    # elimination operands and the products that precede it.
-    magnitude = max(float(np.max(np.abs(parent))), float(np.max(np.abs(root))))
+    # Normalize the parent independently; each root column has its own scale.
+    magnitude = float(np.max(np.abs(parent)))
     require(math.isfinite(magnitude) and magnitude > 0, 'RIG_SINGULAR_TRANSFORM',
             'Closed-chain pole steering needs finite invertible transforms.')
-    relative_parent, relative_root = parent / magnitude, root / magnitude
+    relative_parent = parent / magnitude
     parent_axes = np.linalg.svd(relative_parent)
     stretches = parent_axes[1]
     require(stretches[-1] > 0, 'RIG_SINGULAR_TRANSFORM',
@@ -204,8 +213,18 @@ def _fold_root_transform(parent, root, seed, source, target, target_resolution):
             if exc.report['code'] == 'RIG_SINGULAR_TRANSFORM':
                 return math.inf
             raise
-        world = relative_parent @ local_frame
-        turn = np.linalg.solve(scaled_root.T, (world / (column_scales / magnitude)).T).T
+        local_scale = np.asarray(oriented['scale'])
+        world = relative_parent @ (local_frame / local_scale)
+        # Combine both ratios by exponent so neither intermediate can overflow
+        # or quantize a small column before it reaches the solve.
+        lm, le = np.frexp(local_scale)
+        pm, pe = math.frexp(magnitude)
+        cm, ce = np.frexp(column_scales)
+        with np.errstate(over='ignore', under='ignore', invalid='ignore'):
+            world = np.ldexp(world * (lm * pm / cm), le + pe - ce)
+        if not np.isfinite(world).all():
+            return math.inf
+        turn = np.linalg.solve(scaled_root.T, world.T).T
         if np.linalg.det(turn) > 0 and np.max(np.abs(turn.T @ turn - identity)) <= roundoff:
             axis = turn @ source
             if pole_matches(axis):
@@ -215,7 +234,10 @@ def _fold_root_transform(parent, root, seed, source, target, target_resolution):
     def try_world_turn(rotation):
         value = np.eye(4)
         try:
-            value[:3, :3] = np.linalg.solve(relative_parent, rotation @ relative_root)
+            solved = np.linalg.solve(relative_parent, rotation @ scaled_root)
+            value[:3, :3] = _fold_scale_columns(solved, column_scales, magnitude)
+            if not np.isfinite(value).all():
+                return None
             oriented = decompose(value)
         except RigError as exc:
             if exc.report['code'] in ('RIG_SHEAR', 'RIG_SINGULAR_TRANSFORM'):
@@ -245,12 +267,11 @@ def _fold_root_transform(parent, root, seed, source, target, target_resolution):
     perpendicular = np.eye(3) - parallel
     x, y, z = direction
     cross = np.array([[0., -z, y], [z, 0., -x], [-y, x, 0.]])
-    constant, cosine, sine = (np.linalg.solve(relative_parent, part @ swing @ relative_root)
+    constant, cosine, sine = (np.linalg.solve(relative_parent, part @ swing @ scaled_root)
                               for part in (parallel, perpendicular, cross))
-    # Uniform rescaling leaves all zero dot-product conditions unchanged and
-    # avoids overflow while forming polynomial coefficients.
-    bound = max(float(np.max(np.abs(part))) for part in (constant, cosine, sine))
-    require(math.isfinite(bound) and bound > 0, 'RIG_SHEAR',
+    # Independent column rescaling leaves the dot-product roots unchanged.
+    bound = np.maximum.reduce([np.max(np.abs(part), axis=0) for part in (constant, cosine, sine)])
+    require(np.isfinite(bound).all() and np.all(bound > 0), 'RIG_SHEAR',
             'Cannot resolve a rigid closed-chain pole turn.')
     constant, cosine, sine = (part / bound for part in (constant, cosine, sine))
     candidates = [math.pi]  # The half-angle substitution omits this point.

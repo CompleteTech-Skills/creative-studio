@@ -26,6 +26,19 @@ def closed(solver, *, parent_scale, first, origin=(0.,0.,0.), root_scale=(1.,1.,
 
 
 class FoldReview(unittest.TestCase):
+    def test_mixed_extreme_root_scales_preserve_rigid_pole(self):
+        skeleton, pose, declaration = closed(
+            'two-bone', parent_scale=[1., 1., 1.],
+            root_scale=[1e306, 1e-9, 1.], first=[0., 1e9, 0.])
+        witness = deepcopy(pose)
+        witness['bones']['b1']['rotation'] = [math.sin(math.pi / 8), 0., 0., math.cos(math.pi / 8)]
+        expected = evaluate_fk(skeleton, witness)
+        result = solve_ik(skeleton, pose, declaration, [0., 0., 0.], pole=[0., 1., 1.])
+        self.assertTrue(result.converged, result.report())
+        actual = evaluate_fk(skeleton, result.pose)
+        for name in declaration['bones']:
+            np.testing.assert_allclose(actual[name][:3, 3], expected[name][:3, 3], atol=1e-12, rtol=0.)
+
     def test_impossible_pole_is_invariant_to_distance(self):
         for solver in ('two-bone','fabrik'):
             for factor in (1.,1e16):
