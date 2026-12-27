@@ -1,0 +1,74 @@
+import copy
+import json
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+
+ROOT = Path(__file__).resolve().parents[1]
+CLI = ROOT / 'scripts' / 'cad_cam.py'
+CNC = dict(schema_version=1, kind='cnc-toolpath-spec', stock_mm=[100, 80, 10],
+           cutter_diameter_mm=3, step_over=0.9, step_down_mm=1,
+           feed_mm_per_min=100, plunge_mm_per_min=50,
+           tabs=dict(count=0, width_mm=0), dialect='grbl')
+SHEET = dict(schema_version=1, kind='sheet-nest-spec', width_mm=100, height_mm=80,
+             kerf_mm=0, edge_margin_mm=0, rotations_deg=[0, 90, 180, 270])
+FFF = dict(schema_version=1, kind='fff-support-estimate', overhang_angle_deg=90,
+           nozzle_diameter_mm=0.4, layer_height_mm=0.2, infill=1, support_style='tree')
+
+
+class Contracts(unittest.TestCase):
+    def run_spec(self, spec):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'spec.json'
+            path.write_text(json.dumps(spec))
+            result = subprocess.run([sys.executable, str(CLI), 'validate', '--file', str(path)],
+                                    capture_output=True, text=True)
+        data = json.loads(result.stdout if result.returncode == 0 else result.stderr)
+        return result.returncode, data
+
+    def test_valid_boundaries(self):
+        cases = [CNC, SHEET, FFF,
+                 dict(CNC, tabs=dict(count=1, width_mm=1), dialect='linuxcnc'),
+                 dict(SHEET, edge_margin_mm=39.9, rotation_step_deg=0.1),
+                 dict(FFF, overhang_angle_deg=0, infill=0, support_style='pillar')]
+        del cases[4]['rotations_deg']
+        for spec in cases:
+            with self.subTest(spec=spec):
+                code, result = self.run_spec(spec)
+                self.assertEqual(code, 0, result)
+                self.assertTrue(result['ok'])
+
+    def test_invalid_cases_are_structured(self):
+        cases = [dict(CNC, cutter_diameter_mm=0), dict(CNC, step_over=0),
+                 dict(CNC, step_over=0.90001), dict(CNC, step_down_mm=0),
+                 dict(CNC, feed_mm_per_min=0), dict(CNC, plunge_mm_per_min=-1),
+                 dict(CNC, tabs=dict(count=1, width_mm=0)),
+                 dict(CNC, tabs=dict(count=0, width_mm=-1)), dict(CNC, dialect='other'),
+                 dict(CNC, stock_mm=[1, 0, 1]), dict(SHEET, kerf_mm=-0.01),
+                 dict(SHEET, edge_margin_mm=40), dict(SHEET, rotations_deg=[45]),
+                 dict(SHEET, rotation_step_deg=0), dict(FFF, nozzle_diameter_mm=0),
+                 dict(FFF, layer_height_mm=0), dict(FFF, infill=1.001),
+                 dict(FFF, overhang_angle_deg=-0.01), dict(FFF, overhang_angle_deg=90.01),
+                 dict(FFF, support_style='none')]
+        for spec in cases:
+            with self.subTest(spec=spec):
+                code, result = self.run_spec(spec)
+                self.assertEqual(code, 2, result)
+                self.assertFalse(result['ok'])
+                self.assertIn('code', result['error'])
+
+    def test_capabilities(self):
+        result = subprocess.run([sys.executable, str(CLI), 'capabilities'], capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0)
+        self.assertEqual(len(json.loads(result.stdout)['kinds']), 3)
+
+    def test_bad_input(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'bad.json'
+            for contents in ('{', '{"kind": "x", "kind": "y"}', 'NaN', '[' * 200):
+                path.write_text(contents)
+                result = subprocess.run([sys.executable, str(CLI), 'validate', '--file', str(path)], capture_output=True, text=True)
+                self.assertEqual(result.returncode, 2)
+                self.assertFalse(json.loads(result.stderr)['ok'])
