@@ -59,6 +59,14 @@ class TitleMotionTests(unittest.TestCase):
             with self.subTest(size=size), self.assertRaises(ValueError):
                 render_frame(size, self.glyphs, 0, self.reveal)
 
+    def test_square_bar_uses_inclusive_far_edges(self):
+        for rect, size in [((0, 0, 9, 9), (10, 10)),
+                           ((-2, -3, 9, 9), (10, 10)),
+                           ((0, 0, 0, 0), (1, 1))]:
+            with self.subTest(rect=rect, size=size):
+                frame = render_frame(size, [], 0, bars=[Bar(rect, (10, 20, 30, 255))])
+                self.assertEqual(frame.getchannel('A').getextrema(), (255, 255))
+
 
 if __name__ == '__main__':
     unittest.main()

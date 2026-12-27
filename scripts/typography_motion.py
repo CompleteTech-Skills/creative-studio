@@ -89,7 +89,10 @@ def render_frame(size, glyphs, frame, reveal=Reveal(), *, bars=()):
         # Supersampling gives rounded corners fractional pixel coverage.
         factor = 4
         mask = Image.new('L', (size[0] * factor, size[1] * factor), 0)
-        ImageDraw.Draw(mask).rounded_rectangle(tuple(v * factor for v in bar.rect),
+        left, top, right, bottom = bar.rect
+        rect = (left * factor, top * factor,
+                (right + 1) * factor - 1, (bottom + 1) * factor - 1)
+        ImageDraw.Draw(mask).rounded_rectangle(rect,
                                                radius=bar.radius * factor, fill=255)
         mask = mask.resize(size, Image.Resampling.LANCZOS)
         _paint(canvas, mask, bar.color)
