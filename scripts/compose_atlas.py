@@ -8,6 +8,7 @@ from pathlib import Path
 
 from PIL import Image
 
+from asset_contracts import InputFileError
 from profile_spec import load_profile, profile_for_run, indexed_frames, row_specs
 
 PROFILE = load_profile()
@@ -146,4 +147,7 @@ def main() -> None:
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except InputFileError as exc:
+        raise SystemExit(str(exc)) from None
