@@ -23,3 +23,84 @@ class RigRenderTests(unittest.TestCase):
     def test_frame_memory_budget_fails_before_allocation(self):
         self.rig.manifest['limits']['memory_bytes']=4096
         with self.assertRaises(RigError):render_frame_sequence(self.rig,Path(self.temp.name)/'big',clip='bend',fps=60,width=2048,height=2048)
+
+
+class TexturePreviewTests(unittest.TestCase):
+    def setUp(self):
+        from types import SimpleNamespace
+        from rig_models import Geometry, Mesh, TextureImage
+        from PIL import Image
+        from io import BytesIO
+        from unittest.mock import patch
+        self.temp = tempfile.TemporaryDirectory(); self.addCleanup(self.temp.cleanup)
+        self.Mesh = Mesh
+        self.positions = np.array([[-1.,-1.,0.],[1.,-1.,0.],[1.,1.,0.],[-1.,1.,0.]])
+        self.uv = np.array([[0.,1.],[1.,1.],[1.,0.],[0.,0.]])
+        self.triangles = np.array([[0,1,2],[0,2,3]])
+        pixels = Image.new('RGBA',(2,1)); pixels.putdata([(255,0,0,255),(0,255,0,0)])
+        data = BytesIO(); pixels.save(data,format='PNG')
+        self.geometry = Geometry([], [], [TextureImage('colors','image/png',data.getvalue())],
+                                 [dict(source=0,sampler=0)], [dict(wrapS=33071,wrapT=33071)])
+        self.rig = SimpleNamespace(geometry=self.geometry, skeleton={}, clips={'neutral':{'duration':1}}, manifest={'id':'test','limits':{'source_bytes':1000000,'memory_bytes':10000000}})
+        def deformation(rig,pose,normals=True):
+            return {m.id:dict(positions=m.positions,normals=np.tile([0.,0.,1.],(len(m.positions),1))) for m in rig.geometry.meshes}
+        for target, value in [('rig_render.evaluate_deformation',deformation),('rig_render.neutral_pose',lambda _: {}),
+                              ('rig_render.evaluate_animation',lambda *a,**k: {'pose':{}})]:
+            p=patch(target,value);p.start();self.addCleanup(p.stop)
+    def card(self,name,z,material):
+        points=self.positions.copy();points[:,2]=z
+        return self.Mesh(name,points,self.triangles,material,{'TEXCOORD_0':self.uv})
+    def render(self):
+        return np.asarray(render_rig_preview(self.rig,width=100,height=100,camera='front',transparent=True))
+    def test_mask_texture_holes_and_cutoff_equality(self):
+        self.geometry.materials=[dict(pbrMetallicRoughness=dict(baseColorFactor=[1,1,1,1],baseColorTexture=dict(index=0)),alphaMode='MASK',alphaCutoff=1),
+                                 dict(pbrMetallicRoughness=dict(baseColorFactor=[0,0,1,1]))]
+        self.geometry.meshes=[self.card('front',1,0),self.card('back',0,1)]
+        image=self.render()
+        self.assertGreater(image[49,30,0],200);self.assertEqual(image[49,30,2],0)
+        self.assertGreater(image[49,70,2],200);self.assertEqual(image[49,70,0],0)
+        self.assertEqual(image[49,30,3],255)
+    def test_two_opaque_texels_and_single_decode_for_shared_image(self):
+        from PIL import Image
+        from io import BytesIO
+        from unittest.mock import patch
+        from rig_models import TextureImage
+        image=Image.new('RGBA',(2,1));image.putdata([(255,0,0,255),(0,255,0,255)])
+        data=BytesIO();image.save(data,format='PNG')
+        self.geometry.images=[TextureImage('colors','image/png',data.getvalue())]
+        self.geometry.materials=[dict(pbrMetallicRoughness=dict(baseColorFactor=[.5,1,1,1],baseColorTexture=dict(index=0)))]
+        self.geometry.meshes=[self.card('front',1,0),self.card('back',0,0)]
+        with patch('rig_render.Image.open',wraps=Image.open) as decoder:
+            pixels=self.render()
+            self.assertEqual(decoder.call_count,1)
+        self.assertTrue(160<pixels[49,30,0]<190);self.assertEqual(pixels[49,30,1],0)
+        self.assertGreater(pixels[49,70,1],200);self.assertEqual(pixels[49,70,0],0)
+    def test_textured_blend_over_opaque_in_both_orders(self):
+        self.geometry.materials=[dict(pbrMetallicRoughness=dict(baseColorFactor=[1,1,1,.5],baseColorTexture=dict(index=0)),alphaMode='BLEND'),
+                                 dict(pbrMetallicRoughness=dict(baseColorFactor=[0,0,1,1]))]
+        front=self.card('front',1,0);back=self.card('back',0,1)
+        self.geometry.meshes=[front,back];first=self.render()
+        self.geometry.meshes=[back,front];second=self.render()
+        np.testing.assert_array_equal(first,second)
+        self.assertTrue(110<first[49,30,0]<130);self.assertTrue(110<first[49,30,2]<130)
+        self.assertEqual(first[49,30,3],255)
+        self.assertEqual(first[49,70,0],0);self.assertGreater(first[49,70,2],200)
+    def test_blend_depth_order_and_transparent_background(self):
+        self.geometry.materials=[dict(pbrMetallicRoughness=dict(baseColorFactor=[1,0,0,.5]),alphaMode='BLEND'),
+                                 dict(pbrMetallicRoughness=dict(baseColorFactor=[0,0,1,.5]),alphaMode='BLEND')]
+        front=self.card('front',1,0);back=self.card('back',0,1)
+        self.geometry.meshes=[front,back]; first=self.render()
+        self.geometry.meshes=[back,front]; second=self.render()
+        np.testing.assert_array_equal(first,second)
+        pixel=first[45,45];self.assertTrue(155<=pixel[0]<=165);self.assertTrue(75<=pixel[2]<=85);self.assertTrue(190<=pixel[3]<=192)
+    def test_pose_sheet_reports_textured_and_untextured(self):
+        from rig_render import render_pose_sheet
+        from unittest.mock import patch
+        self.geometry.materials=[dict(pbrMetallicRoughness=dict(baseColorTexture=dict(index=0)))]
+        self.geometry.meshes=[self.card('front',0,0)]
+        with patch('rig_render.rig_signature',return_value='signature'):
+            report=render_pose_sheet(self.rig,Path(self.temp.name)/'sheet.png',cell=64)
+            self.assertEqual(report['texture_shading'],'base-color-texture')
+            self.geometry.materials[0]={}
+            report=render_pose_sheet(self.rig,Path(self.temp.name)/'sheet.png',cell=64)
+            self.assertEqual(report['texture_shading'],'base-color-only')
