@@ -25,6 +25,8 @@ MAX_SAMPLES = 2_000_000
 _CHANNELS = {axis + kind for axis in 'XYZ' for kind in ('position', 'rotation')}
 _TOKEN = re.compile(r'[^\s{}]+|[{}]')
 _NUMBER = re.compile(r'[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?\Z', re.ASCII)
+_LINE_END = re.compile(r'\r\n|\r|\n')
+_FIELD = re.compile(r'\S+')
 
 
 @dataclass
@@ -145,25 +147,38 @@ def read_bvh(data: bytes, *, source_unit: str, source_basis) -> BvhMotion:
             and frames * len(joints) * 7 <= MAX_SAMPLES, 'BVH_LIMIT', 'Motion exceeds the aggregate sample limit.')
     # Header must end on its own line; motion rows are deliberately not tokenized
     # across line boundaries, so truncation and surplus values cannot cancel out.
-    tail = text[cursor:]
-    first_line, separator, rest = tail.partition('\n')
-    require(separator and not first_line.strip(), 'BVH_HEADER', 'Frame Time must end the header line.')
-    rows = rest.splitlines()
-    while rows and not rows[-1].strip():
-        rows.pop()
-    require(len(rows) == frames, 'BVH_MOTION', 'Motion row count differs from Frames.')
+    header_end = text.find('\n', cursor)
+    require(header_end >= 0 and not _FIELD.search(text, cursor, header_end),
+            'BVH_HEADER', 'Frame Time must end the header line.')
+    motion_start = header_end + 1
+
+    def rows():
+        start = motion_start
+        for _ in range(frames):
+            require(start < len(text), 'BVH_MOTION', 'Motion row count differs from Frames.')
+            end = _LINE_END.search(text, start)
+            yield start, end.start() if end else len(text)
+            start = end.end() if end else len(text)
+        require(not _FIELD.search(text, start), 'BVH_MOTION', 'Motion row count differs from Frames.')
+
+    def fields(start, end):
+        count = 0
+        for match in _FIELD.finditer(text, start, end):
+            count += 1
+            require(count <= total_channels, 'BVH_MOTION', 'Motion row channel count differs from hierarchy.')
+            yield match.group()
+        require(count == total_channels, 'BVH_MOTION', 'Motion row channel count differs from hierarchy.')
+
     # Validate all rows before motion arrays are allocated.
-    for row in rows:
-        fields = row.split()
-        require(len(fields) == total_channels, 'BVH_MOTION', 'Motion row channel count differs from hierarchy.')
-        for value in fields:
+    for start, end in rows():
+        for value in fields(start, end):
             _number(value)
     translations = np.zeros((frames, len(joints), 3))
     rotations = np.zeros((frames, len(joints), 4))
     basis_q = matrix_quaternion(basis)
     inverse_basis = qinverse(basis_q)
-    for frame, row in enumerate(rows):
-        values = iter(map(float, row.split()))
+    for frame, (start, end) in enumerate(rows()):
+        values = iter(map(float, fields(start, end)))
         for index, node in enumerate(joints):
             translation = np.zeros(3)
             rotation = np.array([0., 0., 0., 1.])

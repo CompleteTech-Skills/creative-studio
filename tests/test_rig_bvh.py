@@ -1,5 +1,6 @@
 import math
 import sys
+import tracemalloc
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -87,6 +88,30 @@ class BvhTests(unittest.TestCase):
                     patch('rig_bvh.np.zeros', side_effect=AssertionError('allocated motion')):
                 with self.assertRaises(RigError):
                     self.read()
+
+    def test_surplus_motion_is_rejected_without_materializing_it(self):
+        header = (b'HIERARCHY ROOT R { OFFSET 0 0 0 CHANNELS 1 Xposition }\n'
+                  b'MOTION\nFrames: 1\nFrame Time: 1\n')
+        for motion in (b'0 ' + b'10 ' * 500_000, b'0\n' + b'1\n' * 500_000):
+            data = header + motion
+            with self.subTest(kind='fields' if motion.startswith(b'0 ') else 'rows'), \
+                    patch('rig_bvh.MAX_SAMPLES', 7), \
+                    patch('rig_bvh.np.zeros', side_effect=AssertionError('allocated motion')):
+                tracemalloc.start()
+                try:
+                    with self.assertRaises(RigError) as error:
+                        self.read(data)
+                    _, peak = tracemalloc.get_traced_memory()
+                finally:
+                    tracemalloc.stop()
+                self.assertEqual(error.exception.report['code'], 'BVH_MOTION')
+                self.assertLess(peak, len(data) * 3 + 500_000)
+
+    def test_motion_line_endings_and_trailing_whitespace(self):
+        clip = self.read(BVH.replace(b'\n', b'\r\n') + b' \t\r\n\n')
+        self.assertEqual(len(clip.times), 2)
+        clip = self.read(BVH.replace(b'10 20 30\n11', b'10 20 30\r11'))
+        self.assertEqual(len(clip.times), 2)
 
     def test_actual_excessive_nesting(self):
         child = b'JOINT J%d { OFFSET 0 1 0 CHANNELS 1 Xrotation '
