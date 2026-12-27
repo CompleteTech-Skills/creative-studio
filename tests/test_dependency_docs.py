@@ -93,6 +93,16 @@ class DependencyDocumentTests(unittest.TestCase):
         listed = set(re.findall(r'HATCH_\w+', ' '.join(row[1] for row in rows)))
         self.assertEqual(listed, switches)
 
+    def test_lookdev_style_switch_documents_native_setup(self):
+        workflow = ".github/workflows/lookdev-styles.yml"
+        row = next((line for line in self.gates.splitlines()
+                    if line.startswith("| `HATCH_LOOKDEV_STYLE_TEST` |")), "")
+        self.assertIn(f"]({workflow})", row)
+        setup = row.split("|")[3]
+        decoder = re.search(r"OpenEXR==[0-9.]+", read(workflow)).group()
+        for requirement in ("HATCH_BLENDER", "HATCH_LOOKDEV_BLENDER_PYTHONPATH", decoder):
+            self.assertIn(f"`{requirement}`", setup)
+
     def test_gate_environments_and_required_options(self):
         rows = [line.split('|') for line in self.gates.splitlines() if line.startswith('|')]
         for gate in ('compatibility', 'schema-math', 'skinning', 'animation-ik',
