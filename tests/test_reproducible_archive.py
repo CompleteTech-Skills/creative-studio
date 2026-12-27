@@ -583,9 +583,10 @@ class ReproducibleArchiveTests(unittest.TestCase):
             '//server/share/missing/out',
         )
         pack_targets = (
-            missing / 'COM\u00b9.zip',
-            missing / 'LPT\u00b9.tar.gz',
+            missing / 'COM\u00b9' / 'out.zip',
+            missing / 'LPT\u00b9' / 'out.tar.gz',
             missing / 'bad.' / 'out.zip',
+            'C:relative/out.zip',
             '//server/share/missing/out.zip',
         )
         if os.name == 'nt':
@@ -623,7 +624,7 @@ class ReproducibleArchiveTests(unittest.TestCase):
                     self.refuses('ARCHIVE_DESTINATION', archives.pack, source, target, allow_empty_stage=False)
                     self.assertFalse(missing.exists())
             for op, first, target in (('extract', archive, missing / 'out.'),
-                                      ('pack', source, missing / 'COM\u00b9.zip')):
+                                      ('pack', source, missing / 'COM\u00b9' / 'out.zip')):
                 with self.subTest(operation=f'cli-{op}', target=target):
                     code, output, errors = self.run_cli(op, first, target)
                     self.assertEqual((code, output, json.loads(errors)['error']['code']),
@@ -662,6 +663,85 @@ class ReproducibleArchiveTests(unittest.TestCase):
         for name in ('aux.zip', 'CON.tar.gz', 'bad?.tgz'):
             with self.subTest(name=name):
                 self.refuses('RIG_PATH', archives.pack, source, self.root / name)
+
+    def test_windows_device_archive_names_are_refused_before_creating_parents(self):
+        source = self.tree('source', {'file': b'content'})
+        reserved = (
+            'COM\u00b9.zip', 'COM\u00b2.tar.gz', 'COM\u00b3.tgz',
+            'LPT\u00b9.zip', 'LPT\u00b2.tgz', 'LPT\u00b3.tar.gz',
+            'com\u00b9.zip', 'lpt\u00b2.tgz', 'COM0.zip', 'LPT0.tgz',
+        )
+        for index, name in enumerate(reserved):
+            missing_pack = self.root / f'missing-pack-{index}'
+            with self.subTest(operation='pack', name=name):
+                self.refuses('RIG_PATH', archives.pack, source, missing_pack / name, allow_empty_stage=False)
+                self.assertFalse(missing_pack.exists())
+            missing_extract = self.root / f'missing-extract-{index}'
+            with self.subTest(operation='extract-missing', name=name):
+                self.refuses('RIG_PATH', archives.extract, self.root / name,
+                             missing_extract / 'out', allow_empty_stage=False)
+                self.assertFalse(missing_extract.exists())
+        if os.name != 'nt':
+            real_zip = self.write(zip_bytes([('file', b'content')]), 'COM\u00b9.zip')
+            real_tgz = self.write(tar_bytes([('file', b'content')]), 'LPT\u00b2.tgz')
+            for index, archive in enumerate((real_zip, real_tgz)):
+                missing_existing = self.root / f'missing-existing-{index}'
+                with self.subTest(operation='extract-existing', name=archive.name):
+                    self.refuses('RIG_PATH', archives.extract, archive,
+                                 missing_existing / 'out', allow_empty_stage=False)
+                    self.assertFalse(missing_existing.exists())
+            for index, (op, first, leaf) in enumerate((('pack', source, 'COM\u00b9.zip'),
+                                                       ('extract', real_tgz, 'out'))):
+                missing_cli = self.root / f'missing-cli-{index}'
+                target = missing_cli / leaf
+                with self.subTest(operation=f'cli-{op}', target=target):
+                    code, output, errors = self.run_cli(op, first, target)
+                    self.assertEqual((code, output, json.loads(errors)['error']['code']), (2, '', 'RIG_PATH'))
+                    self.assertFalse(missing_cli.exists())
+        for name in ('COM10.zip', 'LPT10.tgz'):
+            with self.subTest(operation='allowed', name=name):
+                packed = archives.pack(source, self.root / name)
+                extracted = archives.extract(self.root / name, self.root / ('out-' + name),
+                                             expected_sha256=packed['sha256'])
+                self.assertEqual(extracted['files'][0]['path'], 'file')
+
+    def test_pack_refuses_destination_under_source_case_alias(self):
+        source = self.tree('Art', {'a.txt': b'hello'})
+        (source / 'existing').mkdir()
+        alias = self.root / 'art'
+        if alias.exists() and alias.samefile(source):
+            with contextlib.chdir(self.root):
+                for target in (Path('art/release.zip'), Path('art/missing/release.zip'),
+                               Path('art/existing/missing/release.zip')):
+                    with self.subTest(target=target):
+                        self.refuses('ARCHIVE_DESTINATION', archives.pack, 'Art', target, allow_empty_stage=False)
+                        self.assertFalse(target.parent.exists() and target.parent.name == 'missing')
+            return
+        # Case-sensitive volume: distinct directories with different casing still work.
+        alias.mkdir()
+        for target in (alias / 'release.zip', alias / 'nested' / 'release.zip'):
+            with self.subTest(distinct=target):
+                result = archives.pack(source, target)
+                self.assertTrue(target.is_file())
+                self.assertEqual(result['files'][0]['path'], 'a.txt')
+        self.assertFalse((source / 'release.zip').exists())
+        # Simulate a case-insensitive POSIX volume where resolve() preserves both spellings.
+        aliased_source = self.tree('Models', {'m.txt': b'data'})
+        aliased_dir = self.root / 'models'
+        (aliased_dir / 'existing').mkdir(parents=True)
+        resolved_source = aliased_source.resolve()
+        resolved_alias = aliased_dir.resolve()
+        orig_stat = Path.stat
+
+        def alias_stat(path, *args, **kwargs):
+            return orig_stat(resolved_source if path == resolved_alias else path, *args, **kwargs)
+
+        with mock.patch.object(Path, 'stat', alias_stat), contextlib.chdir(self.root):
+            for target in (Path('models/release.zip'), Path('models/missing/release.zip'),
+                           Path('models/existing/missing/release.zip')):
+                with self.subTest(simulated=target):
+                    self.refuses('ARCHIVE_DESTINATION', archives.pack, 'Models', target, allow_empty_stage=False)
+                    self.assertFalse(target.parent.exists() and target.parent.name == 'missing')
 
     def test_invalid_inputs_are_refused_before_staging(self):
         missing = self.root / 'missing'

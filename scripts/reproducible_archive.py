@@ -45,6 +45,10 @@ MAX_EPOCH = 4354819198
 # What a damaged or hostile archive can make the standard library raise.
 _MALFORMED = (zipfile.BadZipFile, tarfile.TarError, gzip.BadGzipFile, zlib.error, struct.error,
               EOFError, RuntimeError, ValueError, OverflowError, LookupError)
+_WINDOWS_DEVICE = re.compile(
+    r'^(CON|CONIN\$|CONOUT\$|PRN|AUX|NUL|COM[0-9\u00b9\u00b2\u00b3]|LPT[0-9\u00b9\u00b2\u00b3])(?:\.|\Z)',
+    re.I,
+)
 
 
 def _limits(max_files, max_bytes):
@@ -146,10 +150,30 @@ def _resolve_parent(path, *, destination):
                        'Cannot resolve the parent directory.', asset=path.name, stage=STAGE) from exc
 
 
+def _portable_archive_name(name):
+    portable_name(name)
+    require('/' not in name, 'RIG_PATH', 'Archive filename must be a single path component.', asset=name, stage=STAGE)
+    require(not _WINDOWS_DEVICE.match(name), 'RIG_PATH', 'Windows device path is unsupported.', asset=name, stage=STAGE)
+    return name
+
+
+def _inside_source(root, destination):
+    if destination.is_relative_to(root):
+        return True
+    # Case-insensitive POSIX volumes can preserve different spellings after resolve().
+    for ancestor in destination.parents:
+        try:
+            if ancestor.samefile(root):
+                return True
+        except FileNotFoundError:
+            continue
+    return False
+
+
 def _new_destination(path, *, directory=False, portable=False):
     path = _raw_path(path, code='ARCHIVE_DESTINATION', allow_trailing_sep=directory)
     if portable:
-        portable_name(path.name)
+        _portable_archive_name(path.name)
     # Descriptor-relative publication rejects separators in the destination leaf.
     require('/' not in path.name and '\\' not in path.name, 'ARCHIVE_DESTINATION',
             'Choose a single destination filename without path separators.',
@@ -327,7 +351,7 @@ def pack(source, destination, *, source_date_epoch=None, max_files=MAX_FILES, ma
     require(source.is_dir() and not _is_link(source.lstat()), 'ARCHIVE_SOURCE', 'Choose an existing folder, not a link.',
             asset=source.name, stage=STAGE)
     root = source.resolve()
-    require(not destination.is_relative_to(root), 'ARCHIVE_DESTINATION', 'Write the archive outside its source folder.',
+    require(not _inside_source(root, destination), 'ARCHIVE_DESTINATION', 'Write the archive outside its source folder.',
             asset=destination.name, stage=STAGE)
     found, empty = _scan(root, max_files)
     _require_staging_support()
@@ -630,7 +654,7 @@ def _read(path, max_files, max_bytes, *, target=None, expected=None):
     if type(path) is int:
         name, opener = 'payload', _open_archive_fd(path)
     else:
-        name, opener = path.name, open_payload(path.parent, path.name)
+        name, opener = _portable_archive_name(path.name), open_payload(path.parent, path.name)
     # One open file is hashed and unpacked, and open_payload rejects changes to it.
     with opener as (stream, info):
         require(info.st_size <= _container_limit(max_files, max_bytes), 'ARCHIVE_LIMIT',
@@ -666,6 +690,7 @@ def extract(archive, destination, *, expected_sha256=None, max_files=MAX_FILES, 
     destination = _new_destination(destination, directory=True)
     archive = _raw_path(archive, code='ARCHIVE_PATH', allow_trailing_sep=False)
     archive = _resolve_parent(archive, destination=False)
+    _portable_archive_name(archive.name)
     safe_path(archive.parent, archive.name, exists=True)
     _require_staging_support()
     destination.parent.mkdir(parents=True, exist_ok=True)
