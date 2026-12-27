@@ -478,6 +478,51 @@ class CreaseNormals(unittest.TestCase):
                 source, 0, limits=dict(memory_bytes=10_000_000)))
             self.assertEqual(select.call_count, 0)
 
+    def test_crease_budget_includes_positions_and_widened_indices_before_selection(self):
+        source = dihedral(90)
+        source.triangles = source.triangles.astype(np.uint8)
+        # Six positions and normals, two triangles with int64 indices.
+        budget = 6 * (256 + 24 + 8*24) + 2 * (2048 + 24)
+        with patch.object(model3d_topology, '_select', wraps=model3d_topology._select) as select:
+            self.assertCode('MODEL3D_TOPOLOGY_LIMIT', lambda: split_normals_by_angle(
+                source, limits=dict(memory_bytes=budget - 1)))
+            select.assert_not_called()
+        result = split_normals_by_angle(source, limits=dict(memory_bytes=budget))
+        self.assertEqual(result.triangles.dtype, np.int64)
+        self.assertEqual(len(result.positions), 6)
+
+    def test_small_morph_array_overhead_is_bounded_across_meshes(self):
+        positions = np.eye(3, dtype=np.float16)
+        morphs = {f'morph{i}': {'POSITION': np.zeros_like(positions)} for i in range(128)}
+        meshes = [Mesh(f'tiny{i}', positions, np.array([[0, 1, 2]]), morphs=morphs) for i in range(20)]
+        # Each copied target owns an array header and a dict for only 18 bytes of data.
+        with patch.object(model3d_topology, '_select', wraps=model3d_topology._select) as select:
+            self.assertCode('MODEL3D_TOPOLOGY_LIMIT', lambda: split_normals_by_angle(
+                meshes[0], limits=dict(memory_bytes=30_000)))
+            select.assert_not_called()
+        budget = 250_000
+        tracemalloc.start()
+        try:
+            self.assertCode('RIG_LIMIT_MEMORY', lambda: split_geometry_normals(
+                Geometry(meshes, [{}]), limits=dict(memory_bytes=budget)))
+            _, peak = tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
+        self.assertLessEqual(peak, budget)
+
+    def test_geometry_reserves_prior_copies_before_building_the_next_fan(self):
+        positions = np.eye(3, dtype=np.float16)
+        morphs = {f'morph{i}': {'POSITION': np.zeros_like(positions)} for i in range(128)}
+        meshes = [Mesh(f'tiny{i}', positions, np.array([[0, 1, 2]]), morphs=morphs) for i in range(3)]
+        fan = Mesh('fan', positions, np.tile([0, 1, 2], (96, 1)))
+        limits = dict(memory_bytes=250_000)
+        # The fan fits alone. Earlier outputs remain live during its edge sort.
+        self.assertEqual(len(split_normals_by_angle(fan, limits=limits).positions), 3)
+        with patch.object(model3d_topology, '_smooth_corners', wraps=model3d_topology._smooth_corners) as smooth:
+            self.assertCode('RIG_LIMIT_MEMORY', lambda: split_geometry_normals(
+                Geometry(meshes + [fan], [{}]), limits=limits))
+            self.assertEqual(smooth.call_count, len(meshes))
+
     def test_isolated_vertices_with_wide_positions_stay_within_memory_budget(self):
         # Just past a dictionary resize on CPython. Only one triangle uses
         # the positions, but every isolated vertex survives selection.
@@ -485,7 +530,13 @@ class CreaseNormals(unittest.TestCase):
         positions[:, 0] = np.arange(len(positions))
         positions[2, 1] = 1
         source = Mesh('isolated', positions, np.array([[0, 1, 2]]))
-        budget = 40_000_000
+        # The old 40 MB allowance omitted the position and index buffers.
+        with patch.object(model3d_topology, '_select') as select:
+            self.assertCode('MODEL3D_TOPOLOGY_LIMIT', lambda: split_normals_by_angle(
+                source, limits=dict(memory_bytes=40_000_000)))
+            select.assert_not_called()
+        # At the full projected limit, selection must still fit in memory.
+        budget = len(positions) * (256 + 8*24) + positions.nbytes + 2048 + 24
         tracemalloc.start()
         try:
             result = split_normals_by_angle(source, limits=dict(memory_bytes=budget))
@@ -505,7 +556,8 @@ class CreaseNormals(unittest.TestCase):
         i, j = np.indices((n, n), dtype=np.int64).reshape(2, -1)
         triangles = 257 + np.column_stack((i, n + j, 2*n + (i + j) % n))
         source = Mesh('fans', np.column_stack((t, t**2, t**3)), triangles)
-        budget = 15_300_000  # Input fits, but a vertex per corner does not.
+        # Admit all input rows and indices so rejection exercises the fan tables.
+        budget = 15_300_000 + source.positions.nbytes + source.triangles.nbytes
         tracemalloc.start()
         try:
             self.assertCode('MODEL3D_TOPOLOGY_LIMIT', lambda: split_normals_by_angle(
@@ -557,6 +609,7 @@ class CreaseExport(unittest.TestCase):
                 self.assertEqual(exit_code.exception.code, 0)
                 help_text = ' '.join(out.getvalue().split())
                 self.assertIn('link neighboring faces in a smooth fan', help_text)
+                self.assertIn('0.0001 degrees', help_text)
                 self.assertIn('An isolated sharp edge can stay shared in a closed fan.', help_text)
 
     def test_primitive_and_import_flags_split_encoded_vertices(self):
@@ -581,6 +634,35 @@ class CreaseExport(unittest.TestCase):
             code, report = self.invoke(['import', '--file', str(source), '--destination', str(root/'copy'), '--crease-angle-deg', '30'])
             self.assertEqual((code, report['export']['vertices'], report['topology'][0]['vertices']), (0, 128, 128))
             self.assertEqual((root/'copy/source/model.glb').read_bytes(), before)
+
+    def test_crease_topology_failure_allows_retry_with_one_split(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            export_mesh(primitive('box').geometry(), root / 'source')
+            for command in (['primitive', '--kind', 'box'], ['import', '--file', str(root / 'source/model.glb')]):
+                with self.subTest(command=command[0]):
+                    destination = root / command[0]
+                    args = command + ['--destination', str(destination), '--crease-angle-deg', '30']
+                    failure = RigError('MODEL3D_TOPOLOGY_LIMIT', 'Report exceeds budget.')
+                    with patch.object(model3d_topology, 'topology_report', side_effect=failure):
+                        code, report = self.invoke(args)
+                    self.assertEqual((code, report['error']['code']), (2, 'MODEL3D_TOPOLOGY_LIMIT'))
+                    self.assertFalse(destination.exists())
+                    with patch.object(model3d_topology, 'split_geometry_normals', wraps=split_geometry_normals) as split:
+                        code, report = self.invoke(args)
+                        split.assert_called_once()
+                    self.assertEqual(code, 0, report)
+                    self.assertEqual(report['topology'][0]['vertices'], 24)
+
+    def test_crease_export_rejects_non_array_attributes_before_native_validation(self):
+        geometry = primitive('plane').geometry()
+        geometry.meshes[0].attributes['NORMAL'] = [[0., 1., 0.]] * 4
+        with tempfile.TemporaryDirectory() as temporary:
+            destination = Path(temporary) / 'out'
+            with self.assertRaises(RigError) as error:
+                export_mesh(geometry, destination, crease_angle_deg=30)
+            self.assertEqual(error.exception.report['code'], 'MODEL3D_TOPOLOGY')
+            self.assertFalse(destination.exists())
 
     def test_rejected_flags_publish_nothing(self):
         with tempfile.TemporaryDirectory() as temporary:

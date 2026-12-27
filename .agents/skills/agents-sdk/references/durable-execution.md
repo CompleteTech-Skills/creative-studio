@@ -1,0 +1,66 @@
+# Durable Execution
+
+*Creative Studio adapted this reference from Cloudflare's Agents SDK skill.*
+
+Fetch https://developers.cloudflare.com/agents/agent-class/durable-execution/index.md for complete documentation.
+
+Fibers let agent work survive Durable Object eviction. Progress is checkpointed to SQLite; on recovery, you decide what to do.
+
+## `runFiber`
+
+```typescript
+import { Agent, type FiberRecoveryContext } from "agents";
+
+type Checkpoint =
+  | { step: 1; data: Awaited<ReturnType<typeof fetchData>> }
+  | { step: 2; result: Awaited<ReturnType<typeof transform>> };
+
+export class MyAgent extends Agent<Env, State> {
+  async onRequest(request: Request) {
+    await this.runFiber("process-data", async (ctx) => {
+      const step1 = await fetchData();
+      ctx.stash({ step: 1, data: step1 });
+
+      const step2 = await transform(step1);
+      ctx.stash({ step: 2, result: step2 });
+
+      this.setState({ ...this.state, result: step2 });
+    });
+    return new Response("Complete");
+  }
+
+  async onFiberRecovered(ctx: FiberRecoveryContext) {
+    if (ctx.name !== "process-data") return;
+    const checkpoint = ctx.snapshot as Checkpoint | null;
+    if (!checkpoint) return;
+
+    const result = checkpoint.step === 1
+      ? await transform(checkpoint.data)
+      : checkpoint.result;
+    this.setState({ ...this.state, result });
+  }
+}
+```
+
+In this example, recovery skips work if eviction happened before the first
+checkpoint. Supply `fetchData` and a transform that is safe to retry. Recovery
+can rerun it if eviction occurred before the second checkpoint was saved.
+
+## Key APIs
+
+| API | Purpose |
+|-----|---------|
+| `this.runFiber(name, fn)` | Start a named fiber |
+| `ctx.snapshot` | Read the latest checkpoint in `onFiberRecovered`, or `null` if no checkpoint was saved |
+| `ctx.stash(data)` / `this.stash(data)` | Write a JSON-serializable checkpoint during a running fiber |
+| `onFiberRecovered(ctx)` | Called on DO restart if fiber was in-flight |
+| `keepAlive()` | Prevent hibernation while fiber runs |
+| `keepAliveWhile(fn)` | Keep alive for duration of async function |
+
+## Important
+
+- `stash` replaces the entire checkpoint — not a merge
+- The lambda is NOT restored on recovery — only the stash data is. You must re-derive what to do in `onFiberRecovered`
+- No auto-retry on throw — handle errors yourself
+- For long-running pipelines with automatic retries, use Workflows instead
+- Filter concurrent fibers by `ctx.name` in `onFiberRecovered`

@@ -22,6 +22,7 @@ def main(argv=None):
         command.add_argument('--destination',required=True,help='New export directory; never replaces a destination.')
         command.add_argument('--crease-angle-deg',type=float,
             help='Maximum angle (0-180) between face normals that link neighboring faces in a smooth fan. '
+                 'The comparison allows a tolerance of 0.0001 degrees. '
                  'An isolated sharp edge can stay shared in a closed fan. Splitting is off by default.')
         command.add_argument('--format',choices=['glb','gltf','obj'],default='glb')
     args=parser.parse_args(argv)
@@ -32,29 +33,25 @@ def main(argv=None):
                 unavailable=['general-remeshing','robust-self-intersections','provider-inference','human-production-approval'],
                 source_preservation='hash-bound snapshot; original bytes never rewritten',network_calls=False)
         else:
-            from model3d_interchange import export_mesh
-            from model3d_topology import split_geometry_normals,topology_report
-            def exported_topology(geometry):
-                if args.crease_angle_deg is not None:geometry=split_geometry_normals(geometry,args.crease_angle_deg)
-                return [topology_report(mesh) for mesh in geometry.meshes]
+            from model3d_interchange import _export_mesh
+            def export_with_topology(geometry, **options):
+                return _export_mesh(geometry, args.destination, format=args.format,
+                                    crease_angle_deg=args.crease_angle_deg, report_topology=True, **options)
             if args.command=='primitive':
                 from model3d_primitives import primitive
                 item=primitive(args.kind,decode_json(args.parameters),name=args.name,normal_mode=args.normal_mode)
-                geometry=item.geometry()
-                result=dict(export=export_mesh(geometry,args.destination,format=args.format,editable=item,
-                        crease_angle_deg=args.crease_angle_deg),
-                    editable_source=dict(positions=item.source_positions.tolist(),faces=item.faces),
-                    topology=exported_topology(geometry))
+                manifest, topology = export_with_topology(item.geometry(), editable=item)
+                result=dict(export=manifest, editable_source=dict(positions=item.source_positions.tolist(),faces=item.faces),
+                            topology=topology)
             else:
                 from model3d_mesh_import import import_mesh
                 from rig_errors import require
                 with import_mesh(args.file,scale=args.scale) as imported:
                     require(imported.model.skeleton is None and not imported.model.weights and not imported.model.clips,
                         'MODEL3D_EXPORT_LOSS','Standalone mesh CLI cannot export skins or animation; use their native owning exporter.')
-                    result=dict(export=export_mesh(imported.model.geometry,args.destination,format=args.format,source_snapshot=imported,
-                            crease_angle_deg=args.crease_angle_deg),
-                        sources=imported.source_records,provenance=imported.provenance,
-                        topology=exported_topology(imported.model.geometry))
+                    manifest, topology = export_with_topology(imported.model.geometry, source_snapshot=imported)
+                    result=dict(export=manifest, sources=imported.source_records,
+                                provenance=imported.provenance, topology=topology)
         print(json.dumps(result,indent=2,allow_nan=False));return 0
     except RigError as exc:
         print(json.dumps(dict(ok=False,error=exc.report)),file=sys.stderr);return 2

@@ -1,5 +1,6 @@
 from copy import deepcopy
 from contextlib import contextmanager
+import inspect
 import os
 import json
 from pathlib import Path
@@ -10,6 +11,7 @@ from unittest.mock import patch
 from rig_test_helpers import fixture
 import rig_package
 import rig_jobs
+import rig_models
 import rig_source_snapshot
 from rig_contracts import validate_contract
 from rig_corrections import apply_rig_corrections
@@ -172,6 +174,17 @@ class RigWorkflowTests(unittest.TestCase):
     def test_weight_edit_locks_vertex_without_removing_clips(self):
         updated,_=apply_rig_corrections(self.rig,self.correction([dict(operation='weights',target='strip',value={'assignments':{'0':{'b1':1.}}})]))
         self.assertIn(0,updated.weights['strip'].locked);self.assertIn('bend',updated.clips)
+    def test_job_signature_tracks_native_winding_check(self):
+        source = Path(inspect.getfile(rig_models.preserves_face_winding))
+        scripts = Path(self.temp.name) / 'scripts'
+        scripts.mkdir()
+        helper = scripts / source.name
+        helper.write_bytes(source.read_bytes())
+        with patch.object(rig_jobs, '__file__', str(scripts / 'rig_jobs.py')):
+            before = rig_jobs.code_signature()
+            helper.write_bytes(helper.read_bytes() + b'\n# revised winding check\n')
+            self.assertNotEqual(before, rig_jobs.code_signature())
+
     def test_job_cache_bound_to_artifacts_and_single_writer(self):
         root=self.rig.root;calls=[]
         def action(r):calls.append(1);atomic_json(r.root/'validation/check.json',{'ok':True});return {'artifact_paths':['validation/check.json']}
@@ -193,6 +206,14 @@ class RigWorkflowTests(unittest.TestCase):
         with zipfile.ZipFile(Path(self.temp.name)/'bad.zip','w') as z:z.writestr('../escape','bad')
         with self.assertRaises(RigError):restore_rig(Path(self.temp.name)/'bad.zip',Path(self.temp.name)/'bad')
         self.assertFalse((Path(self.temp.name)/'escape').exists())
+    def test_restore_null_destination_does_not_create_parents(self):
+        root = Path(self.temp.name)
+        archive = root / 'rig.zip'; package_rig(self.rig.root, archive)
+        for destination in (root / 'missing' / 'out\0tail', root / 'missing\0tail' / 'out'):
+            with self.subTest(destination=destination):
+                with self.assertRaisesRegex(ValueError, 'null byte'):
+                    restore_rig(archive, destination)
+                self.assertFalse((root / 'missing').exists())
     def test_package_preserves_existing_destination(self):
         destination = Path(self.temp.name) / 'existing.zip'
         destination.write_bytes(b'user-owned archive')
@@ -266,6 +287,34 @@ class RigWorkflowTests(unittest.TestCase):
         restored = Path(self.temp.name) / 'streamed'
         restore_rig(first, restored)
         self.assertEqual(sha256(extra), sha256(restored / 'large.bin'))
+
+    def make_package_source_link(self, link):
+        try:
+            link.symlink_to('../rig.json')
+        except OSError as error:
+            if os.name == 'nt' and getattr(error, 'winerror', None) == 1314:
+                self.skipTest('Creating symlinks requires Windows developer mode or privilege')
+            raise
+
+    def test_package_source_link_skips_only_windows_privilege_error(self):
+        link = self.rig.root / 'source' / 'linked.bin'
+        denied = OSError('symlink privilege denied')
+        denied.winerror = 1314
+        other = OSError('another error')
+        for platform, failure, expected in (('nt', denied, unittest.SkipTest),
+                                             ('posix', denied, OSError),
+                                             ('nt', other, OSError)):
+            with self.subTest(platform=platform, failure=failure):
+                with patch.object(os, 'name', platform), patch.object(Path, 'symlink_to', side_effect=failure):
+                    with self.assertRaises(expected):
+                        self.make_package_source_link(link)
+
+    def test_package_names_a_link_without_the_local_folder(self):
+        self.make_package_source_link(self.rig.root / 'source' / 'linked.bin')
+        with self.assertRaises(RigError) as error:
+            package_rig(self.rig.root, Path(self.temp.name) / 'link.zip')
+        self.assertEqual((error.exception.report['code'], error.exception.report['asset']),
+                         ('RIG_ARCHIVE_SYMLINK', 'source/linked.bin'))
 
     def test_package_rejects_special_files_without_blocking(self):
         if not hasattr(os, 'mkfifo'):

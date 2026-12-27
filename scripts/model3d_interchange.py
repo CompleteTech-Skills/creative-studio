@@ -115,6 +115,15 @@ def export_mesh(geometry: Geometry, destination: str | Path, *, format='glb', li
     crease_angle_deg splits normals in the encoded copy only; editable and
     source_snapshot still refer to the supplied, unsplit geometry.
     """
+    manifest, _ = _export_mesh(geometry, destination, format=format, limits=limits, editable=editable,
+                               source_snapshot=source_snapshot, crease_angle_deg=crease_angle_deg,
+                               report_topology=False)
+    return manifest
+
+
+def _export_mesh(geometry, destination, *, format, limits=None, editable=None, source_snapshot=None,
+                 crease_angle_deg, report_topology):
+    """Measure the CLI report on the same render copy before publication."""
     require(limits is None or isinstance(limits, dict), 'MODEL3D_EXPORT_LIMIT', 'Limits must be a mapping.')
     overrides = limits or {}
     require(not set(overrides)-set(DEFAULT_LIMITS), 'MODEL3D_EXPORT_LIMIT', 'Unknown limit name.')
@@ -124,7 +133,6 @@ def export_mesh(geometry: Geometry, destination: str | Path, *, format='glb', li
                 and math.isfinite(value) and value == int(value),
                 'MODEL3D_EXPORT_LIMIT', 'Limits must be finite positive whole numbers.', asset=key)
         limits[key] = int(value)
-    validate_geometry(geometry, limits)
     source_geometry = geometry
     crease_limitations = []
     if crease_angle_deg is not None:
@@ -136,6 +144,12 @@ def export_mesh(geometry: Geometry, destination: str | Path, *, format='glb', li
         crease_limitations.append(f'Render vertices use a crease angle of {angle} degrees. '
                                   f'The angle comparison allows a tolerance of {CREASE_TOLERANCE_DEG:g} degrees. '
                                   'The split applies to the encoded copy.')
+    else:
+        validate_geometry(geometry, limits)
+    topology = None
+    if report_topology:
+        from model3d_topology import topology_report
+        topology = [topology_report(mesh) for mesh in geometry.meshes]
     require(format in ('obj', 'glb', 'gltf'), 'MODEL3D_EXPORT_FORMAT', 'Choose obj, glb or gltf.')
     require(geometry.vertex_count*2000 + geometry.triangle_count*500
             + sum(len(i.data)*2 for i in geometry.images) <= limits['memory_bytes'],
@@ -257,6 +271,6 @@ def export_mesh(geometry: Geometry, destination: str | Path, *, format='glb', li
         manifest = validate_export(manifest)
         (stage/'manifest.json').write_text(json.dumps(manifest,indent=2,ensure_ascii=False,allow_nan=False)+'\n', encoding='utf-8')
         _rename_no_replace(stage, destination)
-        return manifest
+        return manifest, topology
     finally:
         if stage.exists():shutil.rmtree(stage)
