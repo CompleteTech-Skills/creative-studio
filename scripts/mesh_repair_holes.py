@@ -6,18 +6,22 @@ from fractions import Fraction
 
 from model3d_topology import fill_planar_hole, topology_report
 from rig_errors import RigError, require
+from rig_mesh_precision import exact_coordinates
 
 
-def _area(positions, boundary):
+def _area_vector(positions, boundary):
     # Exact coordinate differences avoid losing small openings at large offsets.
-    points = [[Fraction(int(v)) if positions.dtype.kind in 'iu' else Fraction(float(v))
-               for v in positions[i]] for i in boundary]
+    points = exact_coordinates(positions[boundary])
     origin = points[0]
     p = [[v - o for v, o in zip(point, origin)] for point in points]
     vector = [Fraction(0), Fraction(0), Fraction(0)]
     for a, b in zip(p, p[1:] + p[:1]):
         for i in range(3):
             vector[i] += a[(i + 1) % 3] * b[(i + 2) % 3] - a[(i + 2) % 3] * b[(i + 1) % 3]
+    return vector
+
+
+def _display_area(vector):
     try:
         return math.hypot(*(float(x / 2) for x in vector))
     except OverflowError:
@@ -79,15 +83,17 @@ def fill_holes(mesh, max_loop_edges=256, max_hole_area=None):
         if len(loop) > max_loop_edges or len(loop) > 256:
             entry['reason'] = 'edge_limit'
         else:
-            area = _area(mesh.positions, loop)
-            entry['area'] = area
-            if max_hole_area is not None and area > max_hole_area:
+            vector = _area_vector(mesh.positions, loop)
+            entry['area'] = _display_area(vector)
+            if (max_hole_area is not None and
+                    sum(x * x for x in vector) > 4 * Fraction(max_hole_area) ** 2):
                 entry['reason'] = 'area_limit'
             else:
                 try:
                     result = fill_planar_hole(result, loop)
                 except RigError as exc:
-                    if exc.report['code'] not in ('MODEL3D_TOPOLOGY_HOLE', 'MODEL3D_TOPOLOGY_ATTRIBUTE'):
+                    if exc.report['code'] not in ('MODEL3D_TOPOLOGY_HOLE', 'MODEL3D_TOPOLOGY_ATTRIBUTE',
+                                                  'MODEL3D_TOPOLOGY_NORMAL'):
                         raise
                     entry['reason'] = str(exc)
                 else:

@@ -69,3 +69,33 @@ class BoundaryCaps(unittest.TestCase):
         result, report = fill_holes(mesh)
         self.assertIn('morph', report['skipped'][0]['reason'].lower())
         np.testing.assert_array_equal(result.triangles, mesh.triangles)
+
+    def test_area_limit_uses_exact_coordinates_and_area(self):
+        cases = [(box().positions.astype(np.int64) * 100000001, 10000000200000000),
+                 (box().positions * 1e-200, 0)]
+        if np.finfo(np.longdouble).nmant > 53:
+            positions = box().positions.astype(np.longdouble)
+            positions[:, :2] += np.longdouble(2) ** 53
+            cases.append((positions, 0))
+        for positions, limit in cases:
+            with self.subTest(dtype=positions.dtype, limit=limit):
+                mesh = box(); mesh.positions = positions
+                result, report = fill_holes(mesh, max_hole_area=limit)
+                self.assertEqual(report['filled'], [])
+                self.assertEqual(report['skipped'][0]['reason'], 'area_limit')
+                np.testing.assert_array_equal(result.triangles, mesh.triangles)
+
+    def test_normal_regeneration_failure_is_reported(self):
+        mesh = box()
+        mesh.positions = np.vstack((mesh.positions, [[.5, .5, .5]]))
+        mesh.attributes['TEXCOORD_0'] = np.vstack((mesh.attributes['TEXCOORD_0'], [[0, 0]]))
+        mesh.attributes['NORMAL'] = np.tile([0., 0., 1.], (9, 1))
+        original = copy.deepcopy(mesh)
+        result, report = fill_holes(mesh)
+        self.assertEqual(report['filled'], [])
+        self.assertIn('Normals are undefined', report['skipped'][0]['reason'])
+        for candidate in (mesh, result):
+            np.testing.assert_array_equal(candidate.positions, original.positions)
+            np.testing.assert_array_equal(candidate.triangles, original.triangles)
+            for key in original.attributes:
+                np.testing.assert_array_equal(candidate.attributes[key], original.attributes[key])
