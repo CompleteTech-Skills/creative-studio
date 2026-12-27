@@ -129,6 +129,28 @@ class PackagePortabilityTests(unittest.TestCase):
                 self.assertEqual(report['expected'], first)
                 self.assertEqual(report['observed'], second)
 
+    def test_composed_aliases_after_casefold(self):
+        for first, second in [('\u1fb3\u0301', '\u03b1\u03af'),
+                              ('\u03b1\u0308\u0345', '\u03b1\u03ca')]:
+            reference = f'reports/{first}/data'
+            actual = f'reports/{second}/data'
+            with self.subTest(reference=reference, check='packing'):
+                names = rig_package._Names()
+                names.add(reference, strict=True)
+                with self.assertRaises(RigError) as caught:
+                    names.add(actual, strict=True)
+                report = caught.exception.report
+                self.assertEqual(report['code'], 'RIG_ARCHIVE_COLLISION')
+                self.assertEqual(report['expected'], f'reports/{first}')
+                self.assertEqual(report['observed'], f'reports/{second}')
+            with self.subTest(reference=reference, check='reference'):
+                with self.assertRaises(RigError) as caught:
+                    rig_package._check_references({reference}, [{'path': actual}])
+                report = caught.exception.report
+                self.assertEqual(report['code'], 'RIG_ARCHIVE_REFERENCE')
+                self.assertEqual(report['expected'], reference)
+                self.assertEqual(report['observed'], actual)
+
     def test_reference_reports_nfc_casefold_alias(self):
         reference = 'reports/\u03b1\u030c\u0345'
         actual = 'reports/\u03b1\u03b9\u030c'
@@ -384,6 +406,15 @@ class PackagePortabilityTests(unittest.TestCase):
             rig_package.restore_rig(archive, dest, limits={'fps': 24})
         self.assertEqual(caught.exception.report['code'], 'RIG_ARCHIVE_FORMAT')
         self.assertEqual(caught.exception.report['asset'], 'Old/a')
+        self.assertFalse(dest.exists())
+        self.assertFalse(list(self.root.glob('.rig-restore-*')))
+
+    def test_restore_enforces_partial_animation_limit_before_publication(self):
+        archive = self.archive_with({})
+        dest = self.root / 'out'
+        with self.assertRaises(RigError) as caught:
+            rig_package.restore_rig(archive, dest, limits={'fps': 10})
+        self.assertEqual(caught.exception.report['code'], 'RIG_LIMIT_ANIMATION')
         self.assertFalse(dest.exists())
         self.assertFalse(list(self.root.glob('.rig-restore-*')))
 

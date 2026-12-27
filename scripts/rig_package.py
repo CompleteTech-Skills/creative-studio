@@ -24,10 +24,10 @@ _MAX_ARCHIVE_DEPTH = 128
 
 def _name_keys(name):
     # Composition can change which side of a combining mark a folded iota lands on.
-    yield 'direct', name.casefold()
-    yield 'NFC', unicodedata.normalize('NFC', name).casefold()
-    # Normalize after folding too: folding can itself introduce combining marks.
-    yield 'NFD', unicodedata.normalize('NFD', unicodedata.normalize('NFD', name).casefold())
+    # Folding can introduce combining marks, so compare every result in NFD.
+    yield 'direct', unicodedata.normalize('NFD', name.casefold())
+    for form in ('NFC', 'NFD'):
+        yield form, unicodedata.normalize('NFD', unicodedata.normalize(form, name).casefold())
 
 
 class _Names:
@@ -281,17 +281,18 @@ def _read_restore_member(archive, source, name, size, archive_path):
 
 
 def restore_rig(archive_path,destination,*,limits=None):
-    limits=merge_limits(limits);archive_path=Path(archive_path);destination=Path(destination).absolute()
+    archive_limits = merge_limits(limits)
+    archive_path=Path(archive_path);destination=Path(destination).absolute()
     _validate_publication_path(destination)
     require(archive_path.is_file() and not archive_path.is_symlink(),'RIG_ARCHIVE','Archive must be a regular file.')
-    require(archive_path.stat().st_size <= limits['archive_bytes'],'RIG_ARCHIVE_LIMIT','Compressed archive exceeds its byte budget.')
+    require(archive_path.stat().st_size <= archive_limits['archive_bytes'],'RIG_ARCHIVE_LIMIT','Compressed archive exceeds its byte budget.')
     require(not destination.exists() and not destination.is_symlink(),'RIG_RESTORE_EXISTS','Restore into a new directory.')
     destination.parent.mkdir(parents=True,exist_ok=True)
     temporary=Path(tempfile.mkdtemp(prefix='.rig-restore-',dir=destination.parent))
     try:
         with open_zip_reader(archive_path, code='RIG_ARCHIVE_FORMAT', codec_code='RIG_ARCHIVE_CODEC', stage='restore') as archive:
             infos=archive.infolist();names={};total=0
-            require(len(infos)<=limits['archive_files'],'RIG_ARCHIVE_LIMIT','Archive contains too many entries.')
+            require(len(infos)<=archive_limits['archive_files'],'RIG_ARCHIVE_LIMIT','Archive contains too many entries.')
             for info in infos:
                 if not 0 <= info.header_offset < archive.start_dir:
                     raise RigError('RIG_ARCHIVE_FORMAT', 'ZIP member offset is outside the archive.',
@@ -303,7 +304,7 @@ def restore_rig(archive_path,destination,*,limits=None):
                 mode=stat.S_IFMT(info.external_attr>>16)
                 require(mode in (0,stat.S_IFREG) and not info.flag_bits & (1 | 0x20 | 0x40),'RIG_ARCHIVE_TYPE','Links, special files and unsupported ZIP features are refused.')
                 names[key]=name;total+=info.file_size
-                require(total<=limits['archive_bytes'],'RIG_ARCHIVE_LIMIT','Expanded archive exceeds its byte budget.')
+                require(total<=archive_limits['archive_bytes'],'RIG_ARCHIVE_LIMIT','Expanded archive exceeds its byte budget.')
             require('inventory.json' in names.values(),'RIG_ARCHIVE_INVENTORY','Archive inventory is missing or uses an aliased name.')
             require(archive.getinfo('inventory.json').file_size <= MAX_JSON_BYTES,
                     'RIG_ARCHIVE_INVENTORY', 'Package inventory exceeds its JSON byte budget.')
@@ -318,14 +319,14 @@ def restore_rig(archive_path,destination,*,limits=None):
                     isinstance(inventory['files'], list),
                     'RIG_ARCHIVE_INVENTORY', 'Unsupported package inventory.')
             entries = inventory['files']
-            require(len(entries) < limits['archive_files'], 'RIG_ARCHIVE_LIMIT',
+            require(len(entries) < archive_limits['archive_files'], 'RIG_ARCHIVE_LIMIT',
                     'Inventory exceeds the file budget.')
             for entry in entries:
                 require(isinstance(entry, dict) and set(entry) == {'path', 'sha256', 'bytes'} and
                         isinstance(entry['path'], str) and entry['path'] != 'inventory.json' and
                         isinstance(entry['sha256'], str) and
                         re.fullmatch('[0-9a-f]{64}', entry['sha256']) is not None and
-                        type(entry['bytes']) is int and 0 <= entry['bytes'] <= limits['archive_bytes'],
+                        type(entry['bytes']) is int and 0 <= entry['bytes'] <= archive_limits['archive_bytes'],
                         'RIG_ARCHIVE_INVENTORY', 'Invalid package file record.')
             expected = [entry['path'] for entry in entries]
             require(len(set(expected))==len(expected) and set(expected)|{'inventory.json'}==set(names.values()),
@@ -341,7 +342,7 @@ def restore_rig(archive_path,destination,*,limits=None):
                     node = node.child(part, name)
                     if not node.counted_directory:
                         visited += 1
-                        require(visited <= limits['archive_files'] * 2, 'RIG_ARCHIVE_LIMIT',
+                        require(visited <= archive_limits['archive_files'] * 2, 'RIG_ARCHIVE_LIMIT',
                                 'Archive directory traversal exceeds its entry budget.')
                         node.counted_directory = True
                 node.child(parts[-1], name, directory=False)
@@ -366,7 +367,7 @@ def restore_rig(archive_path,destination,*,limits=None):
                         written+=len(chunk);require(written<=entry['bytes'],'RIG_ARCHIVE_SIZE','Expanded file exceeds inventory.')
                         output.write(chunk);digest.update(chunk)
                 require(digest.hexdigest()==entry['sha256'],'RIG_ARCHIVE_HASH','Restored bytes failed their hash.',asset=name)
-        rig=load_rig(temporary)
+        rig = load_rig(temporary, limits=limits)
         require(rig_signature(rig.manifest)==inventory['rig_sha256'],'RIG_ARCHIVE_HASH','Restored rig signature differs.')
         _rename_no_replace(temporary,destination)
         return dict(path=str(destination),rig_sha256=inventory['rig_sha256'],files=len(entries),verified=True)
