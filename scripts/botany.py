@@ -4,7 +4,7 @@ import json
 from pathlib import Path
 import sys
 
-from botany_contracts import KINDS, LIMITS, PHYLLOTAXIS, PRESETS, validate_contract
+from botany_contracts import JsonFloat, KINDS, LIMITS, PHYLLOTAXIS, PRESETS, validate_contract
 from rig_errors import RigError, decode_json
 
 
@@ -21,7 +21,7 @@ def validate_file(path):
             payload = source.read(LIMITS['record_bytes'] + 1)
     except (OSError, ValueError):
         raise RigError('BOTANY_IO', 'Cannot read the input file.', stage='botany', asset='--file') from None
-    value = validate_contract(decode_json(payload, max_bytes=LIMITS['record_bytes']))
+    value = validate_contract(decode_json(payload, max_bytes=LIMITS['record_bytes'], parse_float=JsonFloat))
     return dict(ok=True, schema_version=1, kind=value['kind'])
 
 

@@ -52,6 +52,33 @@ class ContractTests(unittest.TestCase):
         contracts.validate_contract(dict(tree(), depth=1, max_segments=1, radius_exponent=1.5))
         contracts.validate_contract(dict(tree(), radius_exponent=3.0))
 
+    def test_cli_exact_decimal_bounds(self):
+        cases = [
+            (tree(), '"radius_exponent": 2.0', '"radius_exponent": 3.0000000000000001', False),
+            (tree(), '"radius_exponent": 2.0', '"radius_exponent": 1.4999999999999999', False),
+            (tree(), '"radius_exponent": 2.0', '"radius_exponent": 1.5', True),
+            (tree(), '"radius_exponent": 2.0', '"radius_exponent": 3.0', True),
+            (tree(), '"stem_radius_m": 0.2', '"stem_radius_m": 1e-400', True),
+            (wind(), '"amplitude": 0.5', '"amplitude": -1e-400', False),
+            (wind(), '"amplitude": 0.5', '"amplitude": -1e-999999999999999999999', False),
+            (wind(), '"amplitude": 0.5', '"amplitude": 0.0', True),
+            (wind(), '"loop_period_s": 2.0', '"loop_period_s": 0.0', False),
+            (wind(), '"loop_period_s": 2.0', '"loop_period_s": 1e-400', True),
+            (wind(), '"trunk": 0.1', '"trunk": 1.0000000000000001', False),
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / 'spec.json'
+            for value, old, new, valid in cases:
+                with self.subTest(number=new):
+                    source = json.dumps(value)
+                    self.assertIn(old, source)
+                    path.write_text(source.replace(old, new), encoding='utf-8')
+                    result = subprocess.run([sys.executable, str(ROOT / 'scripts/botany.py'),
+                                             'validate', '--file', str(path)],
+                                            capture_output=True, text=True)
+                    self.assertEqual(result.returncode, 0 if valid else 2, result.stderr)
+                    self.assertEqual(json.loads(result.stdout if valid else result.stderr)['ok'], valid)
+
     def test_cli_and_no_optional_graphics_or_numerics(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / 'spec.json'
