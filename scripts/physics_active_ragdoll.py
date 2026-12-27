@@ -62,7 +62,7 @@ def _error(target, current):
         delta = -delta
     length = np.linalg.norm(delta[:3])
     if length < 1e-15:
-        return np.zeros(3)
+        return 2 * delta[:3]
     return delta[:3] * (2 * math.atan2(length, delta[3]) / length)
 
 
@@ -105,9 +105,11 @@ def track_joint(targets, initial_rotation, initial_angular_velocity, config):
         omega = omega + torque * (config.dt / config.inertia)
         if not np.isfinite(omega).all() or np.max(np.abs(omega)) > 1e6:
             raise ValueError('angular velocity exceeds numerical bounds')
-        angle = np.linalg.norm(omega) * config.dt
-        if angle:
-            step = np.r_[omega * (math.sin(angle / 2) / np.linalg.norm(omega)), math.cos(angle / 2)]
+        speed = math.hypot(*omega)
+        angle = speed * config.dt
+        if speed:
+            scale = config.dt / 2 if angle < 1e-15 else math.sin(angle / 2) / speed
+            step = np.r_[omega * scale, math.cos(angle / 2)]
             q = _unit(_multiply(step, q))
         rotations[i+1], velocities[i+1], torques[i] = q, omega, torque
     return dict(rotations=rotations, angular_velocities=velocities, torques=torques, saturated=saturated)

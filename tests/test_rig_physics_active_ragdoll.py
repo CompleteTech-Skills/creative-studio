@@ -10,6 +10,18 @@ from physics_active_ragdoll import PDConfig, track_joint
 
 
 class ActiveRagdollTests(unittest.TestCase):
+    def test_tiny_rotation_error_can_saturate_torque(self):
+        cfg = PDConfig(1e6, 0, 5e-10, 1e-6, 1, 1)
+        result = track_joint([[5e-16, 0, 0, 1]], [0, 0, 0, 1], [0, 0, 0], cfg)
+        np.testing.assert_array_equal(result['torques'][0], [5e-10, 0, 0])
+        self.assertTrue(result['saturated'][0])
+        np.testing.assert_allclose(result['angular_velocities'][1], [5e-4, 0, 0], atol=0)
+
+    def test_tiny_angular_velocity_advances_rotation(self):
+        cfg = PDConfig(0, 0, 0, 1, 1, 1)
+        result = track_joint([[0, 0, 0, 1]], [0, 0, 0, 1], [0, -2e-200, 0], cfg)
+        np.testing.assert_allclose(result['rotations'][1], [0, -1e-200, 0, 1], atol=0)
+
     def test_subnormal_cap_limits_three_axis_torque(self):
         cap = 5e-324
         cfg = PDConfig(0, 1, cap, 1, .01, 1)
