@@ -40,16 +40,30 @@ def save_rig(rig: RigAsset, *, bump=True, operation='save') -> dict:
             manifest['geometry']['data']['sha256']!=old['geometry']['data']['sha256'] else old['geometry']['version'])
     manifest['skins'] = [save_weights(root, w, manifest['version']) for _, w in sorted(rig.weights.items())]
     manifest['animations'] = []
+    previous_clips = {d['id']: d for d in old['animations']} if old else {}
     for key, clip in sorted(rig.clips.items()):
         require(key == clip['id'], 'RIG_ANIMATION_ID', 'Clip dictionary key differs from its identifier.')
         validate_contract(clip, 'AnimationClip')
         # Bind the interpolation policy to the clip digest without editing caller data.
         clip = with_rotation_signs(clip, 'aligned')
+        previous = previous_clips.get(key)
+        if previous:
+            path = safe_path(root, previous['path'], exists=True)
+            if (sha256(path) == previous['sha256'] and
+                    with_rotation_signs(read_json(path), 'authored') == clip):
+                manifest['animations'].append(deepcopy(previous))
+                continue
         digest = object_hash(clip);name = f'animations/{slug(key)}-{digest}.json'
         target = safe_path(root, name)
         if not target.exists():atomic_json(target, clip)
         manifest['animations'].append(dict(id=key, version=clip['version'], path=name, sha256=sha256(target)))
     validate_contract(manifest, 'Rig')
+    # Load the exact candidate bytes against the same files and budgets as a
+    # normal reopen, before replacing the active manifest.
+    with tempfile.TemporaryDirectory(prefix='.rig-candidate-', dir=root) as temporary:
+        candidate = Path(temporary) / 'rig.json'
+        atomic_json(candidate, manifest)
+        load_rig(root, _manifest_path=candidate.relative_to(root).as_posix())
     if old:
         snapshot = f'rig/revisions/{old["revision"]:06d}-{rig_signature(old)}.json'
         target = safe_path(root, snapshot)

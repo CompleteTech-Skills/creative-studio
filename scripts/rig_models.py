@@ -614,7 +614,7 @@ def with_rotation_signs(clip: dict, default: str) -> dict:
 def load_rig(root: str | Path, verify_source: bool = True, *, limits: dict | None = None,
              expected_manifest_sha256: str | None = None,
              max_total_morph_targets: int | None = None, inspect_admission=None,
-             inspect_paths=None) -> RigAsset:
+             inspect_paths=None, _manifest_path='rig.json') -> RigAsset:
     """Load using restrictive caller caps without modifying source/review identity.
 
     Aggregate admission precedes every NumPy allocation. Limits cover native input
@@ -636,7 +636,7 @@ def load_rig(root: str | Path, verify_source: bool = True, *, limits: dict | Non
     root = normalize_root(root)
     preliminary = effective_limits(DEFAULT_LIMITS, limits)
     manifest_budget = LoadBudget(preliminary)
-    manifest = validate_contract(manifest_budget.json(safe_path(root, 'rig.json', exists=True),
+    manifest = validate_contract(manifest_budget.json(safe_path(root, _manifest_path, exists=True),
                                  expected_hash=expected_manifest_sha256), 'Rig')
     captured_manifest_bytes = manifest_budget.json_bytes
     limits = effective_limits(manifest['limits'], limits)
