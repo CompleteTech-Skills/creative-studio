@@ -46,6 +46,14 @@ class SplineCarveTests(unittest.TestCase):
             a, b, c = vertices[face]
             self.assertGreater(np.cross(b-a, c-a)[1], 0)
 
+    def test_bed_edge_includes_mesh_center_on_both_axes(self):
+        source = Heightfield(width=30, depth=30, resolution=23,
+                             heights=np.ones((23, 23)))
+        for points in ([[-5, .5], [5, .5]], [[.5, -5], [.5, 5]]):
+            with self.subTest(points=points):
+                result, _ = carve(source, points, width=1, falloff=1, elevation=0)
+                self.assertEqual(result.heights[11, 11], 0)
+
     def test_reject_bed_between_grid_rows(self):
         source = Heightfield(width=20, depth=20, resolution=3, heights=np.full((3, 3), 2.0))
         # The bank misses the grid, just touches it, or reaches it without the bed.

@@ -59,8 +59,11 @@ def carve(terrain, points, *, width, falloff, elevation=0):
     require((np.abs(path[:, 0]) + half <= terrain.width/2).all()
             and (np.abs(path[:, 1]) + half <= terrain.depth/2).all(), 'Path exceeds terrain bounds.')
 
-    xs = np.linspace(-terrain.width/2, terrain.width/2, terrain.resolution)
-    zs = np.linspace(-terrain.depth/2, terrain.depth/2, terrain.resolution)
+    # Match Heightfield.mesh() rounding for vertices exactly on the bed edge.
+    n = terrain.resolution
+    indices = np.arange(n, dtype=float)
+    xs = indices * terrain.width / (n - 1) - terrain.width / 2
+    zs = indices * terrain.depth / (n - 1) - terrain.depth / 2
     gx, gz = np.meshgrid(xs, zs)
     distance = np.full(gx.shape, np.inf)
     for a, d, length in zip(path[:-1], segments, lengths):
