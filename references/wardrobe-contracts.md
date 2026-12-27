@@ -5,6 +5,23 @@ Two strict, versioned records describe wearables that several characters can sha
 `wardrobe-loadout` says which items one rig wears. The contract functions validate records.
 Resizing, skin weights, clearance and equipping are separate work.
 
+Version 1 supports two formats. Both `validate_contract` and `read_contract` accept
+either format. Each generated schema requires exactly one of the two shapes.
+Keep all records in a loadout in the same format. Write `schema_version` as the
+integer `1`. Project records also accept its exact decimal equivalent `1.0` at
+runtime. Standalone records require the integer spelling.
+
+- **Project records** use mesh byte counts, rest placement and a `slots` map with
+  manifest references. Use `check_loadout_items(loadout, items_by_slot)`.
+- **Standalone records** use an ID and version on the mesh and an `equipped` list
+  on the loadout. Both records include `coordinate_system`. The loadout pins each
+  item by ID, version and `rig_errors.object_hash(item)` over the complete record.
+  Use `validate_loadout(loadout, items)` with a list or tuple of standalone items.
+  Each `socket_offset` uses local socket axes, meters and an XYZW unit quaternion
+  in `rotation_xyzw`. These records lack the rest placement needed for fitting.
+
+## Project records
+
 Choose one explicit project root. Every wardrobe path is relative to that root, including
 the loadout's rig and item manifests, each item's mesh, and extension payloads in either
 record. For example, `items/helmet.json` refers to `items/helmet.glb` from the project root.
@@ -49,7 +66,8 @@ def read_loadout_manifests(project_root, loadout_path):
     with open_payload(project_root, loadout_path, profile='scene3d') as (stream, _):
         payload = stream.read(MAX_JSON_BYTES + 1)
     loadout = validate_contract(decode_json(payload, mark_rounded_integers=True))
-    require(loadout['kind'] == 'wardrobe-loadout', 'WARDROBE_KIND', 'Expected a wardrobe loadout.')
+    require(loadout['kind'] == 'wardrobe-loadout' and 'slots' in loadout,
+            'WARDROBE_KIND', 'Expected a project wardrobe loadout.')
     rig_ref = loadout['rig']
     rig = validate_rig_contract(read_pinned_manifest(project_root, rig_ref['manifest']), 'Rig')
     for field in ('id', 'version', 'archetype'):
@@ -65,7 +83,7 @@ Validation needs `requirements-rig.txt`. Failures raise `RigError` with a `WARDR
 `RIG_*` code. Definitions live in `scripts/wardrobe_contracts.py`. `python
 scripts/generate_schemas.py` writes the matching `profiles/wardrobe-*.schema.json` files.
 
-## `wardrobe-item`
+## Project `wardrobe-item`
 
 ```json
 {
@@ -192,7 +210,7 @@ is closed. It must not be reported as zero.
 These limits cover each item against the body. Checking overlap between worn items is the
 outfit assembler's responsibility.
 
-## `wardrobe-loadout`
+## Project `wardrobe-loadout`
 
 ```json
 {

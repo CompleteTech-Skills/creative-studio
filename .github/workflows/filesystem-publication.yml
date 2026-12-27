@@ -1,0 +1,72 @@
+name: Private filesystem publication
+on:
+  pull_request:
+  schedule:
+    # main only receives commits whose pull request was tested on the latest main.
+    # Two full runs a week catch changes in runners and downloads and keep caches warm.
+    - cron: '17 6 * * 1,4'
+  workflow_dispatch:
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+permissions:
+  contents: read
+defaults:
+  run:
+    shell: bash --noprofile --norc -eo pipefail {0}
+jobs:
+  publication:
+    name: Filesystem publication (${{ matrix.os }})
+    runs-on: ${{ fromJSON('{"ubuntu-latest":["self-hosted","linux","x64","cs-linux"],"windows-latest":["self-hosted","windows","x64","cs-windows"],"macos-latest":"macos-latest"}')[matrix.os] }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7
+        with:
+          python-version: '3.12'
+      # These tests need nothing but Python.
+      - run: python -m unittest discover -s tests -p test_atomic_private_stage.py -v 2>&1 | tee fs-atomic-private-stage.log
+      - run: python -m unittest discover -s tests -p test_atomic_fd_stage.py -v 2>&1 | tee fs-atomic-fd-stage.log
+      - run: python -m unittest discover -s tests -p test_atomic_verified_file.py -v 2>&1 | tee fs-atomic-verified-file.log
+      - run: python -m unittest discover -s tests/optional -p test_atomic_verified_file_posix.py -v 2>&1 | tee fs-atomic-verified-file-posix.log
+        if: runner.os != 'Windows'
+      - run: python -m unittest discover -s tests/optional -p test_atomic_capability_linux.py -v 2>&1 | tee fs-atomic-capability-linux.log
+        if: runner.os == 'Linux'
+      - run: python -m unittest discover -s tests/optional -p test_atomic_private_stage_linux.py -v 2>&1 | tee fs-atomic-private-stage-linux.log
+        if: runner.os == 'Linux'
+      - run: python -m unittest discover -s tests -p test_atomic_windows.py -v 2>&1 | tee fs-atomic-windows.log
+        if: runner.os == 'Windows'
+      - run: python -m unittest discover -s tests/optional -p test_atomic_windows_native.py -v 2>&1 | tee fs-atomic-windows-native.log
+        if: runner.os == 'Windows'
+      - name: Publish and reopen native Scene3D snapshots on macOS
+        if: runner.os == 'macOS'
+        env:
+          PYTHONPATH: scripts:tests
+        run: |
+          python -m pip install -r requirements-rig-test.txt
+          python -m unittest -v \
+            test_scene3d_contracts.SceneContractTests.test_descriptor_project_verifies_deep_dependency_under_low_descriptor_limit \
+            test_scene3d_contracts.SceneContractTests.test_descriptor_apis_report_invalid_handles_consistently \
+            test_rig_scene3d_snapshot_source.SourceRevisionSnapshots.test_expected_raw_root_hash_admits_exact_source_and_preserves_original \
+            test_rig_scene3d_service.SceneServiceTests.test_protected_descriptor_hybrid_snapshot_round_trip \
+            2>&1 | tee fs-scene3d-snapshot-macos.log
+      - name: Publish native Scene3D snapshots on Windows
+        if: runner.os == 'Windows'
+        env:
+          HATCH_SCENE3D_WINDOWS_SNAPSHOT: '1'
+        run: |
+          python -m pip install -r requirements-rig.txt Pillow==13.0.0
+          python -m unittest discover -s tests/optional -p test_scene3d_snapshot_publication_windows.py -v 2>&1 | tee fs-scene3d-snapshot-windows.log
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        if: always()
+        with:
+          name: filesystem-publication-${{ runner.os }}-${{ github.sha }}
+          path: fs-*.log
+          if-no-files-found: error
+          retention-days: 30

@@ -1,8 +1,10 @@
 name: Optional decomposition analysis
 on:
   pull_request:
-  push:
-    branches: [main]
+  schedule:
+    # main only receives commits whose pull request was tested on the latest main.
+    # Two full runs a week catch changes in runners and downloads and keep caches warm.
+    - cron: '17 6 * * 1,4'
   workflow_dispatch:
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}

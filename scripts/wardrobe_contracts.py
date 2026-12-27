@@ -16,10 +16,11 @@ import unicodedata
 import rig_errors
 from model3d_contracts import IDENTIFIER_PATTERN, LIMITS as MODEL3D_LIMITS, schemas as model3d_schemas
 from rig_contracts import COORDINATES, arr, obj, ref
-from rig_errors import RigError, finite_json, portable_name, require
+from rig_errors import RigError, finite_json, object_hash, portable_name, require
 
 VERSION = '1.0.0'
-KINDS = ('wardrobe-item', 'wardrobe-loadout')
+ITEM, LOADOUT = KINDS = ('wardrobe-item', 'wardrobe-loadout')
+STAGE = 'wardrobe'
 SLOTS = ('helmet', 'chest', 'pauldron_left', 'pauldron_right', 'backpack', 'belt', 'cape',
          'hand_left', 'hand_right')
 # Only these slots sit beside the midline. The name does not say on which side of X.
@@ -36,7 +37,7 @@ LIMITS = {'total_bytes': MODEL3D_LIMITS['total_bytes']}
 def _definitions():
     # One portable path and digest contract rather than an independent policy.
     file = model3d_schemas()['model3d.schema.json']['$defs']['file']['properties']
-    file = obj({name: file[name] for name in ('path', 'sha256', 'bytes')})
+    file = {name: file[name] for name in ('path', 'sha256', 'bytes')}
     identifier = dict(type='string', pattern=IDENTIFIER_PATTERN)
     version = dict(type='string', maxLength=64,
                    pattern=r'^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(?![\s\S])')
@@ -49,46 +50,85 @@ def _definitions():
                       rotation=rotation))
     document_ref = dict(id=identifier, version=version, manifest=ref('file'))
 
-    def document(kind, fields):
-        fields = dict(schema_version={'const': 1}, kind={'const': kind}, id=identifier, version=version, **fields)
-        # The Model3D extension list: later work can attach payloads without a new version.
-        return obj(dict(fields, extensions=arr(obj(dict(namespace=identifier, payload=ref('file'))), 0, 32)),
-                   list(fields))
+    slot = dict(type='string', enum=list(SLOTS))
+    binding = dict(enum=list(BINDING_MODES))
+    tags = dict(arr(identifier, 0, 128), uniqueItems=True)
+    coordinates = dict(const=COORDINATES)
+    headers = {kind: dict(schema_version=dict(type='integer', const=1), kind=dict(const=kind),
+                          id=identifier, version=version) for kind in KINDS}
 
-    item = document('wardrobe-item', dict(
-        coordinate_system={'const': COORDINATES}, mesh=ref('file'), slot_id={'enum': list(SLOTS)},
-        archetype=identifier,
-        reference_bone=obj(dict(role=identifier, direction=direction, span_m=positive,
-                                girth_m={'anyOf': [positive, {'type': 'null'}]})),
-        mesh_to_bone=obj(dict(translation_m=arr(number, 3, 3), rotation=rotation)),
-        binding_mode={'enum': list(BINDING_MODES)}, push_direction={'enum': list(PUSH_DIRECTIONS)},
-        fit_padding_m=nonnegative, max_overlap_volume_cm3=nonnegative,
-        occluded_body_tags=dict(arr(identifier, 0, 128), uniqueItems=True)))
+    def project_record(**fields):
+        extensions = arr(obj(dict(namespace=identifier, payload=ref('file'))), 0, 32)
+        return dict(properties=dict(fields, extensions=extensions), required=list(fields))
+
     equipped = obj(dict(item=obj(document_ref), offset={'anyOf': [offset, {'type': 'null'}]}))
-    loadout = document('wardrobe-loadout', dict(
-        rig=obj(dict(document_ref, archetype=identifier)),
-        slots=dict(type='object', propertyNames={'enum': list(SLOTS)}, additionalProperties=equipped)))
-    return dict(file=file, documents={'wardrobe-item': item, 'wardrobe-loadout': loadout})
+    project = {
+        ITEM: project_record(
+            coordinate_system=coordinates, mesh=ref('file'), slot_id=slot, archetype=identifier,
+            reference_bone=obj(dict(role=identifier, direction=direction, span_m=positive,
+                                    girth_m={'anyOf': [positive, {'type': 'null'}]})),
+            mesh_to_bone=obj(dict(translation_m=arr(number, 3, 3), rotation=rotation)),
+            binding_mode=binding, push_direction={'enum': list(PUSH_DIRECTIONS)},
+            fit_padding_m=nonnegative, max_overlap_volume_cm3=nonnegative, occluded_body_tags=tags),
+        LOADOUT: project_record(
+            rig=obj(dict(document_ref, archetype=identifier)),
+            slots=dict(type='object', propertyNames={'enum': list(SLOTS)}, additionalProperties=equipped))}
+
+    # Standalone v1 pins item objects directly and has no project manifest or placement.
+    def standalone_record(**fields):
+        properties = dict(coordinate_system=coordinates, **fields)
+        return dict(properties=properties, required=list(properties))
+
+    identity = obj(dict(id=identifier, version=version, path=file['path'], sha256=file['sha256']))
+    length = dict(type='number', exclusiveMinimum=0, maximum=100)
+    socket_offset = obj(dict(translation_m=arr(dict(type='number', minimum=-100, maximum=100), 3, 3),
+                             rotation_xyzw=arr(dict(type='number', minimum=-1, maximum=1), 4, 4)))
+    equipment = obj(dict(slot_id=slot, item_id=identifier, item_version=version,
+                         item_sha256=file['sha256'], socket_offset=socket_offset))
+    standalone = {
+        ITEM: standalone_record(
+            mesh=identity, slot_id=slot, archetype=dict(enum=['humanoid', 'quadruped', 'robotic']),
+            reference_bone=obj(dict(role=identifier, span_m=length, girth_m=length)),
+            binding_mode=binding, fit_padding_m=dict(type='number', minimum=0, maximum=100),
+            occluded_body_tags=tags),
+        LOADOUT: standalone_record(rig=identity, equipped=arr(equipment, 0, len(SLOTS)))}
+    return dict(file=obj(file), headers=headers, project=project, standalone=standalone)
 
 
 def schemas():
-    """Fresh Draft 2020-12 schemas; callers cannot mutate the canonical definitions."""
-    definitions = deepcopy(_definitions())
-    return {kind + '.schema.json': {
-        '$schema': 'https://json-schema.org/draft/2020-12/schema', 'title': 'Hatch ' + kind + ' v1',
-        'description': 'Structural validation only; runtime checks unit vectors, rotations, references and repeated items.',
-        '$defs': {'file': deepcopy(definitions['file'])}, **definitions['documents'][kind]} for kind in KINDS}
+    """Fresh Draft 2020-12 schemas for both strict v1 record formats."""
+    definitions = _definitions()
+    result = {}
+    for kind in KINDS:
+        header = definitions['headers'][kind]
+        result[kind + '.schema.json'] = deepcopy({
+            '$schema': 'https://json-schema.org/draft/2020-12/schema', 'title': 'Hatch ' + kind + ' v1',
+            'description': 'Project or standalone record. Runtime also checks vectors, rotations and references.',
+            '$defs': {'file': definitions['file']}, 'type': 'object',
+            'properties': header, 'required': list(header),
+            'oneOf': [definitions['project'][kind], definitions['standalone'][kind]],
+            'unevaluatedProperties': False})
+    return result
+
+
+def _is_standalone(value):
+    if value['kind'] == LOADOUT:
+        return 'equipped' in value
+    mesh = value.get('mesh')
+    return isinstance(mesh, dict) and 'id' in mesh
 
 
 def file_references(value):
     """Return the files a structurally valid document declares, in document order."""
-    files = ([value['mesh']] if value['kind'] == 'wardrobe-item' else
+    if _is_standalone(value):
+        return [value['mesh' if value['kind'] == ITEM else 'rig']]
+    files = ([value['mesh']] if value['kind'] == ITEM else
              [value['rig']['manifest'], *(entry['item']['manifest'] for entry in value['slots'].values())])
     return files + [item['payload'] for item in value.get('extensions', [])]
 
 
 def _need(condition, code, message, **details):
-    require(condition, 'WARDROBE_' + code, message, stage='wardrobe', **details)
+    require(condition, 'WARDROBE_' + code, message, stage=STAGE, **details)
 
 
 def _rotation(value, label):
@@ -169,13 +209,21 @@ def validate_contract(value):
         from jsonschema import Draft202012Validator
     except ImportError as exc:
         raise RigError('WARDROBE_DEPENDENCY', 'Install requirements-rig.txt for contract validation.',
-                       stage='wardrobe') from exc
-    validator = Draft202012Validator(schemas()[kind + '.schema.json'])
+                       stage=STAGE) from exc
+    # Validate just the selected branch for field-level errors. Both formats
+    # require their discriminator and reject the other format's fields.
+    standalone = _is_standalone(value)
+    definitions = _definitions()
+    header = definitions['headers'][kind]
+    branch = definitions['standalone' if standalone else 'project'][kind]
+    schema = obj({**header, **branch['properties']}, [*header, *branch['required']])
+    schema['$defs'] = {'file': definitions['file']}
+    validator = Draft202012Validator(deepcopy(schema))
     try:
         error = next(validator.iter_errors(value), None)
     except ValueError as exc:
         # Formatting an out-of-range integer can exceed Python's digit limit.
-        raise RigError('WARDROBE_SCHEMA', 'Number exceeds the supported range.', stage='wardrobe') from exc
+        raise RigError('WARDROBE_SCHEMA', 'Number exceeds the supported range.', stage=STAGE) from exc
     if error:
         # Only a missing field's name comes from the schema. Other messages
         # can repeat private paths supplied in a field name or value.
@@ -185,11 +233,15 @@ def validate_contract(value):
             message, expected = error.message, None
         elif error.validator == 'additionalProperties':
             message, expected = 'Unknown field.', list(error.schema['properties'])
-        raise RigError('WARDROBE_SCHEMA', message, stage='wardrobe', expected=expected,
+        raise RigError('WARDROBE_SCHEMA', message, stage=STAGE, expected=expected,
                        asset='/' + '/'.join(map(str, error.absolute_path)))
+    if standalone:
+        _need(type(value['schema_version']) is int, 'SCHEMA',
+              'Standalone records require an integer schema version.', asset='/schema_version')
+        return _validate_standalone(value)
     _need(not isinstance(value['schema_version'], rig_errors.RoundedJsonInteger), 'SCHEMA',
           'The schema version must be exactly 1.', asset='/schema_version')
-    (_item if kind == 'wardrobe-item' else _loadout)(value)
+    (_item if kind == ITEM else _loadout)(value)
     files = file_references(value)
     for item in files:
         path = item['path']
@@ -220,7 +272,7 @@ def check_loadout_items(loadout, items, loadout_path=None):
     and archetype against the loadout.
     """
     validate_contract(loadout)
-    _need(loadout['kind'] == 'wardrobe-loadout', 'KIND', 'Expected a wardrobe loadout.')
+    _need(loadout['kind'] == LOADOUT and not _is_standalone(loadout), 'KIND', 'Expected a project loadout.')
     _need(isinstance(items, Mapping) and items.keys() == loadout['slots'].keys(), 'ITEMS',
           'Supply a mapping with one item for each occupied slot.', expected=sorted(loadout['slots']))
     if loadout_path is not None:
@@ -228,7 +280,7 @@ def check_loadout_items(loadout, items, loadout_path=None):
     files = file_references(loadout)
     for slot, entry in loadout['slots'].items():
         item = validate_contract(items[slot])
-        _need(item['kind'] == 'wardrobe-item', 'KIND', 'Expected a wardrobe item.', asset=slot)
+        _need(item['kind'] == ITEM and not _is_standalone(item), 'KIND', 'Expected a project item.', asset=slot)
         for field, expected in (('id', entry['item']['id']), ('version', entry['item']['version']),
                                 ('slot_id', slot), ('archetype', loadout['rig']['archetype'])):
             _need(item[field] == expected, 'MISMATCH', 'Item does not match the loadout: ' + field,
@@ -237,3 +289,42 @@ def check_loadout_items(loadout, items, loadout_path=None):
     reserved = () if loadout_path is None else (loadout_path,)
     _check_paths(files, allow_shared=True, reserved=reserved)
     return loadout
+
+
+def _validate_standalone(value):
+    ref = file_references(value)[0]
+    try:
+        portable_name(ref['path'], profile='scene3d')
+    except RigError:
+        raise RigError('WARDROBE_PATH', 'Reference path must be portable.', stage=STAGE) from None
+    if value['kind'] == LOADOUT:
+        seen = set()
+        for i, entry in enumerate(value['equipped']):
+            _need(entry['slot_id'] not in seen, 'DUPLICATE_SLOT', 'Each slot can be occupied once.',
+                  asset=f'/equipped/{i}/slot_id')
+            seen.add(entry['slot_id'])
+            rotation = entry['socket_offset']['rotation_xyzw']
+            _need(abs(math.hypot(*rotation) - 1) <= UNIT_TOLERANCE, 'ROTATION',
+                  'Rotation must be a unit quaternion.', asset=f'/equipped/{i}/socket_offset/rotation_xyzw')
+    return value
+
+
+def validate_loadout(value, items):
+    """Check standalone equipment against the ID, version and object hash of each supplied item."""
+    validate_contract(value)
+    _need(value['kind'] == LOADOUT and _is_standalone(value), 'KIND', 'Expected a standalone loadout.', asset='/kind')
+    _need(isinstance(items, (list, tuple)), 'ITEMS', 'Supply a list of item records.')
+    by_id = {}
+    for item in items:
+        validate_contract(item)
+        _need(item['kind'] == ITEM and _is_standalone(item), 'KIND', 'Expected a standalone item.')
+        key = (item['id'], item['version'])
+        _need(key not in by_id, 'DUPLICATE_ITEM', 'Item identities must be unique.')
+        by_id[key] = item
+    for index, entry in enumerate(value['equipped']):
+        where = f'/equipped/{index}'
+        item = by_id.get((entry['item_id'], entry['item_version']))
+        _need(item is not None, 'ITEM', 'Equipped item identity was not supplied.', asset=where)
+        _need(object_hash(item) == entry['item_sha256'], 'ITEM_HASH', 'Equipped item digest differs.', asset=where)
+        _need(item['slot_id'] == entry['slot_id'], 'SLOT', 'Equipped slot does not match the item.', asset=where)
+    return value

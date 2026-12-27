@@ -17,9 +17,10 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'scripts'))
 from generate_schemas import build as generated_schemas
 import rig_errors
-from rig_errors import RigError
+from rig_contracts import COORDINATES
+from rig_errors import RigError, object_hash
 from wardrobe_contracts import (BINDING_MODES, KINDS, LIMITS, PUSH_DIRECTIONS, SIDED_SLOTS, SLOTS, check_loadout_items,
-                                file_references, read_contract, schemas, validate_contract)
+                                file_references, read_contract, schemas, validate_contract, validate_loadout)
 
 # The guide's examples are the fixtures, so they cannot drift from the contract.
 GUIDE = (ROOT / 'references/wardrobe-contracts.md').read_text(encoding='utf-8')
@@ -76,6 +77,7 @@ class WardrobeContractTests(unittest.TestCase):
 
         for filename in (
             Path(__file__).name,
+            "test_rig_audio_spatial_3d.py",
             "test_rig_scene3d_track_conversion.py",
             "test_animation3d_poses.py",
             "test_rig_pbr_library_contracts.py",
@@ -493,6 +495,7 @@ class WardrobeContractTests(unittest.TestCase):
                 return read_manifests(root, loadout_path)
 
             self.rejects(edit(loadout, 'rig', KeyError), 'WARDROBE_SCHEMA', read)
+            self.rejects(standalone_loadout(), 'WARDROBE_KIND', read)
             self.assertEqual(read(loadout), (loadout, rig, {'helmet': ITEM}))
             for field, bad in (('id', 'another-rig'), ('version', '9.0.0'), ('archetype', 'quadruped')):
                 with self.subTest(field=field):
@@ -596,6 +599,138 @@ class WardrobeContractTests(unittest.TestCase):
         result = subprocess.run([sys.executable, '-c', code, str(ROOT / 'scripts')],
                                 capture_output=True, text=True, timeout=60)
         self.assertEqual((result.returncode, result.stdout.strip()), (0, '[]'), result.stderr)
+
+
+def standalone_item(name='shoulder', slot='pauldron_left', mode='rigid_socket'):
+    return dict(schema_version=1, kind='wardrobe-item', id=name, version='1.0.0',
+                coordinate_system=deepcopy(COORDINATES), mesh=dict(id='mesh', version='1.0.0', path='meshes/a.glb', sha256='a'*64),
+                slot_id=slot, archetype='humanoid', reference_bone=dict(role='upper-arm.left', span_m=.3, girth_m=.4),
+                binding_mode=mode, fit_padding_m=.01, occluded_body_tags=['arm'])
+
+
+def standalone_loadout(*items):
+    return dict(schema_version=1, kind='wardrobe-loadout', id='outfit', version='1.0.0',
+                coordinate_system=deepcopy(COORDINATES), rig=dict(id='rig', version='1.0.0', path='rig/rig.json', sha256='b'*64),
+                equipped=[dict(slot_id=x['slot_id'], item_id=x['id'], item_version=x['version'], item_sha256=object_hash(x),
+                               socket_offset=dict(translation_m=[0, 0, 0], rotation_xyzw=[0, 0, 0, 1])) for x in items])
+
+
+class WardrobeTests(unittest.TestCase):
+    def test_windows_device_names_in_reference_paths(self):
+        for factory, ref in ((standalone_item, 'mesh'), (standalone_loadout, 'rig')):
+            for path in ('meshes/COM¹.glb', 'rig/LPT².json', 'com³/file.glb', 'dir/lpt¹.extra.json'):
+                with self.subTest(ref=ref, path=path):
+                    record = factory()
+                    record[ref]['path'] = path
+                    with self.assertRaises(RigError) as error:
+                        validate_contract(record)
+                    self.assertEqual(error.exception.report['code'], 'WARDROBE_PATH')
+            record = factory()
+            record[ref]['path'] = 'meshes/COM⁴.glb'
+            self.assertIs(validate_contract(record), record)
+
+    def test_valid_examples_and_schema_copies(self):
+        a, b = standalone_item(), standalone_item('cape', 'cape', 'skinned_transfer')
+        for x in (a, b, standalone_loadout(a, b)):
+            self.assertIs(validate_contract(x), x)
+        self.assertIsNotNone(validate_loadout(standalone_loadout(a, b), [a, b]))
+        s = schemas()
+        self.assertEqual(s['wardrobe-item.schema.json']['$schema'], 'https://json-schema.org/draft/2020-12/schema')
+        s['wardrobe-item.schema.json']['properties'].clear()
+        self.assertTrue(schemas()['wardrobe-item.schema.json']['properties'])
+
+    def test_bad_items(self):
+        for field, value in [('fit_padding_m', -.1), ('fit_padding_m', float('nan')), ('slot_id', 'shoes'),
+                             ('binding_mode', 'other'), ('archetype', 'unknown')]:
+            x = standalone_item(); x[field] = value
+            with self.subTest(field=field, value=value), self.assertRaises(RigError): validate_contract(x)
+        for field, value in [('span_m', 0), ('girth_m', -1), ('span_m', float('inf'))]:
+            x = standalone_item(); x['reference_bone'][field] = value
+            with self.subTest(field=field), self.assertRaises(RigError): validate_contract(x)
+        x = standalone_item(); x['coordinate_system']['up'] = '+Z'
+        with self.assertRaises(RigError): validate_contract(x)
+        x = standalone_item(); x['mesh']['path'] = '../mesh.glb'
+        with self.assertRaises(RigError): validate_contract(x)
+
+    def test_loadout_semantics(self):
+        a = standalone_item(); l = standalone_loadout(a)
+        cases = []
+        x = deepcopy(l); x['equipped'].append(deepcopy(x['equipped'][0])); cases.append(x)
+        x = deepcopy(l); x['equipped'][0]['slot_id'] = 'cape'; cases.append(x)
+        x = deepcopy(l); x['equipped'][0]['item_id'] = 'absent'; cases.append(x)
+        x = deepcopy(l); x['equipped'][0]['item_sha256'] = 'c'*64; cases.append(x)
+        x = deepcopy(l); x['equipped'][0]['socket_offset']['translation_m'][0] = float('inf'); cases.append(x)
+        x = deepcopy(l); x['equipped'][0]['socket_offset']['rotation_xyzw'] = [0, 0, 0, 0]; cases.append(x)
+        x = deepcopy(l); x['coordinate_system']['unit'] = 'inch'; cases.append(x)
+        for x in cases:
+            with self.subTest(value=x), self.assertRaises(RigError): validate_loadout(x, [a])
+        with self.assertRaises(RigError): validate_loadout(l, [a, deepcopy(a)])
+
+    def test_boundaries_and_reference_pins(self):
+        x = standalone_item(); x['fit_padding_m'] = 0
+        validate_contract(x)
+        for field, value in [('schema_version', True), ('schema_version', 1.0), ('fit_padding_m', 101)]:
+            y = deepcopy(x); y[field] = value
+            with self.subTest(field=field, value=value), self.assertRaises(RigError): validate_contract(y)
+        for path in ('/absolute/file.glb', 'CON', 'a\\b.glb'):
+            y = deepcopy(x); y['mesh']['path'] = path
+            with self.subTest(path=path), self.assertRaises(RigError): validate_contract(y)
+        l = standalone_loadout(x)
+        for field, value in [('item_version', '2.0.0'), ('item_sha256', '0'*64)]:
+            y = deepcopy(l); y['equipped'][0][field] = value
+            with self.subTest(field=field), self.assertRaises(RigError): validate_loadout(y, [x])
+        y = deepcopy(l); y['equipped'][0]['socket_offset']['translation_m'][0] = 101
+        with self.assertRaises(RigError): validate_contract(y)
+
+
+class WardrobeFormatTests(unittest.TestCase):
+    def test_both_v1_formats_round_trip_and_exclude_mixed_fields(self):
+        from jsonschema import Draft202012Validator
+
+        wearable = standalone_item()
+        outfit = standalone_loadout(wearable)
+        for project, standalone, field, other in (
+                (ITEM, wearable, 'mesh_to_bone', 'mesh'),
+                (LOADOUT, outfit, 'slots', 'equipped')):
+            schema = schemas()[project['kind'] + '.schema.json']
+            validator = Draft202012Validator(schema)
+            for value in (project, standalone):
+                with self.subTest(kind=value['kind']), tempfile.TemporaryDirectory() as directory:
+                    validator.validate(value)
+                    path = Path(directory).resolve() / 'record.json'
+                    path.write_text(json.dumps(value), encoding='utf-8')
+                    self.assertEqual(read_contract(path), value)
+            for mixed in (dict(standalone, **{field: project[field]}),
+                          dict(project, **{other: standalone[other]})):
+                self.assertFalse(validator.is_valid(mixed))
+                with self.assertRaises(RigError):
+                    validate_contract(mixed)
+
+    def test_standalone_references_are_direct_file_identities(self):
+        wearable = standalone_item()
+        outfit = standalone_loadout(wearable)
+        self.assertEqual(file_references(wearable), [wearable['mesh']])
+        self.assertEqual(file_references(outfit), [outfit['rig']])
+
+    def test_version_number_rules_remain_specific_to_each_format(self):
+        for value in (ITEM, LOADOUT):
+            validate_contract(dict(value, schema_version=1.0))
+        for value in (standalone_item(), standalone_loadout()):
+            with self.assertRaises(RigError):
+                validate_contract(dict(value, schema_version=1.0))
+
+    def test_loadout_validators_require_matching_record_formats(self):
+        wearable = standalone_item(ITEM['id'], 'helmet')
+        outfit = standalone_loadout(wearable)
+        # Even a matching identity, slot and digest cannot supply missing placement data.
+        for value, items in ((outfit, {}), (LOADOUT, {'helmet': wearable})):
+            with self.assertRaises(RigError):
+                check_loadout_items(value, items)
+        with self.assertRaises(RigError):
+            validate_loadout(LOADOUT, [wearable])
+        outfit['equipped'][0]['item_sha256'] = object_hash(ITEM)
+        with self.assertRaises(RigError):
+            validate_loadout(outfit, [ITEM])
 
 
 if __name__ == '__main__':

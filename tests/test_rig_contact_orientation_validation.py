@@ -22,6 +22,7 @@ from rig_contracts import validate_contract
 from rig_errors import object_hash
 from rig_models import rig_signature
 from rig_skeleton import evaluate_fk
+from rig_skinning import evaluate_deformation
 from rig_validation import contact_metrics, validate_rig
 
 
@@ -318,6 +319,79 @@ class RigContactOrientationValidationTests(unittest.TestCase):
                     self.assertEqual(rows['later-hold']['orientation_samples'], 7)
                     self.assertTrue(rows['later-hold']['orientation_converged'])
                     self.assertEqual(rows['hold']['orientation_converged'], expected_ok)
+
+    def test_short_overlap_measures_every_active_position(self):
+        for solver in ('two-bone', 'fabrik'):
+            for target, expected_ok in (([1., 1., 0.], False), ([0., 2., 0.], True)):
+                with self.subTest(solver=solver, target=target):
+                    rig, clip = self.case(solver)
+                    chain = deepcopy(rig.manifest['controllers']['ik'][0])
+                    chain['id'] = 'later-arm'
+                    rig.manifest['controllers']['ik'].append(chain)
+                    earlier = clip['contacts'][0]
+                    later = deepcopy(earlier)
+                    later.update(id='later-hold', chain='later-arm', start=.04, end=.06,
+                                 target=target)
+                    clip['contacts'].append(later)
+                    validate_animation(rig, clip)
+                    samples = sorted({float(t) for contact in clip['contacts']
+                                      for t in np.linspace(contact['start'], contact['end'], 7, endpoint=False)})
+                    observations = {contact['id']: [] for contact in clip['contacts']}
+                    for time in samples:
+                        evaluated = evaluate_animation(rig, clip, time)
+                        point = evaluate_fk(rig.skeleton, evaluated['pose'])[chain['bones'][-1]][:3, 3]
+                        for contact in clip['contacts']:
+                            if contact['id'] in [row['id'] for row in evaluated['contacts']]:
+                                observations[contact['id']].append(point.copy())
+                    evaluated = evaluate_animation(rig, clip, .04)
+                    self.assertEqual([row['id'] for row in evaluated['contacts']], ['hold', 'later-hold'])
+                    self.assertTrue(all(row['converged'] for row in evaluated['contacts']))
+                    point = evaluate_fk(rig.skeleton, evaluated['pose'])[chain['bones'][-1]][:3, 3]
+                    miss = float(np.linalg.norm(point - earlier['target']))
+                    self.assertAlmostEqual(miss, 0. if expected_ok else math.sqrt(2), delta=1e-5)
+                    deformed = evaluate_deformation(rig, evaluated['pose'])
+                    displacement = 0.
+                    for mesh in rig.geometry.meshes:
+                        vertices = deformed[mesh.id]['positions']
+                        self.assertTrue(np.isfinite(vertices).all())
+                        displacement = max(displacement, float(np.abs(vertices - mesh.positions).max()))
+                    if not expected_ok:
+                        self.assertGreater(displacement, 1e-5)
+                    metrics = contact_metrics(rig, clip)
+                    self.assertEqual(metrics['samples'], 14)
+                    for contact, row in zip(clip['contacts'], metrics['contacts']):
+                        points = np.array(observations[contact['id']])
+                        self.assertEqual(row['samples'], 7)
+                        self.assertAlmostEqual(row['max_error_m'],
+                                               np.linalg.norm(points - contact['target'], axis=1).max(), delta=1e-7)
+                        self.assertAlmostEqual(row['max_drift_m'],
+                                               np.linalg.norm(points - points[0], axis=1).max(), delta=1e-7)
+                    report = validate_rig(rig)
+                    validate_contract(report, 'RigValidationReport')
+                    self.assertEqual(report['ok'], expected_ok)
+                    self.assertEqual(next(c['status'] for c in report['checks'] if c['name'] == 'contacts'),
+                                     'passed' if expected_ok else 'failed')
+                    self.assertAlmostEqual(report['metrics']['max_contact_error_m'],
+                                           metrics['max_contact_error_m'], delta=1e-7)
+                    self.assertAlmostEqual(report['metrics']['max_planted_drift_m'],
+                                           metrics['max_planted_drift_m'], delta=1e-7)
+
+    def test_contact_ending_at_another_sample_is_inactive(self):
+        rig, clip = self.case('two-bone')
+        chain = deepcopy(rig.manifest['controllers']['ik'][0])
+        chain['id'] = 'later-arm'
+        rig.manifest['controllers']['ik'].append(chain)
+        clip['contacts'][0]['end'] = .04
+        later = deepcopy(clip['contacts'][0])
+        later.update(id='later-hold', chain='later-arm', start=.04, end=.06, target=[2., 0., 0.])
+        clip['contacts'].append(later)
+        evaluated = evaluate_animation(rig, clip, .04)
+        self.assertEqual([row['id'] for row in evaluated['contacts']], ['later-hold'])
+        metrics = contact_metrics(rig, clip)
+        self.assertEqual(metrics['samples'], 14)
+        self.assertLess(metrics['max_contact_error_m'], 1e-5)
+        self.assertLess(metrics['max_planted_drift_m'], 1e-5)
+        self.assertTrue(validate_rig(rig)['ok'])
 
     def test_aggregate_counts_only_required_goals_across_contacts_and_clips(self):
         for solver in ('two-bone', 'fabrik'):

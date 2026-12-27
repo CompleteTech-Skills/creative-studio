@@ -154,10 +154,11 @@ def redaction_module():
 
 
 class SkillEvaluatorCI(unittest.TestCase):
-    def test_workflow_uses_hosted_runner_and_all_pull_requests(self):
+    def test_workflow_uses_own_runner_and_scans_only_changes_to_itself(self):
         workflow = ADVISORY_WORKFLOW.read_text(encoding='utf-8')
-        self.assertIn('runs-on: ubuntu-latest', workflow)
-        self.assertIn('  pull_request:\npermissions:', workflow)
+        self.assertIn('runs-on: [self-hosted, linux, x64, cs-linux]', workflow)
+        self.assertIn('  pull_request:\n    paths:\n      - .github/workflows/skillevaluator.yml\n'
+                      '      - scripts/skillevaluator_ci.py\n  schedule:', workflow)
         install = next(line.strip().removeprefix('run: ') for line in workflow.splitlines()
                        if line.strip().startswith('run: python -m pip install '))
         self.assertIn('skillevaluator[security]==1.5.0', shlex.split(install))
@@ -1297,7 +1298,7 @@ class WorkflowTests(unittest.TestCase):
         lines = [line for line in triggers.splitlines() if not line.lstrip().startswith('#')]
         paths = [path.relative_to(ROOT).as_posix() for path in (WORKFLOW, GATE)]
         filtered = ['  pull_request:', '    paths:', *(f'      - {path}' for path in paths)]
-        everywhere = ['  push:', '    branches: [main]', '  workflow_dispatch:']
+        everywhere = ['  schedule:', "    - cron: '17 6 * * 1,4'", '  workflow_dispatch:']
         # Once enforced, the check must report on every pull request.
         enforced = re.search(r'(?m)^  TIER1_MODE: (\w+)$', self.text).group(1) == 'enforce'
         self.assertEqual(lines, (['  pull_request:'] if enforced else filtered) + everywhere)

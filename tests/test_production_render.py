@@ -1,6 +1,7 @@
 """Pixels, dependency reuse, interruption recovery and offline PCM timing."""
 from copy import deepcopy
 import errno
+from fractions import Fraction
 import json
 import os
 from pathlib import Path
@@ -8,6 +9,7 @@ import shutil
 import struct
 import sys
 import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 import wave
@@ -493,9 +495,36 @@ class ProductionRenderTests(unittest.TestCase):
         self.assertTrue(os.path.samefile(scene_frame, shot_frame))
         self.assertTrue(validate_render(self.home/"scene")["ok"])
 
+    def test_mux_command_bounds_video_input_and_rejects_truncated_audio(self):
+        destination = self.home/"movie"
+        self.bundle["project"]["render"]["fps"] = {"numerator": 30000, "denominator": 1001}
+        render_shot(self.bundle, "first", destination)
+        target = destination/"review.mp4"
+        target.write_bytes(b"existing movie")
+        probe = {"streams": [
+            {"codec_type": "video", "nb_read_frames": "6", "avg_frame_rate": "30000/1001"},
+            {"codec_type": "audio", "duration": "0.01"},
+        ]}
+        results = [SimpleNamespace(returncode=0, stderr=""),
+                   SimpleNamespace(returncode=0, stderr="", stdout=json.dumps(probe))]
+        with patch("production_render.subprocess.run", side_effect=results) as run:
+            with self.assertRaisesRegex(ValueError, "encoded audio duration exceeds one AAC packet"):
+                mux_video(destination, ffmpeg="ffmpeg", ffprobe="ffprobe")
+        command = run.call_args_list[0].args[0]
+        self.assertNotIn("-frames:v", command)
+        self.assertLess(command.index("-t"), command.index("-i"))
+        bound = Fraction(command[command.index("-t")+1])
+        self.assertLessEqual(abs(bound - Fraction(6*1001, 30000)), Fraction(1, 2000000))
+        self.assertEqual(command[command.index("-framerate")+1], "30000/1001")
+        self.assertEqual([command[i+1] for i, value in enumerate(command) if value == "-map"],
+                         ["0:v:0", "1:a:0"])
+        self.assertEqual(target.read_bytes(), b"existing movie")
+        self.assertFalse((destination/"mux-receipt.json").exists())
+
     @unittest.skipUnless(shutil.which("ffmpeg") and shutil.which("ffprobe"), "optional ffmpeg/ffprobe unavailable")
     def test_actual_offline_movie_codec_frame_rate_and_audio_duration(self):
         render_shot(self.bundle, "first", self.home/"movie")
+        Image.new("RGBA", (48, 32), "red").save(self.home/"movie/frames/000006.png")
         receipt = mux_video(self.home/"movie")
         self.assertEqual(receipt["frame_count"], 6)
         self.assertEqual(receipt["fps"], {"numerator": 12, "denominator": 1})

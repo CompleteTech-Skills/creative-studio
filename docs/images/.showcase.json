@@ -1,0 +1,81 @@
+{
+ "config_sha256": "46e4626b09a9fcbb0dacaa8786135fe5b43071a238f2ebd9faa2f766ce5f292c",
+ "fingerprint": "c1577041b2298b17fb4342e5591a646da9d7a5ae6d3d82fddef7456c99f2fd24",
+ "inputs": {
+  "description": "Codex skill for reusable 2D characters, sprite animation, layered productions and optional 3D rigging, with provenance and review workflows.",
+  "icon_sha256": "4a3cf5c92a29030bcb777f6e194da5f10405f51102f116aa018bc19670f53976",
+  "language": "Python",
+  "license": "Apache-2.0",
+  "override_sha256": null,
+  "owner": "CompleteTech-Skills",
+  "repo": "creative-studio",
+  "topics": [
+   "2d-animation",
+   "3d-animation",
+   "agent-skills",
+   "blender",
+   "character-animation",
+   "codex-pets",
+   "codex-skill",
+   "completetech",
+   "gltf",
+   "python",
+   "rigging",
+   "sprite-animation"
+  ],
+  "type": "agent-skills",
+  "visibility": "public"
+ },
+ "outputs": {
+  "banner.png": {
+   "bytes": 129043,
+   "chips": [
+    {
+     "box": [
+      520,
+      240.2,
+      159.9,
+      38
+     ],
+     "kind": "key",
+     "source": "cli",
+     "text": "2D characters"
+    },
+    {
+     "box": [
+      691.9,
+      240.2,
+      143.7,
+      38
+     ],
+     "kind": "attr",
+     "source": "cli",
+     "text": "Cast scenes"
+    },
+    {
+     "box": [
+      847.6,
+      240.2,
+      94.3,
+      38
+     ],
+     "kind": "attr",
+     "source": "cli",
+     "text": "3D rigs"
+    }
+   ],
+   "fingerprint": "c1577041b2298b17fb4342e5591a646da9d7a5ae6d3d82fddef7456c99f2fd24",
+   "icon_source": "repo",
+   "px": [
+    2560,
+    720
+   ],
+   "repository_id": 1425032192,
+   "scale": 2,
+   "sha256": "3397dce9db007846ce4cac924fb631120c2ccbe0827a49cd29de847e984787d5"
+  }
+ },
+ "schema": 1,
+ "skill_version": "1.0.0",
+ "standard": "ct-std-v1"
+}
