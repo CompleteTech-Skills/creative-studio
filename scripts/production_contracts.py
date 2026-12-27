@@ -6,6 +6,7 @@ Its public data model is versioned independently of legacy hatch-pet manifests.
 from __future__ import annotations
 
 import argparse
+from contextlib import contextmanager
 import copy
 import hashlib
 import json
@@ -15,7 +16,9 @@ from pathlib import Path
 
 from PIL import Image
 
-from asset_contracts import MAX_SOURCE_PIXELS, MAX_WORK_BYTES
+from asset_contracts import LocationError, MAX_SOURCE_PIXELS, MAX_WORK_BYTES
+from production_render import open_regular_file, path_free_errors, resolve_existing
+from rig_errors import open_payload_at, owned_directory_fd
 
 SCHEMA_VERSION = 1
 CONTRACT_VERSION = '1.0.0'
@@ -332,13 +335,13 @@ def safe_path(root, relative, *, must_exist=True):
     if (not isinstance(relative, str) or not 0 < len(relative) <= 1024 or
             '\\' in relative or ':' in relative or relative.startswith('/') or
             any(part in ('', '.', '..') for part in relative.split('/'))):
-        raise ValueError('asset path must be a portable relative path without traversal: ' + repr(relative))
+        raise LocationError('asset path must be a portable relative path without traversal')
     root = Path(root).resolve()
     path = root
     for part in relative.split('/'):
         path = path / part
         if path.is_symlink():
-            raise ValueError('asset path must not traverse a symlink: ' + relative)
+            raise LocationError('asset path must not traverse a symlink: ' + relative)
     if must_exist and not path.is_file():
         raise ValueError('missing dependency: ' + relative + '; restore or import the exact referenced file')
     return path
@@ -348,6 +351,13 @@ def read_json(path):
     path = Path(path)
     if path.stat().st_size > MAX_MANIFEST_BYTES:
         raise ValueError('manifest exceeds 16 MiB: ' + str(path))
+    try:
+        return _decode_manifest(path.read_text(encoding='utf-8'), str(path))
+    except UnicodeError as exc:
+        raise ValueError('invalid UTF-8 JSON manifest: ' + str(path)) from exc
+
+
+def _decode_manifest(text, label):
     def pairs(items):
         result = {}
         for key, value in items:
@@ -358,11 +368,11 @@ def read_json(path):
     def invalid(value):
         raise ValueError('non-finite JSON number: ' + value)
     try:
-        value = json.loads(path.read_text(encoding='utf-8'), object_pairs_hook=pairs, parse_constant=invalid)
-        _structural(value, {}, str(path))
+        value = json.loads(text, object_pairs_hook=pairs, parse_constant=invalid)
+        _structural(value, {}, label)
         return value
     except (UnicodeError, json.JSONDecodeError, RecursionError) as exc:
-        raise ValueError('invalid UTF-8 JSON manifest: ' + str(path)) from exc
+        raise ValueError('invalid UTF-8 JSON manifest: ' + label) from exc
 
 
 def _unique(values, label, versioned=False):
@@ -801,30 +811,106 @@ def _walk_refs(value, label='source'):
             yield from _walk_refs(item, f'{label}[{index}]')
 
 
-def load_project(path, verify_hashes=True, *, allow_missing_assets=False):
+def load_project(path, verify_hashes=True, *, allow_missing_assets=False, manifest_only=False):
     """Load portable manifests; diagnostic mode records stale/missing leaf assets.
 
     Structural errors, unsafe paths and conflicting hash declarations always fail.
     Referenced cast, clip and scene manifests are required even in diagnostic mode.
+    Use manifest_only when the caller explicitly identifies the manifest file.
     """
     if verify_hashes and allow_missing_assets:
         raise ValueError('allow_missing_assets requires diagnostic verify_hashes=False')
-    path = Path(path).resolve()
-    if path.is_dir():
+    path = Path(path)
+    manifest_label = path.name if manifest_only else None
+    if manifest_only:
+        path = path_free_errors(manifest_label + ' cannot be read')(resolve_existing)(path)
+    else:
+        path = path.resolve()
+    if not manifest_only and path.is_dir():
         path /= 'project.json'
-    root = path.parent
-    project = validate_structure(read_json(path), 'project')
+    return _load_project(path.parent, path.name, verify_hashes, allow_missing_assets,
+                         manifest_label=manifest_label)
+
+
+def load_project_at(root_fd, *, expected_project_sha256=None):
+    """Strictly verify a native 2D closure in a held Scene3D snapshot directory.
+
+    The staging caller already admits every archived filename under the Scene3D
+    profile. The ordinary legacy loader keeps its own path spelling policy.
+    """
+    with owned_directory_fd(root_fd) as descriptor:
+        return _load_project(None, 'project.json', True, False, expected_project_sha256=expected_project_sha256,
+                             open_file=lambda name: open_payload_at(descriptor, name, profile='scene3d'))
+
+
+def _load_project(root, name, verify_hashes, allow_missing_assets, *, open_file=None,
+                  expected_project_sha256=None, manifest_label=None):
+    def open_source(target, label):
+        return open_regular_file(target, label) if open_file is None else open_file(target)
+
+    def read_manifest(target, expected_sha256=None, *, label=None):
+        if label is None:
+            label = target if root is None else target.relative_to(root).as_posix()
+        with open_source(target, label) as (stream, info):
+            if info.st_size > MAX_MANIFEST_BYTES:
+                raise ValueError('manifest exceeds 16 MiB: ' + label)
+            payload = stream.read(MAX_MANIFEST_BYTES + 1)
+            if len(payload) != info.st_size:
+                raise ValueError('manifest size changed while reading: ' + label)
+        if expected_sha256 is not None and hashlib.sha256(payload).hexdigest() != expected_sha256:
+            _fail(label, 'manifest hash differs from the verified snapshot bytes')
+        try:
+            return _decode_manifest(payload.decode('utf-8'), label)
+        except UnicodeError as exc:
+            raise ValueError('invalid UTF-8 JSON manifest: ' + label) from exc
+
+    def bounded_hash(stream, size, label):
+        if size > MAX_SOURCE_BYTES:
+            _fail(label, 'source exceeds 64 MiB encoded-file bound')
+        digest = hashlib.sha256()
+        remaining = size
+        while remaining:
+            chunk = stream.read(min(1024 * 1024, remaining))
+            if not chunk:
+                _fail(label, 'source size changed while reading')
+            digest.update(chunk)
+            remaining -= len(chunk)
+        if stream.read(1):
+            _fail(label, 'source size changed while reading')
+        return digest.hexdigest()
+
+    def inspect_bytes(target, label, relative):
+        with open_source(target, relative) as (stream, info):
+            if open_file is None and info.st_size > MAX_SOURCE_BYTES:
+                _fail(label, 'source exceeds 64 MiB encoded-file bound: ' + relative)
+            return info.st_size, bounded_hash(stream, info.st_size, relative)
+
+    @contextmanager
+    def image_input(target, relative):
+        with open_source(target, relative) as (stream, info):
+            if open_file is not None:
+                record = inventory[relative]
+                if info.st_size != record['bytes'] or bounded_hash(stream, info.st_size, relative) != record['sha256']:
+                    _fail(relative, 'encoded image bytes changed before validation')
+                stream.seek(0)
+            yield stream
+
+    project_path = root / name if root is not None else name
+    read_project = read_manifest
+    if manifest_label is not None:
+        read_project = path_free_errors(manifest_label + ' cannot be read')(read_manifest)
+    project = validate_structure(read_project(project_path, expected_project_sha256, label=manifest_label), 'project')
     inventory, stale, missing, expected_hashes = {}, [], [], {}
     limits = project['limits']
 
     def inspect(record, label, manifest=False):
         relative = record['path']
-        target = safe_path(root, relative, must_exist=False)
+        target = safe_path(root, relative, must_exist=False) if open_file is None else relative
         expected = record['sha256']
         if relative in expected_hashes and expected_hashes[relative] != expected:
             _fail(label, 'conflicting hashes for one portable path: ' + relative)
         expected_hashes[relative] = expected
-        if not target.is_file():
+        if open_file is None and not (manifest and manifest_label is not None) and not target.is_file():
             if not allow_missing_assets or manifest:
                 _fail(label, 'missing dependency: ' + relative + '; restore or import this exact asset')
             if relative not in inventory:
@@ -837,10 +923,7 @@ def load_project(path, verify_hashes=True, *, allow_missing_assets=False):
                 _fail('project', 'asset count exceeds configured resource bound')
             return target
         if relative not in inventory:
-            size = target.stat().st_size
-            if size > MAX_SOURCE_BYTES:
-                _fail(label, 'source exceeds 64 MiB encoded-file bound: ' + relative)
-            actual = file_sha(target)
+            size, actual = inspect_bytes(target, label, relative)
             if actual != expected:
                 if verify_hashes:
                     _fail(label, 'hash mismatch: ' + relative + '; recover the exact file or explicitly revise its version/reference')
@@ -850,7 +933,7 @@ def load_project(path, verify_hashes=True, *, allow_missing_assets=False):
                 _fail('project', 'source inventory exceeds configured assets or 1 GiB total source resource bound')
         if 'size' in record:
             try:
-                with Image.open(target) as image:
+                with image_input(target, relative) as source, Image.open(source) as image:
                     if image.format not in ('PNG', 'WEBP', 'JPEG') or getattr(image, 'n_frames', 1) != 1:
                         _fail(label, 'only single-frame PNG, WebP or JPEG sources are supported')
                     if image.width * image.height > limits['max_source_pixels']:
@@ -862,22 +945,31 @@ def load_project(path, verify_hashes=True, *, allow_missing_assets=False):
                         _fail(label, 'character and prop drawings require straight alpha sources')
                     image.verify()
             except (OSError, Image.DecompressionBombError) as exc:
-                raise ValueError(label + ': invalid or excessive encoded image') from exc
+                raise LocationError(label + ': invalid or excessive encoded image') from exc
         return target
 
-    cast = validate_cast(read_json(inspect(project['cast'], 'project.cast', True)), project['fixture'])
+    def load_reference(record, label):
+        def read_reference():
+            target = inspect(record, label, True)
+            return read_manifest(target, record['sha256'] if open_file is not None else None)
+
+        if manifest_label is not None:
+            return path_free_errors(record['path'] + ' cannot be read')(read_reference)()
+        return read_reference()
+
+    cast = validate_cast(load_reference(project['cast'], 'project.cast'), project['fixture'])
     characters = _unique(cast['characters'], 'cast.characters', True)
     props = _unique(cast['props'], 'cast.props', True)
     clips, clip_paths = {}, {}
     for record in project['clips']:
-        clip = validate_clip(read_json(inspect(record, 'project.clips', True)), characters)
+        clip = validate_clip(load_reference(record, 'project.clips'), characters)
         key = asset_key(clip)
         if key in clips:
             _fail('project', 'duplicate clip version: ' + key)
         clips[key], clip_paths[key] = clip, record['path']
     scenes, scene_paths, shots = [], {}, {}
     for record in project['scenes']:
-        scene = validate_scene(read_json(inspect(record, 'project.scenes', True)), characters, clips, props, project['fixture'])
+        scene = validate_scene(load_reference(record, 'project.scenes'), characters, clips, props, project['fixture'])
         if scene['id'] in scene_paths:
             _fail('project', 'scene IDs must be unique across the project')
         scene_paths[scene['id']] = record['path']
@@ -911,7 +1003,7 @@ def load_project(path, verify_hashes=True, *, allow_missing_assets=False):
                 _fail('project', 'continuity references a missing shot')
     bundle = {'root': root, 'project': project, 'cast': cast, 'characters': characters, 'props': props,
         'clips': clips, 'scenes': scenes, 'shots': shots,
-        'paths': {'project': path.name, 'cast': project['cast']['path'], 'clips': clip_paths, 'scenes': scene_paths},
+              'paths': {'project': name, 'cast': project['cast']['path'], 'clips': clip_paths, 'scenes': scene_paths},
         'inventory': inventory, 'stale': stale, 'missing': missing,
         'resources': {'total_frames': total_frames, 'assets': len(inventory),
                       'source_bytes': sum(item['bytes'] for item in inventory.values()), 'estimated_work_bytes': work_bytes},

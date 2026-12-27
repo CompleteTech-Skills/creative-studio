@@ -1,0 +1,32 @@
+{
+  "schema_version": 1,
+  "kind": "typography-layout-spec",
+  "id": "arc-badge",
+  "version": "1.0.0",
+  "conventions": {
+    "unit": "meter",
+    "angles": "degree",
+    "plane": "x-right-y-up-seen-by-the-reader",
+    "size": "height-of-the-em-square",
+    "em_fields": "multiples-of-size_m",
+    "origin": "first-baseline-at-the-point-that-alignment-names",
+    "curve": "replaces-the-baseline-with-letter-tops-to-the-left-of-its-direction"
+  },
+  "text": "CREATIVE-08",
+  "font": {
+    "source": "builtin:geometric-sans",
+    "file": null
+  },
+  "size_m": 0.012,
+  "tracking_em": 0.05,
+  "leading_em": 1.2,
+  "alignment": "center",
+  "line_width_m": null,
+  "curve": {
+    "type": "arc",
+    "radius_m": 0.04,
+    "start_deg": 180,
+    "sweep_deg": -180,
+    "glyph_fit": "bent"
+  }
+}

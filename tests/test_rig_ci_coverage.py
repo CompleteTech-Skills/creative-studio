@@ -1,0 +1,26 @@
+"""Keep independent eyelid and validator-backed import tests in CI gates."""
+from pathlib import Path
+import unittest
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+class RigCICoverageTests(unittest.TestCase):
+    def test_animation_gate_runs_both_independent_eyelid_tests(self):
+        workflow = (ROOT / '.github/workflows/rig-3d.yml').read_text()
+        animation = workflow.split('  animation-ik:', 1)[1].split('  interchange:', 1)[0]
+        for name in ('test_rig_eyelid_exact_neutral.py', 'test_rig_eyelid_local_pitch.py'):
+            with self.subTest(name=name):
+                self.assertIn(f'tests/independent/{name}', animation)
+        self.assertIn('PYTHONPATH: scripts:tests', animation)
+
+    def test_interchange_gate_runs_validator_backed_import_tests(self):
+        workflow = (ROOT / '.github/workflows/rig-3d.yml').read_text()
+        interchange = workflow.split('  interchange:', 1)[1].split('  blender:', 1)[0]
+        self.assertIn('npm ci --ignore-scripts --prefix tools/rig', interchange)
+        self.assertIn('test -f tools/rig/node_modules/gltf-validator/package.json', interchange)
+        self.assertIn('test_model3d_mesh_import.NormalizedCanonicalImportTests', interchange)
+
+
+if __name__ == '__main__':
+    unittest.main()

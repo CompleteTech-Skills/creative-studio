@@ -1,5 +1,6 @@
 import hashlib
 from pathlib import Path
+import runpy
 import subprocess
 import sys
 import unittest
@@ -13,6 +14,19 @@ FROZEN={
 
 
 class RigCompatibilityTests(unittest.TestCase):
+    def test_schema_math_includes_material_and_track_contracts_once(self):
+        groups = runpy.run_path(str(ROOT / 'scripts/test_rig_gate.py'))['GROUPS']
+        for filename in (
+            'test_rig_pbr_library_contracts.py',
+            'test_rig_scene3d_track_conversion.py',
+            'test_animation3d_poses.py',
+        ):
+            self.assertEqual(groups['schema-math'].count(filename), 1, filename)
+
+    def test_rig_test_requirements_include_xml_parser_for_2d_discovery(self):
+        requirements=(ROOT/'requirements-rig-test.txt').read_text(encoding='utf-8').splitlines()
+        self.assertIn('defusedxml==0.7.1', requirements)
+
     def test_existing_contract_bytes_are_unchanged(self):
         for name,digest in FROZEN.items():self.assertEqual(hashlib.sha256((ROOT/name).read_bytes()).hexdigest(),digest,name)
     def test_archive_imports_preserve_optional_dependency_boundaries(self):
@@ -62,7 +76,7 @@ failed=[case for case in cases if type(case).__name__=='_FailedTest']
 assert not failed,[(case.id(),str(case._exception)) for case in failed]
 assert len(ids)>=790,len(ids)
 assert len(ids)==len(set(ids)),'duplicate test discovery'
-assert not any(name.startswith(('test_rig_', 'test_model3d_')) for name in ids),ids
+assert not any(name.startswith(('test_rig_', 'test_model3d_', 'test_render3d_')) for name in ids),ids
 assert sum(name.startswith('test_production_pilot.') for name in ids)==13
 assert any(name.startswith('test_production_workflow.') for name in ids)
 assert any(name.startswith('test_decomposition_review.') for name in ids)

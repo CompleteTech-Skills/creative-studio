@@ -24,6 +24,7 @@ from portable_runs import archive_run, restore_run, migrate, verify_archive
 from source_interface import import_source
 from profile_spec import load_profile
 from review_ui import build_review
+from symlink_fixtures import symlink_or_skip
 
 
 class CapabilityTests(unittest.TestCase):
@@ -35,12 +36,7 @@ class CapabilityTests(unittest.TestCase):
         self.data=build_run(self.root,profile,validate=validate);return self.data
 
     def directory_symlink(self, link, target):
-        try:
-            link.symlink_to(target, target_is_directory=True)
-        except OSError as error:
-            if os.name == 'nt' and getattr(error, 'winerror', None) == 1314:
-                self.skipTest('Windows symlink creation privilege is unavailable: ' + str(error))
-            raise
+        symlink_or_skip(self, link, target, target_is_directory=True)
 
     def test_import_origin_is_distinct_and_source_still_gets_reviewed(self):
         self.build();hatch.repair(self.root,self.data,'jump','Import the approved existing strip.')
@@ -199,6 +195,15 @@ class CapabilityTests(unittest.TestCase):
         self.assertEqual(destination.readlink(), linked_target)
         self.assertFalse(target.exists())
         self.assertFalse(list(self.home.glob('.hatch-restore-*')))
+
+    def test_restore_null_destination_does_not_create_parents(self):
+        self.build(validate=True); record_fixture_review(self.root, self.data)
+        archive = self.home / 'archive.zip'; archive_run(self.root, self.data, archive)
+        for destination in (self.home / 'missing' / 'out\0tail', self.home / 'missing\0tail' / 'out'):
+            with self.subTest(destination=destination):
+                with self.assertRaisesRegex(ValueError, 'null byte'):
+                    restore_run(archive, destination)
+                self.assertFalse((self.home / 'missing').exists())
 
     def test_restore_cli_rejects_dangling_destination_symlink(self):
         self.build(validate=True)

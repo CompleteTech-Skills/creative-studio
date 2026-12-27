@@ -1,16 +1,27 @@
 /* Bounded spatial editing of actual Three.js bones. Native JSON remains authoritative. */
 import * as THREE from 'three';
 const position=o=>o.getWorldPosition(new THREE.Vector3());
-function clampLocal(node,bone,constraints){
+function circularClamp(angle,minimum,maximum){
+  const tau=2*Math.PI;
+  for(const candidate of [angle,angle+tau,angle-tau])if(candidate>=minimum&&candidate<=maximum)return candidate;
+  const distance=endpoint=>Math.abs(((angle-endpoint+Math.PI)%tau+tau)%tau-Math.PI);
+  const lower=distance(minimum),upper=distance(maximum);
+  if(Math.abs(lower-upper)<=1e-14)return THREE.MathUtils.clamp(angle,minimum,maximum);
+  return lower<upper?minimum:maximum;
+}
+export function clampLocal(node,bone,constraints){
   const rest=new THREE.Quaternion().fromArray(bone.rest.rotation),relative=rest.clone().invert().multiply(node.quaternion).normalize();
   for(const c of constraints.filter(c=>c.bone===bone.id)){
     if(c.type==='ball'){
       const angle=2*Math.acos(Math.min(1,Math.abs(relative.w)));
       if(angle>c.swing)relative.slerp(new THREE.Quaternion(),1-c.swing/angle);
     }else if(c.type==='hinge'){
-      const axis=new THREE.Vector3().fromArray(c.axis).normalize();let along=relative.x*axis.x+relative.y*axis.y+relative.z*axis.z;
-      let angle=2*Math.atan2(along,relative.w);while(angle>Math.PI)angle-=2*Math.PI;while(angle< -Math.PI)angle+=2*Math.PI;
-      relative.setFromAxisAngle(axis,THREE.MathUtils.clamp(angle,c.minimum,c.maximum));
+      const axis=new THREE.Vector3().fromArray(c.axis||[0,1,0]).normalize();let along=relative.x*axis.x+relative.y*axis.y+relative.z*axis.z;
+      let w=relative.w;const length=Math.hypot(along,w);
+      if(length<=1e-10){along=0;w=1;}else{along/=length;w/=length;}
+      if(w<0){along=-along;w=-w;}
+      let angle=2*Math.atan2(along,w);if(angle>=Math.PI)angle=-Math.PI;
+      relative.setFromAxisAngle(axis,circularClamp(angle,c.minimum,c.maximum));
     }
   }
   node.quaternion.copy(rest.multiply(relative).normalize());

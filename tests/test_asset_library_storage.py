@@ -1,5 +1,6 @@
 """Actual durable storage, crash recovery, index loss and protected GC checks."""
 from copy import deepcopy
+import errno
 import hashlib
 import json
 import os
@@ -9,11 +10,12 @@ import sqlite3
 import subprocess
 import sys
 import threading
+import traceback
 import unittest
 from contextlib import closing
 from unittest.mock import patch
 
-from asset_library import AssetLibrary
+from asset_library import AssetLibrary, file_record, read_source_bytes
 from asset_library_contracts import canonical_bytes, seal
 from rig_errors import RigError
 import test_asset_library as foundation_fixture
@@ -27,6 +29,33 @@ class StorageTests(unittest.TestCase):
         self.fixture = fixture
         self.library = fixture.library
         self.root = fixture.root
+
+    def test_new_library_reports_exclusive_rename_failures(self):
+        if not sys.platform.startswith('linux'):
+            return
+        import atomic_publish
+        from test_atomic_unsupported import FailedOperation
+        from unittest import mock
+        for error, advice in ((errno.EINVAL, 'system or drive may lack support'),
+                              (errno.EOPNOTSUPP, 'choose a folder on another drive'),
+                              (errno.ENOSYS, 'unavailable on this system')):
+            library = mock.Mock(renameat2=FailedOperation(error))
+            target = self.root / f'unsupported-{error}'
+            with self.subTest(error=error), patch.object(atomic_publish.ctypes, 'CDLL', return_value=library):
+                try:
+                    AssetLibrary(target, create=True)
+                except RigError as caught:
+                    shown = [str(caught), json.dumps(caught.report), traceback.format_exc()]
+                    self.assertEqual(caught.report['code'], 'LIBRARY_DURABILITY')
+                    self.assertIsNone(caught.report['asset'])
+                else:
+                    self.fail('Expected library creation to fail')
+                self.assertIn(advice, shown[0])
+                if error == errno.ENOSYS:
+                    self.assertNotIn('drive', shown[0].lower())
+                for text in shown:
+                    self.assertNotIn(target.name, text)
+                    self.assertNotIn(self.root.name, text)
 
     def register(self):
         return self.fixture.register()
@@ -346,6 +375,656 @@ library.register(json.loads(Path(sys.argv[2]).read_text()),json.loads(Path(sys.a
                 self.assertFalse(a.is_alive() or b.is_alive())
                 self.assertEqual(errors, [])
                 self.assertTrue(results)
+
+
+    def version(self, number):
+        manifest = deepcopy(self.fixture.manifest)
+        manifest['version'] = number
+        return seal(manifest)
+
+    def test_index_only_history_blocks_writes_and_recovery_instead_of_being_discarded(self):
+        self.register()
+        # Mimic a pre-durability writer on the same root: SQLite rows only.
+        with patch.object(self.library.storage, 'append', lambda *a, **k: None), \
+                patch.object(self.library.storage, 'check_projection', lambda *a, **k: None):
+            orphan = self.library.register(self.version('2.0.0'), self.fixture.sources)
+        with self.assertRaises(RigError) as raised:
+            self.library.register(self.version('3.0.0'), self.fixture.sources)
+        self.assertEqual(raised.exception.report['code'], 'LIBRARY_DURABILITY')
+        with self.assertRaises(RigError):
+            self.library.recover()
+        self.assertIn(orphan, self.library.list_references())
+        with self.assertRaises(RigError):
+            self.library.resolve(orphan)
+
+    def test_gc_refuses_while_index_only_version_depends_on_orphan_blobs(self):
+        reference = self.register()
+        storage = self.library.storage
+        # An interrupted registration leaves canonical blobs with no commit.
+        for f in self.fixture.files:
+            path = storage.root / 'blobs' / f['sha256']
+            payload = path.read_bytes()
+            path.unlink()
+            storage._publish(storage.root / 'blobs', f['sha256'], payload)
+        commits = sorted((storage.root / 'commits').iterdir())
+        stale_plan = self.library.analyze_gc()
+        self.assertEqual(stale_plan['candidates'], [])
+        for path in commits:
+            path.unlink()
+        # Commit records lost while the index survives: every blob is now
+        # unreachable canonically but still required by an indexed version.
+        for operation in (self.library.analyze_gc, lambda: self.library.apply_gc(stale_plan)):
+            with self.subTest(operation=operation), self.assertRaises(RigError) as raised:
+                operation()
+            self.assertEqual(raised.exception.report['code'], 'LIBRARY_DURABILITY')
+        for f in self.fixture.files:
+            self.assertTrue((storage.root / 'blobs' / f['sha256']).exists())
+        self.assertIn(reference, self.library.list_references())
+        with self.assertRaises(RigError):
+            self.library.inspect(reference)
+
+    def test_gc_refuses_index_only_version_sharing_uncommitted_blobs(self):
+        # Interrupted durable registration: blobs published, no commit record.
+        def interrupted(record, payloads=()):
+            for digest, payload in dict(payloads).items():
+                self.library.storage._publish(self.library.storage.root / 'blobs', digest, payload)
+            raise OSError('interrupted after blob publication')
+        with patch.object(self.library.storage, 'append', interrupted):
+            with self.assertRaises(OSError):
+                self.register()
+        self.assertEqual(len(self.library.analyze_gc()['candidates']), len(self.fixture.files))
+        # A pre-durability writer then records the same bytes in SQLite only.
+        with patch.object(self.library.storage, 'append', lambda *a, **k: None), \
+                patch.object(self.library.storage, 'check_projection', lambda *a, **k: None):
+            other = self.library.register(self.version('9.0.0'), self.fixture.sources)
+        with self.assertRaises(RigError) as raised:
+            self.library.analyze_gc()
+        self.assertEqual(raised.exception.report['code'], 'LIBRARY_DURABILITY')
+        self.assertIn(other, self.library.list_references())
+        with self.assertRaises(RigError):
+            self.library.resolve(other)
+
+    def test_missing_canonical_blob_is_a_typed_durability_error(self):
+        reference = self.register()
+        (self.library.storage.root / 'blobs' / self.fixture.files[0]['sha256']).unlink()
+        for operation in (lambda: self.library.resolve(reference),
+                          lambda: self.library.inspect(reference),
+                          self.library.recover):
+            with self.subTest(operation=operation), self.assertRaises(RigError) as raised:
+                operation()
+            self.assertEqual(raised.exception.report['code'], 'LIBRARY_DURABILITY')
+
+    def test_storage_filesystem_errors_are_typed(self):
+        import errno
+        from asset_library_storage import Storage
+        reference = self.register()
+        def denied(*_args, **_kwargs):
+            raise OSError(errno.EIO, 'Input/output error')
+        manifest = self.version('2.0.0')
+        with patch.object(Path, 'iterdir', denied):
+            with self.assertRaises(RigError) as raised:
+                self.library.storage.append(dict(schema_version=1, kind='version', value=manifest))
+        self.assertEqual(raised.exception.report['code'], 'LIBRARY_DURABILITY')
+        orphan = b'Uncommitted unreachable payload'
+        digest = hashlib.sha256(orphan).hexdigest()
+        self.library.storage._publish(self.library.storage.root / 'blobs', digest, orphan)
+        plan = self.library.analyze_gc()
+        with patch.object(Path, 'unlink', denied):
+            with self.assertRaises(RigError) as raised:
+                self.library.apply_gc(plan)
+        self.assertEqual(raised.exception.report['code'], 'LIBRARY_DURABILITY')
+        # A failing staging cleanup must not replace the typed publish error.
+        import asset_library_storage
+        def full(_fd):
+            raise OSError(errno.ENOSPC, 'No space left on device')
+        with patch.object(asset_library_storage.os, 'fsync', full), patch.object(Path, 'unlink', denied):
+            with self.assertRaises(RigError) as raised:
+                self.library.storage._publish(self.library.storage.root / 'blobs', 'f' * 64, b'payload')
+        self.assertEqual(raised.exception.report['code'], 'LIBRARY_DURABILITY')
+        self.assertIsInstance(self.library.storage, Storage)
+        self.assertEqual(self.library.resolve(reference), self.fixture.manifest)
+
+    def test_crash_after_ready_before_flag_keeps_stale_handles_durable_and_upgrade_finishes(self):
+        from asset_library_storage import Storage
+        reference, (migrator, old_writer, _unused) = self.legacy_handles()
+        original_ready = Storage.ready
+        def crash_after_ready(storage):
+            original_ready(storage)
+            raise RuntimeError('simulated crash before durability flag commit')
+        with patch.object(Storage, 'ready', crash_after_ready):
+            with self.assertRaises(RuntimeError):
+                migrator.upgrade_storage()
+        with closing(sqlite3.connect(self.library.database)) as db:
+            self.assertIsNone(db.execute("SELECT 1 FROM sqlite_master WHERE name='durability'").fetchone())
+        newer = old_writer.register(self.version('2.0.0'), self.fixture.sources)
+        self.assertIsNotNone(old_writer.storage)
+        fresh = AssetLibrary(self.library.root)
+        fresh.register(self.version('3.0.0'), self.fixture.sources)
+        status = fresh.upgrade_storage()
+        self.assertEqual(status['versions'], 3)
+        with closing(sqlite3.connect(self.library.database)) as db:
+            self.assertEqual(db.execute('SELECT canonical FROM durability').fetchall(), [(1,)])
+        fresh.recover()
+        self.assertEqual(fresh.resolve(newer)['version'], '2.0.0')
+        self.assertEqual(fresh.resolve(reference), self.fixture.manifest)
+
+    def test_index_only_annotation_and_event_rows_block_recovery(self):
+        reference = self.register()
+        with patch.object(self.library.storage, 'append', lambda *a, **k: None):
+            self.library.update_annotations(reference, expected_revision=0, tags=['index-only'], favorite=False, note='only in SQLite')
+        with self.assertRaises(RigError):
+            self.library.recover()
+        with closing(sqlite3.connect(self.library.database)) as db:
+            self.assertEqual(db.execute('SELECT revision FROM annotations').fetchone(), (1,))
+        other = foundation_fixture.AssetLibraryTests()
+        other.setUp()
+        self.addCleanup(other.doCleanups)
+        other.register()
+        with closing(sqlite3.connect(other.library.database)) as db, db:
+            db.execute('INSERT INTO asset_events VALUES(?,?,?)', ('lifecycle', 1, canonical_bytes({'kind': 'pin'})))
+        with self.assertRaises(RigError):
+            other.library.recover()
+        with closing(sqlite3.connect(other.library.database)) as db:
+            self.assertEqual(db.execute('SELECT COUNT(*) FROM asset_events').fetchone(), (1,))
+
+    def test_upgrade_completes_layout_left_by_interrupted_migration(self):
+        reference, (migrator, *_rest) = self.legacy_handles()
+        (self.library.root / 'records').mkdir(mode=0o700)
+        status = migrator.upgrade_storage()
+        self.assertTrue(status['durable'])
+        self.assertEqual(AssetLibrary(self.library.root).resolve(reference), self.fixture.manifest)
+
+    def test_incomplete_layout_is_a_typed_durability_error(self):
+        self.register()
+        (self.library.storage.root / 'staging').rmdir()
+        with self.assertRaises(RigError) as raised:
+            AssetLibrary(self.library.root)
+        self.assertEqual(raised.exception.report['code'], 'LIBRARY_DURABILITY')
+
+    def test_disk_full_during_publication_is_typed_and_rolls_back(self):
+        import errno
+        import asset_library_storage
+        def full(_fd):
+            raise OSError(errno.ENOSPC, 'No space left on device')
+        with patch.object(asset_library_storage.os, 'fsync', full):
+            with self.assertRaises(RigError) as raised:
+                self.register()
+        self.assertEqual(raised.exception.report['code'], 'LIBRARY_DURABILITY')
+        self.assertEqual(self.library.list_references(), [])
+        self.assertEqual(list((self.library.storage.root / 'staging').iterdir()), [])
+
+    def test_registration_retries_directory_sync_for_reused_blob(self):
+        from asset_library_storage import _sync_directory
+        directory = self.library.storage.root / 'blobs'
+
+        def fail_blob_sync(path):
+            if path == directory:
+                raise OSError('simulated failure after blob rename')
+            _sync_directory(path)
+
+        for _ in range(2):
+            with patch('asset_library_storage._sync_directory', side_effect=fail_blob_sync):
+                with self.assertRaises(RigError) as raised:
+                    self.register()
+            self.assertEqual(raised.exception.report['code'], 'LIBRARY_DURABILITY')
+            self.assertEqual(self.library.list_references(), [])
+            self.assertEqual(len(list(directory.iterdir())), 1)
+        self.assertEqual(self.library.resolve(self.register()), self.fixture.manifest)
+
+    def test_upgrade_retries_directory_sync_for_published_ready_marker(self):
+        from asset_library_storage import _sync_directory
+        reference, (migrator, stale, *_rest) = self.legacy_handles()
+        records = self.library.root / 'records'
+        marker = records / 'READY'
+
+        def fail_ready_sync(path):
+            if path == records and marker.exists():
+                raise OSError('simulated failure after marker rename')
+            _sync_directory(path)
+
+        def append_during_migration():
+            stale.append_event('lifecycle', expected_revision=0, document={'kind': 'pin'})
+
+        for operation in (migrator.upgrade_storage, append_during_migration, stale.upgrade_storage):
+            with patch('asset_library_storage._sync_directory', side_effect=fail_ready_sync):
+                with self.assertRaises(RigError) as raised:
+                    operation()
+            self.assertEqual(raised.exception.report['code'], 'LIBRARY_DURABILITY')
+            self.assertTrue(marker.is_file())
+            with closing(sqlite3.connect(self.library.database)) as db:
+                self.assertFalse(stale._durable_flag(db))
+                self.assertEqual(db.execute('SELECT COUNT(*) FROM asset_events').fetchone(), (0,))
+        self.assertTrue(stale.upgrade_storage()['durable'])
+        self.assertEqual(stale.resolve(reference), self.fixture.manifest)
+
+    def test_rebuild_index_requires_sync_of_published_ready_marker(self):
+        from asset_library_storage import _sync_directory
+        reference, (migrator, *_rest) = self.legacy_handles()
+        records = self.library.root / 'records'
+        marker = records / 'READY'
+
+        def fail_ready_sync(path):
+            if path == records and marker.exists():
+                raise OSError('simulated failure after marker rename')
+            _sync_directory(path)
+
+        with patch('asset_library_storage._sync_directory', side_effect=fail_ready_sync):
+            with self.assertRaises(RigError):
+                migrator.upgrade_storage()
+            self.assertTrue(marker.is_file())
+            self.library.database.unlink()
+            with self.assertRaises(RigError) as raised:
+                AssetLibrary.rebuild_index(self.library.root)
+        self.assertEqual(raised.exception.report['code'], 'LIBRARY_DURABILITY')
+        self.assertFalse(self.library.database.exists())
+        self.assertEqual(list(self.library.root.glob('.index-recovery-*')), [])
+
+        AssetLibrary.rebuild_index(self.library.root)
+        self.assertEqual(AssetLibrary(self.library.root).resolve(reference), self.fixture.manifest)
+
+    def test_recovery_syncs_published_commit_before_indexing_it(self):
+        from asset_library_storage import _sync_directory
+        directory = self.library.storage.root / 'commits'
+
+        def fail_commit_sync(path):
+            if path == directory:
+                raise OSError('simulated failure after commit rename')
+            _sync_directory(path)
+
+        with patch('asset_library_storage._sync_directory', side_effect=fail_commit_sync):
+            with self.assertRaises(RigError):
+                self.register()
+            self.assertEqual(len(list(directory.iterdir())), 1)
+            with self.assertRaises(RigError):
+                self.library.recover()
+        self.assertEqual(self.library.list_references(), [])
+        self.assertEqual(self.library.recover()['versions'], 1)
+
+    def test_verified_reads_require_exact_canonical_version_commit(self):
+        reference = self.register()
+        commit, = (self.library.storage.root / 'commits').iterdir()
+        payload = commit.read_bytes()
+        operations = (
+            lambda: self.library.resolve(reference),
+            lambda: self.library.inspect(reference),
+            lambda: self.library.inspect(reference, verify_payloads=False),
+            lambda: self.library.read_file(reference, 'mesh/triangle.obj'),
+            lambda: self.library.read_own_file(reference, 'mesh/triangle.obj'),
+        )
+        commit.unlink()
+        for damage in ('missing', 'substituted'):
+            if damage == 'substituted':
+                commit.write_bytes(payload.replace(b'"kind":"version"', b'"kind":"invalid"'))
+            for operation in operations:
+                with self.subTest(damage=damage, operation=operation), self.assertRaises(RigError) as raised:
+                    operation()
+                self.assertEqual(raised.exception.report['code'], 'LIBRARY_DURABILITY')
+        commit.write_bytes(payload)
+        self.assertEqual(self.library.resolve(reference), self.fixture.manifest)
+
+    def test_backup_rejects_index_only_event_history(self):
+        self.register()
+        first = self.library.append_event('lifecycle', expected_revision=0, document={'kind': 'pin'})
+        with closing(sqlite3.connect(self.library.database)) as db, db:
+            db.execute('INSERT INTO asset_events VALUES(?,?,?)',
+                       ('lifecycle', 2, canonical_bytes({'kind': 'retire'})))
+        destination = self.root / 'backup'
+        with self.assertRaises(RigError) as raised:
+            self.library.backup(destination)
+        self.assertEqual(raised.exception.report['code'], 'LIBRARY_DURABILITY')
+        self.assertFalse(destination.exists())
+        self.assertEqual(list(self.root.glob('.backup-backup-*')), [])
+        with closing(sqlite3.connect(self.library.database)) as db, db:
+            self.assertEqual(db.execute('SELECT COUNT(*) FROM asset_events').fetchone(), (2,))
+            db.execute('DELETE FROM asset_events WHERE revision=2')
+        self.library.backup(destination)
+        self.assertEqual(AssetLibrary(destination).events('lifecycle'), [first])
+
+    def test_prefetched_legacy_handles_refresh_for_durable_operations(self):
+        reference, (migrator, *_rest) = self.legacy_handles()
+        recover, append, analyze, apply, backup = [AssetLibrary(self.library.root) for _ in range(5)]
+        migrator.upgrade_storage()
+        event = append.append_event('lifecycle', expected_revision=0, document={'kind': 'pin'})
+        plan = analyze.analyze_gc()
+        self.assertEqual(apply.apply_gc(plan)['deleted'], 0)
+        destination = self.root / 'backup'
+        backup.backup(destination)
+        self.assertEqual(recover.recover()['versions'], 1)
+        restored = AssetLibrary(destination)
+        for handle in (recover, restored):
+            self.assertEqual(handle.resolve(reference), self.fixture.manifest)
+            self.assertEqual(handle.events('lifecycle'), [event])
+
+    def test_verified_reads_share_access_while_writer_lock_is_held(self):
+        reference = self.register()
+        with closing(sqlite3.connect(self.library.database, timeout=0)) as writer:
+            writer.execute('BEGIN IMMEDIATE')
+            reader = AssetLibrary(self.library.root)
+            self.assertEqual(reader.resolve(reference), self.fixture.manifest)
+            self.assertEqual(reader.inspect(reference), self.fixture.manifest)
+            self.assertEqual(reader.read_own_file(reference, 'mesh/triangle.obj'), self.fixture.mesh.read_bytes())
+            writer.rollback()
+
+    def test_verified_reads_work_on_read_only_database(self):
+        reference = self.register()
+        os.chmod(self.library.database, 0o400)
+        self.addCleanup(os.chmod, self.library.database, 0o600)
+        self.assertEqual(self.library.resolve(reference), self.fixture.manifest)
+        self.assertEqual(self.library.read_file(reference, 'mesh/triangle.obj'), self.fixture.mesh.read_bytes())
+
+
+class PathFreeFailureTests(unittest.TestCase):
+    """Opening and reading failures are typed and never show a local path."""
+
+    def setUp(self):
+        fixture = foundation_fixture.AssetLibraryTests()
+        fixture.setUp()
+        self.addCleanup(fixture.doCleanups)
+        self.fixture = fixture
+        self.library = fixture.library
+        self.private = fixture.root / 'private-marker'
+        self.private.mkdir(mode=0o700)
+
+    def assert_path_free(self, code, operation, *, asset=None):
+        try:
+            operation()
+        except RigError as error:
+            shown = [str(error), json.dumps(error.report), traceback.format_exc()]
+            self.assertEqual(error.report['code'], code)
+            self.assertEqual(error.report['asset'], asset)
+        else:
+            self.fail('The operation must fail')
+        for text in shown:
+            self.assertNotIn('private-marker', text)
+            self.assertNotIn(self.fixture.root.name, text)
+        return shown[0]
+
+    def denied(self, method, name):
+        """Fail one Path method as the host would, for paths with this name."""
+        original = getattr(Path, method)
+        def fail(path, *args, **kwargs):
+            if path.name == name:
+                raise PermissionError(errno.EACCES, os.strerror(errno.EACCES), str(path))
+            return original(path, *args, **kwargs)
+        return patch.object(Path, method, fail)
+
+    def test_missing_or_invalid_roots_are_typed(self):
+        plain = self.private / 'file'
+        plain.write_bytes(b'not a directory')
+        for root in (self.private / 'absent', self.private / 'absent' / 'library',
+                     plain, plain / 'library', self.private / 'null\0byte'):
+            for operation in (AssetLibrary, AssetLibrary.rebuild_index):
+                with self.subTest(root=root.name, operation=operation):
+                    self.assert_path_free('LIBRARY_ROOT', lambda: operation(root))
+        message = self.assert_path_free('LIBRARY_ROOT', lambda: AssetLibrary(self.private / 'absent'))
+        self.assertIn(os.strerror(errno.ENOENT), message)
+
+    def test_creation_failures_are_typed(self):
+        self.assert_path_free('LIBRARY_ROOT', lambda: AssetLibrary(self.private, create=True))
+        self.assert_path_free('LIBRARY_ROOT', lambda: AssetLibrary(self.private / 'absent' / 'library', create=True))
+        original = os.open
+        def denied(path, *args, **kwargs):
+            if Path(path).name == 'library.sqlite3':
+                raise PermissionError(errno.EACCES, os.strerror(errno.EACCES), str(path))
+            return original(path, *args, **kwargs)
+        with patch('asset_library.os.open', denied):
+            self.assert_path_free('LIBRARY_DATABASE', lambda: AssetLibrary(self.private / 'new', create=True))
+
+    def test_deleted_or_unreadable_libraries_are_typed(self):
+        reference = self.fixture.register()
+        root = self.private / 'library'
+        self.library.root.rename(root)
+        library = AssetLibrary(root)
+        def operations():
+            return (lambda: AssetLibrary(root), lambda: library.resolve(reference),
+                    library.list_references, library.storage_status)
+        for name, code in (('library', 'LIBRARY_ROOT'), ('library.sqlite3', 'LIBRARY_DATABASE')):
+            with self.denied('lstat', name):
+                for operation in operations():
+                    self.assert_path_free(code, operation)
+        with self.denied('exists', 'READY'):
+            self.assert_path_free('LIBRARY_STORAGE', lambda: AssetLibrary(root))
+        with self.denied('iterdir', 'commits'):
+            self.assert_path_free('LIBRARY_DURABILITY', library.storage_status)
+        with self.denied('iterdir', 'staging'):
+            self.assert_path_free('LIBRARY_STORAGE', library.storage_status)
+        with patch('asset_library.sqlite3.connect',
+                   side_effect=sqlite3.OperationalError('unable to open database file')):
+            for operation in operations():
+                self.assert_path_free('LIBRARY_DATABASE', operation)
+        self.assertEqual(library.resolve(reference), self.fixture.manifest)
+
+        library.database.write_bytes(b'damaged index ' * 512)
+        for operation in operations():
+            self.assert_path_free('LIBRARY_STORAGE', operation)
+        library.database.unlink()
+        for operation in operations():
+            self.assert_path_free('LIBRARY_DATABASE', operation)
+        shutil.rmtree(root)
+        for operation in operations():
+            self.assert_path_free('LIBRARY_ROOT', operation)
+
+    def test_damaged_storage_layout_and_publication_do_not_show_paths(self):
+        root = self.private / 'library'
+        library = AssetLibrary(root, create=True)
+        full = OSError(errno.ENOSPC, os.strerror(errno.ENOSPC), str(root))
+        with patch('asset_library_storage.tempfile.mkstemp', side_effect=full):
+            self.assert_path_free('LIBRARY_DURABILITY', lambda: library.storage._publish(
+                library.storage.root / 'blobs', 'f' * 64, b'payload'))
+        with self.denied('mkdir', 'records'):
+            self.assert_path_free('LIBRARY_DURABILITY', lambda: AssetLibrary(self.private / 'new', create=True))
+        (root / 'records' / 'staging').rmdir()
+        self.assert_path_free('LIBRARY_DURABILITY', lambda: AssetLibrary(root))
+
+    def test_backup_and_index_recovery_failures_are_typed(self):
+        self.fixture.register()
+        self.assert_path_free('LIBRARY_PATH', lambda: self.library.backup(self.private / 'null\0backup'))
+        self.assert_path_free('LIBRARY_PATH', lambda: self.library.backup(self.private / 'absent' / 'backup'))
+        # Python before 3.13 reports a symlink loop as RuntimeError.
+        loop = RuntimeError('Symlink loop from ' + repr(str(self.private)))
+        with patch.object(Path, 'resolve', side_effect=loop):
+            self.assert_path_free('LIBRARY_PATH', lambda: self.library.backup(self.private / 'backup'))
+        full = OSError(errno.ENOSPC, os.strerror(errno.ENOSPC), str(self.private))
+        with patch('tempfile.mkdtemp', side_effect=full):
+            self.assert_path_free('LIBRARY_STORAGE', lambda: self.library.backup(self.private / 'backup'))
+        self.assertEqual(list(self.private.iterdir()), [])
+        root = self.private / 'library'
+        self.library.root.rename(root)
+        (root / 'library.sqlite3').unlink()
+        with patch('atomic_publish._rename_no_replace', side_effect=full):
+            self.assert_path_free('LIBRARY_STORAGE', lambda: AssetLibrary.rebuild_index(root))
+        self.assertEqual(AssetLibrary.rebuild_index(root)['versions'], 1)
+
+    def test_staged_index_sqlite_full_is_typed_for_rebuild_and_backup(self):
+        def fill_disk(storage, db):
+            pages = db.execute('PRAGMA page_count').fetchone()[0]
+            db.execute('PRAGMA max_page_count = %d' % pages)
+            db.execute('CREATE TABLE fill_disk(data BLOB)')
+            db.execute('INSERT INTO fill_disk VALUES(zeroblob(1048576))')
+
+        with patch('asset_library_storage.Storage.rebuild', fill_disk):
+            message = self.assert_path_free('LIBRARY_STORAGE', lambda: self.library.backup(self.private / 'backup'))
+            self.assertIn('SQLITE_FULL', message)
+            self.assertEqual(list(self.private.iterdir()), [])
+            self.library.database.unlink()
+            message = self.assert_path_free('LIBRARY_STORAGE', lambda: AssetLibrary.rebuild_index(self.library.root))
+            self.assertIn('SQLITE_FULL', message)
+            self.assertEqual(list(self.library.root.glob('.index-recovery-*')), [])
+            self.assertFalse(self.library.database.exists())
+
+    def test_failed_cleanup_preserves_primary_error(self):
+        primary = RigError('LIBRARY_CORRUPT', 'First failure')
+        denied = PermissionError(errno.EACCES, 'cleanup failed', str(self.private))
+        with patch('asset_library_storage.Storage.rebuild', side_effect=primary), \
+             patch('shutil.rmtree', side_effect=denied):
+            self.assert_path_free('LIBRARY_CORRUPT', lambda: self.library.backup(self.private / 'backup'))
+        for stage in self.private.iterdir():
+            shutil.rmtree(stage)
+        self.library.database.unlink()
+        original_unlink = Path.unlink
+        def fail_unlink(path, *args, **kwargs):
+            if path.name.startswith('.index-recovery-'):
+                raise denied
+            return original_unlink(path, *args, **kwargs)
+        with patch('asset_library_storage.Storage.rebuild', side_effect=primary), \
+             patch.object(Path, 'unlink', fail_unlink):
+            self.assert_path_free('LIBRARY_CORRUPT', lambda: AssetLibrary.rebuild_index(self.library.root))
+
+    def test_network_share_authority_is_not_reported(self):
+        original = Path.as_uri
+        def share_uri(path):
+            if path == self.library.database:
+                return 'file://private-marker/share/library.sqlite3'
+            return original(path)
+        failure = sqlite3.OperationalError('invalid uri authority: private-marker')
+        with patch.object(Path, 'as_uri', share_uri), \
+             patch('asset_library.sqlite3.connect', side_effect=failure):
+            self.assert_path_free('LIBRARY_DATABASE', lambda: AssetLibrary(self.library.root))
+
+    def test_metadata_checks_do_not_repeat_lstat(self):
+        original = Path.is_symlink
+        checked = {self.library.root, self.library.storage.root,
+                   *(self.library.storage.root / part for part in ('blobs', 'commits', 'staging'))}
+        def fail_second_lookup(path):
+            if path in checked:
+                raise PermissionError(errno.EACCES, 'metadata denied', str(path))
+            return original(path)
+        with patch.object(Path, 'is_symlink', fail_second_lookup):
+            AssetLibrary(self.library.root)
+            self.library.storage._check()
+            self.library.list_references()
+        with self.denied('lstat', 'records'):
+            self.assert_path_free('LIBRARY_DURABILITY', self.library.storage._check)
+        with self.denied('lstat', self.library.root.name):
+            self.assert_path_free('LIBRARY_ROOT', lambda: AssetLibrary(self.library.root))
+            self.assert_path_free('LIBRARY_ROOT', self.library.list_references)
+
+    def test_source_pathlike_conversion_failure_is_typed(self):
+        class MissingPath:
+            calls = 0
+            def __fspath__(self):
+                self.calls += 1
+                raise FileNotFoundError(errno.ENOENT, 'missing', 'private-marker')
+        source = MissingPath()
+        self.assert_path_free('LIBRARY_SOURCE', lambda: read_source_bytes(source))
+        self.assertEqual(source.calls, 1)
+
+    def test_source_failures_name_only_the_file(self):
+        plain = self.private / 'plain'
+        plain.write_bytes(b'payload')
+        for path in (self.private / 'asset.glb', self.private / 'absent' / 'asset.glb',
+                     plain / 'asset.glb', self.private / 'null\0.glb'):
+            for source in (path, str(path)):
+                for operation in (lambda: read_source_bytes(source),
+                                  lambda: file_record(source, 'mesh/asset.glb')):
+                    with self.subTest(source=path.name):
+                        self.assert_path_free('LIBRARY_SOURCE', operation, asset=path.name)
+        with self.denied('lstat', 'plain'):
+            message = self.assert_path_free('LIBRARY_SOURCE', lambda: read_source_bytes(plain), asset='plain')
+        self.assertIn(os.strerror(errno.EACCES), message)
+        with self.assertRaises(RigError) as raised:
+            read_source_bytes(plain, 1)
+        self.assertEqual((raised.exception.report['code'], raised.exception.report['asset']),
+                         ('LIBRARY_PAYLOAD', 'plain'))
+        self.assert_path_free('LIBRARY_SOURCE', lambda: read_source_bytes(os.fsencode(plain)))
+
+    def test_exclusive_rename_diagnostics_stay_path_free(self):
+        import atomic_publish
+        windows_native = OSError(errno.EINVAL, 'native error')
+        windows_native.winerror = 50
+        cases = (
+            ('unsupported', OSError(errno.ENOTSUP, atomic_publish._UNSUPPORTED_MESSAGE, str(self.private / 'target')),
+             'choose a folder on another drive'),
+            ('ambiguous', OSError(errno.ENOTSUP, atomic_publish._AMBIGUOUS_MESSAGE, str(self.private / 'target')),
+             'system or drive may lack support'),
+            ('unavailable', OSError(errno.ENOTSUP, atomic_publish._UNAVAILABLE_MESSAGE, str(self.private / 'target')),
+             'unavailable on this system'),
+            ('windows', atomic_publish._windows_rename_error(windows_native, self.private / 'target'),
+             'choose a folder on another drive'),
+        )
+        for label, failure, expected in cases:
+            with self.subTest(operation='create', case=label):
+                with patch('asset_library_storage._rename_no_replace', side_effect=failure):
+                    message = self.assert_path_free(
+                        'LIBRARY_DURABILITY',
+                        lambda name=label: AssetLibrary(self.private / f'create-{name}', create=True),
+                    )
+                self.assertIn(expected, message)
+                if label == 'unavailable':
+                    self.assertNotIn('drive', message.lower())
+
+        self.fixture.register()
+        original = atomic_publish._rename_no_replace
+        for label, failure, expected in cases:
+            with self.subTest(operation='backup', case=label):
+                def fail_backup(stage, destination, *, _failure=failure, **kwargs):
+                    if Path(destination).name == f'backup-{label}':
+                        raise _failure
+                    return original(stage, destination, **kwargs)
+                with patch('atomic_publish._rename_no_replace', side_effect=fail_backup):
+                    message = self.assert_path_free(
+                        'LIBRARY_STORAGE',
+                        lambda name=label: self.library.backup(self.private / f'backup-{name}'),
+                    )
+                self.assertIn(expected, message)
+                self.assertFalse((self.private / f'backup-{label}').exists())
+
+        root = self.private / 'library'
+        self.library.root.rename(root)
+        (root / 'library.sqlite3').unlink()
+        for label, failure, expected in cases:
+            with self.subTest(operation='rebuild_index', case=label):
+                with patch('atomic_publish._rename_no_replace', side_effect=failure):
+                    message = self.assert_path_free('LIBRARY_STORAGE', lambda: AssetLibrary.rebuild_index(root))
+                self.assertIn(expected, message)
+
+        host_text = OSError(errno.ENOTSUP, f'host detail {self.private}', str(self.private))
+        with patch('asset_library_storage._rename_no_replace', side_effect=host_text):
+            message = self.assert_path_free('LIBRARY_DURABILITY',
+                                            lambda: AssetLibrary(self.private / 'host-text', create=True))
+        self.assertNotIn('host detail', message)
+        self.assertIn(os.strerror(errno.ENOTSUP), message)
+
+    def test_only_the_checked_diagnostic_is_reported(self):
+        import atomic_publish
+
+        class ChangingError(OSError):
+            @property
+            def strerror(self):
+                return next(messages)
+
+        messages = iter((atomic_publish._UNSUPPORTED_MESSAGE, atomic_publish._UNSUPPORTED_MESSAGE,
+                         str(self.private)))
+        with patch('asset_library_storage._rename_no_replace', side_effect=ChangingError(errno.ENOTSUP, '')):
+            message = self.assert_path_free('LIBRARY_DURABILITY',
+                                            lambda: AssetLibrary(self.private / 'changing', create=True))
+        self.assertIn('choose a folder on another drive', message)
+
+    def test_logical_paths_stay_complete(self):
+        reference = self.fixture.register()
+        self.assert_path_free('LIBRARY_MISSING', lambda: self.library.read_file(reference, 'mesh/absent.obj'),
+                              asset='mesh/absent.obj')
+
+    # Public delivery treats unexpected skips as failures, and Windows accounts
+    # may not create symlinks, so define these controls only on POSIX.
+    if os.name == 'posix':
+        def test_self_referencing_links_are_typed(self):
+            loop = self.private / 'loop'
+            loop.symlink_to(loop)
+            for root in (loop, loop / 'library'):
+                for operation in (AssetLibrary, AssetLibrary.rebuild_index):
+                    self.assert_path_free('LIBRARY_ROOT', lambda: operation(root))
+            self.assert_path_free('LIBRARY_SYMLINK', lambda: read_source_bytes(loop), asset='loop')
+            self.assert_path_free('LIBRARY_SOURCE', lambda: read_source_bytes(loop / 'asset.glb'), asset='asset.glb')
+            self.assert_path_free('LIBRARY_PATH', lambda: self.library.backup(loop / 'backup'))
+
+        def test_linked_source_folder_is_not_named(self):
+            target = self.private / 'target'
+            target.mkdir()
+            (target / 'asset.glb').write_bytes(b'payload')
+            link = self.fixture.root / 'private-marker-link'
+            link.symlink_to(target, target_is_directory=True)
+            self.assert_path_free('LIBRARY_SYMLINK', lambda: read_source_bytes(link / 'asset.glb'), asset='asset.glb')
 
 
 if __name__ == '__main__':

@@ -73,6 +73,16 @@ class DuplicateTests(unittest.TestCase):
         self.assertEqual(self.library.resolve(target), dependency)
         self.assertEqual(self.library.resolve(reference), source)
 
+    def test_duplicate_retains_rights_from_source_patch_history(self):
+        newer = self.fixture.newer(self.source)
+        newer['publication']['distribution'] = 'restricted'
+        newer = seal(newer)
+        restricted = self.versions.create(newer, self.fixture.sources, previous=self.source)
+        with self.assertRaises(RigError):
+            self.versions.duplicate(self.source, identity=self.identity())
+        copied = self.versions.duplicate(restricted, identity=self.identity())
+        self.assertEqual(self.library.resolve(copied)['publication']['distribution'], 'restricted')
+
     @unittest.skipUnless(os.name == 'posix', 'Symlink temp-root alias is a POSIX regression.')
     def test_owned_staging_uses_canonical_path_through_temporary_root_alias(self):
         target = self.fixture.root / 'physical-temp'; target.mkdir()
@@ -136,6 +146,7 @@ AssetVersions(library).duplicate(json.loads(sys.argv[2]), identity=json.loads(sy
 '''
         temporary = self.fixture.root / 'crash-staging'; temporary.mkdir()
         env = dict(os.environ, TMPDIR=str(temporary), TMP=str(temporary), TEMP=str(temporary))
+        env['PYTHONPATH'] = os.pathsep.join([str(ROOT / 'scripts'), env.get('PYTHONPATH', '')])
         result = subprocess.run([sys.executable, '-c', script, str(self.library.root),
             json.dumps(self.source), json.dumps(self.identity())], cwd=ROOT, env=env,
             capture_output=True, text=True, timeout=30)

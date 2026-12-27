@@ -11,11 +11,14 @@ from pathlib import Path
 import stat
 from typing import Any
 import zipfile
+import zlib
 import numpy as np
 
-from rig_contracts import DEFAULT_LIMITS, validate_contract
-from rig_errors import (atomic_bytes, decode_json, finite_json, object_hash, read_json, require,
-                        safe_path, sha256)
+from rig_mesh_precision import preserves_face_winding
+from rig_contracts import COORDINATES, DEFAULT_LIMITS, merge_limits, valid_import_scale, validate_contract
+from rig_errors import (atomic_bytes, decode_json, finite_json, object_hash, require,
+                        safe_path, sha256, normalize_root)
+from rig_load_limits import bundle_admission
 
 
 @dataclass
@@ -79,6 +82,8 @@ class RigAsset:
     weights: dict[str, SkinWeights] = field(default_factory=dict)
     clips: dict[str, dict] = field(default_factory=dict)
     root: Path | None = None
+    # Runtime admission data is deliberately outside the signed source manifest.
+    resource_usage: dict | None = None
 
     @property
     def skeleton(self) -> dict:
@@ -98,6 +103,40 @@ _MATERIAL_TEXTURE_SLOTS = {
     'KHR_materials_volume': ('thicknessTexture',),
     'KHR_materials_anisotropy': ('anisotropyTexture',),
 }
+
+
+def retained_extension_groups(materials, textures, samplers):
+    """Yield extension dictionaries at retained material-resource locations."""
+    from rig_gltf import MATERIAL_EXTENSIONS
+
+    def group(item):
+        extensions = item.get('extensions', {})
+        require(isinstance(extensions, dict), 'RIG_MATERIAL', 'Extensions must be an object.')
+        return extensions
+
+    for category, resources in (('textures', textures), ('samplers', samplers)):
+        for resource in resources:
+            yield category, group(resource)
+    for material in materials:
+        declared = group(material)
+        yield 'materials', declared
+        pbr = material.get('pbrMetallicRoughness', {})
+        yield 'pbrMetallicRoughness', group(pbr)
+        containers = [(material, ('normalTexture', 'occlusionTexture', 'emissiveTexture')),
+                      (pbr, ('baseColorTexture', 'metallicRoughnessTexture'))]
+        # Only known extension schemas define additional material containers.
+        # An unknown outer extension already marks the receipt partial.
+        for name, payload in declared.items():
+            if name in MATERIAL_EXTENSIONS and name != 'KHR_texture_transform':
+                yield 'material_extensions', group(payload)
+                containers.append((payload, _MATERIAL_TEXTURE_SLOTS.get(name, ())))
+        for container, slots in containers:
+            for slot in slots:
+                if slot in container:
+                    binding = group(container[slot])
+                    yield 'texture_bindings', binding
+                    if 'KHR_texture_transform' in binding:
+                        yield 'texture_transforms', group(binding['KHR_texture_transform'])
 
 
 def _material_number(value, label: str, *, minimum=None, maximum=None) -> None:
@@ -223,7 +262,7 @@ def _validate_materials(geometry: Geometry) -> list[set[int]]:
 
 
 def validate_geometry(geometry: Geometry, limits: dict | None = None) -> None:
-    limits = limits or DEFAULT_LIMITS
+    limits = merge_limits(limits)
     require(bool(geometry.meshes) and len(geometry.meshes) <= 4096, 'RIG_GEOMETRY', 'Expected 1–4096 mesh primitives.')
     require(geometry.vertex_count <= limits['vertices'], 'RIG_LIMIT_VERTICES', 'Vertex budget exceeded.',
             expected=limits['vertices'], observed=geometry.vertex_count)
@@ -286,38 +325,27 @@ def _binary_bundle(metadata: dict, arrays: dict[str, np.ndarray]) -> bytes:
     return stream.getvalue()
 
 
-def _read_bundle(path: Path, limits: dict) -> tuple[dict, dict]:
-    require(path.stat().st_size <= limits['dependency_bytes'], 'RIG_LIMIT_BINARY', 'Binary asset exceeds its byte budget.')
-    with zipfile.ZipFile(path) as archive:
-        infos = archive.infolist()
-        require(len(infos) <= limits['archive_files'], 'RIG_LIMIT_BINARY', 'Too many binary members.')
-        names = [i.filename for i in infos]
-        require(len(set(names)) == len(names) and 'metadata.json' in names,
-                'RIG_BINARY', 'Binary data needs unique members and metadata.')
-        require(sum(i.file_size for i in infos) * 3 <= limits['memory_bytes'],
-                'RIG_LIMIT_MEMORY', 'Expanded binary data exceeds its processing budget.')
-        for info in infos:
-            require(info.orig_filename == info.filename and '/' not in info.filename
-                    and '\\' not in info.filename and (info.filename == 'metadata.json'
-                    or info.filename.endswith('.npy')) and stat.S_IFMT(info.external_attr >> 16) != stat.S_IFLNK,
-                    'RIG_BINARY', 'Unsafe binary member name or type.')
-        metadata = decode_json(archive.read('metadata.json'))
-        arrays = {}
-        for name in names:
-            if name.endswith('.npy'):
-                with archive.open(name) as raw:
-                    version = np.lib.format.read_magic(raw)
-                    require(version in ((1, 0), (2, 0)), 'RIG_BINARY', 'Unsupported NumPy array format.')
-                    shape, _, dtype = (np.lib.format.read_array_header_1_0(raw) if version == (1, 0)
-                                       else np.lib.format.read_array_header_2_0(raw))
-                    count = 1
-                    for size in shape:
-                        require(isinstance(size, int) and 0 <= size <= 2_000_000, 'RIG_BINARY', 'Invalid array dimensions.')
-                        count *= size
-                    require(not dtype.hasobject and dtype.kind in 'fiu' and count * dtype.itemsize <= limits['memory_bytes'] // 3,
-                            'RIG_LIMIT_MEMORY', 'Unsafe or oversized NumPy array header.')
-                with archive.open(name) as raw:
-                    arrays[name[:-4]] = np.lib.format.read_array(raw, allow_pickle=False)
+def _materialize_array(payload, shape, dtype, offset, fortran):
+    return np.frombuffer(payload, dtype=dtype, offset=offset).reshape(shape, order='F' if fortran else 'C').copy()
+
+
+def _read_bundle(path: Path, limits: dict, budget=None, kind=None, expected_hash=None, descriptor=None,
+                 max_total_morph_targets=None) -> tuple[dict, dict]:
+    from rig_load_limits import LoadBudget, scan_bundle, read_bundle_member
+    budget = budget if budget is not None else LoadBudget(limits)
+    metadata, headers, snapshot = scan_bundle(path, limits, budget, expected_hash, kind)
+    _check_load_headers(metadata, headers, limits, kind, descriptor, max_total_morph_targets)
+    arrays = {}
+    try:
+        with zipfile.ZipFile(io.BytesIO(snapshot)) as archive:
+            for name, (shape, dtype, offset, fortran) in headers.items():
+                # The verified header and byte payload are from the same immutable
+                # archive snapshot. No NumPy allocator consumes untrusted headers.
+                payload = read_bundle_member(archive, archive.getinfo(name + '.npy'))
+                arrays[name] = _materialize_array(payload, shape, dtype, offset, fortran)
+    except (OSError, ValueError, EOFError, zipfile.BadZipFile, RuntimeError, zlib.error) as exc:
+        from rig_errors import RigError
+        raise RigError('RIG_BINARY', 'Invalid native array data: ' + str(exc), asset=path.name) from exc
     return metadata, arrays
 
 
@@ -332,20 +360,58 @@ def _store(root: Path, folder: str, payload: bytes) -> dict:
     return dict(path=name, sha256=digest)
 
 
+def _native_positions(mesh: Mesh, triangles: np.ndarray) -> np.ndarray:
+    positions = np.asarray(mesh.positions)
+    kind, width = positions.dtype.kind, positions.dtype.itemsize
+    require(kind in 'fiub', 'RIG_GEOMETRY_PRECISION',
+            'Native positions must be real numbers.', asset=mesh.id)
+    with np.errstate(over='ignore', under='ignore'):
+        stored = positions.astype('<f8', copy=False)
+    if kind == 'f' and (width <= 8 or np.array_equal(positions, stored)):
+        return stored
+    # Mixed integer/float equality can round the source before comparing.
+    if kind in 'iub' and (width < 8 or -2**53 <= int(positions.min()) <= int(positions.max()) <= 2**53):
+        return stored
+    require(np.isfinite(stored).all(), 'RIG_GEOMETRY_PRECISION',
+            'Native float64 storage cannot represent finite positions.', asset=mesh.id)
+    require(preserves_face_winding(positions, triangles, stored, triangles),
+            'RIG_GEOMETRY_PRECISION',
+            'Native float64 storage would collapse a face or change its winding.', asset=mesh.id)
+    return stored
+
+
+def _portable_vertex_data(values: np.ndarray, asset: str) -> np.ndarray:
+    if values.dtype.kind in 'fiu' and values.dtype.itemsize <= 8:
+        return values
+    require(values.dtype.kind == 'f', 'RIG_GEOMETRY_PRECISION',
+            'Native vertex data must use a portable numeric dtype.', asset=asset)
+    with np.errstate(over='ignore', under='ignore'):
+        stored = values.astype('<f8')
+    require(np.array_equal(values, stored), 'RIG_GEOMETRY_PRECISION',
+            'Native float64 storage cannot preserve the vertex data exactly.', asset=asset)
+    return stored
+
+
 def save_geometry(root: Path, geometry: Geometry, limits=None) -> dict:
+    """Store portable geometry, raising RIG_GEOMETRY_PRECISION for unsafe narrowing."""
     validate_geometry(geometry, limits)
     arrays, meshes = {}, []
     for i, mesh in enumerate(geometry.meshes):
         prefix = f'm{i}'
-        arrays[prefix + '.positions'] = np.asarray(mesh.positions, dtype='<f8')
-        arrays[prefix + '.triangles'] = np.asarray(mesh.triangles, dtype='<u4')
+        triangles = np.asarray(mesh.triangles)
+        arrays[prefix + '.positions'] = _native_positions(mesh, triangles)
+        arrays[prefix + '.triangles'] = triangles.astype('<u4', copy=False)
         attributes, morphs = {}, {}
         for key, values in mesh.attributes.items():
-            name = prefix + '.' + key; arrays[name] = values; attributes[key] = name
+            name = prefix + '.' + key
+            arrays[name] = _portable_vertex_data(values, mesh.id + ':' + key)
+            attributes[key] = name
         for j, (key, values) in enumerate(mesh.morphs.items()):
             morphs[key] = {}
             for semantic, data in values.items():
-                name = f'{prefix}.morph{j}.{semantic}'; arrays[name] = data; morphs[key][semantic] = name
+                name = f'{prefix}.morph{j}.{semantic}'
+                arrays[name] = _portable_vertex_data(data, mesh.id + ':' + key + ':' + semantic)
+                morphs[key][semantic] = name
         meshes.append(dict(id=mesh.id, name=mesh.name, region=mesh.region, source_node=mesh.source_node,
                            material=mesh.material, positions=prefix+'.positions', triangles=prefix+'.triangles',
                            attributes=attributes, morphs=morphs, morph_defaults=mesh.morph_defaults))
@@ -359,22 +425,33 @@ def save_geometry(root: Path, geometry: Geometry, limits=None) -> dict:
                 meshes=[m.id for m in geometry.meshes], vertices=geometry.vertex_count, triangles=geometry.triangle_count)
 
 
-def load_geometry(root: Path, descriptor: dict, limits=None) -> Geometry:
-    limits = limits or DEFAULT_LIMITS
+def load_geometry(root: Path, descriptor: dict, limits=None, *, budget=None, max_total_morph_targets=None) -> Geometry:
+    limits = merge_limits(limits)
     path = safe_path(root, descriptor['data']['path'], exists=True)
-    require(sha256(path) == descriptor['data']['sha256'], 'RIG_HASH', 'Geometry bytes differ from their manifest.')
-    meta, arrays = _read_bundle(path, limits)
-    require(meta.get('schema_version') == 1, 'RIG_BINARY_VERSION', 'Unsupported geometry data version.')
-    meshes = [Mesh(m['id'], arrays[m['positions']], arrays[m['triangles']], m['material'],
-                   {k: arrays[v] for k, v in m['attributes'].items()},
-                   {k: {s: arrays[v] for s, v in fields.items()} for k, fields in m['morphs'].items()},
-                   m['name'], m['region'], m['source_node'], m.get('morph_defaults', {})) for m in meta['meshes']]
-    images = [TextureImage(i['name'], i['mime_type'], arrays[i['data']].tobytes()) for i in meta['images']]
-    value = Geometry(meshes, meta['materials'], images, meta['textures'], meta['samplers'], meta['extensions_used'])
-    validate_geometry(value, limits)
-    require(value.vertex_count == descriptor['vertices'] and value.triangle_count == descriptor['triangles']
-            and [m.id for m in meshes] == descriptor['meshes'], 'RIG_GEOMETRY', 'Geometry inventory mismatch.')
-    return value
+    with bundle_admission(limits, budget) as admission:
+        effective = dict(limits, memory_bytes=admission.limits['memory_bytes'],
+                         archive_bytes=admission.limits['archive_bytes'],
+                         archive_files=admission.limits['archive_files'],
+                         dependency_bytes=admission.limits['dependency_bytes'])
+        meta, arrays = _read_bundle(path, effective, admission, 'geometry', descriptor['data']['sha256'], descriptor,
+                                    max_total_morph_targets)
+        require(meta.get('schema_version') == 1, 'RIG_BINARY_VERSION', 'Unsupported geometry data version.')
+        meshes = [Mesh(m['id'], arrays[m['positions']], arrays[m['triangles']], m['material'],
+                       {k: arrays[v] for k, v in m['attributes'].items()},
+                       {k: {s: arrays[v] for s, v in fields.items()} for k, fields in m['morphs'].items()},
+                       m['name'], m['region'], m['source_node'], m.get('morph_defaults', {})) for m in meta['meshes']]
+        # Distinct image metadata can legally share one native byte vector. Retain
+        # one immutable byte copy per data key, not an unbudgeted copy per reference.
+        encoded_images = {}
+        for image in meta['images']:
+            if image['data'] not in encoded_images:
+                encoded_images[image['data']] = arrays[image['data']].tobytes()
+        images = [TextureImage(i['name'], i['mime_type'], encoded_images[i['data']]) for i in meta['images']]
+        value = Geometry(meshes, meta['materials'], images, meta['textures'], meta['samplers'], meta['extensions_used'])
+        validate_geometry(value, effective)
+        require(value.vertex_count == descriptor['vertices'] and value.triangle_count == descriptor['triangles']
+                and [m.id for m in meshes] == descriptor['meshes'], 'RIG_GEOMETRY', 'Geometry inventory mismatch.')
+        return value
 
 
 def save_weights(root: Path, weights: SkinWeights, version='1.0.0') -> dict:
@@ -386,16 +463,22 @@ def save_weights(root: Path, weights: SkinWeights, version='1.0.0') -> dict:
                 locked_vertices=weights.locked.tolist(), fallback_reason=weights.fallback_reason)
 
 
-def load_weights(root: Path, descriptor: dict, limits=None) -> SkinWeights:
+def load_weights(root: Path, descriptor: dict, limits=None, *, budget=None) -> SkinWeights:
+    limits = merge_limits(limits)
     path = safe_path(root, descriptor['data']['path'], exists=True)
-    require(sha256(path) == descriptor['data']['sha256'], 'RIG_HASH', 'Skin bytes differ from their manifest.')
-    meta, arrays = _read_bundle(path, limits or DEFAULT_LIMITS)
-    require(meta == dict(schema_version=1, mesh=descriptor['mesh'], joints=descriptor['joints']),
-            'RIG_SKIN', 'Skin metadata differs from the rig.')
-    require(set(arrays) == {'indices', 'weights', 'inverse_bind', 'locked'}, 'RIG_SKIN', 'Skin arrays are incomplete.')
-    require(arrays['locked'].tolist() == descriptor['locked_vertices'], 'RIG_SKIN', 'Manual weight lock inventory differs.')
-    return SkinWeights(meta['mesh'], meta['joints'], arrays['indices'], arrays['weights'], arrays['inverse_bind'],
-                       arrays['locked'], descriptor['method'], descriptor['fallback_reason'])
+    with bundle_admission(limits, budget) as admission:
+        effective = dict(limits, memory_bytes=admission.limits['memory_bytes'],
+                         archive_bytes=admission.limits['archive_bytes'],
+                         archive_files=admission.limits['archive_files'],
+                         dependency_bytes=admission.limits['dependency_bytes'])
+        meta, arrays = _read_bundle(path, effective, admission, 'skin', descriptor['data']['sha256'], descriptor)
+        require(meta == dict(schema_version=1, mesh=descriptor['mesh'], joints=descriptor['joints']),
+                'RIG_SKIN', 'Skin metadata differs from the rig.')
+        require(set(arrays) == {'indices', 'weights', 'inverse_bind', 'locked'}, 'RIG_SKIN', 'Skin arrays are incomplete.')
+        require(arrays['locked'].tolist() == descriptor['locked_vertices'], 'RIG_SKIN',
+                'Manual weight lock inventory differs.')
+        return SkinWeights(meta['mesh'], meta['joints'], arrays['indices'], arrays['weights'], arrays['inverse_bind'],
+                           arrays['locked'], descriptor['method'], descriptor['fallback_reason'])
 
 
 def rig_signature(manifest: dict) -> str:
@@ -403,13 +486,170 @@ def rig_signature(manifest: dict) -> str:
     return object_hash({k: v for k, v in manifest.items() if k not in ('review', 'validation')})
 
 
-def load_rig(root: str | Path, verify_source: bool = True) -> RigAsset:
-    root = Path(root).resolve()
-    manifest = validate_contract(read_json(root/'rig.json'), 'Rig')
-    limits = manifest['limits']
-    require(sha256(safe_path(root, 'identity.json', exists=True)) == manifest['character']['identity_sha256'],
+def _check_load_headers(metadata, headers, limits, kind, descriptor, max_total_morph_targets=None):
+    """Enforce structural counts from actual headers, before array allocation."""
+    try:
+        if kind == 'geometry':
+            meshes = metadata['meshes']
+            require(isinstance(meshes, list) and 0 < len(meshes) <= 4096,
+                    'RIG_GEOMETRY', 'Expected 1–4096 native mesh primitives.')
+            vertices = triangles = total_morph_targets = allocation = 0
+            mesh_vertices = []
+
+            def array_size(name):
+                shape, dtype = headers[name][:2]
+                return math.prod(shape) * dtype.itemsize
+
+            for mesh in meshes:
+                v = headers[mesh['positions']][0]
+                t = headers[mesh['triangles']][0]
+                require(len(v) == len(t) == 2 and v[1] == t[1] == 3,
+                        'RIG_BINARY', 'Invalid native mesh array shapes.')
+                vertices += v[0]
+                mesh_vertices.append(v[0])
+                triangles += t[0]
+                allocation += array_size(mesh['positions']) + array_size(mesh['triangles'])
+                allocation += sum(array_size(name) for name in mesh['attributes'].values())
+                allocation += sum(array_size(name) for fields in mesh['morphs'].values() for name in fields.values())
+                require(isinstance(mesh['morphs'], dict) and len(mesh['morphs']) <= limits['morphs'],
+                        'RIG_LIMIT_MORPHS', 'Morph target count exceeds the load budget.')
+                total_morph_targets += len(mesh['morphs'])
+                require(max_total_morph_targets is None or total_morph_targets <= max_total_morph_targets,
+                        'RIG_LIMIT_MORPHS', 'Aggregate morph targets exceed the caller budget.',
+                        expected=max_total_morph_targets, observed=total_morph_targets)
+            require(vertices <= limits['vertices'], 'RIG_LIMIT_VERTICES', 'Actual native vertex count exceeds the load budget.')
+            require(triangles <= limits['triangles'], 'RIG_LIMIT_TRIANGLES', 'Actual native triangle count exceeds the load budget.')
+            allocation += sum(array_size(image['data']) for image in metadata.get('images', []))
+            require(allocation * 4 <= limits['memory_bytes'], 'RIG_LIMIT_MEMORY',
+                    'Estimated geometry processing allocation exceeds the memory budget.',
+                    expected=limits['memory_bytes'], observed=allocation * 4)
+            return tuple(mesh_vertices), triangles
+        elif kind == 'skin':
+            require(len(metadata['joints']) <= limits['bones'], 'RIG_LIMIT_BONES', 'Native skin joint count exceeds the load budget.')
+            for name in ('weights', 'indices'):
+                shape = headers[name][0]
+                require(len(shape) == 2 and shape[0] <= limits['vertices'] and shape[1] <= limits['influences'],
+                        'RIG_LIMIT_INFLUENCES', 'Native skin array exceeds the load budget.')
+            locked_shape, locked_dtype = headers['locked'][:2]
+            require(len(locked_shape) == 1 and locked_dtype.kind in 'iu' and locked_shape[0] <= limits['vertices']
+                    and (descriptor is None or locked_shape[0] == len(descriptor['locked_vertices'])),
+                    'RIG_SKIN', 'Native locked-vertex header differs from its bounded descriptor.')
+    except (KeyError, TypeError, IndexError) as exc:
+        from rig_errors import RigError
+        raise RigError('RIG_BINARY', 'Invalid native metadata/header inventory.') from exc
+
+
+def _check_clip_load_limits(clip, limits, keyframes):
+    require(clip['duration'] <= limits['duration'] and clip['fps'] <= limits['fps'],
+            'RIG_LIMIT_ANIMATION', 'Clip timing exceeds the caller/manifest budget.')
+    keyframes += sum(len(track['times']) for track in clip['tracks'])
+    require(keyframes <= limits['keyframes'], 'RIG_LIMIT_KEYFRAMES',
+            'Aggregate animation keys exceed the load budget.')
+    return keyframes
+
+
+def _preflight_load(root, manifest, limits, verify_source, *, max_total_morph_targets=None,
+                    captured_manifest_bytes=None, inspect_admission=None):
+    from rig_load_limits import LoadBudget, scan_bundle, read_bundle_member
+    budget = LoadBudget(limits)
+    budget.charge_json(root / 'rig.json', captured_size=captured_manifest_bytes)
+    budget.json(safe_path(root, 'identity.json', exists=True),
+                expected_hash=manifest['character']['identity_sha256'], hash_code='RIG_IDENTITY_CHANGED')
+    if verify_source:
+        for descriptor in manifest['source']['dependencies']:
+            budget.file(safe_path(root, descriptor['path'], exists=True),
+                        source=descriptor['path'] == manifest['source']['path'])
+    if manifest['skeleton'] is not None:
+        require(len(manifest['skeleton']['bones']) <= limits['bones'], 'RIG_LIMIT_BONES',
+                'Skeleton exceeds the caller/manifest bone budget.')
+    require(len(manifest['animations']) <= limits['clips'], 'RIG_LIMIT_CLIPS', 'Animation count exceeds the load budget.')
+    inventory = {}
+    for descriptor, kind in [(manifest['geometry'], 'geometry')] + [(d, 'skin') for d in manifest['skins']]:
+        path = safe_path(root, descriptor['data']['path'], exists=True)
+        meta, headers, _ = scan_bundle(path, limits, budget, descriptor['data']['sha256'], kind)
+        shape = _check_load_headers(meta, headers, limits, kind, descriptor, max_total_morph_targets)
+        if inspect_admission is not None:
+            if kind == 'geometry':
+                mesh_vertices, triangles = shape
+                inventory.update(mesh_vertices=mesh_vertices, triangles=triangles,
+                                 materials=len(meta['materials']), images=len(meta['images']),
+                                 textures=len(meta['textures']), samplers=len(meta['samplers']),
+                                 extension_tokens=len(meta['extensions_used']) + sum(
+                                     len(group) for _, group in retained_extension_groups(
+                                         meta['materials'], meta['textures'], meta['samplers'])),
+                                 mesh_channels=sum(len(mesh['attributes']) + sum(map(len, mesh['morphs'].values()))
+                                                   for mesh in meta['meshes']))
+            else:
+                inventory['skin_joints'] = inventory.get('skin_joints', 0) + len(meta['joints'])
+    keyframes = channels = 0
+    for descriptor in manifest['animations']:
+        clip = validate_contract(budget.json(safe_path(root, descriptor['path'], exists=True),
+                                 expected_hash=descriptor['sha256']), 'AnimationClip')
+        keyframes = _check_clip_load_limits(clip, limits, keyframes)
+        if inspect_admission is not None:
+            channels += len(clip['tracks'])
+    for descriptor in manifest['validation']:
+        budget.file(safe_path(root, descriptor['path'], exists=True))
+    for descriptor in manifest['review']['receipts']:
+        receipt = validate_contract(budget.json(safe_path(root, descriptor['path'], exists=True),
+                                          expected_hash=descriptor['sha256'], hash_code='RIG_EVIDENCE_CHANGED'), 'RigReviewReceipt')
+        for evidence in receipt['evidence']:
+            budget.file(safe_path(root, evidence['path'], exists=True))
+    if inspect_admission is not None:
+        inventory.update(clip_channels=channels)
+        inspect_admission(frozenset(path.relative_to(root).as_posix() for path in budget.files),
+                          inventory, budget.report(), dict(limits))
+    return budget.report()
+
+
+def load_rig(root: str | Path, verify_source: bool = True, *, limits: dict | None = None,
+             expected_manifest_sha256: str | None = None,
+             max_total_morph_targets: int | None = None, inspect_admission=None) -> RigAsset:
+    """Load using restrictive caller caps without modifying source/review identity.
+
+    Aggregate admission precedes every NumPy allocation. Limits cover native input
+    loading, not an OS memory sandbox or subsequent evaluation/render operations.
+    An optional manifest pin checks the exact captured JSON bytes before decoding.
+    A trusted inspection adapter may supply an admission callback to check the
+    consumed relative paths and reserve its own work from header counts before
+    materialization. The callback runs on the caller's immutable snapshot.
+    """
+    from rig_load_limits import LoadBudget, effective_limits
+    if max_total_morph_targets is not None:
+        require(type(max_total_morph_targets) in (int, float) and max_total_morph_targets >= 0
+                and (type(max_total_morph_targets) is int or math.isfinite(max_total_morph_targets)
+                     and max_total_morph_targets.is_integer()),
+                'RIG_LIMITS', 'Aggregate morph cap must be a nonnegative integer.')
+        max_total_morph_targets = int(max_total_morph_targets)
+    root = normalize_root(root)
+    preliminary = effective_limits(DEFAULT_LIMITS, limits)
+    manifest_budget = LoadBudget(preliminary)
+    manifest = validate_contract(manifest_budget.json(safe_path(root, 'rig.json', exists=True),
+                                 expected_hash=expected_manifest_sha256), 'Rig')
+    captured_manifest_bytes = manifest_budget.json_bytes
+    limits = effective_limits(manifest['limits'], limits)
+    _preflight_load(root, manifest, limits, verify_source, max_total_morph_targets=max_total_morph_targets,
+                    captured_manifest_bytes=captured_manifest_bytes, inspect_admission=inspect_admission)
+    budget = LoadBudget(limits)
+    # Count the already parsed manifest in the live aggregate as well.
+    budget.charge_json(root / 'rig.json', captured_size=captured_manifest_bytes)
+    require(budget.hash(safe_path(root, 'identity.json', exists=True)) == manifest['character']['identity_sha256'],
             'RIG_IDENTITY_CHANGED', 'Character identity bytes differ from the manifest.')
-    identity=read_json(root/'identity.json')
+    identity = budget.json(safe_path(root, 'identity.json', exists=True),
+                           expected_hash=manifest['character']['identity_sha256'], hash_code='RIG_IDENTITY_CHANGED')
+    require(isinstance(identity, dict) and set(identity) == {
+                'schema_version', 'id', 'source_sha256', 'fixture', 'origin',
+                'attribution', 'coordinate_system', 'import_scale', 'approved_artwork'},
+            'RIG_IDENTITY_SCHEMA', 'Identity must contain the complete versioned source record.')
+    require(type(identity['schema_version']) is int and identity['schema_version'] == 1
+            and isinstance(identity['id'], str) and isinstance(identity['source_sha256'], str)
+            and isinstance(identity['origin'], str) and type(identity['fixture']) is bool
+            and type(identity['approved_artwork']) is bool
+            and isinstance(identity['attribution'], str) and 0 < len(identity['attribution']) <= 4096
+            and identity['coordinate_system'] == COORDINATES
+            # Older writers could persist True for unit scale. Its exact bytes remain hash-bound.
+            and (identity['import_scale'] is True or valid_import_scale(identity['import_scale'])),
+            'RIG_IDENTITY_SCHEMA', 'Identity fields do not match the supported source contract.')
     require(identity['id']==manifest['character']['id']==manifest['id'] and identity['fixture']==manifest['source']['fixture']
             and identity['source_sha256']==manifest['source']['sha256'] and identity['origin']==manifest['source']['origin'],
             'RIG_IDENTITY_CHANGED','Source origin, fixture classification and character identity must match their immutable record.')
@@ -423,30 +663,37 @@ def load_rig(root: str | Path, verify_source: bool = True) -> RigAsset:
     if verify_source:
         for descriptor in manifest['source']['dependencies']:
             path = safe_path(root, descriptor['path'], exists=True)
-            require(sha256(path) == descriptor['sha256'], 'RIG_SOURCE_CHANGED',
+            budget.file(path, source=descriptor['path'] == manifest['source']['path'])
+            require(budget.hash(path) == descriptor['sha256'], 'RIG_SOURCE_CHANGED',
                     'Original source changed; dependent rig evidence is stale.', asset=descriptor['path'])
-    geometry = load_geometry(root, manifest['geometry'], limits)
-    weights = {d['mesh']: load_weights(root, d, limits) for d in manifest['skins']}
+    geometry = load_geometry(root, manifest['geometry'], limits, budget=budget,
+                             max_total_morph_targets=max_total_morph_targets)
+    weights = {d['mesh']: load_weights(root, d, limits, budget=budget) for d in manifest['skins']}
     clips = {}
+    keyframes = 0
     for descriptor in manifest['animations']:
         path = safe_path(root, descriptor['path'], exists=True)
-        require(sha256(path) == descriptor['sha256'], 'RIG_HASH', 'Animation content changed.', asset=descriptor['id'])
-        clip = validate_contract(read_json(path), 'AnimationClip')
+        clip = validate_contract(budget.json(path, expected_hash=descriptor['sha256']), 'AnimationClip')
+        keyframes = _check_clip_load_limits(clip, limits, keyframes)
         require(clip['id'] == descriptor['id'] and clip['version'] == descriptor['version'],
                 'RIG_ANIMATION', 'Animation identity/version mismatch.')
         clips[clip['id']] = clip
     for descriptor in manifest['review']['receipts']+manifest['validation']:
-        require(sha256(safe_path(root,descriptor['path'],exists=True))==descriptor['sha256'],
+        budget.file(safe_path(root, descriptor['path'], exists=True))
+        require(budget.hash(safe_path(root,descriptor['path'],exists=True))==descriptor['sha256'],
                 'RIG_EVIDENCE_CHANGED','Referenced review or validation evidence was modified.')
+    receipts = []
     for descriptor in manifest['review']['receipts']:
-        receipt=validate_contract(read_json(safe_path(root,descriptor['path'],exists=True)),'RigReviewReceipt')
+        receipt=validate_contract(budget.json(safe_path(root,descriptor['path'],exists=True),
+                                              expected_hash=descriptor['sha256'], hash_code='RIG_EVIDENCE_CHANGED'),'RigReviewReceipt')
+        receipts.append(receipt)
         for evidence in receipt['evidence']:
-            require(sha256(safe_path(root,evidence['path'],exists=True))==evidence['sha256'],
+            budget.file(safe_path(root, evidence['path'], exists=True))
+            require(budget.hash(safe_path(root,evidence['path'],exists=True))==evidence['sha256'],
                     'RIG_EVIDENCE_CHANGED','Evidence covered by a retained review was modified.')
     if manifest['review']['status']=='approved':
         from rig_validation import REVIEW_DIMENSIONS
-        receipts=[read_json(safe_path(root,d['path'],exists=True)) for d in manifest['review']['receipts']]
         require(any(r.get('expected_sha256')==rig_signature(manifest) and r.get('reviewer_kind') in ('human','agent')
                     and set(r.get('dimensions',{}))==set(REVIEW_DIMENSIONS) and all(v['verdict']=='approved' for v in r['dimensions'].values()) for r in receipts),
                 'RIG_REVIEW_MISSING','Approved status requires a matching real visual review receipt.')
-    return RigAsset(manifest, geometry, weights, clips, root)
+    return RigAsset(manifest, geometry, weights, clips, root, budget.report())
