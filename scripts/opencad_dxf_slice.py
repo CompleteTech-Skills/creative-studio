@@ -14,6 +14,8 @@ import math
 
 import numpy as np
 
+from rig_mesh_precision import exact_coordinates
+
 
 def slice_geometry(geometry, z):
     """Return deterministic closed rings as lists of (x, y), without a repeated endpoint.
@@ -26,14 +28,18 @@ def slice_geometry(geometry, z):
             or (isinstance(z, float) and not math.isfinite(z))):
         raise ValueError('slice Z must be finite')
     cut = Fraction(z)
+    z = float(z) if isinstance(z, float) else z
     rings = []
     for mesh in geometry.meshes:
-        positions = np.asarray(mesh.positions, dtype=float)
+        positions = np.asarray(mesh.positions)
         faces = np.asarray(mesh.triangles)
-        if (positions.ndim != 2 or positions.shape[1] != 3 or not np.isfinite(positions).all()
+        if (positions.ndim != 2 or positions.shape[1] != 3 or positions.dtype.kind not in 'iufb'
+                or not np.isfinite(positions).all()
                 or faces.ndim != 2 or faces.shape[1] != 3 or faces.dtype.kind not in 'iu'
                 or (faces.size and (faces.min() < 0 or faces.max() >= len(positions)))):
             raise ValueError(f'invalid mesh geometry: {mesh.id}')
+        if positions.dtype.kind == 'b':
+            positions = positions.astype(np.uint8)
         nodes = {}
         segments = set()
         plane_edges = defaultdict(list)
@@ -47,11 +53,9 @@ def slice_geometry(geometry, z):
             a, b = sorted((a, b))
             key = ('e', a, b)
             if key not in nodes:
-                p, q = positions[a], positions[b]
                 # Round only the final coordinates. A rounded Z weight or XY
                 # difference can erase distinct hits near an apex or across zero.
-                px, py, pz = map(Fraction, p)
-                qx, qy, qz = map(Fraction, q)
+                (px, py, pz), (qx, qy, qz) = exact_coordinates(positions[[a, b]])
                 t = (cut - pz) / (qz - pz)
                 nodes[key] = (float(px + t * (qx - px)), float(py + t * (qy - py)))
             return key
@@ -66,8 +70,8 @@ def slice_geometry(geometry, z):
             indices = [int(i) for i in face]
             if len(set(indices)) != 3:
                 raise ValueError(f'degenerate triangle in mesh {mesh.id}')
-            # Python float comparisons preserve integer cuts between adjacent floats.
-            heights = (float(positions[i, 2]) for i in indices)
+            # Python scalars compare integer and floating heights without NumPy promotion.
+            heights = (positions[i, 2].item() for i in indices)
             signs = [int(height > z) - int(height < z) for height in heights]
             zeros = [i for i, s in zip(indices, signs) if s == 0]
             if len(zeros) == 3:

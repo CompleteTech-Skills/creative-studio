@@ -34,6 +34,27 @@ def records(text):
 
 
 class SliceTests(unittest.TestCase):
+    def test_int64_box_straddles_large_cut(self):
+        geometry = box()
+        mesh = geometry.meshes[0]
+        mesh.positions = mesh.positions.astype(np.int64)
+        cut = 2**53
+        mesh.positions[:4, 2] = cut - 2
+        mesh.positions[4:, 2] = cut + 1
+        for z in (cut, float(cut), np.float64(cut)):
+            with self.subTest(cut_type=type(z)):
+                loop, = slice_geometry(geometry, z)
+                self.assertCountEqual(loop, [(3, -4), (5, -4), (3, -2), (5, -2),
+                                             (13/3, -4), (13/3, -2), (3, -8/3), (5, -8/3)])
+
+    def test_int64_crossings_preserve_xy_before_cancellation(self):
+        n = 2**53
+        vertices = np.array([(n+1, n+1, -1), (n+3, n+1, -1),
+                             (n+1, n+3, -1), (-n, -n, 1)], dtype=np.int64)
+        faces = np.array([(0, 2, 1), (0, 1, 3), (1, 2, 3), (2, 0, 3)])
+        loop, = slice_geometry(Geometry([Mesh('tetra', vertices, faces)]), 0)
+        self.assertCountEqual(loop, [(0.5, 0.5), (1.5, 0.5), (0.5, 1.5)])
+
     def test_opposite_sign_crossings_with_either_index_order(self):
         faces = np.array([(0, 2, 1), (0, 1, 3), (1, 2, 3), (2, 0, 3)])
         for depth, step in [(1, 2**-53), (2, 2**-52)]:
