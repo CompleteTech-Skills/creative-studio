@@ -10,6 +10,7 @@ from rig_math import decompose
 from rig_math import axis_angle,qangle
 from rig_facial import apply_expressions
 from rig_retarget import build_retarget_profile,retarget_animation,retarget_pose
+from rig_demo import create_demo
 from rig_skinning import evaluate_deformation
 from rig_errors import RigError
 from rig_models import Geometry
@@ -136,6 +137,63 @@ class RigAnimationTests(unittest.TestCase):
         with self.assertRaises(RigError):build_retarget_profile(self.rig,target)
         profile['source_rig']='wrong'
         with self.assertRaises(RigError):retarget_animation(self.rig,target,'bend',profile=profile)
+
+    def test_retarget_translation_uses_parent_rest_orientation(self):
+        source=self.rig;target=fixture(self.temp.name,name='turned-target')
+        for rig in (source,target):
+            rig.skeleton['bones'][1]['rest']['translation']=[0.,.5,0.]
+        target.skeleton['bones'][0]['rest']['rotation']=axis_angle([0,1,0],math.pi/2).tolist()
+        target.skeleton['bones'][1]['rest']['rotation']=axis_angle([0,1,0],-math.pi/2).tolist()
+        pose=neutral_pose(source.skeleton)
+        pose['bones']['b1']={'translation':[0.,.5,.3]}
+        result=retarget_pose(source,target,pose,build_retarget_profile(source,target))
+        np.testing.assert_allclose(evaluate_fk(target.skeleton,result)['b1'][:3,3],
+                                   [0.,.5,.3],rtol=0,atol=1e-5)
+        np.testing.assert_allclose(result['bones']['b1']['translation'],[-.3,.5,0.],rtol=0,atol=1e-8)
+
+    def test_retarget_translation_uses_full_parent_rest_transform(self):
+        for target_scale, angle, name in (([2., 1., 1.], math.pi/2, 'scaled-target'),
+                                          ([1., 2., 1.], -math.atan2(3, 4), 'other-target')):
+            with self.subTest(target_scale=target_scale, angle=angle):
+                source=self.rig;target=fixture(self.temp.name,name=name)
+                source.skeleton['bones'][0]['rest']['scale']=[2., 1., 1.]
+                target.skeleton['bones'][0]['rest']['scale']=target_scale
+                target.skeleton['bones'][0]['rest']['rotation']=axis_angle([0,0,1],angle).tolist()
+                pose=neutral_pose(source.skeleton)
+                rest_translation=np.asarray(source.skeleton['bones'][1]['rest']['translation'])
+                pose['bones']['b1']={'translation':(rest_translation+[1.,1.,0.]).tolist()}
+                result=retarget_pose(source,target,pose,build_retarget_profile(source,target))
+                source_delta=(evaluate_fk(source.skeleton,pose)['b1'][:3,3]
+                              -evaluate_fk(source.skeleton)['b1'][:3,3])
+                target_delta=(evaluate_fk(target.skeleton,result)['b1'][:3,3]
+                              -evaluate_fk(target.skeleton)['b1'][:3,3])
+                np.testing.assert_allclose(source_delta,[2.,1.,0.],rtol=0,atol=1e-8)
+                np.testing.assert_allclose(target_delta,source_delta,rtol=0,atol=1e-8)
+
+    def test_retarget_matching_parent_frames_keep_proportional_translation(self):
+        source,_=create_demo(self.temp.name+'/source-human','humanoid',identifier='source-human',animate=False)
+        target,_=create_demo(self.temp.name+'/target-human','humanoid',identifier='target-human',
+                             proportions=(.5,2.,.5),animate=False)
+        source_bone=next(b for b in source.skeleton['bones'] if b['id']=='pelvis')
+        target_bone=next(b for b in target.skeleton['bones'] if b['id']=='pelvis')
+        delta=np.array([.1,.2,.3]);pose=neutral_pose(source.skeleton)
+        pose['bones']['pelvis']={'translation':(np.array(source_bone['rest']['translation'])+delta).tolist()}
+        result=retarget_pose(source,target,pose,build_retarget_profile(source,target))
+        expected=np.array(target_bone['rest']['translation'])+delta*target_bone['length']/source_bone['length']
+        np.testing.assert_allclose(result['bones']['pelvis']['translation'],expected,rtol=0,atol=1e-6)
+
+    def test_retarget_rotated_parent_with_empty_mesh(self):
+        source=self.rig;target=fixture(self.temp.name,name='mixed-rotated-target')
+        empty=deepcopy(source.geometry.meshes[0]);empty.id='empty';empty.positions=np.zeros((0,3))
+        source.geometry.meshes.append(empty)
+        target.skeleton['bones'][0]['rest']['rotation']=axis_angle([0,0,1],math.pi/2).tolist()
+        pose=neutral_pose(source.skeleton)
+        rest=np.asarray(source.skeleton['bones'][1]['rest']['translation'])
+        pose['bones']['b1']={'translation':(rest+[1.,0.,0.]).tolist()}
+        result=retarget_pose(source,target,pose,build_retarget_profile(source,target))
+        source_delta=evaluate_fk(source.skeleton,pose)['b1'][:3,3]-evaluate_fk(source.skeleton)['b1'][:3,3]
+        target_delta=evaluate_fk(target.skeleton,result)['b1'][:3,3]-evaluate_fk(target.skeleton)['b1'][:3,3]
+        np.testing.assert_allclose(target_delta,source_delta,rtol=0,atol=1e-8)
 
     def test_retarget_without_measurable_height_reports_scale_code(self):
         source=self.rig;target=fixture(self.temp.name,name='height-target')
