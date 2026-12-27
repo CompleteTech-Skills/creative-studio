@@ -1,7 +1,9 @@
 import csv
 import io
 import json
+import math
 import unittest
+from unittest.mock import patch
 
 from scripts.opencad_bom import geometry_signature, inventory, to_csv, to_markdown
 
@@ -45,6 +47,32 @@ class InventoryTests(unittest.TestCase):
         self.assertNotEqual(geometry_signature(vertices, a), geometry_signature(vertices, b))
         self.assertEqual(geometry_signature(vertices, a), geometry_signature(
             [vertices[i] for i in [1, 0, 2, 3, 4]], [(1, 2, 3), (1, 3, 4)]))
+
+    def test_reindexed_split_rim_cylinder_groups(self):
+        rim = [(round(10000 * math.cos(2 * math.pi * i / 32)),
+                round(10000 * math.sin(2 * math.pi * i / 32))) for i in range(32)]
+        vertices = [(x, y, z) for z in (0, 10) for _ in range(2) for x, y in rim]
+        vertices += [(0, 0, 0), (0, 0, 10)]
+        faces = []
+        for i in range(32):
+            j = (i + 1) % 32
+            faces.extend([(i, j, 64 + j), (i, 64 + j, 64 + i),
+                          (128, 32 + j, 32 + i), (129, 96 + i, 96 + j)])
+        order = list(reversed(range(len(vertices))))
+        inverse = {old: new for new, old in enumerate(order)}
+        copy = [(vertices[i][0] + 20, vertices[i][1] - 10, vertices[i][2] + 5)
+                for i in order]
+        reindexed = [tuple(inverse[i] for i in face[1:] + face[:1])
+                     for face in reversed(faces)]
+        rows = inventory([self.part('a', vertices, faces), self.part('b', copy, reindexed)])
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]['quantity'], 2)
+
+    def test_ambiguous_search_is_bounded_before_permutations(self):
+        with patch('scripts.opencad_bom.itertools.permutations') as permutations:
+            with self.assertRaisesRegex(ValueError, 'canonicalization exceeds.*limit'):
+                geometry_signature([(0, 0, 0)] * 9, [])
+            permutations.assert_not_called()
 
     def test_large_integer_geometry_remains_distinct(self):
         a = [(0, 0, 0), (2**53, 0, 0), (0, 1, 0)]

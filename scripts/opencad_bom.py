@@ -2,8 +2,8 @@
 
 Coordinates are compared exactly after subtracting the minimum on each axis;
 no tolerance, rotations, unit conversion or mesh repair is applied. Duplicate
-coordinate vertices remain distinct. Canonicalization enumerates permutations
-of coincident vertices, so heavily duplicated meshes can be expensive.
+coordinate vertices remain distinct. Ambiguous coincident vertices are searched
+up to a fixed limit; more complex meshes raise ValueError.
 """
 
 import csv
@@ -15,6 +15,9 @@ import itertools
 import json
 import math
 import numbers
+
+
+_MAX_LABELINGS = 100_000
 
 
 def _canonical_mesh(vertices, triangles):
@@ -44,11 +47,27 @@ def _canonical_mesh(vertices, triangles):
         except OverflowError as exc:
             raise ValueError('coordinate range is too large') from exc
         dimensions.append(dimension)
+    # A face contributes its two following coordinates in winding order at
+    # every corner. The sorted multiset is invariant under face and vertex
+    # reordering, and separates cap and wall vertices at a split rim.
+    incident = [[] for _ in normalized]
+    for a, b, c in faces:
+        for vertex, following, preceding in ((a, b, c), (b, c, a), (c, a, b)):
+            incident[vertex].append((normalized[following], normalized[preceding],
+                                     vertex == following, vertex == preceding,
+                                     following == preceding))
     groups = {}
     for index, point in enumerate(normalized):
-        groups.setdefault(point, []).append(index)
+        key = (point, tuple(sorted(incident[index])))
+        groups.setdefault(key, []).append(index)
     ordered = sorted(groups)
-    # Each coincident-vertex permutation is a possible canonical labelling.
+    # Check the product before itertools.product materializes its pools.
+    labelings = 1
+    for key in ordered:
+        for factor in range(2, len(groups[key]) + 1):
+            labelings *= factor
+            if labelings > _MAX_LABELINGS:
+                raise ValueError('mesh canonicalization exceeds the 100000 labeling limit')
     best = None
     for ordering in itertools.product(*(itertools.permutations(groups[p]) for p in ordered)):
         old_indices = list(itertools.chain.from_iterable(ordering))
@@ -60,7 +79,7 @@ def _canonical_mesh(vertices, triangles):
         candidate = tuple(sorted(canonical_faces))
         if best is None or candidate < best:
             best = candidate
-    canonical_points = [p for p in ordered for _ in groups[p]]
+    canonical_points = [key[0] for key in ordered for _ in groups[key]]
     exact_points = [[(v.numerator, v.denominator) for v in p] for p in canonical_points]
     payload = json.dumps([exact_points, best], separators=(',', ':'), allow_nan=False)
     return hashlib.sha256(payload.encode('ascii')).hexdigest(), dimensions
