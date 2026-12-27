@@ -97,7 +97,7 @@ def contact_is_active(contact: dict, time: float, duration: float) -> bool:
     return start <= time < end or (time == end == float(duration) and contact['end'] == duration)
 
 
-def _loop_seconds(value) -> Fraction:
+def loop_seconds(value) -> Fraction:
     """Keep exact times and recover common fractions after a JSON round trip."""
     if isinstance(value, Integral):
         return Fraction(int(value))
@@ -118,7 +118,7 @@ def evaluate_animation(rig: RigAsset, clip: dict | str, time: float, *, loop=Fal
     require(math.isfinite(time) and time >= 0, 'RIG_ANIMATION_TIME', 'Evaluation time must be finite and nonnegative.')
     duration = clip['duration']
     if loop and clip['loop']:
-        cycles, remainder = divmod(_loop_seconds(time), _loop_seconds(duration))
+        cycles, remainder = divmod(loop_seconds(time), loop_seconds(duration))
         local_time = float(remainder)
     else:
         cycles, local_time = 0, min(float(duration), float(time))

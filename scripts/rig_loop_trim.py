@@ -10,13 +10,14 @@ Travel on a limited root axis is refused because playback clamps it after
 interpolation and loop accumulation.
 Looping clips with net vertical travel are also refused: in-place playback
 does not accumulate any cycle displacement.
+Exact loop durations must keep the same cycle boundaries when saved as JSON.
 """
 from copy import deepcopy
 from decimal import Decimal
 import math
 from numbers import Integral, Number, Real
 
-from rig_animation import evaluate_track, validate_animation
+from rig_animation import evaluate_track, loop_seconds, validate_animation
 from rig_errors import RigError, finite_json, object_hash, require
 
 
@@ -96,6 +97,9 @@ def extract_root_motion(rig, clip):
     result = _copy_clip_value(clip)
     finite_json(result)
     _check_input(rig, clip, 'embedded')  # Validate original bounds before rounding.
+    if clip['loop']:
+        require(loop_seconds(clip['duration']) == loop_seconds(result['duration']),
+                'RIG_ROOT_MOTION_DURATION', 'Loop duration loses precision in JSON.')
     track = _root_track(rig, result)
     _check_embedded_track(rig, result, track)
     companion = dict(version=1, rig_id=clip['rig_id'], clip_id=clip['id'],

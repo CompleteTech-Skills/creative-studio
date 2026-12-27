@@ -138,6 +138,20 @@ class RootMotionTests(unittest.TestCase):
                 cycles, local = divmod(time, duration)
                 self.assertEqual((frame['cycle'], frame['time']), (cycles, float(local)))
 
+    def test_conversion_rejects_loop_duration_lost_in_json(self):
+        duration = Fraction(1, 10) + Fraction(1, 10**20)
+        self.track.update(times=[0, duration], values=[[0, 0, 0], [1, 0, 0]])
+        self.clip.update(duration=duration, loop=True, tracks=[self.track])
+        self.assertEqual(evaluate_animation(self.rig, self.clip, 1, loop=True)['cycle'], 9)
+        with self.assertRaises(RigError) as caught:
+            extract_root_motion(self.rig, self.clip)
+        self.assertEqual(caught.exception.report['code'], 'RIG_ROOT_MOTION_DURATION')
+        self.clip['loop'] = False
+        stationary, motion = extract_root_motion(self.rig, self.clip)
+        restored = restore_root_motion(self.rig, *json.loads(json.dumps([stationary, motion])))
+        self.assertEqual(evaluate_animation(self.rig, restored, 1)['pose'],
+                         evaluate_animation(self.rig, self.clip, 1)['pose'])
+
     def test_event_beyond_duration_at_json_precision(self):
         for time, duration in ((np.float32(4.3), 4.3), (4.2, np.float32(4.2)),
                                (Decimal('1.00000000000000001'), 1.0),
