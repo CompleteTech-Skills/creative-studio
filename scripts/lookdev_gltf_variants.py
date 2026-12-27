@@ -34,8 +34,8 @@ def _index(value, length, label):
 
 def _names(names):
     _array(names, 'variant names')
-    if any(not isinstance(name, str) or not name for name in names):
-        raise ValueError('variant names must be nonempty strings')
+    if any(not isinstance(name, str) for name in names):
+        raise ValueError('variant names must be strings')
     if len(set(names)) != len(names):
         raise ValueError('duplicate variant name')
     return names

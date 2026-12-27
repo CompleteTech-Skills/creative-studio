@@ -43,9 +43,28 @@ class VariantsTests(unittest.TestCase):
         self.assertEqual(result['extensions']['KHR_materials_variants']['variants'],
                          [{'name': name} for name in self.variants])
 
+    def test_empty_variant_name_roundtrip_and_replacement(self):
+        ext = 'KHR_materials_variants'
+        doc = self.document
+        doc['extensions'][ext] = {'variants': [{'name': ''}]}
+        doc['meshes'][0]['primitives'][0]['extensions'][ext] = {
+            'mappings': [{'material': 1, 'variants': [0]}]}
+
+        names, assignments = read_variants(doc)
+        self.assertEqual(names, [''])
+        self.assertEqual(assignments, [{'mesh': 0, 'primitive': 0, 'mappings': [
+            {'material': 1, 'variants': ['']}]}])
+        self.assertEqual(attach_variants(doc, names, assignments), doc)
+
+        assignments[0]['mappings'][0]['variants'] = ['red']
+        replaced = attach_variants(doc, ['red'], assignments)
+        self.assertEqual(read_variants(replaced), (['red'], assignments))
+
     def test_invalid_input_rejected_without_mutation(self):
         cases = [
             (['red', 'red'], self.assignments),
+            (['', ''], []),
+            ([None], []),
             (self.variants, [{'mesh': 2, 'primitive': 0, 'mappings': []}]),
             (self.variants, [{'mesh': 0, 'primitive': -1, 'mappings': []}]),
             (self.variants, [{'mesh': 0, 'primitive': 0, 'mappings': [{'material': 3, 'variants': ['red']}]}]),
