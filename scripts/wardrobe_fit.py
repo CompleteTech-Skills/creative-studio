@@ -15,7 +15,7 @@ import numpy as np
 
 from rig_attachments import socket_world
 from rig_errors import require
-from rig_math import EPS, decompose, qmatrix, transform_points
+from rig_math import EPS, IDENTITY_Q, decompose, qmatrix, transform_points
 from rig_skeleton import bone_tail, evaluate_fk
 
 
@@ -25,7 +25,9 @@ def fit_wearable(rig, geometry, socket_id, reference_span, reference_radius, *,
 
     Uniform mode uses the span ratio on all axes. Anisotropic mode uses that
     ratio along the bone and the measured cross-section ratio perpendicular to
-    it. Body measurement uses undeformed rest geometry, not a posed mesh.
+    it. Socket orientation composes the world bone rotation and attachment
+    rotation, independently of their scales; the anchor is the native socket
+    position. Body measurement uses undeformed rest geometry, not a posed mesh.
     """
     socket = socket_world(rig, None, socket_id)
     require(mode in ('rigid_uniform', 'anisotropic_bone_span'), 'RIG_WARDROBE_MODE', 'Unsupported fitting mode.')
@@ -40,7 +42,8 @@ def fit_wearable(rig, geometry, socket_id, reference_span, reference_radius, *,
     span = float(np.linalg.norm(tail - head))
     require(math.isfinite(span) and span > EPS, 'RIG_WARDROBE_SPAN', 'Target bone span is degenerate.')
     axis = (tail - head) / span
-    rotation = qmatrix(decompose(socket)['rotation'])
+    rotation = (qmatrix(decompose(world[entry['bone']])['rotation']) @
+                qmatrix(entry['transform'].get('rotation', IDENTITY_Q)))
     local_axis = rotation.T @ axis
     axial = span / reference_span
     radial = axial

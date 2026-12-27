@@ -11,7 +11,7 @@ from rig_demo import tube
 from rig_errors import RigError
 from rig_math import axis_angle, qmatrix
 from rig_models import Geometry, Mesh, RigAsset, validate_geometry
-from rig_skeleton import skeleton_from_heads
+from rig_skeleton import skeleton_from_heads, validate_skeleton
 from rig_templates import load_rig_template
 from wardrobe_fit import fit_wearable
 
@@ -35,6 +35,37 @@ def wearable():
 
 
 class WardrobeFitTests(unittest.TestCase):
+    def test_rotated_socket_on_nonuniformly_scaled_bone(self):
+        skeleton = skeleton_from_heads([dict(id='root', parent=None, role='root',
+                                              head=[0, 0, 0], tail=[0, 1, 0])])
+        skeleton['bones'][0]['rest']['scale'] = [2, 1, 1]
+        validate_skeleton(skeleton)
+        rotation = axis_angle([0, 0, 1], np.pi / 4).tolist()
+        attachment = dict(id='socket', bone='root', transform=dict(
+            translation=[.2, .3, 0], rotation=rotation, scale=[1, 1, 1]))
+        body = tube('body', [[0, 0, 0], [0, 1, 0]], .2, 0, subdivisions=4)
+        rig = RigAsset(dict(skeleton=skeleton, attachments=[attachment]), Geometry([body]))
+        item = wearable()
+        item.meshes[0].morphs = {'shape': {'POSITION': np.array([[.01, .02, 0.]] * 3)}}
+        before = deepcopy(item)
+        orient = qmatrix(rotation)
+        for mode, radial in [('rigid_uniform', 1.), ('anisotropic_bone_span', 2.)]:
+            with self.subTest(mode=mode):
+                fitted, socket = fit_wearable(rig, item, 'socket', 1., .1,
+                                              mode=mode, body_meshes=['body'])
+                # The orientation is the bone rotation followed by the socket
+                # rotation; scaling uses the world bone axis, not socket shear.
+                linear = np.diag([radial, 1., radial]) @ orient
+                np.testing.assert_allclose(socket[:3, 3], [.4, .3, 0], atol=1e-8)
+                np.testing.assert_allclose(fitted.meshes[0].positions,
+                                           item.meshes[0].positions @ linear.T + socket[:3, 3], atol=1e-8)
+                normal = item.meshes[0].attributes['NORMAL'] @ np.linalg.inv(linear)
+                normal /= np.linalg.norm(normal, axis=1, keepdims=True)
+                np.testing.assert_allclose(fitted.meshes[0].attributes['NORMAL'], normal, atol=1e-8)
+                np.testing.assert_allclose(fitted.meshes[0].morphs['shape']['POSITION'],
+                                           item.meshes[0].morphs['shape']['POSITION'] @ linear.T, atol=1e-8)
+        np.testing.assert_array_equal(item.meshes[0].positions, before.meshes[0].positions)
+
     def test_duplicate_socket_uses_last_bone_for_scale(self):
         rig, span = fixture()
         other = next(b for b in rig.skeleton['bones'] if b['id'] == 'forearm.left')
