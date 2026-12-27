@@ -1199,9 +1199,12 @@ class EditorRepository:
     def begin_drag(self, expected_revision, *, expected_sha256=None):
         """Remember a saved base. Preview state remains local and nonpersistent."""
         _require(self._drag is None, 'DRAG', 'Finish or cancel the current drag first.')
-        head = self._head(); self._check_expected(head, expected_revision, expected_sha256)
-        self._drag = dict(revision=head['revision'], sha256=head['sha256'], commands=None)
-        return self.snapshot()
+        snapshot = self.snapshot()
+        self._check_expected(snapshot, expected_revision, expected_sha256)
+        with self._autosave_lock:
+            _require(self._drag is None, 'DRAG', 'Finish or cancel the current drag first.')
+            self._drag = dict(revision=snapshot['revision'], sha256=snapshot['sha256'], commands=None)
+        return snapshot
 
     @_repository_io
     def preview_drag(self, commands):

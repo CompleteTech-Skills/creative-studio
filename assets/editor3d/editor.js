@@ -25,8 +25,11 @@ let renderer,
   boneObjects = new Map(),
   saving = false,
   loading = false,
+  pendingReload = null,
+  installingRevision = null,
   busy = false,
   drag = null,
+  translationSnap = 0,
   pointer = null,
   bookmark = null,
   copied = null,
@@ -304,7 +307,9 @@ function nativeCommands(commands) {
   });
 }
 function updateBusy() {
+  loading = pendingReload !== null || installingRevision !== null;
   busy = saving || loading;
+  window.editorReady = sceneAvailable && !loading;
   inspect();
   attach();
   $("undo").disabled = busy || !currentSnapshot?.undo_available;
@@ -547,18 +552,20 @@ function setSceneAvailable(available) {
   orbit.enabled = available && $("view").value !== "camera";
   inspect();
 }
-async function install(source) {
+async function install(snapshot) {
+  // A late command or history response must not cancel a newer GLB decode.
+  if (snapshot.revision < revision || snapshot.revision < installingRevision) {
+    updateBusy();
+    return false;
+  }
   cancelDrag();
   const epoch = ++loadEpoch;
-  loading = true;
-  window.editorReady = false;
+  installingRevision = snapshot.revision;
   updateBusy();
   // Decode into private objects. A superseded load must never change the
   // displayed scene, its animation mixers or the revision used for commands.
   const decoded = new Map(), animations = [], warnings = [];
   try {
-    const snapshot = await source;
-    if (epoch !== loadEpoch || snapshot.revision < revision) return false;
     const state = snapshot.viewport_state;
     if (!state || state.revision !== snapshot.revision || state.sha256 !== snapshot.sha256)
       throw Error("The repository supplied no exact native viewport evaluation.");
@@ -598,9 +605,8 @@ async function install(source) {
     throw error;
   } finally {
     if (epoch === loadEpoch) {
-      loading = false;
+      installingRevision = null;
       updateBusy();
-      window.editorReady = sceneAvailable;
     } else {
       for (const object of decoded.values()) disposeResources(object);
     }
@@ -765,7 +771,24 @@ function displaySnapshot(snapshot, decoded, animations, warnings) {
   $("status").textContent = "Loaded saved revision " + revision;
 }
 async function reload(frame = false) {
-  const displayed = await install(api("snapshot"));
+  // Block edits during the fetch. Only supersede a decode once we know
+  // the revision, since a POST may finish while the GET is in flight.
+  cancelDrag();
+  const request = api("snapshot");
+  pendingReload = request;
+  updateBusy();
+  let snapshot;
+  try {
+    snapshot = await request;
+  } catch (error) {
+    if (request !== pendingReload) return false;
+    pendingReload = null;
+    updateBusy();
+    throw error;
+  }
+  if (request !== pendingReload) return false;
+  pendingReload = null;
+  const displayed = await install(snapshot);
   if (frame && displayed !== false) frameScene();
   return displayed;
 }
@@ -1290,15 +1313,29 @@ function setView() {
 $("view").onchange = setView;
 $("tool").onchange = () => gizmo.setMode($("tool").value);
 $("space").onchange = () => gizmo.setSpace($("space").value);
+function updateTranslationSnap() {
+  // TransformControls treats the free handle as world-space even in local mode.
+  const local = gizmo.space === "local" && gizmo.axis !== "XYZ";
+  gizmo.setTranslationSnap(local && translationSnap ? translationSnap : null);
+}
+function snapWorldTranslation() {
+  if (!translationSnap || gizmo.mode !== "translate" || !gizmo.axis || gizmo.translationSnap) return;
+  // The built-in world snap accounts only for parent translation.
+  const {position, parent} = gizmo.object;
+  const point = parent.localToWorld(position.clone());
+  for (const axis of gizmo.axis.toLowerCase())
+    point[axis] = Math.round(point[axis] / translationSnap) * translationSnap;
+  position.copy(parent.worldToLocal(point));
+}
 $("snap").onchange = () => {
-  const value = Number($("snap").value);
-  if (!Number.isFinite(value) || value < 0 || value > 100) {
+  translationSnap = Number($("snap").value);
+  if (!Number.isFinite(translationSnap) || translationSnap < 0 || translationSnap > 100) {
+    translationSnap = 0;
     $("snap").value = 0;
-    return;
   }
-  gizmo.setTranslationSnap(value || null);
-  gizmo.setRotationSnap(value ? THREE.MathUtils.degToRad(15) : null);
-  gizmo.setScaleSnap(value || null);
+  updateTranslationSnap();
+  gizmo.setRotationSnap(translationSnap ? THREE.MathUtils.degToRad(15) : null);
+  gizmo.setScaleSnap(translationSnap || null);
 };
 function shading() {
   const mode = $("shading").value;
@@ -1461,6 +1498,8 @@ function initialize() {
     orbit.minDistance = 0.01;
     gizmo = new TransformControls(camera, renderer.domElement);
     world.add(gizmo.getHelper());
+    gizmo.addEventListener("space-changed", updateTranslationSnap);
+    gizmo.addEventListener("axis-changed", updateTranslationSnap);
     gizmo.addEventListener("dragging-changed", (e) => {
       orbit.enabled = sceneAvailable && $("view").value !== "camera" && !e.value;
       if (e.value) {
@@ -1550,6 +1589,7 @@ function initialize() {
           cancelDrag(false);
           return;
         }
+        snapWorldTranslation();
         const transforms = dragTransforms(drag);
         if (transforms) {
           for (const [id, transform] of transforms) {

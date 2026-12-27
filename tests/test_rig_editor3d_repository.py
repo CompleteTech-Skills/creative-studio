@@ -344,6 +344,39 @@ raise AssertionError('writer was not excluded')
         self.assertEqual(self.mesh_x(EditorRepository(self.repo.root).snapshot()),6)
         self.assertEqual(len(self.repo.history()),6)
 
+    def test_begin_drag_keeps_verified_base_across_intervening_save(self):
+        base = self.repo.snapshot()
+        other = EditorRepository(self.repo.root)
+        read_head = self.repo._head
+
+        def read_then_save(**kwargs):
+            head = read_head(**kwargs)
+            if head['revision'] == 0:
+                other.apply(0, self.move(5), 'other')
+            return head
+
+        with patch.object(self.repo, '_head', side_effect=read_then_save):
+            started = self.repo.begin_drag(0, expected_sha256=base['sha256'])
+        self.assertEqual(started, base)
+        preview = self.repo.preview_drag(self.move(7))
+        self.assertEqual((preview['revision'], preview['sha256']), (started['revision'], started['sha256']))
+        current = self.repo.cancel_drag()
+        self.assertEqual(current['revision'], 1)
+        for revision, digest in ((0, current['sha256']), (1, base['sha256'])):
+            with self.assertRaises(RigError) as stale:
+                self.repo.begin_drag(revision, expected_sha256=digest)
+            self.assertEqual(stale.exception.report['code'], 'EDITOR3D_STALE')
+
+    def test_failed_drag_snapshot_does_not_block_autosave_or_retry(self):
+        self.repo.request_autosave()
+        with patch.object(self.repo, '_bundle', side_effect=OSError('read failed')):
+            with self.assertRaises(RigError) as failed:
+                self.repo.begin_drag(0)
+        self.assertEqual(failed.exception.report['code'], 'EDITOR3D_FILE')
+        self.assertTrue(self.repo.autosave(force=True)['saved'])
+        self.assertEqual(self.repo.begin_drag(0)['revision'], 0)
+        self.repo.cancel_drag()
+
     def test_drag_preview_cancel_and_single_commit(self):
         before=(self.repo.root/'HEAD.json').read_bytes()
         self.repo.begin_drag(0)

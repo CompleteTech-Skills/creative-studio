@@ -199,12 +199,12 @@ class EditorNativeStateTests(unittest.TestCase):
             finally:browser.close()
 
     @contextmanager
-    def plain_editor(self):
+    def open_editor(self, mode='plain'):
         from playwright.sync_api import sync_playwright
         from browser_runtime import launch_chromium
 
         with sync_playwright() as runtime, closing(launch_chromium(runtime)) as browser:
-            repository, _ = self.fixture('plain')
+            repository, _ = self.fixture(mode)
             with EditorServer(repository, workers=2) as server:
                 thread = threading.Thread(target=server.serve_forever, daemon=True)
                 thread.start()
@@ -222,7 +222,7 @@ class EditorNativeStateTests(unittest.TestCase):
     def test_invalid_numeric_edits_restore_inspector_without_commands(self):
         from playwright.sync_api import expect
 
-        with self.plain_editor() as (page, repository):
+        with self.open_editor() as (page, repository):
             posts = []
             page.on('request', lambda request: posts.append(request.url) if request.method == 'POST' else None)
             for label, entry in [('translation X', ''), ('rotation Y', '-'), ('scale Z', '1e')]:
@@ -250,7 +250,7 @@ class EditorNativeStateTests(unittest.TestCase):
         from unittest.mock import patch
         from playwright.sync_api import expect
 
-        with patch('editor3d_viewer.MAX_PREVIEW_DECODED_VERTICES', 0), self.plain_editor() as (page, _):
+        with patch('editor3d_viewer.MAX_PREVIEW_DECODED_VERTICES', 0), self.open_editor() as (page, _):
             warning = page.locator('#diagnostic')
             status = page.locator('#status')
 
@@ -283,6 +283,60 @@ class EditorNativeStateTests(unittest.TestCase):
             expect(status).to_have_text('Loaded saved revision 4')
             expect(warning).to_be_hidden()
 
+    def delay_snapshot_assets(self, page):
+        def glb(route):
+            response = route.fetch()
+            data = response.json()
+            for asset in data['viewport_assets'].values():
+                asset.update(format='glb', data='')
+            route.fulfill(response=response, json=data)
+
+        page.route('**/api/snapshot', glb)
+        page.evaluate("""async () => {
+            const {GLTFLoader} = await import('/vendor/examples/jsm/loaders/GLTFLoader.js');
+            const {Group} = await import('/vendor/build/three.module.min.js');
+            window.release = [];
+            GLTFLoader.prototype.parseAsync = () => new Promise(resolve => {
+                release.push(() => resolve({scene:new Group(), animations:[]}));
+            });
+        }""")
+
+    @unittest.skipUnless(os.environ.get('HATCH_EDITOR_BROWSER_TEST') == '1', 'Enable actual browser proof explicitly.')
+    def test_late_edit_and_history_cannot_supersede_newer_decoding_snapshot(self):
+        with self.open_editor() as (page, repository):
+            self.delay_snapshot_assets(page)
+            page.evaluate("""() => {
+                const send = window.fetch;
+                window.fetch = async (url, options) => {
+                    const response = await send(url, options);
+                    if (options?.method === 'POST')
+                        await new Promise(resolve => window.releasePost = resolve);
+                    return response;
+                };
+            }""")
+            for index, action in enumerate(('commands', 'undo')):
+                with self.subTest(action=action):
+                    page.evaluate("""action => {
+                        window.releasePost = null;
+                        window.pending = action === 'undo' ? document.getElementById('undo').onclick() :
+                            hatchEditor.commit([{op: 'set-node', id: 'mesh', patch: {name: 'First edit'}}]);
+                    }""", action)
+                    page.wait_for_function('() => !!window.releasePost')
+                    saved = repository.apply(2 * index + 1, dict(schema_version=1, commands=[
+                        dict(operation='rename', parameters=dict(identifier='mesh', name=f'Other {index}'))
+                    ]), f'other-{index}')
+                    page.evaluate('() => { window.refreshing = hatchEditor.reload(); }')
+                    page.wait_for_function('count => release.length === count', arg=index + 1)
+                    page.evaluate('() => { releasePost(); return pending; }')
+                    self.assertFalse(page.evaluate('window.editorReady'))
+                    self.assertTrue(page.locator('#delete').is_disabled())
+                    page.evaluate('i => { release[i](); return refreshing; }', index)
+                    self.assertTrue(page.evaluate('window.editorReady'))
+                    self.assertEqual(page.evaluate('hatchEditor.snapshot.revision'), saved['revision'])
+                    self.assertEqual(page.evaluate('hatchEditor.snapshot.sha256'), saved['sha256'])
+                    self.assertEqual(page.locator('#name').input_value(), f'Other {index}')
+                    self.assertTrue(page.locator('#undo').is_enabled())
+
     @unittest.skipUnless(os.environ.get('HATCH_EDITOR_BROWSER_TEST') == '1', 'Enable actual browser proof explicitly.')
     def test_reload_blocks_edits_until_latest_asset_finishes(self):
         from playwright.sync_api import sync_playwright
@@ -303,22 +357,7 @@ class EditorNativeStateTests(unittest.TestCase):
                             translation=[8, 0, 0], rotation=[0, 0, 0, 1], scale=[1, 1, 1])))
                     ]), 'other-window')
 
-                    def glb(route):
-                        response = route.fetch()
-                        data = response.json()
-                        for asset in data['viewport_assets'].values():
-                            asset.update(format='glb', data='')
-                        route.fulfill(response=response, json=data)
-
-                    page.route('**/api/snapshot', glb)
-                    page.evaluate("""async () => {
-                        const {GLTFLoader} = await import('/vendor/examples/jsm/loaders/GLTFLoader.js');
-                        const {Group} = await import('/vendor/build/three.module.min.js');
-                        window.release = [];
-                        GLTFLoader.prototype.parseAsync = () => new Promise(resolve => {
-                            release.push(() => resolve({scene:new Group(), animations:[]}));
-                        });
-                    }""")
+                    self.delay_snapshot_assets(page)
                     posts = []
                     page.on('request', lambda request: posts.append(request.url) if request.method == 'POST' else None)
                     page.click('#refresh')
@@ -434,6 +473,33 @@ class EditorNativeStateTests(unittest.TestCase):
                     self.assertEqual(page.evaluate('window.hatchEditor.errors'),[])
                 finally:browser.close()
         finally:server.shutdown();server.server_close();thread.join(timeout=5)
+
+    @unittest.skipUnless(os.environ.get('HATCH_EDITOR_BROWSER_TEST') == '1', 'Enable actual browser proof explicitly.')
+    def test_world_grid_drag_under_transformed_parent_reopens_on_grid(self):
+        for mode in ('multi-drag', 'parent-order'):
+            with self.subTest(mode=mode), self.open_editor(mode) as (page, repository):
+                original = SceneGraph(repository.snapshot()['scene']).evaluate_base('mesh')['world_matrix']
+                expected = np.array(original, dtype=float)[:3, 3]
+                expected[0] = 1
+                page.fill('#snap', '1')
+                page.locator('#snap').press('Tab')
+                preview = page.evaluate("""() => {
+                    const {gizmo, camera} = hatchEditor;
+                    gizmo.axis = 'X';
+                    gizmo.getHelper().updateMatrixWorld(true);
+                    const start = gizmo.worldPosition.clone();
+                    const target = start.clone().setX(1.2);
+                    gizmo.pointerDown({...start.project(camera), button: 0});
+                    gizmo.pointerMove({...target.project(camera), button: -1});
+                    const position = gizmo.object.getWorldPosition(start).toArray();
+                    gizmo.pointerUp({button: 0});
+                    return position;
+                }""")
+                np.testing.assert_allclose(preview, expected, atol=1e-7)
+                page.wait_for_function('() => hatchEditor.snapshot.revision === 1')
+                reopened = EditorRepository(repository.root).snapshot()
+                world = SceneGraph(reopened['scene']).evaluate_base('mesh')['world_matrix']
+                np.testing.assert_allclose(np.asarray(world)[:3, 3], expected, atol=1e-7)
 
     @unittest.skipUnless(os.environ.get('HATCH_EDITOR_BROWSER_TEST') == '1', 'Enable actual native-state browser proof explicitly.')
     def test_real_mouse_gizmo_move_saves_and_reopens_native_state(self):
