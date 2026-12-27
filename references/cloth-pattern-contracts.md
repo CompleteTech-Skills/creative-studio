@@ -94,6 +94,32 @@ lengths, and uses the smaller `triangle_target_edge_m` of the two panels. Where 
 by a false `flip_direction`, its triangles have to be turned over to weld it into one consistently
 oriented surface.
 
+### Boundary sampling
+
+`scripts/cloth_pattern_seams.py` exposes `sample_boundaries(pattern, *, max_samples=1000000)`
+for a pattern already checked with `validate_contract`. It samples every outer contour, cutout
+and dart in outline order, retaining each original corner. Each panel has one `vertices` array
+of 2D meter coordinates and `contours` with `kind`, `id` (null for the outer contour) and local
+`indices`; contours do not repeat the closing vertex. Indices are stable for the same input.
+
+Each `stitches` entry identifies a seam or dart and has ordered `edges` and `pairs`. An edge
+contains local index sequences `a` and `b` in corresponding sewing order, plus `lengths_m`,
+`ease_fraction` and `numerical_slack_m`. Each stitch pair is `((panel_id, index),
+(panel_id, index), 0.0)`; shared corners occur once per consecutive stitch sequence. Dart tips
+can pair a vertex with itself. Each pair of edges uses equal subdivisions based on the longer
+edge and the smaller panel target, so neither side exceeds that target. The fractions along each
+paired edge match, including on eased edges; actual distances along them differ when lengths differ.
+
+Length differences at most the contract's 0.5 mm tolerance are reported as numerical slack,
+with zero ease; larger differences are reported as the full relative length difference and zero
+slack. The input's maximum ease is an allowance, not a measurement of intent. Rounded lengths
+and deliberate ease within the tolerance cannot be distinguished from the record alone.
+
+Before allocating sample arrays the sampler bounds the sum of contour vertices and a
+conservative count of stitch entries to `max_samples` (at most one million), raising `ValueError`
+if exceeded. This is a boundary limit, not a bound on future interior triangulation. Tacks,
+triangles, UV packing, placement and dynamics remain outside this sampler.
+
 ## Tacks
 
 A tack limits the distance between two single points of the cloth, on one panel or on two. With a
