@@ -26,14 +26,23 @@ class SkillManifestTests(unittest.TestCase):
         self.skill = read('SKILL.md')
         self.name = re.search(r'(?m)^name: (\S+)$', self.skill).group(1)
 
-    def test_foundations_pair_acoustic_and_cloth_guides_with_their_validators(self):
+    def test_foundations_pair_guides_with_their_validators(self):
         foundations = self.skill.split('## 3D document foundations\n', 1)[1].split('\n## ', 1)[0]
-        for guide, script in (('acoustic-contracts', 'acoustic'), ('cloth-pattern-contracts', 'cloth_pattern')):
+        validators = (
+            ('model3d/blender-named-parts', 'model3d.py validate --file MANIFEST --root PROJECT_ROOT'),
+            ('pbr-material-presets', 'pbr_library_contracts.py validate --file FILE'),
+            ('cinematics3d-contracts', 'cinematics3d_contracts.py --validate FILE'),
+            ('acoustic-contracts', 'acoustic.py validate --file FILE'),
+            ('cloth-pattern-contracts', 'cloth_pattern.py validate --file FILE'),
+        )
+        for guide, command in validators:
             with self.subTest(guide=guide):
                 target = f'references/{guide}.md'
                 entries = [line for line in foundations.splitlines() if target in local_links(line)]
                 self.assertEqual(len(entries), 1)
-                self.assertIn(f'python scripts/{script}.py validate --file FILE', entries[0])
+                validator = f'python scripts/{command}'
+                self.assertIn(validator, entries[0])
+                self.assertEqual(foundations.count(validator), 1)
 
     def test_acoustic_contract_lists_validator_and_guide_together(self):
         contracts = read('docs/capabilities.md').split('## Other contracts\n', 1)[1].split('\n## ', 1)[0]
@@ -73,13 +82,27 @@ class SkillManifestTests(unittest.TestCase):
             with self.subTest(guide=guide):
                 self.assertIn('references/' + guide, links)
 
+    def test_single_models_entry_links_all_model_guides(self):
+        foundations = self.skill.split("## 3D document foundations\n", 1)[1].split("\n## ", 1)[0]
+        entries = [line for line in self.skill.splitlines() if line.startswith("- **Models:**")]
+        self.assertEqual(len(entries), 1)
+        self.assertIn(entries[0], foundations.splitlines())
+        links = local_links(entries[0])
+        for guide in ("model3d-contracts.md", "model3d/mesh-foundation.md", "model3d/ply.md",
+                      "model3d/blender-named-parts.md", "model3d/collider-vertex-limit-status.md"):
+            with self.subTest(guide=guide):
+                self.assertIn("references/" + guide, links)
+
     def test_reference_map_links_continuity_replay_guide(self):
         reference_map = self.skill.split('## Reference map\n', 1)[1].split('\n## ', 1)[0]
         self.assertIn('references/continuity-temporal.md', local_links(reference_map))
 
     def test_foundations_link_pbr_preset_guide(self):
         foundations = self.skill.split('## 3D document foundations\n', 1)[1].split('\n## ', 1)[0]
-        self.assertIn('references/pbr-material-presets.md', local_links(foundations))
+        entries = [line for line in self.skill.splitlines() if line.startswith('- **Materials**')]
+        self.assertEqual(len(entries), 1)
+        self.assertIn(entries[0], foundations.splitlines())
+        self.assertIn('references/pbr-material-presets.md', local_links(entries[0]))
 
     def test_models_link_to_ply_guide(self):
         models = next(line for line in self.skill.splitlines() if line.startswith('- **Models:**'))

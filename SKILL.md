@@ -87,8 +87,8 @@ Read [3D foundations](references/3d-foundations.md) before authoring separately 
 
 - **Animation:** `python scripts/animation3d.py validate --file FILE`; see [animation contracts](references/3d-animation-contracts.md) and [pose editing](references/3d-animation-poses.md).
 - **Scenes:** `python scripts/scene3d_contracts.py PROJECT_ROOT` and `python scripts/scene3d_edit.py`; see [Scene3D contracts](references/scene3d-contracts.md) and [service](references/scene3d-service.md).
-- **Models:** `python scripts/model3d.py validate --file MANIFEST --root PROJECT_ROOT` and `python scripts/model3d.py mesh ...`; see [Model3D contracts](references/model3d-contracts.md), [mesh foundation](references/model3d/mesh-foundation.md), [PLY Python interface](references/model3d/ply.md), and [collider vertex limit prerequisite and status](references/model3d/collider-vertex-limit-status.md).
-- [PBR material presets](references/pbr-material-presets.md) — `python scripts/pbr_library_contracts.py validate --file FILE`.
+- **Models:** `python scripts/model3d.py validate --file MANIFEST --root PROJECT_ROOT` and `python scripts/model3d.py mesh ...`. See [contracts](references/model3d-contracts.md), [meshes](references/model3d/mesh-foundation.md), [PLY](references/model3d/ply.md), [named parts in Blender](references/model3d/blender-named-parts.md) and [collider vertex limits](references/model3d/collider-vertex-limit-status.md).
+- **Materials** [PBR presets](references/pbr-material-presets.md) — `python scripts/pbr_library_contracts.py validate --file FILE`
 - [Cinematic contracts](references/cinematics3d-contracts.md) — `python scripts/cinematics3d_contracts.py --validate FILE`
 - [Room acoustics](references/acoustic-contracts.md) — `python scripts/acoustic.py validate --file FILE`
 - [Cloth patterns](references/cloth-pattern-contracts.md) — `python scripts/cloth_pattern.py validate --file FILE`
