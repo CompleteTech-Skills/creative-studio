@@ -1,7 +1,6 @@
 """Save, edit and independently verify named static Model3D parts with Blender."""
 from __future__ import annotations
 
-from fractions import Fraction
 from pathlib import Path
 import tempfile
 
@@ -13,6 +12,7 @@ from rig_errors import RigError, atomic_json, require, sha256
 from rig_geometry import MIN_SCENE_EXTENT_M
 from rig_gltf import GltfBuilder, export_geometry, read_gltf
 from rig_import import load_character_model
+from rig_mesh_precision import exact_coordinates
 from rig_models import Geometry, validate_geometry
 
 
@@ -32,7 +32,7 @@ def _names(values):
 
 def _oriented_areas(points, triangles):
     """Return exact area vectors for the profile's bounded interchange faces."""
-    vertices = [tuple(Fraction(float(value)) for value in point) for point in points]
+    vertices = exact_coordinates(points)
     for i, j, k in triangles:
         a, b, c = vertices[i], vertices[j], vertices[k]
         left = [y - x for x, y in zip(a, b)]
@@ -66,15 +66,16 @@ def _profile(geometry, part, delta, color):
             'MODEL3D_BLENDER_PROFILE', 'Only used, untextured material slots are supported.')
     source_positions = {}
     for mesh in geometry.meshes:
+        positions = np.asarray(mesh.positions)
         require(not (mesh.attributes or mesh.morphs or mesh.morph_defaults)
                 and isinstance(mesh.region, str) and len(mesh.region) <= 128
-                and np.max(np.abs(np.asarray(mesh.positions, dtype=float))) <= 10000
+                and positions.dtype.kind in 'iuf' and positions.min() >= -10000 and positions.max() <= 10000
                 and len(np.unique(mesh.triangles)) == len(mesh.positions),
                 'MODEL3D_BLENDER_PROFILE', 'Expected referenced static positions within 10000 meters and triangle indices only.')
-        points = np.asarray(mesh.positions, dtype=np.float32)
+        points = np.asarray(positions, dtype=np.float32)
         require(len(np.unique(points, axis=0)) == len(points), 'MODEL3D_BLENDER_PROFILE',
                 'This geometry-only profile requires distinct vertex positions within each part.')
-        require(_preserves_winding(mesh.positions, points, mesh.triangles), 'MODEL3D_BLENDER_PROFILE',
+        require(_preserves_winding(positions, points, mesh.triangles), 'MODEL3D_BLENDER_PROFILE',
                 'Float32 conversion must preserve face winding and nonzero area.', asset=mesh.id)
         source_positions[mesh.id] = points
     _require_scene_extent(source_positions.values(), 'source')
@@ -90,8 +91,8 @@ def _profile(geometry, part, delta, color):
     positions = source_positions[part]
     moved = positions + delta
     require(np.any(positions != moved) and len(np.unique(moved, axis=0)) == len(positions)
-            and color[3] == 1 and not np.allclose(color, old.get('pbrMetallicRoughness', {}).get('baseColorFactor', [1]*4),
-                                                   rtol=0, atol=1e-6),
+            and not np.allclose(color, old.get('pbrMetallicRoughness', {}).get('baseColorFactor', [1]*4),
+                                rtol=0, atol=1e-6),
             'MODEL3D_BLENDER_EDIT', 'Edit must move the mesh, preserve distinct positions and change its opaque color.')
     require(_preserves_winding(positions, moved, target.triangles), 'MODEL3D_BLENDER_EDIT',
             'The float32 edit must preserve face winding and nonzero area.', asset=part)
@@ -159,6 +160,7 @@ def _verify(path, geometry, part, delta, color, material_name, fixture):
     # _profile guarantees unique expected names, including any copy for the edit.
     # Blender may reorder slots, but all users of a slot must share one index.
     material_indices = {}
+    rgb_by_part = {}
     for actual in decoded.meshes:
         source = by_id[actual.id]
         positions = np.asarray(source.positions, dtype=np.float32)
@@ -195,10 +197,13 @@ def _verify(path, geometry, part, delta, color, material_name, fixture):
         expected_name = material_name if source.id == part else old['name']
         require(material_indices.setdefault(expected_name, index) == index,
                 'MODEL3D_BLENDER_VERIFY', 'Exported material sharing changed.', asset=source.id)
+        actual_color = pbr.get('baseColorFactor', [1]*4)
         require(actual_mat.get('name') == expected_name
-                and np.allclose(pbr.get('baseColorFactor', [1]*4), expected_color, rtol=0, atol=1e-6)
+                and np.allclose(actual_color, expected_color, rtol=0, atol=1e-6)
                 and all(abs(pbr.get(k, 1) - expected.get(k, 1)) <= 1e-6 for k in ('roughnessFactor', 'metallicFactor')),
                 'MODEL3D_BLENDER_VERIFY', 'Exported part material differs from the expected edit.', asset=source.id)
+        rgb_by_part[source.id] = actual_color[:3]
+    return rgb_by_part
 
 
 def roundtrip_named_part(geometry, destination, *, part, offset_m, base_color, fixture, executable=None, timeout=120):
@@ -211,6 +216,7 @@ def roundtrip_named_part(geometry, destination, *, part, offset_m, base_color, f
             'MODEL3D_BLENDER_PROFILE', 'Specify fixture provenance and a 1-300 second per-process timeout.')
     delta = _vector(offset_m, 3, -10000, 10000)
     color = _vector(base_color, 4, 0, 1)
+    require(base_color[3] == 1, 'MODEL3D_BLENDER_EDIT', 'The requested base color must be opaque.')
     shared, material_name = _profile(geometry, part, delta, color)
     destination = Path(destination)
     require('\0' not in str(destination), 'MODEL3D_EXPORT_PATH',
@@ -251,8 +257,11 @@ def roundtrip_named_part(geometry, destination, *, part, offset_m, base_color, f
                         _record_fixture(artifact, fixture)
                     hashes[artifact.name] = sha256(artifact)
         require(len(set(versions)) == 1, 'MODEL3D_BLENDER_VERIFY', 'Blender version changed during the roundtrip.')
-        _verify(before, geometry, None, delta, color, material_name, fixture)
-        _verify(after, geometry, part, delta, color, material_name, fixture)
+        before_rgb = _verify(before, geometry, None, delta, color, material_name, fixture)
+        after_rgb = _verify(after, geometry, part, delta, color, material_name, fixture)
+        # The two tolerance intervals can overlap after Blender rounds the source.
+        require(before_rgb[part] != after_rgb[part], 'MODEL3D_BLENDER_VERIFY',
+                'The target material RGB did not change between reopened exports.', asset=part)
         require(all(sha256(out / name) == digest for name, digest in hashes.items()),
                 'MODEL3D_BLENDER_VERIFY', 'An earlier artifact changed during a later authoring stage.')
         receipt = dict(schema_version=1, blender_version=versions[0], fixture=fixture, edit=edit,

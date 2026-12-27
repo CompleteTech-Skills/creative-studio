@@ -57,11 +57,14 @@ name `edited.<part ID>`. Source-authored normals, UVs, textures, morphs, skins,
 animation, scene hierarchies, optimization and review have other owners.
 The geometry check uses the float32 interchange positions. Both the source and
 edited scene must span more than 1e-7 meters on at least one axis. Admission
-rejects faces that collapse or reverse during conversion or the translated edit.
+checks winding against the original coordinate precision and rejects faces
+that collapse or reverse during conversion or the translated edit.
 Verification permits exporter vertex renumbering and normal splits while
 checking every oriented triangle and its owning part. Both reopened exports
 must omit animations, skins, joint and weight attributes, morph targets and
 mesh or node weights. The color and scalar material tolerance is 1e-6.
+The target's bound RGB must also differ between the two reopened exports,
+even when a single color would satisfy both tolerance checks.
 Each reopened export must preserve a single material index for all parts
 sharing a slot, except for the edited target's private copy in `edited.glb`.
 The raw output material check rejects vertex colors, textures, double-sided

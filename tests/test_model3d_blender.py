@@ -1,4 +1,5 @@
 import base64
+from copy import deepcopy
 import io
 import json
 import os
@@ -16,7 +17,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
 
 from model3d_blender import roundtrip_named_part, _verify
 from rig_errors import RigError, read_json, sha256
-from rig_gltf import read_gltf
+from rig_gltf import build_static_gltf, read_gltf
 from rig_import import load_character_model
 from rig_models import Geometry, Mesh
 
@@ -28,6 +29,35 @@ def fixture_geometry():
                      Mesh('fin', points / 2 + [2, 0, 1], faces.copy(), name='Fin mesh', region='side')],
                     [{'name': 'Clay', 'pbrMetallicRoughness': {
                         'baseColorFactor': [.5, .25, .125, 1], 'metallicFactor': .2, 'roughnessFactor': .75}}])
+
+
+def simulated_blender(geometry, *, recolor=True):
+    """Write real GLBs for both stages, optionally omitting just the RGB edit."""
+    scene = deepcopy(geometry)
+    for material in scene.materials:
+        pbr = material['pbrMetallicRoughness']
+        pbr['baseColorFactor'] = np.float32(pbr['baseColorFactor']).tolist()
+
+    def run(job, **kwargs):
+        if 'output' in job:
+            Path(job['output']).write_bytes(b'blend placeholder')
+        if 'export' in job:
+            builder = build_static_gltf(scene)
+            for node in builder.json['nodes']:
+                node['extras'] = {'hatchFixture': True}
+            builder.write(job['export'])
+        if job['mode'] == 'model3d-edit':
+            target = scene.by_id()[job['part']]
+            target.positions += job['offset']
+            if job['copy_material']:
+                scene.materials.append(deepcopy(scene.materials[target.material]))
+                target.material = len(scene.materials) - 1
+                scene.materials[target.material]['name'] = job['material_name']
+            if recolor:
+                scene.materials[target.material]['pbrMetallicRoughness']['baseColorFactor'] = job['color']
+        return {'blender_version': '4.5.3'}
+
+    return run
 
 
 def mutate_glb(source, destination, mutate):
@@ -98,6 +128,12 @@ class NamedBlenderPartTests(unittest.TestCase):
             roundtrip_named_part(self.geometry, self.dest, **self.args)
         self.assertFalse(self.dest.exists())
 
+    def test_nearly_opaque_alpha_is_rejected_before_float32_rounding(self):
+        self.args['base_color'][3] = 1 - 2**-26
+        with self.assertRaisesRegex(RigError, 'opaque') as caught:
+            roundtrip_named_part(self.geometry, self.dest, executable=self.dest.parent / 'absent', **self.args)
+        self.assertEqual(caught.exception.report['code'], 'MODEL3D_BLENDER_EDIT')
+
     def test_existing_destination_is_preserved(self):
         self.dest.mkdir()
         (self.dest/'retained').write_bytes(b'original')
@@ -161,14 +197,6 @@ class NamedBlenderPartTests(unittest.TestCase):
     def test_publication_failures_are_structured_and_leave_no_stage(self):
         import model3d_blender
 
-        def fake_run(job, *, executable=None, timeout=None):
-            if 'output' in job:
-                Path(job['output']).write_bytes(b'blend placeholder')
-            if 'export' in job:
-                export = Path(job['export'])
-                shutil.copyfile(export.with_name('source.glb'), export)
-            return {'blender_version': '4.5.3'}
-
         def racing_writer(stage, destination):
             destination.mkdir()
             (destination / 'other').write_bytes(b'theirs')
@@ -180,8 +208,7 @@ class NamedBlenderPartTests(unittest.TestCase):
         for failure, code in ((racing_writer, 'MODEL3D_EXPORT_EXISTS'), (unsupported, 'MODEL3D_EXPORT_PUBLISH')):
             with self.subTest(code=code):
                 shutil.rmtree(self.dest, ignore_errors=True)
-                with mock.patch.object(model3d_blender, '_run', fake_run), \
-                        mock.patch.object(model3d_blender, '_verify'), \
+                with mock.patch.object(model3d_blender, '_run', simulated_blender(self.geometry)), \
                         mock.patch.object(model3d_blender, '_rename_no_replace', failure), \
                         self.assertRaises(RigError) as caught:
                     roundtrip_named_part(self.geometry, self.dest, **self.args)
@@ -205,6 +232,37 @@ class NamedBlenderPartTests(unittest.TestCase):
                                          **{**self.args, 'offset_m': [offset, 0, 0]})
                 self.assertFalse(self.dest.exists())
 
+    @unittest.skipUnless(np.finfo(np.longdouble).nmant >= 55, 'Requires extended precision.')
+    def test_longdouble_winding_is_checked_before_float64_rounding(self):
+        # Twice the signed area is -2**-56, but positive in both float64 and float32.
+        one = np.longdouble(1)
+        body = self.geometry.by_id()['body']
+        body.positions = np.array([[0, 0, 0], [1, one + 2**-25 - 2**-32, 0],
+                                   [one + 2**-24, one + 3*2**-25 + 2**-49 - 2**-32 - 2**-55, 0]])
+        body.triangles = np.array([[0, 1, 2]])
+        with self.assertRaisesRegex(RigError, 'face winding') as caught:
+            roundtrip_named_part(self.geometry, self.dest, executable=self.dest.parent / 'absent', **self.args)
+        self.assertEqual(caught.exception.report['code'], 'MODEL3D_BLENDER_PROFILE')
+        self.assertEqual(caught.exception.report['asset'], 'body')
+
+    @unittest.skipUnless(np.finfo(np.longdouble).nmant > 52, 'Requires extended precision.')
+    def test_coordinate_limit_uses_original_precision(self):
+        body = self.geometry.by_id()['body']
+        body.positions = body.positions.astype(np.longdouble)
+        for sign in (-1, 1):
+            with self.subTest(sign=sign):
+                body.positions[1, 0] = sign * np.nextafter(np.longdouble(10000), np.longdouble(10001))
+                with self.assertRaisesRegex(RigError, '10000 meters'):
+                    roundtrip_named_part(self.geometry, self.dest, executable=self.dest.parent / 'absent', **self.args)
+
+    def test_complex_positions_cannot_silently_lose_the_imaginary_component(self):
+        body = self.geometry.by_id()['body']
+        body.positions = body.positions.astype(complex)
+        body.positions[1, 0] += 1j
+        with self.assertRaisesRegex(RigError, 'static positions') as caught:
+            roundtrip_named_part(self.geometry, self.dest, executable=self.dest.parent / 'absent', **self.args)
+        self.assertEqual(caught.exception.report['code'], 'MODEL3D_BLENDER_PROFILE')
+
     def test_float32_scene_extent_is_checked_for_source_and_edit(self):
         above = np.float32(1e-7)
         below = np.nextafter(above, np.float32(0))
@@ -224,6 +282,26 @@ class NamedBlenderPartTests(unittest.TestCase):
         with self.assertRaisesRegex(RigError, 'Install Blender'):
             roundtrip_named_part(self.geometry, self.dest, executable=self.dest.parent / 'absent',
                                  **{**self.args, 'offset_m': [float(above), 0, 0]})
+
+    def test_reopened_target_rgb_must_change_even_when_color_tolerances_overlap(self):
+        # Both exports can contain 0.5 after import even though the requested
+        # change exceeds 1e-6. A real change to the requested red must pass.
+        self.args['base_color'] = [.4999990165233612, .25, .125, 1]
+        self.geometry.materials[0]['pbrMetallicRoughness']['baseColorFactor'][0] = .50000002
+
+        for shared in (True, False):
+            with self.subTest(shared=shared):
+                shutil.rmtree(self.dest, ignore_errors=True)
+                if not shared:
+                    self.geometry.meshes = [self.geometry.by_id()['fin']]
+                with mock.patch('model3d_blender._run', simulated_blender(self.geometry, recolor=False)), \
+                        self.assertRaisesRegex(RigError, 'RGB') as caught:
+                    roundtrip_named_part(self.geometry, self.dest, **self.args)
+                self.assertEqual(caught.exception.report['code'], 'MODEL3D_BLENDER_VERIFY')
+                self.assertEqual(list(self.dest.parent.iterdir()), [])
+                with mock.patch('model3d_blender._run', simulated_blender(self.geometry)):
+                    receipt = roundtrip_named_part(self.geometry, self.dest, **self.args)
+                self.assertEqual(receipt['edit']['color'], self.args['base_color'])
 
     def assert_fixture_exports(self, fixture):
         for filename in ('source.blend', 'edited.blend'):
