@@ -38,8 +38,11 @@ frame. Sequence references appear as spans without loading external clips or
 scenes.
 
 Animation3D clips without tracks have a dedicated bar showing the clip name
-and full duration. Overlapping contacts and points at the same frame occupy
-separate rows within their lane. The lane toggle controls all its rows.
+and full duration. Overlapping contacts use separate rows within their lane.
+Point markers also use separate rows when their plotted widths overlap,
+even at distinct frame times. The lane toggle controls all its rows.
+Tracks named `Events` or `Contacts` have separate toggles from the corresponding
+event and contact lanes.
 Rig event tooltips include the target and any supplied value.
 
 Rig clips use seconds multiplied by their frame rate exactly, using decimal input values;

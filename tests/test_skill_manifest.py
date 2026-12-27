@@ -49,6 +49,10 @@ class SkillManifestTests(unittest.TestCase):
     def test_entry_point_has_no_merge_conflicts(self):
         self.assertNotRegex(self.skill, r"(?m)^(?:<{7}|={7}|>{7})(?: |$)")
 
+    def test_reference_map_links_timing_charts_once(self):
+        reference_map = self.skill.split('## Reference map\n', 1)[1].split('\n## ', 1)[0]
+        self.assertEqual(local_links(reference_map).count('references/storyboard-dopesheet.md'), 1)
+
     def test_reference_map_links_both_vfx2d_guides(self):
         reference_map = self.skill.split('## Reference map\n', 1)[1].split('\n## ', 1)[0]
         links = local_links(reference_map)

@@ -12,6 +12,57 @@ import storyboard_dopesheet as ds
 
 
 class DopesheetTests(unittest.TestCase):
+    def test_nearby_keys_use_rendered_width_and_reuse_rows(self):
+        keys = [{'time': {'frame': frame, 'subframe_ticks': tick}}
+                for frame, tick in [(1, 0), (1, 1), (20, 0), (31, 0)]]
+        chart = ds.from_animation3d_clip({'duration_frames': 3000,
+                                          'tracks': [{'id': 'turn', 'keys': keys}]})
+        svg = ds.to_svg(chart)
+        polygons = ET.fromstring(svg).findall('.//{*}polygon')
+        self.assertEqual([p.get('data-frame') for p in polygons], ['1', '1000001/1000000', '20', '31'])
+        vertices = [[tuple(map(float, pair.split(','))) for pair in p.get('points').split()]
+                    for p in polygons]
+        self.assertEqual(vertices[0][0][0], vertices[1][0][0])
+        self.assertEqual(len({v[0][1] for v in vertices[:3]}), 3)
+        self.assertIn(vertices[3][0][1], {v[0][1] for v in vertices[:2]})
+        self.assertIn(svg, ds.to_html(chart))
+
+    def assert_independent_lanes(self, chart, expected):
+        svg = ds.to_svg(chart)
+        groups = ET.fromstring(svg).findall('{*}g')
+        page = ds.to_html(chart)
+        self.assertIn(svg, page)
+        self.assertCountEqual([tuple(m.get('data-kind') for m in g.findall('*[@data-kind]'))
+                               for g in groups], expected)
+        self.assertEqual(len({g.get('data-lane') for g in groups}), len(expected))
+        self.assertEqual(len({g.find('{*}text').text for g in groups}), len(expected))
+        for g in groups:
+            control = f'data-lane="{g.get("data-lane")}"> {g.find("{*}text").text}</label>'
+            self.assertEqual(page.count(control), 1)
+
+    def test_track_names_do_not_control_events_or_contacts(self):
+        clip = {'duration_frames': 24, 'tracks': [{'id': 'Events'}, {'id': 'Contacts'}],
+                'events': [{'type': 'marker', 'frame': 1}],
+                'contacts': [{'start_frame': 1, 'end_frame': 2}]}
+        self.assert_independent_lanes(ds.from_animation3d_clip(clip),
+                                      [('clip',), ('clip',), ('marker',), ('contact',)])
+
+    def test_production_ids_do_not_merge_with_other_roles(self):
+        keys = {'keys': [{'frame': 0}]}
+        scene = {'shots': [{'duration_frames': 2, 'camera': keys,
+                            'instances': [{'id': 'Camera', 'tracks': keys},
+                                          {'id': 'Cuts', 'tracks': keys}],
+                            'props': [{'id': 'Camera', 'ownership': [{'frame': 1}]}]},
+                           {'id': 'next', 'duration_frames': 2}]}
+        self.assert_independent_lanes(ds.from_production([scene]),
+                                      [('key',), ('key',), ('key',), ('handoff',), ('cut',)])
+
+    def test_sequence_actor_does_not_control_markers(self):
+        placement = {'actor_id': 'Events', 'start_frame': 0, 'duration_frames': 2, 'clip': 'walk'}
+        sequence = {'total_frames': 2, 'shots': [{'clip_placements': [placement]}],
+                    'markers': [{'type': 'marker', 'frame': 1}]}
+        self.assert_independent_lanes(ds.from_animation3d_sequence(sequence), [('clip',), ('marker',)])
+
     def test_overlapping_contacts_have_separate_hover_targets(self):
         animations = Path(ds.__file__).resolve().parents[1] / 'examples' / 'rig-3d'
         crouch = ds.read_json(next((animations / 'humanoid/animations').glob('crouch-*.json')))

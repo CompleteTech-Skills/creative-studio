@@ -17,6 +17,8 @@ from xml.etree import ElementTree as ET
 PLOT_WIDTH = 1200
 LEFT = 220
 ROW = 34
+DIAMOND_RADIUS = 6
+CUT_WIDTH = 2
 MAX_LANES = 512
 MAX_MARKS = 50000
 SVG = 'http://www.w3.org/2000/svg'
@@ -59,14 +61,20 @@ class Chart:
     lanes: list = field(default_factory=list)
     end: Fraction = Fraction(1)
     budget: list = field(default_factory=lambda: [0])
+    _by_key: dict = field(default_factory=dict, init=False, repr=False)
 
-    def lane(self, label):
-        for lane in self.lanes:
-            if lane.label == label:
-                return lane
+    def lane(self, label, role=''):
+        key = (role, label)
+        if key in self._by_key:
+            return self._by_key[key]
         if len(self.lanes) >= MAX_LANES:
             raise ValueError('Too many chart lanes')
+        # Built-in lanes may be created after a user ID with the same name.
+        if role and (label in ('Camera', 'Cuts', 'Events', 'Contacts')
+                     or any(existing.label == label for existing in self.lanes)):
+            label = f'{role}: {label}'
         lane = Lane(str(label), budget=self.budget)
+        self._by_key[key] = lane
         self.lanes.append(lane)
         return lane
 
@@ -102,7 +110,7 @@ def from_production(scenes, clips=()):
         if index:
             add(chart.lane('Cuts'), 'cut', origin, label=shot['id'])
         for instance in shot.get('instances', []):
-            lane = chart.lane(instance['id'])
+            lane = chart.lane(instance['id'], 'Instance')
             for frame in keys(instance.get('tracks', {})):
                 add(lane, 'key', origin + frame, label='instance key')
             for placement in instance.get('clips', []):
@@ -140,9 +148,9 @@ def from_production(scenes, clips=()):
             add(chart.lane('Camera'), 'key', origin + frame, label='camera key')
         for prop in shot.get('props', []):
             for frame in keys(prop.get('tracks', {})):
-                add(chart.lane(prop['id']), 'key', origin + frame, label='prop key')
+                add(chart.lane(prop['id'], 'Prop'), 'key', origin + frame, label='prop key')
             for change in prop.get('ownership', []):
-                add(chart.lane(prop['id']), 'handoff', origin + change['frame'], label=change.get('event', ''))
+                add(chart.lane(prop['id'], 'Prop'), 'handoff', origin + change['frame'], label=change.get('event', ''))
         origin += shot['duration_frames']
     chart.end = max(Fraction(origin), Fraction(1))
     return chart
@@ -152,7 +160,7 @@ def from_rig_clip(clip, fps=None):
     fps = rate(fps if fps is not None else clip['fps'])
     chart = Chart(end=number(clip['duration']) * fps)
     for track in clip.get('tracks', []):
-        lane = chart.lane(str(track['target']) + ' / ' + track['path'])
+        lane = chart.lane(str(track['target']) + ' / ' + track['path'], 'Track')
         add(lane, 'clip', 0, chart.end, clip.get('id', 'clip'))
         for time in track.get('times', []):
             add(lane, 'key', number(time) * fps, label='key')
@@ -178,7 +186,7 @@ def from_animation3d_clip(clip):
     if not tracks:
         add(chart.lane('Clip'), 'clip', 0, chart.end, name)
     for track in tracks:
-        lane = chart.lane(track['id'])
+        lane = chart.lane(track['id'], 'Track')
         add(lane, 'clip', 0, chart.end, name)
         add_track_keys(lane, track, 0, 'key')
     for event in clip.get('events', []):
@@ -198,7 +206,7 @@ def from_animation3d_sequence(sequence):
             for track in tracks:
                 if track.get('keys'):
                     label = f"{actor} / Override: {track['id']}"
-                    add_track_keys(chart.lane(label), track, shot['start_frame'], label)
+                    add_track_keys(chart.lane(label, 'Override'), track, shot['start_frame'], label)
         for placement in shot.get('clip_placements', []):
             if placement.get('enabled', True):
                 if len(placements) >= MAX_MARKS:
@@ -220,7 +228,7 @@ def from_animation3d_sequence(sequence):
             ends.append(end)
         else:
             ends[row] = end
-        lane = chart.lane(label if row == 0 else f'{label} ({row + 1})')
+        lane = chart.lane(label if row == 0 else f'{label} ({row + 1})', 'Placement')
         ref = placement['clip']
         add(lane, 'clip', start, end,
             ref.get('id', placement.get('id', 'clip')) if isinstance(ref, dict) else ref)
@@ -237,52 +245,59 @@ def xml_text(value):
     return re.sub(r'[^\t\n\r\x20-\ud7ff\ue000-\ufffd\U00010000-\U0010ffff]', '\ufffd', value)
 
 
-def layout_lane(lane):
-    """Keep subrows in one toggle group. Points can overlay their clip bar."""
-    points = []
-    counts = {}
-    spans = []
-    for mark in lane.marks:
-        if mark.end is None:
-            row = counts.get(mark.start, 0)
-            points.append((mark, row))
-            counts[mark.start] = row + 1
-        else:
-            spans.append(mark)
-
-    # Allocate the earliest free row in start order, even for unordered contacts.
-    bars = []
+def allocate_rows(intervals):
+    """Reuse the first available row in left-edge order."""
+    placed = []
     ends = []
-    for mark in sorted(spans, key=lambda m: m.start):
-        if ends and ends[0][0] <= mark.start:
+    for start, end, mark in sorted(intervals, key=lambda item: item[0]):
+        if ends and ends[0][0] <= start:
             _, row = heapq.heappop(ends)
         else:
             row = len(ends)
-        heapq.heappush(ends, (mark.end, row))
-        bars.append((mark, row))
+        heapq.heappush(ends, (end, row))
+        placed.append((mark, row))
+    return len(ends), placed
 
+
+def layout_lane(lane, point_x):
+    """Keep subrows in one toggle group. Points can overlay their clip bar."""
+    spans = []
+    footprints = []
+    for mark in lane.marks:
+        if mark.end is None:
+            radius = CUT_WIDTH / 2 if mark.kind == 'cut' else DIAMOND_RADIUS
+            center = point_x(mark.start)
+            footprints.append((center - radius, center + radius, mark))
+        else:
+            spans.append((mark.start, mark.end, mark))
+
+    bar_rows, bars = allocate_rows(spans)
+    point_rows, points = allocate_rows(footprints)
     # Keep contacts clear of diamonds, including short contacts under a key.
-    point_rows = max(counts.values(), default=0)
     if any(mark.kind == 'contact' for mark, _ in bars):
-        points = [(mark, row + len(ends)) for mark, row in points]
-        point_rows += len(ends)
-    return max(1, len(ends), point_rows), bars + points
+        points = [(mark, row + bar_rows) for mark, row in points]
+        point_rows += bar_rows
+    return max(1, bar_rows, point_rows), bars + points
 
 
 def to_svg(chart):
     if len(chart.lanes) > MAX_LANES or sum(len(l.marks) for l in chart.lanes) > MAX_MARKS:
         raise ValueError('Chart exceeds lane or mark limit')
     end = max(chart.end, Fraction(1), *(m.end if m.end is not None else m.start for lane in chart.lanes for m in lane.marks))
-    layouts = [layout_lane(lane) for lane in chart.lanes]
+    def x(frame):
+        return LEFT + float(frame / end) * PLOT_WIDTH
+
+    def point_x(frame):
+        return round(x(frame), 6)
+
+    layouts = [layout_lane(lane, point_x) for lane in chart.lanes]
     rows = sum(count for count, _ in layouts)
     if rows > MAX_LANES:
         raise ValueError('Too many chart rows')
     height = 64 + ROW * rows
     root = ET.Element('{' + SVG + '}svg', {'width': str(LEFT + PLOT_WIDTH + 20), 'height': str(height), 'viewBox': f'0 0 {LEFT + PLOT_WIDTH + 20} {height}', 'role': 'img'})
     ET.SubElement(root, 'title').text = 'Read-only timing chart'
-    ET.SubElement(root, 'style').text = '.lane-label,.tick{font:12px sans-serif;fill:#202735}.clip{fill:#729ccc}.contact{fill:#e0a04c}.key{fill:#242f45}.cut{stroke:#b44;stroke-width:2}.event{fill:#a64c79}'
-    def x(frame):
-        return LEFT + float(frame / end) * PLOT_WIDTH
+    ET.SubElement(root, 'style').text = '.lane-label,.tick{font:12px sans-serif;fill:#202735}.clip{fill:#729ccc}.contact{fill:#e0a04c}.key{fill:#242f45}.cut{stroke:#b44;stroke-width:%d}.event{fill:#a64c79}' % CUT_WIDTH
     def fmt(value):
         return f'{value:.6f}'.rstrip('0').rstrip('.')
     for i in range(11):
@@ -303,7 +318,7 @@ def to_svg(chart):
             attrs = {'data-kind': xml_text(mark.kind), 'data-frame': show(mark.start)}
             if mark.end is not None:
                 attrs['data-end'] = show(mark.end)
-            px = x(mark.start)
+            px = x(mark.start) if mark.end is not None else point_x(mark.start)
             if mark.kind in ('clip', 'contact') and mark.end is not None:
                 attrs.update({'class': mark.kind, 'x': fmt(px), 'y': str(y - (8 if mark.kind == 'clip' else 3)), 'width': fmt(x(mark.end) - px), 'height': '16' if mark.kind == 'clip' else '6'})
                 element = ET.SubElement(group, 'rect', attrs)
@@ -311,7 +326,8 @@ def to_svg(chart):
                 attrs.update({'class': 'cut', 'x1': fmt(px), 'x2': fmt(px), 'y1': str(y - 12), 'y2': str(y + 12)})
                 element = ET.SubElement(group, 'line', attrs)
             else:
-                attrs.update({'class': 'key' if mark.kind == 'key' else 'event', 'points': f'{fmt(px)},{y-6} {fmt(px+6)},{y} {fmt(px)},{y+6} {fmt(px-6)},{y}'})
+                r = DIAMOND_RADIUS
+                attrs.update({'class': 'key' if mark.kind == 'key' else 'event', 'points': f'{fmt(px)},{y-r} {fmt(px+r)},{y} {fmt(px)},{y+r} {fmt(px-r)},{y}'})
                 element = ET.SubElement(group, 'polygon', attrs)
             interval = show(mark.start)
             if mark.end is not None:
