@@ -542,6 +542,82 @@ class CodecConsumption(unittest.TestCase):
             tracemalloc.stop()
         self.assertLessEqual(ch_peak - baseline, lo)
 
+    def test_exr_channels_first_header_budget_enforced_before_insertion(self):
+        # A 1x1 LONG_NAMES EXR with 64 distinct 100-byte channel names first fits
+        # its encoded chlist (7,489 bytes) and decoded sample estimate (256 bytes)
+        # under an 8,192-byte budget, but Python channel/set storage exceeds it.
+        # Budget checks must run before each insertion regardless of attribute order.
+        channels = {f'c{index:02d}_' + 'x' * 96: np.zeros((1, 1), np.float32) for index in range(64)}
+        with OpenEXR.File({'compression': OpenEXR.NO_COMPRESSION}, channels) as writer:
+            writer.write(str(self.path))
+        genuine = self.path.read_bytes()
+        self.assertTrue(genuine[8:].startswith(b'channels\x00chlist\x00'))
+
+        def entry(name, precision=2):
+            return name + b'\x00' + struct.pack('<iB3sii', precision, 0, b'\x00' * 3, 1, 1)
+
+        chlist = b''.join(entry(name.encode('ascii')) for name in channels) + b'\x00'
+        self.assertEqual(len(chlist), 7489)
+        ch_first = (struct.pack('<II', 20000630, 2 | 0x400)
+                    + b'channels\x00chlist\x00' + struct.pack('<i', len(chlist)) + chlist + b'\x00')
+        custom_first = (struct.pack('<II', 20000630, 2 | 0x400)
+                        + b'custom\x00int\x00' + struct.pack('<ii', 4, 1)
+                        + b'channels\x00chlist\x00' + struct.pack('<i', len(chlist)) + chlist + b'\x00')
+
+        budget = 8192
+        for label, payload in (('genuine-channels-first', genuine),
+                               ('minimal-channels-first', ch_first),
+                               ('custom-before-channels', custom_first)):
+            with self.subTest(case=label):
+                try:
+                    _exr_envelope(io.BytesIO(payload), [1, 1], budget, 32)
+                except Render3DError:
+                    pass
+                stream = io.BytesIO(payload)
+                with mock.patch.object(OpenEXR, 'InputFile') as native:
+                    tracemalloc.start()
+                    try:
+                        baseline, _ = tracemalloc.get_traced_memory()
+                        with self.assertRaises(Render3DError) as refused:
+                            _exr_envelope(stream, [1, 1], budget, 32)
+                        _, peak = tracemalloc.get_traced_memory()
+                    finally:
+                        tracemalloc.stop()
+                    native.assert_not_called()
+                self.assertEqual(refused.exception.report['category'], 'system-memory')
+                self.assertLessEqual(peak - baseline, budget)
+
+        # Public verify_image and decode_image also refuse before native construction.
+        for decode in (verify_image, decode_image):
+            with self.subTest(decode=decode.__name__):
+                with mock.patch.object(OpenEXR, 'InputFile') as native:
+                    with self.assertRaises(Render3DError) as refused:
+                        decode(self.path, output=output('exr', 32), resolution=[1, 1], memory_bytes=budget)
+                    self.assertEqual(refused.exception.report['category'], 'system-memory')
+                    native.assert_not_called()
+
+        # Binary search the minimum admitted budget for the genuine 1x1 64x100B EXR
+        # and confirm its envelope peak stays within that admitted budget.
+        lo, hi = 1, 1024**2
+        while lo < hi:
+            mid = (lo + hi) // 2
+            try:
+                _exr_envelope(io.BytesIO(genuine), [1, 1], mid, 32)
+                hi = mid
+            except Render3DError as error:
+                self.assertEqual(error.report['category'], 'system-memory')
+                lo = mid + 1
+        self.assertGreater(lo, budget)
+        _exr_envelope(io.BytesIO(genuine), [1, 1], lo, 32)
+        tracemalloc.start()
+        try:
+            baseline, _ = tracemalloc.get_traced_memory()
+            _exr_envelope(io.BytesIO(genuine), [1, 1], lo, 32)
+            _, admitted_peak = tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
+        self.assertLessEqual(admitted_peak - baseline, lo)
+
 
 if __name__ == '__main__':
     unittest.main()
