@@ -11,8 +11,23 @@ does not accumulate any cycle displacement.
 from copy import deepcopy
 import math
 
+import numpy as np
+
 from rig_animation import evaluate_track, validate_animation
 from rig_errors import object_hash, require
+
+
+def _copy_clip_value(value):
+    """Copy the clip with native numbers for JSON serialization and hashing."""
+    if isinstance(value, dict):
+        return {key: _copy_clip_value(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_copy_clip_value(item) for item in value]
+    if isinstance(value, np.floating):
+        return float(value)
+    if isinstance(value, np.integer):
+        return int(value)
+    return deepcopy(value)
 
 
 def _root_track(rig, clip):
@@ -41,19 +56,19 @@ def extract_root_motion(rig, clip):
     _check_input(rig, clip, 'embedded')
     source = _root_track(rig, clip)
     _check_vertical_loop(clip, source)
-    result = deepcopy(clip)
+    result = _copy_clip_value(clip)
     track = _root_track(rig, result)
     companion = dict(version=1, rig_id=clip['rig_id'], clip_id=clip['id'],
-                     root=rig.skeleton['root'], duration=clip['duration'], track=None)
+                     root=rig.skeleton['root'], duration=result['duration'], track=None)
     if track is not None:
-        data = dict(times=deepcopy(source['times']), interpolation=source['interpolation'],
-                    values=[[v[0], v[2]] for v in source['values']])
+        data = dict(times=track['times'].copy(), interpolation=track['interpolation'],
+                    values=[[v[0], v[2]] for v in track['values']])
         x, z = data['values'][0]
-        track['values'] = [[x, v[1], z] for v in source['values']]
+        track['values'] = [[x, v[1], z] for v in track['values']]
         if track['interpolation'] == 'CUBICSPLINE':
             for field in ('in_tangents', 'out_tangents'):
-                data[field] = [[v[0], v[2]] for v in source[field]]
-                track[field] = [[0, v[1], 0] for v in source[field]]
+                data[field] = [[v[0], v[2]] for v in track[field]]
+                track[field] = [[0, v[1], 0] for v in track[field]]
         data['stationary_hash'] = object_hash(track)
         companion['track'] = data
     result['root_motion'] = 'in-place'

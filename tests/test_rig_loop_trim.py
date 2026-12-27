@@ -1,4 +1,5 @@
 from copy import deepcopy
+import json
 import tempfile
 import unittest
 
@@ -106,6 +107,24 @@ class RootMotionTests(unittest.TestCase):
                 before = deepcopy(self.clip)
                 stationary, motion = extract_root_motion(self.rig, self.clip)
                 self.assertEqual(restore_root_motion(self.rig, stationary, motion), before)
+
+    def test_float32_round_trip_direct_and_json(self):
+        for mode in ('LINEAR', 'CUBICSPLINE'):
+            with self.subTest(mode=mode):
+                self.track['interpolation'] = mode
+                self.track['values'][1][0] = np.float32(3.1)
+                if mode == 'CUBICSPLINE':
+                    self.track['values'][0] = list(map(np.float32, [2., 1.1, -3.]))
+                    self.track['in_tangents'] = [[np.float32(1.2), 0., -1.]] * 3
+                    self.track['out_tangents'] = [[2., np.float32(.3), np.float32(3.)]] * 3
+                    self.track['times'][1] = np.float32(.6)
+                    self.clip['duration'] = np.float32(1.)
+                before = deepcopy(self.clip)
+                stationary, motion = extract_root_motion(self.rig, self.clip)
+                self.assertIsInstance(self.track['values'][1][0], np.float32)
+                self.assertEqual(restore_root_motion(self.rig, stationary, motion), before)
+                saved = json.dumps([stationary, motion], allow_nan=False)
+                self.assertEqual(restore_root_motion(self.rig, *json.loads(saved)), before)
 
     def test_absent_root_track(self):
         self.clip['tracks'].pop()
