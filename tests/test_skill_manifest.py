@@ -6,8 +6,8 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 # The strictest supported harness refuses a larger entry point at small context sizes.
 MAX_ENTRY_POINT_CHARS = 15_000
-SPLIT_GUIDES = ('3d-foundations.md', 'cast-production.md', 'rig-workflow.md',
-                'state-selection.md', 'style-selection.md')
+REFERENCE_GUIDES = ('3d-foundations.md', 'cast-production.md', 'lookdev-gaffer.md',
+                    'rig-workflow.md', 'state-selection.md', 'style-selection.md')
 LINK = re.compile(r'\]\(([^)\s]+)\)')
 
 
@@ -39,9 +39,9 @@ class SkillManifestTests(unittest.TestCase):
         self.assertEqual(invoked, {self.name})
         self.assertIn(f'`{self.name}`', read('CONTRIBUTING.md'))
 
-    def test_split_guides_are_linked_directly_from_the_entry_point(self):
+    def test_reference_guides_are_linked_directly_from_the_entry_point(self):
         links = local_links(self.skill)
-        for guide in SPLIT_GUIDES:
+        for guide in REFERENCE_GUIDES:
             with self.subTest(guide=guide):
                 self.assertIn('references/' + guide, links)
 
@@ -54,7 +54,7 @@ class SkillManifestTests(unittest.TestCase):
         self.assertIn('references/continuity-temporal.md', local_links(reference_map))
 
     def test_local_links_resolve(self):
-        for document in ('SKILL.md', *('references/' + guide for guide in SPLIT_GUIDES)):
+        for document in ('SKILL.md', *('references/' + guide for guide in REFERENCE_GUIDES)):
             links = local_links(read(document))
             self.assertTrue(links, document)
             for target in links:
