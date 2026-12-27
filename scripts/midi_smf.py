@@ -129,7 +129,7 @@ def read_smf(path):
         if track_index >= count:
             _fail('Too many track chunks.')
         reader = _Reader(chunk)
-        name_tick = None
+        saw_name = False
         transmitted = False
         track = dict(id=f'track-{track_index + 1}', name=None, notes=[], controls=[], programs=[])
         active = {}
@@ -226,7 +226,9 @@ def read_smf(path):
                     sf = int.from_bytes(payload[:1], 'big', signed=True)
                     names = ('Cb', 'Gb', 'Db', 'Ab', 'Eb', 'Bb', 'F', 'C', 'G', 'D', 'A', 'E', 'B', 'F#', 'C#', 'G#', 'D#', 'A#')
                     maps['keys'].append(dict(tick=tick, tonic=names[sf + 7 + 3 * payload[1]], scale=('major', 'minor')[payload[1]]))
-                elif meta == 3:
+                elif meta == 0x03:
+                    if tick:
+                        _fail('Sequence or track name must be at tick zero.')
                     try:
                         name = payload.decode('utf-8')
                         decode_changed = False
@@ -236,10 +238,10 @@ def read_smf(path):
                     clean = ''.join(' ' if ord(c) < 32 or 127 <= ord(c) <= 159 or ord(c) in (0x2028, 0x2029) or 0xd800 <= ord(c) <= 0xdfff else c for c in name).strip()[:128].strip() or None
                     if decode_changed or clean != name:
                         notice('track-name-changed')
-                    if name_tick is not None:
-                        notices.append(dict(kind='track-name-omitted', track=track_index, tick=name_tick))
+                    if saw_name:
+                        notice('track-name-omitted')
                     track['name'] = clean
-                    name_tick = tick
+                    saw_name = True
                 else:
                     if meta in (0x00, 0x54) and (tick or transmitted):
                         _fail('Sequence number or SMPTE offset appears too late.')

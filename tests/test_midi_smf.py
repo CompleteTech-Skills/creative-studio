@@ -290,13 +290,23 @@ class EdgeTests(unittest.TestCase):
             with self.subTest(data=invalid), self.assertRaises(ValueError):
                 self.read(invalid)
 
-    def test_replaced_names_report_displaced_ticks_without_text(self):
+    def test_late_sequence_and_track_names_are_rejected(self):
+        late = b'\x01\xff\x03\x01A' + END
+        # A zero delta still places the replacement at the previous event's tick.
+        replacement = b'\x00\xff\x03\x01B\x01\xc0\x05\x00\xff\x03\x01A' + END
+        for data in (smf(late, fmt=0), smf(late, END), smf(END, replacement)):
+            with self.subTest(data=data):
+                with self.assertRaises(ValueError) as caught:
+                    self.read(data)
+                self.assertEqual(str(caught.exception), 'Sequence or track name must be at tick zero.')
+
+    def test_replaced_names_at_tick_zero_report_omissions_without_text(self):
         names = (b'\x00\xff\x03\x05Alpha\x00\xff\x03\x04Beta'
-                 b'\x02\xff\x03\x05Gamma\x01\xff\x03\x05Delta')
-        seq, notices = self.read(smf(names + END, fmt=0))
+                 b'\x00\xff\x03\x05Gamma\x00\xff\x03\x05Delta')
+        seq, notices = self.read(smf(names + b'\x03\xff\x2f\x00', fmt=0))
+        self.assertEqual(seq['length_ticks'], 3)
         self.assertEqual(seq['tracks'][0]['name'], 'Delta')
-        self.assertEqual(notices, [dict(kind='track-name-omitted', track=0, tick=t)
-                                   for t in (0, 0, 2)])
+        self.assertEqual(notices, [dict(kind='track-name-omitted', track=0, tick=0)] * 3)
 
     def test_discarded_conductor_name_notice(self):
         conductor = b'\x00\xff\x03\x06Secret\x00\xff\x51\x03\x07\xa1\x20\x01\xff\x2f\x00'
