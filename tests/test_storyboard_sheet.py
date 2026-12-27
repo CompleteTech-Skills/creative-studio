@@ -321,6 +321,58 @@ class StoryboardTest(unittest.TestCase):
                     with self.assertRaisesRegex(ValueError, 'PNG text'):
                         self.parse()
 
+    def test_last_shot_bad_exif_crc_rejected_before_output(self):
+        from test_silent_video_frame_color import chunk
+
+        self.shots[-1]['keyframe'] = 'last.png'
+        self.write()
+        last = self.root / 'last.png'
+        png = (self.root / 'frame.png').read_bytes()
+        exif = Image.Exif()
+        exif[ExifTags.Base.Orientation] = 1
+        upright = chunk(b'eXIf', exif.tobytes()[6:])
+        exif[ExifTags.Base.Orientation] = 3
+        rotated = chunk(b'eXIf', exif.tobytes()[6:])
+
+        # Change one orientation bit after IDAT but keep the upright CRC.
+        last.write_bytes(png[:-12] + rotated[:-4] + upright[-4:] + png[-12:])
+        out = self.root / 'output'
+        with self.assertRaisesRegex(ValueError, 'CRC'):
+            self.module.export(*self.parse(), out, '2x2')
+        self.assertFalse(out.exists())
+
+        last.write_bytes(png[:-12] + rotated + png[-12:])
+        panels, _ = self.parse()
+        self.assertEqual(panels[-1].orientation, 3)
+
+    def test_reader_checks_png_chunk_crcs(self):
+        path = self.root / 'frame.png'
+        png = path.read_bytes()
+        for kind, index in (('IHDR', 32), ('IDAT', -13), ('IEND', -1)):
+            with self.subTest(kind=kind):
+                damaged = bytearray(png)
+                damaged[index] ^= 1
+                path.write_bytes(damaged)
+                with self.assertRaisesRegex(ValueError, 'CRC'):
+                    self.parse()
+
+    def test_reader_requires_complete_png_chunks(self):
+        from test_silent_video_frame_color import chunk, numbers
+
+        path = self.root / 'frame.png'
+        body = path.read_bytes()[:-12]
+        for case, tail in (
+            ('missing end', b''),
+            ('short header', numbers(0) + b'IEN'),
+            ('short payload', numbers(100) + b'tEXtComment'),
+            ('short CRC', chunk(b'IEND', b'')[:-1]),
+            ('nonempty end', chunk(b'IEND', b'x')),
+        ):
+            with self.subTest(case=case):
+                path.write_bytes(body + tail)
+                with self.assertRaisesRegex(ValueError, 'invalid keyframe PNG'):
+                    self.parse()
+
     def test_later_malformed_exif_allows_retry(self):
         from test_silent_video_frame_color import tagged
 

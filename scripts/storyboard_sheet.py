@@ -40,6 +40,7 @@ import struct
 from pathlib import Path, PureWindowsPath
 import sys
 import warnings
+import zlib
 
 from PIL import ExifTags, Image, ImageCms, ImageDraw, ImageFont, ImageOps, UnidentifiedImageError
 
@@ -132,13 +133,22 @@ def _validate_png_chunks(data):
     color_chunks = set()
     palette_alpha = None
     before_palette_and_pixels = True
-    offset = 33  # PNG signature and complete IHDR chunk
+    # Pillow can load metadata after IDAT without checking its CRC.
+    view = memoryview(data)
+    offset = 8  # Skip only the PNG signature.
     while offset + 8 <= len(data):
         size, kind = struct.unpack_from('>I4s', data, offset)
         start = offset + 8
+        end = start + size
+        if end + 4 > len(data):
+            raise ValueError(f'invalid keyframe PNG: truncated {kind!r} chunk')
+        if zlib.crc32(view[offset + 4:end]) != struct.unpack_from('>I', data, end)[0]:
+            raise ValueError(f'invalid keyframe PNG: {kind!r} CRC mismatch')
         if kind == b'IEND':
+            if size:
+                raise ValueError('invalid keyframe PNG: IEND must be empty')
             break
-        if kind == b'IHDR':
+        if kind == b'IHDR' and offset != 8:
             raise ValueError('invalid keyframe PNG: duplicate IHDR')
         if kind in (b'tEXt', b'zTXt', b'iTXt'):
             # All three formats start with a NUL-terminated keyword (max 79 bytes).
@@ -162,7 +172,9 @@ def _validate_png_chunks(data):
         elif kind == b'tRNS' and data[24:26] == bytes((16, 2)):
             # IHDR specifies 16-bit RGB. Pillow reduces it to 8 bits before matching the key.
             raise ValueError('16-bit RGB keyframes with tRNS require conversion to RGBA')
-        offset += size + 12
+        offset = end + 4
+    else:
+        raise ValueError('invalid keyframe PNG: missing or incomplete IEND')
     # Pillow does not expose cICP. It takes precedence over ICC in PNG.
     if b'cICP' in color_chunks and b'iCCP' in color_chunks:
         raise ValueError('unsupported keyframe cICP metadata, convert to sRGB first')
