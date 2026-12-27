@@ -74,6 +74,8 @@ Run `python scripts/model3d.py mesh capabilities` for supported boundaries or
 for eighteen real format roundtrips. Original import bytes remain in exported
 source inventories; fixture checks do not grant production-art approval.
 
+The additive [PBR material presets](references/pbr-material-presets.md) contract records sources and estimates for physical material values and checks their bounds. `python scripts/pbr_library_contracts.py validate --file PRESET` checks one preset. It renders nothing, and the preset library itself is not included yet.
+
 The additive [cinematic authoring contracts](references/cinematics3d-contracts.md) define versioned effect stacks, immutable references and explicit capability admission. These are authoring contracts; effect execution and final silent cinematic delivery remain separate acceptance work.
 
 The [typography and signage contracts](references/typography-contracts.md) define records for lettering on a line or curve, beveled 3D letters and engraved, raised or cut-out signs. `python scripts/typography.py validate --file FILE` checks one. No letter, mesh or plate is made yet.
@@ -101,6 +103,8 @@ Read the [complete 3D guide](references/3d-rigging.md) for fitting uncertainty, 
 The [room acoustics contracts](references/acoustic-contracts.md) define records for surface materials, a box-shaped room and its impulse response. `python scripts/acoustic.py validate --file FILE` checks one and predicts how long the sound lasts. No reverb is made yet, and silent video stays without audio.
 
 The 3D contracts are additive. Existing Codex atlas geometry/timing, 2D profiles/playback, decomposition and the 416-state catalog retain their original contracts. Selected actual clips map to catalog definitions; missing anatomy or animation remains explicit. Blender, WebGL and the optional 3D Python packages are unnecessary for ordinary 2D use.
+
+The [MIDI contracts](references/midi-contracts.md) define records for a piece of music as notes, for synthetic instruments and for an arrangement of both. `python scripts/midi_seq.py validate --file FILE` checks one with the records it links to. No MIDI file is read and no sound is made yet, and silent video stays without audio.
 
 The additive [Scene3D contract foundation](references/scene3d-contracts.md) defines strict project, scene, shot, asset and prefab documents, verifies actual dependency bytes, and evaluates static hierarchical transforms with explicit Blender/glTF conversions. It preserves production v1. The [Scene3D service](references/scene3d-service.md) adds transactional hierarchy editing, real GLB/glTF import, immutable nested prefabs and complete dependency snapshots through CLI/API. Interactive editing, scene geometry construction and scene rendering remain separate work; included geometry is an engineering fixture.
 
@@ -171,9 +175,17 @@ python scripts/validate_atlas.py assets/pet/spritesheet.webp
 
 That check does not recreate generation provenance or prove current app integration. New runs use the review and packaging gates described in [the workflow](references/workflow.md).
 
+## Cloth patterns
+
+The additive [cloth pattern contracts](references/cloth-pattern-contracts.md) define records for flat sewing patterns, their seams and tacks, and cloth materials. `python scripts/cloth_pattern.py validate --file PATTERN.json` checks one. No panel is meshed, sewn or draped yet.
+
 ## Optional image analysis
 
 [Resumable decomposition analysis](references/decomposition-analysis.md) can run a local OpenCV human face/eye detector or validate externally supplied proposals. It preserves original pixels and pending review. The local detector produces coarse photographic regions, not complete semantic character segmentation; the existing offline manual route remains available.
+
+## Layered SVG artwork
+
+`python scripts/vector_svg.py inspect --file ART.svg` lists the top-level layers of an SVG, and `render --file ART.svg --output ART.png` draws them, or one `--layer ID`, to an aligned transparent PNG at any DPI or pixel size. Scripts, DOCTYPEs and external references are refused, and so is artwork it cannot draw exactly, such as gradients and text. See [layered SVG artwork](references/vector-svg.md).
 
 ## Character state library
 
@@ -411,6 +423,7 @@ flowchart LR
 | `scripts/production_demo.py` / `production_regression_demo.py` | Retained production-art pilot and separate model-free regression scenes |
 | `scripts/production_sources.py` / `production_bundle.py` | Exact source transport and verified complete-project bundle transport |
 | `scripts/character_decomposition.py` | Source-preserving character import, semantic component extraction, deterministic reconstruction and validation |
+| `scripts/vfx2d_compositor.py` | Adds a ground shadow, a rim light and a glow to a [transparent drawing](references/vfx2d-compositor.md) |
 | `scripts/decomposition_masks.py` / `scripts/decomposition_spec.py` | Bounded source-space masks and strict extensible character contracts |
 | `scripts/decomposition_review.py` | Source-bound component corrections, review evidence and revision restoration |
 | `scripts/decomposition_package.py` / `scripts/decomposition_reuse.py` | Validated portable layer packages and provenance-tracked forward generation inputs |
@@ -434,6 +447,7 @@ Install only the row you need. Ordinary 2D use needs no 3D package, Blender, Nod
 | **Minimal 2D**: hatch, export and test the 2D pipeline | `-r requirements-delivery.txt` | Pillow, jsonschema and the Playwright package |
 | **3D commands**: `rig.py`, `model3d.py` and other 3D scripts | `"Pillow>=10.1" -r requirements-rig.txt` | NumPy, jsonschema and strict JPEG checks |
 | **Full 3D rigging and contract suite** | `-r requirements-rig-test.txt` | The 3D packages, Pillow, Playwright and pygltflib |
+| **Render3D image verification and `--test-scope all`** | `-r requirements-render3d-test.txt` | The rig test packages plus OpenEXR and pypng |
 | Optional [image analysis](references/decomposition-analysis.md) | `-r requirements-analysis.txt` | OpenCV |
 | Optional [PyBullet physics worker](references/physics-backends.md) | `-r requirements-physics-pybullet.txt`, on Python 3.11 | PyBullet and its own NumPy |
 

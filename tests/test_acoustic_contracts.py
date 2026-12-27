@@ -1303,6 +1303,16 @@ class CommandTests(unittest.TestCase):
         self.assertEqual(report['files'], 2)
         self.fails(None, 'RIG_MISSING_ASSET', '/room', name='takes/record.json')
 
+    def test_decimal_parsers_are_local_to_each_decode(self):
+        from midi_contracts import MidiFloat
+        from rig_errors import RoundedJsonInteger, decode_json
+
+        token = '1.0000000000000001'
+        self.assertEqual(acoustic._decode(token, '--file').decimal_token, token)
+        self.assertEqual(decode_json(token, parse_float=MidiFloat).token, token)
+        self.assertIs(type(decode_json(token)), float)
+        self.assertIsInstance(decode_json(token, mark_rounded_integers=True), RoundedJsonInteger)
+
     def test_hostile_json(self):
         for payload, code in ((b'{"alice": 1, "alice": 2}', 'RIG_JSON_DUPLICATE'), (b'\xff', 'RIG_JSON'),
                               (b'{', 'RIG_JSON'), (b'[' * 70 + b']' * 70, 'RIG_JSON_DEPTH'),

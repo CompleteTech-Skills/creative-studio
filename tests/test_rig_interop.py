@@ -532,7 +532,7 @@ class BrowserBoneSelectionTests(unittest.TestCase):
         report, selected = self.verify_with_scripted_page(rig)
         self.assertTrue(report['ok'])
         self.assertEqual(report['reduced_motion_mode'], 'rest')
-        self.assertLessEqual(report['reduced_motion_max_vertex_error_m'], .01)
+        self.assertEqual(report['reduced_motion_max_vertex_error_m'], 0.)
         self.assertGreater(report['compared_vertices'], 0)
         self.assertEqual(selected, ['b0'])
 
