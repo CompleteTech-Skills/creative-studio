@@ -232,6 +232,32 @@ class SupportSiteTests(unittest.TestCase):
         self.assertEqual(site['status'], 'insufficient_clearance')
         self.assertEqual(site['clearance'], 0)
 
+    def test_fraction_integer_types(self):
+        try:
+            from numpy import int64
+        except ImportError:
+            integer_types = (int,)
+        else:
+            integer_types = (int, int64)
+
+        vertices = [(-1, 3, -1), (2, 3, -1), (0, 3, 2)]
+        wall = [(0, 1, -1), (0, 1, 1), (0, 2, 0)]
+        for integer in integer_types:
+            with self.subTest(integer=integer, parameter='tip_gap'):
+                # The exact tip is just above 2.5 even though it rounds to 2.5.
+                gap = Fraction(integer(2**61), integer(2**62 + 1))
+                site = select_support_sites(vertices, [(0, 1, 2)], buildplate_y=2.5,
+                                            tip_gap=gap)['sites'][0]
+                self.assertEqual(site['tip_y'], 2.5)
+                self.assertEqual(site['status'], 'clear')
+                self.assertEqual(site['clearance'], 1 / (2**63 + 2))
+            with self.subTest(integer=integer, parameter='pillar_radius'):
+                radius = Fraction(integer(1), integer(3))
+                site = select_support_sites(vertices + wall, [(0, 1, 2), (3, 4, 5)],
+                                            buildplate_y=0, tip_gap=1,
+                                            pillar_radius=radius)['sites'][0]
+                self.assertEqual(site['blocking_faces'], [1])
+
     def test_fractional_tangent_wall(self):
         radius = Fraction(1, 3)
         for wall, r, expected in ((0, radius, [1]), (0, float(radius), []),

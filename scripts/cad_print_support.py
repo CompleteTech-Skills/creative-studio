@@ -23,14 +23,19 @@ _MAX_SLOPE_DIGITS = 4096
 def _number(value, name):
     if isinstance(value, bool) or not isinstance(value, (Rational, float)):
         raise ValueError(f'{name} must be a finite rational or float')
+    if isinstance(value, Integral):
+        value = int(value)
+    elif isinstance(value, Rational):
+        # Fraction(value) can retain fixed-width integers that overflow later.
+        value = Fraction(int(value.numerator), int(value.denominator))
+    else:
+        value = float(value)
     try:
         if not math.isfinite(value):
             raise ValueError(f'{name} must be finite')
     except OverflowError as exc:
         raise ValueError(f'{name} exceeds float range') from exc
-    if isinstance(value, Integral):
-        return int(value)
-    return Fraction(value) if isinstance(value, Rational) else float(value)
+    return value
 
 
 def _limit(value, name):
