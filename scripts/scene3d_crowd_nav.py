@@ -1,0 +1,160 @@
+"""Deterministic single-actor XZ grid routing around Scene3D world AABBs.
+
+Inputs and output points are (x, z) in meters, in the canonical Y-up world.
+Obstacles are Scene3D bounds dictionaries with three-component minimum and
+maximum. Bounds are (min_x, min_z, max_x, max_z) for the actor's center;
+wall contact counts as collision. This is a bounded lattice approximation,
+not a continuous-space completeness guarantee. A no-route result can therefore
+also mean that the selected resolution cannot represent a passage.
+"""
+from dataclasses import dataclass
+import heapq
+import math
+
+MAX_CELLS = 250_000
+
+
+@dataclass(frozen=True)
+class RouteResult:
+    status: str
+    path: tuple
+    grid_cost: float | None
+
+
+def _numbers(value, count, label):
+    try:
+        if len(value) != count or any(type(x) not in (int, float) for x in value):
+            raise ValueError
+        values = tuple(float(x) for x in value)
+        if not all(math.isfinite(x) for x in values):
+            raise ValueError
+        return values
+    except (TypeError, ValueError, OverflowError):
+        raise ValueError(f'{label} must contain {count} finite numbers') from None
+
+
+def _clear(a, b, walls):
+    """Closed segment against closed inflated rectangles (slab intersection)."""
+    for x0, z0, x1, z1 in walls:
+        t0, t1 = 0.0, 1.0
+        for p, q, lo, hi in ((a[0], b[0], x0, x1), (a[1], b[1], z0, z1)):
+            d = q - p
+            if d == 0:
+                if p < lo or p > hi:
+                    break
+            else:
+                u, v = sorted(((lo-p)/d, (hi-p)/d))
+                t0, t1 = max(t0, u), min(t1, v)
+                if t0 > t1:
+                    break
+        else:
+            return False
+    return True
+
+
+def route(start, goal, bounds, obstacles, *, cell_size=1.0, clearance=0.0):
+    """Plan a route; return status 'ok' or 'no-route' and a smoothed path.
+
+    grid_cost measures the unsmoothed lattice path including endpoint connectors.
+    Invalid input or a grid exceeding MAX_CELLS raises ValueError. Exact endpoints
+    connect to visible corners of their enclosing grid square. Diagonal moves
+    require both adjacent axial nodes and all traversed segments to be clear.
+    """
+    start = _numbers(start, 2, 'start')
+    goal = _numbers(goal, 2, 'goal')
+    bounds = _numbers(bounds, 4, 'bounds')
+    cell_size, clearance = _numbers((cell_size, clearance), 2, 'cell size and clearance')
+    x0, z0, x1, z1 = bounds
+    if cell_size <= 0 or clearance < 0 or x0 > x1 or z0 > z1:
+        raise ValueError('Invalid bounds, cell size or clearance')
+    if not all(x0 <= p[0] <= x1 and z0 <= p[1] <= z1 for p in (start, goal)):
+        raise ValueError('Endpoints must be within bounds')
+    spans = ((x1-x0)/cell_size, (z1-z0)/cell_size)
+    if not all(math.isfinite(n) and 0 <= n < MAX_CELLS for n in spans):
+        raise ValueError('Grid exceeds cell budget')
+    nx, nz = (math.floor(n)+1 for n in spans)
+    if nx * nz > MAX_CELLS:
+        raise ValueError('Grid exceeds cell budget')
+    walls = []
+    try:
+        for obstacle in obstacles:
+            lo = _numbers(obstacle['minimum'], 3, 'obstacle minimum')
+            hi = _numbers(obstacle['maximum'], 3, 'obstacle maximum')
+            if any(a > b for a, b in zip(lo, hi)):
+                raise ValueError('Inverted obstacle bounds')
+            rect = (lo[0]-clearance, lo[2]-clearance, hi[0]+clearance, hi[2]+clearance)
+            if not all(math.isfinite(v) for v in rect):
+                raise ValueError('Inflated obstacle overflow')
+            walls.append(rect)
+    except (KeyError, TypeError):
+        raise ValueError('Invalid obstacles') from None
+    walls = tuple(walls)
+    no_route = RouteResult('no-route', (), None)
+    if not _clear(start, start, walls) or not _clear(goal, goal, walls):
+        return no_route
+
+    if start == goal:
+        return RouteResult('ok', (start,), 0.0)
+
+    def point(node):
+        return (x0 + node[0]*cell_size, z0 + node[1]*cell_size)
+
+    def connectors(p):
+        fx, fz = (p[0]-x0)/cell_size, (p[1]-z0)/cell_size
+        nodes = sorted({(x, z) for x in (math.floor(fx), math.ceil(fx))
+                        for z in (math.floor(fz), math.ceil(fz))
+                        if 0 <= x < nx and 0 <= z < nz})
+        return {n: math.dist(p, point(n)) for n in nodes if _clear(p, point(n), walls)}
+
+    starts, goals = connectors(start), connectors(goal)
+    if not starts or not goals:
+        return no_route
+    # A goal connector is a virtual final edge. Euclidean distance to the exact
+    # goal is an admissible and consistent heuristic for this augmented graph.
+    distances, parent, queue = {}, {}, []
+    for node, cost in starts.items():
+        distances[node] = cost
+        parent[node] = None
+        heapq.heappush(queue, (cost + math.dist(point(node), goal), cost, node))
+    best_cost, best_node = math.inf, None
+    while queue:
+        estimate, cost, node = heapq.heappop(queue)
+        if cost != distances.get(node):
+            continue
+        if estimate > best_cost:
+            break
+        if node in goals and cost + goals[node] < best_cost:
+            best_cost, best_node = cost + goals[node], node
+        p = point(node)
+        for dx, dz in ((-1, -1), (-1, 0), (-1, 1), (0, -1), (0, 1), (1, -1), (1, 0), (1, 1)):
+            nxt = (node[0]+dx, node[1]+dz)
+            if not (0 <= nxt[0] < nx and 0 <= nxt[1] < nz):
+                continue
+            q = point(nxt)
+            if not _clear(p, q, walls):
+                continue
+            if dx and dz and (not _clear(p, point((node[0]+dx, node[1])), walls)
+                              or not _clear(p, point((node[0], node[1]+dz)), walls)):
+                continue
+            candidate = cost + cell_size * math.hypot(dx, dz)
+            if candidate < distances.get(nxt, math.inf):
+                distances[nxt], parent[nxt] = candidate, node
+                heapq.heappush(queue, (candidate + math.dist(q, goal), candidate, nxt))
+    if best_node is None:
+        return no_route
+    nodes = []
+    while best_node is not None:
+        nodes.append(point(best_node))
+        best_node = parent[best_node]
+    raw = [start] + list(reversed(nodes)) + [goal]
+    # Greedily retain the furthest visible later waypoint, checking each segment.
+    path = [start]
+    i = 0
+    while i < len(raw)-1:
+        j = len(raw)-1
+        while j > i+1 and not _clear(raw[i], raw[j], walls):
+            j -= 1
+        if raw[j] != path[-1]:
+            path.append(raw[j])
+        i = j
+    return RouteResult('ok', tuple(path), best_cost)

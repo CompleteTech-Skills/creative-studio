@@ -1,0 +1,128 @@
+import heapq
+import math
+import random
+import sys
+import unittest
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
+from scene3d_crowd_nav import route
+
+
+def box(x0, z0, x1, z1):
+    return {'minimum': [x0, 0, z0], 'maximum': [x1, 2, z1]}
+
+
+def intersects(a, b, rect):
+    # Independent slab calculation, including touching a wall.
+    low, high = 0.0, 1.0
+    for p, q, lo, hi in zip(a, b, rect[:2], rect[2:]):
+        d = q - p
+        if d == 0:
+            if not lo <= p <= hi:
+                return False
+        else:
+            t, u = sorted(((lo-p)/d, (hi-p)/d))
+            low, high = max(low, t), min(high, u)
+            if low > high:
+                return False
+    return True
+
+
+def reference(blocked, size, start, goal):
+    distances = {start: 0.0}
+    queue = [(0.0, start)]
+    while queue:
+        cost, p = heapq.heappop(queue)
+        if cost != distances[p]:
+            continue
+        if p == goal:
+            return cost
+        for dx in (-1, 0, 1):
+            for dz in (-1, 0, 1):
+                q = (p[0]+dx, p[1]+dz)
+                if not (dx or dz) or not all(0 <= n < size for n in q) or q in blocked:
+                    continue
+                if dx and dz and ((p[0]+dx, p[1]) in blocked or (p[0], p[1]+dz) in blocked):
+                    continue
+                candidate = cost + math.hypot(dx, dz)
+                if candidate < distances.get(q, math.inf):
+                    distances[q] = candidate
+                    heapq.heappush(queue, (candidate, q))
+    return math.inf
+
+
+class NavigationTests(unittest.TestCase):
+    def test_small_grid_against_exhaustive_dijkstra(self):
+        rng = random.Random(31)
+        for _ in range(80):
+            blocked = {(x, z) for x in range(5) for z in range(5)
+                       if (x, z) not in ((0, 0), (4, 4)) and rng.random() < .24}
+            walls = [box(x-.1, z-.1, x+.1, z+.1) for x, z in blocked]
+            result = route((0, 0), (4, 4), (0, 0, 4, 4), walls, cell_size=1)
+            expected = reference(blocked, 5, (0, 0), (4, 4))
+            if math.isinf(expected):
+                self.assertEqual(result.status, 'no-route')
+            else:
+                self.assertEqual(result.status, 'ok')
+                self.assertAlmostEqual(result.grid_cost, expected)
+                self.assert_safe(result.path, walls, 0)
+
+    def assert_safe(self, path, walls, clearance):
+        for a, b in zip(path, path[1:]):
+            for wall in walls:
+                lo, hi = wall['minimum'], wall['maximum']
+                self.assertFalse(intersects(a, b, (lo[0]-clearance, lo[2]-clearance,
+                                                  hi[0]+clearance, hi[2]+clearance)))
+
+    def test_doorway_and_exact_endpoints(self):
+        walls = [box(2, 0, 3, 1.7), box(2, 3.3, 3, 5)]
+        result = route((.2, 2.4), (4.8, 2.6), (0, 0, 5, 5), walls,
+                       cell_size=.5, clearance=.2)
+        self.assertEqual(result.status, 'ok')
+        self.assertEqual(result.path[0], (.2, 2.4))
+        self.assertEqual(result.path[-1], (4.8, 2.6))
+        self.assert_safe(result.path, walls, .2)
+
+    def test_detours_are_deterministic_and_safe(self):
+        walls = [box(2, 1.5, 3, 3.5)]
+        args = ((0, 2.5), (5, 2.5), (0, 0, 5, 5), walls)
+        result = route(*args, cell_size=.5, clearance=.1)
+        self.assertEqual(result.status, 'ok')
+        self.assertEqual(result, route(*args, cell_size=.5, clearance=.1))
+        self.assert_safe(result.path, walls, .1)
+
+    def test_blocked_and_corner_cut(self):
+        self.assertEqual(route((0, 0), (2, 2), (0, 0, 2, 2),
+                               [box(1.9, 1.9, 2.1, 2.1)], cell_size=1).status, 'no-route')
+        self.assertEqual(route((0, 0), (1, 1), (0, 0, 1, 1),
+                               [box(.9, -.1, 1.1, .1), box(-.1, .9, .1, 1.1)],
+                               cell_size=1).status, 'no-route')
+
+    def test_thin_wall_crosses_grid_edges_and_smoothing(self):
+        walls = [box(1.4, 0, 1.6, 3.2)]
+        result = route((0, 1), (3, 1), (0, 0, 3, 4), walls, cell_size=1)
+        self.assertEqual(result.status, 'ok')
+        self.assertGreater(len(result.path), 2)
+        self.assert_safe(result.path, walls, 0)
+        self.assertEqual(route((0, 1), (3, 1), (0, 0, 3, 3), walls,
+                               cell_size=1).status, 'no-route')
+
+    def test_same_endpoint_and_blocked_start(self):
+        result = route((.2, .3), (.2, .3), (0, 0, 1, 1), [], cell_size=.5)
+        self.assertEqual(result.path, ((.2, .3),))
+        self.assertEqual(result.grid_cost, 0)
+        self.assertEqual(route((0, 0), (1, 1), (0, 0, 1, 1),
+                               [box(0, 0, .1, .1)]).status, 'no-route')
+
+    def test_validation_and_budget(self):
+        for kwargs in ({'cell_size': 0}, {'cell_size': float('nan')},
+                       {'cell_size': .000001}, {'clearance': -1}):
+            with self.assertRaises(ValueError):
+                route((0, 0), (1, 1), (0, 0, 1, 1), [], **kwargs)
+        with self.assertRaises(ValueError):
+            route((0, 0), (1, 1), (0, 0, 1, 1), [box(0, 0, float('inf'), 1)])
+
+
+if __name__ == '__main__':
+    unittest.main()
