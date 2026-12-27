@@ -67,6 +67,19 @@ class TitleMotionTests(unittest.TestCase):
                 frame = render_frame(size, [], 0, bars=[Bar(rect, (10, 20, 30, 255))])
                 self.assertEqual(frame.getchannel('A').getextrema(), (255, 255))
 
+    def test_square_bar_has_exact_coverage_inside_frame(self):
+        for rect, bounds in [((5, 5, 5, 5), (5, 5, 5, 5)),
+                             ((-2, 3, 2, 7), (0, 3, 2, 7)),
+                             ((7, 8, 15, 15), (7, 8, 10, 10))]:
+            with self.subTest(rect=rect):
+                frame = render_frame((11, 11), [], 0,
+                                     bars=[Bar(rect, (10, 20, 30, 255))])
+                left, top, right, bottom = bounds
+                for y in range(11):
+                    for x in range(11):
+                        expected = (10, 20, 30, 255) if left <= x <= right and top <= y <= bottom else (0, 0, 0, 0)
+                        self.assertEqual(frame.getpixel((x, y)), expected, (x, y))
+
 
 if __name__ == '__main__':
     unittest.main()

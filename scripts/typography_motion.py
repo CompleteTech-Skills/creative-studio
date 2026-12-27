@@ -86,15 +86,19 @@ def render_frame(size, glyphs, frame, reveal=Reveal(), *, bars=()):
     sample_glyph(frame, 0, reveal)
     canvas = Image.new('RGBA', size, (0, 0, 0, 0))
     for bar in bars:
-        # Supersampling gives rounded corners fractional pixel coverage.
-        factor = 4
-        mask = Image.new('L', (size[0] * factor, size[1] * factor), 0)
-        left, top, right, bottom = bar.rect
-        rect = (left * factor, top * factor,
-                (right + 1) * factor - 1, (bottom + 1) * factor - 1)
-        ImageDraw.Draw(mask).rounded_rectangle(rect,
-                                               radius=bar.radius * factor, fill=255)
-        mask = mask.resize(size, Image.Resampling.LANCZOS)
+        if bar.radius == 0:
+            mask = Image.new('L', size, 0)
+            ImageDraw.Draw(mask).rectangle(bar.rect, fill=255)
+        else:
+            # Supersampling gives rounded corners fractional pixel coverage.
+            factor = 4
+            mask = Image.new('L', (size[0] * factor, size[1] * factor), 0)
+            left, top, right, bottom = bar.rect
+            rect = (left * factor, top * factor,
+                    (right + 1) * factor - 1, (bottom + 1) * factor - 1)
+            ImageDraw.Draw(mask).rounded_rectangle(rect,
+                                                   radius=bar.radius * factor, fill=255)
+            mask = mask.resize(size, Image.Resampling.LANCZOS)
         _paint(canvas, mask, bar.color)
     for index, glyph in enumerate(glyphs):
         scale, opacity = sample_glyph(frame, index, reveal)
