@@ -1,6 +1,7 @@
 """Layered SVG proposals retain exact flattened source pixels."""
 import hashlib
 from pathlib import Path
+from types import SimpleNamespace
 import sys
 import subprocess
 import tempfile
@@ -11,7 +12,7 @@ from PIL import Image
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
 from character_decomposition import load_decomposition, recompose, validate_decomposition
 from vector_svg import load_svg, rasterize
-from vector_svg_decomp import convert_svg
+from vector_svg_decomp import _component_name, convert_svg
 
 
 class SvgDecompositionTests(unittest.TestCase):
@@ -93,6 +94,28 @@ class SvgDecompositionTests(unittest.TestCase):
                 identifiers = [c['id'] for c in result['components']]
                 self.assertEqual(len(set(identifiers)), 2)
                 self.assertTrue(all(identifier.startswith('layer-aux') for identifier in identifiers))
+
+    def test_invalid_labels_fall_back_to_svg_id(self):
+        for index, label in enumerate(('   ', 'x' * 8193)):
+            with self.subTest(label_length=len(label)):
+                source = self.write_svg('<g xmlns:inkscape="http://www.inkscape.org/namespaces/inkscape" '
+                                        f'id="head" inkscape:label="{label}">'
+                                        '<rect width="5" height="5"/></g>')
+                result = convert_svg(source, self.root / f'label-{index}')
+                self.assertEqual(result['components'][0]['name'], 'head')
+
+    def test_component_name_precedence_and_limits(self):
+        cases = [
+            ('  Head  ', 'svg-id', 'layer-id', '  Head  '),
+            ('x' * 8192, 'svg-id', 'layer-id', 'x' * 8192),
+            (' ', 'svg-id', 'layer-id', 'svg-id'),
+            ('x' * 8193, ' ', 'layer-id', 'layer-id'),
+            (None, ' ', '\t', 'component-slug'),
+        ]
+        for label, svg_id, layer_id, expected in cases:
+            with self.subTest(expected=expected[:20]):
+                layer = SimpleNamespace(label=label, svg_id=svg_id, id=layer_id)
+                self.assertEqual(_component_name(layer, 'component-slug'), expected)
 
 
 if __name__ == '__main__':

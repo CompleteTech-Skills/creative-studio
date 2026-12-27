@@ -12,7 +12,7 @@ from pathlib import Path
 from asset_contracts import sha
 from character_decomposition import create_decomposition
 from decomposition_masks import MAX_COMPONENTS, MAX_MASK_PIXELS, MAX_TOTAL_RUNS, binary, mask_to_runs
-from decomposition_spec import check_slug
+from decomposition_spec import TEXT, check_slug
 from vector_svg import _apply, _viewport, load_svg, rasterize
 
 
@@ -29,6 +29,12 @@ def _identifier(layer_id, used):
             raise ValueError('SVG layer identifiers cannot be made unique')
     used.add(candidate)
     return candidate
+
+
+def _component_name(layer, slug):
+    for candidate in (layer.label, layer.svg_id, layer.id, slug):
+        if candidate and candidate.strip() and len(candidate) <= TEXT['maxLength']:
+            return candidate
 
 
 def convert_svg(source, run_dir, *, width=None, height=None, dpi=None,
@@ -64,7 +70,8 @@ def convert_svg(source, run_dir, *, width=None, height=None, dpi=None,
             pivot = [(bounds[0] + bounds[2]) / 2, (bounds[1] + bounds[3]) / 2]
         runs = mask_to_runs(mask, MAX_TOTAL_RUNS - used_runs)
         used_runs += len(runs)
-        components.append({'id': _identifier(layer.id, used), 'name': layer.label or layer.svg_id or layer.id,
+        slug = _identifier(layer.id, used)
+        components.append({'id': slug, 'name': _component_name(layer, slug),
                            'category': 'svg/layer', 'z_index': index, 'pivot': pivot,
                            'mask': {'runs': runs}, 'confidence': 0.5,
                            'notes': ['SVG layer identity and pivot are proposals requiring review.']})
