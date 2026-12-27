@@ -9,6 +9,7 @@ sample_wind returns (channels, samples): per-vertex tuples of trunk bend,
 branch phase, leaf flutter and height, followed by time-major XYZ displacement
 vectors in meters. Channels are data only, not serialized glTF COLOR_0.
 """
+from fractions import Fraction
 import hashlib
 import math
 
@@ -65,11 +66,14 @@ def sample_wind(vertices, kinds, branch_ids, parents, times, period, amplitude=0
             path.add(current)
             current = parents[current]
         done.update(path)
-    coords = []
+    elevations = []
     for vertex, kind, branch in zip(vertices, kinds, branch_ids):
         if not isinstance(vertex, (list, tuple)) or len(vertex) != 3:
             raise ValueError('each vertex must have three coordinates')
-        coords.append(tuple(_number(x, 'coordinate') for x in vertex))
+        for coordinate in vertex:
+            _number(coordinate, 'coordinate')
+        # Keep integer and float elevations exact until after base subtraction.
+        elevations.append(Fraction(vertex[2]))
         if kind not in ('trunk', 'branch', 'leaf'):
             raise ValueError('unknown vertex kind')
         if kind == 'trunk':
@@ -77,18 +81,22 @@ def sample_wind(vertices, kinds, branch_ids, parents, times, period, amplitude=0
                 raise ValueError('trunk vertices cannot reference a branch')
         elif not isinstance(branch, str) or branch not in parents:
             raise ValueError('branch and leaf vertices require a valid branch')
-    trunk_z = [v[2] for v, kind in zip(coords, kinds) if kind == 'trunk']
+    trunk_z = [z for z, kind in zip(elevations, kinds) if kind == 'trunk']
     if not trunk_z:
         raise ValueError('at least one trunk vertex is required')
     base = min(trunk_z)
-    top = max(v[2] for v in coords)
+    top = max(elevations)
     span = top - base
-    if not math.isfinite(span) or span <= 0 or any(v[2] < base for v in coords):
+    try:
+        finite_span = math.isfinite(span)
+    except OverflowError:
+        finite_span = False
+    if not finite_span or span <= 0 or min(elevations) < base:
         raise ValueError('vertices must be at or above the base with positive height')
     phases = {key: _phase(key) for key in parents}
     channels = []
-    for vertex, kind, branch in zip(coords, kinds, branch_ids):
-        height = (vertex[2] - base) / span
+    for z, kind, branch in zip(elevations, kinds, branch_ids):
+        height = float((z - base) / span)
         channels.append((height * height, phases[branch] if branch is not None else 0.0,
                          1.0 if kind == 'leaf' else 0.0, height))
     samples = []

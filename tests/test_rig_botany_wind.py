@@ -43,8 +43,25 @@ class WindTests(unittest.TestCase):
         for a, b in zip(*shifted):
             self.assertLess(math.dist(a, b), 1e-5)
 
+    def test_height_translation_preserves_channels_and_frames(self):
+        def sample_at(heights):
+            return self.sample(vertices=[(0, 0, z) for z in heights],
+                               kinds=['trunk'] * 3, branch_ids=[None] * 3,
+                               times=[0, 1, 2, 3, 4], period=4)
+
+        channels, frames = sample_at([0, 1, 2])
+        self.assertEqual(channels[1], (0.25, 0, 0, 0.5))
+        self.assertAlmostEqual(frames[1][1][0], 0.025)
+        base = 2**53
+        for heights in ([base, base + 1, base + 2],
+                        [float(base), base + 1, float(base + 2)],
+                        [-base - 2, -base - 1, float(-base)]):
+            with self.subTest(heights=heights):
+                self.assertEqual(sample_at(heights), (channels, frames))
+
     def test_validation(self):
         cases = [dict(kinds=['trunk']), dict(vertices=[(0, 0, float('nan'))] * 6),
+                 dict(vertices=[(0, 0, -1e308), (0, 0, 1e308)] * 3),
                  dict(vertices=[(0, 0)] * 6), dict(branch_ids=[None] * 6),
                  dict(parents={'b': 'missing'}), dict(parents={'b': 'b'}),
                  dict(parents={'b': 'c', 'c': 'b'}), dict(amplitude=1e308),
