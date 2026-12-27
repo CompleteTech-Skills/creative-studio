@@ -20,6 +20,14 @@ from rig_package import package_rig,restore_rig
 from rig_review import apply_review
 from rig_validation import REVIEW_DIMENSIONS,validate_rig
 from rig_states import map_states
+from test_rig_gate import GROUPS
+
+
+class RigOperationsGateTests(unittest.TestCase):
+    def test_operations_gate_includes_bridge_and_director_suites(self):
+        operations = GROUPS['operations-archive']
+        self.assertIn('test_rig_2d_bridge.py', operations)
+        self.assertIn('test_rig_director_assets.py', operations)
 
 
 class RigWorkflowTests(unittest.TestCase):
