@@ -22,9 +22,12 @@ from rig_zip import zip_read_scope, open_zip_reader
 _MAX_ARCHIVE_DEPTH = 128
 
 
-def _name_key(name):
+def _name_keys(name):
+    # Composition can change which side of a combining mark a folded iota lands on.
+    yield 'direct', name.casefold()
+    yield 'NFC', unicodedata.normalize('NFC', name).casefold()
     # Normalize after folding too: folding can itself introduce combining marks.
-    return unicodedata.normalize('NFD', unicodedata.normalize('NFD', name).casefold())
+    yield 'NFD', unicodedata.normalize('NFD', unicodedata.normalize('NFD', name).casefold())
 
 
 class _Names:
@@ -37,10 +40,11 @@ class _Names:
         node = self.root
         for index, part in enumerate(parts):
             directory = index < len(parts) - 1 or is_dir
-            key = _name_key(part)
-            previous = node.folded.get(key, []) + node.casefolded.get(part.casefold(), [])
             if strict:
-                for other in previous:
+                for key in _name_keys(part):
+                    other = node.aliases.get(key)
+                    if other is None:
+                        continue
                     if other.name != part or other.directory != directory:
                         path = '/'.join(parts[:index + 1])
                         other_path = '/'.join(parts[:index] + [other.name])
@@ -56,8 +60,7 @@ class _NameNode:
         self.member = member  # First full member that requires this component.
         self.directory = directory
         self.children = {}
-        self.folded = {}
-        self.casefolded = {}
+        self.aliases = {}
         self.created = False
         self.created_directory = False
         self.counted_directory = False
@@ -66,8 +69,8 @@ class _NameNode:
         if name not in self.children:
             child = _NameNode(name, member, directory)
             self.children[name] = child
-            self.folded.setdefault(_name_key(name), []).append(child)
-            self.casefolded.setdefault(name.casefold(), []).append(child)
+            for key in _name_keys(name):
+                self.aliases.setdefault(key, child)
         child = self.children[name]
         if child.directory != directory:
             _member_collision(child.member, member)
@@ -95,10 +98,13 @@ def _collision(parent, node, part, relative):
 
 def _check_references(paths, entries):
     names = {entry['path'] for entry in entries}
-    aliases = {_name_key(name): name for name in names}
     for name in sorted(paths):
         if name not in names:
-            other = aliases.get(_name_key(name))
+            keys = [set(_name_keys(part)) for part in name.split('/')]
+            other = next((candidate for candidate in sorted(names)
+                          if len(candidate.split('/')) == len(keys)
+                          and all(not expected.isdisjoint(_name_keys(part))
+                                  for expected, part in zip(keys, candidate.split('/')))), None)
             require(False, 'RIG_ARCHIVE_REFERENCE',
                     'Referenced file spelling differs from inventory: %s and %s.' % (name, other),
                     expected=name, observed=other)

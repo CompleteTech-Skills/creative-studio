@@ -116,6 +116,29 @@ class PackagePortabilityTests(unittest.TestCase):
         self.assertEqual({caught.exception.report['expected'], caught.exception.report['observed']},
                          {first, second})
 
+    def test_pack_rejects_nfc_casefold_collision_in_both_forms(self):
+        second = 'reports/\u03b1\u03b9\u030c'
+        for first in ('reports/\u03b1\u030c\u0345', 'reports/\u1fb3\u030c'):
+            with self.subTest(first=first):
+                names = rig_package._Names()
+                names.add(first + '/a', strict=True)
+                with self.assertRaises(RigError) as caught:
+                    names.add(second + '/b', strict=True)
+                report = caught.exception.report
+                self.assertEqual(report['code'], 'RIG_ARCHIVE_COLLISION')
+                self.assertEqual(report['expected'], first)
+                self.assertEqual(report['observed'], second)
+
+    def test_reference_reports_nfc_casefold_alias(self):
+        reference = 'reports/\u03b1\u030c\u0345'
+        actual = 'reports/\u03b1\u03b9\u030c'
+        with self.assertRaises(RigError) as caught:
+            rig_package._check_references({reference}, [{'path': actual}])
+        report = caught.exception.report
+        self.assertEqual(report['code'], 'RIG_ARCHIVE_REFERENCE')
+        self.assertEqual(report['expected'], reference)
+        self.assertEqual(report['observed'], actual)
+
     def test_deep_single_branch_rejected_before_extraction(self):
         archive = self.archive_with({'x/' * 1100 + 'file': b'bad'})
         with patch.object(rig_package, '_restore_parent', side_effect=AssertionError('extraction started')) as extract:
