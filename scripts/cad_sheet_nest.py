@@ -1,0 +1,206 @@
+"""Deterministic bottom-left placement of already compensated simple outlines.
+
+``nest`` accepts parts as {"id": str, "polygon": [(x, y), ...]}, sheet
+width and height, rotations in degrees, and an optional edge margin. Polygons
+must be finite, simple, non-degenerate outer rings without holes. Rotation is
+about the input origin, followed by the reported translation. Sheet indices
+are zero based. Touching boundaries are allowed. This finite candidate heuristic
+is deterministic, but does not promise globally optimal packing.
+"""
+import math
+
+_EPS = 1e-9
+
+
+def _cross(a, b, c):
+    return (b[0]-a[0])*(c[1]-a[1]) - (b[1]-a[1])*(c[0]-a[0])
+
+
+def _area(poly):
+    return sum(a[0]*b[1]-b[0]*a[1] for a, b in zip(poly, poly[1:]+poly[:1])) / 2
+
+
+def _bounds(poly):
+    return (min(p[0] for p in poly), min(p[1] for p in poly),
+            max(p[0] for p in poly), max(p[1] for p in poly))
+
+
+def _on_segment(a, b, p):
+    return (abs(_cross(a, b, p)) <= _EPS and
+            min(a[0], b[0])-_EPS <= p[0] <= max(a[0], b[0])+_EPS and
+            min(a[1], b[1])-_EPS <= p[1] <= max(a[1], b[1])+_EPS)
+
+
+def _segments_intersect(a, b, c, d):
+    ab_c, ab_d = _cross(a, b, c), _cross(a, b, d)
+    cd_a, cd_b = _cross(c, d, a), _cross(c, d, b)
+    if ((ab_c > _EPS and ab_d < -_EPS or ab_c < -_EPS and ab_d > _EPS) and
+            (cd_a > _EPS and cd_b < -_EPS or cd_a < -_EPS and cd_b > _EPS)):
+        return True
+    return any((_on_segment(a,b,c), _on_segment(a,b,d),
+                _on_segment(c,d,a), _on_segment(c,d,b)))
+
+
+def _prepare(points):
+    try:
+        poly = [(float(x), float(y)) for x, y in points]
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise ValueError('polygon must contain finite coordinate pairs') from exc
+    if len(poly) > 1 and poly[0] == poly[-1]:
+        poly.pop()
+    if not 3 <= len(poly) <= 256 or any(not math.isfinite(v) for p in poly for v in p):
+        raise ValueError('polygon must have 3 to 256 finite vertices')
+    n = len(poly)
+    for i in range(n):
+        if poly[i] == poly[(i+1) % n]:
+            raise ValueError('zero-length edge')
+        for j in range(i+1, n):
+            if j == i+1 or (i == 0 and j == n-1):
+                continue
+            if _segments_intersect(poly[i], poly[(i+1)%n], poly[j], poly[(j+1)%n]):
+                raise ValueError('polygon must be simple')
+    # Remove redundant collinear vertices before ear clipping.
+    changed = True
+    while changed and len(poly) > 3:
+        changed = False
+        for i in range(len(poly)):
+            if _on_segment(poly[i-1], poly[(i+1)%len(poly)], poly[i]):
+                del poly[i]
+                changed = True
+                break
+    area = _area(poly)
+    if abs(area) <= _EPS:
+        raise ValueError('polygon has zero area')
+    if area < 0:
+        poly.reverse()
+    return poly
+
+
+def _triangles(poly):
+    vertices = list(poly)
+    result = []
+    while len(vertices) > 3:
+        for i, b in enumerate(vertices):
+            a, c = vertices[i-1], vertices[(i+1) % len(vertices)]
+            if _cross(a, b, c) <= _EPS:
+                continue
+            if any(_cross(a,b,p) >= -_EPS and _cross(b,c,p) >= -_EPS and
+                   _cross(c,a,p) >= -_EPS for j, p in enumerate(vertices)
+                   if j not in (i-1 if i else len(vertices)-1, i, (i+1)%len(vertices))):
+                continue
+            result.append((a, b, c))
+            del vertices[i]
+            break
+        else:
+            raise ValueError('polygon cannot be triangulated')
+    result.append(tuple(vertices))
+    return result
+
+
+def _triangles_overlap(a, b):
+    # The separating-axis theorem treats a shared edge or point as non-overlap.
+    for tri in (a, b):
+        for p, q in zip(tri, tri[1:]+tri[:1]):
+            axis = (q[1]-p[1], p[0]-q[0])
+            aa = [v[0]*axis[0]+v[1]*axis[1] for v in a]
+            bb = [v[0]*axis[0]+v[1]*axis[1] for v in b]
+            if min(max(aa), max(bb))-max(min(aa), min(bb)) <= _EPS:
+                return False
+    return True
+
+
+def _overlap(a, b, ta, tb):
+    x1,y1,x2,y2 = _bounds(a)
+    u1,v1,u2,v2 = _bounds(b)
+    if min(x2,u2)-max(x1,u1) <= _EPS or min(y2,v2)-max(y1,v1) <= _EPS:
+        return False
+    return any(_triangles_overlap(x, y) for x in ta for y in tb)
+
+
+def polygons_overlap(a, b):
+    """Return whether two simple polygons have positive-area intersection."""
+    a, b = _prepare(a), _prepare(b)
+    return _overlap(a, b, _triangles(a), _triangles(b))
+
+
+def nest(parts, sheet_width, sheet_height, rotations=(0,), margin=0):
+    """Place every input part in input order, opening sheets as needed.
+
+    Candidate translations align coordinates of vertices and bounding edges;
+    candidates are considered by sheet, then bottom, left and rotation order.
+    An oversized part raises ValueError instead of returning a partial result.
+    Utilization is polygon area divided by the full area of sheets used.
+    """
+    try:
+        width, height, margin = float(sheet_width), float(sheet_height), float(margin)
+        angles = [float(a) for a in rotations]
+        parts = list(parts)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise ValueError('invalid nesting parameters') from exc
+    if (not all(math.isfinite(v) for v in (width, height, margin)) or
+            width <= 0 or height <= 0 or margin < 0 or
+            2*margin >= width or 2*margin >= height):
+        raise ValueError('invalid sheet dimensions or margin')
+    if not 1 <= len(angles) <= 32 or any(not math.isfinite(a) for a in angles):
+        raise ValueError('provide 1 to 32 finite rotations')
+    if len(parts) > 256:
+        raise ValueError('at most 256 parts are supported')
+    ids, sheets, placements = set(), [], []
+    total_area = 0.0
+    for part in parts:
+        try:
+            ident = part['id']
+            if not isinstance(ident, str) or not ident or ident in ids:
+                raise ValueError('part IDs must be unique nonempty strings')
+            poly = _prepare(part['polygon'])
+        except (KeyError, TypeError) as exc:
+            raise ValueError('part must contain id and polygon') from exc
+        ids.add(ident)
+        total_area += _area(poly)
+        variants = []
+        for angle in angles:
+            rad = math.radians(angle % 360)
+            c, s = math.cos(rad), math.sin(rad)
+            c = 0.0 if abs(c) < _EPS else c
+            s = 0.0 if abs(s) < _EPS else s
+            rotated = [(x*c-y*s, x*s+y*c) for x,y in poly]
+            bounds = _bounds(rotated)
+            if bounds[2]-bounds[0] <= width-2*margin+_EPS and bounds[3]-bounds[1] <= height-2*margin+_EPS:
+                variants.append((angle, rotated, bounds))
+        if not variants:
+            raise ValueError('part does not fit on a sheet: ' + ident)
+        chosen = None
+        for sheet_index in range(len(sheets)+1):
+            occupied = sheets[sheet_index] if sheet_index < len(sheets) else []
+            candidates = []
+            for order, (angle, rotated, bounds) in enumerate(variants):
+                xs, ys = {margin-bounds[0]}, {margin-bounds[1]}
+                for existing, _ in occupied:
+                    for px, py in existing:
+                        for qx, qy in rotated:
+                            xs.add(px-qx)
+                            ys.add(py-qy)
+                for dx in xs:
+                    for dy in ys:
+                        if (dx+bounds[0] < margin-_EPS or dy+bounds[1] < margin-_EPS or
+                            dx+bounds[2] > width-margin+_EPS or dy+bounds[3] > height-margin+_EPS):
+                            continue
+                        candidates.append((dy+bounds[1], dx+bounds[0], order, dx, dy))
+            for _, _, order, dx, dy in sorted(candidates):
+                angle, rotated, _ = variants[order]
+                placed = [(x+dx, y+dy) for x,y in rotated]
+                triangles = _triangles(placed)
+                if not any(_overlap(placed, other, triangles, other_triangles)
+                           for other, other_triangles in occupied):
+                    chosen = (sheet_index, angle, dx, dy, placed, triangles)
+                    break
+            if chosen:
+                break
+        sheet_index, angle, dx, dy, placed, triangles = chosen
+        if sheet_index == len(sheets):
+            sheets.append([])
+        sheets[sheet_index].append((placed, triangles))
+        placements.append({'id': ident, 'sheet': sheet_index, 'rotation': angle,
+                           'translation': (dx, dy), 'polygon': placed})
+    return {'placements': placements, 'sheets_used': len(sheets),
+            'material_utilization_pct': 100*total_area/(len(sheets)*width*height) if sheets else 0.0}
