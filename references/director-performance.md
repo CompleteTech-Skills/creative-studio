@@ -7,7 +7,9 @@ regular-file reads, and original GLB hashes remain bound to their identities.
 The two native rig writer-lock files are coordination state and are omitted
 from the immutable asset copy. The builder checks the recorded payload
 inventory (excluding those locks) and matches each native source digest to its
-actor GLB. The original files stay under `assets/`. Animation is saved and
+actor GLB. Both the builder and standalone binder check the separate identities, identity
+hashes, sealed manifests, license and registered library payloads before assigning
+fixture provenance. The original files stay under `assets/`. Animation is saved and
 bound from separate `rig-aster/` and `rig-moss/` working copies.
 Every copied payload uses the shared reader's
 64 MiB per-file bound; the complete snapshot remains limited to 256 MiB.
@@ -55,13 +57,15 @@ armatures and actions, adds the real laboratory and prop meshes, authors the
 prop action, cameras and lights, and saves an editable `.blend`. A separate
 Blender process reopens it with automatic script execution disabled. Its
 samples must include both robots, every native mesh, both cameras and lights,
-and the prop. All sampled vertices are compared with the native skinned
-geometry in canonical meters; prop samples and selected cameras must match
-independently. Numerical consistency does not establish artistic approval.
+and the prop. Robot vertices must match native skinning in canonical meters. Each
+laboratory component must match its staged GLB identity and world vertices.
+Prop samples and selected cameras must match independently.
+Numerical consistency does not establish artistic approval.
 
 `performance.json` retains hashes, measured comparisons and explicit unreviewed
-status. The invocation logs and jobs retain the exact original temporary paths
-as historical execution evidence; they are not portable runtime references.
+status. Published jobs use paths relative to the performance directory.
+Live jobs stay private. Logs retain the operation and exit code only, since
+Blender console output may contain local paths.
 The Scene3D project adapter supplies relative, hash-locked runtime files for
 rendering. This operation does not render frames or encode a film; the shared
 Render3D owner performs those later steps.

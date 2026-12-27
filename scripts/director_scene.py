@@ -15,7 +15,7 @@ from camera3d_math import look_at, blender_camera_transform
 from rig_animation import clip_from_poses, evaluate_animation
 from rig_blender import find_blender
 from rig_contracts import COORDINATES
-from rig_errors import atomic_json, require, sha256, decode_json
+from rig_errors import RigError, atomic_json, require, sha256, decode_json, object_hash
 from rig_gltf import export_gltf
 from rig_ik import solve_ik
 from rig_jobs import save_rig
@@ -125,6 +125,10 @@ def _copy_assets(source, destination):
             files.append(path)
             require(len(files)<=4096, 'DIRECTOR_LIMIT', 'Asset snapshot exceeds bounds.')
     destination.mkdir()
+    # AssetLibrary requires private directories, including its empty staging area.
+    for directory in ('library', 'library/records', 'library/records/blobs',
+                      'library/records/commits', 'library/records/staging'):
+        (destination/directory).mkdir(mode=0o700)
     remaining = SNAPSHOT_BYTES
     inventory = []
     for path in sorted(files):
@@ -134,18 +138,60 @@ def _copy_assets(source, destination):
         payload = read_source_bytes(path, min(MAX_FILE_BYTES, remaining))
         remaining -= len(payload)
         target.write_bytes(payload)
+        if relative.as_posix() == 'library/library.sqlite3':
+            target.chmod(0o600)
         if relative.parts[0] != 'library' and relative.as_posix() != 'assets.json':
             inventory.append(dict(path=relative.as_posix(), bytes=len(payload),
                                   sha256=hashlib.sha256(payload).hexdigest()))
+    require((destination/'assets.json').is_file(), 'DIRECTOR_SOURCE', 'Missing asset receipt.')
     report = decode_json((destination/'assets.json').read_bytes())
     expected = [item for item in report['inventory'] if item['path'] not in LOCKS]
     require(inventory == expected, 'DIRECTOR_SOURCE', 'Asset inventory differs from the captured payloads.')
-    for name in ['aster','moss','laboratory','access-key']:
-        record=report['assets'][name]
-        require(record['source'] == name+'.glb', 'DIRECTOR_SOURCE', 'Unexpected original source path.')
-        require(sha256(destination/record['source'])==record['identity']['source_sha256'], 'DIRECTOR_SOURCE', 'Original source hash changed.')
-
+    _verify_sources(destination, report)
     return report
+
+
+def _verify_sources(root, report):
+    from asset_library import AssetLibrary, file_record
+    from asset_library_contracts import load_manifest
+    from director_assets import VERSION, geometry_digest
+    from rig_import import load_character_model
+
+    require(report.get('kind') == 'director-procedural-assets' and report.get('fixture') is True
+            and report.get('version') == VERSION, 'DIRECTOR_SOURCE', 'Expected procedural fixtures.')
+    library = AssetLibrary(root/'library')
+    for name in (*ACTORS, 'laboratory', 'access-key'):
+        record = report['assets'][name]
+        source = name+'.glb'
+        separate = name+'-identity.json'
+        require(all((root/path).is_file() for path in (source, separate, name+'-asset.json')),
+                'DIRECTOR_SOURCE', 'Missing captured asset evidence for '+name+'.')
+        identity = decode_json((root/separate).read_bytes())
+        require(record['source'] == source and identity == record['identity']
+                and object_hash(identity) == record['identity_sha256']
+                and identity['id'] == name and identity['version'] == VERSION
+                and identity['seed'] == report['seed'] and identity['fixture'] is True
+                and identity['origin'] == 'procedural-fixture'
+                and identity['source_sha256'] == sha256(root/source),
+                'DIRECTOR_SOURCE', 'Captured source identity differs for '+name+'.')
+        manifest = load_manifest((root/(name+'-asset.json')).read_bytes())
+        owner, meta, provenance = manifest['identity'], manifest['metadata'], manifest['provenance']
+        require(owner['id'] == name and manifest['version'] == VERSION
+                and owner['owner'] == meta['author'] == 'Hatch Pet'
+                and owner['attribution'] == 'Hatch Pet procedural fixture'
+                and meta['license'] == 'CC0-1.0' and provenance['fixture'] is True
+                and provenance['method'] == 'fixture'
+                and library.resolve(record['reference']) == manifest,
+                'DIRECTOR_SOURCE', 'Unsupported procedural manifest for '+name+'.')
+        files = [(source, 'geometry'), (separate, 'identity'), (name+'-recipe.json', 'source'),
+                 ('license.txt', 'license')]
+        if name in ACTORS:
+            files.append((name+'-rigged.glb', 'rig'))
+        require(manifest['files'] == [file_record(root/path, path, role) for path, role in files],
+                'DIRECTOR_SOURCE', 'Payload differs from sealed manifest for '+name+'.')
+        model = load_character_model(root/source)
+        require(model.report['fixture'] and geometry_digest(model.geometry) == identity['geometry_sha256'],
+                'DIRECTOR_SOURCE', 'Fixture geometry differs for '+name+'.')
 
 
 def _working_rigs(stage, report):
@@ -158,6 +204,49 @@ def _working_rigs(stage, report):
                 'DIRECTOR_SOURCE', 'Native rig source differs from the original actor GLB.')
         rigs[actor] = rig
     return rigs
+
+
+def _run_blender(stage, executable, payload):
+    name = payload['mode']
+    atomic_json(stage/(name+'-job.json'), payload)
+    if name == 'create':
+        atomic_json(stage/'creation-job.json', payload)
+    live = deepcopy(payload)
+    for field in ('input', 'output', 'report', 'laboratory', 'key'):
+        if field in live:
+            live[field] = str(stage/live[field])
+    for actor in live.get('actors', {}).values():
+        actor['source'] = str(stage/actor['source'])
+    worker = Path(__file__).with_name('director_scene_worker.py')
+    with tempfile.TemporaryDirectory(dir=stage.parent) as private:
+        job = Path(private)/'job.json'
+        atomic_json(job, live)
+        try:
+            result = subprocess.run([executable, '--background', '--factory-startup', '--disable-autoexec',
+                                     '--python-exit-code', '1', '--python', str(worker), '--', str(job)],
+                                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=180)
+        except subprocess.TimeoutExpired:
+            raise RigError('DIRECTOR_BLENDER_TIMEOUT', 'Blender exceeded 180 seconds.') from None
+        except OSError:
+            raise RigError('DIRECTOR_BLENDER', 'Could not launch Blender.') from None
+    # Blender and add-ons can print arbitrary host paths. Retain only known fields.
+    (stage/(name+'.log')).write_text(f'Blender {name} exited with code {result.returncode}\n', encoding='utf-8')
+    require(result.returncode == 0 and Path(live['report']).is_file(), 'DIRECTOR_BLENDER',
+            'Blender scene adapter failed during '+name+'.', observed=result.returncode)
+    return decode_json(Path(live['report']).read_bytes())
+
+
+def _verify_laboratory(samples, geometry):
+    expected = geometry.by_id()
+    for sample in samples:
+        actual = sample.get('laboratory', {})
+        require(set(actual) == set(expected), 'DIRECTOR_BLENDER_LAB',
+                'Native laboratory component identities differ.')
+        for name, mesh in expected.items():
+            points = np.asarray(actual[name])
+            require(points.shape == mesh.positions.shape and
+                    np.allclose(points, mesh.positions, atol=1e-5, rtol=0),
+                    'DIRECTOR_BLENDER_LAB', 'Native laboratory vertices differ for '+name+'.')
 
 
 def build_performance(asset_root,destination,*,blender=None):
@@ -185,27 +274,17 @@ def build_performance(asset_root,destination,*,blender=None):
                 for mesh in snapshots['0']['actors'][actor]['vertices'])
             require(displacement>.02,'DIRECTOR_MOTION','Robot has no measured geometric motion.')
         transforms=evaluate_transforms(scene)
-        job=dict(mode='create',output=str(stage/'laboratory.blend'),report=str(stage/'blender-created.json'),
-            actors={actor:dict(source=str(stage/(actor+'-animated.glb')),matrix=to_blender(transforms[actor]['world_matrix']).tolist(),meshes=list(rig.geometry.by_id())) for actor,rig in rigs.items()},
-            laboratory=str(stage/'assets/laboratory.glb'),key=str(stage/'assets/access-key.glb'),
+        job=dict(mode='create',output='laboratory.blend',report='blender-created.json',
+            actors={actor:dict(source=actor+'-animated.glb',matrix=to_blender(transforms[actor]['world_matrix']).tolist(),meshes=list(rig.geometry.by_id())) for actor,rig in rigs.items()},
+            laboratory='assets/laboratory.glb',key='assets/access-key.glb',
             key_frames=[dict(frame=s['frame'],matrix=to_blender(s['key_matrix']).tolist()) for s in all_samples],
             cameras={name:dict(matrix=blender_camera_transform(transforms[name]['world_matrix']).tolist(),fov=.9) for name in scene['cameras']},
             lights={item['id']:dict(position=(np.array(item['transform']['translation'])[[0,2,1]]*np.array([1,-1,1])).tolist(),energy=item['light']['intensity'],color=item['light']['color']) for item in scene['nodes'] if item['type']=='light'},
             world=dict(background=scene['world']['background'],exposure=scene['world']['exposure']),samples=SAMPLES)
-        atomic_json(stage/'creation-job.json',job)
-        executable=find_blender(blender);worker=Path(__file__).with_name('director_scene_worker.py')
-        def run(payload,name):
-            atomic_json(stage/(name+'-job.json'),payload)
-            try:
-                result=subprocess.run([executable,'--background','--factory-startup','--disable-autoexec','--python-exit-code','1','--python',str(worker),'--',str(stage/(name+'-job.json'))],capture_output=True,text=True,timeout=180)
-            except subprocess.TimeoutExpired as exc:
-                from rig_errors import RigError
-                raise RigError('DIRECTOR_BLENDER_TIMEOUT', 'Native scene creation exceeded 180 seconds.') from exc
-            (stage/(name+'.log')).write_text(result.stdout+result.stderr)
-            require(result.returncode==0,'DIRECTOR_BLENDER','Blender scene adapter failed.',observed=(result.stdout+result.stderr)[-3000:])
-            return json.loads(Path(payload['report']).read_text())
-        created=run(job,'create')
-        reopened=run(dict(mode='reopen',input=str(stage/'laboratory.blend'),report=str(stage/'blender-reopened.json'),samples=SAMPLES),'reopen')
+        executable = find_blender(blender)
+        created = _run_blender(stage, executable, job)
+        reopened = _run_blender(stage, executable, dict(mode='reopen', input='laboratory.blend',
+                                report='blender-reopened.json', samples=SAMPLES))
         require(reopened['armatures'] == 2 and reopened['cameras'] == 2 and reopened['lights'] == 2, 'DIRECTOR_BLENDER_STRUCTURE', 'Native scene lacks required rig/camera/light structure.')
         require(set(reopened['light_state']) == set(job['lights']), 'DIRECTOR_BLENDER_LIGHTS', 'Native light identities differ.')
         for name, expected in job['lights'].items():
@@ -220,6 +299,11 @@ def build_performance(asset_root,destination,*,blender=None):
         require([x['frame'] for x in reopened['samples']] == SAMPLES, 'DIRECTOR_BLENDER_SAMPLES', 'Native sample inventory differs.')
         from rig_import import load_character_model
         key_geometry = load_character_model(stage/'assets/access-key.glb').geometry
+        laboratory = load_character_model(stage/'assets/laboratory.glb').geometry
+        _verify_laboratory(reopened['samples'], laboratory)
+        mesh_count = len(laboratory.meshes) + len(key_geometry.meshes) + sum(
+            len(rig.geometry.meshes) for rig in rigs.values())
+        require(reopened['meshes'] == mesh_count, 'DIRECTOR_BLENDER_STRUCTURE', 'Native mesh count differs.')
         key_vertices = np.concatenate([mesh.positions for mesh in key_geometry.meshes])
         maximum=0.
         for sample in reopened['samples']:
@@ -232,7 +316,10 @@ def build_performance(asset_root,destination,*,blender=None):
                 require(set(meshes) == set(native['actors'][actor]['vertices']), 'DIRECTOR_BLENDER_SAMPLES', 'Missing independently evaluated mesh.')
                 for mesh,points in meshes.items():
                     expected=np.asarray(native['actors'][actor]['vertices'][mesh])
-                    maximum=max(maximum,float(np.linalg.norm(np.asarray(points)-expected,axis=1).max()))
+                    points = np.asarray(points)
+                    require(points.shape == expected.shape and np.isfinite(points).all(),
+                            'DIRECTOR_BLENDER_SAMPLES', 'Invalid actor vertex sample.')
+                    maximum=max(maximum,float(np.linalg.norm(points-expected,axis=1).max()))
         require(maximum<.01,'DIRECTOR_BLENDER_MATCH','Blender deformation differs from native evaluation.',observed=maximum)
         report=dict(schema_version=1,fixture=True,production_approved=False,source_assets_sha256=sha256(stage/'assets/assets.json'),
             scene_sha256=sha256(stage/'scene.json'),scene_project=binding,native_sha256=sha256(stage/'laboratory.blend'),samples=SAMPLES,visibility=visibility,

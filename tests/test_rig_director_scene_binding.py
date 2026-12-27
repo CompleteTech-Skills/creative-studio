@@ -12,10 +12,10 @@ from scene3d_evaluate import evaluate_scene
 import numpy as np
 
 from director_scene_binding import bind_scene_project
-from rig_demo import create_demo
+from director_assets import _generate_assets
 from rig_animation import clip_from_poses,evaluate_animation
 from rig_skeleton import neutral_pose,evaluate_fk,rotate_bone
-from rig_gltf import export_gltf, export_geometry
+from rig_gltf import export_gltf
 from rig_jobs import save_rig
 from rig_models import load_rig
 from scene3d_contracts import load_project
@@ -26,8 +26,9 @@ ROOT=Path(__file__).resolve().parents[1]
 
 def fixture(root):
     (root/'assets').mkdir()
+    _generate_assets(root/'assets', seed=42)
     for actor in ('aster','moss'):
-        create_demo(root/('rig-'+actor),'humanoid',identifier=actor,fps=4,animate=False)
+        shutil.copytree(root/'assets'/('rig-'+actor), root/('rig-'+actor))
         rig=load_rig(root/('rig-'+actor))
         for suffix,duration in [('investigation',5),('establish',2.5),('discovery',2.5)]:
             pose=neutral_pose(rig.skeleton)
@@ -35,9 +36,6 @@ def fixture(root):
             rig.clips[clip['id']]=clip
         save_rig(rig)
         export_gltf(rig,root/(actor+'-animated.glb'))
-        if actor=='aster':
-            export_geometry(rig.geometry,root/'assets/laboratory.glb')
-            export_geometry(rig.geometry,root/'assets/access-key.glb')
     scene=json.loads((ROOT/'examples/scene3d-contracts/example-scene.json').read_text())
     scene.update(id='laboratory',dependencies=[],shots=['establish','discovery'])
     camera=next(n for n in scene['nodes'] if n['type']=='camera')
@@ -54,12 +52,21 @@ class SceneBindingTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.temporary=tempfile.TemporaryDirectory()
-        cls.root=Path(cls.temporary.name)
+        cls.root=Path(cls.temporary.name).resolve()
         cls.source=cls.root/'source';cls.source.mkdir()
         cls.frames=fixture(cls.source)
 
     @classmethod
     def tearDownClass(cls):cls.temporary.cleanup()
+
+    def test_rebinding_rejects_substituted_prop(self):
+        source = self.root/'replacement'
+        shutil.copytree(self.source, source)
+        shutil.copyfile(source/'assets/laboratory.glb', source/'assets/access-key.glb')
+        target = self.root/'replacement-project'
+        with self.assertRaisesRegex(ValueError, 'inventory'):
+            bind_scene_project(source, target, self.frames)
+        self.assertFalse(target.exists())
 
     def test_actual_native_project_closure_and_two_local_shots(self):
         target=self.root/'bound'

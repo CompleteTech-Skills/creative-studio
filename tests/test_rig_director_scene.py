@@ -7,19 +7,68 @@ import shutil
 from unittest.mock import patch
 from asset_library import read_source_bytes
 from rig_demo import create_demo
-from rig_errors import sha256
+from rig_errors import sha256, object_hash, RigError
+from rig_import import load_character_model
+from subprocess import CompletedProcess
 import numpy as np
-from director_assets import build_assets, LAB_PARTS, _bundle_inventory
-from director_scene import author_clip, scene_document, evaluate_frame, validate_visibility, _copy_assets, build_performance
+from director_assets import _generate_assets, LAB_PARTS, _bundle_inventory
+from director_scene import (author_clip, scene_document, evaluate_frame, validate_visibility,
+                            _copy_assets, build_performance, _run_blender, _verify_laboratory)
 from rig_animation import evaluate_animation
 from rig_models import load_rig
+
+
+class PerformanceEvidenceTests(unittest.TestCase):
+    def test_skill_links_performance_guide(self):
+        root = Path(__file__).resolve().parents[1]
+        entry = (root/'SKILL.md').read_text(encoding='utf-8')
+        self.assertLess(len(entry), 15000)
+        self.assertIn('](references/director-performance.md)', entry)
+        self.assertTrue((root/'references/director-performance.md').is_file())
+
+    def test_jobs_logs_and_errors_omit_private_paths(self):
+        with tempfile.TemporaryDirectory(prefix='distinctive-parent-') as directory:
+            stage = Path(directory)/'stage'
+            stage.mkdir()
+            jobs = []
+
+            def run(command, **options):
+                path = Path(command[-1])
+                jobs.append(path)
+                self.assertFalse(path.is_relative_to(stage))
+                live = json.loads(path.read_bytes())
+                self.assertEqual(Path(live['report']).parent, stage)
+                if live['mode'] == 'create':
+                    self.assertEqual(Path(live['actors']['aster']['source']), stage/'aster.glb')
+                Path(live['report']).write_bytes(b'{}')
+                return CompletedProcess(command, 0, directory, directory)
+
+            create = dict(mode='create', output='laboratory.blend', report='created.json',
+                          actors={'aster': dict(source='aster.glb')}, laboratory='assets/laboratory.glb',
+                          key='assets/access-key.glb')
+            reopen = dict(mode='reopen', input='laboratory.blend', report='reopened.json')
+            with patch('director_scene.subprocess.run', side_effect=run):
+                for payload in (create, reopen):
+                    _run_blender(stage, 'blender', payload)
+            self.assertTrue(all(not path.exists() for path in jobs))
+            for name in ('creation', 'create', 'reopen'):
+                self.assertEqual(json.loads((stage/(name+'-job.json')).read_bytes()),
+                                 reopen if name == 'reopen' else create)
+            with patch('director_scene.subprocess.run', return_value=CompletedProcess([], 1, directory, directory)):
+                with self.assertRaises(RigError) as error:
+                    _run_blender(stage, 'blender', reopen)
+            self.assertNotIn('distinctive-parent-', json.dumps(error.exception.report))
+            for path in stage.rglob('*'):
+                if path.is_file():
+                    self.assertNotIn(b'distinctive-parent-', path.read_bytes())
 
 
 class DirectorSceneTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.temp=tempfile.TemporaryDirectory();cls.root=Path(cls.temp.name)
-        build_assets(cls.root/'assets')
+        cls.temp=tempfile.TemporaryDirectory();cls.root=Path(cls.temp.name).resolve()
+        (cls.root/'assets').mkdir()
+        _generate_assets(cls.root/'assets', seed=0)
         cls.rigs={actor:load_rig(cls.root/'assets'/('rig-'+actor)) for actor in ['aster','moss']}
         for actor,rig in cls.rigs.items():author_clip(rig,actor)
         cls.scene=scene_document()
@@ -56,7 +105,11 @@ class DirectorSceneTests(unittest.TestCase):
     def test_bad_frame_and_source_links_rejected(self):
         for frame in [-1,121,True,.5]:
             with self.assertRaises(ValueError):evaluate_frame(self.rigs,self.scene,frame)
-        link=self.root/'linked';link.symlink_to(self.root/'assets',target_is_directory=True)
+        link = self.root/'linked'
+        try:
+            link.symlink_to(self.root/'assets', target_is_directory=True)
+        except (OSError, NotImplementedError):
+            self.skipTest('Directory symlinks unavailable')
         with self.assertRaises(ValueError):_copy_assets(link,self.root/'copy')
 
     def test_actual_asset_copy_preserves_source_identities_and_bytes(self):
@@ -66,6 +119,42 @@ class DirectorSceneTests(unittest.TestCase):
                   if p.is_file() and p.name not in {'.rig-aster.rig.lock','.rig-moss.rig.lock'}}
         actual={p.relative_to(destination):p.read_bytes() for p in destination.rglob('*') if p.is_file()}
         self.assertEqual(actual,expected)
+
+    def test_reopened_laboratory_requires_every_world_vertex(self):
+        geometry = load_character_model(self.root/'assets/laboratory.glb').geometry
+        vertices = {m.id: m.positions.tolist() for m in geometry.meshes}
+        sample = dict(laboratory=vertices)
+        _verify_laboratory([sample], geometry)
+        bench = vertices.pop('workbench-top')
+        with self.assertRaisesRegex(ValueError, 'identities'):
+            _verify_laboratory([sample], geometry)
+        vertices['workbench-top'] = bench
+        bench[0][1] += .02
+        with self.assertRaisesRegex(ValueError, 'vertices'):
+            _verify_laboratory([sample], geometry)
+
+    def test_inventory_cannot_override_fixture_provenance(self):
+        for change in ('inline', 'identity-hash', 'sealed', 'reference'):
+            with self.subTest(change=change):
+                root = self.root/change
+                shutil.copytree(self.root/'assets', root)
+                report = json.loads((root/'assets.json').read_bytes())
+                key = report['assets']['access-key']
+                if change == 'reference':
+                    key['reference'] = report['assets']['laboratory']['reference']
+                elif change == 'identity-hash':
+                    key['identity_sha256'] = '0'*64
+                else:
+                    shutil.copyfile(root/'laboratory.glb', root/'access-key.glb')
+                    key['identity']['source_sha256'] = sha256(root/'access-key.glb')
+                    key['identity_sha256'] = object_hash(key['identity'])
+                    if change == 'sealed':
+                        (root/'access-key-identity.json').write_text(json.dumps(key['identity']))
+                report['inventory'] = [item for item in _bundle_inventory(root)
+                                       if item['path'] != 'assets.json' and not item['path'].startswith('library/')]
+                (root/'assets.json').write_text(json.dumps(report))
+                with self.assertRaisesRegex(ValueError, 'identity|manifest'):
+                    _copy_assets(root, self.root/(change+'-copy'))
 
     def test_hips_clear_bench_and_pickup_is_over_tabletop(self):
         _, center, size, _ = next(part for part in LAB_PARTS if part[0] == 'workbench-top')

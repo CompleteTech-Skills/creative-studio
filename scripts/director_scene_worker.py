@@ -39,7 +39,9 @@ def create(job):
                 obj.animation_data.action=track.strips[0].action
                 obj.animation_data.action_slot=track.strips[0].action_slot
                 for item in obj.animation_data.nla_tracks:item.mute=True
-    import_asset(job['laboratory'])
+    for obj in import_asset(job['laboratory']):
+        if obj.type == 'MESH':
+            obj['director_laboratory'] = obj.name
     key_objects=import_asset(job['key'])
     key_world=bpy.data.objects.new('access-key-world',None);scene.collection.objects.link(key_world)
     for obj in key_objects:
@@ -75,13 +77,18 @@ def inspect(job):
     scene=bpy.context.scene; samples=[]
     for frame in job['samples']:
         scene.frame_set(frame);bpy.context.view_layer.update();depsgraph=bpy.context.evaluated_depsgraph_get()
-        sample=dict(frame=frame,actors={},key=[],camera=scene.camera.name)
+        sample=dict(frame=frame,actors={},laboratory={},key=[],camera=scene.camera.name)
         for obj in scene.objects:
             if obj.type!='MESH':continue
             evaluated=obj.evaluated_get(depsgraph);mesh=evaluated.to_mesh()
             try:
                 if obj.get('director_actor'):
                     sample['actors'].setdefault(obj['director_actor'],{})[obj['director_mesh']]=[canonical(evaluated.matrix_world@v.co) for v in mesh.vertices]
+                if obj.get('director_laboratory'):
+                    name = obj['director_laboratory']
+                    if name in sample['laboratory']:
+                        raise ValueError('Duplicate laboratory component')
+                    sample['laboratory'][name] = [canonical(evaluated.matrix_world@v.co) for v in mesh.vertices]
                 if obj.get('director_prop'):sample['key'].extend(canonical(evaluated.matrix_world@v.co) for v in mesh.vertices)
             finally:evaluated.to_mesh_clear()
         samples.append(sample)
@@ -92,7 +99,7 @@ def inspect(job):
         world=dict(background=list(scene.world.node_tree.nodes['Background'].inputs['Color'].default_value)[:3],exposure=scene.view_settings.exposure))
 
 
-job=json.loads(Path(sys.argv[sys.argv.index('--')+1]).read_text())
+job=json.loads(Path(sys.argv[sys.argv.index('--')+1]).read_text(encoding='utf-8'))
 if job['mode']=='create':create(job)
 elif job['mode']=='reopen':bpy.ops.wm.open_mainfile(filepath=job['input'],load_ui=False,use_scripts=False)
 else:raise ValueError('Unknown worker mode')

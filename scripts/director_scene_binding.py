@@ -171,8 +171,18 @@ def bind_scene_project(performance_root, destination, key_frames):
         _copy_file(source/'scene.json',stage/'source-scene.json',budget)
         scene=decode_json((stage/'source-scene.json').read_bytes())
         validate_document(scene,'scene')
+        # Capture once so a later source replacement cannot change verified props.
+        from director_scene import _copy_assets
+        with tempfile.TemporaryDirectory(dir=stage) as scratch:
+            captured = Path(scratch)/'assets'
+            records = _copy_assets(source/'assets', captured)['assets']
+            for identifier in ('laboratory', 'access-key'):
+                content = identifier+'.glb'
+                _copy_file(captured/content, stage/content, budget)
         for actor in ACTORS:
             rig,rig_ref,clip_refs,dependencies=_copy_native(source,stage,actor,budget)
+            _check(rig.manifest['source']['sha256'] == records[actor]['identity']['source_sha256'],
+                   'Working rig differs from the captured actor source.')
             content=actor+'-animated.glb'
             _copy_file(source/content,stage/content,budget)
             _verify_animated_glb(stage/content, rig)
@@ -181,7 +191,7 @@ def bind_scene_project(performance_root, destination, key_frames):
                                   animations=list(clip_refs.values()),dependencies=dependencies)
             assets.append(reference);native[actor]=(reference,clip_refs);bounds[actor]=bound;rigs[actor]=rig
         for identifier in ('laboratory','access-key'):
-            content=identifier+'.glb';_copy_file(source/'assets'/content,stage/content,budget)
+            content=identifier+'.glb'
             geometry=load_character_model(stage/content).geometry
             reference,bound=_asset(stage,identifier,content,content,geometry)
             assets.append(reference);bounds[identifier]=bound
