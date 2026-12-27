@@ -1,7 +1,10 @@
 """Offline discovery and request validation for future interoperability work."""
 import argparse
+from decimal import Decimal
 import importlib.util
 import json
+import os
+from pathlib import Path
 import shutil
 
 
@@ -12,6 +15,11 @@ def _unique_object(pairs):
             raise ValueError(f'duplicate object key: {key}')
         result[key] = value
     return result
+
+
+def _exact_float(token):
+    value = Decimal(token)
+    return 1 if value == 1 else value
 
 
 def capabilities():
@@ -25,7 +33,8 @@ def capabilities():
         modules[name] = {'available': available}
     tools = {}
     for name in ('usdchecker', 'blender'):
-        path = shutil.which(name)
+        configured = os.environ.get('HATCH_BLENDER') if name == 'blender' else None
+        path = (configured if Path(configured).is_file() else None) if configured else shutil.which(name)
         tools[name] = {'available': path is not None, 'path': path}
     return {'schema_version': 1, 'modules': modules, 'tools': tools,
             'blender_usd_support': 'unverified', 'network_calls': False,
@@ -45,7 +54,7 @@ def main(argv=None):
     from interop_contracts import validate_usd_export_spec
     try:
         with open(args.file, encoding='utf-8') as stream:
-            value = json.load(stream, object_pairs_hook=_unique_object)
+            value = json.load(stream, object_pairs_hook=_unique_object, parse_float=_exact_float)
         validate_usd_export_spec(value)
     except (OSError, UnicodeError, ValueError) as exc:
         print(json.dumps({'valid': False, 'error': str(exc)}))

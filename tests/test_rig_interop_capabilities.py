@@ -1,4 +1,5 @@
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -14,7 +15,7 @@ from interop_contracts import validate_usd_export_spec
 class InteropCapabilitiesTests(unittest.TestCase):
     def test_missing_and_installed_are_discovery_only(self):
         for present in (False, True):
-            with self.subTest(present=present), patch('interop.importlib.util.find_spec', return_value=object() if present else None), patch('interop.shutil.which', side_effect=lambda name: '/tools/' + name if present else None):
+            with self.subTest(present=present), patch.dict(os.environ, {'HATCH_BLENDER': ''}), patch('interop.importlib.util.find_spec', return_value=object() if present else None), patch('interop.shutil.which', side_effect=lambda name: '/tools/' + name if present else None):
                 result = interop.capabilities()
             self.assertFalse(result['network_calls'])
             self.assertFalse(result['export_executed'])
@@ -23,6 +24,37 @@ class InteropCapabilitiesTests(unittest.TestCase):
             self.assertEqual(result['tools']['usdchecker']['available'], present)
             self.assertEqual(result['tools']['blender']['available'], present)
             self.assertEqual(result['blender_usd_support'], 'unverified')
+
+    def test_configured_blender_takes_precedence_over_path(self):
+        with tempfile.TemporaryDirectory() as folder:
+            configured = Path(folder) / 'configured-blender'
+            configured.touch()
+            for path_result in (None, 'other-blender'):
+                with self.subTest(path_result=path_result), patch.dict(os.environ, {'HATCH_BLENDER': str(configured)}), patch('interop.shutil.which', return_value=path_result):
+                    blender = interop.capabilities()['tools']['blender']
+                self.assertEqual(blender, {'available': True, 'path': str(configured)})
+            with patch.dict(os.environ, {'HATCH_BLENDER': str(configured / 'missing')}), patch('interop.shutil.which', return_value='other-blender'):
+                self.assertEqual(interop.capabilities()['tools']['blender'], {'available': False, 'path': None})
+            for env in ({}, {'HATCH_BLENDER': ''}):
+                with self.subTest(env=env), patch.dict(os.environ, env, clear=True), patch('interop.shutil.which', return_value='path-blender'):
+                    self.assertEqual(interop.capabilities()['tools']['blender'], {'available': True, 'path': 'path-blender'})
+
+    def test_cli_preserves_numeric_precision(self):
+        script = Path(__file__).resolve().parents[1] / 'scripts' / 'interop.py'
+        template = ('{"schema_version": VERSION, "kind": "usd-export-spec", '
+                    '"format": "usda", "upAxis": "Y", '
+                    '"metersPerUnit": METERS, "material_mode": "UsdPreviewSurface"}')
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / 'request.json'
+            for field in ('VERSION', 'METERS'):
+                for literal, valid in [('1', True), ('1.0', True), ('1e0', True), ('1.0000000000000001', False), ('0.99999999999999999', False)]:
+                    with self.subTest(field=field, literal=literal):
+                        values = {'VERSION': '1', 'METERS': '1'}
+                        values[field] = literal
+                        path.write_text(template.replace('VERSION', values['VERSION']).replace('METERS', values['METERS']), encoding='utf-8')
+                        result = subprocess.run([sys.executable, str(script), 'validate', '--file', str(path)], capture_output=True, text=True)
+                        self.assertEqual(result.returncode, 0 if valid else 1, result.stderr)
+                        self.assertEqual(json.loads(result.stdout)['valid'], valid)
 
     def test_capabilities_cli_json(self):
         script = Path(__file__).resolve().parents[1] / 'scripts' / 'interop.py'
