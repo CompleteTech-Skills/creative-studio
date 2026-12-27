@@ -36,36 +36,22 @@ def _numbers(value, count, label):
 
 def _clear(a, b, walls):
     """Closed segment against closed inflated rectangles (slab intersection)."""
-    def exact_intersection(rect):
-        low, high = Fraction(0), Fraction(1)
+    for rect in walls:
+        x0, z0, x1, z1 = rect
+        # Reject disjoint bounds before computing exact crossing times.
+        if ((a[0] < x0 and b[0] < x0) or (a[0] > x1 and b[0] > x1)
+                or (a[1] < z0 and b[1] < z0) or (a[1] > z1 and b[1] > z1)):
+            continue
+        low, high = 0, 1
         for p, q, lo, hi in zip(a, b, rect[:2], rect[2:]):
-            p, q, lo, hi = map(Fraction, (p, q, lo, hi))
             if p == q:
-                if not lo <= p <= hi:
-                    return False
+                # The bounds check already placed this coordinate in the slab.
                 continue
+            p, q, lo, hi = map(Fraction, (p, q, lo, hi))
             u, v = sorted(((lo-p)/(q-p), (hi-p)/(q-p)))
             low, high = max(low, u), min(high, v)
             if low > high:
-                return False
-        return True
-
-    for x0, z0, x1, z1 in walls:
-        t0, t1 = 0.0, 1.0
-        for p, q, lo, hi in ((a[0], b[0], x0, x1), (a[1], b[1], z0, z1)):
-            d = q - p
-            if d == 0:
-                if p < lo or p > hi:
-                    break
-            else:
-                u, v = sorted(((lo-p)/d, (hi-p)/d))
-                t0, t1 = max(t0, u), min(t1, v)
-                if not math.isfinite(d) or math.isclose(t0, t1, rel_tol=1e-12, abs_tol=1e-12):
-                    if exact_intersection((x0, z0, x1, z1)):
-                        return False
-                    break
-                if t0 > t1:
-                    break
+                break
         else:
             return False
     return True
@@ -98,6 +84,7 @@ def route(start, goal, bounds, obstacles, *, cell_size=1.0, clearance=0.0):
     nx, nz = (math.floor(n)+1 for n in grid_position((x1, z1)))
     if nx * nz > MAX_CELLS:
         raise ValueError('Grid exceeds cell budget')
+    margin = Fraction(clearance)
     walls = []
     try:
         for obstacle in obstacles:
@@ -105,9 +92,14 @@ def route(start, goal, bounds, obstacles, *, cell_size=1.0, clearance=0.0):
             hi = _numbers(obstacle['maximum'], 3, 'obstacle maximum')
             if any(a > b for a, b in zip(lo, hi)):
                 raise ValueError('Inverted obstacle bounds')
-            rect = (lo[0]-clearance, lo[2]-clearance, hi[0]+clearance, hi[2]+clearance)
-            if not all(math.isfinite(v) for v in rect):
-                raise ValueError('Inflated obstacle overflow')
+            # Rounding an inflated face can turn corner contact into a gap.
+            rect = (Fraction(lo[0]) - margin, Fraction(lo[2]) - margin,
+                    Fraction(hi[0]) + margin, Fraction(hi[2]) + margin)
+            try:
+                for face in rect:
+                    float(face)  # Preserve the finite world-coordinate limit.
+            except OverflowError:
+                raise ValueError('Inflated obstacle overflow') from None
             walls.append(rect)
     except (KeyError, TypeError):
         raise ValueError('Invalid obstacles') from None

@@ -130,6 +130,28 @@ class NavigationTests(unittest.TestCase):
             self.assertGreater(len(result.path), 2)
             self.assert_safe(result.path, walls, 0)
 
+    def test_inflated_corner_tangency_requires_detour(self):
+        walls = [box(.4, 2, .6, 3)]
+        # The exact inflated corner lies on x + z = 2.
+        for start, goal in (((0, 2), (2, 0)), ((2, 0), (0, 2))):
+            with self.subTest(start=start):
+                result = route(start, goal, (0, 0, 2, 2), walls, clearance=.2)
+                self.assertEqual(result.status, 'ok')
+                self.assertGreater(result.grid_cost, 2 * math.sqrt(2))
+                self.assertGreater(len(result.path), 2)
+                self.assert_safe(result.path, walls, .2)
+
+    def test_rounded_upper_face_leaves_parallel_gap(self):
+        # The rounded sum is just above the exact inflated face.
+        z = .1 + .2
+        walls = [box(.5, 0, 1.5, .1)]
+        for start, goal in (((1, z), (1, z)), ((0, z), (2, z))):
+            with self.subTest(start=start):
+                result = route(start, goal, (0, z, 2, z), walls, clearance=.2)
+                self.assertEqual(result.status, 'ok')
+                self.assertEqual(result.path, (start,) if start == goal else (start, goal))
+                self.assert_safe(result.path, walls, .2)
+
     def test_thin_side_obstacles_allow_symmetric_diagonal(self):
         walls = [box(.4, 0, .6, .1), box(0, .4, .1, .6)]
         for start, goal in (((0, 0), (1, 1)), ((1, 1), (0, 0))):
@@ -154,11 +176,13 @@ class NavigationTests(unittest.TestCase):
                 self.assert_safe(result.path, walls, 0)
 
     def assert_safe(self, path, walls, clearance):
+        margin = Fraction(clearance)
         for a, b in zip(path, path[1:]):
             for wall in walls:
                 lo, hi = wall['minimum'], wall['maximum']
-                self.assertFalse(intersects(a, b, (lo[0]-clearance, lo[2]-clearance,
-                                                  hi[0]+clearance, hi[2]+clearance)))
+                rect = (Fraction(lo[0]) - margin, Fraction(lo[2]) - margin,
+                        Fraction(hi[0]) + margin, Fraction(hi[2]) + margin)
+                self.assertFalse(intersects(a, b, rect))
 
     def test_doorway_and_exact_endpoints(self):
         walls = [box(2, 0, 3, 1.7), box(2, 3.3, 3, 5)]
@@ -201,6 +225,8 @@ class NavigationTests(unittest.TestCase):
                                [box(0, 0, .1, .1)]).status, 'no-route')
 
     def test_validation_and_budget(self):
+        with self.assertRaisesRegex(ValueError, "Inflated obstacle overflow"):
+            route((0, 0), (1, 1), (0, 0, 1, 1), [box(0, 0, 1e308, 1)], clearance=1e308)
         for kwargs in ({'cell_size': 0}, {'cell_size': float('nan')},
                        {'cell_size': .000001}, {'clearance': -1}):
             with self.assertRaises(ValueError):
