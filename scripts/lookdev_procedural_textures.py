@@ -80,8 +80,14 @@ def generate_texture_set(kind, *, width=512, height=512, seed=0):
     dy = (np.roll(field, -1, axis=0) - np.roll(field, 1, axis=0)) * 0.5
     normal = np.stack((-2*dx, 2*dy, np.ones_like(field)), axis=-1)
     normal /= np.linalg.norm(normal, axis=-1, keepdims=True)
-    laplacian = (np.roll(field, 1, 0) + np.roll(field, -1, 0) +
-                 np.roll(field, 1, 1) + np.roll(field, -1, 1) - 4*field)
+    # Match the previous gain at 65 samples per axis, while measuring each
+    # second derivative in the same periodic coordinate system.
+    reference_step = 2 * np.pi / 64
+    step_x = 2 * np.pi / (width - 1)
+    step_y = 2 * np.pi / (height - 1)
+    curvature_x = (np.roll(field, 1, 1) + np.roll(field, -1, 1) - 2*field) / step_x**2
+    curvature_y = (np.roll(field, 1, 0) + np.roll(field, -1, 0) - 2*field) / step_y**2
+    laplacian = (curvature_x + curvature_y) * reference_step**2
     ao = 1 - np.clip(2 * laplacian, 0, 0.55)
     rgba = np.concatenate((_quantize(rgb), np.full((*field.shape, 1), 255, dtype=np.uint8)), axis=-1)
     arrays = {'base_color': rgba, 'height': _quantize(field),

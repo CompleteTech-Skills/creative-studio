@@ -62,6 +62,30 @@ class ProceduralTexturesTests(unittest.TestCase):
             for name in ('base_color', 'height', 'normal', 'roughness', 'ao'):
                 self.assertNotEqual(a['maps'][name], c['maps'][name], (kind, name))
 
+    def test_large_occlusion_has_contrast_and_seed_variation(self):
+        for kind in ('brushed_metal', 'woven_fabric'):
+            previous = None
+            for seed in (2, 3):
+                with self.subTest(kind=kind, seed=seed):
+                    payload = generate_texture_set(kind, width=2048, height=2048, seed=seed)['maps']['ao']
+                    with Image.open(io.BytesIO(payload)) as image:
+                        pixels = np.asarray(image)
+                    self.assertGreater(int(pixels.max()) - int(pixels.min()), 5)
+                    if previous is not None:
+                        self.assertNotEqual(previous, payload)
+                    previous = payload
+
+    def test_occlusion_tracks_both_axes_at_unequal_resolutions(self):
+        for kind in ('brushed_metal', 'woven_fabric'):
+            samples = []
+            for width, height in ((257, 129), (129, 257)):
+                payload = generate_texture_set(kind, width=width, height=height, seed=7)['maps']['ao']
+                with Image.open(io.BytesIO(payload)) as image:
+                    pixels = np.asarray(image, dtype=int)
+                samples.append(pixels[::1 if height == 129 else 2, ::1 if width == 129 else 2])
+            with self.subTest(kind=kind):
+                self.assertLessEqual(np.abs(samples[0] - samples[1]).max(), 2)
+
     def test_invalid_parameters_rejected_before_allocation(self):
         for kwargs in ({'width': 4097}, {'height': 0}, {'width': 4096, 'height': 4096},
                        {'width': True}, {'seed': -1}, {'seed': True}, {'kind': 'wood_grain'}):
