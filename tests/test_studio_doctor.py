@@ -51,6 +51,55 @@ class StudioDoctorTests(unittest.TestCase):
         self.assertTrue(report['core_available'])
         self.assertNotIn('/private/', json.dumps(report))
 
+    def test_video_tools_are_optional_for_2d(self):
+        for ffmpeg, ffprobe in ((None, 'ffprobe'), ('ffmpeg', None), (None, None)):
+            with self.subTest(ffmpeg=ffmpeg, ffprobe=ffprobe):
+                self.rig['ffmpeg'] = ffmpeg
+                studio_doctor.shutil.which.side_effect = {'ffprobe': ffprobe}.get
+                out = io.StringIO()
+                with contextlib.redirect_stdout(out):
+                    self.assertEqual(studio_doctor.main(['--json']), 0)
+                report = json.loads(out.getvalue())
+                self.assertTrue(report['core_available'])
+                for name, executable in (('ffmpeg', ffmpeg), ('ffprobe', ffprobe)):
+                    item = report['tools'][name]
+                    self.assertEqual(item['available'], bool(executable))
+                    if executable:
+                        self.assertIsNone(item['hint'])
+                    else:
+                        self.assertIn(name, item['hint'])
+
+    def test_blender_probe_requires_success_and_version(self):
+        self.rig['blender'] = 'blender'
+        for code, output in ((0, ''), (0, 'Wrapper 1.0\n'), (1, 'Blender 4.5.3\n')):
+            with self.subTest(code=code, output=output):
+                probe = subprocess.CompletedProcess([], code, output, '')
+                with mock.patch.object(studio_doctor.subprocess, 'run', return_value=probe):
+                    item = studio_doctor.inventory()['tools']['blender']
+                self.assertTrue(item['available'])
+                self.assertEqual(item['version_check'], 'failed')
+                self.assertIsNone(item['version'])
+                self.assertTrue(item['hint'])
+
+    def test_invalid_blender_stderr_preserves_json_and_core_status(self):
+        self.rig['blender'] = 'blender'
+        run = subprocess.run
+
+        def run_launcher(command, **kwargs):
+            self.assertEqual(command, ['blender', '--version'])
+            launcher = "import sys\nprint('Blender 4.5.3')\nsys.stderr.buffer.write(bytes([255]))"
+            return run([sys.executable, '-c', launcher], **kwargs)
+
+        out = io.StringIO()
+        with mock.patch.object(studio_doctor.subprocess, 'run', side_effect=run_launcher):
+            with contextlib.redirect_stdout(out):
+                self.assertEqual(studio_doctor.main(['--json']), 0)
+        report = json.loads(out.getvalue())
+        self.assertTrue(report['core_available'])
+        item = report['tools']['blender']
+        self.assertEqual(item['version_check'], 'passed')
+        self.assertEqual(item['version'], '4.5.3')
+
     def test_missing_core_dependency_fails_and_human_output_has_hint(self):
         self.rig['packages']['Pillow'] = None
         out = io.StringIO()

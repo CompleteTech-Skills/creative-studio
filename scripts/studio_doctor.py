@@ -44,21 +44,23 @@ def inventory():
     tools['khronos_validator'] = _tool('Khronos glTF Validator', rig['khronos_validator'])
 
     if rig['blender']:
+        blender = tools['blender']
+        version = None
         try:
             probe = subprocess.run([rig['blender'], '--version'], capture_output=True,
-                                   text=True, timeout=5, check=False)
+                                   encoding='utf-8', errors='replace', timeout=5, check=False)
             match = re.match(r'Blender\s+([0-9][A-Za-z0-9.+_-]*)', probe.stdout)
-            tools['blender']['version_check'] = 'passed' if probe.returncode == 0 else 'failed'
             if probe.returncode == 0 and match:
-                tools['blender']['version'] = match.group(1)
+                version = match.group(1)
         except (OSError, subprocess.SubprocessError):
-            tools['blender']['version_check'] = 'failed'
-        if tools['blender']['version_check'] == 'failed':
-            tools['blender']['hint'] = 'Check the Blender executable and its configuration.'
+            pass
+        blender['version'] = version
+        blender['version_check'] = 'passed' if version else 'failed'
+        if not version:
+            blender['hint'] = 'Check the Blender executable and its configuration.'
 
     return {'schema_version': 1,
-            'core_available': all((packages['Pillow']['available'], tools['ffmpeg']['available'],
-                                   tools['ffprobe']['available'])),
+            'core_available': packages['Pillow']['available'],
             'packages': packages, 'tools': tools, 'rendering_verified': False}
 
 
