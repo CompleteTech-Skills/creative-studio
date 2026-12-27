@@ -59,23 +59,29 @@ def solve_two_link(joints, target, *, bend_sign=1, root=None):
     dx, dy = target[0] - root[0], target[1] - root[1]
     distance = math.hypot(dx, dy)
     direction = _unit(dx, dy, _unit(points[1][0]-points[0][0], points[1][1]-points[0][1]))
-    reach = max(abs(a-b), min(a+b, distance))
-    if reach == 0:
-        elbow = (root[0] + a*direction[0], root[1] + a*direction[1])
-        return _result((root, elbow, root), target, 1)
-    if reach == abs(a-b):
+    short, long = sorted(lengths)
+    offset = distance - long
+    # Subtract the two larger sides first so a tiny third side survives.
+    folded = distance <= long-short if distance < long/2 else offset <= -short
+    if folded:
+        reach = long-short
         along = a if a >= b else -a
+        height = 0.0
+    elif offset >= short:
+        reach = long+short
+        along = a
+        height = 0.0
     else:
-        along = reach/2 + ((a-b)/reach) * (a/2+b/2)
-        along = max(-a, min(a, along))
-    if a > b and reach != abs(a-b):
-        # Measure the height from the shorter link, whose projection remains
-        # distinguishable even when the long-link projection rounds to a.
-        short_along = reach/2 + ((b-a)/reach) * (b/2+a/2)
-        short_along = max(-b, min(b, short_along))
-        height = math.sqrt(max(0.0, b-short_along)) * math.sqrt(b+short_along)
-    else:
-        height = math.sqrt(max(0.0, a-along)) * math.sqrt(a+along)
+        reach = distance
+        # Factor the cosine rule around the nearly equal sides. Near the
+        # root those are the links, otherwise use the target and long link.
+        if distance < long/2:
+            projection = distance/2 + ((short-long)/distance) * (short/2+long/2)
+        else:
+            projection = offset + ((short-offset)/distance) * (short/2+offset/2)
+        projection = max(-short, min(short, projection))
+        along = projection if a <= b else distance-projection
+        height = math.sqrt(short-projection) * math.sqrt(short+projection)
     height *= bend_sign
     elbow = (root[0] + along*direction[0] - height*direction[1],
              root[1] + along*direction[1] + height*direction[0])
@@ -137,7 +143,8 @@ def solve_fabrik(joints, target, *, root=None, limits=None, tolerance=1e-5, max_
     # A perfectly straight seed aimed at the target is a FABRIK fixed point.
     # Give intermediate joints a small deterministic in-plane displacement.
     dx, dy = target[0]-root[0], target[1]-root[1]
-    ux, uy = _unit(dx, dy)
+    first = _unit(points[1][0]-root[0], points[1][1]-root[1])
+    ux, uy = _unit(dx, dy, first)
     if all(abs((p[0]-root[0])*uy - (p[1]-root[1])*ux) < 1e-12 for p in points):
         scale = sum(lengths)*0.01
         points = [p if i in (0, len(points)-1) else

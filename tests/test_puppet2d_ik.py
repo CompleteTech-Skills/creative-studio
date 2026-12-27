@@ -52,6 +52,8 @@ class PlanarIKTests(unittest.TestCase):
 
     def test_two_link_asymmetric_lengths_keep_both_bends(self):
         for chain in ([(0, 0), (4096, 0), (4096, 0.00001)],
+                      [(0, 0), (4096, 0), (4096, 1e-13)],
+                      [(0, 0), (0, 1e-13), (4096, 1e-13)],
                       [(0, 0), (0.00001, 0), (4096.00001, 0)]):
             lengths = [math.dist(a, b) for a, b in zip(chain, chain[1:])]
             for sign in (1, -1):
@@ -92,6 +94,13 @@ class PlanarIKTests(unittest.TestCase):
                 self.assert_pose(solve_fabrik(chain, target), [1]*4, target)
         result = solve_fabrik(chain, (8, 0))
         self.assertAlmostEqual(result.residual, 4)
+
+    def test_fabrik_rotated_straight_seeds_close_at_root(self):
+        for ux, uy in ((0, 1), (0, -1), (0.6, 0.8), (-0.8, 0.6), (-1, 0)):
+            with self.subTest(direction=(ux, uy)):
+                chain = [(ux*d, uy*d) for d in (0, 100, 200, 300, 450)]
+                result = solve_fabrik(chain, chain[0])
+                self.assert_pose(result, [100, 100, 100, 150], chain[0], 1e-5)
 
     def test_relative_limits_and_unreachable_pin(self):
         chain = [(0, 0), (1, 0), (2, 0), (3, 0), (4, 0)]
