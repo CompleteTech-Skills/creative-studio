@@ -2178,7 +2178,8 @@ def export_animation(root, destination, *, format='native-transform-json'):
     require(format == 'native-transform-json', 'PHYSICS_EXPORT_UNSUPPORTED',
             'Only exact sampled native-transform-json export is implemented.', category='capability-gap')
     manifest, world, states, _ = _read_cache(root)
-    destination = _new_destination(destination)
+    requested = Path(destination).absolute()
+    destination = _new_destination(requested)
     payload = dict(schema_version=1, kind='hatch-physics-transform-animation',
         source_world_sha256=manifest['world_sha256'], source='hash-bound-cache-samples',
         execution_evidence='retained unsigned solver receipt; not a cryptographic identity attestation',
@@ -2204,11 +2205,11 @@ def export_animation(root, destination, *, format='native-transform-json'):
     else:
         cleanup_diagnostic = None
     try:
-        info = os.stat(destination, follow_symlinks=False)
-        current = str(destination) if (info.st_dev, info.st_ino) == receipt['identity'] else None
+        info = os.stat(requested, follow_symlinks=False)
+        current = str(requested) if (info.st_dev, info.st_ino) == receipt['identity'] else None
     except OSError:
         current = None
-    return dict(status='exported', destination=current, requested_destination=str(destination),
+    return dict(status='exported', destination=current, requested_destination=str(requested),
                 cleanup_diagnostic=cleanup_diagnostic, sha256=digest(data), format=format,
                 sample_count=len(states['samples']), fixture=manifest['fixture'], review_status='unreviewed')
 

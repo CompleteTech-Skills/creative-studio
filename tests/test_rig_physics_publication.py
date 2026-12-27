@@ -1,4 +1,5 @@
 """Descriptor publication tests using a retained solver cache."""
+from contextlib import chdir
 import errno
 import builtins
 import hashlib
@@ -161,6 +162,39 @@ class PublicationTests(unittest.TestCase):
         self.assertCountEqual(outcomes, ['exported', 'PHYSICS_DESTINATION_EXISTS'])
         data = (self.dest / 'transforms.json').read_bytes()
         self.assertEqual(hashlib.sha256(data).hexdigest(), json.loads((self.dest / 'export.json').read_bytes())['sha256'])
+
+    def test_stable_parent_symlink_preserves_requested_path(self):
+        (self.root / 'run1').mkdir()
+        (self.root / 'current').symlink_to('run1', target_is_directory=True)
+        with chdir(self.root):
+            requested = Path('current/out').absolute()
+            report = physics.export_animation(CACHE, 'current/out')
+        self.assertEqual(report['requested_destination'], str(requested))
+        self.assertEqual(report['destination'], str(requested))
+        self.assertTrue((requested / 'transforms.json').is_file())
+
+    def test_parent_symlink_switched_during_publication(self):
+        original = self.root / 'run1'
+        original.mkdir()
+        replacement = self.root / 'run2' / 'out'
+        replacement.mkdir(parents=True)
+        current = self.root / 'current'
+        current.symlink_to(original, target_is_directory=True)
+        self.dest = current / 'out'
+        rename = publication.rename_no_replace_at
+
+        def switch(*args):
+            current.unlink()
+            current.symlink_to(replacement.parent, target_is_directory=True)
+            return rename(*args)
+
+        with patch.object(publication, 'rename_no_replace_at', side_effect=switch):
+            report = self.export()
+        self.assertEqual(report['status'], 'exported')
+        self.assertIsNone(report['destination'])
+        self.assertEqual(report['requested_destination'], str(self.dest))
+        self.assertTrue((original / 'out' / 'transforms.json').is_file())
+        self.assertEqual(list(replacement.iterdir()), [])
 
     def test_parent_moved_during_publication(self):
         parent = self.root / 'parent'
