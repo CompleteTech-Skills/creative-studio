@@ -56,7 +56,8 @@ bundle bytes, 64 times retained JSON bytes, and four times decoded RGBA texture
 bytes. PNG IHDR and JPEG SOF dimension-only probes follow the [PNG specification](https://www.w3.org/TR/png/#11IHDR) and [ITU-T T.81 frame header](https://www.w3.org/Graphics/JPEG/itu-t81.pdf). They do not instantiate image decoders or decompress ancillary text, and do not certify raster integrity. Repeated image records share one immutable encoded byte copy per native data key; locked-index header length must match its descriptor before any array/list allocation.
 
 Asset-library and continuity image preflight admit at most 4,096 JPEG markers
-per image and 16,384 per pass, including frame markers. Excess is reported as
+per image and 16,384 per pass. Counting starts after SOI and includes the frame,
+all intervening markers and the first start-of-scan marker. Excess is reported as
 `RIG_LIMIT_JPEG_SEGMENTS` with the relevant count and limit; these limits can
 reject unusually marker-heavy valid JPEGs. Native bundle preflight and loading
 preserve compatibility with saved rigs while bounding the Python marker walk to

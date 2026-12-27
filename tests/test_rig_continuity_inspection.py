@@ -999,15 +999,16 @@ class ContinuityInspectionTests(unittest.TestCase):
         from rig_models import TextureImage, load_rig
         from rig_test_helpers import fixture
 
-        def make_jpeg(color, comments):
+        def make_jpeg(color, comments, after_frame):
             stream = io.BytesIO()
             Image.new('RGB', (16, 16), color).save(stream, format='JPEG')
             raw = stream.getvalue()
-            return raw[:2] + b'\xff\xfe\x00\x02' * comments + raw[2:]
+            offset = raw.index(b"\xff\xda") if after_frame else 2
+            return raw[:offset] + b'\xff\xfe\x00\x02' * comments + raw[offset:]
 
-        def build_saved_rig(name, comment_counts):
+        def build_saved_rig(name, comment_counts, after_frame=False):
             rig = fixture(self.root, name=name, animated=False)
-            images = [make_jpeg((i * 40, 20, 60), count)
+            images = [make_jpeg((i * 40, 20, 60), count, after_frame)
                       for i, count in enumerate(comment_counts)]
             rig.geometry.images = [TextureImage(f'img-{i}', 'image/jpeg', data)
                                    for i, data in enumerate(images)]
@@ -1020,12 +1021,14 @@ class ContinuityInspectionTests(unittest.TestCase):
         self.assertEqual(len(ok_report['textures']), len(ok_images))
 
         cases = (
-            ('aggregate', [3500] * 5, JPEG_LOAD_SEGMENTS, JPEG_LOAD_SEGMENTS + 1),
-            ('single', [25_000], JPEG_IMAGE_SEGMENTS, JPEG_IMAGE_SEGMENTS + 1),
+            ('aggregate', False, [3500] * 5, JPEG_LOAD_SEGMENTS, JPEG_LOAD_SEGMENTS + 1),
+            ('single', False, [25_000], JPEG_IMAGE_SEGMENTS, JPEG_IMAGE_SEGMENTS + 1),
+            ("aggregate-after-frame", True, [3500] * 5, JPEG_LOAD_SEGMENTS, JPEG_LOAD_SEGMENTS + 1),
+            ("single-after-frame", True, [5000], JPEG_IMAGE_SEGMENTS, JPEG_IMAGE_SEGMENTS + 1),
         )
-        for name, counts, expected, observed in cases:
+        for name, after_frame, counts, expected, observed in cases:
             with self.subTest(case=name):
-                rig, images = build_saved_rig('saved-jpeg-' + name, counts)
+                rig, images = build_saved_rig('saved-jpeg-' + name, counts, after_frame)
                 # Ordinary load_rig remains compatible with marker-heavy saved rigs.
                 reopened = load_rig(rig.root)
                 self.assertEqual([image.data for image in reopened.geometry.images], images)

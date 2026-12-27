@@ -50,6 +50,16 @@ class JpegWorkTests(unittest.TestCase):
             else:
                 self.assertLessEqual(total, JPEG_LOAD_SEGMENTS)
 
+    def test_strict_header_counts_through_first_scan_only(self):
+        scan = b"\xff\xda\x00\x08\x01\x01\x00\x00\x3f\x00"
+        header = jpeg(1) + SEG * (JPEG_IMAGE_SEGMENTS - 3)
+        work = JpegWork()
+        self.assertEqual(image_dimensions(header + scan + b"data", work), (16, 16))
+        self.assertEqual(work.segments, JPEG_IMAGE_SEGMENTS)
+        with self.assertRaises(RigError) as caught:
+            image_dimensions(header + SEG + scan)
+        self.assertEqual(caught.exception.report["code"], "RIG_LIMIT_JPEG_SEGMENTS")
+
     def test_metadata_and_fill(self):
         icc = b'\xff\xe2\x00\x10ICC_PROFILE\x00\x01\xff'
         xmp = b'http://ns.adobe.com/xmp/extension/\x00' + b'A' * 1000

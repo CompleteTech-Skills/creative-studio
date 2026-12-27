@@ -230,6 +230,7 @@ def image_dimensions(payload: bytes, jpeg_work: JpegWork | None = None) -> tuple
     cursor = 2
     jpeg_work = jpeg_work if jpeg_work is not None else JpegWork()
     segments = 0
+    dimensions = None
     frame_markers = {0xc0, 0xc1, 0xc2, 0xc3, 0xc5, 0xc6, 0xc7, 0xc9, 0xca, 0xcb, 0xcd, 0xce, 0xcf}
     while cursor < len(payload):
         if jpeg_work.native_compatibility and jpeg_work.exceeded(segments):
@@ -241,6 +242,8 @@ def image_dimensions(payload: bytes, jpeg_work: JpegWork | None = None) -> tuple
         jpeg_work.charge(segments)
         marker = payload[cursor]
         cursor += 1
+        if marker == 0xda and dimensions is not None:  # First scan starts here.
+            return dimensions
         require(marker not in (0, 0xd8, 0xd9, 0xda), 'RIG_TEXTURE_FORMAT', 'JPEG has no bounded frame header.')
         if marker == 0x01:  # TEM is the only standalone pre-frame marker.
             continue
@@ -248,13 +251,19 @@ def image_dimensions(payload: bytes, jpeg_work: JpegWork | None = None) -> tuple
         length = struct.unpack_from('>H', payload, cursor)[0]
         require(length >= 2 and cursor + length <= len(payload), 'RIG_TEXTURE_FORMAT', 'Invalid JPEG segment range.')
         if marker in frame_markers:
+            require(dimensions is None, "RIG_TEXTURE_FORMAT", "Multiple JPEG frames before first scan.")
             require(length >= 8, 'RIG_TEXTURE_FORMAT', 'Incomplete JPEG frame header.')
             precision, height, width, components = struct.unpack_from('>BHHB', payload, cursor + 2)
             require(precision in (8, 12, 16) and width > 0 and height > 0 and components in (1, 3, 4)
                     and length == 8 + 3 * components, 'RIG_TEXTURE_FORMAT', 'Unsupported JPEG frame dimensions.')
-            return width, height
+            if jpeg_work.native_compatibility:
+                return width, height
+            # Strict admission also budgets tables and comments after the frame.
+            dimensions = width, height
         cursor += length
-    raise RigError('RIG_TEXTURE_FORMAT', 'Missing JPEG frame dimensions.')
+    # Header-only probes may end at the frame without a scan.
+    require(dimensions is not None, "RIG_TEXTURE_FORMAT", "Missing JPEG frame dimensions.")
+    return dimensions
 
 
 def read_bundle_member(archive, info):
