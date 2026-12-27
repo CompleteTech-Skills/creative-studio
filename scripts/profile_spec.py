@@ -7,7 +7,8 @@ import json
 import math
 import re
 from pathlib import Path
-from asset_contracts import InputFileError, RESAMPLING, check_resources, parse_input_json, read_input_bytes, strict_keys
+from asset_contracts import (InputFileError, RESAMPLING, check_resources, input_entry_exists,
+                             parse_input_json, read_input_bytes, strict_keys)
 
 DEFAULT_PROFILE = Path(__file__).resolve().parents[1] / 'profiles' / 'codex-v1.json'
 FORMATS = {'frames', 'atlas', 'gif', 'webp', 'browser', 'cards', 'flipbook', 'board', 'stimuli', 'cursor', 'craft'}
@@ -269,8 +270,12 @@ def parse_profile_bytes(payload: bytes) -> dict:
     value = parse_input_json(payload, 'profile')
     try:
         return validate_profile(value)
+    except OverflowError:
+        raise InputFileError('invalid profile: number out of range') from None
     except ValueError as exc:
-        raise InputFileError(str(exc)) from None
+        # Schema diagnostics can contain user-supplied field names.
+        detail = ''.join(c if c.isprintable() else '?' for c in str(exc)[:400])
+        raise InputFileError(detail) from None
 
 
 def load_profile(path=None) -> dict:
@@ -290,7 +295,7 @@ def profile_for_run(root: Path, override=None) -> dict:
         return load_profile(override)
     for folder in (Path(root), Path(root).parent):
         candidate = folder / 'profile.json'
-        if candidate.is_file():
+        if input_entry_exists(candidate):
             return load_profile(candidate)
     return load_profile()
 

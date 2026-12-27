@@ -114,6 +114,7 @@ _WINDOWS_RECORD_IO = sys.platform == 'win32'
 
 def _record_bytes(path, maximum=MAX_RESPONSE_BYTES):
     """Read admitted regular bytes; analysis JSON retains its default8MiB quota."""
+    from asset_library import _owned_stream
     if type(maximum) is not int or not 1 <= maximum <= 200_000_000:
         raise ValueError('invalid regular-file byte bound')
     try:
@@ -125,7 +126,7 @@ def _record_bytes(path, maximum=MAX_RESPONSE_BYTES):
             descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     except OSError as exc:
         raise ValueError('analysis record cannot be opened safely: ' + str(path)) from exc
-    with os.fdopen(descriptor, 'rb') as stream:
+    with _owned_stream(descriptor) as stream:
         info = os.fstat(stream.fileno())
         if not stat.S_ISREG(info.st_mode) or info.st_size > maximum:
             raise ValueError('analysis record must be a bounded regular file: ' + str(path))

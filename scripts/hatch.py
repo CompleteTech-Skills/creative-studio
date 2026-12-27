@@ -209,7 +209,7 @@ def execute(name, *args):
     return result.stdout
 
 
-def manifest(root, *, recovery=False):
+def manifest(root, *, recovery=False, artifact_inventory=None):
     root = Path(root).resolve()
     if type(recovery) is not bool:
         raise ValueError('recovery mode must be explicit')
@@ -218,7 +218,10 @@ def manifest(root, *, recovery=False):
         raise ValueError('unsupported run schema; use hatch.py migrate --run-dir PATH for schema 2, or recover into a separate run')
     if recovery:
         return _recovery_manifest(result)
-    profile = load_profile(root / 'profile.json')
+    profile_bytes = read_input_bytes(root / 'profile.json', 'profile')
+    profile = parse_profile_bytes(profile_bytes)
+    if artifact_inventory is not None:
+        artifact_inventory['profile.json'] = hashlib.sha256(profile_bytes).hexdigest()
     request = input_json(root / 'pet_request.json')
     from state_selection import prepared_selection
     prepared_selection(root, reader=input_bytes)
@@ -955,13 +958,13 @@ def derive(root, data, name, reason, approved):
 
 
 def artifact_hashes(root):
-    files = ['pet_request.json', 'profile.json', 'extraction-settings.json', 'frames/frames-manifest.json',
+    files = ['pet_request.json', 'extraction-settings.json', 'frames/frames-manifest.json',
              'qa/contact-sheet.png', 'qa/review.json', 'state-selection.json']
     for folder in ('references', 'prompts', 'decoded', 'frames', 'final', 'qa/previews', 'annotations'):
         files += [p.relative_to(root).as_posix() for p in sorted((root / folder).rglob('*'))
                   if p.is_file() and not p.name.endswith(('.tmp', '.lock'))]
     result = {p: digest(inside(root, p)) for p in sorted(set(files)) if inside(root, p).is_file()}
-    data = manifest(root)
+    data = manifest(root, artifact_inventory=result)
     keys = ('id', 'status', 'input_hashes', 'input_images', 'output_hash', 'generation_receipt', 'derivation_receipt', 'import_receipt', 'source_origin', 'canonical_hash')
     result['@generation'] = object_hash([{k: j[k] for k in keys if k in j} for j in data['jobs']])
     result['@base-review'] = object_hash(data.get('base_review'))
@@ -1174,13 +1177,20 @@ def tree_hashes(root, exclude=(), *, metadata_hashes=None, validate_metadata=Fal
                 captured_metadata=None):
     files = {}
     metadata_hashes = metadata_hashes or {}
+    seen_metadata = set()
     for p in sorted(root.rglob('*')):
         if p.is_symlink() or (hasattr(p, 'is_junction') and p.is_junction()):
             raise ValueError('package/archive trees cannot contain links')
         relative = p.relative_to(root).as_posix()
+        canonical = relative.lower()
+        if canonical in _PACKAGE_METADATA_LABELS:
+            if canonical in seen_metadata:
+                raise ValueError('package contains ambiguous metadata names')
+            seen_metadata.add(canonical)
+            if canonical == 'receipt.json' and relative != canonical:
+                raise ValueError('package receipt must be named receipt.json')
         if relative in exclude:
             continue
-        canonical = relative.lower()
         if relative in metadata_hashes:
             files[relative] = metadata_hashes[relative]
         elif canonical in _PACKAGE_METADATA_LABELS:
@@ -1189,10 +1199,10 @@ def tree_hashes(root, exclude=(), *, metadata_hashes=None, validate_metadata=Fal
             if validate_metadata:
                 if canonical == 'profile.json':
                     parsed = parse_profile_bytes(payload)
-                    if captured_metadata is not None and relative == 'profile.json':
-                        captured_metadata['profile.json'] = (payload, parsed)
                 else:
-                    require_input_object(parse_input_json(payload, label), label)
+                    parsed = require_input_object(parse_input_json(payload, label), label)
+                if captured_metadata is not None:
+                    captured_metadata[canonical] = (relative, payload, parsed)
             files[relative] = hashlib.sha256(payload).hexdigest()
         elif p.is_file():
             files[relative] = digest(p)
@@ -1340,11 +1350,9 @@ def install(root, data, package_path, destination, allow_fixture=False, fail_aft
         raise ValueError('stale package')
     if receipt['fixture'] and not allow_fixture:
         raise ValueError('fixture package may only be installed with explicit --test-destination')
-    if 'profile.json' in metadata:
-        profile_bytes, profile = metadata['profile.json']
-    else:
-        profile_bytes = read_input_bytes(package_path / 'profile.json', 'profile')
-        profile = parse_profile_bytes(profile_bytes)
+    if 'profile.json' not in metadata:
+        raise ValueError('package receipt must include a profile')
+    _, _, profile = metadata['profile.json']
     if not profile['export'].get('codex_compatible') and not allow_fixture:
         raise ValueError('custom profile is an asset export, not a Codex pet')
     destination = Path(destination).resolve()
@@ -1367,10 +1375,14 @@ def install(root, data, package_path, destination, allow_fixture=False, fail_aft
     with tempfile.TemporaryDirectory(prefix='.' + destination.name + '-stage-', dir=destination.parent) as temporary:
         stage = Path(temporary)
         (stage / 'receipt.json').write_bytes(payload)
-        (stage / 'profile.json').write_bytes(profile_bytes)
+        for name, content, _ in metadata.values():
+            (stage / name).write_bytes(content)
 
-        def skip_staged(directory, _names):
-            return {'receipt.json', 'profile.json'} if Path(directory) == package_path else set()
+        def skip_staged(directory, names):
+            if Path(directory) != package_path:
+                return set()
+            # Never reopen reserved metadata, even if its spelling changed.
+            return {name for name in names if name.lower() in _PACKAGE_METADATA_LABELS}
 
         shutil.copytree(package_path, stage, dirs_exist_ok=True, ignore=skip_staged)
         verify_package(stage, expected_hash=record['receipt_hash'])

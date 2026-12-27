@@ -15,9 +15,9 @@ from types import SimpleNamespace
 
 from PIL import Image
 from PIL import ImageDraw
-from profile_spec import load_profile, validate_profile
-from asset_contracts import (InputFileError, check_image, input_entry_exists, parse_input_json, read_input_at,
-                             read_input_bytes, read_input_json, reference_roles, validate_identity)
+from profile_spec import load_profile, parse_profile_bytes
+from asset_contracts import (InputFileError, check_image, expand_input_path, input_entry_exists, parse_input_json,
+                             read_input_at, read_input_json, reference_roles, validate_identity)
 from style_registry import resolve_style, validate_snapshot, compatibility_warnings, preset_mapping
 
 # Module defaults come from the same profile as every deterministic consumer.
@@ -373,7 +373,7 @@ def discovery_guidance(path: Path | None, *, payload: bytes | None = None) -> di
     if path is None:
         return {"avoid": [], "sources": [], "text": "", "uncertainty": "No researched brand guidance supplied."}
     if payload is None:
-        payload = read_input_bytes(path, "brand discovery")
+        path, payload = read_input_at(path, "brand discovery")
     try:
         text = payload.decode("utf-8-sig")
     except UnicodeError:
@@ -395,7 +395,7 @@ def discovery_guidance(path: Path | None, *, payload: bytes | None = None) -> di
         if match:
             raw = match[1].strip()
             if raw.startswith("["):
-                avoid.extend(_text_list(json.loads(raw), "discovery avoid"))
+                avoid.extend(_text_list(parse_input_json(raw.encode("utf-8"), "brand discovery"), "discovery avoid"))
             elif raw:
                 avoid.extend(x.strip() for x in re.split(r"[,;]", raw) if x.strip())
             collecting = not bool(raw)
@@ -659,7 +659,7 @@ def main() -> None:
     companion = None
     if args.profile:
         profile_path, profile_bytes = read_input_at(args.profile, 'profile')
-        profile = validate_profile(parse_input_json(profile_bytes, 'profile'))
+        profile = parse_profile_bytes(profile_bytes)
         companion = profile_path.with_suffix('.selection.json')
     else:
         profile = load_profile()
@@ -668,7 +668,7 @@ def main() -> None:
     ROWS = [(s["id"], i, s["frames"], s["purpose"]) for i, s in enumerate(profile["states"])]
     raw_constraints = read_input_json(args.constraints, 'constraints') if args.constraints else {}
     args.identity = validate_identity(read_input_json(args.identity, 'identity') if args.identity else None, profile)
-    selection_path = Path(args.state_selection).expanduser() if args.state_selection else None
+    selection_path = args.state_selection or None
     if selection_path is None and companion is not None and input_entry_exists(companion):
         selection_path = companion
     selection = None
@@ -681,7 +681,7 @@ def main() -> None:
         Path(raw_path).expanduser().resolve() for raw_path in args.reference
     ]
     raw_brand_discovery_path = (
-        Path(args.brand_discovery_file).expanduser()
+        expand_input_path(args.brand_discovery_file, 'brand discovery')
         if args.brand_discovery_file.strip()
         else None
     )
@@ -699,7 +699,9 @@ def main() -> None:
     ]
     if not args.pet_id:
         raise SystemExit("pet id must contain at least one letter or digit")
-    discovery_bytes = read_input_bytes(raw_brand_discovery_path, 'brand discovery') if raw_brand_discovery_path is not None else None
+    discovery_bytes = None
+    if raw_brand_discovery_path is not None:
+        raw_brand_discovery_path, discovery_bytes = read_input_at(raw_brand_discovery_path, 'brand discovery')
     discovery = discovery_guidance(raw_brand_discovery_path, payload=discovery_bytes)
     constraints = build_constraints(raw_constraints, args.require, args.avoid, discovery, args.brand_brief, args.brand_source)
     conflicts = set(x.casefold() for x in args.identity['markings'] + args.identity['approved_props']) & set(x.casefold() for x in constraints['avoid'])

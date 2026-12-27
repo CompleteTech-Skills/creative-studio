@@ -15,7 +15,8 @@ import re
 import shutil
 import tempfile
 
-from asset_contracts import hash_object, read_input_json, read_input_object, reference_roles, sha, text, validate_identity
+from asset_contracts import (expand_input_path, hash_object, read_input_json, read_input_object,
+                             reference_roles, sha, text, validate_identity)
 from decomposition_package import _copy_inventory, _inventory, _validated
 from profile_spec import load_profile
 
@@ -177,7 +178,7 @@ def prepare_from_decomposition(root, destination, args=None, component_ids=(), o
     if getattr(args, 'identity', None):
         # Explicit supplied fields override measured prepopulation. Normal strict
         # identity validation and constraint conflict detection still apply.
-        identity.update(read_input_object(Path(args.identity).expanduser(), 'identity'))
+        identity.update(read_input_object(expand_input_path(args.identity, 'identity'), 'identity'))
         identity = validate_identity(identity, profile)
     fixture = manifest['source']['fixture']
     if getattr(args, 'fixture_mode', False) and not fixture:

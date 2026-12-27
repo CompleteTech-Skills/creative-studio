@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import hashlib
 import json
-import math
 import os
 import platform
 import re
@@ -29,6 +28,14 @@ class InputFileError(ValueError):
     """A file named on the command line was refused; the message holds no path."""
 
 
+def expand_input_path(path, label):
+    """Expand a supported home shorthand without exposing a host lookup failure."""
+    try:
+        return Path(path).expanduser()
+    except (OSError, RuntimeError):
+        raise InputFileError(label + ' home folder cannot be resolved safely') from None
+
+
 def resolve_input_parent(path, label):
     """Resolve only the folder, which may be reached through a link."""
     try:
@@ -43,7 +50,7 @@ def resolve_input_parent(path, label):
         if not stat.S_ISDIR(os.stat(parent).st_mode):
             raise NotADirectoryError()
         return parent.resolve(strict=True)
-    except (OSError, RuntimeError):
+    except (OSError, RuntimeError, ValueError):
         raise InputFileError(label + ' folder cannot be resolved safely') from None
 
 
@@ -151,7 +158,7 @@ def validate_identity(value, profile):
             raise ValueError('identity.' + key + ' must be an object')
     for name, ratio in result['proportions'].items():
         text(name, 'proportion name')
-        if type(ratio) not in (int, float) or not math.isfinite(ratio) or ratio <= 0:
+        if type(ratio) not in (int, float) or not 0 < ratio <= sys.float_info.max:
             raise ValueError('identity proportions are positive finite ratios')
     for name, color in result['palette'].items():
         if not isinstance(color, str) or not re.fullmatch(r'#[0-9a-fA-F]{6}', color):
@@ -177,7 +184,7 @@ def reference_roles(value, count):
         raise ValueError('reference roles must contain exactly one record per --reference, in order')
     for entry in value:
         strict_keys(entry, {'role', 'note'}, 'reference role')
-        if entry.get('role') not in REFERENCE_ROLES:
+        if not isinstance(entry.get('role'), str) or entry['role'] not in REFERENCE_ROLES:
             raise ValueError('unsupported reference role; choose ' + ', '.join(sorted(REFERENCE_ROLES)))
         text(entry.get('note'), 'reference role note')
     return value

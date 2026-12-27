@@ -368,6 +368,99 @@ class HatchInputBoundsTests(unittest.TestCase):
                     self.assertIn('JSON nesting exceeds 64 levels', errors)
                     self.assertFalse(run.exists())
 
+    def test_bad_identity_ratios_and_roles_do_not_raise_helper_tracebacks(self):
+        path = self.home / 'malformed-field.json'
+        run = self.home / 'malformed-run'
+        for flag, value, message in (
+                ('--identity', {'schema_version': 1, 'proportions': {'width': 10 ** 400}}, 'identity proportions'),
+                ('--reference-roles', [{'role': [], 'note': 'Fixture'}], 'reference role')):
+            hatch.atomic(path, value)
+            with self.subTest(flag=flag), in_process_scripts():
+                code, _, errors = self.cli('prepare', '--run-dir', run, '--pet-name', 'Fixture',
+                                           '--reference', self.image, flag, path)
+                self.assertEqual(code, 1)
+                self.assertIn(message, errors)
+                self.assertNotIn('Traceback', errors)
+                self.assertFalse(run.exists())
+
+    def test_input_path_errors_redact_host_details(self):
+        from asset_library import read_source_at
+        from rig_errors import RigError
+        with self.assertRaisesRegex(InputFileError, 'folder cannot be resolved safely'):
+            read_input_json(self.home / 'bad\0folder' / 'file.json', 'sample')
+        for path, reason in ((self.home, 'directory'), (self.home / 'missing-source', os.strerror(errno.ENOENT))):
+            with self.subTest(reason=reason), self.assertRaises(RigError) as caught:
+                read_source_at(path)
+            error = caught.exception
+            self.assertEqual(error.report['asset'], path.name)
+            self.assertEqual(error.report['observed'], reason)
+            self.assertNotIn(str(self.home.parent), json.dumps(error.report))
+            self.assertIsNone(error.__cause__)
+
+    def test_unsafe_profile_fields_have_one_short_diagnostic(self):
+        profile = self.home / 'invalid-fields.json'
+        invalid_number = small_profile()
+        invalid_number['states'][0]['alignment']['anchor'] = [10 ** 400, 0]
+        for value in ({'unknown\nfield\x1b' + 'z' * 2048: 1}, invalid_number):
+            hatch.atomic(profile, value)
+            result = subprocess.run([sys.executable, str(ROOT / 'scripts/profile_spec.py'),
+                                     '--profile', str(profile)], capture_output=True, encoding='utf-8')
+            self.assertEqual((result.returncode, result.stdout), (1, ''))
+            self.assertEqual(len(result.stderr.splitlines()), 1, result.stderr)
+            self.assertIn('invalid profile', result.stderr)
+            self.assertLess(len(result.stderr), 512)
+            self.assertNotIn('\x1b', result.stderr)
+
+    def test_implicit_profile_cannot_silently_fall_back(self):
+        from profile_spec import profile_for_run
+        folder = self.home / 'implicit'
+        folder.mkdir()
+        profile = folder / 'profile.json'
+        profile.symlink_to('missing.json')
+        with self.assertRaisesRegex(InputFileError, 'symbolic link'):
+            profile_for_run(folder)
+        for script, args in (('extract_strip_frames.py', ('--decoded-dir', folder / 'decoded', '--output-dir')),
+                             ('inspect_frames.py', ('--frames-root', folder / 'frames', '--json-out'))):
+            with self.subTest(script=script):
+                result = subprocess.run([sys.executable, ROOT / 'scripts' / script, *args, folder / 'output'],
+                                        capture_output=True, encoding='utf-8')
+                self.assertEqual(result.returncode, 1)
+                self.assertIn('symbolic link', result.stderr)
+                self.assertFalse((folder / 'output').exists())
+
+    def test_profile_hash_uses_the_bytes_checked_by_manifest(self):
+        from asset_library import read_source_at
+        run = self.home / 'profile-inventory'
+        shutil.copytree(self.done, run)
+        profile = run / 'profile.json'
+        admitted = profile.read_bytes()
+        calls = []
+
+        def substitute(source, *args, **kwargs):
+            if source == profile:
+                calls.append(source)
+                profile.write_bytes(admitted + b' ')
+            return read_source_at(source, *args, **kwargs)
+
+        with patch('asset_library.read_source_at', side_effect=substitute):
+            hashes = hatch.artifact_hashes(run)
+        self.assertEqual(hashes['profile.json'], hashlib.sha256(admitted + b' ').hexdigest())
+        self.assertEqual(calls, [profile])
+
+    def test_reconciliation_uses_the_admitted_claim_profile(self):
+        data = hatch.manifest(self.done)
+        with patch.object(hatch, 'load_profile', side_effect=AssertionError('reopened profile')):
+            self.assertFalse(hatch.reconcile(self.done, data, profile=small_profile()))
+
+    def test_analysis_input_closes_descriptor_on_stream_setup_failure(self):
+        from decomposition_analysis import _record_bytes
+        failure = PermissionError(errno.EACCES, os.strerror(errno.EACCES), str(self.regular))
+        with patch('os.fdopen', side_effect=failure) as stream, self.assertRaises(PermissionError):
+            _record_bytes(self.regular)
+        descriptor = stream.call_args.args[0]
+        with self.assertRaises(OSError):
+            os.fstat(descriptor)
+
     def test_generation_receipt_accepts_utf8_bom_within_raw_byte_limit(self):
         from codecs import BOM_UTF8
         import argparse
@@ -577,13 +670,44 @@ class HatchInputBoundsTests(unittest.TestCase):
         self.assertEqual(handoff['style_warnings'], hatch.style_warnings(run))
         self.assertEqual(handoff['receipt_template']['input_hashes'], hatch.inputs(run, job))
 
+    def test_brand_discovery_uses_verified_extension_and_bounds_inline_json(self):
+        import prepare_pet_run
+        alias = self.home / 'GUIDAN~1.JSO'
+        alias.write_bytes(b'null')
+        with self.windows_alias(alias, self.home / 'guidance.json'):
+            with self.assertRaisesRegex(ValueError, 'must be an object'):
+                prepare_pet_run.discovery_guidance(alias)
+        brief = self.home / 'nested.md'
+        brief.write_bytes(b'Avoid: ' + b'[' * 10000)
+        with self.assertRaisesRegex(InputFileError, 'brand discovery'):
+            prepare_pet_run.discovery_guidance(brief)
+
+    def test_unavailable_home_is_a_path_free_input_error(self):
+        expand = Path.expanduser
+
+        def unavailable(path):
+            if path.parts[0] == '~unavailable-user':
+                raise RuntimeError('Cannot determine home directory for unavailable-user')
+            return expand(path)
+
+        for label, args in self.commands():
+            if args[-1] not in ('--brand-discovery-file', '--state-selection') and not (
+                    args[0] == 'decompose-prepare' and args[-1] == '--identity'):
+                continue
+            with self.subTest(label=label), patch.object(Path, 'expanduser', unavailable), in_process_scripts():
+                code, _, errors = self.cli(*args, '~unavailable-user/input.json')
+                self.assertEqual(code, 1)
+                self.assertIn(label, errors)
+                self.assertNotIn('Traceback', errors)
+                self.assertNotIn('unavailable-user', errors)
+
     def test_guidance_and_preserved_brief_use_the_same_bytes(self):
         import prepare_pet_run
         path = self.home / 'mutable-brand.json'
         original = b'{"avoid": ["glitter"]}\r\n'
         path.write_bytes(original)
         run = self.home / 'brand-snapshot'
-        actual_read = prepare_pet_run.read_input_bytes
+        actual_read = prepare_pet_run.read_input_at
 
         def replace_after_read(source, label, *args):
             value = actual_read(source, label, *args)
@@ -594,8 +718,9 @@ class HatchInputBoundsTests(unittest.TestCase):
         args = ['prepare_pet_run.py', '--output-dir', str(run), '--pet-name', 'Fixture',
                 '--profile', str(self.profile), '--brand-discovery-file', str(path)]
         with patch.object(sys, 'argv', args), contextlib.redirect_stdout(io.StringIO()), \
-                patch.object(prepare_pet_run, 'read_input_bytes', side_effect=replace_after_read):
+                patch.object(prepare_pet_run, 'read_input_at', side_effect=replace_after_read):
             prepare_pet_run.main()
+        self.assertEqual(path.read_bytes(), b'{"avoid": ["neon"]}')
         self.assertEqual((run / 'references/brand-discovery.json').read_bytes(), original)
         self.assertEqual(hatch.read(run / 'pet_request.json')['constraints']['brand_avoid'], ['glitter'])
 
@@ -648,7 +773,6 @@ class HatchInputBoundsTests(unittest.TestCase):
         original = primary.read_bytes()
         (replaced / primary.name).write_bytes(b'{}')
         shutil.copyfile(self.image, admitted / 'art.png')
-        from PIL import Image
         Image.new('RGBA', (96, 96), 'blue').save(replaced / 'art.png')
         alias.symlink_to(admitted, target_is_directory=True)
 
@@ -708,8 +832,8 @@ class HatchInputBoundsTests(unittest.TestCase):
     def test_tilde_paths_for_prepare_and_decomposition_reuse(self):
         from state_catalog import compile_profile
 
-        relative_to_home = Path(os.path.relpath(self.home, Path.home()))
-        tilde_base = Path('~') / relative_to_home
+        # The real home and the temporary directory can be on different Windows drives.
+        tilde_base = Path('~')
         compiled = compile_profile(states=['idle'], archetype='humanoid', cell_width=96, cell_height=96)
         profile = self.home / 'tilde-profile.json'
         selection = self.home / 'tilde-selection.json'
@@ -721,7 +845,7 @@ class HatchInputBoundsTests(unittest.TestCase):
         reuse = self.home / 'tilde-reuse'
         identity = self.home / 'tilde-identity.json'
         hatch.atomic(identity, {'schema_version': 1, 'markings': ['test marking']})
-        with in_process_scripts():
+        with patch.dict(os.environ, HOME=str(self.home), USERPROFILE=str(self.home)), in_process_scripts():
             code, _, errors = self.cli('prepare', '--run-dir', prepared, '--pet-name', 'Fixture', '--profile', profile,
                                        '--state-selection', tilde_base / selection.name,
                                        '--brand-discovery-file', tilde_base / discovery.name)
@@ -1078,6 +1202,65 @@ class HatchInputBoundsTests(unittest.TestCase):
         record = json.loads(output)
         self.assertEqual(record['backup_hashes'][manifest.name], hashlib.sha256(valid).hexdigest())
         self.assertEqual((Path(record['backup']) / manifest.name).read_bytes(), valid)
+
+    def test_package_inventory_refuses_ambiguous_metadata_and_unlisted_profile(self):
+        package = self.home / 'ambiguous-metadata'
+        package.mkdir()
+        pet = package / 'pet.json'
+        pet.write_bytes(b'{}')
+        alias = package / 'PET.JSON'
+        if not alias.exists():
+            alias.write_bytes(b'{}')
+            with self.assertRaisesRegex(ValueError, 'ambiguous metadata'):
+                hatch.tree_hashes(package)
+            alias.unlink()
+        receipt = package / 'RECEIPT.JSON'
+        receipt.write_bytes(b'{}')
+        with self.assertRaisesRegex(ValueError, 'must be named receipt.json'):
+            hatch.tree_hashes(package)
+        receipt.unlink()
+        receipt = package / 'receipt.json'
+        hatch.atomic(receipt, {'schema_version': 2, 'files': hatch.tree_hashes(package),
+                               'artifacts': {}, 'fixture': True})
+        data = {'gates': {'packaged': {'path': str(package), 'receipt_hash': hatch.digest(receipt)}}}
+        target = self.home / 'missing-profile-target'
+        with (patch.object(hatch, 'require_review'), patch.object(hatch, 'artifact_hashes', return_value={}),
+              self.assertRaisesRegex(ValueError, 'receipt must include a profile')):
+            hatch.install(self.done, data, package, target, allow_fixture=True)
+        self.assertFalse(target.exists())
+
+    def test_install_stages_only_the_verified_metadata_snapshots(self):
+        from asset_library import read_source_at
+        run = self.home / 'stage-run'
+        run.mkdir()
+        for profile_name, pet_name in (('profile.json', 'pet.json'), ('PROFILE.JSON', 'PET.JSON')):
+            with self.subTest(profile=profile_name), tempfile.TemporaryDirectory(dir=self.home) as temporary:
+                package = Path(temporary) / 'source'
+                target = package.with_name('target')
+                package.mkdir()
+                profile = package / profile_name
+                pet = package / pet_name
+                hatch.atomic(profile, small_profile())
+                hatch.atomic(pet, {'id': 'reviewed'})
+                original = snapshot(package)
+                receipt = package / 'receipt.json'
+                hatch.atomic(receipt, {'schema_version': 2, 'files': hatch.tree_hashes(package),
+                                       'artifacts': {}, 'fixture': True})
+                data = {'gates': {'packaged': {'path': str(package), 'receipt_hash': hatch.digest(receipt)}}}
+                reads = []
+
+                def replace_after_read(source, *args, **kwargs):
+                    value = read_source_at(source, *args, **kwargs)
+                    if source in (profile, pet):
+                        reads.append(source)
+                        source.write_bytes(b'{}')
+                    return value
+
+                with (patch.object(hatch, 'require_review'), patch.object(hatch, 'artifact_hashes', return_value={}),
+                      patch('asset_library.read_source_at', side_effect=replace_after_read)):
+                    hatch.install(run, data, package, target, allow_fixture=True)
+                self.assertCountEqual(reads, [profile, pet])
+                self.assertEqual(snapshot(target), {**original, 'receipt.json': receipt.read_bytes()})
 
     def test_install_succeeds_from_read_only_package_directory(self):
         run = self.home / 'readonly-install-run'

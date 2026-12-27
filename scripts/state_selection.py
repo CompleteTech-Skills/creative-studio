@@ -9,7 +9,7 @@ import hashlib
 import json
 from pathlib import Path
 
-from asset_contracts import read_input_json, strict_keys
+from asset_contracts import expand_input_path, read_input_json, strict_keys
 from profile_spec import profile_hash
 
 
@@ -17,7 +17,7 @@ def read_selection(path, profile, identity):
     """Validate a compiled sidecar and the independent production identity contract."""
     from state_catalog import validate_selection_manifest
 
-    value = read_input_json(Path(path).expanduser(), 'state selection', 8 * 1024 * 1024)
+    value = read_input_json(expand_input_path(path, 'state selection'), 'state selection', 8 * 1024 * 1024)
     validate_selection_manifest(value, profile)
     approved = {item.casefold() for item in identity.get('approved_props', [])}
     missing = [prop for prop in value['required_props'] if prop.casefold() not in approved]

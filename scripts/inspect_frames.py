@@ -10,7 +10,7 @@ import re
 from statistics import median
 
 from PIL import Image, ImageChops, ImageStat
-from asset_contracts import InputFileError, extraction_projection
+from asset_contracts import InputFileError, input_entry_exists, extraction_projection
 from extract_strip_frames import (EXTRACTION_ALGORITHM, EXTRACTION_SCHEMA,
     SEGMENTATION_STRATEGY, atomic_json, connected_components, digest,
     extraction_configuration, load_extraction_config, object_hash, pixels, extractor_fingerprint)
@@ -318,7 +318,7 @@ def main():
     root = Path(args.frames_root).resolve()
     from profile_spec import load_profile
     try:
-        args.profile_data = load_profile(args.profile or (root.parent / 'profile.json' if (root.parent / 'profile.json').exists() else None))
+        args.profile_data = load_profile(args.profile or (root.parent / 'profile.json' if input_entry_exists(root.parent / 'profile.json') else None))
     except InputFileError as exc:
         parser.exit(1, str(exc) + '\n')
     try:
