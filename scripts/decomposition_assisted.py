@@ -13,7 +13,7 @@ import uuid
 
 from PIL import Image
 
-from asset_contracts import check_image, hash_object, sha, strict_keys, text
+from asset_contracts import check_image, hash_object, read_input_json, sha, strict_keys, text
 from character_decomposition import (_content_image, _image, _previews, _pending, load_decomposition,
     read_json, save_manifest, _promote_decomposition)
 from decomposition_masks import apply_mask, binary, count, decode_mask, intersect, subtract, union
@@ -146,7 +146,7 @@ def ingest_reconstruction(root, identifier, source, receipt_path, allow_reconstr
     manifest = load_decomposition(root)
     _require_enabled(manifest, allow_reconstruction)
     component = _component(manifest, identifier)
-    receipt = read_json(receipt_path)
+    receipt = read_input_json(receipt_path, 'reconstruction receipt')
     from decomposition_package import _inventory
     old_files = _inventory(root, exclude_receipt=False)
     strict_keys(receipt, {'schema_version', 'kind', 'token', 'component_id', 'component_signature', 'source_sha256',

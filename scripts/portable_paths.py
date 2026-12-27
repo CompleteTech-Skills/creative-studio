@@ -9,6 +9,16 @@ import unicodedata
 
 _RESERVED = {'con', 'prn', 'aux', 'nul', 'conin$', 'conout$',
              *(prefix + str(index) for prefix in ('com', 'lpt') for index in range(1, 10))}
+_WINDOWS_DEVICE = re.compile(r'CON|CONIN[$]|CONOUT[$]|PRN|AUX|NUL|COM[0-9¹²³]|LPT[0-9¹²³]', re.I)
+
+
+def _windows_stem(component):
+    # Win32 ignores spaces immediately before the first extension separator.
+    return component.split('.', 1)[0].rstrip(' ')
+
+
+def is_windows_device_name(component):
+    return _WINDOWS_DEVICE.fullmatch(_windows_stem(component)) is not None
 
 
 def _scene3d_relative(name):
@@ -26,7 +36,7 @@ def _scene3d_relative(name):
     for part in name.split('/'):
         if part in ('', '.', '..') or part.startswith(' ') or part.endswith((' ', '.')):
             raise ValueError('Noncanonical path component.')
-        if re.match(r'^(CON|CONIN[$]|CONOUT[$]|PRN|AUX|NUL|COM[0-9¹²³]|LPT[0-9¹²³])(?:\.|$)', part, re.I):
+        if is_windows_device_name(part):
             raise ValueError('Windows device path is unsupported.')
     return name
 
@@ -42,7 +52,7 @@ def existing_relative(name, *, profile='default'):
     path = PurePosixPath(name)
     if path.is_absolute() or '..' in path.parts or path.as_posix() != name or name == '.':
         raise ValueError('unsafe decomposition package path: ' + name)
-    if any(part != part.rstrip(' .') or part.split('.', 1)[0].casefold() in _RESERVED or
+    if any(part != part.rstrip(' .') or _windows_stem(part).casefold() in _RESERVED or
            any(character in '<>"|?*' or ord(character) < 32 or ord(character) == 127 or 0xD800 <= ord(character) <= 0xDFFF for character in part)
            for part in path.parts):
         raise ValueError('unsafe or nonportable decomposition package path: ' + name)
