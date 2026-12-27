@@ -78,13 +78,20 @@ def _rotation_delta(rest, rotation) -> np.ndarray:
     if (np.array_equal(rotation, rest) or np.array_equal(rotation, -rest)
             or np.array_equal(rotation, normalized) or np.array_equal(rotation, -normalized)):
         return np.array(IDENTITY_Q)
+    # Form the relative rotation before normalizing the key. At a half
+    # turn, rounding an exact zero scalar can reverse a twist limit tie.
+    inverse = normalized * [-1., -1., -1., 1.]
+    delta = quaternion(qmul(inverse, vector(rotation, 4)))
+    if abs(delta[3]) <= .9995:  # Same near-rotation threshold as slerp.
+        return -delta if delta[3] < 0 else delta
+
     rotation = quaternion(rotation)
     scalar = np.dot(normalized, rotation)
     if scalar < 0:
         rotation, scalar = -rotation, -scalar
     # Inverse rest times rest has zero vector part. Subtract first so
     # nearly equal products cannot cancel a small local rotation.
-    delta = qmul(normalized * [-1., -1., -1., 1.], rotation - normalized)
+    delta = qmul(inverse, rotation - normalized)
     delta[3] = scalar
     return quaternion(delta)
 
