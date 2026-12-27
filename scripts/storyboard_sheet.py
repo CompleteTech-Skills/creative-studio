@@ -1,0 +1,217 @@
+#!/usr/bin/env python3
+"""Create offline storyboard sheets from an ordered JSON shot list.
+
+Example input (paths are relative to the manifest's directory)::
+
+    {"fps": {"numerator": 24000, "denominator": 1001},
+     "shots": [{"id": "opening", "keyframe": "frames/opening.png",
+                "duration_frames": 48, "focal_length_mm": 35,
+                "movement": "slow pan", "dialogue": "Hello",
+                "action": "A door opens."}]}
+
+Run: python scripts/storyboard_sheet.py shots.json output --layout 3x2
+The output directory must not already exist. Add keyframe and caption fields to
+existing ordered shot records before exporting; this does not render artwork.
+"""
+import argparse
+import base64
+from dataclasses import dataclass
+from fractions import Fraction
+import html
+import io
+import json
+import math
+from pathlib import Path, PureWindowsPath
+import sys
+
+from PIL import Image, ImageDraw, ImageFont, UnidentifiedImageError
+
+MAX_MANIFEST = 2 * 1024 * 1024
+MAX_IMAGE_BYTES = 8 * 1024 * 1024
+MAX_TOTAL_BYTES = 64 * 1024 * 1024
+MAX_IMAGE_PIXELS = 16_000_000
+MAX_TOTAL_PIXELS = 80_000_000
+MAX_SHOTS = 80
+
+
+@dataclass(frozen=True)
+class Panel:
+    id: str
+    duration_frames: int
+    focal_length_mm: float
+    movement: str
+    dialogue: str
+    action: str
+    png: bytes
+
+
+def _text(record, key, limit, required=False):
+    value = record.get(key, '')
+    if not isinstance(value, str) or len(value) > limit or (required and not value.strip()):
+        raise ValueError(f'{key} must be text of at most {limit} characters' + (' and nonempty' if required else ''))
+    return value
+
+
+def _keyframe(root, value):
+    if not isinstance(value, str) or not value or '\x00' in value:
+        raise ValueError('keyframe must be a relative PNG path')
+    path = Path(value)
+    win = PureWindowsPath(value)
+    if path.is_absolute() or win.is_absolute() or win.drive or '..' in path.parts or '..' in win.parts or '\\' in value:
+        raise ValueError('keyframe must stay within the input root')
+    resolved = (root / path).resolve(strict=True)
+    if not resolved.is_relative_to(root) or resolved.suffix.lower() != '.png':
+        raise ValueError('keyframe must be a PNG within the input root')
+    with resolved.open('rb') as stream:
+        data = stream.read(MAX_IMAGE_BYTES + 1)
+    if len(data) > MAX_IMAGE_BYTES:
+        raise ValueError('keyframe exceeds the byte limit')
+    try:
+        with Image.open(io.BytesIO(data)) as image:
+            if image.format != 'PNG' or getattr(image, 'is_animated', False):
+                raise ValueError('keyframe must be a static PNG')
+            pixels = image.width * image.height
+            if not 0 < pixels <= MAX_IMAGE_PIXELS:
+                raise ValueError('keyframe exceeds the pixel limit')
+            image.load()
+    except (UnidentifiedImageError, OSError, Image.DecompressionBombError) as exc:
+        raise ValueError(f'invalid keyframe PNG: {exc}') from exc
+    return data, pixels
+
+
+def read_storyboard(manifest_path):
+    """Return (ordered validated Panel list, Fraction fps) for a local manifest."""
+    manifest_path = Path(manifest_path).resolve(strict=True)
+    with manifest_path.open('rb') as stream:
+        data = stream.read(MAX_MANIFEST + 1)
+    if len(data) > MAX_MANIFEST:
+        raise ValueError('manifest exceeds the byte limit')
+    try:
+        manifest = json.loads(data)
+    except (UnicodeError, json.JSONDecodeError) as exc:
+        raise ValueError('manifest must be valid UTF-8 JSON') from exc
+    if not isinstance(manifest, dict):
+        raise ValueError('manifest must be an object')
+    rate = manifest.get('fps')
+    if not isinstance(rate, dict) or set(rate) != {'numerator', 'denominator'}:
+        raise ValueError('fps requires numerator and denominator')
+    n, d = rate['numerator'], rate['denominator']
+    if type(n) is not int or type(d) is not int or not 1 <= n <= 240000 or not 1 <= d <= 10000:
+        raise ValueError('invalid fps numerator or denominator')
+    fps = Fraction(n, d)
+    if not 1 <= fps <= 120:
+        raise ValueError('fps must be between 1 and 120')
+    shots = manifest.get('shots')
+    if not isinstance(shots, list) or not 1 <= len(shots) <= MAX_SHOTS:
+        raise ValueError(f'shots must contain 1 to {MAX_SHOTS} records')
+    panels = []
+    total_bytes = total_pixels = 0
+    for shot in shots:
+        if not isinstance(shot, dict):
+            raise ValueError('each shot must be an object')
+        name = _text(shot, 'id', 100, True)
+        frames = shot.get('duration_frames')
+        if type(frames) is not int or not 1 <= frames <= 10_000_000:
+            raise ValueError('duration_frames must be a positive bounded integer')
+        focal = shot.get('focal_length_mm')
+        if isinstance(focal, bool) or not isinstance(focal, (int, float)) or not math.isfinite(focal) or not 0 < focal <= 10000:
+            raise ValueError('focal_length_mm must be a positive finite number')
+        movement = _text(shot, 'movement', 300)
+        dialogue = _text(shot, 'dialogue', 800)
+        action = _text(shot, 'action', 800)
+        png, pixels = _keyframe(manifest_path.parent, shot.get('keyframe'))
+        total_bytes += len(png)
+        total_pixels += pixels
+        if total_bytes > MAX_TOTAL_BYTES or total_pixels > MAX_TOTAL_PIXELS:
+            raise ValueError('aggregate keyframe limit exceeded')
+        panels.append(Panel(name, frames, focal, movement, dialogue, action, png))
+    return panels, fps
+
+
+def _lines(draw, text, font, width):
+    # Split at character boundaries as needed, so even unbroken notes fit.
+    lines = []
+    for paragraph in text.split('\n'):
+        line = ''
+        for word in paragraph.split(' '):
+            candidate = (line + ' ' if line else '') + word
+            if draw.textlength(candidate, font=font) <= width:
+                line = candidate
+                continue
+            if line:
+                lines.append(line)
+                line = ''
+            for char in word:
+                if line and draw.textlength(line + char, font=font) > width:
+                    lines.append(line)
+                    line = ''
+                line += char
+        lines.append(line)
+    return lines
+
+
+def _caption(panel, number, fps):
+    seconds = float(Fraction(panel.duration_frames, 1) / fps)
+    return (f'{number}. {panel.id}\n'
+            f'{panel.focal_length_mm:g} mm | {panel.duration_frames} frames | {seconds:.3f} s\n'
+            f'Movement: {panel.movement}\nDialogue: {panel.dialogue}\nAction: {panel.action}')
+
+
+def export(panels, fps, destination, layout):
+    cols, rows = map(int, layout.split('x'))
+    per_page = cols * rows
+    width, margin, gap = 1800, 30, 20
+    cell_w = (width - 2 * margin - (cols - 1) * gap) // cols
+    image_h = int((cell_w - 24) * 9 / 16)
+    font = ImageFont.load_default(size=22)
+    line_h = 29
+    probe = ImageDraw.Draw(Image.new('RGB', (1, 1)))
+    destination = Path(destination)
+    destination.mkdir(parents=True, exist_ok=False)
+    html_pages = []
+    for start in range(0, len(panels), per_page):
+        group = panels[start:start + per_page]
+        captions = [_caption(p, start + i + 1, fps) for i, p in enumerate(group)]
+        wrapped = [_lines(probe, caption, font, cell_w - 24) for caption in captions]
+        cell_h = image_h + 36 + line_h * max(map(len, wrapped))
+        height = 2 * margin + rows * cell_h + (rows - 1) * gap
+        if width * height > 50_000_000:
+            raise ValueError('page exceeds the output pixel limit')
+        page = Image.new('RGB', (width, height), 'white')
+        draw = ImageDraw.Draw(page)
+        cards = []
+        for i, (panel, caption, lines) in enumerate(zip(group, captions, wrapped)):
+            x = margin + (i % cols) * (cell_w + gap)
+            y = margin + (i // cols) * (cell_h + gap)
+            draw.rectangle((x, y, x + cell_w, y + cell_h), outline='#333333', width=2)
+            with Image.open(io.BytesIO(panel.png)) as source:
+                frame = source.convert('RGBA')
+                frame.thumbnail((cell_w - 24, image_h), Image.Resampling.LANCZOS)
+                page.paste(frame, (x + 12 + (cell_w - 24 - frame.width) // 2,
+                                   y + 12 + (image_h - frame.height) // 2), frame)
+            for index, line in enumerate(lines):
+                draw.text((x + 12, y + image_h + 22 + index * line_h), line, font=font, fill='#111111')
+            encoded = base64.b64encode(panel.png).decode('ascii')
+            cards.append('<article><img alt="Keyframe" src="data:image/png;base64,' + encoded + '"><p>' + html.escape(caption) + '</p></article>')
+        page.save(destination / f'page-{start // per_page + 1:03d}.png', dpi=(300, 300))
+        html_pages.append('<section class="page">' + ''.join(cards) + '</section>')
+    document = '''<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Storyboard</title>
+<style>body{font-family:sans-serif;margin:0;color:#111}.page{display:grid;grid-template-columns:repeat(COLS,1fr);gap:10px;break-after:page;padding:10px}article{border:1px solid #333;padding:8px;break-inside:avoid}img{display:block;width:100%;height:160px;object-fit:contain}p{white-space:pre-wrap;overflow-wrap:anywhere;font-size:11px}@media print{.page{height:auto}.page:last-child{break-after:auto}img{height:1.5in}}</style></head><body>'''.replace('COLS', str(cols))
+    (destination / 'storyboard.html').write_text(document + ''.join(html_pages) + '</body></html>', encoding='utf-8')
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument('manifest', help='JSON shot list; keyframes are relative to its directory')
+    parser.add_argument('destination', help='new output directory')
+    parser.add_argument('--layout', choices=('2x2', '3x2', '3x3'), default='3x2')
+    args = parser.parse_args()
+    try:
+        panels, fps = read_storyboard(args.manifest)
+        export(panels, fps, args.destination, args.layout)
+    except (ValueError, OSError) as exc:
+        parser.exit(1, f'error: {exc}\n')
+
+
+if __name__ == '__main__':
+    main()
