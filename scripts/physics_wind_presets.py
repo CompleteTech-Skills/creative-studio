@@ -120,8 +120,9 @@ def sample_wind(preset, *, position, time, direction, speed, center=(0, 0, 0),
     """Sample one of steady_breeze, gusting_wind, radial_vortex, turbulence_noise.
 
     Speeds, amplitude and falloff must be nonnegative, period positive, and
-    seed an integer. Gusts modulate the directed speed; turbulence adds three
-    independently phased harmonic components to the directed base velocity.
+    seed an integer. Gusts can slow the flow to a stop but cannot reverse it.
+    Turbulence adds three independently phased harmonic components to the
+    directed base velocity.
     """
     if preset not in ('steady_breeze', 'gusting_wind', 'radial_vortex', 'turbulence_noise'):
         raise ValueError('unknown wind preset')
@@ -153,7 +154,8 @@ def sample_wind(preset, *, position, time, direction, speed, center=(0, 0, 0),
     # Keep each contribution wide through attenuation and addition. Even an
     # attenuation too small for a float may yield a representable velocity.
     if preset == 'gusting_wind':
-        speed += Fraction(amplitude) * Fraction(_harmonic(seed, 0, _angles(p, time, period)))
+        gust = _harmonic(seed, 0, _angles(p, time, period))
+        speed = max(0, speed + Fraction(amplitude) * Fraction(gust))
     base = tuple(speed * v for v in axis)
     if preset == 'turbulence_noise':
         angles = _angles(p, time, period)

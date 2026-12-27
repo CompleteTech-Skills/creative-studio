@@ -39,9 +39,22 @@ class WindTests(unittest.TestCase):
                 for actual, expected in zip(velocity, direction):
                     self.assertTrue(math.isclose(actual, expected, rel_tol=1e-14, abs_tol=0))
 
-        gust = self.sample('gusting_wind', direction=(1, 0, 0), speed=0, amplitude=1)
-        velocity = self.sample('gusting_wind', direction=direction, speed=0, amplitude=1e308)
+        gust = self.sample('gusting_wind', direction=(1, 0, 0), speed=0, amplitude=1, seed=1)
+        self.assertGreater(gust[0], 0)
+        velocity = self.sample('gusting_wind', direction=direction, speed=0, amplitude=1e308, seed=1)
         self.assertTrue(math.isclose(velocity[1], gust[0] * 1e-16, rel_tol=1e-14, abs_tol=0))
+
+    def test_gust_can_slow_or_stop_flow_without_reversing_it(self):
+        # At the origin and time zero, seed 0 reduces speed by about 0.22 m/s.
+        args = dict(direction=(-3, 4, 0), amplitude=1, seed=0)
+        for speed in (0, 0.1):
+            with self.subTest(speed=speed):
+                self.assertEqual(self.sample('gusting_wind', speed=speed, **args), (0, 0, 0))
+        x, y, z = self.sample('gusting_wind', speed=0.5, **args)
+        self.assertTrue(-0.3 < x < 0)
+        self.assertTrue(0 < y < 0.4)
+        self.assertAlmostEqual(4 * x + 3 * y, 0)
+        self.assertEqual(z, 0)
 
     def test_small_vortex_component_survives_normalization(self):
         for falloff, expected in ((0, (-1e-16, 1e308, 0)), (1e-308, (-5e-17, 5e307, 0))):
