@@ -5,6 +5,7 @@ from types import SimpleNamespace
 import sys
 import subprocess
 import tempfile
+import traceback
 import unittest
 
 from PIL import Image
@@ -61,14 +62,24 @@ class SvgDecompositionTests(unittest.TestCase):
         self.assertEqual(first['components'][0]['pivot'], [6, 4])
         self.assertEqual(recompose(self.root / 'one').tobytes(), rasterize(load_svg(source)).tobytes())
 
-    def test_refuses_hidden_and_unsupported(self):
-        for body in ('<rect id="back" width="10" height="10"/><rect id="front" width="10" height="10"/>',
-                     '<text x="0" y="10">hello</text>'):
-            with self.subTest(body=body):
-                source = self.write_svg(body)
-                with self.assertRaises(ValueError):
-                    convert_svg(source, self.root / 'bad')
-                self.assertFalse((self.root / 'bad').exists())
+    def test_occluded_layer_error_omits_private_id(self):
+        private_id = 'private-client-42'
+        source = self.write_svg('<rect display="none" width="4" height="4"/>'
+                                '<rect x="15" width="3" height="3"/>'
+                                f'<rect id="{private_id}" width="10" height="10"/>'
+                                '<rect id="front" width="10" height="10"/>')
+        target = self.root / 'covered'
+        with self.assertRaises(ValueError) as error:
+            convert_svg(source, target)
+        self.assertNotIn(private_id, ''.join(traceback.format_exception(error.exception)))
+        self.assertEqual(str(error.exception), 'SVG visible layer 2 has no visible pixels')
+        self.assertFalse(target.exists())
+
+    def test_refuses_unsupported(self):
+        source = self.write_svg('<text x="0" y="10">hello</text>')
+        with self.assertRaises(ValueError):
+            convert_svg(source, self.root / 'bad')
+        self.assertFalse((self.root / 'bad').exists())
 
     def test_root_opacity_does_not_erase_front_ownership(self):
         source = self.root / 'faded.svg'

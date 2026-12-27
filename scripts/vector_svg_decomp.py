@@ -10,7 +10,7 @@ from dataclasses import replace
 from pathlib import Path
 
 from asset_contracts import sha
-from character_decomposition import create_decomposition
+from character_decomposition import NoVisiblePixelsError, create_decomposition
 from decomposition_masks import MAX_COMPONENTS, MAX_MASK_PIXELS, MAX_TOTAL_RUNS, binary, mask_to_runs
 from decomposition_spec import TEXT, check_slug
 from vector_svg import _apply, _viewport, load_svg, rasterize
@@ -87,5 +87,8 @@ def convert_svg(source, run_dir, *, width=None, height=None, dpi=None,
                       'note': 'Layer masks and pivots are proposals; flattened SVG pixels remain authoritative.',
                       'components': components,
                       'extensions': {'vector_svg': {'sha256': document.sha256}}}
-        return create_decomposition(raster, run_dir, annotations=annotation, background='alpha',
-                                    name=name, character_id=character_id, origin=origin)
+        try:
+            return create_decomposition(raster, run_dir, annotations=annotation, background='alpha',
+                                        name=name, character_id=character_id, origin=origin)
+        except NoVisiblePixelsError as exc:
+            raise ValueError(f'SVG visible layer {exc.z_index + 1} has no visible pixels') from None
