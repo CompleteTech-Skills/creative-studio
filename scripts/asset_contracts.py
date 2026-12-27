@@ -23,6 +23,10 @@ REVIEW_DIMENSIONS = ('identity', 'action', 'direction', 'loop', 'extraction', 'r
 REFERENCE_ROLES = {'identity', 'front', 'side', 'back', 'detail', 'style', 'edit-target'}
 
 
+class LocationError(ValueError):
+    """A file location failure with a portable diagnostic safe to show to users."""
+
+
 def sha(path):
     return hashlib.sha256(Path(path).read_bytes()).hexdigest()
 
@@ -168,5 +172,5 @@ def resolve_ref(root, value, former_root=None):
             pass
     target = (root / path).resolve()
     if not target.is_relative_to(root):
-        raise ValueError('artifact reference escapes run: ' + str(value))
+        raise LocationError('artifact reference escapes run')
     return target
