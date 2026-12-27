@@ -124,13 +124,18 @@ class FacialIdleTests(unittest.TestCase):
         self.assertAlmostEqual(tracks['lid.right']['values'][2][0], 1.)
 
     def test_moving_eye_playback_matches_baked_lid(self):
-        for amplitude in (3., 1e-8):
-            with self.subTest(amplitude=amplitude):
+        for amplitude, seed, locked in ((3., 0, False), (1e-8, 0, False), (3e-7, 6, True), (1e-8, 6, True)):
+            with self.subTest(amplitude=amplitude, locked=locked):
                 rig = fixture()
                 rig.manifest['facial']['eyelids'][0].update(up_radians=1e-16, down_radians=1e-16)
-                clip = facial_idle_clip(rig, duration=1.2, seed=0, blink_rate_hz=0,
+                if locked:
+                    rig.manifest['controllers']['constraints'] = [dict(
+                        schema_version=1, id='pitch-only', bone='eye.left', type='locked', axes=[1, 2])]
+                clip = facial_idle_clip(rig, duration=1.2, seed=seed, blink_rate_hz=0,
                                         saccade_amplitude_deg=amplitude)
-                self.assertTrue(any(t['target'] == 'eye.left' for t in clip['tracks']))
+                eye = next(t for t in clip['tracks'] if t['target'] == 'eye.left')
+                if locked:
+                    self.assertTrue(all(q[1:3] == [0., 0.] for q in eye['values']))
                 lid = next(t for t in clip['tracks'] if t['target'] == 'lid.left')
                 self.assertTrue(any(abs(weights[0] - .25) > .1 for weights in lid['values']))
                 for time, weights in zip(lid['times'], lid['values']):

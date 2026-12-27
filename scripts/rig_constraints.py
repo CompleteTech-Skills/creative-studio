@@ -90,10 +90,19 @@ def apply_constraints(skeleton: dict, pose: dict, constraints: list[dict], *, or
             if angle > maximum:values['rotation'] = quaternion(qmul(rest_q, slerp(IDENTITY_Q, delta, maximum/angle))).tolist()
         elif kind == 'locked':
             if delta[3] < 0:delta = -delta
-            angle = qangle(delta)
-            v = unit(delta[:3])*angle if np.linalg.norm(delta[:3]) > 1e-9 else np.zeros(3)
+            # Project in half-angle space. A fixed cutoff on the quaternion
+            # vector can erase a retained rotation when playback locks it again.
+            v = delta[:3].copy()
+            length = math.hypot(*v)
             v[c.get('axes', [0, 1, 2])] = 0
-            limited = axis_angle(v, float(np.linalg.norm(v))) if np.linalg.norm(v) > 1e-9 else IDENTITY_Q
+            remaining = math.hypot(*v)
+            if not remaining:
+                limited = IDENTITY_Q
+            elif remaining == length:
+                limited = np.r_[v, delta[3]]
+            else:
+                half = math.atan2(length, delta[3]) * (remaining / length)
+                limited = np.r_[v * (math.sin(half) / remaining), math.cos(half)]
             values['rotation'] = quaternion(qmul(rest_q, limited)).tolist()
         elif kind == 'translation':
             v = vector(values.get('translation', bone['rest']['translation']))-vector(bone['rest']['translation'])
