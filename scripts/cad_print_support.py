@@ -9,15 +9,22 @@ site selection only, not a collision-certified support mesh or slicer.
 """
 import math
 from collections import defaultdict
+from decimal import Context, Decimal, localcontext
 from fractions import Fraction
-from numbers import Integral, Real
+from numbers import Integral, Rational
 
 
 def _number(value, name):
-    if isinstance(value, bool) or not isinstance(value, Real) or not math.isfinite(value):
-        raise ValueError(f'{name} must be finite')
-    # Preserve integer offsets beyond the precision of a binary64 float.
-    return int(value) if isinstance(value, Integral) else float(value)
+    if isinstance(value, bool) or not isinstance(value, (Rational, float)):
+        raise ValueError(f'{name} must be a finite rational or float')
+    try:
+        if not math.isfinite(value):
+            raise ValueError(f'{name} must be finite')
+    except OverflowError as exc:
+        raise ValueError(f'{name} exceeds float range') from exc
+    if isinstance(value, Integral):
+        return int(value)
+    return Fraction(value) if isinstance(value, Rational) else float(value)
 
 
 def _limit(value, name):
@@ -28,12 +35,12 @@ def _limit(value, name):
 
 def _integer_grid(points, radius):
     """Use one exact scale for face normals, centroids and disk comparisons."""
-    # Float denominators are powers of two. A further factor of three
+    # Rational denominators need a common multiple. A further factor of three
     # makes every triangle centroid integral in the same units.
     denominator = radius.as_integer_ratio()[1]
     for point in points:
         for value in point:
-            denominator = max(denominator, value.as_integer_ratio()[1])
+            denominator = math.lcm(denominator, value.as_integer_ratio()[1])
     scale = 3 * denominator
 
     def units(value):
@@ -41,6 +48,69 @@ def _integer_grid(points, radius):
         return numerator * (scale // divisor)
 
     return [(units(x), units(y), units(z)) for x, y, z in points], units(radius), scale
+
+
+def _atan_inverse(n):
+    """Evaluate atan(1/n) by its alternating series at the active precision."""
+    term = total = Decimal(1) / n
+    k = 1
+    while True:
+        term /= -n * n
+        k += 2
+        updated = total + term / k
+        if updated == total:
+            return total
+        total = updated
+
+
+def _slope_bounds(angle, digits):
+    """Bracket tan² with guard digits, evaluating only angles up to pi/4."""
+    with localcontext(Context(prec=digits + 16)):
+        # Machin's formula lets pi track the precision needed by the mesh.
+        pi = 16 * _atan_inverse(5) - 4 * _atan_inverse(239)
+        small = min(angle, 90 - angle)
+        x = pi * small.numerator / (180 * small.denominator)
+        factor = -x * x
+        sine = s = x
+        cosine = c = Decimal(1)
+        k = 2
+        while True:
+            s *= factor / (k * (k + 1))
+            c *= factor / (k * (k - 1))
+            if sine + s == sine and cosine + c == cosine:
+                break
+            sine += s
+            cosine += c
+            k += 2
+        slope = (sine / cosine if angle < 45 else cosine / sine) ** 2
+        margin = slope.scaleb(-digits)
+        return Fraction(slope - margin), Fraction(slope + margin)
+
+
+def _slope_test(angle):
+    """Build one strict squared-slope comparison shared by all faces."""
+    exact = {0: (0, 1), 30: (1, 3), 45: (1, 1), 60: (3, 1), 90: (1, 0)}
+    if angle in exact:
+        numerator, denominator = exact[angle]
+        return lambda rise, run: rise * denominator < run * numerator
+
+    angle = Fraction(angle)
+    digits = 32
+    lower, upper = _slope_bounds(angle, digits)
+
+    def below(rise, run):
+        nonlocal digits, lower, upper
+        # For rational degrees the only rational squared tangents are
+        # handled above (cos(2a) = (1 - tan²(a)) / (1 + tan²(a))).
+        while True:
+            if rise * lower.denominator < run * lower.numerator:
+                return True
+            if rise * upper.denominator >= run * upper.numerator:
+                return False
+            digits *= 2
+            lower, upper = _slope_bounds(angle, digits)
+
+    return below
 
 
 def _near_projection(point, triangle, radius):
@@ -69,6 +139,8 @@ def select_support_sites(vertices, triangles, *, overhang_deg=45, buildplate_y=N
                          max_samples=1000, max_checks=1000000, max_vertices=30000):
     """Return connected overhang clusters, plate contacts, and candidate sites.
 
+    Coordinates, angles, gaps and radii accept finite floats and rationals
+    within float range. Rational inputs retain their exact values.
     Faces must be consistently wound; downward means dot(normal, -Y) strictly
     exceeds cos(overhang_deg). Connectivity uses shared indexed edges. The plate
     defaults to the minimum vertex Y. Faces touching it are reported separately
@@ -108,23 +180,7 @@ def select_support_sites(vertices, triangles, *, overhang_deg=45, buildplate_y=N
             raise ValueError('invalid triangle indices')
         faces.append(tuple(int(i) for i in face))
     grid, grid_radius, scale = _integer_grid(points, radius)
-    # Compare squared slopes on the integer grid. Use the complementary
-    # angle near vertical so the cosine reaches zero exactly at 90 degrees.
-    if angle == 45:
-        # The cutoff is exactly unit slope, even if sin and cos round differently.
-        sine = cosine = 1
-    elif angle < 45:
-        radians = math.radians(angle)
-        sine, cosine = math.sin(radians), math.cos(radians)
-        if radians < math.ulp(1.0):
-            # Even conversion to radians can underflow for tiny angles.
-            sine = Fraction(angle) * Fraction(math.pi) / 180
-    else:
-        radians = math.radians(90 - angle)
-        sine, cosine = math.cos(radians), math.sin(radians)
-    sn, sd = sine.as_integer_ratio()
-    cn, cd = cosine.as_integer_ratio()
-    sin2, cos2 = (sn * cd) ** 2, (cn * sd) ** 2
+    below_cutoff = _slope_test(angle)
     selected = []
     contacts = []
     edges = defaultdict(list)
@@ -136,7 +192,7 @@ def select_support_sites(vertices, triangles, *, overhang_deg=45, buildplate_y=N
         if not any(n):
             raise ValueError('degenerate triangle')
         nx, ny, nz = n
-        if ny < 0 and (nx * nx + nz * nz) * cos2 < ny * ny * sin2:
+        if ny < 0 and below_cutoff(nx * nx + nz * nz, ny * ny):
             selected.append(idx)
             if min(points[i][1] for i in face) <= plate:
                 contacts.append(idx)

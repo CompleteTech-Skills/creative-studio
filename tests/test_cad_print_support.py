@@ -2,6 +2,7 @@
 import math
 import sys
 import unittest
+from fractions import Fraction
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
@@ -167,6 +168,47 @@ class SupportSiteTests(unittest.TestCase):
                                     tip_gap=1.5)['sites'][0]
         self.assertEqual(site['blocking_faces'], [0])
         self.assertEqual(site['clearance'], 0)
+
+    def test_slopes_straddling_angle_cutoffs(self):
+        # tan(15) and tan(75) are 2 minus and plus sqrt(3), respectively.
+        for angle, lower, upper in (
+            (15, 0.2679491924311227, 0.26794919243112275),
+            (30, 0.5773502691896257, 0.5773502691896258),
+            (60, 1.7320508075688772, 1.7320508075688774),
+            (75, 3.732050807568877, 3.7320508075688776),
+        ):
+            for rise, expected in ((lower, [[0]]), (upper, [])):
+                with self.subTest(angle=angle, rise=rise):
+                    vertices = [(0, 0, 0), (1, 0, 0), (0, rise, 1)]
+                    result = select_support_sites(vertices, [(0, 1, 2)],
+                                                  overhang_deg=angle, buildplate_y=-1)
+                    self.assertEqual(result['clusters'], expected)
+
+    def test_fractional_angle_just_above_unit_slope(self):
+        vertices = [(0, 0, 0), (1, 0, 0), (0, 1, 1)]
+        result = select_support_sites(vertices, [(0, 1, 2)],
+                                      overhang_deg=45 + Fraction(1, 10**80))
+        self.assertEqual(result['clusters'], [[0]])
+
+    def test_fractional_plate_and_gap(self):
+        vertices = [(0, 1, 0), (1, 1, 0), (0, 1, 1)]
+        site = select_support_sites(vertices, [(0, 1, 2)],
+                                    buildplate_y=Fraction(1, 3),
+                                    tip_gap=Fraction(2, 3))['sites'][0]
+        self.assertEqual(site['status'], 'insufficient_clearance')
+        self.assertEqual(site['clearance'], 0)
+
+    def test_fractional_tangent_wall(self):
+        radius = Fraction(1, 3)
+        for wall, r, expected in ((0, radius, [1]), (0, float(radius), []),
+                                  (Fraction(2, 15), Fraction(1, 5), [1])):
+            with self.subTest(wall=wall, radius=r):
+                vertices = [(-1, 3, -1), (2, 3, -1), (0, 3, 2),
+                            (wall, 1, -1), (wall, 1, 1), (wall, 2, 1 / 16)]
+                site = select_support_sites(vertices, [(0, 1, 2), (3, 4, 5)],
+                                            buildplate_y=0, tip_gap=1,
+                                            pillar_radius=r)['sites'][0]
+                self.assertEqual(site['blocking_faces'], expected)
 
     def test_angle_is_strict(self):
         for rise, expected in ((math.nextafter(1, 0), [[0]]), (1, []),
