@@ -41,13 +41,33 @@ class ReaderTests(unittest.TestCase):
         self.assertEqual(seq['tracks'][0]['programs'][0]['program'], 5)
         self.assertEqual(seq['tracks'][0]['controls'][0]['channel'], 1)
 
+    def test_ppqn_rescaling_notice(self):
+        def quarter_note(division):
+            return b'\x00\x90\x3c\x64' + bytes([division]) + b'\x80\x3c\x00' + END
+
+        native, notices = self.read(smf(quarter_note(48), fmt=0, division=48))
+        self.assertEqual(notices, [])
+        self.assertEqual(native['ppqn'], 48)
+        self.assertEqual(native['tracks'][0]['notes'][0]['duration_ticks'], 48)
+        scaled, notices = self.read(smf(quarter_note(24), fmt=0, division=24))
+        self.assertEqual(scaled, native)
+        self.assertEqual(notices, [dict(kind='ppqn-rescaled', source_ppqn=24, result_ppqn=48)])
+
+    def test_ppqn_rescaling_once_per_file(self):
+        track = b'\x00\x90\x3c\x64\x11\x80\x3c\x00' + END
+        seq, notices = self.read(smf(END, track, track, division=17))
+        self.assertEqual(seq['ppqn'], 51)
+        self.assertEqual([t['notes'][0]['duration_ticks'] for t in seq['tracks']], [51, 51])
+        self.assertEqual(notices, [dict(kind='ppqn-rescaled', source_ppqn=17, result_ppqn=51)])
+
     def test_dangling_and_defaults(self):
         seq, report = self.read(smf(b'\x00\x90\x3c\x64\x60\xff\x2f\x00', fmt=0, division=24))
         validate_contract(seq)
         self.assertEqual(seq['ppqn'], 48)
         self.assertEqual(seq['tracks'][0]['notes'][0]['duration_ticks'], 192)
         self.assertEqual(seq['time_signatures'][0]['numerator'], 4)
-        self.assertTrue(report)
+        self.assertEqual(report, [dict(kind='ppqn-rescaled', source_ppqn=24, result_ppqn=48),
+                                  dict(kind='dangling-note', tick=0, track='track-1')])
 
     def test_invalid_and_path_free(self):
         fixtures = [smf(END, fmt=2), smf(END, fmt=0, division=961),

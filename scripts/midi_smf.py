@@ -111,6 +111,8 @@ def read_smf(path):
     factor = (48 + division - 1) // division
     ppqn = division * factor
     notices, tracks = [], []
+    if factor > 1:
+        notices.append(dict(kind='ppqn-rescaled', source_ppqn=division, result_ppqn=ppqn))
     maps = {'tempo_events': [], 'time_signatures': [], 'keys': []}
     total, length = 0, 0
     skipped = 0

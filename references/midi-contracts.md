@@ -169,7 +169,9 @@ It reads regular, non-symlinked files of at most 8 MiB, with a budget of 50000
 input events and the sequence event limit. Input paths must not contain `..`
 components. It raises a path-free `ValueError`
 for malformed or unsupported input. Notices describe discarded or changed data,
-including dangling notes and conflicting map events. Track names use UTF-8 with
+including dangling notes and conflicting map events. When the division is below
+48 PPQN, the reader emits one `ppqn-rescaled` notice per file with `source_ppqn`
+and `result_ppqn`. All notice ticks use the sequence's PPQN. Track names use UTF-8 with
 replacement for invalid bytes. The last name wins. Notices identify displaced
 names by track and tick. The reader skips unknown chunks by their declared
 length and reports the number skipped. Missing tempo or meter at tick 0 becomes 120 bpm
