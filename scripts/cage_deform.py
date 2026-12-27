@@ -7,7 +7,6 @@ from copy import deepcopy
 from dataclasses import dataclass
 
 import numpy as np
-from rig_geometry import vertex_normals
 
 MAX_WEIGHT_BYTES = 128 * 1024 * 1024
 
@@ -72,7 +71,8 @@ def _coordinates(x, q, t):
     separation = np.linalg.norm(q - q[nearest], axis=1)
     separation[nearest] = np.inf
     # A tolerance must not swallow another control or the edge between them.
-    if d[nearest] == 0 or d[nearest] < min(1e-12, separation.min() * .25):
+    tolerance = min(1e-12, separation.min() * .25)
+    if d[nearest] == 0:
         w = np.zeros(len(q)); w[nearest] = 1
         return w
     # Surface points are handled directly with triangle barycentric coordinates,
@@ -87,11 +87,20 @@ def _coordinates(x, q, t):
     bary = np.column_stack((1-beta-gamma, beta, gamma))
     reconstructed = np.einsum('ij,ijk->ik', bary, q[t])
     error = np.linalg.norm(reconstructed - x, axis=1)
-    on = np.flatnonzero((plane < 1e-12) & (error < 1e-12) &
+    # Compare projections before snapping to a nearby control. Even a point
+    # within the snap radius can lie exactly on a short edge.
+    on = np.flatnonzero((plane < tolerance) & (error < tolerance) &
                         np.all(bary >= -1e-12, axis=1))
     if len(on):
-        w = np.zeros(len(q)); w[t[on[0]]] = bary[on[0]]
+        # Use control indices to break geometric ties independently of face order.
+        best = min(on, key=lambda i: (error[i], plane[i], *sorted(t[i])))
+        w = np.zeros(len(q))
+        w[t[best]] = bary[best]
         return w / w.sum()
+    if d[nearest] < tolerance:
+        w = np.zeros(len(q))
+        w[nearest] = 1
+        return w
     u = delta / d[:, None]
     u0, u1, u2 = u[t[:, 0]], u[t[:, 1]], u[t[:, 2]]
     cross = (np.cross(u1, u2), np.cross(u2, u0), np.cross(u0, u1))
@@ -140,6 +149,32 @@ def bind_cage(target_mesh, cage_mesh):
     return CageBinding(weights, triangles)
 
 
+def _deformed_normals(positions, triangles):
+    # Keep edge powers of two separate so even tiny faces have a representable
+    # cross product. Restore relative areas at a common scale per vertex.
+    a, b, c = positions[triangles].transpose(1, 0, 2)
+    edges = np.stack((b - a, c - a))
+    powers = np.frexp(np.max(np.abs(edges), axis=2))[1]
+    first, second = np.ldexp(edges, -powers[..., None])
+    faces = np.cross(first, second)
+    active = faces.any(axis=1)
+    triangles, faces = triangles[active], faces[active]
+    area_power = powers.sum(axis=0)[active]
+    local_power = np.full(len(positions), area_power.min(initial=0))
+    for indices in triangles.T:
+        np.maximum.at(local_power, indices, area_power)
+
+    normals = np.zeros_like(positions)
+    for indices in triangles.T:
+        relative = area_power - local_power[indices]
+        np.add.at(normals, indices, np.ldexp(faces, relative[:, None]))
+    length = np.hypot.reduce(normals, axis=1)
+    valid = length > 0
+    normals[valid] /= length[valid, None]
+    normals[~valid] = [0, 1, 0]
+    return normals
+
+
 def deform_with_cage(target_mesh, weights, deformed_cage_positions):
     """Return a copy with new normals; invalidate stale tangent and morph directions."""
     target = _positions(target_mesh.positions)
@@ -152,14 +187,7 @@ def deform_with_cage(target_mesh, weights, deformed_cage_positions):
         raise ValueError('nonfinite deformed positions')
     result = deepcopy(target_mesh)
     result.positions = positions
-    if len(positions):
-        local = positions - positions[0]
-        scale = np.max(np.abs(local))
-        if scale > 0 and np.isfinite(scale):
-            local = local / scale
-    else:
-        local = positions
-    result.attributes['NORMAL'] = vertex_normals(local, t)
+    result.attributes['NORMAL'] = _deformed_normals(positions, t)
     result.attributes.pop('TANGENT', None)
     for morph in result.morphs.values():
         morph.pop('TANGENT', None)

@@ -1,5 +1,6 @@
 import unittest
 from copy import deepcopy
+from itertools import permutations
 import numpy as np
 import rig_test_helpers  # Adds the scripts directory to the module path.
 from rig_models import Mesh
@@ -29,16 +30,38 @@ class CageTests(unittest.TestCase):
         points = np.vstack((cage.positions[1], cage.positions[2],
                             (cage.positions[1] + cage.positions[2]) / 2))
         target = mesh(points, [])
+        for order in permutations(range(4)):
+            with self.subTest(order=order):
+                cage.triangles = tetra().triangles[list(order)]
+                binding = bind_cage(target, cage)
+                np.testing.assert_allclose(binding.weights, [[0,1,0,0], [0,0,1,0],
+                                                             [0,.5,.5,0]], atol=1e-12)
+                for control in (1, 2):
+                    moved = cage.positions.copy()
+                    moved[control, 2] += 1
+                    expected = points.copy()
+                    expected[:, 2] = [control == 1, control == 2, .5]
+                    np.testing.assert_allclose(deform_with_cage(target, binding, moved).positions,
+                                               expected, atol=1e-15)
+
+    def test_short_edge_near_control_and_nearby_face(self):
+        cage = tetra()
+        cage.positions[2] = [1, 5e-13, 0]
+        cage.triangles = cage.triangles[[1, 0, 2, 3]]
+        target = mesh([[1, 5e-14, 0], [.5, 1e-13, 1e-15]], [])
+        np.testing.assert_allclose(bind_cage(target, cage).weights,
+                                   [[0, .9, .1, 0], [.5, .3, .2, 0]], atol=1e-14)
+
+    def test_mixed_scale_normals_preserve_area_weighting(self):
+        cage = tetra()
+        target = mesh(cage.positions, [[0,1,2], [0,3,1]])
         binding = bind_cage(target, cage)
-        np.testing.assert_allclose(binding.weights, [[0,1,0,0], [0,0,1,0],
-                                                     [0,.5,.5,0]], atol=1e-12)
-        for control in (1, 2):
-            moved = cage.positions.copy()
-            moved[control, 2] += 1
-            expected = points.copy()
-            expected[:, 2] = [control == 1, control == 2, .5]
-            np.testing.assert_allclose(deform_with_cage(target, binding, moved).positions,
-                                       expected, atol=1e-15)
+        for scale in (1e-7, 1e-100, 1e-200):
+            with self.subTest(scale=scale):
+                moved = cage.positions * [scale, scale, 1]
+                normals = deform_with_cage(target, binding, moved).attributes['NORMAL']
+                shared = np.array([0, 1, scale]) / np.hypot(1, scale)
+                np.testing.assert_allclose(normals, [shared, shared, [0,0,1], [0,1,0]])
 
     def test_normals_keep_direction_at_small_scales_and_collapse(self):
         cage = tetra()
