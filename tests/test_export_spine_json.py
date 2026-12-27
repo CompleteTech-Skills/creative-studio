@@ -1,10 +1,12 @@
 """Setup-pose export checks using authored source-bound artwork."""
 import importlib.util
 import json
+import os
 from pathlib import Path
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
 
@@ -72,6 +74,38 @@ class SpineExportTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             export_spine_json(self.run, self.root / 'bad-source')
         self.assertFalse((self.root / 'bad-source').exists())
+
+    def test_dangling_destination_symlink_is_preserved(self):
+        destination = self.root / 'spine-link'
+        target = self.root / 'missing-target'
+        try:
+            destination.symlink_to(target, target_is_directory=True)
+        except (OSError, NotImplementedError) as error:
+            self.skipTest(f'directory symlinks unavailable: {error}')
+        with self.assertRaises((ValueError, FileExistsError)):
+            export_spine_json(self.run, destination)
+        self.assertTrue(destination.is_symlink())
+        self.assertFalse(target.exists())
+
+    def test_racing_directory_is_preserved(self):
+        import atomic_publish
+
+        destination = self.root / 'spine-race'
+        replace = os.replace
+        rename_no_replace = atomic_publish._rename_no_replace
+
+        def compete(operation, source, target):
+            destination.mkdir()
+            return operation(source, target)
+
+        with mock.patch('os.replace', side_effect=lambda src, dst: compete(replace, src, dst)), \
+             mock.patch('atomic_publish._rename_no_replace',
+                        side_effect=lambda src, dst: compete(rename_no_replace, src, dst)):
+            with self.assertRaises(FileExistsError):
+                export_spine_json(self.run, destination)
+        self.assertTrue(destination.is_dir())
+        self.assertEqual(list(destination.iterdir()), [])
+        self.assertEqual(list(self.root.glob('.spine-export-*')), [])
 
     def test_missing_parent_rejected(self):
         manifest_path = self.run / 'decomposition.json'

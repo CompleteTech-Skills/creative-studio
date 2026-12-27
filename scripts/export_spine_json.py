@@ -15,6 +15,7 @@ import shutil
 import tempfile
 
 from asset_contracts import sha
+import atomic_publish
 from decomposition_package import _validated
 from decomposition_spec import safe_path
 
@@ -85,8 +86,11 @@ def _pose(manifest):
 def export_spine_json(source, destination):
     """Validate and export to a new directory, returning the output path."""
     source = Path(source).resolve()
-    destination = Path(destination).resolve()
-    if destination.exists() or destination == source or destination.is_relative_to(source) or source.is_relative_to(destination):
+    destination = Path(destination).absolute()
+    if os.path.lexists(destination):
+        raise ValueError('export requires a new destination outside the source tree')
+    destination = destination.parent.resolve() / destination.name
+    if destination == source or destination.is_relative_to(source) or source.is_relative_to(destination):
         raise ValueError('export requires a new destination outside the source tree')
     manifest, _, _ = _validated(source)
     skeleton, losses = _pose(manifest)
@@ -105,9 +109,7 @@ def export_spine_json(source, destination):
         current, _, _ = _validated(source)
         if current != manifest:
             raise ValueError('source decomposition changed during export')
-        if destination.exists():
-            raise ValueError('export destination already exists')
-        os.replace(stage, destination)
+        atomic_publish._rename_no_replace(stage, destination)
     finally:
         if stage.exists():
             shutil.rmtree(stage)
