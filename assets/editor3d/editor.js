@@ -1365,14 +1365,17 @@ function updateTranslationSnap() {
   const local = gizmo.space === "local" && gizmo.axis !== "XYZ";
   gizmo.setTranslationSnap(local && translationSnap ? translationSnap : null);
 }
-function snapWorldTranslation() {
-  if (!translationSnap || gizmo.mode !== "translate" || !gizmo.axis || gizmo.translationSnap) return;
-  // The built-in world snap accounts only for parent translation.
-  const {position, parent} = gizmo.object;
-  const point = parent.localToWorld(position.clone());
-  for (const axis of gizmo.axis.toLowerCase())
-    point[axis] = Math.round(point[axis] / translationSnap) * translationSnap;
-  position.copy(parent.worldToLocal(point));
+function applyWorldTranslation() {
+  if (gizmo.mode !== "translate" || !gizmo.axis ||
+      (gizmo.space === "local" && gizmo.axis !== "XYZ")) return;
+  // The pointer intersections are already in world space. Decomposing a
+  // sheared parent into rotation and scale would move even the inactive axes.
+  const target = gizmo.worldPositionStart.clone();
+  for (const axis of gizmo.axis.toLowerCase()) {
+    target[axis] += gizmo.pointEnd[axis] - gizmo.pointStart[axis];
+    if (translationSnap) target[axis] = Math.round(target[axis] / translationSnap) * translationSnap;
+  }
+  gizmo.object.position.copy(gizmo.object.parent.worldToLocal(target));
 }
 $("snap").onchange = () => {
   translationSnap = Number($("snap").value);
@@ -1637,7 +1640,7 @@ function initialize() {
           cancelDrag(false);
           return;
         }
-        snapWorldTranslation();
+        applyWorldTranslation();
         // Commit exactly the last preview. A drag can cross unsupported angles
         // on the way to a representable rotation, so keep listening after rollback.
         drag.transforms = dragTransforms(drag);
@@ -1652,19 +1655,32 @@ function initialize() {
       inspect();
       selectionHelpers.forEach((h) => h.update());
     });
-    renderer.domElement.addEventListener(
-      "pointerdown",
-      (e) => (pointer = drag || gizmo.dragging ? null : [e.clientX, e.clientY]),
-    );
+    // TransformControls starts the drag synchronously on pointerdown and
+    // otherwise accepts moves and releases from any pointer.
+    for (const type of ["pointerdown", "pointermove", "pointerup"]) {
+      renderer.domElement.addEventListener(type, (e) => {
+        if (drag?.pointerId != null && drag.pointerId !== e.pointerId) e.stopImmediatePropagation();
+      }, true);
+    }
+    renderer.domElement.addEventListener("pointerdown", (e) => {
+      if (drag) drag.pointerId = e.pointerId;
+      else pointer = { id: e.pointerId, x: e.clientX, y: e.clientY };
+    });
+    for (const type of ["pointercancel", "lostpointercapture"]) {
+      renderer.domElement.addEventListener(type, (e) => {
+        if (pointer?.id === e.pointerId) pointer = null;
+        if (drag?.pointerId === e.pointerId) cancelDrag();
+      });
+    }
     renderer.domElement.addEventListener("pointerup", (e) => {
+      if (pointer?.id !== e.pointerId) return;
       const start = pointer;
       pointer = null;
       if (
         !sceneAvailable ||
         drag ||
         gizmo.dragging ||
-        !start ||
-        Math.hypot(e.clientX - start[0], e.clientY - start[1]) > 4
+        Math.hypot(e.clientX - start.x, e.clientY - start.y) > 4
       )
         return;
       const rect = renderer.domElement.getBoundingClientRect(),

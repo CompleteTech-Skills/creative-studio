@@ -54,6 +54,13 @@ class EditorNativeStateTests(unittest.TestCase):
             free.update(id='free', name='Free mesh', parent=None)
             free['transform']['translation'] = [-2, 0, 0]
             document['nodes'].append(free)
+        elif mode in ('nested-grid', 'nested-free'):
+            root['transform']['scale'] = [2, 1, 1]
+            parent = deepcopy(root)
+            parent.update(id='rotated', name='Rotated parent', parent='root')
+            parent['transform'].update(scale=[1, 1, 1], rotation=[0, 0, math.sin(math.pi / 8), math.cos(math.pi / 8)])
+            document['nodes'].append(parent)
+            mesh['parent'] = 'rotated'
         elif mode == 'constraint':
             mesh['constraints'] = [dict(id='follow-camera', type='copy-transform', target='camera', influence=1)]
         elif mode == 'attachment':
@@ -476,12 +483,12 @@ class EditorNativeStateTests(unittest.TestCase):
 
     @unittest.skipUnless(os.environ.get('HATCH_EDITOR_BROWSER_TEST') == '1', 'Enable actual browser proof explicitly.')
     def test_world_grid_drag_under_transformed_parent_reopens_on_grid(self):
-        for mode in ('multi-drag', 'parent-order'):
+        for mode in ('multi-drag', 'parent-order', 'nested-grid', 'nested-free'):
             with self.subTest(mode=mode), self.open_editor(mode) as (page, repository):
                 original = SceneGraph(repository.snapshot()['scene']).evaluate_base('mesh')['world_matrix']
                 expected = np.array(original, dtype=float)[:3, 3]
-                expected[0] = 1
-                page.fill('#snap', '1')
+                expected[0] = 1.2 if mode == 'nested-free' else 1
+                page.fill('#snap', '0' if mode == 'nested-free' else '1')
                 page.locator('#snap').press('Tab')
                 preview = page.evaluate("""() => {
                     const {gizmo, camera} = hatchEditor;
@@ -638,15 +645,43 @@ class EditorNativeStateTests(unittest.TestCase):
                     page.click('#undo')
                     page.wait_for_function('() => window.hatchEditor.snapshot.revision === 2')
                     undone = repository.snapshot()
-                    page.locator('[data-id="mesh"]').click()
-                    point = page.evaluate(handle_position)
-                    page.mouse.move(point['x'], point['y'])
-                    page.mouse.down()
-                    self.assertTrue(page.evaluate('window.hatchEditor.gizmo.dragging'))
-                    page.mouse.up()
-                    self.assertFalse(page.evaluate('window.hatchEditor.gizmo.dragging'))
-                    self.assertEqual(len(command_requests), 1)
-                    self.assertEqual(repository.snapshot(), undone)
+                    for interruption in (None, 'pointercancel', 'lostpointercapture'):
+                        with self.subTest(interruption=interruption):
+                            page.locator('[data-id="mesh"]').click()
+                            point = page.evaluate(handle_position)
+                            page.mouse.move(point['x'], point['y'])
+                            page.evaluate("""() => hatchEditor.renderer.domElement.addEventListener(
+                                'pointerdown', e => window.dragPointer = e.pointerId, {once: true})""")
+                            page.mouse.down()
+                            self.assertTrue(page.evaluate('hatchEditor.gizmo.dragging'))
+                            if interruption:
+                                page.mouse.move(point['x'] + 70, point['y'], steps=5)
+                                preview = page.evaluate(read_position)
+                                self.assertFalse(np.allclose(preview, original['translation']))
+                                page.evaluate("""() => {
+                                    for (const type of ['pointermove', 'pointerup', 'lostpointercapture'])
+                                        hatchEditor.renderer.domElement.dispatchEvent(new PointerEvent(type, {
+                                            pointerId: dragPointer + 1, button: type === 'pointermove' ? -1 : 0
+                                        }));
+                                }""")
+                                self.assertTrue(page.evaluate('hatchEditor.gizmo.dragging'))
+                                np.testing.assert_allclose(page.evaluate(read_position), preview, atol=1e-7)
+                                if interruption == 'pointercancel':
+                                    page.evaluate("""() => hatchEditor.renderer.domElement.dispatchEvent(
+                                        new PointerEvent('pointercancel', {pointerId: dragPointer}))""")
+                                else:
+                                    page.evaluate('hatchEditor.renderer.domElement.releasePointerCapture(dragPointer)')
+                                    page.mouse.move(point['x'] + 71, point['y'])
+                                self.assertFalse(page.evaluate('hatchEditor.gizmo.dragging'))
+                                np.testing.assert_allclose(page.evaluate(read_position), original['translation'], atol=1e-7)
+                            page.mouse.up()
+                            if interruption:
+                                page.mouse.click(point['x'], point['y'])
+                            self.assertFalse(page.evaluate('hatchEditor.gizmo.dragging'))
+                            np.testing.assert_allclose(page.evaluate(read_position), original['translation'], atol=1e-7)
+                            self.assertEqual(len(command_requests), 1)
+                            self.assertEqual(repository.snapshot(), undone)
+                            self.assertTrue(page.is_enabled('#redo'))
                     page.click('#redo')
                     page.wait_for_function('() => window.hatchEditor.snapshot.revision === 3')
                     self.assertEqual(repository.snapshot()['sha256'], saved['sha256'])

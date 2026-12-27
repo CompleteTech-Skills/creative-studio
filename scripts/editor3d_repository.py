@@ -786,6 +786,11 @@ class EditorRepository:
         used = sum(files.values())
         _require(used + estimate <= self.limits['max_bytes'], 'LIMIT', 'Retained repository byte budget exceeded.')
 
+    def _verify_revision_files(self, directory, record):
+        files = _scan(directory, self.limits)
+        expected = {'record.json', *('native/' + name for name in record['inventory'])}
+        _require(set(files) == expected, 'HASH', 'Revision contains files outside its immutable closure.')
+
     def _commit(self, head, transaction_id, request, label, action, build,
                 *, schedule_autosave=False, expected_inventory=None):
         _require(not self.recovery(), 'RECOVERY', 'Resolve interrupted transactions before another edit.')
@@ -827,8 +832,7 @@ class EditorRepository:
             _write_metadata(stage / 'record.json', record)
             _require(self._record(revision, directory=stage) == record,
                      'HASH', 'Staged revision differs from its prepared record.')
-            staged_files = _scan(stage / 'native', self.limits)
-            _require(set(staged_files) == set(bundle['inventory']), 'HASH', 'Native adapter left uninventoried files in its snapshot.')
+            self._verify_revision_files(stage, record)
             current_bytes = sum(_scan(self.root, self.limits).values())
             _require(current_bytes <= self.limits['max_bytes'], 'LIMIT', 'New revision exceeds total repository byte budget.')
             next_head = dict(schema_version=FORMAT, revision=revision, sha256=record['snapshot_sha256'],
@@ -1031,9 +1035,7 @@ class EditorRepository:
         prior = (self._record(i) for i in range(record['revision']))
         expected = _replay_history(chain(prior, (record,)), self.limits['max_history'])
         _require(expected == item['new_head'], 'HISTORY', 'Journal history differs from its revision actions.')
-        files = _scan(directory, self.limits)
-        expected_files = {'record.json', *('native/' + name for name in record['inventory'])}
-        _require(set(files) == expected_files, 'HASH', 'Recovery revision contains files outside its immutable closure.')
+        self._verify_revision_files(directory, record)
         bundle = self._bundle(record, root=safe_path(directory, 'native'))
         _require(record['project_sha256'] == bundle['inventory']['project.json']['sha256'],
                  'HASH', 'Revision project digest differs from the verified native project.')

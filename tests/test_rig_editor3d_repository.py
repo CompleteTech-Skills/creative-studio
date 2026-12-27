@@ -1672,13 +1672,33 @@ EditorRepository(sys.argv[1]).transact_native(0, 'many', {}, stop)
 
     def test_trusted_adapter_must_not_publish_uninventoried_output(self):
         from editor3d_repository import _copy_closure
-        before=self.repo.snapshot()
-        def build(source,destination,scene):
-            _copy_closure(source,destination,self.repo.limits)
-            (destination/'not-a-native-dependency.txt').write_text('unexpected')
+
+        before = self.repo.snapshot()
+
+        def build(source, destination, scene):
+            _copy_closure(source, destination, self.repo.limits)
             return scene
-        with self.assertRaises(RigError):self.repo.transact_native(0,'extra-file',{},build)
-        self.assertEqual(self.repo.snapshot(),before)
+
+        for extra in ('native/not-a-native-dependency.txt', 'import.log', 'logs/import.log'):
+            with self.subTest(extra=extra):
+                def with_log(source, destination, scene):
+                    build(source, destination, scene)
+                    log = destination.parent / extra
+                    log.parent.mkdir(exist_ok=True)
+                    log.write_text('unexpected')
+                    return scene
+
+                with self.assertRaises(RigError) as refused:
+                    self.repo.transact_native(0, 'extra-file', {}, with_log)
+                self.assertEqual(refused.exception.report['code'], 'EDITOR3D_HASH')
+                self.assertEqual(self.repo.snapshot(), before)
+                self.assertEqual(self.repo.recovery(), [])
+
+        saved = self.repo.transact_native(0, 'extra-file', {}, build)
+        self.assertEqual(saved['revision'], 1)
+        archive = self.root / 'retry.zip'
+        self.repo.archive(archive)
+        self.assertEqual(EditorRepository.restore_archive(archive, self.root / 'retry').snapshot(), saved)
 
     def test_racing_restore_destination_is_not_overwritten(self):
         import editor3d_repository as module
