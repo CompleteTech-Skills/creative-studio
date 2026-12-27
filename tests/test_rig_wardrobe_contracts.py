@@ -71,10 +71,15 @@ class WardrobeContractTests(unittest.TestCase):
         self.assertEqual(caught.exception.report['code'], code, caught.exception.report)
         json.dumps(caught.exception.report)
 
-    def test_schema_math_includes_wardrobe_track_conversion_and_poses_once(self):
+    def test_schema_math_includes_each_contract_suite_once(self):
         from test_rig_gate import GROUPS
 
-        for filename in (Path(__file__).name, "test_rig_scene3d_track_conversion.py", "test_animation3d_poses.py"):
+        for filename in (
+            Path(__file__).name,
+            "test_rig_scene3d_track_conversion.py",
+            "test_animation3d_poses.py",
+            "test_rig_pbr_library_contracts.py",
+        ):
             self.assertEqual(GROUPS["schema-math"].count(filename), 1, filename)
 
     def test_valid_records(self):
@@ -403,9 +408,11 @@ class WardrobeContractTests(unittest.TestCase):
             with self.subTest(field=field):
                 self.rejects(edit(value, field, 10 ** 5000), 'WARDROBE_SCHEMA')
 
-    def test_skill_links_directly_to_wardrobe_guide(self):
+    def test_skill_links_wardrobe_and_lookdev_guides_once(self):
         skill = (ROOT / 'SKILL.md').read_text(encoding='utf-8')
-        self.assertIn('](references/wardrobe-contracts.md)', skill)
+        reference_map = skill.split('## Reference map\n', 1)[1].split('\n## ', 1)[0]
+        for guide in ('wardrobe-contracts.md', 'lookdev-cube-lut.md'):
+            self.assertEqual(reference_map.count(f'](references/{guide})'), 1, guide)
 
     def test_guide_requires_self_contained_meshes(self):
         mesh_rule = ' '.join(GUIDE.split('- `mesh`', 1)[1].split('- `slot_id`', 1)[0].split())
