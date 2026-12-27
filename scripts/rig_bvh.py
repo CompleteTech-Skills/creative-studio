@@ -152,10 +152,10 @@ def read_bvh(data: bytes, *, source_unit: str, source_basis) -> BvhMotion:
             and frames * len(joints) * 7 <= MAX_SAMPLES, 'BVH_LIMIT', 'Motion exceeds the aggregate sample limit.')
     # Header must end on its own line; motion rows are deliberately not tokenized
     # across line boundaries, so truncation and surplus values cannot cancel out.
-    header_end = text.find('\n', cursor)
-    require(header_end >= 0 and not _FIELD.search(text, cursor, header_end),
+    header_end = _LINE_END.search(text, cursor)
+    require(header_end is not None and not _FIELD.search(text, cursor, header_end.start()),
             'BVH_HEADER', 'Frame Time must end the header line.')
-    motion_start = header_end + 1
+    motion_start = header_end.end()
 
     def rows():
         start = motion_start

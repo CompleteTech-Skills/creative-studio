@@ -122,6 +122,14 @@ class BvhTests(unittest.TestCase):
                         self.read(root + hierarchy + b'End Site { OFFSET bad 0 0 } ' + motion)
                     self.assertEqual(error.exception.report['code'], 'BVH_LIMIT')
 
+    def test_cr_only_file_matches_lf_motion(self):
+        expected = self.read()
+        clip = self.read(BVH.replace(b'\n', b'\r'))
+        self.assertEqual(clip.joints, expected.joints)
+        np.testing.assert_array_equal(clip.times, expected.times)
+        np.testing.assert_array_equal(clip.translations, expected.translations)
+        np.testing.assert_array_equal(clip.rotations, expected.rotations)
+
     def test_motion_line_endings_and_trailing_whitespace(self):
         clip = self.read(BVH.replace(b'\n', b'\r\n') + b' \t\r\n\n')
         self.assertEqual(len(clip.times), 2)
