@@ -32,6 +32,21 @@ required except `ipd_m` and `extensions`, a list of namespaced payload files as 
 Model3D records. A part that does not apply is null. Whole numbers must be written without
 a decimal point.
 
+## Standalone request compatibility
+
+The command also accepts the original v1 requests with the same two kinds. A standalone
+rig has only `schema_version`, `kind` and the six rig settings below, including `ipd_m` but excluding `camera`.
+It requires a positive convergence distance beyond the near clip in both modes.
+A standalone panorama has only `schema_version`, `kind`, `layout`, `width`, `height` and
+`horizon_level_stabilization`. These requests need only the standard library.
+They cannot serve as referenced documents or mix in document fields.
+
+For these exact field sets, success reports `valid: true` and validation failures
+start with `Validation failed:` and exit with status 1. File and JSON decoding errors
+use the structured errors above. In Python, `schemas()`, `validate()` and `load()` keep
+the standalone interface. Use `contract_schemas()` and `validate_contract()` for
+the Camera3D documents below. The generated profiles describe those documents.
+
 ## Axes, eyes and units
 
 Field names end in their unit: `_m` meters, `_rad` radians, `_deg` degrees, `_px` pixels.

@@ -83,16 +83,16 @@ Cleanup affects only exact run-owned files. Preview it first. Keep repair archiv
 
 ## 3D document foundations
 
-Read [3D foundations](references/3d-foundations.md) before writing separately versioned 3D documents. Each foundation validates its own contracts. None provides a full generator, editor, scheduler or renderer.
+Read [3D foundations](references/3d-foundations.md) before writing versioned 3D documents. These tools validate contracts. None is a complete generator, editor, scheduler or renderer.
 
 - [Animation contracts](references/3d-animation-contracts.md) and [pose editing](references/3d-animation-poses.md) — `python scripts/animation3d.py validate --file FILE`
 - [Scene3D contracts](references/scene3d-contracts.md) and [service](references/scene3d-service.md) — `python scripts/scene3d_contracts.py PROJECT_ROOT` and `python scripts/scene3d_edit.py`
-- **Models:** [Contracts](references/model3d-contracts.md), [meshes](references/model3d/mesh-foundation.md), [PLY Python API](references/model3d/ply.md) and [collider vertex limit status](references/model3d/collider-vertex-limit-status.md) — `python scripts/model3d.py validate --file MANIFEST --root PROJECT_ROOT` and `python scripts/model3d.py mesh ...`
-- [PBR material presets](references/pbr-material-presets.md) — `python scripts/pbr_library_contracts.py validate --file FILE`
+- **Models:** [Contracts](references/model3d-contracts.md), [meshes](references/model3d/mesh-foundation.md), [PLY](references/model3d/ply.md), [named parts in Blender](references/model3d/blender-named-parts.md) and [collider vertex limits](references/model3d/collider-vertex-limit-status.md) — `python scripts/model3d.py validate --file MANIFEST --root PROJECT_ROOT` and `python scripts/model3d.py mesh ...`
+- **Materials** [PBR material presets](references/pbr-material-presets.md) — `python scripts/pbr_library_contracts.py validate --file FILE`
 - [Cinematic contracts](references/cinematics3d-contracts.md) — `python scripts/cinematics3d_contracts.py --validate FILE`
 - [Stereo rigs and 360 panoramas](references/camera3d-stereo-contracts.md)
 - [Cloth pattern contracts](references/cloth-pattern-contracts.md) — `python scripts/cloth_pattern.py validate --file FILE`
-- Use [studio gaffer rigs](references/lookdev-gaffer.md) to size and power lights from a subject's world bounding box.
+- [Studio gaffer rigs](references/lookdev-gaffer.md) use a subject’s world bounds to size and power lights.
 - [Render3D image verification](references/render3d-verification.md) covers independent PNG and EXR checks and their limits.
 - [Archive and restore Render3D deliveries](references/render3d-archives.md).
 

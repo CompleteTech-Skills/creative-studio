@@ -43,6 +43,18 @@ Version 1 can grow only by optional fields, so that existing records stay valid.
 such a field means "not stated". A field that needs a new axis or reference states it itself,
 because `conventions` stays fixed. Anything else needs a new `schema_version`.
 
+## Built-in glyph outlines
+
+`scripts/typography_builtin.py` provides `glyph(character)` for each printable ASCII
+character (U+0020 through U+007E). It returns an advance in em units and an immutable
+sequence of closed-by-implication polygon contours in local coordinates. One em is ten
+grid units; +X points right, +Y up, the baseline is y=0, and capitals reach y=0.7 em.
+Descenders can reach y=-0.2 em. Outer rings run counterclockwise and counters clockwise;
+dots and other disconnected ink are separate contours. Space has an advance and no
+contours. Unsupported input is rejected. The original grid drawings and deterministic
+boundary tracing need only the standard library and no system font or downloaded asset.
+This interface supplies individual outlines only; it does not perform layout or extrusion.
+
 ## `typography-layout-spec`
 
 | Field | Meaning |
@@ -209,3 +221,25 @@ A valid record is a consistent request. It does not show that a font can be read
 fits, that a mesh is watertight or that a sign can be made. A font can also be damaged after its
 first bytes. `read_font` in `scripts/typography.py` returns the declared bytes after the checks
 above, with errors that never show a local path.
+
+## Planar cap triangulation
+
+`scripts/typography_caps.py` supplies a standalone standard-library helper,
+`triangulate_rings(rings)`, for future layout work. It accepts unordered,
+unclosed XY rings and returns `(vertices, triangles, boundaries)`. Vertices
+follow input order; each boundary contains indices into those vertices and
+corresponds to the same input ring. Even-odd containment makes filled contours
+counterclockwise and holes clockwise, including islands inside holes. Every
+triangle is counterclockwise. Disconnected contours are supported.
+
+The helper accepts at most 256 total points with finite coordinates in
+[-10000, 10000]. Rings must have at least three points; repeated or collinear
+corners, self-intersections, and rings that touch or cross are refused with
+`ValueError`. Near-collinear corners are allowed when their triangles remain
+representable with positive area. Some valid but numerically degenerate inputs
+can be refused. This cap budget is independent of the larger contract limit
+for points per glyph; callers must handle the smaller limit. The helper does
+not decode fonts, shape text or build meshes. In `capabilities`, `cap_points`
+reports the total limit for one triangulation call, while `points_per_glyph`
+reports the preset's separate per-glyph limit. Glyph layout and its integration
+with triangulation are not implemented.

@@ -20,7 +20,7 @@ sys.path.insert(0, str(ROOT / 'scripts'))
 import camera3d_contracts
 import camera3d_stereo
 from camera3d_stereo_contracts import (CUBE_FACES, DEFAULT_IPD_M, KINDS, LAYOUTS, MAX_PIXELS, MAX_SIDE, PANO360,
-                                       STEREO_RIG, eye_offsets_m, output_size_px, schemas, validate_contract)
+                                       STEREO_RIG, contract_schemas, eye_offsets_m, output_size_px, validate_contract)
 from generate_schemas import build as generated_schemas
 from rig_errors import RigError
 
@@ -211,7 +211,7 @@ class ContractTests(unittest.TestCase):
         self.assertEqual(offsets, dict(left=(-.035, 0, 0), right=(.035, 0, 0)))
         self.assertEqual(DEFAULT_IPD_M, .063)
         self.assertEqual(eye_offsets_m(edit(rig(), 'ipd_m', KeyError)), dict(left=(-.0315, 0, 0), right=(.0315, 0, 0)))
-        self.assertEqual(schemas()['stereo-camera-rig.schema.json']['properties']['ipd_m']['default'], .063)
+        self.assertEqual(contract_schemas()['stereo-camera-rig.schema.json']['properties']['ipd_m']['default'], .063)
 
     def test_turning_eyes_follow_longitude(self):
         for lon, right in ((math.pi / 2, (0, 0, .2)), (-math.pi / 2, (0, 0, -.2)),
@@ -367,14 +367,14 @@ class ContractTests(unittest.TestCase):
 
     def test_generated_schemas(self):
         generated = generated_schemas()
-        self.assertEqual(set(schemas()), {kind + '.schema.json' for kind in KINDS})
-        for name, schema in schemas().items():
+        self.assertEqual(set(contract_schemas()), {kind + '.schema.json' for kind in KINDS})
+        for name, schema in contract_schemas().items():
             with self.subTest(schema=name):
                 Draft202012Validator.check_schema(schema)
                 self.assertEqual(generated[ROOT / 'profiles' / name], schema)
                 self.assertEqual(json.loads((ROOT / 'profiles' / name).read_text(encoding='utf-8')), schema)
-        schemas()['pano360-spec.schema.json']['properties'].clear()
-        self.assertTrue(schemas()['pano360-spec.schema.json']['properties'])
+        contract_schemas()['pano360-spec.schema.json']['properties'].clear()
+        self.assertTrue(contract_schemas()['pano360-spec.schema.json']['properties'])
 
 
 class FileTests(unittest.TestCase):
@@ -408,6 +408,44 @@ class FileTests(unittest.TestCase):
         self.assertFalse(report['ok'])
         self.assertEqual((report['error']['code'], report['error']['asset']), (code, asset), report)
         return report['error']
+
+    def test_compact_requests_stay_separate_from_camera_documents(self):
+        compact_rig = rig(camera=None)
+        for key in ('id', 'version', 'camera'):
+            del compact_rig[key]
+        compact_pano = dict(schema_version=1, kind=PANO360, layout='equirectangular_2_1',
+                            width=200, height=100, horizon_level_stabilization=True)
+        for request in (compact_rig, compact_pano):
+            with self.subTest(kind=request['kind']):
+                self.write('request.json', request)
+                response = self.run_cli('validate', '--file', self.root / 'request.json')
+                self.assertEqual(response, dict(valid=True, kind=request['kind'], schema_version=1))
+                with self.assertRaises(RigError):
+                    validate_contract(request)
+                for extra in (dict(id='sample'), dict(version='1.0.0'), dict(camera=None), dict(extensions=[])):
+                    self.fails(dict(request, **extra), 'STEREO_SCHEMA', '/')
+        # A compact rig cannot satisfy a hash-bound reference, even with a matching digest.
+        data = self.write('rig.json', compact_rig)
+        link = reference('rig.json', data, STEREO_RIG, 'sample')
+        self.fails(pano('stereo_sbs', FLAT, camera=link), 'STEREO_REFERENCE', '/camera')
+
+    def test_document_decimal_bounds_before_and_after_rounding(self):
+        for key, token in (('ipd_m', '10.00000000000000001'),
+                           ('near_clip_m', '0.00000099999999999999999'),
+                           ('far_clip_m', '1000000000.000000001'),
+                           ('convergence_distance_m', '1000000000.000000001'),
+                           ('comfort_max_disparity_deg', '180.000000000000001'),
+                           ('comfort_max_disparity_deg', '1e-400')):
+            with self.subTest(key=key, token=token):
+                value = rig(camera=None, **{key: 'token'})
+                data = json.dumps(value).replace('"token"', token).encode()
+                self.fails(data, 'STEREO_SCHEMA', '/' + key)
+                link = reference('rig.json', self.write('rig.json', data), STEREO_RIG, 'sample')
+                self.fails(pano('stereo_sbs', FLAT, camera=link), 'STEREO_REFERENCE', '/camera')
+        data = json.dumps(pano()).replace('"pitch": 0.1', '"pitch": 1.57079632679489661')
+        self.fails(data.encode(), 'STEREO_SCHEMA', '/horizon/tilt_rad/pitch')
+        self.write('bounds.json', rig(camera=None, ipd_m=1e-6, near_clip_m=1e-6, far_clip_m=1e9))
+        self.assertTrue(self.run_cli('validate', '--file', self.root / 'bounds.json')['ok'])
 
     def test_examples_and_nested_references(self):
         for name, files in (('stereo-rig', 1), ('panorama', 1), ('vr180', 2)):
@@ -624,6 +662,7 @@ class FileTests(unittest.TestCase):
         self.assertEqual(report['camera_axes'], dict(right='+X', up='+Y', forward='-Z'))
         self.assertEqual(report['eye_placements'], ['fixed', 'turning'])
         self.assertEqual(report['contracts'], ['stereo-camera-rig', 'pano360-spec'])
+        self.assertEqual(report['validation'], dict(schema_version=1, kinds=list(KINDS), max_pixels=MAX_PIXELS))
         self.assertEqual((report['defaults'], report['eye_order']), (dict(ipd_m=.063), ['left', 'right']))
         self.assertEqual(set(report['layouts']), set(LAYOUTS))
         self.assertFalse(report['network_calls'])

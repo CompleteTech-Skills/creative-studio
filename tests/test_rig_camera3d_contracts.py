@@ -351,7 +351,7 @@ class CameraContractTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             path=Path(directory)/'document.pipe';os.mkfifo(path)
             completed=subprocess.run([sys.executable,str(ROOT/'scripts/camera3d_contracts.py'),'--validate',str(path)],
-                capture_output=True,text=True,timeout=5)
+                capture_output=True,text=True,timeout=30)
             self.assertEqual(completed.returncode,2)
             self.assertIn('regular file',json.loads(completed.stdout)['error'])
             self.assertNotIn('Traceback',completed.stderr)

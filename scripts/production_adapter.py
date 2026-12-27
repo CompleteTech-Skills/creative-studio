@@ -58,10 +58,17 @@ def _zip_write(archive, name, data, compression=zipfile.ZIP_DEFLATED):
     archive.writestr(info, data)
 
 
+@path_free_errors("render-manifest.json cannot be read")
+def _read_render_manifest(render_dir):
+    with open_regular_file(render_dir/"render-manifest.json", "render-manifest.json") as (stream, _):
+        return json.loads(stream.read().decode("utf-8"))
+
+
+@path_free_errors("OpenRaster export cannot access a file")
 def export_openraster(render_dir, frame_index, destination):
     """Export an exact rendered frame's separated layers as OpenRaster 0.0.6."""
     render_dir = Path(render_dir).resolve()
-    manifest = json.loads((render_dir/"render-manifest.json").read_text("utf-8"))
+    manifest = _read_render_manifest(render_dir)
     if type(frame_index) is not int or not 0 <= frame_index < len(manifest["frames"]):
         raise ValueError("OpenRaster frame index is outside the completed render range")
     entry = manifest["frames"][frame_index]
@@ -92,7 +99,8 @@ def export_openraster(render_dir, frame_index, destination):
                     "opacity": "1.0", "visibility": "visible", "composite-op": "svg:src-over",
                 }) + " />"
             )
-            _zip_write(archive, relative, safe_path(render_dir, layer["path"]).read_bytes())
+            with open_regular_file(safe_path(render_dir, layer["path"]), layer["path"]) as (stream, _):
+                _zip_write(archive, relative, stream.read())
             layer_records.append({"name": layer["id"], "src": relative, "source_sha256": layer["sha256"]})
         background = _color(manifest["settings"]["background"])
         if background[3]:
@@ -119,8 +127,9 @@ def export_openraster(render_dir, frame_index, destination):
             + "</stack></image>"
         ).encode("utf-8")
         _zip_write(archive, "stack.xml", stack_xml)
-        _zip_write(archive, "mergedimage.png", safe_path(render_dir, entry["path"]).read_bytes())
-        with Image.open(safe_path(render_dir, entry["path"])) as opened:
+        with open_regular_file(safe_path(render_dir, entry["path"]), entry["path"]) as (stream, _):
+            _zip_write(archive, "mergedimage.png", stream.read())
+        with open_regular_file(safe_path(render_dir, entry["path"]), entry["path"]) as (stream, _), Image.open(stream) as opened:
             thumbnail = opened.convert("RGBA")
             thumbnail.thumbnail((256, 256), Image.Resampling.LANCZOS)
             _zip_write(archive, "Thumbnails/thumbnail.png", _png_bytes(thumbnail))
@@ -128,7 +137,7 @@ def export_openraster(render_dir, frame_index, destination):
     temporary.replace(destination)
     composed, restored = read_openraster(destination)
     try:
-        with Image.open(safe_path(render_dir, entry["path"])) as opened:
+        with open_regular_file(safe_path(render_dir, entry["path"]), entry["path"]) as (stream, _), Image.open(stream) as opened:
             same = composed.tobytes() == opened.convert("RGBA").tobytes()
     finally:
         composed.close()
@@ -511,6 +520,23 @@ def validate_handoff(destination):
             "application_integration": "not-performed", "handoff_sha256": file_hash(destination/"handoff.json")}
 
 
+class _KritaCleanupError(Exception):
+    def __init__(self, error_number):
+        self.error_number = error_number
+
+
+@contextmanager
+def _krita_temporary_directory():
+    temporary = tempfile.TemporaryDirectory(prefix="hatch-krita-")
+    try:
+        yield temporary.name
+    finally:
+        try:
+            temporary.cleanup()
+        except OSError as exc:
+            raise _KritaCleanupError(exc.errno) from None
+
+
 def exercise_krita(destination, *, executable=None, timeout=60):
     """Exercise an available Krita in temporary isolated configuration.
 
@@ -535,24 +561,30 @@ def exercise_krita(destination, *, executable=None, timeout=60):
     evidence.mkdir(exist_ok=True)
     source = safe_path(destination, manifest["drawings"][0]["path"])
     commands = []
+    stage = "temporary setup"
     try:
-        with tempfile.TemporaryDirectory(prefix="hatch-krita-") as temporary:
+        with _krita_temporary_directory() as temporary:
             environment = dict(os.environ)
             environment.update({"QT_QPA_PLATFORM": "offscreen", "XDG_CONFIG_HOME": temporary+"/config",
                                 "XDG_CACHE_HOME": temporary+"/cache", "XDG_DATA_HOME": temporary+"/data"})
+            stage = "invocation"
             version = subprocess.run([str(executable), "--version"], env=environment, capture_output=True,
                                      text=True, timeout=timeout)
             report["version"] = (version.stdout+version.stderr).strip()[:1000]
             for suffix in ("png", "ora"):
                 output = output_paths[suffix]
                 command = [str(executable), str(source), "--export", "--export-filename", str(output)]
+                stage = "invocation"
                 run = subprocess.run(command, env=environment, capture_output=True, text=True, timeout=timeout)
                 commands.append({"arguments": ["krita", source.name, "--export", "--export-filename", output.name],
                                  "returncode": run.returncode, "diagnostics": (run.stdout+run.stderr)[-4000:]})
+                stage = "output verification"
                 if run.returncode or not output.is_file():
                     raise ValueError("Available Krita could not import and export the layered snapshot.")
+            stage = "output verification"
             original, original_info = read_openraster(source)
             restored, restored_info = read_openraster(evidence/"krita-roundtrip.ora")
+            stage = "PNG verification"
             with Image.open(evidence/"krita-roundtrip.png") as output:
                 exported = output.convert("RGBA")
                 same_size = exported.size == original.size and restored.size == original.size
@@ -562,11 +594,22 @@ def exercise_krita(destination, *, executable=None, timeout=60):
                 exported.close()
             original.close()
             restored.close()
+            stage = "output verification"
             layers_preserved = restored_info["layer_count"] == original_info["layer_count"]
             report.update(application_integration="verified" if same_size and maximum <= 1 and restored_delta <= 1 and layers_preserved else "failed",
                           commands=commands, maximum_png_channel_difference=maximum,
                           maximum_ora_channel_difference=restored_delta, layers_preserved=layers_preserved)
-    except (OSError, subprocess.TimeoutExpired, ValueError) as exc:
+    except _KritaCleanupError as exc:
+        reason = os.strerror(exc.error_number) if isinstance(exc.error_number, int) else "system error"
+        report.update(application_integration="failed", commands=commands, reason="Krita temporary cleanup failed: " + reason)
+    except OSError as exc:
+        reason = os.strerror(exc.errno) if isinstance(exc.errno, int) else "system error"
+        if stage == "PNG verification" and exc.errno is None:
+            reason = "unreadable PNG output"
+        report.update(application_integration="failed", commands=commands, reason="Krita " + stage + " failed: " + reason)
+    except subprocess.TimeoutExpired:
+        report.update(application_integration="failed", commands=commands, reason="Krita invocation timed out.")
+    except ValueError as exc:
         report.update(application_integration="failed", commands=commands, reason=str(exc))
     atomic_json(report_path, report)
     return report

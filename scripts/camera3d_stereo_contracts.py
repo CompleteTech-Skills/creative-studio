@@ -7,12 +7,15 @@ internal consistency. It computes no eye image, reprojects nothing and renders n
 from __future__ import annotations
 
 from copy import deepcopy
+from decimal import Decimal, InvalidOperation
 from functools import lru_cache
+import json
 import math
 import unicodedata
 
-from camera3d_contracts import ID, PATH, SHA, VERSION as SEMVER, arr, definitions, enum, nullable, obj, portable_path
-from rig_errors import RigError, finite_json, require
+from camera3d_contracts import (ID, MAX_BYTES, PATH, SHA, VERSION as SEMVER, _problem, _read_payload, arr,
+                                definitions, enum, nullable, obj, portable_path)
+from rig_errors import RigError, decode_json, finite_json, require
 
 VERSION = '1.0.0'
 STAGE = 'camera3d-stereo'
@@ -20,7 +23,7 @@ STEREO_RIG, PANO360 = KINDS = ('stereo-camera-rig', 'pano360-spec')
 CAMERA = 'camera3d-camera'
 PROJECTION_MODES = ('off_axis', 'parallel')
 DEFAULT_IPD_M = .063
-MAX_SIDE = 16384  # The largest Camera3D raster side.
+MAX_SIDE = MAX_DIMENSION = 16384  # The largest Camera3D raster side.
 MAX_PIXELS = 2 ** 28  # The largest Camera3D render budget.
 MAX_FILE_BYTES = 256 * 1024 ** 2
 # The first eye is the left half, the upper half, or the red filter of an anaglyph.
@@ -88,7 +91,7 @@ def _definitions():
                 tilt_rad=nullable(obj(dict(pitch=angle(math.pi / 2), roll=angle(math.pi)))))))))}
 
 
-def schemas():
+def contract_schemas():
     """Fresh Draft 2020-12 schemas; callers cannot mutate the canonical definitions."""
     return {kind + '.schema.json': {
         '$schema': 'https://json-schema.org/draft/2020-12/schema', 'title': f'Hatch {kind} v1',
@@ -190,7 +193,7 @@ def _schema_check(value, kind):
                        stage=STAGE, asset='/') from exc
     # JSON Schema calls 1024.0 an integer, but a consumer cannot use it as an image size.
     strict = Draft202012Validator.TYPE_CHECKER.redefine('integer', lambda checker, item: type(item) is int)
-    validator = validators.extend(Draft202012Validator, type_checker=strict)(schemas()[kind + '.schema.json'])
+    validator = validators.extend(Draft202012Validator, type_checker=strict)(contract_schemas()[kind + '.schema.json'])
     try:
         error = next(validator.iter_errors(value), None)
     except ValueError as exc:
@@ -250,3 +253,126 @@ def validate_contract(value):
                            asset=where) from None
         register_path(paths, item, where)
     return value
+
+
+# The original, standalone v1 requests have no identity or file references.
+# Their public schemas(), validate() and load() API also runs in stock Python.
+def _request_schema(kind, fields):
+    return {'$schema': 'https://json-schema.org/draft/2020-12/schema', 'title': kind + ' v1',
+            **obj(dict(schema_version={'type': 'integer', 'const': 1}, kind={'const': kind}, **fields))}
+
+
+_REQUESTS = {
+    STEREO_RIG: _request_schema(STEREO_RIG, {
+        'ipd_m': {'type': 'number', 'exclusiveMinimum': 0, 'maximum': 1e9, 'default': DEFAULT_IPD_M},
+        'convergence_distance_m': {'type': 'number', 'exclusiveMinimum': 0, 'maximum': 1e9},
+        'projection_mode': enum(*PROJECTION_MODES),
+        'comfort_max_disparity_deg': {'type': 'number', 'exclusiveMinimum': 0, 'maximum': 180},
+        'near_clip_m': {'type': 'number', 'exclusiveMinimum': 0, 'maximum': 1e9},
+        'far_clip_m': {'type': 'number', 'exclusiveMinimum': 0, 'maximum': 1e9},
+    }),
+    PANO360: _request_schema(PANO360, {
+        'layout': enum(*LAYOUTS),
+        'width': {'type': 'integer', 'minimum': 1, 'maximum': MAX_SIDE},
+        'height': {'type': 'integer', 'minimum': 1, 'maximum': MAX_SIDE},
+        'horizon_level_stabilization': {'type': 'boolean'},
+    }),
+}
+
+
+def schemas():
+    """Return independent structural schemas for standalone requests."""
+    return {kind + '.schema.json': deepcopy(schema) for kind, schema in _REQUESTS.items()}
+
+
+def is_request(value):
+    """Only the complete standalone shape can bypass document and reference checks."""
+    return (isinstance(value, dict) and value.get('kind') in KINDS
+            and value.keys() == _REQUESTS[value['kind']]['properties'].keys())
+
+
+def _decimal(token):
+    try:
+        number = Decimal(token)
+    except InvalidOperation:
+        # Defer the error until the field and record format are known.
+        return Decimal('NaN')
+    require(math.isfinite(float(number)), 'RIG_NONFINITE', 'Numbers must be finite.')
+    return number
+
+
+def _convert_numbers(value, schema, where=''):
+    """Check original JSON decimals before ordinary validation checks the rounded floats."""
+    if 'anyOf' in schema:  # Only nullable fields use anyOf.
+        schema = schema['anyOf'][0]
+    if isinstance(value, dict):
+        for name, field in schema.get('properties', {}).items():
+            if name in value:
+                value[name] = _convert_numbers(value[name], field, where + '/' + name)
+    elif isinstance(value, list) and 'items' in schema:
+        for index, item in enumerate(value):
+            value[index] = _convert_numbers(item, schema['items'], f'{where}/{index}')
+    elif isinstance(value, Decimal):
+        _check(value.is_finite(), 'STEREO_SCHEMA', 'Invalid decimal exponent.', where)
+        if schema.get('type') == 'integer':
+            _check(value == value.to_integral_value(), 'STEREO_SCHEMA', 'Expected a whole number.', where)
+        for bound, invalid in (('minimum', Decimal.__lt__), ('maximum', Decimal.__gt__),
+                               ('exclusiveMinimum', Decimal.__le__)):
+            if bound in schema and invalid(value, Decimal(str(schema[bound]))):
+                raise RigError('STEREO_SCHEMA', 'Number violates ' + bound + '.', stage=STAGE, asset=where)
+        return float(value)
+    return value
+
+
+def decode_record(payload):
+    """Preserve exact decimals until the request or document schema is known."""
+    return decode_json(payload, max_bytes=MAX_BYTES, parse_float=_decimal)
+
+
+def validate_document(value):
+    """Validate a decoded camera document, including original decimal bounds."""
+    if isinstance(value, dict) and value.get('kind') in KINDS:
+        _convert_numbers(value, _definitions()[value['kind']])
+    return validate_contract(value)
+
+
+def validate_request(value):
+    """Validate a decoded standalone request and return ordinary JSON numbers."""
+    if is_request(value):
+        _convert_numbers(value, _REQUESTS[value['kind']])
+    return validate(value)
+
+
+def validate(value):
+    """Validate a standalone request, including cross-field and total pixel limits."""
+    finite_json(value)
+    try:
+        data = json.dumps(value, allow_nan=False, ensure_ascii=True).encode('ascii')
+    except (TypeError, ValueError, RecursionError) as exc:
+        raise ValueError('Expected bounded JSON data') from exc
+    if len(data) > MAX_BYTES:
+        raise ValueError('Document exceeds 8 MiB')
+    kind = value.get('kind') if isinstance(value, dict) else None
+    if not isinstance(kind, str) or kind not in _REQUESTS:
+        raise ValueError('Unknown stereo contract kind')
+    problem = _problem(value, _REQUESTS[kind], {}, kind)
+    if problem:
+        raise ValueError('Stereo schema: ' + problem)
+    if kind == STEREO_RIG:
+        if value['far_clip_m'] <= value['near_clip_m']:
+            raise ValueError('far clip must be beyond near clip')
+        if value['convergence_distance_m'] <= value['near_clip_m']:
+            raise ValueError('convergence must be beyond near clip')
+    else:
+        layout, width, height = value['layout'], int(value['width']), int(value['height'])
+        square = layout in ('cubemap_6', 'vr180_sbs')
+        if (width != height if square else width != 2 * height):
+            raise ValueError('Invalid dimensions for panorama layout')
+        views = len(LAYOUTS[layout]['views'])
+        if width * height * views > MAX_PIXELS:
+            raise ValueError('Total panorama pixel budget exceeded')
+    return value
+
+
+def load(path):
+    return validate_request(decode_record(_read_payload(path)))

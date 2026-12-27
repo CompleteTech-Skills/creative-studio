@@ -13,7 +13,8 @@ import sys
 import camera3d_contracts
 from camera3d_stereo_contracts import (CAMERA, CUBE_FACES, DEFAULT_IPD_M, EYES, EYE_PLACEMENTS, KINDS, LAYOUTS,
                                        MAX_FILE_BYTES, MAX_PIXELS, MAX_SIDE, PACKINGS, PROJECTION_MODES,
-                                       STAGE, VERSION, file_references, register_path, validate_contract)
+                                       STAGE, VERSION, decode_record, file_references, is_request, register_path,
+                                       validate_document, validate_request)
 from rig_errors import RigError, decode_json, open_payload, require
 
 MAX_RECORD_BYTES = camera3d_contracts.MAX_BYTES
@@ -25,6 +26,7 @@ def capabilities():
     # As in rig_blender.find_blender: a file path, never a name to look up.
     blender = os.path.isfile(configured) if configured else shutil.which('blender') is not None
     return dict(schema_version=1, implementation_version=VERSION, contracts=list(KINDS),
+                validation=dict(schema_version=1, kinds=list(KINDS), max_pixels=MAX_PIXELS),
                 executables=dict(blender=dict(available=blender)),
                 limits=dict(image_side_px=MAX_SIDE, image_pixels=MAX_PIXELS, record_bytes=MAX_RECORD_BYTES,
                             file_bytes=MAX_FILE_BYTES),
@@ -54,7 +56,7 @@ def _open(root, name, where):
                        stage=STAGE) from None
 
 
-def _read_record(root, name, where, sha256=None):
+def _read_record(root, name, where, sha256=None, *, camera=False):
     with _open(root, name, where) as (stream, _):
         payload = stream.read(MAX_RECORD_BYTES + 1)
     require(len(payload) <= MAX_RECORD_BYTES, 'STEREO_LIMIT', 'The JSON record is too large.', stage=STAGE,
@@ -63,7 +65,7 @@ def _read_record(root, name, where, sha256=None):
     require(sha256 in (None, digest), 'STEREO_HASH',
             'File content does not match its declared SHA-256.', stage=STAGE, asset=where)
     try:
-        return decode_json(payload), digest
+        return (decode_json(payload) if camera else decode_record(payload)), digest
     except RigError as exc:
         # The shared message for a repeated key contains that key.
         message = ('An object repeats a field name.' if exc.report['code'] == 'RIG_JSON_DUPLICATE'
@@ -88,12 +90,12 @@ def _verify(root, value, paths, referenced, prefix=''):
             require(digest.hexdigest() == item['sha256'], 'STEREO_HASH',
                     'File content does not match its declared SHA-256.', stage=STAGE, asset=where)
             continue
-        document, _ = _read_record(root, item['path'], where, item['sha256'])
+        document, _ = _read_record(root, item['path'], where, item['sha256'], camera=item['kind'] == CAMERA)
         try:
             if item['kind'] == CAMERA:
                 camera3d_contracts.validate(document, 'camera')
             else:
-                validate_contract(document)
+                validate_document(document)
         except ValueError:
             # Camera3D messages repeat the rejected value.
             raise RigError('STEREO_REFERENCE', 'The referenced record is not valid. Validate it on its own.',
@@ -145,13 +147,23 @@ def _relative_under_root(folder, name, root):
         current = parent
 
 
+class RequestError(ValueError):
+    """Standalone requests keep the original CLI failure status and message prefix."""
+
+
 def validate_file(path, root=None):
     """Validate one record and the exact bytes of every file it declares under root."""
     parent, name = os.path.split(os.fspath(path))
     folder = _resolve_directory(parent or '.', 'The folder of --file')
     root = folder if root is None else _resolve_directory(os.fspath(root), '--root')
     document, digest = _read_record(folder, name, '--file')
-    value = validate_contract(document)
+    if is_request(document):
+        try:
+            validate_request(document)
+        except ValueError as exc:
+            raise RequestError('Validation failed: ' + str(exc)) from None
+        return dict(valid=True, kind=document['kind'], schema_version=1)
+    value = validate_document(document)
     files, referenced = {}, set()
     relative = _relative_under_root(folder, name, root)
     if relative is not None:
@@ -172,6 +184,9 @@ def main(argv=None):
     args = parser.parse_args(argv)
     try:
         result = capabilities() if args.command == 'capabilities' else validate_file(args.file, args.root)
+    except RequestError as exc:
+        print(exc, file=sys.stderr)
+        return 1
     except RigError as exc:
         print(json.dumps(dict(ok=False, error=exc.report), indent=2), file=sys.stderr)
         return 2
