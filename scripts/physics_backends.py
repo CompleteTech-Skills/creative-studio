@@ -2189,13 +2189,24 @@ def export_animation(root, destination, *, format='native-transform-json'):
     metadata = canonical(dict(format=format, path='transforms.json', sha256=digest(data), bytes=len(data),
                               world_sha256=manifest['world_sha256'], fixture=manifest['fixture'], review_status='unreviewed'))
     try:
-        from physics_publication import publish_checked_directory
-        publish_checked_directory(destination, {'transforms.json': data, 'export.json': metadata})
+        from physics_publication import DirectoryCleanupError, publish_checked_directory
+        receipt = publish_checked_directory(destination, {'transforms.json': data, 'export.json': metadata})
+    except DirectoryCleanupError as exc:
+        receipt = exc.receipt
+        cleanup_diagnostic = str(exc.__cause__)
     except FileExistsError as exc:
         raise BackendError('PHYSICS_DESTINATION_EXISTS', 'A destination created during staging was preserved.', category='invalid-input') from exc
     except (OSError, ValueError) as exc:
         raise BackendError('PHYSICS_PUBLICATION_UNAVAILABLE', 'Exclusive output publication failed safely: '+str(exc), category='setup-error') from exc
-    return dict(status='exported', destination=str(destination), sha256=digest(data), format=format,
+    else:
+        cleanup_diagnostic = None
+    try:
+        info = os.stat(destination, follow_symlinks=False)
+        current = str(destination) if (info.st_dev, info.st_ino) == receipt['identity'] else None
+    except OSError:
+        current = None
+    return dict(status='exported', destination=current, requested_destination=str(destination),
+                cleanup_diagnostic=cleanup_diagnostic, sha256=digest(data), format=format,
                 sample_count=len(states['samples']), fixture=manifest['fixture'], review_status='unreviewed')
 
 
@@ -2221,7 +2232,8 @@ def demonstrate(destination,backend):
             source_files=len(payloads),world_sha256=result.world_sha256,
             native_source='Scene3D contract/hash closure plus genuine decoded OBJ meshes',
             simulation_usage=result.usage,cache=verify_cache(stage/'cache'),cache_manifest_sha256=cache_report['cache_sha256'],
-            animation={**export_report,'destination':'animation'},
+            animation={**export_report, 'destination': 'animation' if export_report['destination'] else None,
+                       'requested_destination': 'animation'},
             numerical=dict(frames=[0,12,48],actual_heights_m=heights,continuous_freefall_error_m=freefall_error,
                            freefall_tolerance_m=.02,resting_height_error_m=resting_error,resting_tolerance_m=.03),
             native_restart='unsupported; clean restart only',visual_review='not-performed')

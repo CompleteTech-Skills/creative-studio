@@ -34,6 +34,10 @@ class PublicationTests(unittest.TestCase):
         data = (self.dest / 'transforms.json').read_bytes()
         manifest = json.loads((self.dest / 'export.json').read_bytes())
         self.assertEqual(report['status'], 'exported')
+        self.assertEqual(report['destination'], str(self.dest))
+        self.assertEqual(report['requested_destination'], str(self.dest))
+        self.assertIsNone(report['cleanup_diagnostic'])
+        self.assertEqual(list(next(self.root.glob('.physics-export-*')).iterdir()), [])
         self.assertEqual(hashlib.sha256(data).hexdigest(), manifest['sha256'])
         self.assertEqual(len(data), manifest['bytes'])
 
@@ -49,6 +53,31 @@ class PublicationTests(unittest.TestCase):
             self.export()
         self.assertTrue((self.dest / 'transforms.json').is_file())
         self.assertEqual((next(self.root.glob('.physics-export-*')) / 'foreign').read_text(), 'foreign')
+
+    def test_inner_payload_replaced(self):
+        verify = publication._verify_payload
+        def swap(fd, expected):
+            stage = next(self.root.glob('.physics-export-*'))
+            (stage / 'payload').rename(stage / 'original')
+            (stage / 'payload').mkdir()
+            return verify(fd, expected)
+        with patch.object(publication, '_verify_payload', side_effect=swap):
+            with self.assertRaises(physics.BackendError) as error:
+                self.export()
+        self.assertEqual(error.exception.report['code'], 'PHYSICS_PUBLICATION_UNAVAILABLE')
+        self.assertFalse(self.dest.exists())
+        self.assertEqual(list(next(self.root.glob('.physics-export-*')).iterdir()), [])
+
+    def test_cleanup_failure_after_commit(self):
+        with patch.object(atomic_publish, '_clear_private_directory_fd',
+                          side_effect=OSError(errno.EIO, 'cleanup failed')):
+            report = self.export()
+        self.assertEqual(report['status'], 'exported')
+        self.assertEqual(report['destination'], str(self.dest))
+        self.assertEqual(report['requested_destination'], str(self.dest))
+        self.assertIn('cleanup failed', report['cleanup_diagnostic'])
+        self.assertTrue((self.dest / 'transforms.json').is_file())
+        self.assertTrue((self.dest / 'export.json').is_file())
 
     def test_changed_inventory_is_rejected(self):
         verify = publication._verify_payload
@@ -120,10 +149,15 @@ class PublicationTests(unittest.TestCase):
             parent.rename(moved)
             parent.mkdir()
             (parent / 'foreign').write_text('kept')
+            (parent / 'out').mkdir()
+            (parent / 'out' / 'foreign').write_text('unrelated')
             rename(*args)
         with patch.object(publication, 'rename_no_replace_at', side_effect=move):
-            self.export()
-        self.assertFalse(self.dest.exists())
+            report = self.export()
+        self.assertEqual(report['status'], 'exported')
+        self.assertIsNone(report['destination'])
+        self.assertEqual(report['requested_destination'], str(self.dest))
+        self.assertEqual((self.dest / 'foreign').read_text(), 'unrelated')
         self.assertEqual((parent / 'foreign').read_text(), 'kept')
         self.assertTrue((moved / 'out' / 'transforms.json').is_file())
 

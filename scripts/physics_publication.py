@@ -1,4 +1,5 @@
 """Publish an exact inventory through pinned, private directory descriptors."""
+import errno
 import hashlib
 import os
 from pathlib import PurePosixPath
@@ -57,8 +58,17 @@ def _verify_payload(directory, expected):
         raise ValueError('Staged inventory changed')
 
 
+class DirectoryCleanupError(OSError):
+    """The directory committed, but completion or cleanup failed."""
+    committed = True
+
+    def __init__(self, receipt):
+        super().__init__(errno.EIO, 'directory committed; completion or cleanup is pending')
+        self.receipt = dict(receipt)
+
+
 def publish_checked_directory(destination, files):
-    """Write and publish byte payloads, refusing any inventory change."""
+    """Publish verified bytes; private stages do not isolate hostile same-user races."""
     expected = {}
     for name, data in files.items():
         path = PurePosixPath(name)
@@ -69,27 +79,42 @@ def publish_checked_directory(destination, files):
         expected[name] = (len(data), hashlib.sha256(data).hexdigest())
     if not expected:
         raise ValueError('Empty publication inventory')
-    with pinned_directory_fd(destination.parent) as parent:
-        with private_stage_fd(parent, prefix='.physics-export-') as stage:
-            os.mkdir('payload', 0o700, dir_fd=stage)
-            payload = os.open('payload', os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=stage)
-            try:
-                for name, data in files.items():
-                    parts = name.split('/')
-                    current = os.dup(payload)
-                    try:
-                        for part in parts[:-1]:
-                            try:
-                                os.mkdir(part, 0o700, dir_fd=current)
-                            except FileExistsError:
-                                pass
-                            child = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=current)
+    committed = False
+    receipt = None
+    try:
+        with pinned_directory_fd(destination.parent) as parent:
+            with private_stage_fd(parent, prefix='.physics-export-') as stage:
+                os.mkdir('payload', 0o700, dir_fd=stage)
+                payload = os.open('payload', os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=stage)
+                try:
+                    for name, data in files.items():
+                        parts = name.split('/')
+                        current = os.dup(payload)
+                        try:
+                            for part in parts[:-1]:
+                                try:
+                                    os.mkdir(part, 0o700, dir_fd=current)
+                                except FileExistsError:
+                                    pass
+                                child = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=current)
+                                os.close(current)
+                                current = child
+                            _write_file(current, parts[-1], data)
+                        finally:
                             os.close(current)
-                            current = child
-                        _write_file(current, parts[-1], data)
-                    finally:
-                        os.close(current)
-                _verify_payload(payload, expected)
-                rename_no_replace_at(stage, 'payload', parent, destination.name)
-            finally:
-                os.close(payload)
+                    _verify_payload(payload, expected)
+                    held = os.fstat(payload)
+                    named = os.stat('payload', dir_fd=stage, follow_symlinks=False)
+                    if not os.path.samestat(held, named):
+                        raise OSError(errno.ESTALE, 'verified publication payload name changed')
+                    receipt = {'identity': (held.st_dev, held.st_ino)}
+                    rename_no_replace_at(stage, 'payload', parent, destination.name)
+                    committed = True
+                finally:
+                    os.close(payload)
+
+    except BaseException as exc:
+        if committed:
+            raise DirectoryCleanupError(receipt) from exc
+        raise
+    return receipt
