@@ -90,6 +90,38 @@ class IESTests(unittest.TestCase):
                 with self.subTest(endpoint=endpoint, phi=phi):
                     self.assertEqual(data.sample_candela(90, phi), 30)
 
+    def test_equivalent_azimuths_on_close_grid_lines(self):
+        data = parse_ies(fixture(vertical='0 90', horizontal='0 1 1.00000000000001 360',
+                                 counts='2 4', samples='0 0 0 10 0 30 0 0'))
+        for phi in (1, -359, -719, 1 - 360 * 10**16):
+            with self.subTest(phi=phi):
+                self.assertEqual(data.sample_candela(90, phi), 10)
+
+    def test_negative_azimuth_between_close_grid_lines(self):
+        step = math.ulp(360.0)
+        angles = f'0 {360 - 2 * step} {360 - step} 360'
+        data = parse_ies(fixture(vertical='0 90', horizontal=angles,
+                                 counts='2 4', samples='0 0 0 10 0 30 0 0'))
+        self.assertEqual(data.sample_candela(90, -1.5 * step), 20)
+
+    def test_small_weight_below_upper_endpoint(self):
+        lower = 1.0000000000000213
+        query = math.nextafter(90.0, 0.0)
+        expected = 1e17 * (90 - query) / (90 - lower)
+        vertical = parse_ies(fixture(vertical=f'0 {lower} 90', samples='0 1e17 0'))
+        horizontal = parse_ies(fixture(vertical='0 90', horizontal=f'0 {lower} 90',
+                                       counts='2 3', samples='0 0 0 1e17 0 0'))
+        with self.subTest(axis='vertical'):
+            self.assertAlmostEqual(vertical.sample_candela(query, 0), expected)
+        with self.subTest(axis='horizontal'):
+            self.assertAlmostEqual(horizontal.sample_candela(90, query), expected)
+
+    def test_tiny_offset_with_large_intensity(self):
+        data = parse_ies(fixture(vertical='0 90', horizontal='0 270 360',
+                                 counts='2 3', samples='0 0 0 1e100 0 0'))
+        expected = 1e100 * math.ulp(0.0) / 90
+        self.assertAlmostEqual(data.sample_candela(90, -math.ulp(0.0)) / expected, 1)
+
     def test_negative_azimuth_near_full_wrap(self):
         data = parse_ies(fixture(vertical='0 90', horizontal='0 270 360',
                                  counts='2 3', samples='0 0 0 9e16 0 0'))

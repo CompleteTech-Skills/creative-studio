@@ -8,6 +8,7 @@ from bisect import bisect_right
 from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
 import math
+import sys
 
 MAX_TEXT = 4_000_000
 MAX_ANGLES = 4096
@@ -16,8 +17,30 @@ MAX_VALUE = 1e100
 
 
 def _bracket(grid, value):
-    index = max(0, min(len(grid) - 2, bisect_right(grid, value) - 1))
-    return index, (value - grid[index]) / (grid[index + 1] - grid[index])
+    """Return the nearer and farther indices, near distance and interval width."""
+    # Negative azimuths here are in [-180, 0). Shifting the upper half
+    # of the grid by 360 is exact, even when adding 360 to the query isn't.
+    if value < 0:
+        right = bisect_right(grid, value, key=lambda angle: angle - 360)
+        left_distance = math.fsum((360, value, -grid[right - 1]))
+        right_distance = (grid[right] - 360) - value
+    else:
+        right = min(len(grid) - 1, bisect_right(grid, value))
+        left_distance = value - grid[right - 1]
+        right_distance = grid[right] - value
+    width = grid[right] - grid[right - 1]
+    if left_distance <= right_distance:
+        return right - 1, right, left_distance, width
+    return right, right - 1, right_distance, width
+
+
+def _interpolate(near, far, distance, width):
+    # Compute the smaller weight directly. If it would be subnormal,
+    # scale the intensity first to preserve its contribution.
+    weight = distance / width
+    if distance and weight < sys.float_info.min:
+        return near + (far / width) * distance
+    return near * (1 - weight) + far * weight
 
 
 @dataclass(frozen=True)
@@ -36,9 +59,9 @@ class Photometry:
         vertical = self.vertical_angles
         if not vertical[0] <= theta_deg <= vertical[-1]:
             return 0.0
-        i, t = _bracket(vertical, theta_deg)
+        v_near, v_far, distance, width = _bracket(vertical, theta_deg)
         def row_value(row):
-            return row[i] * (1 - t) + row[i + 1] * t
+            return _interpolate(row[v_near], row[v_far], distance, width)
         horizontal = self.horizontal_angles
         if len(horizontal) == 1:
             return row_value(self.candela[0])
@@ -47,17 +70,13 @@ class Photometry:
             phi = abs(phi_deg) % period
             phi = min(phi, period - phi)
         else:
-            # Interpolate backwards from the seam before adding 360 can
-            # round a small negative angle to the endpoint.
-            if phi_deg < 0:
-                offset = abs(phi_deg) % 360
-                width = 360 - horizontal[-2]
-                if offset <= width:
-                    u = offset / width
-                    return row_value(self.candela[-1]) * (1 - u) + row_value(self.candela[-2]) * u
-            phi = phi_deg % 360
-        j, u = _bracket(horizontal, phi)
-        return row_value(self.candela[j]) * (1 - u) + row_value(self.candela[j + 1]) * u
+            # Keep the sign during reduction. Below -180 the addition is exact.
+            phi = phi_deg % (-360 if phi_deg < 0 else 360)
+            if phi < -180:
+                phi += 360
+        h_near, h_far, offset, span = _bracket(horizontal, phi)
+        return _interpolate(row_value(self.candela[h_near]), row_value(self.candela[h_far]),
+                            offset, span)
 
     def luminous_flux(self):
         """Integrate the interpolated distribution over the sphere, in lumens."""
