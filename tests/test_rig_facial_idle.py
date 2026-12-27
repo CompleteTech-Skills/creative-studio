@@ -87,6 +87,42 @@ class FacialIdleTests(unittest.TestCase):
                                      reduced_motion=True)
                 self.assertEqual(error.exception.report['code'], 'RIG_FACIAL_IDLE_EMPTY')
 
+    def test_bone_blink_requires_a_scheduled_event(self):
+        rig = fixture()
+        blink = rig.manifest['facial']['expressions']['blink']
+        blink['bones'] = {'head': {'rotation': axis_angle([1, 0, 0], .1).tolist()}}
+        for rate in (0, .01):
+            with self.subTest(rate=rate):
+                clip = facial_idle_clip(rig, duration=1.2, seed=0, blink_rate_hz=rate)
+                self.assertTrue(any(t['target'] == 'eye.left' for t in clip['tracks']))
+        with self.assertRaises(RigError) as error:
+            facial_idle_clip(rig, duration=1.2, seed=0, blink_rate_hz=100)
+        self.assertEqual(error.exception.report['code'], 'RIG_FACIAL_IDLE_BLINK')
+
+    def test_blink_and_gaze_cannot_share_an_active_channel(self):
+        rig = fixture()
+        blink = rig.manifest['facial']['expressions']['blink']
+        for target in ('lid.left::lift', 'lift'):
+            with self.subTest(target=target):
+                blink['morphs'] = {target: 1.}
+                with self.assertRaises(RigError) as error:
+                    facial_idle_clip(rig, duration=1.2, seed=3, blink_rate_hz=100)
+                self.assertEqual(error.exception.report['code'], 'RIG_FACIAL_IDLE_BLINK')
+                facial_idle_clip(rig, duration=1.2, seed=3, blink_rate_hz=100, reduced_motion=True)
+                facial_idle_clip(rig, duration=1.2, seed=3, blink_rate_hz=.01)
+
+    def test_distinct_blink_and_gaze_channels_can_share_a_mesh_or_name(self):
+        rig = fixture()
+        left = rig.geometry.by_id()['lid.left']
+        left.morphs['close'] = deepcopy(left.morphs['lift'])
+        rig.manifest['facial']['expressions']['blink']['morphs'] = {'close': 1., 'lid.right::lift': 1.}
+        clip = facial_idle_clip(rig, duration=1.2, seed=3, blink_rate_hz=100)
+        tracks = {t['target']: t for t in clip['tracks']}
+        peak = tracks['lid.left']['values'][2]
+        self.assertAlmostEqual(peak[0], .25)
+        self.assertAlmostEqual(peak[1], 1.)
+        self.assertAlmostEqual(tracks['lid.right']['values'][2][0], 1.)
+
     def test_moving_eye_playback_matches_baked_lid(self):
         for amplitude in (3., 1e-8):
             with self.subTest(amplitude=amplitude):

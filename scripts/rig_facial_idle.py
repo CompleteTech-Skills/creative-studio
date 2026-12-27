@@ -49,8 +49,6 @@ def facial_idle_clip(rig, *, duration, fps=24, seed=0, blink_rate_hz=.25,
     facial = rig.manifest['facial']
     eyes = facial.get('eyes', [])
     blink = facial.get('expressions', {}).get('blink')
-    require(not blink or not blink.get('bones'), 'RIG_FACIAL_IDLE_BLINK',
-            'The blink expression must use morph controls only.')
     rng = random.Random(seed)
     times = {0., float(duration)}
     blinks = []
@@ -80,6 +78,19 @@ def facial_idle_clip(rig, *, duration, fps=24, seed=0, blink_rate_hz=.25,
                 c['type'] not in ('aim', 'copy-rotation') for c in rotation_constraints),
                 'RIG_FACIAL_IDLE_CONSTRAINT',
                 'Eye rotation constraints must be idempotent during playback.')
+    gaze_channels = {(b['mesh'], b['morph']) for b in facial.get('eyelids', [])} if len(darts) > 1 else set()
+    owned_meshes = {mesh_id for mesh_id, _ in gaze_channels}
+    if blinks:
+        require(not blink.get('bones'), 'RIG_FACIAL_IDLE_BLINK',
+                'The blink expression must use morph controls only.')
+        for target in blink['morphs']:
+            qualifier, name = target.split('::', 1) if '::' in target else (None, target)
+            for mesh in rig.geometry.meshes:
+                if name not in mesh.morphs or qualifier not in (None, mesh.id):
+                    continue
+                require((mesh.id, name) not in gaze_channels, 'RIG_FACIAL_IDLE_BLINK',
+                        'Blink and gaze cannot drive the same eyelid morph.', asset=mesh.id+'::'+name)
+                owned_meshes.add(mesh.id)
     poses = []
     for time in sorted(times):
         pose = neutral_pose(rig.skeleton)
@@ -114,12 +125,6 @@ def facial_idle_clip(rig, *, duration, fps=24, seed=0, blink_rate_hz=.25,
     # Timestamp is fixed because this is generated content, not a receipt.
     provenance = dict(schema_version=1, tool_version='1.0.0', operation='Procedural facial idle',
                       created_at='2000-01-01T00:00:00Z', input_hashes={}, ancestry=[])
-    owned_meshes = {b['mesh'] for b in facial.get('eyelids', [])} if len(darts) > 1 else set()
-    if blinks:
-        for target in blink['morphs']:
-            qualifier, name = target.split('::', 1) if '::' in target else (None, target)
-            owned_meshes.update(mesh.id for mesh in rig.geometry.meshes
-                                if name in mesh.morphs and (qualifier is None or qualifier == mesh.id))
     key_times = sorted(times)
     tracks = []
     if len(darts) > 1:
