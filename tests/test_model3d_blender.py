@@ -120,6 +120,32 @@ class NamedBlenderPartTests(unittest.TestCase):
                 self.assertEqual(caught.exception.report['code'], 'MODEL3D_EXPORT_PATH')
         self.assertEqual(blocker.read_bytes(), b'kept')
 
+    def assert_parent_resolution_refused(self, parent):
+        with mock.patch('model3d_blender.tempfile.TemporaryDirectory') as stage:
+            with self.assertRaises(RigError) as caught:
+                roundtrip_named_part(self.geometry, parent / 'result', **self.args)
+            stage.assert_not_called()
+        error = caught.exception
+        self.assertEqual(error.report['code'], 'MODEL3D_EXPORT_PATH')
+        self.assertNotIn(parent.name, json.dumps(error.report))
+        self.assertIsNone(error.__cause__)
+        self.assertTrue(error.__suppress_context__)
+
+    def test_looping_destination_parent_is_a_structured_refusal(self):
+        loop = self.dest.parent / 'private-loop'
+        try:
+            loop.symlink_to(loop.name, target_is_directory=True)
+        except (OSError, NotImplementedError) as error:
+            self.skipTest(f'Directory symlinks unavailable ({type(error).__name__})')
+        self.addCleanup(loop.unlink)
+        self.assert_parent_resolution_refused(loop)
+
+    def test_parent_resolution_runtime_error_is_redacted(self):
+        # Python 3.12 reports symlink loops as RuntimeError, newer versions as OSError.
+        parent = self.dest.parent / 'private-loop'
+        with mock.patch.object(Path, 'resolve', side_effect=RuntimeError(str(parent))):
+            self.assert_parent_resolution_refused(parent)
+
     def test_nul_in_destination_is_rejected_before_staging(self):
         for destination in (self.dest.with_name('result\0suffix'),
                             self.dest.parent / 'parent\0suffix' / self.dest.name):
@@ -373,6 +399,28 @@ class NamedBlenderPartTests(unittest.TestCase):
                         _verify(changed, self.geometry, edited_part, np.array(self.args['offset_m']),
                                 self.args['base_color'], 'edited.fin', True)
                     self.assertEqual(caught.exception.report['code'], 'MODEL3D_BLENDER_VERIFY')
+
+    @unittest.skipUnless(os.environ.get('HATCH_RIG_BLENDER_TEST') == '1', 'Enable pinned Blender integration.')
+    def test_native_exports_reject_split_shared_material(self):
+        body = self.geometry.by_id()['body']
+        self.geometry.meshes.append(Mesh('tail', body.positions + [4, 0, 0], body.triangles.copy(), name='Tail'))
+        roundtrip_named_part(self.geometry, self.dest, **self.args)
+        changed = self.dest.parent / 'changed.glb'
+        for filename, edited_part, split_part in [('reopened-source.glb', None, 'fin'), ('edited.glb', 'fin', 'tail')]:
+            with self.subTest(export=filename):
+                def split_clay(document, binary):
+                    clay, primitive = material_for_part(document, split_part)
+                    self.assertEqual(clay['name'], 'Clay')
+                    primitive['material'] = len(document['materials'])
+                    document['materials'].append(clay.copy())
+
+                mutate_glb(self.dest / filename, changed, split_clay)
+                meshes = load_character_model(changed).geometry.by_id()
+                self.assertNotEqual(meshes['body'].material, meshes[split_part].material)
+                with self.assertRaisesRegex(RigError, 'material sharing') as caught:
+                    _verify(changed, self.geometry, edited_part, np.array(self.args['offset_m']),
+                            self.args['base_color'], 'edited.fin', True)
+                self.assertEqual(caught.exception.report['code'], 'MODEL3D_BLENDER_VERIFY')
 
     @unittest.skipUnless(os.environ.get('HATCH_RIG_BLENDER_TEST') == '1', 'Enable pinned Blender integration.')
     def test_native_output_material_and_fixture_negative_controls(self):

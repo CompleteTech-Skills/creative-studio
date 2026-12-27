@@ -156,6 +156,9 @@ def _verify(path, geometry, part, delta, color, material_name, fixture):
             'The independent reader found different fixture provenance.')
     decoded = imported.geometry
     require(set(decoded.by_id()) == set(by_id), 'MODEL3D_BLENDER_VERIFY', 'Reopened mesh IDs changed.')
+    # _profile guarantees unique expected names, including any copy for the edit.
+    # Blender may reorder slots, but all users of a slot must share one index.
+    material_indices = {}
     for actual in decoded.meshes:
         source = by_id[actual.id]
         positions = np.asarray(source.positions, dtype=np.float32)
@@ -189,7 +192,10 @@ def _verify(path, geometry, part, delta, color, material_name, fixture):
                 'MODEL3D_BLENDER_VERIFY', 'Exported part material exceeds the supported opaque, untextured profile.',
                 asset=source.id)
         expected_color = color if source.id == part else expected.get('baseColorFactor', [1]*4)
-        require(actual_mat.get('name') == (material_name if source.id == part else old['name'])
+        expected_name = material_name if source.id == part else old['name']
+        require(material_indices.setdefault(expected_name, index) == index,
+                'MODEL3D_BLENDER_VERIFY', 'Exported material sharing changed.', asset=source.id)
+        require(actual_mat.get('name') == expected_name
                 and np.allclose(pbr.get('baseColorFactor', [1]*4), expected_color, rtol=0, atol=1e-6)
                 and all(abs(pbr.get(k, 1) - expected.get(k, 1)) <= 1e-6 for k in ('roughnessFactor', 'metallicFactor')),
                 'MODEL3D_BLENDER_VERIFY', 'Exported part material differs from the expected edit.', asset=source.id)
@@ -209,15 +215,16 @@ def roundtrip_named_part(geometry, destination, *, part, offset_m, base_color, f
     destination = Path(destination)
     require('\0' not in str(destination), 'MODEL3D_EXPORT_PATH',
             'Named-part export destination cannot contain a NUL byte.')
-    destination = destination.absolute()
     try:
+        destination = destination.absolute()
         destination = destination.parent.resolve(strict=True) / destination.name
         require(not destination.exists() and not destination.is_symlink(), 'MODEL3D_EXPORT_EXISTS',
                 'Named-part export requires a new destination.')
         staging = tempfile.TemporaryDirectory(prefix='.model3d-blender-', dir=destination.parent)
-    except OSError as error:
+    except (OSError, RuntimeError) as error:
+        # Path.resolve raises RuntimeError for symlink loops before Python 3.13.
         raise RigError('MODEL3D_EXPORT_PATH', 'Named-part export needs a writable existing parent directory.',
-                       observed=dict(errno=error.errno, error=type(error).__name__)) from None
+                       observed=dict(errno=getattr(error, 'errno', None), error=type(error).__name__)) from None
     with staging as directory:
         stage = Path(directory)
         out = stage / 'payload'

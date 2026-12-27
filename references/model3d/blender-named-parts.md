@@ -12,8 +12,8 @@ Use a new destination inside a trusted, existing directory on a filesystem
 supporting exclusive rename. Under WSL, use the Linux filesystem for the
 destination. Blender receives only the generated source GLB and the two
 projects it writes under the private working directory.
-A missing, non-directory or unwritable parent, or a NUL byte anywhere in the
-destination path, stops with `MODEL3D_EXPORT_PATH`.
+A missing, non-directory or unwritable parent, a symlink loop in the parent
+path or a NUL byte anywhere in the destination path stops with `MODEL3D_EXPORT_PATH`.
 A destination that appears before publication stops with
 `MODEL3D_EXPORT_EXISTS`, and a filesystem that cannot publish without
 replacement stops with `MODEL3D_EXPORT_PUBLISH`. Nothing is published in any
@@ -62,6 +62,8 @@ Verification permits exporter vertex renumbering and normal splits while
 checking every oriented triangle and its owning part. Both reopened exports
 must omit animations, skins, joint and weight attributes, morph targets and
 mesh or node weights. The color and scalar material tolerance is 1e-6.
+Each reopened export must preserve a single material index for all parts
+sharing a slot, except for the edited target's private copy in `edited.glb`.
 The raw output material check rejects vertex colors, textures, double-sided
 rendering, non-opaque alpha modes, emission and shader extensions, even when
 the name and numeric factors still match. Explicit default opaque/single-sided/zero
