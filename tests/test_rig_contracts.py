@@ -179,6 +179,16 @@ class RigContractTests(unittest.TestCase):
         with self.assertRaises(RigError):
             validate_contract(validate_rig(self.rig), 'RigExportReceipt')
 
+    def test_export_receipt_accepts_only_complete_size_warnings(self):
+        receipt = export_gltf(self.rig, self.root / 'receipt.glb')
+        # The largest file that a GLB header can describe.
+        warning = dict(code='RIG_LIMIT_SOURCE', message='Too large.', expected=256*1024**2, observed=2**32-1)
+        validate_contract({**receipt, 'warnings': [warning]}, 'RigExportReceipt')
+        for warnings in ([], ['Too large.'], [{**warning, 'extra': True}], [{**warning, 'observed': 2**32}],
+                         [{key: value for key, value in warning.items() if key != 'observed'}]):
+            with self.subTest(warnings=warnings), self.assertRaises(RigError):
+                validate_contract({**receipt, 'warnings': warnings}, 'RigExportReceipt')
+
     def test_retained_blender_report_contract_requires_reopen_evidence(self):
         # This is schema coverage of retained real Blender output, not a new
         # Blender execution. Opt-in integration tests execute both modes.

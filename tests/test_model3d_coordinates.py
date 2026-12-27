@@ -18,7 +18,7 @@ class Coordinates(unittest.TestCase):
         np.testing.assert_allclose(back.meshes[0].positions,g.meshes[0].positions,atol=1e-12)
         self.assertEqual(changed.meshes[0].name,'Left hand')
         np.testing.assert_array_equal(g.meshes[0].positions,before.meshes[0].positions)
-        np.testing.assert_allclose(m@np.array([1,2,3,1]),[4,5,6,1])
+        np.testing.assert_allclose(m @ np.array([1,2,3,1]),[4,5,6,1])
     def test_reflection_winding(self):
         g=transform_geometry(self.geometry(),conversion_matrix(source_basis='left-handed-y-up'))
         np.testing.assert_array_equal(g.meshes[0].triangles,[[0,2,1]])
@@ -128,8 +128,8 @@ class Coordinates(unittest.TestCase):
         np.testing.assert_allclose(-world[:3,2],[0,-1,0])
         # Optical-local -Z is opposite the actor/object +Z axis.
         np.testing.assert_allclose(world[:3,2],[0,1,0])
-        np.testing.assert_allclose(world@np.array([0,0,-2,1]),[1,1,-2,1])
-        np.testing.assert_allclose(world@np.array([1,0,-2,1]),[2,1,-2,1])
+        np.testing.assert_allclose(world @ np.array([0,0,-2,1]),[1,1,-2,1])
+        np.testing.assert_allclose(world @ np.array([1,0,-2,1]),[2,1,-2,1])
     def test_invalid_and_tiny(self):
         for scale in [True,0,1e-7,float('nan'),10**5000]:
             with self.assertRaises(RigError):conversion_matrix(unit_scale=scale)
