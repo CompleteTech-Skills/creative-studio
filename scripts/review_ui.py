@@ -10,11 +10,13 @@ def build_decomposition_review(root, destination):
     return build_decomposition(root, destination)
 
 
-def build_review(root, data, destination):
+def build_review(root, data, destination, *, onion_skin=False):
     import hatch
     from export_assets import export_assets
-    template = hatch.review_template(root, data)
     out = hatch._destination(root, destination)
+    from puppet2d_onionskin import _staged_text, check_output, write_with_profile_states
+    check_output(out, onion_skin=onion_skin)
+    template = hatch.review_template(root, data)
     if out.exists():
         raise ValueError('review destination must be new; rebuild after artifact changes')
     profile = hatch.load_profile(root / 'profile.json')
@@ -33,14 +35,26 @@ def build_review(root, data, destination):
     hatch.atomic(out / 'identity.json', hatch.read(root / 'pet_request.json').get('identity', {}))
     style = hatch.style_provenance(root, data)
     hatch.atomic(out / 'style-provenance.json', style)
-    payload = json.dumps({'template': template, 'evidence': evidence,
+    shell = (Path(__file__).parents[1] / 'assets/review.html').read_text(encoding='utf-8')
+    base_payload = {
+        'template': template, 'evidence': evidence,
         'state_guidance': {state['id']: {'purpose': state['purpose'],
             'generation': state['generation'], 'playback': state.get('playback', {}),
             'durations': state['durations']} for state in profile['states']},
         'identity': hatch.read(root / 'pet_request.json').get('identity', {}),
         'style': style,
-        'origins': {j['id']: hatch.source_origin(j) for j in data['jobs']}}).replace('<', '\\u003c')
-    shell = (Path(__file__).parents[1] / 'assets/review.html').read_text(encoding='utf-8')
-    (out / 'review.html').write_text(shell.replace('__REVIEW_DATA__', payload), encoding='utf-8')
+        'origins': {j['id']: hatch.source_origin(j) for j in data['jobs']}}
+
+    def render_html(skin=None):
+        skins = {} if skin is None else {'onion_skin': skin}
+        payload = json.dumps({**skins, **base_payload}).replace('<', '\\u003c')
+        return shell.replace('__REVIEW_DATA__', payload)
+
+    if onion_skin:
+        write_with_profile_states(out / 'review.html', render_html, root / 'frames', profile,
+                                  out / 'onion-skin', fresh_desk=out)
+    else:
+        with _staged_text(out / 'review.html', render_html()) as publish_html:
+            publish_html()
     return {'review_ui': str(out / 'review.html'), 'receipt_template': str(out / 'review-template.json'),
             'accepted': False, 'instructions': 'Inspect evidence, fill each dimension and warning note, download JSON and submit through hatch.py review.'}
