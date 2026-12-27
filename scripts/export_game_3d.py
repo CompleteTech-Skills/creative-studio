@@ -37,6 +37,13 @@ def generate_sidecar(rig, glb, target):
         raise ValueError('Native rig validation failed')
     captured = read_gltf(glb)
     doc = captured.json
+    # Native GLBs are self-contained. Images are not loaded by read_gltf,
+    # so inspect both resource types rather than relying on its dependencies.
+    for collection in ('buffers', 'images'):
+        for resource in doc.get(collection, []):
+            if 'uri' in resource and (not isinstance(resource['uri'], str)
+                                      or not resource['uri'].startswith('data:')):
+                raise ValueError('GLB must not reference external buffers or images')
     signature = rig_signature(rig.manifest)
     if extras_object(doc.get('asset', {}), 'hatchRig').get('sha256') != signature:
         raise ValueError('GLB provenance does not match the native rig')

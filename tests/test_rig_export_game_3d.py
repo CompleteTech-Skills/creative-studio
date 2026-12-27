@@ -4,6 +4,7 @@ import hashlib
 import json
 from pathlib import Path
 import subprocess
+import struct
 import sys
 import tempfile
 import unittest
@@ -95,3 +96,35 @@ class GameSidecarTests(unittest.TestCase):
         other = fixture(self.root, name='other')
         with self.assertRaises(ValueError):
             generate_sidecar(other, self.glb, 'unity')
+
+    def test_cli_rejects_external_buffer_and_image_without_overwriting(self):
+        from export_game_3d import generate_sidecar
+        captured = read_gltf(self.glb)
+        script = Path(__file__).resolve().parents[1] / 'scripts' / 'export_game_3d.py'
+        for kind in ('buffer', 'image'):
+            with self.subTest(kind=kind):
+                dependency = self.root / (kind + '.bin')
+                payload = captured.buffers[0] if kind == 'buffer' else b'image bytes'
+                dependency.write_bytes(payload)
+                doc = deepcopy(captured.json)
+                if kind == 'buffer':
+                    doc['buffers'][0]['uri'] = dependency.name
+                else:
+                    doc['images'] = [{'uri': dependency.name}]
+                chunk = json.dumps(doc, separators=(',', ':')).encode()
+                chunk += b' ' * (-len(chunk) % 4)
+                binary = captured.buffers[0] + b'\0' * (-len(captured.buffers[0]) % 4)
+                chunks = (struct.pack('<II', len(chunk), 0x4E4F534A) + chunk
+                          + struct.pack('<II', len(binary), 0x004E4942) + binary)
+                glb = self.root / (kind + '.glb')
+                glb.write_bytes(struct.pack('<4sII', b'glTF', 2, len(chunks) + 12) + chunks)
+                original_glb = glb.read_bytes()
+                with self.assertRaisesRegex(ValueError, 'external'):
+                    generate_sidecar(self.rig, glb, 'unity')
+                result = subprocess.run([sys.executable, str(script), '--run-dir', str(self.rig.root),
+                                         '--glb', str(glb), '--target', 'unity', '--output', str(dependency)],
+                                        capture_output=True)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(b'external', result.stderr)
+                self.assertEqual(dependency.read_bytes(), payload)
+                self.assertEqual(glb.read_bytes(), original_glb)
