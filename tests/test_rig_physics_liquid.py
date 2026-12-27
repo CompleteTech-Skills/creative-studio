@@ -1,6 +1,11 @@
 """Actual native liquid lifecycle; opt-in, no synthetic success evidence."""
 from pathlib import Path
+import gzip
+import io
 import os
+import runpy
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
 import sys
 import struct
 import zlib
@@ -85,6 +90,42 @@ class NativeLiquidTests(unittest.TestCase):
             self.assertFalse(root.exists())
 
 
+class LiquidWorkerSampleTests(unittest.TestCase):
+    def test_empty_bobj_rejects_stale_replay(self):
+        class Identity:
+            def __init__(self,*args):pass
+            def inverted(self):return self
+            def __matmul__(self,value):return value
+
+        def mesh(points,faces):
+            return SimpleNamespace(vertices=[SimpleNamespace(co=p) for p in points],
+                loop_triangles=[SimpleNamespace(vertices=f) for f in faces],calc_loop_triangles=Mock())
+
+        points=[(x,y,z) for x in (-1,1) for y in (-1,1) for z in (-1,1)]
+        faces=[(a,b,c) for i,j,k,l in [(0,1,3,2),(4,6,7,5),(0,4,5,1),(2,3,7,6),(0,2,6,4),(1,5,7,3)]
+               for a,b,c in [(i,j,k),(i,k,l)]]
+        bpy=Mock()
+        bpy.path.abspath=str
+        mathutils=SimpleNamespace(Matrix=Identity,Quaternion=None,Vector=None)
+        with patch.dict(sys.modules,bpy=bpy,mathutils=mathutils):
+            sample=runpy.run_path(str(Path(core.__file__).with_name('physics_liquid_worker.py')))['sample']
+        with tempfile.TemporaryDirectory() as name:
+            core._write(Path(name)/'mesh/fluid_mesh_0003.bobj.gz',gzip.compress(bytes(12)))
+            modifier=Mock()
+            modifier.domain_settings.cache_directory=name
+            domain=Mock(matrix_world=Identity(),data=mesh(points,faces),modifiers={'Native liquid domain':modifier})
+            evaluated=domain.evaluated_get.return_value
+            for surface in (mesh([],[]),mesh(points,faces)):
+                evaluated.to_mesh.return_value=surface
+                self.assertEqual(sample(Mock(),domain,reversed([2]),100,100),[dict(frame=2,vertices=[],triangles=[])])
+            for surface in (mesh(points[:3],[(0,1,2)]),mesh([(0,0,0)]+points[1:],faces),
+                            mesh(points,faces[:-1]+[faces[0]])):
+                evaluated.to_mesh.return_value=surface
+                with self.assertRaisesRegex(ValueError,'empty liquid cache'):
+                    sample(Mock(),domain,reversed([2]),100,100)
+            self.assertEqual(evaluated.to_mesh_clear.call_count,5)
+
+
 class LiquidAdmissionAndCacheTests(unittest.TestCase):
     def _minimal_cache(self,root,*,backend_override=None,report_override=None,world_override=None):
         world,payloads,settings=build_liquid_inputs(frames=3,resolution=8)
@@ -95,22 +136,144 @@ class LiquidAdmissionAndCacheTests(unittest.TestCase):
         _,meshes,_,_=core._source_admission(root/'inputs',world,'project.json')
         core._write(root/'world.json',world_bytes);core._write(root/'liquid-settings.json',settings_bytes)
         worker=Path(core.__file__).with_name('physics_liquid_worker.py').read_bytes()
-        blend=b'fake-blend'
+        # Structural fixture for the container reader only.
+        def block(code,data=b''):
+            return struct.pack('<4sI16x',code,len(data))+data
+        blend=b'BLENDER-v405'+block(b'SC')+block(b'OB')+block(b'DNA1',b'SDNANAME')+block(b'ENDB')
         core._write(root/'scene.blend',blend);core._write(root/'worker.py',worker)
         job=dict(protocol=1,mode='reopen',expected_blend_sha256=core.digest(blend),world=world,settings=settings,
             meshes=meshes,worker_sha256=core.digest(worker),world_sha256=world_hash,settings_sha256=settings_hash)
         core._write(root/'liquid-job.json',core.canonical(job))
         core._write(root/'replay-report.json',core.canonical(dict(mode='reopen',blend_sha256=core.digest(blend),
-            frames=[0,1,2],version='4.5.3',build=core.SUPPORTED_BLENDER_BUILD)))
-        backend=dict(id='blender',adapter_version=core.ADAPTER_VERSION,application_version='Blender 4.5.3')
+            frames=[0,1,2],version='4.5.3 LTS',build=core.SUPPORTED_BLENDER_BUILD)))
+        backend=dict(id='blender',adapter_version=core.ADAPTER_VERSION,application_version='Blender 4.5.3 LTS',
+            platform='linux',executable_sha256=core.digest(b'fixture'),
+            device='cpu',precision='mixed',solver_name='Blender Mantaflow liquid',solver_version='bundled with Blender')
         if backend_override is not None:backend.update(backend_override)
         report=dict(world_sha256=world_hash,settings_sha256=settings_hash,
-            native_bake=True,version='4.5.3') if report_override is None else report_override
+            protocol=1,backend='Blender Mantaflow',native_bake=True,version='4.5.3 LTS',build=core.SUPPORTED_BLENDER_BUILD,
+            frame_count=3,render_frames=settings['render_frames'],cache_format='OPENVDB+BOBJECT',
+            observed=dict(resolution=8,viscosity=0.,viscosity_enabled=False,
+                **{k:settings[k] for k in ('mesh_scale','particle_radius','cfl','minimum_substeps','maximum_substeps','boundaries')}))
+        if report_override is not None:report=report_override
+        from PIL import Image
+        image=Image.new('RGB',(settings['render_size'],)*2)
+        image.putpixel((0,0),(255,255,255))
+        png=io.BytesIO()
+        image.save(png,'PNG')
+        for frame in settings['render_frames']:
+            for prefix in ('','replay-'):
+                core._write(root/f'{prefix}frame-{frame:04d}.png',png.getvalue())
         core._write(root/'liquid-report.json',core.canonical(report))
         manifest=dict(protocol=1,kind='hatch-native-liquid-cache',world_sha256=world_hash,
             settings_sha256=settings_hash,files=core._inventory(root),
-            backend=backend,resources=[],project_manifest='project.json')
+            backend=backend,resources=[dict(elapsed_seconds=1.,peak_memory_bytes=1024,
+                exit_code=0,rss_monitor_supported=True) for _ in range(2)],project_manifest='project.json')
         core._write(root/'liquid-cache.json',core.canonical(manifest))
+
+    @contextmanager
+    def _cache(self,**kwargs):
+        # Isolate retained evidence checks from the separately tested BOBJ decoder.
+        with tempfile.TemporaryDirectory() as name,patch('physics_liquid.verify_geometry',return_value={}):
+            root=Path(name)/'cache'
+            self._minimal_cache(root,**kwargs)
+            verify_cache(root)
+            yield root,core.parse((root/'liquid-cache.json').read_bytes())
+
+    def _reject(self,root,manifest,pattern):
+        (root/'liquid-cache.json').unlink()
+        manifest['files']=core._inventory(root)
+        core._write(root/'liquid-cache.json',core.canonical(manifest))
+        with self.assertRaisesRegex(core.BackendError,pattern):
+            verify_cache(root)
+
+    def test_rehashed_truncated_project(self):
+        with self._cache() as (root,manifest):
+            project=root/'scene.blend'
+            truncated=project.read_bytes()[:-1]
+            project.write_bytes(truncated)
+            for name,key in [('liquid-job.json','expected_blend_sha256'),('replay-report.json','blend_sha256')]:
+                path=root/name
+                record=core.parse(path.read_bytes())
+                record[key]=core.digest(truncated)
+                path.write_bytes(core.canonical(record))
+            self._reject(root,manifest,'Malformed retained native project')
+
+    def test_rehashed_boolean_substitutions(self):
+        for name,key,field,pattern in [
+            ('liquid-job.json','settings','mesh_scale','source job'),
+            ('liquid-report.json','observed','mesh_scale','native setting'),
+            ('liquid-report.json','observed','particle_radius','native setting'),
+            ('liquid-report.json','render_frames',1,'native report timing'),
+            ('replay-report.json','frames',1,'replay binding'),
+        ]:
+            with self.subTest(name=name,field=field),self._cache() as (root,manifest):
+                path=root/name
+                record=core.parse(path.read_bytes())
+                record[key][field]=True
+                path.write_bytes(core.canonical(record))
+                self._reject(root,manifest,pattern)
+
+    def test_resource_records(self):
+        def smaller_limits(world):
+            world['budgets'].update(timeout_seconds=10,memory_bytes=1024**3)
+        with self._cache(world_override=smaller_limits) as (root,manifest):
+            first,second=manifest['resources']
+            for records in ([],[first],[first,second,second],[None,second],
+                    [dict(first,exit_code=1),second],[first,dict(second,exit_code=False)],
+                    [first,dict(second,peak_memory_bytes=1024**3+1)],
+                    [dict(first,peak_memory_bytes=-1),second],[dict(first,elapsed_seconds=True),second],
+                    [dict(first,elapsed_seconds=6),dict(second,elapsed_seconds=5)],
+                    [first,dict(second,rss_monitor_supported=False)],[first,dict(second,rss_monitor_supported=1)],
+                    [first,dict(second,peak_memory_bytes=0)]):
+                with self.subTest(records=records):
+                    manifest['resources']=records
+                    self._reject(root,manifest,'resource records|process measurements|shared deadline')
+
+    def test_backend_and_consistently_rewritten_version(self):
+        with self._cache() as (root,manifest):
+            backend=manifest['backend']
+            for update in [dict(solver_name='Bullet'),dict(solver_version='unknown'),dict(device='gpu'),
+                           dict(application_build='different'),dict(executable_sha256='invalid')]:
+                manifest['backend']={**backend,**update}
+                self._reject(root,manifest,'backend identity')
+            for name in ('liquid-report.json','replay-report.json'):
+                path=root/name
+                record=core.parse(path.read_bytes())
+                record['version']='4.5.4 LTS'
+                path.write_bytes(core.canonical(record))
+            manifest['backend']=dict(backend,application_version='Blender 4.5.4 LTS')
+            self._reject(root,manifest,'backend identity')
+
+    def test_storage_includes_actual_manifest_bytes(self):
+        for key in ('cache_bytes','temporary_bytes'):
+            with self.subTest(key=key),self._cache(world_override=lambda w:w['budgets'].update({key:200000})) as (root,manifest):
+                path=root/'liquid-cache.json'
+                size=sum(entry['bytes'] for entry in manifest['files'])
+                path.write_bytes(path.read_bytes().ljust(200000-size))
+                verify_cache(root)
+                path.write_bytes(path.read_bytes()+b' ')
+                with self.assertRaisesRegex(core.BackendError,'storage limits'):
+                    verify_cache(root)
+
+    def test_simulate_counts_manifest_before_writing(self):
+        world,payloads,settings=build_liquid_inputs(frames=3,resolution=8)
+        world['budgets']['cache_bytes']=200000
+        def process(command,stage,*,label,output_bytes,**kwargs):
+            if label=='simulate':
+                core._write(stage/'scene.blend',b'placeholder')
+            else:
+                remaining=output_bytes-sum(entry['bytes'] for entry in core._inventory(stage))
+                core._write(stage/'padding',bytes(remaining-1))
+            return {}
+        with tempfile.TemporaryDirectory() as name,patch.object(core.BlenderBackend,'_discover',return_value={}), \
+                patch.object(core,'_run_process',process),patch('physics_liquid.verify_geometry'), \
+                patch.object(core,'_write',wraps=core._write) as write:
+            dest=Path(name)/'out'
+            with self.assertRaisesRegex(core.BackendError,'output exceeds admitted storage'):
+                simulate(world,payloads,dest,settings=settings)
+            self.assertFalse(any(call.args[0].name=='liquid-cache.json' for call in write.call_args_list))
+            self.assertFalse(dest.exists())
 
     def test_simulate_rejects_case_alias_sources_before_discovery(self):
         world,payloads,settings=build_liquid_inputs()

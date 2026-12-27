@@ -34,7 +34,14 @@ def sample(scene,domain,frames,max_vertices,max_triangles):
             cache=Path(bpy.path.abspath(domain.modifiers['Native liquid domain'].domain_settings.cache_directory))
             with gzip.open(cache/'mesh'/f'fluid_mesh_{frame+1:04d}.bobj.gz','rb') as stream:
                 native_count=struct.unpack('<i',stream.read(4))[0]
-            if native_count==0:
+            if native_count==0 and (vertices or triangles):
+                # The unmodified cube remains on the original domain object.
+                cage=domain.data
+                cage.calc_loop_triangles()
+                if (len(vertices)!=8 or len(triangles)!=12 or
+                    [tuple(v.co) for v in mesh.vertices]!=[tuple(v.co) for v in cage.vertices] or
+                    triangles!=[list(t.vertices) for t in cage.loop_triangles]):
+                    raise ValueError('Evaluated surface disagrees with empty liquid cache.')
                 vertices=[];triangles=[]
             if any(not math.isfinite(x) for p in vertices for x in p):raise ValueError('Nonfinite liquid geometry.')
             result.append(dict(frame=frame,vertices=vertices,triangles=triangles))

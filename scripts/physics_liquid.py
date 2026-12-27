@@ -7,6 +7,7 @@ certified. Cache hashes provide integrity, not authenticated provenance.
 from pathlib import Path
 import io
 import os
+import re
 import shutil
 import tempfile
 import time
@@ -16,15 +17,41 @@ from physics_liquid_settings import admit
 from physics_liquid_validation import verify_geometry
 
 
+SOLVER_NAME='Blender Mantaflow liquid'
+SOLVER_VERSION='bundled with Blender'
+
+
+def _storage_limit(budgets):
+    return min(256*1024**2,budgets['cache_bytes'],budgets['temporary_bytes'])
+
+
+def _verify_resources(records,budgets):
+    timeout=min(180,budgets['timeout_seconds'])
+    memory=min(2*1024**3,budgets['memory_bytes'])
+    core.require(type(records) is list and len(records)==2,
+        'PHYSICS_CACHE_CORRUPT','Expected simulation and reopen resource records.')
+    elapsed=0
+    for record in records:
+        core.require(type(record) is dict and set(record)=={'exit_code','elapsed_seconds','peak_memory_bytes','rss_monitor_supported'} and
+            type(record['exit_code']) is int and record['exit_code']==0 and
+            record['rss_monitor_supported'] is True and
+            type(record['peak_memory_bytes']) is int and 0<record['peak_memory_bytes']<=memory and
+            type(record['elapsed_seconds']) in (int,float) and 0<record['elapsed_seconds']<=timeout,
+            'PHYSICS_CACHE_CORRUPT','Invalid liquid process measurements or exit status.')
+        elapsed+=record['elapsed_seconds']
+    core.require(elapsed<=timeout,'PHYSICS_CACHE_CORRUPT','Liquid processes exceeded the shared deadline.')
+
+
 def verify_cache(root, *, expected_world_sha256=None):
     with core._Reader(root) as reader:
-        manifest=core.parse(reader.read('liquid-cache.json',1024*1024))
+        manifest_bytes=reader.read('liquid-cache.json',1024*1024)
+        manifest=core.parse(manifest_bytes)
         core.require(type(manifest) is dict and set(manifest)=={'protocol','kind','world_sha256','settings_sha256','files','backend','resources','project_manifest'} and
-            manifest['protocol']==1 and manifest['kind']=='hatch-native-liquid-cache',
+            type(manifest['protocol']) is int and manifest['protocol']==1 and manifest['kind']=='hatch-native-liquid-cache',
             'PHYSICS_CACHE_CORRUPT','Invalid liquid cache manifest.')
         files=manifest['files']
         core.require(type(files) is list and 1<=len(files)<=core.MAX_FILES,'PHYSICS_CACHE_CORRUPT','Invalid liquid inventory.')
-        names=set();total=0;payloads={}
+        names=set();total=len(manifest_bytes);payloads={}
         for entry in files:
             core.require(type(entry) is dict and set(entry)=={'path','bytes','sha256'} and type(entry['bytes']) is int and
                 0<=entry['bytes']<=core.MAX_CACHE_BYTES,'PHYSICS_CACHE_CORRUPT','Invalid inventory entry.')
@@ -45,13 +72,21 @@ def verify_cache(root, *, expected_world_sha256=None):
         reader=Snapshot()
         world=core.parse(reader.read('world.json',1024*1024));settings=core.parse(reader.read('liquid-settings.json',1024*1024))
         world,settings=admit(world,settings)
-        core.require(total<=min(256*1024**2,world['budgets']['cache_bytes'],world['budgets']['temporary_bytes']) and
+        core.require(total<=_storage_limit(world['budgets']) and
             all(entry['bytes']<=world['budgets']['bake_file_bytes'] for entry in files),
             'PHYSICS_CACHE_CORRUPT','Liquid cache exceeds admitted world storage limits.')
+        _verify_resources(manifest['resources'],world['budgets'])
+        version='Blender '+'.'.join(map(str,core.SUPPORTED_BLENDER))
         backend_info=manifest['backend']
-        core.require(type(backend_info) is dict and backend_info.get('id')=='blender' and
-            backend_info.get('adapter_version')==core.ADAPTER_VERSION and
-            type(backend_info.get('application_version')) is str,
+        core.require(type(backend_info) is dict and set(backend_info)=={'id','adapter_version','solver_name','solver_version',
+            'application_version','platform','precision','device','executable_sha256'} and
+            type(backend_info['platform']) is str and backend_info['platform'].strip() and
+            type(backend_info['executable_sha256']) is str and re.fullmatch('[0-9a-f]{64}',backend_info['executable_sha256']) and
+            backend_info['id']=='blender' and
+            backend_info['adapter_version']==core.ADAPTER_VERSION and
+            backend_info['solver_name']==SOLVER_NAME and backend_info['solver_version']==SOLVER_VERSION and
+            backend_info['application_version'] in (version,version+' LTS') and
+            backend_info['device']=='cpu' and backend_info['precision']=='mixed',
             'PHYSICS_CACHE_CORRUPT','Invalid liquid backend identity.')
         core.require(core.digest(core.canonical(world))==manifest['world_sha256'] and
             core.digest(core.canonical(settings))==manifest['settings_sha256'] and
@@ -65,17 +100,23 @@ def verify_cache(root, *, expected_world_sha256=None):
             bundle,meshes,_,_=core._source_admission(private,world,core.path_name(manifest['project_manifest']))
             core.require(set(inputs)==set(bundle['inventory']),'PHYSICS_CACHE_CORRUPT','Liquid source closure differs.')
         worker=Path(__file__).with_name('physics_liquid_worker.py').read_bytes()
-        job=core.parse(reader.read('liquid-job.json',32*1024**2))
-        expected=dict(protocol=1,mode='reopen',expected_blend_sha256=core.digest(reader.read('scene.blend')),
+        blend=reader.read('scene.blend')
+        try:core.blend_container(blend)
+        except core.EvidenceError as exc:
+            raise core.BackendError('PHYSICS_CACHE_CORRUPT','Malformed retained native project: '+str(exc)) from exc
+        job=reader.read('liquid-job.json',32*1024**2)
+        expected=dict(protocol=1,mode='reopen',expected_blend_sha256=core.digest(blend),
             world=world,settings=settings,meshes=meshes,worker_sha256=core.digest(worker),
             world_sha256=manifest['world_sha256'],settings_sha256=manifest['settings_sha256'])
-        core.require(job==expected and reader.read('worker.py')==worker,'PHYSICS_CACHE_CORRUPT','Liquid worker or source job differs.')
+        core.require(job==core.canonical(expected) and reader.read('worker.py')==worker,'PHYSICS_CACHE_CORRUPT','Liquid worker or source job differs.')
         replay=core.parse(reader.read('replay-report.json',1024*1024))
         core.require(type(replay) is dict and replay.get('mode')=='reopen' and
-            replay.get('blend_sha256')==job['expected_blend_sha256'] and replay.get('frames')==list(range(world['frame_range']['end'])),
+            replay.get('blend_sha256')==expected['expected_blend_sha256'] and
+            core.canonical(replay.get('frames'))==core.canonical(list(range(world['frame_range']['end']))),
             'PHYSICS_CACHE_CORRUPT','Liquid replay binding differs.')
         report=core.parse(reader.read('liquid-report.json',1024*1024))
-        core.require(type(report) is dict and report.get('world_sha256')==manifest['world_sha256'] and
+        core.require(type(report) is dict and type(report.get('protocol')) is int and report['protocol']==1 and
+            report.get('backend')=='Blender Mantaflow' and report.get('world_sha256')==manifest['world_sha256'] and
             report.get('settings_sha256')==manifest['settings_sha256'] and report.get('native_bake') is True and
             type(report.get('version')) is str and 'Blender '+report['version']==backend_info['application_version'],
             'PHYSICS_CACHE_CORRUPT','Liquid worker report identity differs.')
@@ -86,9 +127,13 @@ def verify_cache(root, *, expected_world_sha256=None):
         actual=report.get('observed')
         core.require(type(actual) is dict and set(actual)==set(observed),'PHYSICS_CACHE_CORRUPT','Liquid observed settings are incomplete.')
         for key,value in observed.items():
-            same=abs(actual[key]-value)<=1e-6*max(1,abs(value)) if type(value) is float and type(actual[key]) in (int,float) else actual[key]==value
+            if key in ('particle_radius','viscosity','cfl'):
+                same=type(actual[key]) in (int,float) and abs(actual[key])<=10**300 and abs(actual[key]-value)<=1e-6*max(1,abs(value))
+            else:
+                same=core.canonical(actual[key])==core.canonical(value)
             core.require(same,'PHYSICS_CACHE_CORRUPT','Liquid native setting differs: '+key)
-        core.require(report.get('frame_count')==world['frame_range']['end'] and report.get('render_frames')==settings['render_frames'] and
+        core.require(type(report.get('frame_count')) is int and report['frame_count']==world['frame_range']['end'] and
+            core.canonical(report.get('render_frames'))==core.canonical(settings['render_frames']) and
             report.get('cache_format')=='OPENVDB+BOBJECT' and report.get('build')==core.SUPPORTED_BLENDER_BUILD and
             replay.get('version')==report['version'] and replay.get('build')==report['build'],
             'PHYSICS_CACHE_CORRUPT','Liquid native report timing, cache or build differs.')
@@ -124,7 +169,7 @@ def simulate(world, source_payloads, destination, *, settings, executable=None, 
     stage=Path(tempfile.mkdtemp(prefix='.'+destination.name+'.liquid-',dir=destination.parent))
     try:
         backend=core.BlenderBackend(executable);identity=backend._discover()
-        identity={**identity,'solver_name':'Blender Mantaflow liquid','solver_version':'bundled with Blender'}
+        identity={**identity,'solver_name':SOLVER_NAME,'solver_version':SOLVER_VERSION}
         for name,payload in source_payloads.items():
             core.path_name(name);core.require(type(payload) is bytes,'PHYSICS_INPUTS','Source payload must be bytes.')
             core._write(stage/'inputs'/name,payload)
@@ -146,14 +191,15 @@ def simulate(world, source_payloads, destination, *, settings, executable=None, 
                 (stage/'liquid-job.json').unlink();core._write(stage/'liquid-job.json',core.canonical(job))
             resources.append(core._run_process(command,stage,timeout=core._remaining(deadline),
                 memory_bytes=min(2*1024**3,world['budgets']['memory_bytes']),
-                output_bytes=min(256*1024**2,world['budgets']['cache_bytes'],world['budgets']['temporary_bytes']),cancel_token=cancel_token,label=mode))
+                output_bytes=_storage_limit(world['budgets']),cancel_token=cancel_token,label=mode))
         with core._Reader(stage) as reader:verify_geometry(reader,world)
         manifest=dict(protocol=1,kind='hatch-native-liquid-cache',world_sha256=job['world_sha256'],
             settings_sha256=job['settings_sha256'],files=core._inventory(stage),backend=identity,resources=resources,project_manifest=project_manifest)
-        core.require(sum(x['bytes'] for x in manifest['files'])<=min(world['budgets']['cache_bytes'],world['budgets']['temporary_bytes']) and
+        manifest_bytes=core.canonical(manifest)
+        core.require(len(manifest_bytes)+sum(x['bytes'] for x in manifest['files'])<=_storage_limit(world['budgets']) and
             all(x['bytes']<=world['budgets']['bake_file_bytes'] for x in manifest['files']),
             'PHYSICS_RESOURCE_LIMIT','Liquid output exceeds admitted storage limits.')
-        core._write(stage/'liquid-cache.json',core.canonical(manifest))
+        core._write(stage/'liquid-cache.json',manifest_bytes)
         result=verify_cache(stage,expected_world_sha256=job['world_sha256'])
         core._publish(stage,destination)
         return result
