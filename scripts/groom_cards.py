@@ -66,6 +66,19 @@ def _segments_intersect(a, b, c, d):
     return False
 
 
+def _check_tube_perimeters(near, far, diagonal_step):
+    """Check each near ring against the edges connecting it to the far ring."""
+    sides = near.shape[1]  # Rings omit the duplicate seam column.
+    for a in range(sides):
+        b = (a + 1) % sides
+        for c in range(sides):
+            if c in (a, b):
+                continue  # The connecting edge shares a perimeter vertex.
+            for d in (c, (c + diagonal_step) % sides):
+                if _segments_intersect(near[:, a], near[:, b], near[:, c], far[:, d]):
+                    raise ValueError('Guide produces a crossing at a float32 tube perimeter')
+
+
 def _sample(points, spline, t):
     if spline == 'cubic':
         a, b, c, d = points
@@ -196,6 +209,9 @@ def generate_geometry(guide):
                     continue
                 if _segments_intersect(rows[:-1, a], rows[1:, a], rows[:-1, b+1], rows[1:, b]):
                     raise ValueError("Guide produces crossing float32 tube edge and diagonal")
+        # A diagonal steps back one column toward the tip and forward one toward the root.
+        _check_tube_perimeters(rings[:-1], rings[1:], -1)
+        _check_tube_perimeters(rings[1:], rings[:-1], 1)
         # Translate before taking cross products to avoid cancellation at large coordinates.
         relative = rings - rings[:, :1]
         area = np.cross(relative, np.roll(relative, -1, axis=1)).sum(axis=1)

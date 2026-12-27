@@ -91,6 +91,29 @@ class GroomCardsTests(unittest.TestCase):
             point[1] += 2**-21
         groom_cards.generate_geometry(case)
 
+    def test_float32_perimeter_diagonal_crossing(self):
+        def bend(y, reverse):
+            points = [[4, 4, 4], [4, 4.5, 4], [3.25, y, 4], [3.25, y, 4.5]]
+            return guide(cross_section='tube4', segments=1, twist_rad=0,
+                         width_profile=[2, 2], control_points=points[::-1] if reverse else points)
+
+        # Rounding puts vertex 7 in the root plane. Edge 1-2 and diagonal
+        # 3-7 then meet at fractions 4/9 and 8/9. Reverse to test the tip.
+        for reverse in (False, True):
+            with self.subTest(reverse=reverse):
+                with self.assertRaisesRegex(ValueError, 'crossing'):
+                    groom_cards.generate_geometry(bend(5.00000001, reverse))
+                groom_cards.generate_geometry(bend(5.000001, reverse))
+
+    def test_float32_perimeter_longitudinal_crossing(self):
+        # Closing edge 3-4 meets longitudinal edge 2-7.
+        points = [[4, 4, 4], [4, 4.5, 4], [4.875, 5, 3.25], [4.875, 5, 3.75]]
+        for controls in (points, points[::-1]):
+            case = guide(cross_section='tube4', segments=1, twist_rad=0,
+                         width_profile=[2, 2], control_points=controls)
+            with self.subTest(controls=controls), self.assertRaisesRegex(ValueError, 'crossing'):
+                groom_cards.generate_geometry(case)
+
     def test_float32_perimeter_crossing(self):
         for section, width in (('tube4', 3.25), ('tube6', 2.25)):
             with self.subTest(section=section):
