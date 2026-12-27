@@ -338,6 +338,59 @@ class InbetweenTests(unittest.TestCase):
         alpha = np.asarray(vfx2d_inbetween.interpolate(a, b, .5, align_centroids=False))[:, :, 3]
         self.assertEqual(int(alpha[3:5, 3:5].sum()), 0)
 
+    def test_shared_transparent_neighbors_do_not_thicken_moving_ink(self):
+        ink = (200, 40, 10, 200)
+        for height in (1, 5):
+            a = Image.new('RGBA', (12, height))
+            b = Image.new('RGBA', a.size)
+            # Omitting the top row in the taller drawing gives a half-pixel
+            # vertical motion while the middle row still samples solid ink.
+            top = int(height > 1)
+            ImageDraw.Draw(a).line((3, 0, 3, height-1), fill=ink)
+            ImageDraw.Draw(b).line((6, top, 6, height-1), fill=ink)
+            for outer in (False, True):
+                if outer:
+                    for x in (2, 10):
+                        ImageDraw.Draw(b).line((x, top, x, height-1), fill=ink)
+                with self.subTest(height=height, outer=outer):
+                    result = vfx2d_inbetween.interpolate(a, b, .5)
+                    for x in (4, 5):
+                        self.assertEqual(result.getpixel((x, height//2)), (*ink[:3], 100))
+
+    def test_shared_transparent_neighbors_at_diagonal_crossing(self):
+        a = Image.new('RGBA', (10, 6))
+        b = Image.new('RGBA', a.size)
+        ink = (200, 40, 10, 200)
+        a.putpixel((3, 2), ink)
+        for x in (4, 5, 6):
+            b.putpixel((x, 3), ink)
+        # At the crossing only the middle dot and its transparent vertical
+        # neighbor contribute. The side dots enter with tiny weights.
+        for t in (.499, .5, .501):
+            result = vfx2d_inbetween.interpolate(a, b, t)
+            for y in (2, 3):
+                with self.subTest(t=t, y=y):
+                    self.assertAlmostEqual(result.getpixel((4, y))[3], 100, delta=1)
+
+    def test_mixed_axis_motion_weights_shared_stroke_at_crossing(self):
+        a = Image.new('RGBA', (12, 6))
+        b = Image.new('RGBA', a.size)
+        # Only the opaque pixels set the centroid motion to (2, .5).
+        a.putpixel((1, 2), (255, 255, 255, 255))
+        ImageDraw.Draw(b).line((3, 2, 3, 3), fill=(255, 255, 255, 255))
+        ink = (200, 40, 10, 96)
+        ImageDraw.Draw(a).line((6, 2, 6, 4), fill=ink)
+        ImageDraw.Draw(b).rectangle((7, 2, 9, 4), fill=ink)
+        for transpose in (False, True):
+            if transpose:
+                a = a.transpose(Image.Transpose.TRANSPOSE)
+                b = b.transpose(Image.Transpose.TRANSPOSE)
+            pixel = (3, 7) if transpose else (7, 3)
+            for t, expected in ((.25, 48), (.499, 96), (.5, 96), (.501, 96), (.75, 48)):
+                with self.subTest(transpose=transpose, t=t):
+                    result = vfx2d_inbetween.interpolate(a, b, t)
+                    self.assertAlmostEqual(result.getpixel(pixel)[3], expected, delta=1)
+
     def test_shared_faint_mark_survives_integer_crossing(self):
         a = Image.new('RGBA', (10, 1))
         b = Image.new('RGBA', a.size)
