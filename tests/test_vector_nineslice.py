@@ -64,6 +64,45 @@ class NineSliceTests(unittest.TestCase):
                                      (27, 42, 65, 255))
             self.assertIs(meta['css'].get('fill'), True)
 
+    def test_low_depth_gray_transparency_in_all_outputs(self):
+        for depth, key in [(2, 2), (4, 15)]:
+            with self.subTest(depth=depth), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                header = struct.pack('>IIBBBBB', 4, 4, depth, 0, 0, 0, 0)
+                # The first sample is keyed and the other three are opaque black.
+                row = bytes((0, key << (8 - depth))) + bytes(depth // 2 - 1)
+                source = root / 'source.png'
+                source.write_bytes(b'\x89PNG\r\n\x1a\n' + chunk(b'IHDR', header)
+                                   + chunk(b'tRNS', struct.pack('>H', key))
+                                   + chunk(b'IDAT', zlib.compress(row * 4)) + chunk(b'IEND', b''))
+                meta = ns.pack_nineslice(source, root / 'out', margins=(1, 1, 1, 1))
+                for name in ['frame.png', 'frame.9.png', *meta['previews']]:
+                    with self.subTest(name=name), Image.open(root / 'out' / name) as output:
+                        offset = 1 if name == 'frame.9.png' else 0
+                        self.assertEqual(output.getpixel((offset, offset))[3], 0)
+                        self.assertEqual(output.getpixel((offset + 1, offset))[3], 255)
+
+    def test_png_text_cannot_override_image_metadata(self):
+        for gamma in (None, 45455):
+            with self.subTest(gamma=gamma), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                info = PngInfo()
+                if gamma is not None:
+                    info.add(b'gAMA', struct.pack('>I', gamma))
+                info.add_text('gamma', 'linear')
+                info.add_text('chromaticity', 'description', zip=True)
+                info.add_itxt('srgb', 'description')
+                source = root / 'source.png'
+                frame().save(source, pnginfo=info)
+                data = source.read_bytes()
+                source.write_bytes(data[:-12] + chunk(b'tEXt', b'icc_profile\0description') + data[-12:])
+                meta = ns.pack_nineslice(source, root / 'out')
+                for name in ['frame.png', 'frame.9.png', *meta['previews']]:
+                    with self.subTest(name=name), Image.open(root / 'out' / name) as output:
+                        self.assertEqual(output.info.get('gamma'), None if gamma is None else 0.45455)
+                        for field in ('chromaticity', 'srgb', 'icc_profile'):
+                            self.assertNotIn(field, output.info)
+
     def test_rejects_16bit_gray_ramp_and_truecolor_transparency(self):
         for color_type, channels, transparent in [(0, 1, False), (0, 1, True), (2, 3, True)]:
             with self.subTest(color_type=color_type, transparent=transparent), tempfile.TemporaryDirectory() as tmp:
