@@ -12,11 +12,15 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
 import numpy as np
-from rig_errors import RigError
+from rig_errors import RigError, sha256
 from rig_gltf import export_geometry
 from rig_models import Geometry, Mesh, TextureImage
 import model3d_compress
 from model3d_compress import compress_glb
+
+
+def validate_snapshot(path, *, timeout):
+    return {'ok': True, 'asset_sha256': sha256(path)}
 
 
 def make_glb(path, delta=0., triangles=((0, 1, 2),)):
@@ -68,7 +72,7 @@ class CompressionTests(unittest.TestCase):
         self.env.start(); self.addCleanup(self.env.stop)
         self.which = patch('model3d_compress.shutil.which', return_value=str(self.tool))
         self.which_mock = self.which.start(); self.addCleanup(self.which.stop)
-        self.validation = patch('model3d_compress.validate_gltf', return_value={'ok': True})
+        self.validation = patch('model3d_compress.validate_gltf', side_effect=validate_snapshot)
         self.validation_mock = self.validation.start(); self.addCleanup(self.validation.stop)
 
     def assert_code(self, code, **kwargs):
@@ -107,13 +111,52 @@ class CompressionTests(unittest.TestCase):
                 self.assert_code(code, timeout=.1 if mode == 'sleep' else 5)
 
     def test_validation_and_tolerance_gate(self):
-        self.validation_mock.return_value = {'ok': False}
+        self.validation_mock.side_effect = [{'ok': False, 'asset_sha256': sha256(self.output)}]
         self.assert_code('MODEL3D_COMPRESS_VALIDATION')
-        self.validation_mock.return_value = {'ok': True}
+        self.validation_mock.side_effect = validate_snapshot
         make_glb(self.output, delta=.01)
         self.assert_code('MODEL3D_COMPRESS_TOLERANCE')
         _, report = compress_glb(self.source, tolerance_m=.02)
         self.assertGreater(report['max_vertex_error_m'], .009)
+
+    def test_tool_output_replaced_before_validation(self):
+        make_glb(self.output, delta=.01)
+
+        def replace_output(path, *, timeout):
+            output = Path((self.root/'args').read_text().splitlines()[2])
+            replacement = output.with_suffix('.new')
+            replacement.write_bytes(self.source.read_bytes())
+            replacement.replace(output)
+            return validate_snapshot(path, timeout=timeout)
+
+        self.validation_mock.side_effect = replace_output
+        self.assert_code('MODEL3D_COMPRESS_TOLERANCE')
+        snapshot = self.validation_mock.call_args.args[0]
+        self.assertNotEqual(snapshot.parent, Path((self.root/'args').read_text().splitlines()[2]).parent)
+        self.assertFalse(snapshot.exists())
+
+    def test_validation_requires_matching_digest(self):
+        for report in ({'ok': True}, {'ok': True, 'asset_sha256': '0' * 64}):
+            with self.subTest(report=report):
+                self.validation_mock.side_effect = [report]
+                self.assert_code('MODEL3D_COMPRESS_VALIDATION')
+
+    def test_preflight_and_import_require_matching_digests(self):
+        for name in ('read_gltf', 'load_character_model'):
+            real = getattr(model3d_compress, name)
+            for side in ('input', 'output'):
+                def wrong_digest(path, *args, **kwargs):
+                    result = real(path, *args, **kwargs)
+                    if (path.name == 'input.glb') == (side == 'input'):
+                        if name == 'read_gltf':
+                            result.source_sha256 = '0' * 64
+                        else:
+                            result.report['source_sha256'] = '0' * 64
+                    return result
+
+                with self.subTest(name=name, side=side), patch.object(
+                        model3d_compress, name, side_effect=wrong_digest):
+                    self.assert_code('MODEL3D_COMPRESS_CORRESPONDENCE')
 
     def test_unverifiable_correspondence_rejected(self):
         make_glb(self.output, triangles=((0, 2, 1),))
@@ -234,10 +277,8 @@ class CompressionTests(unittest.TestCase):
             preflight.calls += 1
             return result
         preflight.calls = 0
-        model = type('Model', (), {'geometry': Geometry([Mesh('part', np.zeros((3, 3)),
-                                                             np.array([[0, 1, 2]]))])})()
         with patch.object(model3d_compress, 'preflight_gltf', side_effect=preflight), \
-             patch.object(model3d_compress, 'load_character_model', return_value=model) as load:
+             patch.object(model3d_compress, 'load_character_model', wraps=model3d_compress.load_character_model) as load:
             self.assert_code('MODEL3D_COMPRESS_CORRESPONDENCE')
             self.assertEqual(load.call_count, 1)
 

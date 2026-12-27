@@ -6,6 +6,7 @@ rejected; installing or wiring a decoder is outside this module's scope.
 """
 from __future__ import annotations
 
+import hashlib
 import math
 from pathlib import Path
 import shutil
@@ -53,7 +54,7 @@ def _document(raw):
         raise RigError('MODEL3D_COMPRESS_INPUT', 'Invalid GLB document.') from exc
 
 
-def _decoded(path, doc, *, reserved=0):
+def _decoded(path, doc, digest, *, reserved=0):
     # The native importer must not silently read an uncompressed fallback in
     # place of the compressed payload whose fidelity we are evaluating.
     def has_codec(value):
@@ -78,6 +79,8 @@ def _decoded(path, doc, *, reserved=0):
         require(available > 0, 'RIG_LIMIT_MEMORY', 'No memory remains for output decoding.')
         limits = {**DEFAULT_LIMITS, 'memory_bytes': available}
         document = read_gltf(path, limits)
+        require(document.source_sha256 == digest, 'MODEL3D_COMPRESS_CORRESPONDENCE',
+                'Preflight read a different GLB.')
         preflight = preflight_gltf(document, encoded_bytes=path.stat().st_size, limits=limits)
         estimate = preflight['estimated_memory_bytes']
         # The importer retains a separate byte slice for each image, even for shared views.
@@ -85,7 +88,10 @@ def _decoded(path, doc, *, reserved=0):
         require(estimate < available, 'RIG_LIMIT_MEMORY', 'No memory remains for texture decoding.')
         del document
         decode_limits = {**limits, 'memory_bytes': available - estimate}
-        geometry = load_character_model(path, limits=decode_limits).geometry
+        model = load_character_model(path, limits=decode_limits)
+        require(model.report.get('source_sha256') == digest, 'MODEL3D_COMPRESS_CORRESPONDENCE',
+                'Importer read a different GLB.')
+        geometry = model.geometry
     except (RigError, ValueError, KeyError, IndexError, TypeError) as exc:
         raise RigError('MODEL3D_COMPRESS_CORRESPONDENCE', 'Geometry could not be decoded for comparison.') from exc
     require(bool(geometry.meshes), 'MODEL3D_COMPRESS_CORRESPONDENCE', 'No comparable mesh geometry was decoded.')
@@ -134,7 +140,7 @@ def compress_glb(source, *, profile='quantize', tolerance_m=0.001, timeout=120):
     with tempfile.TemporaryDirectory(prefix='model3d-compress-') as directory:
         src, out = Path(directory)/'input.glb', Path(directory)/'output.glb'
         src.write_bytes(raw)
-        original, reserve = _decoded(src, doc)
+        original, reserve = _decoded(src, doc, hashlib.sha256(raw).hexdigest())
         try:
             result = subprocess.run([executable, profile, str(src), str(out)], stdin=subprocess.DEVNULL,
                                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
@@ -146,12 +152,19 @@ def compress_glb(source, *, profile='quantize', tolerance_m=0.001, timeout=120):
         require(result.returncode == 0, 'MODEL3D_COMPRESS_FAILED', 'Compression command failed.', observed=result.returncode)
         require(out.is_file() and not out.is_symlink() and 0 < out.stat().st_size <= _MAX_BYTES,
                 'MODEL3D_COMPRESS_OUTPUT', 'Compression did not produce a bounded regular GLB.')
-        data = out.read_bytes()
+        with out.open('rb') as stream:
+            data = stream.read(_MAX_BYTES + 1)
         output_doc = _document(data)
-        validation = validate_gltf(out, timeout=timeout)
-        require(isinstance(validation, dict) and validation.get('ok') is True,
-                'MODEL3D_COMPRESS_VALIDATION', 'Compressed GLB did not pass validation.')
-        decoded, _ = _decoded(out, output_doc, reserved=reserve)
+        digest = hashlib.sha256(data).hexdigest()
+        # A worker may still replace the tool's output after the command exits.
+        with tempfile.TemporaryDirectory(prefix='model3d-verify-') as verification:
+            snapshot = Path(verification) / 'output.glb'
+            snapshot.write_bytes(data)
+            validation = validate_gltf(snapshot, timeout=timeout)
+            require(isinstance(validation, dict) and validation.get('ok') is True
+                    and validation.get('asset_sha256') == digest,
+                    'MODEL3D_COMPRESS_VALIDATION', 'Compressed GLB did not pass validation.')
+            decoded, _ = _decoded(snapshot, output_doc, digest, reserved=reserve)
         maximum = _error(original, decoded)
         require(math.isfinite(maximum) and maximum <= tolerance_m, 'MODEL3D_COMPRESS_TOLERANCE',
                 'Position error exceeds the requested tolerance.', expected=tolerance_m, observed=maximum)
