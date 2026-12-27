@@ -130,8 +130,8 @@ class LottieTests(unittest.TestCase):
 
     def test_tiny_fixed_stroke_scale(self):
         rig, profile = fixtures()
-        rig['bones'][0]['matrix'] = [1e-13, 0, 0, 1e-13, 0, 0]
-        profile['width'], profile['height'] = 200, 240
+        rig['view_box'] = [0, 0, 2e15, 2.4e15]
+        rig['bones'][0]['matrix'] = [.5, 0, 0, .5, 0, 0]
         with self.assertRaisesRegex(ValueError, 'Fixed stroke'):
             export_lottie(rig, profile)
 
