@@ -495,9 +495,17 @@ def check_pcm_layout(stream, source):
     raise wave.Error('Missing PCM data')
 
 
+def check_wav_path(raw, *, destination=False):
+    """Check the final component before Path drops a trailing separator or dot."""
+    _need(isinstance(raw, str) and os.path.basename(raw) not in ('', '.', '..'),
+          'AUDIO_DESTINATION' if destination else 'AUDIO_INPUT',
+          'The destination must name a file.' if destination else 'The input must name a file.')
+    return raw
+
+
 def _with_wave(path, use):
     """Open one local WAV without following links and pass its signal to use()."""
-    path = Path(path)
+    path = Path(check_wav_path(os.fspath(path)))
     name = path.name
     failure = 'The input is missing, linked, not a regular file or cannot be read.'
     try:
@@ -565,7 +573,7 @@ def master_wav(path, destination, *, target_lufs=None, ceiling_dbfs=None):
     from atomic_publish import _rename_no_replace, _validate_publication_path
     settings = mastering_settings(target_lufs, ceiling_dbfs)
     _need(settings is not None, 'AUDIO_SETTINGS', 'Give a loudness target, a peak ceiling or both.')
-    destination = Path(destination)
+    destination = Path(check_wav_path(os.fspath(destination), destination=True))
     try:
         encoded = _validate_publication_path(destination)
     except ValueError:

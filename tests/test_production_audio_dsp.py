@@ -473,6 +473,43 @@ class AudioDspTests(unittest.TestCase):
                     result = write(output, ceiling_dbfs=-1)
                     self.assertEqual(file_hash(output), result['sha256'])
 
+    def test_commands_reject_directory_only_wav_paths(self):
+        source = write_wav(self.home / 'source.wav', [1, -1])
+        suffixes = ('/', '/.', '\\', '\\.') if os.name == 'nt' else ('/', '/.')
+        for index, suffix in enumerate(suffixes):
+            invalid = str(source) + suffix
+            with self.subTest(command='measure', suffix=suffix):
+                self.assertEqual('AUDIO_INPUT', self.failure('measure', '--input', invalid))
+            with self.subTest(command='master', argument='input', suffix=suffix):
+                output = self.home / f'copy{index}.wav'
+                self.assertEqual('AUDIO_INPUT', self.failure(
+                    'master', '--input', invalid, '--destination', output, '--ceiling-dbfs', '-1'))
+                self.assertFalse(output.exists())
+            with self.subTest(command='master', argument='destination', suffix=suffix):
+                output = self.home / f'exports{index}'
+                self.assertEqual('AUDIO_DESTINATION', self.failure(
+                    'master', '--input', source, '--destination', str(output) + suffix, '--ceiling-dbfs', '-1'))
+                self.assertFalse(output.exists())
+        self.assertEqual([source], list(self.home.iterdir()))
+
+    def test_mix_rejects_directory_only_wav_paths(self):
+        track = self.tracks()[0]
+        output = self.home / 'mix.wav'
+        output.write_bytes(b'previous')
+        for suffix in ('/', '/.'):
+            with self.subTest(argument='input', suffix=suffix):
+                invalid = {**track['file'], 'path': track['file']['path'] + suffix}
+                with self.assertRaises(RigError) as caught:
+                    self.mix(output.name, [{**track, 'file': invalid}])
+                self.assertEqual('AUDIO_INPUT', caught.exception.report['code'])
+                self.assertEqual(b'previous', output.read_bytes())
+            with self.subTest(argument='output', suffix=suffix):
+                with self.assertRaises(RigError) as caught:
+                    mix_audio(self.home, [track], str(output) + suffix, 12, FPS, sample_rate=RATE,
+                              mastering={'ceiling_dbfs': -1})
+                self.assertEqual('AUDIO_DESTINATION', caught.exception.report['code'])
+                self.assertEqual(b'previous', output.read_bytes())
+
     def test_invalid_input_parent_cannot_select_a_different_file(self):
         source = write_wav(self.home / 'source.wav', [1, -1])
         for parent in (self.home / 'missing', source):

@@ -519,9 +519,9 @@ def _wave_info(root, reference, expected_rate=None):
 
 @path_free_errors("audio file cannot be read")
 def _inspect_wave(root, reference, expected_rate):
-    from production_audio_dsp import check_pcm_layout
+    from production_audio_dsp import check_pcm_layout, check_wav_path
 
-    path = safe_path(root, reference["path"])
+    path = safe_path(root, check_wav_path(reference["path"]))
     with open_regular_file(path, reference["path"]) as (stream, file_info):
         if file_info.st_size > MAX_AUDIO_BYTES:
             raise ValueError("audio file missing or larger than 512 MiB: " + reference["path"])
@@ -1191,7 +1191,7 @@ def mix_audio(root, tracks, output, frame_count, fps, sample_rate=48000, channel
     clipping is counted. Silence is explicitly padded to the exact shot duration.
     With ``mastering`` settings, the unclipped sum is normalized and limited instead.
     """
-    from production_audio_dsp import audio_stage, master, mastering_settings, raw_signal
+    from production_audio_dsp import audio_stage, check_wav_path, master, mastering_settings, raw_signal
     if mastering is not None:
         mastering = mastering_settings(**mastering)
     if type(frame_count) is not int or not 1 <= frame_count <= MAX_RENDER_FRAMES:
@@ -1224,7 +1224,7 @@ def mix_audio(root, tracks, output, frame_count, fps, sample_rate=48000, channel
                          "info": info, "start_sample": sample_at_frame(start, sample_rate, fps),
                          "end_sample": sample_at_frame(end, sample_rate, fps), "source_sample": offset,
                          "gain": gain, "id": track.get("id", "audio-" + str(len(prepared)))})
-    output = Path(output)
+    output = Path(check_wav_path(os.fspath(output), destination=True))
     output.parent.mkdir(parents=True, exist_ok=True)
     clipped = 0
     with audio_stage(output.parent) as temporary, ExitStack() as stack:
