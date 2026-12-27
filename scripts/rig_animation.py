@@ -191,14 +191,16 @@ def evaluate_track(track: dict, time: float) -> np.ndarray:
     if track['interpolation'] == 'CUBICSPLINE':
         a, b = values[left], values[right]
         out_tangent = np.asarray(track['out_tangents'][left]);in_tangent = np.asarray(track['in_tangents'][right])
-        if track['path'] == 'rotation' and _cubic_rotation_flip(track, left):
-            b = -b;in_tangent = -in_tangent
-        if track['path'] == 'rotation':
+        if track['path'] == 'rotation' and track.get('rotation_signs') != 'authored':
+            if _cubic_rotation_flip(track, left):
+                b = -b;in_tangent = -in_tangent
             v = (times[right]-time)/dt
             return quaternion(v*v*(1+2*u)*a + u*u*(1+2*v)*b
                               + dt*u*v*(v*out_tangent - u*in_tangent))
+        # Authored rotations retain the original operation order. Normalization
+        # can amplify small rounding differences when tangents nearly cancel.
         result = (2*u**3-3*u**2+1)*a+(u**3-2*u**2+u)*dt*out_tangent+(-2*u**3+3*u**2)*b+(u**3-u**2)*dt*in_tangent
-        return result
+        return quaternion(result) if track['path'] == 'rotation' else result
     if track['path'] == 'rotation':return slerp(values[left], values[right], u)
     return values[left]*(1-u)+values[right]*u
 

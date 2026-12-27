@@ -84,9 +84,6 @@ class RigInterchangeTests(unittest.TestCase):
         self._check_legacy_import('native edit')
 
     def _check_legacy_import(self, operation):
-        from rig_errors import timestamp
-        from rig_models import rig_signature
-        from rig_validation import REVIEW_DIMENSIONS
         from rig_animation import evaluate_track
         from rig_models import load_rig
         clip = next(iter(self.rig.clips.values()))
@@ -96,6 +93,44 @@ class RigInterchangeTests(unittest.TestCase):
             in_tangents=[[0]*4, [0]*4], out_tangents=[[0]*4, [0]*4])]
         clip['contacts'] = []
         clip['provenance']['operation'] = operation
+        reopened, signature = self._reload_approved_legacy(clip)
+        track = reopened.clips[clip['id']]['tracks'][0]
+        expected = np.array([0., 0., -3., 1.]) / np.sqrt(10.)
+        np.testing.assert_allclose(evaluate_track(track, .5), expected)
+        output = Path(self.temp.name) / 'legacy.glb'
+        export_gltf(reopened, output)
+        metadata = read_gltf(output).json['asset']['extras']['hatchRig']
+        self.assertEqual((metadata['sha256'], metadata['review_status']), (signature, 'approved'))
+        imported = load_character_model(output).clips[clip['id']]['tracks'][0]
+        np.testing.assert_allclose(evaluate_track(imported, .5), expected, atol=1e-6)
+        # Native clips with no import provenance still align.
+        clip['provenance']['operation'] = 'native edit'
+        save_rig(self.rig)
+        native = load_rig(self.rig.root).clips[clip['id']]['tracks'][0]
+        self.assertEqual(native['rotation_signs'], 'aligned')
+        self.assertGreater(evaluate_track(native, .5)[2], 0)
+
+    def test_approved_legacy_cubic_cancelling_tangents(self):
+        from rig_animation import evaluate_track
+        track = self._antipodal_track([0., 3.], [1e-8, 0., 0., 1e8])
+        track['values'][1] = [0, 0, 0, 1]
+        track['in_tangents'][1] = [0., 0., 0., 50000002.25]
+        clip = next(iter(self.rig.clips.values()))
+        reopened, _ = self._reload_approved_legacy(clip)
+        # Reproduce the reviewed power basis with the platform's rounding.
+        u = 2. / 3.
+        outgoing = (u**3 - 2*u**2 + u)*3.
+        incoming = (u**3 - u**2)*3.
+        w = (2*u**3 - 3*u**2 + 1) + outgoing*1e8 + (-2*u**3 + 3*u**2) + incoming*50000002.25
+        expected = np.array([outgoing*1e-8, 0., 0., w])
+        actual = evaluate_track(reopened.clips[clip['id']]['tracks'][0], 2.)
+        np.testing.assert_allclose(actual, expected / np.linalg.norm(expected))
+
+    def _reload_approved_legacy(self, clip):
+        from rig_errors import timestamp
+        from rig_models import rig_signature
+        from rig_validation import REVIEW_DIMENSIONS
+        from rig_models import load_rig
         save_rig(self.rig)
         descriptor = next(d for d in self.rig.manifest['animations'] if d['id'] == clip['id'])
         # Reconstruct the pre-policy snapshot independently of today's writer.
@@ -120,20 +155,7 @@ class RigInterchangeTests(unittest.TestCase):
         track = reopened.clips[clip['id']]['tracks'][0]
         self.assertEqual(track['rotation_signs'], 'authored')
         self.assertEqual((self.rig.root / descriptor['path']).read_bytes(), stored)
-        expected = np.array([0., 0., -3., 1.]) / np.sqrt(10.)
-        np.testing.assert_allclose(evaluate_track(track, .5), expected)
-        output = Path(self.temp.name) / 'legacy.glb'
-        export_gltf(reopened, output)
-        metadata = read_gltf(output).json['asset']['extras']['hatchRig']
-        self.assertEqual((metadata['sha256'], metadata['review_status']), (signature, 'approved'))
-        imported = load_character_model(output).clips[clip['id']]['tracks'][0]
-        np.testing.assert_allclose(evaluate_track(imported, .5), expected, atol=1e-6)
-        # Native clips with no import provenance still align.
-        clip['provenance']['operation'] = 'native edit'
-        save_rig(self.rig)
-        native = load_rig(self.rig.root).clips[clip['id']]['tracks'][0]
-        self.assertEqual(native['rotation_signs'], 'aligned')
-        self.assertGreater(evaluate_track(native, .5)[2], 0)
+        return reopened, signature
 
     def _antipodal_track(self, times, tangent):
         clip = next(iter(self.rig.clips.values()))

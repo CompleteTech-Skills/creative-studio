@@ -73,6 +73,7 @@ def evaluate_track(track, frame):
     native={'times':times,'values':values,'interpolation':'CUBICSPLINE' if track['interpolation']=='cubic' else 'LINEAR',
             'path':'rotation' if kind=='quaternion' else 'translation'}
     if track['interpolation']=='cubic':
+        if kind=='quaternion':native['rotation_signs']='authored'
         for name in ('in_tangents','out_tangents'):
             values=[k['in_tangent' if name=='in_tangents' else 'out_tangent'] for k in keys]
             native[name]=[[v] for v in values] if kind=='scalar' else values
