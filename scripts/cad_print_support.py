@@ -25,20 +25,21 @@ def _limit(value, name):
     return int(value)
 
 
-def _projection_grid(points, radius):
-    """Use exact integer XZ units for all disk and triangle comparisons."""
+def _integer_grid(points, radius):
+    """Use one exact scale for face normals, centroids and disk comparisons."""
     # Float denominators are powers of two. A further factor of three
     # makes every triangle centroid integral in the same units.
     denominator = radius.as_integer_ratio()[1]
-    for x, _, z in points:
-        denominator = max(denominator, x.as_integer_ratio()[1], z.as_integer_ratio()[1])
+    for point in points:
+        for value in point:
+            denominator = max(denominator, value.as_integer_ratio()[1])
     scale = 3 * denominator
 
     def units(value):
         numerator, divisor = value.as_integer_ratio()
         return numerator * (scale // divisor)
 
-    return [(units(x), units(z)) for x, _, z in points], units(radius), scale
+    return [(units(x), units(y), units(z)) for x, y, z in points], units(radius), scale
 
 
 def _near_projection(point, triangle, radius):
@@ -105,22 +106,25 @@ def select_support_sites(vertices, triangles, *, overhang_deg=45, buildplate_y=N
         if len(face) != 3 or any(isinstance(i, bool) or not isinstance(i, Integral) or i < 0 or i >= len(points) for i in face):
             raise ValueError('invalid triangle indices')
         faces.append(tuple(int(i) for i in face))
+    grid, grid_radius, scale = _integer_grid(points, radius)
     threshold = math.cos(math.radians(angle))
     selected = []
     contacts = []
     edges = defaultdict(list)
     for idx, face in enumerate(faces):
-        a, b, c = (points[i] for i in face)
+        a, b, c = (grid[i] for i in face)
         u = tuple(b[i] - a[i] for i in range(3))
         v = tuple(c[i] - a[i] for i in range(3))
         n = (u[1]*v[2]-u[2]*v[1], u[2]*v[0]-u[0]*v[2], u[0]*v[1]-u[1]*v[0])
-        length = math.hypot(*n)
-        if not length:
+        largest = max(map(abs, n))
+        if not largest:
             raise ValueError('degenerate triangle')
-        dot = -n[1] / length
+        # Convert to floats only after cancellation, with the largest magnitude at 1.
+        normal = tuple(component / largest for component in n)
+        dot = -normal[1] / math.hypot(*normal)
         if dot > threshold:
             selected.append(idx)
-            if min(a[1], b[1], c[1]) <= plate:
+            if min(points[i][1] for i in face) <= plate:
                 contacts.append(idx)
             for x, y in ((face[0], face[1]), (face[1], face[2]), (face[2], face[0])):
                 edges[tuple(sorted((x, y)))].append(idx)
@@ -146,13 +150,12 @@ def select_support_sites(vertices, triangles, *, overhang_deg=45, buildplate_y=N
     candidates = [i for i in selected if i not in contact_set]
     if len(candidates) > max_samples or len(candidates) * len(faces) > max_checks:
         raise ValueError('sampling work limit exceeded')
-    projected, grid_radius, scale = _projection_grid(points, radius)
+    projected = [(x, z) for x, _, z in grid]
     sites = []
     for idx in candidates:
-        tri = [points[i] for i in faces[idx]]
         # Exact height arithmetic preserves flat faces and lets the comparison
         # round upward, so a touching surface cannot be skipped by rounding.
-        height = sum((Fraction.from_float(p[1]) for p in tri), Fraction()) / 3
+        height = Fraction(sum(grid[i][1] for i in faces[idx]), 3 * scale)
         xz = tuple(sum(projected[i][axis] for i in faces[idx]) // 3 for axis in (0, 1))
         center = (xz[0] / scale, float(height), xz[1] / scale)
         exact_tip = height - Fraction.from_float(gap)

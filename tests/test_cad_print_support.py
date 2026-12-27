@@ -9,6 +9,23 @@ from cad_print_support import select_support_sites
 
 
 class SupportSiteTests(unittest.TestCase):
+    def test_thin_face_is_invariant_under_cyclic_rotation(self):
+        vertices = [(1, 2, 1), (0, 2, 0), (1e-17, 2, 0)]
+        for face in ((0, 1, 2), (1, 2, 0), (2, 0, 1)):
+            with self.subTest(face=face):
+                result = select_support_sites(vertices, [face], buildplate_y=0, tip_gap=.25)
+                self.assertEqual(result['clusters'], [[0]])
+                self.assertEqual(result['sites'][0]['status'], 'clear')
+
+    def test_extreme_face_sizes_preserve_slope_and_winding(self):
+        for size in (1e200, 1e-200):
+            with self.subTest(size=size):
+                vertices = [(0, 0, 0), (size, 0, 0), (0, size / 2, size)]
+                for angle, expected in ((26, []), (27, [[0]])):
+                    result = select_support_sites(vertices, [(0, 1, 2), (0, 2, 1)],
+                                                  overhang_deg=angle)
+                    self.assertEqual(result['clusters'], expected)
+
     def test_tangent_edge_and_one_float_separation(self):
         # The first edge touches the disk at (3, 4), 21/23 along the edge.
         for z, blockers in ((-2, [1]), (math.nextafter(-2, math.inf), [])):
