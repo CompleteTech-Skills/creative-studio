@@ -58,10 +58,17 @@ def _zip_write(archive, name, data, compression=zipfile.ZIP_DEFLATED):
     archive.writestr(info, data)
 
 
+@path_free_errors("render-manifest.json cannot be read")
+def _read_render_manifest(render_dir):
+    with open_regular_file(render_dir/"render-manifest.json", "render-manifest.json") as (stream, _):
+        return json.loads(stream.read().decode("utf-8"))
+
+
+@path_free_errors("OpenRaster export cannot access a file")
 def export_openraster(render_dir, frame_index, destination):
     """Export an exact rendered frame's separated layers as OpenRaster 0.0.6."""
     render_dir = Path(render_dir).resolve()
-    manifest = json.loads((render_dir/"render-manifest.json").read_text("utf-8"))
+    manifest = _read_render_manifest(render_dir)
     if type(frame_index) is not int or not 0 <= frame_index < len(manifest["frames"]):
         raise ValueError("OpenRaster frame index is outside the completed render range")
     entry = manifest["frames"][frame_index]
@@ -92,7 +99,8 @@ def export_openraster(render_dir, frame_index, destination):
                     "opacity": "1.0", "visibility": "visible", "composite-op": "svg:src-over",
                 }) + " />"
             )
-            _zip_write(archive, relative, safe_path(render_dir, layer["path"]).read_bytes())
+            with open_regular_file(safe_path(render_dir, layer["path"]), layer["path"]) as (stream, _):
+                _zip_write(archive, relative, stream.read())
             layer_records.append({"name": layer["id"], "src": relative, "source_sha256": layer["sha256"]})
         background = _color(manifest["settings"]["background"])
         if background[3]:
@@ -119,8 +127,9 @@ def export_openraster(render_dir, frame_index, destination):
             + "</stack></image>"
         ).encode("utf-8")
         _zip_write(archive, "stack.xml", stack_xml)
-        _zip_write(archive, "mergedimage.png", safe_path(render_dir, entry["path"]).read_bytes())
-        with Image.open(safe_path(render_dir, entry["path"])) as opened:
+        with open_regular_file(safe_path(render_dir, entry["path"]), entry["path"]) as (stream, _):
+            _zip_write(archive, "mergedimage.png", stream.read())
+        with open_regular_file(safe_path(render_dir, entry["path"]), entry["path"]) as (stream, _), Image.open(stream) as opened:
             thumbnail = opened.convert("RGBA")
             thumbnail.thumbnail((256, 256), Image.Resampling.LANCZOS)
             _zip_write(archive, "Thumbnails/thumbnail.png", _png_bytes(thumbnail))
@@ -128,7 +137,7 @@ def export_openraster(render_dir, frame_index, destination):
     temporary.replace(destination)
     composed, restored = read_openraster(destination)
     try:
-        with Image.open(safe_path(render_dir, entry["path"])) as opened:
+        with open_regular_file(safe_path(render_dir, entry["path"]), entry["path"]) as (stream, _), Image.open(stream) as opened:
             same = composed.tobytes() == opened.convert("RGBA").tobytes()
     finally:
         composed.close()
@@ -566,7 +575,12 @@ def exercise_krita(destination, *, executable=None, timeout=60):
             report.update(application_integration="verified" if same_size and maximum <= 1 and restored_delta <= 1 and layers_preserved else "failed",
                           commands=commands, maximum_png_channel_difference=maximum,
                           maximum_ora_channel_difference=restored_delta, layers_preserved=layers_preserved)
-    except (OSError, subprocess.TimeoutExpired, ValueError) as exc:
+    except OSError as exc:
+        reason = os.strerror(exc.errno) if isinstance(exc.errno, int) else "system error"
+        report.update(application_integration="failed", commands=commands, reason="Krita invocation failed: " + reason)
+    except subprocess.TimeoutExpired:
+        report.update(application_integration="failed", commands=commands, reason="Krita invocation timed out.")
+    except ValueError as exc:
         report.update(application_integration="failed", commands=commands, reason=str(exc))
     atomic_json(report_path, report)
     return report
