@@ -8,6 +8,7 @@ Coarse cells adjacent to subdivided cells can have hanging edge vertices; this
 mesh does not promise a conforming deformation surface across such edges.
 """
 from dataclasses import dataclass
+from fractions import Fraction
 import math
 
 MAX_PIXELS = 1024 * 1024
@@ -76,7 +77,31 @@ def _point(value):
             any(type(n) not in (int, float) or abs(n) > MAX_COORDINATE or
                 not math.isfinite(n) for n in value)):
         raise ValueError('coordinates must be finite and bounded')
-    return tuple(value)
+    # Keep integer pixels cheap and preserve each supplied float exactly.
+    return tuple(n if type(n) is int else Fraction(n) for n in value)
+
+
+def _distance_squared(x, y, head, tail):
+    hx, hy = head
+    tx, ty = tail
+    dx, dy = tx - hx, ty - hy
+    px, py = x - hx, y - hy
+    projection = px * dx + py * dy
+    if projection <= 0:  # Includes zero-length segments.
+        return px * px + py * py
+    length2 = dx * dx + dy * dy
+    if projection >= length2:
+        return (x - tx) ** 2 + (y - ty) ** 2
+    cross = px * dy - py * dx
+    return Fraction(cross * cross, length2)
+
+
+def _relative_weight(nearest2, distance2):
+    # Rescale before taking the square root so a representable weight
+    # survives even when its square is too small for a float.
+    ratio = Fraction(nearest2, distance2)
+    shift = (ratio.denominator.bit_length() - ratio.numerator.bit_length()) // 2
+    return math.ldexp(math.sqrt((ratio.numerator << (2 * shift)) / ratio.denominator), -shift)
 
 
 def bind_vertices(vertices, bones):
@@ -96,28 +121,15 @@ def bind_vertices(vertices, bones):
     result = []
     for value in vertices:
         x, y = _point(value)
-        distances = []
-        for index, ((hx, hy), (tx, ty)) in enumerate(segments):
-            dx, dy = tx - hx, ty - hy
-            px, py = x - hx, y - hy
-            length2 = dx * dx + dy * dy
-            if not length2:
-                distance = math.hypot(px, py)
-            else:
-                projection = px * dx + py * dy
-                if px * dy == py * dx and 0 <= projection <= length2:
-                    distance = 0.0
-                else:
-                    t = max(0.0, min(1.0, projection / length2))
-                    distance = math.hypot(x - (hx + t * dx), y - (hy + t * dy))
-            distances.append((distance, index))
+        distances = [(_distance_squared(x, y, head, tail), index)
+                     for index, (head, tail) in enumerate(segments)]
         closest = sorted(distances)[:4]
         if closest[0][0] == 0:
             hits = [index for distance, index in closest if distance == 0]
             result.append(tuple((index, 1.0 / len(hits)) for index in hits))
         else:
             scale = closest[0][0]
-            raw = [(index, scale / distance) for distance, index in closest]
+            raw = [(index, _relative_weight(scale, distance)) for distance, index in closest]
             total = sum(weight for _, weight in raw)
             result.append(tuple((index, weight / total) for index, weight in raw))
     return tuple(result)

@@ -76,6 +76,29 @@ class MeshTests(unittest.TestCase):
 
 
 class BindingTests(unittest.TestCase):
+    def test_reversed_segment_tie_at_fourth_place(self):
+        segment = ((0, 0), (1, 2))
+        bones = [((1, 0.5), (1, 0.5))] * 3 + [segment, segment[::-1]]
+        weights, = mesh.bind_vertices([(1, 0)], bones)
+        self.assertEqual([index for index, _ in weights], [0, 1, 2, 3])
+        self.assertAlmostEqual(weights[3][1] / weights[0][1], 0.5 / math.sqrt(0.8))
+
+    def test_fractional_tail_stops_short_of_hit(self):
+        segment = ((10, 0), (1e-16, 0))
+        for bone in (segment, segment[::-1]):
+            bones = [bone, ((0, -1), (0, 1))]
+            self.assertEqual(mesh.bind_vertices([(0, 0)], bones), (((1, 1.0),),))
+
+    def test_tiny_segment_has_interior_hit(self):
+        bones = [((0, 0), (2e-200, 0)), ((1e-200, 0), (1e-200, 0))]
+        self.assertEqual(mesh.bind_vertices([(1e-200, 0)], bones),
+                         (((0, 0.5), (1, 0.5)),))
+
+    def test_small_inverse_distance_weight_survives_squaring(self):
+        bones = [((10, 0), (1e-200, 0)), ((1, 0), (1, 0))]
+        weights, = mesh.bind_vertices([(0, 0)], bones)
+        self.assertEqual(weights, ((0, 1.0), (1, 1e-200)))
+
     def test_crossing_segments_share_exact_hit(self):
         bones = [((0, 1), (22, 1)), ((15, 0), (15, 2))]
         self.assertEqual(mesh.bind_vertices([(15, 1)], bones),
