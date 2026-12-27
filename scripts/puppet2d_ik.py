@@ -7,7 +7,8 @@ FABRIK limits are signed turns from one segment to the next, in radians, in
 [-pi, pi]; there is no absolute root orientation limit. A previous result
 can be passed as joints with a new root to seed a moving-root world pin.
 Both solvers raise ValueError if world-coordinate precision cannot preserve
-a segment length to within 1e-8 relative error.
+a segment length to within 1e-8 relative error. FABRIK also raises ValueError
+if a returned turn would miss its limits by more than 1e-12 radians.
 Constrained FABRIK is iterative and may stop at a local minimum; its residual
 is authoritative even when the iteration budget is exhausted.
 """
@@ -48,11 +49,37 @@ def _unit(dx, dy, fallback=(1.0, 0.0)):
     return (dx / length, dy / length) if length else fallback
 
 
-def _result(points, target, iterations, lengths):
+def _turn(angle, previous):
+    return math.remainder(angle - previous, math.tau)
+
+
+def _project_turn(turn, bounds):
+    lo, hi = bounds
+    if lo <= turn <= hi:
+        return turn
+    return min(bounds, key=lambda bound: abs(_turn(turn, bound)))
+
+
+def _within_limits(points, limits):
+    # Compare measured headings modulo a full revolution so that both
+    # representations of a folded joint satisfy the same half-turn limit.
+    previous = math.atan2(points[1][1]-points[0][1], points[1][0]-points[0][0])
+    for a, b, bounds in zip(points[1:], points[2:], limits):
+        angle = math.atan2(b[1]-a[1], b[0]-a[0])
+        turn = _turn(angle, previous)
+        if abs(_turn(turn, _project_turn(turn, bounds))) > 1e-12:
+            return False
+        previous = angle
+    return True
+
+
+def _result(points, target, iterations, lengths, limits=None):
     # A pinned tip can still hide a link lost to world-space rounding.
     for a, b, length in zip(points, points[1:], lengths):
         if not math.isclose(math.dist(a, b), length, rel_tol=1e-8):
             raise ValueError("insufficient world-coordinate precision to preserve segment length")
+    if limits is not None and not _within_limits(points, limits):
+        raise ValueError("insufficient world-coordinate precision to preserve joint turn limits")
     return IKResult(tuple(points), math.dist(points[-1], target), iterations)
 
 
@@ -116,7 +143,16 @@ def solve_fabrik(joints, target, *, root=None, limits=None, tolerance=1e-5, max_
         if not -math.pi <= lo <= hi <= math.pi:
             raise ValueError('limits must be ordered within [-pi, pi]')
         checked.append((lo, hi))
-    points = [(p[0]+root[0]-points[0][0], p[1]+root[1]-points[0][1]) for p in points]
+    if root == points[0]:
+        points = list(points)
+    else:
+        x, y = points[0]
+        # Keep low bits of the local offset until the new root is added.
+        try:
+            points = [(math.fsum((px, -x, root[0])), math.fsum((py, -y, root[1])))
+                      for px, py in points]
+        except OverflowError as exc:
+            raise ValueError("insufficient world-coordinate precision to translate pose") from exc
 
     def forward(candidate):
         result = [root]
@@ -129,22 +165,23 @@ def solve_fabrik(joints, target, *, root=None, limits=None, tolerance=1e-5, max_
                 dy = points[i+1][1]-points[i][1]
             angle = math.atan2(dy, dx)
             if previous_angle is not None:
-                turn = (angle-previous_angle+math.pi) % (2*math.pi)-math.pi
-                lo, hi = checked[i-1]
-                if not lo <= turn <= hi:
-                    def circular_distance(a, b):
-                        return abs((a-b+math.pi) % (2*math.pi)-math.pi)
-                    turn = min((lo, hi), key=lambda bound: circular_distance(turn, bound))
-                angle = previous_angle + turn
+                turn = _turn(angle, previous_angle)
+                angle = previous_angle + _project_turn(turn, checked[i-1])
             result.append((result[-1][0]+length*math.cos(angle),
                            result[-1][1]+length*math.sin(angle)))
             previous_angle = angle
         return result
 
+    # Reconstructing an already valid pin with sin/cos can displace a
+    # short link by more than its length near the origin.
+    if (math.dist(points[-1], target) <= tolerance and
+            all(math.dist(a, b) == length for a, b, length in zip(points, points[1:], lengths)) and
+            _within_limits(points, checked)):
+        return _result(points, target, 0, lengths, checked)
     best = forward(points)
     best_error = math.dist(best[-1], target)
     if best_error <= tolerance:
-        return _result(best, target, 0, lengths)
+        return _result(best, target, 0, lengths, checked)
 
     # The backward pass replaces the tip, so only the remaining joints
     # determine whether the chain starts at a collinear fixed point.
@@ -197,4 +234,4 @@ def solve_fabrik(joints, target, *, root=None, limits=None, tolerance=1e-5, max_
             best, best_error = points[:], error
         if best_error <= tolerance:
             break
-    return _result(best, target, iteration, lengths)
+    return _result(best, target, iteration, lengths, checked)

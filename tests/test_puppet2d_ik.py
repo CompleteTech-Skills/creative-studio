@@ -82,6 +82,51 @@ class PlanarIKTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'precision'):
             solve_fabrik(chain, (9000, 4096), root=(0, 4096), max_iterations=2)
 
+    def test_fabrik_reuses_short_link_at_pin(self):
+        b = math.nextafter(4096, 0)
+        chain = [(4096, 0), (b, 0), (b, 1)]
+        for x in (4096, 4095):
+            with self.subTest(x=x):
+                elbow = x + (b - 4096)
+                target = (elbow, 1)
+                result = solve_fabrik(chain, target, root=(x, 0))
+                self.assertEqual(result.iterations, 0)
+                self.assertEqual(result.joints, ((x, 0), (elbow, 0), target))
+                self.assertEqual(result.residual, 0)
+
+    def test_fabrik_reuses_pin_with_small_tip_near_origin(self):
+        chain = [(4096, 0), (0, 0), (1e-13, 0)]
+        for y in (0, 1):
+            with self.subTest(y=y):
+                target = (1e-13, y)
+                result = solve_fabrik(chain, target, root=(4096, y))
+                self.assertEqual(result.iterations, 0)
+                self.assertEqual(result.joints, ((4096, y), (0, y), target))
+
+    def test_fabrik_unrepresentable_translation(self):
+        chain = [(0, 0), (1e308, 0), (1e308, 1)]
+        with self.assertRaisesRegex(ValueError, 'precision'):
+            solve_fabrik(chain, (1e308, 1), root=(1e308, 0))
+
+    def test_fabrik_rejects_turn_lost_to_world_rounding(self):
+        # The horizontal link loses its vertical step at y=4096, but its
+        # length stays within tolerance. The vertical seed needs a pass first.
+        for start in ((-1, 0), (0, 1)):
+            for turn in (0.0001, -0.0001):
+                with self.subTest(start=start, turn=turn):
+                    chain = [start, (0, 0), (1e-9, 0)]
+                    with self.assertRaisesRegex(ValueError, 'precision.*turn'):
+                        solve_fabrik(chain, (1e-9, 4096), root=(-1, 4096),
+                                     limits=[(turn, turn)], max_iterations=1)
+
+    def test_fabrik_accepts_equivalent_half_turns(self):
+        for turn in (math.pi, -math.pi):
+            with self.subTest(turn=turn):
+                chain = [(1, 0), (0, 0), (1, 0)]
+                result = solve_fabrik(chain, chain[-1], limits=[(turn, turn)])
+                self.assertEqual(result.iterations, 0)
+                self.assert_pose(result, [1, 1], chain[-1])
+
     def test_fabrik_preserves_folded_pin_at_pi(self):
         for sign in (1, -1):
             chain = [(0, 0), (1, 0), (0, 0), (0, sign)]
