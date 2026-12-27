@@ -301,9 +301,39 @@ class PublicationTests(unittest.TestCase):
         self.assertEqual((parent / 'foreign').read_text(), 'kept')
         self.assertTrue((moved / 'out' / 'transforms.json').is_file())
 
-    def test_unsupported_descriptor_staging_creates_nothing(self):
+
+class UnsupportedStagingTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.dest = self.root / 'out'
+
+    def assert_export_error(self, code):
         with patch.object(atomic_publish, 'private_stage_fd_supported', return_value=False):
             with self.assertRaises(physics.BackendError) as error:
-                self.export()
-        self.assertEqual(error.exception.report['code'], 'PHYSICS_PUBLICATION_UNAVAILABLE')
+                physics.export_animation(CACHE, self.dest)
+        self.assertEqual(error.exception.report['code'], code)
+
+    def test_unsupported_descriptor_staging_creates_nothing(self):
+        self.assert_export_error('PHYSICS_PUBLICATION_UNAVAILABLE')
         self.assertEqual(list(self.root.iterdir()), [])
+
+    def test_existing_directory_is_preserved(self):
+        self.dest.mkdir()
+        marker = self.dest / 'existing'
+        marker.write_bytes(b'keep')
+        self.assert_export_error('PHYSICS_DESTINATION_EXISTS')
+        self.assertEqual(marker.read_bytes(), b'keep')
+        self.assertEqual(list(self.root.iterdir()), [self.dest])
+
+    def test_dangling_link_is_preserved(self):
+        try:
+            self.dest.symlink_to('missing')
+        except OSError as exc:
+            if getattr(exc, 'winerror', None) == 1314:
+                self.skipTest('Windows symlink privilege unavailable')
+            raise
+        self.assert_export_error('PHYSICS_DESTINATION_EXISTS')
+        self.assertEqual(os.readlink(self.dest), 'missing')
+        self.assertEqual(list(self.root.iterdir()), [self.dest])

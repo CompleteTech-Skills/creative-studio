@@ -5,6 +5,7 @@ import os
 from pathlib import PurePosixPath
 import stat
 
+import atomic_publish
 from atomic_publish import pinned_directory_fd, private_stage_fd, rename_no_replace_at
 
 
@@ -83,6 +84,9 @@ def _inventory(files):
 
 def publish_checked_directory(destination, build_files):
     """Admit, serialize and publish through one pinned parent."""
+    # Without a parent descriptor we can still report a conflict, never publish.
+    if not atomic_publish.private_stage_fd_supported() and os.path.lexists(destination):
+        raise FileExistsError(errno.EEXIST, 'Destination already exists', destination.name)
     committed = False
     receipt = None
     try:
