@@ -21,7 +21,7 @@ import sys
 import tempfile
 import wave
 
-from rig_errors import RigError, open_payload, require, sha256
+from rig_errors import RigError, open_local_file, require, sha256
 
 VERSION = '1.0.0'
 FULL_SCALE = 32768
@@ -506,14 +506,13 @@ def check_wav_path(raw, *, destination=False):
 def _with_wave(path, use):
     """Open one local WAV without following links and pass its signal to use()."""
     path = Path(check_wav_path(os.fspath(path)))
-    name = path.name
     failure = 'The input is missing, linked, not a regular file or cannot be read.'
     try:
         # Resolving a missing or non-directory component followed by ".."
         # can otherwise turn an invalid request into a different, valid input.
         _need(path.parent.is_dir(), 'AUDIO_INPUT', failure)
         root = path.parent.resolve(strict=True)
-        with open_payload(root, name) as (stream, info):
+        with open_local_file(root, path.name) as (stream, info):
             _need(info.st_size <= MAX_BYTES, 'AUDIO_LIMIT', 'The input exceeds the WAV size limit.',
                   expected=MAX_BYTES, observed=info.st_size)
             try:
@@ -600,7 +599,7 @@ def master_wav(path, destination, *, target_lufs=None, ceiling_dbfs=None):
     try:
         with ExitStack() as stack:
             stage, result = _with_wave(path, use)
-            # open_payload checks the source again as _with_wave exits.
+            # open_local_file checks the source again as _with_wave exits.
             _rename_no_replace(stage, destination)
             return result
     except (OSError, RuntimeError):

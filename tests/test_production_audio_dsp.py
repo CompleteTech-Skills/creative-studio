@@ -752,6 +752,17 @@ class AudioDspTests(unittest.TestCase):
         self.assertEqual('AUDIO_INPUT', self.failure('measure', '--input', 'a\0b.wav'))
 
     if os.name == 'posix':
+        def test_standalone_wav_round_trip_with_local_names(self):
+            source = write_wav(self.home / 'source.wav', tone(440, 12000, .05, 48000), rate=48000)
+            for name in ('aux.wav', 'take:2?.wav', r'side\track.wav', 'mix.wav.'):
+                with self.subTest(name=name):
+                    output = self.home / name
+                    receipt = dsp.master_wav(source, output, ceiling_dbfs=-6)
+                    measured = dsp.measure_wav(output)
+                    self.assertEqual(receipt['mastering']['after'], measured['levels'])
+                    self.assertEqual((1, 48000), (measured['channels'], measured['sample_rate']))
+                    source = output  # The next master must also accept the local name.
+
         def test_links_are_refused_without_a_raw_error(self):
             write_wav(self.home / 'real.wav', tone(440, 9000, 1))
             (self.home / 'link.wav').symlink_to(self.home / 'real.wav')

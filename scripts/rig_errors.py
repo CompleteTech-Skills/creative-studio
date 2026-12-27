@@ -389,7 +389,6 @@ def _admitted_path(cap, root, suffix, name, exists, profile):
 
 
 
-@contextmanager
 def open_payload(root: str | Path, name: str, *, root_identity=None, profile: str = 'default',
                  buffering: int = -1):
     """Open an admitted regular payload without following replaceable parents.
@@ -400,9 +399,39 @@ def open_payload(root: str | Path, name: str, *, root_identity=None, profile: st
     A system error, also one that the caller's block raises, becomes a RigError
     with the relative name and the reason, never with the local folder.
     """
+    return _open_file(root, name, root_identity=root_identity, profile=profile, buffering=buffering)
+
+
+def open_local_file(root: Path, name: str):
+    """Open a single local filename with the same read guards as an archive payload."""
+    require(name not in ('', '.', '..') and Path(name).name == name,
+            'RIG_PATH', 'Expected a local filename.')
+    if os.name == 'nt':
+        # Device names and alternate data streams are not ordinary files.
+        reserved = os.path.isreserved(name) if hasattr(os.path, 'isreserved') else Path(name).is_reserved()
+        require(not reserved and ':' not in name and not name.endswith((' ', '.')),
+                'RIG_PATH', 'Expected a local filename.')
+    return _open_file(root, name, local_leaf=True)
+
+
+@contextmanager
+def _open_file(root, name, *, root_identity=None, profile='default', buffering=-1, local_leaf=False):
     capability,anchored,root_parts = _directory_anchor(root)
     root = anchored if capability is not None else Path(root).absolute()
-    target = safe_path(root, name, exists=True, profile=profile)
+
+    def current_stat():
+        if not local_leaf:
+            return safe_path(root, name, exists=True, profile=profile).stat()
+        info = target.lstat()
+        require(stat.S_ISREG(info.st_mode), 'RIG_PAYLOAD_TYPE', 'Expected a regular file without links.')
+        return info
+
+    if local_leaf:
+        target = root / name
+        current_stat()
+    else:
+        target = safe_path(root, name, exists=True, profile=profile)
+
     def check_root(info):
         require(root_identity is None or (info.st_dev,info.st_ino) == root_identity,
                 'RIG_PAYLOAD_CHANGED','Selected source directory changed.',asset=name)
@@ -457,14 +486,14 @@ def open_payload(root: str | Path, name: str, *, root_identity=None, profile: st
                     actual = actual[4:]
                 require(os.path.normcase(actual) == os.path.normcase(os.path.abspath(target)),
                         'RIG_PAYLOAD_PATH', 'Opened source was redirected.', asset=name)
-            current = safe_path(root, name, exists=True, profile=profile).stat()
+            current = current_stat()
             check_root(root.stat())
             require((current.st_dev, current.st_ino) == (before.st_dev, before.st_ino),
                     'RIG_PAYLOAD_CHANGED', 'Payload changed while opening.', asset=name)
             yield stream, before
             after = os.fstat(stream.fileno())
             check_root(root.stat())
-            current = safe_path(root, name, exists=True, profile=profile).stat()
+            current = current_stat()
             def fingerprint(info):
                 fields = (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns)
                 return fields if os.name == 'nt' else fields + (info.st_ctime_ns,)
