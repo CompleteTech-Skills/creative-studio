@@ -126,6 +126,25 @@ than the world schema.
   which PyBullet reports separately. An actual box control stored0.05m in the
   native property yet retained the original resting height on both backends.
   Property readback is therefore not misrepresented as extra physical separation.
+- Bodies may not start inside each other. The solver pushes an overlapping pair
+  apart at a fifth of the depth per solver step (Blender; about.08 in DIRECT) and
+  the bodies keep that speed, so finer steps throw them harder. A pair with at least
+  one dynamic body fails with `PHYSICS_INITIAL_OVERLAP`, which names both bodies and
+  the depth, when it starts deeper than0.25m/s times the solver step (10.4mm at24,
+  1.04mm at240 and0.104mm at2400 steps per second) or deeper than a tenth of the
+  thinner collider. That keeps the push of one pair to about .05m/s; pushes add up
+  along a stack. At coarse steps, correcting the overlaps can raise the top by roughly
+  the sum of those overlaps. An explicit DIRECT `contact_penetration_tolerance` is allowed on top,
+  because the solver leaves that depth alone. Exact contact passes. The depth is exact
+  for spheres and boxes at any rotation. Kinematic bodies count at their starting pose
+  only, and two bodies that are both static or kinematic are not compared.
+  Before baking, Blender also checks the stored starting poses and single-precision
+  collision dimensions. Those dimensions come from the mesh bounds, and the
+  colliders are centered on the object origins. Rounding at large offsets can
+  turn an admitted pose into an excessive overlap and cause the bake to be refused.
+  Admission allows a small floating-point rounding allowance at the pair's geometric
+  scale. Poses from a settled run are not a resting start: a tall DIRECT stack may
+  be refused on restart. To continue the motion, use a longer original run.
 - Explicit body mass is authoritative; material density does not override it.
   Seed is retained in the immutable identity, but this adapter has no stochastic
   solver control. Quality labels do not secretly retune explicit solver settings.
@@ -147,6 +166,24 @@ The actual typed records are `CapabilityReport`, `ResourceEstimate`,
 `PreparedSimulation`, and `SimulationResult`; worlds/caches use #167's canonical
 runtime contracts. There is no competing scene, asset or durable job scheduler.
 The existing native OS job lock supplies bounded cross-process ownership.
+
+On POSIX, `SIGTERM` and `SIGHUP` on the command line stop the worker and remove
+its workspace, like Ctrl+C. The exit status reflects the signal. After a hard
+kill, a watcher ends the worker's process group and the workspace stays on disk.
+An observer keeps the slot occupied until live members of the worker's process
+group have exited, including helpers that closed the inherited lock descriptor.
+New commands receive `PHYSICS_BUSY` during that wait. Launch and execution share
+a deadline, and discovery within a simulation or replay also counts against the
+operation deadline. Importing the adapters leaves signal handling to the caller.
+See `scripts/physics_worker_guard.py`.
+
+A child that leaves the worker's process group holds the slot for as long as it
+retains the worker lock. A container that doesn't reap orphaned processes can
+accumulate defunct guard processes. On Windows the slot is per process, and
+the job object ends the Blender version-check worker
+and any children that joined the job. A command or worker can still exit during
+the brief interval between process creation and job assignment, leaving a
+process outside the job.
 
 ```python
 from physics_backends import BlenderBackend
@@ -205,6 +242,10 @@ geometry through their actual owners and checks that the retained worker request
 contains that exact geometry. Internal receipt/request/report object shapes and
 their backend/module observations must agree. Schema-valid integral JSON lengths
 are canonicalized before file I/O; malformed records return structured failures.
+Older caches whose starting overlaps exceed the current limit fail verification,
+frame and time inspection, and export. Blender cache reads apply the same native
+overlap check to the retained starting sample and verified mesh data. DIRECT-to-Blender
+replay also verifies the source cache first, so it cannot replay an affected cache.
 Receipts are unsigned local evidence,
 not cryptographic reviewer identity or a fresh solver execution. A consumer must
 not reinterpret a supplied cache's receipt as human/production-art approval.
@@ -241,6 +282,19 @@ HATCH_PHYSICS_BACKEND_TEST=1 python -m unittest discover -s tests -p test_rig_ph
 
 Set the actual Blender and optional interpreter paths first. Without the explicit
 gate, real integration cases are reported as skips; they cannot establish readiness.
+
+On POSIX, processes of one user that use the same system temporary directory
+share the default worker slot. On Windows, the default slot is per process. A
+second concurrent worker using the same slot fails with `PHYSICS_BUSY`. Tests can
+set `HATCH_PHYSICS_SLOT_ROOT` to an absolute, private, user-owned directory of
+their own (created if only the last component is missing). On POSIX, each directory
+traversed when resolving the slot path, including intermediate symlink targets,
+must be owned by the user or root. Writable shared ancestors must be sticky and
+protect the next entry, including symlinks. On Windows, arrange private
+ACLs on the directory and its ancestors; this check does not validate ACLs.
+Unsafe paths and lock files fail with `PHYSICS_LOCK`. Leave it unset for
+production runs: separate slot roots do not
+exclude each other.
 [The dedicated workflow](../.github/workflows/physics-backends.yml) installs both
 real backends, enables those cases, executes fresh probes and both demonstrations,
 and retains the actual native sources/caches/logs rather than successful badges.

@@ -29,7 +29,7 @@ Worker notified and acknowledged the fix before this report completed.
 
 ## Independent validation
 
-Ran the exact committed checkout using the complete existing `/tmp/hatch-strict-jpeg-env/bin/python`, with Blender/Khronos/browser flags enabled and the pinned tool/browser locations from `/home/complete/.cache/hatch-fleet/environment.sh`:
+Ran the exact committed checkout using the complete existing `/tmp/hatch-strict-jpeg-env/bin/python`, with Blender/Khronos/browser flags enabled and the pinned tool/browser locations from `<cache-dir>/hatch-fleet/environment.sh`:
 
 `PYTHONPATH=scripts:tests HATCH_RIG_INTEROP_TEST=1 HATCH_RIG_BLENDER_TEST=1 HATCH_RIG_BROWSER_TEST=1 PLAYWRIGHT_BROWSERS_PATH=$HATCH_RIG_PLAYWRIGHT_BROWSERS_PATH /tmp/hatch-strict-jpeg-env/bin/python -B -m unittest test_model3d_contracts test_rig_texture_integrity test_rig_jpeg test_rig_interop test_rig_contracts test_rig_skinning test_rig_compatibility test_rig_correction_validation -v`
 

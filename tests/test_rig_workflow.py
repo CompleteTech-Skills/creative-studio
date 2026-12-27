@@ -1,5 +1,6 @@
 from copy import deepcopy
 from contextlib import contextmanager
+import inspect
 import os
 import json
 from pathlib import Path
@@ -10,6 +11,7 @@ from unittest.mock import patch
 from rig_test_helpers import fixture
 import rig_package
 import rig_jobs
+import rig_models
 import rig_source_snapshot
 from rig_contracts import validate_contract
 from rig_corrections import apply_rig_corrections
@@ -20,6 +22,14 @@ from rig_package import package_rig,restore_rig
 from rig_review import apply_review
 from rig_validation import REVIEW_DIMENSIONS,validate_rig
 from rig_states import map_states
+from test_rig_gate import GROUPS
+
+
+class RigOperationsGateTests(unittest.TestCase):
+    def test_operations_gate_includes_bridge_and_director_suites(self):
+        operations = GROUPS['operations-archive']
+        self.assertIn('test_rig_2d_bridge.py', operations)
+        self.assertIn('test_rig_director_assets.py', operations)
 
 
 class RigWorkflowTests(unittest.TestCase):
@@ -172,6 +182,17 @@ class RigWorkflowTests(unittest.TestCase):
     def test_weight_edit_locks_vertex_without_removing_clips(self):
         updated,_=apply_rig_corrections(self.rig,self.correction([dict(operation='weights',target='strip',value={'assignments':{'0':{'b1':1.}}})]))
         self.assertIn(0,updated.weights['strip'].locked);self.assertIn('bend',updated.clips)
+    def test_job_signature_tracks_native_winding_check(self):
+        source = Path(inspect.getfile(rig_models.preserves_face_winding))
+        scripts = Path(self.temp.name) / 'scripts'
+        scripts.mkdir()
+        helper = scripts / source.name
+        helper.write_bytes(source.read_bytes())
+        with patch.object(rig_jobs, '__file__', str(scripts / 'rig_jobs.py')):
+            before = rig_jobs.code_signature()
+            helper.write_bytes(helper.read_bytes() + b'\n# revised winding check\n')
+            self.assertNotEqual(before, rig_jobs.code_signature())
+
     def test_job_cache_bound_to_artifacts_and_single_writer(self):
         root=self.rig.root;calls=[]
         def action(r):calls.append(1);atomic_json(r.root/'validation/check.json',{'ok':True});return {'artifact_paths':['validation/check.json']}
@@ -275,6 +296,34 @@ class RigWorkflowTests(unittest.TestCase):
         restore_rig(first, restored)
         self.assertEqual(sha256(extra), sha256(restored / 'large.bin'))
 
+    def make_package_source_link(self, link):
+        try:
+            link.symlink_to('../rig.json')
+        except OSError as error:
+            if os.name == 'nt' and getattr(error, 'winerror', None) == 1314:
+                self.skipTest('Creating symlinks requires Windows developer mode or privilege')
+            raise
+
+    def test_package_source_link_skips_only_windows_privilege_error(self):
+        link = self.rig.root / 'source' / 'linked.bin'
+        denied = OSError('symlink privilege denied')
+        denied.winerror = 1314
+        other = OSError('another error')
+        for platform, failure, expected in (('nt', denied, unittest.SkipTest),
+                                             ('posix', denied, OSError),
+                                             ('nt', other, OSError)):
+            with self.subTest(platform=platform, failure=failure):
+                with patch.object(os, 'name', platform), patch.object(Path, 'symlink_to', side_effect=failure):
+                    with self.assertRaises(expected):
+                        self.make_package_source_link(link)
+
+    def test_package_names_a_link_without_the_local_folder(self):
+        self.make_package_source_link(self.rig.root / 'source' / 'linked.bin')
+        with self.assertRaises(RigError) as error:
+            package_rig(self.rig.root, Path(self.temp.name) / 'link.zip')
+        self.assertEqual((error.exception.report['code'], error.exception.report['asset']),
+                         ('RIG_ARCHIVE_SYMLINK', 'source/linked.bin'))
+
     def test_package_rejects_special_files_without_blocking(self):
         if not hasattr(os, 'mkfifo'):
             self.skipTest('POSIX named pipes are unavailable')
@@ -336,6 +385,131 @@ class RigWorkflowTests(unittest.TestCase):
             with self.assertRaises(RigError) as error:
                 restore_rig(archive, Path(self.temp.name) / 'too-large')
         self.assertEqual(error.exception.report['code'], 'RIG_ARCHIVE_INVENTORY')
+
+    def test_demo_browser_reverification_uses_fresh_viewer_and_keeps_evidence(self):
+        import verify_rig_demos
+        rig = self.rig
+        retained = rig.root/'review-ui'
+        retained.mkdir()
+        (retained/'character.glb').write_bytes(b'old baked motion')
+        evidence = rig.root/'validation/threejs.json'
+        evidence.parent.mkdir(parents=True, exist_ok=True)
+        evidence.write_text('old evidence')
+        def build(asset, destination):
+            destination.mkdir()
+            (destination/'character.glb').write_bytes(b'fresh baked motion')
+        def compare(asset, destination, *, screenshot):
+            self.assertNotEqual(destination, retained)
+            self.assertEqual((destination/'character.glb').read_bytes(), b'fresh baked motion')
+            screenshot.write_bytes(b'first screenshot')
+            return {'ok': True, 'max_vertex_error_m': 0., 'screenshot_sha256': sha256(screenshot)}
+        with patch('rig_viewer.create_review_ui', side_effect=build), patch('rig_browser.verify_browser', side_effect=compare):
+            report, report_path = verify_rig_demos.verify_demo_browser(rig)
+        self.assertTrue(report['ok'])
+        self.assertEqual((retained/'character.glb').read_bytes(), b'old baked motion')
+        self.assertEqual(evidence.read_text(), 'old evidence')
+        self.assertEqual(read_json(report_path), report)
+        screenshot = report_path.parent/'browser.png'
+        self.assertEqual(sha256(screenshot), report['screenshot_sha256'])
+        def fail_after_screenshot(asset, destination, *, screenshot):
+            screenshot.write_bytes(b'different screenshot')
+            raise RuntimeError('page error')
+        with patch('rig_viewer.create_review_ui', side_effect=build), patch('rig_browser.verify_browser', side_effect=fail_after_screenshot):
+            with self.assertRaises(RuntimeError):
+                verify_rig_demos.verify_demo_browser(rig)
+        self.assertEqual(read_json(report_path), report)
+        self.assertEqual(sha256(screenshot), report['screenshot_sha256'])
+
+    def test_demo_browser_saves_failed_comparisons(self):
+        from verify_rig_demos import verify_demo_browser
+        rig = self.rig
+        shots = []
+        def compare(asset, destination, *, screenshot):
+            screenshot.parent.mkdir(parents=True, exist_ok=True)
+            screenshot.write_bytes(bytes([len(shots)]))
+            shots.append(screenshot)
+            return dict(ok=False, max_vertex_error_m=.02, clips=[dict(id='walk', time=.5)],
+                        screenshot_sha256=sha256(screenshot))
+        with patch('rig_viewer.create_review_ui', side_effect=lambda asset, path: path.mkdir()), \
+             patch('rig_browser.verify_browser', side_effect=compare):
+            for _ in range(3):
+                with self.assertRaises(RigError) as caught:
+                    verify_demo_browser(rig)
+                self.assertEqual(caught.exception.report['code'], 'RIG_DEMO_BROWSER')
+        self.assertEqual(shots[0], rig.root/'preview/browser.png')
+        self.assertEqual(len(set(shots)), 3)
+        for index, shot in enumerate(shots):
+            folder = shot.parent if index else rig.root/'validation'
+            report = read_json(folder/'threejs.json')
+            self.assertFalse(report['ok'])
+            self.assertEqual(report['clips'], [dict(id='walk', time=.5)])
+            self.assertEqual(report['screenshot_sha256'], sha256(shot))
+
+    def test_demo_browser_rebuild_preserves_previous_evidence(self):
+        from verify_rig_demos import verify_demo_browser
+        rig = self.rig
+        original = rig.root/'preview/browser.png'
+        evidence = rig.root/'validation/threejs.json'
+        original.parent.mkdir(parents=True, exist_ok=True)
+        original.write_bytes(b'passing')
+        report = dict(ok=True, screenshot_sha256=sha256(original))
+        atomic_json(evidence, report)
+        def fail(asset, destination, *, screenshot):
+            screenshot.write_bytes(b'failed')
+            raise RuntimeError('page error')
+        with patch('rig_viewer.create_review_ui', side_effect=lambda asset, path: path.mkdir()), \
+             patch('rig_browser.verify_browser', side_effect=fail):
+            with self.assertRaises(RuntimeError):
+                verify_demo_browser(rig)
+        self.assertEqual(read_json(evidence), report)
+        self.assertEqual(sha256(original), report['screenshot_sha256'])
+
+    def test_demo_verification_links_only_complete_retained_viewers(self):
+        import verify_rig_demos
+        from rig_viewer import create_review_ui
+        rig = self.rig
+        retained = rig.root/'review-ui'
+        create_review_ui(rig, retained)
+        rig.clips.update({str(i): rig.clips['bend'] for i in range(6)})
+        def build(asset, destination):
+            destination.mkdir()
+        def compare(asset, destination, *, screenshot):
+            screenshot.write_bytes(b'fresh')
+            return dict(ok=True, version='test', browser='test', max_vertex_error_m=0.,
+                        screenshot_sha256=sha256(screenshot))
+        with patch.object(verify_rig_demos, 'ARCHETYPES', ('robotic',)), \
+             patch.object(verify_rig_demos, 'load_rig', return_value=rig), \
+             patch('rig_validation.validate_rig', return_value={'ok': True, 'metrics': {}}), \
+             patch('rig_validation.test_motion_ranges', return_value={'report': {'ok': True}}), \
+             patch('rig_gltf.export_gltf', return_value={}), \
+             patch('rig_import.load_character_model'), \
+             patch('rig_interop.compare_imported', return_value={'ok': True}), \
+             patch('rig_viewer.create_review_ui', side_effect=build), \
+             patch('rig_browser.verify_browser', side_effect=compare):
+            for missing in ('index.html', 'character.glb', 'review.json', 'viewer.js',
+                            'vendor/build/three.core.min.js', None):
+                with self.subTest(missing=missing):
+                    if missing:
+                        path = retained/missing
+                        original = path.read_bytes()
+                        path.unlink()
+                    try:
+                        result = verify_rig_demos.verify(Path(self.temp.name), browser=True)
+                        entry = result['fixtures'][0]
+                        self.assertNotIn('viewer', entry['artifacts'])
+                        if missing:
+                            self.assertNotIn('retained_viewer', entry['artifacts'])
+                            self.assertFalse(path.exists())
+                        else:
+                            self.assertEqual(entry['artifacts']['retained_viewer'], 'robotic/review-ui/index.html')
+                        self.assertEqual(entry['threejs']['comparison_viewer'], 'fresh temporary viewer')
+                        # The fixture stands in for the named demo, so resolve paths under its root.
+                        report_path = rig.root/Path(*Path(entry['threejs']['report']).parts[1:])
+                        screenshot_path = rig.root/Path(*Path(entry['threejs']['screenshot']).parts[1:])
+                        self.assertEqual(read_json(report_path)['screenshot_sha256'], sha256(screenshot_path))
+                    finally:
+                        if missing:
+                            path.write_bytes(original)
 
     def test_repeated_demo_verification_preserves_retained_archives(self):
         import verify_rig_demos
