@@ -157,6 +157,11 @@ def verify_cache(root, *, expected_world_sha256=None):
 
 
 def simulate(world, source_payloads, destination, *, settings, executable=None, project_manifest='project.json', cancel_token=None):
+    def check_cancelled():
+        core.require(cancel_token is None or not cancel_token.is_set(),
+            'PHYSICS_CANCELLED','Liquid simulation cancelled.',category='timeout')
+
+    check_cancelled()
     world,settings=admit(world,settings)
     core.require(os.name=='posix' and hasattr(os,'O_NOFOLLOW'),'PHYSICS_PLATFORM_UNSUPPORTED',
         'Trusted cache admission currently supports POSIX; Windows native execution is not advertised.')
@@ -222,6 +227,7 @@ def simulate(world, source_payloads, destination, *, settings, executable=None, 
             'PHYSICS_RESOURCE_LIMIT','Liquid output exceeds admitted storage limits.')
         core._write(stage/'liquid-cache.json',manifest_bytes)
         result=verify_cache(stage,expected_world_sha256=job['world_sha256'])
+        check_cancelled()
         core._publish(stage,destination)
         return result
     finally:

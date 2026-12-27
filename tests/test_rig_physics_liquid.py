@@ -10,6 +10,7 @@ import sys
 import struct
 import zlib
 import tempfile
+from threading import Event
 import unittest
 from contextlib import contextmanager
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]/'scripts'))
@@ -258,6 +259,36 @@ class LiquidAdmissionAndCacheTests(unittest.TestCase):
                 path.write_bytes(path.read_bytes()+b' ')
                 with self.assertRaisesRegex(core.BackendError,'storage limits'):
                     verify_cache(root)
+
+    def test_cancelled_at_entry_skips_admission(self):
+        token=Event()
+        token.set()
+        world,payloads,settings=build_liquid_inputs()
+        with tempfile.TemporaryDirectory() as name,patch('physics_liquid.admit',side_effect=AssertionError('admission started')):
+            with self.assertRaises(core.BackendError) as error:
+                simulate(world,payloads,Path(name)/'out',settings=settings,cancel_token=token)
+            self.assertEqual(error.exception.report['code'],'PHYSICS_CANCELLED')
+            self.assertEqual(list(Path(name).iterdir()),[])
+
+    @unittest.skipUnless(os.name=='posix','Liquid staging requires POSIX')
+    def test_cancelled_during_cache_verification_discards_stage(self):
+        world,payloads,settings=build_liquid_inputs()
+        token=Event()
+        def process(command,stage,*,label,**kwargs):
+            if label=='simulate':
+                core._write(stage/'scene.blend',b'placeholder')
+            return {}
+        def verify(stage,**kwargs):
+            token.set()
+            return {}
+        with tempfile.TemporaryDirectory() as name,patch.object(core.BlenderBackend,'_discover',return_value={}), \
+                patch.object(core,'_run_process',process),patch('physics_liquid.verify_geometry'), \
+                patch('physics_liquid.verify_cache',verify):
+            with self.assertRaises(core.BackendError) as error:
+                simulate(world,payloads,Path(name)/'out',settings=settings,cancel_token=token)
+            self.assertEqual(error.exception.report['code'],'PHYSICS_CANCELLED')
+            self.assertTrue(token.is_set())
+            self.assertEqual(list(Path(name).iterdir()),[])
 
     @unittest.skipUnless(os.name=='posix','Liquid staging requires POSIX')
     def test_storage_checked_before_inputs_worker_and_initial_job(self):

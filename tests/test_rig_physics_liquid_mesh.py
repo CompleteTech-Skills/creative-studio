@@ -37,14 +37,15 @@ def vdb_container():
     return data
 
 
-def verify_pair(first,second,data=None):
-    """Exercise geometry validation with two encoded surfaces and matching samples."""
-    domain=dict(size=[1,1,1],transform=dict(translation=[0,0,0]))
+def verify_pair(first,second,data=None,*,domain=None,evaluated=None):
+    """Exercise geometry validation with two encoded surfaces and optional independent samples."""
+    domain=domain or dict(size=[1,1,1],transform=dict(translation=[0,0,0]))
     world=dict(frame_range=dict(end=2),components=[domain],budgets=dict(vertices=9,triangles=3))
     files={};samples=[]
     for i,payload in enumerate((first,second)):
         mesh=decode_bobj(payload)
-        samples.append(dict(frame=i,vertices=canonical_vertices(mesh,domain),triangles=mesh['triangles']))
+        positions=canonical_vertices(mesh,domain) if evaluated is None else evaluated[i]
+        samples.append(dict(frame=i,vertices=positions,triangles=mesh['triangles']))
         files[f'cache/mesh/fluid_mesh_{i+1:04d}.bobj.gz']=payload
         files[f'cache/data/fluid_data_{i+1:04d}.vdb']=vdb_container() if data is None else data
     files['mesh-samples.json']=core.canonical(dict(samples=samples))
@@ -71,6 +72,38 @@ class NativeLiquidMeshTests(unittest.TestCase):
             start,end=verify_pair(first,change)
             self.assertEqual(start['mesh_sha256'],core.digest(first))
             self.assertNotEqual(start['geometry_sha256'],end['geometry_sha256'])
+
+    def test_frozen_evaluated_surface_rejects_tiny_decoded_motion(self):
+        vertices=[[x/8,y/8,0] for x in range(3) for y in range(3)]
+        triangles=[[0,1,3],[2,4,8],[5,6,7]]
+        first=encoded(vertices,triangles)
+        second=encoded([[1e-6,0,0]]+vertices[1:],triangles)
+        fixed=[[x,z,-y] for x,y,z in vertices]
+        with self.assertRaises(core.BackendError) as error:
+            verify_pair(first,second,evaluated=[fixed,fixed])
+        self.assertEqual(error.exception.report['code'],'PHYSICS_OUTPUT_MISSING')
+
+    def test_translated_surface_allows_float32_rounding_per_axis(self):
+        domain=dict(size=[3]*3,transform=dict(translation=[1000,0,0]))
+        vertices=[[x/8,y/8,0] for x in range(3) for y in range(3)]
+        triangles=[[0,1,3],[2,4,8],[5,6,7]]
+        first=encoded(vertices,triangles)
+        second=encoded([[.12501,0,0]]+vertices[1:],triangles)
+        start=[[1000+3*x,3*z,-3*y] for x,y,z in vertices]
+        end=[[1000.375,0,0]]+start[1:]
+        reports=verify_pair(first,second,domain=domain,evaluated=[start,end])
+        self.assertGreater(reports[1]['native_vertex_error'],2e-5)
+        for invalid in ([1000.376,0,0],[1000.375,3e-5,0]):
+            end[0]=invalid
+            with self.assertRaisesRegex(core.BackendError,'coordinates disagree'):
+                verify_pair(first,second,domain=domain,evaluated=[start,end])
+
+        # The center rounds up to 1000 before Blender adds the local offset.
+        domain['transform']['translation'][0]=999.99997
+        second=encoded([[-.12501,0,0]]+vertices[1:],triangles)
+        end[0]=[999.625,0,0]
+        reports=verify_pair(first,second,domain=domain,evaluated=[start,end])
+        self.assertGreater(reports[1]['native_vertex_error'],5e-5)
 
     def test_vdb_requires_bounded_header_descriptors_and_grid_extents(self):
         vertices=[[x,y,0] for x in range(3) for y in range(3)]

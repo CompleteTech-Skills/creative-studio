@@ -103,6 +103,23 @@ def validate_samples(value,world,*,reverse=False):
     return result
 
 
+def _vertex_error(vertices,evaluated,translation):
+    # Blender stores the domain center and the translated world position as
+    # float32. Allow half a float32 spacing at the latter, per coordinate.
+    center_error=[struct.unpack('<f',struct.pack('<f',x))[0]-x for x in translation]
+    maximum=0.
+    for expected,actual in zip(vertices,evaluated):
+        for a,b,offset in zip(expected,actual,center_error):
+            error=abs(a-b)
+            maximum=max(maximum,error)
+            if error>2e-5:
+                translated=a+offset
+                half_spacing=math.ldexp(1.,math.frexp(translated)[1]-25) if translated else 0.
+                core.require(abs(translated-b)<=2e-5+half_spacing,
+                    'PHYSICS_CACHE_CORRUPT','Native liquid cache and evaluated coordinates disagree.')
+    return maximum
+
+
 def verify_geometry(reader,world,*,require_replay=True):
     native=validate_samples(core.parse(reader.read('mesh-samples.json',64*1024**2)),world)
     replay=validate_samples(core.parse(reader.read('replay-mesh-samples.json',64*1024**2)),world,reverse=True) if require_replay else None
@@ -117,8 +134,7 @@ def verify_geometry(reader,world,*,require_replay=True):
         vertices=canonical_vertices(mesh,d)
         core.require(mesh['triangles']==sample['triangles'] and len(vertices)==len(sample['vertices']),
             'PHYSICS_CACHE_CORRUPT','Native cache and evaluated liquid mesh topology disagree.')
-        error=max((abs(a-b) for left,right in zip(vertices,sample['vertices']) for a,b in zip(left,right)),default=0.)
-        core.require(error<=2e-5,'PHYSICS_CACHE_CORRUPT','Native liquid cache and evaluated coordinates disagree.')
+        error=_vertex_error(vertices,sample['vertices'],d['transform']['translation'])
         if replay is not None:
             core.require(replay[frame]==sample,'PHYSICS_CACHE_CORRUPT','Reopening the native cache changed liquid geometry.')
         data=reader.read(f'cache/data/fluid_data_{frame+1:04d}.vdb',core.MAX_CACHE_BYTES)
@@ -129,5 +145,8 @@ def verify_geometry(reader,world,*,require_replay=True):
             native_vertex_error=error,**measurements(vertices,mesh['triangles'])))
     core.require(any(r['vertex_count']>8 for r in reports),'PHYSICS_OUTPUT_MISSING','Native liquid never produced a nontrivial surface.')
     core.require(len({r['geometry_sha256'] for r in reports})>1,'PHYSICS_OUTPUT_MISSING','Native liquid mesh did not evolve.')
+    first=native[0]
+    core.require(any(s['vertices']!=first['vertices'] or s['triangles']!=first['triangles'] for s in native.values()),
+        'PHYSICS_OUTPUT_MISSING','Evaluated liquid mesh did not evolve.')
     return dict(protocol=1,independent_decoder='gzip-BOBJECT',reopened_geometry_verified=bool(require_replay),samples=reports,
         maximum_native_vertex_error=max(r['native_vertex_error'] for r in reports),mass_conservation='not established')
