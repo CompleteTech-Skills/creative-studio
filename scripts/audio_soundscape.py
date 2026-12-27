@@ -4,6 +4,8 @@
 ``round(duration * sample_rate)`` frames; the overlap is generated in
 addition to those frames and folded into their beginning. Synthesis is bounded
 to 60 seconds and 2,880,000 frames to avoid unbounded allocations.
+The rounded overlap must span at least 10 milliseconds and less than half
+the loop.
 """
 
 import array
@@ -33,8 +35,8 @@ def synthesize_wav(kind, *, duration, sample_rate, channels, seed, overlap=0.1):
             or not math.isfinite(overlap) or overlap <= 0):
         raise ValueError('overlap must be positive and finite')
     fade = round(overlap * sample_rate)
-    if fade < 2 or 2 * fade >= frames:
-        raise ValueError('overlap must cover at least two frames and be less than half the loop')
+    if fade < (sample_rate + 99) // 100 or 2 * fade >= frames:
+        raise ValueError('overlap must cover at least 10 ms and be less than half the loop')
 
     tracks = []
     for channel in range(channels):

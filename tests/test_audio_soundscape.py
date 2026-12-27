@@ -71,10 +71,34 @@ class SoundscapeTests(unittest.TestCase):
                         dict(duration=float('nan')), dict(sample_rate=0),
                         dict(sample_rate=8000.5), dict(channels=3), dict(seed=1.5),
                         dict(overlap=0), dict(overlap=0.5), dict(overlap=1),
+                        dict(overlap=0.00025), dict(overlap=0.009),
                         dict(overlap=float('inf'))):
             with self.subTest(changes=changes):
                 with self.assertRaises(ValueError):
                     synthesize_wav(**(base | changes))
+
+    def test_minimum_overlap_smooths_the_whole_transition(self):
+        for sample_rate in (8000, 96000):
+            for kind in ('wind', 'rain'):
+                for channels in (1, 2):
+                    with self.subTest(sample_rate=sample_rate, kind=kind, channels=channels):
+                        fade = math.ceil(sample_rate * 0.01)
+                        data = synthesize_wav(kind, duration=1, sample_rate=sample_rate,
+                                              channels=channels, seed=7, overlap=0.01)
+                        with wave.open(io.BytesIO(data), 'rb') as wav:
+                            raw = wav.readframes(wav.getnframes())
+                        samples = struct.unpack('=' + 'h' * (len(raw) // 2), raw)
+                        for channel in range(channels):
+                            values = samples[channel::channels]
+                            diffs = [abs(b - a) for a, b in zip(values, values[1:])]
+                            ordinary = diffs[fade:]
+                            rms = math.sqrt(sum(x * x for x in ordinary) / len(ordinary))
+                            transition = [abs(values[0] - values[-1])] + diffs[:fade]
+                            self.assertLessEqual(max(transition), 5 * rms + 2)
+                        with self.assertRaises(ValueError):
+                            synthesize_wav(kind, duration=1, sample_rate=sample_rate,
+                                           channels=channels, seed=7,
+                                           overlap=(fade - 1) / sample_rate)
 
     def test_fractional_duration_rounds_to_frame_count(self):
         data = synthesize_wav('rain', duration=1.2345, sample_rate=8000,
