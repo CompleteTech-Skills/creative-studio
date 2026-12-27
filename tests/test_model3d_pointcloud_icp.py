@@ -36,12 +36,15 @@ class PointCloudICPTests(unittest.TestCase):
     def test_clean_and_outliers_with_start(self):
         self.assert_registration(pointcloud_icp.register(self.source, self.target), 1e-4)
         rng = np.random.default_rng(9)
-        contaminated = np.vstack((self.source, rng.uniform(3, 5, (24, 3))))
+        contaminated = self.source.copy()
+        contaminated[:24] = rng.uniform(3, 5, (24, 3))
+        self.assertEqual(contaminated.shape, self.source.shape)
+        self.assertEqual(np.count_nonzero(np.any(contaminated != self.source, axis=1)), 24)
         initial = np.eye(4)
         initial[:3, 3] = [0.01, -0.01, 0.005]
         result = pointcloud_icp.register(contaminated, self.target, initial_transform=initial, trim_quantile=0.9)
         self.assert_registration(result, 2e-3)
-        self.assertAlmostEqual(result.inlier_ratio, 237 / 264)
+        self.assertAlmostEqual(result.inlier_ratio, 216 / 240)
         repeat = pointcloud_icp.register(contaminated, self.target, initial_transform=initial, trim_quantile=0.9)
         np.testing.assert_array_equal(result.transform, repeat.transform)
         self.assertEqual(result.rmse_history, repeat.rmse_history)
