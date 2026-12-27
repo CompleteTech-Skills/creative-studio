@@ -23,7 +23,7 @@ from scene3d_snapshot import snapshot_project
 class EditorNativeStateTests(unittest.TestCase):
     def setUp(self):
         temporary = tempfile.TemporaryDirectory(); self.addCleanup(temporary.cleanup)
-        self.root = Path(temporary.name)
+        self.root = Path(temporary.name).resolve()
 
     def fixture(self, mode, *, limits=None):
         work = self.root/mode; work.mkdir()

@@ -735,6 +735,60 @@ repo.transact_native(0, 'oversized-interruption', {}, unverified)
         self.assertEqual(restored.snapshot(),self.repo.snapshot())
         self.assertEqual(self.mesh_x(restored.redo(2,'redo-restored')),4)
 
+    def test_archive_verify_and_restore_work_through_symlinked_parent(self):
+        base = self.root.resolve()
+        real = base / 'real-exports'
+        real.mkdir()
+        alias = base / 'linked-exports'
+        if os.name == 'nt':
+            subprocess.run(['cmd', '/d', '/c', 'mklink', '/J', str(alias), str(real)],
+                           check=True, capture_output=True)
+        else:
+            alias.symlink_to(real, target_is_directory=True)
+        archive_path = alias / 'nested' / 'project.zip'
+        exported = self.repo.archive(archive_path)
+        self.assertEqual(Path(exported['archive']), real / 'nested' / 'project.zip')
+        self.assertTrue((real / 'nested' / 'project.zip').is_file())
+        receipt = EditorRepository.verify_archive(archive_path)
+        self.assertEqual(receipt['head']['revision'], self.repo.snapshot()['revision'])
+        restored = EditorRepository.restore_archive(archive_path, alias / 'restored')
+        self.assertEqual(restored.snapshot(), self.repo.snapshot())
+        with self.assertRaises(RigError) as existing:
+            self.repo.archive(archive_path)
+        self.assertEqual(existing.exception.report['code'], 'EDITOR3D_DESTINATION')
+        with self.assertRaises(RigError) as missing:
+            EditorRepository.verify_archive(alias / 'missing-dir' / 'nope.zip')
+        self.assertEqual(missing.exception.report['code'], 'EDITOR3D_ARCHIVE')
+        self.assertNotIn(base.name, str(missing.exception.report))
+        link_file = alias / 'nested' / 'link.zip'
+        try:
+            link_file.symlink_to(real / 'nested' / 'project.zip')
+        except OSError:
+            pass
+        else:
+            with self.assertRaises(RigError):
+                EditorRepository.verify_archive(link_file)
+            with self.assertRaises(RigError):
+                EditorRepository.restore_archive(link_file, alias / 'link-restored')
+        raced_parent = alias / 'raced'
+        original_mkdir = Path.mkdir
+
+        def swap_parent(target, *args, **kwargs):
+            if target == raced_parent:
+                if os.name == 'nt':
+                    subprocess.run(['cmd', '/d', '/c', 'mklink', '/J', str(target), str(self.repo.root)],
+                                   check=True, capture_output=True)
+                else:
+                    target.symlink_to(self.repo.root, target_is_directory=True)
+                return
+            return original_mkdir(target, *args, **kwargs)
+
+        with patch.object(Path, 'mkdir', autospec=True, side_effect=swap_parent), \
+             self.assertRaises(RigError) as swapped:
+            self.repo.archive(raced_parent / 'inside.zip')
+        self.assertEqual(swapped.exception.report['code'], 'EDITOR3D_DESTINATION')
+        self.assertFalse((self.repo.root / 'inside.zip').exists())
+
     def test_existing_restore_destination_is_preserved(self):
         self.repo.archive(self.root/'archive.zip');destination=self.root/'existing';destination.mkdir()
         with self.assertRaises(RigError):EditorRepository.restore_archive(self.root/'archive.zip',destination)

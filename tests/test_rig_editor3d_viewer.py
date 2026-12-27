@@ -101,6 +101,28 @@ class EditorViewportTests(unittest.TestCase):
         self.assertEqual(value['preview']['source_sha256'], value['sha256'])
         self.assertFalse(value['preview']['offline_render'])
 
+    def test_preview_snapshot_resolves_symlinked_temp_root(self):
+        import subprocess
+        import tempfile
+        from unittest.mock import patch
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory).resolve()
+            real = base / 'real-tmp'
+            real.mkdir()
+            alias = base / 'linked-tmp'
+            if os.name == 'nt':
+                subprocess.run(['cmd', '/d', '/c', 'mklink', '/J', str(alias), str(real)],
+                               check=True, capture_output=True)
+            else:
+                alias.symlink_to(real, target_is_directory=True)
+            with patch.object(tempfile, 'tempdir', str(alias)):
+                value = preview_snapshot(self.repository, self.repository.snapshot())
+        geometry = value['viewport_assets'][asset_identity(value['scene']['nodes'][1]['asset'])]
+        self.assertEqual(geometry['format'], 'geometry')
+        self.assertEqual(len(geometry['meshes'][0]['positions']), 3)
+        self.assertEqual(len(geometry['meshes'][0]['triangles']), 1)
+        self.assertTrue(value['viewport_state']['available'])
+
     def test_distinct_asset_versions_keep_geometry_and_instance_budgets(self):
         from tempfile import TemporaryDirectory
         from unittest.mock import patch

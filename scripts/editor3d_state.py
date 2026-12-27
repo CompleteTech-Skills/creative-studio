@@ -1,4 +1,6 @@
 """Saved native graph state for the browser; no client constraint/pivot solver."""
+from pathlib import Path
+
 from scene3d_graph import SceneGraph
 from rig_errors import require
 
@@ -11,7 +13,8 @@ def project_editor_state(snapshot, root):
                    if document.get('kind') == 'scene3d-scene' and document['id'] == scene['id'] and document['version'] == scene['version']]
         require(len(matches) == 1, 'EDITOR3D_VIEW_STATE', 'Select one exact saved native scene.')
         path = matches[0]
-    graph = SceneGraph.from_bundle(snapshot, path, source_root=root)
+    source_root = None if root is None else Path(root).resolve()
+    graph = SceneGraph.from_bundle(snapshot, path, source_root=source_root)
     evaluated = graph.evaluate_base()
     readonly = {}
     for node in scene['nodes']:

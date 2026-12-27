@@ -70,7 +70,7 @@ def preview_snapshot(repository, snapshot):
     require(total <= MAX_PREVIEW_BYTES, 'EDITOR3D_VIEW_LIMIT',
             'Snapshot exceeds the 64 MiB WebGL preview budget.')
     with tempfile.TemporaryDirectory(prefix='hatch-editor-preview-') as temporary:
-        root = Path(temporary)
+        root = Path(temporary).resolve()
         for name, entry in inventory.items():
             try:
                 payload = repository.read_file(name, snapshot['sha256'])
@@ -389,12 +389,13 @@ class EditorHandler(BaseHTTPRequestHandler):
         name = unquote(self.checked_header('X-Filename'), errors='strict')
         require(name and '/' not in name and '\\' not in name,
                 'EDITOR3D_VIEW_UPLOAD', 'Upload name must be a portable basename.')
-        safe_path(Path(self.server.upload_directory.name), name)
+        upload_root = Path(self.server.upload_directory.name).resolve(strict=True)
+        safe_path(upload_root, name)
         length = self.checked_header('Content-Length')
         require(length.isascii() and length.isdigit() and 0 < int(length) <= MAX_PREVIEW_BYTES,
                 'EDITOR3D_VIEW_UPLOAD', 'Upload must contain 1 byte to 64 MiB.')
         identifier = uuid.uuid4().hex
-        folder = Path(self.server.upload_directory.name) / identifier
+        folder = upload_root / identifier
         folder.mkdir(mode=0o700)
         path = folder / name
         digest = hashlib.sha256()

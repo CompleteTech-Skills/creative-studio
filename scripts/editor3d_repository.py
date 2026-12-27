@@ -53,7 +53,11 @@ def _archive_snapshot(source):
     if hasattr(source, 'read'):
         return capture(source)
     path = Path(source).absolute()
-    with open_payload(path.parent, path.name) as (stream, info):
+    try:
+        parent = path.parent.resolve(strict=True)
+    except (OSError, RuntimeError) as exc:
+        raise RigError('EDITOR3D_ARCHIVE', 'Cannot read the editor archive.', stage='editor3d-repository') from exc
+    with open_payload(parent, path.name) as (stream, info):
         _require(info.st_size <= maximum, 'LIMIT', 'Encoded archive exceeds its byte budget.')
         data = capture(stream)
         _require(len(data) == info.st_size, 'ARCHIVE', 'Archive changed while reading.')
@@ -1244,6 +1248,12 @@ class EditorRepository:
             head = self._verify_all()
             _require(not self.recovery(), 'RECOVERY', 'Resolve interrupted transactions before archive export.')
             destination.parent.mkdir(parents=True, exist_ok=True)
+            destination = destination.parent.resolve(strict=True) / destination.name
+            _require(not destination.exists() and not destination.is_symlink() and
+                     not destination.resolve().is_relative_to(self.root),
+                     'DESTINATION', 'Archive needs a new file outside the repository.')
+            if os.name == 'nt':
+                validate_destination(destination)
             parent_identity = _directory_identity(destination.parent)
             files = self._all_files()
             receipt = dict(schema_version=FORMAT, kind='editor3d-archive', files=files, head=head)
