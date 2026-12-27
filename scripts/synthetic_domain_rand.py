@@ -52,6 +52,21 @@ def _overlap(a, b):
     return all(a[0][i] < b[1][i] and b[0][i] < a[1][i] for i in range(3))
 
 
+def _orbit_rotation(position, target, azimuth):
+    offset = [p - t for p, t in zip(position, target)]
+    scale = max(map(abs, offset))
+    if scale == 0:
+        raise ValueError('sampled camera position coincides with target')
+    # Aim using a direction independent of the camera's distance in meters.
+    backward = [component / scale for component in offset]
+    up = (0, 1, 0)
+    if abs(backward[1]) > math.hypot(backward[0], backward[2]):
+        # The sampled azimuth defines camera right even directly over the target.
+        right = (math.sin(azimuth), 0, -math.cos(azimuth))
+        up = camera3d_math.cross(backward, right)
+    return camera3d_math.look_at(backward, (0, 0, 0), up).tolist()
+
+
 def sample_frame(spec, *, seed, frame_index, max_attempts=1000):
     """Sample one frame independently; raise ValueError if placement fails."""
     for value, name, minimum in ((seed, 'seed', None), (frame_index, 'frame_index', 0),
@@ -106,7 +121,7 @@ def sample_frame(spec, *, seed, frame_index, max_attempts=1000):
     distance = rng.uniform(*radius)
     position = [target[0] + distance * math.cos(angle), rng.uniform(*height),
                 target[2] + distance * math.sin(angle)]
-    rotation = camera3d_math.look_at(position, target).tolist()
+    rotation = _orbit_rotation(position, target, angle)
     return {'seed': seed, 'frame_index': frame_index, 'distractors': distractors,
             'materials': materials, 'camera': {'translation': position, 'rotation': rotation,
                                                 'scale': [1, 1, 1]}}

@@ -59,6 +59,42 @@ class SamplingTests(unittest.TestCase):
                 boxes.append(box)
         self.assertGreater(len(positions), 1)
 
+    def test_camera_axes_at_small_radius(self):
+        target = [0, 0, 0]
+        self.spec['camera'].update(target=target, radius=[1e-12, 1e-12])
+        for height in (1, -1, 0):
+            self.spec['camera']['height'] = [height, height]
+            for frame in range(4):
+                with self.subTest(height=height, frame=frame):
+                    camera = self.sample(frame)['camera']
+                    x, y, z = camera['translation']
+                    distance = math.hypot(x, y, z)
+                    radius = math.hypot(x, z)
+                    axes = camera3d_math.world_transform(camera)[:3, :3]
+                    for actual, expected in zip(-axes[:, 2], (-x/distance, -y/distance, -z/distance)):
+                        self.assertAlmostEqual(actual, expected, delta=1e-14)
+                    for actual, expected in zip(axes[:, 0], (z/radius, 0, -x/radius)):
+                        self.assertAlmostEqual(actual, expected, delta=1e-14)
+
+    def test_camera_keeps_azimuth_when_horizontal_offset_rounds_away(self):
+        orbit = self.spec['camera']
+        orbit.update(target=[0, 0, 0], radius=[1e-9, 1e-9], height=[1, 1])
+        x, _, z = self.sample(2)['camera']['translation']
+        radius = math.hypot(x, z)
+
+        orbit['target'] = [1e9, 0, 1e9]
+        camera = self.sample(2)['camera']
+        self.assertEqual(camera['translation'], [1e9, 1, 1e9])
+        axes = camera3d_math.world_transform(camera)[:3, :3]
+        for actual, expected in zip(-axes[:, 2], (0, -1, 0)):
+            self.assertAlmostEqual(actual, expected, delta=1e-14)
+        for actual, expected in zip(axes[:, 0], (z/radius, 0, -x/radius)):
+            self.assertAlmostEqual(actual, expected, delta=1e-14)
+
+        orbit['height'] = [0, 0]
+        with self.assertRaisesRegex(ValueError, 'coincides with target'):
+            self.sample(2)
+
     def test_impossible_and_invalid(self):
         spec = copy.deepcopy(self.spec)
         spec['distractors'] = [{'id': 'huge', 'size': [10, 1, 10]}]
