@@ -11,6 +11,24 @@ from world_spline_carve import carve
 
 
 class SplineCarveTests(unittest.TestCase):
+    def test_reject_unrepresentable_elevations(self):
+        source = Heightfield()
+        for elevation in (10**400, -(10**400)):
+            with self.subTest(sign=elevation > 0), self.assertRaises(RigError):
+                carve(source, [[0, 0], [1, 0]], width=1, falloff=1, elevation=elevation)
+
+    def test_reject_controls_outside_terrain_before_sampling(self):
+        source = Heightfield()
+        for point in ([1e200, 0], [-1e200, 0], [0, 1e200], [0, -1e200]):
+            with self.subTest(point=point), self.assertRaises(RigError):
+                carve(source, [[0, 0], point], width=1, falloff=1)
+
+    def test_reject_sampled_spline_overshoot(self):
+        source = Heightfield()
+        # All controls fit, but the curve bows beyond the ribbon's allowed edge.
+        with self.assertRaisesRegex(RigError, 'Path exceeds terrain bounds'):
+            carve(source, [[-5, 9.4], [0, 9.4], [5, 0]], width=1, falloff=1)
+
     def assert_ribbon(self, terrain, ribbon):
         ribbon.validate()
         vertices = np.asarray(ribbon.vertices)

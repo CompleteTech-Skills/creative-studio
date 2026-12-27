@@ -27,10 +27,12 @@ def carve(terrain, points, *, width, falloff, elevation=0):
     require(isinstance(terrain, Heightfield), 'Expected a heightfield.')
     width = positive(width, 'path width')
     falloff = positive(falloff, 'bank falloff')
-    require(type(elevation) in (int, float) and math.isfinite(elevation)
-            and abs(elevation) <= terrain.elevation_limit, 'Path elevation exceeds terrain bounds.')
+    require(type(elevation) in (int, float) and abs(elevation) <= terrain.elevation_limit
+            and math.isfinite(elevation), 'Path elevation exceeds terrain bounds.')
     p = numeric_array(points, 'path')
     require(p.ndim == 2 and p.shape[1] == 2 and 2 <= len(p) <= 256, 'Invalid path.')
+    require((np.abs(p[:, 0]) <= terrain.width/2).all()
+            and (np.abs(p[:, 1]) <= terrain.depth/2).all(), 'Path exceeds terrain bounds.')
     require((np.linalg.norm(np.diff(p, axis=0), axis=1) > 1e-9).all(), 'Path has empty spans.')
     step = min(terrain.width, terrain.depth) / (terrain.resolution - 1) / 2
     samples = []
