@@ -224,8 +224,12 @@ def _verify_actor_geometry(rig, identity):
     from director_assets import geometry_digest
     from rig_import import load_character_model
 
-    # load_rig verified this staged source against the captured actor hash.
-    captured = load_character_model(rig.root/rig.manifest['source']['path']).geometry
+    # load_rig checks local agreement. The fixture classification must also
+    # agree with the independently verified actor before export or binding.
+    rig_source = rig.manifest['source']
+    require(rig_source['fixture'] is identity['fixture'] and rig_source['origin'] == identity['origin'],
+            'DIRECTOR_SOURCE', 'Working rig provenance differs from the captured actor.')
+    captured = load_character_model(rig.root / rig_source['path']).geometry
     original = captured.by_id()
 
     def same_arrays(left, right):

@@ -22,14 +22,15 @@ from director_scene import (KEY_IN_HAND, author_clip, scene_document, evaluate_f
 from rig_animation import evaluate_animation
 from rig_models import load_rig
 from rig_jobs import save_rig
+from director_scene_helpers import change_rig_provenance
 
 
 class PerformanceEvidenceTests(unittest.TestCase):
     def test_skill_links_performance_guide(self):
         root = Path(__file__).resolve().parents[1]
         entry = (root/'SKILL.md').read_text(encoding='utf-8')
-        self.assertLess(len(entry), 15000)
-        self.assertIn('](references/director-performance.md)', entry)
+        self.assertLess(len(entry.encode('utf-16-le')) // 2, 15000)
+        self.assertIn('[Director laboratory performance](references/director-performance.md)', entry)
         self.assertTrue((root/'references/director-performance.md').is_file())
 
     def test_jobs_logs_and_errors_omit_private_paths(self):
@@ -219,12 +220,28 @@ class DirectorSceneTests(unittest.TestCase):
         create_demo(source / 'rig-aster', 'humanoid', identifier='aster', animate=False)
         with self.assertRaisesRegex(ValueError, 'inventory'):
             build_performance(source, self.root / 'bad-inventory')
-        report = json.loads((source / 'assets.json').read_bytes())
-        report['inventory'] = [item for item in _bundle_inventory(source)
-                               if item['path'] != 'assets.json' and not item['path'].startswith('library/')]
-        (source / 'assets.json').write_text(json.dumps(report))
+        self._refresh_inventory(source)
         with self.assertRaisesRegex(ValueError, 'original actor GLB'):
             build_performance(source, self.root / 'bad-source')
+
+    @staticmethod
+    def _refresh_inventory(source):
+        receipt = source / 'assets.json'
+        report = json.loads(receipt.read_bytes())
+        report['inventory'] = [item for item in _bundle_inventory(source)
+                               if item['path'] != 'assets.json' and not item['path'].startswith('library/')]
+        receipt.write_text(json.dumps(report))
+
+    def test_builder_rejects_changed_provenance_with_updated_inventory(self):
+        source = self.root / 'reclassified-assets'
+        shutil.copytree(self.root / 'assets', source)
+        change_rig_provenance(source / 'rig-moss', fixture=False, origin='import')
+        self._refresh_inventory(source)
+        target = self.root / 'reclassified-performance'
+        with patch('director_scene.author_clip', side_effect=AssertionError('Started authoring')):
+            with self.assertRaisesRegex(RigError, 'rig provenance'):
+                build_performance(source, target)
+        self.assertFalse(target.exists())
 
     def test_builder_rejects_saved_mesh_edit_with_updated_inventory(self):
         for edit in ('positions', 'normals'):
@@ -241,11 +258,7 @@ class DirectorSceneTests(unittest.TestCase):
         else:
             torso.attributes['NORMAL'] *= -1
         save_rig(rig)
-        receipt = source / 'assets.json'
-        report = json.loads(receipt.read_bytes())
-        report['inventory'] = [item for item in _bundle_inventory(source)
-                               if item['path'] != 'assets.json' and not item['path'].startswith('library/')]
-        receipt.write_text(json.dumps(report))
+        self._refresh_inventory(source)
         target = self.root / 'edited-performance'
         with self.assertRaisesRegex(ValueError, 'rig geometry'):
             build_performance(source, target)

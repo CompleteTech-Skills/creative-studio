@@ -19,7 +19,9 @@ from director_assets import _generate_assets
 from rig_animation import clip_from_poses,evaluate_animation
 from rig_skeleton import neutral_pose,evaluate_fk,rotate_bone
 from rig_gltf import export_gltf
+from rig_import import load_character_model
 from rig_jobs import save_rig
+from director_scene_helpers import change_rig_provenance
 from rig_models import TextureImage, load_rig
 from scene3d_contracts import load_project
 from scene3d_example import node
@@ -110,6 +112,20 @@ class SceneBindingTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'moss establish pose differs'):
             bind_scene_project(source, target, self.frames)
         self.assertFalse(target.exists())
+
+    def test_binder_rejects_changed_provenance_with_matching_export(self):
+        for fixture, origin in [(False, 'import'), (False, 'procedural-fixture'), (True, 'import')]:
+            with self.subTest(fixture=fixture, origin=origin):
+                source = self.root / f'provenance-{fixture}-{origin}'
+                shutil.copytree(self.source, source)
+                change_rig_provenance(source / 'rig-aster', fixture=fixture, origin=origin)
+                animated = source / 'aster-animated.glb'
+                export_gltf(load_rig(source / 'rig-aster'), animated)
+                self.assertIs(load_character_model(animated).report['fixture'], fixture)
+                target = self.root / (source.name + '-project')
+                with self.assertRaisesRegex(ValueError, 'rig provenance'):
+                    bind_scene_project(source, target, self.frames)
+                self.assertFalse(target.exists())
 
     def test_saved_mesh_edit_with_matching_export_lacks_fixture_provenance(self):
         source = self.root / 'edited'

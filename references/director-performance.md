@@ -7,12 +7,13 @@ regular-file reads, and original GLB hashes remain bound to their identities.
 The two native rig writer-lock files are coordination state and are omitted
 from the immutable asset copy. The builder checks the recorded payload
 inventory (excluding those locks) and matches each native source digest to its
-actor GLB. Both the builder and standalone binder match the working geometry
-to the recorded actor geometry digest. They also compare positions, triangles,
-mesh metadata, material assignments, vertex attributes, morph deltas, default
-weights, embedded images, textures, samplers and extension declarations with
-the decoded source GLB. They check the separate identities, identity
-hashes, sealed manifests, license and registered library payloads before assigning
+actor GLB. Both the builder and standalone binder check each working rig's
+fixture flag, origin and geometry digest against the verified actor identity.
+They also compare positions, triangles, mesh metadata, material assignments,
+vertex attributes, morph deltas, default weights, embedded images, textures,
+samplers and extension declarations with the decoded source GLB.
+They check the separate identities, identity hashes, sealed manifests,
+license and registered library payloads before assigning
 fixture provenance. The builder recreates the library under `assets/` from the
 four verified manifests and their payloads, excluding unrelated files and
 database entries. Animation is saved and
