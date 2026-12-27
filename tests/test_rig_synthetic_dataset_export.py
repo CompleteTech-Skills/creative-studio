@@ -14,6 +14,7 @@ from synthetic_dataset_export import rasterize, MAX_PIXELS, MAX_TRIANGLES
 class RasterTests(unittest.TestCase):
     def setUp(self):
         self.world = np.eye(4)
+        self.near, self.far = 1, 20
         # 90 degree square perspective, near=1, far=20.
         self.projection = np.array([[1, 0, 0, 0], [0, 1, 0, 0],
                                     [0, 0, -21/19, -40/19], [0, 0, -1, 0]])
@@ -22,7 +23,7 @@ class RasterTests(unittest.TestCase):
         return dict(vertices=vertices, instance_id=instance, semantic_id=semantic)
 
     def render(self, triangles, **kwargs):
-        return rasterize(triangles, self.world, self.projection, 8, 8, 1, **kwargs)
+        return rasterize(triangles, self.world, self.projection, 8, 8, self.near, self.far, **kwargs)
 
     def test_plane_depth_and_mask_boxes(self):
         triangles = [self.triangle([[-1, -1, -2], [1, -1, -2], [1, 1, -2]]),
@@ -63,6 +64,7 @@ class RasterTests(unittest.TestCase):
 
     def test_far_plane_inclusive_clipping(self):
         self.projection[2, 2], self.projection[2, 3] = -5/3, -8/3
+        self.far = 4
         on = self.triangle([[-2, -2, -4], [2, -2, -4], [0, 2, -4]])
         out = self.render([on])
         self.assertGreater(np.count_nonzero(out['instance']), 0)
@@ -91,10 +93,52 @@ class RasterTests(unittest.TestCase):
         y, x = np.where(mask)
         self.assertEqual(out['boxes'][1], [int(x.min()), int(y.min()), int(x.max()-x.min()+1), int(y.max()-y.min()+1)])
 
+    def test_permuted_triangles_tie_at_constant_and_varying_depths(self):
+        import itertools
+        for vertices in ([[-1.5, 1.5, -3], [1.5, 1.5, -3], [-1.5, -1.5, -3]],
+                         [[-1.5, 1.5, -3], [1.5, 1.5, -4], [-1.5, -1.5, -2]]):
+            reference = self.triangle(vertices, 7)
+            for permutation in itertools.permutations(vertices):
+                other = self.triangle(permutation, 3)
+                for scene in ([reference, other], [other, reference]):
+                    out = self.render(scene)
+                    self.assertEqual(out['instance'][2, 2], 3)
+                    self.assertEqual(set(out['boxes']), {3})
+            if vertices[0][2] == vertices[1][2]:
+                out = self.render([reference])
+                self.assertTrue((out['depth'][out['instance'] != 0] == 3).all())
+
+    def test_large_far_distance_is_inclusive_and_bounded(self):
+        self.near, self.far = .001, 1e9
+        self.projection[2, 2] = -(self.far + self.near) / (self.far - self.near)
+        self.projection[2, 3] = -2 * self.far * self.near / (self.far - self.near)
+        def at(depth):
+            return self.triangle([[-depth/2, -depth/2, -depth],
+                                  [depth/2, -depth/2, -depth], [0, depth/2, -depth]])
+        on = self.render([at(self.far)])
+        self.assertTrue(on['instance'].any())
+        self.assertTrue((on['depth'][on['instance'] != 0] == self.far).all())
+        self.assertFalse(self.render([at(self.far + 500000)])['instance'].any())
+        self.far = 10
+        with self.assertRaisesRegex(ValueError, 'match the projection'):
+            self.render([])
+
+    def test_translated_near_plane_rounding(self):
+        self.world[2, 3] = 1
+        self.near, self.far = .1, 20
+        self.projection[2, 2] = -(self.far + self.near) / (self.far - self.near)
+        self.projection[2, 3] = -2 * self.far * self.near / (self.far - self.near)
+        def at(z):
+            return self.triangle([[-.05, -.05, z], [.05, -.05, z], [0, .05, z]])
+        on = self.render([at(.9)])
+        self.assertTrue(on['instance'].any())
+        self.assertTrue((on['depth'][on['instance'] != 0] == self.near).all())
+        self.assertFalse(self.render([at(.901)])['instance'].any())
+
     def test_limits_and_validation(self):
         tri = self.triangle([[0, 0, -2], [1, 0, -2], [0, 1, -2]])
         with self.assertRaises(ValueError):
-            rasterize([], self.world, self.projection, MAX_PIXELS+1, 1, 1)
+            rasterize([], self.world, self.projection, MAX_PIXELS+1, 1, 1, 20)
         with self.assertRaises(ValueError):
             self.render([tri] * (MAX_TRIANGLES+1))
         with self.assertRaises(ValueError):

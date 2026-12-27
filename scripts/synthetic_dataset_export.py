@@ -28,20 +28,22 @@ def _clip(poly, plane, keep_above):
         inside_a = a >= plane if keep_above else a <= plane
         inside_b = b >= plane if keep_above else b <= plane
         if inside_a != inside_b:
-            result.append(start + (end - start) * ((plane - a) / (b - a)))
+            intersection = start + (end - start) * ((plane - a) / (b - a))
+            intersection[2] = -plane
+            result.append(intersection)
         if inside_b:
             result.append(end)
     return result
 
 
-def rasterize(triangles, world_matrix, projection_matrix, width, height, near):
+def rasterize(triangles, world_matrix, projection_matrix, width, height, near, far):
     """Return depth, instance, semantic arrays and visible COCO boxes.
 
     Each triangle is a mapping with three world-space vertices, a positive
     uint32 instance_id and a positive uint32 semantic_id. An instance must
     have one semantic ID. The supplied camera is a rigid camera-to-world matrix
     and the projection is a camera3d_math perspective matrix; near must match
-    its near plane. Far clipping is also applied. Boxes omit invisible instances
+    its near plane and far must match its far plane. Both planes are inclusive. Boxes omit invisible instances
     and use integer [x, y, width, height] with inclusive mask extents.
     Frame pixels, input triangle count, and summed clipped bounding-box samples
     are bounded before output buffers are allocated or rasterization starts.
@@ -57,21 +59,16 @@ def rasterize(triangles, world_matrix, projection_matrix, width, height, near):
             or not np.allclose(projection[2, :2], 0, atol=1e-12, rtol=0)
             or not np.allclose(projection[:2, 3], 0, atol=1e-12, rtol=0)):
         raise ValueError('projection must be camera3d perspective')
-    a, b = projection[2, 2], projection[2, 3]
-    if a >= -1 or b >= 0:
-        raise ValueError('projection must have finite positive near and far planes')
-    projection_near, far = b / (a - 1), b / (a + 1)
-    if (isinstance(near, bool) or not isinstance(near, (int, float))
-            or not math.isfinite(near) or near <= 0
-            or not math.isclose(near, projection_near, rel_tol=1e-8, abs_tol=0)
-            or not math.isfinite(far) or far <= near):
-        raise ValueError('near must match the projection near plane')
-    # Recovering far divides by a+1, amplifying projection coefficient
-    # rounding when the far plane is distant. Allow a few floating-point
-    # rounding errors in the homogeneous comparison z_clip <= w_clip.
-    far_tolerance = (4 * np.finfo(np.float64).eps * far
-                     * (abs(a) + 1 + abs(b / far)) / abs(a + 1))
-    far_clip = far + far_tolerance
+    if any(isinstance(v, bool) or not isinstance(v, (int, float))
+           or not math.isfinite(v) for v in (near, far)) or not 0 < near < far:
+        raise ValueError('near and far must be finite positive ordered distances')
+    # Compare the forward projection coefficients, not a recovered far plane:
+    # the latter is ill-conditioned when far is much larger than near.
+    expected_a = -(far + near) / (far - near)
+    expected_b = -2 * far * near / (far - near)
+    if (not math.isclose(projection[2, 2], expected_a, rel_tol=4*np.finfo(float).eps)
+            or not math.isclose(projection[2, 3], expected_b, rel_tol=4*np.finfo(float).eps)):
+        raise ValueError('near and far must match the projection')
     view = np.linalg.inv(world)
     prepared = []
     semantics = {}
@@ -87,13 +84,23 @@ def rasterize(triangles, world_matrix, projection_matrix, width, height, near):
         vertices = np.asarray(triangle['vertices'], dtype=np.float64)
         if vertices.shape != (3, 3) or not np.isfinite(vertices).all():
             raise ValueError('triangle requires three finite vertices')
-        camera = (view @ np.column_stack((vertices, np.ones(3))).T).T[:, :3]
+        # A canonical order makes clipping and interpolation independent of
+        # the input permutation, including winding reversals.
+        vertices = vertices[np.lexsort((vertices[:, 2], vertices[:, 1], vertices[:, 0]))]
+        homogeneous = np.column_stack((vertices, np.ones(3)))
+        camera = (view @ homogeneous.T).T[:, :3]
         if not np.isfinite(camera).all():
             raise ValueError('camera-space coordinates must be finite')
+        # Bound rounding in the view-transform dot product; snap only values
+        # indistinguishable from a plane at that precision.
+        error = 4 * np.finfo(float).eps * (np.abs(homogeneous) @ np.abs(view[2]))
+        for plane in (near, far):
+            snap = np.abs(-camera[:, 2] - plane) <= error
+            camera[snap, 2] = -plane
         poly = _clip(list(camera), near, True)
         if not poly:
             continue
-        poly = _clip(poly, far_clip, False)
+        poly = _clip(poly, far, False)
         for i in range(1, len(poly)-1):
             points = np.array([poly[0], poly[i], poly[i+1]])
             clip = (projection @ np.column_stack((points, np.ones(3))).T).T
@@ -126,8 +133,11 @@ def rasterize(triangles, world_matrix, projection_matrix, width, height, near):
         w1 = ((cx-x)*(ay-y)-(cy-y)*(ax-x))/area
         w2 = ((ax-x)*(by-y)-(ay-y)*(bx-x))/area
         covered = (w0 >= 0) & (w1 >= 0) & (w2 >= 0)
-        with np.errstate(divide='ignore', invalid='ignore'):
-            candidate = 1/(w0/z[0]+w1/z[1]+w2/z[2])
+        if z[0] == z[1] == z[2]:
+            candidate = np.full_like(w0, z[0])
+        else:
+            with np.errstate(divide='ignore', invalid='ignore'):
+                candidate = 1/(w0/z[0]+w1/z[1]+w2/z[2])
         target = depth[y0:y1+1, x0:x1+1]
         ids = instances[y0:y1+1, x0:x1+1]
         update = covered & ((ids == 0) | (candidate < target) | ((candidate == target) & (instance < ids)))
