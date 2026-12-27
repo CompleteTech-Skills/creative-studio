@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from functools import lru_cache
+import math
 from typing import Any
 from rig_errors import RigError, finite_json, require
 
@@ -12,6 +13,26 @@ DEFAULT_LIMITS = dict(source_bytes=256*1024**2, dependency_bytes=1024**3, vertic
                       keyframes=250_000, duration=120, fps=60, memory_bytes=2*1024**3,
                       solver_iterations=128, timeout_seconds=300, archive_files=10000,
                       archive_bytes=1024**3, attempts=3)
+
+
+def merge_limits(limits: dict | None = None) -> dict:
+    """Return DEFAULT_LIMITS with validated partial overrides, leaving the input unchanged."""
+    result = dict(DEFAULT_LIMITS)
+    if limits is None:
+        return result
+    require(isinstance(limits, dict), 'RIG_LIMIT', 'Limits must be an object.')
+    for key, value in limits.items():
+        if key not in result:
+            try:
+                label = str(key)
+            except Exception:
+                label = '<unprintable limit>'
+            raise RigError('RIG_LIMIT', 'Unknown resource limit.', asset=label)
+        require(type(value) in (int, float) and value > 0
+                and (type(value) is int or math.isfinite(value) and value.is_integer()),
+                'RIG_LIMIT', 'Resource limits must be positive whole numbers.', asset=key)
+        result[key] = int(value)
+    return result
 
 
 def valid_import_scale(scale: Any) -> bool:
