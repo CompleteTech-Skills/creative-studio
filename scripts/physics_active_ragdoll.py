@@ -97,7 +97,7 @@ def track_joint(targets, initial_rotation, initial_angular_velocity, config):
         torque = config.alpha * (config.kp * _error(target, q) - config.kd * omega)
         magnitude = math.hypot(*torque)
         if magnitude > config.max_torque:
-            torque *= config.max_torque / magnitude
+            torque = (torque / magnitude) * config.max_torque
             saturated[i] = True
         omega = omega + torque * (config.dt / config.inertia)
         if not np.isfinite(omega).all() or np.max(np.abs(omega)) > 1e6:

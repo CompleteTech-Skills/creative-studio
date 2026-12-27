@@ -9,6 +9,15 @@ from physics_active_ragdoll import PDConfig, track_joint
 
 
 class ActiveRagdollTests(unittest.TestCase):
+    def test_subnormal_cap_limits_large_requested_torque(self):
+        cap = 3e-312
+        cfg = PDConfig(0, 1e6, cap, 1, .01, 1)
+        result = track_joint([[0, 0, 0, 1]], [0, 0, 0, 1], [1e6, 0, 0], cfg)
+        self.assertTrue(result['saturated'][0])
+        self.assertLessEqual(abs(result['torques'][0, 0]), cap)
+        self.assertEqual(result['torques'][0, 0], -cap)
+        np.testing.assert_array_equal(result['torques'][0, 1:], [0, 0])
+
     def test_float16_config_keeps_stationary_joint_at_rest(self):
         cfg = PDConfig(np.float16(1), np.float16(1), np.float16(1),
                        np.float16(2**-17), np.float16(1), np.float16(1))
