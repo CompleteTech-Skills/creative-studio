@@ -44,6 +44,32 @@ def _exact_projection(point, vertices):
     return distance(bary), bary
 
 
+def _usable_faces(vertices):
+    """Apply the relative area cutoff without raising lengths to extreme powers."""
+    with np.errstate(over='ignore', under='ignore'):
+        edges = np.roll(vertices, -1, axis=1) - vertices
+        # Opposite finite coordinates can have an unrepresentable difference.
+        overflow = ~np.isfinite(edges).all(axis=(1, 2))
+        if overflow.any():
+            half = vertices[overflow] * .5
+            edges[overflow] = np.roll(half, -1, axis=1) - half
+        scale = np.max(np.abs(edges), axis=(1, 2), keepdims=True)
+        edges = np.ldexp(edges, -np.frexp(scale)[1])
+        normal = np.cross(edges[:, 0], -edges[:, 2])
+        det = np.einsum('ij,ij->i', normal, normal)
+        longest = np.einsum('ijk,ijk->ij', edges, edges).max(axis=1)
+        return det > 1e-14 * longest * longest
+
+
+def _box_distance_lower_bound(point, vertices):
+    """Round each operation down so even a thin face cannot lose a tie."""
+    nearest = np.clip(point, vertices.min(axis=1), vertices.max(axis=1))
+    with np.errstate(over='ignore', under='ignore'):
+        gap = np.nextafter(np.abs(nearest - point), 0.)
+        x, y, z = np.nextafter(gap * gap, 0.).T
+        return np.nextafter(np.nextafter(x + y, 0.) + z, 0.)
+
+
 def transfer_weights(garment_positions, body_positions, triangles, joint_indices,
                      joint_weights, *, chunk_size=1024):
     """Return (indices, weights), each shaped (garment vertex count, 4).
@@ -79,7 +105,7 @@ def transfer_weights(garment_positions, body_positions, triangles, joint_indices
     result_i = np.zeros((len(garment), 4), dtype=indices.dtype)
     result_w = np.zeros((len(garment), 4), dtype=float)
     for row, point in enumerate(garment):
-        best_distance = np.inf
+        best_face = None
         best_vertices = None
         best_bary = None
         best_exact = None
@@ -87,58 +113,22 @@ def transfer_weights(garment_positions, body_positions, triangles, joint_indices
             # Canonical corner order also makes floating-point classification
             # and projection independent of the input winding.
             face = np.sort(faces[start:start + chunk_size], axis=1)
-            a, b, c = (body[face[:, k]] for k in range(3))
-            ab, ac = b-a, c-a
-            aa = np.einsum('ij,ij->i', ab, ab)
-            bb = np.einsum('ij,ij->i', ac, ac)
-            abac = np.einsum('ij,ij->i', ab, ac)
-            normal = np.cross(ab, ac)
-            det = np.einsum('ij,ij->i', normal, normal)
-            bc = c-b
-            longest = np.maximum(np.maximum(aa, bb), np.einsum('ij,ij->i', bc, bc))
-            cutoff = 1e-14 * longest * longest
-            usable = det > cutoff
-            if not usable.any():
+            vertices = body[face]
+            usable = np.flatnonzero(_usable_faces(vertices))
+            if not len(usable):
                 continue
-            # Minimize over each edge and, when inside, the projected plane.
-            candidates = []
-            for p, q, ip, iq in ((a, b, 0, 1), (b, c, 1, 2), (c, a, 2, 0)):
-                edge = q-p
-                length = np.einsum('ij,ij->i', edge, edge)
-                t = np.divide(np.einsum('ij,ij->i', point-p, edge), length,
-                              out=np.zeros_like(length), where=length > 0).clip(0, 1)
-                bary = np.zeros((len(face), 3))
-                bary[:, ip], bary[:, iq] = 1-t, t
-                candidates.append(bary)
-            ap = point-a
-            d1 = np.einsum('ij,ij->i', ap, ab)
-            d2 = np.einsum('ij,ij->i', ap, ac)
-            u = np.divide(d1*bb-d2*abac, det, out=np.zeros_like(det), where=usable)
-            v = np.divide(d2*aa-d1*abac, det, out=np.zeros_like(det), where=usable)
-            inside = usable & (u >= 0) & (v >= 0) & (u+v <= 1)
-            candidates.append(np.column_stack((1-u-v, u, v)))
-            bary = np.stack(candidates, axis=1)
-            projected = np.einsum('nki,nij->nkj', bary, body[face])
-            distance = np.sum((projected-point)**2, axis=2)
-            # The plane distance avoids reconstruction error for interior points.
-            height = np.einsum('ij,ij->i', ap, normal)
-            normal_sq = det
-            distance[:, 3] = np.divide(height*height, normal_sq,
-                                       out=np.full(len(face), np.inf), where=normal_sq > 0)
-            distance[~usable, :] = np.inf
-            distance[~inside, 3] = np.inf
-            face_distance = distance.min(axis=1)
-            # Recheck close comparisons using exact rational arithmetic. The
-            # coordinate scale also covers cancellation in projections and edges.
-            scale = np.maximum(np.max(np.abs(body[face]), axis=(1, 2)), np.max(np.abs(point)))
-            error = 256 * np.finfo(float).eps * np.maximum(scale*scale, face_distance)
-            local_best = min(best_distance, float(np.min(face_distance)))
-            possible = np.flatnonzero(usable & (face_distance <= local_best + error + np.max(error[usable])))
-            for f in possible:
-                exact_distance, exact_bary = _exact_projection(point, body[face[f]])
-                if best_exact is None or exact_distance < best_exact:
+            # Every triangle lies inside its box. Visit the closest boxes first
+            # and compare their lower bounds directly to the exact incumbent.
+            lower = _box_distance_lower_bound(point, vertices[usable])
+            for k in np.argsort(lower):
+                if best_exact is not None and float(lower[k]) > best_exact:
+                    break
+                f = usable[k]
+                exact_distance, exact_bary = _exact_projection(point, vertices[f])
+                if (best_exact is None or exact_distance < best_exact
+                        or (exact_distance == best_exact and start + f < best_face)):
                     best_exact = exact_distance
-                    best_distance = float(exact_distance)
+                    best_face = start + f
                     best_vertices, best_bary = face[f], exact_bary
         if best_vertices is None:
             # No usable triangles: scan all body vertices, ties favoring the first.

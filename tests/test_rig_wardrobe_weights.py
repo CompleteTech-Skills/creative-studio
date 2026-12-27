@@ -93,6 +93,44 @@ class WardrobeWeightsTests(unittest.TestCase):
                                 indices, np.ones((6, 1)), chunk_size=1)
         self.assertEqual(i[0, 0], 1)
 
+    def test_thin_face_cannot_screen_out_earlier_coplanar_face(self):
+        body = [[0, 0, 0], [1, 0, 1.2], [0, 2, 0],
+                [0, 0, 0], [1, 1, 1.2], [1, 1.000001, 1.2]]
+        for size in (1, 2):
+            with self.subTest(size=size):
+                i, w = transfer_weights([[.62, .50000025, .5]], body,
+                                        [[0, 1, 2], [3, 4, 5]], [[0]]*3 + [[1]]*3,
+                                        np.ones((6, 1)), chunk_size=size)
+                self.assertEqual(i[0, 0], 0)
+                self.assertEqual(w[0, 0], 1)
+
+    def test_input_order_breaks_tie_even_when_second_box_is_closer(self):
+        # Both planes x=1 and 3x+4y=5 are one unit from the origin.
+        body = [[1, 0, 0], [1, 1, 0], [1, 0, 1],
+                [-1, 2, 0], [3, -1, 0], [-1, 2, 1]]
+        i, _ = transfer_weights([[0, 0, 0]], body, [[0, 1, 2], [3, 4, 5]],
+                                [[0]]*3 + [[1]]*3, np.ones((6, 1)))
+        self.assertEqual(i[0, 0], 0)
+
+    def test_edge_difference_beyond_float_range(self):
+        body = [[-1e308, 0, 0], [1e308, 0, 0], [0, 1e308, 0]]
+        i, w = transfer_weights([[0, 0, 0]], body, self.faces, self.indices, self.weights)
+        np.testing.assert_array_equal(i[0], [0, 1, 0, 0])
+        np.testing.assert_array_equal(w[0], [.5, .5, 0, 0])
+
+    def test_squared_distance_beyond_float_range(self):
+        i, w = self.transfer([[.25, .25, 1e155]])
+        np.testing.assert_array_equal(i[0], [0, 1, 0, 0])
+        np.testing.assert_array_equal(w[0], [.625, .375, 0, 0])
+
+    def test_extreme_body_scales_keep_interior_projection(self):
+        for scale in (1e-155, 1e155):
+            with self.subTest(scale=scale):
+                i, w = transfer_weights([[scale/4, scale/4, 0]], self.body * scale,
+                                        self.faces, self.indices, self.weights)
+                np.testing.assert_array_equal(i[0], [0, 1, 0, 0])
+                np.testing.assert_array_equal(w[0], [.625, .375, 0, 0])
+
     def test_centroid_pruning_ties_for_cyclic_faces(self):
         body = np.array([[0., 0, 0], [3, 0, 0], [0, 3, 0]])
         indices = np.array([[3, 4], [0, 1], [2, 2]])
