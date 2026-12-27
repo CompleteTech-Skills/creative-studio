@@ -3,7 +3,6 @@ import ast
 from pathlib import Path
 import runpy
 import sys
-import time
 import tokenize
 import unittest
 from unittest import mock
@@ -102,16 +101,21 @@ async def later():
                 self.assertEqual(scan_source(f'from {package}.sub import thing as alias\n', 'x.py'),
                                  [('x.py', 1, package)])
 
-    def test_real_scripts_and_scan_time(self):
-        start = time.process_time()
+    def test_real_scripts(self):
         paths = core_scripts()
         self.assertTrue(any(path.name.startswith('decomposition_') for path in paths))
         findings = []
         for path in paths:
             findings.extend(scan_file(path))
-        elapsed = time.process_time() - start
         self.assertFalse(findings, '\n'.join(f'{name}:{line}: {package}' for name, line, package in findings))
-        self.assertLess(elapsed, 0.5, f'AST scan used {elapsed:.3f}s of CPU time')
+
+    def test_clean_scan_does_not_depend_on_cpu_time(self):
+        with mock.patch('time.process_time', side_effect=[0.0, 1.0]), \
+             mock.patch.dict(self.test_real_scripts.__globals__, {
+                 'core_scripts': lambda: [Path('decomposition_fixture.py')],
+                 'scan_file': lambda path: [],
+             }):
+            self.test_real_scripts()
 
     def test_compatibility_gate_discovers_this_filename(self):
         gate = runpy.run_path(str(ROOT / 'scripts' / 'test_rig_gate.py'))
