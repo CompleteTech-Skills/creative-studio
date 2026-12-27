@@ -9,6 +9,8 @@ from fractions import Fraction
 
 import numpy as np
 
+from rig_mesh_precision import face_vectors
+
 MAX_WEIGHT_BYTES = 128 * 1024 * 1024
 
 
@@ -178,31 +180,20 @@ def bind_cage(target_mesh, cage_mesh):
 
 
 def _deformed_normals(positions, triangles):
-    # Keep edge powers of two separate so even tiny faces have a representable
-    # cross product. Restore relative areas at a common scale per vertex.
-    a, b, c = positions[triangles].transpose(1, 0, 2)
-    # Halve endpoints of potentially overflowing edges before subtraction.
-    # Each such edge contributes one extra power of two to its face area.
-    ends = np.stack((b, c))
-    limit = np.finfo(positions.dtype).max / 2
-    opposite = ((ends > 0) & (a < 0)) | ((ends < 0) & (a > 0))
-    halve = (opposite & ((np.abs(ends) > limit) | (np.abs(a) > limit))).any(axis=2)
-    shift = -halve.astype(np.int32)[..., None]
-    edges = np.ldexp(ends, shift) - np.ldexp(a, shift)
-    powers = np.frexp(np.max(np.abs(edges), axis=2))[1]
-    first, second = np.ldexp(edges, -powers[..., None])
-    faces = np.cross(first, second)
-    active = faces.any(axis=1)
-    triangles, faces = triangles[active], faces[active]
-    area_power = (powers + halve).sum(axis=0)[active]
-    local_power = np.full(len(positions), area_power.min(initial=0))
+    faces, log_area = face_vectors(positions, triangles)
+    active = np.isfinite(log_area)
+    triangles, faces, log_area = triangles[active], faces[active], log_area[active]
+
+    # Scale by the largest incident face at each vertex so relative areas
+    # survive even when the unscaled cross products would overflow.
+    local_max = np.full(len(positions), -np.inf)
     for indices in triangles.T:
-        np.maximum.at(local_power, indices, area_power)
+        np.maximum.at(local_max, indices, log_area)
 
     normals = np.zeros_like(positions)
     for indices in triangles.T:
-        relative = area_power - local_power[indices]
-        np.add.at(normals, indices, np.ldexp(faces, relative[:, None]))
+        relative = np.exp(log_area - local_max[indices])
+        np.add.at(normals, indices, faces * relative[:, None])
     length = np.hypot.reduce(normals, axis=1)
     valid = length > 0
     normals[valid] /= length[valid, None]

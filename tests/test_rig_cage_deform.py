@@ -61,6 +61,19 @@ class CageTests(unittest.TestCase):
                     self.assertAlmostEqual(deform_with_cage(target, binding, moved).positions[0, 2],
                                            .5, places=14)
 
+    def test_short_edge_normals_keep_direction_and_area_in_each_cyclic_order(self):
+        cage = tetra()
+        far = 2**54
+        moved = [[far,far,0], [0,0,0], [1,0,0], [0,0,2*far]]
+        # The two faces contribute far along Z and twice that along Y.
+        shared = np.array([0,2,1]) / np.sqrt(5)
+        for face in ([0,1,2], [1,2,0], [2,0,1]):
+            with self.subTest(face=face):
+                target = mesh(cage.positions, [face, [2,1,3]])
+                binding = bind_cage(target, cage)
+                normals = deform_with_cage(target, binding, moved).attributes['NORMAL']
+                np.testing.assert_allclose(normals, [[0,0,1], shared, shared, [0,1,0]])
+
     def test_overflowing_edges_keep_direction_and_relative_area(self):
         cage = tetra()
         target = mesh(cage.positions, [[0,1,2], [0,2,3]])
