@@ -44,6 +44,37 @@ class FoldReview(unittest.TestCase):
         np.testing.assert_allclose(world['b39'][:3, 3], [0., 0., 1e-5], atol=1e-18, rtol=0.)
         np.testing.assert_allclose(world['b40'][:3, 3], 0., atol=1e-18, rtol=0.)
 
+    def test_fold_turn_clamps_branch_before_fk_and_retries_remaining_overflow(self):
+        limit = dict(schema_version=1, id='pin', bone='branch', type='translation',
+                     minimum=0, maximum=0)
+        for solver in ('two-bone', 'fabrik'):
+            for extra_branch in (False, True):
+                with self.subTest(solver=solver, extra_branch=extra_branch):
+                    skeleton, pose, declaration = closed(
+                        solver, parent_scale=[2, 2, 2], first=[1, 1, 0])
+                    skeleton['bones'].append(dict(skeleton['bones'][2], id='branch'))
+                    # Parallel to the first segment, this offset overflows Y
+                    # for every twist until the local limit restores rest.
+                    pose['bones']['branch'] = dict(translation=[8e307, 8e307, 0.])
+                    if extra_branch:
+                        # The shortest swing also overflows X here. A twist
+                        # can share this unconstrained offset between X and Z.
+                        skeleton['bones'].append(dict(skeleton['bones'][2], id='free'))
+                        pose['bones']['free'] = dict(translation=[8e307, -8e307, 0.])
+                    original = deepcopy(pose)
+                    result = solve_ik(skeleton, pose, declaration, [0, 0, 0], pole=[0, 1, 0],
+                                      constraints=[limit])
+                    self.assertEqual(pose, original)
+                    self.assertTrue(result.converged, result.report())
+                    self.assertEqual(result.constraints_applied,
+                                     [dict(constraint='pin', bone='branch', type='translation')])
+                    self.assertEqual(result.pose['bones']['branch']['translation'], [0, 1, 0])
+                    world = evaluate_fk(skeleton, result.pose)
+                    np.testing.assert_allclose(world['b2'][:3, 3], [0, math.sqrt(8), 0], atol=1e-12, rtol=0.)
+                    np.testing.assert_allclose(world[declaration['bones'][-1]][:3, 3], 0., atol=1e-12, rtol=0.)
+                    if extra_branch:
+                        self.assertAlmostEqual(math.hypot(*(world['free'][:3, 3] / 1e308)), 1.6 * math.sqrt(2))
+
     def test_carried_pole_turn_recovers_overflowing_seed_branch(self):
         travel = [1e308, 0., 0.]
         skeleton, pose, declaration = closed(

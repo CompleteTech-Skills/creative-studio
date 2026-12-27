@@ -192,7 +192,8 @@ def _fold_finite_twists(turn_parts, frames, pivot, descendants, relative_parent,
         yield from ordered
 
 
-def _fold_root_transform(parent, frames, pivot, descendants, seed, source, target, target_resolution):
+def _fold_root_transform(parent, frames, pivot, descendants, seed, source, target, target_resolution,
+                         fits_after_constraints):
     """Choose a rigid pole turn that is representable as local TRS.
 
     Pole direction fixes the swing, but leaves a twist about that direction.
@@ -292,7 +293,11 @@ def _fold_root_transform(parent, frames, pivot, descendants, seed, source, targe
                     for parent_index, transform in descendants:
                         product_world = products[parent_index] @ transform
                         if not np.isfinite(product_world).all():
-                            return math.inf
+                            # A local limit may correct the overflow before
+                            # the first world read. Check the full pass once.
+                            if not fits_after_constraints(oriented):
+                                return math.inf
+                            break
                         products.append(product_world)
                 return np.max(np.abs(axis - direction))
         return math.inf
@@ -1049,16 +1054,32 @@ def _solve_ik(skeleton: dict, pose: dict, chain: dict, target, *, pole,
         source = world[root][:3, :3] @ vector(first_seed['translation'])
         target_resolution = np.array([math.ulp(float(origin[i])) + math.ulp(float(pole[i]))
                                       for i in range(3)])
+
+        def apply_turn(current, oriented):
+            current['bones'].setdefault(root, {}).update(
+                rotation=oriented['rotation'], scale=oriented['scale'])
+            return apply_pass(current)
+
+        def fits_after_constraints(oriented):
+            if not constrained:
+                return False
+            try:
+                trial, _ = apply_turn(deepcopy(result), oriented)
+                evaluate_fk(skeleton, trial)
+            except RigError as exc:
+                if exc.report['code'] == 'RIG_NONFINITE':
+                    return False
+                raise
+            return True
+
         try:
             oriented = _fold_root_transform(world[parent][:3, :3] if parent else np.eye(3),
                                             frames, pivot, descendants, seed, source, pole_delta,
-                                            target_resolution)
+                                            target_resolution, fits_after_constraints)
         except np.linalg.LinAlgError as exc:
             raise RigError('RIG_SINGULAR_TRANSFORM',
                            'Closed-chain pole steering needs a numerically invertible transform.') from exc
-        result['bones'].setdefault(root, {}).update(
-            rotation=oriented['rotation'], scale=oriented['scale'])
-        result, changes = apply_pass(result)
+        result, changes = apply_turn(result, oriented)
         iterations = 1
     elif (len(names) == 3 and distance <= 1e-9
           and abs(lengths[0]-lengths[1]) <= 1e-9):
