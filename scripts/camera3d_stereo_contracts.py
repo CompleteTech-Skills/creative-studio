@@ -58,22 +58,6 @@ class _JsonFloat(float):
             raise ValueError('JSON number cannot be represented as a decimal') from exc
         return value
 
-    def __lt__(self, other):
-        return self.exact < _exact(other)
-
-    def __le__(self, other):
-        return self.exact <= _exact(other)
-
-    def __gt__(self, other):
-        return self.exact > _exact(other)
-
-    def __ge__(self, other):
-        return self.exact >= _exact(other)
-
-
-def _exact(value):
-    return value.exact if isinstance(value, _JsonFloat) else value
-
 
 def _check_exact_numbers(value, schema):
     if not isinstance(value, dict):
@@ -105,13 +89,18 @@ def validate(value):
     if not isinstance(kind, str) or kind not in _SCHEMAS:
         raise ValueError('Unknown stereo contract kind')
     _check_exact_numbers(value, _SCHEMAS[kind])
+    # Check the values used by arithmetic and JSON output too. Rounding can
+    # turn a positive distance into zero or collapse a strict ordering.
+    if any(isinstance(item, _JsonFloat) for item in value.values()):
+        value = {key: float(item) if isinstance(item, _JsonFloat) else item
+                 for key, item in value.items()}
     problem = _problem(value, _SCHEMAS[kind], {}, kind)
     if problem:
         raise ValueError('Stereo schema: ' + problem)
     if kind == 'stereo-camera-rig':
-        if _exact(value['far_clip_m']) <= _exact(value['near_clip_m']):
+        if value['far_clip_m'] <= value['near_clip_m']:
             raise ValueError('far clip must be beyond near clip')
-        if _exact(value['convergence_distance_m']) <= _exact(value['near_clip_m']):
+        if value['convergence_distance_m'] <= value['near_clip_m']:
             raise ValueError('convergence must be beyond near clip')
     else:
         layout, width, height = value['layout'], int(value['width']), int(value['height'])

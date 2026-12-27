@@ -28,6 +28,27 @@ def pano(**changes):
 
 
 class StereoContractsTests(unittest.TestCase):
+    def test_load_requires_valid_round_trip(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'rig.json'
+            for field in ('ipd_m', 'comfort_max_disparity_deg', 'near_clip_m',
+                          'far_clip_m', 'convergence_distance_m'):
+                ordered = field in ('far_clip_m', 'convergence_distance_m')
+                invalid = '1.00000000000000001' if ordered else '1e-400'
+                valid = '1.0000000000000002' if ordered else '5e-324'
+                template = json.dumps(rig(near_clip_m=1) | {field: 'token'})
+                with self.subTest(field=field):
+                    path.write_text(template.replace('"token"', invalid), encoding='utf-8')
+                    with self.assertRaises(ValueError):
+                        contracts.load(path)
+
+                    path.write_text(template.replace('"token"', valid), encoding='utf-8')
+                    loaded = contracts.load(path)
+                    self.assertIs(type(loaded[field]), float)
+                    self.assertGreater(loaded[field], 1 if ordered else 0)
+                    path.write_text(json.dumps(loaded), encoding='utf-8')
+                    self.assertEqual(contracts.load(path), loaded)
+
     def test_unrepresentable_decimal_is_a_validation_error(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / 'spec.json'
@@ -75,7 +96,7 @@ class StereoContractsTests(unittest.TestCase):
             (pano(), '"height": 100', '"height": 99.999999999999999', False),
             (rig(), '"schema_version": 1', '"schema_version": 1.00000000000000001', False),
             (rig(), '"schema_version": 1', '"schema_version": 1.0', True),
-            (rig(), '"ipd_m": 0.063', '"ipd_m": 1e-400', True),
+            (rig(), '"ipd_m": 0.063', '"ipd_m": 1e-400', False),
             (rig(ipd_m=1000000000), '"ipd_m": 1000000000',
              '"ipd_m": 999999999.999999999', True),
             (rig(comfort_max_disparity_deg=180), '"comfort_max_disparity_deg": 180',
@@ -83,7 +104,7 @@ class StereoContractsTests(unittest.TestCase):
             (rig(ipd_m=1000000000), '"ipd_m": 1000000000',
              '"ipd_m": 1000000000.000000001', False),
             (rig(near_clip_m=1, far_clip_m=1), '"far_clip_m": 1',
-             '"far_clip_m": 1.00000000000000001', True),
+             '"far_clip_m": 1.00000000000000001', False),
             (rig(near_clip_m=1, convergence_distance_m=1), '"convergence_distance_m": 1',
              '"convergence_distance_m": 0.99999999999999999', False),
         ]
