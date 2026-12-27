@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Validate a Studio QA rubric without performing measurements or review."""
 import argparse
+from decimal import Decimal, InvalidOperation
+import math
 import json
 import os
 import stat
@@ -8,6 +10,16 @@ import sys
 
 from rig_errors import RigError, decode_json
 from studio_qa_contracts import MAX_BYTES, THRESHOLDS, validate_rubric
+
+
+def _decimal_number(token):
+    try:
+        value = Decimal(token)
+    except InvalidOperation as exc:
+        raise RigError('RIG_NONFINITE', 'Number exceeds the supported range.') from exc
+    if not math.isfinite(float(value)):
+        raise RigError('RIG_NONFINITE', 'Numbers must be finite.')
+    return value
 
 
 def main():
@@ -32,7 +44,7 @@ def main():
             raise RigError('STUDIO_QA_LIMIT', 'Input exceeds the byte limit.', stage='studio-qa')
         with open(args.file, 'rb') as stream:
             payload = stream.read(MAX_BYTES + 1)
-        document = decode_json(payload, max_bytes=MAX_BYTES)
+        document = decode_json(payload, max_bytes=MAX_BYTES, parse_float=_decimal_number)
         validate_rubric(document)
         print(json.dumps({'status': 'valid', 'kind': 'studio-qa-rubric',
                           'evidence_scope': document['evidence_scope'],

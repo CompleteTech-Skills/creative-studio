@@ -72,6 +72,28 @@ class RubricTests(unittest.TestCase):
             self.assertNotEqual(missing.returncode, 0)
             self.assertEqual(json.loads(missing.stdout)['status'], 'invalid')
 
+    def test_cli_preserves_decimal_values(self):
+        prefix = b'{"kind":"studio-qa-rubric","schema_version":1,"evidence_scope":"fixture_gate","rules":[{"id":"x",'
+        cases = [
+            (b'"rule":"loop_diff_bounds","threshold":{"min":0.50000000000000001,"max":0.5,"unit":"ratio"}}]}', False),
+            (b'"rule":"loop_diff_bounds","threshold":{"min":0,"max":1.0000000000000001,"unit":"ratio"}}]}', False),
+            (b'"rule":"transparent_zero_rgb","threshold":{"max_pixels":1.0000000000000001}}]}', False),
+            (b'"rule":"core_component_count","threshold":{"min":1.0000000000000001,"max":2}}]}', False),
+            (b'"rule":"transparent_zero_rgb","threshold":{"max_pixels":1.0}}]}', True),
+            (b'"rule":"loop_diff_bounds","threshold":{"min":0.50000000000000001,"max":0.50000000000000002,"unit":"ratio"}}]}', True),
+            (b'"rule":"texel_density","threshold":{"min":1,"max":1e999,"unit":"pixels_per_meter"}}]}', False),
+            (b'"rule":"texel_density","threshold":{"min":1,"max":1e9999999999999999999,"unit":"pixels_per_meter"}}]}', False),
+            (b'"rule":"texel_density","threshold":{"min":1,"max":NaN,"unit":"pixels_per_meter"}}]}', False),
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / 'rubric.json'
+            for suffix, valid in cases:
+                with self.subTest(suffix=suffix):
+                    path.write_bytes(prefix + suffix)
+                    result = subprocess.run([sys.executable, str(ROOT / 'scripts/studio_qa.py'), 'validate', '--file', str(path)], capture_output=True, text=True)
+                    self.assertEqual(result.returncode, 0 if valid else 1, result.stderr)
+                    self.assertEqual(json.loads(result.stdout)['status'], 'valid' if valid else 'invalid')
+
     def test_capabilities_is_validation_only(self):
         result = subprocess.run([sys.executable, str(ROOT / 'scripts/studio_qa.py'), 'capabilities'], capture_output=True, text=True, check=True)
         report = json.loads(result.stdout)

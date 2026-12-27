@@ -1,7 +1,10 @@
 """Declarative Studio QA rubric contract; validation does not evaluate artwork."""
 from __future__ import annotations
 
-from jsonschema import Draft202012Validator
+from decimal import Decimal
+import math
+
+from jsonschema import Draft202012Validator, validators
 from rig_errors import RigError, finite_json
 
 MAX_BYTES = 1024 * 1024
@@ -59,10 +62,35 @@ RUBRIC_SCHEMA = {
 }
 
 
+def _is_integer(checker, value):
+    if isinstance(value, Decimal):
+        return value.is_finite() and value == value.to_integral_value()
+    return Draft202012Validator.TYPE_CHECKER.is_type(value, 'integer')
+
+
+RubricValidator = validators.extend(
+    Draft202012Validator,
+    type_checker=Draft202012Validator.TYPE_CHECKER.redefine('integer', _is_integer),
+)
+
+
+def _finite_decimals(value):
+    if isinstance(value, Decimal):
+        if not value.is_finite() or not math.isfinite(float(value)):
+            raise RigError('RIG_NONFINITE', 'Numbers must be finite.')
+    elif isinstance(value, dict):
+        for child in value.values():
+            _finite_decimals(child)
+    elif isinstance(value, (list, tuple)):
+        for child in value:
+            _finite_decimals(child)
+
+
 def validate_rubric(document):
     """Validate structure and cross-field constraints, raising RigError on failure."""
     finite_json(document)
-    error = next(Draft202012Validator(RUBRIC_SCHEMA).iter_errors(document), None)
+    _finite_decimals(document)
+    error = next(RubricValidator(RUBRIC_SCHEMA).iter_errors(document), None)
     if error:
         location = '/'.join(str(part) for part in error.absolute_path) or '<root>'
         raise RigError('STUDIO_QA_SCHEMA', f'Invalid rubric at {location}: {error.message}', stage='studio-qa')
