@@ -72,6 +72,10 @@ def validate_contract(value):
         require(alias not in aliases or aliases[alias] == path, 'OPENCAD_PATH', 'Case-colliding paths.')
         require(path not in files or files[path] == item, 'OPENCAD_PATH', 'Conflicting records for one path.')
         aliases[alias], files[path] = path, item
+    for alias in aliases:
+        parts = alias.split('/')
+        require(all('/'.join(parts[:index]) not in aliases for index in range(1, len(parts))),
+                'OPENCAD_PATH', 'A file path cannot also be a directory.')
     output_paths = [item['path'] for item in outputs]
     require(len(set(output_paths)) == len(output_paths) and not set(output_paths).intersection(x['path'] for x in inputs),
             'OPENCAD_OUTPUT', 'Output paths must be unique and distinct from inputs.')

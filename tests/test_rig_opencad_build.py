@@ -38,6 +38,38 @@ class OpenCADBuildTests(unittest.TestCase):
     def test_graph_with_real_validator(self):
         self.graph_case.test_opencad_build_with_optional_contracts()
 
+    def test_graph_ignores_file_shaped_parameters(self):
+        for parameters in (dict(path=1, sha256=2, bytes=3),
+                           dict(path='extra.scad', sha256='a' * 64, bytes=3)):
+            with self.subTest(parameters=parameters):
+                self.build['parameters'] = parameters
+                contracts.validate_contract(self.build)
+                self.graph_case.write('build.json', self.build)
+                self.graph_case.check_opencad()
+
+    def test_graph_includes_optional_spec(self):
+        digest = self.graph_case.write('spec.json', b'{}')
+        self.build['spec'] = dict(path='spec.json', sha256=digest, bytes=2)
+        self.graph_case.write('build.json', self.build)
+        _, edges = self.graph_case.summary(self.graph_case.graph('build.json'))
+        self.assertEqual(set(edges), {('spec.json', 'build.json'), ('bracket.scad', 'build.json'),
+                                     ('lib/screws.scad', 'build.json'), ('build.json', 'bracket.glb')})
+
+    def test_file_paths_cannot_be_directory_ancestors(self):
+        for parent, child in (('source', 'output'), ('output', 'source'),
+                              ('dependency', 'output'), ('output', 'dependency')):
+            with self.subTest(parent=parent, child=child):
+                value = copy.deepcopy(self.build)
+                records = dict(source=value['source']['file'], dependency=value['dependencies'][0],
+                               output=value['artifacts'][0]['file'])
+                records[parent]['path'] = 'Folder/Part'
+                records[child]['path'] = 'folder/part/nested/file'
+                self.rejected(value, 'OPENCAD_PATH')
+        value = copy.deepcopy(self.build)
+        value['source']['file']['path'] = 'part'
+        value['artifacts'][0]['file']['path'] = 'part-two/mesh.glb'
+        contracts.validate_contract(value)
+
     def test_malformed_records(self):
         cases = []
         def case(mutate):
