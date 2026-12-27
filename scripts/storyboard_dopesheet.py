@@ -294,6 +294,10 @@ def from_animation3d_sequence(sequence):
     chart = Chart(end=number(sequence['total_frames']))
     placements = []
     for index, shot in enumerate(sequence['shots']):
+        if 'duration_frames' in shot:
+            start = shot['start_frame']
+            label = ' / '.join(shot[k] for k in ('id', 'scene_id') if k in shot)
+            add(chart.lane('Shots'), 'shot', start, start + shot['duration_frames'], label)
         if index and sequence['shots'][index - 1].get('transition_to_next', {'type': 'cut'})['type'] == 'cut':
             add(chart.lane('Cuts'), 'cut', shot['start_frame'], label=shot['id'])
         for actor, tracks in shot.get('actor_overrides', {}).items():
@@ -420,7 +424,7 @@ def to_svg(chart):
                                           'viewBox': f'0 0 {width} {height}', 'role': 'img'})
     ET.SubElement(root, 'title').text = 'Read-only timing chart'
     ET.SubElement(root, 'style').text = (
-        '.lane-label,.tick{font:12px monospace;fill:#202735}.clip{fill:#729ccc}'
+        '.lane-label,.tick{font:12px monospace;fill:#202735}.clip,.shot{fill:#729ccc}'
         '.interpolate,.blend_in{fill:#397448}.blend_out{fill:#b55521}'
         '.contact{fill:#e0a04c}.full_frame{fill:#278477}.audio{fill:#6355a5}.mouth_cue{fill:#bc5068}'
         '.key{fill:#242f45}.cut{stroke:#b44;stroke-width:%d}.event{fill:#a64c79}' % CUT_WIDTH)
@@ -453,11 +457,11 @@ def to_svg(chart):
                 attrs['data-end'] = show(mark.end)
             if mark.end is not None:
                 left, right = span_bounds(mark, point_x)
-                half_height = 8 if mark.kind == 'clip' else 3
+                half_height = 8 if mark.kind in ('clip', 'shot') else 3
                 attrs.update({'class': mark.kind, 'x': fmt(left), 'y': str(y - half_height),
                               'width': fmt(right - left), 'height': str(2 * half_height)})
-                if mark.kind in ('full_frame', 'audio', 'mouth_cue'):
-                    attrs['rx'] = '3'  # Keep adjacent drawings and cues visually distinct.
+                if mark.kind in ('shot', 'full_frame', 'audio', 'mouth_cue'):
+                    attrs['rx'] = '3'  # Keep adjacent spans visually distinct.
                 element = ET.SubElement(group, 'rect', attrs)
             elif mark.kind == 'cut':
                 px = point_x(mark.start)

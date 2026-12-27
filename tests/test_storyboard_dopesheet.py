@@ -285,6 +285,34 @@ class DopesheetTests(unittest.TestCase):
         self.assertIn('Beat', marker.find('{*}title').text)
         self.assertIn(svg, ds.to_html(chart))
 
+    def test_sequence_shots_show_scene_spans_and_keep_cuts(self):
+        example = Path(ds.__file__).resolve().parents[1] / 'examples/animation3d-contracts/sequence.json'
+        sequence = ds.read_json(example)
+        first, = sequence['shots']
+        later = dict(first, id='return', scene_id='garden', start_frame=24, duration_frames=12)
+        extended = dict(sequence, shots=[first, later], total_frames=36)
+        opening = ('0', '24', 'shot: shot / scene (0–24)')
+        closing = ('24', '36', 'shot: return / garden (24–36)')
+        for source, expected, cuts in [(sequence, [opening], []), (extended, [opening, closing], ['24'])]:
+            with self.subTest(frames=source['total_frames']):
+                chart = ds.from_animation3d_sequence(source)
+                svg = ds.to_svg(chart)
+                page = ds.to_html(chart)
+                self.assertIn(svg, page)
+                root = ET.fromstring(svg)
+                lanes = {g.findtext('{*}text'): g for g in root.findall('{*}g')}
+                self.assertIn('Shots', lanes)
+                lane = lanes['Shots']
+                self.assertIn(f'data-lane="{lane.get("data-lane")}"> Shots</label>', page)
+                bars = lane.findall('{*}rect[@data-kind="shot"]')
+                self.assertEqual([(b.get('data-frame'), b.get('data-end'), b.findtext('{*}title'))
+                                  for b in bars], expected)
+                markers = root.findall('.//*[@data-kind="cut"]')
+                self.assertEqual([m.get('data-frame') for m in markers], cuts)
+                if cuts:
+                    self.assertEqual(lanes['Cuts'].findall('*[@data-kind="cut"]'), markers)
+                    self.assertEqual(markers[0].get('x1'), bars[1].get('x'))
+
     def test_sequence_uses_separate_layer_lane_without_actor(self):
         placement = {
             'id': 'p', 'clip': {'kind': 'clip', 'id': 'walk', 'version': '1.0.0',
@@ -301,8 +329,9 @@ class DopesheetTests(unittest.TestCase):
                     'id': 'seq', 'version': '1.0.0', 'shots': [shot], 'markers': [],
                     'fps': {'numerator': 24, 'denominator': 1}, 'total_frames': 8}
         chart = ds.from_animation3d_sequence(sequence)
-        self.assertEqual([lane.label for lane in chart.lanes], ['Layer: background', 'background / Layer: background'])
-        mark, = chart.lanes[0].marks
+        self.assertEqual([lane.label for lane in chart.lanes],
+                         ['Shots', 'Layer: background', 'background / Layer: background'])
+        mark, = chart.lanes[1].marks
         self.assertEqual((mark.label, mark.start, mark.end), ('walk', 2, 6))
 
     def test_instance_key_paints_above_clip_and_contact(self):
@@ -352,6 +381,8 @@ class DopesheetTests(unittest.TestCase):
         bars = [(lane.findtext('{*}text'), bar.get('data-kind'), bar.get('data-frame'), bar.get('data-end'))
                 for lane in ET.fromstring(svg).findall('{*}g') for bar in lane.findall('{*}rect')]
         self.assertCountEqual(bars, [
+            ('Shots', 'shot', '0', '12'),
+            ('Shots', 'shot', '12', '39'),
             ('Layer: body', 'clip', '0', '12'),
             ('Layer: body', 'blend_in', '0', '2'),
             ('Layer: body', 'blend_out', '10', '12'),

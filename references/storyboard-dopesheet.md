@@ -65,9 +65,13 @@ and lasts `duration_frames`. Both mouth cue endpoints are relative to the
 shot start. Hover over a cue to see its shape. Mouth drawing keys remain
 independent on the instance lane.
 
-Animation3D sequence placement and shot
-positions are already sequence-relative. The chart groups enabled
-placements by actor and layer, or by layer alone when the actor is absent.
+Animation3D shot and placement positions are already sequence-relative.
+The Shots lane shows each shot for its full duration, even when it has no
+clip placements. Hover over a bar to see the shot and scene IDs. Cuts
+appear on a separate lane at the start of the incoming shot.
+
+The chart groups enabled placements by actor and layer, or by layer alone
+when the actor is absent.
 Overlapping placements in the same group use additional numbered rows.
 On the placement lane, a `blend_in` bar covers the first `blend_in_frames`
 sequence frames and a `blend_out` bar covers the last `blend_out_frames`.
