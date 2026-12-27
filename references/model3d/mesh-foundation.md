@@ -75,3 +75,26 @@ Source snapshots canonicalize the explicitly selected root once so system path
 aliases work on macOS and Windows; descendant symlinks remain rejected. Native
 glTF source hierarchies are capped at depth 256 as well as 10,000 total nodes,
 returning a structured resource diagnostic before Python recursion limits.
+
+## UV diagnostics
+
+`python scripts/model3d.py check-uvs --file model.glb` loads the model through
+`rig_import.load_character_model` and emits a JSON report for each mesh. The
+Python API `uv_diagnostics.inspect_uvs(mesh, texture_resolution=(1024, 1024))`
+accepts the native indexed mesh and a positive integer width and height. It is
+read-only and reports missing `TEXCOORD_0` explicitly. Each island comprises
+triangles connected by shared indexed edges; its bounds include their referenced
+vertices. The out-of-range ratio is the fraction of referenced vertices with a
+coordinate outside the inclusive unit square.
+
+Flipped triangles have negative signed UV area. Zero UV-area and zero 3D-area
+triangles are counted separately and omitted from stretch and density statistics.
+Area stretch is absolute UV area divided by 3D area in square meters. Texel density
+is the square root of UV area times texture width and height divided by 3D area,
+in pixels per meter; the min, median and max are per-triangle, unweighted
+statistics. Empty statistics are `null`. A bounded spatial grid counts pairs of
+triangles with positive-area UV intersections once, including coincident faces;
+shared borders do not count. The count is per mesh and does not compare separate
+meshes. Dense overlaps can still require quadratic pair comparisons. The command
+uses the default 1024 by 1024 resolution and reports diagnostics, not a UV quality
+approval or an unwrap.
