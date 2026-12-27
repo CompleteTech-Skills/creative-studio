@@ -23,6 +23,19 @@ class RigCompatibilityTests(unittest.TestCase):
         ):
             self.assertEqual(groups['schema-math'].count(filename), 1, filename)
 
+    def test_spatial_audio_is_registered_only_for_3d(self):
+        groups = runpy.run_path(str(ROOT / 'scripts/test_rig_gate.py'))['GROUPS']
+        sys.path.insert(0, str(ROOT / 'scripts'))
+        try:
+            delivery = runpy.run_path(str(ROOT / 'scripts/verify_public_delivery.py'))
+        finally:
+            sys.path.pop(0)
+        filename = 'test_rig_audio_spatial_3d.py'
+        self.assertTrue((ROOT / 'tests' / filename).is_file())
+        self.assertEqual(groups['schema-math'].count(filename), 1)
+        self.assertNotIn(filename, delivery['regression_modules']('2d'))
+        self.assertNotIn('test_audio_spatial_3d.py', delivery['regression_modules']('2d'))
+
     def test_rig_test_requirements_include_xml_parser_for_2d_discovery(self):
         requirements=(ROOT/'requirements-rig-test.txt').read_text(encoding='utf-8').splitlines()
         self.assertIn('defusedxml==0.7.1', requirements)

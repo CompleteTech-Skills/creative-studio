@@ -1,12 +1,10 @@
 """Offline checks for listener-relative stereo rendering."""
-import importlib.util
 import sys
 import unittest
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
 
-@unittest.skipUnless(importlib.util.find_spec('numpy'), 'numpy is optional')
 class SpatialAudioTests(unittest.TestCase):
     def test_pass_and_center(self):
         import numpy as np
