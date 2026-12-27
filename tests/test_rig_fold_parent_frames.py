@@ -115,6 +115,28 @@ class FoldParentFrameTests(unittest.TestCase):
         self.assertLess(measured, 1e-12)
         self.assertTrue(result.converged, result.report())
 
+    def test_fold_twist_keeps_world_entries_finite(self):
+        # The shortest swing puts too much of the stretched X column on one
+        # axis. A 45-degree world twist shares it equally between X and Z.
+        for phase, stretch in ((0., 2.), (math.radians(17), 2.48)):
+            with self.subTest(phase=phase):
+                rotation = qmul(quaternion([0., 1., 0.], phase),
+                                quaternion([0., 0., 1.], math.pi / 4))
+                skeleton, pose, declaration = self.closed_parent_case(
+                    'two-bone', [1e308] * 3, [0., 0., 0., 1.], rotation.tolist(), [0., 1e-308, 0.])
+                pose['bones']['b1']['scale'] = [stretch, 1., 1.]
+                witness = deepcopy(pose)
+                witness['bones']['b1']['rotation'] = quaternion([0., 1., 0.], math.pi / 4)
+                pole = [0., 1., 0.]
+                result = solve_ik(skeleton, pose, declaration, np.zeros(3), pole=pole)
+                self.assertTrue(result.converged, result.report())
+                for candidate in (witness, result.pose):
+                    world = evaluate_fk(skeleton, candidate)
+                    self.assertTrue(all(np.isfinite(matrix).all() for matrix in world.values()))
+                    np.testing.assert_allclose(world['b2'][:3, 3], pole, rtol=0, atol=1e-12)
+                    np.testing.assert_allclose(world['b3'][:3, 3], 0., rtol=0, atol=1e-12)
+                    self.assertAlmostEqual(math.hypot(*(world['b1'][:3, 0] / 1e308)), stretch)
+
     def test_polynomial_pole_search_keeps_frame_scale(self):
         skeleton, pose, declaration = self.closed_parent_case(
             'two-bone', [2.523638791860366, 1.346941131384112, 0.90387877328945],

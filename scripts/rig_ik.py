@@ -148,6 +148,32 @@ def _fold_symmetry_candidates(parent_axes, root, seed, source, direction, direct
         yield from _fold_parent_axis_turns(parent_axes, permuted, axis, direction, direction_tolerance, bounds)
 
 
+def _fold_finite_twists(parts, column_scales):
+    """Sample each arc between world entries crossing the finite range."""
+    maximum = np.finfo(float).max
+    boundaries = set()
+    for j, scale in enumerate(column_scales):
+        # A rotated column can grow to at most sqrt(3) times its largest entry.
+        if scale < maximum / 2:
+            continue
+        limit = maximum / scale
+        for a, b, c in zip(*(part[:, j] for part in parts)):
+            # Solve a + b cos(t) + c sin(t) = +/- limit in scaled units.
+            radius = math.hypot(b, c)
+            if not radius:
+                continue
+            for level in (-limit, limit):
+                if abs(level - a) <= radius:
+                    center = math.atan2(c, b)
+                    offset = math.acos((level - a) / radius)
+                    boundaries.update(((center - offset) % math.tau, (center + offset) % math.tau))
+    if boundaries:
+        ordered = sorted(boundaries)
+        for start, end in zip(ordered, [*ordered[1:], ordered[0] + math.tau]):
+            yield (start + end) / 2
+        yield from ordered
+
+
 def _fold_root_transform(parent, root, seed, source, target, target_resolution):
     """Choose a rigid pole turn that is representable as local TRS.
 
@@ -211,13 +237,22 @@ def _fold_root_transform(parent, root, seed, source, target, target_resolution):
                 return False
         return upper > 0
 
+    fk_parent = np.eye(4)
+    fk_parent[:3, :3] = parent
+
     def pole_error(oriented):
         try:
-            local_frame = compose(rotation=oriented['rotation'], scale=oriented['scale'])[:3, :3]
+            local = compose(rotation=oriented['rotation'], scale=oriented['scale'])
         except RigError as exc:
             if exc.report['code'] == 'RIG_SINGULAR_TRANSFORM':
                 return math.inf
             raise
+        # The normalized turn can be finite while the actual FK product
+        # overflows. Reject that twist before it can end the search.
+        with np.errstate(over='ignore', invalid='ignore'):
+            if not np.isfinite(fk_parent @ local).all():
+                return math.inf
+        local_frame = local[:3, :3]
         local_scale = np.asarray(oriented['scale'])
         world = relative_parent @ (local_frame / local_scale)
         # Combine both ratios by exponent so neither intermediate can overflow
@@ -272,14 +307,17 @@ def _fold_root_transform(parent, root, seed, source, target, target_resolution):
     perpendicular = np.eye(3) - parallel
     x, y, z = direction
     cross = np.array([[0., -z, y], [z, 0., -x], [-y, x, 0.]])
-    constant, cosine, sine = (np.linalg.solve(relative_parent, part @ swing @ scaled_root)
-                              for part in (parallel, perpendicular, cross))
+    world_parts = tuple(part @ swing @ scaled_root for part in (parallel, perpendicular, cross))
+    constant, cosine, sine = (np.linalg.solve(relative_parent, part) for part in world_parts)
     # Independent column rescaling leaves the dot-product roots unchanged.
     bound = np.maximum.reduce([np.max(np.abs(part), axis=0) for part in (constant, cosine, sine)])
     require(np.isfinite(bound).all() and np.all(bound > 0), 'RIG_SHEAR',
             'Cannot resolve a rigid closed-chain pole turn.')
     constant, cosine, sine = (part / bound for part in (constant, cosine, sine))
-    candidates = [math.pi]  # The half-angle substitution omits this point.
+    # For uniform parents every twist preserves orthogonality, so the
+    # polynomial roots alone need not sample any finite arc.
+    candidates = list(_fold_finite_twists(world_parts, column_scales))
+    roots = [math.pi]  # The half-angle substitution omits this point.
     for i, j in ((0, 1), (0, 2), (1, 2)):
         c0 = constant[:, i] @ constant[:, j] + .5 * (
             cosine[:, i] @ cosine[:, j] + sine[:, i] @ sine[:, j])
@@ -295,8 +333,9 @@ def _fold_root_transform(parent, root, seed, source, target, target_resolution):
             # matrices, so retaining its real part cannot admit local shear.
             for value in np.roots(coefficients / coefficient_magnitude):
                 if math.isfinite(float(value.real)):
-                    candidates.append(2 * math.atan(float(value.real)))
-    for angle in sorted(candidates, key=abs):
+                    roots.append(2 * math.atan(float(value.real)))
+    # Prefer arc interiors to entries at the rounding limit.
+    for angle in candidates + sorted(roots, key=abs):
         rotation = (parallel + math.cos(angle) * perpendicular + math.sin(angle) * cross) @ swing
         oriented = try_world_turn(rotation)
         if oriented is not None:
