@@ -94,6 +94,28 @@ class LodCase(unittest.TestCase):
 
 
 class SimplifyTests(LodCase):
+    def test_uv_orientation_survives_cancellation(self):
+        points = np.array([[0., 0, 0], [1, 0, 0], [1, 1, 0], [0, 1, 0], [.9, .9, 0]])
+        faces = np.array([[i, (i + 1) % 4, 4] for i in range(4)])
+        t = 2.**-60
+        uv = np.array([[1., 1], [0, 0], [-t, -2 * t], [-1, 0], [0, t]])
+        for name in ('TEXCOORD_0', 'TEXCOORD_1'):
+            for scale in (1., 2.**-600, 2.**600):
+                with self.subTest(name=name, scale=scale):
+                    mesh = Mesh('fan', points, faces, attributes={name: uv * scale})
+                    reduced = generate_lods(Geometry([mesh], [MATERIAL]), ratios=(.5,)).levels[1].meshes[0]
+                    # All source faces wind clockwise. Check in exact integer units.
+                    for face in reduced.attributes[name][reduced.triangles] / (t * scale):
+                        (x, y), (u, v), (s, r) = [(int(a), int(b)) for a, b in face]
+                        self.assertLess((u - x) * (r - y) - (v - y) * (s - x), 0)
+
+    def test_small_uv_areas_do_not_block_a_valid_collapse(self):
+        points = np.array([[0., 0, 0], [1, 0, 0], [1, 1, 0], [0, 1, 0], [.9, .9, 0]])
+        faces = np.array([[i, (i + 1) % 4, 4] for i in range(4)])
+        mesh = Mesh('fan', points, faces, attributes={'TEXCOORD_0': points[:, :2] * 1e-100})
+        chain = generate_lods(Geometry([mesh], [MATERIAL]), ratios=(.5,))
+        self.assertEqual(chain.levels[1].triangle_count, 2)
+
     def test_interior_seam_tips_cannot_join(self):
         # Two short slits run inward from opposite corners. Joining the
         # closely spaced inner endpoints would cut the sheet in half.
@@ -554,6 +576,28 @@ class SimplifyTests(LodCase):
 
 
 class MeasurementTests(LodCase):
+    def test_long_edge_weld_cannot_hide_endpoint_gap(self):
+        length, gap = 2.**28, 1e-8
+        points = np.array([[-length, 0, -length], [0, 0, 0], [0, 1, 0], [0, 0, gap]])
+        mesh = Mesh('fold', points, np.array([[0, 1, 2], [0, 2, 3]]))
+        chain = generate_lods(Geometry([mesh], [MATERIAL]), ratios=(.5,))
+        reduced = chain.levels[1].meshes[0]
+        np.testing.assert_array_equal(reduced.positions[:, 0], reduced.positions[:, 2])
+        record = chain.record['levels'][1]
+        # The welded surface lies in x = z and ends at z = 0.
+        self.assertGreaterEqual(record['error_bound_m'], gap / math.sqrt(2))
+        self.assertAlmostEqual(record['max_error_m'], gap, delta=gap * 1e-12)
+
+    def test_long_edge_bound_covers_interior_projections(self):
+        length, gap = 2.**28, 1e-8
+        target = np.array([[[-length, 0, -length], [length, 0, length], [0, 1, 0]]])
+        for y in (0., .25):
+            with self.subTest(y=y):
+                source = target.copy()
+                source[0, 2] = [0, y, gap]
+                _, bound = lod._directed(source, lod._Surface(target), 1.)
+                self.assertGreaterEqual(bound, gap / math.sqrt(2))
+
     def test_mixed_scale_weld_uses_meter_distances(self):
         # Subtracting the minimum z rounds the first gap to zero and the
         # second to one unit in the last place, just below its tolerance.
@@ -731,6 +775,24 @@ class RefusalTests(LodCase):
         points = np.array([[2**54, 0, 0], [2**54 + 1, 0, 0], [2**54, 100000, 0]], dtype=np.int64)
         geometry = Geometry([Mesh('thin', points, np.array([[0, 1, 2]]))], [MATERIAL])
         self.refuses('MODEL3D_LOD_NUMERIC', lambda: generate_lods(geometry, weld_tolerance_m=0.))
+
+    def test_inexact_float64_seam_is_refused_before_grouping(self):
+        points = np.array([[0., 0, 0], [1, 0, 0], [1, 1, 0], [0, 1, 0], [1, 1, 0]])
+        faces = np.array([[0, 1, 2], [0, 4, 3]])
+        values = {}
+        for name, dtype in (('TEXCOORD_0', np.int64), ('TEXCOORD_1', np.uint64)):
+            uv = np.zeros((5, 2), dtype=dtype)
+            uv[2, 0], uv[4, 0] = 2**53, 2**53 + 1
+            values[name] = uv
+        if np.finfo(np.longdouble).eps < np.finfo(float).eps:
+            color = np.ones((5, 4), dtype=np.longdouble)
+            color[4, 0] -= np.finfo(np.longdouble).eps
+            values['COLOR_0'] = color
+        for name, channel in values.items():
+            with self.subTest(name=name):
+                mesh = Mesh('square', points, faces, attributes={name: channel})
+                geometry = Geometry([mesh], [MATERIAL])
+                self.refuses('MODEL3D_LOD_NUMERIC', lambda: generate_lods(geometry, ratios=(.5,)))
 
     def test_shapes_without_a_usable_size_are_refused(self):
         face = np.array([[0, 1, 2]])

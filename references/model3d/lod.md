@@ -79,8 +79,10 @@ same measurements for every mesh:
 - `max_error_m` is the largest distance found between the two surfaces, searched in both
   directions, also inside triangles. Weld distances and surface errors use coordinates
   in meters, independent of the simplifier's unit scale. `error_bound_m` is a proven
-  upper limit for that distance. It is usually higher by up to 0.4% of the mesh diagonal, or 1% of the error,
-  because the search stops there. The error limit is applied to `error_bound_m`.
+  upper limit for that distance. It includes a rounding allowance for distance calculations
+  and triangle subdivision, so it can be positive even when the measured error is zero.
+  The search usually stops within 0.4% of the mesh diagonal or 1% of the error.
+  The error limit is applied to `error_bound_m`.
 - `watertight` means zero `boundary_edges`. `two_manifold` means zero `nonmanifold_edges`
   and `pinch_vertices`. Each level is measured with exactly coincident corners
   joined, so splits for UVs or normals do not count as open edges.
@@ -103,8 +105,8 @@ error limit is refused.
 ## Limits
 
 - Morph targets, tangents, skins and animation are refused, not dropped silently.
-- Referenced positions must be exactly representable as 64-bit floats. This matters
-  for Python inputs with large integers or extended-precision coordinates.
+- Referenced positions, UVs and colors must be exactly representable as 64-bit floats.
+  This matters for Python inputs with large integers or extended-precision values.
 - At most 500,000 source triangles. The default vertex limit is 1,000,000 per level,
   so a source with three separate vertices per triangle fits at most 333,333 triangles.
   The source estimate of 3,500 bytes per triangle plus 600 bytes per vertex must also

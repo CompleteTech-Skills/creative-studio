@@ -10,6 +10,7 @@ import argparse
 from collections import Counter
 import copy
 from dataclasses import dataclass
+from fractions import Fraction
 import hashlib
 import heapq
 import json
@@ -152,22 +153,32 @@ def _topology(faces):
 
 def _pair_distance(points, triangles):
     """Squared distance of each point to its own triangle, including edges and slivers."""
+    def dot(x, y):
+        return np.einsum('ij,ij->i', x, y)
+
     a, b, c = triangles[:, 0], triangles[:, 1], triangles[:, 2]
-    best = np.full(len(points), np.inf)
-    for start, end in ((a, b), (b, c), (c, a)):
-        edge, offset = end - start, points - start
-        length = np.einsum('ij,ij->i', edge, edge)
-        along = np.clip(np.einsum('ij,ij->i', offset, edge) / np.where(length > 0, length, 1), 0, 1)
-        gap = offset - along[:, None] * edge
-        best = np.minimum(best, np.einsum('ij,ij->i', gap, gap))
+    pa, pb, pc = points - a, points - b, points - c
+    best = np.minimum(np.minimum(dot(pa, pa), dot(pb, pb)), dot(pc, pc))
     normal = np.cross(b - a, c - a)
-    size = np.einsum('ij,ij->i', normal, normal)
-    longest = np.maximum(np.einsum('ij,ij->i', b - a, b - a), np.einsum('ij,ij->i', c - a, c - a))
-    inside = size > 1e-24 * longest * longest
-    for start, end in ((a, b), (b, c), (c, a)):
-        inside &= np.einsum('ij,ij->i', np.cross(end - start, points - start), normal) >= 0
-    height = np.einsum('ij,ij->i', points - a, normal)
-    return np.where(inside, np.minimum(best, height * height / np.where(size > 0, size, 1)), best)
+    weights = []
+    for edge, start, end in ((b - a, pa, pb), (c - b, pb, pc), (a - c, pc, pa)):
+        # Project from both ends. Subtracting a whole long edge from
+        # the far offset can erase a small distance to its near end.
+        left, right = -dot(end, edge), dot(start, edge)
+        inside = (left > 0) & (right > 0)
+        total = np.where(inside, left + right, 1.)
+        gap = (left / total)[:, None] * start + (right / total)[:, None] * end
+        best = np.where(inside, np.minimum(best, dot(gap, gap)), best)
+        weights.append(dot(np.cross(start, end), normal))
+
+    # Reconstruct a point on the triangle even if the inside test is
+    # inaccurate. A distance to the infinite plane alone can be too small.
+    wc, wa, wb = weights
+    total = wa + wb + wc
+    inside = (wa >= 0) & (wb >= 0) & (wc >= 0) & (total > 0)
+    total = np.where(inside, total, 1.)
+    gap = (wa / total)[:, None] * pa + (wb / total)[:, None] * pb + (wc / total)[:, None] * pc
+    return np.where(inside, np.minimum(best, dot(gap, gap)), best)
 
 
 class _Surface:
@@ -242,7 +253,8 @@ class _Surface:
 def _directed(triangles, surface, floor):
     """Largest distance found from triangles to a surface, and a bound it cannot exceed."""
     found = bound = 0.
-    visited = 0
+    visited = depth = 0
+    magnitude = max(np.abs(triangles).max(), np.abs(surface.triangles).max())
     while len(triangles):
         points, inverse = np.unique(triangles.reshape(-1, 3), axis=0, return_inverse=True)
         squared, nearest = surface.query(points)
@@ -263,11 +275,19 @@ def _directed(triangles, surface, floor):
             unsettled[:] = False
         bound = max(bound, float(limit[~unsettled].max(initial=0.)))
         triangles = triangles[unsettled]
+        depth += 1
         a, b, c = triangles[:, 0], triangles[:, 1], triangles[:, 2]
         ab, bc, ca = (a + b) / 2, (b + c) / 2, (c + a) / 2
         triangles = np.concatenate([np.stack(part, axis=1) for part in
                                     ((a, ab, ca), (ab, b, bc), (ca, bc, c), (ab, bc, ca))])
-    return found, max(found, bound)
+    # Each candidate uses at most three nonnegative weights divided by
+    # their sum. Regardless of projection accuracy, the exact combination
+    # is on the target. Allow 32 eps per coordinate for normalization,
+    # offsets (at most twice the magnitude), products, sums and the norm.
+    # Each midpoint generation adds at most one rounding per coordinate.
+    # The absolute floor covers underflow in squared lengths.
+    allowance = (32 + depth) * math.sqrt(3) * sys.float_info.epsilon * magnitude + 1e-150
+    return found, float(max(found, bound) + allowance)
 
 
 # Edge collapse ---------------------------------------------------------------------------------
@@ -317,16 +337,28 @@ def _referenced_mesh(mesh):
     return result
 
 
+def _exact_float64(values, mesh):
+    """Keep distinct source values distinct in position and wedge keys."""
+    original = np.asarray(values)
+    message = 'Positions, UVs and colors must be exactly representable in float64.'
+    require(original.dtype.kind in 'iuf', 'MODEL3D_LOD_NUMERIC', message, asset=mesh.id, stage='lod')
+    with np.errstate(over='ignore', under='ignore'):
+        converted = original.astype(np.float64, copy=False)
+        # A 64-bit integer maximum rounds up out of range. A saturating
+        # cast back to integer could then appear to round-trip it.
+        if original.dtype.kind in 'iu' and original.itemsize == 8:
+            require(converted.max() < float(np.iinfo(original.dtype).max), 'MODEL3D_LOD_NUMERIC',
+                    message, asset=mesh.id, stage='lod')
+        require(np.array_equal(original, converted.astype(original.dtype, copy=False)),
+                'MODEL3D_LOD_NUMERIC', message, asset=mesh.id, stage='lod')
+    return converted
+
+
 def _source_topology(mesh):
     """Measure exact source borders before any approximate joins."""
     _check_attributes(mesh)
     mesh = _referenced_mesh(mesh)
-    original = np.asarray(mesh.positions)
-    with np.errstate(over='ignore', invalid='ignore'):
-        points = original.astype(np.float64, copy=False)
-        require(original.dtype.kind in 'iuf' and np.array_equal(original, points.astype(original.dtype, copy=False)),
-                'MODEL3D_LOD_NUMERIC', 'Mesh positions must be exactly representable in float64.',
-                asset=mesh.id, stage='lod')
+    points = _exact_float64(mesh.positions, mesh)
     low = points.min(axis=0)
     with np.errstate(over='ignore', invalid='ignore'):
         scale = float(np.linalg.norm(points.max(axis=0) - low))
@@ -435,7 +467,7 @@ def _prepare(mesh, weld_tolerance, source_info=None, protected=()):
     owner, locked = _join_facets(source_info, tolerance_m, protected, positions)
     names = [name for name in CARRIED if name in mesh.attributes]
     keys = np.concatenate([owner[:, None].astype(np.float64),
-                           *(np.asarray(mesh.attributes[name], dtype=np.float64) + 0. for name in names)], axis=1)
+                           *(_exact_float64(mesh.attributes[name], mesh) for name in names)], axis=1)
     _, first, inverse = np.unique(keys, axis=0, return_index=True, return_inverse=True)
     wedge = first[inverse.reshape(-1)]
     source = positions[mesh.triangles]
@@ -508,6 +540,22 @@ def _quadrics(data, seam_weight):
             tips[starts[at_end & ~at_start]] |= bit
             tips[ends[at_start & ~at_end]] |= bit
     return result, fixed, channels.tolist(), tips.tolist()
+
+
+def _uv_orientation(p, q, r):
+    """Sign of the UV determinant, including nearly collinear charts."""
+    left = (q[0] - p[0]) * (r[1] - p[1])
+    right = (q[1] - p[1]) * (r[0] - p[0])
+    det = left - right
+    # Allow for two subtractions per product and rounding in the products
+    # and difference. Underflow, overflow and cancellation take the exact path.
+    if abs(det) > 8 * sys.float_info.epsilon * (abs(left) + abs(right)) + sys.float_info.min:
+        return 1 if det > 0 else -1
+    if p == q or p == r or q == r:
+        return 0
+    (x, y), (u, v), (s, t) = (map(Fraction, point) for point in (p, q, r))
+    exact = (u - x) * (t - y) - (v - y) * (s - x)
+    return (exact > 0) - (exact < 0)
 
 
 def _collapse(data, target, limit, seam_weight):
@@ -632,11 +680,8 @@ def _collapse(data, target, limit, seam_weight):
             if old_quality <= 32 * sys.float_info.epsilon or quality(moved, new) < min(_SLIVER, old_quality):
                 return None
             for chart in charts:
-                p, q, r = (chart[i] for i in wedge)
-                first = (q[0] - p[0]) * (r[1] - p[1]) - (q[1] - p[1]) * (r[0] - p[0])
-                p, q, r = (chart[i] for i in corner)
-                second = (q[0] - p[0]) * (r[1] - p[1]) - (q[1] - p[1]) * (r[0] - p[0])
-                if first and first * second <= 0:
+                first = _uv_orientation(*(chart[i] for i in wedge))
+                if first and first != _uv_orientation(*(chart[i] for i in corner)):
                     return None  # The texture would fold over or vanish.
             result.append((f, moved, corner))
         return shared, result
