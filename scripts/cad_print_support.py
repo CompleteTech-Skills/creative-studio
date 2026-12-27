@@ -44,27 +44,22 @@ def _limit(value, name):
     return int(value)
 
 
-def _integer_grid(points, radius):
-    """Use one exact scale for face normals, centroids and disk comparisons."""
-    # Rational denominators need a common multiple. A further factor of three
-    # makes every triangle centroid integral in the same units.
+def _extend_grid_denominator(denominator, value, count):
+    """Check the common scale against the current grid size before retaining it."""
     # Every magnitude is below 2**1024. Reserve that much headroom for
     # each scaled coordinate and the radius before building any grid rows.
-    scale_bits = min(_MAX_SCALE_BITS, _MAX_GRID_BITS // (3 * len(points) + 1) - 1024)
+    scale_bits = min(_MAX_SCALE_BITS, _MAX_GRID_BITS // (3 * count + 1) - 1024)
+    divisor = value.as_integer_ratio()[1]
+    if divisor.bit_length() > scale_bits:
+        raise ValueError('grid bit limit exceeded')
+    combined = math.lcm(denominator, divisor)
+    if (3 * combined).bit_length() > scale_bits:
+        raise ValueError('grid bit limit exceeded')
+    return combined
 
-    def extend(denominator, value):
-        divisor = value.as_integer_ratio()[1]
-        if divisor.bit_length() > scale_bits:
-            raise ValueError('grid bit limit exceeded')
-        combined = math.lcm(denominator, divisor)
-        if (3 * combined).bit_length() > scale_bits:
-            raise ValueError('grid bit limit exceeded')
-        return combined
-
-    denominator = extend(1, radius)
-    for point in points:
-        for value in point:
-            denominator = extend(denominator, value)
+def _integer_grid(points, radius, denominator):
+    """Use one exact scale for face normals, centroids and disk comparisons."""
+    # The factor of three makes every triangle centroid integral.
     scale = 3 * denominator
 
     def units(value):
@@ -194,12 +189,18 @@ def select_support_sites(vertices, triangles, *, overhang_deg=45, buildplate_y=N
     if not 0 <= angle <= 90 or gap < 0 or radius < 0:
         raise ValueError('angle must be in [0, 90], gap and radius nonnegative')
     points = []
+    denominator = _extend_grid_denominator(1, radius, 0)
     for v in vertices:
         if len(points) >= max_vertices:
             raise ValueError('vertex limit exceeded')
         if len(v) != 3:
             raise ValueError('vertices must have three coordinates')
-        points.append(tuple(_number(x, 'coordinate') for x in v))
+        row = []
+        for x in v:
+            value = _number(x, 'coordinate')
+            denominator = _extend_grid_denominator(denominator, value, len(points) + 1)
+            row.append(value)
+        points.append(tuple(row))
     if not points:
         raise ValueError('mesh has no vertices')
     plate = min(p[1] for p in points) if buildplate_y is None else _number(buildplate_y, 'buildplate_y')
@@ -212,7 +213,7 @@ def select_support_sites(vertices, triangles, *, overhang_deg=45, buildplate_y=N
         if len(face) != 3 or any(isinstance(i, bool) or not isinstance(i, Integral) or i < 0 or i >= len(points) for i in face):
             raise ValueError('invalid triangle indices')
         faces.append(tuple(int(i) for i in face))
-    grid, grid_radius, scale = _integer_grid(points, radius)
+    grid, grid_radius, scale = _integer_grid(points, radius, denominator)
     below_cutoff = _slope_test(angle)
     selected = []
     contacts = []

@@ -11,6 +11,30 @@ from cad_print_support import select_support_sites
 
 
 class SupportSiteTests(unittest.TestCase):
+    def test_grid_budget_stops_vertex_generator_immediately(self):
+        def vertices(first):
+            yield first
+            self.fail('requested a vertex after the grid budget was exceeded')
+
+        with self.assertRaisesRegex(ValueError, 'grid'):
+            select_support_sites(vertices((Fraction(1, 1 << 20000), 1, 0)), [])
+
+        # Each denominator fits individually, but their common scale does not.
+        with patch('cad_print_support._MAX_SCALE_BITS', 6):
+            with self.assertRaisesRegex(ValueError, 'grid'):
+                select_support_sites(vertices((Fraction(1, 5), Fraction(1, 7), 0)), [])
+
+    def test_grid_budget_shrinks_as_vertices_arrive(self):
+        def vertices():
+            yield (Fraction(1, 5), 1, 0)
+            yield (0, 1, 0)
+            self.fail('requested another vertex after the grid budget shrank')
+
+        # The scale fits with one vertex but not two.
+        with patch('cad_print_support._MAX_GRID_BITS', 7 * (1024 + 3)):
+            with self.assertRaisesRegex(ValueError, 'grid'):
+                select_support_sites(vertices(), [])
+
     def test_grid_budget_counts_all_coordinates_and_radius(self):
         vertices = [(1, 1, 1), (2, 1, 1), (1, 1, 2)]
         faces = [(0, 1, 2)]
