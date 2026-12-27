@@ -69,7 +69,11 @@ def _vortex_velocity(direction, norm, position, center, speed, falloff):
     # Subtraction and normalization can both lose the small transverse
     # displacement. Form the determinants exactly from the supplied floats.
     axis = tuple(map(Fraction, direction))
-    axis_error = tuple(Fraction(math.ulp(d)) / 2 if d else 0 for d in direction)
+    # Subnormal ulps are disproportionately large relative to the supplied
+    # value. Rescaling such an axis must preserve its exact component ratios.
+    axis_error = tuple(min(Fraction(math.ulp(d)) / 2,
+                           abs(Fraction(d)) / (1 << 53)) if d else 0
+                       for d in direction)
     offset = tuple(Fraction(p) - Fraction(c) for p, c in zip(position, center))
     offset_error = tuple((Fraction(math.ulp(p)) + Fraction(math.ulp(c))) / 2
                          for p, c in zip(position, center))
@@ -131,15 +135,33 @@ def sample_wind(preset, *, position, time, direction, speed, center=(0, 0, 0),
         return _vortex_velocity(direction, norm, p, origin, speed, falloff)
 
     axis = tuple(x / scaled_norm for x in scaled)
-    distance = math.dist(p, origin)
+    if falloff:
+        offsets = tuple(Fraction(x) - Fraction(c) for x, c in zip(p, origin))
+        distance_scale = max(map(abs, offsets))
+        if distance_scale:
+            distance = distance_scale * Fraction(math.hypot(
+                *(float(x / distance_scale) for x in offsets)))
+        else:
+            distance = 0
+        attenuation = 1 / (1 + Fraction(falloff) * distance)
+    else:
+        attenuation = Fraction(1)
+
+    # Keep each contribution wide through attenuation and addition. Even an
+    # attenuation too small for a float may yield a representable velocity.
+    base = tuple(Fraction(speed) * Fraction(v) for v in axis)
     if preset == 'gusting_wind':
-        gust = amplitude * _harmonic(seed, 0, _angles(p, time, period))
-        velocity = tuple((speed + gust) * v for v in axis)
+        gust = Fraction(amplitude) * Fraction(_harmonic(seed, 0, _angles(p, time, period)))
+        velocity = tuple((b + gust * Fraction(v)) * attenuation for b, v in zip(base, axis))
     elif preset == 'turbulence_noise':
         angles = _angles(p, time, period)
-        velocity = tuple(speed * v + amplitude * _harmonic(seed, i, angles)
-                         for i, v in enumerate(axis))
+        velocity = tuple((b + Fraction(amplitude) * Fraction(_harmonic(seed, i, angles)))
+                         * attenuation for i, b in enumerate(base))
     else:
-        velocity = tuple(speed * v for v in axis)
-    attenuation = 1 / (1 + falloff * distance) if falloff else 1
-    return tuple(v * attenuation for v in velocity)
+        velocity = tuple(b * attenuation for b in base)
+    def as_float(value):
+        try:
+            return float(value)
+        except OverflowError:
+            return -math.inf if value < 0 else math.inf
+    return tuple(as_float(v) for v in velocity)

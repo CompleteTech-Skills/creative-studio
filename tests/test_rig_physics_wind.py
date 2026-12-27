@@ -95,6 +95,40 @@ class WindTests(unittest.TestCase):
                     self.assertEqual(sample_wind('radial_vortex', position=offset, **args),
                                      expected)
 
+    def test_vortex_unequal_subnormal_axis_preserves_ratio(self):
+        u = math.ulp(0.0)
+        for direction in ((1, 2, 0), (u, 2*u, 0)):
+            with self.subTest(direction=direction):
+                self.assertEqual(sample_wind('radial_vortex', position=(1, 1, 0),
+                                             time=0, direction=direction, speed=4),
+                                 (0, 0, -4))
+
+    def test_attenuation_avoids_intermediate_overflow(self):
+        steady = sample_wind('steady_breeze', position=(1e308, 0, 0), time=0,
+                             center=(-1e308, 0, 0), direction=(1, 0, 0),
+                             speed=6, falloff=1e-308)
+        self.assertTrue(all(math.isfinite(v) for v in steady))
+        self.assertAlmostEqual(steady[0], 2)
+        self.assertEqual(steady[1:], (0, 0))
+        # The product overflows and its reciprocal underflows as a float,
+        # although the final velocity is still representable.
+        tiny = sample_wind('steady_breeze', position=(1e308, 0, 0), time=0,
+                           direction=(1, 0, 0), speed=1e308, falloff=1e308)
+        self.assertTrue(math.isclose(tiny[0], 1e-308, rel_tol=1e-14))
+        self.assertEqual(tiny[1:], (0, 0))
+        for kind in ('gusting_wind', 'turbulence_noise'):
+            with self.subTest(kind=kind):
+                args = dict(position=(0, 0, 0), time=0, direction=(1, 0, 0),
+                            speed=1.7e308, amplitude=1e308, seed=1)
+                actual = sample_wind(kind, center=(1, 0, 0), falloff=1, **args)
+                harmonic = sample_wind(kind, position=(0, 0, 0), time=0,
+                                       direction=(1, 0, 0), speed=0, amplitude=1, seed=1)
+                expected = (0.85e308 + 0.5e308 * harmonic[0],
+                            0.5e308 * harmonic[1], 0.5e308 * harmonic[2])
+                for value, target in zip(actual, expected):
+                    self.assertTrue(math.isfinite(value))
+                    self.assertTrue(math.isclose(value, target, rel_tol=1e-14, abs_tol=0))
+
     def test_vortex_diagonal_resolves_large_nearly_equal_coordinates(self):
         x = 1e12
         args = dict(direction=(1, 1, 0), speed=4, time=0)
