@@ -808,6 +808,36 @@ class RejectionTests(SpineCase):
         blocked.write_text('x', encoding='utf-8')
         self.rejects('SPINE_OUTPUT', destination=blocked / 'out')
 
+    def test_destination_under_input_alias(self):
+        package = self.home / 'Creature'
+        export_decomposition(self.run_dir, package)
+        receipt = decomposition_package.verify_package(package)
+        stat = Path.stat
+        run = shutil.copytree(self.run_dir, self.home / 'run')
+        folder = shutil.copytree(self.project, self.home / 'project')
+        manifest = shutil.copytree(self.project, self.home / 'production') / 'project.json'
+        for source, project in ((package, None), (run, None), (package, folder), (package, manifest)):
+            with self.subTest(source=source.name, project=project):
+                root = manifest.parent if project == manifest else project or source
+                before = tree(root)
+                alias = root.with_name(root.name.swapcase())
+                target = alias / 'missing' / 'spine'
+                options = ('--project', project, '--character', CHARACTER) if project else ()
+                if alias.exists():
+                    self.assertTrue(alias.samefile(root))
+                    lookup = contextlib.nullcontext()
+                else:
+                    # Simulate a case-insensitive volume that preserves the supplied spelling.
+                    def alias_stat(path, *args, **kwargs):
+                        return stat(root if path == alias else path, *args, **kwargs)
+
+                    lookup = mock.patch.object(Path, 'stat', alias_stat)
+                with lookup:
+                    self.rejects('SPINE_DESTINATION', *options, source=source, destination=target)
+                self.assertFalse(target.parent.exists())
+                self.assertEqual(tree(root), before)
+                self.assertEqual(decomposition_package.verify_package(package), receipt)
+
     def test_deep_destination_is_sanitized(self):
         # Shorter platform path limits can prevent reaching the recursive mkdir.
         if sys.platform == 'linux' and sys.getrecursionlimit() <= 1000:

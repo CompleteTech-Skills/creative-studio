@@ -402,11 +402,19 @@ def _clip_losses(losses, animator, clips):
     losses.add('contact', sum(len(clip['contacts']) for clip in values), 'Foot and hand contact intervals are not exported.')
 
 
-def _publish(destination, files):
+def _publish(destination, files, inputs):
     """Write a complete sibling directory, then rename it without replacing anything."""
     from atomic_publish import _rename_no_replace
     stage = None
     try:
+        # On case-insensitive volumes resolve() can preserve another spelling of an input.
+        for parent in destination.parents:
+            for item in inputs:
+                try:
+                    overlaps = parent.samefile(item)
+                except FileNotFoundError:
+                    continue
+                _need(not overlaps, 'DESTINATION', 'The destination must be outside the source directories.')
         destination.parent.mkdir(parents=True, exist_ok=True)
         stage = Path(tempfile.mkdtemp(prefix='.spine-', dir=destination.parent))
         # mkdtemp is private to this user; the published directory gets ordinary permissions.
@@ -489,7 +497,7 @@ def export_spine(source, destination, project=None, character=None, clips=None, 
                               'direction': 'export', 'format': FORMAT, 'source': origin, 'production': production,
                               'target': records[0], 'images': records[1:], 'features': losses.features})
     files['loss_report.json'] = _encode(report)
-    _publish(target, files)
+    _publish(target, files, inputs)
     return {'ok': True, 'format': FORMAT, 'bones': len(document['bones']), 'slots': len(document['slots']),
             'images': len(skeleton.images), 'animations': list(animations),
             'fixture': origin['fixture'] or (production is not None and production['fixture']),
