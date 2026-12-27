@@ -57,3 +57,61 @@ class ClipTests(unittest.TestCase):
             with self.assertRaises(RigError) as caught:
                 rasterize(doc)
             self.assertEqual(caught.exception.report['code'], 'SVG_LIMIT')
+
+    def test_definition_ancestors_supply_inherited_styles(self):
+        doc = document('<style>.holes {clip-rule: evenodd} .hidden {visibility:hidden}</style>'
+                       '<defs class="holes"><g><clipPath id="c"><path d="M0 0H10V10H0Z M2 2H8V8H2Z"/></clipPath></g>'
+                       '<g class="hidden"><clipPath id="h"><rect width="10" height="10"/>'
+                       '<rect x="4" y="4" width="2" height="2" visibility="visible"/></clipPath></g></defs>'
+                       '<rect width="10" height="10" clip-path="url(#c)"/>')
+        image = rasterize(doc)
+        self.assertEqual(image.getpixel((1, 1))[3], 255)
+        self.assertEqual(image.getpixel((3, 3))[3], 0)
+        hidden = document('<defs visibility="hidden"><clipPath id="h"><rect width="10" height="10"/>'
+                          '<rect x="4" y="4" width="2" height="2" visibility="visible"/></clipPath></defs>'
+                          '<rect width="10" height="10" clip-path="url(#h)"/>')
+        image = rasterize(hidden)
+        self.assertEqual(image.getpixel((1, 1))[3], 0)
+        self.assertEqual(image.getpixel((4, 4))[3], 255)
+
+    def test_display_on_clip_root_and_child(self):
+        doc = document('<defs><clipPath id="c" display="none"><rect width="5" height="10"/>'
+                       '<rect x="5" width="5" height="10" display="none"/></clipPath></defs>'
+                       '<rect width="10" height="10" clip-path="url(#c)"/>')
+        image = rasterize(doc)
+        self.assertEqual(image.getpixel((2, 2))[3], 255)
+        self.assertEqual(image.getpixel((7, 2))[3], 0)
+
+    def test_conditional_clip_is_reported_per_layer(self):
+        from rig_errors import RigError
+        for attr in ('systemLanguage', 'requiredFeatures', 'requiredExtensions'):
+            with self.subTest(attr=attr):
+                doc = document(f'<defs><clipPath id="c"><rect width="10" height="10" {attr}="fr"/>'
+                               '</clipPath></defs><rect id="a" width="10" height="10" clip-path="url(#c)"/>'
+                               '<rect id="b" width="10" height="10" clip-path="url(#c)"/>')
+                self.assertEqual([(item.feature, item.layer) for item in omitted(doc)],
+                                 [('clip-path', 'a'), ('clip-path', 'b')])
+                for layer in ('a', 'b'):
+                    with self.assertRaises(RigError) as caught:
+                        rasterize(doc, layer)
+                    self.assertEqual(caught.exception.report['code'], 'SVG_UNSUPPORTED')
+
+    def test_hidden_shape_does_not_resolve_clip_but_group_does(self):
+        doc = document('<g><rect width="10" height="10"/><circle visibility="hidden" '
+                       'clip-path="url(#missing)" r="2"/></g>')
+        self.assertFalse(omitted(doc))
+        self.assertEqual(rasterize(doc).getpixel((1, 1))[3], 255)
+        doc = document('<g visibility="hidden" clip-path="url(#missing)">'
+                       '<rect visibility="visible" width="10" height="10"/></g>')
+        self.assertEqual([item.feature for item in omitted(doc)], ['clip-path'])
+
+    def test_repeated_degenerate_clip_segments_are_bounded(self):
+        from unittest.mock import patch
+        import vector_svg
+        from rig_errors import RigError
+        doc = document('<defs><clipPath id="c"><path d="M0 0' + ' L0 0' * 10 + '"/>'
+                       '</clipPath></defs>' + '<rect width="1" height="1" clip-path="url(#c)"/>' * 3)
+        with patch.dict(vector_svg.LIMITS, clip_segments=25):
+            with self.assertRaises(RigError) as caught:
+                rasterize(doc)
+            self.assertEqual(caught.exception.report['code'], 'SVG_LIMIT')

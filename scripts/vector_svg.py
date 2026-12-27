@@ -36,7 +36,7 @@ LIMITS = dict(file_bytes=16 * 1024**2, report_bytes=64 * 1024**2, elements=100_0
               name_characters=1024, css_selectors=50_000, css_declarations=200_000, property_characters=2048,
               coordinate=1e6, pixels=2**24, pixels_per_side=16384, buffer_pixels=2**26, strip_pixels=65536,
               # Work budgets for one render, so a small hostile file cannot run for hours.
-              curve_points=4_000_000, edges=4_000_000, shape_edges=1_000_000, rows=4_000_000,
+              curve_points=4_000_000, clip_segments=4_000_000, edges=4_000_000, shape_edges=1_000_000, rows=4_000_000,
               crossings=60_000_000, crossing_batch=65536, painted_pixels=2**31)
 # What a rendered element can use and this module cannot draw.
 UNSUPPORTED_FEATURES = ('blend-mode', 'clip-path', 'conditional', 'dash-pattern', 'filter', 'gradient', 'image',
@@ -907,11 +907,14 @@ class _Builder:
         self.servers = {}
         self.ids, self.clips, self.active_clips = {}, {}, set()
         self.clip_depth = 0
+        self.parents, self.ancestor_styles = {}, {}
         self.dash_patterns = {}
         pending = [root]
         while pending:
             element = pending.pop()
             pending.extend(element.children)
+            for child in element.children:
+                self.parents[id(child)] = element
             if element.namespace == SVG_NS and 'id' in element.attributes:
                 self.ids.setdefault(element.attributes['id'], element)
             if element.namespace == SVG_NS and element.tag == 'pattern' and 'id' in element.attributes:
@@ -939,6 +942,7 @@ class _Builder:
             if len(view_box_exact) != 4 or min(view_box_exact[2:]) <= 0:
                 _fail('SVG_CANVAS', 'viewBox needs four numbers and a positive size.', line)
         inherited, own = _style(root, INHERITED, self.rules, self.entries, True)
+        self.ancestor_styles[id(root)] = inherited
         sizes = (own[name].lower() for name in ROOT_SIZE)
         width_exact, height_exact = (None if text in ('auto', '100%') else _exact_pixels(text, line) for text in sizes)
         if not view_box_exact and (width_exact is None or height_exact is None):
@@ -1012,6 +1016,19 @@ class _Builder:
         if any(name in element.attributes for name in ('requiredFeatures', 'requiredExtensions', 'systemLanguage')):
             self.omit('conditional', element)
 
+    def clip_parent_style(self, element):
+        # Compute each definition ancestor once, including stylesheet declarations.
+        chain = []
+        parent = self.parents.get(id(element))
+        while parent is not None and id(parent) not in self.ancestor_styles:
+            chain.append(parent)
+            parent = self.parents.get(id(parent))
+        inherited = self.ancestor_styles[id(parent)] if parent is not None else INHERITED
+        for ancestor in reversed(chain):
+            inherited, _ = _style(ancestor, inherited, self.rules, self.entries)
+            self.ancestor_styles[id(ancestor)] = inherited
+        return inherited
+
     def clip_reference(self, value):
         if value.lower() == 'none':
             return None
@@ -1035,7 +1052,7 @@ class _Builder:
             raise _InvalidClip('unsupported clip')
         self.active_clips.add(name)
         try:
-            result = Clip(self.clip_node(element, INHERITED, root=True))
+            result = Clip(self.clip_node(element, self.clip_parent_style(element), root=True))
             self.clips[name] = result
             return result
         except _InvalidClip:
@@ -1056,10 +1073,12 @@ class _Builder:
     def _clip_node(self, element, parent, root=False):
         if element.namespace != SVG_NS or not (root or element.tag in GROUPS or element.tag in SHAPES):
             raise _InvalidClip('unsupported clip child')
+        if any(name in element.attributes for name in ('requiredFeatures', 'requiredExtensions', 'systemLanguage')):
+            raise _InvalidClip('unsupported condition')
         inherited, own = _style(element, parent, self.rules, self.entries)
         matrix, origin = self.matrix(element, own)
         nested = self.clip_reference(own['clip-path'])
-        if own['display'] == 'none':
+        if not root and own['display'] == 'none':
             return Group(None, None, matrix, origin, 1, (), nested)
         if root or element.tag in GROUPS:
             children = tuple(self.clip_node(child, inherited) for child in element.children)
@@ -1115,13 +1134,14 @@ class _Builder:
             return None
         matrix, origin = self.matrix(element, own)
         opacity = _fraction(own['opacity'], line)
-        clip = self.element_clip(element, own)
         if element.tag in GROUPS:
+            clip = self.element_clip(element, own)
             self.effects(element, own)
             children = (self.node(child, inherited) for child in element.children)
             return Group(name, element.label, matrix, origin, opacity, tuple(child for child in children if child), clip)
         if inherited['visibility'] != 'visible':
             return None
+        clip = self.element_clip(element, own)
         self.effects(element, own)
         subpaths = _basic_shape(element, self.size, LIMITS['segments'] - self.segments)
         self.segments += sum(len(subpath.segments) + 1 for subpath in subpaths)
@@ -1376,7 +1396,7 @@ def _spans(crossings, rule):
 class _Canvas:
     def __init__(self, width, height):
         self.width, self.height = width, height
-        self.spent = dict(curve_points=0, edges=0, rows=0, crossings=0, painted_pixels=0)
+        self.spent = dict(curve_points=0, clip_segments=0, edges=0, rows=0, crossings=0, painted_pixels=0)
         self.buffers = 0
         self.clip_nodes = 0
 
@@ -1532,6 +1552,7 @@ class _Canvas:
         if isinstance(node, Group):
             children = [self.compile_clip(child, matrix, depth + 1) for child in node.children]
             return (None, children, nested, None)
+        self.spend('clip_segments', sum(len(path.segments) + int(path.closed) for path in node.subpaths))
         contours = (flatten(path, matrix, _canvas=self)[0] for path in node.subpaths)
         return (self.edges(contours, matrix), (), nested, node.fill_rule)
 
