@@ -63,6 +63,36 @@ class SilentMedia(core.SilentContracts):
         for key in ('source_manifest_sha256', 'request_sha256'):
             self.assertRegex(receipt[key], r'^[0-9a-f]{64}$')
 
+    def test_dash_with_many_producer_reference_time_boxes(self):
+        # A distinct synthetic inventory is sufficient: root=None verifies the
+        # artifact without claiming comparisons against actual source pixels.
+        frame_count = 4320
+        source = deepcopy(self.source)
+        template = source['frames'][0]
+        source['frames'] = [dict(template, index=i, path='frame-%05d.png' % i)
+                            for i in range(frame_count)]
+        request = video.make_request(source)
+        output = self.root / 'dash-prft.mp4'
+        self.ffmpeg('-f', 'lavfi', '-i', 'color=c=red:s=64x48:r=24',
+                    '-frames:v', str(frame_count), '-pix_fmt', 'yuv420p',
+                    '-vf', 'setsar=1', '-c:v', 'libx264', '-threads', '1',
+                    '-bf', '0', '-g', '1', '-movflags', '+dash+frag_every_frame',
+                    '-write_prft', 'wallclock', output)
+        # Count actual top-level boxes, rather than occurrences in media data.
+        counts = {}
+        with output.open('rb') as stream:
+            while header := stream.read(8):
+                self.assertEqual(len(header), 8)
+                size, kind = struct.unpack('>I4s', header)
+                self.assertGreaterEqual(size, 8)
+                counts[kind] = counts.get(kind, 0) + 1
+                stream.seek(size - 8, os.SEEK_CUR)
+        self.assertEqual(counts.get(b'prft'), frame_count)
+        self.assertEqual(counts.get(b'moof'), frame_count)
+        receipt = video.verify_export(output, request)
+        self.assert_receipt(receipt, output)
+        self.assertEqual(receipt['frame_count'], frame_count)
+
     def test_actual_h264_all_required_rates_and_adjacent_wav(self):
         with wave.open(str(self.root / 'speech.wav'), 'wb') as audio:
             audio.setparams((1, 2, 48000, 0, 'NONE', 'not compressed'))

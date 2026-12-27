@@ -336,23 +336,47 @@ class KhronosReportTests(unittest.TestCase):
 class BrowserBoneSelectionTests(unittest.TestCase):
     """Run verify_browser without Chromium; the scripted page is not rendering evidence."""
 
+    _TRUTHFUL = object()
+
     def setUp(self):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
         self.root = Path(directory.name)
+        self._viewer_count = 0
 
-    def verify_with_scripted_page(self, rig):
+    def verify_with_scripted_page(self, rig, *, viewer_options=None, apply_reduced=True,
+                                  reduced_reply=_TRUTHFUL):
         from rig_animation import evaluate_animation
         from rig_browser import verify_browser
         from rig_viewer import create_review_ui
-        create_review_ui(rig, self.root/'viewer')
-        state = {'time': 0.}
+        viewer = self.root/f'viewer-{self._viewer_count}'
+        self._viewer_count += 1
+        create_review_ui(rig, viewer, **(viewer_options or {}))
+        review = json.loads((viewer/'review.json').read_text(encoding='utf-8'))
+        reduced_target = review.get('reduced_motion_clip')
+        initial_clip = reduced_target or next(iter(rig.clips))
+        state = {'time': 0., 'clip': initial_clip, 'displayed_clip': initial_clip, 'displayed_time': 0.}
         page = MagicMock()
-        page.input_value.return_value = ''
+
+        def select_option(selector, value):
+            if selector == '#clip':
+                state['clip'] = value
+                state['displayed_clip'] = value
+                state['time'] = 0.
+                state['displayed_time'] = 0.
 
         def click(selector):
             if selector in ('#play', '#step'):
                 state['time'] += .1
+                state['displayed_time'] = state['time']
+
+        def check(selector):
+            if selector == '#reduced':
+                state['clip'] = reduced_target or ''
+                if apply_reduced:
+                    state['displayed_clip'] = state['clip']
+                    state['time'] = 0.
+                    state['displayed_time'] = 0.
 
         def evaluate(script, argument=None):
             if 'hatchReview.sample' in script:
@@ -361,9 +385,26 @@ class BrowserBoneSelectionTests(unittest.TestCase):
                 native = evaluate_deformation(rig, pose)
                 return {'meshes': {mesh: native[mesh]['positions'][rows].tolist()
                                    for mesh, rows in indices.items()}}
+            if 'hatchReview.evaluate' in script:
+                if isinstance(argument, (int, float)):
+                    state['time'] = float(argument)
+                    state['displayed_time'] = float(argument)
+                return None
+            if 'hatchReview.scene.traverse' in script and 'getVertexPosition' in script:
+                if reduced_reply is not self._TRUTHFUL:
+                    return reduced_reply
+                displayed = state['displayed_clip']
+                pose = (evaluate_animation(rig, rig.clips[displayed], state['displayed_time'])['pose']
+                        if displayed in rig.clips else neutral_pose(rig.skeleton))
+                native = evaluate_deformation(rig, pose)
+                return {mesh: native[mesh]['positions'][rows].tolist()
+                        for mesh, rows in argument.items() if mesh in native}
             return state['time'] if script == 'window.hatchReview.time' else None
 
+        page.select_option.side_effect = select_option
         page.click.side_effect = click
+        page.check.side_effect = check
+        page.input_value.side_effect = lambda selector: state['clip'] if selector == '#clip' else ''
         page.evaluate.side_effect = evaluate
         api = ModuleType('playwright.sync_api')
         api.sync_playwright = MagicMock()
@@ -371,7 +412,7 @@ class BrowserBoneSelectionTests(unittest.TestCase):
         browser.new_page.return_value = page
         browser.version = 'scripted'
         with patch.dict(sys.modules, {'playwright': ModuleType('playwright'), 'playwright.sync_api': api}):
-            report = verify_browser(rig, self.root/'viewer')
+            report = verify_browser(rig, viewer)
         selected = [call.args[1] for call in page.select_option.call_args_list if call.args[0] == '#bone']
         return report, selected
 
@@ -381,8 +422,42 @@ class BrowserBoneSelectionTests(unittest.TestCase):
         self.assertEqual({track['path'] for track in rig.clips['billow']['tracks']}, {'weights'})
         report, selected = self.verify_with_scripted_page(rig)
         self.assertTrue(report['ok'])
+        self.assertEqual(report['reduced_motion_mode'], 'rest')
+        self.assertLessEqual(report['reduced_motion_max_vertex_error_m'], .01)
         self.assertGreater(report['compared_vertices'], 0)
         self.assertEqual(selected, ['b0'])
+
+    def test_missing_or_malformed_reduced_motion_samples_fail_closed(self):
+        rig = single_bone_fixture(self.root)
+        malformed = [
+            None,
+            [],
+            'unexpected',
+            {},
+            {'strip': None},
+            {'strip': 'bad'},
+            {'strip': [[0., 0.]] * 4},
+            {'strip': [[0., 0., 0.], [0., 0.]]},
+            {'strip': [['x', 0., 0.]] * 4},
+            {'strip': [[True, False, 0.]] * 4},
+            {'strip': [[float('nan'), 0., 0.]] * 4},
+        ]
+        for reply in malformed:
+            with self.subTest(reply=reply):
+                with self.assertRaises(RigError) as caught:
+                    self.verify_with_scripted_page(rig, reduced_reply=reply)
+                self.assertEqual(caught.exception.report['code'], 'RIG_BROWSER_REDUCED')
+
+    def test_reduced_motion_checks_actual_displayed_pose_for_rest_and_clip_modes(self):
+        rig = single_bone_fixture(self.root)
+        for mode, options in (('rest', None), ('clip', {'reduced_motion_clip': 'billow'})):
+            with self.subTest(mode=mode):
+                report, _ = self.verify_with_scripted_page(rig, viewer_options=options)
+                self.assertEqual(report['reduced_motion_mode'], mode)
+                self.assertLessEqual(report['reduced_motion_max_vertex_error_m'], .01)
+                with self.assertRaises(RigError) as caught:
+                    self.verify_with_scripted_page(rig, viewer_options=options, apply_reduced=False)
+                self.assertEqual(caught.exception.report['code'], 'RIG_BROWSER_REDUCED')
 
     def test_longer_skeletons_keep_selecting_the_second_bone_and_empty_ones_fail(self):
         from rig_browser import inspected_bone
@@ -463,3 +538,56 @@ assert report["samples"][0]["meshes"] == {"stable": [[3., 3., -2.]], "fallback":
         from rig_browser import verify_browser
         path=Path(self.temp.name)/'viewer';create_review_ui(self.rig,path);report=verify_browser(self.rig,path)
         self.assertTrue(report['ok']);self.assertTrue(report['ui_playback']);self.assertTrue(report['ui_weights'])
+
+    @unittest.skipUnless(os.environ.get('HATCH_RIG_BROWSER_TEST')=='1','Enable HATCH_RIG_BROWSER_TEST=1 for independent Three.js browser integration.')
+    def test_browser_retarget_without_neutral_uses_evaluated_rest_pose(self):
+        from rig_viewer import create_review_ui
+        from rig_browser import verify_browser
+        from rig_retarget import retarget_animation
+        from rig_jobs import save_rig
+        target=fixture(self.temp.name,name='retarget-browser',animated=False)
+        result=retarget_animation(self.rig,target,'bend')
+        target.clips[result['clip']['id']]=result['clip']
+        save_rig(target,operation='retarget-browser-test')
+        self.assertNotIn('neutral',target.clips)
+        path=Path(self.temp.name)/'retarget-viewer';create_review_ui(target,path)
+        report=verify_browser(target,path)
+        self.assertTrue(report['ok']);self.assertTrue(report['ui_reduced_motion'])
+        self.assertEqual(report['reduced_motion_mode'],'rest')
+        self.assertLessEqual(report['reduced_motion_max_vertex_error_m'],.01)
+        self.assertEqual({item['clip'] for item in report['clips']},set(target.clips))
+        # A selector update alone is insufficient: leave the displayed animated
+        # pose unchanged and confirm the independent rest comparison catches it.
+        script=path/'viewer.js';original=script.read_text()
+        broken=original.replace("$('clip').value=target||'';selectClip(target);", "$('clip').value=target||'';")
+        self.assertNotEqual(broken,original);script.write_text(broken)
+        with self.assertRaises(RigError) as caught:
+            verify_browser(target,path)
+        self.assertEqual(caught.exception.report['code'],'RIG_BROWSER_REDUCED')
+
+    @unittest.skipUnless(os.environ.get('HATCH_RIG_BROWSER_TEST')=='1','Enable HATCH_RIG_BROWSER_TEST=1 for independent Three.js browser integration.')
+    def test_browser_reduced_motion_uses_configured_clip_geometry(self):
+        from rig_viewer import create_review_ui
+        from rig_browser import verify_browser
+        from rig_animation import clip_from_poses, evaluate_animation
+        for index, options in enumerate(({'clip_aliases': {'neutral': 'bend'}}, {'reduced_motion_clip': 'bend'})):
+            with self.subTest(options=options):
+                rig=fixture(self.temp.name,name='configured-rig-'+str(index))
+                bent=evaluate_animation(rig,rig.clips['bend'],.5)['pose']
+                rig.clips['bend']=clip_from_poses(rig,'bend',[0.,1.],[bent,bent])
+                if index==0:
+                    rest=neutral_pose(rig.skeleton)
+                    rig.clips['other']=clip_from_poses(rig,'other',[0.,1.],[rest,rest])
+                    del rig.clips['neutral']
+                save_rig(rig,operation='configured-reduced-test')
+                path=Path(self.temp.name)/('configured-'+str(index))
+                create_review_ui(rig,path,**options)
+                report=verify_browser(rig,path)
+                self.assertEqual(report['reduced_motion_mode'],'clip')
+                self.assertLessEqual(report['reduced_motion_max_vertex_error_m'],.01)
+                script=path/'viewer.js';original=script.read_text()
+                broken=original.replace("$('clip').value=target||'';selectClip(target);", "$('clip').value=target||'';")
+                self.assertNotEqual(broken,original);script.write_text(broken)
+                with self.assertRaises(RigError) as caught:
+                    verify_browser(rig,path)
+                self.assertEqual(caught.exception.report['code'],'RIG_BROWSER_REDUCED')
