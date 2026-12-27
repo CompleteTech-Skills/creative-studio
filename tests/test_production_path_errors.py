@@ -307,7 +307,7 @@ class ProductionPathErrorTests(unittest.TestCase):
                            estimate=limits, retry_allowance=0, evidence=[])
         (root/"director-budget-owner.json").write_bytes(b"")
         self.assert_path_free(lambda: workflow.generation_status(root), "bounded regular file",
-                              rig_code="LIBRARY_PAYLOAD")
+                              rig_code="DIRECTOR_BUDGET_STORAGE")
 
     def test_budgeted_status_uses_the_genesis_from_the_validated_ledger_scan(self):
         root, run = self.acquisition()
@@ -327,7 +327,7 @@ class ProductionPathErrorTests(unittest.TestCase):
             self.assertEqual(workflow.generation_status(root, reconcile=False), expected)
         with self.failing("iterdir", ledger.root.name, self.host_error(errno.EACCES)):
             self.assert_path_free(lambda: workflow.generation_status(root, reconcile=False),
-                                  os.strerror(errno.EACCES))
+                                  os.strerror(errno.EACCES), rig_code="DIRECTOR_BUDGET_STORAGE")
 
     def test_budget_replay_lock_failure_keeps_rig_diagnostic(self):
         root, run = self.acquisition()
@@ -517,6 +517,19 @@ class ProductionPathErrorTests(unittest.TestCase):
             with self.subTest(reader=operation.__name__):
                 message = self.assert_path_free(lambda: operation(location), rig_code="LIBRARY_SOURCE")
                 self.assertEqual(message, label + " cannot be read: " + os.strerror(errno.ENOENT))
+
+    def test_native_validation_without_errno_drops_private_asset(self):
+        private = self.private/"private-marker.ora"
+        private.touch()
+
+        class Location:
+            def __fspath__(self):
+                return asset_library.read_source_bytes(private)
+
+        for operation, location in self.entrypoints(Location()):
+            with self.subTest(reader=operation.__name__):
+                self.assert_path_free(lambda: operation(location), "bounded regular file",
+                                      rig_code="LIBRARY_PAYLOAD")
 
     def test_explicit_cause_cannot_hide_a_host_context(self):
         private = self.private/"secret"

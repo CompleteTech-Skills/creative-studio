@@ -35,18 +35,20 @@ def main(argv=None):
                 from model3d_primitives import primitive
                 item=primitive(args.kind,decode_json(args.parameters),name=args.name,normal_mode=args.normal_mode)
                 geometry=item.geometry()
+                topology=[topology_report(mesh) for mesh in geometry.meshes]
                 result=dict(export=export_mesh(geometry,args.destination,format=args.format,editable=item),
                     editable_source=dict(positions=item.source_positions.tolist(),faces=item.faces),
-                    topology=[topology_report(mesh) for mesh in geometry.meshes])
+                    topology=topology)
             else:
                 from model3d_mesh_import import import_mesh
                 from rig_errors import require
                 with import_mesh(args.file,scale=args.scale) as imported:
                     require(imported.model.skeleton is None and not imported.model.weights and not imported.model.clips,
                         'MODEL3D_EXPORT_LOSS','Standalone mesh CLI cannot export skins or animation; use their native owning exporter.')
+                    topology=[topology_report(mesh) for mesh in imported.model.geometry.meshes]
                     result=dict(export=export_mesh(imported.model.geometry,args.destination,format=args.format,source_snapshot=imported),
                         sources=imported.source_records,provenance=imported.provenance,
-                        topology=[topology_report(mesh) for mesh in imported.model.geometry.meshes])
+                        topology=topology)
         print(json.dumps(result,indent=2,allow_nan=False));return 0
     except RigError as exc:
         print(json.dumps(dict(ok=False,error=exc.report)),file=sys.stderr);return 2

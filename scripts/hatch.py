@@ -147,7 +147,15 @@ def atomic(path, value):
             out.flush()
             os.fsync(out.fileno())
         os.replace(temporary, path)
-    finally:
+    except BaseException as failure:
+        try:
+            temporary.unlink(missing_ok=True)
+        except OSError as cleanup:
+            # Preserve the primary exception for native callers. Production
+            # can report both reasons without retaining the temporary path.
+            failure._hatch_cleanup_errno = cleanup.errno
+        raise
+    else:
         temporary.unlink(missing_ok=True)
 
 
@@ -376,6 +384,20 @@ def descendants(data, name):
         found |= more
 
 
+def _native_owner_present(path):
+    """Probe without following links or exposing host paths on lookup failure."""
+    try:
+        path.lstat()
+    except FileNotFoundError:
+        return False
+    except OSError as exc:
+        from rig_errors import RigError
+        reason = os.strerror(exc.errno) if isinstance(exc.errno, int) else 'Unknown host error'
+        raise RigError('DIRECTOR_BUDGET_PATH', f'Native owner lookup failed: {reason}.',
+                       stage='budget') from None
+    return True
+
+
 def _native_budget(root, data, *, recovery=False):
     if type(recovery) is not bool:
         raise ValueError('recovery mode must be explicit')
@@ -387,8 +409,7 @@ def _native_budget(root, data, *, recovery=False):
         # Avoid new imports for ordinary legacy runs, but never forget a policy
         # enrollment retained outside an older restorable run manifest.
         candidates = (Path(root).resolve(), *Path(root).resolve().parents)
-        if any((owner / 'director-budget-owner.json').exists() or
-               (owner / 'director-budget-owner.json').is_symlink() for owner in candidates):
+        if any(_native_owner_present(owner / 'director-budget-owner.json') for owner in candidates):
             from director_budget import reject_legacy_budget_rollback
             reject_legacy_budget_rollback(root, data)
         return None
@@ -410,12 +431,7 @@ def release_budget(root, data, name, *, idempotency_key, outcome, evidence):
     return budget.release(job_for(data, name), idempotency_key=idempotency_key,
                           outcome=outcome, evidence=evidence)
 
-def reconcile(root, data):
-    """Invalidate stale work without ever launching or duplicating generation."""
-    root = Path(root).resolve()
-    budget = _native_budget(root, data, recovery=True)
-    if budget is not None:
-        budget.reconcile()
+def _stale_jobs(root, data):
     stale = set()
     for job in data['jobs']:
         if job['status'] not in ('generated', 'running'):
@@ -431,6 +447,16 @@ def reconcile(root, data):
             valid = False
         if not valid:
             stale |= descendants(data, job['id'])
+    return stale
+
+
+def reconcile(root, data):
+    """Invalidate stale work without ever launching or duplicating generation."""
+    root = Path(root).resolve()
+    budget = _native_budget(root, data, recovery=True)
+    if budget is not None:
+        budget.reconcile()
+    stale = _stale_jobs(root, data)
     changed = False
     for job in data['jobs']:
         if job['id'] not in stale:
@@ -997,8 +1023,14 @@ def validate(root, data):
     return {'validated': True, 'extracted_states': changed, 'visual_review_required': True}
 
 
-def require_valid(root, data):
-    reconcile(root, data)
+def require_valid(root, data, *, read_only=False):
+    """Require current validation under run ownership without recovery writes in read-only mode."""
+    if read_only:
+        _native_budget(root, data, recovery=True)
+        if _stale_jobs(root, data):
+            raise ValueError('missing or stale deterministic validation')
+    else:
+        reconcile(root, data)
     record = data.get('gates', {}).get('validated')
     if not base_review_current(root, data) or not record or record['hashes'] != artifact_hashes(root):
         raise ValueError('missing or stale deterministic validation')

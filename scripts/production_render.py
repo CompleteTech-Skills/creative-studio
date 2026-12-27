@@ -67,6 +67,15 @@ def _host_reason(exc):
     return type(exc).__name__
 
 
+def _failure_reasons(links):
+    for link in reversed(links):
+        if _host_failure(link):
+            yield _host_reason(link)
+        if hasattr(link, "_hatch_cleanup_errno"):
+            number = link._hatch_cleanup_errno
+            yield os.strerror(number) if type(number) is int else "OSError"
+
+
 def _exception_links(error, outer):
     """Visit both branches once, stopping at the caller's active exception."""
     pending = [error]
@@ -146,8 +155,7 @@ def path_free_errors(message):
                 for link in links:
                     if isinstance(link, RigError):
                         link.report["asset"] = None
-                reasons = "; then ".join(dict.fromkeys(
-                    _host_reason(link) for link in reversed(links) if _host_failure(link)))
+                reasons = "; then ".join(dict.fromkeys(_failure_reasons(links)))
                 if not reasons:
                     if isinstance(exc, LocationError) or _host_failure(outer):
                         _detach_context(exc, outer)
