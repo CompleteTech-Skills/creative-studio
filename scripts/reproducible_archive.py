@@ -400,9 +400,16 @@ def _check_zip_directory(stream, max_files):
     length = stream.seek(0, os.SEEK_END)
     start = stream.seek(max(0, length - tail_size))
     tail = stream.read(tail_size)
-    end = tail.rfind(b'PK\x05\x06')
+    # Match zipfile._EndRecData: check the fixed 22-byte commentless record first
+    # so the signature inside a field (such as directory offset 0x06054b50) is not chosen.
+    if (len(tail) >= end_size and tail.startswith(b'PK\x05\x06', len(tail) - end_size)
+            and tail.endswith(b'\x00\x00')):
+        end = len(tail) - end_size
+    else:
+        end = tail.rfind(b'PK\x05\x06')
     # A ZIP64 locator would send zipfile to another directory than the one checked here.
-    valid(end >= 0 and (end < locator_size or not tail.startswith(b'PK\x06\x07', end - locator_size)))
+    valid(end >= 0 and end + end_size <= len(tail)
+          and (end < locator_size or not tail.startswith(b'PK\x06\x07', end - locator_size)))
     disk, directory_disk, disk_count, count, size, offset, comment = struct.unpack_from('<4H2LH', tail, end + 4)
     valid(disk == directory_disk == 0 and disk_count == count and end + end_size + comment == len(tail)
           and offset + size == start + end)
@@ -571,6 +578,95 @@ def _tar_members(stream, max_files, max_bytes):
             require(not block.strip(b'\0'), 'ARCHIVE_INVALID', 'Data follows the end of the TAR.', stage=STAGE)
 
 
+def _remove_tree_fd(root_fd, name):
+    """Remove a staged file or directory tree relative to root_fd (Python 3.10+)."""
+    dir_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+
+    def open_dir(parent_fd, part):
+        info = os.stat(part, dir_fd=parent_fd, follow_symlinks=False)
+        if not stat.S_ISDIR(info.st_mode):
+            return None
+        descriptor = os.open(part, dir_flags, dir_fd=parent_fd)
+        try:
+            opened = os.fstat(descriptor)
+            if (opened.st_dev, opened.st_ino) != (info.st_dev, info.st_ino):
+                raise OSError(errno.ESTALE, 'Staged directory changed during cleanup.', part)
+            return descriptor
+        except BaseException:
+            os.close(descriptor)
+            raise
+
+    def open_parent(parts):
+        current = root_fd
+        try:
+            for part in parts:
+                child = open_dir(current, part)
+                if child is None:
+                    raise FileNotFoundError(errno.ENOENT, 'Staged directory disappeared during cleanup.', part)
+                previous, current = current, child
+                if previous != root_fd:
+                    os.close(previous)
+            return current
+        except BaseException:
+            if current != root_fd:
+                os.close(current)
+            raise
+
+    stack = [((name,), False)]
+    while stack:
+        parts, visited = stack.pop()
+        try:
+            parent_fd = open_parent(parts[:-1])
+        except FileNotFoundError:
+            continue
+        try:
+            leaf = parts[-1]
+            if visited:
+                try:
+                    os.rmdir(leaf, dir_fd=parent_fd)
+                except FileNotFoundError:
+                    pass
+                continue
+            try:
+                child_fd = open_dir(parent_fd, leaf)
+            except FileNotFoundError:
+                continue
+            if child_fd is None:
+                try:
+                    os.unlink(leaf, dir_fd=parent_fd)
+                except FileNotFoundError:
+                    pass
+                continue
+            subdirs = []
+            try:
+                for child in os.listdir(child_fd):
+                    try:
+                        info = os.stat(child, dir_fd=child_fd, follow_symlinks=False)
+                    except FileNotFoundError:
+                        continue
+                    if stat.S_ISDIR(info.st_mode):
+                        subdirs.append(child)
+                    else:
+                        try:
+                            os.unlink(child, dir_fd=child_fd)
+                        except FileNotFoundError:
+                            pass
+            finally:
+                os.close(child_fd)
+            if not subdirs:
+                try:
+                    os.rmdir(leaf, dir_fd=parent_fd)
+                except FileNotFoundError:
+                    pass
+            else:
+                stack.append((parts, True))
+                for child in subdirs:
+                    stack.append((parts + (child,), False))
+        finally:
+            if parent_fd != root_fd:
+                os.close(parent_fd)
+
+
 def _open_stage_file_fd(root_fd, name, executable):
     parts = PurePosixPath(name).parts
     directory = root_fd
@@ -710,16 +806,32 @@ def extract(archive, destination, *, expected_sha256=None, max_files=MAX_FILES, 
     else:
         with pinned_directory_fd(destination.parent) as parent_fd:
             with private_stage_fd(parent_fd, prefix='.archive-') as stage_fd:
-                os.mkdir('payload', 0o777, dir_fd=stage_fd)
-                with _owned_fd(os.open('payload', os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW,
-                                       dir_fd=stage_fd)) as payload_fd:
-                    payload_info = os.fstat(payload_fd)
-                    result = _read(archive, max_files, max_bytes, target=payload_fd, expected=expected_sha256)
-                    current = os.stat('payload', dir_fd=stage_fd, follow_symlinks=False)
-                    require(stat.S_ISDIR(current.st_mode)
-                            and (current.st_dev, current.st_ino) == (payload_info.st_dev, payload_info.st_ino),
-                            'ARCHIVE_VERIFY', 'The staged extraction changed before publication.', stage=STAGE)
-                    rename_no_replace_at(stage_fd, 'payload', parent_fd, destination.name)
+                published = False
+                primary = None
+                try:
+                    os.mkdir('payload', 0o777, dir_fd=stage_fd)
+                    with _owned_fd(os.open('payload', os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW,
+                                           dir_fd=stage_fd)) as payload_fd:
+                        payload_info = os.fstat(payload_fd)
+                        result = _read(archive, max_files, max_bytes, target=payload_fd, expected=expected_sha256)
+                        current = os.stat('payload', dir_fd=stage_fd, follow_symlinks=False)
+                        require(stat.S_ISDIR(current.st_mode)
+                                and (current.st_dev, current.st_ino) == (payload_info.st_dev, payload_info.st_ino),
+                                'ARCHIVE_VERIFY', 'The staged extraction changed before publication.', stage=STAGE)
+                        rename_no_replace_at(stage_fd, 'payload', parent_fd, destination.name)
+                        published = True
+                except BaseException as exc:
+                    primary = exc
+                    raise
+                finally:
+                    if not published:
+                        try:
+                            _remove_tree_fd(stage_fd, 'payload')
+                        except BaseException as cleanup_error:
+                            if primary is None:
+                                raise
+                            if hasattr(primary, 'add_note'):
+                                primary.add_note('Staged payload cleanup also failed: ' + str(cleanup_error))
     return result
 
 

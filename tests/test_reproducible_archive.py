@@ -29,6 +29,72 @@ CONTENT = {'model.glb': b'glTF' * 5000,
            'a/b/c.json': b'{}\n', 'a/b/d.bin': bytes(range(256)), 'a-b.txt': b'', LONG: b'long name'}
 
 
+@contextlib.contextmanager
+def _chdir(path):
+    previous = os.getcwd()
+    os.chdir(path)
+    try:
+        yield
+    finally:
+        os.chdir(previous)
+
+
+class _SparseStream:
+    """Seekable read-only stream with small fixed regions over a zero-filled span."""
+
+    def __init__(self, size, regions):
+        self._size = size
+        self._regions = sorted(regions)
+        self._pos = 0
+
+    def tell(self):
+        return self._pos
+
+    def seek(self, offset, whence=os.SEEK_SET):
+        if whence == os.SEEK_SET:
+            target = offset
+        elif whence == os.SEEK_CUR:
+            target = self._pos + offset
+        elif whence == os.SEEK_END:
+            target = self._size + offset
+        else:
+            raise ValueError('invalid whence')
+        if target < 0:
+            raise OSError(errno.EINVAL, 'negative seek')
+        self._pos = target
+        return self._pos
+
+    def read(self, size=-1):
+        if self._pos >= self._size:
+            return b''
+        end = self._size if size is None or size < 0 else min(self._size, self._pos + size)
+        pos = self._pos
+        self._pos = end
+        chunks = []
+        cursor = pos
+        for start, data in self._regions:
+            stop = start + len(data)
+            if stop <= cursor:
+                continue
+            if start >= end:
+                break
+            if start > cursor:
+                chunks.append(bytes(start - cursor))
+                cursor = start
+            take_end = min(end, stop)
+            chunks.append(data[cursor - start:take_end - start])
+            cursor = take_end
+        if cursor < end:
+            chunks.append(bytes(end - cursor))
+        return chunks[0] if len(chunks) == 1 else b''.join(chunks)
+
+    def seekable(self):
+        return True
+
+    def readable(self):
+        return True
+
+
 def zip_bytes(members, *, compression=zipfile.ZIP_STORED):
     """members: (name, data) or (name, data, unix mode)."""
     stream = io.BytesIO()
@@ -223,7 +289,9 @@ class ReproducibleArchiveTests(unittest.TestCase):
                 with open_payload(root, relative) as (stream, info):
                     yield stream, mock.Mock(wraps=info, st_nlink=2)
 
-            self.enterContext(mock.patch.object(archives, 'open_payload', linked_payload))
+            patcher = mock.patch.object(archives, 'open_payload', linked_payload)
+            patcher.start()
+            self.addCleanup(patcher.stop)
 
         for source in (internal, external):
             for suffix in FORMATS:
@@ -710,7 +778,7 @@ class ReproducibleArchiveTests(unittest.TestCase):
         (source / 'existing').mkdir()
         alias = self.root / 'art'
         if alias.exists() and alias.samefile(source):
-            with contextlib.chdir(self.root):
+            with _chdir(self.root):
                 for target in (Path('art/release.zip'), Path('art/missing/release.zip'),
                                Path('art/existing/missing/release.zip')):
                     with self.subTest(target=target):
@@ -736,7 +804,7 @@ class ReproducibleArchiveTests(unittest.TestCase):
         def alias_stat(path, *args, **kwargs):
             return orig_stat(resolved_source if path == resolved_alias else path, *args, **kwargs)
 
-        with mock.patch.object(Path, 'stat', alias_stat), contextlib.chdir(self.root):
+        with mock.patch.object(Path, 'stat', alias_stat), _chdir(self.root):
             for target in (Path('models/release.zip'), Path('models/missing/release.zip'),
                            Path('models/existing/missing/release.zip')):
                 with self.subTest(simulated=target):
@@ -745,7 +813,7 @@ class ReproducibleArchiveTests(unittest.TestCase):
 
     def test_invalid_inputs_are_refused_before_staging(self):
         missing = self.root / 'missing'
-        with self.subTest(name=''), contextlib.chdir(self.tree('cwd', {'file': b'content'})):
+        with self.subTest(name=''), _chdir(self.tree('cwd', {'file': b'content'})):
             self.refuses('ARCHIVE_SOURCE', archives.pack, '', self.root / 'out.zip', allow_empty_stage=False)
         for name in ('aux.zip', 'bad?.tgz', 'bad\0.zip'):
             with self.subTest(name=name):
@@ -1000,6 +1068,129 @@ class ReproducibleArchiveTests(unittest.TestCase):
             archive.writestr(info, b'one')
         with mock.patch('zipfile.ZipFile', side_effect=AssertionError('parsed an oversized directory')):
             self.refuses_archive('ARCHIVE_LIMIT', stream.getvalue(), max_files=1)
+
+    def test_zip_end_signature_inside_commentless_end_record_is_accepted(self):
+        # Central directory offset 101010256 (0x06054b50) encodes as b'PK\x05\x06'.
+        target_offset = 0x06054b50
+        name = b'a'
+        local_header_size = 30 + len(name)
+        data_size = target_offset - local_header_size
+        crc, remaining, zeros = 0, data_size, bytes(65536)
+        while remaining:
+            chunk = min(remaining, len(zeros))
+            crc = zlib.crc32(zeros[:chunk], crc)
+            remaining -= chunk
+        local_header = (struct.pack('<4sHHHHHLLLHH', b'PK\x03\x04', 20, 0, zipfile.ZIP_STORED,
+                                    0, 0x0021, crc, data_size, data_size, len(name), 0) + name)
+        self.assertEqual(len(local_header), local_header_size)
+
+        def build_sparse(entry_comment=b'', trailer_override=None):
+            directory = (struct.pack('<4sHHHHHHLLLHHHHHLL', b'PK\x01\x02', (3 << 8) | 20, 20, 0,
+                                     zipfile.ZIP_STORED, 0, 0x0021, crc, data_size, data_size,
+                                     len(name), 0, len(entry_comment), 0, 0,
+                                     (stat.S_IFREG | 0o644) << 16, 0) + name + entry_comment)
+            eocd = (trailer_override if trailer_override is not None else
+                    struct.pack('<4s4H2LH', b'PK\x05\x06', 0, 0, 1, 1, len(directory), target_offset, 0))
+            total = target_offset + len(directory) + len(eocd)
+            return _SparseStream(total, [(0, local_header), (target_offset, directory + eocd)]), total, eocd
+
+        stream, total, eocd = build_sparse()
+        self.assertEqual(eocd[-6:-2], b'PK\x05\x06')
+        self.assertEqual(eocd[-2:], b'\x00\x00')
+        archives._check_zip_directory(stream, max_files=1)
+
+        # Verify read-back / inspection end to end (same path pack() uses to verify its output).
+        stream.seek(0)
+
+        @contextlib.contextmanager
+        def open_sparse(_parent, _name):
+            yield stream, mock.Mock(st_size=total)
+
+        with mock.patch.object(archives, 'open_payload', open_sparse):
+            result = archives._read(Path('sparse.zip'), 1, data_size)
+        self.assertEqual(result['format'], 'zip')
+        self.assertEqual(len(result['files']), 1)
+        self.assertEqual(result['files'][0]['path'], 'a')
+        self.assertEqual(result['files'][0]['bytes'], data_size)
+
+        # A ZIP64 locator immediately before the commentless EOCD at this offset is still refused.
+        locator = struct.pack('<4sLQL', b'PK\x06\x07', 0, 0, 1)
+        locator_stream, _, _ = build_sparse(entry_comment=locator)
+        with mock.patch('zipfile.ZipFile', side_effect=AssertionError('opened ZIP with a ZIP64 locator')):
+            with self.assertRaises(RigError) as caught:
+                archives._check_zip_directory(locator_stream, max_files=1)
+        self.assertEqual(caught.exception.report['code'], 'ARCHIVE_INVALID')
+
+        # A forged commentless EOCD appended inside an archive comment is refused on the selected record.
+        forged_tail = struct.pack('<4s4H2LH', b'PK\x05\x06', 0, 0, 1, 1, 0, 0, 0)
+        forged_eocd = (struct.pack('<4s4H2LH', b'PK\x05\x06', 0, 0, 1, 1, 47, target_offset, len(forged_tail))
+                       + forged_tail)
+        forged_stream, _, _ = build_sparse(trailer_override=forged_eocd)
+        with mock.patch('zipfile.ZipFile', side_effect=AssertionError('opened ZIP with forged comment EOCD')):
+            with self.assertRaises(RigError) as caught:
+                archives._check_zip_directory(forged_stream, max_files=1)
+        self.assertEqual(caught.exception.report['code'], 'ARCHIVE_INVALID')
+
+    def test_failed_posix_extraction_leaves_wrapper_empty_without_dir_fd_rmtree(self):
+        if os.name == 'nt':
+            return
+        import atomic_publish as atomic
+
+        original_rmtree = atomic.shutil.rmtree
+
+        def py310_rmtree(path, ignore_errors=False, onerror=None):
+            return original_rmtree(path, ignore_errors=ignore_errors, onerror=onerror)
+
+        py310_rmtree.avoids_symlink_attacks = getattr(original_rmtree, 'avoids_symlink_attacks', False)
+
+        source = self.tree('py310-source', {'sub/ok.txt': b'ok'})
+        zip_dup = zip_bytes([('a/b/first.txt', b'1'), ('a/c/second.txt', b'2'), ('a/b/first.txt', b'3')])
+        tar_dup = tar_bytes([('a/b/first.txt', b'1'), ('a/c/second.txt', b'2'), ('a/b/first.txt', b'3')])
+        valid_zip = zip_bytes([('nested/file.txt', b'hello')])
+
+        with mock.patch.object(atomic.shutil, 'rmtree', py310_rmtree):
+            with self.subTest(case='zip-collision'):
+                self.refuses_archive('ARCHIVE_COLLISION', zip_dup, destination='out-zip-dup')
+            with self.subTest(case='tar-collision'):
+                self.refuses_archive('ARCHIVE_COLLISION', tar_dup, destination='out-tar-dup')
+            with self.subTest(case='wrong-sha256'):
+                self.refuses_archive('ARCHIVE_HASH', valid_zip, destination='out-hash', expected_sha256='0' * 64)
+            with self.subTest(case='pack-verify-failure'):
+                read = archives._read
+                with mock.patch.object(archives, '_read', lambda *args: dict(read(*args), files=[])):
+                    self.refuses('ARCHIVE_VERIFY', archives.pack, source, self.root / 'bad-pack.zip')
+            with self.subTest(case='racing-destination'):
+                race_dir = self.root / 'race-py310'
+                race_dir.mkdir()
+                race_dest = race_dir / 'out'
+                original_read = archives._read
+
+                def create_racer(*args, **kwargs):
+                    result = original_read(*args, **kwargs)
+                    race_dest.mkdir()
+                    return result
+
+                with mock.patch.object(archives, '_read', side_effect=create_racer):
+                    with self.assertRaises(FileExistsError):
+                        archives.extract(self.write(valid_zip, 'race.zip'), race_dest)
+                wrappers = [p for p in race_dir.iterdir() if p.name.startswith('.archive-')]
+                self.assertEqual(len(wrappers), 1)
+                self.assertEqual(list(wrappers[0].iterdir()), [])
+
+        # Descriptor-relative tree removal must never follow a symlink to an external folder.
+        outside = self.tree('outside-keep', {'keep.txt': b'untouched'})
+        stage_root = self.root / 'cleanup-root'
+        stage_root.mkdir()
+        (stage_root / 'payload' / 'deep' / 'dir').mkdir(parents=True)
+        (stage_root / 'payload' / 'deep' / 'dir' / 'file.txt').write_bytes(b'data')
+        (stage_root / 'payload' / 'deep' / 'link').symlink_to(outside)
+        root_fd = os.open(stage_root, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            archives._remove_tree_fd(root_fd, 'payload')
+        finally:
+            os.close(root_fd)
+        self.assertEqual(list(stage_root.iterdir()), [])
+        self.assertEqual((outside / 'keep.txt').read_bytes(), b'untouched')
 
     def test_damaged_members_are_refused(self):
         stored = bytearray(zip_bytes([('a.txt', b'payload')]))
