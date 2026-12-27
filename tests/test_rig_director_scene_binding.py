@@ -1,5 +1,6 @@
 """Real native source closure tests for the Director Scene3D adapter."""
 from copy import deepcopy
+from io import BytesIO
 import json
 from pathlib import Path
 import shutil
@@ -10,6 +11,7 @@ from rig_errors import sha256
 from scene3d_evaluate import evaluate_scene
 
 import numpy as np
+from PIL import Image
 
 from director_scene import KEY_IN_HAND
 from director_scene_binding import bind_scene_project
@@ -18,7 +20,7 @@ from rig_animation import clip_from_poses,evaluate_animation
 from rig_skeleton import neutral_pose,evaluate_fk,rotate_bone
 from rig_gltf import export_gltf
 from rig_jobs import save_rig
-from rig_models import load_rig
+from rig_models import TextureImage, load_rig
 from scene3d_contracts import load_project
 from scene3d_example import node
 
@@ -120,6 +122,29 @@ class SceneBindingTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'rig geometry'):
             bind_scene_project(source, target, self.frames)
         self.assertFalse(target.exists())
+
+    def test_extra_resources_with_matching_export_lack_fixture_provenance(self):
+        png = BytesIO()
+        Image.new('RGB', (2, 2), 'blue').save(png, format='PNG')
+        for edit in ('image', 'sampler', 'extension', 'mesh-name'):
+            with self.subTest(edit=edit):
+                source = self.root / edit
+                shutil.copytree(self.source, source)
+                rig = load_rig(source / 'rig-aster')
+                if edit == 'image':
+                    rig.geometry.images.append(TextureImage('extra', 'image/png', png.getvalue()))
+                elif edit == 'sampler':
+                    rig.geometry.samplers.append({'wrapS': 33071})
+                elif edit == 'extension':
+                    rig.geometry.extensions_used.append('KHR_materials_unlit')
+                else:
+                    rig.geometry.by_id()['torso'].name = 'replacement'
+                save_rig(rig)
+                export_gltf(rig, source / 'aster-animated.glb')
+                target = self.root / (edit + '-project')
+                with self.assertRaisesRegex(ValueError, 'rig geometry'):
+                    bind_scene_project(source, target, self.frames)
+                self.assertFalse(target.exists())
 
     def test_default_morph_with_matching_export_lacks_fixture_provenance(self):
         source = self.root / 'morphed'

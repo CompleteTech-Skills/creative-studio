@@ -125,7 +125,7 @@ def evaluate_frame(rigs, scene, frame, *, include_vertices=True):
 
 
 def _copy_assets(source, destination):
-    from asset_library import read_source_bytes
+    from asset_library import AssetLibrary, read_source_bytes
     from asset_library_contracts import MAX_FILE_BYTES
     require(source.is_dir() and not source.is_symlink(), 'DIRECTOR_SOURCE', 'Asset source must be a regular directory.')
     files=[]
@@ -161,7 +161,16 @@ def _copy_assets(source, destination):
     report = decode_json((destination/'assets.json').read_bytes())
     expected = [item for item in report['inventory'] if item['path'] not in LOCKS]
     require(inventory == expected, 'DIRECTOR_SOURCE', 'Asset inventory differs from the captured payloads.')
-    _verify_sources(destination, report)
+    manifests = _verify_sources(destination, report)
+    # The receipt excludes library storage. Rebuild from verified payloads so
+    # neither loose files nor unrelated SQLite contents enter the performance.
+    shutil.rmtree(destination/'library')
+    library = AssetLibrary(destination/'library', create=True)
+    for manifest in manifests:
+        sources = {item['path']: destination/item['path'] for item in manifest['files']}
+        reference = library.register(manifest, sources)
+        require(reference == report['assets'][manifest['identity']['id']]['reference'],
+                'DIRECTOR_SOURCE', 'Rebuilt fixture reference differs from the receipt.')
     return report
 
 
@@ -174,6 +183,7 @@ def _verify_sources(root, report):
     require(report.get('kind') == 'director-procedural-assets' and report.get('fixture') is True
             and report.get('version') == VERSION, 'DIRECTOR_SOURCE', 'Expected procedural fixtures.')
     library = AssetLibrary(root/'library')
+    manifests = []
     for name in (*ACTORS, 'laboratory', 'access-key'):
         record = report['assets'][name]
         source = name+'.glb'
@@ -206,6 +216,8 @@ def _verify_sources(root, report):
         model = load_character_model(root/source)
         require(model.report['fixture'] and geometry_digest(model.geometry) == identity['geometry_sha256'],
                 'DIRECTOR_SOURCE', 'Fixture geometry differs for '+name+'.')
+        manifests.append(manifest)
+    return manifests
 
 
 def _verify_actor_geometry(rig, identity):
@@ -225,6 +237,8 @@ def _verify_actor_geometry(rig, identity):
         return (np.array_equal(mesh.positions, source.positions)
                 and np.array_equal(mesh.triangles, source.triangles)
                 and mesh.material == source.material
+                and mesh.name == source.name and mesh.region == source.region
+                and mesh.source_node == source.source_node
                 and same_arrays(mesh.attributes, source.attributes)
                 and mesh.morph_defaults == source.morph_defaults
                 and mesh.morphs.keys() == source.morphs.keys()
@@ -232,6 +246,10 @@ def _verify_actor_geometry(rig, identity):
                         for name, fields in mesh.morphs.items()))
 
     require(geometry_digest(rig.geometry) == identity['geometry_sha256']
+            and rig.geometry.images == captured.images
+            and rig.geometry.textures == captured.textures
+            and rig.geometry.samplers == captured.samplers
+            and rig.geometry.extensions_used == captured.extensions_used
             and rig.geometry.by_id().keys() == original.keys()
             and all(same_mesh(mesh) for mesh in rig.geometry.meshes),
             'DIRECTOR_SOURCE', 'Working rig geometry differs from the captured actor.')

@@ -135,12 +135,18 @@ class DirectorSceneTests(unittest.TestCase):
         with self.assertRaises(ValueError):_copy_assets(link,self.root/'copy')
 
     def test_actual_asset_copy_preserves_source_identities_and_bytes(self):
+        source = self.root / 'extra-library-files'
+        shutil.copytree(self.root / 'assets', source)
+        (source / 'library/private-notes.txt').write_text('unrelated')
+        (source / 'library/records/staging/draft').write_text('unpublished')
         destination=self.root/'snapshot'
-        _copy_assets(self.root/'assets',destination)
+        _copy_assets(source, destination)
         expected={p.relative_to(self.root/'assets'):p.read_bytes() for p in (self.root/'assets').rglob('*')
                   if p.is_file() and p.name not in {'.rig-aster.rig.lock','.rig-moss.rig.lock'}}
         actual={p.relative_to(destination):p.read_bytes() for p in destination.rglob('*') if p.is_file()}
-        self.assertEqual(actual,expected)
+        self.assertEqual(actual.keys(), expected.keys())
+        for path, payload in expected.items():
+            self.assertEqual(actual[path], payload, str(path))
 
     def test_reopened_laboratory_requires_every_world_vertex(self):
         geometry = load_character_model(self.root/'assets/laboratory.glb').geometry
@@ -294,12 +300,14 @@ class DirectorSceneTests(unittest.TestCase):
     def test_build_preserves_inventory_and_captured_receipt(self):
         source = self.root / 'live'
         shutil.copytree(self.root / 'assets', source)
+        (source / 'library/private-notes.txt').write_text('unrelated')
         expected = sha256(source / 'assets.json')
         target = self.root / 'performance'
 
         with patch('director_scene._copy_assets', self._replace_live_receipt_after_capture(source)):
             report = build_performance(source, target)
         snapshot = target / 'assets'
+        self.assertFalse((snapshot / 'library/private-notes.txt').exists())
         self.assertEqual((source / 'assets.json').read_bytes(), b'{}')
         self.assertEqual(sha256(snapshot / 'assets.json'), expected)
         self.assertEqual(report['source_assets_sha256'], expected)
