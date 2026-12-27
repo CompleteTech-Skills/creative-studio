@@ -47,6 +47,8 @@ def _moisture(streams, lakes, dx, dz):
                 heapq.heappush(queue, (nd, nz, nx))
     # A fraction of the terrain footprint gives resolution-independent falloff.
     scale = max(dx * (cols - 1), dz * (rows - 1)) * 0.1
+    if scale == 0:
+        raise ValueError('moisture scale is too small to represent')
     return np.exp(-distance / scale)
 
 
@@ -73,6 +75,8 @@ def classify_biomes(terrain, stream_mask, lake_depth):
         raise ValueError('water arrays must match the terrain and contain valid values')
     dx = terrain.width / (terrain.resolution - 1)
     dz = terrain.depth / (terrain.resolution - 1)
+    if dx == 0 or dz == 0:
+        raise ValueError('terrain spacing is too small to represent')
     gz, gx = np.gradient(heights, dz, dx)
     slope = np.degrees(np.arctan(np.hypot(gx, gz)))
     aspect = np.mod(np.degrees(np.arctan2(-gx, -gz)), 360.0)

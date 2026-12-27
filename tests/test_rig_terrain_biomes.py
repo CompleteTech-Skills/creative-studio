@@ -10,6 +10,23 @@ from terrain_biomes import classify_biomes
 
 
 class TerrainBiomesTest(unittest.TestCase):
+    def test_reject_unrepresentable_spacing(self):
+        water = np.zeros((3, 3))
+        for dimensions in ({'width': 5e-324}, {'depth': 5e-324}):
+            with self.subTest(dimensions=dimensions):
+                terrain = Heightfield(resolution=3, elevation=0, heights=water,
+                                      **dimensions)
+                with self.assertRaisesRegex(ValueError, 'spacing'):
+                    classify_biomes(terrain, water, water)
+
+    def test_reject_unrepresentable_moisture_scale(self):
+        water = np.zeros((3, 3))
+        water[1, 1] = 1
+        terrain = Heightfield(width=1e-323, depth=1e-323, resolution=3,
+                              elevation=0, heights=np.zeros((3, 3)))
+        with self.assertRaisesRegex(ValueError, 'moisture scale'):
+            classify_biomes(terrain, water, np.zeros((3, 3)))
+
     def test_wet_snow_transition_weights_sum_to_one(self):
         heights = np.tile([0, 31, 40], (3, 1))
         terrain = Heightfield(width=200, depth=200, resolution=3,
