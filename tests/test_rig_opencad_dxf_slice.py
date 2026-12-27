@@ -34,6 +34,19 @@ def records(text):
 
 
 class SliceTests(unittest.TestCase):
+    def test_opposite_sign_crossings_with_either_index_order(self):
+        faces = np.array([(0, 2, 1), (0, 1, 3), (1, 2, 3), (2, 0, 3)])
+        for depth, step in [(1, 2**-53), (2, 2**-52)]:
+            vertices = np.array([(-depth, -1, -depth), (-depth + step, -1, -depth),
+                                 (-depth, 1, -depth), (1, 1, 1)], float)
+            y = (depth - 1) / (depth + 1)
+            expected = [(0., y), (step / (depth + 1), y), (0., 1.)]
+            for order in ([0, 1, 2, 3], [3, 0, 1, 2]):
+                with self.subTest(depth=depth, order=order):
+                    geometry = Geometry([Mesh('tetra', vertices[order], np.argsort(order)[faces])])
+                    loop, = slice_geometry(geometry, 0.)
+                    self.assertCountEqual(loop, expected)
+
     def test_near_apex_nonzero_coordinates_and_extreme_endpoints(self):
         faces = np.array([(0, 2, 1), (0, 1, 3), (1, 2, 3), (2, 0, 3)])
         cases = [

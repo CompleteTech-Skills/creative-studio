@@ -9,6 +9,7 @@ implemented. Coordinates retain the native basis: XY is projected, Z is cut.
 from __future__ import annotations
 
 from collections import defaultdict
+from fractions import Fraction
 import math
 
 import numpy as np
@@ -23,6 +24,7 @@ def slice_geometry(geometry, z):
     """
     if isinstance(z, bool) or not isinstance(z, (int, float)) or not math.isfinite(z):
         raise ValueError('slice Z must be finite')
+    cut = Fraction(z)
     rings = []
     for mesh in geometry.meshes:
         positions = np.asarray(mesh.positions, dtype=float)
@@ -45,25 +47,12 @@ def slice_geometry(geometry, z):
             key = ('e', a, b)
             if key not in nodes:
                 p, q = positions[a], positions[b]
-                pz, qz = float(p[2]), float(q[2])
-                # Scale only when the Z span would overflow.
-                if not math.isfinite(qz - pz):
-                    pz, qz, cut = pz / 2, qz / 2, z / 2
-                else:
-                    cut = z
-                if abs(cut - qz) < abs(cut - pz):
-                    p, q = q, p
-                    pz, qz = qz, pz
+                # Round only the final coordinates. A rounded Z weight or XY
+                # difference can erase distinct hits near an apex or across zero.
+                px, py, pz = map(Fraction, p)
+                qx, qy, qz = map(Fraction, q)
                 t = (cut - pz) / (qz - pz)
-                coords = []
-                for pv, qv in zip(p[:2], q[:2]):
-                    pv, qv = float(pv), float(qv)
-                    delta = qv - pv
-                    # The difference form retains small changes near p; use
-                    # a weighted sum when opposite extremes overflow delta.
-                    coords.append(pv + t * delta if math.isfinite(delta)
-                                  else pv * (1 - t) + qv * t)
-                nodes[key] = tuple(coords)
+                nodes[key] = (float(px + t * (qx - px)), float(py + t * (qy - py)))
             return key
 
         def add(a, b):
