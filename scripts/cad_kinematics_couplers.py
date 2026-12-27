@@ -36,16 +36,44 @@ def _scaled_gap(end, start, displacement, scale):
         return math.fsum((end / 4, -start / 4, -displacement / 4)) / (scale / 4)
 
 
-def _intersection(a, d, crank, cosine, sine, coupler, rocker, scale, side):
+def _crank_direction(theta):
+    # Reduce to |x| < 1 by halving. Each double-angle step can double
+    # the error, so keep enough extra digits even for huge finite angles.
+    halves = max(0, math.frexp(theta)[1])
+    with localcontext() as ctx:
+        ctx.prec += max(0, Decimal.from_float(theta).adjusted()) + 10
+        x = Decimal.from_float(theta) / (1 << halves)
+        factor = -x * x
+        cosine = cos_term = Decimal(1)
+        sine = sin_term = x
+        n = 2
+        while True:
+            cos_term = cos_term * factor / (n * (n - 1))
+            sin_term = sin_term * factor / (n * (n + 1))
+            updated = cosine + cos_term, sine + sin_term
+            if updated == (cosine, sine):
+                break
+            cosine, sine = updated
+            n += 2
+        for _ in range(halves):
+            cosine, sine = cosine * cosine - sine * sine, 2 * sine * cosine
+        return cosine, sine
+
+
+def _intersection(a, d, crank, theta, coupler, rocker, scale, side):
     # A rounded center distance can swamp the small gap at either toggle.
     # Keep guard digits from the original inputs through both link vectors.
     # The cutoff below allows about 14 digits of cancellation per subtraction.
     with localcontext(Context(prec=50)):
         unit = Decimal.from_float(scale)
         length = Decimal.from_float(crank)
-        vx, vy = ((Decimal.from_float(end) - Decimal.from_float(start)
-                   - length * Decimal.from_float(direction)) / unit
-                  for start, end, direction in zip(a, d, (cosine, sine)))
+        # Rounding trig functions before subtraction can rotate a short
+        # center gap or change the height at a nearly tangent intersection.
+        displacement = tuple(length * v for v in _crank_direction(theta))
+        pivot = tuple(float(Decimal.from_float(start) + delta)
+                      for start, delta in zip(a, displacement))
+        vx, vy = ((Decimal.from_float(end) - Decimal.from_float(start) - delta) / unit
+                  for start, end, delta in zip(a, d, displacement))
         r, s = Decimal.from_float(coupler) / unit, Decimal.from_float(rocker) / unit
         distance = (vx * vx + vy * vy).sqrt()
         tol = Decimal.from_float(64 * sys.float_info.epsilon)
@@ -64,7 +92,7 @@ def _intersection(a, d, crank, cosine, sine, coupler, rocker, scale, side):
         height = side * area4 / (2 * distance)
         ux, uy = vx / distance, vy / distance
         kx, ky = along * ux - height * uy, along * uy + height * ux
-        return ((float(vx), float(vy)), (float(kx), float(ky)),
+        return (pivot, (float(vx), float(vy)), (float(kx), float(ky)),
                 (float(kx - vx), float(ky - vy)))
 
 
@@ -106,12 +134,11 @@ def solve_four_bar(fixed_input, fixed_output, input_length, coupler_length,
     crank_x, crank_y = crank * cos_theta, crank * sin_theta
     bx, by = crank_x / scale, crank_y / scale
     side = 1 if branch == 'elbow_up' else -1
-    (vx, vy), local_coupler, local_rocker = _intersection(
-        a, d, crank, cos_theta, sin_theta, coupler, rocker, scale, side)
+    b, (vx, vy), local_coupler, local_rocker = _intersection(
+        a, d, crank, theta, coupler, rocker, scale, side)
     distance = math.hypot(vx, vy)
     r, s = coupler / scale, rocker / scale
     cx, cy = bx + local_coupler[0], by + local_coupler[1]
-    b = (a[0] + crank_x, a[1] + crank_y)
     c = (a[0] + cx * scale, a[1] + cy * scale)
     if not all(math.isfinite(v) for v in (*b, *c)):
         raise ValueError("linkage coordinates exceed the finite numeric range")

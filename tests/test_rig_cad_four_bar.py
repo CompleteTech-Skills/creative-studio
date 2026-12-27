@@ -49,6 +49,43 @@ class FourBarTests(unittest.TestCase):
                     expected = (b + gap / 2 - offset, gap / 2 + offset)
                     self.assertLess(math.dist(result.output_pivot, expected), 2e-12)
 
+    def test_extreme_input_angles(self):
+        for theta in (-sys.float_info.max, math.ulp(0.0)):
+            for branch in ('elbow_up', 'elbow_down'):
+                with self.subTest(theta=theta, branch=branch):
+                    result = self.check_linkage((0, 0), (2, 0), (1, 2, 2), theta, branch)
+                    expected = (math.cos(theta), math.sin(theta))
+                    self.assertLess(math.dist(result.input_pivot, expected), 2e-12)
+
+    def test_nonzero_angle_close_centers(self):
+        t, gap = 2**-27, 2**-43
+        # Recover the small residuals without subtracting rounded cos or sin.
+        dx = 2 * math.sin(t / 2)**2
+        dy = gap + t**3 / 6  # omitted term is less than 2**-141
+        distance = math.hypot(dx, dy)
+        height = math.sqrt(1 - distance**2 / 4)
+        for branch, side in (('elbow_up', 1), ('elbow_down', -1)):
+            with self.subTest(branch=branch):
+                # At x=1 the returned crank pivot loses dx, rotating the gap.
+                with self.assertRaisesRegex(ValueError, 'precision'):
+                    solve_four_bar((0, 0), (1, t + gap), 1, 1, 1, t, branch)
+                # Translating the pivot near zero makes the gap representable.
+                result = self.check_linkage((-1, -t), (0, gap), (1, 1, 1), t, branch)
+                expected = (-dx / 2 - side * height * dy / distance,
+                            gap - dy / 2 + side * height * dx / distance)
+                self.assertLess(math.dist(result.output_pivot, expected), 2e-12)
+
+    def test_nonzero_angle_near_toggle(self):
+        t, inset = 2**-27, 2**-44
+        # The horizontal separation is 2 - loss. The vertical gap is
+        # below 1e-24, negligible even at this toggle.
+        loss = inset - 2 * math.sin(t / 2)**2
+        height = math.sqrt(loss - loss**2 / 4)
+        for branch, side in (('elbow_up', 1), ('elbow_down', -1)):
+            with self.subTest(branch=branch):
+                result = self.check_linkage((0, 0), (3 - inset, t), (1, 1, 1), t, branch)
+                self.assertAlmostEqual(result.output_pivot[1], t + side * height, delta=2e-12)
+
     def test_close_centers_unequal_radii(self):
         gap = 2**-43
         r, s = 3.5 + gap / 4, 3.5
