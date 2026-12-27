@@ -10,7 +10,8 @@ Twist is the total radians applied linearly from root to tip. Sampling is
 uniform in spline parameter, not arc length. Tube seams duplicate vertices.
 For tubes, twist per segment must be less than one cross-section side angle;
 increase segments when a guide exceeds that limit. Float32 intersection
-checks cover each strip and its immediate neighbors.
+checks cover each strip and its immediate neighbors. Duplicate float32
+triangles are rejected across the entire mesh.
 """
 from __future__ import annotations
 
@@ -316,6 +317,12 @@ def generate_geometry(guide):
             or np.any(np.sum(face_normals * portable_normals, axis=1) <= 0)):
         raise ValueError('Guide produces degenerate geometry')
     _check_strip_triangles(rows, triangles)
+    # Give equal exported positions the same index, including at tube seams.
+    # Sorting each triple makes coincident faces independent of winding.
+    _, position_ids = np.unique(portable, axis=0, return_inverse=True)
+    face_keys = np.sort(position_ids[triangles], axis=1)
+    if len(np.unique(face_keys, axis=0)) != len(triangles):
+        raise ValueError('Guide produces a duplicate float32 triangle')
     normals = np.zeros_like(positions)
     for corner in range(3):
         np.add.at(normals, triangles[:, corner], face_normals)

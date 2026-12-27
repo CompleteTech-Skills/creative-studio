@@ -73,6 +73,44 @@ class GroomCardsTests(unittest.TestCase):
                 case['control_points'][-1][0] = 4.000001
                 groom_cards.generate_geometry(case)
 
+    def test_float32_duplicate_ribbon_faces(self):
+        # Only the smaller offset rounds rows 5 and 6 onto rows 0 and 1.
+        def loop(offset):
+            x = 4 + offset
+            xy = [(4, 4), (4, 5), (4, 6), (5, 6), (5, x), (x, x), (x, 5)]
+            return guide(spline='catmull-rom', segments=6, twist_rad=0,
+                         width_profile=[.25, .25], control_points=[[a, b, 0] for a, b in xy])
+
+        with self.assertRaisesRegex(ValueError, 'duplicate float32 triangle'):
+            groom_cards.generate_geometry(loop(1e-8))
+        groom_cards.generate_geometry(loop(1e-6))
+
+    def test_duplicate_ribbon_faces_in_different_vertex_order(self):
+        # A half turn exchanges the ribbon edges on the return trip.
+        # The last strip repeats the first with cyclically permuted corners.
+        case = guide(spline='catmull-rom', segments=7, twist_rad=math.pi,
+                     width_profile=[.25, .25],
+                     control_points=[[4, 4, 4], [4, 5, 4], [4, 6, 4], [6, 6, 4],
+                                     [6, 9, 4], [4, 9, 4], [4, 5, 4], [4, 4, 4]])
+        with self.assertRaisesRegex(ValueError, 'duplicate float32 triangle'):
+            groom_cards.generate_geometry(case)
+        groom_cards.generate_geometry(dict(case, twist_rad=math.pi - .01))
+
+    def test_float32_duplicate_tube_faces(self):
+        # The guide returns with the same tangent but one side of twist,
+        # so the repeated triangles have different columns and seam indices.
+        for section, sides in (('tube4', 4), ('tube6', 6)):
+            with self.subTest(section=section):
+                case = guide(spline='catmull-rom', cross_section=section, segments=7,
+                             twist_rad=7 / 6 * 2 * math.pi / sides, width_profile=[.25, .25],
+                             control_points=[[4, 4, 4], [4, 5, 4], [4, 6, 4], [6, 6, 4],
+                                             [6, 2, 4], [4, 2, 4], [4, 4, 4], [4, 5, 4]])
+                with self.assertRaisesRegex(ValueError, 'duplicate float32 triangle'):
+                    groom_cards.generate_geometry(case)
+                for point in case['control_points'][-3:]:
+                    point[0] += 1e-6
+                groom_cards.generate_geometry(case)
+
     def test_adjacent_ribbon_triangle_crossing(self):
         # Twisting takes the return strip through the plane of the first.
         case = guide(spline='catmull-rom', segments=2, twist_rad=.2,
