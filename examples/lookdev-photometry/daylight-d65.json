@@ -1,0 +1,22 @@
+{
+  "schema_version": 1,
+  "kind": "spectral-illuminant-spec",
+  "id": "cie-d65",
+  "version": "1.0.0",
+  "conventions": {
+    "weights": "relative-power-per-nanometer",
+    "outside_the_grid": "zero"
+  },
+  "first_wavelength_nm": 380,
+  "last_wavelength_nm": 780,
+  "d_lambda_nm": 10,
+  "weights": [
+    49.9755, 54.6482, 82.7549, 91.486, 93.4318, 86.6823, 104.865, 117.008, 117.812, 114.861,
+    115.923, 108.811, 109.354, 107.802, 104.79, 107.689, 104.405, 104.046, 100.0, 96.3342,
+    95.788, 88.6856, 90.0062, 89.5991, 87.6987, 83.2886, 83.6992, 80.0268, 80.2146, 82.2778,
+    78.2842, 69.7213, 71.6091, 74.349, 61.604, 69.8856, 75.087, 63.5927, 46.4182, 66.8054,
+    63.3828
+  ],
+  "observer": "CIE_1931_2DEG",
+  "target_colorspace": "Linear_Rec709"
+}
