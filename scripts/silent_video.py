@@ -10,6 +10,7 @@ import codecs
 import copy
 from contextlib import contextmanager, ExitStack
 from fractions import Fraction
+from functools import lru_cache
 import hashlib
 import io
 import json
@@ -19,12 +20,15 @@ from pathlib import Path, PurePosixPath, PureWindowsPath
 import re
 import shutil
 import stat
+import struct
 import subprocess
 import sys
 import tempfile
 import time
+from typing import NamedTuple
+import zlib
 
-from PIL import Image
+from PIL import Image, ImageChops, ImageCms, features
 from atomic_publish import (_rename_no_replace, pinned_directory, private_stage,
                             private_stage_supported)
 from production_contracts import _structural, read_json
@@ -156,7 +160,6 @@ def _read_frame(root, relative, *, index=None):
 
 
 def _image_unchecked(data, expected=None):
-    import io
     # Pillow exposes 16-bit RGB/RGBA PNGs as 8-bit RGB/RGBA. Inspect the
     # encoded IHDR before decoding so this boundary cannot silently discard
     # precision (or round nonopaque 16-bit alpha up to opaque).
@@ -196,6 +199,148 @@ def _image(data, expected=None):
     # Pillow leaks IndexError for a cut-short iCCP chunk after the pixels.
     except (OSError, SyntaxError, IndexError, Image.DecompressionBombError) as exc:
         raise ValueError('invalid or unsafe PNG frame') from exc
+
+
+# PNG stores these times 100000. The values are the ones the PNG specification
+# gives for sRGB; some writers round them differently in the last digits.
+# Allow coarser rounding for gamma, including ImageReady's 0.45.
+SRGB_NUMBERS = {b'gAMA': ((45455,), 1000),
+                b'cHRM': ((31270, 32900, 64000, 33000, 30000, 60000, 15000, 6000), 100)}
+# The mastering and light-level chunks only describe HDR pictures. The second
+# spelling of each is from the draft of the specification.
+COLOR_CHUNKS = {b'sRGB', b'cICP', b'iCCP', b'mDCV', b'mDCv', b'cLLI', b'cLLi', *SRGB_NUMBERS}
+MAX_ICC_BYTES = 1024**2
+
+
+@lru_cache(maxsize=8)
+def _srgb_transforms(profile):
+    """Keep transforms that preserve the reference grid for reuse across frames."""
+    levels = range(0, 256, 15)
+    try:
+        source = ImageCms.ImageCmsProfile(io.BytesIO(profile))
+        srgb = ImageCms.createProfile('sRGB')
+        relative = ImageCms.Intent.RELATIVE_COLORIMETRIC
+        declared = ImageCms.Intent(ImageCms.getDefaultIntent(source))
+        intents = (relative,) if declared == relative else (relative, declared)
+        transforms = []
+        with Image.new('RGB', (len(levels)**2, len(levels))) as colors:
+            colors.putdata([(r, g, b) for r in levels for g in levels for b in levels])
+            for intent in intents:
+                transform = ImageCms.buildTransform(source, srgb, 'RGB', 'RGB', renderingIntent=intent)
+                if not _colors_match(colors, transform):
+                    return None
+                transforms.append(transform)
+        return tuple(transforms)
+    except (ImageCms.PyCMSError, OSError, TypeError, ValueError):
+        return None
+
+
+def _colors_match(colors, transform):
+    with ImageCms.applyTransform(colors, transform) as converted:
+        with ImageChops.difference(colors, converted) as difference:
+            return all(high <= 2 for _, high in difference.getextrema())
+
+
+def _icc_chunk_transforms(compressed):
+    inflate = zlib.decompressobj()
+    try:
+        profile = inflate.decompress(compressed, MAX_ICC_BYTES)
+    except zlib.error:
+        return None
+    return _srgb_transforms(profile) if inflate.eof else None
+
+
+def _chunk_is_srgb(kind, value):
+    if kind == b'sRGB':
+        return len(value) == 1 and value[0] <= 3
+    if kind == b'cICP':
+        # Code 2 leaves primaries or transfer unspecified. The matrix and
+        # range still have to describe full-range RGB.
+        return (len(value) == 4 and value[0] in (1, 2) and value[1] in (13, 2)
+                and value[2:] == b'\0\1')
+    expected, tolerance = SRGB_NUMBERS.get(kind, ((), 0))
+    return bool(expected) and len(value) == 4*len(expected) and all(
+        abs(int.from_bytes(value[4*i:4*i+4], 'big') - number) <= tolerance
+        for i, number in enumerate(expected))
+
+
+def _png_chunks(data):
+    offset = 8
+    while offset + 8 <= len(data):
+        length, kind = struct.unpack_from('>I4s', data, offset)
+        end = offset + 12 + length
+        yield kind, offset, end
+        if kind == b'IEND':
+            break
+        offset = end
+
+
+def _color_error(index, kind):
+    return ValueError(f'source frame color is not sRGB at index {index} '
+                      f'(PNG {kind.decode()} chunk); convert it to sRGB first')
+
+
+def _check_png_color(data, index):
+    icc_bounds = None
+    view = memoryview(data)
+    for kind, offset, end in _png_chunks(data):
+        if kind == b'iCCP':
+            if icc_bounds is not None:
+                raise ValueError(f'source frame at index {index} has a duplicate PNG iCCP chunk')
+            icc_bounds = (offset + 8, end - 4)
+        elif kind in COLOR_CHUNKS and not _chunk_is_srgb(kind, view[offset + 8:end - 4]):
+            raise _color_error(index, kind)
+    if icc_bounds is None:
+        return ()
+    # A truncated PNG chunk is invalid even when Little CMS is unavailable.
+    start, end = icc_bounds
+    separator = data.find(b'\0', start, end)
+    if end + 4 > len(data) or separator <= start or separator + 2 >= end:
+        raise ValueError('invalid or unsafe PNG frame')
+    if data[separator + 1] != 0:
+        raise _color_error(index, b'iCCP')
+    try:
+        if not features.check_module('littlecms2'):
+            raise ImportError('littlecms2')
+        transforms = _icc_chunk_transforms(view[separator + 2:end])
+    except ImportError as exc:
+        raise ValueError(f'source frame at index {index} (PNG iCCP chunk) '
+                         'requires Pillow with Little CMS support') from exc
+    if transforms is None:
+        raise _color_error(index, b'iCCP')
+    return transforms
+
+
+def _source_image(data, index, expected=None):
+    # Check metadata before Pillow can refuse an oversized ICC profile without
+    # naming the chunk. A profile can still change colors between grid probes.
+    transforms = _check_png_color(data, index)
+    image = _image(data, expected)
+    if transforms:
+        try:
+            for top in range(0, image.height, 64):
+                with image.crop((0, top, image.width, min(top + 64, image.height))) as rows:
+                    if not all(_colors_match(rows, transform) for transform in transforms):
+                        raise _color_error(index, b'iCCP')
+        except ValueError:
+            image.close()
+            raise
+    return image
+
+
+def _encoder_png_parts(data):
+    """Yield contiguous runs of the PNG header, compressed pixels and end chunk."""
+    view = memoryview(data)
+    start, stop = 0, 8
+    for kind, _, end in _png_chunks(data):
+        if kind in (b'IHDR', b'IDAT', b'IEND'):
+            stop = end
+        else:
+            if start < stop:
+                yield view[start:stop]
+            start = end
+    if start < stop:
+        yield view[start:stop]
 
 
 def validate_source(source):
@@ -239,7 +384,7 @@ def build_source(root, frame_paths, fps, origin='synthetic'):
         total += len(data)
         if total > MAX_SOURCE_BYTES:
             raise ValueError('source inventory exceeds byte budget')
-        im = _image(data, size)
+        im = _source_image(data, index, size)
         size = im.size
         im.close()
         frames.append({'index': index, 'path': relative, 'sha256': hashlib.sha256(data).hexdigest(), 'bytes': len(data)})
@@ -531,15 +676,24 @@ def capabilities(*, ffmpeg=None, ffprobe=None):
 
 
 def _snapshot(request, root, directory):
-    source = request['source']
+    """Check every source frame; with a directory, also write the encoder's copies."""
+    source, written = request['source'], []
     for frame in source['frames']:
         data = _read_frame(root, frame['path'], index=frame['index'])
         if len(data) != frame['bytes'] or hashlib.sha256(data).hexdigest() != frame['sha256']:
             raise ValueError('source frame missing/stale at index '+str(frame['index']))
-        im = _image(data, (source['width'], source['height']))
+        im = _source_image(data, frame['index'], (source['width'], source['height']))
         im.close()
         if directory is not None:
-            (directory / ('%06d.png' % frame['index'])).write_bytes(data)
+            name = '%06d.png' % frame['index']
+            digest, size = hashlib.sha256(), 0
+            with (directory / name).open('wb') as stream:
+                for part in _encoder_png_parts(data):
+                    stream.write(part)
+                    digest.update(part)
+                    size += len(part)
+            written.append({'path': name, 'bytes': size, 'sha256': digest.hexdigest()})
+    return written
 
 
 def _input_snapshot_state(root, expected, *, hash_bytes=True):
@@ -604,6 +758,174 @@ def _fraction(value, label):
         return result
     except (ValueError, TypeError, ZeroDivisionError) as exc:
         raise ValueError('invalid '+label+' in probe') from exc
+
+
+class _MP4Timing(NamedTuple):
+    movie_tick: Fraction
+    movie_duration: Fraction | None
+    track_duration: Fraction | None
+    media_tick: Fraction
+    media_duration: Fraction | None
+    edit_duration: Fraction | None
+    edit_intervals: tuple[tuple[Fraction, Fraction], ...] = ()  # Media start and duration in seconds.
+
+
+def _read_mp4_timing(movie, children, read_at):
+    """Read timing fields through the same budget as the box headers."""
+    def child(boxes, kind, *, optional=False):
+        matches = [(start, end) for name, start, end in boxes if name == kind]
+        if not matches and optional:
+            return None
+        if len(matches) != 1:
+            raise ValueError('missing or ambiguous MP4 timing box')
+        return matches[0]
+
+    def read(start, end, length):
+        if end - start < length:
+            raise ValueError('truncated MP4 timing box')
+        data = read_at(start, length)
+        if data is None:
+            raise ValueError('truncated MP4 timing box')
+        return data
+
+    def version(start, end):
+        value = read(start, end, 1)[0]
+        if value not in (0, 1):
+            raise ValueError('unknown MP4 timing box version')
+        return value
+
+    def header(bounds, *, movie_tick=None):
+        start, end = bounds
+        v = version(start, end)
+        width = (4, 8)[v]
+        if movie_tick is None:  # mvhd and mdhd each declare their own clock.
+            scale_start = start + (12, 20)[v]
+            scale = int.from_bytes(read(scale_start, end, 4), 'big')
+            if not scale:
+                raise ValueError('invalid MP4 timescale')
+            tick, duration_start = Fraction(1, scale), scale_start + 4
+        else:  # tkhd duration is in movie ticks.
+            tick, duration_start = movie_tick, start + (20, 28)[v]
+        units = int.from_bytes(read(duration_start, end, width), 'big')
+        if units == (1 << (width * 8)) - 1:
+            return tick, None  # Unknown duration.
+        return tick, units*tick
+
+    def composition_origin(media):
+        # FFmpeg shifts the first H.264 presentation timestamp for B-frame
+        # reordering. elst uses this composition clock, while mdhd is a span.
+        boxes = media
+        for kind in (b'minf', b'stbl'):
+            bounds = child(boxes, kind, optional=True)
+            if bounds is None:
+                return 0
+            boxes = children(*bounds)
+        ctts = child(boxes, b'ctts', optional=True)
+        if ctts is None:
+            return 0
+        start, end = ctts
+        v = version(start, end)
+        count = int.from_bytes(read(start + 4, end, 4), 'big')
+        if end - start != 8 + count*8:
+            raise ValueError('invalid MP4 composition time table size')
+        if not count:
+            return 0
+        samples, offset = struct.unpack(('>II', '>Ii')[v], read(start + 8, end, 8))
+        if not samples:
+            raise ValueError('invalid MP4 composition time entry')
+        return offset
+
+    def edits(bounds, movie_tick, media_tick, media):
+        if not bounds:
+            return None, ()
+        start, end = bounds
+        entry = struct.Struct(('>Iii', '>Qqi')[version(start, end)])
+        count = int.from_bytes(read(start + 4, end, 4), 'big')
+        if end - start != 8 + count*entry.size:
+            raise ValueError('invalid MP4 edit list size')
+        if not count:
+            return None, ()
+        data = read(start + 8, end, count*entry.size)
+        segments = [segment for segment in entry.iter_unpack(data) if segment[0]]
+        duration = sum(length for length, _, _ in segments)*movie_tick
+        # Only ordinary rate-one selections support trims and replay here.
+        # Empty edits (-1), dwells and rate changes retain the strict check.
+        if not segments or any(start < 0 or rate != (1 << 16) for _, start, rate in segments):
+            return duration, ()
+        origin = composition_origin(media)
+        if any(start < origin for _, start, _ in segments):
+            raise ValueError('MP4 edit precedes media')
+        return duration, tuple(((start-origin)*media_tick, length*movie_tick)
+                               for length, start, _ in segments)
+
+    movie_boxes = children(*movie)
+    movie_tick, movie_duration = header(child(movie_boxes, b'mvhd'))
+    track = children(*child(movie_boxes, b'trak'))
+    _, track_duration = header(child(track, b'tkhd'), movie_tick=movie_tick)
+    media = children(*child(track, b'mdia'))
+    media_tick, media_duration = header(child(media, b'mdhd'))
+    edit = child(track, b'edts', optional=True)
+    edit_list = child(children(*edit), b'elst', optional=True) if edit else None
+    edit_duration, intervals = edits(edit_list, movie_tick, media_tick, media)
+    return _MP4Timing(movie_tick, movie_duration, track_duration, media_tick, media_duration,
+                      edit_duration, intervals)
+
+
+def _track_duration_matches(duration, exact, tick, half_frame):
+    return abs(duration - exact) <= min(2*tick, half_frame)
+
+
+def _mp4_media_matches(timing, exact, half_frame):
+    if not timing.edit_intervals:
+        return _track_duration_matches(timing.media_duration, exact, timing.media_tick, half_frame)
+
+    # A single edit presents the full request. For multiple edits, undo
+    # movie-clock rounding separately so one edit cannot shift another's end.
+    # Edits can reuse samples, so only the latest selected end must fit.
+    frame = 2*half_frame
+    required = Fraction(0)
+    for start, length in timing.edit_intervals:
+        if len(timing.edit_intervals) == 1:
+            length = exact
+        else:
+            whole_frames = round(length/frame)*frame
+            if whole_frames and abs(length - whole_frames) < timing.movie_tick:
+                length = whole_frames
+        required = max(required, start + length)
+    return required - timing.media_duration <= min(2*timing.media_tick, half_frame)
+
+
+def _mp4_duration_matches(timing, duration, exact, tick, half_frame):
+    """Check the track and presentation before interpreting ffprobe's summary."""
+    track_matches = _track_duration_matches(duration, exact, tick, half_frame)
+    if timing is None:
+        return track_matches
+    if timing.media_duration is not None and not _mp4_media_matches(timing, exact, half_frame):
+        return False
+    # Beyond the normal track tolerance, the serialized movie duration must
+    # be one of the two adjacent values of the movie clock.
+    if any(value is not None and abs(value - exact) >= timing.movie_tick
+           and not _track_duration_matches(value, exact, timing.media_tick, half_frame)
+           for value in (timing.movie_duration, timing.track_duration, timing.edit_duration)):
+        return False
+    if timing.edit_duration is not None and abs(timing.edit_duration - exact) > half_frame:
+        return False
+    if track_matches or timing.media_duration is None:
+        return track_matches
+
+    # Older probes can report the rounded movie header even when the track
+    # itself runs for the exact length. That summary has microsecond precision.
+    probe_precision = Fraction(1, 10**6)
+    if timing.movie_duration is not None and abs(duration - timing.movie_duration) <= probe_precision:
+        return True
+    # Other probes can derive the summary from an edit and round it again to
+    # the stream clock. A movie header alone cannot account for this rounding.
+    edit = timing.edit_duration
+    if edit is None or abs(duration - exact) > half_frame:
+        return False
+    units = edit/tick
+    return any(abs(duration - candidate) <= probe_precision
+               for candidate in (edit, math.floor(units)*tick, math.ceil(units)*tick))
 
 
 def _probe_integer(value, label):
@@ -689,7 +1011,17 @@ def _mp4_header_matches(header):
 
 
 def _mp4_file_matches(stream, file_size):
-    """Check MP4 identity with bounded reads from one open file."""
+    matches, _ = _scan_mp4(stream, file_size, include_timing=False)
+    return matches
+
+
+def _inspect_mp4(path):
+    with path.open('rb', buffering=0) as stream:
+        return _scan_mp4(stream, os.fstat(stream.fileno()).st_size, include_timing=True)
+
+
+def _scan_mp4(stream, file_size, *, include_timing):
+    """Return identity and optional timing using one metadata budget."""
     offset = 0
     read_bytes = 0
     boxes = 0
@@ -737,21 +1069,35 @@ def _mp4_file_matches(stream, file_size):
                     b'stsz': (b'stsz', 8), b'stz2': (b'stsz', 8),
                     b'stco': (b'stco', 4), b'co64': (b'stco', 4)}
 
-    def has_sample_table(offset, boundary, box_path):
+    # Timing and finalized ISO identity follow the same path down to mdia.
+    # Retain each visited parent's extents so those headers count exactly once.
+    visited = {}
+
+    def children(start, boundary):
         nonlocal boxes
-        populated = set()
+        key = (start, boundary)
+        if key in visited:
+            return visited[key]
+        result = []
+        offset = start
         while offset < boundary:
             if boxes >= MAX_CONTAINER_BOXES or boundary - offset < 8:
-                return False
+                raise ValueError('invalid or excessive MP4 boxes')
             header = read_at(offset, 8)
             if header is None:
-                return False
+                raise ValueError('missing MP4 box header')
             boxes += 1
             extent = box_extent(offset, boundary, header)
             if extent is None:
-                return False
+                raise ValueError('invalid MP4 box size')
             payload, offset = extent
-            kind = header[4:8]
+            result.append((header[4:], payload, offset))
+        visited[key] = result
+        return result
+
+    def has_sample_table(start, boundary, box_path):
+        populated = set()
+        for kind, payload, offset in children(start, boundary):
             if box_path:
                 if kind == box_path[0] and has_sample_table(payload, offset, box_path[1:]):
                     return True
@@ -767,12 +1113,12 @@ def _mp4_file_matches(stream, file_size):
 
     while offset < file_size:
         if file_size - offset < 8:
-            return False
+            return False, None
         if not found_type and (boxes >= MAX_CONTAINER_BOXES or read_bytes + 8 > MAX_CONTAINER_HEADER_BYTES):
-            return False
+            return False, None
         header = read_at(offset, 8, metadata=False)
         if header is None:
-            return False
+            return False, None
         kind = header[4:8]
         # Each frame can have a moof/mdat pair, a DASH styp and sidx, and a
         # prft producer timestamp. Only their headers use the per-type allowance.
@@ -781,22 +1127,22 @@ def _mp4_file_matches(stream, file_size):
         if fragment:
             fragment_boxes[kind] += 1
             if fragment_boxes[kind] > MAX_FRAMES:
-                return False
+                return False, None
         else:
             boxes += 1
             read_bytes += 8
             if boxes > MAX_CONTAINER_BOXES or read_bytes > MAX_CONTAINER_HEADER_BYTES:
-                return False
+                return False, None
         extent = box_extent(offset, file_size, header, metadata=not fragment)
         if extent is None:
-            return False
+            return False, None
         payload, end = extent
         if kind == b'ftyp':
             if found_type or end - payload < 8 or (end - payload) % 4:
-                return False
+                return False, None
             type_data = read_at(payload, end - payload)
             if type_data is None:
-                return False
+                return False, None
             major = type_data[:4]
             compatible = {type_data[index:index + 4] for index in range(8, len(type_data), 4)}
             mp4_versions = {b'mp41', b'mp42'}
@@ -806,14 +1152,14 @@ def _mp4_file_matches(stream, file_size):
             explicit_mp4 = major in mp4_versions or (
                 (iso_major or major == b'avc1') and bool(compatible & mp4_versions))
             if not (explicit_mp4 or iso_major or (major == b'avc1' and compatible & iso_bases)):
-                return False
+                return False, None
             # Recordings finalized after fragmentation can retain an ISO 5
             # or later brand. Earlier generic ISO/AVC brands by themselves
             # also describe ordinary 3GP with an overridden major brand.
             finalized_iso = major in fragment_iso_bases or bool(compatible & fragment_iso_bases)
             found_type = True
         elif not found_type and kind not in (b'free', b'skip', b'wide'):
-            return False
+            return False, None
         else:
             if layout_position < len(fragment_layout) and kind == fragment_layout[layout_position]:
                 layout_position += 1
@@ -824,11 +1170,22 @@ def _mp4_file_matches(stream, file_size):
                 media_present = True
         offset = end
     if not found_type:
-        return False
-    if explicit_mp4 or layout_position == len(fragment_layout):
-        return True
-    return (finalized_iso and movie_count == 1 and media_present and
-            has_sample_table(*movie, (b'trak', b'mdia', b'minf', b'stbl')))
+        return False, None
+    if include_timing and movie_count > 1:
+        raise ValueError('ambiguous MP4 movie')
+    if not explicit_mp4 and layout_position != len(fragment_layout):
+        if not (finalized_iso and movie_count == 1 and media_present):
+            return False, None
+        try:
+            if not has_sample_table(*movie, (b'trak', b'mdia', b'minf', b'stbl')):
+                return False, None
+        except ValueError:
+            return False, None
+    # Fragment headers describe only the initial movie, not later samples.
+    timing = None
+    if include_timing and movie and not fragment_boxes[b'moof']:
+        timing = _read_mp4_timing(movie, children, read_at)
+    return True, timing
 
 
 def _check_container_header(path, container):
@@ -918,7 +1275,18 @@ def _verify_snapshot(path, request, root=None, *, ffmpeg=None, ffprobe=None, can
             raise ValueError('encoded rational frame rate mismatch')
         tick = _fraction(video['time_base'], 'time base')
         duration = _fraction(container['duration'], 'duration')
-        if abs(duration - Fraction(expected_count, 1)/fps) > 2*tick:
+        exact = expected_count/fps
+        half_frame = 1/(2*fps)
+        if profile['container'] == 'mp4':
+            try:
+                mp4_matches, timing = _inspect_mp4(path)
+                # Report identity failures after strict decode, as for WebM.
+                duration_matches = not mp4_matches or _mp4_duration_matches(timing, duration, exact, tick, half_frame)
+            except ValueError:
+                duration_matches = False
+        else:
+            duration_matches = _track_duration_matches(duration, exact, tick, half_frame)
+        if not duration_matches:
             raise ValueError('encoded presentation duration mismatch')
     except (KeyError, TypeError, ZeroDivisionError, json.JSONDecodeError, RecursionError) as exc:
         raise ValueError('malformed/incomplete ffprobe evidence') from exc
@@ -942,11 +1310,15 @@ def _verify_snapshot(path, request, root=None, *, ffmpeg=None, ffprobe=None, can
         raise ValueError('strict decode diagnostics were truncated')
     if decoded['stderr'].strip():
         raise ValueError('strict decode reported errors')
-    _check_container_header(path, profile['container'])
+    if profile['container'] == 'mp4':
+        if not mp4_matches:
+            raise ValueError('encoded container mismatch')
+    else:
+        _check_container_header(path, profile['container'])
     pixel_checks = []
     if root is not None:
         _snapshot(request, root, None)
-        from PIL import ImageChops, ImageStat
+        from PIL import ImageStat
         with tempfile.TemporaryDirectory(prefix='silent-pixels-') as tmp:
             for index in sorted({0, expected_count//2, expected_count-1}):
                 output = Path(tmp)/('decoded-%d.png' % index)
@@ -1145,15 +1517,12 @@ def _encode_pinned(request, root, destination, parent_fd, *, ffmpeg=None, ffprob
         raise ValueError('insufficient free storage for bounded snapshot and output')
     with _private_stage(parent_fd) as (stage, source_fd), ExitStack() as input_scope:
         inputs = stage/'frames'; inputs.mkdir()
-        _snapshot(request, root, inputs)
+        expected_inputs = _snapshot(request, root, inputs)
         # The codec and guard use this same held directory, so replacing the
         # public frames basename cannot redirect codec reads away from the guard.
         input_fd = input_scope.enter_context(pinned_directory(inputs))
         input_authority = input_scope.enter_context(directory_capability(input_fd))
         inputs = input_authority.path
-        expected_inputs = [{'path': '%06d.png' % index, 'bytes': frame['bytes'],
-                            'sha256': frame['sha256']}
-                           for index, frame in enumerate(request['source']['frames'])]
         input_state = _input_snapshot_state(inputs, expected_inputs)
         output = stage/('output.partial'+profile['extension'])
         fps = fps_fraction(request['source']['fps'])

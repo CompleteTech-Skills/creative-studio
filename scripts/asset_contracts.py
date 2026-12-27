@@ -3,9 +3,10 @@ from __future__ import annotations
 
 import hashlib
 import json
-import math
+import os
 import platform
 import re
+import stat
 import sys
 from pathlib import Path
 
@@ -21,6 +22,139 @@ MAX_TOTAL_FRAMES = 1024
 MAX_WORK_BYTES = 768 * 1024 * 1024
 REVIEW_DIMENSIONS = ('identity', 'action', 'direction', 'loop', 'extraction', 'reduced_motion')
 REFERENCE_ROLES = {'identity', 'front', 'side', 'back', 'detail', 'style', 'edit-target'}
+
+
+class LocationError(ValueError):
+    """A file location failure with a portable diagnostic safe to show to users."""
+
+
+class InputFileError(ValueError):
+    """A file named on the command line was refused; the message holds no path."""
+
+
+def expand_input_path(path, label):
+    """Expand a supported home shorthand without exposing a host lookup failure."""
+    try:
+        return Path(path).expanduser()
+    except (OSError, RuntimeError):
+        raise InputFileError(label + ' home folder cannot be resolved safely') from None
+
+
+def resolve_input_parent(path, label):
+    """Resolve only the folder, which may be reached through a link."""
+    try:
+        parent = Path(path).parent
+        if '..' in parent.parts:
+            start = 1 if parent.anchor else 0
+            prefix = Path(parent.anchor) if parent.anchor else Path('.')
+            for part in parent.parts[start:]:
+                if part == '..' and not stat.S_ISDIR(os.stat(prefix).st_mode):
+                    raise NotADirectoryError()
+                prefix = prefix / part
+        if not stat.S_ISDIR(os.stat(parent).st_mode):
+            raise NotADirectoryError()
+        return parent.resolve(strict=True)
+    except (OSError, RuntimeError, ValueError):
+        raise InputFileError(label + ' folder cannot be resolved safely') from None
+
+
+def read_input_at(path, label, limit=MAX_SOURCE_BYTES):
+    """Return the admitted file's verified path and bytes from a single bounded read."""
+    # Lazy imports keep these contracts independent of the library modules.
+    from asset_library import read_source_at
+    from rig_errors import RigError
+    path = Path(path)
+    parent = resolve_input_parent(path, label)
+    try:
+        return read_source_at(parent / path.name, limit, allow_empty=True, allow_windows_leaf_alias=True)
+    except RigError as exc:
+        code = exc.report['code']
+        system = exc.report.get('observed') if code == 'LIBRARY_SOURCE' else None
+        if code == 'LIBRARY_SOURCE' and exc.report.get('expected') == 'regular file':
+            code = 'LIBRARY_PAYLOAD'
+        reason = {'LIBRARY_SYMLINK': 'must be a regular file, not a symbolic link or reparse point',
+                  'LIBRARY_PAYLOAD': f'must be a regular file of at most {limit} bytes',
+                  }.get(code, 'cannot be read safely' + (': ' + system if system else ''))
+        raise InputFileError(f'{label} {reason} ({code})') from None
+
+
+def read_input_bytes(path, label, limit=MAX_SOURCE_BYTES):
+    return read_input_at(path, label, limit)[1]
+
+
+def write_input_copy(destination, payload, mode=None, *, posix_acl=None):
+    """Write verified bytes while preserving the open source's permissions and Linux access ACL."""
+    destination = Path(destination)
+    permissions = 0o600 if mode is None else (stat.S_IMODE(mode) & 0o777)
+    flags = (os.O_WRONLY | os.O_CREAT | os.O_EXCL
+             | getattr(os, 'O_BINARY', 0) | getattr(os, 'O_NOFOLLOW', 0))
+    fd = os.open(destination, flags, permissions & 0o600)
+    try:
+        with os.fdopen(fd, 'wb', closefd=False) as stream:
+            stream.write(payload)
+            stream.flush()
+        if posix_acl is not None:
+            applied = False
+            if isinstance(posix_acl, bytes) and sys.platform.startswith('linux') and hasattr(os, 'setxattr'):
+                try:
+                    os.setxattr(fd, 'system.posix_acl_access', posix_acl)
+                    applied = True
+                except OSError:
+                    applied = False
+            if not applied:
+                # Never turn an unpreserved ACL mask into owning-group permissions.
+                permissions &= 0o700
+        if hasattr(os, 'fchmod'):
+            os.fchmod(fd, permissions)
+    except BaseException:
+        os.close(fd)
+        try:
+            destination.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+    else:
+        os.close(fd)
+
+
+def input_entry_exists(path):
+    """Only skip absent optional inputs. The reader handles invalid entries."""
+    try:
+        Path(path).lstat()
+    except FileNotFoundError:
+        return False
+    except OSError:
+        pass
+    return True
+
+
+def parse_input_json(payload, label, limit=MAX_SOURCE_BYTES, *, allow_utf8_bom=True):
+    """Decode UTF-8 JSON; refuse nonfinite numbers, duplicate keys and deep nesting."""
+    from rig_errors import RigError, decode_json
+    try:
+        if len(payload) > limit:
+            raise RigError('RIG_LIMIT_JSON', f'JSON exceeds the {limit}-byte bound.')
+        encoding = 'utf-8-sig' if allow_utf8_bom else 'utf-8'
+        return decode_json(payload.decode(encoding), max_bytes=limit, strict_container_depth=True)
+    except (RigError, UnicodeError) as exc:
+        detail = str(exc)
+        if isinstance(exc, RigError) and exc.report['code'] == 'RIG_JSON_DUPLICATE':
+            detail = 'duplicate JSON object key'
+        raise InputFileError(f'{label} is not acceptable JSON: {detail}') from None
+
+
+def read_input_json(path, label, limit=MAX_SOURCE_BYTES):
+    return parse_input_json(read_input_bytes(path, label, limit), label, limit)
+
+
+def require_input_object(value, label):
+    if not isinstance(value, dict):
+        raise InputFileError(f'{label}: expected object')
+    return value
+
+
+def read_input_object(path, label, limit=MAX_SOURCE_BYTES):
+    return require_input_object(read_input_json(path, label, limit), label)
 
 
 def sha(path):
@@ -63,7 +197,7 @@ def validate_identity(value, profile):
             raise ValueError('identity.' + key + ' must be an object')
     for name, ratio in result['proportions'].items():
         text(name, 'proportion name')
-        if type(ratio) not in (int, float) or not math.isfinite(ratio) or ratio <= 0:
+        if type(ratio) not in (int, float) or not 0 < ratio <= sys.float_info.max:
             raise ValueError('identity proportions are positive finite ratios')
     for name, color in result['palette'].items():
         if not isinstance(color, str) or not re.fullmatch(r'#[0-9a-fA-F]{6}', color):
@@ -89,7 +223,7 @@ def reference_roles(value, count):
         raise ValueError('reference roles must contain exactly one record per --reference, in order')
     for entry in value:
         strict_keys(entry, {'role', 'note'}, 'reference role')
-        if entry.get('role') not in REFERENCE_ROLES:
+        if not isinstance(entry.get('role'), str) or entry['role'] not in REFERENCE_ROLES:
             raise ValueError('unsupported reference role; choose ' + ', '.join(sorted(REFERENCE_ROLES)))
         text(entry.get('note'), 'reference role note')
     return value
@@ -168,5 +302,5 @@ def resolve_ref(root, value, former_root=None):
             pass
     target = (root / path).resolve()
     if not target.is_relative_to(root):
-        raise ValueError('artifact reference escapes run: ' + str(value))
+        raise LocationError('artifact reference escapes run')
     return target

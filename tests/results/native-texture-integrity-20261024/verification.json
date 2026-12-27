@@ -165,15 +165,23 @@
     },
     "tests/results/native-texture-integrity-20261024/png-corrected-frozen-inputs.json": {
       "bytes": 71469,
-      "sha256": "c92e146e4bee9b7c204d2c28d7139adf40f978eefa35cabef094ef907da7d70d"
+      "sha256": "6e4a676e5fb59c37e696e110f19f19d977339dc01a89af27c310698bb2dd96d3",
+      "original_evidence": {
+        "commit": "2438104ee954df7c581f697d3ca8f06d05f35309",
+        "sha256": "c92e146e4bee9b7c204d2c28d7139adf40f978eefa35cabef094ef907da7d70d"
+      }
     },
     "tests/results/native-texture-integrity-20261024/png-corrected-regression.log": {
       "bytes": 7619,
       "sha256": "d6d69a489724f818c1c4a21e917c36290d6041e56d32e3b22a7988ae6cfe9cee"
     },
     "tests/results/native-texture-integrity-20261024/png-corrected-verification.json": {
-      "bytes": 7279,
-      "sha256": "04eb1e796f7b8d69be6147d34f5d7e628b1c424f81c6c9664e856899706234b5"
+      "bytes": 7544,
+      "sha256": "caffc8a01c5a4d98885de294384dd5fd5c2b814a914d65cdd4446b88e0bda456",
+      "original_evidence": {
+        "commit": "2438104ee954df7c581f697d3ca8f06d05f35309",
+        "sha256": "04eb1e796f7b8d69be6147d34f5d7e628b1c424f81c6c9664e856899706234b5"
+      }
     },
     "tests/results/native-texture-integrity-20261024/regression.log": {
       "bytes": 7073,
@@ -229,5 +237,6 @@
     "portable_commands": "JobPYTHONPATH=scripts plus unittestdiscover, no POSIXpathseparator assumption onWindows",
     "local_equivalent_codec_family": "12passed",
     "local_equivalent_native_family": "19tests;18passed+1explicitoptionalKhronos skip without externalflag; full67suite enablesexternaltools and haszero skips."
-  }
+  },
+  "sanitization_receipt": "tests/results/evidence-path-sanitization-1185.json"
 }

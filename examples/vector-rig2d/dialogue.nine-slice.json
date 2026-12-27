@@ -1,0 +1,24 @@
+{
+  "schema_version": 1,
+  "kind": "nine-slice-ui-pack",
+  "id": "dialogue",
+  "version": "1.0.0",
+  "scales": [1, 1.5, 2, 4],
+  "frames": [
+    {
+      "id": "dialogue-frame",
+      "source": {
+        "format": "svg",
+        "file": {
+          "path": "dialogue-frame.svg",
+          "sha256": "43706a6701b04d38a46f5585ca9b3fc6f4bbbb5be5aa3f8b85b9ea61f8bc140d",
+          "bytes": 193
+        }
+      },
+      "width": 96,
+      "height": 64,
+      "margins": {"left": 16, "top": 16, "right": 16, "bottom": 16},
+      "padding": {"left": 12, "top": 10, "right": 12, "bottom": 10}
+    }
+  ]
+}

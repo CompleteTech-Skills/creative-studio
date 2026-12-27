@@ -21,7 +21,7 @@ from unittest.mock import patch
 import wave
 import zlib
 
-from PIL import Image
+from PIL import Image, ImageCms
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
 import silent_video as video
@@ -893,7 +893,8 @@ class SilentContracts(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, 'invalid or unsafe PNG frame'):
                     video._image(path.read_bytes())
         # A complete chunk in the same place is still accepted, pixels unchanged.
-        build(b'name\x00\x00' + zlib.compress(b'profile'))
+        profile = ImageCms.ImageCmsProfile(ImageCms.createProfile('sRGB')).tobytes()
+        build(b'name\x00\x00' + zlib.compress(profile))
         self.assertEqual(video._image(path.read_bytes()).tobytes(), video._image(frame).tobytes())
 
     def test_mismatched_frame_dimensions_are_rejected(self):
@@ -930,6 +931,39 @@ class SilentContracts(unittest.TestCase):
             with self.subTest(key=key, value=value):
                 with self.assertRaises(ValueError):
                     video.validate_request(request)
+
+
+class SilentContainerGuide(unittest.TestCase):
+    def test_guide_matches_active_mp4_box_guard_and_dash_prft_allowance(self):
+        guide = (Path(__file__).resolve().parents[1] / 'references'
+                 / 'silent-video.md').read_text(encoding='utf-8')
+        normalized = ' '.join(guide.split()).lower()
+        for active in (
+                'mp4 walks all top-level box extents',
+                f'{video.MAX_CONTAINER_BOXES} boxes',
+                f'{video.MAX_CONTAINER_HEADER_BYTES // 1024} kib',
+                'separate allowances cover one `moof`/`mdat` pair, one dash '
+                '`styp` segment type, one `sidx` index, and one `prft` '
+                'producer reference time per supported frame',
+                'test_dash_with_many_producer_reference_time_boxes'):
+            with self.subTest(expected=active):
+                self.assertIn(active, normalized, f'missing active guide text: {active!r}')
+        for obsolete in (
+                'does not walk mp4 boxes',
+                'impose a per-box count limit',
+                'no separate `prft` or `styp` box allowance',
+                'future mp4 box-counting guard'):
+            with self.subTest(obsolete=obsolete):
+                self.assertNotIn(obsolete, normalized, f'obsolete claim still present: {obsolete!r}')
+
+        # Portable check of the 4,320-frame DASH prft case (> 4096 base box limit).
+        frame_count = 4320
+        self.assertGreater(frame_count, video.MAX_CONTAINER_BOXES)
+        dash_init = mp4_box(b'ftyp', b'iso5' + b'\0' * 4 + b'iso6dash') + mp4_box(b'moov')
+        fragment = mp4_box(b'prft') + mp4_box(b'moof') + mp4_box(b'mdat')
+        self.assertTrue(video._mp4_header_matches(dash_init + fragment * frame_count))
+        over_base_budget = mp4_box(b'free') * (video.MAX_CONTAINER_BOXES - 1)
+        self.assertFalse(video._mp4_header_matches(dash_init + over_base_budget + fragment))
 
 
 if __name__ == '__main__':
