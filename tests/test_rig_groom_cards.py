@@ -79,6 +79,18 @@ class GroomCardsTests(unittest.TestCase):
         self.check_rounded_bend('tube4', 1e-9,
                                 [(0, 1), (1, 1), (2, 2.5), (2, 2)], 'crossing')
 
+    def test_float32_tube_edge_diagonal_crossing(self):
+        case = guide(cross_section='tube4', segments=1, twist_rad=-math.atan(.5),
+                     width_profile=[2, math.sqrt(5)],
+                     control_points=[[4, 4, 4], [4, 5, 4], [4, 6.25, 3.375], [4, 6.25, 3.875]])
+        # Edge 2-7 and diagonal 1-5 meet at fractions 13/14 and 5/14.
+        with self.assertRaisesRegex(ValueError, 'crossing'):
+            groom_cards.generate_geometry(case)
+        # Shift the tip ring one float32 step in Y while preserving its tangent.
+        for point in case['control_points'][2:]:
+            point[1] += 2**-21
+        groom_cards.generate_geometry(case)
+
     def test_float32_tube_length_collapse(self):
         for section in ('tube4', 'tube6'):
             for y in (0, 4096):

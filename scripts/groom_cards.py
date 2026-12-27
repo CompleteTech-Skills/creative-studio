@@ -184,6 +184,12 @@ def generate_geometry(guide):
                     raise ValueError('Guide produces pinched float32 tube diagonals')
                 if _segments_intersect(rows[:-1, a], rows[1:, a], rows[:-1, b], rows[1:, b]):
                     raise ValueError('Guide produces crossing float32 tube edges')
+            for b in range(sides):
+                # The seam duplicates column zero. Skip both incident diagonals.
+                if a == b or a == (b + 1) % sides:
+                    continue
+                if _segments_intersect(rows[:-1, a], rows[1:, a], rows[:-1, b+1], rows[1:, b]):
+                    raise ValueError("Guide produces crossing float32 tube edge and diagonal")
         # Translate before taking cross products to avoid cancellation at large coordinates.
         relative = rings - rings[:, :1]
         area = np.cross(relative, np.roll(relative, -1, axis=1)).sum(axis=1)
