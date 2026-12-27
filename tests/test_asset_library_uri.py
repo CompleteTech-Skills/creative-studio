@@ -194,6 +194,56 @@ class AssetLibraryUriTests(unittest.TestCase):
                 AssetLibrary('library', create=True)
         self.assertEqual(failure.exception.report['code'], 'LIBRARY_PATH')
 
+    if os.name == 'posix':
+        def test_short_library_at_sqlite_path_limit(self):
+            with tempfile.TemporaryDirectory() as tmp:
+                parent = Path(tmp).resolve()
+                # A one-byte name gives SQLite a 497-byte database path.
+                # A 17-byte stage would exceed the Unix VFS limit of 512.
+                while (remaining := 479 - len(os.fsencode(parent))) > 0:
+                    # Split large gaps without leaving a lone separator.
+                    step = remaining if remaining <= 128 else 64
+                    parent /= 'd' * (step - 1)
+                    parent.mkdir()
+
+                root = parent / 'x'
+                root.mkdir()
+                database = root / 'library.sqlite3'
+                connection = sqlite3.connect(database)
+                try:
+                    connection.execute('CREATE TABLE probe(value)')
+                finally:
+                    connection.close()
+                database.unlink()
+                root.rmdir()
+
+                AssetLibrary(root, create=True)
+                AssetLibrary(root)
+                self.assertEqual(list(parent.iterdir()), [root])
+
+    def test_short_stage_skips_destination_and_occupied_sibling(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            parent = Path(tmp).resolve()
+            root = parent / 'X'
+            occupied = parent / 'b'
+            occupied.mkdir()
+            marker = occupied / 'keep'
+            marker.write_bytes(b'original')
+
+            initialize = AssetLibrary._initialize
+
+            def check_stage(library, create):
+                self.assertEqual(library.root, parent / 'c')
+                self.assertFalse(root.exists())
+                initialize(library, create)
+
+            with patch('random.SystemRandom.sample', return_value=['x', 'b', 'c']), \
+                 patch.object(AssetLibrary, '_initialize', check_stage):
+                AssetLibrary(root, create=True)
+            self.assertEqual(marker.read_bytes(), b'original')
+            self.assertEqual(set(parent.iterdir()), {occupied, root})
+            AssetLibrary(root)
+
     def test_long_library_name_reopens_or_leaves_no_library(self):
         def encoded_length(name):
             return len(name.encode('utf-16-le')) // 2 if os.name == 'nt' else len(os.fsencode(name))
@@ -233,13 +283,13 @@ class AssetLibraryUriTests(unittest.TestCase):
                         self.assertEqual(set(directory.iterdir()), before | {root})
                         shutil.rmtree(root)
 
-    def test_long_stage_name_matches_destination_encoded_length(self):
+    def test_stage_name_matches_destination_encoded_length(self):
         def encoded_length(name):
             return len(name.encode('utf-16-le')) // 2 if os.name == 'nt' else len(os.fsencode(name))
 
         with tempfile.TemporaryDirectory() as tmp:
             base = Path(tmp).resolve()
-            for name in ('a' * 80, 'é' * 40):
+            for name in ('x', 'é', 'ab', 'a' * 16, 'a' * 80, 'é' * 40):
                 with self.subTest(name_len=len(name), encoded=encoded_length(name)):
                     root = base / name
                     stages = []

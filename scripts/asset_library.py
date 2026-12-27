@@ -12,13 +12,14 @@ import json
 import math
 import os
 from pathlib import Path, PurePath, PureWindowsPath
+import random
 import re
 import shutil
 import sqlite3
 import stat
 import sys
 import tempfile
-from typing import BinaryIO, Iterator, Literal, NoReturn, Protocol, TypeVar, cast
+from typing import BinaryIO, Iterable, Iterator, Literal, NoReturn, Protocol, TypeVar, cast
 
 from asset_library_types import (AssetAnnotations, AssetFile, AssetFormat, AssetRef, AssetVersion,
                                  SceneAssetReference)
@@ -244,12 +245,32 @@ def sqlite_file_uri(path: PurePath) -> str:
     return uri
 
 
-def _stage_prefix(name: str) -> str:
-    """Pad long stage prefixes so SQLite checks the destination's encoded length."""
-    target = len(name.encode('utf-16-le')) // 2 if os.name == 'nt' else len(os.fsencode(name))
-    prefix = '.library-'
-    # tempfile.mkdtemp appends an 8-character ASCII random suffix.
-    return prefix + 'x' * max(0, target - len(prefix) - 8)
+def _create_stage(destination: Path) -> Path:
+    """Give SQLite the same pathname budget before and after publication."""
+    name = destination.name
+    size = len(name.encode('utf-16-le')) // 2 if os.name == 'nt' else len(os.fsencode(name))
+    rng = random.SystemRandom()
+    # ASCII occupies one byte or UTF-16 unit. Omit vowels and 'l' to avoid Windows
+    # device names such as CON, NUL, COM1 and LPT1.
+    alphabet = 'bcdfghjkmnpqrstvwxyz0123456789_-'
+    candidates: Iterable[str]
+    if size == 1:
+        # Try every single character once, even in a crowded parent.
+        alphabet += 'aeioul'
+        candidates = rng.sample(alphabet, len(alphabet))
+    else:
+        candidates = (''.join(rng.choices(alphabet, k=size)) for _ in range(256))
+
+    for candidate in candidates:
+        if candidate == name.rstrip(' .').casefold():
+            continue
+        stage = destination.with_name(candidate)
+        try:
+            stage.mkdir(mode=0o700)
+        except FileExistsError:
+            continue
+        return stage
+    _fail('ROOT', 'No free staging directory name.')
 
 
 class AssetLibrary:
@@ -267,8 +288,7 @@ class AssetLibrary:
             if create:
                 if destination.exists() or destination.is_symlink():
                     _fail('ROOT', 'Library creation requires a new directory.')
-                self.root = Path(tempfile.mkdtemp(prefix=_stage_prefix(destination.name),
-                                                  dir=destination.parent))
+                self.root = _create_stage(destination)
             else:
                 self.root = destination
         except RigError:
