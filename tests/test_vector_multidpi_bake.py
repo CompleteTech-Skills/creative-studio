@@ -1,5 +1,6 @@
 """Rest-pose multi-resolution rendering and rejection behavior."""
 import json
+import os
 from pathlib import Path
 import sys
 import tempfile
@@ -91,6 +92,44 @@ class BakeTests(unittest.TestCase):
             for scales in ([], [1, 1], [True], [1.5], [17]):
                 with self.subTest(scales=scales), self.assertRaises(RigError):
                     bake_multidpi(fixture(), scales, folder)
+
+    def test_render_failure_preserves_other_writers_file(self):
+        with tempfile.TemporaryDirectory() as folder:
+            target = Path(folder) / 'sheet@1x.png'
+            calls = 0
+
+            def render(*args, **kwargs):
+                nonlocal calls
+                calls += 1
+                if calls == 2:
+                    target.unlink(missing_ok=True)
+                    target.write_bytes(b'replacement')
+                    raise RuntimeError('render failed')
+                return rasterize(*args, **kwargs)
+
+            with patch('vector_multidpi_bake.rasterize', side_effect=render), self.assertRaises(RuntimeError):
+                bake_multidpi(fixture(), [1, 4], folder)
+            self.assertEqual(target.read_bytes(), b'replacement')
+            self.assertEqual(list(Path(folder).iterdir()), [target])
+
+    def test_publication_collision_preserves_replacement_and_existing_file(self):
+        with tempfile.TemporaryDirectory() as folder:
+            first = Path(folder) / 'sheet@1x.png'
+            second = Path(folder) / 'sheet@4x.png'
+            link = os.link
+
+            def publish(source, target):
+                if Path(target) == second:
+                    first.unlink()
+                    first.write_bytes(b'replacement')
+                    second.write_bytes(b'other writer')
+                link(source, target)
+
+            with patch('vector_multidpi_bake.os.link', side_effect=publish), self.assertRaises(FileExistsError):
+                bake_multidpi(fixture(), [1, 4], folder)
+            self.assertEqual(first.read_bytes(), b'replacement')
+            self.assertEqual(second.read_bytes(), b'other writer')
+            self.assertEqual(set(Path(folder).iterdir()), {first, second})
 
 
 if __name__ == '__main__':

@@ -8,12 +8,14 @@ from __future__ import annotations
 import io
 import json
 import math
+import os
 from pathlib import Path
+import tempfile
 
 from rig_errors import RigError
 from vector_rig2d_contracts import LIMITS, RIG, validate_contract
 from vector_svg import (IDENTITY, LIMITS as SVG_LIMITS, Layer, Paint, Shape, Stroke,
-                        Subpath, SvgDocument, _multiply, _write_new, rasterize)
+                        Subpath, SvgDocument, _multiply, rasterize)
 
 MAX_TOTAL_PIXELS = LIMITS['pixels']
 
@@ -94,20 +96,18 @@ def bake_multidpi(rig, scales, destination):
     names = [entry['file'] for entry in sheets.values()] + ['multidpi-manifest.json']
     if not destination.is_dir() or any((destination / name).exists() or (destination / name).is_symlink() for name in names):
         _fail('Destination must exist and output files must not already exist.')
-    created = []
-    try:
+    # Keep staging on the destination filesystem so exclusive hard-link
+    # publication is atomic and never replaces an existing directory entry.
+    with tempfile.TemporaryDirectory(prefix='.multidpi-', dir=destination) as staging:
+        staging = Path(staging)
         for s, (w, h) in zip(scales, sizes):
             image = rasterize(document, width=w, height=h)
             output = io.BytesIO()
             image.save(output, format='PNG')
-            target = destination / sheets[str(s)]['file']
-            _write_new(target, output.getvalue())
-            created.append(target)
-        target = destination / names[-1]
-        _write_new(target, (json.dumps(manifest, indent=2) + '\n').encode('utf-8'))
-        created.append(target)
-    except Exception:
-        for target in created:
-            target.unlink(missing_ok=True)
-        raise
+            (staging / sheets[str(s)]['file']).write_bytes(output.getvalue())
+        (staging / names[-1]).write_text(json.dumps(manifest, indent=2) + '\n', encoding='utf-8')
+        for name in names:
+            os.link(staging / name, destination / name)
+        # Do not unlink published names on failure: another writer may have
+        # replaced them, and checking identity before unlinking would race.
     return manifest

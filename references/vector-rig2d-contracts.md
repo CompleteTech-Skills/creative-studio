@@ -126,6 +126,9 @@ without distortion, and every cell dimension scales exactly with its tier.
 The manifest records each sheet filename and its cell's pixel coordinates and
 size. Existing files are not overwritten. The sum of sheet pixels and each
 rasterizer canvas are checked against their limits before rendering.
+All renders are staged in the destination before exclusive publication, which
+requires hard-link support. If publication fails partway through, already
+published files remain and may need manual removal before retrying.
 
 The baker preserves path order, parent transforms, cubic handles, solid paint,
 and `transform` strokes. It rejects omitted features, extensions and the
