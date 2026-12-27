@@ -510,6 +510,47 @@ class DopesheetTests(unittest.TestCase):
                     {'start_frame': 0, 'end_frame': 4, 'image': {'path': 'first.png'}},
                     {'start_frame': 4, 'end_frame': 12, 'image': {'path': 'later.png'}}]}
 
+    def test_gap_starts_with_drawing_and_contact_at_elapsed_duration(self):
+        clip = {'id': 'tumble', 'version': '1', 'duration_frames': 36,
+                'mode': 'once', 'completion': 'exit',
+                'full_frames': [{'start_frame': 12, 'end_frame': 18, 'image': {'path': 'pose.png'}},
+                                {'start_frame': 18, 'end_frame': 24, 'image': {'path': 'next.png'}}],
+                'contacts': [{'start_frame': 0, 'end_frame': 12, 'kind': 'foot'},
+                             {'start_frame': 12, 'end_frame': 18, 'kind': 'hand'}],
+                'events': [{'frame': 12, 'type': 'marker', 'id': 'tumble'}]}
+        actor = {'id': 'actor', 'clips': [{'clip': 'tumble@1', 'start_frame': 0, 'end_frame': 12}]}
+        scene = {'shots': [{'duration_frames': 36, 'instances': [actor]},
+                           {'id': 'next', 'duration_frames': 5}]}
+        chart = ds.from_production([scene], [clip])
+        svg = ds.to_svg(chart)
+        self.assertIn(svg, ds.to_html(chart))
+        marks = ET.fromstring(svg).findall('.//*[@data-kind]')
+        self.assertCountEqual([m.findtext('{*}title') for m in marks], [
+            'clip: tumble@1 (0–12)', 'contact: foot (0–12)', 'contact: hand (12–36)',
+            'full_frame: pose.png (12–36)', 'cut: next (36)'])
+
+    def test_gap_uses_loop_wrap_and_visibility_until_next_placement(self):
+        clip = dict(self.hold_clip(), mode='loop', completion='loop')
+        visible = {'interpolation': 'step', 'keys': [
+            {'frame': 0, 'value': True}, {'frame': 15, 'value': False},
+            {'frame': 17, 'value': True}, {'frame': 20, 'value': False},
+            {'frame': 22, 'value': True}]}
+        actor = {'id': 'actor', 'tracks': {'root': {'visible': visible}}, 'clips': [
+            {'clip': 'reg-hold@1.0.0', 'start_frame': 3, 'end_frame': 15},
+            {'clip': 'idle@1', 'start_frame': 25, 'end_frame': 30}]}
+        scene = {'shots': [{'id': 'intro', 'duration_frames': 20},
+                           {'id': 'action', 'duration_frames': 30, 'instances': [actor]}]}
+        idle = {'id': 'idle', 'version': '1', 'duration_frames': 5, 'mode': 'hold'}
+        chart = ds.from_production([scene], [clip, idle])
+        marks = next(lane.marks for lane in chart.lanes if lane.label == 'actor')
+        self.assertEqual([(m.label, m.start, m.end) for m in marks if m.kind == 'full_frame'], [
+            ('first.png', 23, 27), ('later.png', 27, 35),
+            ('first.png', 37, 40), ('first.png', 42, 45)])
+        self.assertCountEqual([(m.label, m.start, m.end) for m in marks if m.kind == 'contact'],
+                              [('hand', 23, 35), ('foot', 27, 35), ('hand', 35, 45)])
+        self.assertEqual([m.start for m in marks if m.kind == 'marker'], [23])
+        self.assertEqual([m.start for m in marks if m.label == 'clip key'], [23, 29])
+
     def test_placed_hold_samples_frame_zero_for_the_whole_placement(self):
         clip = self.hold_clip()
         for end in (36, 42, 54):
@@ -525,6 +566,7 @@ class DopesheetTests(unittest.TestCase):
                 self.assertCountEqual([m.findtext('{*}title') for m in marks], [
                     'cut: hold (20)', f'clip: reg-hold@1.0.0 (30–{end})',
                     f'contact: hand (30–{end})', f'full_frame: first.png (30–{end})',
+                    f'contact: hand ({end}–60)', f'full_frame: first.png ({end}–60)',
                     'key: clip key (30)', 'marker: entered (30)'])
 
     def test_exit_hold_ends_drawing_without_shortening_placement(self):
@@ -539,10 +581,14 @@ class DopesheetTests(unittest.TestCase):
                 self.assertIn(svg, ds.to_html(chart))
                 root = ET.fromstring(svg)
                 self.assertEqual(root.find('.//*[@data-kind="clip"]').get('data-end'), str(end))
-                self.assertEqual(root.find('.//*[@data-kind="contact"]').get('data-end'), str(end))
+                contacts = root.findall('.//*[@data-kind="contact"]')
+                self.assertEqual([m.findtext('{*}title') for m in contacts],
+                                 [f'contact: hand (3–{end})', f'contact: hand ({end}–30)'])
                 drawings = root.findall('.//*[@data-kind="full_frame"]')
-                self.assertEqual([m.findtext('{*}title') for m in drawings],
-                                 [f'full_frame: first.png (3–{drawing_end})'])
+                expected = [f'full_frame: first.png (3–{drawing_end})']
+                if end < 15:
+                    expected.append(f'full_frame: first.png ({end}–30)')
+                self.assertEqual([m.findtext('{*}title') for m in drawings], expected)
 
     def test_exit_drawings_follow_shot_visibility_override(self):
         visible = {'interpolation': 'step', 'keys': [
@@ -552,8 +598,9 @@ class DopesheetTests(unittest.TestCase):
         scene = {'shots': [{'id': 'intro', 'duration_frames': 20},
                            {'id': 'action', 'duration_frames': 30, 'instances': [actor]}]}
         for mode, expected in [
-            ('hold', [('first.png', 23, 32), ('first.png', 38, 47)]),
-            ('once', [('first.png', 23, 27), ('later.png', 27, 32), ('later.png', 38, 47)]),
+            ('hold', [('first.png', 23, 32), ('first.png', 38, 47), ('first.png', 47, 50)]),
+            ('once', [('first.png', 23, 27), ('later.png', 27, 32), ('later.png', 38, 47),
+                      ('later.png', 47, 50)]),
         ]:
             with self.subTest(mode=mode):
                 clip = dict(self.hold_clip(), mode=mode, completion='exit')
@@ -561,9 +608,9 @@ class DopesheetTests(unittest.TestCase):
                 marks = next(lane.marks for lane in chart.lanes if lane.label == 'actor')
                 self.assertEqual([(m.label, m.start, m.end) for m in marks if m.kind == 'full_frame'],
                                  expected)
-                contacts = [('hand', 23, 47)]
+                contacts = [('hand', 23, 47), ('hand', 47, 50)]
                 if mode == 'once':
-                    contacts.append(('foot', 27, 47))
+                    contacts.extend([('foot', 27, 47), ('foot', 47, 50)])
                 self.assertCountEqual([(m.label, m.start, m.end) for m in marks if m.kind == 'contact'],
                                       contacts)
 
@@ -585,8 +632,9 @@ class DopesheetTests(unittest.TestCase):
         scene = {'shots': [{'duration_frames': 30, 'instances': [{'id': 'actor', 'clips': [
             {'clip': 'reg-hold@1.0.0', 'start_frame': 3, 'end_frame': 27}]}]}]}
         for completion, expected in [
-            ('hold', [('first.png', 3, 7), ('later.png', 7, 27)]),
-            ('return-to-start', [('first.png', 3, 7), ('later.png', 7, 15), ('first.png', 15, 27)]),
+            ('hold', [('first.png', 3, 7), ('later.png', 7, 27), ('later.png', 27, 30)]),
+            ('return-to-start', [('first.png', 3, 7), ('later.png', 7, 15), ('first.png', 15, 27),
+                                 ('first.png', 27, 30)]),
             ('exit', [('first.png', 3, 7), ('later.png', 7, 15)]),
         ]:
             with self.subTest(completion=completion):
@@ -595,9 +643,13 @@ class DopesheetTests(unittest.TestCase):
                 marks = ds.from_production([scene], [clip]).lanes[0].marks
                 self.assertCountEqual([(m.label, m.start, m.end) for m in marks if m.kind == 'full_frame'],
                                       expected)
+                contacts = [('hand', 3, 27), ('foot', 5, 14), ('hand', 27, 30)]
+                if completion == 'return-to-start':
+                    contacts.append(('foot', 7, 15))
+                else:
+                    contacts.extend([('foot', 7, 27), ('foot', 27, 30)])
                 self.assertCountEqual([(m.label, m.start, m.end) for m in marks if m.kind == 'contact'],
-                                      [('hand', 3, 27), ('foot', 5, 14),
-                                       ('foot', 7, 15 if completion == 'return-to-start' else 27)])
+                                      contacts)
                 self.assertEqual([m.start for m in marks if m.kind == 'marker'], [3])
 
     def test_full_frame_drawings_repeat_and_clip_on_the_instance_lane(self):
@@ -620,7 +672,9 @@ class DopesheetTests(unittest.TestCase):
             ('25', '31', 'full_frame: art/full-pose-a.png (25–31)'),
             ('31', '37', 'full_frame: art/full-pose-b.png (31–37)'),
             ('61', '64', 'full_frame: art/full-pose-a.png (61–64)'),
-            ('82', '88', 'full_frame: art/full-pose-a.png (82–88)')])
+            ('64', '70', 'full_frame: art/full-pose-a.png (64–70)'),
+            ('82', '88', 'full_frame: art/full-pose-a.png (82–88)'),
+            ('88', '90', 'full_frame: art/full-pose-b.png (88–90)')])
 
     def test_loop_clipping_and_budget(self):
         clip = {'id': 'walk', 'version': '1', 'duration_frames': 4, 'mode': 'loop',

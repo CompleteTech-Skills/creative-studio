@@ -31,8 +31,8 @@ the bar to see the image path and frame interval. Looped clips repeat their
 local marks and intervals, trimming the last repeat at the placement end.
 A placed `hold` samples local frame zero for the entire placement. Contacts
 active at zero span the placement. Frame-zero keys and entry events appear once.
-The drawing active at zero lasts until the placement ends or the actor exits,
-whichever comes first. For example, a 12-frame hold with `exit` completion
+Within the placement, the drawing active at zero lasts until the actor exits
+or the placement ends. For example, a 12-frame hold with `exit` completion
 placed at `[3, 27)` shows the drawing at `[3, 15)` and keeps the full placement bar.
 Standalone clips show all authored intervals and keys.
 When a `once` placement outlasts its source, `hold` and `exit` keep the last
@@ -40,9 +40,19 @@ pose. Contacts active on the last frame continue to the placement end, even
 while the actor is hidden. With `return-to-start`, contacts and drawings
 return to frame zero instead.
 
-By default, `exit` hides the actor when the source ends. An instance's
-`tracks.root.visible` step track can override this and reveal the retained
-pose again. Drawing bars cover only the visible parts of the placement.
+The clip bar always ends at the authored placement end. If a gap follows,
+separate drawing and contact bars show the pose retained until the next
+placement on that instance or the end of the shot. The clip clock freezes
+at the elapsed placement duration, applying the same loop, hold and completion
+rules. For example, if a 36-frame `once` clip is placed at `[0, 12)` in a
+36-frame shot, a drawing authored at `[12, 18)` appears at `[12, 36)`.
+The gap adds no keys or events.
+
+By default, `exit` hides the actor when the clip clock reaches the source
+duration. An earlier stop keeps the actor visible through the gap. An
+instance's `tracks.root.visible` step track overrides this default during both
+placements and gaps. Only drawings follow visibility changes. Contacts remain
+on the chart even when the actor is hidden.
 
 Shot boundaries appear on the Cuts lane. An explicit placement cut
 appears on the instance lane at the placement start, even in a standalone scene.

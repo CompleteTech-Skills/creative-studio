@@ -106,18 +106,31 @@ def keys(node):
                 yield from keys(child)
 
 
-def placed_intervals(records, base, end, clip):
-    """Map local contact and drawing spans to one pass of a placement."""
+def retained_frame(clip, elapsed):
+    """Sample the pose at the placement boundary as in evaluate_clip."""
+    duration = clip['duration_frames']
+    if clip.get('mode') == 'loop':
+        return elapsed % duration
+    if clip.get('mode') == 'hold' or (elapsed >= duration and clip.get('completion') == 'return-to-start'):
+        return 0
+    return min(elapsed, duration - 1)
+
+
+def placed_intervals(records, base, end, clip, frozen_frame=None):
+    """Map local spans to one pass of a placement or its frozen gap."""
     mode = clip.get('mode')
+    if mode == 'hold':
+        frozen_frame = 0
+    if frozen_frame is not None:
+        for record in records:
+            if record['start_frame'] <= frozen_frame < record['end_frame']:
+                yield record, base, end
+        return
     boundary = base + clip['duration_frames']
     limit = min(boundary, end)
     completion = clip.get('completion') if mode == 'once' and boundary < end else None
     for record in records:
         first, stop = record['start_frame'], record['end_frame']
-        if mode == 'hold':
-            if first <= 0 < stop:
-                yield record, base, end
-            continue
         start = base + first
         finish = min(base + stop, limit)
         # Exit changes visibility but keeps sampling the last pose.
@@ -145,13 +158,14 @@ def visible_spans(start, end, changes):
         yield start, end
 
 
-def placed_drawings(clip, base, end, visibility):
-    """Apply actor visibility to the sampled drawings, independently of contacts."""
-    if clip.get('completion') == 'exit' and not visibility:
-        end = min(end, base + clip['duration_frames'])
-    for drawing, start, stop in placed_intervals(clip.get('full_frames', []), base, end, clip):
+def add_pose_spans(lane, clip, base, end, visibility, frozen_frame=None):
+    """Apply actor visibility only to drawings, including between placements."""
+    for contact, start, stop in placed_intervals(clip.get('contacts', []), base, end, clip, frozen_frame):
+        label = ' / '.join(contact[k] for k in ('kind', 'component', 'anchor', 'target') if k in contact)
+        add(lane, 'contact', start, stop, label or 'contact')
+    for drawing, start, stop in placed_intervals(clip.get('full_frames', []), base, end, clip, frozen_frame):
         for left, right in visible_spans(start, stop, visibility):
-            yield drawing, left, right
+            add(lane, 'full_frame', left, right, drawing['image']['path'])
 
 
 def from_production(scenes, clips=()):
@@ -169,7 +183,8 @@ def from_production(scenes, clips=()):
                 add(lane, 'key', origin + frame, label='instance key')
             visibility = [(origin + key['frame'], key['value'])
                           for key in tracks.get('root', {}).get('visible', {}).get('keys', [])]
-            for placement in instance.get('clips', []):
+            placements = instance.get('clips', [])
+            for i, placement in enumerate(placements):
                 start, end = placement['start_frame'], placement['end_frame']
                 add(lane, 'clip', origin + start, origin + end, placement['clip'])
                 if placement.get('transition', {}).get('kind') == 'cut':
@@ -181,11 +196,15 @@ def from_production(scenes, clips=()):
                 if duration <= 0:
                     raise ValueError('Clip duration must be positive')
                 clip_keys = list(keys(clip.get('tracks', {}))) + list(keys(clip.get('root', {})))
-                contacts, events = clip.get('contacts', []), clip.get('events', [])
-                if not (clip_keys or contacts or clip.get('full_frames') or events):
+                events = clip.get('events', [])
+                if not (clip_keys or clip.get('contacts') or clip.get('full_frames') or events):
                     continue
                 loop = clip.get('mode') == 'loop'
                 hold = clip.get('mode') == 'hold'
+                # An early stop freezes elapsed time before exit can take effect.
+                drawing_visibility = visibility
+                if not visibility and clip.get('completion') == 'exit' and end - start >= duration:
+                    drawing_visibility = [(origin + start + duration, False)]
                 if loop and (end - start + duration - 1) // duration > MAX_MARKS:
                     raise ValueError('Too many clip repetitions')
                 offsets = range(0, end - start, duration) if loop else (0,)
@@ -195,15 +214,15 @@ def from_production(scenes, clips=()):
                     for frame in clip_keys:
                         if base + frame <= limit and (not hold or frame == 0):
                             add(lane, 'key', base + frame, label='clip key')
-                    for contact, a, b in placed_intervals(contacts, base, origin + end, clip):
-                        label = ' / '.join(contact[k] for k in ('kind', 'component', 'anchor', 'target')
-                                           if k in contact)
-                        add(lane, 'contact', a, b, label or 'contact')
-                    for drawing, a, b in placed_drawings(clip, base, origin + end, visibility):
-                        add(lane, 'full_frame', a, b, drawing['image']['path'])
+                    add_pose_spans(lane, clip, base, origin + end, drawing_visibility)
                     for event in events:
                         if base + event['frame'] < limit and (not hold or event['frame'] == 0):
                             add(lane, event['type'], base + event['frame'], label=event.get('id', ''))
+                gap_end = (placements[i + 1]['start_frame'] if i + 1 < len(placements)
+                           else shot['duration_frames'])
+                if end < gap_end:
+                    add_pose_spans(lane, clip, origin + end, origin + gap_end, drawing_visibility,
+                                   frozen_frame=retained_frame(clip, end - start))
         for frame in keys(shot.get('camera', {})):
             add(chart.lane('Camera'), 'key', origin + frame, label='camera key')
         for prop in shot.get('props', []):
