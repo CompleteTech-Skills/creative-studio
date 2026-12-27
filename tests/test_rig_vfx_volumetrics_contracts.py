@@ -112,6 +112,8 @@ class Contracts(unittest.TestCase):
             (cloud.replace('0.95', '-9.5e-1'), None),
             (cloud.replace('"density_scale": 1.0', '"density_scale": -1e-400'), '/density_scale'),
             (splash.replace('[0.2]', '[1e400]'), '/frames/0/radii/0'),
+            (splash.replace('0.5', '1e-400'), None),
+            (splash.replace('[0.2]', '[1e-400]'), None),
             (splash.replace('0.5', '1.00000000000000001'), None),
             (splash.replace('[0.2]', '[0.99999999999999999]'), None),
             (splash.replace('[[0, 0, 0]]', '[[0, -0.99999999999999999, 0]]'), None),

@@ -38,6 +38,10 @@ def _normalize_numbers(value, schema, path=''):
         if schema.get('type') == 'integer':
             require(native.is_integer() and value == Decimal.from_float(native),
                     'VFX_VOLUMETRICS_CONTRACT', 'Expected an exact integer.', stage=STAGE, asset=path)
+        # Only the validation copy needs a float. Keep positive decimals above
+        # the strict zero bound even when conversion underflows.
+        if native == 0 and schema.get('exclusiveMinimum') == 0 and value > 0:
+            return math.nextafter(0.0, 1.0)
         return native
     return value
 
