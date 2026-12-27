@@ -5,7 +5,7 @@ import shutil
 import subprocess
 import tempfile
 import numpy as np
-from rig_contracts import validate_contract
+from rig_contracts import DEFAULT_LIMITS, validate_contract
 from rig_errors import RigError, atomic_json, read_json, require, sha256
 
 
@@ -64,14 +64,24 @@ def export_blender(rig,destination,*,executable=None,timeout=None,verify=True):
         from rig_models import rig_signature
         report.update(schema_version=1,format='blend',path=str(destination),sha256=sha256(destination),independent=True,reader='Blender',reopened=verify,
                       rig_sha256=rig_signature(rig.manifest),source_glb_sha256=sha256(source))
+        maximum=DEFAULT_LIMITS['source_bytes']
+        warnings=[]
+        for output in ([destination, exported] if verify else [destination]):
+            size=output.stat().st_size
+            if size>maximum:
+                warnings.append(dict(code='RIG_LIMIT_SOURCE',
+                    message=f'{output.name} is {size} bytes; import accepts at most {maximum} by default. Other programs can use the file. To import it here again, use smaller images or split the model.',
+                    expected=maximum,observed=size))
+        if warnings:report['warnings']=warnings
         return validate_contract(report, 'RigExportReceipt')
 
 
 def import_blend(path,*,scale=1.,limits=None,executable=None):
     from rig_import import _gltf_model
-    from rig_contracts import DEFAULT_LIMITS
     limits=limits or DEFAULT_LIMITS;path=Path(path).absolute()
-    require(path.stat().st_size<=limits['source_bytes'],'RIG_LIMIT_SOURCE','Blender input exceeds its byte budget.')
+    size=path.stat().st_size;maximum=limits['source_bytes']
+    require(size<=maximum,'RIG_LIMIT_SOURCE',f'{path.name} is {size} bytes; the source limit is {maximum}.',
+            asset=path.name,expected=maximum,observed=size)
     with tempfile.TemporaryDirectory(prefix='hatch-blend-import-') as temporary:
         root=Path(temporary);output=root/'derived.glb'
         report=_run(dict(mode='import',input=str(path),export=str(output),report=str(root/'report.json'),samples=[]),executable=executable,timeout=limits['timeout_seconds'])

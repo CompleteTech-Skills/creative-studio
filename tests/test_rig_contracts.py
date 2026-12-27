@@ -189,6 +189,82 @@ class RigContractTests(unittest.TestCase):
             with self.subTest(warnings=warnings), self.assertRaises(RigError):
                 validate_contract({**receipt, 'warnings': warnings}, 'RigExportReceipt')
 
+    def test_blender_export_size_warnings_and_receipts(self):
+        from rig_blender import export_blender
+        from rig_animation import evaluate_animation
+        from rig_skinning import evaluate_deformation
+        from rig_contracts import DEFAULT_LIMITS
+
+        template = json.loads((ROOT / 'examples/rig-3d/robotic/validation/blender.json').read_text())
+        clip_name, clip = next(iter(self.rig.clips.items()))
+        pose = evaluate_animation(self.rig, clip, 0.)['pose']
+        positions = evaluate_deformation(self.rig, pose)
+        mesh = self.rig.geometry.meshes[0]
+        # The exporter samples all vertices when there are fewer than 24.
+        import numpy as np
+        indices = np.linspace(0, len(mesh.positions)-1, min(24, len(mesh.positions)), dtype=int)
+        points = positions[mesh.id]['positions'][indices].tolist()
+        validator = Draft202012Validator(schemas()['rig-export.schema.json'])
+        for blend_size, glb_size, verify in ((8, 8, True), (9, 8, True), (8, 9, True),
+                                             (9, 9, True), (9, 9, False), (8, 9, False)):
+            with self.subTest(blend=blend_size, glb=glb_size, verify=verify):
+                output = self.root / 'character.blend'
+                output.with_suffix('.roundtrip.glb').unlink(missing_ok=True)
+                def worker(job, **kwargs):
+                    result = deepcopy(template)
+                    if job['mode'] == 'create':
+                        Path(job['output']).write_bytes(b'b' * blend_size)
+                    else:
+                        Path(job['export']).write_bytes(b'g' * glb_size)
+                        result['samples'] = [dict(clip=clip_name, time=0., matched=['mesh'],
+                                                  meshes={mesh.id: points}, bones={})]
+                    for key in ('schema_version', 'format', 'path', 'sha256', 'independent',
+                                'reader', 'reopened', 'rig_sha256', 'source_glb_sha256',
+                                'max_vertex_error_m', 'max_joint_error_m', 'compared_vertices',
+                                'tolerance_m', 'roundtrip_path', 'roundtrip_sha256'):
+                        result.pop(key, None)
+                    return result
+                with patch.dict(DEFAULT_LIMITS, {'source_bytes': 8}), patch('rig_blender._run', side_effect=worker):
+                    receipt = export_blender(self.rig, output, verify=verify)
+                validator.validate(receipt)
+                validate_contract(receipt, 'RigExportReceipt')
+                expected = [(output.name, blend_size)] if blend_size > 8 else []
+                if verify and glb_size > 8:
+                    expected.append((output.with_suffix('.roundtrip.glb').name, glb_size))
+                warnings = receipt.get('warnings', [])
+                self.assertEqual(len(warnings), len(expected))
+                self.assertEqual('warnings' in receipt, bool(expected))
+                for warning, (name, size) in zip(warnings, expected):
+                    self.assertEqual((warning['code'], warning['expected'], warning['observed']),
+                                     ('RIG_LIMIT_SOURCE', 8, size))
+                    self.assertIn(name, warning['message'])
+                    self.assertIn(str(size), warning['message'])
+                    self.assertIn('8', warning['message'])
+                self.assertEqual(receipt['reopened'], verify)
+                self.assertTrue(receipt['ok'])
+                if not verify:
+                    self.assertFalse(output.with_suffix('.roundtrip.glb').exists())
+                for bad in ([], [{'code': 'RIG_LIMIT_SOURCE'}]):
+                    with self.assertRaises(RigError):
+                        validate_contract({**receipt, 'warnings': bad}, 'RigExportReceipt')
+
+    def test_direct_obj_and_blend_oversize_diagnostics_before_worker(self):
+        from rig_import import load_character_model
+        from rig_contracts import DEFAULT_LIMITS
+        for suffix in ('.obj', '.blend'):
+            path = self.root / ('too-large' + suffix)
+            path.write_bytes(b'123456789')
+            with self.subTest(suffix=suffix), patch('rig_blender._run') as worker:
+                with self.assertRaises(RigError) as caught:
+                    load_character_model(path, limits={**DEFAULT_LIMITS, 'source_bytes': 8})
+                error = caught.exception.report
+                self.assertEqual(error['code'], 'RIG_LIMIT_SOURCE')
+                self.assertEqual((error['asset'], error['observed'], error['expected']), (path.name, 9, 8))
+                self.assertIn(path.name, error['message'])
+                self.assertIn('9', error['message'])
+                self.assertIn('8', error['message'])
+                worker.assert_not_called()
+
     def test_retained_blender_report_contract_requires_reopen_evidence(self):
         # This is schema coverage of retained real Blender output, not a new
         # Blender execution. Opt-in integration tests execute both modes.
@@ -198,6 +274,10 @@ class RigContractTests(unittest.TestCase):
         validate_contract(receipt, 'RigExportReceipt')
         validator = Draft202012Validator(schemas()['rig-export.schema.json'])
         validator.validate(receipt)
+        large = {**receipt, 'warnings': [dict(code='RIG_LIMIT_SOURCE', message='Large blend.',
+                                               expected=256*1024**2, observed=2**32)]}
+        validate_contract(large, 'RigExportReceipt')
+        validator.validate(large)
         for field in ('roundtrip_sha256', 'roundtrip_path', 'compared_vertices',
                       'max_vertex_error_m', 'max_joint_error_m', 'tolerance_m'):
             invalid = deepcopy(receipt)
