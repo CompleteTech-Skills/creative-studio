@@ -11,6 +11,35 @@ from rig_loop_trim import extract_root_motion, restore_root_motion
 
 
 class RootMotionTests(unittest.TestCase):
+    def test_step_loop_uses_serialized_endpoint_precision(self):
+        self.clip.update(duration=.6, loop=True, tracks=[self.track])
+        self.track.update(interpolation='STEP', times=[0., .3, np.float32(.6)],
+                          values=[[2., 0., -3.], [3., 1., -1.], [5., 0., 4.]])
+        validate_animation(self.rig, self.clip)
+        # The last key is within validation tolerance but still after playback ends.
+        with self.assertRaises(RigError) as caught:
+            extract_root_motion(self.rig, self.clip)
+        self.assertEqual(caught.exception.report['code'], 'RIG_ROOT_MOTION_VERTICAL_LOOP')
+        np.testing.assert_array_equal(evaluate_track(self.track, .6), [3., 1., -1.])
+
+    def test_step_endpoint_round_trip_direct_and_json(self):
+        self.clip.update(loop=True, tracks=[self.track])
+        self.track.update(interpolation='STEP', times=[0., .3, np.float32(.6)],
+                          values=[[2., 0., -3.], [3., 0., -1.], [5., 0., 4.]])
+        for duration, key in ((.6, 1), (np.float32(.6), 2)):
+            with self.subTest(duration=duration):
+                self.clip['duration'] = duration
+                outputs = extract_root_motion(self.rig, self.clip)
+                expected = self.track['values'][key]
+                pose = evaluate_animation(self.rig, self.clip, .6, loop=True,
+                                          constraints=False, contacts=False)['pose']
+                np.testing.assert_array_equal(pose['bones'][self.root]['translation'], [3., 0., -1.])
+                np.testing.assert_array_equal(evaluate_track(self.track, duration), expected)
+                for stationary, motion in (outputs, json.loads(json.dumps(outputs))):
+                    restored = restore_root_motion(self.rig, stationary, motion)
+                    np.testing.assert_array_equal(
+                        evaluate_track(restored['tracks'][0], restored['duration']), expected)
+
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
@@ -124,7 +153,11 @@ class RootMotionTests(unittest.TestCase):
                 self.assertIsInstance(self.track['values'][1][0], np.float32)
                 self.assertEqual(restore_root_motion(self.rig, stationary, motion), before)
                 saved = json.dumps([stationary, motion], allow_nan=False)
-                self.assertEqual(restore_root_motion(self.rig, *json.loads(saved)), before)
+                restored = restore_root_motion(self.rig, *json.loads(saved))
+                for time in (.45, .6, .8):
+                    np.testing.assert_array_equal(evaluate_track(self.track, time),
+                                                  evaluate_track(restored['tracks'][-1], time))
+                self.assertEqual(restored, before)
 
     def test_absent_root_track(self):
         self.clip['tracks'].pop()

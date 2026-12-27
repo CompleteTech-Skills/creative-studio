@@ -24,9 +24,9 @@ def validate_animation(rig: RigAsset, clip: dict) -> dict:
     for track in clip['tracks']:
         key = (track['target'], track['path'])
         require(key not in seen, 'RIG_ANIMATION_DUPLICATE', 'A clip cannot repeat a target/path channel.');seen.add(key)
-        times = np.array(track['times']);values = np.array(track['values'], dtype=float)
+        times = np.array(track['times'], dtype=float);values = np.array(track['values'], dtype=float)
         require(times.ndim == 1 and len(times) == len(values) and np.all(np.diff(times) > 0)
-                and times[0] >= 0 and times[-1] <= clip['duration']+1e-7,
+                and times[0] >= 0 and times[-1] <= float(clip['duration'])+1e-7,
                 'RIG_ANIMATION_TIME', 'Clip keys must have ordered times within its duration.')
         keys += len(times)
         if track['path'] == 'weights':
@@ -61,7 +61,9 @@ def validate_animation(rig: RigAsset, clip: dict) -> dict:
 
 
 def evaluate_track(track: dict, time: float) -> np.ndarray:
-    times = track['times'];values = np.asarray(track['values'], dtype=float)
+    # Match JSON precision before comparing endpoints or choosing a key interval.
+    time = float(time)
+    times = np.asarray(track['times'], dtype=float);values = np.asarray(track['values'], dtype=float)
     require(math.isfinite(time), 'RIG_NONFINITE', 'Animation time must be finite.')
     if time <= times[0]:return values[0].copy()
     if time >= times[-1]:return values[-1].copy()
@@ -70,7 +72,7 @@ def evaluate_track(track: dict, time: float) -> np.ndarray:
     if track['interpolation'] == 'STEP':return values[left].copy()
     if track['interpolation'] == 'CUBICSPLINE':
         a, b = values[left], values[right]
-        out_tangent = np.asarray(track['out_tangents'][left]);in_tangent = np.asarray(track['in_tangents'][right])
+        out_tangent = np.asarray(track['out_tangents'][left], dtype=float);in_tangent = np.asarray(track['in_tangents'][right], dtype=float)
         result = (2*u**3-3*u**2+1)*a+(u**3-2*u**2+u)*dt*out_tangent+(-2*u**3+3*u**2)*b+(u**3-u**2)*dt*in_tangent
         return quaternion(result) if track['path'] == 'rotation' else result
     if track['path'] == 'rotation':return slerp(values[left], values[right], u)
@@ -86,7 +88,8 @@ def evaluate_animation(rig: RigAsset, clip: dict | str, time: float, *, loop=Fal
     clip = rig.clips[clip] if isinstance(clip, str) else clip
     if not _validated:validate_animation(rig, clip)
     require(math.isfinite(time) and time >= 0, 'RIG_ANIMATION_TIME', 'Evaluation time must be finite and nonnegative.')
-    duration = clip['duration'];cycles = int(time//duration) if loop and clip['loop'] else 0
+    time = float(time)
+    duration = float(clip['duration']);cycles = int(time//duration) if loop and clip['loop'] else 0
     local_time = time % duration if loop and clip['loop'] else min(duration, time)
     pose = neutral_pose(rig.skeleton, clip['id']+'-pose')
     meshes = rig.geometry.by_id();root_id = rig.skeleton['root']

@@ -54,10 +54,9 @@ def _check_vertical_loop(clip, track):
 def extract_root_motion(rig, clip):
     """Return (in-place clip, companion), preserving the initial XZ position."""
     _check_input(rig, clip, 'embedded')
-    source = _root_track(rig, clip)
-    _check_vertical_loop(clip, source)
     result = _copy_clip_value(clip)
     track = _root_track(rig, result)
+    _check_vertical_loop(result, track)
     companion = dict(version=1, rig_id=clip['rig_id'], clip_id=clip['id'],
                      root=rig.skeleton['root'], duration=result['duration'], track=None)
     if track is not None:
