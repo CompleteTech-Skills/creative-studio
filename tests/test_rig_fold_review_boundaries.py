@@ -44,6 +44,51 @@ class FoldReview(unittest.TestCase):
         np.testing.assert_allclose(world['b39'][:3, 3], [0., 0., 1e-5], atol=1e-18, rtol=0.)
         np.testing.assert_allclose(world['b40'][:3, 3], 0., atol=1e-18, rtol=0.)
 
+    def test_fold_reports_unavoidable_branch_overflow_only_for_rigid_matches(self):
+        pin = dict(schema_version=1, id='pin', bone='branch', type='translation',
+                   minimum=0, maximum=0)
+        for solver in ('two-bone', 'fabrik'):
+            for pinned in (False, True):
+                with self.subTest(solver=solver, pinned=pinned):
+                    skeleton, pose, declaration = closed(
+                        solver, parent_scale=[2, 2, 2], first=[1, 1, 0])
+                    # Every rigid turn puts the full diagonal on Y. If a
+                    # limit fixes the first branch, FK fails on the second.
+                    names = ['branch', 'free'] if pinned else ['branch']
+                    for name in names:
+                        skeleton['bones'].append(dict(skeleton['bones'][2], id=name))
+                        pose['bones'][name] = dict(translation=[8e307, 8e307, 0.])
+                    with self.assertRaises(RigError) as caught:
+                        solve_ik(skeleton, pose, declaration, [0, 0, 0], pole=[0, 1, 0],
+                                 constraints=[pin] if pinned else [])
+                    self.assertEqual(caught.exception.report['code'], 'RIG_NONFINITE')
+                    self.assertEqual(caught.exception.report['asset'], names[-1])
+
+            # The seed still fits, but distinct stretches only allow signed
+            # axis permutations. None maps this diagonal onto a single axis.
+            with self.subTest(solver=solver, shear=True):
+                skeleton, pose, declaration = closed(
+                    solver, parent_scale=[2, 3, 4], first=[1, 1, 0])
+                skeleton['bones'].append(dict(skeleton['bones'][2], id='branch'))
+                pose['bones']['branch'] = dict(translation=[5.5e307, 5.5e307, 0.])
+                with self.assertRaises(RigError) as caught:
+                    solve_ik(skeleton, pose, declaration, [0, 0, 0], pole=[0, 1, 0])
+                self.assertEqual(caught.exception.report['code'], 'RIG_SHEAR')
+
+    def test_fold_reports_unavoidable_root_overflow(self):
+        # The seed splits its stretched X column across two coordinates.
+        # Steering that column onto Y exceeds float range for every twist.
+        for solver in ('two-bone', 'fabrik'):
+            with self.subTest(solver=solver):
+                skeleton, pose, declaration = closed(
+                    solver, parent_scale=[2, 2, 2], root_scale=[1e308, 1, 1],
+                    first=[1e-308, 0, 0])
+                pose['bones']['b1']['rotation'] = [0., 0., math.sin(math.pi / 8), math.cos(math.pi / 8)]
+                with self.assertRaises(RigError) as caught:
+                    solve_ik(skeleton, pose, declaration, [0, 0, 0], pole=[0, 1, 0])
+                self.assertEqual(caught.exception.report['code'], 'RIG_NONFINITE')
+                self.assertEqual(caught.exception.report['asset'], 'b1')
+
     def test_fold_turn_clamps_branch_before_fk_and_retries_remaining_overflow(self):
         limit = dict(schema_version=1, id='pin', bone='branch', type='translation',
                      minimum=0, maximum=0)
@@ -98,6 +143,12 @@ class FoldReview(unittest.TestCase):
                 world = evaluate_fk(skeleton, result.pose)
                 np.testing.assert_allclose(world['b3'][:3, 3], [1e308, 2, 1], atol=1e-12, rtol=0)
                 np.testing.assert_allclose(world['b4'][:3, 3], [1e308, 2, 0], atol=1e-12, rtol=0)
+                # Limiting the chain root alone leaves its parent out of range.
+                with self.assertRaises(RigError) as caught:
+                    solve_ik(skeleton, pose, declaration, [1e308, 2, 0],
+                             contact_pose=pose, constraints=limits[1:])
+                self.assertEqual(caught.exception.report['code'], 'RIG_NONFINITE')
+                self.assertEqual(caught.exception.report['asset'], 'b1')
 
     def test_carried_pole_turn_recovers_overflowing_seed_branch(self):
         travel = [1e308, 0., 0.]

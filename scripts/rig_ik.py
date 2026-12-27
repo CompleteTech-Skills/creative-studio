@@ -275,24 +275,24 @@ def _fold_root_transform(parent, frames, pivot, descendants, seed, source, targe
             if exc.report['code'] == 'RIG_SINGULAR_TRANSFORM':
                 return math.inf
             raise
-        # The normalized turn can be finite while the actual FK product
-        # overflows. Reject that twist before it can end the search.
-        with np.errstate(over='ignore', invalid='ignore'):
+        with np.errstate(over='ignore', under='ignore', invalid='ignore'):
             candidate = fk_parent @ local
             candidate[:3, 3] = pivot
-            if not np.isfinite(candidate).all():
-                return math.inf
-        # Compare actual FK columns in the same units as the seed. A
-        # globally normalized parent could erase an entire transverse axis.
-        with np.errstate(over='ignore', under='ignore'):
-            world = candidate[:3, :3] / column_scales
+            root_overflow = not np.isfinite(candidate).all()
+            if root_overflow:
+                # Check rigidity and pole alignment in seed units even when
+                # absolute FK overflows. Only a match warrants an FK error.
+                scaled_local = _fold_scale_columns(local[:3, :3], parent_scales[:, None], column_scales)
+                world = relative_parent @ scaled_local
+            else:
+                world = candidate[:3, :3] / column_scales
         if not np.isfinite(world).all():
             return math.inf
         turn = np.linalg.solve(scaled_root.T, world.T).T
         if np.linalg.det(turn) > 0 and np.max(np.abs(turn.T @ turn - identity)) <= roundoff:
             axis = turn @ source
             if pole_matches(axis):
-                if unknown_pivot:
+                if unknown_pivot or root_overflow:
                     return (np.max(np.abs(axis - direction))
                             if fits_after_constraints(oriented) else math.inf)
                 # A finite root can still overflow a descendant, including
@@ -1075,22 +1075,34 @@ def _solve_ik(skeleton: dict, pose: dict, chain: dict, target, *, pole,
                 rotation=oriented['rotation'], scale=oriented['scale'])
             return apply_pass(current)
 
+        fk_overflow = None
+
         def fits_after_constraints(oriented):
-            if not constrained:
+            nonlocal fk_overflow
+            # Replay the first rigid match to get the exact failing bone.
+            # Only constraints can repair subsequent overflows.
+            if fk_overflow is not None and not constrained:
                 return False
             try:
-                trial, _ = apply_turn(deepcopy(result), oriented)
-                evaluate_fk(skeleton, trial)
+                with np.errstate(over='ignore', invalid='ignore'):
+                    trial, _ = apply_turn(deepcopy(result), oriented)
+                    evaluate_fk(skeleton, trial)
             except RigError as exc:
-                if exc.report['code'] == 'RIG_NONFINITE':
-                    return False
-                raise
+                if exc.report['code'] != 'RIG_NONFINITE':
+                    raise
+                if fk_overflow is None:
+                    fk_overflow = exc.with_traceback(None)
+                return False
             return True
 
         try:
             oriented = _fold_root_transform(world[parent][:3, :3] if parent else np.eye(3),
                                             frames, pivot, descendants, seed, source, pole_delta,
                                             target_resolution, fits_after_constraints)
+        except RigError as exc:
+            if exc.report['code'] == 'RIG_SHEAR' and fk_overflow is not None:
+                raise fk_overflow from None
+            raise
         except np.linalg.LinAlgError as exc:
             raise RigError('RIG_SINGULAR_TRANSFORM',
                            'Closed-chain pole steering needs a numerically invertible transform.') from exc
