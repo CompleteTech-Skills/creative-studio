@@ -280,7 +280,10 @@ def _read_restore_member(archive, source, name, size, archive_path):
 
 
 def restore_rig(archive_path,destination,*,limits=None):
-    archive_limits = merge_limits(limits)
+    require(limits is None or isinstance(limits, dict), 'RIG_LIMIT', 'Limits must be an object.')
+    # Snapshot once so the loader sees only the overrides validated for this restore.
+    overrides = None if limits is None else dict(limits)
+    archive_limits = merge_limits(overrides)
     archive_path=Path(archive_path);destination=Path(destination).absolute()
     _validate_publication_path(destination)
     require(archive_path.is_file() and not archive_path.is_symlink(),'RIG_ARCHIVE','Archive must be a regular file.')
@@ -366,7 +369,7 @@ def restore_rig(archive_path,destination,*,limits=None):
                         written+=len(chunk);require(written<=entry['bytes'],'RIG_ARCHIVE_SIZE','Expanded file exceeds inventory.')
                         output.write(chunk);digest.update(chunk)
                 require(digest.hexdigest()==entry['sha256'],'RIG_ARCHIVE_HASH','Restored bytes failed their hash.',asset=name)
-        rig = load_rig(temporary, limits=limits)
+        rig = load_rig(temporary, limits=overrides)
         require(rig_signature(rig.manifest)==inventory['rig_sha256'],'RIG_ARCHIVE_HASH','Restored rig signature differs.')
         _rename_no_replace(temporary,destination)
         return dict(path=str(destination),rig_sha256=inventory['rig_sha256'],files=len(entries),verified=True)

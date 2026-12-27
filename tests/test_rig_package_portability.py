@@ -452,20 +452,43 @@ class PackagePortabilityTests(unittest.TestCase):
         self.assertFalse(list(self.root.glob('.rig-restore-*')))
 
     def test_restore_enforces_partial_animation_limit_before_publication(self):
+        class FalseDict(dict):
+            def __bool__(self):
+                return False
+
         archive = self.archive_with({})
-        dest = self.root / 'out'
-        with self.assertRaises(RigError) as caught:
-            rig_package.restore_rig(archive, dest, limits={'fps': 10})
-        self.assertEqual(caught.exception.report['code'], 'RIG_LIMIT_ANIMATION')
-        self.assertFalse(dest.exists())
-        self.assertFalse(list(self.root.glob('.rig-restore-*')))
+        for kind in (dict, FalseDict):
+            with self.subTest(kind=kind.__name__):
+                dest = self.root / kind.__name__
+                with self.assertRaises(RigError) as caught:
+                    rig_package.restore_rig(archive, dest, limits=kind(fps=10))
+                self.assertEqual(caught.exception.report['code'], 'RIG_LIMIT_ANIMATION')
+                self.assertFalse(dest.exists())
+                self.assertFalse(list(self.root.glob('.rig-restore-*')))
+
+    def test_restore_snapshots_only_supplied_limits(self):
+        archive = self.archive_with({})
+        requested = {'fps': 24}
+        merge = rig_package.merge_limits
+
+        def change_after_validation(overrides):
+            result = merge(overrides)
+            requested['fps'] = 10
+            return result
+
+        with (patch.object(rig_package, 'merge_limits', side_effect=change_after_validation),
+              patch.object(rig_package, 'load_rig', wraps=rig_package.load_rig) as load):
+            rig_package.restore_rig(archive, self.root / 'out', limits=requested)
+        self.assertEqual(load.call_args.kwargs['limits'], {'fps': 24})
 
     def test_partial_and_unknown_limits(self):
         archive = self.archive_with({})
         rig_package.restore_rig(archive, self.root / 'out', limits={'fps': 24})
-        with self.assertRaises(RigError) as caught:
-            rig_package.restore_rig(archive, self.root / 'other', limits={'archve_bytes': 123})
-        self.assertEqual(caught.exception.report['code'], 'RIG_LIMIT')
+        for limits in ({'archve_bytes': 123}, [('fps', 24)]):
+            with self.subTest(limits=limits):
+                with self.assertRaises(RigError) as caught:
+                    rig_package.restore_rig(archive, self.root / 'other', limits=limits)
+                self.assertEqual(caught.exception.report['code'], 'RIG_LIMIT')
 
     def test_ordinary_archive_bytes_stable(self):
         a, b = self.root / 'a.zip', self.root / 'b.zip'
