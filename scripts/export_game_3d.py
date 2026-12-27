@@ -17,8 +17,9 @@ import os
 from pathlib import Path
 
 from rig_contracts import DEFAULT_LIMITS
-from rig_errors import atomic_bytes
+from rig_errors import atomic_bytes, object_hash, safe_path
 from rig_gltf import extras_object, read_gltf
+from rig_load_limits import LoadBudget, effective_limits
 from rig_models import load_rig, rig_signature
 from rig_validation import validate_rig
 
@@ -31,6 +32,24 @@ def _index(value, items, label):
     return value
 
 
+def _saved_root_motion(rig):
+    """Bind the validated clips to the files covered by the rig signature."""
+    descriptors = rig.manifest['animations']
+    if len(descriptors) != len(rig.clips) or {d['id'] for d in descriptors} != rig.clips.keys():
+        raise ValueError('Clip IDs differ from saved clips')
+    budget = LoadBudget(effective_limits(rig.manifest['limits'], None))
+    motions = {}
+    for descriptor in descriptors:
+        clip_id = descriptor['id']
+        path = safe_path(rig.root, descriptor['path'], exists=True)
+        saved = budget.json(path, expected_hash=descriptor['sha256'])
+        if (object_hash(saved) != object_hash(rig.clips[clip_id])
+                or saved['id'] != clip_id or saved['version'] != descriptor['version']):
+            raise ValueError('Clip contents differ from saved clips')
+        motions[clip_id] = saved['root_motion']
+    return motions
+
+
 def generate_sidecar(rig, glb, target, *, source_bytes=DEFAULT_LIMITS['source_bytes']):
     """Return metadata, reading at most source_bytes from the native GLB."""
     if type(source_bytes) is not int or not 1 <= source_bytes <= 0xFFFFFFFF:
@@ -41,6 +60,7 @@ def generate_sidecar(rig, glb, target, *, source_bytes=DEFAULT_LIMITS['source_by
         raise ValueError('Expected a GLB file')
     if not validate_rig(rig)['ok']:
         raise ValueError('Native rig validation failed')
+    motions = _saved_root_motion(rig)
     captured = read_gltf(glb, {**DEFAULT_LIMITS, 'source_bytes': source_bytes})
     doc = captured.json
     # Native GLBs are self-contained. Images are not loaded by read_gltf,
@@ -86,12 +106,12 @@ def generate_sidecar(rig, glb, target, *, source_bytes=DEFAULT_LIMITS['source_by
                           'material': material, 'material_name': materials[material].get('name') if material is not None else None,
                           'status': 'mapped' if material is not None else 'default'})
     clips = []
-    for clip_id, clip in sorted(rig.clips.items()):
+    for clip_id, root_motion in sorted(motions.items()):
         matches = [i for i, animation in enumerate(animations) if animation.get('name') == clip_id]
         status = 'unresolved' if not matches else 'ambiguous' if len(matches) > 1 else 'mapped'
-        if len(matches) == 1 and extras_object(animations[matches[0]], 'hatch').get('root_motion') != clip['root_motion']:
+        if len(matches) == 1 and extras_object(animations[matches[0]], 'hatch').get('root_motion') != root_motion:
             status = 'conflict'
-        clips.append({'id': clip_id, 'root_motion': clip['root_motion'], 'status': status,
+        clips.append({'id': clip_id, 'root_motion': root_motion, 'status': status,
                       'animation': matches[0] if len(matches) == 1 else None, 'candidates': matches})
     return {'schema_version': 1, 'target': target,
             'source': {'glb_sha256': captured.source_sha256, 'rig_sha256': signature},

@@ -142,6 +142,32 @@ class GameSidecarTests(unittest.TestCase):
                                      str(self.root / 'out.json'), '--source-bytes', value], capture_output=True)
             self.assertNotEqual(result.returncode, 0)
 
+    def test_unsaved_clip_changes_are_rejected(self):
+        from export_game_3d import generate_sidecar
+        saved = self.rig.clips
+        for change in ('delete', 'add', 'root_motion', 'fps'):
+            with self.subTest(change=change):
+                clips = self.rig.clips = deepcopy(saved)
+                if change == 'delete':
+                    del clips['bend']
+                elif change == 'add':
+                    clips['extra'] = dict(clips['bend'], id='extra')
+                elif change == 'root_motion':
+                    clips['bend']['root_motion'] = 'in-place'
+                else:
+                    clips['bend']['fps'] = 24
+                self.assertTrue(validate_rig(self.rig)['ok'])
+                with self.assertRaisesRegex(ValueError, 'saved clips'):
+                    generate_sidecar(self.rig, self.glb, 'unity')
+
+    def test_saved_clip_digest_is_verified(self):
+        from export_game_3d import generate_sidecar
+        path = self.rig.root / self.rig.manifest['animations'][0]['path']
+        path.write_bytes(path.read_bytes() + b' ')
+        with self.assertRaises(RigError) as error:
+            generate_sidecar(self.rig, self.glb, 'unity')
+        self.assertEqual(error.exception.report['code'], 'RIG_HASH')
+
     def test_wrong_rig_provenance_is_rejected(self):
         from export_game_3d import generate_sidecar
         other = fixture(self.root, name='other')
