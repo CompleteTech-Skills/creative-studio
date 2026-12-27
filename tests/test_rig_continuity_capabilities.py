@@ -4,6 +4,7 @@ from datetime import datetime, timezone, timedelta
 import hashlib
 import json
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -21,6 +22,16 @@ from rig_errors import RigError
 REPO = Path(__file__).resolve().parents[1]
 
 
+def probe_failure(returncode, stderr):
+    """Describe a failed probe without copying arbitrary child output."""
+    last = stderr.strip().rpartition('\n')[2]
+    match = re.match(r'^([A-Za-z][A-Za-z0-9_]*)(?::|$)', last)
+    known = {'AssertionError', 'ImportError', 'ModuleNotFoundError', 'OSError',
+             'RuntimeError', 'SyntaxError', 'TypeError', 'ValueError', 'RigError'}
+    error = match.group(1) if match and match.group(1) in known else 'Probe failed'
+    return f'{error} (exit status {returncode})'
+
+
 class CapabilityTest(unittest.TestCase):
 
     def setUp(self):
@@ -29,6 +40,14 @@ class CapabilityTest(unittest.TestCase):
         (self.root/'evidence').mkdir()
         (self.root/'project.json').write_bytes(b'{"fixture":true}\n')
         self.project = pointer(self.root, self.root/'project.json', kind='project-revision')
+        self.hold_measured_peak()
+
+    def hold_measured_peak(self):
+        # A process peak never goes down, so the files that ran before this one would decide these tests.
+        # The real peak is measured in continuity_memory_probe.py, which has a process of its own.
+        peak = patch('continuity_capabilities._peak_memory_bytes', lambda: 64*1024*1024)
+        peak.start()
+        self.addCleanup(peak.stop)
 
     def tearDown(self): self.temp.cleanup()
 
@@ -250,6 +269,51 @@ class CapabilityTest(unittest.TestCase):
         self.assertEqual(result['outcome'],'failed')
         self.assertIn('disk reservation',result['checks'][0]['error'])
         self.assertEqual(before,set((self.root/'evidence').iterdir()))
+
+    def test_measured_peak_admits_native_work_and_refuses_waste(self):
+        # On Linux a child starts with the peak of the process that started it. The first process here is
+        # as large as a full test run, and the second one is small, so the probe starts clean.
+        relay = 'import subprocess, sys; raise SystemExit(subprocess.call(sys.argv[1:]))'
+        python = [sys.executable, '-I', '-S', '-c']
+        child = subprocess.run([*python, "b'x' * (300*1024*1024); " + relay, *python, relay,
+                                sys.executable, str(REPO/'tests/continuity_memory_probe.py')],
+                               capture_output=True, text=True, check=False)
+        self.assertEqual(child.returncode, 0, probe_failure(child.returncode, child.stderr))
+        report = json.loads(child.stdout)
+        reservation = 256*1024*1024
+        self.assertEqual([(row['capability'], row['outcome'], row['error']) for row in report['native']],
+            [('geometry-inspection', 'partial', None), ('scene-animation-evaluation', 'partial', None),
+             ('rig-compatibility', 'partial', None), ('visual-reference', 'supported_fallback', None),
+             ('gpu-rendering', 'supported_fallback', None), ('video-encoding', 'partial', None)])
+        for row in report['native']:
+            self.assertGreater(row['peak'], 0)
+            self.assertLessEqual(row['peak'], reservation)
+        self.assertEqual([row['outcome'] for row in report['repeated']], ['failed', 'partial', 'partial'] * 20)
+        self.assertTrue(all(row['gates'] == ['integrity'] for row in report['repeated'][::3]))
+        for row in report['repeated']:
+            if row['outcome'] != 'failed':
+                self.assertGreater(row['peak'], 0)
+                self.assertLessEqual(row['peak'], reservation)
+        during, after = report['waste_during_work'], report['work_after_waste']
+        self.assertEqual((during['outcome'], during['gates'], during['executed']),
+                         ('failed', ['resource-memory_bytes'], True))
+        self.assertGreater(during['peak'], reservation)
+        self.assertEqual((after['outcome'], after['gates'], after['executed']),
+                         ('failed', ['resource-memory_bytes'], False))
+        self.assertRegex(after['error'], r'process peak memory \d+ bytes exceeds reservation 268435456 bytes')
+        self.assertTrue(report['other_tests_unaffected'])
+
+    def test_probe_failure_does_not_expose_child_output(self):
+        for stderr, expected in [
+            ('/private/python: cannot open file /private/probe', 'Probe failed'),
+            ('C:\\private\\python.exe: cannot open file', 'Probe failed'),
+            ('Traceback\nValueError: /private/file', 'ValueError'),
+            ('RigError: details\n/private/file', 'Probe failed'),
+            ('SyntaxError: /private/file', 'SyntaxError'),
+            ('', 'Probe failed'),
+        ]:
+            with self.subTest(stderr=stderr):
+                self.assertEqual(probe_failure(2, stderr), f'{expected} (exit status 2)')
 
     def test_visual_comparison_cannot_clear_visual_gate_by_omission(self):
         request=self.request('visual-comparison')
