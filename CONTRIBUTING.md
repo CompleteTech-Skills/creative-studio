@@ -61,6 +61,10 @@ Other CI checks and their setup are in the [rig workflow](.github/workflows/rig-
 delivery command for the complete gate that CI runs. CI runs the 3D checks as
 separate jobs, never as `--test-scope all`.
 
+CI tests every pull request on the latest `main`, so it doesn't test the merge again. The
+workflows also run on Mondays and Thursdays. The 2D compatibility gate runs only then,
+because the Linux delivery job runs the same test files on each pull request.
+
 To run every `tests/test_*.py` file directly in `tests/`, use the last command.
 The separate `tests/optional/` suites run in their own workflows, linked above
 and in the switch table below. Without every required tool the command ends with
@@ -84,7 +88,7 @@ Some tests stay off until a switch is set to `1`:
 | `HATCH_ANALYSIS_BACKEND_TEST` | OpenCV backend in `tests/optional/test_decomposition_analysis_backend.py`; [image analysis job](.github/workflows/decomposition-analysis.yml) | Install `requirements-analysis.txt` |
 | `HATCH_SILENT_MEDIA_TEST` | `tests/test_silent_video.py` and native `tests/optional/test_silent_video*native.py`; [silent video job](.github/workflows/silent-video.yml) | FFmpeg and ffprobe |
 | `HATCH_SILENT_BLENDER_TEST` | `tests/optional/test_silent_video_blender_adapter.py`; [rig Blender job](.github/workflows/rig-3d.yml) | `HATCH_BLENDER` |
-| `HATCH_SCENE3D_WINDOWS_SNAPSHOT` | `tests/optional/test_scene3d_snapshot_publication_windows.py`; [Windows snapshot job](.github/workflows/atomic-windows.yml) | Windows |
+| `HATCH_SCENE3D_WINDOWS_SNAPSHOT` | `tests/optional/test_scene3d_snapshot_publication_windows.py`; [filesystem job](.github/workflows/filesystem-publication.yml) | Windows |
 
 In a POSIX shell, put a switch before the command, as in
 `HATCH_RIG_INTEROP_TEST=1 python scripts/test_rig_gate.py interoperability`. In

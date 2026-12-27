@@ -138,7 +138,7 @@ class DependencyDocumentTests(unittest.TestCase):
         self.assertIn('`tests/optional/`', self.gates)
         for workflow in ('rig-3d.yml', 'lookdev-pbr.yml', 'physics-backends.yml',
                          'scene3d-service.yml', 'silent-video.yml', 'decomposition-analysis.yml',
-                         'render3d-verification.yml', 'atomic-windows.yml'):
+                         'render3d-verification.yml', 'filesystem-publication.yml'):
             self.assertIn('.github/workflows/' + workflow, self.gates)
         for command in ('generate_schemas.py', 'generate_rig_templates.py'):
             self.assertIn('python scripts/' + command + ' --check', self.gates)

@@ -1,13 +1,23 @@
 name: LookDev style and color execution
-on: [push, pull_request, workflow_dispatch]
+on:
+  pull_request:
+  schedule:
+    # main only receives commits whose pull request was tested on the latest main.
+    # Two full runs a week catch changes in runners and downloads and keep caches warm.
+    - cron: '17 6 * * 1,4'
+  workflow_dispatch:
 permissions:
   contents: read
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
 defaults:
   run:
     shell: bash --noprofile --norc -eo pipefail {0}
 jobs:
   styles-and-ocio:
     runs-on: ubuntu-24.04
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:

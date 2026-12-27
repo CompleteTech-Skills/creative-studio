@@ -1,8 +1,10 @@
 name: Public production delivery
 
 on:
-  push:
-    branches: [main, 'fix/public-production-delivery']
+  schedule:
+    # main only receives commits whose pull request was tested on the latest main.
+    # Two full runs a week catch changes in runners and downloads and keep caches warm.
+    - cron: '17 6 * * 1,4'
   pull_request:
   workflow_dispatch:
 

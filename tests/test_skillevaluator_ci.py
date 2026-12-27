@@ -1297,7 +1297,7 @@ class WorkflowTests(unittest.TestCase):
         lines = [line for line in triggers.splitlines() if not line.lstrip().startswith('#')]
         paths = [path.relative_to(ROOT).as_posix() for path in (WORKFLOW, GATE)]
         filtered = ['  pull_request:', '    paths:', *(f'      - {path}' for path in paths)]
-        everywhere = ['  push:', '    branches: [main]', '  workflow_dispatch:']
+        everywhere = ['  schedule:', "    - cron: '17 6 * * 1,4'", '  workflow_dispatch:']
         # Once enforced, the check must report on every pull request.
         enforced = re.search(r'(?m)^  TIER1_MODE: (\w+)$', self.text).group(1) == 'enforce'
         self.assertEqual(lines, (['  pull_request:'] if enforced else filtered) + everywhere)

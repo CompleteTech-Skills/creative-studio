@@ -1,8 +1,10 @@
 name: 3D rigging and compatibility gates
 on:
   pull_request:
-  push:
-    branches: [main]
+  schedule:
+    # main only receives commits whose pull request was tested on the latest main.
+    # Two full runs a week catch changes in runners and downloads and keep caches warm.
+    - cron: '17 6 * * 1,4'
   workflow_dispatch:
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -16,7 +18,11 @@ defaults:
 jobs:
   compatibility-2d:
     name: Existing 2D compatibility
+    # Delivery (ubuntu-latest) runs the same test files on every pull request, in parallel.
+    # This run in a single process is left to the schedule. A skipped job counts as passed.
+    if: github.event_name != 'pull_request'
     runs-on: [self-hosted, linux, x64, cs-linux]
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -37,6 +43,7 @@ jobs:
   schema-math:
     name: 3D contracts and mathematical expectations
     runs-on: [self-hosted, linux, x64, cs-linux]
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -66,6 +73,7 @@ jobs:
   rig-generation-skinning:
     name: Rig generation and real skinning
     runs-on: [self-hosted, linux, x64, cs-linux]
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -84,6 +92,7 @@ jobs:
   animation-ik:
     name: Animation, constraints, contacts and IK
     runs-on: [self-hosted, linux, x64, cs-linux]
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -111,6 +120,7 @@ jobs:
   interchange:
     name: Import/export and Khronos interoperability
     runs-on: [self-hosted, linux, x64, cs-linux]
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -143,6 +153,7 @@ jobs:
   blender:
     name: Blender headless save/reopen and deformation
     runs-on: [self-hosted, linux, x64, cs-linux]
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -203,6 +214,7 @@ jobs:
     name: Three.js browser playback and vertex comparison
     # Playwright 1.55.0 supports Ubuntu 24.04; ubuntu-latest now selects 26.04.
     runs-on: [self-hosted, linux, x64, cs-linux]
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -223,6 +235,7 @@ jobs:
   demonstrations:
     name: Three-character and mechanical demonstrations
     runs-on: [self-hosted, linux, x64, cs-linux]
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -246,6 +259,7 @@ jobs:
   artifact-integrity:
     name: Operations, local API and archive restoration
     runs-on: [self-hosted, linux, x64, cs-linux]
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
