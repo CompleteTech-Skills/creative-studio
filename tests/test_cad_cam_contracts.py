@@ -20,9 +20,12 @@ FFF = dict(schema_version=1, kind='fff-support-estimate', overhang_angle_deg=90,
 
 class Contracts(unittest.TestCase):
     def run_spec(self, spec):
+        return self.run_raw(json.dumps(spec))
+
+    def run_raw(self, contents):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / 'spec.json'
-            path.write_text(json.dumps(spec))
+            path.write_text(contents)
             result = subprocess.run([sys.executable, str(CLI), 'validate', '--file', str(path)],
                                     capture_output=True, text=True)
         data = json.loads(result.stdout if result.returncode == 0 else result.stderr)
@@ -58,6 +61,28 @@ class Contracts(unittest.TestCase):
                 self.assertEqual(code, 2, result)
                 self.assertFalse(result['ok'])
                 self.assertIn('code', result['error'])
+
+    def test_discrete_numbers_do_not_round_into_valid_values(self):
+        cnc = json.dumps(dict(CNC, tabs=dict(count=1, width_mm=1)))
+        sheet = json.dumps(dict(SHEET, rotations_deg=[90]))
+        cases = [
+            (cnc.replace('"schema_version": 1', '"schema_version": 1.00000000000000001'), '/schema_version'),
+            (cnc.replace('"count": 1', '"count": 1.00000000000000001'), '/tabs/count'),
+            (sheet.replace('[90]', '[90.000000000000001]'), '/rotations_deg/0'),
+            (sheet.replace('[90]', '[1e-999]'), '/rotations_deg/0'),
+        ]
+        for contents, path in cases:
+            with self.subTest(contents=contents):
+                code, result = self.run_raw(contents)
+                self.assertEqual(code, 2, result)
+                self.assertEqual(result['error']['code'], 'CAD_CAM_SCHEMA')
+                self.assertEqual(result['error']['asset'], path)
+
+        for contents in (cnc.replace('"count": 1', '"count": 1.0'),
+                         sheet.replace('[90]', '[9e1]')):
+            with self.subTest(contents=contents):
+                code, result = self.run_raw(contents)
+                self.assertEqual(code, 0, result)
 
     def test_capabilities(self):
         result = subprocess.run([sys.executable, str(CLI), 'capabilities'], capture_output=True, text=True)

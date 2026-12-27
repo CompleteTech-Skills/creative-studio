@@ -21,7 +21,8 @@ def main(argv=None):
         else:
             with open(args.file, 'rb') as stream:
                 payload = stream.read(MAX_JSON_BYTES + 1)
-            result = validate_spec(decode_json(payload, max_bytes=MAX_JSON_BYTES))
+            result = validate_spec(decode_json(payload, max_bytes=MAX_JSON_BYTES,
+                                               mark_rounded_integers=True))
         print(json.dumps(result, indent=2, allow_nan=False))
         return 0
     except RigError as exc:

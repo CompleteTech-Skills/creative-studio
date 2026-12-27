@@ -7,7 +7,7 @@ validate_spec after schema validation.
 from copy import deepcopy
 
 from jsonschema import Draft202012Validator
-from rig_errors import RigError, finite_json
+from rig_errors import RigError, RoundedJsonInteger, finite_json
 
 MAX_JSON_BYTES = 65536
 MAX_VALUE = 1e9
@@ -64,6 +64,17 @@ def validate_spec(spec):
     if not isinstance(spec, dict) or not isinstance(spec.get('kind'), str) or spec['kind'] not in SCHEMAS:
         raise RigError('CAD_CAM_KIND', 'Expected a supported fabrication request kind.')
     kind = spec['kind']
+    discrete = [('/schema_version', spec.get('schema_version'))]
+    tabs = spec.get('tabs')
+    if kind == 'cnc-toolpath-spec' and isinstance(tabs, dict):
+        discrete.append(('/tabs/count', tabs.get('count')))
+    rotations = spec.get('rotations_deg')
+    if kind == 'sheet-nest-spec' and isinstance(rotations, list):
+        discrete.extend((f'/rotations_deg/{index}', value)
+                        for index, value in enumerate(rotations))
+    for path, value in discrete:
+        if isinstance(value, RoundedJsonInteger):
+            raise RigError('CAD_CAM_SCHEMA', 'Discrete value must not be rounded.', asset=path)
     error = next(Draft202012Validator(SCHEMAS[kind]).iter_errors(spec), None)
     if error is not None:
         path = '/' + '/'.join(str(part) for part in error.absolute_path)
