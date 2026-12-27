@@ -106,6 +106,7 @@ def _mapping(cmap, codes):
         n = segx2 // 2
         ends, starts, deltas, offsets = 14, 16+2*n, 16+4*n, 16+6*n
         _slice(sub, offsets, 2*n)
+        array_start = offsets + 2*n
         previous = -1
         for i in range(n):
             end, start = _u16(sub, ends+2*i), _u16(sub, starts+2*i)
@@ -113,8 +114,13 @@ def _mapping(cmap, codes):
             if start > end or start <= previous:
                 raise ValueError('damaged font: invalid cmap segments')
             previous = end
+            if offset:
+                first = offsets + 2*i + offset
+                if offset % 2 or first < array_start:
+                    raise ValueError('damaged font: invalid cmap range offset')
+                glyphs = _slice(sub, first, 2*(end-start+1))
             for code in codes[bisect_left(codes, start):bisect_right(codes, end)]:
-                glyph = _u16(sub, offsets+2*i+offset+2*(code-start)) if offset else code
+                glyph = _u16(glyphs, 2*(code-start)) if offset else code
                 if not offset or glyph:
                     result[code] = (glyph + delta) & 0xffff
     return result
@@ -285,6 +291,8 @@ class _Reader:
             elif flags & 128:
                 a, b, c, d = [v/16384 for v in struct.unpack_from('>hhhh', data, at)]; at += 8
             parts, child_phantoms = self.outline(child, active+(glyph,))
+            if len(all_points) + sum(map(len, parts)) > MAX_POINTS:
+                raise ValueError('font point limit exceeded')
             transformed = [[(a*x+c*y, b*x+d*y, on) for x,y,on in contour] for contour in parts]
             if xy:
                 dx, dy = args

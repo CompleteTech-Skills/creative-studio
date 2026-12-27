@@ -81,6 +81,14 @@ class TrueTypeTests(unittest.TestCase):
             self.assertEqual(len(result.outlines['A']), 2)
             self.assertEqual(result.outlines['A'][1].start[0] - result.outlines['A'][0].start[0], 100)
 
+    def test_compound_point_limit(self):
+        data = font([b'', simple(), compound()])
+        with mock.patch.object(bubble_truetype, 'MAX_POINTS', 5):
+            with self.assertRaisesRegex(ValueError, 'point limit'):
+                self.read(data)
+        with mock.patch.object(bubble_truetype, 'MAX_POINTS', 6):
+            self.assertEqual(len(self.read(data).outlines['A']), 2)
+
     def test_negative_composite_counts(self):
         expected = self.read(font([b'', simple(), compound()]))
         for count in (-2, -32768):
@@ -160,6 +168,24 @@ class TrueTypeTests(unittest.TestCase):
         self.assertEqual(self.read(font(glyphs, 4, code=0), '\0').widths['\0'], 500)
         with self.assertRaisesRegex(ValueError, 'no character'):
             self.read(font(glyphs, 4, code=0, array=0), '\0')
+
+    def test_format4_array_bounds(self):
+        glyphs = [b'', simple()]
+        # The segment delta maps array value 65 to glyph 1.
+        expected = self.read(font(glyphs, 4)).outlines
+        self.assertEqual(self.read(font(glyphs, 4, array=65)).outlines, expected)
+
+        for offset, end, entries in (
+                (2, 65, (65,)),       # Points into the sentinel's offset word.
+                (5, 65, (0, 0x4100)), # Unaligned, but reads 65 within the array.
+                (4, 66, (65,))):      # Only the requested A fits, B is missing.
+            sub = bytearray(subtable(1, 4, 65))
+            sub.extend(pack('H' * len(entries), *entries))
+            struct.pack_into('>H', sub, 2, len(sub))
+            struct.pack_into('>H', sub, 14, end)
+            struct.pack_into('>H', sub, 28, offset)
+            with self.subTest(offset=offset), self.assertRaisesRegex(ValueError, 'damaged font'):
+                self.read(font(glyphs, 4, first_map=sub))
 
     def test_phantom_attachment(self):
         metrics = pack('HhHhHh', 400, 0, 500, 20, 600, 30)
