@@ -86,6 +86,7 @@ def _unchanged(root, bindings):
 
 
 def render_direct_cache(cache, destination, executable=None):
+    started = time.monotonic()
     destination = p._new_destination(destination)
     initial = p.verify_cache(cache)
     with tempfile.TemporaryDirectory(prefix='hatch-physics-prepared-') as temporary:
@@ -131,8 +132,8 @@ def render_direct_cache(cache, destination, executable=None):
                    world_sha256=p.digest(p.canonical(world)), meshes=meshes,
                    worker_sha256=p.digest(worker), fixture=manifest['fixture'], replay=replay)
         backend = p.BlenderBackend(executable)
-        deadline = time.monotonic()+min(300., float(world['budgets']['timeout_seconds']))
-        identity = backend._discover(timeout=min(10., p._remaining(deadline)))
+        deadline = started+min(300., float(world['budgets']['timeout_seconds']))
+        identity = backend._discover(deadline=deadline)
         reports = []
         frame_count = len(p.parse((source/'states.json').read_bytes())['samples'])
         bindings = {'worker.py': p.digest(worker)}
@@ -147,7 +148,7 @@ def render_direct_cache(cache, destination, executable=None):
             _unchanged(root, bindings)
             report_path = root/'worker-report.json'
             if report_path.exists(): report_path.unlink()
-            p._run_process(backend._command(root), root, timeout=p._remaining(deadline),
+            p._run_process(backend._command(root), root, deadline=deadline,
                            memory_bytes=world['budgets']['memory_bytes'],
                            output_bytes=min(world['budgets']['temporary_bytes'], p.MAX_CACHE_BYTES), label=mode)
             _unchanged(root, bindings)
@@ -207,6 +208,7 @@ def render_direct_cache(cache, destination, executable=None):
                       len(replay_manifest) <= world['budgets']['bake_file_bytes'],
                       'PHYSICS_RESOURCE_LIMIT', 'Replay inventory exceeds admitted retained budget.')
             p._write(stage/'replay.json', replay_manifest)
+            p._remaining(deadline)
             p._publish(stage, destination)
         finally:
             if stage.exists(): shutil.rmtree(stage)
