@@ -1,0 +1,91 @@
+import json
+import math
+import os
+from pathlib import Path
+import shutil
+import struct
+import sys
+import tempfile
+import unittest
+
+import numpy as np
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / 'scripts'))
+import groom_cards
+from rig_models import validate_geometry
+from rig_gltf import export_geometry
+from rig_interop import validate_gltf
+
+
+def guide(**changes):
+    result = dict(spline='cubic', control_points=[[0, 0, 0], [0, 1, 0], [0, 2, 0], [0, 3, 0]],
+                  width_profile=[0.2, 0.1], twist_rad=0.4, cross_section='ribbon', segments=12)
+    result.update(changes)
+    return result
+
+
+class GroomCardsTests(unittest.TestCase):
+    def test_geometry_and_export(self):
+        cases = [guide(), guide(spline='catmull-rom', control_points=[[0, 0, 0], [0.1, 1, 0], [1, 2, .2], [1, 3, 1]]),
+                 guide(control_points=[[0, 0, 0], [.001, 1, 0], [.002, 2, .001], [.003, 3, 0]])]
+        for case in cases:
+            for section in ('ribbon', 'tube4', 'tube6'):
+                with self.subTest(spline=case['spline'], section=section):
+                    case['cross_section'] = section
+                    geometry = groom_cards.generate_geometry(case)
+                    validate_geometry(geometry)
+                    mesh = geometry.meshes[0]
+                    normals, uv = mesh.attributes['NORMAL'], mesh.attributes['TEXCOORD_0']
+                    self.assertTrue(np.isfinite(mesh.positions).all())
+                    np.testing.assert_allclose(np.linalg.norm(normals, axis=1), 1, atol=1e-6)
+                    self.assertEqual(uv[:, 1].min(), 0)
+                    self.assertEqual(uv[:, 1].max(), 1)
+                    tris = mesh.positions[mesh.triangles]
+                    face = np.cross(tris[:, 1]-tris[:, 0], tris[:, 2]-tris[:, 0])
+                    self.assertTrue(np.all(np.linalg.norm(face, axis=1) > 1e-12))
+                    self.assertTrue(np.all(np.sum(face * normals[mesh.triangles].mean(axis=1), axis=1) > 0))
+                    if section != 'ribbon':
+                        stride = int(section[-1]) + 1
+                        np.testing.assert_allclose(mesh.positions[::stride], mesh.positions[stride-1::stride], atol=1e-12)
+                        np.testing.assert_allclose(normals[::stride], normals[stride-1::stride], atol=1e-12)
+                        self.assertTrue(np.all(uv[::stride, 0] == 0))
+                        self.assertTrue(np.all(uv[stride-1::stride, 0] == 1))
+                    again = groom_cards.generate_geometry(case).meshes[0]
+                    np.testing.assert_array_equal(mesh.positions, again.positions)
+                    with tempfile.TemporaryDirectory() as tmp:
+                        path = Path(tmp) / 'hair.glb'
+                        export_geometry(geometry, path)
+                        raw = path.read_bytes()
+                        length = struct.unpack_from('<I', raw, 12)[0]
+                        doc = json.loads(raw[20:20+length])
+                        attrs = doc['meshes'][0]['primitives'][0]['attributes']
+                        self.assertTrue({'POSITION', 'NORMAL', 'TEXCOORD_0'} <= set(attrs))
+                        binary_start = 20 + length + 8
+                        for semantic, expected in [('POSITION', mesh.positions), ('NORMAL', normals), ('TEXCOORD_0', uv)]:
+                            accessor = doc['accessors'][attrs[semantic]]
+                            view = doc['bufferViews'][accessor['bufferView']]
+                            offset = binary_start + view.get('byteOffset', 0) + accessor.get('byteOffset', 0)
+                            values = np.frombuffer(raw, dtype='<f4', count=expected.size, offset=offset).reshape(expected.shape)
+                            np.testing.assert_allclose(values, expected, atol=1e-6)
+                        validator = Path(os.environ.get('HATCH_GLTF_VALIDATOR_ROOT', ROOT / 'tools/rig/node_modules/gltf-validator'))
+                        if shutil.which('node') and validator.exists():
+                            self.assertTrue(validate_gltf(path)['ok'])
+
+    def test_bad_input(self):
+        for changes in (dict(width_profile=[0, 1]), dict(width_profile=[-1, 1]),
+                        dict(width_profile=[math.nan, 1]), dict(segments=0), dict(segments=10000000),
+                        dict(control_points=[[0, 0, 0]] * 4),
+                        dict(control_points=[[0, 0, 0], [0, 0, 0], [0, 1, 0], [0, 2, 0]]),
+                        dict(twist_rad=math.inf), dict(cross_section='tube5')):
+            with self.subTest(changes=changes), self.assertRaises(ValueError):
+                groom_cards.generate_geometry(guide(**changes))
+
+    def test_twist_width_and_curve_affect_output(self):
+        a = groom_cards.generate_geometry(guide(twist_rad=0)).meshes[0].positions
+        b = groom_cards.generate_geometry(guide(twist_rad=1)).meshes[0].positions
+        self.assertFalse(np.allclose(a[-2:], b[-2:]))
+        self.assertAlmostEqual(np.linalg.norm(a[0]-a[1]), .2)
+        self.assertAlmostEqual(np.linalg.norm(a[-2]-a[-1]), .1)
+        curved = groom_cards.generate_geometry(guide(control_points=[[0, 0, 0], [1, 1, 0], [1, 2, 0], [0, 3, 0]])).meshes[0].positions
+        self.assertGreater(curved[:, 0].max(), .5)

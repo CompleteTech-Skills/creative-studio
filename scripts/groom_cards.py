@@ -1,0 +1,145 @@
+"""Generate unrigged hair-card geometry in canonical +Y-up meters.
+
+``generate_geometry`` accepts a mapping with ``spline`` (``cubic`` or
+``catmull-rom``), ``control_points``, ``width_profile``, ``twist_rad``,
+``cross_section`` and ``segments``. Cubic is a single four-control Bezier;
+Catmull-Rom is uniform, interpolates every control, and duplicates endpoints
+for evaluation. Width samples are linearly interpolated at equally spaced
+root-to-tip parameters; widths are full ribbon width or tube diameter.
+Twist is the total radians applied linearly from root to tip. Sampling is
+uniform in spline parameter, not arc length. Tube seams duplicate vertices.
+"""
+from __future__ import annotations
+
+import math
+import numpy as np
+
+from rig_models import Geometry, Mesh, validate_geometry
+
+MAX_SEGMENTS = 16384
+MAX_VERTICES = 1000000
+
+
+def _unit(vector):
+    length = np.linalg.norm(vector)
+    if not np.isfinite(length) or length <= 1e-12:
+        raise ValueError('Guide has an unusable tangent or degenerate geometry')
+    return vector / length
+
+
+def _sample(points, spline, t):
+    if spline == 'cubic':
+        a, b, c, d = points
+        s = 1 - t
+        return (s**3*a + 3*s*s*t*b + 3*s*t*t*c + t**3*d,
+                3*(s*s*(b-a) + 2*s*t*(c-b) + t*t*(d-c)))
+    scaled = t * (len(points) - 1)
+    i = min(int(scaled), len(points) - 2)
+    u = scaled - i
+    p0, p1 = points[max(i-1, 0)], points[i]
+    p2, p3 = points[i+1], points[min(i+2, len(points)-1)]
+    a, b, c, d = 2*p1, -p0+p2, 2*p0-5*p1+4*p2-p3, -p0+3*p1-3*p2+p3
+    return .5*(a+b*u+c*u*u+d*u*u*u), .5*(b+2*c*u+3*d*u*u)
+
+
+def generate_geometry(guide):
+    """Return a validated Geometry; reject invalid or collapsed guide meshes."""
+    if not isinstance(guide, dict):
+        raise ValueError('Guide must be a mapping')
+    section = guide.get('cross_section')
+    sides = {'ribbon': 1, 'tube4': 4, 'tube6': 6}.get(section)
+    spline = guide.get('spline')
+    segments = guide.get('segments')
+    if sides is None or spline not in ('cubic', 'catmull-rom'):
+        raise ValueError('Unsupported spline or cross section')
+    if type(segments) is not int or not 1 <= segments <= MAX_SEGMENTS:
+        raise ValueError('Invalid segment budget')
+    stride = sides + 1
+    if (segments + 1) * stride > MAX_VERTICES:
+        raise ValueError('Vertex budget exceeded')
+    try:
+        points = np.asarray(guide['control_points'], dtype=float)
+        widths = np.asarray(guide['width_profile'], dtype=float)
+        twist = float(guide['twist_rad'])
+    except (KeyError, TypeError, ValueError, OverflowError) as exc:
+        raise ValueError('Invalid guide data') from exc
+    if (points.ndim != 2 or points.shape[1:] != (3,) or len(points) < 2
+            or len(points) > MAX_SEGMENTS + 1 or spline == 'cubic' and len(points) != 4
+            or not np.isfinite(points).all() or not np.isfinite(twist)
+            or widths.ndim != 1 or not 2 <= len(widths) <= MAX_SEGMENTS + 1
+            or not np.isfinite(widths).all() or np.any(widths <= 0)):
+        raise ValueError('Invalid controls, widths or twist')
+    if np.any(np.linalg.norm(np.diff(points, axis=0), axis=1) <= 1e-12):
+        raise ValueError('Repeated controls are unusable')
+
+    positions = []
+    uv = []
+    previous_tangent = frame = None
+    width_parameters = np.linspace(0, 1, len(widths))
+    for row in range(segments + 1):
+        t = row / segments
+        center, derivative = _sample(points, spline, t)
+        tangent = _unit(derivative)
+        if frame is None:
+            axis = np.eye(3)[np.argmin(np.abs(tangent))]
+            frame = _unit(np.cross(tangent, axis))
+        else:
+            axis = np.cross(previous_tangent, tangent)
+            cosine = float(np.clip(np.dot(previous_tangent, tangent), -1, 1))
+            if cosine < -1 + 1e-10:
+                raise ValueError('Guide reverses tangent direction')
+            # Minimal rotation, including the near-parallel case.
+            frame = frame + np.cross(axis, frame) + np.cross(axis, np.cross(axis, frame))/(1 + cosine)
+            frame = _unit(frame - tangent*np.dot(frame, tangent))
+        previous_tangent = tangent
+        other = np.cross(tangent, frame)
+        angle = twist*t
+        rotated = math.cos(angle)*frame + math.sin(angle)*other
+        other = np.cross(tangent, rotated)
+        width = np.interp(t, width_parameters, widths)
+        for col in range(stride):
+            u = col / sides
+            if sides == 1:
+                offset = rotated * ((u - .5) * width)
+            else:
+                theta = 2*math.pi*(0 if col == sides else u)
+                offset = .5*width*(math.cos(theta)*rotated + math.sin(theta)*other)
+            positions.append(center + offset)
+            uv.append((u, t))
+    positions = np.asarray(positions)
+    triangles = []
+    for row in range(segments):
+        for col in range(sides):
+            a = row*stride+col
+            b, c, d = a+1, a+stride, a+stride+1
+            triangles.extend(((a, b, c), (b, d, c)))
+    triangles = np.asarray(triangles, dtype=np.uint32)
+    # Check the actual float32 output as well as native positions: GLB uses float32.
+    with np.errstate(over='ignore', invalid='ignore'):
+        portable = positions.astype(np.float32).astype(float)
+    if not np.isfinite(portable).all():
+        raise ValueError('Geometry cannot be represented in glTF')
+    faces = positions[triangles]
+    face_normals = np.cross(faces[:, 1]-faces[:, 0], faces[:, 2]-faces[:, 0])
+    portable_faces = portable[triangles]
+    portable_normals = np.cross(portable_faces[:, 1]-portable_faces[:, 0], portable_faces[:, 2]-portable_faces[:, 0])
+    if (not np.isfinite(face_normals).all() or np.any(np.linalg.norm(face_normals, axis=1) <= 1e-12)
+            or np.any(np.sum(face_normals * portable_normals, axis=1) <= 0)):
+        raise ValueError('Guide produces degenerate geometry')
+    normals = np.zeros_like(positions)
+    for corner in range(3):
+        np.add.at(normals, triangles[:, corner], face_normals)
+    if sides > 1:
+        for row in range(segments+1):
+            a, b = row*stride, row*stride+sides
+            normals[a] = normals[b] = normals[a] + normals[b]
+    lengths = np.linalg.norm(normals, axis=1)
+    if not np.isfinite(lengths).all() or np.any(lengths <= 1e-12):
+        raise ValueError('Guide produces unusable normals')
+    normals /= lengths[:, None]
+    if np.any(np.sum(face_normals * normals[triangles].mean(axis=1), axis=1) <= 0):
+        raise ValueError('Guide produces folded or inconsistent geometry')
+    geometry = Geometry([Mesh('hair', positions, triangles, attributes={
+        'NORMAL': normals, 'TEXCOORD_0': np.asarray(uv)})], materials=[{'doubleSided': sides == 1}])
+    validate_geometry(geometry)
+    return geometry
