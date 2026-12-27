@@ -1,0 +1,175 @@
+"""Export the static, per-bone subset of validated 2D vector rigs to Lottie v5.
+
+Inputs must already satisfy vector_rig2d_contracts.validate_contract. This module
+performs the additional cross-document and representability checks needed for export.
+"""
+from __future__ import annotations
+
+import math
+import re
+
+
+def _property(value):
+    return {'a': 0, 'k': value}
+
+
+def _transform(anchor, position, scale, rotation):
+    return {'a': _property(anchor), 'p': _property(position), 's': _property(scale),
+            'r': _property(rotation), 'o': _property(100)}
+
+
+def _multiply(left, right):
+    a, b, c, d = left
+    e, f, g, h = right
+    return [a*e+c*f, b*e+d*f, a*g+c*h, b*g+d*h]
+
+
+def _similar(matrix):
+    a, b, c, d = matrix
+    x, y = math.hypot(a, b), math.hypot(c, d)
+    return math.isclose(x, y, rel_tol=1e-9, abs_tol=1e-12) and abs(a*c+b*d) <= 1e-9*x*y
+
+
+def _color(value):
+    return [int(value[i:i+2], 16) / 255 for i in (1, 3, 5)] + [1]
+
+
+def _shape(path):
+    items = []
+    for contour in path['outline']:
+        vertices = contour['vertices']
+        points = [v['point'][:] for v in vertices]
+        def offsets(handle):
+            return [[v[handle][i] - v['point'][i] for i in range(2)] for v in vertices]
+        items.append({'ty': 'sh', 'ks': _property({'v': points, 'i': offsets('handle_in'),
+                                                    'o': offsets('handle_out'), 'c': contour['closed']})})
+    fill = path['fill']
+    if fill is not None:
+        items.append({'ty': 'fl', 'c': _property(_color(fill['color'])), 'o': _property(fill['opacity']*100),
+                      'r': {'nonzero': 1, 'evenodd': 2}[fill['rule']]})
+    stroke = path['stroke']
+    if stroke is not None:
+        items.append({'ty': 'st', 'c': _property(_color(stroke['color'])), 'o': _property(stroke['opacity']*100),
+                      'w': _property(stroke['width']), 'lc': {'butt': 1, 'round': 2, 'square': 3}[stroke['cap']],
+                      'lj': {'miter': 1, 'round': 2, 'bevel': 3}[stroke['join']], 'ml': stroke['miter_limit']})
+    items.append({'ty': 'tr', **_transform([0, 0], [0, 0], [100, 100], 0)})
+    return {'ty': 'gr', 'nm': path['id'], 'it': items}
+
+
+def export_lottie(rig, profile):
+    """Return a static one-frame composition, or raise ValueError if unsupported."""
+    if profile['layer_mapping']['mode'] != 'per-bone':
+        raise ValueError('Only per-bone layers are supported')
+    if rig['omitted_features']:
+        raise ValueError('Omitted SVG features cannot be exported')
+    bones = {bone['id']: bone for bone in rig['bones']}
+    names = {item['rig_id']: item['layer_name'] for item in profile['layer_mapping']['names']}
+    if not set(names) <= set(bones):
+        raise ValueError('Layer mapping references an unknown bone')
+    indices = {bone['id']: i + 1 for i, bone in enumerate(rig['bones'])}
+    # A layer is indivisible: paths on one bone must form one contiguous run.
+    seen, previous = set(), None
+    for path in rig['paths']:
+        bone = path['bone']
+        if bone != previous:
+            if bone in seen:
+                raise ValueError('Per-bone layers cannot preserve interleaved paths')
+            seen.add(bone)
+            previous = bone
+    x, y, width, height = rig['view_box']
+    fit = min(profile['width']/width, profile['height']/height)
+    offset = [(profile['width']-width*fit)/2 - x*fit, (profile['height']-height*fit)/2 - y*fit]
+    local = {}
+    for bone in rig['bones']:
+        a, b, c, d, e, f = bone['matrix']
+        sx = math.hypot(a, b)
+        if not sx or abs(a*c+b*d) > 1e-9 * sx * math.hypot(c, d):
+            raise ValueError('Sheared or singular bone transform is unsupported')
+        sy = (a*d-b*c)/sx
+        if not sy:
+            raise ValueError('Singular bone transform is unsupported')
+        local[bone['id']] = (sx, sy, math.degrees(math.atan2(b, a)))
+    def world(bone_id):
+        matrix = [fit, 0, 0, fit]
+        chain = []
+        while bone_id is not None:
+            bone = bones[bone_id]
+            chain.append(bone['matrix'][:4])
+            bone_id = bone['parent']
+        for part in reversed(chain):
+            matrix = _multiply(matrix, part)
+        return matrix
+    for path in rig['paths']:
+        stroke = path['stroke']
+        if stroke:
+            matrix = world(path['bone'])
+            if stroke['width_mode'] == 'uniform' and not _similar(matrix):
+                raise ValueError('Uniform stroke under nonuniform transform is unsupported')
+            if stroke['width_mode'] == 'fixed' and (not _similar(matrix) or not math.isclose(math.hypot(*matrix[:2]), fit, rel_tol=1e-9, abs_tol=1e-12)):
+                raise ValueError('Fixed stroke under scaling is unsupported')
+    layers = []
+    for bone in rig['bones']:
+        a, b, c, d, e, f = bone['matrix']
+        px, py = bone['pivot']
+        position = [a*px+c*py+e, b*px+d*py+f]
+        sx, sy, rotation = local[bone['id']]
+        if bone['parent'] is None:
+            position = [position[i]*fit+offset[i] for i in range(2)]
+            sx, sy = sx*fit, sy*fit
+        layer = {'ty': 4, 'ind': indices[bone['id']], 'nm': names.get(bone['id'], bone['id']),
+                 'ks': _transform(bone['pivot'][:], position, [sx*100, sy*100], rotation),
+                 'ip': 0, 'op': 1, 'st': 0, 'sr': 1,
+                 'shapes': [_shape(path) for path in reversed(rig['paths']) if path['bone'] == bone['id']]}
+        if bone['parent'] is not None:
+            layer['parent'] = indices[bone['parent']]
+        layers.append(layer)
+    # Layers are front-to-back; bones without artwork can sit anywhere.
+    order = {bone_id: i for i, bone_id in enumerate(dict.fromkeys(p['bone'] for p in rig['paths']))}
+    layers.sort(key=lambda layer: order.get(rig['bones'][layer['ind']-1]['id'], -1), reverse=True)
+    result = {'v': '5.7.0', 'fr': profile['fps']['numerator']/profile['fps']['denominator'],
+              'ip': 0, 'op': 1, 'w': profile['width'], 'h': profile['height'], 'layers': layers}
+    validate_lottie(result)
+    return result
+
+
+def validate_lottie(composition):
+    """Check composition fields, finite JSON numbers and layer parent integrity."""
+    def finite(value):
+        if isinstance(value, float) and not math.isfinite(value):
+            raise ValueError('Non-finite number in composition')
+        if isinstance(value, dict):
+            for item in value.values():
+                finite(item)
+        elif isinstance(value, list):
+            for item in value:
+                finite(item)
+    if not isinstance(composition, dict) or not all(k in composition for k in ('v', 'fr', 'ip', 'op', 'w', 'h', 'layers')):
+        raise ValueError('Missing composition fields')
+    finite(composition)
+    if not isinstance(composition['v'], str) or not re.fullmatch(r'5\.\d+\.\d+', composition['v']):
+        raise ValueError('Expected Lottie v5 version')
+    for key in ('fr', 'ip', 'op', 'w', 'h'):
+        if type(composition[key]) not in (int, float):
+            raise ValueError('Invalid composition number')
+    if composition['fr'] <= 0 or composition['w'] <= 0 or composition['h'] <= 0 or composition['op'] <= composition['ip']:
+        raise ValueError('Invalid composition dimensions, rate or interval')
+    if not isinstance(composition['layers'], list):
+        raise ValueError('Invalid layers')
+    parents = {}
+    for layer in composition['layers']:
+        if not isinstance(layer, dict) or type(layer.get('ind')) is not int or layer['ind'] in parents:
+            raise ValueError('Invalid or duplicate layer index')
+        parent = layer.get('parent')
+        if parent is not None and type(parent) is not int:
+            raise ValueError('Invalid parent index')
+        parents[layer['ind']] = parent
+    done = set()
+    for index in parents:
+        trail = set()
+        while index is not None and index not in done:
+            if index not in parents or index in trail:
+                raise ValueError('Dangling or cyclic layer parent')
+            trail.add(index)
+            index = parents[index]
+        done.update(trail)
+    return composition
