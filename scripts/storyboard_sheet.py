@@ -12,15 +12,22 @@ Example input (paths are relative to the manifest's directory)::
 Run: python scripts/storyboard_sheet.py shots.json output --layout 3x2
 The output directory must not already exist. Add keyframe and caption fields to
 existing ordered shot records before exporting; this does not render artwork.
+Inputs must be regular files; keyframe paths cannot contain symlinks. Secure
+descriptor-relative, no-follow opens are required (not available on Windows).
+Captions must use characters supported by Pillow's built-in default font.
 """
 import argparse
 import base64
+from contextlib import contextmanager
 from dataclasses import dataclass
 from fractions import Fraction
 import html
 import io
 import json
 import math
+import os
+import stat
+import struct
 from pathlib import Path, PureWindowsPath
 import sys
 
@@ -52,18 +59,50 @@ def _text(record, key, limit, required=False):
     return value
 
 
-def _keyframe(root, value):
+@contextmanager
+def _input_root(path):
+    # Without descriptor-relative, no-follow opens there is no safe way to
+    # confine reads in a directory that can be changed concurrently.
+    if not all(hasattr(os, name) for name in ('O_DIRECTORY', 'O_NOFOLLOW', 'O_NONBLOCK')) or os.open not in os.supports_dir_fd:
+        raise ValueError('secure input file access is not supported on this platform')
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    try:
+        yield fd
+    finally:
+        os.close(fd)
+
+
+def _read_regular(root_fd, parts, limit):
+    directory = os.dup(root_fd)
+    try:
+        for part in parts[:-1]:
+            child = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
+            os.close(directory)
+            directory = child
+        fd = os.open(parts[-1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
+        try:
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                raise ValueError('input must be a regular file')
+            with os.fdopen(fd, 'rb') as stream:
+                fd = -1
+                return stream.read(limit + 1)
+        finally:
+            if fd != -1:
+                os.close(fd)
+    finally:
+        os.close(directory)
+
+
+def _keyframe(root_fd, value):
     if not isinstance(value, str) or not value or '\x00' in value:
         raise ValueError('keyframe must be a relative PNG path')
     path = Path(value)
     win = PureWindowsPath(value)
     if path.is_absolute() or win.is_absolute() or win.drive or '..' in path.parts or '..' in win.parts or '\\' in value:
         raise ValueError('keyframe must stay within the input root')
-    resolved = (root / path).resolve(strict=True)
-    if not resolved.is_relative_to(root) or resolved.suffix.lower() != '.png':
+    if not path.parts or path.suffix.lower() != '.png':
         raise ValueError('keyframe must be a PNG within the input root')
-    with resolved.open('rb') as stream:
-        data = stream.read(MAX_IMAGE_BYTES + 1)
+    data = _read_regular(root_fd, path.parts, MAX_IMAGE_BYTES)
     if len(data) > MAX_IMAGE_BYTES:
         raise ValueError('keyframe exceeds the byte limit')
     try:
@@ -82,8 +121,12 @@ def _keyframe(root, value):
 def read_storyboard(manifest_path):
     """Return (ordered validated Panel list, Fraction fps) for a local manifest."""
     manifest_path = Path(manifest_path).resolve(strict=True)
-    with manifest_path.open('rb') as stream:
-        data = stream.read(MAX_MANIFEST + 1)
+    with _input_root(manifest_path.parent) as root_fd:
+        data = _read_regular(root_fd, (manifest_path.name,), MAX_MANIFEST)
+        return _read_storyboard_data(data, root_fd)
+
+
+def _read_storyboard_data(data, root_fd):
     if len(data) > MAX_MANIFEST:
         raise ValueError('manifest exceeds the byte limit')
     try:
@@ -119,7 +162,7 @@ def read_storyboard(manifest_path):
         movement = _text(shot, 'movement', 300)
         dialogue = _text(shot, 'dialogue', 800)
         action = _text(shot, 'action', 800)
-        png, pixels = _keyframe(manifest_path.parent, shot.get('keyframe'))
+        png, pixels = _keyframe(root_fd, shot.get('keyframe'))
         total_bytes += len(png)
         total_pixels += pixels
         if total_bytes > MAX_TOTAL_BYTES or total_pixels > MAX_TOTAL_PIXELS:
@@ -157,6 +200,37 @@ def _caption(panel, number, fps):
             f'Movement: {panel.movement}\nDialogue: {panel.dialogue}\nAction: {panel.action}')
 
 
+def _font_characters(font):
+    """Read the built-in TrueType font's format 4 character map."""
+    try:
+        data = font.font_bytes
+        tables = {}
+        for index in range(struct.unpack_from('>H', data, 4)[0]):
+            tag, _, offset, size = struct.unpack_from('>4sIII', data, 12 + 16 * index)
+            tables[tag] = data[offset:offset + size]
+        cmap = tables[b'cmap']
+        for index in range(struct.unpack_from('>H', cmap, 2)[0]):
+            offset = struct.unpack_from('>I', cmap, 8 + 8 * index)[0]
+            if struct.unpack_from('>H', cmap, offset)[0] == 4:
+                break
+        else:
+            raise ValueError('missing format 4 cmap')
+        count = struct.unpack_from('>H', cmap, offset + 6)[0] // 2
+        ends, starts, deltas, offsets = (offset + 14 + skip + 2 * count * part
+                                          for part, skip in enumerate((0, 2, 2, 2)))
+        result = set()
+        for index in range(count):
+            end, start, delta, shift = (struct.unpack_from('>H', cmap, table + 2 * index)[0]
+                                         for table in (ends, starts, deltas, offsets))
+            for code in range(start, end + 1):
+                glyph = code if not shift else struct.unpack_from('>H', cmap, offsets + 2 * index + shift + 2 * (code - start))[0]
+                if glyph and (glyph + delta) % 65536:
+                    result.add(chr(code))
+        return result
+    except (AttributeError, KeyError, IndexError, TypeError, ValueError, struct.error) as exc:
+        raise ValueError('cannot read the default font character map') from exc
+
+
 def export(panels, fps, destination, layout):
     cols, rows = map(int, layout.split('x'))
     per_page = cols * rows
@@ -164,6 +238,12 @@ def export(panels, fps, destination, layout):
     cell_w = (width - 2 * margin - (cols - 1) * gap) // cols
     image_h = int((cell_w - 24) * 9 / 16)
     font = ImageFont.load_default(size=22)
+    supported = _font_characters(font)
+    for index, panel in enumerate(panels, 1):
+        unsupported = set(_caption(panel, index, fps)) - supported - {'\n'}
+        if unsupported:
+            codes = ', '.join(f'U+{ord(char):04X}' for char in sorted(unsupported))
+            raise ValueError(f'caption contains characters unsupported by the default font: {codes}')
     line_h = 29
     probe = ImageDraw.Draw(Image.new('RGB', (1, 1)))
     destination = Path(destination)

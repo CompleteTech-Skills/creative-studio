@@ -1,12 +1,14 @@
 import base64
 import importlib.util
 import json
+import os
 from fractions import Fraction
 from pathlib import Path
 import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 from PIL import Image
 
@@ -67,6 +69,75 @@ class StoryboardTest(unittest.TestCase):
             self.write()
             proc = subprocess.run([sys.executable, str(SCRIPT), str(self.manifest), str(self.root / 'out')], capture_output=True)
             self.assertNotEqual(proc.returncode, 0)
+
+    def test_unsupported_caption_rejected_before_output(self):
+        for field in ('id', 'movement', 'dialogue', 'action'):
+            with self.subTest(field=field):
+                old = self.shots[0][field]
+                self.shots[0][field] = 'こんにちは'
+                self.write()
+                out = self.root / 'unicode-output'
+                result = subprocess.run([sys.executable, str(SCRIPT), str(self.manifest), str(out)],
+                                        capture_output=True, text=True, timeout=10)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn('unsupported', result.stderr)
+                self.assertFalse(out.exists())
+                self.shots[0][field] = old
+
+    @unittest.skipUnless(hasattr(os, 'mkfifo'), 'FIFOs require POSIX')
+    def test_fifo_inputs_do_not_block(self):
+        fifo = self.root / 'pipe.png'
+        os.mkfifo(fifo)
+        self.shots[0]['keyframe'] = fifo.name
+        self.write()
+        for manifest in (self.manifest, fifo):
+            with self.subTest(manifest=manifest.name):
+                result = subprocess.run([sys.executable, str(SCRIPT), str(manifest), str(self.root / 'out')],
+                                        capture_output=True, text=True, timeout=5)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn('regular file', result.stderr)
+                self.assertFalse((self.root / 'out').exists())
+
+    @unittest.skipUnless(hasattr(os, 'O_NOFOLLOW') and os.open in os.supports_dir_fd,
+                         'secure descriptor-relative opens require POSIX')
+    def test_replacement_with_symlink_is_rejected(self):
+        spec = importlib.util.spec_from_file_location('storyboard_sheet_race', SCRIPT)
+        module = importlib.util.module_from_spec(spec)
+        sys.modules[spec.name] = module
+        spec.loader.exec_module(module)
+        outside = self.root.parent / (self.root.name + '-outside')
+        outside.mkdir()
+        self.addCleanup(outside.rmdir)
+        self.addCleanup(lambda: (outside / 'frame.png').unlink(missing_ok=True))
+        Image.new('RGB', (1, 1)).save(outside / 'frame.png')
+        nested = self.root / 'valid'
+        nested.mkdir()
+        Image.new('RGB', (1, 1)).save(nested / 'frame.png')
+        self.shots[0]['keyframe'] = 'valid/frame.png'
+        self.write()
+        self.assertEqual(len(module.read_storyboard(self.manifest)[0]), len(self.shots))
+        for parent in (False, True):
+            with self.subTest(parent=parent):
+                folder = self.root / ('nested' if parent else 'direct')
+                folder.mkdir()
+                frame = folder / 'frame.png'
+                Image.new('RGB', (1, 1)).save(frame)
+                self.shots[0]['keyframe'] = f'{folder.name}/frame.png'
+                self.write()
+                original = module._read_regular
+                def replace_before_open(root_fd, parts, limit):
+                    if len(parts) > 1:
+                        if parent:
+                            frame.unlink()
+                            folder.rmdir()
+                            folder.symlink_to(outside, target_is_directory=True)
+                        else:
+                            frame.unlink()
+                            frame.symlink_to(outside / 'frame.png')
+                    return original(root_fd, parts, limit)
+                with mock.patch.object(module, '_read_regular', side_effect=replace_before_open):
+                    with self.assertRaises((OSError, ValueError)):
+                        module.read_storyboard(self.manifest)
 
     def test_invalid_records(self):
         for field, value in [('duration_frames', True), ('keyframe', '/tmp/frame.png'), ('focal_length_mm', -1), ('dialogue', 'x' * 5000)]:
