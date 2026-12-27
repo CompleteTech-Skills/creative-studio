@@ -53,6 +53,34 @@ class ProceduralGaitTests(unittest.TestCase):
             x, y, z = contact['target']
             self.assertAlmostEqual(y, ground(x, z))
 
+    def test_fractional_stride_handoffs_keep_contacts(self):
+        tripod_legs = dict(self.legs, ML=(-.5, 0), MR=(.5, 0))
+        for pattern, legs, duty, expected in (
+                ('tripod', tripod_legs, .5, 3),
+                ('trot', self.legs, .5, 2),
+                ('walk', self.legs, .25, 1),
+                ('walk', self.legs, .5, 2),
+                ('walk', self.legs, .75, 3)):
+            for stride in (.3, .4, .7):
+                boundaries = [(cycle + quarter / 4) * stride
+                              for cycle in range(-3, 5) for quarter in range(4)]
+                times = sorted({t for boundary in boundaries
+                                for t in (math.nextafter(boundary, -math.inf),
+                                          boundary,
+                                          math.nextafter(boundary, math.inf))}
+                               | ({1.19, 1.2, 1.21} if stride == .4 else set()))
+                result = self.sample(pattern=pattern, legs=legs, duty_factor=duty,
+                                     stride_duration=stride, times=times)
+                for sample in result['samples'][1:-1]:
+                    with self.subTest(pattern=pattern, duty=duty, stride=stride,
+                                      time=sample['time']):
+                        self.assertEqual(sum(sample['stance'].values()), expected)
+                        for leg, planted in sample['stance'].items():
+                            matching = [c for c in result['contacts']
+                                        if c['leg'] == leg and
+                                        c['start'] <= sample['time'] < c['end']]
+                            self.assertEqual(planted, bool(matching))
+
     def test_stance_matches_contacts_at_cycle_boundaries(self):
         for pattern, stride, duty in [('trot', 1., .6), ('walk', .3, .6)]:
             phases = {'FL': 0., 'HR': .25 if pattern == 'walk' else 0.,

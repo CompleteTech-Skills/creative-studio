@@ -70,7 +70,7 @@ def sample_gait(*, path, legs, pattern, times, stride_duration, duty_factor,
         return (cycle - phases[leg]) * stride
 
     def release(leg, cycle):
-        return touchdown(leg, cycle) + duty * stride
+        return (cycle - phases[leg] + duty) * stride
 
     def cycle_at(leg, time):
         cycle = math.floor(time / stride + phases[leg])
