@@ -588,6 +588,32 @@ class ProductionPathErrorTests(unittest.TestCase):
         except ValueError:
             self.assert_path_free(lambda: adapter.read_openraster(source), "invalid OpenRaster ZIP wrapper")
 
+    def test_openraster_xml_errors_drop_caller_host_context(self):
+        base = self.shared/"handoff/drawings/frame-000000.ora"
+        with zipfile.ZipFile(base) as archive:
+            stack = archive.read("stack.xml").decode("utf-8").split("?>", 1)[1]
+        cases = (
+            ("doctype", f"<?xml version='1.0' encoding='utf-8'?><!DOCTYPE image>{stack}".encode("utf-8"),
+             adapter.DefusedXmlException),
+            ("malformed", f"<?xml version='1.0' encoding='utf-8'?>{stack}"[:-1].encode("utf-8"),
+             adapter.DefusedET.ParseError),
+        )
+        for label, xml, cause in cases:
+            source = self.private/f"{label}.ora"
+            with zipfile.ZipFile(base) as archive, zipfile.ZipFile(source, "w") as edited:
+                for info in archive.infolist():
+                    edited.writestr(info, xml if info.filename == "stack.xml" else archive.read(info.filename))
+            with self.subTest(case=label):
+                try:
+                    (self.private/"primary").read_bytes()
+                except FileNotFoundError:
+                    self.assert_path_free(lambda: adapter.read_openraster(source),
+                                          "OpenRaster stack XML or dimensions are invalid")
+                    with self.assertRaises(ValueError) as raised:
+                        adapter.read_openraster(source)
+                    self.assertIsInstance(raised.exception.__cause__, cause)
+                    self.assertIsNone(raised.exception.__context__)
+
     def test_unsafe_archive_paths_are_not_echoed(self):
         source = self.private/"unsafe.ora"
         with zipfile.ZipFile(source, "w") as archive:

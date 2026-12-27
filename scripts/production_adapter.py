@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 import errno
+from html import escape
 import io
 import json
 import math
@@ -17,9 +18,10 @@ import shutil
 import stat
 import subprocess
 import tempfile
-import xml.etree.ElementTree as ET
 import zipfile
 
+from defusedxml import ElementTree as DefusedET
+from defusedxml.common import DefusedXmlException
 from PIL import Image, ImageChops
 
 from production_render import (MAX_FRAME_PIXELS, MAX_RENDER_FRAMES, NonRegularFileError, _color,
@@ -43,6 +45,10 @@ def _png_bytes(image):
     stream = io.BytesIO()
     image.save(stream, format="PNG", compress_level=6, optimize=False)
     return stream.getvalue()
+
+
+def _xml_attrs(attributes):
+    return " ".join(f'{key}="{escape(str(value), quote=True)}"' for key, value in attributes.items())
 
 
 def _zip_write(archive, name, data, compression=zipfile.ZIP_DEFLATED):
@@ -71,31 +77,48 @@ def export_openraster(render_dir, frame_index, destination):
     size_bytes = sum(safe_path(render_dir, layer["path"]).stat().st_size for layer in entry["layers"])
     if size_bytes > MAX_ARCHIVE_BYTES//2:
         raise ValueError("OpenRaster layer payload exceeds adapter allocation budget")
-    image_xml = ET.Element("image", {"version": "0.0.6", "w": str(width), "h": str(height),
-                                      "name": manifest.get("scene_id", "scene")+" frame "+str(frame_index)})
-    stack = ET.SubElement(image_xml, "stack")
     destination = Path(destination)
     destination.parent.mkdir(parents=True, exist_ok=True)
     temporary = destination.with_name(destination.name+".partial")
     layer_records = []
+    layer_elements = []
     with zipfile.ZipFile(temporary, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as archive:
         _zip_write(archive, "mimetype", b"image/openraster", zipfile.ZIP_STORED)
         for index, layer in enumerate(reversed(entry["layers"])):
             relative = f"data/layer{index:04d}.png"
-            ET.SubElement(stack, "layer", {"name": layer["id"], "src": relative, "x": "0", "y": "0",
-                                           "opacity": "1.0", "visibility": "visible", "composite-op": "svg:src-over"})
+            layer_elements.append(
+                "<layer " + _xml_attrs({
+                    "name": layer["id"], "src": relative, "x": "0", "y": "0",
+                    "opacity": "1.0", "visibility": "visible", "composite-op": "svg:src-over",
+                }) + " />"
+            )
             _zip_write(archive, relative, safe_path(render_dir, layer["path"]).read_bytes())
             layer_records.append({"name": layer["id"], "src": relative, "source_sha256": layer["sha256"]})
         background = _color(manifest["settings"]["background"])
         if background[3]:
             relative = "data/background.png"
-            ET.SubElement(stack, "layer", {"name": "Render background", "src": relative,
-                                           "x": "0", "y": "0", "opacity": "1.0", "visibility": "visible",
-                                           "composite-op": "svg:src-over"})
+            layer_elements.append(
+                "<layer " + _xml_attrs({
+                    "name": "Render background", "src": relative, "x": "0", "y": "0",
+                    "opacity": "1.0", "visibility": "visible", "composite-op": "svg:src-over",
+                }) + " />"
+            )
             image = Image.new("RGBA", (width, height), background)
             _zip_write(archive, relative, _png_bytes(image))
             image.close()
-        _zip_write(archive, "stack.xml", ET.tostring(image_xml, encoding="utf-8", xml_declaration=True))
+        image_attrs = _xml_attrs({
+            "version": "0.0.6",
+            "w": str(width),
+            "h": str(height),
+            "name": manifest.get("scene_id", "scene") + " frame " + str(frame_index),
+        })
+        stack_xml = (
+            "<?xml version='1.0' encoding='utf-8'?>\n"
+            + f"<image {image_attrs}><stack>"
+            + "".join(layer_elements)
+            + "</stack></image>"
+        ).encode("utf-8")
+        _zip_write(archive, "stack.xml", stack_xml)
         _zip_write(archive, "mergedimage.png", safe_path(render_dir, entry["path"]).read_bytes())
         with Image.open(safe_path(render_dir, entry["path"])) as opened:
             thumbnail = opened.convert("RGBA")
@@ -179,9 +202,6 @@ def read_openraster(source):
     Integer offsets, visibility, opacity and isolated groups remain editable.
     Unsupported blending/effects fail instead of being silently approximated.
     """
-    from defusedxml import ElementTree as SafeET
-    from defusedxml.common import DefusedXmlException
-
     with _open_openraster_zip(source) as archive:
         infos = archive.infolist()
         names = [entry.filename for entry in infos]
@@ -203,9 +223,9 @@ def read_openraster(source):
             raise ValueError("OpenRaster XML exceeds 1 MiB bound")
         xml = archive.read("stack.xml")
         try:
-            root = SafeET.fromstring(xml, forbid_dtd=True, forbid_entities=True, forbid_external=True)
+            root = DefusedET.fromstring(xml, forbid_dtd=True, forbid_entities=True, forbid_external=True)
             width, height = int(root.attrib["w"]), int(root.attrib["h"])
-        except (ET.ParseError, DefusedXmlException, KeyError, ValueError) as exc:
+        except (DefusedET.ParseError, DefusedXmlException, KeyError, ValueError) as exc:
             raise ValueError("OpenRaster stack XML or dimensions are invalid") from exc
         if root.tag != "image" or min(width, height) < 1 or width*height > MAX_FRAME_PIXELS:
             raise ValueError("OpenRaster image dimensions exceed raster budget")
@@ -313,38 +333,44 @@ def export_editor_handoff(render_dir, destination, *, selected_frames=None):
     snapshots = [export_openraster(render_dir, frame, destination/"drawings"/f"frame-{frame:06d}.ora")
                  for frame in selected_frames]
     fps = manifest["fps"]
-    instructions = f"""# Krita editing handoff
-
-This handoff contains {'synthetic test fixtures' if manifest['fixture'] else 'production raster artwork'}.
-Adapter tests are format and pixel checks. They do not confer visual approval.
-
-## Edit drawings
-
-Open a `drawings/frame-NNNNNN.ora` in Krita. Paint layers preserve draw order;
-transforms, masks and camera motion are baked into pixels. Save a working KRA.
-Export edits to transparent PNG, import as a new asset version, and review them.
-
-## Edit animation
-
-Create a {manifest['resolution'][0]} × {manifest['resolution'][1]} 8-bit sRGB document.
-Set the animation rate to {fps['numerator']}/{fps['denominator']} fps and end frame to
-{manifest['frame_count']-1}. Use File → Import Animation Frames, select every numbered
-PNG in `animation/`, ascending numerical order, start at 0, step 1.
-Load `audio.wav` from the Timeline audio menu. Keep the WAV beside the document;
-Krita stores its path. If your editor cannot represent this rational frame rate,
-preserve the PNG/WAV master and use an editor that can conform its exact timing.
-
-The numbered animation frames are flattened. OpenRaster provides drawing edits;
-neither import reconstructs the source rig or an editable transform timeline.
-
-## Official format and consumer references
-
-- OpenRaster file layout: {SOURCES['openraster_files']}
-- OpenRaster layer stack: {SOURCES['openraster_stack']}
-- Krita frame import: {SOURCES['krita_frames']}
-- Krita audio: {SOURCES['krita_audio']}
-- Krita local export command: {SOURCES['krita_cli']}
-"""
+    kind_label = "synthetic test fixtures" if manifest["fixture"] else "production raster artwork"
+    resolution_text = f"{manifest['resolution'][0]} × {manifest['resolution'][1]}"
+    rate_text = f"{fps['numerator']}/{fps['denominator']}"
+    end_frame = manifest["frame_count"] - 1
+    instructions = "\n".join([
+        "# Krita editing handoff",
+        "",
+        f"This handoff contains {kind_label}.",
+        "Adapter tests are format and pixel checks. They do not confer visual approval.",
+        "",
+        "## Edit drawings",
+        "",
+        "Open a `drawings/frame-NNNNNN.ora` in Krita. Paint layers preserve draw order;",
+        "transforms, masks and camera motion are baked into pixels. Save a working KRA.",
+        "Export edits to transparent PNG, import as a new asset version, and review them.",
+        "",
+        "## Edit animation",
+        "",
+        f"Create a {resolution_text} 8-bit sRGB document.",
+        f"Set the animation rate to {rate_text} fps and end frame to",
+        f"{end_frame}. Use File → Import Animation Frames, select every numbered",
+        "PNG in `animation/`, ascending numerical order, start at 0, step 1.",
+        "Load `audio.wav` from the Timeline audio menu. Keep the WAV beside the document;",
+        "Krita stores its path. If your editor cannot represent this rational frame rate,",
+        "preserve the PNG/WAV master and use an editor that can conform its exact timing.",
+        "",
+        "The numbered animation frames are flattened. OpenRaster provides drawing edits;",
+        "neither import reconstructs the source rig or an editable transform timeline.",
+        "",
+        "## Official format and consumer references",
+        "",
+        f"- OpenRaster file layout: {SOURCES['openraster_files']}",
+        f"- OpenRaster layer stack: {SOURCES['openraster_stack']}",
+        f"- Krita frame import: {SOURCES['krita_frames']}",
+        f"- Krita audio: {SOURCES['krita_audio']}",
+        f"- Krita local export command: {SOURCES['krita_cli']}",
+        "",
+    ])
     (destination/"EDITING.md").write_text(instructions, encoding="utf-8")
     files = {path.relative_to(destination).as_posix(): file_hash(path)
              for path in sorted(destination.rglob("*")) if path.is_file()}
