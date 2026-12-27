@@ -402,6 +402,11 @@ def _graph_checks(value):
             'LOOKDEV_OUTPUT', 'Graph output must reference a surface socket.')
 
 
+def _policy_checks(policy):
+    require(not (policy['strict'] and (policy['allow_approximations'] or policy['fallback'] != 'reject')),
+            'LOOKDEV_POLICY', 'Strict rendering forbids approximations and fallback.')
+
+
 def validate_resource(value):
     """Validate one document; use Registry to check dependency closure and bytes."""
     finite_json(value)
@@ -421,8 +426,7 @@ def validate_resource(value):
         require(len(value.get(field, [])) == len(set(value.get(field, []))), 'LOOKDEV_DUPLICATE', 'Duplicate ' + field)
     policy = value.get('render_policy')
     if policy:
-        require(not (policy['strict'] and (policy['allow_approximations'] or policy['fallback'] != 'reject')),
-                'LOOKDEV_POLICY', 'Strict rendering forbids approximations and fallback.')
+        _policy_checks(policy)
     dependencies = value['dependencies']
     keys = [(r['id'], r['version']) for r in dependencies]
     require(len(keys) == len(set(keys)), 'LOOKDEV_DUPLICATE', 'Duplicate or conflicting dependencies.')
