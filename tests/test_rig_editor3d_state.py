@@ -509,6 +509,38 @@ class EditorNativeStateTests(unittest.TestCase):
                 np.testing.assert_allclose(np.asarray(world)[:3, 3], expected, atol=1e-7)
 
     @unittest.skipUnless(os.environ.get('HATCH_EDITOR_BROWSER_TEST') == '1', 'Enable actual browser proof explicitly.')
+    def test_free_handle_snap_keeps_the_original_drag_plane(self):
+        with self.open_editor('nested-grid') as (page, repository):
+            page.select_option('#space', 'local')  # The free handle always moves in world space.
+            page.fill('#snap', '1')
+            page.locator('#snap').press('Tab')
+            preview, expected = page.evaluate("""() => {
+                const {gizmo, camera} = hatchEditor;
+                camera.position.set(6, 4, 7);
+                camera.lookAt(0, 0, 0);
+                camera.updateMatrixWorld(true);
+                gizmo.axis = 'XYZ';
+                gizmo.getHelper().updateMatrixWorld(true);
+                const start = gizmo.worldPosition.clone();
+                gizmo.pointerDown({...start.clone().project(camera), button: 0});
+                let target;
+                for (const distance of [0.31, 1.17]) {
+                    const delta = start.clone().set(distance, distance, 0).applyQuaternion(camera.quaternion);
+                    target = start.clone().add(delta);
+                    gizmo.pointerMove({...target.clone().project(camera), button: -1});
+                    gizmo.getHelper().updateMatrixWorld(true);
+                }
+                const position = gizmo.object.getWorldPosition(start).toArray();
+                gizmo.pointerUp({button: 0});
+                return [position, target.round().toArray()];
+            }""")
+            np.testing.assert_allclose(preview, expected, atol=1e-7)
+            page.wait_for_function('() => hatchEditor.snapshot.revision === 1')
+            reopened = EditorRepository(repository.root).snapshot()
+            world = SceneGraph(reopened['scene']).evaluate_base('mesh')['world_matrix']
+            np.testing.assert_allclose(np.asarray(world)[:3, 3], expected, atol=1e-7)
+
+    @unittest.skipUnless(os.environ.get('HATCH_EDITOR_BROWSER_TEST') == '1', 'Enable actual browser proof explicitly.')
     def test_world_rotation_under_scaled_parent_rejects_shear_and_reopens_rigid(self):
         from playwright.sync_api import expect
 

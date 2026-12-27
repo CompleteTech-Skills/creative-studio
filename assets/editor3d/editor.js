@@ -1371,8 +1371,17 @@ function applyWorldTranslation() {
   // The pointer intersections are already in world space. Decomposing a
   // sheared parent into rotation and scale would move even the inactive axes.
   const target = gizmo.worldPositionStart.clone();
+  let end = gizmo.pointEnd;
+  if (gizmo.axis === "XYZ") {
+    // Snapping the free handle can move its camera-facing plane in depth.
+    // Keep measuring from the original plane across successive previews.
+    const normal = gizmo.camera.getWorldDirection(new THREE.Vector3());
+    const plane = new THREE.Plane().setFromNormalAndCoplanarPoint(normal, target);
+    const hit = gizmo.getRaycaster().ray.intersectPlane(plane, new THREE.Vector3());
+    if (hit) end = hit.sub(target);
+  }
   for (const axis of gizmo.axis.toLowerCase()) {
-    target[axis] += gizmo.pointEnd[axis] - gizmo.pointStart[axis];
+    target[axis] += end[axis] - gizmo.pointStart[axis];
     if (translationSnap) target[axis] = Math.round(target[axis] / translationSnap) * translationSnap;
   }
   gizmo.object.position.copy(gizmo.object.parent.worldToLocal(target));
