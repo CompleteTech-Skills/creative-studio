@@ -12,6 +12,7 @@ from contextlib import contextmanager
 from copy import deepcopy
 from dataclasses import asdict, dataclass
 from fractions import Fraction
+from physics_rigid import blender_initial_overlap, initial_overlap_message
 from physics_timing import clock as timing_clock, interpolate as interpolate_state, rational
 import hashlib
 import json
@@ -362,6 +363,14 @@ def _worker_bytes(backend):
     source = Path(__file__).with_name(filename)
     require(source.is_file() and not source.is_symlink(), 'PHYSICS_WORKER_TRUST', 'Package worker must be a regular source file.')
     payload = source.read_bytes()
+    if backend == 'blender':
+        # The isolated worker cannot import package files; include the trusted
+        # geometry helper in its hashed, privately copied source snapshot.
+        helper = Path(__file__).with_name('physics_rigid.py')
+        require(helper.is_file() and not helper.is_symlink(), 'PHYSICS_WORKER_TRUST', 'Package geometry helper must be a regular source file.')
+        marker = b"if __name__ == '__main__':"
+        require(payload.count(marker) == 1, 'PHYSICS_WORKER_TRUST', 'Worker entry point is invalid.')
+        payload = payload.replace(marker, helper.read_bytes() + b'\n\n' + marker)
     require(0 < len(payload) <= 1024 * 1024, 'PHYSICS_WORKER_TRUST', 'Package worker size is invalid.')
     return payload
 
@@ -504,6 +513,8 @@ def _run_process(command, root, *, timeout, memory_bytes, output_bytes, cancel_t
                 failure=parse((root/'worker-report.json').read_bytes())
                 if isinstance(failure,dict) and failure.get('ok') is False and isinstance(failure.get('error'),dict):
                     detail=failure['error']
+                    if detail.get('code')=='PHYSICS_INITIAL_OVERLAP':
+                        raise BackendError('PHYSICS_INITIAL_OVERLAP', str(detail.get('message', 'Native initial overlap exceeds the limit.'))[:2048], category='invalid-input')
                     if detail.get('code')=='PHYSICS_NUMERICAL_INSTABILITY':
                         frame=detail.get('last_valid_frame')
                         raise BackendError('PHYSICS_NUMERICAL_INSTABILITY',str(detail.get('message','Native numerical state failed.'))[:2048],
@@ -640,6 +651,9 @@ def _admit_world(value, backend):
                     target = expected[i] if i == j else 0.
                     require(abs(observed-target) <= max(expected)*1e-6,
                             'PHYSICS_INERTIA_UNSUPPORTED', 'Requested inertia differs from the native uniform primitive.', category='capability-gap')
+    failure = initial_overlap_message(world)
+    if failure is not None:
+        raise BackendError('PHYSICS_INITIAL_OVERLAP', failure, category='invalid-input')
     _admit_rigid_controls(world, backend)
     return world, math.ceil(steps_per_frame)
 
@@ -1657,6 +1671,9 @@ def _read_cache_impl(root, *, expected_world_sha256=None):
             require(receipt['native_reopen'].get('reversed_samples') == len(states['samples']) and
                     receipt['native_reopen'].get('maximum_replay_error', math.inf) <= 1e-5,
                     'PHYSICS_CACHE_CORRUPT', 'Cache lacks independent full native replay evidence.', category='cache-corruption')
+            failure = blender_initial_overlap(world, states['samples'][0]['bodies'], meshes)
+            if failure is not None:
+                raise BackendError('PHYSICS_INITIAL_OVERLAP', failure, category='invalid-input')
         else:
             _check_pybullet_report(receipt.get('solver_report'),world,receipt.get('backend_module',{}),legacy=digest(payloads['worker.py'])==LEGACY_WORKERS['pybullet'])
             _validate_contacts(parse(payloads['contacts.json']),world,world_hash,legacy=digest(payloads['worker.py'])==LEGACY_WORKERS['pybullet'])

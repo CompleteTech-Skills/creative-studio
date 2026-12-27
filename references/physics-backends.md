@@ -126,6 +126,25 @@ than the world schema.
   which PyBullet reports separately. An actual box control stored0.05m in the
   native property yet retained the original resting height on both backends.
   Property readback is therefore not misrepresented as extra physical separation.
+- Bodies may not start inside each other. The solver pushes an overlapping pair
+  apart at a fifth of the depth per solver step (Blender; about.08 in DIRECT) and
+  the bodies keep that speed, so finer steps throw them harder. A pair with at least
+  one dynamic body fails with `PHYSICS_INITIAL_OVERLAP`, which names both bodies and
+  the depth, when it starts deeper than0.25m/s times the solver step (10.4mm at24,
+  1.04mm at240 and0.104mm at2400 steps per second) or deeper than a tenth of the
+  thinner collider. That keeps the push of one pair to about .05m/s; pushes add up
+  along a stack. At coarse steps, correcting the overlaps can raise the top by roughly
+  the sum of those overlaps. An explicit DIRECT `contact_penetration_tolerance` is allowed on top,
+  because the solver leaves that depth alone. Exact contact passes. The depth is exact
+  for spheres and boxes at any rotation. Kinematic bodies count at their starting pose
+  only, and two bodies that are both static or kinematic are not compared.
+  Before baking, Blender also checks the stored starting poses and single-precision
+  collision dimensions. Those dimensions come from the mesh bounds, and the
+  colliders are centered on the object origins. Rounding at large offsets can
+  turn an admitted pose into an excessive overlap and cause the bake to be refused.
+  Admission allows a small floating-point rounding allowance at the pair's geometric
+  scale. Poses from a settled run are not a resting start: a tall DIRECT stack may
+  be refused on restart. To continue the motion, use a longer original run.
 - Explicit body mass is authoritative; material density does not override it.
   Seed is retained in the immutable identity, but this adapter has no stochastic
   solver control. Quality labels do not secretly retune explicit solver settings.
@@ -205,6 +224,10 @@ geometry through their actual owners and checks that the retained worker request
 contains that exact geometry. Internal receipt/request/report object shapes and
 their backend/module observations must agree. Schema-valid integral JSON lengths
 are canonicalized before file I/O; malformed records return structured failures.
+Older caches whose starting overlaps exceed the current limit fail verification,
+frame and time inspection, and export. Blender cache reads apply the same native
+overlap check to the retained starting sample and verified mesh data. DIRECT-to-Blender
+replay also verifies the source cache first, so it cannot replay an affected cache.
 Receipts are unsigned local evidence,
 not cryptographic reviewer identity or a fresh solver execution. A consumer must
 not reinterpret a supplied cache's receipt as human/production-art approval.
