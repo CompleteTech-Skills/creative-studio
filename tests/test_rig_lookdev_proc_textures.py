@@ -1,6 +1,7 @@
 """Decode generated files and check the portable texture contracts."""
 import hashlib
 import io
+import json
 from pathlib import Path
 import sys
 import unittest
@@ -10,7 +11,7 @@ import numpy as np
 from PIL import Image
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
-from lookdev_contracts import validate_resource
+from lookdev_contracts import Registry, validate_resource
 from lookdev_procedural_textures import generate_texture_set
 from lookdev_textures import verify_texture_document
 
@@ -72,6 +73,25 @@ class ProceduralTexturesTests(unittest.TestCase):
             self.assertEqual(a, b)
             for name in ('base_color', 'height', 'normal', 'roughness', 'ao'):
                 self.assertNotEqual(a['maps'][name], c['maps'][name], (kind, name))
+
+    def test_variants_share_one_registry(self):
+        entries = []
+        payloads = {}
+        documents = []
+        for kind in ('brushed_metal', 'woven_fabric'):
+            for seed, width, height in ((2, 64, 48), (3, 64, 48), (2, 65, 48), (2, 64, 49)):
+                result = generate_texture_set(kind, seed=seed, width=width, height=height)
+                for name, doc in result['documents'].items():
+                    entries.append((f'{len(entries)}.json', json.dumps(doc).encode()))
+                    path = doc['file']['path']
+                    self.assertNotIn(path, payloads.keys())
+                    payloads[path] = result['maps'][name]
+                    documents.append(doc)
+
+        registry = Registry(entries, payloads=payloads)
+        for doc in documents:
+            ref = registry.reference(doc['id'], doc['version'])
+            self.assertEqual(registry.get(ref), doc)
 
     def test_large_occlusion_has_contrast_and_seed_variation(self):
         for kind in ('brushed_metal', 'woven_fabric'):

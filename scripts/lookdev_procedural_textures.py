@@ -98,16 +98,17 @@ def generate_texture_set(kind, *, width=512, height=512, seed=0):
     maps = {name: _png(_edge(array)) for name, array in arrays.items()}
     documents = {}
     for name, payload in maps.items():
+        resource_id = f'{kind}-{name}-{seed}-{width}x{height}'
         role = {'base_color': 'base-color', 'ao': 'occlusion'}.get(name, name)
         documents[name] = {
-            'schema_version': 1, 'id': f'{kind}-{name}', 'version': '1.0.0',
+            'schema_version': 1, 'id': resource_id, 'version': '1.0.0',
             'kind': 'texture3d', 'dependencies': [], 'capabilities': [],
             'provenance': {'origin': 'procedural-fixture', 'tool': 'lookdev_procedural_textures',
                            'created_at': '1970-01-01T00:00:00Z', 'source_hashes': [],
                            'attribution': 'Procedural fixture',
                            'license': {'identifier': 'unspecified', 'source': 'Owner determination required'}},
             'validation_status': 'unvalidated',
-            'file': {'path': f'{kind}-{name}.png', 'sha256': hashlib.sha256(payload).hexdigest(), 'bytes': len(payload)},
+            'file': {'path': f'{resource_id}.png', 'sha256': hashlib.sha256(payload).hexdigest(), 'bytes': len(payload)},
             'role': role, 'encoding': 'srgb' if name == 'base_color' else 'data',
             'width': width, 'height': height,
             'channels': 4 if name == 'base_color' else 3 if name == 'normal' else 1,
