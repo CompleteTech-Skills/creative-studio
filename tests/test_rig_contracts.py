@@ -1,5 +1,7 @@
 """Contract boundaries exercised with real meshes and retained adapter evidence."""
+from contextlib import contextmanager
 from copy import deepcopy
+import hashlib
 import json
 import os
 import subprocess
@@ -224,8 +226,33 @@ class RigContractTests(unittest.TestCase):
                                 'tolerance_m', 'roundtrip_path', 'roundtrip_sha256'):
                         result.pop(key, None)
                     return result
-                with patch.dict(DEFAULT_LIMITS, {'source_bytes': 8}), patch('rig_blender._run', side_effect=worker):
+                # Simulate another export replacing each output after its hash stream closes.
+                roundtrip = output.with_suffix('.roundtrip.glb')
+                original_open = Path.open
+                replaced = set()
+
+                @contextmanager
+                def read_then_replace(path):
+                    with original_open(path, 'rb') as stream:
+                        yield stream
+                    replacement = path.with_suffix('.tmp')
+                    replacement.write_bytes(b'x' * (1 if path.stat().st_size > 8 else 10))
+                    replacement.replace(path)
+                    replaced.add(path)
+
+                def open_file(path, mode='r', *args, **kwargs):
+                    if mode == 'rb' and path in (output, roundtrip):
+                        return read_then_replace(path)
+                    return original_open(path, mode, *args, **kwargs)
+
+                with (patch.dict(DEFAULT_LIMITS, {'source_bytes': 8}),
+                      patch('rig_blender._run', side_effect=worker),
+                      patch.object(Path, 'open', open_file)):
                     receipt = export_blender(self.rig, output, verify=verify)
+                self.assertEqual(replaced, {output, roundtrip} if verify else {output})
+                self.assertEqual(receipt['sha256'], hashlib.sha256(b'b' * blend_size).hexdigest())
+                if verify:
+                    self.assertEqual(receipt['roundtrip_sha256'], hashlib.sha256(b'g' * glb_size).hexdigest())
                 validator.validate(receipt)
                 validate_contract(receipt, 'RigExportReceipt')
                 expected = [(output.name, blend_size)] if blend_size > 8 else []

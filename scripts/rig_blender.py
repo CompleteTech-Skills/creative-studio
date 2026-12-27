@@ -6,7 +6,7 @@ import subprocess
 import tempfile
 import numpy as np
 from rig_contracts import DEFAULT_LIMITS, validate_contract
-from rig_errors import RigError, atomic_json, read_json, require, sha256
+from rig_errors import RigError, atomic_json, read_json, require, sha256, sha256_and_size
 
 
 def find_blender(executable=None):
@@ -58,16 +58,20 @@ def export_blender(rig,destination,*,executable=None,timeout=None,verify=True):
                     maximum=max(maximum,float(np.linalg.norm(reference-np.array(points),axis=1).max()));compared+=len(points)
                 for name,point in sample['bones'].items():joint_max=max(joint_max,float(np.linalg.norm(world[name][:3,3]-point)))
             require(compared>0,'RIG_BLENDER_SAMPLES','Independent Blender mesh samples are missing.')
+            roundtrip_digest, roundtrip_size = sha256_and_size(exported)
             report.update(max_vertex_error_m=maximum,max_joint_error_m=joint_max,compared_vertices=compared,
-                          tolerance_m=.01,roundtrip_path=str(exported),roundtrip_sha256=sha256(exported))
+                          tolerance_m=.01,roundtrip_path=str(exported),roundtrip_sha256=roundtrip_digest)
             report['ok']=report['ok'] and maximum<=.01 and joint_max<=.01
         from rig_models import rig_signature
-        report.update(schema_version=1,format='blend',path=str(destination),sha256=sha256(destination),independent=True,reader='Blender',reopened=verify,
+        blend_digest, blend_size = sha256_and_size(destination)
+        report.update(schema_version=1,format='blend',path=str(destination),sha256=blend_digest,independent=True,reader='Blender',reopened=verify,
                       rig_sha256=rig_signature(rig.manifest),source_glb_sha256=sha256(source))
         maximum=DEFAULT_LIMITS['source_bytes']
         warnings=[]
-        for output in ([destination, exported] if verify else [destination]):
-            size=output.stat().st_size
+        outputs = [(destination, blend_size)]
+        if verify:
+            outputs.append((exported, roundtrip_size))
+        for output, size in outputs:
             if size>maximum:
                 warnings.append(dict(code='RIG_LIMIT_SOURCE',
                     message=f'{output.name} is {size} bytes; import accepts at most {maximum} by default. Other programs can use the file. To import it here again, use smaller images or split the model.',
