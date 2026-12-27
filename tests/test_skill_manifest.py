@@ -42,9 +42,12 @@ class SkillManifestTests(unittest.TestCase):
 
     def test_reference_guides_are_linked_directly_from_the_entry_point(self):
         links = local_links(self.skill)
-        for guide in REFERENCE_GUIDES:
+        for guide in (*REFERENCE_GUIDES, 'lookdev-cube-lut.md'):
             with self.subTest(guide=guide):
                 self.assertIn('references/' + guide, links)
+
+    def test_entry_point_has_no_merge_conflicts(self):
+        self.assertNotRegex(self.skill, r"(?m)^(?:<{7}|={7}|>{7})(?: |$)")
 
     def test_reference_map_links_both_vfx2d_guides(self):
         reference_map = self.skill.split('## Reference map\n', 1)[1].split('\n## ', 1)[0]
@@ -57,11 +60,12 @@ class SkillManifestTests(unittest.TestCase):
         reference_map = self.skill.split('## Reference map\n', 1)[1].split('\n## ', 1)[0]
         self.assertIn('references/continuity-temporal.md', local_links(reference_map))
 
-    def test_reference_map_keeps_foreground_and_vector_guide_links(self):
+    def test_reference_map_links_foreground_compositor_and_vector_guides(self):
         reference_map = self.skill.split('## Reference map\n', 1)[1].split('\n## ', 1)[0]
         links = local_links(reference_map)
-        for guide in ('decomposition-foreground.md', 'vector-rig2d-contracts.md'):
-            self.assertIn('references/' + guide, links)
+        for guide in ('decomposition-foreground.md', 'vfx2d-compositor.md', 'vector-rig2d-contracts.md'):
+            with self.subTest(guide=guide):
+                self.assertIn('references/' + guide, links)
 
     def test_foreground_and_gaffer_guides_are_in_their_workflow_sections(self):
         for heading, guide in (('Reference map', 'decomposition-foreground.md'),
@@ -70,6 +74,10 @@ class SkillManifestTests(unittest.TestCase):
                 self.assertIn(guide, REFERENCE_GUIDES)
                 section = self.skill.split(f'## {heading}\n', 1)[1].split('\n## ', 1)[0]
                 self.assertIn('references/' + guide, local_links(section))
+
+    def test_foundations_link_pbr_preset_guide(self):
+        foundations = self.skill.split('## 3D document foundations\n', 1)[1].split('\n## ', 1)[0]
+        self.assertIn('references/pbr-material-presets.md', local_links(foundations))
 
     def test_models_link_to_ply_guide(self):
         models = next(line for line in self.skill.splitlines() if line.startswith('- **Models:**'))

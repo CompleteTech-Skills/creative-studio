@@ -146,14 +146,6 @@ so a mutable source pathname cannot switch between probe and decode. It runs:
 - actual frame enumeration with integer presentation timestamps;
 - `ffmpeg -xerror -err_detect explode` decoding of the complete video.
 
-The current verifier does not walk MP4 boxes or impose a per-box count limit;
-it delegates container inspection to the restricted native demuxers and the
-independent probe and decode checks below. In particular, there is no separate
-`prft` or `styp` box allowance on this branch. The native regression
-`test_dash_with_many_producer_reference_time_boxes` verifies a synthetic DASH
-MP4 with 4,320 `prft` and `moof` boxes. A future MP4 box-counting guard must
-specify and test its own boundary without rejecting that supported case.
-
 All verification commands limit input demuxers to the MOV/MP4 and Matroska/WebM
 families and protocols to local files. The verifier also checks the private
 snapshot's file type. For WebM it walks up to 4096 EBML header elements, reads
@@ -197,7 +189,9 @@ positive regression constructs a one-frame H.264 fragmented MP4 with a
 and exercises actual strict decode plus Python and CLI verification. A separate
 native control verifies a final `mdat` whose size is zero (extends to EOF).
 The native suite also verifies an FFmpeg export with 4096 per-frame `prft` boxes
-through the CLI and revalidates the resulting receipt. It verifies fragmented
+through the CLI and revalidates the resulting receipt, and
+`test_dash_with_many_producer_reference_time_boxes` verifies a synthetic DASH
+MP4 with 4,320 `prft` and `moof` boxes. It verifies fragmented
 H.264 files without an explicit MP4 version brand and a 4096-segment DASH file
 with a `styp` and `sidx` per segment. A finalized hybrid MP4 without a version
 brand is verified and its receipt revalidated. Older FFmpeg versions exercise
