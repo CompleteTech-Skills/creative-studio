@@ -1,6 +1,7 @@
 """Analytical planar four-bar linkage geometry, independent of rig backends."""
 
 from dataclasses import dataclass
+from decimal import Context, Decimal, localcontext
 import math
 import sys
 
@@ -33,6 +34,38 @@ def _scaled_gap(end, start, displacement, scale):
     except OverflowError:
         # A power-of-two reduction leaves room for all three terms.
         return math.fsum((end / 4, -start / 4, -displacement / 4)) / (scale / 4)
+
+
+def _intersection(a, d, crank, cosine, sine, coupler, rocker, scale, side):
+    # A rounded center distance can swamp the small gap at either toggle.
+    # Keep guard digits from the original inputs through both link vectors.
+    # The cutoff below allows about 14 digits of cancellation per subtraction.
+    with localcontext(Context(prec=50)):
+        unit = Decimal.from_float(scale)
+        length = Decimal.from_float(crank)
+        vx, vy = ((Decimal.from_float(end) - Decimal.from_float(start)
+                   - length * Decimal.from_float(direction)) / unit
+                  for start, end, direction in zip(a, d, (cosine, sine)))
+        r, s = Decimal.from_float(coupler) / unit, Decimal.from_float(rocker) / unit
+        distance = (vx * vx + vy * vy).sqrt()
+        tol = Decimal.from_float(64 * sys.float_info.epsilon)
+        if distance <= tol:
+            raise FourBarError('coincident_centers')
+        outer, inner = r + s, abs(r - s)
+        gap = min(outer - distance, distance - inner)
+        if gap < -tol:
+            raise FourBarError('unreachable')
+        if gap <= tol:
+            raise FourBarError('singular')
+
+        along = (distance + (r - s) * outer / distance) / 2
+        area4 = ((outer - distance) * (outer + distance) *
+                 (distance - inner) * (distance + inner)).sqrt()
+        height = side * area4 / (2 * distance)
+        ux, uy = vx / distance, vy / distance
+        kx, ky = along * ux - height * uy, along * uy + height * ux
+        return ((float(vx), float(vy)), (float(kx), float(ky)),
+                (float(kx - vx), float(ky - vy)))
 
 
 def solve_four_bar(fixed_input, fixed_output, input_length, coupler_length,
@@ -72,28 +105,12 @@ def solve_four_bar(fixed_input, fixed_output, input_length, coupler_length,
     cos_theta, sin_theta = math.cos(theta), math.sin(theta)
     crank_x, crank_y = crank * cos_theta, crank * sin_theta
     bx, by = crank_x / scale, crank_y / scale
-    vx = _scaled_gap(d[0], a[0], crank_x, scale)
-    vy = _scaled_gap(d[1], a[1], crank_y, scale)
+    side = 1 if branch == 'elbow_up' else -1
+    (vx, vy), local_coupler, local_rocker = _intersection(
+        a, d, crank, cos_theta, sin_theta, coupler, rocker, scale, side)
     distance = math.hypot(vx, vy)
     r, s = coupler / scale, rocker / scale
-    tol = 64 * sys.float_info.epsilon
-    if distance <= tol:
-        raise FourBarError('coincident_centers')
-    radius_delta = (coupler - rocker) / scale
-    outer, inner = r + s, abs(radius_delta)
-    if distance > outer + tol or distance < inner - tol:
-        raise FourBarError('unreachable')
-    if abs(distance - outer) <= tol or abs(distance - inner) <= tol:
-        raise FourBarError('singular')
-
-    # Heron's factored expression is stable close to either toggle.
-    along = (distance + radius_delta * outer / distance) / 2
-    height = math.sqrt((outer - distance) * (outer + distance) *
-                       (distance - inner) * (distance + inner)) / (2 * distance)
-    ux, uy = vx / distance, vy / distance
-    side = 1 if branch == 'elbow_up' else -1
-    cx = bx + along * ux - side * height * uy
-    cy = by + along * uy + side * height * ux
+    cx, cy = bx + local_coupler[0], by + local_coupler[1]
     b = (a[0] + crank_x, a[1] + crank_y)
     c = (a[0] + cx * scale, a[1] + cy * scale)
     if not all(math.isfinite(v) for v in (*b, *c)):
@@ -107,8 +124,7 @@ def solve_four_bar(fixed_input, fixed_output, input_length, coupler_length,
         raise ValueError("insufficient precision for normalized crank")
     actual = tuple(((q[0] - p[0]) / unit, (q[1] - p[1]) / unit)
                    for p, q, unit in ((a, b, crank), (b, c, scale), (d, c, scale)))
-    expected = ((cos_theta, sin_theta), (cx - bx, cy - by),
-                (cx - dx / scale, cy - dy / scale))
+    expected = ((cos_theta, sin_theta), local_coupler, local_rocker)
     for (x, y), (ex, ey), target in zip(actual, expected, (1.0, r, s)):
         length = math.hypot(ex, ey)
         if (not all(math.isfinite(v) for v in (x, y)) or length == 0 or target == 0 or

@@ -75,8 +75,23 @@ class FourBarTests(unittest.TestCase):
                 self.assertAlmostEqual(y / 1e308, side * math.sqrt(1.25), delta=2e-12)
 
     def test_near_toggle_both_branches(self):
-        for branch in ('elbow_up', 'elbow_down'):
+        for branch, side in (('elbow_up', 1), ('elbow_down', -1)):
             self.check_linkage((0, 0), (1-1e-9, 0), (1, 1, 1), math.pi, branch)
+            for e, y in ((2**-44, 0), (2**-44 + 2**-51, 2**-23)):
+                with self.subTest(branch=branch, y=y):
+                    result = self.check_linkage((0, 0), (3-e, y), (1, 1, 1), 0, branch)
+                    # Equal radii put the elbow on the perpendicular bisector.
+                    height = math.sqrt(e - e*e/4 - y*y/4)
+                    expected_y = y/2 + side * height * (2-e) / math.hypot(2-e, y)
+                    self.assertAlmostEqual(result.output_pivot[1], expected_y, delta=2e-12)
+
+            with self.subTest(branch=branch, toggle='inner'):
+                e = 2**-44
+                result = self.check_linkage((0, 0), (3+e, 0), (1, 3, 1), 0, branch)
+                # The unit rocker projects along the center line by 1 - loss.
+                loss = e * (6+e) / (2 * (2+e))
+                height = math.sqrt(loss * (2-loss))
+                self.assertAlmostEqual(result.output_pivot[1], side * height, delta=2e-12)
 
     def test_diagnostics(self):
         cases = [((0, 0), (3, 0), (1, 1, 1), math.pi, 'unreachable'),
