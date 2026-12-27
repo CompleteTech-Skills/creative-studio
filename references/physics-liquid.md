@@ -6,9 +6,12 @@ saves its native project and caches, reopens the project in another process,
 and compares all output frames with the original evaluated geometry and an
 independent gzip BOBJ mesh decoder. `verify CACHE_DIRECTORY` checks the full
 artifact inventory, source identities and those retained comparisons without
-running Blender. Each worker report records the SHA-256 digests of its
-canonical job and the exact mesh sample file it wrote. Verification checks
-both pairs before comparing the geometry. The bake worker also hashes
+running Blender. Each worker report records SHA-256 digests of its canonical
+job, mesh sample file and each review PNG it rendered. The bake report also
+records a digest for every OpenVDB file. Verification checks the exact sets
+of frames and the retained bytes against these reports. Both maps use
+zero-based output frames, so frame 0 refers to `fluid_data_0001.vdb` and
+`frame-0000.png` or `replay-frame-0000.png`. The bake worker also hashes
 `scene.blend` after the final save. The host checks that digest before
 launching the reopen worker and again during offline verification.
 OpenVDB checks cover the archive header, grid descriptors, metadata bounds
@@ -55,6 +58,9 @@ The process owner enforces deadlines, memory/output limits and cancellation.
 Both runs must report a measured peak RSS within budget and finish within
 one shared deadline. The cache manifest counts toward storage totals and must
 also fit the per-file limit.
+On POSIX, SIGTERM, SIGHUP and Ctrl+C stop the CLI worker and remove temporary
+workspaces. The command exits by the original signal. Library callers retain
+their own signal handlers.
 
 ## Acceptance status
 

@@ -6,6 +6,8 @@ import math
 import os
 import runpy
 import shutil
+import signal
+import subprocess
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 import sys
@@ -178,8 +180,13 @@ class LiquidWorkerSampleTests(unittest.TestCase):
             module=runpy.run_path(str(Path(core.__file__).with_name('physics_liquid_worker.py')))
         with tempfile.TemporaryDirectory() as name:
             root=Path(name)
-            job=dict(mode='simulate',expected_blend_sha256=None)
-            samples=[dict(frame=0,vertices=[],triangles=[])]
+            job=dict(mode='simulate',expected_blend_sha256=None,world=dict(frame_range=dict(end=3)),
+                     settings=dict(render_frames=[2,0]))
+            samples=[dict(frame=i,vertices=[],triangles=[]) for i in range(3)]
+            for frame in range(3):
+                core._write(root/f'cache/data/fluid_data_{frame+1:04d}.vdb',bytes([frame]))
+            for frame in (2,0):
+                core._write(root/f'frame-{frame:04d}.png',bytes([frame+3]))
             (root/'scene.blend').write_bytes(b'pre-bake save')
             bpy.ops.wm.save_as_mainfile.return_value={'CANCELLED'}
             with self.assertRaisesRegex(ValueError,'project save'):
@@ -196,6 +203,19 @@ class LiquidWorkerSampleTests(unittest.TestCase):
             self.assertEqual(report['job_sha256'],core.digest(core.canonical(job)))
             self.assertEqual(report['samples_sha256'],core.digest(payload))
             self.assertEqual(report['blend_sha256'],core.digest(b'final save'))
+            self.assertEqual(report['vdb_sha256'],{str(i):core.digest(bytes([i])) for i in range(3)})
+            self.assertEqual(report['png_sha256'],{str(i):core.digest(bytes([i+3])) for i in (2,0)})
+
+    def test_cancelled_render_cannot_claim_existing_png(self):
+        bpy=Mock()
+        bpy.ops.render.render.return_value={'CANCELLED'}
+        with patch.dict(sys.modules,bpy=bpy,mathutils=Mock()):
+            module=runpy.run_path(str(Path(core.__file__).with_name('physics_liquid_worker.py')))
+        with tempfile.TemporaryDirectory() as name:
+            root=Path(name)
+            (root/'frame-0000.png').write_bytes(b'previous render')
+            with self.assertRaisesRegex(ValueError,'render'):
+                module['render'](Mock(),root,dict(render_frames=[0]),'')
 
     def test_scene_observation_reads_canonical_gravity_and_frame_rate(self):
         class Vec(tuple):
@@ -309,7 +329,8 @@ class LiquidAdmissionAndCacheTests(unittest.TestCase):
             height=frame/(16 if domain['viscosity'] else 8)
             points=[[x/8,y/8,height] for x in range(3) for y in range(3)]
             core._write(root/f'cache/mesh/fluid_mesh_{frame+1:04d}.bobj.gz',encoded(points,faces))
-            core._write(root/f'cache/data/fluid_data_{frame+1:04d}.vdb',vdb_container())
+            volume=vdb_container(author=b'test'+b'x'*frame)
+            core._write(root/f'cache/data/fluid_data_{frame+1:04d}.vdb',volume)
             samples.append(dict(frame=frame,vertices=canonical_vertices(dict(vertices=points),domain),triangles=faces))
         for prefix,frames in [('',samples),('replay-',samples[::-1])]:
             core._write(root/(prefix+'mesh-samples.json'),core.canonical(dict(samples=frames)))
@@ -345,7 +366,19 @@ class LiquidAdmissionAndCacheTests(unittest.TestCase):
         if moving:
             obstacle_motion['paddle']=[dict(axis=i,keys=[[1.,a,'LINEAR'],[3.,b,'LINEAR']])
                 for i,(a,b) in enumerate([(-.5,.5),(0.,0.),(_native_float(.45),_native_float(.45))])]
+        from PIL import Image
+        def render_files(prefix):
+            hashes={}
+            for frame in settings['render_frames']:
+                image=Image.new('RGB',(settings['render_size'],)*2)
+                image.putpixel((frame,int(bool(prefix))),(255,255,255))
+                png=io.BytesIO()
+                image.save(png,'PNG')
+                core._write(root/f'{prefix}frame-{frame:04d}.png',png.getvalue())
+                hashes[str(frame)]=core.digest(png.getvalue())
+            return hashes
         core._write(root/'replay-report.json',core.canonical(dict(mode='reopen',blend_sha256=core.digest(blend),
+            png_sha256=render_files('replay-'),
             job_sha256=core.digest(core.canonical(job)),domain_name=world['components'][0]['id'],
             samples_sha256=core.digest((root/'replay-mesh-samples.json').read_bytes()),
             initial_source_transforms=transforms,source_mesh_sha256=mesh_hashes,
@@ -356,6 +389,8 @@ class LiquidAdmissionAndCacheTests(unittest.TestCase):
             device='cpu',precision='mixed',solver_name='Blender Mantaflow liquid',solver_version='bundled with Blender')
         if backend_override is not None:backend.update(backend_override)
         report=dict(world_sha256=world_hash,settings_sha256=settings_hash,blend_sha256=core.digest(blend),
+            png_sha256=render_files(''),
+            vdb_sha256={str(i):core.digest((root/f'cache/data/fluid_data_{i+1:04d}.vdb').read_bytes()) for i in range(3)},
             job_sha256=core.digest(core.canonical(dict(job,mode='simulate',expected_blend_sha256=None))),
             samples_sha256=core.digest((root/'mesh-samples.json').read_bytes()),
             initial_source_transforms=transforms,source_mesh_sha256=mesh_hashes,
@@ -375,14 +410,6 @@ class LiquidAdmissionAndCacheTests(unittest.TestCase):
                 cfl=_native_float(settings['cfl']),minimum_substeps=settings['minimum_substeps'],
                 maximum_substeps=settings['maximum_substeps'],boundaries=settings['boundaries']))
         if report_override is not None:report=report_override
-        from PIL import Image
-        image=Image.new('RGB',(settings['render_size'],)*2)
-        image.putpixel((0,0),(255,255,255))
-        png=io.BytesIO()
-        image.save(png,'PNG')
-        for frame in settings['render_frames']:
-            for prefix in ('','replay-'):
-                core._write(root/f'{prefix}frame-{frame:04d}.png',png.getvalue())
         core._write(root/'liquid-report.json',core.canonical(report))
         manifest=dict(protocol=1,kind='hatch-native-liquid-cache',world_sha256=world_hash,
             settings_sha256=settings_hash,files=core._inventory(root),
@@ -447,6 +474,59 @@ class LiquidAdmissionAndCacheTests(unittest.TestCase):
             self.assertEqual(replay['samples_sha256'],core.digest((root/'replay-mesh-samples.json').read_bytes()))
             self.assertEqual(replay['initial_source_transforms'],transforms)
             self.assertEqual(replay['source_mesh_sha256'],{'inlet':'a'*64})
+            self.assertEqual(replay['png_sha256'],{str(i):core.digest((root/f'replay-frame-{i:04d}.png').read_bytes())
+                                                   for i in range(3)})
+
+    @unittest.skipUnless(os.name=='posix','Liquid cache inspection requires POSIX')
+    def test_swapped_vdb_frames_after_inventory_refresh(self):
+        with self._cache() as (root,manifest):
+            first,last=[root/f'cache/data/fluid_data_{n:04d}.vdb' for n in (1,3)]
+            a,b=first.read_bytes(),last.read_bytes()
+            self.assertNotEqual(a,b)
+            first.write_bytes(b)
+            last.write_bytes(a)
+            self._reject(root,manifest,'OpenVDB digest')
+
+    @unittest.skipUnless(os.name=='posix','Liquid cache inspection requires POSIX')
+    def test_substituted_png_after_inventory_refresh(self):
+        for prefix in ('','replay-'):
+            with self.subTest(prefix=prefix),self._cache(moving=True) as (root,manifest):
+                first=root/f'{prefix}frame-0000.png'
+                last=root/f'{prefix}frame-0002.png'
+                self.assertNotEqual(first.read_bytes(),last.read_bytes())
+                first.write_bytes(last.read_bytes())
+                self._reject(root,manifest,'PNG digest.*'+first.name)
+
+    @unittest.skipUnless(os.name=='posix','Liquid cache inspection requires POSIX')
+    def test_matching_png_digest_still_requires_correct_dimensions(self):
+        from PIL import Image
+        with self._cache() as (root,manifest):
+            path=root/'replay-frame-0000.png'
+            image=Image.new('RGB',(32,32))
+            image.putpixel((0,0),(255,255,255))
+            image.save(path)
+            report=root/'replay-report.json'
+            replay=core.parse(report.read_bytes())
+            replay['png_sha256']['0']=core.digest(path.read_bytes())
+            report.write_bytes(core.canonical(replay))
+            self._reject(root,manifest,'Invalid native liquid PNG')
+
+    @unittest.skipUnless(os.name=='posix','Liquid cache inspection requires POSIX')
+    def test_frame_digest_maps_require_exact_frame_sets(self):
+        with self._cache() as (root,manifest):
+            for name,key in [('liquid-report.json','vdb_sha256'),('liquid-report.json','png_sha256'),
+                             ('replay-report.json','png_sha256')]:
+                path=root/name
+                original=path.read_bytes()
+                for change in ('absent','missing','extra'):
+                    with self.subTest(name=name,key=key,change=change):
+                        report=core.parse(original)
+                        if change=='absent':del report[key]
+                        elif change=='missing':del report[key]['1']
+                        else:report[key]['3']=report[key]['0']
+                        path.write_bytes(core.canonical(report))
+                        self._reject(root,manifest,'digest')
+                path.write_bytes(original)
 
     @unittest.skipUnless(os.name=='posix','Liquid cache inspection requires POSIX')
     def test_viscous_geometry_cannot_replace_baseline_samples_and_bobjs(self):
@@ -855,6 +935,58 @@ class LiquidAdmissionAndCacheTests(unittest.TestCase):
                 writes=[len(c.args[1]) for c in write.call_args_list if c.args[0].name=='liquid-cache.json']
                 self.assertEqual(writes,[limit] if size==limit else [])
                 self.assertEqual(list(Path(name).iterdir()),[])
+
+    @unittest.skipUnless(os.name=='posix','POSIX command signals')
+    def test_cli_signals_during_bake_remove_stage_and_preserve_status(self):
+        # Run the real CLI and process guard. A short Python worker signals its
+        # host after checking that the copied inputs are present.
+        launcher="""
+import os, runpy, signal, sys
+number=int(sys.argv.pop(1))
+signal.signal(number,signal.SIG_DFL)
+import physics_backends as core
+core.BlenderBackend._discover=lambda *args,**kwargs: {}
+run=core._run_process
+def bake(command,stage,**kwargs):
+    assert kwargs['label']=='simulate' and (stage/'inputs/project.json').is_file()
+    worker=f'import os,time; os.kill({os.getpid()},{number}); time.sleep(10)'
+    return run([sys.executable,'-c',worker],stage,**kwargs)
+core._run_process=bake
+runpy.run_module('physics_liquid',run_name='__main__')
+"""
+        for number in (signal.SIGTERM,signal.SIGHUP):
+            with self.subTest(signal=number.name),tempfile.TemporaryDirectory() as name:
+                parent=Path(name)/'output'
+                parent.mkdir()
+                result=subprocess.run([sys.executable,'-B','-c',launcher,str(int(number)),'demo',str(parent/'cache')],
+                    cwd=Path(core.__file__).parent,capture_output=True,text=True,timeout=30,
+                    env=dict(os.environ,HATCH_PHYSICS_SLOT_ROOT=str(Path(name)/'slot')))
+                self.assertEqual(result.returncode,-number,result.stderr)
+                self.assertEqual(list(parent.iterdir()),[])
+
+    @unittest.skipUnless(os.name=='posix','POSIX command signals')
+    def test_cli_signals_during_workspace_registration(self):
+        launcher="""
+import os, runpy, signal, sys, tempfile
+signal.signal(signal.SIGTERM,signal.SIG_DFL)
+create=tempfile.mkdtemp
+def interrupt(*args,**options):
+    path=create(*args,**options)
+    if os.path.basename(path).startswith(('.output.liquid-','hatch-liquid-source-')):
+        os.kill(os.getpid(),signal.SIGTERM)
+    return path
+tempfile.mkdtemp=interrupt
+runpy.run_module('physics_liquid',run_name='__main__')
+"""
+        with self._cache() as (root,_):
+            for command in ('demo','verify'):
+                with self.subTest(command=command),tempfile.TemporaryDirectory() as name:
+                    path=Path(name)/'output' if command=='demo' else root
+                    result=subprocess.run([sys.executable,'-B','-c',launcher,command,str(path)],
+                        cwd=Path(core.__file__).parent,capture_output=True,text=True,timeout=30,
+                        env=dict(os.environ,TMPDIR=name))
+                    self.assertEqual(result.returncode,-signal.SIGTERM,result.stderr)
+                    self.assertEqual(list(Path(name).iterdir()),[])
 
     def test_cancelled_at_entry_skips_admission(self):
         token=Event()

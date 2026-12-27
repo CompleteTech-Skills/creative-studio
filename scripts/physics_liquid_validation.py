@@ -152,8 +152,10 @@ def _surface_digest(vertices,triangles):
     return core.digest(core.canonical(dict(vertices=ordered,triangles=sorted(faces))))
 
 
-def verify_geometry(reader,world,*,require_replay=True):
+def verify_geometry(reader,world,*,vdb_sha256,require_replay=True):
     native=validate_samples(core.parse(reader.read('mesh-samples.json',64*1024**2)),world)
+    core.require(type(vdb_sha256) is dict and vdb_sha256.keys()=={str(frame) for frame in native},
+        'PHYSICS_CACHE_CORRUPT','Liquid OpenVDB digest inventory differs.')
     replay=validate_samples(core.parse(reader.read('replay-mesh-samples.json',64*1024**2)),world,reverse=True) if require_replay else None
     d=world['components'][0];reports=[];evaluated_digests=set()
     nontrivial=False
@@ -170,7 +172,10 @@ def verify_geometry(reader,world,*,require_replay=True):
         error=_vertex_error(vertices,sample['vertices'],d['transform']['translation'])
         if replay is not None:
             core.require(replay[frame]==sample,'PHYSICS_CACHE_CORRUPT','Reopening the native cache changed liquid geometry.')
-        data=reader.read(f'cache/data/fluid_data_{frame+1:04d}.vdb',core.MAX_CACHE_BYTES)
+        volume=f'cache/data/fluid_data_{frame+1:04d}.vdb'
+        data=reader.read(volume,core.MAX_CACHE_BYTES)
+        core.require(vdb_sha256[str(frame)]==core.digest(data),
+            'PHYSICS_CACHE_CORRUPT','Liquid OpenVDB digest differs: '+volume)
         validate_vdb(data)
         # Filter independently so rounding in one mesh cannot make the other move.
         vertices,triangles=_surface(vertices,mesh['triangles'],local=mesh['vertices'])

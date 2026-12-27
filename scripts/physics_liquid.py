@@ -8,9 +8,7 @@ from pathlib import Path
 import io
 import os
 import re
-import shutil
 import struct
-import tempfile
 import time
 
 import physics_backends as core
@@ -158,8 +156,7 @@ def verify_cache(root, *, expected_world_sha256=None):
             'PHYSICS_CACHE_CORRUPT','Liquid world or settings identity differs.')
         inputs={name[len('inputs/'):]:value for name,value in payloads.items() if name.startswith('inputs/')}
         core.require(inputs and sum(map(len,inputs.values()))<=core.MAX_INPUT_BYTES,'PHYSICS_CACHE_CORRUPT','Invalid liquid source inventory.')
-        with tempfile.TemporaryDirectory(prefix='hatch-liquid-source-') as temporary:
-            private=Path(temporary)
+        with core._temporary_workspace(prefix='hatch-liquid-source-') as private:
             for name,value in inputs.items():core._write(private/name,value)
             bundle,meshes,_,_=core._source_admission(private,world,core.path_name(manifest['project_manifest']))
             core.require(set(inputs)==set(bundle['inventory']),'PHYSICS_CACHE_CORRUPT','Liquid source closure differs.')
@@ -223,9 +220,15 @@ def verify_cache(root, *, expected_world_sha256=None):
             replay.get('version')==report['version'] and replay.get('build')==report['build'],
             'PHYSICS_CACHE_CORRUPT','Liquid native report timing, cache or build differs.')
         from PIL import Image
-        for frame in settings['render_frames']:
-            for prefix in ['', 'replay-']:
-                payload=reader.read(f'{prefix}frame-{frame:04d}.png',4*1024**2)
+        for prefix,record in (('',report),('replay-',replay)):
+            hashes=record.get('png_sha256')
+            core.require(type(hashes) is dict and hashes.keys()=={str(frame) for frame in settings['render_frames']},
+                'PHYSICS_CACHE_CORRUPT','Liquid PNG digest inventory differs.')
+            for frame in settings['render_frames']:
+                filename=f'{prefix}frame-{frame:04d}.png'
+                payload=reader.read(filename,4*1024**2)
+                core.require(hashes[str(frame)]==core.digest(payload),
+                    'PHYSICS_CACHE_CORRUPT','Liquid PNG digest differs: '+filename)
                 try:
                     with Image.open(io.BytesIO(payload)) as rendered:
                         core.require(rendered.format=='PNG' and rendered.size==(settings['render_size'],)*2,
@@ -235,7 +238,7 @@ def verify_cache(root, *, expected_world_sha256=None):
                             'PHYSICS_CACHE_CORRUPT','Native liquid render is blank or has incorrect dimensions.')
                 except (OSError,ValueError,Image.DecompressionBombError) as exc:
                     raise core.BackendError('PHYSICS_CACHE_CORRUPT','Invalid native liquid PNG.') from exc
-        geometry=verify_geometry(reader,world)
+        geometry=verify_geometry(reader,world,vdb_sha256=report.get('vdb_sha256'))
         return dict(status='verified',world_sha256=manifest['world_sha256'],geometry=geometry,
             backend=manifest['backend'],resources=manifest['resources'],review_status='unreviewed',
             limitations=['mass conservation unverified','no two-way coupling','no secondary particles','no solver continuation'])
@@ -264,7 +267,7 @@ def simulate(world, source_payloads, destination, *, settings, executable=None, 
     core.require(staged<=limit and all(len(v)<=budgets['bake_file_bytes'] for v in source_payloads.values()),
         'PHYSICS_RESOURCE_LIMIT','Liquid inputs exceed admitted storage limits.')
     destination=core._new_destination(destination)
-    stage=Path(tempfile.mkdtemp(prefix='.'+destination.name+'.liquid-',dir=destination.parent))
+
     def write_artifact(name,payload,*,replace=False):
         nonlocal staged
         path=stage/name
@@ -278,7 +281,7 @@ def simulate(world, source_payloads, destination, *, settings, executable=None, 
         core._write(path,payload)
         staged+=len(payload)
 
-    try:
+    with core._temporary_workspace(prefix='.'+destination.name+'.liquid-',dir=destination.parent) as stage:
         backend=core.BlenderBackend(executable)
         identity=backend._discover(deadline=deadline,cancel_token=cancel_token)
         check_cancelled()
@@ -308,7 +311,8 @@ def simulate(world, source_payloads, destination, *, settings, executable=None, 
             resources.append(core._run_process(command,stage,deadline=deadline,
                 memory_bytes=min(2*1024**3,world['budgets']['memory_bytes']),
                 output_bytes=limit,cancel_token=cancel_token,label=mode))
-        with core._Reader(stage) as reader:verify_geometry(reader,world)
+        with core._Reader(stage) as reader:
+            verify_geometry(reader,world,vdb_sha256=report.get('vdb_sha256'))
         manifest=dict(protocol=1,kind='hatch-native-liquid-cache',world_sha256=job['world_sha256'],
             settings_sha256=job['settings_sha256'],files=core._inventory(stage),backend=identity,resources=resources,project_manifest=project_manifest)
         manifest_bytes=core.canonical(manifest)
@@ -324,8 +328,6 @@ def simulate(world, source_payloads, destination, *, settings, executable=None, 
         core._remaining(deadline)
         core._publish(stage,destination)
         return result
-    finally:
-        if stage.exists():shutil.rmtree(stage)
 
 
 def main(argv=None):
@@ -345,4 +347,6 @@ def main(argv=None):
     return 0
 
 
-if __name__=='__main__':raise SystemExit(main())
+if __name__=='__main__':
+    with core.end_on_signals():
+        raise SystemExit(main())

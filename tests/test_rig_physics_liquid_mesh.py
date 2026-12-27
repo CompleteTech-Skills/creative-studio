@@ -17,12 +17,12 @@ def encoded(vertices,triangles,*,mtime=0):
         struct.pack('<i',len(triangles))+b''.join(struct.pack('<3i',*v) for v in triangles),mtime=mtime)
 
 
-def vdb_container():
+def vdb_container(*,author=b'test'):
     """Three structural grid records with opaque topology and buffer bytes."""
     def string(value):
         return struct.pack('<I',len(value))+value
     data=struct.pack('<QIIIB',0x56444220,224,12,0,1)+b'12345678-1234-1234-1234-123456789abc'
-    data+=struct.pack('<I',1)+string(b'author')+string(b'string')+string(b'test')+struct.pack('<I',3)
+    data+=struct.pack('<I',1)+string(b'author')+string(b'string')+string(author)+struct.pack('<I',3)
     for name in (b'phi',b'particles',b'vel'):
         tree=b'Tree_ptdataidx32_5_4_3_HalfFloat' if name==b'particles' else b'Tree_float_5_4_3'
         data+=string(name)+string(tree)+string(b'')
@@ -55,7 +55,8 @@ def verify_pair(first,second,data=None,*,domain=None,evaluated=None):
         def read(self,name,limit):
             return files[name]
 
-    return verify_geometry(Reader(),world)['samples']
+    hashes={str(i):core.digest(files[f'cache/data/fluid_data_{i+1:04d}.vdb']) for i in range(2)}
+    return verify_geometry(Reader(),world,vdb_sha256=hashes)['samples']
 
 
 class NativeLiquidMeshTests(unittest.TestCase):

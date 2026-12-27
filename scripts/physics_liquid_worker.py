@@ -17,19 +17,30 @@ def canonical(value):
     return json.dumps(value,sort_keys=True,separators=(',',':'),allow_nan=False).encode()
 
 
+def file_sha256(path):
+    with path.open('rb') as stream:
+        return hashlib.file_digest(stream,'sha256').hexdigest()
+
+
 def save_baked_project(root):
     path=root/'scene.blend'
     # A cancelled save can leave the pre-bake project at the same path.
     if bpy.ops.wm.save_as_mainfile(filepath=str(path))!={'FINISHED'}:
         raise ValueError('Final liquid project save did not complete.')
-    with path.open('rb') as project:
-        return hashlib.file_digest(project,'sha256').hexdigest()
+    return file_sha256(path)
 
 
 def write_samples_and_report(root,job,samples,report):
     replay=job['mode']=='reopen'
+    prefix='replay-' if replay else ''
+    report['png_sha256']={str(frame):file_sha256(root/f'{prefix}frame-{frame:04d}.png')
+                          for frame in job['settings']['render_frames']}
+    if not replay:
+        # Both maps use output frames. Mantaflow numbers its files from one.
+        report['vdb_sha256']={str(frame):file_sha256(root/f'cache/data/fluid_data_{frame+1:04d}.vdb')
+                              for frame in range(job['world']['frame_range']['end'])}
     payload=canonical(dict(samples=samples))
-    (root/('replay-mesh-samples.json' if replay else 'mesh-samples.json')).write_bytes(payload)
+    (root/(prefix+'mesh-samples.json')).write_bytes(payload)
     report.update(job_sha256=hashlib.sha256(canonical(job)).hexdigest(),
                   samples_sha256=hashlib.sha256(payload).hexdigest())
     (root/('replay-report.json' if replay else 'liquid-report.json')).write_bytes(canonical(report))
@@ -70,7 +81,8 @@ def sample(scene,domain,frames,max_vertices,max_triangles):
 def render(scene,root,settings,prefix):
     for frame in settings['render_frames']:
         scene.frame_set(frame+1);scene.render.filepath=str(root/f'{prefix}frame-{frame:04d}.png')
-        bpy.ops.render.render(write_still=True)
+        if bpy.ops.render.render(write_still=True)!={'FINISHED'}:
+            raise ValueError('Liquid review render did not complete.')
 
 
 def observe_inlet(obj):
@@ -144,7 +156,7 @@ def main():
         len(settings['render_frames'])<=8 and 64<=settings['render_size']<=256):raise ValueError('Liquid worker bounds exceeded.')
     if job['mode']=='reopen':
         path=root/'scene.blend'
-        if hashlib.sha256(path.read_bytes()).hexdigest()!=job['expected_blend_sha256']:raise ValueError('Native liquid project changed.')
+        if file_sha256(path)!=job['expected_blend_sha256']:raise ValueError('Native liquid project changed.')
         bpy.ops.wm.open_mainfile(filepath=str(path),load_ui=False,use_scripts=False)
         scene=bpy.context.scene;domain=bpy.data.objects[d['id']]
         obstacle_motion=observe_obstacle_motion(bpy.data.objects,d['colliders'])
