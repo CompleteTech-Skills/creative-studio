@@ -17,6 +17,7 @@ from jsonschema import Draft202012Validator
 from lookdev_contracts import (KINDS, Registry, canonical_bytes, check_compatibility,
                                definitions, schemas, validate_resource)
 from rig_errors import RigError, decode_json
+from symlink_fixtures import symlink_or_skip
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -479,7 +480,7 @@ assert len(lookdev_contracts.schemas()) == 9
                 pipe = root/'pipe.json'; os.mkfifo(pipe)
                 with self.assertRaises(RigError): read_document(pipe)
             link = root/'link.json'
-            link.symlink_to(real)
+            symlink_or_skip(self, link, real)
             with self.assertRaises(RigError): read_document(link)
 
     def test_central_schema_generator_keeps_model_and_lookdev_hooks(self):
