@@ -425,6 +425,37 @@ class TextureTests(unittest.TestCase):
                                         'Destination name or path is too long for this file system.',
                                         during=mock.patch.object(t.os, 'lstat', refuse_lookup))
 
+    def test_windows_lstat_value_error_is_typed_before_staging(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary).resolve()
+            parent = root / 'parent'
+            parent.mkdir()
+            destination = parent / ('x' * 200)
+            lstat = os.lstat
+
+            for refused in (parent, destination):
+                for handling_caller_error in (False, True):
+                    checked_parent = False
+
+                    def refuse_lookup(path, **options):
+                        nonlocal checked_parent
+                        if path == refused:
+                            # CPython on Windows rejects paths over 32,767 UTF-16 units with ValueError.
+                            raise ValueError(f'lstat: path too long for Windows: {path}')
+                        if path == parent:
+                            checked_parent = True
+                        return lstat(path, **options)
+
+                    with self.subTest(refused=refused.name[:8], handling_caller_error=handling_caller_error), \
+                         mock.patch.object(t.sys, 'platform', 'win32'), \
+                         mock.patch.object(t.os, 'open', side_effect=AssertionError('opened')):
+                        self.assert_refused(root, destination, 'TEXTURE_PATH',
+                                            'Destination path is invalid or too long for this file system.',
+                                            during=mock.patch.object(t.os, 'lstat', refuse_lookup),
+                                            handling_caller_error=handling_caller_error)
+                        if refused == destination:
+                            self.assertTrue(checked_parent)
+
     @unittest.skipUnless(sys.platform.startswith('linux') or sys.platform == 'darwin', 'Native publication required.')
     def test_deferred_length_error_survives_parent_open_failure(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -472,6 +503,7 @@ class TextureTests(unittest.TestCase):
 
             cases = (
                 ('null\0byte', 'TEXTURE_PATH', 'Destination name must not contain a null byte.'),
+                ('null\0byte/out', 'TEXTURE_PATH', 'Destination parents must be existing real directories.'),
                 ('\udcffx', 'TEXTURE_PATH', 'Destination names must be encodable as file names.'),
                 ('missing/out', 'TEXTURE_PATH', 'Destination parents must be existing real directories.'),
                 ('blocked', 'TEXTURE_PATH', f"Destination can't be checked: {os.strerror(errno.EACCES)}."),

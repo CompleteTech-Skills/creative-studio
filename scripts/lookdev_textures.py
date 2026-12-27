@@ -735,10 +735,12 @@ def _destination_failure(number, code, action):
 
 def _entry_mode(path, *, dir_fd=None, defer_long=False):
     """Look up an entry without following links. Leave length errors for an opted-in retry."""
+    number = None
     try:
         return os.lstat(path, dir_fd=dir_fd).st_mode
     except ValueError:
-        return None
+        # CPython on Windows rejects paths over 32,767 UTF-16 units before calling Win32.
+        pass
     except OSError as error:
         number = error.errno
         # CPython maps Windows ERROR_FILENAME_EXCED_RANGE to ENOENT.
@@ -748,6 +750,8 @@ def _entry_mode(path, *, dir_fd=None, defer_long=False):
             return None
         elif defer_long and number == errno.ENAMETOOLONG:
             raise
+    if number is None:
+        raise RigError("TEXTURE_PATH", "Destination path is invalid or too long for this file system.") from None
     raise _destination_failure(number, "TEXTURE_PATH", "Destination can't be checked") from None
 
 
@@ -766,6 +770,8 @@ def _check_destination(destination):
     if not encodable:
         raise RigError("TEXTURE_PATH", "Destination names must be encodable as file names.") from None
     for part in destination.parents:
+        if "\0" in os.fspath(part):
+            raise RigError("TEXTURE_PATH", "Destination parents must be existing real directories.") from None
         mode = _entry_mode(part)
         if mode is None or not stat.S_ISDIR(mode):
             raise RigError("TEXTURE_PATH", "Destination parents must be existing real directories.") from None
