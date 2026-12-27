@@ -16,8 +16,30 @@ import math
 import numpy as np
 
 from rig_errors import RigError, require
-from rig_math import qangle, qinverse, qmul, quaternion, signed_twist, unit, vector
+from rig_math import qangle, quaternion, signed_twist, unit, vector
 from rig_skeleton import evaluate_fk
+
+
+def _local_twist(rest, posed, axis):
+    # Keep the terms of conjugate(rest) * posed so cancellation inside
+    # each component contributes to the half-turn error bounds.
+    x, y, z, w = rest
+    a, b, c, d = posed
+    terms = ((w*a, -x*d, -y*c, z*b),
+             (w*b, x*c, -y*d, -z*a),
+             (w*c, -x*b, y*a, -z*d),
+             (w*d, x*a, y*b, z*c))
+    relative = [math.fsum(row) for row in terms]
+    tolerance = 4 * math.ulp(1.)
+    if abs(relative[3]) > tolerance * math.fsum(map(abs, terms[3])):
+        return signed_twist(relative, axis)
+
+    # At a half-turn either sign of a nonzero projection gives -pi.
+    # Weight each component's original products by its axis contribution
+    # so a tiny isolated term is still distinguishable from zero.
+    projection = math.fsum(relative[i] * axis[i] for i in range(3))
+    scale = math.fsum(abs(axis[i] * term) for i in range(3) for term in terms[i])
+    return 0. if abs(projection) <= tolerance * scale else -math.pi
 
 
 def evaluate_correctives(rig, pose: dict, corrective_morphs: list[dict]) -> dict:
@@ -85,15 +107,7 @@ def evaluate_correctives(rig, pose: dict, corrective_morphs: list[dict]) -> dict
         elif axis is None:
             angle = qangle(rest, posed)
         else:
-            relative = quaternion(qmul(qinverse(rest), posed))
-            if relative[3] == 0:
-                # At a half-turn either sign of a nonzero projection gives -pi.
-                # Bound cancellation by the products so a tiny isolated term survives.
-                products = relative[:3] * axis
-                error = 4 * math.ulp(1.) * math.fsum(abs(products))
-                angle = 0. if abs(math.fsum(products)) <= error else -math.pi
-            else:
-                angle = signed_twist(relative, axis)
+            angle = _local_twist(rest, posed, axis)
         if angle <= low:
             weight = 0.
         elif angle >= high:

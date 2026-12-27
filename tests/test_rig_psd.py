@@ -60,6 +60,25 @@ class CorrectiveTests(unittest.TestCase):
                 result = evaluate_correctives(self.rig, pose, [binding])
                 self.assertEqual(result['morphs']['strip']['jaw'], 1.)
 
+    def test_half_turn_cancellation_in_rotated_rest_frame(self):
+        self.rig.skeleton['bones'][1]['rest']['rotation'] = [.1, .3, .3, .9]
+        # Rest times local half-turns about Z and about (0, .6, .8).
+        for rotation in ([.3, -.1, .9, -.3], [.06, .46, .78, -.42]):
+            for sign in (1, -1):
+                pose = neutral_pose(self.rig.skeleton)
+                pose['bones']['b1'] = {'rotation': [sign * x for x in rotation]}
+                for axis, expected in (([1, 0, 0], 1.), ([0, 0, 1], 0.)):
+                    with self.subTest(rotation=rotation, sign=sign, axis=axis):
+                        binding = {**self.binding, 'axis': axis, 'min_rad': -1., 'max_rad': 0.}
+                        result = evaluate_correctives(self.rig, pose, [binding])
+                        self.assertEqual(result['morphs']['strip']['jaw'], expected)
+
+    def test_tiny_uncancelled_scalar_and_projection_preserve_twist(self):
+        binding = {**self.binding, 'axis': [0, 1, 0], 'min_rad': -math.pi, 'max_rad': 0.}
+        self.pose['bones']['b1'] = {'rotation': [1., -1e-18, 0., 1e-18]}
+        result = evaluate_correctives(self.rig, self.pose, [binding])
+        self.assertAlmostEqual(result['morphs']['strip']['jaw'], .5)
+
     def test_half_turn_projection_distinguishes_cancellation_from_twist(self):
         component = 1 / math.sqrt(3)
         for sign in (1, -1):
