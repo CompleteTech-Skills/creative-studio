@@ -78,15 +78,20 @@ def fit_plane(positions, *, threshold_m=0.01, iterations=500, seed=0, normals=No
     if singular[0] == 0 or singular[1] <= singular[0] * 1e-12:
         raise ValueError('plane inliers are collinear')
     normal = vh[-1]
-    alignment = float(np.dot(normal, normals[best_mask].sum(axis=0))) if normals is not None else 0.
-    if alignment < 0 or (alignment == 0 and normal[np.argmax(np.abs(normal))] < 0):
-        normal = -normal
-    offset = -float(np.dot(normal, anchor + centroid))
     distances = np.abs((centered - centroid) @ normal)
     mask = distances <= threshold_m
     values = distances[mask]
     if len(values) < 3:
         raise ValueError('refined plane has fewer than three inliers')
+    if not np.array_equal(mask, best_mask):
+        final_inliers = centered[mask]
+        singular = np.linalg.svd(final_inliers - final_inliers.mean(axis=0), compute_uv=False)
+        if singular[0] == 0 or singular[1] <= singular[0] * 1e-12:
+            raise ValueError('plane inliers are collinear')
+    alignment = float(np.dot(normal, normals[mask].sum(axis=0))) if normals is not None else 0.
+    if alignment < 0 or (alignment == 0 and normal[np.argmax(np.abs(normal))] < 0):
+        normal = -normal
+    offset = -float(np.dot(normal, anchor + centroid))
     residuals = {'mean': float(values.mean()), 'rms': float(np.sqrt(np.mean(values ** 2))),
                  'p95': float(np.percentile(values, 95)), 'max': float(values.max())}
     return PlaneFit(normal, offset, mask, residuals)

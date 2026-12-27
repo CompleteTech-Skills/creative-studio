@@ -57,6 +57,24 @@ class PlaneTests(unittest.TestCase):
         self.assertAlmostEqual(result.offset, -2)
         self.assertTrue(result.inlier_mask.all())
 
+    def test_orientation_uses_refined_inliers(self):
+        corners = np.array([[x, y] for x in (-.5, .5) for y in (-.5, .5)])
+        points = np.vstack([np.column_stack((corners, np.full(4, z)))
+                            for z in (0, .009, .009, -.009)])
+        normals = np.tile([0., 0., -1.], (16, 1))
+        normals[4:12, 2] = 1
+        normals[4, 2] = -1
+        result = fit_plane(points, normals=normals, threshold_m=.01, seed=0)
+        np.testing.assert_array_equal(result.inlier_mask, [True] * 12 + [False] * 4)
+        self.assertGreater(np.dot(result.normal, normals[result.inlier_mask].sum(axis=0)), 0)
+        self.assertAlmostEqual(result.offset, -.00225)
+
+    def test_refinement_rejects_collinear_inliers(self):
+        line = np.repeat([[1., 0., .009], [-1., 0., -.009]], 48, axis=0)
+        corners = np.repeat([[x, y, 0.] for x in (-2., 2.) for y in (-1., 1.)], 3, axis=0)
+        with self.assertRaisesRegex(ValueError, 'collinear'):
+            fit_plane(np.vstack((line, corners)), threshold_m=.01, seed=4)
+
     def test_collinear_and_invalid_inputs(self):
         with self.assertRaises(ValueError):
             fit_plane([[i, 2*i, 3*i] for i in range(20)], threshold_m=.01, seed=0, iterations=100)
