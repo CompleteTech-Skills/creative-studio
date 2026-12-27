@@ -46,6 +46,10 @@ Deterministic scripts preserve motion, validate provenance, compose the atlas, a
 
 Validate separately versioned animation documents with `python scripts/animation3d.py validate --file FILE`; inspect supported operations with `python scripts/animation3d.py capabilities`. The [foundation guide](references/3d-animation-contracts.md) covers exact rational time, strict contracts, native rig channel sampling and [playing node tracks in a Scene3D shot](references/3d-animation-contracts.md#play-node-tracks-in-a-scene3d-shot). Full timeline, scene evaluation and cinematic rendering remain downstream work.
 
+## 2D vector rig contracts
+
+The [2D vector rig contracts](references/vector-rig2d-contracts.md) describe a puppet of cubic Bezier paths on SVG group bones, a Lottie export profile and a 9-slice UI pack. `python scripts/vector_rig2d.py validate --file FILE` checks one document. Nothing is bound, morphed, exported or drawn yet.
+
 ## Model3D contract and payload verification
 
 The additive [Model3D foundation](references/model3d-contracts.md) validates strict
@@ -73,6 +77,8 @@ source inventories; fixture checks do not grant production-art approval.
 The additive [PBR material presets](references/pbr-material-presets.md) contract records sources and estimates for physical material values and checks their bounds. `python scripts/pbr_library_contracts.py validate --file PRESET` checks one preset. It renders nothing, and the preset library itself is not included yet.
 
 The additive [cinematic authoring contracts](references/cinematics3d-contracts.md) define versioned effect stacks, immutable references and explicit capability admission. These are authoring contracts; effect execution and final silent cinematic delivery remain separate acceptance work.
+
+The [typography and signage contracts](references/typography-contracts.md) define records for lettering on a line or curve, beveled 3D letters and engraved, raised or cut-out signs. `python scripts/typography.py validate --file FILE` checks one. No letter, mesh or plate is made yet.
 
 ## Explicit silent video exports
 
@@ -394,6 +400,7 @@ flowchart LR
 | `scripts/make_contact_sheet.py` | Lays out every frame on one sheet for a human-eye check |
 | `scripts/render_animation_previews.py` | Renders one GIF per row so motion can be judged |
 | `scripts/export_assets.py` | Frames, atlas, stills, GIF/WebP and bounded browser state-machine playback |
+| `scripts/vfx2d_bubbles.py` | Draws speech, thought and shout [bubbles](references/vfx2d-bubbles.md) with fitted text and a tail pointing to the speaker, as SVG and PNG |
 | `scripts/asset_exporters.py` | Printable cards, flipbooks, boards, stimuli, Xcursor and craft grids |
 | `scripts/vfx2d_particles.py` | Draws seeded dust, spark, sparkle, smoke and speed-line [effect strips](references/vfx2d-particles.md) |
 | `scripts/demonstrate.py` | Original capability demonstrations plus selected character-state fixture workflows |
