@@ -60,6 +60,24 @@ class VineTests(unittest.TestCase):
         self.assertEqual(a[0][0][1], (0, 0, 1))
         self.assertEqual(b[0][0][1], (1, 0, 0))
 
+    def test_shared_edge_ties_follow_input_order(self):
+        first = ((1, 0, 0), (0, 0, 0), (1, 1, 0))
+        second = ((0, 0, 0), (1, 0, 0), (0, 0, 1))
+        # Rotate vertices to exercise each edge region without changing winding.
+        for i in range(3):
+            for j in range(3):
+                a = first[i:] + first[:i]
+                b = second[j:] + second[:j]
+                for faces, normal, position in (
+                    ([a, b], (0, 0, -1), (0.1, 0, -0.05)),
+                    ([b, a], (0, -1, 0), (0.1, -0.05, 0)),
+                ):
+                    with self.subTest(i=i, j=j, normal=normal):
+                        node = grow_vines(faces, [(0.1, 0, 0)], steps=0)[0][0]
+                        self.assertEqual(node[1], normal)
+                        for actual, expected in zip(node[0], position):
+                            self.assertAlmostEqual(actual, expected)
+
     def test_roots_are_spaced_after_projection(self):
         result = grow_vines(wall(), roots=[(0, -.05, 1), (0, -.15, 1)], steps=1, min_spacing_m=.1)
         self.assertEqual(len(result), 1)

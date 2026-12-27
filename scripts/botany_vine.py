@@ -34,6 +34,14 @@ def _unit(a):
     return _mul(a, 1 / length) if length > 1e-12 else None
 
 
+def _closest_edge(p, a, b):
+    # Shared edges must produce identical points regardless of face winding.
+    if b < a:
+        a, b = b, a
+    edge = _sub(b, a)
+    return _add(a, _mul(edge, _dot(_sub(p, a), edge) / _dot(edge, edge)))
+
+
 def _closest(p, a, b, c):
     # Closest point on a triangle, including its edges and vertices.
     ab, ac, ap = _sub(b, a), _sub(c, a), _sub(p, a)
@@ -46,17 +54,17 @@ def _closest(p, a, b, c):
         return b
     vc = d1*d4 - d3*d2
     if vc <= 0 and d1 >= 0 and d3 <= 0:
-        return _add(a, _mul(ab, d1 / (d1-d3)))
+        return _closest_edge(p, a, b)
     cp = _sub(p, c)
     d5, d6 = _dot(ab, cp), _dot(ac, cp)
     if d6 >= 0 and d5 <= d6:
         return c
     vb = d5*d2 - d1*d6
     if vb <= 0 and d2 >= 0 and d6 <= 0:
-        return _add(a, _mul(ac, d2 / (d2-d6)))
+        return _closest_edge(p, a, c)
     va = d3*d6 - d5*d4
     if va <= 0 and d4-d3 >= 0 and d5-d6 >= 0:
-        return _add(b, _mul(_sub(c, b), (d4-d3) / ((d4-d3)+(d5-d6))))
+        return _closest_edge(p, b, c)
     denom = 1 / (va + vb + vc)
     return _add(a, _add(_mul(ab, vb*denom), _mul(ac, vc*denom)))
 
