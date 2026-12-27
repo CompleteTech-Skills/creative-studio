@@ -1,0 +1,72 @@
+import math
+import unittest
+import xml.etree.ElementTree as ET
+
+from scripts.opencad_sheetmetal import Flange, SheetMetalSpec, unfold, to_svg
+
+
+class SheetMetalTests(unittest.TestCase):
+    def test_single_bends_against_independent_lengths(self):
+        for angle, expected in ((45, 78.8423773972), (90, 75.9690260418)):
+            with self.subTest(angle=angle):
+                spec = SheetMetalSpec(2, 3, 10, (Flange(40, angle, 'up'), Flange(40)))
+                flat = unfold(spec)
+                self.assertAlmostEqual(flat.length_mm, expected, delta=0.01)
+                self.assertAlmostEqual(flat.bends[0].x_mm, expected / 2)
+                self.assertEqual(flat.bends[0].direction, 'up')
+                self.assertEqual(flat.outline, ((0, 0), (flat.length_mm, 0),
+                                                (flat.length_mm, 10), (0, 10)))
+
+    def test_multiple_opposing_bends_and_svg(self):
+        spec = SheetMetalSpec(1, 2, 12, (Flange(30, 90, 'up'),
+                  Flange(25, 45, 'down'), Flange(20)), k_factor=0.5)
+        flat = unfold(spec)
+        setback90 = 3
+        setback45 = 3 * math.tan(math.pi / 8)
+        allowance90 = math.pi * 2.5 / 2
+        allowance45 = math.pi * 2.5 / 4
+        expected = 75 - 2 * (setback90 + setback45) + allowance90 + allowance45
+        self.assertAlmostEqual(flat.length_mm, expected, places=10)
+        self.assertAlmostEqual(flat.bends[0].x_mm, 30 - setback90 + allowance90 / 2)
+        self.assertAlmostEqual(flat.bends[1].x_mm, 30 - setback90 + allowance90 +
+                               25 - setback90 - setback45 + allowance45 / 2)
+        root = ET.fromstring(to_svg(flat))
+        self.assertEqual(root.attrib['width'], f'{flat.length_mm:.6f}mm')
+        self.assertEqual(root.attrib['height'], '12.000000mm')
+        ns = {'s': 'http://www.w3.org/2000/svg'}
+        self.assertEqual(len(root.findall("s:g[@id='cut']/s:polygon", ns)), 1)
+        lines = root.findall("s:g[@id='bend']/s:line", ns)
+        self.assertEqual([line.attrib['data-direction'] for line in lines], ['up', 'down'])
+        for line, bend in zip(lines, flat.bends):
+            self.assertAlmostEqual(float(line.attrib['x1']), bend.x_mm, places=5)
+            self.assertEqual(line.attrib['y1'], '0')
+            self.assertEqual(line.attrib['y2'], '12.000000')
+
+    def test_invalid_inputs(self):
+        valid = (Flange(20, 90, 'up'), Flange(20))
+        bad = [SheetMetalSpec(0, 2, 5, valid), SheetMetalSpec(1, -1, 5, valid),
+               SheetMetalSpec(1, 2, 0, valid), SheetMetalSpec(1, 2, 5, valid, -0.1),
+               SheetMetalSpec(1, 2, 5, valid, 1.1),
+               SheetMetalSpec(float('nan'), 2, 5, valid),
+               SheetMetalSpec(1, float('inf'), 5, valid),
+               SheetMetalSpec(1, 2, 5, (Flange(20, 0, 'up'), Flange(20))),
+               SheetMetalSpec(1, 2, 5, (Flange(20, 180, 'up'), Flange(20))),
+               SheetMetalSpec(1, 2, 5, (Flange(20, float('nan'), 'up'), Flange(20))),
+               SheetMetalSpec(1, 2, 5, (Flange(20, 90, 'sideways'), Flange(20))),
+               SheetMetalSpec(1, 2, 5, (Flange(2, 90, 'up'), Flange(20))),
+               SheetMetalSpec(1, 2, 5, (Flange(20, 90, 'up'), Flange(5, 90, 'down'), Flange(20))),
+               SheetMetalSpec(1, 2, 5, (Flange(20, 90, 'up'),)),
+               SheetMetalSpec(1, 2, 5, (Flange(float('inf')),)),
+               SheetMetalSpec(1, 2, 5, ())]
+        for spec in bad:
+            with self.subTest(spec=spec), self.assertRaises(ValueError):
+                unfold(spec)
+
+    def test_unbent_strip(self):
+        flat = unfold(SheetMetalSpec(1, 0, 3, (Flange(20),)))
+        self.assertEqual(flat.length_mm, 20)
+        self.assertEqual(flat.bends, ())
+
+
+if __name__ == '__main__':
+    unittest.main()
