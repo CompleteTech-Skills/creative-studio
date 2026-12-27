@@ -1,0 +1,95 @@
+"""Publish an exact inventory through pinned, private directory descriptors."""
+import hashlib
+import os
+from pathlib import PurePosixPath
+import stat
+
+from atomic_publish import pinned_directory_fd, private_stage_fd, rename_no_replace_at
+
+
+def _write_file(directory, name, data):
+    fd = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=directory)
+    with os.fdopen(fd, 'wb') as stream:
+        stream.write(data)
+
+
+def _verify_payload(directory, expected):
+    """Reject all unexpected entries, non-regular files and changed bytes."""
+    allowed_dirs = {name.rsplit('/', 1)[0] for name in expected if '/' in name}
+    allowed_dirs.update('/'.join(path.split('/')[:i]) for path in expected
+                        for i in range(1, len(path.split('/'))))
+    def walk(fd, prefix=''):
+        found = set()
+        for name in os.listdir(fd):
+            path = prefix + name
+            mode = os.stat(name, dir_fd=fd, follow_symlinks=False).st_mode
+            if stat.S_ISDIR(mode) and path in allowed_dirs:
+                child = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+                try:
+                    found.update(walk(child, path + '/'))
+                finally:
+                    os.close(child)
+            elif stat.S_ISREG(mode) and path in expected:
+                file_fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd)
+                try:
+                    info = os.fstat(file_fd)
+                    if not stat.S_ISREG(info.st_mode):
+                        raise ValueError('Staged entry is not a regular file')
+                    hasher = hashlib.sha256()
+                    size = 0
+                    while True:
+                        chunk = os.read(file_fd, 1024 * 1024)
+                        if not chunk:
+                            break
+                        size += len(chunk)
+                        if size > expected[path][0]:
+                            raise ValueError('Staged file size changed')
+                        hasher.update(chunk)
+                    if (size, hasher.hexdigest()) != expected[path]:
+                        raise ValueError('Staged file changed')
+                finally:
+                    os.close(file_fd)
+                found.add(path)
+            else:
+                raise ValueError('Unexpected staged entry')
+        return found
+    if walk(directory) != set(expected):
+        raise ValueError('Staged inventory changed')
+
+
+def publish_checked_directory(destination, files):
+    """Write and publish byte payloads, refusing any inventory change."""
+    expected = {}
+    for name, data in files.items():
+        path = PurePosixPath(name)
+        if (not isinstance(name, str) or not name or path.is_absolute() or
+                any(part in ('', '.', '..') for part in name.split('/')) or '\\' in name or
+                not isinstance(data, bytes)):
+            raise ValueError('Invalid publication inventory')
+        expected[name] = (len(data), hashlib.sha256(data).hexdigest())
+    if not expected:
+        raise ValueError('Empty publication inventory')
+    with pinned_directory_fd(destination.parent) as parent:
+        with private_stage_fd(parent, prefix='.physics-export-') as stage:
+            os.mkdir('payload', 0o700, dir_fd=stage)
+            payload = os.open('payload', os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=stage)
+            try:
+                for name, data in files.items():
+                    parts = name.split('/')
+                    current = os.dup(payload)
+                    try:
+                        for part in parts[:-1]:
+                            try:
+                                os.mkdir(part, 0o700, dir_fd=current)
+                            except FileExistsError:
+                                pass
+                            child = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=current)
+                            os.close(current)
+                            current = child
+                        _write_file(current, parts[-1], data)
+                    finally:
+                        os.close(current)
+                _verify_payload(payload, expected)
+                rename_no_replace_at(stage, 'payload', parent, destination.name)
+            finally:
+                os.close(payload)

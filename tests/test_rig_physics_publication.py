@@ -1,0 +1,135 @@
+"""Descriptor publication tests using a retained solver cache."""
+import errno
+import hashlib
+import json
+import os
+from pathlib import Path
+import sys
+import tempfile
+import threading
+import unittest
+from unittest.mock import patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
+import atomic_publish
+import physics_backends as physics
+import physics_publication as publication
+
+CACHE = Path(__file__).resolve().parent / 'results/physics-backends-20261024/pybullet-demo/cache'
+
+
+@unittest.skipUnless(atomic_publish.private_stage_fd_supported(), 'descriptor staging unavailable')
+class PublicationTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+        self.dest = self.root / 'out'
+
+    def export(self):
+        return physics.export_animation(CACHE, self.dest)
+
+    def test_retained_cache_export(self):
+        report = self.export()
+        data = (self.dest / 'transforms.json').read_bytes()
+        manifest = json.loads((self.dest / 'export.json').read_bytes())
+        self.assertEqual(report['status'], 'exported')
+        self.assertEqual(hashlib.sha256(data).hexdigest(), manifest['sha256'])
+        self.assertEqual(len(data), manifest['bytes'])
+
+    def test_outer_stage_replaced(self):
+        rename = publication.rename_no_replace_at
+        def swap(source_fd, source, dest_fd, dest):
+            stage = next(self.root.glob('.physics-export-*'))
+            stage.rename(self.root / 'held')
+            stage.mkdir()
+            (stage / 'foreign').write_text('foreign')
+            rename(source_fd, source, dest_fd, dest)
+        with patch.object(publication, 'rename_no_replace_at', side_effect=swap):
+            self.export()
+        self.assertTrue((self.dest / 'transforms.json').is_file())
+        self.assertEqual((next(self.root.glob('.physics-export-*')) / 'foreign').read_text(), 'foreign')
+
+    def test_changed_inventory_is_rejected(self):
+        verify = publication._verify_payload
+        for change in ('changed', 'extra', 'removed', 'link'):
+            with self.subTest(change=change):
+                def mutate(fd, expected):
+                    if change == 'changed':
+                        with os.fdopen(os.open('transforms.json', os.O_WRONLY | os.O_TRUNC, dir_fd=fd), 'wb') as f:
+                            f.write(b'changed')
+                    elif change == 'extra':
+                        os.close(os.open('extra', os.O_WRONLY | os.O_CREAT, 0o600, dir_fd=fd))
+                    else:
+                        os.unlink('transforms.json', dir_fd=fd)
+                        if change == 'link':
+                            os.symlink('export.json', 'transforms.json', dir_fd=fd)
+                    return verify(fd, expected)
+                with patch.object(publication, '_verify_payload', side_effect=mutate):
+                    with self.assertRaises(physics.BackendError):
+                        self.export()
+                self.assertFalse(self.dest.exists())
+
+    def test_racing_destination_survives(self):
+        rename = publication.rename_no_replace_at
+        def compete(source_fd, source, dest_fd, dest):
+            self.dest.mkdir()
+            (self.dest / 'foreign').write_text('kept')
+            rename(source_fd, source, dest_fd, dest)
+        with patch.object(publication, 'rename_no_replace_at', side_effect=compete):
+            with self.assertRaises(physics.BackendError) as error:
+                self.export()
+        self.assertEqual(error.exception.report['code'], 'PHYSICS_DESTINATION_EXISTS')
+        self.assertEqual((self.dest / 'foreign').read_text(), 'kept')
+
+    def test_failed_write_does_not_publish(self):
+        with patch.object(publication, '_write_file', side_effect=OSError(errno.ENOSPC, 'full')):
+            with self.assertRaises(physics.BackendError):
+                self.export()
+        self.assertFalse(self.dest.exists())
+
+    def test_concurrent_writers_publish_once(self):
+        barrier = threading.Barrier(2)
+        rename = publication.rename_no_replace_at
+        outcomes = []
+        def compete(*args):
+            barrier.wait(timeout=10)
+            return rename(*args)
+        def run():
+            try:
+                outcomes.append(self.export()['status'])
+            except physics.BackendError as exc:
+                outcomes.append(exc.report['code'])
+        with patch.object(publication, 'rename_no_replace_at', side_effect=compete):
+            threads = [threading.Thread(target=run) for _ in range(2)]
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join(timeout=30)
+        self.assertCountEqual(outcomes, ['exported', 'PHYSICS_DESTINATION_EXISTS'])
+        data = (self.dest / 'transforms.json').read_bytes()
+        self.assertEqual(hashlib.sha256(data).hexdigest(), json.loads((self.dest / 'export.json').read_bytes())['sha256'])
+
+    def test_parent_moved_during_publication(self):
+        parent = self.root / 'parent'
+        parent.mkdir()
+        self.dest = parent / 'out'
+        moved = self.root / 'moved'
+        rename = publication.rename_no_replace_at
+        def move(*args):
+            parent.rename(moved)
+            parent.mkdir()
+            (parent / 'foreign').write_text('kept')
+            rename(*args)
+        with patch.object(publication, 'rename_no_replace_at', side_effect=move):
+            self.export()
+        self.assertFalse(self.dest.exists())
+        self.assertEqual((parent / 'foreign').read_text(), 'kept')
+        self.assertTrue((moved / 'out' / 'transforms.json').is_file())
+
+    def test_unsupported_descriptor_staging_creates_nothing(self):
+        with patch.object(atomic_publish, 'private_stage_fd_supported', return_value=False):
+            with self.assertRaises(physics.BackendError) as error:
+                self.export()
+        self.assertEqual(error.exception.report['code'], 'PHYSICS_PUBLICATION_UNAVAILABLE')
+        self.assertEqual(list(self.root.iterdir()), [])

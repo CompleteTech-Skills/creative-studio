@@ -2179,20 +2179,24 @@ def export_animation(root, destination, *, format='native-transform-json'):
             'Only exact sampled native-transform-json export is implemented.', category='capability-gap')
     manifest, world, states, _ = _read_cache(root)
     destination = _new_destination(destination)
-    with _temporary_workspace(prefix='.'+destination.name+'.physics-', dir=destination.parent) as stage:
-        payload = dict(schema_version=1, kind='hatch-physics-transform-animation',
-            source_world_sha256=manifest['world_sha256'], source='hash-bound-cache-samples',
-            execution_evidence='retained unsigned solver receipt; not a cryptographic identity attestation',
-            coordinate_system=world['coordinate_system'], fps=world['fps'], frame_range=world['frame_range'],
-            interpolation='none-exact-samples-only', samples=states['samples'], fixture=manifest['fixture'],
-            review_status='unreviewed')
-        data = canonical(payload)
-        _write(stage/'transforms.json', data)
-        _write(stage/'export.json', canonical(dict(format=format, path='transforms.json', sha256=digest(data), bytes=len(data),
-                                                 world_sha256=manifest['world_sha256'], fixture=manifest['fixture'], review_status='unreviewed')))
-        _publish(stage, destination)
-        return dict(status='exported', destination=str(destination), sha256=digest(data), format=format,
-                    sample_count=len(states['samples']), fixture=manifest['fixture'], review_status='unreviewed')
+    payload = dict(schema_version=1, kind='hatch-physics-transform-animation',
+        source_world_sha256=manifest['world_sha256'], source='hash-bound-cache-samples',
+        execution_evidence='retained unsigned solver receipt; not a cryptographic identity attestation',
+        coordinate_system=world['coordinate_system'], fps=world['fps'], frame_range=world['frame_range'],
+        interpolation='none-exact-samples-only', samples=states['samples'], fixture=manifest['fixture'],
+        review_status='unreviewed')
+    data = canonical(payload)
+    metadata = canonical(dict(format=format, path='transforms.json', sha256=digest(data), bytes=len(data),
+                              world_sha256=manifest['world_sha256'], fixture=manifest['fixture'], review_status='unreviewed'))
+    try:
+        from physics_publication import publish_checked_directory
+        publish_checked_directory(destination, {'transforms.json': data, 'export.json': metadata})
+    except FileExistsError as exc:
+        raise BackendError('PHYSICS_DESTINATION_EXISTS', 'A destination created during staging was preserved.', category='invalid-input') from exc
+    except (OSError, ValueError) as exc:
+        raise BackendError('PHYSICS_PUBLICATION_UNAVAILABLE', 'Exclusive output publication failed safely: '+str(exc), category='setup-error') from exc
+    return dict(status='exported', destination=str(destination), sha256=digest(data), format=format,
+                sample_count=len(states['samples']), fixture=manifest['fixture'], review_status='unreviewed')
 
 
 def demonstrate(destination,backend):
