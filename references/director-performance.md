@@ -12,6 +12,10 @@ fixture flag, origin and geometry digest against the verified actor identity.
 They also compare positions, triangles, mesh metadata, material assignments,
 vertex attributes, morph deltas, default weights, embedded images, textures,
 samplers and extension declarations with the decoded source GLB.
+Before authoring or binding, they export the working actor without clips and
+compare its node hierarchy, joint assignments, weights and inverse bind matrices
+with the sealed rigged GLB at export precision. Saving a weight edit and
+regenerating the animated GLB cannot override that check.
 They check the separate identities, identity hashes, sealed manifests,
 license and registered library payloads before assigning
 fixture provenance. The builder recreates the library under `assets/` from the
@@ -23,13 +27,19 @@ payloads and review evidence they reference. Unreferenced working files stay
 out of the project.
 Every copied payload uses the shared reader's
 64 MiB per-file bound; the complete snapshot remains limited to 256 MiB.
-The destination must be new; successful publication uses the shared exclusive
-rename primitive.
+The destination must be new. Both publishers pin the destination parent
+and use an exclusive rename of a private payload. On POSIX, the native tools
+work in a protected temporary directory and each file is copied and verified
+through directory descriptors. Windows holds the payload by handle. Cleanup
+leaves the empty outer staging directory in place because another process
+could have reused its name.
 
 Aster and Moss use the existing native humanoid rigs, skinning, quaternion
 math, pose clips, forward kinematics and inverse kinematics. Their head and
 arm channels are independently authored. Aster reaches a tabletop key and
-lifts it; Moss turns and gestures toward the console. The reach is rejected
+lifts it. Moss faces the console, turns its head and raises its left arm.
+From frame 96 through the final boundary the shoulder-to-wrist direction
+aims at the center of the screen. The reach is rejected
 if its measured native IK residual exceeds one centimeter. This does not claim
 a general-purpose grasp, collision solver or human-approved acting.
 

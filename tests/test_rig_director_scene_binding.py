@@ -21,7 +21,7 @@ from rig_skeleton import neutral_pose,evaluate_fk,rotate_bone
 from rig_gltf import export_gltf
 from rig_import import load_character_model
 from rig_jobs import save_rig
-from director_scene_helpers import change_rig_provenance
+from director_scene_helpers import change_rig_provenance, pin_fingers_to_pelvis
 from rig_models import TextureImage, load_rig
 from scene3d_contracts import load_project
 from scene3d_example import node
@@ -124,6 +124,24 @@ class SceneBindingTests(unittest.TestCase):
                 self.assertIs(load_character_model(animated).report['fixture'], fixture)
                 target = self.root / (source.name + '-project')
                 with self.assertRaisesRegex(ValueError, 'rig provenance'):
+                    bind_scene_project(source, target, self.frames)
+                self.assertFalse(target.exists())
+
+    def test_binder_rejects_saved_skin_edits_with_matching_export(self):
+        for edit in ('fingers', 'inverse-bind'):
+            with self.subTest(edit=edit):
+                source = self.root / edit
+                shutil.copytree(self.source, source)
+                if edit == 'fingers':
+                    rig = pin_fingers_to_pelvis(source / 'rig-aster')
+                else:
+                    rig = load_rig(source / 'rig-aster')
+                    rig.weights['torso'].inverse_bind[0, 0, 3] += 1e-6
+                    save_rig(rig)
+                    rig = load_rig(source / 'rig-aster')
+                export_gltf(rig, source / 'aster-animated.glb')
+                target = self.root / (edit + '-project')
+                with self.assertRaisesRegex(ValueError, 'rig skin'):
                     bind_scene_project(source, target, self.frames)
                 self.assertFalse(target.exists())
 

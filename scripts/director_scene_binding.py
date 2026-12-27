@@ -10,17 +10,16 @@ from copy import deepcopy
 from dataclasses import replace
 import hashlib
 from pathlib import Path
-import shutil
 import tempfile
 
 import numpy as np
 
 from asset_library import read_source_bytes
 from asset_library_contracts import MAX_FILE_BYTES
-from atomic_publish import _rename_no_replace
+from director_scene_publish import publish_scene
 from rig_contracts import validate_contract
 from rig_errors import decode_json, require, safe_path, sha256
-from rig_gltf import export_gltf
+from rig_gltf import export_gltf, read_gltf
 from rig_import import load_character_model
 from rig_math import decompose
 from rig_animation import evaluate_animation, validate_animation
@@ -178,8 +177,8 @@ def bind_scene_project(performance_root, destination, key_frames):
         matrix=np.asarray(entry['matrix'],dtype=float)
         _check(matrix.shape==(4,4) and np.isfinite(matrix).all(), 'Invalid key transform.')
         matrices.append(matrix)
-    stage=Path(tempfile.mkdtemp(prefix='.director-scene-bind-',dir=destination.parent))
-    try:
+
+    def assemble(stage):
         budget=[MAX_BYTES,0]
         assets=[];native={};bounds={};rigs={}
         _copy_file(source/'scene.json',stage/'source-scene.json',budget)
@@ -190,6 +189,7 @@ def bind_scene_project(performance_root, destination, key_frames):
         with tempfile.TemporaryDirectory(dir=stage) as scratch:
             captured = Path(scratch)/'assets'
             records = _copy_assets(source/'assets', captured)['assets']
+            sealed = {actor: read_gltf(captured/(actor+'-rigged.glb')) for actor in ACTORS}
             for identifier in ('laboratory', 'access-key'):
                 content = identifier+'.glb'
                 _copy_file(captured/content, stage/content, budget)
@@ -197,7 +197,7 @@ def bind_scene_project(performance_root, destination, key_frames):
             rig,rig_ref,clip_refs,dependencies=_copy_native(source,stage,actor,budget)
             _check(rig.manifest['source']['sha256'] == records[actor]['identity']['source_sha256'],
                    'Working rig differs from the captured actor source.')
-            _verify_actor_geometry(rig, records[actor]['identity'])
+            _verify_actor_geometry(rig, records[actor]['identity'], sealed[actor])
             content=actor+'-animated.glb'
             _copy_file(source/content,stage/content,budget)
             _verify_animated_glb(stage/content, rig)
@@ -274,7 +274,6 @@ def bind_scene_project(performance_root, destination, key_frames):
         report=dict(status=bundle['status'],files=len(bundle['inventory']),bytes=bundle['bytes'],
                     project_sha256=sha256(stage/'project.json'),source_scene_sha256=sha256(stage/'source-scene.json'),
                     production_approved=False)
-        _rename_no_replace(stage,destination)
         return report
-    finally:
-        if stage.exists():shutil.rmtree(stage)
+
+    return publish_scene(destination, '.director-scene-bind-', assemble)

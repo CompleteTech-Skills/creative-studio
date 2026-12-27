@@ -10,3 +10,16 @@ def change_rig_provenance(root, **changes):
     manifest['source'].update(changes)
     manifest['character']['identity_sha256'] = sha256(identity)
     atomic_json(root / 'rig.json', manifest)
+
+
+def pin_fingers_to_pelvis(root):
+    from rig_jobs import save_rig
+    from rig_models import load_rig
+    from rig_skinning import edit_weights
+
+    rig = load_rig(root)
+    for name, skin in rig.weights.items():
+        if name.startswith('finger-') and name.endswith('-right'):
+            rig.weights[name] = edit_weights(skin, {v: {'pelvis': 1.} for v in range(len(skin.weights))})
+    save_rig(rig)
+    return load_rig(root)

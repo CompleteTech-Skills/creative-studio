@@ -9,6 +9,8 @@ import unittest
 import shutil
 from unittest.mock import patch
 from asset_library import read_source_bytes
+from atomic_publish import rename_no_replace_at
+from director_scene_publish import publish_scene
 from rig_demo import create_demo
 from rig_errors import sha256, object_hash, RigError
 from rig_import import load_character_model
@@ -22,7 +24,7 @@ from director_scene import (KEY_IN_HAND, author_clip, scene_document, evaluate_f
 from rig_animation import evaluate_animation
 from rig_models import load_rig
 from rig_jobs import save_rig
-from director_scene_helpers import change_rig_provenance
+from director_scene_helpers import change_rig_provenance, pin_fingers_to_pelvis
 
 
 class PerformanceEvidenceTests(unittest.TestCase):
@@ -32,6 +34,60 @@ class PerformanceEvidenceTests(unittest.TestCase):
         self.assertLess(len(entry.encode('utf-16-le')) // 2, 15000)
         self.assertIn('[Director laboratory performance](references/director-performance.md)', entry)
         self.assertTrue((root/'references/director-performance.md').is_file())
+
+    @staticmethod
+    def _assemble(stage):
+        (stage / 'nested').mkdir()
+        (stage / 'nested/verified').write_bytes(b'checked')
+        return {'verified': True}
+
+    @unittest.skipUnless(os.name == 'posix', 'POSIX permits renaming open directories')
+    def test_stage_replacement_before_publication_and_during_failure_cleanup(self):
+        for occupied in (False, True):
+            with self.subTest(occupied=occupied), tempfile.TemporaryDirectory() as directory:
+                parent = Path(directory).resolve()
+                destination = parent / 'result'
+                moved = parent / 'moved'
+                sentinel = []
+
+                def swap(stage_fd, payload, parent_fd, name):
+                    wrapper, = parent.glob('.director-*')
+                    wrapper.rename(moved)
+                    wrapper.mkdir()
+                    sentinel.append(wrapper / 'unrelated')
+                    sentinel[0].write_bytes(b'keep')
+                    if occupied:
+                        destination.mkdir()
+                    rename_no_replace_at(stage_fd, payload, parent_fd, name)
+
+                with patch('director_scene_publish.rename_no_replace_at', side_effect=swap):
+                    if occupied:
+                        with self.assertRaises(FileExistsError):
+                            publish_scene(destination, '.director-scene-bind-', self._assemble)
+                        self.assertEqual(list(destination.iterdir()), [])
+                    else:
+                        publish_scene(destination, '.director-performance-', self._assemble)
+                        self.assertEqual((destination / 'nested/verified').read_bytes(), b'checked')
+                        self.assertFalse((destination / 'unrelated').exists())
+                self.assertEqual(sentinel[0].read_bytes(), b'keep')
+                self.assertEqual(list(moved.iterdir()), [])
+
+    @unittest.skipUnless(os.name == 'posix', 'POSIX permits renaming open directories')
+    def test_parent_replacement_during_assembly_prevents_publication(self):
+        with tempfile.TemporaryDirectory() as directory:
+            parent = Path(directory).resolve() / 'original'
+            parent.mkdir()
+            moved = parent.with_name('moved')
+
+            def swap_parent(stage):
+                parent.rename(moved)
+                parent.mkdir()
+                return self._assemble(stage)
+
+            with self.assertRaisesRegex(RigError, 'parent changed'):
+                publish_scene(parent / 'project', '.director-scene-bind-', swap_parent)
+            self.assertEqual(list(parent.iterdir()), [])
+            self.assertFalse((moved / 'project').exists())
 
     def test_jobs_logs_and_errors_omit_private_paths(self):
         with tempfile.TemporaryDirectory(prefix='distinctive-parent-') as directory:
@@ -242,6 +298,34 @@ class DirectorSceneTests(unittest.TestCase):
             with self.assertRaisesRegex(RigError, 'rig provenance'):
                 build_performance(source, target)
         self.assertFalse(target.exists())
+
+    def test_builder_rejects_saved_finger_weights_before_authoring(self):
+        source = self.root / 'reweighted-assets'
+        shutil.copytree(self.root / 'assets', source)
+        pin_fingers_to_pelvis(source / 'rig-aster')
+        self._refresh_inventory(source)
+        target = self.root / 'reweighted-performance'
+        with patch('director_scene.author_clip', side_effect=AssertionError('Started authoring')):
+            with self.assertRaisesRegex(RigError, 'rig skin'):
+                build_performance(source, target)
+        self.assertFalse(target.exists())
+
+    def test_moss_points_at_screen_through_hold_and_stays_in_frame(self):
+        lab = load_character_model(self.root / 'assets/laboratory.glb').geometry
+        screen = lab.by_id()['console-screen'].positions.mean(axis=0)
+        for frame in range(121):
+            sample = evaluate_frame(self.rigs, self.scene, frame)
+            validate_visibility(sample)
+            if frame >= 96:
+                bones = sample['actors']['moss']['bones']
+                shoulder = np.asarray(bones['upper-arm.left'])[:3, 3]
+                wrist = np.asarray(bones['hand.left'])[:3, 3]
+                arm = wrist - shoulder
+                target = screen - shoulder
+                cosine = np.dot(arm, target) / (np.linalg.norm(arm) * np.linalg.norm(target))
+                self.assertGreater(cosine, .99, frame)
+                actor = np.asarray(sample['nodes']['moss']['world_matrix'])
+                self.assertGreater(np.dot(actor[:3, 2], screen - actor[:3, 3]), 0.)
 
     def test_builder_rejects_saved_mesh_edit_with_updated_inventory(self):
         for edit in ('positions', 'normals'):

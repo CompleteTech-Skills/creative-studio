@@ -1,6 +1,7 @@
 """Native scene/rig adapter for the bounded Director two-robot performance."""
 from __future__ import annotations
 from copy import deepcopy
+from dataclasses import replace
 import hashlib
 import json
 import math
@@ -10,16 +11,16 @@ import subprocess
 import tempfile
 import numpy as np
 
-from atomic_publish import _rename_no_replace
+from director_scene_publish import publish_scene
 from camera3d_math import look_at, blender_camera_transform
 from rig_animation import clip_from_poses, evaluate_animation
 from rig_blender import find_blender
 from rig_contracts import COORDINATES
 from rig_errors import RigError, atomic_json, require, sha256, decode_json, object_hash
-from rig_gltf import export_gltf
+from rig_gltf import export_gltf, read_gltf
 from rig_ik import solve_ik
 from rig_jobs import save_rig
-from rig_math import axis_angle, matrix_quaternion, slerp, transform_points
+from rig_math import axis_angle, matrix_quaternion, qbetween, qmatrix, slerp, transform_points
 from rig_models import load_rig
 from rig_skeleton import neutral_pose, rotate_bone, evaluate_fk
 from rig_skinning import evaluate_deformation
@@ -41,6 +42,27 @@ KEY_IN_HAND = np.array([[0., 1., 0., -.05361],
                         [0., 0., 0., 1.]])
 
 
+def _console_position():
+    from director_assets import LAB_PARTS
+    return np.asarray(next(center for name, center, _, _ in LAB_PARTS if name == 'console-screen'))
+
+
+def _moss_rotation():
+    # The humanoid faces local +Z. Keep the feet level while facing the screen.
+    x, _, z = _console_position() - ACTORS['moss']
+    return axis_angle([0, 1, 0], math.atan2(x, z))
+
+
+def _point_at_console(skeleton):
+    rest = evaluate_fk(skeleton)
+    shoulder = rest['upper-arm.left']
+    wrist = rest['hand.left'][:3, 3]
+    screen = qmatrix(_moss_rotation()).T @ (_console_position() - ACTORS['moss'])
+    # rotate_bone takes a delta in the upper arm's rest frame.
+    local = shoulder[:3, :3].T
+    return qbetween(local @ (wrist - shoulder[:3, 3]), local @ (screen - shoulder[:3, 3]))
+
+
 def author_clip(rig, actor):
     times = [frame/24 for frame in range(121)]
     poses = []
@@ -48,10 +70,12 @@ def author_clip(rig, actor):
     if actor == 'aster':
         rest = evaluate_fk(rig.skeleton)['hand.right']
         level = matrix_quaternion(KEY_IN_HAND[:3, :3].T)
+    else:
+        point = _point_at_console(rig.skeleton)
     for time in times:
         pose = neutral_pose(rig.skeleton)
-        pose = rotate_bone(rig.skeleton, pose, 'head', axis_angle([0,1,0], .22*math.sin(time*1.5+(1 if actor=='moss' else 0))))
         if actor == 'aster':
+            pose = rotate_bone(rig.skeleton, pose, 'head', axis_angle([0,1,0], .22*math.sin(time*1.5)))
             # Raise and turn the wrist before crossing the edge of the bench.
             prepare = min(1., max(0., time-1.))
             reach = min(1., max(0., time-2.))
@@ -64,9 +88,11 @@ def author_clip(rig, actor):
             require(solved.residual_m < .01, 'DIRECTOR_CONTACT', 'Authored reach exceeds one-centimeter residual.', observed=solved.residual_m)
             pose = solved.pose
         else:
-            angle = .25 + .65*min(1., max(0., (time-2.0)/2.0))
-            pose = rotate_bone(rig.skeleton, pose, 'upper-arm.left', axis_angle([1,0,0], -angle))
-            pose = rotate_bone(rig.skeleton, pose, 'forearm.left', axis_angle([0,0,1], -.25))
+            gesture = min(1., max(0., (time-2.)/2.))
+            pose = rotate_bone(rig.skeleton, pose, 'head', axis_angle([0,1,0], .35*(1-gesture)))
+            pose = rotate_bone(rig.skeleton, pose, 'upper-arm.left',
+                               slerp(axis_angle([1,0,0], -.25), point, gesture))
+            pose = rotate_bone(rig.skeleton, pose, 'forearm.left', axis_angle([0,0,1], -.25*(1-gesture)))
         poses.append(pose)
     clip = clip_from_poses(rig, actor+'-investigation', times, poses, fps=24,
                           provenance=dict(schema_version=1, tool_version='1.0.0', operation='Director authored laboratory investigation',
@@ -85,7 +111,7 @@ def scene_document():
     for actor, position in ACTORS.items():
         item = node(actor, parent='root')
         item['transform']['translation'] = position
-        item['transform']['rotation'] = axis_angle([0,1,0], math.pi if actor=='aster' else .4).tolist()
+        item['transform']['rotation'] = (axis_angle([0,1,0], math.pi) if actor=='aster' else _moss_rotation()).tolist()
         nodes.append(item)
     cameras=[]
     for name, position, target in [('wide',[0.,2.3,2.6],[.2,1.,-1.2]),('investigation',[-2.3,2.1,1.7],[.1,1.15,-1.4])]:
@@ -220,7 +246,7 @@ def _verify_sources(root, report):
     return manifests
 
 
-def _verify_actor_geometry(rig, identity):
+def _verify_actor_geometry(rig, identity, sealed):
     from director_assets import geometry_digest
     from rig_import import load_character_model
 
@@ -258,6 +284,20 @@ def _verify_actor_geometry(rig, identity):
             and all(same_mesh(mesh) for mesh in rig.geometry.meshes),
             'DIRECTOR_SOURCE', 'Working rig geometry differs from the captured actor.')
 
+    # Reproduce the unanimated export at GLB precision. Importing it as a
+    # character would recompute inverse binds from the normalized rest pose.
+    with tempfile.TemporaryDirectory(dir=rig.root.parent) as scratch:
+        path = Path(scratch) / 'rigged.glb'
+        export_gltf(replace(rig, clips={}), path)
+        working = read_gltf(path)
+    # The manifest signature and review status can change when saving clips.
+    # Compare the complete node/skin layout and all accessor bytes instead.
+    def model(document):
+        return {k: v for k, v in document.json.items() if k != 'asset'}
+
+    require(model(working) == model(sealed) and working.buffers == sealed.buffers,
+            'DIRECTOR_SOURCE', 'Working rig skin differs from the sealed rigged actor.')
+
 
 def _working_rigs(stage, report):
     rigs = {}
@@ -267,7 +307,8 @@ def _working_rigs(stage, report):
         require(rig.manifest['id'] == actor and
                 rig.manifest['source']['sha256'] == report['assets'][actor]['identity']['source_sha256'],
                 'DIRECTOR_SOURCE', 'Native rig source differs from the original actor GLB.')
-        _verify_actor_geometry(rig, report['assets'][actor]['identity'])
+        _verify_actor_geometry(rig, report['assets'][actor]['identity'],
+                               read_gltf(stage/'assets'/(actor+'-rigged.glb')))
         rigs[actor] = rig
     return rigs
 
@@ -319,8 +360,8 @@ def build_performance(asset_root,destination,*,blender=None):
     asset_root=Path(asset_root).absolute();destination=Path(destination).absolute()
     require(not destination.exists() and not destination.is_symlink(),'DIRECTOR_EXISTS','Use a new performance destination.')
     require(destination.parent.is_dir() and all(not p.is_symlink() for p in destination.parents),'DIRECTOR_PATH','Unsafe destination parent.')
-    stage=Path(tempfile.mkdtemp(prefix='.director-performance-',dir=destination.parent))
-    try:
+
+    def assemble(stage):
         assets = _copy_assets(asset_root, stage/'assets')
         rigs = _working_rigs(stage, assets)
         scene=scene_document();atomic_json(stage/'scene.json',scene)
@@ -391,10 +432,9 @@ def build_performance(asset_root,destination,*,blender=None):
             scene_sha256=sha256(stage/'scene.json'),scene_project=binding,native_sha256=sha256(stage/'laboratory.blend'),samples=SAMPLES,visibility=visibility,
             max_vertex_error_m=maximum,reopened=reopened,created=created,frames=120,fps=24,review_status='unreviewed')
         atomic_json(stage/'performance.json',report)
-        _rename_no_replace(stage,destination)
         return report
-    finally:
-        if stage.exists():shutil.rmtree(stage)
+
+    return publish_scene(destination, '.director-performance-', assemble)
 
 
 def validate_visibility(sample):
