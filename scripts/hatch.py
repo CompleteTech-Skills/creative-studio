@@ -1207,7 +1207,11 @@ def tree_hashes(root, exclude=(), *, metadata_hashes=None, validate_metadata=Fal
                 else:
                     parsed = require_input_object(parse_input_json(payload, label), label)
                 if captured_metadata is not None:
-                    captured_metadata[canonical] = (relative, payload, parsed, getattr(snapshot, 'mode', None))
+                    captured_metadata[canonical] = (
+                        relative, payload, parsed,
+                        getattr(snapshot, 'mode', None),
+                        getattr(snapshot, 'posix_acl', None),
+                    )
             files[relative] = hashlib.sha256(payload).hexdigest()
         elif p.is_file():
             files[relative] = digest(p)
@@ -1354,6 +1358,7 @@ def install(root, data, package_path, destination, allow_fixture=False, fail_aft
     receipt_snapshot = _package_receipt_snapshot(package_path)
     payload = receipt_snapshot[1]
     receipt_mode = getattr(receipt_snapshot, 'mode', None)
+    receipt_acl = getattr(receipt_snapshot, 'posix_acl', None)
     metadata = {}
     receipt = verify_package(package_path, payload=payload, expected_hash=record['receipt_hash'],
                              mismatch='package not bound to this reviewed run', metadata=metadata)
@@ -1363,7 +1368,7 @@ def install(root, data, package_path, destination, allow_fixture=False, fail_aft
         raise ValueError('fixture package may only be installed with explicit --test-destination')
     if 'profile.json' not in metadata:
         raise ValueError('package receipt must include a profile')
-    _, _, profile, _ = metadata['profile.json']
+    _, _, profile, _, _ = metadata['profile.json']
     if not profile['export'].get('codex_compatible') and not allow_fixture:
         raise ValueError('custom profile is an asset export, not a Codex pet')
     destination = Path(destination).resolve()
@@ -1385,9 +1390,9 @@ def install(root, data, package_path, destination, allow_fixture=False, fail_aft
     journal = destination.parent / ('.' + destination.name + '.install.json')
     with tempfile.TemporaryDirectory(prefix='.' + destination.name + '-stage-', dir=destination.parent) as temporary:
         stage = Path(temporary)
-        write_input_copy(stage / 'receipt.json', payload, receipt_mode)
-        for name, content, _, mode in metadata.values():
-            write_input_copy(stage / name, content, mode)
+        write_input_copy(stage / 'receipt.json', payload, receipt_mode, posix_acl=receipt_acl)
+        for name, content, _, mode, posix_acl in metadata.values():
+            write_input_copy(stage / name, content, mode, posix_acl=posix_acl)
 
         def skip_staged(directory, names):
             if Path(directory) != package_path:

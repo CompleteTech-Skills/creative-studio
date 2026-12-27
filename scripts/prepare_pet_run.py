@@ -701,10 +701,12 @@ def main() -> None:
         raise SystemExit("pet id must contain at least one letter or digit")
     discovery_bytes = None
     discovery_mode = None
+    discovery_acl = None
     if raw_brand_discovery_path is not None:
         discovery_snapshot = read_input_at(raw_brand_discovery_path, 'brand discovery')
         raw_brand_discovery_path, discovery_bytes = discovery_snapshot
         discovery_mode = getattr(discovery_snapshot, 'mode', None)
+        discovery_acl = getattr(discovery_snapshot, 'posix_acl', None)
     discovery = discovery_guidance(raw_brand_discovery_path, payload=discovery_bytes)
     constraints = build_constraints(raw_constraints, args.require, args.avoid, discovery, args.brand_brief, args.brand_source)
     conflicts = set(x.casefold() for x in args.identity['markings'] + args.identity['approved_props']) & set(x.casefold() for x in constraints['avoid'])
@@ -761,7 +763,7 @@ def main() -> None:
     brand_discovery_path = ""
     if discovery_bytes is not None:
         copied_discovery = run_dir / ("references/brand-discovery.json" if raw_brand_discovery_path.suffix.lower() == ".json" else BRAND_DISCOVERY_PATH)
-        write_input_copy(copied_discovery, discovery_bytes, discovery_mode)
+        write_input_copy(copied_discovery, discovery_bytes, discovery_mode, posix_acl=discovery_acl)
         brand_discovery_path = rel(copied_discovery, run_dir)
 
     args.chroma_key = choose_chroma_key(copied_ref_paths, args.chroma_key)

@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import shutil
 import stat
+import struct
 import subprocess
 import sys
 import tempfile
@@ -33,6 +34,48 @@ NONFINITE = {'NaN': '{"schema_version": NaN}', 'Infinity': '{"schema_version": I
 def snapshot(root):
     return {path.relative_to(root).as_posix(): path.read_bytes()
             for path in sorted(Path(root).rglob('*')) if path.is_file()}
+
+
+_POSIX_ACL_ACCESS = 'system.posix_acl_access'
+_POSIX_ACL_VERSION = 2
+_ACL_USER_OBJ = 0x01
+_ACL_USER = 0x02
+_ACL_GROUP_OBJ = 0x04
+_ACL_MASK = 0x10
+_ACL_OTHER = 0x20
+_ACL_UNDEFINED_ID = 0xFFFFFFFF
+
+
+def _encode_posix_acl(entries):
+    payload = [struct.pack('<I', _POSIX_ACL_VERSION)]
+    for tag, perm, ident in entries:
+        payload.append(struct.pack('<HHI', tag, perm, ident))
+    return b''.join(payload)
+
+
+def _decode_posix_acl(raw):
+    version, = struct.unpack_from('<I', raw, 0)
+    entries = [struct.unpack_from('<HHI', raw, offset) for offset in range(4, len(raw), 8)]
+    return version, entries
+
+
+def _effective_owning_group_perm(path):
+    """Return effective owning-group rwx bits, accounting for Linux POSIX ACLs."""
+    mode = stat.S_IMODE(Path(path).stat().st_mode)
+    group_bits = (mode >> 3) & 0o7
+    if sys.platform.startswith('linux') and hasattr(os, 'getxattr'):
+        try:
+            raw = os.getxattr(path, _POSIX_ACL_ACCESS)
+        except OSError as exc:
+            if exc.errno not in (errno.ENODATA, errno.ENOTSUP, errno.EOPNOTSUPP, errno.EINVAL, errno.ENOSYS):
+                raise
+        else:
+            _, entries = _decode_posix_acl(raw)
+            by_tag = {tag: perm for tag, perm, _ in entries if tag in (_ACL_GROUP_OBJ, _ACL_MASK)}
+            if _ACL_GROUP_OBJ in by_tag:
+                mask = by_tag.get(_ACL_MASK, 0o7)
+                return by_tag[_ACL_GROUP_OBJ] & mask
+    return group_bits
 
 
 class HatchInputBoundsTests(unittest.TestCase):
@@ -1419,6 +1462,254 @@ class HatchInputBoundsTests(unittest.TestCase):
             if old_umask is not None:
                 os.umask(old_umask)
             for root in (package, target):
+                if root.exists():
+                    for path in (root / 'pet.json', root / 'profile.json', root / 'receipt.json', root / 'metrics.json'):
+                        if path.exists():
+                            path.chmod(0o600)
+
+    def test_prepare_preserves_discovery_brief_posix_acl(self):
+        import prepare_pet_run
+
+        workspace = self.home / 'acl-brief-workspace'
+        workspace.mkdir()
+        md_brief = workspace / 'acl-brief.md'
+        md_original = b'Private founder notes with named-user ACL.\nAvoid: glitter\n'
+        md_brief.write_bytes(md_original)
+        json_brief = workspace / 'acl-brief.json'
+        json_original = b'{"avoid": ["neon"], "brief": "Confidential ACL brand summary"}\n'
+        json_brief.write_bytes(json_original)
+        md_run = workspace / 'md-run'
+        json_run = workspace / 'json-run'
+        fallback_run = workspace / 'fallback-run'
+        unreadable_acl_run = workspace / 'unreadable-acl-run'
+        old_umask = os.umask(0o022) if os.name == 'posix' else None
+        try:
+            if os.name == 'posix':
+                workspace.chmod(0o755)
+            acl_supported = False
+            named_uid = 65534 if os.name == 'posix' and os.geteuid() != 65534 else 65533
+            md_acl = _encode_posix_acl([
+                (_ACL_USER_OBJ, 6, _ACL_UNDEFINED_ID),
+                (_ACL_USER, 4, named_uid),
+                (_ACL_GROUP_OBJ, 0, _ACL_UNDEFINED_ID),
+                (_ACL_MASK, 4, _ACL_UNDEFINED_ID),
+                (_ACL_OTHER, 0, _ACL_UNDEFINED_ID),
+            ])
+            json_acl = _encode_posix_acl([
+                (_ACL_USER_OBJ, 4, _ACL_UNDEFINED_ID),
+                (_ACL_USER, 4, named_uid),
+                (_ACL_GROUP_OBJ, 0, _ACL_UNDEFINED_ID),
+                (_ACL_MASK, 4, _ACL_UNDEFINED_ID),
+                (_ACL_OTHER, 0, _ACL_UNDEFINED_ID),
+            ])
+            if sys.platform.startswith('linux') and hasattr(os, 'setxattr') and hasattr(os, 'getxattr'):
+                try:
+                    os.setxattr(md_brief, _POSIX_ACL_ACCESS, md_acl)
+                    os.setxattr(json_brief, _POSIX_ACL_ACCESS, json_acl)
+                    acl_supported = True
+                except OSError as exc:
+                    if exc.errno not in (errno.ENOTSUP, errno.EOPNOTSUPP, errno.EINVAL, errno.ENOSYS):
+                        raise
+
+            actual_read = prepare_pet_run.read_input_at
+
+            def widen_after_read(source, label, *args):
+                value = actual_read(source, label, *args)
+                if Path(source) == md_brief:
+                    if acl_supported and hasattr(os, 'removexattr'):
+                        os.removexattr(md_brief, _POSIX_ACL_ACCESS)
+                    if os.name == 'posix':
+                        md_brief.chmod(0o644)
+                    md_brief.write_bytes(b'Avoid: neon\n')
+                return value
+
+            args = ['prepare_pet_run.py', '--output-dir', str(md_run), '--pet-name', 'Fixture',
+                    '--profile', str(self.profile), '--brand-discovery-file', str(md_brief)]
+            with patch.object(sys, 'argv', args), contextlib.redirect_stdout(io.StringIO()), \
+                    patch.object(prepare_pet_run, 'read_input_at', side_effect=widen_after_read):
+                prepare_pet_run.main()
+            copied_md = md_run / 'references/brand-discovery.md'
+            self.assertEqual(copied_md.read_bytes(), md_original)
+            self.assertEqual(hatch.read(md_run / 'pet_request.json')['constraints']['brand_avoid'], ['glitter'])
+
+            args = ['prepare_pet_run.py', '--output-dir', str(json_run), '--pet-name', 'Fixture',
+                    '--profile', str(self.profile), '--brand-discovery-file', str(json_brief)]
+            with patch.object(sys, 'argv', args), contextlib.redirect_stdout(io.StringIO()):
+                prepare_pet_run.main()
+            copied_json = json_run / 'references/brand-discovery.json'
+            self.assertEqual(copied_json.read_bytes(), json_original)
+            self.assertEqual(hatch.read(json_run / 'pet_request.json')['constraints']['brand_avoid'], ['neon'])
+
+            if acl_supported:
+                self.assertEqual(stat.S_IMODE(md_run.stat().st_mode), 0o755)
+                self.assertEqual(stat.S_IMODE((md_run / 'references').stat().st_mode), 0o755)
+                self.assertEqual(stat.S_IMODE(copied_md.stat().st_mode), 0o640)
+                self.assertEqual(_effective_owning_group_perm(copied_md), 0)
+                self.assertEqual(os.getxattr(copied_md, _POSIX_ACL_ACCESS), md_acl)
+                self.assertEqual(stat.S_IMODE(copied_json.stat().st_mode), 0o440)
+                self.assertEqual(_effective_owning_group_perm(copied_json), 0)
+                self.assertEqual(os.getxattr(copied_json, _POSIX_ACL_ACCESS), json_acl)
+
+                # If the destination cannot store the access ACL, keep the copy owner-only.
+                args = ['prepare_pet_run.py', '--output-dir', str(fallback_run), '--pet-name', 'Fixture',
+                        '--profile', str(self.profile), '--brand-discovery-file', str(json_brief)]
+                with patch.object(sys, 'argv', args), contextlib.redirect_stdout(io.StringIO()), \
+                        patch.object(os, 'setxattr', side_effect=OSError(errno.EOPNOTSUPP, 'Operation not supported')):
+                    prepare_pet_run.main()
+                copied_fallback = fallback_run / 'references/brand-discovery.json'
+                self.assertEqual(copied_fallback.read_bytes(), json_original)
+                self.assertEqual(stat.S_IMODE(copied_fallback.stat().st_mode), 0o400)
+                self.assertEqual(_effective_owning_group_perm(copied_fallback), 0)
+
+                # If reading the source ACL fails with EPERM, keep the copy owner-only rather than widening.
+                args = ['prepare_pet_run.py', '--output-dir', str(unreadable_acl_run), '--pet-name', 'Fixture',
+                        '--profile', str(self.profile), '--brand-discovery-file', str(json_brief)]
+                with patch.object(sys, 'argv', args), contextlib.redirect_stdout(io.StringIO()), \
+                        patch.object(os, 'getxattr', side_effect=OSError(errno.EPERM, 'Operation not permitted')):
+                    prepare_pet_run.main()
+                copied_unreadable = unreadable_acl_run / 'references/brand-discovery.json'
+                self.assertEqual(copied_unreadable.read_bytes(), json_original)
+                self.assertEqual(stat.S_IMODE(copied_unreadable.stat().st_mode), 0o400)
+                self.assertEqual(_effective_owning_group_perm(copied_unreadable), 0)
+
+                # Changing the access ACL during a read is rejected as LIBRARY_CHANGED.
+                widened_acl = _encode_posix_acl([
+                    (_ACL_USER_OBJ, 4, _ACL_UNDEFINED_ID),
+                    (_ACL_USER, 4, named_uid),
+                    (_ACL_GROUP_OBJ, 4, _ACL_UNDEFINED_ID),
+                    (_ACL_MASK, 4, _ACL_UNDEFINED_ID),
+                    (_ACL_OTHER, 0, _ACL_UNDEFINED_ID),
+                ])
+                reads = iter((json_acl, widened_acl))
+                with patch.object(os, 'getxattr', side_effect=lambda *_: next(reads)), \
+                        self.assertRaisesRegex(InputFileError, r'LIBRARY_CHANGED'):
+                    asset_contracts.read_input_at(json_brief, 'brand discovery')
+        finally:
+            if old_umask is not None:
+                os.umask(old_umask)
+            for path in (md_brief, json_brief, md_run / 'references/brand-discovery.md',
+                         json_run / 'references/brand-discovery.json',
+                         fallback_run / 'references/brand-discovery.json',
+                         unreadable_acl_run / 'references/brand-discovery.json'):
+                if path.exists():
+                    path.chmod(0o600)
+
+    def test_install_preserves_verified_metadata_posix_acl(self):
+        from asset_library import read_source_at
+
+        run = self.home / 'acl-install-run'
+        package = self.home / 'acl-install-source'
+        target = self.home / 'acl-install-target'
+        fallback_package = self.home / 'acl-install-fallback-source'
+        fallback_target = self.home / 'acl-install-fallback-target'
+        with in_process_scripts():
+            data = build_run(run)
+            record_fixture_review(run, data)
+            hatch.package(run, data, package)
+        pet_bytes = b'{"id": "fixture", "spritesheetPath": "spritesheet.webp"}\n'
+        (package / 'pet.json').write_bytes(pet_bytes)
+        receipt_doc = hatch.read(package / 'receipt.json')
+        receipt_doc['files'] = hatch.tree_hashes(package, ('receipt.json',))
+        hatch.atomic(package / 'receipt.json', receipt_doc)
+        receipt_bytes = (package / 'receipt.json').read_bytes()
+        profile_bytes = (package / 'profile.json').read_bytes()
+        data['gates']['packaged']['receipt_hash'] = hashlib.sha256(receipt_bytes).hexdigest()
+        hatch.save(run, data)
+        shutil.copytree(package, fallback_package)
+
+        old_umask = os.umask(0o022) if os.name == 'posix' else None
+        staged_acls_before_copytree = {}
+        real_copytree = shutil.copytree
+        try:
+            if os.name == 'posix':
+                package.chmod(0o755)
+                fallback_package.chmod(0o755)
+            acl_supported = False
+            named_uid = 65534 if os.name == 'posix' and os.geteuid() != 65534 else 65533
+            rw_acl = _encode_posix_acl([
+                (_ACL_USER_OBJ, 6, _ACL_UNDEFINED_ID),
+                (_ACL_USER, 4, named_uid),
+                (_ACL_GROUP_OBJ, 0, _ACL_UNDEFINED_ID),
+                (_ACL_MASK, 4, _ACL_UNDEFINED_ID),
+                (_ACL_OTHER, 0, _ACL_UNDEFINED_ID),
+            ])
+            ro_acl = _encode_posix_acl([
+                (_ACL_USER_OBJ, 4, _ACL_UNDEFINED_ID),
+                (_ACL_USER, 4, named_uid),
+                (_ACL_GROUP_OBJ, 0, _ACL_UNDEFINED_ID),
+                (_ACL_MASK, 4, _ACL_UNDEFINED_ID),
+                (_ACL_OTHER, 0, _ACL_UNDEFINED_ID),
+            ])
+            expected_acls = {'receipt.json': rw_acl, 'profile.json': rw_acl, 'pet.json': ro_acl, 'metrics.json': rw_acl}
+            expected_modes = {'receipt.json': 0o640, 'profile.json': 0o640, 'pet.json': 0o440, 'metrics.json': 0o640}
+            if sys.platform.startswith('linux') and hasattr(os, 'setxattr') and hasattr(os, 'getxattr'):
+                try:
+                    for root in (package, fallback_package):
+                        for name, acl in expected_acls.items():
+                            os.setxattr(root / name, _POSIX_ACL_ACCESS, acl)
+                    acl_supported = True
+                except OSError as exc:
+                    if exc.errno not in (errno.ENOTSUP, errno.EOPNOTSUPP, errno.EINVAL, errno.ENOSYS):
+                        raise
+
+            def widen_profile_after_read(source, *args, **kwargs):
+                value = read_source_at(source, *args, **kwargs)
+                if source == package / 'profile.json':
+                    if acl_supported and hasattr(os, 'removexattr'):
+                        os.removexattr(source, _POSIX_ACL_ACCESS)
+                    if os.name == 'posix':
+                        source.chmod(0o644)
+                    source.write_bytes(b'{}')
+                return value
+
+            def inspect_stage_before_copytree(src, dst, *args, **kwargs):
+                if Path(src) == package and acl_supported:
+                    for name in ('receipt.json', 'profile.json', 'pet.json'):
+                        try:
+                            staged_acls_before_copytree[name] = os.getxattr(Path(dst) / name, _POSIX_ACL_ACCESS)
+                        except OSError as exc:
+                            if exc.errno != errno.ENODATA:
+                                raise
+                            staged_acls_before_copytree[name] = None
+                return real_copytree(src, dst, *args, **kwargs)
+
+            with (patch('asset_library.read_source_at', side_effect=widen_profile_after_read),
+                  patch.object(shutil, 'copytree', side_effect=inspect_stage_before_copytree)):
+                code, output, errors = self.cli('install', '--run-dir', run, '--package-path', package,
+                                                '--destination', target, '--test-destination')
+            self.assertEqual(code, 0, errors)
+            self.assertEqual((target / 'receipt.json').read_bytes(), receipt_bytes)
+            self.assertEqual((target / 'profile.json').read_bytes(), profile_bytes)
+            self.assertEqual((target / 'pet.json').read_bytes(), pet_bytes)
+            self.assertEqual(hatch.verify_package(target)['files'], receipt_doc['files'])
+            self.assertEqual(json.loads(output)['receipt_hash'], hashlib.sha256(receipt_bytes).hexdigest())
+
+            if acl_supported:
+                self.assertEqual(staged_acls_before_copytree,
+                                 {'receipt.json': rw_acl, 'profile.json': rw_acl, 'pet.json': ro_acl})
+                self.assertEqual(stat.S_IMODE(target.stat().st_mode), 0o755)
+                for name, expected_acl in expected_acls.items():
+                    installed = target / name
+                    self.assertEqual(stat.S_IMODE(installed.stat().st_mode), expected_modes[name], name)
+                    self.assertEqual(os.getxattr(installed, _POSIX_ACL_ACCESS), expected_acl, name)
+                    self.assertEqual(_effective_owning_group_perm(installed), 0, name)
+
+                # When the destination cannot store the access ACL, staged metadata stays owner-only.
+                data['gates']['packaged']['path'] = str(fallback_package)
+                hatch.save(run, data)
+                with patch.object(os, 'setxattr', side_effect=OSError(errno.EOPNOTSUPP, 'Operation not supported')):
+                    code, _, errors = self.cli('install', '--run-dir', run, '--package-path', fallback_package,
+                                               '--destination', fallback_target, '--test-destination')
+                self.assertEqual(code, 0, errors)
+                self.assertEqual(hatch.verify_package(fallback_target)['files'], receipt_doc['files'])
+                for name, fallback_mode in (('receipt.json', 0o600), ('profile.json', 0o600), ('pet.json', 0o400)):
+                    installed = fallback_target / name
+                    self.assertEqual(stat.S_IMODE(installed.stat().st_mode), fallback_mode, name)
+                    self.assertEqual(_effective_owning_group_perm(installed), 0, name)
+        finally:
+            if old_umask is not None:
+                os.umask(old_umask)
+            for root in (package, target, fallback_package, fallback_target):
                 if root.exists():
                     for path in (root / 'pet.json', root / 'profile.json', root / 'receipt.json', root / 'metrics.json'):
                         if path.exists():

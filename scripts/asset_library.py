@@ -7,6 +7,7 @@ registration verifies bytes and evidence, never geometry or production approval.
 from __future__ import annotations
 
 from contextlib import contextmanager
+import errno
 import hashlib
 import json
 import math
@@ -140,14 +141,38 @@ def _windows_long_leaf_path(path: str) -> str:
     return path
 
 
+_POSIX_ACL_ACCESS = 'system.posix_acl_access'
+_UNAVAILABLE_POSIX_ACL = object()
+_ABSENT_POSIX_ACL_ERRNOS = frozenset(
+    getattr(errno, name)
+    for name in ('ENODATA', 'ENOATTR', 'ENOTSUP', 'EOPNOTSUPP', 'ENOSYS', 'EINVAL')
+    if hasattr(errno, name)
+)
+
+
+def _read_posix_acl(fd: int) -> bytes | object | None:
+    """Capture the Linux POSIX access ACL from an already-open descriptor."""
+    if not sys.platform.startswith('linux') or not hasattr(os, 'getxattr'):
+        return None
+    try:
+        return os.getxattr(fd, _POSIX_ACL_ACCESS)
+    except OSError as exc:
+        if exc.errno in _ABSENT_POSIX_ACL_ERRNOS:
+            return None
+        return _UNAVAILABLE_POSIX_ACL
+
+
 class _VerifiedSource(tuple):
-    """(path, payload) pair carrying the opened descriptor's permission bits."""
+    """(path, payload) pair carrying the opened descriptor's permission metadata."""
 
     mode: int
+    posix_acl: bytes | object | None
 
-    def __new__(cls, path: Path, payload: bytes, mode: int) -> _VerifiedSource:
+    def __new__(cls, path: Path, payload: bytes, mode: int,
+                posix_acl: bytes | object | None = None) -> _VerifiedSource:
         value = super().__new__(cls, (path, payload))
         value.mode = mode
+        value.posix_acl = posix_acl
         return value
 
 
@@ -213,15 +238,18 @@ def _read_source_at(path: _SourcePath, limit: int | float = MAX_FILE_BYTES,
         before = os.fstat(stream.fileno())
         if not stat.S_ISREG(before.st_mode) or not minimum <= before.st_size <= limit:
             _fail('PAYLOAD', 'Expected a nonempty bounded regular file.', path)
+        before_acl = _read_posix_acl(stream.fileno())
         payload = stream.read(limit + 1)
         after = os.fstat(stream.fileno())
+        after_acl = _read_posix_acl(stream.fileno())
     if (len(payload) != before.st_size or len(payload) > limit or
+        before_acl != after_acl or
         (before.st_dev, before.st_ino, before.st_mode, before.st_size, before.st_mtime_ns, before.st_ctime_ns) !=
         (after.st_dev, after.st_ino, after.st_mode, after.st_size, after.st_mtime_ns, after.st_ctime_ns)):
         _fail('CHANGED', 'Source changed during bounded reading.', path)
     if windows and allow_windows_leaf_alias:
         path = path.with_name(ntpath.basename(expected_path))
-    return _VerifiedSource(path, payload, stat.S_IMODE(before.st_mode))
+    return _VerifiedSource(path, payload, stat.S_IMODE(before.st_mode), before_acl)
 
 
 def _read_source_bytes(path: _SourcePath, limit: int | float = MAX_FILE_BYTES,

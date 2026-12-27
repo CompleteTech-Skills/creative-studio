@@ -78,8 +78,8 @@ def read_input_bytes(path, label, limit=MAX_SOURCE_BYTES):
     return read_input_at(path, label, limit)[1]
 
 
-def write_input_copy(destination, payload, mode=None):
-    """Write verified bytes while preserving the open source's permission bits."""
+def write_input_copy(destination, payload, mode=None, *, posix_acl=None):
+    """Write verified bytes while preserving the open source's permissions and Linux access ACL."""
     destination = Path(destination)
     permissions = 0o600 if mode is None else (stat.S_IMODE(mode) & 0o777)
     flags = (os.O_WRONLY | os.O_CREAT | os.O_EXCL
@@ -89,6 +89,17 @@ def write_input_copy(destination, payload, mode=None):
         with os.fdopen(fd, 'wb', closefd=False) as stream:
             stream.write(payload)
             stream.flush()
+        if posix_acl is not None:
+            applied = False
+            if isinstance(posix_acl, bytes) and sys.platform.startswith('linux') and hasattr(os, 'setxattr'):
+                try:
+                    os.setxattr(fd, 'system.posix_acl_access', posix_acl)
+                    applied = True
+                except OSError:
+                    applied = False
+            if not applied:
+                # Never turn an unpreserved ACL mask into owning-group permissions.
+                permissions &= 0o700
         if hasattr(os, 'fchmod'):
             os.fchmod(fd, permissions)
     except BaseException:
