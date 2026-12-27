@@ -32,7 +32,8 @@ def fit_wearable(rig, geometry, socket_id, reference_span, reference_radius, *,
     for value in (reference_span, reference_radius):
         require(isinstance(value, (int, float)) and math.isfinite(value) and value > EPS,
                 'RIG_WARDROBE_REFERENCE', 'Reference span and radius must be positive and finite.')
-    entry = next(s for s in rig.manifest['attachments'] if s['id'] == socket_id)
+    # socket_world resolves duplicate IDs to the last attachment.
+    entry = next(s for s in reversed(rig.manifest['attachments']) if s['id'] == socket_id)
     world = evaluate_fk(rig.skeleton)
     head = world[entry['bone']][:3, 3]
     tail = bone_tail(rig.skeleton, entry['bone'], world, world)
@@ -64,7 +65,10 @@ def fit_wearable(rig, geometry, socket_id, reference_span, reference_radius, *,
     transform[:3, :3] = linear
     transform[:3, 3] = socket[:3, 3]
     result = deepcopy(geometry)
-    for mesh in result.meshes:
+    for mesh, original in zip(result.meshes, geometry.meshes):
+        # Break dictionary aliases before transforming; deepcopy preserves them.
+        mesh.attributes = deepcopy(original.attributes)
+        mesh.morphs = {name: deepcopy(target) for name, target in original.morphs.items()}
         mesh.positions = transform_points(transform, mesh.positions)
         # Direction morphs share their base vector's normalization denominator.
         for semantic, matrix in (('NORMAL', np.linalg.inv(linear)), ('TANGENT', linear.T)):

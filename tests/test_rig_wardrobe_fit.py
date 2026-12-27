@@ -10,7 +10,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
 from rig_demo import tube
 from rig_errors import RigError
 from rig_math import axis_angle, qmatrix
-from rig_models import Geometry, Mesh, RigAsset
+from rig_models import Geometry, Mesh, RigAsset, validate_geometry
 from rig_skeleton import skeleton_from_heads
 from rig_templates import load_rig_template
 from wardrobe_fit import fit_wearable
@@ -35,6 +35,52 @@ def wearable():
 
 
 class WardrobeFitTests(unittest.TestCase):
+    def test_duplicate_socket_uses_last_bone_for_scale(self):
+        rig, span = fixture()
+        other = next(b for b in rig.skeleton['bones'] if b['id'] == 'forearm.left')
+        self.assertNotAlmostEqual(span, other['length'])
+        socket = deepcopy(rig.manifest['attachments'][0])
+        socket['bone'] = other['id']
+        rig.manifest['attachments'].append(socket)
+        item = wearable()
+        fitted, matrix = fit_wearable(rig, item, 'shoulder', other['length'], .08, body_meshes=['arm'])
+        np.testing.assert_allclose(fitted.meshes[0].positions,
+                                   item.meshes[0].positions @ matrix[:3, :3].T + matrix[:3, 3], atol=1e-8)
+
+    def test_shared_attributes_and_morphs_transform_once(self):
+        rig, span = fixture()
+        item = wearable()
+        first = item.meshes[0]
+        first.attributes['TANGENT'] = np.array([[1., 0., 0., 1.]] * 3)
+        target = {'POSITION': np.array([[.01, 0., 0.]] * 3),
+                  'NORMAL': np.array([[0., .02, 0.]] * 3),
+                  'TANGENT': np.array([[0., .03, 0.]] * 3)}
+        first.morphs = {'a': target, 'b': target}
+        second = deepcopy(first)
+        second.id = 'second'
+        second.attributes = first.attributes
+        second.morphs = first.morphs
+        item.meshes.append(second)
+        item.materials = [{}]
+        validate_geometry(item)
+        before = deepcopy(item)
+        fitted, socket = fit_wearable(rig, item, 'shoulder', span / 2, .08, body_meshes=['arm'])
+        rotation = socket[:3, :3]
+        for mesh in fitted.meshes:
+            for name in ('a', 'b'):
+                np.testing.assert_allclose(mesh.morphs[name]['POSITION'], target['POSITION'] @ rotation.T * 2, atol=1e-8)
+                for semantic in ('NORMAL', 'TANGENT'):
+                    base_length = np.linalg.norm(first.attributes[semantic][0, :3])
+                    np.testing.assert_allclose(mesh.morphs[name][semantic], target[semantic] @ rotation.T / base_length, atol=1e-8)
+            for semantic in ('NORMAL', 'TANGENT'):
+                np.testing.assert_allclose(mesh.attributes[semantic], fitted.meshes[0].attributes[semantic], atol=1e-8)
+        for mesh, original in zip(item.meshes, before.meshes):
+            for semantic in first.attributes:
+                np.testing.assert_array_equal(mesh.attributes[semantic], original.attributes[semantic])
+            for name in ('a', 'b'):
+                for semantic in target:
+                    np.testing.assert_array_equal(mesh.morphs[name][semantic], original.morphs[name][semantic])
+
     def test_scaled_humanoid_placement_and_uniform_proportions(self):
         base, reference_span = fixture()
         for side in ('left', 'right'):
