@@ -55,6 +55,29 @@ class SpringChainTests(unittest.TestCase):
         samples = self.solve(roots, substeps=1)
         self.assert_geometry(samples)
 
+    def test_near_antiparallel_diagonal_cone(self):
+        rest = np.array([[1., 1., 0.]])
+        roots = np.array([[0., 0., 0.], [2., 2., -2e-12]])
+        samples = solve_chain(roots, rest, **(self.options | dict(substeps=1)))
+        segment = samples[-1, 1] - samples[-1, 0]
+        length = np.linalg.norm(segment)
+        cosine = np.dot(segment / length, rest[0] / np.linalg.norm(rest[0]))
+        with self.subTest('length'):
+            self.assertAlmostEqual(length, np.linalg.norm(rest[0]), delta=1e-12)
+        with self.subTest('angle'):
+            self.assertGreaterEqual(cosine, math.cos(.65) - 1e-12)
+
+    def test_narrow_numpy_substeps_respect_work_bound(self):
+        roots = np.zeros((1001, 3))
+        rest = np.tile([[0., -1., 0.]], (21, 1))
+        with np.errstate(over='raise'), self.assertRaisesRegex(ValueError, 'integration work limit'):
+            solve_chain(roots, rest, **(self.options | dict(substeps=np.int16(100))))
+
+    def test_narrow_numpy_substeps_track_roots(self):
+        roots = np.array([[0., 0., 0.], [1., 2., 3.]])
+        samples = self.solve(roots, substeps=np.int8(127))
+        np.testing.assert_array_equal(samples[:, 0], roots)
+
     def test_gravity_and_exact_root_samples(self):
         roots = np.zeros((30, 3)); roots[1:, 0] = .1
         samples = self.solve(roots, gravity=(1., 0., 0.))

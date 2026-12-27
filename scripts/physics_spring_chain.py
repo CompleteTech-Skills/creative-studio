@@ -54,6 +54,7 @@ def solve_chain(root_positions, rest_segments, *, fps, substeps, stiffness,
         raise ValueError('invalid rest segment length')
     if isinstance(substeps, bool) or not isinstance(substeps, (int, np.integer)) or not 1 <= substeps <= 128:
         raise ValueError('invalid substeps')
+    substeps = int(substeps)
     if (len(roots) - 1) * len(rest) * substeps > MAX_WORK:
         raise ValueError('integration work limit exceeded')
     fps = _number(fps, 'fps', 1, 1000)
@@ -91,6 +92,10 @@ def solve_chain(root_positions, rest_segments, *, fps, substeps, stiffness,
                 if dot < cosine:
                     tangent = unit - dot * direction
                     tangent_norm = np.linalg.norm(tangent)
+                    if tangent_norm >= 1e-12:
+                        tangent /= tangent_norm
+                        tangent -= np.dot(tangent, direction) * direction
+                        tangent_norm = np.linalg.norm(tangent)
                     if tangent_norm < 1e-12:
                         axis = np.eye(3)[np.argmin(np.abs(direction))]
                         tangent = axis - np.dot(axis, direction) * direction
