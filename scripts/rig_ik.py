@@ -262,12 +262,12 @@ def _fold_root_transform(parent, root, seed, source, target, target_resolution):
         c2 = .5 * (cosine[:, i] @ cosine[:, j] - sine[:, i] @ sine[:, j])
         s2 = .5 * (cosine[:, i] @ sine[:, j] + sine[:, i] @ cosine[:, j])
         coefficients = np.array([c0-c1+c2, 2*s1-4*s2, 2*c0-6*c2, 2*s1+4*s2, c0+c1+c2])
-        magnitude = float(np.max(np.abs(coefficients)))
-        if magnitude:
+        coefficient_magnitude = float(np.max(np.abs(coefficients)))
+        if coefficient_magnitude:
             # Multiple real roots can acquire small imaginary parts in a
             # polynomial solve. Every candidate is checked in the original
             # matrices, so retaining its real part cannot admit local shear.
-            for value in np.roots(coefficients / magnitude):
+            for value in np.roots(coefficients / coefficient_magnitude):
                 if math.isfinite(float(value.real)):
                     candidates.append(2 * math.atan(float(value.real)))
     for angle in sorted(candidates, key=abs):

@@ -115,6 +115,30 @@ class FoldParentFrameTests(unittest.TestCase):
         self.assertLess(measured, 1e-12)
         self.assertTrue(result.converged, result.report())
 
+    def test_polynomial_pole_search_keeps_frame_scale(self):
+        skeleton, pose, declaration = self.closed_parent_case(
+            'two-bone', [2.523638791860366, 1.346941131384112, 0.90387877328945],
+            [0., 0., 0., 1.],
+            [-0.6682218947990906, 0.05452169744866018,
+             -0.6975697839088318, 0.25279098163466085], [1., 2., 3.])
+        original = evaluate_fk(skeleton, pose)
+        origin = original['b1'][:3, 3]
+        reference = deepcopy(pose)
+        reference['bones']['b1'].update(
+            rotation=[-0.129465390105916, -0.0010804410317215064,
+                      -0.6260972699025007, 0.7689211624298912],
+            scale=[1 / math.sqrt(2), 1 / math.sqrt(3), math.sqrt(6)])
+        witness = evaluate_fk(skeleton, reference)
+        seed_frame, witness_frame = original['b1'][:3, :3], witness['b1'][:3, :3]
+        np.testing.assert_allclose(seed_frame.T @ seed_frame, witness_frame.T @ witness_frame,
+                                   rtol=0, atol=3e-15)
+        pole = witness['b2'][:3, 3]
+        result = solve_ik(skeleton, pose, declaration, origin, pole=pole)
+        observed = self.assert_rigid_skin(skinned_rig(skeleton), result.pose, original, origin)
+        np.testing.assert_allclose(observed['b2'][:3, 3], pole, rtol=0, atol=1e-12)
+        np.testing.assert_allclose(observed['b3'][:3, 3], origin, rtol=0, atol=1e-12)
+        self.assertTrue(result.converged, result.report())
+
     def test_extreme_parent_axis_exchange_has_local_witness(self):
         parent = (np.array([1., 2., 3., 4.]) / math.sqrt(30.)).tolist()
         for magnitude in (1., 1e155, 5e307):
