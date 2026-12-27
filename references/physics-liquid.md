@@ -8,9 +8,11 @@ independent gzip BOBJ mesh decoder. `verify CACHE_DIRECTORY` checks the full
 artifact inventory, source identities and those retained comparisons without
 running Blender. Each worker report records the SHA-256 digests of its
 canonical job and the exact mesh sample file it wrote. Verification checks
-both pairs before comparing the geometry. OpenVDB checks cover the archive
-header, grid descriptors, metadata bounds and data ranges. Voxel buffers
-are not decoded.
+both pairs before comparing the geometry. The bake worker also hashes
+`scene.blend` after the final save. The host checks that digest before
+launching the reopen worker and again during offline verification.
+OpenVDB checks cover the archive header, grid descriptors, metadata bounds
+and data ranges. Voxel buffers are not decoded.
 Hashes establish integrity, not authenticated provenance.
 
 This separate adapter admits one unrotated cubic water domain with 8–64 cells
@@ -27,12 +29,16 @@ advertise these capabilities through the rigid-body backend.
 The engineering fixture pours water into a simple container. The native solver
 generates the liquid surface. The `--moving` option adds a paddle with an
 authored motion clip. At bake time and after reopening, the worker reads
-the evaluated world matrices of all inlets and obstacles at Blender frame 1.
-Verification converts the admitted poses to matrices and checks them against
-the worker's Y-up measurements at output frame 0. For moving obstacles the
-first motion key must match that pose. The worker also reads each obstacle's
-location curves. Verification compares the key values, frame
-times and interpolation with the source clip in Blender coordinates and time.
+the evaluated world matrices and local meshes of all inlets and obstacles
+at Blender frame 1. Both reports include a digest for each object's local
+vertices and triangle indices. Verification rounds the admitted coordinates
+to Blender's float32 precision and checks both sets of digests, preserving
+vertex order and triangle winding. It converts the admitted poses to
+matrices and checks them against the worker's Y-up measurements at output
+frame 0. For moving obstacles the first motion key must match that pose.
+The worker also reads each obstacle's location curves. Verification compares
+the key values, frame times and interpolation with the source clip in
+Blender coordinates and time.
 Static obstacles must have no location curves.
 
 Three original and reopened PNG frames support visual inspection. When liquid

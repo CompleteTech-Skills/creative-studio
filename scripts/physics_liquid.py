@@ -71,6 +71,19 @@ def _verify_initial_sources(transforms,bodies,phase):
             'PHYSICS_CACHE_CORRUPT',phase+' source transform differs: '+name)
 
 
+def _source_mesh_digest(mesh):
+    # from_pydata stores local coordinates as float32. Motion belongs to the object.
+    vertices=[[_native_float(x) for x in v] for v in mesh['vertices']]
+    return core.digest(core.canonical(dict(vertices=vertices,triangles=mesh['triangles'])))
+
+
+def _baked_project_digest(report,blend):
+    digest=core.digest(blend)
+    core.require(type(report) is dict and report.get('blend_sha256')==digest,
+        'PHYSICS_CACHE_CORRUPT','Bake project digest differs from scene.blend.')
+    return digest
+
+
 def _storage_limit(budgets):
     return min(256*1024**2,budgets['cache_bytes'],budgets['temporary_bytes'])
 
@@ -156,7 +169,8 @@ def verify_cache(root, *, expected_world_sha256=None):
         except core.EvidenceError as exc:
             raise core.BackendError('PHYSICS_CACHE_CORRUPT','Malformed retained native project: '+str(exc)) from exc
         job=reader.read('liquid-job.json',32*1024**2)
-        expected=dict(protocol=1,mode='reopen',expected_blend_sha256=core.digest(blend),
+        report=core.parse(reader.read('liquid-report.json',1024*1024))
+        expected=dict(protocol=1,mode='reopen',expected_blend_sha256=_baked_project_digest(report,blend),
             world=world,settings=settings,meshes=meshes,worker_sha256=core.digest(worker),
             world_sha256=manifest['world_sha256'],settings_sha256=manifest['settings_sha256'])
         core.require(job==core.canonical(expected) and reader.read('worker.py')==worker,'PHYSICS_CACHE_CORRUPT','Liquid worker or source job differs.')
@@ -167,7 +181,6 @@ def verify_cache(root, *, expected_world_sha256=None):
             replay.get('blend_sha256')==expected['expected_blend_sha256'] and
             core.canonical(replay.get('frames'))==core.canonical(list(range(world['frame_range']['end']))),
             'PHYSICS_CACHE_CORRUPT','Liquid replay binding differs.')
-        report=core.parse(reader.read('liquid-report.json',1024*1024))
         bake_job=dict(expected,mode='simulate',expected_blend_sha256=None)
         core.require(type(report) is dict and type(report.get('protocol')) is int and report['protocol']==1 and
             report.get('job_sha256')==core.digest(core.canonical(bake_job)) and
@@ -175,10 +188,16 @@ def verify_cache(root, *, expected_world_sha256=None):
             report.get('settings_sha256')==manifest['settings_sha256'] and report.get('native_bake') is True and
             type(report.get('version')) is str and 'Blender '+report['version']==backend_info['application_version'],
             'PHYSICS_CACHE_CORRUPT','Liquid worker report identity differs.')
+        mesh_hashes={name:_source_mesh_digest(mesh) for name,mesh in meshes.items()}
         for record,filename,phase in ((report,'mesh-samples.json','Bake'),(replay,'replay-mesh-samples.json','Reopened')):
             core.require(record.get('samples_sha256')==core.digest(reader.read(filename,64*1024**2)),
                 'PHYSICS_CACHE_CORRUPT','Liquid worker sample digest differs: '+filename)
             _verify_initial_sources(record.get('initial_source_transforms'),world['bodies'],phase)
+            hashes=record.get('source_mesh_sha256')
+            core.require(type(hashes) is dict and hashes.keys()==mesh_hashes.keys(),
+                'PHYSICS_CACHE_CORRUPT',phase+' source mesh inventory differs.')
+            for name,digest in mesh_hashes.items():
+                core.require(hashes[name]==digest,'PHYSICS_CACHE_CORRUPT',phase+' source mesh differs: '+name)
         observed=dict(gravity=[_native_float(v) for v in world['gravity']],
             fps=world['fps']['numerator'],fps_base=_native_float(world['fps']['denominator']),
             render_samples=settings['render_samples'],
@@ -281,7 +300,10 @@ def simulate(world, source_payloads, destination, *, settings, executable=None, 
         resources=[]
         for mode in ['simulate','reopen']:
             if mode=='reopen':
-                job.update(mode=mode,expected_blend_sha256=core.digest((stage/'scene.blend').read_bytes()))
+                with core._Reader(stage) as reader:
+                    report=core.parse(reader.read('liquid-report.json',1024*1024))
+                    blend_hash=_baked_project_digest(report,reader.read('scene.blend',min(limit,budgets['bake_file_bytes'])))
+                job.update(mode=mode,expected_blend_sha256=blend_hash)
                 write_artifact('liquid-job.json',core.canonical(job),replace=True)
             resources.append(core._run_process(command,stage,deadline=deadline,
                 memory_bytes=min(2*1024**3,world['budgets']['memory_bytes']),

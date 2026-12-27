@@ -23,6 +23,29 @@ from physics_liquid_mesh import canonical_vertices
 from test_rig_physics_liquid_mesh import encoded,vdb_container
 
 
+def substitute_project(baseline,moving):
+    """Refresh all reopen references while keeping the original bake report."""
+    blend=(moving/'scene.blend').read_bytes()
+    assert blend!=(baseline/'scene.blend').read_bytes()
+    (baseline/'scene.blend').write_bytes(blend)
+    job=core.parse((baseline/'liquid-job.json').read_bytes())
+    job['expected_blend_sha256']=core.digest(blend)
+    (baseline/'liquid-job.json').write_bytes(core.canonical(job))
+    replay=core.parse((baseline/'replay-report.json').read_bytes())
+    replay.update(blend_sha256=core.digest(blend),job_sha256=core.digest(core.canonical(job)))
+    (baseline/'replay-report.json').write_bytes(core.canonical(replay))
+    path=baseline/'liquid-cache.json'
+    manifest=core.parse(path.read_bytes())
+    path.unlink()
+    manifest['files']=core._inventory(baseline)
+    path.write_bytes(core.canonical(manifest))
+
+
+def staged_project(stage):
+    core._write(stage/'scene.blend',b'placeholder')
+    core._write(stage/'liquid-report.json',core.canonical(dict(blend_sha256=core.digest(b'placeholder'))))
+
+
 def substitute_geometry(baseline,viscous):
     """Keep the baseline project, reports and volume data, refreshing only the swapped entries."""
     path=baseline/'liquid-cache.json'
@@ -104,8 +127,13 @@ class NativeLiquidTests(unittest.TestCase):
                 if case=='baseline':
                     shutil.copytree(root,baseline)
                 elif case=='viscous':
-                    substitute_geometry(baseline,root)
+                    swapped=shutil.copytree(baseline,baseline.parent/'swapped')
+                    substitute_geometry(swapped,root)
                     with self.assertRaisesRegex(core.BackendError,'mesh-samples.json'):
+                        verify_cache(swapped)
+                elif case=='moving':
+                    substitute_project(baseline,root)
+                    with self.assertRaisesRegex(core.BackendError,'Bake project digest'):
                         verify_cache(baseline)
         for case in ('viscous','uncontained'):
             self.assertNotEqual(results['baseline'],results[case],case)
@@ -130,28 +158,44 @@ class LiquidWorkerSampleTests(unittest.TestCase):
         # A quarter turn around canonical Z, with nonzero translation on all axes.
         body=dict(id='paddle',transform=dict(translation=[.1,2,-3],rotation=[0,0,-math.sqrt(.5),-math.sqrt(.5)]))
         obj=Mock()
-        obj.evaluated_get.return_value=SimpleNamespace(name='paddle',matrix_world=[
+        vertices=[[_native_float(.1),0.,0.],[0.,1.,0.],[0.,0.,-1.]]
+        mesh=SimpleNamespace(vertices=[SimpleNamespace(co=v) for v in vertices],
+            calc_loop_triangles=Mock(),loop_triangles=[SimpleNamespace(vertices=(2,0,1))])
+        obj.evaluated_get.return_value=SimpleNamespace(name='paddle',data=mesh,matrix_world=[
             [0.,-1.,0.,_native_float(.1)],[0.,0.,-1.,3.],[1.,0.,0.,2.],[0.,0.,0.,1.]])
-        matrices=module['observe_initial_sources'](scene,{'paddle':obj},[body])
+        matrices,digests=module['observe_initial_sources'](scene,{'paddle':obj},[body])
+        mesh.calc_loop_triangles.assert_called_once_with()
+        self.assertEqual(digests,dict(paddle=core.digest(core.canonical(dict(vertices=vertices,triangles=[[2,0,1]])))))
         scene.frame_set.assert_called_once_with(1)
         obj.evaluated_get.assert_called_once_with(bpy.context.evaluated_depsgraph_get.return_value)
         self.assertEqual(matrices['paddle'],[[0.,-1.,0.,_native_float(.1)],[1.,0.,0.,2.],
                                              [0.,0.,1.,-3.],[0.,0.,0.,1.]])
         _verify_initial_sources(core.parse(module['canonical'](matrices)),[body],'Bake')
 
-    def test_bake_worker_records_job_and_sample_bytes(self):
-        with patch.dict(sys.modules,bpy=Mock(),mathutils=Mock()):
-            write=runpy.run_path(str(Path(core.__file__).with_name('physics_liquid_worker.py')))['write_samples_and_report']
+    def test_bake_worker_records_final_project_job_and_sample_bytes(self):
+        bpy=Mock()
+        with patch.dict(sys.modules,bpy=bpy,mathutils=Mock()):
+            module=runpy.run_path(str(Path(core.__file__).with_name('physics_liquid_worker.py')))
         with tempfile.TemporaryDirectory() as name:
             root=Path(name)
             job=dict(mode='simulate',expected_blend_sha256=None)
             samples=[dict(frame=0,vertices=[],triangles=[])]
-            write(root,job,samples,{})
+            (root/'scene.blend').write_bytes(b'pre-bake save')
+            bpy.ops.wm.save_as_mainfile.return_value={'CANCELLED'}
+            with self.assertRaisesRegex(ValueError,'project save'):
+                module['save_baked_project'](root)
+            def save(*,filepath):
+                Path(filepath).write_bytes(b'final save')
+                return {'FINISHED'}
+            bpy.ops.wm.save_as_mainfile.side_effect=save
+            digest=module['save_baked_project'](root)
+            module['write_samples_and_report'](root,job,samples,dict(blend_sha256=digest))
             report=core.parse((root/'liquid-report.json').read_bytes())
             payload=(root/'mesh-samples.json').read_bytes()
             self.assertEqual(core.parse(payload),dict(samples=samples))
             self.assertEqual(report['job_sha256'],core.digest(core.canonical(job)))
             self.assertEqual(report['samples_sha256'],core.digest(payload))
+            self.assertEqual(report['blend_sha256'],core.digest(b'final save'))
 
     def test_scene_observation_reads_canonical_gravity_and_frame_rate(self):
         class Vec(tuple):
@@ -282,12 +326,17 @@ class LiquidAdmissionAndCacheTests(unittest.TestCase):
         # Structural fixture for the container reader only.
         def block(code,data=b''):
             return struct.pack('<4sI16x',code,len(data))+data
-        blend=b'BLENDER-v405'+block(b'SC')+block(b'OB')+block(b'DNA1',b'SDNANAME')+block(b'ENDB')
+        blend=b'BLENDER-v405'+block(b'SC')+block(b'OB')
+        if moving:blend+=block(b'OB',b'paddle')
+        blend+=block(b'DNA1',b'SDNANAME')+block(b'ENDB')
         core._write(root/'scene.blend',blend);core._write(root/'worker.py',worker)
         job=dict(protocol=1,mode='reopen',expected_blend_sha256=core.digest(blend),world=world,settings=settings,
             meshes=meshes,worker_sha256=core.digest(worker),world_sha256=world_hash,settings_sha256=settings_hash)
         core._write(root/'liquid-job.json',core.canonical(job))
         self._sample_files(root,world['components'][0])
+        mesh_hashes={name:core.digest(core.canonical(dict(
+            vertices=[list(map(_native_float,v)) for v in mesh['vertices']],triangles=mesh['triangles'])))
+            for name,mesh in meshes.items()}
         transforms={}
         for body in world['bodies']:
             x,y,z=map(_native_float,body['transform']['translation'])
@@ -299,17 +348,17 @@ class LiquidAdmissionAndCacheTests(unittest.TestCase):
         core._write(root/'replay-report.json',core.canonical(dict(mode='reopen',blend_sha256=core.digest(blend),
             job_sha256=core.digest(core.canonical(job)),domain_name=world['components'][0]['id'],
             samples_sha256=core.digest((root/'replay-mesh-samples.json').read_bytes()),
-            initial_source_transforms=transforms,
+            initial_source_transforms=transforms,source_mesh_sha256=mesh_hashes,
             obstacle_motion=obstacle_motion,
             frames=[0,1,2],version='4.5.3 LTS',build=core.SUPPORTED_BLENDER_BUILD)))
         backend=dict(id='blender',adapter_version=core.ADAPTER_VERSION,application_version='Blender 4.5.3 LTS',
             platform='linux',executable_sha256=core.digest(b'fixture'),
             device='cpu',precision='mixed',solver_name='Blender Mantaflow liquid',solver_version='bundled with Blender')
         if backend_override is not None:backend.update(backend_override)
-        report=dict(world_sha256=world_hash,settings_sha256=settings_hash,
+        report=dict(world_sha256=world_hash,settings_sha256=settings_hash,blend_sha256=core.digest(blend),
             job_sha256=core.digest(core.canonical(dict(job,mode='simulate',expected_blend_sha256=None))),
             samples_sha256=core.digest((root/'mesh-samples.json').read_bytes()),
-            initial_source_transforms=transforms,
+            initial_source_transforms=transforms,source_mesh_sha256=mesh_hashes,
             protocol=1,backend='Blender Mantaflow',native_bake=True,version='4.5.3 LTS',build=core.SUPPORTED_BLENDER_BUILD,
             frame_count=3,render_frames=settings['render_frames'],cache_format='OPENVDB+BOBJECT',
             observed=dict(gravity=[_native_float(v) for v in world['gravity']],
@@ -389,7 +438,7 @@ class LiquidAdmissionAndCacheTests(unittest.TestCase):
                 main=runpy.run_path(str(root/'worker.py'))['main']
                 transforms={'inlet':[[1.,0.,0.,.5],[0.,1.,0.,2.25],[0.,0.,1.,0.],[0.,0.,0.,1.]]}
                 with patch.dict(main.__globals__,sample=Mock(return_value=[]),render=Mock(),
-                                observe_initial_sources=Mock(return_value=transforms)):
+                                observe_initial_sources=Mock(return_value=(transforms,{'inlet':'a'*64}))):
                     main()
             replay=core.parse((root/'replay-report.json').read_bytes())
             self.assertEqual(replay['job_sha256'],core.digest(job))
@@ -397,6 +446,7 @@ class LiquidAdmissionAndCacheTests(unittest.TestCase):
             self.assertEqual(replay['obstacle_motion']['floor'],[dict(axis=2,keys=[[2.,.25,'LINEAR']])])
             self.assertEqual(replay['samples_sha256'],core.digest((root/'replay-mesh-samples.json').read_bytes()))
             self.assertEqual(replay['initial_source_transforms'],transforms)
+            self.assertEqual(replay['source_mesh_sha256'],{'inlet':'a'*64})
 
     @unittest.skipUnless(os.name=='posix','Liquid cache inspection requires POSIX')
     def test_viscous_geometry_cannot_replace_baseline_samples_and_bobjs(self):
@@ -428,30 +478,101 @@ class LiquidAdmissionAndCacheTests(unittest.TestCase):
             self._reject(root,manifest,'worker report identity')
 
     @unittest.skipUnless(os.name=='posix','Liquid cache inspection requires POSIX')
+    def test_moving_project_cannot_replace_baseline_after_rehashing_reopen(self):
+        with self._cache() as (root,_),self._cache(moving=True) as (moving,_):
+            substitute_project(root,moving)
+            with self.assertRaisesRegex(core.BackendError,'Bake project digest'):
+                verify_cache(root)
+
+    @unittest.skipUnless(os.name=='posix','Liquid staging requires POSIX')
+    def test_project_changed_before_reopen_stops_after_bake(self):
+        world,payloads,settings=build_liquid_inputs()
+        def process(command,stage,*,label,**kwargs):
+            self.assertEqual(label,'simulate')
+            staged_project(stage)
+            (stage/'scene.blend').write_bytes(b'different project')
+            return {}
+        with tempfile.TemporaryDirectory() as name,patch.object(core.BlenderBackend,'_discover',return_value={}), \
+                patch.object(core,'_run_process',process):
+            with self.assertRaisesRegex(core.BackendError,'Bake project digest'):
+                simulate(world,payloads,Path(name)/'out',settings=settings)
+            self.assertEqual(list(Path(name).iterdir()),[])
+
+    def _change_inlet(self,root,manifest,*,resize=False):
+        inputs=root/'inputs'
+        scene=core.parse((inputs/'liquid-scene.json').read_bytes())
+        world=core.parse((root/'world.json').read_bytes())
+        project=core.parse((inputs/'project.json').read_bytes())
+        node=next(entry for entry in scene['nodes'] if entry['id']=='inlet')
+        body=next(entry for entry in world['bodies'] if entry['id']=='inlet')
+        if resize:
+            obj=inputs/'inlet.obj'
+            obj.write_bytes(obj.read_bytes().replace(b'0.18',b'0.24'))
+            asset=core.parse((inputs/'inlet-asset.json').read_bytes())
+            asset['bounds']=dict(minimum=[-.24]*3,maximum=[.24]*3)
+            body['colliders'][0]['shape']['size']=[.48]*3
+            for ref in [asset['source'],asset['content']]+asset['meshes']+world['assets']:
+                if ref['path']==obj.name:ref['sha256']=core.digest(obj.read_bytes())
+            path=inputs/'inlet-asset.json'
+            path.write_bytes(core.canonical(asset))
+            for ref in project['assets']+project['dependency_lock']+scene['dependencies']+[node['asset']]:
+                if ref['path']==path.name:ref['sha256']=core.digest(path.read_bytes())
+        else:
+            for entry in (node,body):entry['transform']['translation'][0]=.5
+        path=inputs/'liquid-scene.json'
+        path.write_bytes(core.canonical(scene))
+        for ref in project['scenes']+project['dependency_lock']+[world['scene']]:
+            if ref['path']==path.name:ref['sha256']=core.digest(path.read_bytes())
+        (inputs/'project.json').write_bytes(core.canonical(project))
+        (root/'world.json').write_bytes(core.canonical(world))
+        manifest['world_sha256']=core.digest(core.canonical(world))
+        _,meshes,_,_=core._source_admission(inputs,world,'project.json')
+        for name in ('liquid-job.json','liquid-report.json'):
+            path=root/name
+            record=core.parse(path.read_bytes())
+            if name=='liquid-job.json':record.update(world=world,meshes=meshes)
+            record['world_sha256']=manifest['world_sha256']
+            path.write_bytes(core.canonical(record))
+        self._refresh_report_jobs(root)
+        return meshes['inlet']
+
+    @unittest.skipUnless(os.name=='posix','Liquid cache inspection requires POSIX')
+    def test_rehashed_static_inlet_resize_requires_both_native_meshes(self):
+        with self._cache(moving=True) as (root,manifest):
+            inlet=self._change_inlet(root,manifest,resize=True)
+            self._reject(root,manifest,'Bake source mesh.*inlet')
+            path=root/'liquid-report.json'
+            report=core.parse(path.read_bytes())
+            inlet['vertices']=[list(map(_native_float,v)) for v in inlet['vertices']]
+            report['source_mesh_sha256']['inlet']=core.digest(core.canonical(inlet))
+            path.write_bytes(core.canonical(report))
+            self._reject(root,manifest,'Reopened source mesh.*inlet')
+
+    @unittest.skipUnless(os.name=='posix','Liquid cache inspection requires POSIX')
+    def test_source_mesh_inventory_and_obstacle_topology(self):
+        with self._cache(moving=True) as (root,manifest):
+            paddle=core.parse((root/'liquid-job.json').read_bytes())['meshes']['paddle']
+            vertices=[list(map(_native_float,v)) for v in paddle['vertices']]
+            paddle['triangles'][0].reverse()
+            changed=core.digest(core.canonical(dict(vertices=vertices,triangles=paddle['triangles'])))
+            for name in ('liquid-report.json','replay-report.json'):
+                path=root/name
+                original=path.read_bytes()
+                for field in ('missing','extra','winding'):
+                    with self.subTest(name=name,field=field):
+                        report=core.parse(original)
+                        hashes=report['source_mesh_sha256']
+                        if field=='missing':del hashes['floor']
+                        if field=='extra':hashes['other']=hashes['left']
+                        if field=='winding':hashes['paddle']=changed
+                        path.write_bytes(core.canonical(report))
+                        self._reject(root,manifest,'source mesh')
+                path.write_bytes(original)
+
+    @unittest.skipUnless(os.name=='posix','Liquid cache inspection requires POSIX')
     def test_rehashed_static_inlet_move_requires_both_native_poses(self):
         with self._cache(moving=True) as (root,manifest):
-            inputs=root/'inputs'
-            path=inputs/'liquid-scene.json'
-            scene=core.parse(path.read_bytes())
-            world=core.parse((root/'world.json').read_bytes())
-            for entries in (scene['nodes'],world['bodies']):
-                inlet=next(entry for entry in entries if entry['id']=='inlet')
-                inlet['transform']['translation'][0]=.5
-            path.write_bytes(core.canonical(scene))
-            project=core.parse((inputs/'project.json').read_bytes())
-            for ref in project['scenes']+project['dependency_lock']+[world['scene']]:
-                if ref['path']==path.name:
-                    ref['sha256']=core.digest(path.read_bytes())
-            (inputs/'project.json').write_bytes(core.canonical(project))
-            (root/'world.json').write_bytes(core.canonical(world))
-            manifest['world_sha256']=core.digest(core.canonical(world))
-            for name in ('liquid-job.json','liquid-report.json'):
-                path=root/name
-                record=core.parse(path.read_bytes())
-                if name=='liquid-job.json':record['world']=world
-                record['world_sha256']=manifest['world_sha256']
-                path.write_bytes(core.canonical(record))
-            self._refresh_report_jobs(root)
+            self._change_inlet(root,manifest)
             self._reject(root,manifest,'Bake source transform.*inlet')
             path=root/'liquid-report.json'
             report=core.parse(path.read_bytes())
@@ -719,7 +840,7 @@ class LiquidAdmissionAndCacheTests(unittest.TestCase):
                 return payload.ljust(size)
             return payload
         def process(command,stage,*,label,**kwargs):
-            if label=='simulate':core._write(stage/'scene.blend',b'placeholder')
+            if label=='simulate':staged_project(stage)
             return {}
         for size in (limit,limit+1):
             with self.subTest(size=size),tempfile.TemporaryDirectory() as name, \
@@ -757,7 +878,7 @@ class LiquidAdmissionAndCacheTests(unittest.TestCase):
                     clock.return_value=160 if expiry=='discovery' else 105
                     return {}
                 def process(command,stage,*,label,**kwargs):
-                    if label=='simulate':core._write(stage/'scene.blend',b'placeholder')
+                    if label=='simulate':staged_project(stage)
                     clock.return_value+=25
                     return {}
                 def verify(stage,**kwargs):
@@ -782,7 +903,7 @@ class LiquidAdmissionAndCacheTests(unittest.TestCase):
         token=Event()
         def process(command,stage,*,label,**kwargs):
             if label=='simulate':
-                core._write(stage/'scene.blend',b'placeholder')
+                staged_project(stage)
             return {}
         def verify(stage,**kwargs):
             token.set()
@@ -823,7 +944,7 @@ class LiquidAdmissionAndCacheTests(unittest.TestCase):
             if label=='reopen':
                 self.assertEqual(core._tree_size(stage),output_bytes)
                 raise RuntimeError('reopen reached')
-            core._write(stage/'scene.blend',b'placeholder')
+            staged_project(stage)
             job=(stage/'liquid-job.json').read_bytes()
             replacement=dict(core.parse(job),mode='reopen',expected_blend_sha256='0'*64)
             growth=len(core.canonical(replacement))-len(job)
@@ -844,7 +965,7 @@ class LiquidAdmissionAndCacheTests(unittest.TestCase):
         world['budgets']['temporary_bytes']=200000
         def process(command,stage,*,label,output_bytes,**kwargs):
             if label=='simulate':
-                core._write(stage/'scene.blend',b'placeholder')
+                staged_project(stage)
             else:
                 remaining=output_bytes-core._tree_size(stage)
                 core._write(stage/'padding',bytes(remaining-sum(map(len,payloads.values()))))
@@ -861,7 +982,7 @@ class LiquidAdmissionAndCacheTests(unittest.TestCase):
         world['budgets']['cache_bytes']=200000
         def process(command,stage,*,label,output_bytes,**kwargs):
             if label=='simulate':
-                core._write(stage/'scene.blend',b'placeholder')
+                staged_project(stage)
             else:
                 remaining=output_bytes-sum(entry['bytes'] for entry in core._inventory(stage))
                 core._write(stage/'padding',bytes(remaining-1))

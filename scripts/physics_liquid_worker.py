@@ -17,6 +17,15 @@ def canonical(value):
     return json.dumps(value,sort_keys=True,separators=(',',':'),allow_nan=False).encode()
 
 
+def save_baked_project(root):
+    path=root/'scene.blend'
+    # A cancelled save can leave the pre-bake project at the same path.
+    if bpy.ops.wm.save_as_mainfile(filepath=str(path))!={'FINISHED'}:
+        raise ValueError('Final liquid project save did not complete.')
+    with path.open('rb') as project:
+        return hashlib.file_digest(project,'sha256').hexdigest()
+
+
 def write_samples_and_report(root,job,samples,report):
     replay=job['mode']=='reopen'
     payload=canonical(dict(samples=samples))
@@ -101,13 +110,19 @@ def observe_initial_sources(scene,objects,bodies):
     # initial pose even for a translating obstacle.
     scene.frame_set(1)
     graph=bpy.context.evaluated_depsgraph_get()
-    result={}
+    transforms={}
+    mesh_hashes={}
     for body in bodies:
         obj=objects[body['id']].evaluated_get(graph)
         # Source vertices are already in canonical local coordinates.
         matrix=BASIS.transposed()@obj.matrix_world
-        result[obj.name]=[list(row) for row in matrix]
-    return result
+        transforms[obj.name]=[list(row) for row in matrix]
+        mesh=obj.data
+        mesh.calc_loop_triangles()
+        geometry=dict(vertices=[[x or 0. for x in v.co] for v in mesh.vertices],
+                      triangles=[list(t.vertices) for t in mesh.loop_triangles])
+        mesh_hashes[obj.name]=hashlib.sha256(canonical(geometry)).hexdigest()
+    return transforms,mesh_hashes
 
 
 def main():
@@ -134,10 +149,11 @@ def main():
         scene=bpy.context.scene;domain=bpy.data.objects[d['id']]
         obstacle_motion=observe_obstacle_motion(bpy.data.objects,d['colliders'])
         samples=sample(scene,domain,reversed(range(frames)),world['budgets']['vertices'],world['budgets']['triangles'])
-        transforms=observe_initial_sources(scene,bpy.data.objects,world['bodies'])
+        transforms,mesh_hashes=observe_initial_sources(scene,bpy.data.objects,world['bodies'])
         render(scene,root,settings,'replay-')
         write_samples_and_report(root,job,samples,dict(mode='reopen',blend_sha256=job['expected_blend_sha256'],
-            domain_name=domain.name,initial_source_transforms=transforms,obstacle_motion=obstacle_motion,
+            domain_name=domain.name,initial_source_transforms=transforms,source_mesh_sha256=mesh_hashes,
+            obstacle_motion=obstacle_motion,
             frames=list(range(frames)),version=bpy.app.version_string,build=bpy.app.build_hash.decode()))
         return
     if job['mode']!='simulate' or job['expected_blend_sha256'] is not None:raise ValueError('Invalid liquid operation.')
@@ -196,7 +212,7 @@ def main():
         minimum_substeps=ds.timesteps_min,maximum_substeps=ds.timesteps_max,
         boundaries={name:getattr(ds,'use_collision_border_'+name) for name in settings['boundaries']})
     bpy.context.view_layer.objects.active=domain;bpy.ops.object.select_all(action='DESELECT');domain.select_set(True)
-    transforms=observe_initial_sources(scene,objects,world['bodies'])
+    transforms,mesh_hashes=observe_initial_sources(scene,objects,world['bodies'])
     bpy.ops.wm.save_as_mainfile(filepath=str(root/'scene.blend'))
     if bpy.ops.fluid.bake_all()!={'FINISHED'} or not ds.has_cache_baked_data or not ds.has_cache_baked_mesh:
         raise ValueError('Native liquid data and mesh baking did not complete.')
@@ -216,9 +232,10 @@ def main():
     bpy.ops.object.light_add(type='AREA',location=center+Vector((size,-size,size*2)));lamp=bpy.context.object;lamp.data.energy=1500;lamp.data.size=size*2
     lamp.rotation_euler=(center-lamp.location).to_track_quat('-Z','Y').to_euler()
     render(scene,root,settings,'')
-    bpy.ops.wm.save_as_mainfile(filepath=str(root/'scene.blend'))
+    blend_hash=save_baked_project(root)
     report=dict(protocol=1,backend='Blender Mantaflow',version=bpy.app.version_string,build=bpy.app.build_hash.decode(),
-        initial_source_transforms=transforms,
+        blend_sha256=blend_hash,
+        initial_source_transforms=transforms,source_mesh_sha256=mesh_hashes,
         native_bake=True,frame_count=frames,cache_format='OPENVDB+BOBJECT',observed=observed,
         world_sha256=job['world_sha256'],settings_sha256=job['settings_sha256'],render_frames=settings['render_frames'],
         numerical_clock='native adaptive CFL; no rigid fixed-step equivalence claimed',
