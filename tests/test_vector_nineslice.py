@@ -4,8 +4,9 @@ from pathlib import Path
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
-from PIL import Image
+from PIL import Image, ImageCms
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
 import vector_nineslice as ns
@@ -27,6 +28,62 @@ def frame():
 
 
 class NineSliceTests(unittest.TestCase):
+    def test_failed_save_preserves_competing_destination(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source, destination = root / 'source.png', root / 'out'
+            frame().save(source)
+            save = Image.Image.save
+
+            def fail_during_save(image, path, *args, **kwargs):
+                if Path(path).name == 'frame.9.png':
+                    destination.mkdir(exist_ok=True)
+                    (destination / 'other.txt').write_text('keep')
+                    raise OSError('disk full')
+                return save(image, path, *args, **kwargs)
+
+            with mock.patch.object(Image.Image, 'save', fail_during_save):
+                with self.assertRaisesRegex(OSError, 'disk full'):
+                    ns.pack_nineslice(source, destination)
+            self.assertEqual((destination / 'other.txt').read_text(), 'keep')
+            self.assertEqual({p.name for p in root.iterdir()}, {'source.png', 'out'})
+
+    def test_publication_does_not_replace_existing_destination(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source, destination = root / 'source.png', root / 'out'
+            frame().save(source)
+            publish = ns._rename_no_replace
+            for kind in ('empty directory', 'file'):
+                with self.subTest(kind=kind):
+                    def compete(stage, target):
+                        if kind == 'empty directory':
+                            destination.mkdir()
+                        else:
+                            destination.write_text('keep')
+                        publish(stage, target)
+
+                    with mock.patch.object(ns, '_rename_no_replace', compete):
+                        with self.assertRaises(FileExistsError):
+                            ns.pack_nineslice(source, destination)
+                    if kind == 'empty directory':
+                        self.assertEqual(list(destination.iterdir()), [])
+                        destination.rmdir()
+                    else:
+                        self.assertEqual(destination.read_text(), 'keep')
+                        destination.unlink()
+                    self.assertEqual({p.name for p in root.iterdir()}, {'source.png'})
+
+    def test_png_color_profile_is_preserved_in_all_outputs(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            profile = ImageCms.ImageCmsProfile(ImageCms.createProfile('sRGB')).tobytes()
+            frame().save(root / 'source.png', icc_profile=profile)
+            meta = ns.pack_nineslice(root / 'source.png', root / 'out')
+            for name in ['frame.png', 'frame.9.png', *meta['previews']]:
+                with self.subTest(name=name), Image.open(root / 'out' / name) as output:
+                    self.assertEqual(output.info.get('icc_profile'), profile)
+
     def test_detect_pack_corners_and_metadata(self):
         im = frame()
         self.assertEqual(ns.detect_margins(im), (4, 3, 5, 4))

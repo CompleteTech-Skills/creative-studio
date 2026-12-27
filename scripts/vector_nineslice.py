@@ -18,10 +18,11 @@ import io
 import json
 import os
 from pathlib import Path
-import shutil
+import tempfile
 
 from PIL import Image, UnidentifiedImageError
 
+from atomic_publish import _rename_no_replace
 from rig_errors import open_payload
 from vector_svg import load_svg, rasterize
 
@@ -171,14 +172,15 @@ def pack_nineslice(source, destination, *, margins=None, padding=None):
                 ninepatch=dict(file='frame.9.png', stretch=named, padding=content),
                 previews=[f'preview-{w}x{h}.png' for w, h in PREVIEWS])
     destination = Path(destination)
-    destination.mkdir(parents=False, exist_ok=False)
-    try:
-        image.save(destination / 'frame.png')
-        _ninepatch(image, margins, padding).save(destination / 'frame.9.png')
+    with tempfile.TemporaryDirectory(prefix='.nineslice-', dir=destination.parent) as staging:
+        payload = Path(staging) / 'payload'
+        payload.mkdir()
+        profile = image.info.get('icc_profile')
+        png_options = {'icc_profile': profile} if profile else {}
+        image.save(payload / 'frame.png', **png_options)
+        _ninepatch(image, margins, padding).save(payload / 'frame.9.png', **png_options)
         for size, filename in zip(PREVIEWS, meta['previews']):
-            stretch(image, margins, size).save(destination / filename)
-        (destination / 'metadata.json').write_text(json.dumps(meta, indent=2) + '\n', encoding='utf-8')
-    except Exception:
-        shutil.rmtree(destination)
-        raise
+            stretch(image, margins, size).save(payload / filename, **png_options)
+        (payload / 'metadata.json').write_text(json.dumps(meta, indent=2) + '\n', encoding='utf-8')
+        _rename_no_replace(payload, destination)
     return meta
