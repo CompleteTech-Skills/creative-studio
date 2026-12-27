@@ -1,0 +1,158 @@
+"""Spatial audio scene v1: metres, seconds and a right-handed +Y-up world.
+
+This contract validates requests and PCM WAV inputs; it does not render audio.
+The JSON schema describes structure, while validate_scene also checks ordering,
+orientation, portable paths and complete WAV decoding.
+"""
+from copy import deepcopy
+import math
+from pathlib import Path
+import re
+import wave
+
+from portable_paths import existing_relative
+
+SAMPLE_RATES = (8000, 11025, 16000, 22050, 24000, 32000, 44100, 48000, 88200, 96000, 176400, 192000)
+OUTPUT_MODES = ('binaural_hrtf', 'stereo_vbap', 'ambisonics_foa')
+MAX_SAMPLES = 10000
+MAX_EMITTERS = 64
+MAX_WAV_BYTES = 64 * 1024 * 1024
+MAX_TOTAL_WAV_BYTES = 256 * 1024 * 1024
+MAX_RECORD_BYTES = 4 * 1024 * 1024
+UNITS = {'distance': 'm', 'time': 's', 'up_axis': '+Y'}
+
+
+def _object(fields):
+    return {'type': 'object', 'properties': fields, 'required': list(fields), 'additionalProperties': False}
+
+
+def schemas():
+    number = {'type': 'number'}
+    vector = {'type': 'array', 'items': number, 'minItems': 3, 'maxItems': 3}
+    time = {'type': 'number', 'minimum': 0, 'maximum': 86400}
+    listener = _object({'time_s': time, 'position': vector, 'forward': vector, 'up': vector})
+    position = _object({'time_s': time, 'position': vector})
+    def samples(item):
+        return {'type': 'array', 'items': item, 'minItems': 1, 'maxItems': MAX_SAMPLES}
+    emitter = _object({'id': {'type': 'string', 'pattern': '^[A-Za-z0-9_-]{1,128}$'},
+                       'wav_ref': {'type': 'string', 'minLength': 1, 'maxLength': 1024},
+                       'gain_db': number, 'ref_distance_m': {'type': 'number', 'exclusiveMinimum': 0},
+                       'rolloff': {'type': 'number', 'minimum': 0},
+                       'air_absorption': {'type': 'number', 'minimum': 0},
+                       'doppler_scale': {'type': 'number', 'minimum': 0}, 'trajectory': samples(position)})
+    document = _object({'schema_version': {'type': 'integer', 'const': 1},
+                        'kind': {'const': 'spatial-audio-scene'}, 'units': {'const': UNITS},
+                        'sample_rate': {'type': 'integer', 'enum': list(SAMPLE_RATES)},
+                        'output_mode': {'enum': list(OUTPUT_MODES)}, 'listener': samples(listener),
+                        'emitters': {'type': 'array', 'items': emitter, 'minItems': 1, 'maxItems': MAX_EMITTERS}})
+    return {'spatial-audio-scene.schema.json': {'$schema': 'https://json-schema.org/draft/2020-12/schema',
+             'title': 'Spatial audio scene v1', **deepcopy(document)}}
+
+
+def _fields(value, names, label):
+    if not isinstance(value, dict) or set(value) != set(names):
+        raise ValueError(f'{label}: expected fields {", ".join(names)}')
+
+
+def _number(value, label, minimum=None, strict=False):
+    if type(value) not in (int, float):
+        raise ValueError(f'{label}: expected finite number')
+    try:
+        finite = math.isfinite(value)
+    except OverflowError:
+        finite = False
+    if not finite or (minimum is not None and (value <= minimum if strict else value < minimum)):
+        raise ValueError(f'{label}: invalid number')
+
+
+def _vector(value, label):
+    if not isinstance(value, list) or len(value) != 3:
+        raise ValueError(f'{label}: expected three numbers')
+    for n in value:
+        _number(n, label)
+
+
+def _trajectory(items, listener=False):
+    if not isinstance(items, list) or not 1 <= len(items) <= MAX_SAMPLES:
+        raise ValueError('trajectory: invalid sample count')
+    previous = -1
+    for sample in items:
+        _fields(sample, ('time_s', 'position', 'forward', 'up') if listener else ('time_s', 'position'), 'sample')
+        t = sample['time_s']; _number(t, 'time_s', 0)
+        if t <= previous or t > 86400:
+            raise ValueError('sample times must increase strictly and be at most 86400 seconds')
+        previous = t
+        _vector(sample['position'], 'position')
+        if listener:
+            f, u = sample['forward'], sample['up']
+            _vector(f, 'forward'); _vector(u, 'up')
+            # Normalize first to avoid overflow and underflow in the cross product.
+            def unit(v):
+                scale = max(map(abs, v))
+                if not scale:
+                    raise ValueError('orientation vectors must be nonzero')
+                w = [x / scale for x in v]
+                length = math.sqrt(sum(x*x for x in w))
+                return [x / length for x in w]
+            f, u = unit(f), unit(u)
+            cross = (f[1]*u[2]-f[2]*u[1], f[2]*u[0]-f[0]*u[2], f[0]*u[1]-f[1]*u[0])
+            if sum(x*x for x in cross) <= 1e-20:
+                raise ValueError('forward and up must be independent')
+
+
+def _wav(root, ref, rate):
+    existing_relative(ref, profile='scene3d')
+    if not ref.lower().endswith('.wav'):
+        raise ValueError('wav_ref must name a WAV file')
+    path = (root / ref).resolve()
+    if not path.is_relative_to(root):
+        raise ValueError('wav_ref escapes the scene directory')
+    try:
+        size = path.stat().st_size
+        if not 0 < size <= MAX_WAV_BYTES or not path.is_file():
+            raise ValueError('WAV file size exceeds limit')
+        with wave.open(str(path), 'rb') as wav:
+            if wav.getframerate() != rate or wav.getnchannels() not in (1, 2) or wav.getsampwidth() not in (1, 2, 3, 4):
+                raise ValueError('WAV must be mono or stereo PCM at the scene sample rate')
+            remaining = wav.getnframes() * wav.getnchannels() * wav.getsampwidth()
+            if remaining == 0 or remaining > MAX_WAV_BYTES:
+                raise ValueError('WAV data size exceeds limit or is empty')
+            while remaining:
+                frames = min(4096, (remaining // (wav.getnchannels() * wav.getsampwidth())))
+                data = wav.readframes(frames)
+                if not data or len(data) != frames * wav.getnchannels() * wav.getsampwidth():
+                    raise ValueError('truncated WAV data')
+                remaining -= len(data)
+        return size
+    except (OSError, EOFError, wave.Error) as exc:
+        raise ValueError(f'cannot decode WAV: {ref}') from exc
+
+
+def validate_scene(value, root):
+    """Validate one scene and its bounded WAVs, returning a small validation report."""
+    _fields(value, ('schema_version', 'kind', 'units', 'sample_rate', 'output_mode', 'listener', 'emitters'), 'scene')
+    if type(value['schema_version']) is not int or value['schema_version'] != 1 or value['kind'] != 'spatial-audio-scene' or value['units'] != UNITS:
+        raise ValueError('invalid version, kind or canonical units')
+    rate = value['sample_rate']
+    if type(rate) is not int or rate not in SAMPLE_RATES or value['output_mode'] not in OUTPUT_MODES:
+        raise ValueError('unsupported sample rate or output mode')
+    _trajectory(value['listener'], listener=True)
+    emitters = value['emitters']
+    if not isinstance(emitters, list) or not 1 <= len(emitters) <= MAX_EMITTERS:
+        raise ValueError('invalid emitter count')
+    root = Path(root).resolve(); names = set(); total = 0
+    for emitter in emitters:
+        _fields(emitter, ('id', 'wav_ref', 'gain_db', 'ref_distance_m', 'rolloff', 'air_absorption', 'doppler_scale', 'trajectory'), 'emitter')
+        name = emitter['id']
+        if not isinstance(name, str) or not re.fullmatch(r'[A-Za-z0-9_-]{1,128}', name) or name in names:
+            raise ValueError('invalid or duplicate emitter id')
+        names.add(name)
+        _number(emitter['gain_db'], 'gain_db')
+        _number(emitter['ref_distance_m'], 'ref_distance_m', 0, strict=True)
+        for field in ('rolloff', 'air_absorption', 'doppler_scale'):
+            _number(emitter[field], field, 0)
+        _trajectory(emitter['trajectory'])
+        total += _wav(root, emitter['wav_ref'], rate)
+        if total > MAX_TOTAL_WAV_BYTES:
+            raise ValueError('aggregate WAV size exceeds limit')
+    return {'valid': True, 'kind': value['kind'], 'output_mode': value['output_mode'], 'emitters': len(emitters)}

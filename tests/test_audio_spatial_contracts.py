@@ -1,0 +1,80 @@
+import copy
+import json
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+import wave
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / 'scripts'))
+
+
+def scene():
+    return {'schema_version': 1, 'kind': 'spatial-audio-scene',
+            'units': {'distance': 'm', 'time': 's', 'up_axis': '+Y'},
+            'sample_rate': 48000, 'output_mode': 'binaural_hrtf',
+            'listener': [{'time_s': 0, 'position': [0, 0, 0],
+                          'forward': [0, 0, -1], 'up': [0, 1, 0]}],
+            'emitters': [{'id': 'source', 'wav_ref': 'source.wav', 'gain_db': 0,
+                          'ref_distance_m': 1, 'rolloff': 1, 'air_absorption': 0,
+                          'doppler_scale': 1, 'trajectory': [
+                              {'time_s': 0, 'position': [0, 0, 1]},
+                              {'time_s': 1, 'position': [1, 0, 1]}]}]}
+
+
+class SpatialTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+        with wave.open(str(self.root / 'source.wav'), 'wb') as f:
+            f.setparams((1, 2, 48000, 0, 'NONE', 'not compressed'))
+            f.writeframes(b'\0\0' * 16)
+
+    def validate(self, value):
+        from audio_spatial_contracts import validate_scene
+        return validate_scene(value, self.root)
+
+    def test_moving_source_and_stationary_listener(self):
+        self.assertEqual(self.validate(scene())['output_mode'], 'binaural_hrtf')
+        for mode in ('stereo_vbap', 'ambisonics_foa'):
+            value = scene(); value['output_mode'] = mode
+            self.assertEqual(self.validate(value)['output_mode'], mode)
+
+    def test_invalid_scenes(self):
+        cases = []
+        def altered(change):
+            value = scene(); change(value); cases.append(value)
+        altered(lambda x: x['emitters'][0]['trajectory'][1].update(time_s=0))
+        altered(lambda x: x['listener'].append(copy.deepcopy(x['listener'][0])))
+        altered(lambda x: x['listener'][0].update(up=[0, 0, 2]))
+        altered(lambda x: x['listener'][0].update(forward=[0, 0, 0]))
+        altered(lambda x: x.update(sample_rate=12345))
+        altered(lambda x: x['emitters'][0].update(ref_distance_m=0))
+        altered(lambda x: x['emitters'][0].update(gain_db=float('nan')))
+        altered(lambda x: x['emitters'][0].update(wav_ref='../source.wav'))
+        altered(lambda x: x['units'].update(up_axis='+Z'))
+        for value in cases:
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                self.validate(value)
+
+    def test_failed_decode(self):
+        (self.root / 'source.wav').write_bytes(b'not a wave')
+        with self.assertRaises(ValueError):
+            self.validate(scene())
+
+    def test_cli_without_site_packages(self):
+        spec = self.root / 'scene.json'; spec.write_text(json.dumps(scene()))
+        command = [sys.executable, '-S', str(ROOT / 'scripts/audio_spatial.py')]
+        result = subprocess.run(command + ['validate', '--file', str(spec)], capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout)['output_mode'], 'binaural_hrtf')
+        (self.root / 'source.wav').write_bytes(b'bad')
+        result = subprocess.run(command + ['validate', '--file', str(spec)], capture_output=True, text=True)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertNotIn('Traceback', result.stderr)
+
+if __name__ == '__main__':
+    unittest.main()
