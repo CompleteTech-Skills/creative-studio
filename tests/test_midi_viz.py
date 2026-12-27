@@ -65,6 +65,37 @@ class PianoRollTest(unittest.TestCase):
         self.assertEqual(svg, midi_viz.render_svg(score, width=800))
         self.assertEqual(png, midi_viz.render_png(score, width=800))
 
+    def test_touching_attacks_differ_from_a_held_note(self):
+        held = sequence(track('lead', note(0, 960)), length_ticks=960)
+        repeated = sequence(track('lead', note(), note(480)), length_ticks=960)
+        ns = {'s': 'http://www.w3.org/2000/svg'}
+        for score, expected in ((held, []), (repeated, [144])):
+            with self.subTest(expected=expected):
+                root = ET.fromstring(midi_viz.render_svg(score, width=256))
+                edges = root.findall('.//s:rect[@class="onset"]', ns)
+                self.assertEqual([int(edge.get('x')) for edge in edges], expected)
+                image = Image.open(io.BytesIO(midi_viz.render_png(score, width=256)))
+                body = image.crop((143, 25, 144, 37)).tobytes()
+                self.assertEqual(image.crop((145, 25, 146, 37)).tobytes(), body)
+                self.assertEqual(image.crop((144, 25, 145, 37)).tobytes() != body, bool(expected))
+                for edge in edges:
+                    self.assertEqual(edge.get('width'), '1')
+                    y = int(edge.get('y'))
+                    self.assertTrue(25 <= y < y + int(edge.get('height')) <= 37)
+                    self.assertNotEqual(image.getpixel((144, y)), image.getpixel((143, y)))
+                    self.assertEqual(image.getpixel((144, y)), tuple(bytes.fromhex(edge.get('fill')[1:])))
+
+    def test_consecutive_single_pixel_attacks_keep_their_color(self):
+        score = sequence(track('lead', *(note(i, 1) for i in range(3))), length_ticks=192)
+        root = ET.fromstring(midi_viz.render_svg(score, width=256))
+        edges = root.findall('.//{*}rect[@class="onset"]')
+        self.assertEqual([edge.get('x') for edge in edges], ['49', '50'])
+        image = Image.open(io.BytesIO(midi_viz.render_png(score, width=256)))
+        columns = [tuple(image.getpixel((x, y)) for y in range(25, 37)) for x in range(48, 51)]
+        self.assertEqual(len(set(columns)), 3)
+        for column in columns:
+            self.assertIn(columns[0][0], column)
+
     def test_overlapping_pixel_intervals_have_visible_lanes(self):
         score = self.score()
         score['tracks'][1]['notes'][1]['pitch'] = 63

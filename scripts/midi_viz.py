@@ -63,7 +63,7 @@ def _layout(sequence, width):
     lane_counts = {}
     for pitch, entries in by_pitch.items():
         active, free = [], []
-        count = 0
+        lane_ends = []
         for entry in sorted(entries, key=lambda item: item[0]):
             while active and active[0][0] <= entry[0]:
                 _, lane = heappop(active)
@@ -71,11 +71,13 @@ def _layout(sequence, width):
             if free:
                 lane = heappop(free)
             else:
-                lane = count
-                count += 1
+                lane = len(lane_ends)
+                lane_ends.append(None)
             entry[2] = lane
+            entry.append(lane_ends[lane] == entry[0])
+            lane_ends[lane] = entry[1]
             heappush(active, (entry[1], lane))
-        lane_counts[pitch] = max(1, count)
+        lane_counts[pitch] = max(1, len(lane_ends))
     grid_height = sum(count * ROW for count in lane_counts.values())
     legend_top = TOP + grid_height + 14
     height = legend_top + len(tracks) * 18 + 8
@@ -89,17 +91,25 @@ def _layout(sequence, width):
     area = len(bars) * grid_height
     if area > MAX_DRAW_AREA:
         raise ValueError('drawing work exceeds the limit')
+    onsets = []
     for entry in notes:
+        touching = entry.pop()
         start, end, lane, _, _, note = entry
         entry[1] = offsets[note['pitch']] + lane * ROW + 1
         entry[2] = end - start
         entry.insert(3, ROW - 2)
+        if touching:
+            # Alternate half-height edges so even consecutive one-pixel notes
+            # have distinct attacks and keep their track and velocity color.
+            h = entry[3] // 2
+            onsets.append((start, entry[1] + (start % 2) * h, h))
+            area += h
         area += entry[2] * entry[3]
         if area > MAX_DRAW_AREA:
             raise ValueError('drawing work exceeds the limit')
     return dict(width=width, height=height, low=low, high=high, grid_height=grid_height,
                 legend_top=legend_top, offsets=offsets, bars=[(tick, x(tick)) for tick in bars], notes=notes,
-                tracks=tracks)
+                tracks=tracks, onsets=onsets)
 
 
 def render_svg(sequence, width=1000):
@@ -120,6 +130,8 @@ def render_svg(sequence, width=1000):
         out.append(f'<rect class="note" data-track="{escape(track_id, quote=True)}" '
                    f'data-pitch="{note["pitch"]}" data-velocity="{note["velocity"]}" '
                    f'x="{x}" y="{y}" width="{w}" height="{h}" fill="{color}"/>')
+    for x, y, h in layout['onsets']:
+        out.append(f'<rect class="onset" x="{x}" y="{y}" width="1" height="{h}" fill="#000000"/>')
     for index, track in enumerate(layout['tracks']):
         y = layout['legend_top'] + index * 18
         label = escape(_text(track['name'] or track['id']))
@@ -145,6 +157,8 @@ def render_png(sequence, width=1000):
         draw.line((x, TOP, x, TOP + layout['grid_height']), fill='#777777')
     for x, y, w, h, color, _, _ in layout['notes']:
         draw.rectangle((x, y, x + w - 1, y + h - 1), fill=color)
+    for x, y, h in layout['onsets']:
+        draw.line((x, y, x, y + h - 1), fill='black')
     for index, track in enumerate(layout['tracks']):
         y = layout['legend_top'] + index * 18
         draw.rectangle((LEFT, y, LEFT + 11, y + 11), fill=PALETTE[index % len(PALETTE)])
