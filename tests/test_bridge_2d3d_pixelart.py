@@ -56,6 +56,17 @@ class PixelArtTests(unittest.TestCase):
         self.assertLessEqual(len(info['palette']), 2)
         self.assertTrue(all(p[3] in (0, 255) for p in first.getdata()))
 
+    def test_zero_threshold_excludes_fully_transparent_pixels(self):
+        image = Image.new('RGBA', (3, 1))
+        image.putdata([(255, 0, 0, 0), (0, 0, 255, 255), (0, 0, 255, 1)])
+        first, info = process_frame(image, colors=1, alpha_threshold=0)
+        image.putpixel((0, 0), (0, 255, 0, 0))
+        second, other = process_frame(image, colors=1, alpha_threshold=0)
+        self.assertEqual(list(first.getdata()), [(0, 0, 0, 0), (0, 0, 255, 255), (0, 0, 255, 255)])
+        self.assertEqual(info['palette'], ['#0000ff'])
+        self.assertEqual(first.tobytes(), second.tobytes())
+        self.assertEqual(info, other)
+
     def test_invalid_settings_and_empty_frame(self):
         image = Image.new('RGBA', (2, 2))
         result, info = process_frame(image, colors=3)

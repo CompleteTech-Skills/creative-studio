@@ -68,6 +68,7 @@ def process_frame(frame, *, palette=None, colors=32, alpha_threshold=128,
 
     ``palette`` is a list of hex colors or an identity.palette mapping. With
     no palette, derive at most ``colors`` colors by weighted median cut.
+    Zero-alpha pixels are excluded from the silhouette even at threshold zero.
     ``outline_color``, if provided, must occur in the resulting palette.
     The returned settings can be embedded in a receipt; no files are written.
     """
@@ -83,7 +84,7 @@ def process_frame(frame, *, palette=None, colors=32, alpha_threshold=128,
         raise ValueError('outline_connectivity must be 4 or 8')
     source = frame.convert('RGBA')
     pixels = list(source.getdata())
-    visible = [p[3] >= alpha_threshold for p in pixels]
+    visible = [p[3] > 0 and p[3] >= alpha_threshold for p in pixels]
     if palette is None:
         admitted = _median_cut(Counter(p[:3] for p, show in zip(pixels, visible) if show), colors)
         palette_source = 'median-cut'
