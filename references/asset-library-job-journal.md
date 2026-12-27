@@ -25,7 +25,9 @@ The private store must use a physical path with no symlinks/reparse points.
 This journal does not accept Linux procfd capability aliases; current scoped
 directory-capability semantics remain unchanged. Tests resolve temporary roots
 before use so macOS temporary-directory aliases do not weaken path checks.
-The caller owns the private root and installed trusted adapter code.
+The caller owns the private root and installed trusted adapter code. On POSIX,
+`create=True` creates the root and owned subdirectories with mode `0700`, and
+both creation and reopen verify owner-only permissions.
 
 Defaults/hard ceilings: cpu/io/hash 2 slots, other named pools 1; runtime 300 s,
 3 attempts, 4096 jobs, 1 MiB per journal record, 256 MiB / 4096 staged files.

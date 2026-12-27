@@ -6,6 +6,7 @@ from pathlib import Path
 import errno
 import json
 import os
+import stat
 import subprocess
 import sys
 import tempfile
@@ -830,6 +831,182 @@ JobManager(root/'jobs').run('crash-write',FileAdapter(root/'published'))
             self.error('ASSET_JOB_ID', lambda: self.manager.submit('preview', {}, key=identifier))
             self.assertEqual({p.relative_to(self.root) for p in self.root.rglob('*')}, before)
         self.assertEqual(self.adapter.calls, [])
+
+    def test_private_store_permissions_and_ownership(self):
+        parent = self.root / 'shared-parent'
+        parent.mkdir()
+        if os.name != 'nt':
+            parent.chmod(0o755)
+            previous_umask = os.umask(0o022)
+            try:
+                store = parent / 'private-jobs'
+                manager = JobManager(store, create=True)
+                self.assertEqual(stat.S_IMODE(store.lstat().st_mode), 0o700)
+                for name in ('records', 'staging', 'leases', 'slots', 'cancel'):
+                    self.assertEqual(stat.S_IMODE((store / name).lstat().st_mode), 0o700)
+
+                class CancelAfterStage(FileAdapter):
+                    def verify(self, context, staged):
+                        manager.cancel(context.id)
+                        return super().verify(context, staged)
+
+                manager.submit('import', {'text': 'secret bytes'}, key='secret')
+                self.error('ASSET_JOB_CANCELLED', lambda: manager.run('secret', CancelAfterStage(self.root / 'pub')))
+                self.assertEqual(stat.S_IMODE(store.lstat().st_mode), 0o700)
+                self.assertEqual(stat.S_IMODE((store / 'staging/secret').lstat().st_mode), 0o700)
+                self.assertEqual((store / 'staging/secret/exact.txt').read_bytes(), b'secret bytes')
+
+                loose = parent / 'existing-loose'
+                loose.mkdir()
+                loose.chmod(0o755)
+                self.error('ASSET_JOB_PATH', lambda: JobManager(loose, create=True))
+                self.assertEqual(list(loose.iterdir()), [])
+
+                store.chmod(0o755)
+                try:
+                    self.error('ASSET_JOB_PATH', lambda: JobManager(store))
+                    self.error('ASSET_JOB_PATH', lambda: JobManager(store, create=True))
+                finally:
+                    store.chmod(0o700)
+                self.assertEqual(JobManager(store).status('secret')['status'], 'cancelled')
+
+                staging = store / 'staging'
+                staging.chmod(0o755)
+                try:
+                    self.error('ASSET_JOB_PATH', lambda: JobManager(store))
+                finally:
+                    staging.chmod(0o700)
+
+                with patch.object(os, 'geteuid', return_value=os.geteuid() + 1):
+                    self.error('ASSET_JOB_PATH', lambda: JobManager(store))
+                    self.error('ASSET_JOB_PATH', lambda: JobManager(store, create=True))
+            finally:
+                os.umask(previous_umask)
+        else:
+            store = parent / 'private-jobs'
+            manager = JobManager(store, create=True)
+            self.assertEqual(JobManager(store).list(), [])
+
+    def test_queued_cancel_is_single_commit_and_keeps_first_attempt(self):
+        store = self.root / 'cancel-atomic'
+        manager = JobManager(store, limits={'attempts': 1}, create=True)
+        manager.submit('import', {'text': 'one'}, key='one')
+        manager.submit('import', {'text': 'two'}, key='two')
+
+        code = """
+import os, sys
+import rig_errors
+from asset_library_jobs import JobManager
+mode = sys.argv[2]
+original_replace = rig_errors.os.replace
+def stop_on_first_replace(source, destination):
+    if mode == 'before':
+        os._exit(76)
+    original_replace(source, destination)
+    os._exit(77)
+rig_errors.os.replace = stop_on_first_replace
+JobManager(sys.argv[1]).cancel('one')
+"""
+        before = subprocess.run([sys.executable, '-c', code, str(store), 'before'],
+                                check=False, env=child_environment(), timeout=15)
+        self.assertEqual(before.returncode, 76)
+        self.assertFalse((store / 'cancel/one.json').exists())
+        self.assertEqual(manager.status('one')['status'], 'queued')
+        self.assertEqual(manager.status('one')['attempts'], 0)
+
+        after = subprocess.run([sys.executable, '-c', code, str(store), 'after'],
+                               check=False, env=child_environment(), timeout=15)
+        self.assertEqual(after.returncode, 77)
+        self.assertFalse((store / 'cancel/one.json').exists())
+        self.assertEqual(manager.status('one')['status'], 'cancelled')
+        self.assertEqual(manager.status('one')['attempts'], 0)
+        self.assertEqual(manager.run('two', self.adapter)['status'], 'published')
+        self.adapter.calls.clear()
+        self.error('ASSET_JOB_CANCELLED', lambda: manager.run('one', self.adapter))
+        self.assertEqual(self.adapter.calls, [])
+        self.assertEqual(manager.status('one')['attempts'], 0)
+        manager.resume('one')
+        result = manager.run('one', self.adapter)
+        self.assertEqual(result['status'], 'published')
+        self.assertEqual(result['attempts'], 1)
+
+        # Also reconcile a pre-existing pending cancel marker on a queued record.
+        pending_store = self.root / 'cancel-pending'
+        pending = JobManager(pending_store, limits={'attempts': 1}, create=True)
+        pending.submit('import', {'text': 'first'}, key='one')
+        pending.submit('import', {'text': 'second'}, key='two')
+        atomic_json(pending_store / 'cancel/one.json', {'id': 'one', 'at': '2026-01-01T00:00:00Z'})
+        adapter = FileAdapter(self.root / 'published-pending')
+        self.assertEqual(pending.run('two', adapter)['status'], 'published')
+        adapter.calls.clear()
+        self.error('ASSET_JOB_CANCELLED', lambda: pending.run('one', adapter))
+        self.assertEqual(adapter.calls, [])
+        self.assertEqual(pending.status('one')['status'], 'cancelled')
+        self.assertEqual(pending.status('one')['attempts'], 0)
+        pending.resume('one')
+        recovered = pending.run('one', adapter)
+        self.assertEqual(recovered['status'], 'published')
+        self.assertEqual(recovered['attempts'], 1)
+
+        pending.submit('import', {'text': 'third'}, key='three')
+        atomic_json(pending_store / 'cancel/three.json', {'id': 'three', 'at': '2026-01-01T00:00:00Z'})
+        self.assertEqual(pending.status('three')['status'], 'cancelled')
+        self.assertEqual(pending.status('three')['attempts'], 0)
+
+    def test_raw_rounded_fractional_json_tokens_are_rejected(self):
+        store = self.root / 'raw-json'
+        manager = JobManager(store, limits={'io': 2, 'attempts': 2, 'jobs': 4}, create=True)
+        manager.submit('import', {'text': 'ok', 'scale': 1e23}, key='raw')
+        reopened = JobManager(store)
+        loaded = reopened.status('raw')
+        self.assertIs(type(loaded['parameters']['scale']), float)
+        self.assertEqual(loaded['parameters']['scale'], 1e23)
+
+        config_path = store / 'config.json'
+        original_config = config_path.read_text(encoding='utf-8')
+        for bad_token in ('1.99999999999999999', '1.0000000000000001', '1e-400'):
+            with self.subTest(target='config', token=bad_token):
+                config_path.write_text(original_config.replace('"io": 2,', f'"io": {bad_token},', 1),
+                                       encoding='utf-8')
+                self.error('ASSET_JOB_CORRUPT', lambda: JobManager(store))
+        config_path.write_text(
+            original_config.replace('"io": 2,', '"io": 2.0,', 1).replace('"attempts": 2,', '"attempts": 1.0,', 1),
+            encoding='utf-8')
+        control = JobManager(store)
+        self.assertIs(type(control.limits['io']), int)
+        self.assertEqual(control.limits['io'], 2)
+        self.assertIs(type(control.limits['attempts']), int)
+        self.assertEqual(control.limits['attempts'], 1)
+        config_path.write_text(original_config, encoding='utf-8')
+
+        record_path = store / 'records/raw.json'
+        original_record = record_path.read_text(encoding='utf-8')
+        for field, bad_token in (
+            ('"attempts": 0,', '"attempts": 1e-400,'),
+            ('"attempts": 0,', '"attempts": 1.99999999999999999,'),
+            ('"sequence": 0,', '"sequence": 1e-400,'),
+            ('"sequence": 0,', '"sequence": 0.99999999999999999,'),
+        ):
+            with self.subTest(target='record-count', replacement=bad_token):
+                record_path.write_text(original_record.replace(field, bad_token, 1), encoding='utf-8')
+                self.error('ASSET_JOB_CORRUPT', lambda: JobManager(store).status('raw'))
+        record_path.write_text(original_record.replace('"io": 2,', '"io": 1.99999999999999999,', 1),
+                               encoding='utf-8')
+        self.error('ASSET_JOB_LIMIT', lambda: JobManager(store).status('raw'))
+
+        record_path.write_text(
+            original_record.replace('"attempts": 0,', '"attempts": 1.0,', 1)
+                           .replace('"sequence": 0,', '"sequence": 2.0,', 1)
+                           .replace('"io": 2,', '"io": 2.0,', 1),
+            encoding='utf-8')
+        saved = JobManager(store).status('raw')
+        self.assertIs(type(saved['attempts']), int)
+        self.assertEqual(saved['attempts'], 1)
+        self.assertIs(type(saved['sequence']), int)
+        self.assertEqual(saved['sequence'], 2)
+        self.assertIs(type(saved['limits']['io']), int)
+        self.assertEqual(saved['limits']['io'], 2)
+        self.assertEqual(JobManager(store).run('raw', self.adapter)['status'], 'published')
 
 
 if __name__ == '__main__':

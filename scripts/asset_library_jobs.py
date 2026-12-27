@@ -20,7 +20,7 @@ import time
 from typing import Any, Protocol, TypedDict
 import uuid
 
-from rig_errors import RigError, atomic_json, decode_json, job_lock, object_hash, timestamp
+from rig_errors import RigError, RoundedJsonInteger, atomic_json, decode_json, job_lock, object_hash, timestamp
 
 RESOURCES = ('cpu', 'blender', 'preview', 'archive', 'io', 'hash', 'index')
 DEFAULT_LIMITS = dict(cpu=2, blender=1, preview=1, archive=1, io=2, hash=2, index=1,
@@ -181,6 +181,25 @@ def _json(value, maximum=1048576, *, max_nodes=65536, persisted=False):
         fail('LIMIT', 'Job JSON exceeds its byte budget.')
 
 
+def _plain_floats(value):
+    """Drop decoder rounding markers from arbitrary JSON payload trees."""
+    pending = [value]
+    while pending:
+        node = pending.pop()
+        if type(node) is dict:
+            for key, child in node.items():
+                if isinstance(child, RoundedJsonInteger):
+                    node[key] = float(child)
+                elif type(child) in (dict, list):
+                    pending.append(child)
+        elif type(node) is list:
+            for index, child in enumerate(node):
+                if isinstance(child, RoundedJsonInteger):
+                    node[index] = float(child)
+                elif type(child) in (dict, list):
+                    pending.append(child)
+
+
 def _safe_tree(path):
     """The private journal uses canonical paths, never links or special files."""
     path = Path(path).absolute()
@@ -190,6 +209,19 @@ def _safe_tree(path):
             if stat.S_ISLNK(info.st_mode) or getattr(info, 'st_file_attributes', 0) & 0x400:
                 fail('PATH', 'Job paths cannot contain symlinks or reparse points.')
     return path
+
+
+def _private_dir(path, *, missing_code='CORRUPT', missing_message='Job store directory is missing.'):
+    path = _safe_tree(path)
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        fail(missing_code, missing_message)
+    if not stat.S_ISDIR(info.st_mode):
+        fail(missing_code, missing_message)
+    if os.name != 'nt' and (info.st_uid != os.geteuid() or info.st_mode & 0o077):
+        fail('PATH', 'Job store directories must be owned by this user with mode 0700.')
+    return info
 
 
 @contextmanager
@@ -237,7 +269,7 @@ class JobContext:
     @property
     def stage_dir(self) -> Path:
         path = _safe_tree(self.manager.root / 'staging' / self.id)
-        path.mkdir(parents=True, exist_ok=True)
+        path.mkdir(mode=0o700, parents=True, exist_ok=True)
         return path
 
     @property
@@ -276,14 +308,19 @@ class JobManager:
         self.root = _safe_tree(root)
         self.limits = _limits(limits)
         if create:
-            self.root.mkdir(parents=True, exist_ok=True)
-            for name in ('records', 'staging', 'leases', 'slots', 'cancel'):
-                _safe_tree(self.root / name).mkdir(exist_ok=True)
-        if not self.root.is_dir():
-            fail('MISSING', 'Job store does not exist; explicitly create it first.')
+            if self.root.exists() and not self.root.is_dir():
+                fail('PATH', 'Job store root must be a directory.')
+            self.root.mkdir(mode=0o700, parents=True, exist_ok=True)
+        _private_dir(self.root, missing_code='MISSING',
+                     missing_message='Job store does not exist; explicitly create it first.')
         for name in ('records', 'staging', 'leases', 'slots', 'cancel'):
-            if not _safe_tree(self.root / name).is_dir():
-                fail('CORRUPT', 'Job store is missing an owned directory: ' + name)
+            child = _safe_tree(self.root / name)
+            if create:
+                if child.exists() and not child.is_dir():
+                    fail('CORRUPT', 'Job store is missing an owned directory: ' + name)
+                child.mkdir(mode=0o700, exist_ok=True)
+            _private_dir(child, missing_code='CORRUPT',
+                         missing_message='Job store is missing an owned directory: ' + name)
         with _lock(self.root / 'journal'):
             config = _safe_tree(self.root / 'config.json')
             if not config.exists():
@@ -293,8 +330,9 @@ class JobManager:
             try:
                 if not config.is_file() or config.stat().st_nlink != 1 or config.stat().st_size > 4096:
                     fail('CORRUPT', 'Invalid job resource configuration file.')
-                saved = decode_json(config.read_bytes(), max_bytes=4096)
-                if set(saved) != {'schema_version', 'limits'} or saved['schema_version'] != 1:
+                saved = decode_json(config.read_bytes(), max_bytes=4096, mark_rounded_integers=True)
+                if (type(saved) is not dict or set(saved) != {'schema_version', 'limits'}
+                        or type(saved['schema_version']) is not int or saved['schema_version'] != 1):
                     fail('CORRUPT', 'Invalid job resource configuration contract.')
                 actual = _saved_limits(saved['limits'])
             except (OSError, ValueError, TypeError) as exc:
@@ -317,12 +355,13 @@ class JobManager:
                 fail('CORRUPT', 'Job record is not a bounded owned regular file.')
             with path.open('rb') as source:
                 data = source.read(self.limits['journal_bytes'] + 1)
-            record = decode_json(data, max_bytes=self.limits['journal_bytes'])
+            record = decode_json(data, max_bytes=self.limits['journal_bytes'], mark_rounded_integers=True)
         except (OSError, ValueError, RecursionError) as exc:
             raise RigError('ASSET_JOB_RECORD', 'Cannot load the requested job record.') from exc
         required = set(JobRecord.__annotations__)
         try:
-            valid = not (not isinstance(record, dict) or set(record) != required or record['schema_version'] != 1
+            valid = not (not isinstance(record, dict) or set(record) != required
+            or type(record['schema_version']) is not int or record['schema_version'] != 1
             or record['id'] != identifier or record['status'] not in STATUSES
             or not isinstance(record['parameters'], dict) or object_hash(record['parameters']) != record['parameters_sha256']
             or not isinstance(record['resources'], list) or not record['resources']
@@ -351,6 +390,11 @@ class JobManager:
         record['limits'] = _saved_limits(record['limits'])
         if record['limits'] != self.limits:
             fail('CORRUPT', 'Job limits differ from the durable store configuration.')
+        for field in ('parameters', 'verified', 'receipt', 'error'):
+            if record[field] is not None:
+                _plain_floats(record[field])
+        if record['staged'] is not None:
+            _plain_floats(record['staged']['data'])
         _json(record, self.limits['journal_bytes'])
         return record
 
@@ -490,14 +534,14 @@ class JobManager:
         known = self._snapshot()
         with _lock(self.root / 'journal'):
             records = self._records(known)
-        queued = [r for r in records if r['status'] == 'queued']
+        queued = [r for r in records if r['status'] == 'queued' and not self._cancel_path(r['id']).exists()]
         positions = {r['id']: i for i, r in enumerate(queued, 1)}
         return [dict(r, queue_position=positions.get(r['id'])) for r in records]
 
     def status(self, identifier: str) -> JobRecord:
         _identifier(identifier)
         record = self._read(identifier)
-        if record['status'] in ACTIVE:
+        if record['status'] in ACTIVE or (record['status'] == 'queued' and self._cancel_path(identifier).exists()):
             try:
                 with _lock(self.root / 'leases' / identifier):
                     with _lock(self.root / 'journal'):
@@ -507,6 +551,9 @@ class JobManager:
                                 record.update(status='cancelled', operation='cancelled', finished_at=timestamp())
                             else:
                                 record.update(status='interrupted', operation='worker-exited')
+                            self._write(record)
+                        elif record['status'] == 'queued' and self._cancel_path(identifier).exists():
+                            record.update(status='cancelled', operation='cancelled', finished_at=timestamp())
                             self._write(record)
             except RigError as exc:
                 if exc.report['code'] != 'ASSET_JOB_BUSY':
@@ -521,10 +568,10 @@ class JobManager:
                 fail('PUBLISHED', 'Published output cannot be cancelled; use its canonical lifecycle API.')
             if record['verified'] is not None:
                 fail('RECOVERY', 'Publication state must be resolved before cancellation.')
-            atomic_json(self._cancel_path(identifier), {'id': identifier, 'at': timestamp()})
-            if record['status'] in ('queued', 'failed', 'interrupted', 'cancelled'):
-                record['status'] = 'cancelled'
-                record['finished_at'] = timestamp()
+            if record['status'] in ACTIVE:
+                atomic_json(self._cancel_path(identifier), {'id': identifier, 'at': timestamp()})
+            else:
+                record.update(status='cancelled', operation='cancelled', finished_at=timestamp())
                 self._write(record)
             return deepcopy(record)
 
@@ -614,12 +661,17 @@ class JobManager:
             with _lock(self.root / 'journal'):
                 record = self._read(identifier)
                 if record['status'] == 'published': return deepcopy(record)
+                if record['status'] == 'queued' and self._cancel_path(identifier).exists():
+                    record.update(status='cancelled', operation='cancelled', finished_at=timestamp())
+                    self._write(record)
                 if record['status'] == 'cancelled': fail('CANCELLED', 'Explicitly resume this cancelled job before running.')
                 if record['status'] != 'queued':
                     fail('RESUME', 'Explicitly resume a failed or interrupted job before retrying.')
                 pools = set(record['resources'])
                 earlier = any(r['sequence'] < record['sequence'] and r['status'] == 'queued'
-                              and pools.intersection(r['resources']) for r in self._records(known))
+                              and pools.intersection(r['resources'])
+                              and not self._cancel_path(r['id']).exists()
+                              for r in self._records(known))
                 del known
                 if earlier: fail('QUEUED', 'An earlier queued job owns priority in a requested resource pool.')
                 for resource in sorted(record['resources']):
