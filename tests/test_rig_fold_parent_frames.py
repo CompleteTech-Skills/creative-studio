@@ -7,7 +7,7 @@ import numpy as np
 
 from rig_animation import clip_from_poses, evaluate_animation
 from rig_errors import RigError
-from rig_ik import solve_ik, validate_chain
+from rig_ik import _fold_axis_permutations, solve_ik, validate_chain
 from rig_math import qmatrix, qmul
 from rig_skeleton import evaluate_fk, neutral_pose
 from rig_skinning import evaluate_deformation
@@ -138,6 +138,49 @@ class FoldParentFrameTests(unittest.TestCase):
         np.testing.assert_allclose(observed['b2'][:3, 3], pole, rtol=0, atol=1e-12)
         np.testing.assert_allclose(observed['b3'][:3, 3], origin, rtol=0, atol=1e-12)
         self.assertTrue(result.converged, result.report())
+
+    def test_extreme_seed_axis_exchange_has_local_witness(self):
+        skeleton, pose, declaration = self.closed_parent_case(
+            'two-bone', [.8, 1., .9], quaternion([1., 0., 0.], math.pi / 4),
+            [0., 0., 0., 1.], [3e-308, 1., 1.])
+        pose['bones']['b1']['scale'] = [1.5e308, 1., 1.]
+        reference = deepcopy(pose)
+        reference['bones']['b1'].update(
+            rotation=quaternion([0., 0., 1.], math.pi / 2), scale=[1.2e308, 1.25, 1.])
+        witness = evaluate_fk(skeleton, reference)
+        result = solve_ik(skeleton, pose, declaration, witness['b1'][:3, 3],
+                          pole=witness['b2'][:3, 3])
+        self.assertTrue(result.converged, result.report())
+        observed = evaluate_fk(skeleton, result.pose)
+        for name in declaration['bones']:
+            np.testing.assert_allclose(observed[name][:3, 3], witness[name][:3, 3],
+                                       rtol=0, atol=1e-12)
+        np.testing.assert_allclose(result.pose['bones']['b1']['scale'],
+                                   [1.2e308, 1.25, 1.], rtol=1e-14)
+
+    def test_extreme_seed_skips_unrepresentable_permutations(self):
+        seed = dict(scale=[1.5e308, 1., 1.], rotation=[0., 0., 0., 1.])
+        # Moving X to Y would require 3e308. Moving X to Z still works.
+        candidates = _fold_axis_permutations(np.diag([1.5e308, .5, 1.]), seed, [1., 0., 0.])
+        axes = []
+        for local, axis in candidates:
+            self.assertTrue(np.isfinite(local['scale']).all())
+            axes.append(axis.tolist())
+        self.assertIn([0., 0., 1.], axes)
+
+    def test_extreme_seed_skips_unrepresentable_swing_length(self):
+        skeleton, pose, declaration = self.closed_parent_case(
+            'two-bone', [1., .7, 1.1], [0., 0., 0., 1.],
+            [0., 0., 0., 1.], [2e-308, 2., 0.])
+        pose['bones']['b1']['scale'] = [1.7e308, 1., 1.]
+        # The shortest swing has finite entries but its first column is too
+        # long. A half turn about Y reaches the same pole at the seed scale.
+        pole = [-3.4, 1.4, 0.]
+        result = solve_ik(skeleton, pose, declaration, [0., 0., 0.], pole=pole)
+        self.assertTrue(result.converged, result.report())
+        observed = evaluate_fk(skeleton, result.pose)
+        np.testing.assert_allclose(observed['b2'][:3, 3], pole, rtol=0, atol=1e-12)
+        np.testing.assert_allclose(observed['b3'][:3, 3], 0., rtol=0, atol=1e-12)
 
     def test_extreme_parent_axis_exchange_has_local_witness(self):
         parent = (np.array([1., 2., 3., 4.]) / math.sqrt(30.)).tolist()

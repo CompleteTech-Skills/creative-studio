@@ -99,12 +99,13 @@ def _fold_parent_axis_turns(parent_axes, seed, source, target, direction_toleran
             yield dict(rotation=rotation.tolist(), scale=seed['scale'])
 
 
-def _fold_scale_columns(matrix, numerator, denominator):
+def _fold_scale_columns(matrix, numerator, denominator, bounded_ratio=1.):
     """Multiply columns by ratios without overflowing intermediate ratios."""
+    m, me = np.frexp(matrix)
     n, ne = np.frexp(numerator)
     d, de = np.frexp(denominator)
     with np.errstate(over='ignore', under='ignore', invalid='ignore'):
-        return np.ldexp(matrix * (n / d), ne - de)
+        return np.ldexp(m * bounded_ratio * (n / d), me + ne - de)
 
 
 def _fold_axis_permutations(root, seed, source):
@@ -129,8 +130,12 @@ def _fold_axis_permutations(root, seed, source):
             # Match the original world column lengths with local scales. The
             # resulting rigid turn can still be followed by a parent symmetry.
             rotation = quaternion(qmul(seed['rotation'], matrix_quaternion(permutation)))
-            adjusted = _fold_scale_columns(scales[indices] * (lengths / lengths[indices]),
-                                           column_scales, column_scales[indices])
+            # Even the bounded length ratio can overflow a near-maximum seed
+            # before the column scale ratio compensates for it.
+            adjusted = _fold_scale_columns(scales[indices], column_scales, column_scales[indices],
+                                           lengths / lengths[indices])
+            if not np.isfinite(adjusted).all():
+                continue
             reoriented = dict(rotation=rotation.tolist(), scale=adjusted.tolist())
             yield reoriented, axes @ (permutation @ coordinates)
 
@@ -240,7 +245,7 @@ def _fold_root_transform(parent, root, seed, source, target, target_resolution):
                 return None
             oriented = decompose(value)
         except RigError as exc:
-            if exc.report['code'] in ('RIG_SHEAR', 'RIG_SINGULAR_TRANSFORM'):
+            if exc.report['code'] in ('RIG_SHEAR', 'RIG_SINGULAR_TRANSFORM', 'RIG_NONFINITE'):
                 return None
             raise
         columns = value[:3, :3] / oriented['scale']
