@@ -17,6 +17,30 @@ class LinearStackupTests(unittest.TestCase):
                 self.assertAlmostEqual(result['cpk'] / 1e307, sign * (20 / 3))
                 self.assertEqual(result['reject_ppm'], 0 if sign > 0 else 1_000_000)
 
+    def test_cpk_at_overflow_boundary(self):
+        maximum = sys.float_info.max
+        # Spreads 5/39 and 12/39 give exactly 1/3 RSS.
+        items = [dict(name=name, nominal=0, sensitivity=1, lower=0, upper=width)
+                 for name, width in [('a', 5), ('b', 12)]]
+        for low in (-maximum, maximum):
+            with self.subTest(low=low):
+                result = analyze_1d(items, min_gap=low, max_gap=maximum,
+                                    tolerance_sigma=19.5, cpk_target=maximum)
+                self.assertEqual(result['cpk'], -low)
+                self.assertEqual(result['diagnostics']['cpk_pass'], low < 0)
+
+    def test_cpk_overflow_midpoint(self):
+        # With RSS 1/6, Cpk is twice the integer gap. At the midpoint
+        # rounding the normalized spread up can hide genuine overflow.
+        items = [dict(name=name, nominal=0, sensitivity=1, lower=0, upper=width)
+                 for name, width in [('a', 7), ('b', 24)]]
+        midpoint = int(sys.float_info.max) + int(math.ulp(sys.float_info.max)) // 2
+        gap = midpoint // 2
+        with self.assertRaises(ValueError):
+            analyze_1d(items, min_gap=-gap, max_gap=gap, tolerance_sigma=75)
+        result = analyze_1d(items, min_gap=1-gap, max_gap=gap, tolerance_sigma=75)
+        self.assertEqual(result['cpk'], sys.float_info.max)
+
     def test_rss_at_overflow_boundary(self):
         maximum = int(sys.float_info.max)
         midpoint = maximum + int(math.ulp(sys.float_info.max)) // 2

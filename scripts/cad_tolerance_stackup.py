@@ -139,12 +139,19 @@ def analyze_1d(contributors, *, min_gap, max_gap, cpk_target=None,
             lower_z = _standardized_gap(lower_gap_exact, spread)
             upper_z = _standardized_gap(upper_gap_exact, spread)
             gap = min(lower_gap_exact, upper_gap_exact)
-            cpk = float(gap / (3 * spread))
+            # A rounded spread can put Cpk on either side of the overflow
+            # midpoint. Round its magnitude directly from the exact square.
+            cpk_squared = gap ** 2 / (9 * variance_exact)
+            if cpk_squared >= (1 << 2046):
+                magnitude = _round_rss(cpk_squared, math.ulp(sys.float_info.max))
+                cpk = -magnitude if gap < 0 else magnitude
+            else:
+                cpk = float(gap / (3 * spread))
             reject_ppm = math.ldexp(_scaled_tail_ppm(lower_z) + _scaled_tail_ppm(upper_z), -32)
             if target is None:
                 cpk_pass = None
             else:
-                cpk_pass = gap >= 0 and gap ** 2 >= 9 * Fraction(target) ** 2 * variance_exact
+                cpk_pass = gap >= 0 and cpk_squared >= Fraction(target) ** 2
             if not math.isfinite(cpk):
                 raise ValueError('capability exceeds finite numerical range')
         variances.sort(key=lambda row: row[1], reverse=True)
