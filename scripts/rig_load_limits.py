@@ -35,16 +35,43 @@ class JpegWork:
     def __init__(self, *, native_compatibility=False):
         self.segments = 0
         self.native_compatibility = native_compatibility
+        self.native_fallbacks = 0
 
-    def charge(self, image_segments):
+    def exceeded(self, image_segments: int) -> bool:
+        return image_segments >= JPEG_IMAGE_SEGMENTS or self.segments >= JPEG_LOAD_SEGMENTS
+
+    def charge(self, image_segments: int) -> None:
         self.segments += 1
-        if self.native_compatibility:
-            return
         require(image_segments <= JPEG_IMAGE_SEGMENTS and self.segments <= JPEG_LOAD_SEGMENTS,
                 'RIG_LIMIT_JPEG_SEGMENTS', 'JPEG header segment limit exceeded.',
                 asset='jpeg_header_segments',
                 expected=JPEG_IMAGE_SEGMENTS if image_segments > JPEG_IMAGE_SEGMENTS else JPEG_LOAD_SEGMENTS,
                 observed=image_segments if image_segments > JPEG_IMAGE_SEGMENTS else self.segments)
+
+
+def _native_jpeg_dimensions(payload: bytes, image_segments: int, jpeg_work: JpegWork) -> tuple[int, int]:
+    """Read JPEG header dimensions in C without pixel decoding after Python marker caps."""
+    try:
+        import simplejpeg
+    except ImportError as exc:
+        over_image = image_segments >= JPEG_IMAGE_SEGMENTS
+        raise RigError(
+            'RIG_LIMIT_JPEG_SEGMENTS',
+            'JPEG header segment limit exceeded and native compatibility header reader is unavailable.',
+            asset='jpeg_header_segments',
+            expected=JPEG_IMAGE_SEGMENTS if over_image else JPEG_LOAD_SEGMENTS,
+            observed=image_segments + 1 if over_image else jpeg_work.segments + 1,
+            correction='Install the optional requirements-rig.txt dependencies.',
+        ) from exc
+    jpeg_work.native_fallbacks += 1
+    try:
+        height, width, _, _ = simplejpeg.decode_jpeg_header(payload, strict=True)
+    except (ValueError, RuntimeError, MemoryError, OverflowError, KeyError) as exc:
+        raise RigError('RIG_TEXTURE_FORMAT',
+                       'Invalid or unsupported JPEG frame header: ' + str(exc)[:200]) from exc
+    require(type(width) is int and type(height) is int and 0 < width <= 0x7fffffff and 0 < height <= 0x7fffffff,
+            'RIG_TEXTURE_FORMAT', 'Unsupported JPEG frame dimensions.')
+    return width, height
 
 
 
@@ -79,6 +106,7 @@ class LoadBudget:
         self.array_bytes = 0
         self.texture_rgba_bytes = 0
         self.jpeg_work = JpegWork()
+        self.native_jpeg_work = JpegWork(native_compatibility=True)
         self.add(_IO_RESERVE, 'streaming/header scratch reserve')
 
     def add(self, amount: int, asset: str) -> None:
@@ -204,6 +232,8 @@ def image_dimensions(payload: bytes, jpeg_work: JpegWork | None = None) -> tuple
     segments = 0
     frame_markers = {0xc0, 0xc1, 0xc2, 0xc3, 0xc5, 0xc6, 0xc7, 0xc9, 0xca, 0xcb, 0xcd, 0xce, 0xcf}
     while cursor < len(payload):
+        if jpeg_work.native_compatibility and jpeg_work.exceeded(segments):
+            return _native_jpeg_dimensions(payload, segments, jpeg_work)
         require(payload[cursor] == 0xff, 'RIG_TEXTURE_FORMAT', 'Invalid JPEG header marker.')
         cursor = _JPEG_FILL.match(payload, cursor).end()
         require(cursor < len(payload), 'RIG_TEXTURE_FORMAT', 'Incomplete JPEG marker.')
@@ -323,10 +353,10 @@ def scan_bundle(path: Path, limits: dict, budget: LoadBudget, expected_hash=None
                             'NumPy header and ZIP member byte count disagree.', asset=info.filename)
                     headers[info.filename[:-4]] = (shape, dtype, stream.tell(), fortran)
                     budget.array_bytes += array_bytes
-            # Each distinct NPY member is scanned once. Its finite length and the
-            # expanded archive budget bound compatibility scans for older rigs.
+            # Each distinct NPY member is scanned once. The Python marker walk
+            # stays bounded at JPEG_IMAGE_SEGMENTS / JPEG_LOAD_SEGMENTS and hands
+            # marker-heavy saved rigs off to the header-only C framing reader.
             dimensions = {}
-            native_jpeg_work = JpegWork(native_compatibility=True)
             for image in metadata.get('images', []):
                 require(isinstance(image, dict) and image.get('data') in headers, 'RIG_BINARY',
                         'Image refers to missing native data.')
@@ -338,7 +368,7 @@ def scan_bundle(path: Path, limits: dict, budget: LoadBudget, expected_hash=None
                         stream.read(offset)
                         payload = stream.read(shape[0] + 1)
                     require(len(payload) == shape[0], 'RIG_BINARY', 'Native image byte count changed.')
-                    dimensions[name] = image_dimensions(payload, native_jpeg_work)
+                    dimensions[name] = image_dimensions(payload, budget.native_jpeg_work)
                 width, height = dimensions[name]
                 pixels = width * height * 4
                 budget.texture_rgba_bytes += pixels

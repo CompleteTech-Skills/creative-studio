@@ -5,6 +5,8 @@ import tempfile
 import zipfile
 from unittest.mock import patch
 import numpy as np
+from PIL import Image
+import simplejpeg
 import unittest
 from pathlib import Path
 
@@ -18,6 +20,12 @@ FRAME = b'\xff\xc0\x00\x0b\x08\x00\x10\x00\x10\x01\x01\x11\x00'
 
 def jpeg(n):
     return b'\xff\xd8' + SEG * n + FRAME
+
+def real_jpeg(size=(29, 19), comments=0):
+    stream = io.BytesIO()
+    Image.new('RGB', size, 'red').save(stream, format='JPEG')
+    raw = stream.getvalue()
+    return raw[:2] + b'\xff\xfe\x00\x02' * comments + raw[2:]
 
 class JpegWorkTests(unittest.TestCase):
     def test_image_boundary(self):
@@ -62,3 +70,62 @@ class JpegWorkTests(unittest.TestCase):
                 scan_bundle(path, DEFAULT_LIMITS, budget)
             self.assertEqual(probe.call_count, 1)
             self.assertEqual(budget.texture_rgba_bytes, 3 * 16 * 16 * 4)
+
+    def test_native_compatibility_bounds_python_walk_per_image_and_per_pass(self):
+        small = real_jpeg((29, 19), comments=100)
+        work_small = JpegWork(native_compatibility=True)
+        self.assertEqual(image_dimensions(small, work_small), (29, 19))
+        self.assertEqual(work_small.native_fallbacks, 0)
+        self.assertLess(work_small.segments, JPEG_IMAGE_SEGMENTS)
+
+        heavy = real_jpeg((29, 19), comments=JPEG_IMAGE_SEGMENTS + 200)
+        work_single = JpegWork(native_compatibility=True)
+        with patch.object(simplejpeg, 'decode_jpeg_header', wraps=simplejpeg.decode_jpeg_header) as header, \
+                patch.object(simplejpeg, 'decode_jpeg', side_effect=AssertionError('pixels decoded')):
+            self.assertEqual(image_dimensions(heavy, work_single), (29, 19))
+        self.assertEqual(work_single.segments, JPEG_IMAGE_SEGMENTS)
+        self.assertEqual(work_single.native_fallbacks, 1)
+        self.assertEqual(header.call_count, 1)
+
+        work_pass = JpegWork(native_compatibility=True)
+        with patch.object(simplejpeg, 'decode_jpeg_header', wraps=simplejpeg.decode_jpeg_header) as header, \
+                patch.object(simplejpeg, 'decode_jpeg', side_effect=AssertionError('pixels decoded')):
+            for _ in range(10):
+                self.assertEqual(image_dimensions(heavy, work_pass), (29, 19))
+        self.assertEqual(work_pass.segments, JPEG_LOAD_SEGMENTS)
+        self.assertEqual(work_pass.native_fallbacks, 10)
+        self.assertEqual(header.call_count, 10)
+        with self.assertRaises(RigError) as caught:
+            work_pass.charge(1)
+        self.assertEqual(caught.exception.report['code'], 'RIG_LIMIT_JPEG_SEGMENTS')
+
+    def test_native_compatibility_rejects_malformed_after_threshold_and_missing_reader(self):
+        base = real_jpeg((29, 19), comments=0)
+        malformed_cases = (
+            base[:2] + b'\xff\xfe\x00\x02' * (JPEG_IMAGE_SEGMENTS + 50) + b'GARBAGE' + base[2:],
+            b'\xff\xd8' + b'\xff\xfe\x00\x02' * (JPEG_IMAGE_SEGMENTS + 50) + b'\xff\xd9',
+            b'\xff\xd8' + b'\xff\xfe\x00\x02' * (JPEG_IMAGE_SEGMENTS + 50) + b'\xff',
+        )
+        for payload in malformed_cases:
+            with self.subTest(length=len(payload)):
+                with self.assertRaises(RigError) as caught:
+                    image_dimensions(payload, JpegWork(native_compatibility=True))
+                self.assertEqual(caught.exception.report['code'], 'RIG_TEXTURE_FORMAT')
+
+        small = real_jpeg((29, 19), comments=100)
+        heavy = real_jpeg((29, 19), comments=JPEG_IMAGE_SEGMENTS + 50)
+        with patch.dict(sys.modules, {'simplejpeg': None}):
+            self.assertEqual(image_dimensions(small, JpegWork(native_compatibility=True)), (29, 19))
+            with self.assertRaises(RigError) as single:
+                image_dimensions(heavy, JpegWork(native_compatibility=True))
+            self.assertEqual(single.exception.report['code'], 'RIG_LIMIT_JPEG_SEGMENTS')
+            self.assertEqual(single.exception.report['expected'], JPEG_IMAGE_SEGMENTS)
+            self.assertEqual(single.exception.report['observed'], JPEG_IMAGE_SEGMENTS + 1)
+
+            pass_work = JpegWork(native_compatibility=True)
+            pass_work.segments = JPEG_LOAD_SEGMENTS
+            with self.assertRaises(RigError) as aggregate:
+                image_dimensions(small, pass_work)
+            self.assertEqual(aggregate.exception.report['code'], 'RIG_LIMIT_JPEG_SEGMENTS')
+            self.assertEqual(aggregate.exception.report['expected'], JPEG_LOAD_SEGMENTS)
+            self.assertEqual(aggregate.exception.report['observed'], JPEG_LOAD_SEGMENTS + 1)

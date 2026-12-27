@@ -22,7 +22,8 @@ from rig_errors import RigError, sha256, directory_capability
 from rig_models import (TextureImage, load_rig, rig_signature, save_geometry,
                         _binary_bundle, _read_bundle, save_weights)
 from rig_contracts import DEFAULT_LIMITS
-from rig_load_limits import LoadBudget, effective_limits, image_dimensions
+from rig_load_limits import (JPEG_IMAGE_SEGMENTS, JPEG_LOAD_SEGMENTS, JpegWork,
+                             LoadBudget, effective_limits, image_dimensions)
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -353,6 +354,53 @@ class NativeLoadLimitTests(unittest.TestCase):
                 (self.root / 'rig.json').write_text(json.dumps(rig.manifest))
                 reopened = load_rig(self.root)
                 self.assertEqual([image.data for image in reopened.geometry.images], images)
+
+    def test_compressed_200_member_marker_heavy_rig_bounds_work_and_reopens(self):
+        import simplejpeg
+        rig = load_rig(self.root)
+        stream = io.BytesIO()
+        Image.new('RGB', (31, 17), 'red').save(stream, format='JPEG')
+        original = stream.getvalue()
+        heavy = original[:2] + b'\xff\xfe\x00\x02' * 25_000 + original[2:]
+        images = [heavy] * 200
+        rig.geometry.images = [TextureImage(str(i), 'image/jpeg', data)
+                               for i, data in enumerate(images)]
+        rig.manifest['geometry'] = save_geometry(self.root, rig.geometry, rig.manifest['limits'])
+        (self.root / 'rig.json').write_text(json.dumps(rig.manifest))
+        bundle_path = self.root / rig.manifest['geometry']['data']['path']
+        # 200 distinct compressed image members expand to >20 MB of comment segments.
+        self.assertLess(bundle_path.stat().st_size, 1024 * 1024)
+        self.assertGreater(len(heavy) * 200, 20_000_000)
+
+        seen = []
+        per_pass = []
+        max_image_segments = 0
+        real_charge = JpegWork.charge
+
+        def tracked_charge(work, image_segments):
+            nonlocal max_image_segments
+            max_image_segments = max(max_image_segments, image_segments)
+            for index, existing in enumerate(seen):
+                if existing is work:
+                    per_pass[index] += 1
+                    break
+            else:
+                seen.append(work)
+                per_pass.append(1)
+            return real_charge(work, image_segments)
+
+        with patch.object(JpegWork, 'charge', tracked_charge), \
+                patch.object(simplejpeg, 'decode_jpeg_header', wraps=simplejpeg.decode_jpeg_header) as header, \
+                patch.object(simplejpeg, 'decode_jpeg', side_effect=AssertionError('pixel decode invoked')), \
+                patch('PIL.Image.open', side_effect=AssertionError('Pillow decoder invoked')):
+            reopened = load_rig(self.root)
+
+        self.assertEqual([image.data for image in reopened.geometry.images], images)
+        self.assertEqual(reopened.resource_usage['texture_rgba_bytes'], 200 * 31 * 17 * 4)
+        self.assertEqual(len(per_pass), 2)  # preflight + live load
+        self.assertLessEqual(max_image_segments, JPEG_IMAGE_SEGMENTS)
+        self.assertTrue(all(count <= JPEG_LOAD_SEGMENTS for count in per_pass), per_pass)
+        self.assertEqual(header.call_count, 400)  # 200 images x 2 passes
 
     def test_mismatched_locked_header_rejects_before_array_and_list_allocation(self):
         rig = load_rig(self.root)

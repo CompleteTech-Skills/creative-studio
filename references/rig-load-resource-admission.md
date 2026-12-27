@@ -59,10 +59,15 @@ Asset-library and continuity image preflight admit at most 4,096 JPEG markers
 per image and 16,384 per pass, including frame markers. Excess is reported as
 `RIG_LIMIT_JPEG_SEGMENTS` with the relevant count and limit; these limits can
 reject unusually marker-heavy valid JPEGs. Native bundle preflight and loading
-instead preserve compatibility with saved rigs: each distinct image member is
-scanned once per bundle pass, with work bounded by the existing expanded archive
-and memory limits. Each image reference still incurs its decoded texture charge.
-All probes skip large metadata segments by length and skip fill runs efficiently.
+preserve compatibility with saved rigs while bounding the Python marker walk to
+the same 4,096 markers per image and 16,384 per pass: each distinct image member
+is scanned once per bundle pass, and when either marker threshold is reached,
+probing hands off to `simplejpeg`'s strict header-only framing reader
+(`decode_jpeg_header`) without decoding raster pixels (or rejects with
+`RIG_LIMIT_JPEG_SEGMENTS` if `simplejpeg` is unavailable). Each image reference
+still incurs its decoded texture charge, and existing expanded archive and
+memory limits continue to apply. All probes skip large metadata segments by
+length and skip fill runs efficiently.
 
 All geometry, attributes, morphs, skins, clips and retained review JSON share
 one budget; per-file admission cannot waive the aggregate. Header-derived RGBA capacity counts even when the encoded PNG is tiny. JSON and NPY input sizes are
