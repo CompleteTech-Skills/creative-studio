@@ -128,6 +128,69 @@ class NativeLoadLimitTests(unittest.TestCase):
         usage = rig.resource_usage
         self.assert_before_arrays({'dependency_bytes': usage['input_bytes'] - 1}, 'RIG_LIMIT_BINARY')
 
+    def test_corrupt_deflate_blocks_are_structured_for_loader_and_cli(self):
+        # Fixed stored DEFLATE blocks let us damage a specific block regardless
+        # of the zlib version used to run the test. The ZIP CRC describes the
+        # original bytes, while the manifest hash describes the damaged ZIP.
+        manifest_path = self.root / 'rig.json'
+        manifest = json.loads(manifest_path.read_bytes())
+        bundle = self.root / manifest['geometry']['data']['path']
+        with zipfile.ZipFile(bundle) as archive:
+            members = {name: archive.read(name) for name in archive.namelist()}
+        large = io.BytesIO()
+        np.lib.format.write_array(large, np.zeros(100_000, dtype='u1'), allow_pickle=False)
+        members['extra.npy'] = large.getvalue()
+        array_name = next(name for name in members if name.endswith('.npy') and name != 'extra.npy')
+
+        def make_bundle(damaged_name=None, damaged_block=0):
+            local = bytearray()
+            directory = bytearray()
+            for name, data in sorted(members.items()):
+                encoded_name = name.encode('ascii')
+                blocks = [data[i:i + 32768] for i in range(0, len(data), 32768)] or [b'']
+                compressed = bytearray()
+                for index, block in enumerate(blocks):
+                    header = int(index == len(blocks) - 1)
+                    if name == damaged_name and index == damaged_block:
+                        header |= 6  # Reserved DEFLATE block type.
+                    compressed += bytes([header]) + struct.pack('<HH', len(block), len(block) ^ 0xffff) + block
+                crc = zlib.crc32(data)
+                offset = len(local)
+                local += struct.pack('<4s5H3L2H', b'PK\x03\x04', 20, 0, 8, 0, 0,
+                                     crc, len(compressed), len(data), len(encoded_name), 0)
+                local += encoded_name + compressed
+                directory += struct.pack('<4s6H3L5H2L', b'PK\x01\x02', 20, 20, 0, 8, 0, 0,
+                                         crc, len(compressed), len(data), len(encoded_name), 0, 0,
+                                         0, 0, 0, offset) + encoded_name
+            return bytes(local + directory + struct.pack('<4s4H2LH', b'PK\x05\x06', 0, 0,
+                         len(members), len(members), len(directory), len(local), 0))
+
+        def install(payload):
+            bundle.write_bytes(payload)
+            manifest['geometry']['data']['sha256'] = sha256(bundle)
+            manifest_path.write_text(json.dumps(manifest))
+
+        install(make_bundle())
+        self.assertEqual(load_rig(self.root).geometry.vertex_count, 706)
+        from rig_load_limits import scan_bundle
+        for label, name, block in (('metadata', 'metadata.json', 0),
+                                   ('header', array_name, 0), ('late array', 'extra.npy', 2)):
+            with self.subTest(damage=label):
+                install(make_bundle(name, block))
+                if label == 'late array':
+                    # Admission reads the header but the later materialization
+                    # must encounter the damaged block.
+                    scan_bundle(bundle, DEFAULT_LIMITS, LoadBudget(DEFAULT_LIMITS), sha256(bundle))
+                with self.assertRaises(RigError) as caught:
+                    load_rig(self.root)
+                self.assertEqual(caught.exception.report['code'], 'RIG_BINARY')
+                self.assertIsInstance(caught.exception.__cause__, zlib.error)
+                result = subprocess.run([sys.executable, str(ROOT / 'scripts/rig.py'), 'validate',
+                                         '--run-dir', str(self.root)], capture_output=True, text=True)
+                self.assertEqual(result.returncode, 1, result.stderr)
+                self.assertEqual(json.loads(result.stdout)['error']['code'], 'RIG_BINARY')
+                self.assertNotIn('Traceback', result.stderr)
+
     def test_forged_npy_shape_does_not_reach_array_allocator(self):
         stream = io.BytesIO()
         np.lib.format.write_array_header_1_0(stream, dict(descr='<f8', fortran_order=False, shape=(1_000_000,)))
