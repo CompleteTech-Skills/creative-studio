@@ -4,7 +4,7 @@
 {translation, rotation} transform (world-space XYZW quaternion), and obstacles
 as world-space axis-aligned {min, max} XYZ boxes. Radii and clearances are in
 meters. Obstacles are projected onto XZ. Slots retain actor order and contain
-{id, position, yaw}; yaw rotates local -Z forward about +Y, in radians.
+{id, position, yaw}; yaw rotates local +Z forward about +Y, in radians.
 
 The circle faces the anchor. The wedge is behind the anchor's projected forward
 and faces the same direction. The optional leader_radius reserves a circular
@@ -14,6 +14,7 @@ This module neither moves actors nor plans paths.
 """
 
 import math
+from collections.abc import Mapping
 
 
 class FormationError(ValueError):
@@ -53,12 +54,12 @@ def plan_formation(kind, actors, anchor, *, obstacles=(), leader_radius=0, clear
     if not math.isclose(norm, 1.0, rel_tol=1e-6, abs_tol=1e-6):
         raise ValueError('rotation must be a unit quaternion')
     qx, qy, qz, qw = (v / norm for v in (qx, qy, qz, qw))
-    # Rotate local -Z, then project onto the ground.
-    fx = -2 * (qx * qz + qw * qy)
-    fz = -(1 - 2 * (qx * qx + qy * qy))
+    # Rotate local +Z, then project onto the ground.
+    fx = 2 * (qx * qz + qw * qy)
+    fz = 1 - 2 * (qx * qx + qy * qy)
     if math.hypot(fx, fz) < 1e-10:
         raise ValueError('anchor forward must have a ground-plane direction')
-    yaw = math.atan2(-fx, -fz)
+    yaw = math.atan2(fx, fz)
     if not isinstance(actors, (list, tuple)):
         raise ValueError('actors must be a list')
     parsed = []
@@ -72,7 +73,13 @@ def plan_formation(kind, actors, anchor, *, obstacles=(), leader_radius=0, clear
             raise ValueError('radius must be positive')
         parsed.append((actor['id'], radius))
     boxes = []
-    for box in obstacles:
+    if isinstance(obstacles, (str, bytes, bytearray, Mapping)):
+        raise ValueError('obstacles must be an iterable of boxes')
+    try:
+        obstacle_iterator = iter(obstacles)
+    except TypeError as exc:
+        raise ValueError('obstacles must be an iterable of boxes') from exc
+    for box in obstacle_iterator:
         if not isinstance(box, dict):
             raise ValueError('obstacle must be a box')
         lo, hi = _vector(box.get('min'), 3, 'box min'), _vector(box.get('max'), 3, 'box max')
@@ -118,12 +125,12 @@ def plan_formation(kind, actors, anchor, *, obstacles=(), leader_radius=0, clear
                     row = i // 2 + 1
                     side = -1 if i % 2 == 0 else 1
                     back = leader_radius + max_radius + clearance + (row - 1 + scale) * step
-                    lateral = side * row * step / 2
-                    x = origin[0] + back * math.sin(yaw) + lateral * math.cos(yaw)
-                    z = origin[2] + back * math.cos(yaw) - lateral * math.sin(yaw)
+                    lateral = side * row * step * (1 + scale) / 2
+                    x = origin[0] - back * math.sin(yaw) + lateral * math.cos(yaw)
+                    z = origin[2] - back * math.cos(yaw) - lateral * math.sin(yaw)
                 points.append((x, z))
             if clear(points):
                 return [{'id': actor_id, 'position': [x, origin[1], z],
-                         'yaw': math.atan2(x - origin[0], z - origin[2]) if kind == 'circle_conversation' else yaw}
+                         'yaw': math.atan2(origin[0] - x, origin[2] - z) if kind == 'circle_conversation' else yaw}
                         for (actor_id, _), (x, z) in zip(parsed, points)]
     raise FormationError('no collision-free formation found within the bounded search')

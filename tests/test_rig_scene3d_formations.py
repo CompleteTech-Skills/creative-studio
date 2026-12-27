@@ -28,25 +28,39 @@ class FormationTests(unittest.TestCase):
                 self.assertGreaterEqual(math.hypot(dx, dz) + 1e-9, r)
 
     def test_circle_faces_center_and_unequal_footprints(self):
-        slots = plan_formation('circle_conversation', self.actors, self.anchor)
-        self.assertEqual([s['id'] for s in slots], [a['id'] for a in self.actors])
-        self.assert_clear(slots, self.actors)
-        for s in slots:
-            x, y, z = s['position']
-            self.assertEqual(y, 1)
-            # Local forward is -Z, rotated by yaw about +Y.
-            direction = (-math.sin(s['yaw']), -math.cos(s['yaw']))
-            toward = (2-x, 3-z)
-            self.assertAlmostEqual(direction[0]*toward[1]-direction[1]*toward[0], 0)
-            self.assertGreater(direction[0]*toward[0]+direction[1]*toward[1], 0)
+        for rotation in ([0, 0, 0, 1], [0, math.sqrt(.5), 0, math.sqrt(.5)]):
+            slots = plan_formation('circle_conversation', self.actors, dict(self.anchor, rotation=rotation))
+            self.assertEqual([s['id'] for s in slots], [a['id'] for a in self.actors])
+            self.assert_clear(slots, self.actors)
+            for s in slots:
+                x, y, z = s['position']
+                self.assertEqual(y, 1)
+                # Local forward is +Z, rotated by yaw about +Y.
+                direction = (math.sin(s['yaw']), math.cos(s['yaw']))
+                toward = (2-x, 3-z)
+                self.assertAlmostEqual(direction[0]*toward[1]-direction[1]*toward[0], 0)
+                self.assertGreater(direction[0]*toward[0]+direction[1]*toward[1], 0)
 
     def test_wedge_rotated_leader_clearance(self):
-        anchor = dict(self.anchor, rotation=[0, math.sqrt(.5), 0, math.sqrt(.5)])
-        slots = plan_formation('wedge', self.actors, anchor, leader_radius=1.2)
-        self.assert_clear(slots, self.actors, leader_radius=1.2)
-        for s in slots:
-            self.assertGreater(s['position'][0], 2)  # behind a leader facing -X
-            self.assertAlmostEqual(s['yaw'], math.pi/2)
+        for rotation, yaw, axis, coordinate in [([0, 0, 0, 1], 0, 2, 3),
+                ([0, math.sqrt(.5), 0, math.sqrt(.5)], math.pi/2, 0, 2)]:
+            anchor = dict(self.anchor, rotation=rotation)
+            slots = plan_formation('wedge', self.actors, anchor, leader_radius=1.2)
+            self.assert_clear(slots, self.actors, leader_radius=1.2)
+            for s in slots:
+                self.assertLess(s['position'][axis], coordinate)
+                self.assertAlmostEqual(s['yaw'], yaw)
+
+    def test_translated_equal_radius_wedge(self):
+        actors = [{'id': 'a', 'radius': .3}, {'id': 'b', 'radius': .3}]
+        slots = plan_formation('wedge', actors, self.anchor)
+        a, b = (slot['position'] for slot in slots)
+        self.assertGreaterEqual(math.hypot(a[0] - b[0], a[2] - b[2]), .6)
+
+    def test_invalid_obstacle_collections(self):
+        for obstacles in (None, '', {}, 42, 'box'):
+            with self.subTest(obstacles=obstacles), self.assertRaises(ValueError):
+                plan_formation('wedge', self.actors, self.anchor, obstacles=obstacles)
 
     def test_obstacle_alternatives_repeat_and_failure(self):
         original = plan_formation('circle_conversation', self.actors, self.anchor)
