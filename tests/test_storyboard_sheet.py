@@ -9,6 +9,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import zlib
 from unittest import mock
 
 from PIL import ExifTags, Image
@@ -87,6 +88,24 @@ class StoryboardTest(unittest.TestCase):
             self.parse()
 
         Image.new('L', (2, 1), 64).save(self.root / 'frame.png')
+        self.parse()
+
+    def test_reader_rejects_16_bit_rgb_transparency_key(self):
+        from test_silent_video_frame_color import chunk, numbers, tagged
+
+        # Transparent black and opaque near-black become identical at 8 bits.
+        header = numbers(2, 1) + bytes((16, 2, 0, 0, 0))
+        row = b'\x00' + bytes(6) + b'\x00\x01' * 3
+        png = (b'\x89PNG\r\n\x1a\n' + chunk(b'IHDR', header) +
+               chunk(b'IDAT', zlib.compress(row)) + chunk(b'IEND', b''))
+        path = self.root / 'frame.png'
+        path.write_bytes(tagged(png, (b'tRNS', bytes(6))))
+        with self.assertRaisesRegex(ValueError, '16-bit RGB.*tRNS'):
+            self.parse()
+
+        path.write_bytes(png)
+        self.parse()
+        Image.new('RGB', (2, 1)).save(path, transparency=(0, 0, 0))
         self.parse()
 
     def test_icc_color_and_alpha_match_deck(self):

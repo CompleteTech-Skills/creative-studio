@@ -15,6 +15,7 @@ existing ordered shot records before exporting; this does not render artwork.
 Inputs must be regular files; keyframe paths cannot contain symlinks. Secure
 descriptor-relative, no-follow opens are required (not available on Windows).
 Grayscale PNGs without an alpha channel must use at most 8 bits per sample.
+For 16-bit RGB PNGs, use an alpha channel instead of a tRNS transparency key.
 Use sRGB or untagged PNGs, or RGB and palette PNGs with a valid RGB ICC
 profile. Sheets convert profiled colors to sRGB before compositing.
 Captions must use characters supported by Pillow's built-in default font.
@@ -117,6 +118,11 @@ def _validate_color(image, data):
         size, kind = struct.unpack_from('>I4s', data, offset)
         if kind in (b'IDAT', b'IEND'):
             break
+        if kind == b'IHDR':
+            # Pillow reduces RGB to 8 bits before matching the transparency key.
+            depth, color_type = data[offset + 16:offset + 18]
+            if depth == 16 and color_type == 2 and 'transparency' in image.info:
+                raise ValueError('16-bit RGB keyframes with tRNS require conversion to RGBA')
         if kind == b'cICP':
             if size != 4 or data[offset + 8:offset + 12] != bytes((1, 13, 0, 1)) or 'icc_profile' in image.info:
                 raise ValueError('unsupported keyframe cICP metadata, convert to sRGB first')
