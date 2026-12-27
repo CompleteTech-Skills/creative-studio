@@ -30,6 +30,15 @@ class WakeTests(unittest.TestCase):
         self.assertNotEqual(h[0], 0.)
         self.assertEqual(h[1], 0.)
 
+    def test_extreme_coordinates_outside_wake(self):
+        track = [dict(time=0., position=(0., 0.), heading=0., speed=1.)]
+        with np.errstate(over="raise", invalid="raise"):
+            self.assertEqual(wake_height(1., 1e308, track), 0.)
+            heights = wake_height([1., -1., -1e308, -1.], [1e308, -1e308, 0., 0.], track)
+        np.testing.assert_array_equal(heights[:3], 0.)
+        self.assertNotEqual(heights[3], 0.)
+        self.assertEqual(heights[3], wake_height(-1., 0., track))
+
     def test_heading_rotation_translation_and_repeat(self):
         original = wake_height(self.x, self.z, self.track)
         rotated = [dict(time=0., position=(3., -2.), heading=math.pi / 2, speed=5.)]

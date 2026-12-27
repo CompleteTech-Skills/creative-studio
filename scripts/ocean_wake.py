@@ -67,10 +67,17 @@ def wake_height(x, z, samples):
         u = np.clip((_KELVIN_ANGLE - angle) / math.radians(3), 0, 1)
         envelope = u * u * (3 - 2 * u) * (aft > 0)
         length = max(speed * speed / _GRAVITY, 1e-6)
-        envelope *= -np.expm1(-np.maximum(aft, 0) / length)
-        envelope *= np.exp(-np.maximum(aft, 0) / (80 * length))
-        phase = np.maximum(aft, 0) / length
+        # An unrepresentably large distance in wavelengths means complete decay.
+        with np.errstate(over='ignore', under='ignore'):
+            distance = np.maximum(aft, 0)
+            envelope *= -np.expm1(-distance / length)
+            envelope *= np.exp(-distance / (80 * length))
+
+        active = envelope > 0
+        if not np.any(active):
+            continue
+        phase = aft[active] / length
         # Distinct transverse and oblique components, symmetric about the track.
-        waves = np.cos(phase) + 0.65 * np.cos(0.8 * phase + 1.4 * np.abs(lateral) / length)
-        result += weight * min(0.04 * length, 1.0) * envelope * waves
+        waves = np.cos(phase) + 0.65 * np.cos(0.8 * phase + 1.4 * np.abs(lateral[active]) / length)
+        result[active] += weight * min(0.04 * length, 1.0) * envelope[active] * waves
     return result
