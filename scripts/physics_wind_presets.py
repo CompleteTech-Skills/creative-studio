@@ -65,15 +65,24 @@ def _harmonic(seed, channel, angles):
                for index, (weight, angle) in enumerate(zip(weights, angles)))
 
 
-def _vortex_velocity(direction, norm, position, center, speed, falloff):
-    # Subtraction and normalization can both lose the small transverse
-    # displacement. Form the determinants exactly from the supplied floats.
-    axis = tuple(map(Fraction, direction))
+def _norm(vector):
+    """Return the length of a Fraction vector without limiting its range."""
+    # Use scaled floats only for hypot. A component that underflows here
+    # can still contribute to velocity when multiplied by a large speed.
+    scale = max(map(abs, vector))
+    if not scale:
+        return Fraction(0)
+    return scale * Fraction(math.hypot(*(float(v / scale) for v in vector)))
+
+
+def _vortex_velocity(axis, norm, position, center, speed, falloff):
     # Subnormal ulps are disproportionately large relative to the supplied
     # value. Rescaling such an axis must preserve its exact component ratios.
     axis_error = tuple(min(Fraction(math.ulp(d)) / 2,
-                           abs(Fraction(d)) / (1 << 53)) if d else 0
-                       for d in direction)
+                           abs(d) / (1 << 53)) if d else 0
+                       for d in axis)
+    # Subtraction and normalization can both lose the small transverse
+    # displacement. Form the determinants exactly from the supplied floats.
     offset = tuple(Fraction(p) - Fraction(c) for p, c in zip(position, center))
     offset_error = tuple((Fraction(math.ulp(p)) + Fraction(math.ulp(c))) / 2
                          for p, c in zip(position, center))
@@ -93,14 +102,11 @@ def _vortex_velocity(direction, norm, position, center, speed, falloff):
     if on_axis:
         return (0.0, 0.0, 0.0)
 
-    # Scale before converting back to floats so the raw products need not fit.
-    scale = max(map(abs, tangent))
-    scaled = tuple(float(v / scale) for v in tangent)
-    length = math.hypot(*scaled)
+    length = _norm(tangent)
     if falloff:
-        distance = scale * Fraction(length) / norm
-        speed = float(Fraction(speed) / (1 + Fraction(falloff) * distance))
-    return tuple(speed * (v / length) for v in scaled)
+        distance = length / norm
+        speed /= 1 + Fraction(falloff) * distance
+    return tuple(float(speed * v / length) for v in tangent)
 
 
 def sample_wind(preset, *, position, time, direction, speed, center=(0, 0, 0),
@@ -115,14 +121,12 @@ def sample_wind(preset, *, position, time, direction, speed, center=(0, 0, 0),
         raise ValueError('unknown wind preset')
     p = _vector(position, 'position')
     origin = _vector(center, 'center')
-    direction = _vector(direction, 'direction')
-    scale = max(map(abs, direction))
-    if scale == 0:
+    direction = tuple(map(Fraction, _vector(direction, 'direction')))
+    norm = _norm(direction)
+    if not norm:
         raise ValueError('direction must be finite and nonzero')
-    scaled = tuple(x / scale for x in direction)
-    scaled_norm = math.hypot(*scaled)
     time = _number(time, 'time')
-    speed = _number(speed, 'speed')
+    speed = Fraction(_number(speed, 'speed'))
     amplitude = _number(amplitude, 'amplitude')
     period = _number(period, 'period')
     falloff = _number(falloff, 'falloff')
@@ -131,29 +135,21 @@ def sample_wind(preset, *, position, time, direction, speed, center=(0, 0, 0),
     if not isinstance(seed, int) or isinstance(seed, bool):
         raise ValueError('seed must be an integer')
     if preset == 'radial_vortex':
-        norm = Fraction(scale) * Fraction(scaled_norm)
         return _vortex_velocity(direction, norm, p, origin, speed, falloff)
 
-    axis = tuple(x / scaled_norm for x in scaled)
+    axis = tuple(x / norm for x in direction)
     if falloff:
         offsets = tuple(Fraction(x) - Fraction(c) for x, c in zip(p, origin))
-        distance_scale = max(map(abs, offsets))
-        if distance_scale:
-            distance = distance_scale * Fraction(math.hypot(
-                *(float(x / distance_scale) for x in offsets)))
-        else:
-            distance = 0
-        attenuation = 1 / (1 + Fraction(falloff) * distance)
+        attenuation = 1 / (1 + Fraction(falloff) * _norm(offsets))
     else:
         attenuation = Fraction(1)
 
     # Keep each contribution wide through attenuation and addition. Even an
     # attenuation too small for a float may yield a representable velocity.
-    base = tuple(Fraction(speed) * Fraction(v) for v in axis)
     if preset == 'gusting_wind':
-        gust = Fraction(amplitude) * Fraction(_harmonic(seed, 0, _angles(p, time, period)))
-        velocity = tuple((b + gust * Fraction(v)) * attenuation for b, v in zip(base, axis))
-    elif preset == 'turbulence_noise':
+        speed += Fraction(amplitude) * Fraction(_harmonic(seed, 0, _angles(p, time, period)))
+    base = tuple(speed * v for v in axis)
+    if preset == 'turbulence_noise':
         angles = _angles(p, time, period)
         velocity = tuple((b + Fraction(amplitude) * Fraction(_harmonic(seed, i, angles)))
                          * attenuation for i, b in enumerate(base))

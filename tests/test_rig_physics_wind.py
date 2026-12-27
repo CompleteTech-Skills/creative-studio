@@ -30,6 +30,34 @@ class WindTests(unittest.TestCase):
                         velocity = sample_wind(kind, falloff=falloff, **args)
                         self.assertAlmostEqual(math.hypot(*velocity), 1 / (1 + falloff))
 
+    def test_small_direction_component_survives_normalization(self):
+        # The unit vector's y component underflows, but the velocity fits.
+        direction = (1e308, 1e-16, 0)
+        for kind in ('steady_breeze', 'gusting_wind', 'turbulence_noise'):
+            with self.subTest(kind=kind):
+                velocity = self.sample(kind, direction=direction, speed=1e308, amplitude=0)
+                for actual, expected in zip(velocity, direction):
+                    self.assertTrue(math.isclose(actual, expected, rel_tol=1e-14, abs_tol=0))
+
+        gust = self.sample('gusting_wind', direction=(1, 0, 0), speed=0, amplitude=1)
+        velocity = self.sample('gusting_wind', direction=direction, speed=0, amplitude=1e308)
+        self.assertTrue(math.isclose(velocity[1], gust[0] * 1e-16, rel_tol=1e-14, abs_tol=0))
+
+    def test_small_vortex_component_survives_normalization(self):
+        for falloff, expected in ((0, (-1e-16, 1e308, 0)), (1e-308, (-5e-17, 5e307, 0))):
+            with self.subTest(falloff=falloff):
+                velocity = sample_wind('radial_vortex', position=(1e308, 1e-16, 0), time=0,
+                                       direction=(0, 0, 1), speed=1e308, falloff=falloff)
+                for actual, target in zip(velocity, expected):
+                    self.assertTrue(math.isclose(actual, target, rel_tol=1e-14, abs_tol=0))
+
+    def test_vortex_rounds_after_applying_falloff_and_direction(self):
+        # The attenuated speed rounds up to one ulp, but each component
+        # is less than half an ulp at zero.
+        velocity = sample_wind('radial_vortex', position=(1, 1, 0), time=0,
+                               direction=(0, 0, 1), speed=math.ulp(0.0), falloff=0.5)
+        self.assertEqual(velocity, (0, 0, 0))
+
     def test_vortex_axis_center_and_tangent(self):
         args = dict(direction=(0, 2, 0), speed=4, center=(1, 0, 0))
         self.assertEqual(sample_wind('radial_vortex', position=(1, 5, 0), time=0, **args), (0, 0, 0))
