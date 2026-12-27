@@ -127,7 +127,8 @@ def scene_document():
         coordinate_system=COORDINATES,roots=['root'],nodes=nodes,world=dict(coordinate_system=COORDINATES,
         background=[.08,.1,.13],exposure=0,environment=None,metadata={}),collections=[],layers=[],cameras=cameras,
         lights=['key-light','fill-light'],recipes=[],dependencies=[],bounds=None,shots=['establish','discovery'],continuity=[],
-        metadata={},provenance=dict(origin='procedural-fixture',fixture=True,tool='director_scene',inputs=[],attribution='Hatch Pet',license='CC0-1.0'))
+        metadata={},provenance=dict(origin='procedural-fixture',fixture=True,tool='director_scene',inputs=[],
+                                    attribution='Hatch Pet',license='Undetermined'))
     return validate_document(scene,'scene')
 
 
@@ -208,6 +209,8 @@ def _verify_sources(root, report):
 
     require(report.get('kind') == 'director-procedural-assets' and report.get('fixture') is True
             and report.get('version') == VERSION, 'DIRECTOR_SOURCE', 'Expected procedural fixtures.')
+    require(report.get('production_approved') is False, 'DIRECTOR_SOURCE',
+            'Procedural fixtures must declare production approval false.')
     library = AssetLibrary(root/'library')
     manifests = []
     for name in (*ACTORS, 'laboratory', 'access-key'):

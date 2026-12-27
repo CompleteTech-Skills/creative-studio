@@ -73,6 +73,18 @@ class SceneBindingTests(unittest.TestCase):
             bind_scene_project(source, target, self.frames)
         self.assertFalse(target.exists())
 
+    def test_rebinding_rejects_production_approval(self):
+        source = self.root / 'production'
+        shutil.copytree(self.source, source)
+        receipt = source / 'assets/assets.json'
+        report = json.loads(receipt.read_bytes())
+        report['production_approved'] = True
+        receipt.write_text(json.dumps(report))
+        target = self.root / 'production-project'
+        with self.assertRaisesRegex(ValueError, 'production approval'):
+            bind_scene_project(source, target, self.frames)
+        self.assertFalse(target.exists())
+
     def test_actual_native_project_closure_and_two_local_shots(self):
         target=self.root/'bound'
         report=bind_scene_project(self.source,target,self.frames)
@@ -95,7 +107,8 @@ class SceneBindingTests(unittest.TestCase):
         shutil.copytree(self.source, source)
         path = source / 'scene.json'
         scene = json.loads(path.read_bytes())
-        scene['provenance'].update(origin='authored', fixture=False)
+        scene['provenance'].update(origin='authored', fixture=False,
+                                   attribution='Independent scene artist', license='All rights reserved')
         original = json.dumps(scene, indent=2).encode('utf-8')
         path.write_bytes(original)
 
@@ -106,8 +119,55 @@ class SceneBindingTests(unittest.TestCase):
         self.assertIs(bundle['project']['provenance']['fixture'], True)
         self.assertIs(bound['provenance']['fixture'], True)
         self.assertEqual(bound['provenance']['origin'], 'authored')
+        for field in ('attribution', 'license'):
+            self.assertEqual(bound['provenance'][field], scene['provenance'][field])
+        source_ref = dict(path='source-scene.json', sha256=sha256(path))
+        for name in ('project.json', 'key-establish.json', 'key-discovery.json'):
+            with self.subTest(document=name):
+                provenance = bundle['documents'][name]['provenance']
+                self.assertEqual(provenance['origin'], 'derived')
+                self.assertIn(source_ref, provenance['inputs'])
+                self.assertIn('Independent scene artist', provenance['attribution'])
+                self.assertIn('All rights reserved', provenance['license'])
+                self.assertIn('undetermined', provenance['license'].lower())
         self.assertEqual((target / 'source-scene.json').read_bytes(), original)
         self.assertEqual(path.read_bytes(), original)
+
+    def test_edited_motion_has_separate_rights_from_fixture_geometry(self):
+        source = self.root / 'edited-motion'
+        shutil.copytree(self.source, source)
+        rig = load_rig(source / 'rig-aster')
+        rest = neutral_pose(rig.skeleton)
+        turned = rotate_bone(rig.skeleton, rest, 'head', [0., .6, 0., .8])
+        for name, times in [('aster-investigation', [0., 1., 2.5, 5.]), ('aster-establish', [0., 1., 2.5])]:
+            rig.clips[name] = clip_from_poses(rig, name, times, [rest, turned, rest, rest][:len(times)])
+        rig.clips['extra'] = clip_from_poses(rig, 'extra', [0., 1.], [rest, turned])
+        save_rig(rig)
+        export_gltf(rig, source / 'aster-animated.glb')
+        target = self.root / 'motion-project'
+        bind_scene_project(source, target, self.frames)
+        documents = load_project(target)['documents']
+        extra = next(clip for clip in rig.manifest['animations'] if clip['id'] == 'extra')
+        extra_input = dict(path='native/aster/' + extra['path'], sha256=extra['sha256'])
+        for name in ('project.json', 'aster-asset.json'):
+            self.assertIn(extra_input, documents[name]['provenance']['inputs'])
+        for name in ('laboratory', 'access-key'):
+            self.assertEqual(documents[name + '-asset.json']['provenance']['license'], 'CC0-1.0')
+        for actor in ('aster', 'moss'):
+            asset = documents[actor + '-asset.json']
+            provenance = asset['provenance']
+            self.assertEqual(provenance['origin'], 'derived')
+            self.assertIn(asset['source'], provenance['inputs'])
+            for doc in (asset, documents['project.json']):
+                self.assertIn('undetermined', doc['provenance']['license'].lower())
+                for clip in asset['animations']:
+                    self.assertIn(dict(path=clip['path'], sha256=clip['sha256']), doc['provenance']['inputs'])
+        for shot in ('establish', 'discovery'):
+            provenance = documents['key-' + shot + '.json']['provenance']
+            self.assertNotIn(extra_input, provenance['inputs'])
+            self.assertIn('undetermined', provenance['license'].lower())
+            for clip in documents['aster-asset.json']['animations']:
+                self.assertIn(dict(path=clip['path'], sha256=clip['sha256']), provenance['inputs'])
 
     def test_rejects_missing_source_clip_and_keeps_destination_absent(self):
         source=self.root/'missing';shutil.copytree(self.source,source)
@@ -246,7 +306,14 @@ class SceneBindingTests(unittest.TestCase):
         actor = next(n for n in scene['nodes'] if n['id'] == 'aster')
         imported = dict(id='imported-aster', kind='scene3d-asset', version='1.0.0',
                         path='imported-aster.json', sha256='a' * 64)
-        actor.update(type='mesh_instance', asset=imported)
+        mesh = source / 'old-aster.glb'
+        shutil.copyfile(source / 'assets/aster.glb', mesh)
+        old_source = dict(path=mesh.name, sha256=sha256(mesh))
+        material = dict(id='old-material', kind='material', version='1.0.0',
+                        path='old-material.json', sha256='b' * 64)
+        actor.update(type='mesh_instance', asset=imported, source=old_source,
+                     material_overrides=[dict(slot='paint', material=material)])
+        scene['provenance']['inputs'] = [old_source]
         scene['dependencies'].append(imported)
         actor['metadata'].update(source_component='torso', role='lead')
         path.write_text(json.dumps(scene))
@@ -258,7 +325,12 @@ class SceneBindingTests(unittest.TestCase):
         self.assertEqual(set(result['native_geometry']['aster']),
                          set(load_rig(source / 'rig-aster').geometry.by_id()))
         bound = json.loads((target / 'scene.json').read_bytes())
-        self.assertEqual(next(n for n in bound['nodes'] if n['id'] == 'aster')['metadata']['role'], 'lead')
+        replaced = next(n for n in bound['nodes'] if n['id'] == 'aster')
+        self.assertEqual(replaced['metadata']['role'], 'lead')
+        self.assertIsNone(replaced['source'])
+        self.assertEqual(replaced['material_overrides'], [])
+        self.assertEqual(bound['provenance']['inputs'], [dict(path='source-scene.json', sha256=sha256(path))])
+        self.assertFalse((target / mesh.name).exists())
 
     def test_rejects_another_actors_animated_glb(self):
         source = self.root / 'swapped'
@@ -333,6 +405,7 @@ class SceneBindingTests(unittest.TestCase):
         original = source / 'scene.json'
         scene = json.loads(original.read_bytes())
         scene['nodes'][0]['transform']['translation'][0] = 1.
+        scene['provenance'].update(attribution='a' * 4096, license='b' * 4096)
         original.write_text(json.dumps(scene))
         frames = [dict(frame=i, matrix=deepcopy(entry['matrix'])) for i, entry in enumerate(self.frames)]
         for entry in frames:
@@ -346,6 +419,11 @@ class SceneBindingTests(unittest.TestCase):
         with patch('director_scene_binding.load_project', side_effect=replace_input):
             report = bind_scene_project(source, target, frames)
         self.assertEqual(report['source_scene_sha256'], sha256(target / 'source-scene.json'))
+        documents = load_project(target)['documents']
+        for field in ('attribution', 'license'):
+            self.assertEqual(documents['scene.json']['provenance'][field], scene['provenance'][field])
+            for name in ('project.json', 'key-establish.json', 'key-discovery.json'):
+                self.assertIn('source-scene.json', documents[name]['provenance'][field])
         for shot, local in [('establish', 0), ('discovery', 12), ('discovery', 36)]:
             result = evaluate_scene(target, 'scene.json', shot, local)
             np.testing.assert_allclose(result['nodes']['access-key']['world_matrix'],

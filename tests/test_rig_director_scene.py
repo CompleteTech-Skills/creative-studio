@@ -139,6 +139,9 @@ class DirectorSceneTests(unittest.TestCase):
     @classmethod
     def tearDownClass(cls):cls.temp.cleanup()
 
+    def test_generated_scene_does_not_inherit_asset_license(self):
+        self.assertEqual(self.scene['provenance']['license'], 'Undetermined')
+
     def test_nonsequential_actual_vertex_evaluation_is_deterministic(self):
         expected={frame:evaluate_frame(self.rigs,self.scene,frame) for frame in [0,60,72,119]}
         for frame in [119,0,72,60]:self.assertEqual(evaluate_frame(self.rigs,self.scene,frame),expected[frame])
@@ -309,6 +312,24 @@ class DirectorSceneTests(unittest.TestCase):
             with self.assertRaisesRegex(RigError, 'artwork approval'):
                 build_performance(source, target)
         self.assertFalse(target.exists())
+
+    def test_builder_requires_explicit_false_production_approval(self):
+        source = self.root / 'production-assets'
+        shutil.copytree(self.root / 'assets', source)
+        receipt = source / 'assets.json'
+        report = json.loads(receipt.read_bytes())
+        target = self.root / 'production-performance'
+        for value in (True, 0, None):
+            with self.subTest(value=value):
+                if value is None:
+                    del report['production_approved']
+                else:
+                    report['production_approved'] = value
+                atomic_json(receipt, report)
+                with patch('director_scene.author_clip', side_effect=AssertionError('Started authoring')):
+                    with self.assertRaisesRegex(RigError, 'production approval'):
+                        build_performance(source, target)
+                self.assertFalse(target.exists())
 
     def test_captured_artwork_approval_must_be_explicitly_false(self):
         assets = self.root / 'assets'

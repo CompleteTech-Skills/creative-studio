@@ -13,7 +13,8 @@ They also compare positions, triangles, mesh metadata, material assignments,
 vertex attributes, morph deltas, default weights, embedded images, textures,
 samplers and extension declarations with the decoded source GLB.
 Each procedural asset identity and each native rig identity must explicitly
-record that the artwork is unapproved.
+record that the artwork is unapproved. The asset receipt must also set
+`production_approved` to `false` before either operation can proceed.
 Before authoring or binding, they export the working actor without clips and
 compare its node hierarchy, joint assignments, weights and inverse bind matrices
 with the sealed rigged GLB at export precision. Saving a weight edit and
@@ -93,5 +94,15 @@ Live jobs stay private. Logs retain the operation and exit code only, since
 Blender console output may contain local paths.
 The Scene3D project adapter supplies relative, hash-locked runtime files for
 rendering. Binding the four fixtures marks the generated scene as a fixture
-and preserves the input bytes in `source-scene.json`.
+and preserves the input bytes in `source-scene.json`. The bound scene keeps
+the supplied attribution and license. When a native actor replaces an imported
+mesh, the old mesh source, component selection and material overrides remain
+only in the captured scene.
+
+The project and key tracks record the captured scene's hash, attribution and
+license. Long terms that exceed the available space are referenced in full
+through `source-scene.json`. The project records both rigs and their clips.
+The key tracks record Aster's rig and clips, which determine the hand motion.
+The fixture licenses cover the registered geometry. Rights to the generated
+scene layout, motion, animated actors and combined project remain undetermined.
 The shared Render3D owner handles frame rendering and film encoding later.
