@@ -54,6 +54,19 @@ class WindTests(unittest.TestCase):
             with self.subTest(case=case), self.assertRaises(ValueError):
                 self.sample(**case)
 
+    def test_large_integer_times_and_periods_keep_their_phase(self):
+        cases = [
+            (3, [2**53, 2**53 + 3, 2]),
+            (3.0, [2**53, 2**53 + 3, 2]),
+            (2**53 + 3, [2**53 + 2, 2 * (2**53 + 3) - 1, -1]),
+            (0.5, [2**53 + 1, 0]),
+        ]
+        for period, times in cases:
+            with self.subTest(period=period, times=times):
+                frames = self.sample(period=period, times=times)[1]
+                for frame in frames[1:]:
+                    self.assertEqual(frame, frames[0])
+
     def test_product_budget(self):
         with self.assertRaises(ValueError):
             self.sample(vertices=[(0, 0, 0)] * 35 + [(0, 0, 1)],

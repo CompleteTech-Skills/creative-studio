@@ -41,11 +41,13 @@ def sample_wind(vertices, kinds, branch_ids, parents, times, period, amplitude=0
         raise ValueError('vertex arrays must have equal nonzero lengths')
     if not times or len(times) > MAX_SAMPLES or n * len(times) > MAX_VERTEX_SAMPLES:
         raise ValueError('sample budget exceeded or no samples requested')
-    period = _number(period, 'period')
+    _number(period, 'period')
     amplitude = _number(amplitude, 'amplitude')
     if period <= 0 or not 0 <= amplitude <= 1e9:
         raise ValueError('period must be positive and amplitude between 0 and 1e9')
-    times = [_number(t, 'time') for t in times]
+    for time in times:
+        _number(time, 'time')
+    period_num, period_den = period.as_integer_ratio()
     if not isinstance(parents, dict) or len(parents) > MAX_VERTEX_SAMPLES:
         raise ValueError('parents must be a bounded mapping')
     for branch, parent in parents.items():
@@ -91,7 +93,10 @@ def sample_wind(vertices, kinds, branch_ids, parents, times, period, amplitude=0
                          1.0 if kind == 'leaf' else 0.0, height))
     samples = []
     for time in times:
-        angle = math.tau * ((time % period) / period)
+        # Reduce exact ratios before rounding the normalized phase to a float.
+        time_num, time_den = time.as_integer_ratio()
+        phase_num = (time_num * period_den) % (period_num * time_den)
+        angle = math.tau * (phase_num / (period_num * time_den))
         frame = []
         for bend, phase, flutter, height in channels:
             sway = amplitude * bend * (math.sin(angle) + 0.3 * math.sin(2 * angle + math.tau * phase))
