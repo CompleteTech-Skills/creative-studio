@@ -5,6 +5,9 @@ returns (UTF-8 SVG bytes, PNG bytes). Beat times and (time, name) shot
 boundaries are in seconds; Fraction values preserve exact rational timing.
 All channels contribute to each column's minimum and maximum. The ruler's
 frame labels round the exact frame position to the nearest integer.
+Shot names use two rows with pointers at the marker positions. If both
+rows fill, a numbered key lists shots in time order with seconds. Long
+entries are shortened and the last cell counts any omitted names.
 """
 from fractions import Fraction
 from html import escape
@@ -109,25 +112,61 @@ def render(path, *, beats=(), shots=(), fps=Fraction(24), width=1000, height=240
         draw.text((x, y), value, fill=(0, 0, 0))
         elements.append(f'<text x="{x}" y="{y + 10}" font-size="10">{escape(value)}</text>')
 
-    def shot_label(x, value):
-        # Keep labels on one line, truncate to the canvas, and use the same
-        # measured width to place the SVG and raster text.
-        value = ' '.join(value.split())
-
+    def fit(value, limit):
         def text_width(label):
             box = draw.textbbox((0, 0), label)
             return max(0, box[2]) - min(0, box[0])
 
-        if text_width(value) > width:
-            while value and text_width(value + '...') > width:
+        if text_width(value) > limit:
+            while value and text_width(value + '...') > limit:
                 value = value[:-1]
             value += '...'
-        length = text_width(value)
-        start = max(0, min(x, width - length))
-        draw.text((start, 24), value, fill=(0, 0, 0))
-        if value:
-            elements.append(f'<text class="shot-label" x="{start}" y="34" font-size="10" '
-                            f'textLength="{length}" lengthAdjust="spacingAndGlyphs">{escape(value)}</text>')
+        return value, text_width(value)
+
+    def label(kind, x, y, value, length):
+        draw.text((x, y), value, fill=(0, 0, 0))
+        elements.append(f'<text class="{kind}" x="{x}" y="{y + 10}" font-size="10" '
+                        f'textLength="{length}" lengthAdjust="spacingAndGlyphs">{escape(value)}</text>')
+
+    def shot_key(named):
+        columns = min((len(named) + 2) // 3, width // 160)
+        cell = width // columns
+        capacity = 3 * columns
+        for i, (time, name) in enumerate(named[:capacity]):
+            if i == capacity - 1 and len(named) > capacity:
+                entry = f'+{len(named) - i} more'
+            else:
+                seconds = f'{float(time):.6f}'.rstrip('0').rstrip('.')
+                entry = f'{i + 1}. {seconds} s {name}'
+            label('shot-key', (i // 3) * cell + 2, (i % 3) * 16,
+                  *fit(entry, cell - 4))
+
+    def shot_labels():
+        named = sorted(((time, ' '.join(name.split())) for time, name in shots
+                        if name.strip()), key=lambda item: item[0])
+        # Plan before drawing so a crowded sheet can switch entirely to a key.
+        next_free = {24: 0, 2: 0}
+        layout = []
+        for time, name in named:
+            x = xpos(time)
+            value, length = fit(name, width)
+            start = min(x, width - length)
+            for y, boundary in next_free.items():
+                if start >= boundary:
+                    next_free[y] = start + length + 6
+                    layout.append((x, start, y, value, length))
+                    break
+            else:
+                shot_key(named)
+                return
+
+        for x, start, y, value, length in layout:
+            label('shot-label', start, y, value, length)
+            points = [(x - 3, y + 15), (x + 3, y + 15), (x, y + 20)]
+            draw.polygon(points, fill=SHOT_COLOR)
+            coords = ' '.join(f'{px},{py}' for px, py in points)
+            color = '#%02x%02x%02x' % SHOT_COLOR
+            elements.append(f'<polygon class="shot-pointer" points="{coords}" fill="{color}"/>')
 
     def xpos(time):
         return left + round(time * (right - left) / duration)
@@ -152,10 +191,9 @@ def render(path, *, beats=(), shots=(), fps=Fraction(24), width=1000, height=240
              center - round(low * amplitude / scale), WAVE_COLOR)
     for time, _ in beats:
         line('beat', xpos(time), 50, 65, BEAT_COLOR)
-    for time, name in shots:
-        x = xpos(time)
-        line('shot', x, 70, 85, SHOT_COLOR)
-        shot_label(x, name)
+    for time, _ in shots:
+        line('shot', xpos(time), 70, 85, SHOT_COLOR)
+    shot_labels()
     for time in (Fraction(0), duration):
         x = xpos(time)
         text(max(0, x - (40 if time else 0)), height - 35, f'{float(time):.3f} s')

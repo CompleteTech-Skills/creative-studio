@@ -9,7 +9,7 @@ import unittest
 import wave
 import xml.etree.ElementTree as ET
 
-from PIL import Image
+from PIL import Image, ImageDraw
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
 import audio_timeline_viz as viz
@@ -98,6 +98,50 @@ class TimelineTests(unittest.TestCase):
                 self.assertGreater(length, 40)
             images.append(Image.open(io.BytesIO(png)).crop((0, 20, 360, 45)).tobytes())
         self.assertNotEqual(images[0], images[1])
+
+    def assert_label_pixels(self, image, label):
+        x = int(label.get('x'))
+        y = int(label.get('y')) - 10
+        length = int(label.get('textLength'))
+        expected = Image.new('RGB', (length, 14), 'white')
+        ImageDraw.Draw(expected).text((0, 0), label.text, fill='black')
+        actual = image.crop((x, y, x + length, y + 14))
+        self.assertEqual(actual.tobytes(), expected.tobytes())
+
+    def test_adjacent_endpoint_labels_have_separate_rows_and_pointers(self):
+        self.make_wav([0] * 100)
+        shots = [(0.95, 'Closing credits A'), (1, 'Closing credits B')]
+        svg, png = viz.render(self.wav, shots=shots, width=360, height=160)
+        root = ET.fromstring(svg)
+        image = Image.open(io.BytesIO(png))
+        labels = root.findall('.//{*}text[@class="shot-label"]')
+        self.assertEqual([label.text for label in labels], [name for _, name in shots])
+        self.assertGreaterEqual(abs(int(labels[0].get('y')) - int(labels[1].get('y'))), 14)
+        pointers = root.findall('.//{*}polygon[@class="shot-pointer"]')
+        self.assertEqual(len(pointers), 2)
+        for label, pointer, x in zip(labels, pointers, (306, 320)):
+            self.assert_label_pixels(image, label)
+            tip = pointer.get('points').split()[-1]
+            px, py = map(int, tip.split(','))
+            self.assertEqual(px, x)
+            self.assertTrue(int(label.get('y')) < py < 50)
+            self.assertEqual(image.getpixel((px, py)), viz.SHOT_COLOR)
+            self.assertEqual(image.getpixel((px, 75)), viz.SHOT_COLOR)
+
+    def test_crowded_shots_use_bounded_chronological_key(self):
+        self.make_wav([0] * 100)
+        shots = [(1, 'End'), (0.98, 'A & B'), (0.99, 'Middle')]
+        for extra in (0, 20):
+            svg, png = viz.render(self.wav, width=200, shots=shots + [(1, 'Tail')] * extra)
+            root = ET.fromstring(svg)
+            labels = root.findall('.//{*}text[@class="shot-key"]')
+            expected = ['1. 0.98 s A & B', '2. 0.99 s Middle',
+                        '+21 more' if extra else '3. 1 s End']
+            self.assertEqual([label.text for label in labels], expected)
+            self.assertEqual(len(root.findall('.//{*}line[@class="shot"]')), 3 + extra)
+            image = Image.open(io.BytesIO(png))
+            for label in labels:
+                self.assert_label_pixels(image, label)
 
     def test_downsample_preserves_single_sample_peak(self):
         samples = [0] * 1000
