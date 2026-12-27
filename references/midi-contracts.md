@@ -165,7 +165,8 @@ that the grid is valid or that the tempo of the piece fits it.
 
 `scripts/midi_smf.py` provides `read_smf(path)`, returning `(sequence, notices)`.
 It reads regular, non-symlinked files of at most 8 MiB, with a budget of 50000
-input events and the sequence event limit. It raises a path-free `ValueError`
+input events and the sequence event limit. Input paths must not contain `..`
+components. It raises a path-free `ValueError`
 for malformed or unsupported input. Notices describe discarded or changed data,
 including dangling notes and conflicting map events. Track names use UTF-8 with
 replacement for invalid bytes. Missing tempo or meter at tick 0 becomes 120 bpm

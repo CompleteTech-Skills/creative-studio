@@ -76,6 +76,58 @@ class ReaderTests(unittest.TestCase):
 
 class EdgeTests(unittest.TestCase):
     read = ReaderTests.read
+
+    def test_parent_traversal_after_symlink_is_rejected(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            (root / 'other' / 'sub').mkdir(parents=True)
+            (root / 'song.mid').write_bytes(smf(b'\x01' + END[1:], fmt=0))
+            (root / 'other' / 'song.mid').write_bytes(smf(b'\x02' + END[1:], fmt=0))
+            try:
+                (root / 'link').symlink_to(root / 'other' / 'sub', target_is_directory=True)
+            except (OSError, NotImplementedError):
+                self.skipTest('symlinks unavailable')
+            with self.assertRaises(ValueError) as caught:
+                midi_smf.read_smf(root / 'link' / '..' / 'song.mid')
+            self.assertNotIn(folder, str(caught.exception))
+
+    def test_meta_type_must_be_seven_bit(self):
+        with self.assertRaises(ValueError) as caught:
+            self.read(smf(b'\x00\xff\x80\x00\x01\xff\x2f\x00', fmt=0))
+        self.assertNotIn('song.mid', str(caught.exception))
+        _, notices = self.read(smf(b'\x00\xff\x7f\x00\x01\xff\x2f\x00', fmt=0))
+        self.assertEqual([n['kind'] for n in notices], ['meta-event-omitted'])
+
+    def test_track_name_decoding_notice(self):
+        for payload, changed in [(b'A\xffB', True), (b'A\xef\xbf\xbdB', False),
+                                 (b' A\xffB ', True)]:
+            with self.subTest(payload=payload):
+                seq, notices = self.read(smf(b'\x00\xff\x03' + bytes([len(payload)]) + payload +
+                                             b'\x01\xff\x2f\x00', fmt=0))
+                self.assertEqual(seq['tracks'][0]['name'], 'A\ufffdB')
+                self.assertEqual(sum(n['kind'] == 'track-name-changed' for n in notices), int(changed))
+
+    def test_dangling_note_outcomes_use_final_length(self):
+        for extra, kept in [(b'', False), (b'\x01\xc0\x00', True),
+                            (b'\x00\x90\x3d\x40\x00\x80\x3d\x00', True)]:
+            with self.subTest(extra=extra):
+                seq, notices = self.read(smf(b'\x60\x90\x3c\x40' + extra + END, fmt=0))
+                self.assertEqual(any(n['pitch'] == 60 for n in seq['tracks'][0]['notes']), kept)
+                kinds = [n['kind'] for n in notices]
+                self.assertIn('dangling-note' if kept else 'dangling-note-omitted', kinds)
+                self.assertNotIn('dangling-note-omitted' if kept else 'dangling-note', kinds)
+
+    def test_track_limit_applies_after_conductor_removal(self):
+        conductor = b'\x00\xff\x51\x03\x07\xa1\x20\x01\xff\x2f\x00'
+        musical = b'\x00\xc0\x01\x01\xff\x2f\x00'
+        seq, _ = self.read(smf(conductor, *([musical] * 64)))
+        self.assertEqual(len(seq['tracks']), 64)
+        validate_contract(seq)
+        with self.assertRaises(ValueError):
+            self.read(smf(musical, *([musical] * 64)))
+        with self.assertRaises(ValueError):
+            self.read(smf(conductor, *([musical] * 65)))
+
     def test_map_conflicts_and_simultaneous_hits(self):
         one = b'\x00\xff\x51\x03\x07\xa1\x20\x01\xff\x2f\x00'
         two = (b'\x00\xff\x51\x03\x0f\x42\x40\x00\x90\x3c\x40'

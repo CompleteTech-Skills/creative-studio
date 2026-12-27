@@ -19,6 +19,8 @@ def _fail(message):
 
 def _load(path):
     try:
+        if '..' in Path(path).parts:
+            _fail('Parent traversal is not supported.')
         path = Path(os.path.abspath(path))
         for part in (path, *path.parents):
             if stat.S_ISLNK(os.lstat(part).st_mode):
@@ -34,7 +36,7 @@ def _load(path):
                 _fail('Input exceeds the byte limit.')
             return data
     except (OSError, TypeError, RuntimeError, ValueError) as exc:
-        if isinstance(exc, ValueError) and str(exc) in ('Symlink inputs are not supported.',
+        if isinstance(exc, ValueError) and str(exc) in ('Symlink inputs are not supported.', 'Parent traversal is not supported.',
                 'Input must be a regular file of at most 8 MiB.', 'Input exceeds the byte limit.'):
             raise
         raise ValueError('Cannot read MIDI input.') from None
@@ -73,7 +75,7 @@ def read_smf(path):
     fmt = int.from_bytes(source.take(2), 'big')
     count = int.from_bytes(source.take(2), 'big')
     division = int.from_bytes(source.take(2), 'big')
-    if fmt not in (0, 1) or not 1 <= count <= LIMITS['tracks'] or (fmt == 0 and count != 1):
+    if fmt not in (0, 1) or not 1 <= count <= LIMITS['tracks'] + (fmt == 1) or (fmt == 0 and count != 1):
         _fail('Unsupported MIDI format or track count.')
     if not 1 <= division <= 960:
         _fail('Unsupported MIDI division.')
@@ -155,6 +157,8 @@ def read_smf(path):
             elif status == 0xff:
                 running = None
                 meta = reader.byte()
+                if meta >= 128:
+                    _fail('Invalid meta event type.')
                 payload = reader.take(reader.vlq())
                 if meta == 0x2f:
                     if payload or reader.pos != len(reader.data):
@@ -176,9 +180,14 @@ def read_smf(path):
                     names = ('Cb', 'Gb', 'Db', 'Ab', 'Eb', 'Bb', 'F', 'C', 'G', 'D', 'A', 'E', 'B', 'F#', 'C#', 'G#', 'D#', 'A#')
                     maps['keys'].append(dict(tick=tick, tonic=names[sf + 7 + 3 * payload[1]], scale=('major', 'minor')[payload[1]]))
                 elif meta == 3:
-                    name = payload.decode('utf-8', errors='replace')
+                    try:
+                        name = payload.decode('utf-8')
+                        decode_changed = False
+                    except UnicodeDecodeError:
+                        name = payload.decode('utf-8', errors='replace')
+                        decode_changed = True
                     clean = ''.join(' ' if ord(c) < 32 or 127 <= ord(c) <= 159 or ord(c) in (0x2028, 0x2029) or 0xd800 <= ord(c) <= 0xdfff else c for c in name).strip()[:128].strip() or None
-                    if clean != name:
+                    if decode_changed or clean != name:
                         notice('track-name-changed')
                     track['name'] = clean
                 else:
@@ -220,14 +229,18 @@ def read_smf(path):
         _fail('Unsupported sequence length.')
     for track, active in tracks:
         for (channel, pitch), (start, velocity) in active.items():
-            notices.append(dict(kind='dangling-note', tick=start, track=track['id']))
             if start < length:
+                notices.append(dict(kind='dangling-note', tick=start, track=track['id']))
                 track['notes'].append(dict(tick=start, duration_ticks=length - start, channel=channel, pitch=pitch, velocity=velocity))
+            else:
+                notices.append(dict(kind='dangling-note-omitted', tick=start, track=track['id'], channel=channel, pitch=pitch))
         track['notes'] = [note for note in track['notes'] if not note.get('discard')]
         track['notes'].sort(key=lambda note: (note['tick'], note['channel'], note['pitch']))
     result_tracks = [t for i, (t, _) in enumerate(tracks) if fmt == 0 or i != 0 or t['notes'] or t['controls'] or t['programs']]
     if not result_tracks:
         result_tracks = [tracks[0][0]]
+    if len(result_tracks) > LIMITS['tracks']:
+        _fail('Unsupported MIDI format or track count.')
     if sum(len(maps[k]) for k in maps) + sum(len(t[k]) for t in result_tracks for k in ('notes', 'controls', 'programs')) > MAX_EVENTS:
         _fail('Sequence event budget exceeded.')
     # Check the duration using original, integral microsecond tempos.
