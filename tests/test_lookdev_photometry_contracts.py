@@ -52,6 +52,43 @@ class PhotometryTests(unittest.TestCase):
                 else: value['extra'] = 1
                 with self.assertRaises(RigError): validate(value)
 
+    def test_schema_version_agrees_with_cli(self):
+        from jsonschema import Draft202012Validator
+        script = str(ROOT / 'scripts' / 'lookdev_photometry.py')
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / 'request.json'
+            for original in (IES, SPD, SCOPE):
+                for version, accepted in ((1, True), (1.0, True), (True, False), (1.1, False)):
+                    with self.subTest(kind=original['kind'], version=version):
+                        request = dict(original, schema_version=version)
+                        self.assertEqual(Draft202012Validator(schemas()[original['kind']]).is_valid(request), accepted)
+                        path.write_text(json.dumps(request), encoding='utf-8')
+                        proc = subprocess.run([sys.executable, '-S', script, 'validate', '--file', str(path)],
+                                              capture_output=True, text=True)
+                        self.assertEqual(proc.returncode == 0, accepted, proc.stderr)
+
+    def test_cli_preserves_decimal_boundaries(self):
+        script = str(ROOT / 'scripts' / 'lookdev_photometry.py')
+        cases = [
+            (SPD, 'd_lambda_nm', '100.000000000000001', False),
+            (SPD, 'd_lambda_nm', '100.000000000000000', True),
+            (SPD, 'wavelength_start_nm', '379.999999999999999', False),
+            (SPD, 'wavelength_end_nm', '780.000000000000001', False),
+            (IES, 'candela_multiplier', '-1e-400', False),
+            (SCOPE, 'clipping_min', '0.999999999999999999', True),
+            (SPD, 'd_lambda_nm', '1e-999999999', False),
+        ]
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / 'request.json'
+            for original, field, number, accepted in cases:
+                with self.subTest(field=field, number=number):
+                    request = dict(original, **{field: 'NUMBER'})
+                    payload = json.dumps(request).replace('"NUMBER"', number)
+                    path.write_text(payload, encoding='utf-8')
+                    proc = subprocess.run([sys.executable, '-S', script, 'validate', '--file', str(path)],
+                                          capture_output=True, text=True, timeout=10)
+                    self.assertEqual(proc.returncode == 0, accepted, proc.stderr)
+
     def test_cli_without_site_packages(self):
         script = str(ROOT / 'scripts' / 'lookdev_photometry.py')
         with tempfile.TemporaryDirectory() as temp:

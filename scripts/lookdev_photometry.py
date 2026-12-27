@@ -1,15 +1,24 @@
 #!/usr/bin/env python3
 """Inspect photometry request capabilities or validate a bounded JSON file."""
 import argparse
+from decimal import Decimal
 import json
 import os
 import stat
 import sys
 
-from lookdev_photometry_contracts import KINDS, MAX_SAMPLES, validate
+from lookdev_photometry_contracts import KINDS, MAX_SAMPLES, bounded_decimal, validate
 from rig_errors import RigError, decode_json, require
 
 MAX_BYTES = 1024 * 1024
+
+
+def parse_decimal(token):
+    # Bound precision and exponent before exact grid arithmetic.
+    require(len(token) <= 1024, 'PHOTOMETRY_LIMIT', 'Decimal is too long.')
+    value = Decimal(token)
+    require(bounded_decimal(value), 'PHOTOMETRY_LIMIT', 'Decimal is outside supported precision.')
+    return value
 
 
 def main():
@@ -31,7 +40,7 @@ def main():
                         'PHOTOMETRY_LIMIT', 'Input must be a regular file of at most 1 MiB.')
                 data = stream.read(MAX_BYTES + 1)
                 require(len(data) <= MAX_BYTES, 'PHOTOMETRY_LIMIT', 'Input exceeds 1 MiB.')
-            request = decode_json(data, max_bytes=MAX_BYTES)
+            request = decode_json(data, max_bytes=MAX_BYTES, parse_float=parse_decimal)
             validate(request)
             result = {'valid': True, 'kind': request['kind']}
         print(json.dumps(result, allow_nan=False))

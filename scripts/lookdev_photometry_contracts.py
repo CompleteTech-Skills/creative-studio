@@ -2,7 +2,10 @@
 
 Schemas describe individual fields. validate() also checks relationships between
 fields and rejects nonfinite numbers, which JSON Schema cannot express portably.
+Decimal values are limited to 1024 digits and an exponent from -1000 to 1000
+to bound exact arithmetic; the CLI also limits decimal tokens to 1024 characters.
 """
+from decimal import Decimal
 from fractions import Fraction
 import math
 
@@ -42,13 +45,25 @@ def schemas():
     return result
 
 
+def bounded_decimal(value):
+    """Limit exact decimal arithmetic independently of the input byte limit."""
+    return (value.is_finite() and len(value.as_tuple().digits) <= 1024
+            and abs(value.as_tuple().exponent) <= 1000)
+
+
 def _field(value, rule):
     if 'const' in rule:
+        if rule.get('type') == 'integer':
+            return (not isinstance(value, bool) and isinstance(value, (int, float, Decimal))
+                    and (not isinstance(value, Decimal) or bounded_decimal(value))
+                    and value == rule['const'])
         return type(value) is type(rule['const']) and value == rule['const']
     if 'enum' in rule:
         return isinstance(value, str) and value in rule['enum']
     if rule.get('type') == 'number':
-        if isinstance(value, bool) or not isinstance(value, (int, float)):
+        if isinstance(value, bool) or not isinstance(value, (int, float, Decimal)):
+            return False
+        if isinstance(value, Decimal) and not bounded_decimal(value):
             return False
         if isinstance(value, float) and not math.isfinite(value):
             return False
