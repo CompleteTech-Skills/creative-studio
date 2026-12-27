@@ -29,39 +29,47 @@ def _unit(vector):
     return vector / length
 
 
+def _exact_point(point):
+    # Every finite float32 is an integer multiple of 2**-149. Use exact
+    # integers for candidate intersections so even tiny skew offsets survive.
+    return tuple(int(float(x) * 2.0**149) for x in point)
+
+
+def _difference(p, q):
+    return tuple(x - y for x, y in zip(p, q))
+
+
+def _cross(u, v):
+    x, y, z = u
+    i, j, k = v
+    return y*k - z*j, z*i - x*k, x*j - y*i
+
+
+def _dot(u, v):
+    return sum(x*y for x, y in zip(u, v))
+
+
 def _segments_intersect(a, b, c, d):
     """Check corresponding float32 segments AB and CD for any intersection."""
     lower = np.maximum(np.minimum(a, b), np.minimum(c, d))
     upper = np.minimum(np.maximum(a, b), np.maximum(c, d))
-
-    def difference(p, q):
-        return tuple(x - y for x, y in zip(p, q))
-
-    def cross(u, v):
-        x, y, z = u
-        i, j, k = v
-        return y*k - z*j, z*i - x*k, x*j - y*i
-
     for row in np.flatnonzero(np.all(lower <= upper, axis=1)):
-        # Every finite float32 is an integer multiple of 2**-149. Use exact
-        # integers for candidate pairs so even tiny skew offsets survive.
-        p, q, r, s = (tuple(int(float(x) * 2.0**149) for x in points[row])
-                      for points in (a, b, c, d))
-        u, v, offset = difference(q, p), difference(s, r), difference(r, p)
-        normal = cross(u, v)
+        p, q, r, s = (_exact_point(points[row]) for points in (a, b, c, d))
+        u, v, offset = _difference(q, p), _difference(s, r), _difference(r, p)
+        normal = _cross(u, v)
         if not any(normal):
             # Collinear segments with overlapping bounding boxes meet.
-            if not any(cross(offset, u)) and not any(cross(offset, v)):
+            if not any(_cross(offset, u)) and not any(_cross(offset, v)):
                 return True
             continue
-        if sum(x*y for x, y in zip(normal, offset)):
+        if _dot(normal, offset):
             continue  # Skew lines.
         # Solve p + t*u = r + w*v in a nondegenerate projection.
         # Compare both numerators to the shared denominator without division.
         axis = next(i for i, value in enumerate(normal) if value)
         low, high = sorted((0, normal[axis]))
-        if (low <= cross(offset, v)[axis] <= high
-                and low <= cross(offset, u)[axis] <= high):
+        if (low <= _cross(offset, v)[axis] <= high
+                and low <= _cross(offset, u)[axis] <= high):
             return True
     return False
 
@@ -77,6 +85,59 @@ def _check_tube_perimeters(near, far, diagonal_step):
             for d in (c, (c + diagonal_step) % sides):
                 if _segments_intersect(near[:, a], near[:, b], near[:, c], far[:, d]):
                     raise ValueError('Guide produces a crossing at a float32 tube perimeter')
+
+
+def _segment_hits_triangle(p, q, a, b, c):
+    """Test an exact segment against a triangle, including endpoint contact."""
+    normal = _cross(_difference(b, a), _difference(c, a))
+    h = _dot(normal, _difference(p, a))
+    k = _dot(normal, _difference(q, a))
+    if h * k > 0:
+        return False  # Both endpoints strictly on the same side of the plane.
+
+    edges = ((a, b), (b, c), (c, a))
+    if h or k:
+        # Viewed along PQ, the triangle's oriented edges must all put the
+        # line on the same side. These signed volumes need no division.
+        direction = _difference(q, p)
+        signs = [_dot(direction, _cross(_difference(u, p), _difference(v, p)))
+                 for u, v in edges]
+        return min(signs) >= 0 or max(signs) <= 0
+
+    # Coplanar: look for separation along each in-plane edge normal.
+    for u, v in (*edges, (p, q)):
+        axis = _cross(normal, _difference(v, u))
+        segment = (_dot(axis, p), _dot(axis, q))
+        triangle = (_dot(axis, a), _dot(axis, b), _dot(axis, c))
+        if max(segment) < min(triangle) or max(triangle) < min(segment):
+            return False
+    return True
+
+
+def _check_tube_triangles(rows, triangles):
+    """Compare nonincident edges and faces within each two-ring strip."""
+    stride = rows.shape[1]
+    sides = stride - 1
+    # Every strip repeats the first strip's topology. Weld the UV seam
+    # on each ring before collecting edges and testing incidence.
+    faces = [tuple(i - sides if i % stride == sides else i for i in face)
+             for face in triangles[:2*sides].tolist()]
+    edges = {tuple(sorted((u, v))) for face in faces
+             for u, v in zip(face, face[1:] + face[:1])}
+    strips = np.concatenate((rows[:-1], rows[1:]), axis=1)
+    for face in faces:
+        a, b, c = (strips[:, i] for i in face)
+        low = np.minimum(np.minimum(a, b), c)
+        high = np.maximum(np.maximum(a, b), c)
+        for u, v in edges:
+            if u in face or v in face:
+                continue
+            p, q = strips[:, u], strips[:, v]
+            lower = np.maximum(low, np.minimum(p, q))
+            upper = np.minimum(high, np.maximum(p, q))
+            for row in np.flatnonzero(np.all(lower <= upper, axis=1)):
+                if _segment_hits_triangle(*(_exact_point(x[row]) for x in (p, q, a, b, c))):
+                    raise ValueError('A float32 tube edge intersects a nonincident triangle')
 
 
 def _sample(points, spline, t):
@@ -227,6 +288,8 @@ def generate_geometry(guide):
     if (not np.isfinite(face_normals).all() or np.any(np.linalg.norm(face_normals, axis=1) <= 1e-12)
             or np.any(np.sum(face_normals * portable_normals, axis=1) <= 0)):
         raise ValueError('Guide produces degenerate geometry')
+    if sides > 1:
+        _check_tube_triangles(rows, triangles)
     normals = np.zeros_like(positions)
     for corner in range(3):
         np.add.at(normals, triangles[:, corner], face_normals)

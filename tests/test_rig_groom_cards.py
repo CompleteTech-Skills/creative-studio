@@ -33,7 +33,15 @@ class GroomCardsTests(unittest.TestCase):
                      width_profile=[.25, .25], control_points=[[1, y, z] for y, z in yz])
         with self.assertRaisesRegex(ValueError, error):
             groom_cards.generate_geometry(case)
-        groom_cards.generate_geometry(dict(case, control_points=[[0, y, z] for y, z in yz]))
+        skew = dict(case, control_points=[[0, y, z] for y, z in yz])
+        if section == 'ribbon':
+            groom_cards.generate_geometry(skew)
+        else:
+            # The two skew edges miss each other, but a diagonal still
+            # pierces a face. A thinner, more finely sampled tube is clear.
+            with self.assertRaisesRegex(ValueError, 'triangle'):
+                groom_cards.generate_geometry(skew)
+            groom_cards.generate_geometry(dict(skew, segments=16, width_profile=[.01, .01]))
 
     def test_float32_ribbon_edge_crossing(self):
         for tip in (.25, .125):
@@ -89,7 +97,10 @@ class GroomCardsTests(unittest.TestCase):
         # Shift the tip ring one float32 step in Y while preserving its tangent.
         for point in case['control_points'][2:]:
             point[1] += 2**-21
-        groom_cards.generate_geometry(case)
+        # The edges now miss, but diagonal 3-7 cuts triangle (0, 1, 5).
+        with self.assertRaisesRegex(ValueError, 'triangle'):
+            groom_cards.generate_geometry(case)
+        groom_cards.generate_geometry(dict(case, segments=16, width_profile=[.01, .01]))
 
     def test_float32_perimeter_diagonal_crossing(self):
         def bend(y, reverse):
@@ -103,7 +114,33 @@ class GroomCardsTests(unittest.TestCase):
             with self.subTest(reverse=reverse):
                 with self.assertRaisesRegex(ValueError, 'crossing'):
                     groom_cards.generate_geometry(bend(5.00000001, reverse))
-                groom_cards.generate_geometry(bend(5.000001, reverse))
+                # Just above the root plane, diagonal 3-7 pierces triangle
+                # (1, 2, 6). In reverse, closing edge 3-0 pierces (1, 6, 5).
+                case = bend(5.000001, reverse)
+                with self.assertRaisesRegex(ValueError, 'triangle'):
+                    groom_cards.generate_geometry(case)
+                groom_cards.generate_geometry(dict(case, width_profile=[.5, .5]))
+
+    def test_float32_tube6_triangle_crossing(self):
+        # In the second strip the seam diagonal (7, 19) cuts (11, 12, 18).
+        case = guide(spline='catmull-rom', cross_section='tube6', segments=2, twist_rad=0,
+                     width_profile=[.25, 2, 2],
+                     control_points=[[3.25, -4, 4.5], [4, 4, 4], [3.25, 4, 4.5]])
+        with self.assertRaisesRegex(ValueError, 'triangle'):
+            groom_cards.generate_geometry(case)
+        # Move the tip farther along Y to clear the second ring.
+        case['control_points'][-1][1] = 6
+        groom_cards.generate_geometry(case)
+
+    def test_segment_triangle_contact(self):
+        face = ((0, 0, 0), (4, 0, 0), (0, 4, 0))
+        hits = groom_cards._segment_hits_triangle
+        # Endpoint contact and a segment entirely inside the triangle.
+        self.assertTrue(hits((1, 1, 1), (1, 1, 0), *face))
+        self.assertTrue(hits((1, 1, 0), (1, 2, 0), *face))
+        # Both segments overlap the bounding box but miss the triangle.
+        self.assertFalse(hits((2, 3, 0), (3, 2, 0), *face))
+        self.assertFalse(hits((3, 3, -1), (3, 3, 1), *face))
 
     def test_float32_perimeter_longitudinal_crossing(self):
         # Closing edge 3-4 meets longitudinal edge 2-7.
