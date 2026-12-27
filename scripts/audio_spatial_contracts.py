@@ -8,6 +8,7 @@ from copy import deepcopy
 import math
 from pathlib import Path
 import re
+import unicodedata
 import wave
 
 from portable_paths import existing_relative
@@ -104,10 +105,10 @@ def _wav(root, ref, rate):
     existing_relative(ref, profile='scene3d')
     if not ref.lower().endswith('.wav'):
         raise ValueError('wav_ref must name a WAV file')
-    path = (root / ref).resolve()
-    if not path.is_relative_to(root):
-        raise ValueError('wav_ref escapes the scene directory')
     try:
+        path = (root / ref).resolve()
+        if not path.is_relative_to(root):
+            raise ValueError('wav_ref escapes the scene directory')
         size = path.stat().st_size
         if not 0 < size <= MAX_WAV_BYTES or not path.is_file():
             raise ValueError('WAV file size exceeds limit')
@@ -144,7 +145,7 @@ def validate_scene(value, root):
     emitters = value['emitters']
     if not isinstance(emitters, list) or not 1 <= len(emitters) <= MAX_EMITTERS:
         raise ValueError('invalid emitter count')
-    root = Path(root).resolve(); names = set(); total = 0
+    root = Path(root).resolve(); names = set(); paths = {}; total = 0
     for emitter in emitters:
         _fields(emitter, ('id', 'wav_ref', 'gain_db', 'ref_distance_m', 'rolloff', 'air_absorption', 'doppler_scale', 'trajectory'), 'emitter')
         name = emitter['id']
@@ -156,7 +157,16 @@ def validate_scene(value, root):
         for field in ('rolloff', 'air_absorption', 'doppler_scale'):
             _number(emitter[field], field, 0)
         _trajectory(emitter['trajectory'])
-        total += _wav(root, emitter['wav_ref'], rate)
+        ref = existing_relative(emitter['wav_ref'], profile='scene3d')
+        parts = ref.split('/')
+        for index in range(1, len(parts) + 1):
+            prefix = '/'.join(parts[:index])
+            folded = unicodedata.normalize('NFC', prefix.casefold())
+            entry = (prefix, index == len(parts))
+            if folded in paths and paths[folded] != entry:
+                raise ValueError('portable WAV path collision')
+            paths[folded] = entry
+        total += _wav(root, ref, rate)
         if total > MAX_TOTAL_WAV_BYTES:
             raise ValueError('aggregate WAV size exceeds limit')
     return {'valid': True, 'kind': value['kind'], 'output_mode': value['output_mode'], 'emitters': len(emitters)}

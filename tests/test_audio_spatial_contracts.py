@@ -6,6 +6,7 @@ import struct
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 import wave
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -65,6 +66,46 @@ class SpatialTests(unittest.TestCase):
         (self.root / 'source.wav').write_bytes(b'not a wave')
         with self.assertRaises(ValueError):
             self.validate(scene())
+
+    def test_wav_references_must_have_portable_distinct_paths(self):
+        for first, second, valid in (
+            ('Voice.wav', 'Voice.wav', True),
+            ('Dir/one.wav', 'Dir/two.wav', True),
+            ('Voice.wav', 'voice.wav', False),
+            ('Dir/one.wav', 'dir/two.wav', False),
+            ('Voice.wav', 'Voice.wav/nested.wav', False),
+            ('Voice.wav/nested.wav', 'Voice.wav', False),
+            ('Voice.wav', 'VOICE.wav/nested.wav', False),
+            ('VOICE.wav/nested.wav', 'Voice.wav', False),
+        ):
+            with self.subTest(first=first, second=second):
+                value = scene()
+                value['emitters'][0]['wav_ref'] = first
+                other = copy.deepcopy(value['emitters'][0])
+                other.update(id='second', wav_ref=second)
+                value['emitters'].append(other)
+                with patch('audio_spatial_contracts._wav', return_value=1):
+                    if valid:
+                        self.assertTrue(self.validate(value)['valid'])
+                    else:
+                        with self.assertRaisesRegex(ValueError, 'collision'):
+                            self.validate(value)
+
+    def test_cli_rejects_symlink_loop_cleanly(self):
+        source = self.root / 'source.wav'
+        source.unlink()
+        try:
+            source.symlink_to('source.wav')
+        except (OSError, NotImplementedError) as exc:
+            self.skipTest(f'symlinks unavailable: {exc}')
+        spec = self.root / 'scene.json'
+        spec.write_text(json.dumps(scene()))
+        result = subprocess.run(
+            [sys.executable, '-S', str(ROOT / 'scripts/audio_spatial.py'),
+             'validate', '--file', str(spec)], capture_output=True, text=True)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn('validation failed:', result.stderr)
+        self.assertNotIn('Traceback', result.stderr)
 
     def test_pcm_data_must_contain_complete_frames(self):
         def make_wav(data, declared):
