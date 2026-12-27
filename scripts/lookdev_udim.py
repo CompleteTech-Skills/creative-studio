@@ -66,22 +66,28 @@ def verify_udim_set(root, manifest, *, limits=Limits(), total_bytes=64 * 1024 * 
         for entry in sorted(entries, key=lambda item: item['id']):
             number = entry['id']
             parts = pattern.replace('<UDIM>', str(number)).split('/')
-            directory = os.dup(root_fd)
             try:
-                for part in parts[:-1]:
-                    child = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=directory)
+                directory = os.dup(root_fd)
+                try:
+                    for part in parts[:-1]:
+                        child = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=directory)
+                        parent, directory = directory, child
+                        os.close(parent)
+                    fd = os.open(parts[-1], os.O_RDONLY | os.O_NOFOLLOW | getattr(os, 'O_NONBLOCK', 0), dir_fd=directory)
+                    try:
+                        stream = os.fdopen(fd, 'rb')
+                    except BaseException:
+                        os.close(fd)
+                        raise
+                    with stream:
+                        info = os.fstat(stream.fileno())
+                        if not stat.S_ISREG(info.st_mode):
+                            raise OSError('not a regular file')
+                        payload = stream.read(entry['bytes'] + 1)
+                finally:
                     os.close(directory)
-                    directory = child
-                fd = os.open(parts[-1], os.O_RDONLY | os.O_NOFOLLOW | getattr(os, 'O_NONBLOCK', 0), dir_fd=directory)
-                with os.fdopen(fd, 'rb') as stream:
-                    info = os.fstat(stream.fileno())
-                    if not stat.S_ISREG(info.st_mode):
-                        raise OSError('not a regular file')
-                    payload = stream.read(entry['bytes'] + 1)
             except (OSError, ValueError):
                 raise RigError('UDIM_FILE', f'Tile {number} cannot be read safely.', asset=str(number)) from None
-            finally:
-                os.close(directory)
             require(len(payload) == entry['bytes'] and hashlib.sha256(payload).hexdigest() == entry['sha256'],
                     'UDIM_HASH', f'Tile {number} differs from its declared bytes or SHA-256.', asset=str(number))
             if first is not None:
@@ -96,5 +102,8 @@ def verify_udim_set(root, manifest, *, limits=Limits(), total_bytes=64 * 1024 * 
             require(retained <= limits.working_bytes, 'UDIM_LIMIT', 'Decoded tiles exceed the aggregate memory limit.')
             result[number] = tile
     finally:
-        os.close(root_fd)
+        try:
+            os.close(root_fd)
+        except OSError:
+            raise RigError('UDIM_FILE', 'Cannot close the supplied root directory.') from None
     return result

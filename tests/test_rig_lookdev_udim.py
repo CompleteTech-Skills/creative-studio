@@ -1,9 +1,12 @@
 import hashlib
 import io
+import errno
+import os
 import pathlib
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1] / 'scripts'))
 from PIL import Image
@@ -104,6 +107,49 @@ class UdimTests(unittest.TestCase):
         try: path.symlink_to(self.root / 'outside')
         except OSError: self.skipTest('symlinks unavailable')
         self.error('UDIM_FILE')
+
+    @unittest.skipUnless(os.name == 'posix' and os.open in os.supports_dir_fd and
+                         hasattr(os, 'O_NOFOLLOW') and hasattr(os, 'O_DIRECTORY'),
+                         'descriptor-relative no-follow open unavailable')
+    def test_descriptor_failures_are_reported_and_acquired_descriptors_closed(self):
+        self.add(1001)
+        original_open, original_dup, original_close = os.open, os.dup, os.close
+        for failure in ('dup', 'parent_close', 'directory_close', 'root_close', 'fdopen'):
+            with self.subTest(failure=failure):
+                acquired = []
+                closed = []
+
+                def track_open(*args, **kwargs):
+                    fd = original_open(*args, **kwargs)
+                    acquired.append(fd)
+                    return fd
+
+                def track_dup(fd):
+                    if failure == 'dup':
+                        raise OSError(errno.EMFILE, 'too many files')
+                    duplicate = original_dup(fd)
+                    acquired.append(duplicate)
+                    return duplicate
+
+                def track_close(fd):
+                    closed.append(fd)
+                    original_close(fd)
+                    index = {'root_close': 0, 'parent_close': 1, 'directory_close': 2}.get(failure)
+                    if index is not None and fd == acquired[index]:
+                        raise OSError(errno.EIO, 'close failed')
+
+                with mock.patch.object(u.os, 'open', side_effect=track_open), \
+                     mock.patch.object(u.os, 'dup', side_effect=track_dup), \
+                     mock.patch.object(u.os, 'close', side_effect=track_close):
+                    with mock.patch.object(u.os, 'supports_dir_fd', {u.os.open}):
+                        if failure == 'fdopen':
+                            with mock.patch.object(u.os, 'fdopen', side_effect=OSError(errno.EMFILE, 'fdopen failed')):
+                                self.error('UDIM_FILE')
+                        else:
+                            self.error('UDIM_FILE')
+                # fdopen owns and closes the tile descriptor when it succeeds.
+                if failure in ('dup', 'parent_close', 'fdopen'):
+                    self.assertCountEqual(closed, acquired)
 
 
 if __name__ == '__main__': unittest.main()
