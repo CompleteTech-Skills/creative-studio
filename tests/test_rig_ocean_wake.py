@@ -39,6 +39,19 @@ class WakeTests(unittest.TestCase):
         self.assertNotEqual(heights[3], 0.)
         self.assertEqual(heights[3], wake_height(-1., 0., track))
 
+    def test_unrepresentable_coordinates_and_spacing(self):
+        track = [dict(time=0., position=(-1e308, 0.), heading=0., speed=1.)]
+        rotated = [dict(time=0., position=(0., 0.), heading=math.pi / 4, speed=1.)]
+        spacing = [dict(time=t, position=(0., 0.), heading=0., speed=1.)
+                   for t in (-1e308, 1e308)]
+        with np.errstate(over="raise", invalid="raise"):
+            for x, z, samples in ((1e308, 0., track),
+                                  (1.7e308, 1.7e308, rotated),
+                                  (0., 0., spacing)):
+                with self.subTest(x=x, z=z, samples=samples):
+                    with self.assertRaises(ValueError):
+                        wake_height(x, z, samples)
+
     def test_heading_rotation_translation_and_repeat(self):
         original = wake_height(self.x, self.z, self.track)
         rotated = [dict(time=0., position=(3., -2.), heading=math.pi / 2, speed=5.)]

@@ -20,6 +20,7 @@ def wake_height(x, z, samples):
 
     Samples are mappings with ``time``, ``position``, ``heading`` and ``speed``.
     Times must be finite and strictly increasing; speeds must be nonnegative.
+    Translated and rotated coordinates and sample spacing must be representable.
     Empty samples produce a zero field. Inputs are never modified.
     """
     x, z = np.broadcast_arrays(np.asarray(x, dtype=float), np.asarray(z, dtype=float))
@@ -47,8 +48,9 @@ def wake_height(x, z, samples):
         weights = [1.0]
     else:
         times = np.array([row[0] for row in track])
-        intervals = np.diff(times)
-        duration = times[-1] - times[0]
+        with np.errstate(over='ignore'):
+            intervals = np.diff(times)
+            duration = times[-1] - times[0]
         if not np.all(np.isfinite(intervals)) or not math.isfinite(duration):
             raise ValueError('Sample spacing must be finite')
         weights = np.empty(len(track))
@@ -58,10 +60,14 @@ def wake_height(x, z, samples):
     for weight, (_, px, pz, heading, speed) in zip(weights, track):
         if speed == 0:
             continue
-        dx, dz = x - px, z - pz
-        c, s = math.cos(heading), math.sin(heading)
-        aft = -(dx * c + dz * s)
-        lateral = -dx * s + dz * c
+        with np.errstate(over='ignore', invalid='ignore'):
+            dx, dz = x - px, z - pz
+            c, s = math.cos(heading), math.sin(heading)
+            aft = -(dx * c + dz * s)
+            lateral = -dx * s + dz * c
+        if not (np.all(np.isfinite(dx)) and np.all(np.isfinite(dz))
+                and np.all(np.isfinite(aft)) and np.all(np.isfinite(lateral))):
+            raise ValueError('Translated and rotated coordinates must be finite')
         angle = np.arctan2(np.abs(lateral), np.maximum(aft, 0))
         # Smoothstep to zero at the Kelvin angle and at the stern.
         u = np.clip((_KELVIN_ANGLE - angle) / math.radians(3), 0, 1)
