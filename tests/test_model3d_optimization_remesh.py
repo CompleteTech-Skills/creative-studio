@@ -270,4 +270,20 @@ class Remesh(unittest.TestCase):
             vertex_cluster_remesh(combined,cell_size=.1,source_version='v1')
         self.assertEqual(error.exception.report['code'],'MODEL3D_REMESH_TOPOLOGY')
 
+    def test_remesh_volume_handles_disjoint_opposite_winding_shells(self):
+        from model3d_optimization_remesh import closed_mesh_volume
+        one=self.sphere()
+        single_vol=closed_mesh_volume(one.positions,one.triangles)['volume_m3']
+        n=len(one.positions)
+        two=Mesh('pair',np.vstack([one.positions,one.positions+np.array([3.,0.,0.])]),
+                 np.vstack([one.triangles,one.triangles[:,[0,2,1]]+n]))
+        result=vertex_cluster_remesh(two,cell_size=.3,source_version='v1')
+        self.assertEqual(result.report['components'],2)
+        vol=result.report['volume']
+        self.assertTrue(vol['available'])
+        self.assertTrue(vol['closed'])
+        self.assertAlmostEqual(vol['source_m3'],2.0*single_vol,places=10)
+        self.assertGreater(vol['target_m3'],single_vol)
+        self.assertLess(vol['target_m3'],vol['source_m3'])
+
 if __name__=='__main__':unittest.main()

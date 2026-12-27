@@ -20,13 +20,16 @@ silently replaces a numeric budget.
 For each mesh and level, surface distance is bounded in both directions
 (source to target and target to source) across all vertices and triangle
 interiors using a deterministic Morton-ordered 4-ary AABB BVH with convexity,
-orthogonal projection-patch, and iterative 1-to-4 subdivision bounds. Because
-every vertex and triangle interior is covered in both directions, small raised
-spikes on unsampled vertices or ridges inside coarse triangles cannot slip past
-`max_distance`. `distance_budget` (`--distance-budget`, 1 to 200,000,000,
-default 50,000,000) caps point-to-triangle distance tests per mesh direction so
-dense meshes up to the native memory limit run with default settings while
-pathological inputs still stay bounded.
+orthogonal projection-patch, and iterative 1-to-4 subdivision bounds. Pruned
+regions retain their certified upper bounds and any region exceeding
+`max_distance` is refined rather than discarded inside the search tolerance, so
+small raised spikes on unsampled vertices or holes and ridges inside triangles
+cannot slip past `max_distance`. `distance_budget` (`--distance-budget`, 1 to
+200,000,000, default 50,000,000) caps all point-to-triangle distance tests per
+mesh direction (BVH queries, convexity checks, centroid checks and subdivision
+bounds) and BVH traversal batches live pair arrays against the native
+`memory_bytes` limit so dense or overlapping meshes stay bounded in both work
+and memory.
 
 The silhouette check also has a work limit. `pixel_budget` (`--pixel-budget`,
 1 to 20,000,000, default 4,000,000) caps raster tests for each mesh in each
@@ -67,13 +70,16 @@ all vertices and triangle interiors, before/after enclosed volumes for closed
 meshes, and front/side/top pixel silhouette IoUs in one common per-pair viewport.
 Opposite orthographic views have the same silhouette.
 
-For closed, manifold, consistently wound meshes, `comparison.volume` (and
-`remesh.volume`, plus the per-level `volume` summary when all parts are closed)
-records `available: true`, `closed: true`, `unit: "cubic_meter"`,
-`source_m3`, `target_m3`, `delta_m3`, `relative_change`, and `ratio`. Open
-surfaces (or non-manifold / inconsistently wound meshes) record
-`available: false`, `closed: false`, `delta_m3: null`, `relative_change: null`,
-`ratio: null`, and a `reason` string.
+For closed, manifold, consistently wound meshes (including manifold vertex
+links), `comparison.volume` (and `remesh.volume`, plus the per-level `volume`
+summary when all parts are closed) records `available: true`, `closed: true`,
+`unit: "cubic_meter"`, `source_m3`, `target_m3`, `delta_m3`, `relative_change`,
+and `ratio`. Multi-shell meshes classify disjoint solids versus nested cavities
+so separate shells with opposite windings add rather than cancel, while
+intersecting, touching, or ambiguously wound nested shells record
+`available: false`. Open surfaces (or non-manifold / pinched / inconsistently
+wound meshes) record `available: false`, `closed: false`, `delta_m3: null`,
+`relative_change: null`, `ratio: null`, and a `reason` string.
 
 **CAD and hard-edge parts:** vertex clustering averages vertices inside each
 grid cell and can lose substantial volume on closed CAD parts with fine convex

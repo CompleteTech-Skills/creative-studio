@@ -134,10 +134,148 @@ class OptimizationTests(unittest.TestCase):
         hole_measured=compare_meshes(coarse,holey)
         # Missing triangle on a 4x4 grid over [0,1]^2 has legs 0.25, hypotenuse 0.25*sqrt(2),
         # inradius = (0.25 + 0.25 - 0.25*sqrt(2))/2 ~= 0.07322!
-        self.assertGreater(hole_measured['surface_distance_forward_max'],0.07)
+        inradius=(0.25+0.25-0.25*np.sqrt(2.0))/2.0
+        self.assertGreaterEqual(hole_measured['surface_distance_forward_max'],inradius)
         self.assertLess(hole_measured['surface_distance_forward_max'],0.08)
         self.assertLess(hole_measured['surface_distance_reverse_max'],1e-10)
         self.assertFalse(hole_measured['volume']['available'])
+
+    def test_pruned_surface_distance_bounds_cover_sub_tolerance_hole_and_enforce_limit(self):
+        # Cube in [1,2]^3 sets the scale factor to 4 (absolute tolerance 4e-7 m), while a separate
+        # tiny right triangle at the origin has legs 2^-24 m. Splitting the tiny triangle at edge
+        # midpoints and omitting the central triangle leaves all vertices on the opposite surface
+        # and an analytic hole inradius of ~8.73e-9 m, well below the 4e-7 m search tolerance.
+        cube=box(name='c');cube.attributes={}
+        cube.positions=cube.positions+np.array([1.5,1.5,1.5])
+        h=2.0**-24
+        n0=len(cube.positions)
+        src_pos=np.vstack([cube.positions,[[0.,0.,0.],[h,0.,0.],[0.,h,0.]]])
+        src_tri=np.vstack([cube.triangles,[[n0,n0+1,n0+2]]])
+        tgt_pos=np.vstack([cube.positions,[[0.,0.,0.],[h,0.,0.],[0.,h,0.],
+                                           [h/2,0.,0.],[h/2,h/2,0.],[0.,h/2,0.]]])
+        corner_tris=[[n0,n0+3,n0+5],[n0+3,n0+1,n0+4],[n0+5,n0+4,n0+2]]
+        tgt_hole_tri=np.vstack([cube.triangles,corner_tris])
+        tgt_full_tri=np.vstack([cube.triangles,corner_tris+[[n0+3,n0+4,n0+5]]])
+        src=Mesh('src',src_pos,src_tri)
+        tgt_hole=Mesh('tgt_hole',tgt_pos,tgt_hole_tri)
+        tgt_full=Mesh('tgt_full',tgt_pos,tgt_full_tri)
+        inradius=h/4.0*(2.0-float(np.sqrt(2.0)))
+
+        # Unbounded comparison must preserve the pruned triangle's certified upper bound (>= inradius).
+        measured=compare_meshes(src,tgt_hole)
+        self.assertGreaterEqual(measured['surface_distance_forward_max'],inradius)
+        self.assertGreaterEqual(measured['surface_distance_max'],inradius)
+        self.assertLess(measured['surface_distance_reverse_max'],1e-12)
+        # Reversed argument order covers the reverse direction equally.
+        swapped=compare_meshes(tgt_hole,src)
+        self.assertGreaterEqual(swapped['surface_distance_reverse_max'],inradius)
+        self.assertGreaterEqual(swapped['surface_distance_max'],inradius)
+
+        # When max_distance falls below the search tolerance (1e-9 m < 8.73e-9 m < 4e-7 m),
+        # the search must refine instead of pruning the gap, rejecting the hole while accepting
+        # the intact subdivided triangle.
+        gated=compare_meshes(src,tgt_hole,_stop_above=1e-9)
+        self.assertGreater(gated['surface_distance_max'],1e-9)
+        self.assertGreaterEqual(gated['surface_distance_max'],inradius)
+        intact=compare_meshes(src,tgt_full,_stop_above=1e-9)
+        self.assertLessEqual(intact['surface_distance_max'],1e-9)
+
+        # Relative-tolerance gap: a max_distance placed between lower and upper on a real LOD
+        # is never accepted unless the certified upper bound is <= max_distance.
+        base_res=self.generate()
+        comp=base_res.report['levels'][0]['parts'][0]['comparison']
+        tight_limit=comp['surface_distance_lower_bound']*(1.0-1e-6)
+        with self.assertRaises(RigError) as caught:
+            generate_lods(self.geometry,cell_sizes=[.08,.16],source_version='source-v1',
+                          regenerate_normals=True,max_distance=tight_limit,min_silhouette_iou=.85)
+        self.assertEqual(caught.exception.report['code'],'MODEL3D_LOD_QUALITY')
+
+    def test_distance_budget_counts_all_point_triangle_pairs(self):
+        import math
+        from unittest.mock import patch
+        import model3d_optimization as opt
+
+        orig_d2=opt._point_tri_d2
+        count=[0]
+        def counting_d2(p,a,b,c):
+            count[0]+=math.prod(np.broadcast_shapes(p.shape[:-1],a.shape[:-1],b.shape[:-1],c.shape[:-1]))
+            return orig_d2(p,a,b,c)
+
+        # 1. Tetrahedron compared to itself: 4*8=32 BVH tests plus convexity tests on mixed-face triangles.
+        tet_v=np.array([[0.,0.,0.],[1.,0.,0.],[0.,1.,0.],[0.,0.,1.]])
+        tet_f=np.array([[0,2,1],[0,1,3],[0,3,2],[1,2,3]])
+        tet=Mesh('tet',tet_v,tet_f)
+        with patch.object(opt,'_point_tri_d2',side_effect=counting_d2):
+            count[0]=0
+            with self.assertRaises(RigError) as caught:
+                compare_meshes(tet,tet,distance_budget=32)
+            self.assertEqual(caught.exception.report['code'],'MODEL3D_LOD_METRIC_BUDGET')
+            self.assertLessEqual(count[0],32)
+
+            count[0]=0
+            measured=compare_meshes(tet,tet,distance_budget=500)
+            self.assertEqual(sum(measured['distance_tests']),count[0])
+            self.assertGreater(measured['distance_tests'][0],32)
+
+            limit=measured['distance_tests'][0]-1
+            count[0]=0
+            with self.assertRaises(RigError) as caught2:
+                compare_meshes(tet,tet,distance_budget=limit)
+            self.assertEqual(caught2.exception.report['code'],'MODEL3D_LOD_METRIC_BUDGET')
+            self.assertLessEqual(count[0],limit)
+
+        # 2. Coarse vs ridged box exercises BVH, initial compute_ub, centroid check, and subdivision compute_ub.
+        base_v=np.array([[0.,0,0],[1,0,0],[1,1,0],[0,1,0],[0,0,-1],[1,0,-1],[1,1,-1],[0,1,-1]])
+        side_and_bot=[[4,6,5],[4,7,6],[0,4,5],[0,5,1],[1,5,6],[1,6,2],[2,6,7],[2,7,3],[3,7,4],[3,4,0]]
+        coarse=Mesh('box',base_v,np.array([[0,1,2],[0,2,3]]+side_and_bot))
+        ridged_v=np.vstack([base_v,[[0.5,0.5,0.25]]])
+        ridged=Mesh('box',ridged_v,np.array([[0,1,8],[1,2,8],[2,3,8],[3,0,8]]+side_and_bot))
+        with patch.object(opt,'_point_tri_d2',side_effect=counting_d2):
+            count[0]=0
+            measured_r=compare_meshes(coarse,ridged)
+            self.assertEqual(sum(measured_r['distance_tests']),count[0])
+            fwd_limit=measured_r['distance_tests'][0]-1
+            count[0]=0
+            with self.assertRaises(RigError) as caught3:
+                compare_meshes(coarse,ridged,distance_budget=fwd_limit)
+            self.assertEqual(caught3.exception.report['code'],'MODEL3D_LOD_METRIC_BUDGET')
+            self.assertLessEqual(count[0],fwd_limit)
+
+    def test_overlapping_components_stay_within_memory_limit_during_bvh_query(self):
+        import tracemalloc
+        # Coincident independent regular tetrahedra at alternating corners of [0,1]^3:
+        # every face AABB spans [0,1]^3, so breadth-first expansion would allocate tens of MiB
+        # before ever checking leaf work. Batched depth-first traversal caps live arrays.
+        base_v=np.array([[0.,0.,0.],[1.,1.,0.],[1.,0.,1.],[0.,1.,1.]])
+        base_f=np.array([[0,1,2],[0,2,3],[0,3,1],[1,3,2]])
+        n_comp=512
+        ov_v=np.tile(base_v,(n_comp,1))
+        ov_f=np.vstack([base_f+4*i for i in range(n_comp)])
+        overlapping=Mesh('ov',ov_v,ov_f)
+        mem_limit=8*1024*1024
+        tracemalloc.start()
+        try:
+            with self.assertRaises(RigError) as caught:
+                compare_meshes(overlapping,overlapping,distance_budget=50_000,
+                               limits={'memory_bytes':mem_limit})
+            _,peak=tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
+        self.assertEqual(caught.exception.report['code'],'MODEL3D_LOD_METRIC_BUDGET')
+        self.assertLess(peak,mem_limit)
+
+        # Small overlapping set under a tight memory limit still returns exact zero distance.
+        small_v=np.tile(base_v,(4,1))
+        small_f=np.vstack([base_f+4*i for i in range(4)])
+        small=Mesh('small_ov',small_v,small_f)
+        res=compare_meshes(small,small,limits={'memory_bytes':256*1024})
+        self.assertLess(res['surface_distance_max'],1e-12)
+        self.assertFalse(res['volume']['available'])
+
+        # Pre-allocation estimate rejects a mesh whose BVH exceeds a tiny memory budget.
+        with self.assertRaises(RigError) as mem_err:
+            compare_meshes(overlapping,overlapping,limits={'memory_bytes':1024})
+        self.assertEqual(mem_err.exception.report['code'],'RIG_LIMIT_MEMORY')
 
     def test_surface_distance_bound_holds_across_shapes_scales_and_offsets(self):
         from model3d_topology import subdivide_mesh
@@ -294,6 +432,95 @@ class OptimizationTests(unittest.TestCase):
         self.assertGreater(pvol['source_m3'],0.0)
         self.assertLess(pvol['target_m3'],pvol['source_m3'])
         self.assertLess(pvol['relative_change'],-0.02)
+
+    def test_closed_mesh_volume_disjoint_nested_and_pinched_shells(self):
+        from model3d_optimization_remesh import closed_mesh_volume
+        unit=box(name='cube');unit.attributes={}
+        inward=copy.deepcopy(unit);inward.triangles=inward.triangles[:,[0,2,1]]
+
+        # 1. Disjoint unit cubes with opposite windings add to 2 m^3 instead of cancelling to 0.
+        shifted=unit.positions+np.array([3.,0.,0.])
+        n=len(unit.positions)
+        disjoint_opp_v=np.vstack([unit.positions,shifted])
+        disjoint_opp_f=np.vstack([unit.triangles,inward.triangles+n])
+        self.assertAlmostEqual(closed_mesh_volume(disjoint_opp_v,disjoint_opp_f)['volume_m3'],2.0,places=12)
+        # Both inward and both outward disjoint cubes also report 2 m^3.
+        self.assertAlmostEqual(
+            closed_mesh_volume(disjoint_opp_v,np.vstack([inward.triangles,inward.triangles+n]))['volume_m3'],
+            2.0,places=12,
+        )
+        self.assertAlmostEqual(
+            closed_mesh_volume(disjoint_opp_v,np.vstack([unit.triangles,unit.triangles+n]))['volume_m3'],
+            2.0,places=12,
+        )
+        # Face-touching disjoint cubes (x in [-0.5,0.5] and [0.5,1.5]) with opposite windings add to 2 m^3.
+        touch_v=np.vstack([unit.positions,unit.positions+np.array([1.,0.,0.])])
+        self.assertAlmostEqual(closed_mesh_volume(touch_v,disjoint_opp_f)['volume_m3'],2.0,places=12)
+
+        # 2. Nested cavities subtract in both global winding conventions, and combine cleanly with disjoint solids.
+        outer=copy.deepcopy(unit);outer.positions=outer.positions*2.0  # +8
+        outer_inv=copy.deepcopy(outer);outer_inv.triangles=outer_inv.triangles[:,[0,2,1]]  # -8
+        hollow_inv_v=np.vstack([outer_inv.positions,unit.positions])
+        hollow_inv_f=np.vstack([outer_inv.triangles,unit.triangles+n])  # outer -8, inner +1
+        self.assertAlmostEqual(closed_mesh_volume(hollow_inv_v,hollow_inv_f)['volume_m3'],7.0,places=12)
+        # Hollow cube (+8, -1) plus separate inverted cube (-1) = 8 m^3.
+        combo_v=np.vstack([outer.positions,inward.positions,unit.positions+np.array([5.,0.,0.])])
+        combo_f=np.vstack([outer.triangles,inward.triangles+n,inward.triangles+2*n])
+        self.assertAlmostEqual(closed_mesh_volume(combo_v,combo_f)['volume_m3'],8.0,places=12)
+        # Three-level nesting: outer +27, cavity -8, inner core +1 -> 20 m^3.
+        outer3=copy.deepcopy(unit);outer3.positions=outer3.positions*3.0
+        nest3_v=np.vstack([outer3.positions,outer_inv.positions,unit.positions])
+        nest3_f=np.vstack([outer3.triangles,outer_inv.triangles+n,unit.triangles+2*n])
+        self.assertAlmostEqual(closed_mesh_volume(nest3_v,nest3_f)['volume_m3'],20.0,places=12)
+
+        # 3. Same-winding nested shell and intersecting/coincident shells mark volume unavailable.
+        ambig_nest_v=np.vstack([outer.positions,unit.positions])
+        ambig_nest_f=np.vstack([outer.triangles,unit.triangles+n])  # outer +8, inner +1
+        ambig_res=closed_mesh_volume(ambig_nest_v,ambig_nest_f)
+        self.assertFalse(ambig_res['available'])
+        self.assertIsNone(ambig_res['volume_m3'])
+        inter_v=np.vstack([unit.positions,unit.positions+np.array([0.5,0.5,0.5])])
+        inter_f=np.vstack([unit.triangles,unit.triangles+n])
+        self.assertFalse(closed_mesh_volume(inter_v,inter_f)['available'])
+        coinc_v=np.vstack([unit.positions,unit.positions])
+        self.assertFalse(closed_mesh_volume(coinc_v,inter_f)['available'])
+
+        # 4. Before and after measurements in generate_lods preserve both disjoint shells with opposite windings.
+        s1=sphere(.5,segments=24,rings=12,name='pair');s1.attributes={}
+        single_vol=closed_mesh_volume(s1.positions,s1.triangles)['volume_m3']
+        ns=len(s1.positions)
+        pair=Mesh('pair',np.vstack([s1.positions,s1.positions+np.array([2.5,0.,0.])]),
+                  np.vstack([s1.triangles,s1.triangles[:,[0,2,1]]+ns]))
+        pair_res=generate_lods(Geometry([pair],[dict(name='clay')]),
+                               cell_sizes=[.08,.16],source_version='v1',
+                               regenerate_normals=True,max_distance=.15,min_silhouette_iou=.85)
+        for lvl in pair_res.report['levels']:
+            for rec in (lvl['parts'][0]['comparison']['volume'],lvl['parts'][0]['remesh']['volume'],lvl['volume']):
+                self.assertTrue(rec['available'])
+                self.assertAlmostEqual(rec['source_m3'],2.0*single_vol,places=10)
+                self.assertGreater(rec['target_m3'],single_vol)
+                self.assertLess(rec['target_m3'],rec['source_m3'])
+
+        # 5. Pinched vertex fans (two tetrahedra sharing only vertex 0) and 2-face pillows are non-manifold.
+        pinch_v=np.array([[0.,0,0],[1,0,0],[0,1,0],[0,0,1],[-1,0,0],[0,-1,0],[0,0,-1]])
+        pinch_f=np.array([[0,2,1],[0,1,3],[0,3,2],[1,2,3],[0,5,4],[0,4,6],[0,6,5],[4,5,6]])
+        pinch_same_f=np.array([[0,2,1],[0,1,3],[0,3,2],[1,2,3],[0,4,5],[0,6,4],[0,5,6],[4,6,5]])
+        for faces in (pinch_f,pinch_same_f):
+            pvol=closed_mesh_volume(pinch_v,faces)
+            self.assertFalse(pvol['available'])
+            self.assertFalse(pvol['closed'])
+            self.assertIsNone(pvol['volume_m3'])
+            self.assertIn('non-manifold',pvol['reason'])
+        pinched=Mesh('pinch',pinch_v,pinch_f)
+        comp_pinch=compare_meshes(pinched,pinched)['volume']
+        self.assertFalse(comp_pinch['available'])
+        self.assertFalse(comp_pinch['closed'])
+        self.assertIsNone(comp_pinch['source_m3'])
+        self.assertIsNone(comp_pinch['target_m3'])
+        self.assertIn('non-manifold',comp_pinch['reason'])
+        pillow_v=np.array([[0.,0.,0.],[1.,0.,0.],[0.,1.,0.]])
+        pillow_f=np.array([[0,1,2],[0,2,1]])
+        self.assertFalse(closed_mesh_volume(pillow_v,pillow_f)['available'])
 
     def test_open_mesh_and_mixed_parts_mark_volume_unavailable(self):
         base=sphere(.5,segments=24,rings=12,name='bowl');base.attributes={}

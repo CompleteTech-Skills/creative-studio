@@ -19,13 +19,56 @@ from model3d_topology import _degenerate, _exact_closed_volume6, _face_vectors, 
 from rig_models import Mesh
 
 
+def _shell_winding_number(point, comp_pos, local_tris):
+    """Return integer winding number (+1, 0, -1) of point inside closed shell, or None if on-surface/ambiguous."""
+    with np.errstate(over='ignore', invalid='ignore'):
+        rel = comp_pos - point
+    if not np.isfinite(rel).all():
+        return None
+    max_abs = float(np.max(np.abs(rel)))
+    if max_abs == 0.0:
+        return None
+    _, exp = math.frexp(max_abs)
+    q = np.ldexp(rel, -exp)
+    lengths = np.linalg.norm(q, axis=1)
+    if bool(np.any(lengths <= 1e-12)):
+        return None
+    a = q[local_tris[:, 0]]
+    b = q[local_tris[:, 1]]
+    c = q[local_tris[:, 2]]
+    la = lengths[local_tris[:, 0]]
+    lb = lengths[local_tris[:, 1]]
+    lc = lengths[local_tris[:, 2]]
+    num = np.einsum('ij,ij->i', a, np.cross(b, c))
+    ab = np.einsum('ij,ij->i', a, b)
+    bc = np.einsum('ij,ij->i', b, c)
+    ca = np.einsum('ij,ij->i', c, a)
+    den = la * lb * lc + ab * lc + bc * la + ca * lb
+    scale3 = la * lb * lc
+    if bool(np.any((np.abs(num) <= 1e-11 * scale3) & (den <= 1e-11 * scale3))):
+        return None
+    omega = 2.0 * np.arctan2(num, den)
+    w = math.fsum(omega.tolist()) / (4.0 * math.pi)
+    if abs(w) < 1e-4:
+        return 0
+    if abs(w - 1.0) < 1e-4:
+        return 1
+    if abs(w + 1.0) < 1e-4:
+        return -1
+    return None
+
+
 def closed_mesh_volume(positions, triangles) -> dict:
     """Measure enclosed volume for a closed, manifold, consistently wound mesh.
 
-    Translates each edge-connected component to a local vertex origin and applies
+    Checks edge incidence, orientation, and single-fan manifold vertex links.
+    Translates each edge-connected shell to a local vertex origin and applies
     power-of-two scaling with exact floating summation (and rational fallback on
     near-cancelling sums) so far-from-origin and extreme-scale meshes keep precision.
-    Open, non-manifold or inconsistently wound meshes return available=False.
+    When multiple shells are present, classifies disjoint solids versus nested
+    cavities using solid-angle winding numbers so opposite-wound disjoint shells
+    add rather than cancel, while intersecting or ambiguously wound nested shells
+    return available=False. Open or non-manifold meshes return available=False.
     """
     pos = np.asarray(positions, dtype=np.float64)
     tris = np.asarray(triangles, dtype=np.int64)
@@ -56,9 +99,57 @@ def closed_mesh_volume(positions, triangles) -> dict:
         reason = ('open mesh (has boundary edges)' if bool(np.any(counts == 1))
                   else 'non-manifold or inconsistently wound mesh')
         return dict(available=False, closed=False, volume_m3=None, reason=reason)
+    # Verify manifold vertex links: every used vertex must have degree >= 3 and
+    # a single cyclic fan (no pinched/disconnected fans or 2-face pillows).
+    twin = np.empty(3 * nf, dtype=np.int64)
+    o0 = order[0::2]
+    o1 = order[1::2]
+    twin[o0] = o1
+    twin[o1] = o0
+    prev_he = np.empty(3 * nf, dtype=np.int64)
+    f_arange = np.arange(nf, dtype=np.int64)
+    prev_he[0:nf] = 2 * nf + f_arange
+    prev_he[nf:2 * nf] = f_arange
+    prev_he[2 * nf:3 * nf] = nf + f_arange
+    next_around_v = twin[prev_he]
+    deg = np.bincount(u, minlength=nv)
+    used_v = np.flatnonzero(deg > 0)
+    if bool(np.any(deg[used_v] < 3)):
+        return dict(available=False, closed=False, volume_m3=None,
+                    reason='non-manifold or duplicate-face mesh')
+    rep = np.empty(nv, dtype=np.int64)
+    rep[u] = np.arange(3 * nf, dtype=np.int64)
+    cur = rep[used_v].copy()
+    start = cur.copy()
+    steps = np.zeros(len(used_v), dtype=np.int64)
+    idx = np.arange(len(used_v), dtype=np.int64)
+    while len(idx) > 64:
+        cur_a = next_around_v[cur[idx]]
+        cur[idx] = cur_a
+        steps[idx] += 1
+        idx = idx[cur_a != start[idx]]
+    if len(idx) > 0:
+        nxt_list = next_around_v.tolist()
+        for vi in idx.tolist():
+            c = int(cur[vi])
+            s = int(start[vi])
+            d = int(deg[used_v[vi]])
+            st = int(steps[vi])
+            while st < d:
+                c = nxt_list[c]
+                st += 1
+                if c == s:
+                    break
+            if c != s or st != d:
+                return dict(available=False, closed=False, volume_m3=None,
+                            reason='non-manifold mesh (pinched or disconnected vertex fan)')
+            steps[vi] = st
+    if not bool(np.array_equal(steps, deg[used_v])):
+        return dict(available=False, closed=False, volume_m3=None,
+                    reason='non-manifold mesh (pinched or disconnected vertex fan)')
     # Partition faces into edge-connected components so far-apart shells each use a local origin.
-    f0 = faces[order[0::2]].tolist()
-    f1 = faces[order[1::2]].tolist()
+    f0 = faces[o0].tolist()
+    f1 = faces[o1].tolist()
     parent = list(range(nf))
     for a, b in zip(f0, f1):
         ra = a
@@ -83,6 +174,7 @@ def closed_mesh_volume(positions, triangles) -> dict:
         groups.setdefault(r, []).append(fi)
     eps = np.finfo(np.float64).eps
     comp_vols = []
+    comp_data = []
     for root in sorted(groups):
         sub_tris = tris[groups[root]]
         v_ids, inv = np.unique(sub_tris, return_inverse=True)
@@ -95,33 +187,153 @@ def closed_mesh_volume(positions, triangles) -> dict:
                         reason='component coordinates exceed float64 range')
         max_abs = float(np.max(np.abs(local)))
         if max_abs == 0.0:
-            comp_vols.append(0.0)
-            continue
-        _, exp = math.frexp(max_abs)
-        p = np.ldexp(local, -exp)
-        a, b, c = p[local_tris[:, 0]], p[local_tris[:, 1]], p[local_tris[:, 2]]
-        forward = a * (b[:, [1, 2, 0]] * c[:, [2, 0, 1]])
-        reverse = a * (b[:, [2, 0, 1]] * c[:, [1, 2, 0]])
-        diff = (forward - reverse).sum(axis=1)
-        vol6 = math.fsum(diff.tolist())
-        term_mag = float(np.sum(np.abs(forward)) + np.sum(np.abs(reverse)))
-        if not math.isfinite(vol6) or (abs(vol6) <= 64.0 * eps * term_mag and len(local_tris) <= 50_000):
-            exact6 = _exact_closed_volume6(comp_pos, local_tris)
-            vol_c = float(exact6) / 6.0
+            vol_c = 0.0
         else:
-            try:
-                vol_c = math.ldexp(vol6 / 6.0, 3 * exp)
-            except OverflowError:
+            _, exp = math.frexp(max_abs)
+            p = np.ldexp(local, -exp)
+            a, b, c = p[local_tris[:, 0]], p[local_tris[:, 1]], p[local_tris[:, 2]]
+            forward = a * (b[:, [1, 2, 0]] * c[:, [2, 0, 1]])
+            reverse = a * (b[:, [2, 0, 1]] * c[:, [1, 2, 0]])
+            diff = (forward - reverse).sum(axis=1)
+            vol6 = math.fsum(diff.tolist())
+            term_mag = float(np.sum(np.abs(forward)) + np.sum(np.abs(reverse)))
+            if not math.isfinite(vol6) or (abs(vol6) <= 64.0 * eps * term_mag and len(local_tris) <= 50_000):
+                exact6 = _exact_closed_volume6(comp_pos, local_tris)
+                vol_c = float(exact6) / 6.0
+            else:
+                try:
+                    vol_c = math.ldexp(vol6 / 6.0, 3 * exp)
+                except OverflowError:
+                    return dict(available=False, closed=True, volume_m3=None,
+                                reason='enclosed volume exceeds float64 range')
+            if not math.isfinite(vol_c):
                 return dict(available=False, closed=True, volume_m3=None,
                             reason='enclosed volume exceeds float64 range')
-        if not math.isfinite(vol_c):
+        comp_vols.append(vol_c)
+        if len(groups) > 1:
+            bmin = comp_pos.min(axis=0)
+            bmax = comp_pos.max(axis=0)
+            ext_idx = []
+            seen_idx = set()
+            for ax in range(3):
+                for ei in (int(np.argmin(comp_pos[:, ax])), int(np.argmax(comp_pos[:, ax]))):
+                    if ei not in seen_idx:
+                        seen_idx.add(ei)
+                        ext_idx.append(ei)
+            comp_data.append((comp_pos, local_tris, bmin, bmax, comp_pos[ext_idx]))
+    k = len(comp_vols)
+    if k == 1:
+        volume = abs(comp_vols[0])
+        if not math.isfinite(volume):
             return dict(available=False, closed=True, volume_m3=None,
                         reason='enclosed volume exceeds float64 range')
-        comp_vols.append(vol_c)
-    volume = abs(math.fsum(comp_vols))
+        return dict(available=True, closed=True, volume_m3=float(volume))
+    if any(vc == 0.0 for vc in comp_vols):
+        return dict(available=False, closed=True, volume_m3=None,
+                    reason='degenerate zero-volume shell in multi-shell mesh')
+    # Classify disjoint solids versus nested cavities using AABB sweep-and-prune
+    # and exact solid-angle winding numbers.
+    bmins = np.asarray([d[2] for d in comp_data], dtype=np.float64)
+    bmaxs = np.asarray([d[3] for d in comp_data], dtype=np.float64)
+    order_x = np.argsort(bmins[:, 0], kind='mergesort').tolist()
+    parents = [set() for _ in range(k)]
+    winding_ops = 0
+    max_winding_ops = 5_000_000
+
+    def classify_shell(src_i, dst_i):
+        nonlocal winding_ops
+        dst_pos, dst_tris, dst_bmin, dst_bmax, _ = comp_data[dst_i]
+        dst_vol = comp_vols[dst_i]
+        n_inside = 0
+        n_outside = 0
+        for pt in comp_data[src_i][4]:
+            if bool(np.any(pt < dst_bmin) or np.any(pt > dst_bmax)):
+                n_outside += 1
+                continue
+            winding_ops += len(dst_tris)
+            if winding_ops > max_winding_ops:
+                return 'budget'
+            w = _shell_winding_number(pt, dst_pos, dst_tris)
+            if w is None:
+                return 'touch'
+            if w == 0:
+                n_outside += 1
+            else:
+                if (w > 0) != (dst_vol > 0):
+                    return 'ambiguous'
+                n_inside += 1
+        if n_inside > 0 and n_outside > 0:
+            return 'intersect'
+        return 'inside' if n_inside > 0 else 'outside'
+
+    for pos_a in range(k):
+        i = order_x[pos_a]
+        bi_max_x = bmaxs[i, 0]
+        for pos_b in range(pos_a + 1, k):
+            j = order_x[pos_b]
+            if bmins[j, 0] >= bi_max_x:
+                break
+            # Strict AABB interior overlap check; shells touching only on a plane have disjoint interiors.
+            if not (bool(np.all(bmins[i] < bmaxs[j])) and bool(np.all(bmins[j] < bmaxs[i]))):
+                continue
+            rel_ij = classify_shell(i, j)
+            if rel_ij == 'budget':
+                return dict(available=False, closed=True, volume_m3=None,
+                            reason='too many overlapping shell bounding boxes to classify nesting')
+            if rel_ij in ('touch', 'intersect', 'ambiguous'):
+                return dict(available=False, closed=True, volume_m3=None,
+                            reason='intersecting or touching closed shells')
+            rel_ji = classify_shell(j, i)
+            if rel_ji == 'budget':
+                return dict(available=False, closed=True, volume_m3=None,
+                            reason='too many overlapping shell bounding boxes to classify nesting')
+            if rel_ji in ('touch', 'intersect', 'ambiguous'):
+                return dict(available=False, closed=True, volume_m3=None,
+                            reason='intersecting or touching closed shells')
+            if rel_ij == 'inside' and rel_ji == 'inside':
+                return dict(available=False, closed=True, volume_m3=None,
+                            reason='intersecting or touching closed shells')
+            if rel_ij == 'inside':
+                if not (abs(comp_vols[j]) > abs(comp_vols[i])):
+                    return dict(available=False, closed=True, volume_m3=None,
+                                reason='intersecting or ambiguous nested closed shells')
+                parents[i].add(j)
+            elif rel_ji == 'inside':
+                if not (abs(comp_vols[i]) > abs(comp_vols[j])):
+                    return dict(available=False, closed=True, volume_m3=None,
+                                reason='intersecting or ambiguous nested closed shells')
+                parents[j].add(i)
+
+    depths = [len(p) for p in parents]
+    child_vol_sum = [0.0] * k
+    for i in range(k):
+        d = depths[i]
+        if d == 0:
+            continue
+        imm = [p for p in parents[i] if depths[p] == d - 1 and parents[p] == (parents[i] - {p})]
+        if len(imm) != 1:
+            return dict(available=False, closed=True, volume_m3=None,
+                        reason='intersecting or ambiguous nested closed shells')
+        par = imm[0]
+        if (comp_vols[i] > 0.0) == (comp_vols[par] > 0.0):
+            return dict(available=False, closed=True, volume_m3=None,
+                        reason='ambiguous nested shell winding (inner shell matches enclosing shell orientation)')
+        child_vol_sum[par] += abs(comp_vols[i])
+    for i in range(k):
+        if child_vol_sum[i] > abs(comp_vols[i]) * (1.0 + 1e-9):
+            return dict(available=False, closed=True, volume_m3=None,
+                        reason='intersecting or ambiguous nested closed shells')
+    signed_terms = [
+        abs(comp_vols[i]) if (depths[i] % 2 == 0) else -abs(comp_vols[i])
+        for i in range(k)
+    ]
+    volume = math.fsum(signed_terms)
     if not math.isfinite(volume):
         return dict(available=False, closed=True, volume_m3=None,
                     reason='enclosed volume exceeds float64 range')
+    if volume < 0.0:
+        return dict(available=False, closed=True, volume_m3=None,
+                    reason='ambiguous nested shell volumes')
     return dict(available=True, closed=True, volume_m3=float(volume))
 
 
