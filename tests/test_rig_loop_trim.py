@@ -247,6 +247,51 @@ class RootMotionTests(unittest.TestCase):
         changed['tracks'][-1]['values'][1][0] += 1
         with self.assertRaises(RigError): restore_root_motion(self.rig, changed, motion)
 
+    def _assert_root_limit_refused(self, time, axis, **options):
+        # A companion from before the limit was added must also be refused.
+        stationary, motion = extract_root_motion(self.rig, self.clip)
+        raw = evaluate_animation(self.rig, self.clip, time, loop=True)
+        self.rig.manifest['controllers']['constraints'] = [
+            dict(schema_version=1, id='slide', bone=self.root, type='translation',
+                 minimum=-1., maximum=1., **options)]
+        played = evaluate_animation(self.rig, self.clip, time, loop=True)
+        self.assertEqual(raw['root_motion'][axis], 2.)
+        self.assertEqual(played['root_motion'][axis], 1.)
+        for convert, args in ((extract_root_motion, (self.clip,)),
+                              (restore_root_motion, (stationary, motion))):
+            with self.subTest(convert=convert.__name__):
+                with self.assertRaises(RigError) as caught:
+                    convert(self.rig, *args)
+                self.assertEqual(caught.exception.report['code'], 'RIG_ROOT_MOTION_LIMIT')
+
+    def test_root_translation_limit_refuses_linear_travel(self):
+        self.track.update(times=[0., 1.], values=[[0., 0., 0.], [2., 0., 0.]])
+        self._assert_root_limit_refused(time=1., axis=0, axes=[0])
+
+    def test_root_translation_limit_applies_after_loop_accumulation(self):
+        self.clip['loop'] = True
+        self.track.update(times=[0., 1.], values=[[0., 0., 0.], [0., 0., 1.]])
+        self._assert_root_limit_refused(time=2., axis=2, axes=[2])
+
+    def test_default_root_translation_limit_clamps_cubic_excursion(self):
+        self.track.update(interpolation='CUBICSPLINE', times=[0., 1.],
+                          values=[[0., 0., 0.], [0., 0., 0.]],
+                          out_tangents=[[0., 0., 8.], [0., 0., 0.]],
+                          in_tangents=[[0., 0., 0.], [0., 0., -8.]])
+        self._assert_root_limit_refused(time=.5, axis=2)
+
+    def test_translation_limits_leave_unaffected_travel_convertible(self):
+        self.rig.manifest['controllers']['constraints'] = [
+            dict(schema_version=1, id='root-limit', bone=self.root, type='translation',
+                 axes=[0, 1], minimum=-1., maximum=1.),
+            dict(schema_version=1, id='child-limit', bone='b1', type='translation',
+                 axes=[2], minimum=-1., maximum=1.)]
+        self.track.update(times=[0., 1.], values=[[0., 0., 0.], [0., 2., 3.]])
+        stationary, motion = extract_root_motion(self.rig, self.clip)
+        restored = restore_root_motion(self.rig, stationary, motion)
+        self.assertEqual(restored, self.clip)
+        self.assertEqual(evaluate_animation(self.rig, restored, 1.)['root_motion'], [0., 1., 3.])
+
     def test_fixed_aim_refuses_travel_in_both_directions(self):
         self.track.update(times=[0., 1.], values=[[0., 0., 0.], [1., 1., 0.]])
         stationary, motion = extract_root_motion(self.rig, self.clip)

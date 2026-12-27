@@ -6,6 +6,8 @@ first coordinate. Keeping absolute keys avoids rounding loss on restoration.
 Tangents are derivatives per second, matching native cubic interpolation.
 Contacts need time-varying target rebasing and are deliberately refused.
 Fixed aim points also require rebasing when horizontal travel changes.
+Travel on a limited root axis is refused because playback clamps it after
+interpolation and loop accumulation.
 Looping clips with net vertical travel are also refused: in-place playback
 does not accumulate any cycle displacement.
 """
@@ -51,30 +53,37 @@ def _check_input(rig, clip, mode):
             'Clip root motion mode does not match the requested conversion.')
 
 
-def _has_horizontal_travel(track, duration):
+def _has_travel(track, duration, axis):
     values = track['values']
     for i, end in enumerate(track['times'][1:]):
         if track['times'][i] >= duration:
             break
         if track['interpolation'] == 'STEP' and end > duration:
             break  # Validation tolerates keys just beyond the playback interval.
-        if any(values[i][axis] != values[i + 1][axis] for axis in (0, 2)):
+        if values[i][axis] != values[i + 1][axis]:
             return True
         # Equal endpoints can still enclose a cubic excursion.
         if track['interpolation'] == 'CUBICSPLINE':
-            if any(track['out_tangents'][i][axis] or track['in_tangents'][i + 1][axis]
-                   for axis in (0, 2)):
+            if track['out_tangents'][i][axis] or track['in_tangents'][i + 1][axis]:
                 return True
     return False
 
 
 def _check_embedded_track(rig, clip, track):
+    if track is None:
+        return
     constraints = rig.manifest.get('controllers', {}).get('constraints', [])
-    # Playback prefers a bone target and checks the direction even at zero influence.
-    if track is not None and any(c['type'] == 'aim' and 'target' not in c for c in constraints):
-        require(not _has_horizontal_travel(track, float(clip['duration'])), 'RIG_ROOT_MOTION_AIM',
-                'Horizontal root motion conversion cannot rebase fixed aim points.')
-    if clip['loop'] and track is not None:
+    if constraints:
+        moving = {axis for axis in (0, 2) if _has_travel(track, float(clip['duration']), axis)}
+        for c in constraints:
+            # Playback prefers a bone target and checks the direction even at zero influence.
+            if c['type'] == 'aim' and 'target' not in c:
+                require(not moving, 'RIG_ROOT_MOTION_AIM',
+                        'Horizontal root motion conversion cannot rebase fixed aim points.')
+            if c['type'] == 'translation' and c['bone'] == rig.skeleton['root']:
+                require(moving.isdisjoint(c.get('axes', [0, 1, 2])), 'RIG_ROOT_MOTION_LIMIT',
+                        'Cannot convert root motion along a translation-limited axis.')
+    if clip['loop']:
         start = evaluate_track(track, 0)[1]
         end = evaluate_track(track, clip['duration'])[1]
         require(start == end, 'RIG_ROOT_MOTION_VERTICAL_LOOP',
