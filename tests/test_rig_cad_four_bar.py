@@ -63,6 +63,11 @@ class FourBarTests(unittest.TestCase):
                 solve_four_bar((offset, offset), (offset + 2, offset),
                                1, 1, 1, 0, branch)
 
+    def test_unequal_radius_precision_loss(self):
+        for branch in ('elbow_up', 'elbow_down'):
+            with self.subTest(branch=branch), self.assertRaisesRegex(ValueError, 'precision'):
+                solve_four_bar((0, 0), (1, 0), 0.25, 0.75, 1e-10, 0, branch)
+
     def test_import_with_delivery_runner_paths(self):
         root = Path(__file__).resolve().parents[1]
         code = ("import sys; sys.path[:0] = sys.argv[1:]; "

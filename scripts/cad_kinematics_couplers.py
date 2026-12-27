@@ -38,8 +38,8 @@ def solve_four_bar(fixed_input, fixed_output, input_length, coupler_length,
     Lengths must be positive; all inputs and resulting coordinates must be
     finite. Near-degenerate configurations within floating-point tolerance
     are reported as singular or coincident instead of selecting a branch.
-    If world coordinates cannot preserve the solution to relative precision
-    2e-12 per link, a ValueError is raised.
+    If the returned links cannot preserve their requested lengths and local
+    directions to relative precision 2e-12, a ValueError is raised.
     """
     try:
         a = tuple(float(v) for v in fixed_input)
@@ -86,16 +86,19 @@ def solve_four_bar(fixed_input, fixed_output, input_length, coupler_length,
     c = (a[0] + cx * scale, a[1] + cy * scale)
     if not all(math.isfinite(v) for v in (*b, *c)):
         raise ValueError("linkage coordinates exceed the finite numeric range")
-    # Check each rounded world-space link against its local solution, including
-    # direction: lengths alone cannot detect a rotated or reflected link.
+    # Check the world-space vectors against both the local solution and the
+    # requested lengths: either construction or coordinate rounding can lose
+    # precision, and lengths alone cannot detect a change in direction.
     actual = tuple(((q[0] - p[0]) / scale, (q[1] - p[1]) / scale)
                    for p, q in ((a, b), (b, c), (d, c)))
     expected = ((bx, by), (cx - bx, cy - by),
                 (cx - dx / scale, cy - dy / scale))
-    for (x, y), (ex, ey) in zip(actual, expected):
+    for (x, y), (ex, ey), target in zip(actual, expected,
+                                         (crank / scale, r, s)):
         length = math.hypot(ex, ey)
-        if (not all(math.isfinite(v) for v in (x, y)) or length == 0 or
-                math.hypot(x - ex, y - ey) > 2e-12 * length):
+        if (not all(math.isfinite(v) for v in (x, y)) or length == 0 or target == 0 or
+                math.hypot(x - ex, y - ey) / length > 2e-12 or
+                abs(math.hypot(x, y) / target - 1) > 2e-12):
             raise ValueError("insufficient precision for world coordinates")
     # Use normalized vectors for the orientation test to avoid overflow.
     (ix, iy), (kx, ky), (ox, oy) = actual
