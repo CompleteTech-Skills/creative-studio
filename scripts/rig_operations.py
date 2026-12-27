@@ -3,7 +3,7 @@ from copy import deepcopy
 from pathlib import Path
 import numpy as np
 from rig_errors import atomic_json, read_json, require, safe_path, sha256
-from rig_jobs import run_step, _save_rig_locked, configure_limits, next_version
+from rig_jobs import run_step, save_rig, configure_limits, next_version
 from rig_models import load_rig, rig_signature
 
 
@@ -75,12 +75,12 @@ def mutate(root,operation,parameters=None):
                 rig.manifest['facial']['eyelids']=[binding for binding in rig.manifest['facial']['eyelids'] if binding['eye'] in eyes]
             from rig_facial import validate_eyelid_bindings
             validate_eyelid_bindings(rig)
-            _save_rig_locked(rig,operation='generate-skeleton');result=dict(bones=len(rig.skeleton['bones']),uncertainties=len(fitted['uncertainties']),job_status=fitted['status'])
+            save_rig(rig,operation='generate-skeleton');result=dict(bones=len(rig.skeleton['bones']),uncertainties=len(fitted['uncertainties']),job_status=fitted['status'])
         elif operation=='weights':
             from rig_skinning import generate_skin_weights
             rig.weights=generate_skin_weights(rig.geometry,rig.skeleton,method=parameters.get('method','auto'),
                 regions=parameters.get('regions'),previous=rig.weights,iterations=parameters.get('iterations',16),limits=rig.manifest['limits'])
-            _save_rig_locked(rig,operation='generate-weights');result=dict(meshes=len(rig.weights),methods=sorted(set(w.method for w in rig.weights.values())))
+            save_rig(rig,operation='generate-weights');result=dict(meshes=len(rig.weights),methods=sorted(set(w.method for w in rig.weights.values())))
         elif operation in ('validate','test-motion'):
             from rig_validation import validate_rig,test_motion_ranges
             result=validate_rig(rig,require_animation=parameters.get('require_animation',False)) if operation=='validate' else test_motion_ranges(rig)
@@ -93,12 +93,11 @@ def mutate(root,operation,parameters=None):
             require(ok,'RIG_VALIDATION_FAILED','Numerical validation failed; inspect the retained report.',asset=name,preserved=str(rig.root))
         elif operation=='correct':
             from rig_corrections import apply_rig_corrections
-            _,result=apply_rig_corrections(rig,parameters['correction'],resolve_template=resolve_template,
-                                           _save=_save_rig_locked)
+            _,result=apply_rig_corrections(rig,parameters['correction'],resolve_template=resolve_template)
         elif operation=='review':
             from rig_review import apply_review
             result=apply_review(rig,parameters['receipt']);result['job_status']='review-approved' if result['status']=='approved' else 'needs-correction'
-        elif operation=='configure':configure_limits(rig,parameters['limits'],_save=_save_rig_locked);result=dict(limits=rig.manifest['limits'])
+        elif operation=='configure':configure_limits(rig,parameters['limits']);result=dict(limits=rig.manifest['limits'])
         elif operation=='animate':
             from rig_animation import clip_from_poses,validate_animation,reduce_keys
             if 'clip' in parameters:clip=deepcopy(parameters['clip'])
@@ -107,16 +106,16 @@ def mutate(root,operation,parameters=None):
                     fps=parameters.get('fps',24),loop=parameters.get('loop',False),contacts=parameters.get('contacts'),events=parameters.get('events'))
             validate_animation(rig,clip)
             if parameters.get('reduce'):clip=reduce_keys(clip,tolerance=parameters['reduce'])
-            rig.clips[clip['id']]=clip;_save_rig_locked(rig,operation='author-animation');result=dict(clip=clip['id'],tracks=len(clip['tracks']))
+            rig.clips[clip['id']]=clip;save_rig(rig,operation='author-animation');result=dict(clip=clip['id'],tracks=len(clip['tracks']))
         elif operation=='retarget':
             from rig_retarget import retarget_animation
             source=load_rig(parameters['source']);value=retarget_animation(source,rig,parameters['clip'],profile=parameters.get('profile'),partial=parameters.get('partial',False))
-            rig.clips[value['clip']['id']]=value['clip'];_save_rig_locked(rig,operation='retarget-animation')
+            rig.clips[value['clip']['id']]=value['clip'];save_rig(rig,operation='retarget-animation')
             name='validation/retarget-'+value['clip']['id']+'.json';atomic_json(rig.root/name,value['report']);artifacts=[name];result=value['report']
         elif operation=='state-map':
             from rig_states import map_states
             result=map_states(rig,recipes=parameters.get('recipes'),selected=parameters.get('selected'),pack=parameters.get('pack'),approved_props=parameters.get('approved_props',[]))
-            rig.manifest['state_mapping'].update(result['mapping']);_save_rig_locked(rig,operation='map-selected-states')
+            rig.manifest['state_mapping'].update(result['mapping']);save_rig(rig,operation='map-selected-states')
             atomic_json(rig.root/'animations/state-mapping.json',result);artifacts=['animations/state-mapping.json']
         return dict(result=result,artifact_paths=artifacts,**({'job_status':result['job_status']} if 'job_status' in result else {}))
     return run_step(root,operation,parameters,action,status=STATUSES[operation],

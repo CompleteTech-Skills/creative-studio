@@ -1,12 +1,13 @@
 """Transactional local rig runs, immutable revisions and bounded resumable steps."""
 from __future__ import annotations
 
-from contextlib import ExitStack, nullcontext
+from contextlib import ExitStack, contextmanager, nullcontext
 from copy import deepcopy
 import os
 from pathlib import Path
 import shutil
 import tempfile
+from threading import local
 import uuid
 
 from atomic_publish import _rename_no_replace
@@ -110,11 +111,35 @@ def _publish_revision_files(root, staged_files, rollback):
         rollback.callback(_remove_if_owned, target, original)
 
 
-def save_rig(rig: RigAsset, *, bump=True, operation='save', _correction=None) -> dict:
+_step_writer = local()
+
+
+@contextmanager
+def _step_scope(rig=None, root=None):
+    # Only the synchronous action owns the lock. Restore an outer action when
+    # a callback runs a step on a different rig, even if the inner step fails.
+    previous = getattr(_step_writer, 'active', (None, None, None))
+    _step_writer.active = (os.getpid(), rig, root)
+    try:
+        yield
+    finally:
+        _step_writer.active = previous
+
+
+def save_rig(rig: RigAsset, *, bump=True, operation='save') -> dict:
     """Write immutable blobs first and atomically promote the one active manifest last."""
+    return _save_revision(rig, rig, bump=bump, operation=operation)
+
+
+def _save_revision(owner, rig, *, operation, bump=True, correction=None):
+    # Corrections edit a private copy. Check the original caller's identity
+    # and the actual destination, never just the path or the job status.
     require(rig.root is not None, 'RIG_RUN', 'The rig needs a run directory.')
-    with job_lock(rig.root):
-        return _save_rig_locked(rig, bump=bump, operation=operation, _correction=_correction)
+    pid, current, root = getattr(_step_writer, 'active', (None, None, None))
+    reuse = pid == os.getpid() and current is owner and root == owner.root == rig.root
+    # A second save during publication or rollback is an independent writer.
+    with _step_scope(), (nullcontext() if reuse else job_lock(rig.root)):
+        return _save_rig_locked(rig, bump=bump, operation=operation, _correction=correction)
 
 
 def _save_rig_locked(rig: RigAsset, *, bump=True, operation='save', _correction=None) -> dict:
@@ -253,6 +278,7 @@ def run_step(root, name, parameters, action, *, status, retry=False, admit=None)
             if intact:return dict(status='cached', step=name, rig_sha256=current, artifacts=previous['artifacts'])
         attempts=previous['attempts'] if same and previous['input_sha256']==current else 0
         require(attempts < rig.manifest['limits']['attempts'], 'RIG_ATTEMPTS', 'Step attempt budget is exhausted; correct the input or parameters.')
+        locked_root = rig.root
         if admit is not None:admit(rig)
         if previous and previous['status']=='running':
             previous['status']='interrupted';job['history'].append(dict(operation=name, status='interrupted', at=timestamp()))
@@ -261,7 +287,9 @@ def run_step(root, name, parameters, action, *, status, retry=False, admit=None)
                   token=str(uuid.uuid4()), started_at=timestamp(), finished_at=None, error=None, artifacts=[])
         job['steps'][name]=step;atomic_json(root/'job.json', validate_contract(job, 'RigJob'))
         try:
-            result=action(rig) or {}
+            with _step_scope(rig, locked_root):
+                result = action(rig)
+            result = result or {}
             active=load_rig(root);step['output_sha256']=rig_signature(active.manifest)
             for name_ in result.get('artifact_paths', []):
                 path=safe_path(root, name_, exists=True);step['artifacts'].append(dict(path=name_, sha256=sha256(path)))
@@ -285,13 +313,13 @@ def run_step(root, name, parameters, action, *, status, retry=False, admit=None)
             atomic_json(root/'job.json', validate_contract(job, 'RigJob'))
 
 
-def configure_limits(rig, changes, *, _save=save_rig):
+def configure_limits(rig, changes):
     value={**rig.manifest['limits'], **changes};validate_contract(value, 'Limits')
     require(value['influences'] in (4,8), 'RIG_INFLUENCES', 'Choose four or eight influences.')
     require(rig.geometry.vertex_count <= value['vertices'] and rig.geometry.triangle_count <= value['triangles'],
             'RIG_LIMIT_GEOMETRY', 'Existing geometry exceeds the proposed limits.')
     if rig.manifest['skeleton']:require(len(rig.skeleton['bones']) <= value['bones'], 'RIG_LIMIT_BONES', 'Existing skeleton exceeds the proposed limits.')
-    rig.manifest['limits']=value;_save(rig, operation='configure-limits')
+    rig.manifest['limits']=value;save_rig(rig, operation='configure-limits')
 
 
 def status(root):

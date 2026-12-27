@@ -4,7 +4,7 @@ from copy import deepcopy
 import numpy as np
 from rig_contracts import validate_contract
 from rig_errors import require
-from rig_jobs import next_version, save_rig
+from rig_jobs import next_version, _save_revision
 from rig_models import rig_signature
 from rig_skeleton import skeleton_from_heads, validate_skeleton
 from rig_ik import validate_controllers
@@ -25,7 +25,7 @@ def validate_correction_binding(rig, correction):
             'RIG_STALE_CORRECTION', 'Correction targets a different rig revision; rebase it against the current rig.')
 
 
-def apply_rig_corrections(rig, correction, *, persist=True, resolve_template=None, _save=save_rig):
+def apply_rig_corrections(rig, correction, *, persist=True, resolve_template=None):
     validate_correction_binding(rig, correction)
     result=deepcopy(rig);skeleton_changed=False;invalidated=[]
     specs=[];evidence={}
@@ -169,5 +169,5 @@ def apply_rig_corrections(rig, correction, *, persist=True, resolve_template=Non
     from rig_facial import validate_eyelid_bindings
     validate_eyelid_bindings(result)
     if persist:
-        _save(result, operation='manual-correction', _correction=correction)
+        _save_revision(rig, result, operation='manual-correction', correction=correction)
     return result,dict(invalidated=invalidated,rig_sha256=rig_signature(result.manifest),source_preserved=True)

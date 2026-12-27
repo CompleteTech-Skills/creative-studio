@@ -1,3 +1,4 @@
+from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
 from contextlib import contextmanager
 import inspect
@@ -205,6 +206,124 @@ class RigWorkflowTests(unittest.TestCase):
         result = mutate(root, 'configure', {'limits': limits})
         self.assertEqual(result['status'], 'succeeded')
         self.assertEqual(load_rig(root).manifest['limits']['attempts'], 2)
+
+    def test_custom_step_saves_revision_and_caches_reopened_signature(self):
+        root = self.rig.root
+
+        def rename(rig):
+            rig.geometry.meshes[0].name = 'edited strip'
+            rig_jobs.save_rig(rig)
+            return {}
+
+        result = run_step(root, 'rename', {}, rename, status='animation-ready')
+        self.assertEqual(result['status'], 'succeeded')
+        reopened = load_rig(root)
+        self.assertEqual(reopened.geometry.meshes[0].name, 'edited strip')
+        self.assertEqual(reopened.manifest['revision'], self.rig.manifest['revision'] + 1)
+        signature = rig_signature(reopened.manifest)
+        job = read_json(root/'job.json')
+        self.assertEqual(result['rig_sha256'], signature)
+        self.assertEqual(job['rig_sha256'], signature)
+        self.assertEqual(job['steps']['rename']['output_sha256'], signature)
+        self.assertEqual(run_step(root, 'rename', {}, rename, status='animation-ready')['status'], 'cached')
+
+    def test_custom_step_can_configure_limits(self):
+        def configure(rig):
+            rig_jobs.configure_limits(rig, {'attempts': 2})
+
+        run_step(self.rig.root, 'limits', {}, configure, status='animation-ready')
+        self.assertEqual(load_rig(self.rig.root).manifest['limits']['attempts'], 2)
+        self.assertEqual(read_json(self.rig.root/'job.json')['limits']['attempts'], 2)
+
+    def test_custom_step_can_persist_correction_of_its_rig(self):
+        correction = self.correction([dict(operation='weights', target='strip',
+                                           value={'assignments': {'0': {'b1': 1.}}})])
+
+        def correct(rig):
+            apply_rig_corrections(rig, correction)
+
+        result = run_step(self.rig.root, 'edit', {}, correct, status='animation-ready')
+        reopened = load_rig(self.rig.root)
+        self.assertIn(0, reopened.weights['strip'].locked)
+        self.assertEqual(result['rig_sha256'], rig_signature(reopened.manifest))
+
+    def test_custom_step_lock_is_only_for_its_rig_root_and_writer(self):
+        root = self.rig.root
+        other = fixture(self.temp.name, name='other')
+        retained = []
+
+        def assert_busy(rig):
+            with self.assertRaises(RigError) as busy:
+                rig_jobs.save_rig(rig)
+            self.assertEqual(busy.exception.report['code'], 'RIG_BUSY')
+
+        def action(rig):
+            retained.append(rig)
+            assert_busy(load_rig(root))
+            assert_busy(deepcopy(rig))
+            with ThreadPoolExecutor(max_workers=1) as worker:
+                worker.submit(assert_busy, rig).result()
+            with job_lock(other.root), patch.object(rig, 'root', other.root):
+                assert_busy(rig)
+            rig_jobs.save_rig(rig)
+
+        run_step(root, 'probe', {}, action, status='animation-ready')
+        with job_lock(root):
+            assert_busy(retained[0])
+
+    def test_custom_step_cannot_borrow_lock_for_root_changed_during_admission(self):
+        other = fixture(self.temp.name, name='other')
+
+        def redirect(rig):
+            rig.root = other.root
+
+        def action(rig):
+            with self.assertRaises(RigError) as busy:
+                rig_jobs.save_rig(rig)
+            self.assertEqual(busy.exception.report['code'], 'RIG_BUSY')
+
+        with job_lock(other.root):
+            run_step(self.rig.root, 'probe', {}, action, status='animation-ready', admit=redirect)
+
+    def test_nested_custom_step_restores_outer_writer_and_excludes_overlapping_save(self):
+        other = fixture(self.temp.name, name='other')
+
+        def outer(rig):
+            def inner(nested):
+                with self.assertRaises(RigError) as busy:
+                    rig_jobs.save_rig(rig)
+                self.assertEqual(busy.exception.report['code'], 'RIG_BUSY')
+                rig_jobs.save_rig(nested)
+
+            run_step(other.root, 'inner', {}, inner, status='animation-ready')
+
+            def publish(root, files, rollback):
+                with self.assertRaises(RigError) as busy, patch.object(rig_jobs, '_publish_revision_files', original):
+                    rig_jobs.save_rig(rig)
+                self.assertEqual(busy.exception.report['code'], 'RIG_BUSY')
+                original(root, files, rollback)
+
+            original = rig_jobs._publish_revision_files
+            with patch.object(rig_jobs, '_publish_revision_files', publish):
+                rig_jobs.save_rig(rig)
+
+        run_step(self.rig.root, 'outer', {}, outer, status='animation-ready')
+        for rig in (self.rig, other):
+            self.assertEqual(load_rig(rig.root).manifest['revision'], rig.manifest['revision'] + 1)
+
+    def test_failed_custom_step_does_not_retain_writer_access(self):
+        retained = []
+
+        def fail(rig):
+            retained.append(rig)
+            raise RigError('TEST_FAILURE', 'Stop before saving')
+
+        with self.assertRaises(RigError) as failed:
+            run_step(self.rig.root, 'fail', {}, fail, status='animation-ready')
+        self.assertEqual(failed.exception.report['code'], 'TEST_FAILURE')
+        with job_lock(self.rig.root), self.assertRaises(RigError) as busy:
+            rig_jobs.save_rig(retained[0])
+        self.assertEqual(busy.exception.report['code'], 'RIG_BUSY')
 
     def test_job_cache_bound_to_artifacts_and_single_writer(self):
         root=self.rig.root;calls=[]
