@@ -12,6 +12,8 @@ import numpy as np
 MAX_SEGMENTS = 64
 MAX_FRAMES = 10000
 MAX_WORK = 2_000_000  # segment updates, including substeps
+LENGTH_RTOL = 1e-10
+ANGLE_ATOL_RAD = 1e-10
 
 
 def _number(value, name, low, high):
@@ -53,6 +55,18 @@ def _vectors(value, name, limit=None):
     return result
 
 
+def _endpoint(parent, offset, length):
+    child = parent + offset
+    represented = child - parent
+    actual = math.hypot(*represented)
+    if abs(actual - length) > LENGTH_RTOL * length:
+        raise ValueError('insufficient world position precision for segment length')
+    # Unit chord distance is 2*sin(error/2), accurate even for tiny angles.
+    if math.dist(represented / actual, offset / math.hypot(*offset)) > 2 * math.sin(ANGLE_ATOL_RAD / 2):
+        raise ValueError('insufficient world position precision for segment direction')
+    return child
+
+
 def solve_chain(root_positions, rest_segments, *, fps, substeps, stiffness,
                 drag, damping, max_angle_rad, gravity):
     """Return (frames, segments+1, 3) world positions, including the root.
@@ -61,7 +75,9 @@ def solve_chain(root_positions, rest_segments, *, fps, substeps, stiffness,
     the chain is at rest with zero velocity. Stiffness is acceleration per unit
     displacement (s^-2); drag and damping are velocity decay rates (s^-1).
     Gravity is world acceleration. Projection enforces lengths and each cone at
-    every substep. Inputs are bounded to keep work and arithmetic finite.
+    every substep. A ValueError is raised if float64 world positions change
+    the initial or projected length by more than 1e-10 relative or the intended
+    direction by more than 1e-10 radians. Inputs bound work and arithmetic.
     """
     roots = _vectors(root_positions, 'root positions', MAX_FRAMES)
     rest = _vectors(rest_segments, 'rest segments', MAX_SEGMENTS)
@@ -86,7 +102,7 @@ def solve_chain(root_positions, rest_segments, *, fps, substeps, stiffness,
     positions = np.empty((len(rest) + 1, 3), dtype=np.float64)
     positions[0] = roots[0]
     for i, segment in enumerate(rest):
-        positions[i + 1] = positions[i] + segment
+        positions[i + 1] = _endpoint(positions[i], segment, lengths[i])
     previous = positions.copy()
     output = np.empty((len(roots), len(rest) + 1, 3), dtype=np.float64)
     output[0] = positions
@@ -109,11 +125,15 @@ def solve_chain(root_positions, rest_segments, *, fps, substeps, stiffness,
                 gravity + stiffness * (positions[:-1] + rest - positions[1:])) * dt * dt
             for i, direction in enumerate(directions):
                 if angle == 0.:
-                    predicted[i + 1] = predicted[i] + rest[i]
+                    predicted[i + 1] = _endpoint(predicted[i], rest[i], lengths[i])
                     continue
                 delta = predicted[i + 1] - predicted[i]
-                norm = np.linalg.norm(delta)
-                unit = delta / norm if norm > 1e-15 else direction.copy()
+                scale = np.max(np.abs(delta))
+                if scale:
+                    unit = delta / scale
+                    unit /= math.hypot(*unit)
+                else:
+                    unit = direction
                 # The dot alone rounds to +/-1 for small deviations.
                 normal = np.cross(direction, unit)
                 bend = math.atan2(math.hypot(*normal), np.dot(direction, unit))
@@ -126,7 +146,7 @@ def solve_chain(root_positions, rest_segments, *, fps, substeps, stiffness,
                     # A subnormal norm can lose most of its precision.
                     tangent /= np.max(np.abs(tangent))
                     unit = cosine * direction + sine * (tangent / math.hypot(*tangent))
-                predicted[i + 1] = predicted[i] + lengths[i] * unit
+                predicted[i + 1] = _endpoint(predicted[i], lengths[i] * unit, lengths[i])
             positions = predicted
             previous = old
         output[frame] = positions

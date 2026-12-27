@@ -57,6 +57,38 @@ class SpringChainTests(unittest.TestCase):
         np.testing.assert_allclose(samples, np.broadcast_to(expected, samples.shape),
                                    rtol=0., atol=1e-20)
 
+    def test_unrepresentable_initial_segments(self):
+        prefix = [(600000., 0., 0.)] * 60
+        # The last case loses only direction to first order.
+        for tip in [(1.002e-6, 1e-6, 0.), (1e-6, 0., 0.), (1e-12, 1e-6, 0.)]:
+            with self.subTest(tip=tip), self.assertRaisesRegex(ValueError, 'precision'):
+                solve_chain([(0., 0., 0.)], prefix + [tip],
+                            **(self.options | dict(max_angle_rad=0.)))
+
+    def test_unrepresentable_projected_segments(self):
+        for angle in (0., .65, math.pi):
+            options = self.options | dict(substeps=1, max_angle_rad=angle)
+            with self.subTest(angle=angle), self.assertRaisesRegex(ValueError, 'precision'):
+                solve_chain([(0., 0., 0.), (1e6, 0., 0.)], [(1e-6, 0., 0.)], **options)
+
+    def test_intermediate_projection_must_preserve_geometry(self):
+        # Only the midpoint straddles a change in float64 spacing.
+        boundary = 2. ** 19
+        roots = [(boundary - 1. - math.ulp(boundary), 0., 0.), (boundary + 1., 0., 0.)]
+        options = self.options | dict(substeps=2, max_angle_rad=0.)
+        with self.assertRaisesRegex(ValueError, 'precision'):
+            solve_chain(roots, [(2. ** -19, 0., 0.)], **options)
+
+    def test_projection_preserves_nonzero_delta_direction(self):
+        options = self.options | dict(substeps=1, stiffness=0., max_angle_rad=math.pi)
+        for length, shift in [(1., 5e-16), (10., 5e-15), (1., math.ulp(0.)), (1., 0.)]:
+            with self.subTest(shift=shift):
+                roots = [(0., 0., 0.), (length, shift, 0.)]
+                samples = solve_chain(roots, [(length, 0., 0.)], **options)
+                expected = [0., -length, 0.] if shift else [length, 0., 0.]
+                np.testing.assert_allclose(samples[-1, 1] - samples[-1, 0], expected,
+                                           rtol=1e-15, atol=0.)
+
     def test_oversized_vectors_rejected_before_conversion(self):
         huge = np.broadcast_to(0., (1_000_000_000, 3))
         huge_row = np.broadcast_to(0., (1_000_000_000,))
