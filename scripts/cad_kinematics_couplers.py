@@ -70,7 +70,7 @@ def _intersection(a, d, crank, theta, coupler, rocker, scale, side):
         # Rounding trig functions before subtraction can rotate a short
         # center gap or change the height at a nearly tangent intersection.
         displacement = tuple(length * v for v in _crank_direction(theta))
-        pivot = tuple(float(Decimal.from_float(start) + delta)
+        pivot = tuple(Decimal.from_float(start) + delta
                       for start, delta in zip(a, displacement))
         vx, vy = ((Decimal.from_float(end) - Decimal.from_float(start) - delta) / unit
                   for start, end, delta in zip(a, d, displacement))
@@ -92,7 +92,12 @@ def _intersection(a, d, crank, theta, coupler, rocker, scale, side):
         height = side * area4 / (2 * distance)
         ux, uy = vx / distance, vy / distance
         kx, ky = along * ux - height * uy, along * uy + height * ux
-        return (pivot, (float(vx), float(vy)), (float(kx), float(ky)),
+        # Translate before rounding. The combined offset from a can
+        # overflow or lose a short link even when both pivots fit.
+        bx, by = pivot
+        output = (float(bx + unit * kx), float(by + unit * ky))
+        return ((float(bx), float(by)), output, (float(vx), float(vy)),
+                (float(kx), float(ky)),
                 (float(kx - vx), float(ky - vy)))
 
 
@@ -134,12 +139,10 @@ def solve_four_bar(fixed_input, fixed_output, input_length, coupler_length,
     crank_x, crank_y = crank * cos_theta, crank * sin_theta
     bx, by = crank_x / scale, crank_y / scale
     side = 1 if branch == 'elbow_up' else -1
-    b, (vx, vy), local_coupler, local_rocker = _intersection(
+    b, c, (vx, vy), local_coupler, local_rocker = _intersection(
         a, d, crank, theta, coupler, rocker, scale, side)
     distance = math.hypot(vx, vy)
     r, s = coupler / scale, rocker / scale
-    cx, cy = bx + local_coupler[0], by + local_coupler[1]
-    c = (a[0] + cx * scale, a[1] + cy * scale)
     if not all(math.isfinite(v) for v in (*b, *c)):
         raise ValueError("linkage coordinates exceed the finite numeric range")
     # Check the world-space vectors against both the local solution and the

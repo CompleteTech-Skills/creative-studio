@@ -37,6 +37,31 @@ class FourBarTests(unittest.TestCase):
                     with self.subTest(offset=offset, scale=scale, i=i, branch=branch):
                         self.check_linkage(a, d, lengths, i*math.tau/72, branch)
 
+    def test_output_pivot_short_link_at_origin(self):
+        # With centers one unit apart, the projection from the short
+        # link's center toward the other center is half its squared length.
+        for origin, lengths, expected_x in ((-1, (1, 1e-10, 1), 5e-21),
+                                            (-2, (1, 1, 1e-10), -5e-21)):
+            for branch, side in (('elbow_up', 1), ('elbow_down', -1)):
+                with self.subTest(origin=origin, branch=branch):
+                    result = self.check_linkage((origin, 0), (origin + 2, 0),
+                                                lengths, 0, branch)
+                    x, y = result.output_pivot
+                    self.assertAlmostEqual(x / expected_x, 1, delta=2e-12)
+                    self.assertAlmostEqual(y / 1e-10, side, delta=2e-12)
+
+    def test_output_pivot_displacement_overflow(self):
+        # The displacement from the fixed input exceeds float range,
+        # but the crank ends at zero and both intersections are finite.
+        for branch, side in (('elbow_up', 1), ('elbow_down', -1)):
+            with self.subTest(branch=branch):
+                result = solve_four_bar((-1e308, 0), (5e307, 0), 1e308,
+                                        1e308, 5.5e307, 0, branch)
+                x, y = result.output_pivot
+                self.assertAlmostEqual(x / 1e308, 0.9475, delta=2e-12)
+                self.assertAlmostEqual(y / 1e308, side * math.sqrt(1 - 0.9475**2),
+                                       delta=2e-12)
+
     def test_close_centers_perpendicular_bisector(self):
         e = 2**-43
         for origin, gap in ((0, e), (-1, e + 2**-54)):
