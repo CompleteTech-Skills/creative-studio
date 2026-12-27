@@ -1,4 +1,5 @@
 import copy
+import json
 import sys
 import unittest
 from pathlib import Path
@@ -78,6 +79,64 @@ class VariantsTests(unittest.TestCase):
                 mutate(bad)
                 with self.assertRaises(ValueError):
                     read_variants(bad)
+
+    def test_serialized_integral_float_indices_roundtrip_with_metadata(self):
+        ext = 'KHR_materials_variants'
+        doc = json.loads('''{
+            "materials": [{}],
+            "extensions": {"KHR_materials_variants": {
+                "variants": [{"name": "red", "extras": {"root": 1}}]}},
+            "meshes": [{"primitives": [{"material": 0.0, "extensions": {
+                "KHR_materials_variants": {"extras": {"payload": 2},
+                    "mappings": [{"material": 0e0, "variants": [0e0],
+                                  "extras": {"mapping": 3}}]}}}]}]
+        }''')
+        original = copy.deepcopy(doc)
+        names, assignments = read_variants(doc)
+        self.assertEqual(assignments, [{'mesh': 0, 'primitive': 0, 'mappings': [
+            {'material': 0, 'variants': ['red']}]}])
+        self.assertIs(type(assignments[0]['mappings'][0]['material']), int)
+        assignments[0]['mesh'] = 0.0
+        assignments[0]['primitive'] = 0.0
+        assignments[0]['mappings'][0]['material'] = 0.0
+        result = attach_variants(doc, names, assignments)
+        self.assertEqual(doc, original)
+        self.assertEqual(result['extensions'][ext]['variants'][0]['extras'], {'root': 1})
+        payload = result['meshes'][0]['primitives'][0]['extensions'][ext]
+        self.assertEqual(payload['extras'], {'payload': 2})
+        self.assertEqual(payload['mappings'][0]['extras'], {'mapping': 3})
+        self.assertIs(type(payload['mappings'][0]['material']), int)
+        self.assertEqual(read_variants(result)[0], names)
+
+    def test_invalid_numeric_indices_rejected(self):
+        doc = attach_variants(self.document, self.variants, self.assignments)
+        ext = 'KHR_materials_variants'
+        for value in (True, False, 0.5, -0.5, float('inf'), float('nan'), 3.0):
+            for field in ('default', 'material', 'variant'):
+                with self.subTest(value=value, field=field):
+                    bad = copy.deepcopy(doc)
+                    primitive = bad['meshes'][0]['primitives'][0]
+                    mapping = primitive['extensions'][ext]['mappings'][0]
+                    if field == 'default':
+                        primitive['material'] = value
+                    elif field == 'material':
+                        mapping['material'] = value
+                    else:
+                        mapping['variants'] = [value]
+                    with self.assertRaises(ValueError):
+                        read_variants(bad)
+                    with self.assertRaises(ValueError):
+                        attach_variants(bad, self.variants, self.assignments)
+        for value in (True, 0.5, float('inf'), float('nan')):
+            for field in ('mesh', 'primitive', 'material'):
+                with self.subTest(value=value, assignment_field=field):
+                    assignments = copy.deepcopy(self.assignments)
+                    if field == 'material':
+                        assignments[0]['mappings'][0][field] = value
+                    else:
+                        assignments[0][field] = value
+                    with self.assertRaises(ValueError):
+                        attach_variants(self.document, self.variants, assignments)
 
     def test_registration_is_unique_and_empty_data_removes_extension(self):
         self.document['extensionsUsed'].append('KHR_materials_variants')

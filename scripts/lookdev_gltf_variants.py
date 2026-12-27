@@ -25,6 +25,8 @@ def _array(value, label):
 
 
 def _index(value, length, label):
+    if type(value) is float and value.is_integer():
+        value = int(value)
     if type(value) is not int or not 0 <= value < length:
         raise ValueError(f'invalid {label} index')
     return value
@@ -180,7 +182,7 @@ def attach_variants(document, names, assignments):
             target = result['meshes'][mesh]['primitives'][primitive]
             payload = old_payloads.get((mesh, primitive), {})
             old_mappings = {
-                (item['material'], frozenset(old_names[index] for index in item['variants'])): item
+                (item['material'], frozenset(old_names[int(index)] for index in item['variants'])): item
                 for item in payload.get('mappings', [])
             }
             for mapping in mappings:
