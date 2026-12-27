@@ -30,6 +30,16 @@ def fixture():
                      {'name': '青', 'pbrMetallicRoughness': {'baseColorFactor': [0, 0, 1, 1]}}])
 
 
+def nested_tetrahedra(*scales):
+    """A negative scale denotes reversed winding, without moving the center."""
+    mesh = fixture().meshes[0]
+    center = mesh.positions.mean(axis=0)
+    mesh.positions = np.vstack([center + abs(s) * (mesh.positions - center) for s in scales])
+    mesh.triangles = np.vstack([(mesh.triangles if s > 0 else mesh.triangles[:, ::-1]) + 4*i
+                                for i, s in enumerate(scales)])
+    return Geometry([mesh], [{}])
+
+
 class Output(unittest.TestCase):
     def test_package_and_geometry(self):
         g = fixture()
@@ -88,6 +98,70 @@ class Output(unittest.TestCase):
         # Each tetrahedron is checked before and after coordinate conversion.
         rows = [len(call.args[0]) for call in volume.call_args_list]
         self.assertEqual(rows, [4] * (2 * count))
+
+    def test_hollow_solid_preserves_shells(self):
+        # Also put the cavity first and include an island with its own void.
+        for scales in ((1, -0.5), (-0.5, 0.25, -0.125, 1), (1, 0.75, -0.5, -0.25)):
+            g = nested_tetrahedra(*scales)
+            with self.subTest(scales=scales), zipfile.ZipFile(io.BytesIO(write_3mf(g))) as z:
+                model = ET.fromstring(z.read('3D/3dmodel.model'))
+                mesh, = model.iter(CORE + 'mesh')
+                vertices = np.array([[float(v.get(a)) for a in 'xyz'] for v in mesh.find(CORE + 'vertices')])
+                faces = np.array([[int(t.get(a)) for a in ('v1', 'v2', 'v3')]
+                                  for t in mesh.find(CORE + 'triangles')])
+                np.testing.assert_array_equal(faces, g.meshes[0].triangles)
+                a, b, c = vertices[faces].transpose(1, 0, 2)
+                volume6 = np.einsum('ij,ij->i', a, np.cross(b, c))
+                np.testing.assert_allclose(volume6.reshape(-1, 4).sum(axis=1), 24e9 * np.array(scales)**3)
+
+    def test_cavities_under_shared_edges(self):
+        # Rays from each first vertex hit the cube's top diagonal in both
+        # coordinate systems. Each pair of triangles must count exactly once.
+        cube = 64 * np.array([[0, 0, 0], [1, 0, 0], [1, 1, 0], [0, 1, 0],
+                              [0, 0, 1], [1, 0, 1], [1, 1, 1], [0, 1, 1]])
+        faces = [[0, 2, 1], [0, 3, 2], [4, 5, 6], [4, 6, 7],
+                 [0, 1, 5], [0, 5, 4], [3, 6, 2], [3, 7, 6],
+                 [0, 4, 7], [0, 7, 3], [1, 2, 6], [1, 6, 5]]
+        g = nested_tetrahedra(1)
+        mesh = g.meshes[0]
+        mesh.positions = np.vstack([cube] + [mesh.positions.astype(int) + 6*i + 1 for i in range(10)])
+        mesh.triangles = np.vstack([faces] + [mesh.triangles[:, [0, 2, 1]] + 8 + 4*i for i in range(10)])
+        write_3mf(g)
+        # A second inward shell inside the first cavity would be accepted
+        # if the top diagonal contributed two crossings.
+        inner = 1.25 + (mesh.positions[8:12] - 1) / 4
+        mesh.triangles = np.vstack([mesh.triangles, mesh.triangles[12:16] - 8 + len(mesh.positions)])
+        mesh.positions = np.vstack([mesh.positions, inner])
+        with self.assertRaises(RigError):
+            write_3mf(g)
+
+    def test_cavity_requires_surrounding_material(self):
+        for mode in ('outside', 'crossing', 'touching', 'inside void'):
+            g = nested_tetrahedra(1, -0.5, -0.25) if mode == 'inside void' else nested_tetrahedra(1, -0.5)
+            points = g.meshes[0].positions
+            if mode == 'outside':
+                # Inside the bounding box, entirely beyond the sloping face.
+                points[4:] = points[:4] / 8 + [1, 1.5, 2]
+            elif mode == 'crossing':
+                points[5, 0] = 1.75
+            elif mode == 'touching':
+                points[4, 0] = 0
+            with self.subTest(mode=mode), self.assertRaises(RigError) as error:
+                write_3mf(g)
+            self.assertEqual(error.exception.report['code'], 'MODEL3D_3MF_SOLID')
+
+    def test_cavity_clearance_after_conversion(self):
+        # The base planes are distinct in meters but coincide in millimeters.
+        g = nested_tetrahedra(1, -0.5)
+        points = g.meshes[0].positions
+        points[:3, 2] = 1.5000000000000047
+        points[7, 2] = 2
+        points[4:7, 2] = 1.500000000000005
+        write_3mf(g)
+        points[4:7, 2] = 1.5000000000000049
+        with self.assertRaises(RigError) as error:
+            write_3mf(g)
+        self.assertEqual(error.exception.report['code'], 'MODEL3D_3MF_SOLID')
 
     def test_rejects_invalid_solids(self):
         for mode in ('open', 'winding', 'inverted', 'degenerate', 'mixed_components'):

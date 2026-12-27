@@ -17,7 +17,7 @@ from xml.sax.saxutils import quoteattr
 from model3d_contracts import LIMITS
 from model3d_coordinates import conversion_matrix, transform_geometry
 from model3d_topology import _closed_volume_sign
-from rig_mesh_precision import face_vectors, preserves_face_winding
+from rig_mesh_precision import exact_coordinates, face_vectors, preserves_face_winding
 from rig_errors import require
 from rig_models import Geometry, Mesh, validate_geometry
 
@@ -105,7 +105,115 @@ def _conversion_geometry(meshes):
     return Geometry(parts, [{}])
 
 
-def _solid(mesh):
+class _BoxTree:
+    """Index shell or face bounds without building a table of all pairs."""
+
+    def __init__(self, lower, upper, indices):
+        self.low = lower[indices].min(axis=0)
+        self.high = upper[indices].max(axis=0)
+        self.children = ()
+        if len(indices) <= 8:
+            self.items = [(lower[i], upper[i], i) for i in indices]
+        else:
+            lo, hi = self.low.tolist(), self.high.tolist()
+            axis = max(range(3), key=lambda k: hi[k] - lo[k])
+            mid = len(indices) // 2
+            order = indices[np.argpartition(lower[indices, axis], mid)]
+            self.children = (_BoxTree(lower, upper, order[:mid]),
+                             _BoxTree(lower, upper, order[mid:]))
+
+    def overlapping(self, low, high):
+        if (self.high < low).any() or (self.low > high).any():
+            return
+        if self.children:
+            for child in self.children:
+                yield from child.overlapping(low, high)
+        else:
+            for lo, hi, index in self.items:
+                if (hi >= low).all() and (lo <= high).all():
+                    yield index
+
+
+def _triangles_touch(first, second):
+    # Separating axes for two triangles are the face normals and the
+    # cross products of edge pairs. Coplanar faces also need in-plane axes.
+    def cross(a, b):
+        return (a[1]*b[2] - a[2]*b[1], a[2]*b[0] - a[0]*b[2], a[0]*b[1] - a[1]*b[0])
+
+    def edges(points):
+        return [tuple(x - y for x, y in zip(p, q)) for p, q in zip(points, points[1:] + points[:1])]
+
+    def separated(axis):
+        def projection(p):
+            return p[0]*axis[0] + p[1]*axis[1] + p[2]*axis[2]
+        a, b = list(map(projection, first)), list(map(projection, second))
+        return max(a) < min(b) or max(b) < min(a)
+
+    a, b = edges(first), edges(second)
+    n, m = cross(a[0], a[1]), cross(b[0], b[1])
+    if separated(n) or separated(m):
+        return False
+    if not any(cross(n, m)):
+        return not any(separated(cross(n, edge)) for edge in a + b)
+    return not any(separated(cross(u, v)) for u in a for v in b)
+
+
+def _ray_crossing(point, triangle):
+    """Signed crossing of the +Z ray from a point off the surface."""
+    a, b, c = triangle
+    area = (b[0]-a[0])*(c[1]-a[1]) - (b[1]-a[1])*(c[0]-a[0])
+    if not area:
+        return 0
+    if area < 0:
+        b, c = c, b
+    height = 0
+    for p, q, opposite in ((a, b, c), (b, c, a), (c, a, b)):
+        dx, dy = q[0]-p[0], q[1]-p[1]
+        weight = dx*(point[1]-p[1]) - dy*(point[0]-p[0])
+        # Perturb projected hits by (+epsilon, +epsilon²) symbolically.
+        # Adjacent triangles then agree on which one owns a shared edge.
+        if weight < 0 or (weight == 0 and (dy > 0 or (dy == 0 and dx < 0))):
+            return 0
+        height += weight * (opposite[2] - point[2])
+    return (1 if area > 0 else -1) if height > 0 else 0
+
+
+def _check_cavities(mesh, groups, cavities):
+    faces = mesh.positions[mesh.triangles]
+    lower, upper = faces.min(axis=1), faces.max(axis=1)
+    low = np.array([lower[group].min(axis=0) for group in groups])
+    high = np.array([upper[group].max(axis=0) for group in groups])
+    shells = _BoxTree(low, high, np.arange(len(groups)))
+    trees = {}
+
+    def tree(i):
+        if i not in trees:
+            trees[i] = _BoxTree(lower, upper, np.asarray(groups[i]))
+        return trees[i]
+
+    for i in cavities:
+        origin = faces[groups[i][0], 0]
+        point, = exact_coordinates(origin[None, :])
+        winding = 0
+        for j in shells.overlapping(low[i], high[i]):
+            if i == j:
+                continue
+            # Winding is constant across a connected shell only if the
+            # surfaces are disjoint. A single interior vertex is insufficient.
+            small, large = sorted((i, j), key=lambda k: len(groups[k]))
+            for f in groups[small]:
+                for g in tree(large).overlapping(lower[f], upper[f]):
+                    require(not _triangles_touch(exact_coordinates(faces[f]), exact_coordinates(faces[g])),
+                            'MODEL3D_3MF_SOLID', 'Cavity walls must not touch or cross another shell.')
+            if (low[j] < origin).all() and (origin < high[j]).all():
+                end = origin.copy()
+                end[2] = high[j, 2]
+                for face in tree(j).overlapping(origin, end):
+                    winding += _ray_crossing(point, exact_coordinates(faces[face]))
+        require(winding > 0, 'MODEL3D_3MF_SOLID', 'An inward shell must lie inside positive material.')
+
+
+def _shell_groups(mesh):
     triangles = mesh.triangles
     require(len(triangles) >= 4, 'MODEL3D_3MF_SOLID', 'A solid needs at least four triangles.')
     _, logs = face_vectors(mesh.positions, triangles)
@@ -131,11 +239,24 @@ def _solid(mesh):
     groups = {}
     for face in range(len(triangles)):
         groups.setdefault(root(face), []).append(face)
-    for group in groups.values():
+    return list(groups.values())
+
+
+def _solid(mesh):
+    # Release edge and face-vector storage before indexing any cavity walls.
+    groups = _shell_groups(mesh)
+    cavities = []
+    for index, group in enumerate(groups):
         # The volume helper scales every supplied position, so keep indices local.
-        vertex_ids, inverse = np.unique(triangles[group], return_inverse=True)
-        require(_closed_volume_sign(mesh.positions[vertex_ids], inverse.reshape(-1, 3)) > 0,
-                'MODEL3D_3MF_SOLID', 'Each closed component must have positive outward volume.')
+        vertex_ids, inverse = np.unique(mesh.triangles[group], return_inverse=True)
+        sign = _closed_volume_sign(mesh.positions[vertex_ids], inverse.reshape(-1, 3))
+        require(sign != 0, 'MODEL3D_3MF_SOLID', 'Closed components must have nonzero volume.')
+        if sign < 0:
+            cavities.append(index)
+    if cavities:
+        # Positive fill counts all enclosing shells, including other voids.
+        require(len(cavities) < len(groups), 'MODEL3D_3MF_SOLID', 'A solid needs an outward shell.')
+        _check_cavities(mesh, groups, cavities)
 
 
 class _BoundedBuffer(io.BytesIO):
@@ -156,6 +277,8 @@ def write_3mf(geometry: Geometry, *, limits=None) -> bytes:
     real numeric Nx3 NumPy arrays. Position elements must be at most 64
     bits wide. Triangles must be integer Nx3 NumPy arrays. Vertex attributes
     must be a dictionary containing at most NORMAL. Unsupported appearances fail.
+    Inward shells must be strictly enclosed in positive material of the same
+    mesh. Cavity walls may not touch or intersect other shells.
     """
     budget = _limits(limits)
     require(isinstance(geometry, Geometry), 'MODEL3D_3MF_GEOMETRY', 'Expected Geometry.')
