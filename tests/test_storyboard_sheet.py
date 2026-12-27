@@ -74,6 +74,32 @@ class StoryboardTest(unittest.TestCase):
                 with Image.open(io.BytesIO(png)) as embedded:
                     self.assertEqual(embedded.getpixel((0, 0)), (12, 34, 56, 78))
 
+    def test_palette_transparency_ending_in_newline(self):
+        self.shots = self.shots[:1]
+        self.write()
+        frame = Image.new('P', (2, 1))
+        frame.putpalette([255, 255, 255, 0, 0, 0])
+        frame.putpixel((1, 0), 1)
+        frame.save(self.root / 'frame.png', transparency=bytes((0, 10)))
+        out = self.root / 'output'
+        self.module.export(*self.parse(), out, '2x2')
+        with self.subTest(output='deck'), Image.open(io.BytesIO(self.embedded_png(out))) as embedded:
+            self.assertEqual(embedded.getpixel((0, 0))[3], 0)
+            self.assertEqual(embedded.getpixel((1, 0)), (0, 0, 0, 10))
+        with self.subTest(output='sheet'), Image.open(out / 'page-001.png') as page:
+            self.assertEqual(page.getpixel((460, 276)), (245, 245, 245))
+
+    def test_reader_rejects_oversized_palette_transparency(self):
+        from test_silent_video_frame_color import chunk, plain
+
+        frame = Image.new('P', (1, 1))
+        frame.putpalette(bytes(256 * 3))
+        png = plain(frame)
+        offset = png.index(b'IDAT') - 4
+        (self.root / 'frame.png').write_bytes(png[:offset] + chunk(b'tRNS', bytes(257)) + png[offset:])
+        with self.assertRaisesRegex(ValueError, 'palette tRNS'):
+            self.parse()
+
     def test_low_depth_grayscale_transparency(self):
         from test_silent_video_frame_color import chunk, numbers, tagged
 

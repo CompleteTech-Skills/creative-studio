@@ -61,6 +61,7 @@ class Panel:
     action: str
     png: bytes
     orientation: int
+    palette_alpha: bytes | None = None
 
 
 def _text(record, key, limit, required=False):
@@ -119,7 +120,7 @@ def _icc_transform(image):
 
 
 def _validate_png_chunks(data):
-    # Both transparency checks rely on the bit depth in the first header.
+    # Transparency handling relies on the bit depth and color type in the first header.
     # Pillow can replace it with a later IHDR while decoding.
     if (len(data) < 33 or data[:8] != b'\x89PNG\r\n\x1a\n' or
             struct.unpack_from('>I4s', data, 8) != (13, b'IHDR')):
@@ -129,6 +130,7 @@ def _validate_png_chunks(data):
     reserved = {b'srgb', b'gamma', b'chromaticity', b'icc_profile', b'transparency',
                 b'exif', b'xmp', b'interlace', b'bbox'}
     color_chunks = set()
+    palette_alpha = None
     before_palette_and_pixels = True
     offset = 33  # PNG signature and complete IHDR chunk
     while offset + 8 <= len(data):
@@ -151,6 +153,12 @@ def _validate_png_chunks(data):
             if kind == b'cICP' and (size != 4 or data[start:start + 4] != bytes((1, 13, 0, 1))):
                 raise ValueError('unsupported keyframe cICP metadata, convert to sRGB first')
             color_chunks.add(kind)
+        elif kind == b'tRNS' and data[25] == 3:
+            # Pillow can mistake a final alpha of 10 for a trailing newline
+            # and reduce the whole table to one transparent index.
+            if size > 256:
+                raise ValueError('invalid keyframe palette tRNS length')
+            palette_alpha = data[start:start + size]
         elif kind == b'tRNS' and data[24:26] == bytes((16, 2)):
             # IHDR specifies 16-bit RGB. Pillow reduces it to 8 bits before matching the key.
             raise ValueError('16-bit RGB keyframes with tRNS require conversion to RGBA')
@@ -158,7 +166,7 @@ def _validate_png_chunks(data):
     # Pillow does not expose cICP. It takes precedence over ICC in PNG.
     if b'cICP' in color_chunks and b'iCCP' in color_chunks:
         raise ValueError('unsupported keyframe cICP metadata, convert to sRGB first')
-    return b'sRGB' in color_chunks
+    return b'sRGB' in color_chunks, palette_alpha
 
 
 def _validate_color(image, has_srgb):
@@ -201,7 +209,7 @@ def _keyframe(root_fd, value):
     if len(data) > MAX_IMAGE_BYTES:
         raise ValueError('keyframe exceeds the byte limit')
     try:
-        has_srgb = _validate_png_chunks(data)
+        has_srgb, palette_alpha = _validate_png_chunks(data)
         with Image.open(io.BytesIO(data)) as image:
             if image.format != 'PNG' or getattr(image, 'is_animated', False):
                 raise ValueError('keyframe must be a static PNG')
@@ -216,7 +224,7 @@ def _keyframe(root_fd, value):
             _validate_color(image, has_srgb)
     except (UnidentifiedImageError, OSError, SyntaxError, IndexError, Image.DecompressionBombError) as exc:
         raise ValueError(f'invalid keyframe PNG: {exc}') from exc
-    return data, pixels, orientation
+    return data, pixels, orientation, palette_alpha
 
 
 def read_storyboard(manifest_path):
@@ -263,12 +271,12 @@ def _read_storyboard_data(data, root_fd):
         movement = _text(shot, 'movement', 300)
         dialogue = _text(shot, 'dialogue', 800)
         action = _text(shot, 'action', 800)
-        png, pixels, orientation = _keyframe(root_fd, shot.get('keyframe'))
+        png, pixels, orientation, palette_alpha = _keyframe(root_fd, shot.get('keyframe'))
         total_bytes += len(png)
         total_pixels += pixels
         if total_bytes > MAX_TOTAL_BYTES or total_pixels > MAX_TOTAL_PIXELS:
             raise ValueError('aggregate keyframe limit exceeded')
-        panels.append(Panel(name, frames, focal, movement, dialogue, action, png, orientation))
+        panels.append(Panel(name, frames, focal, movement, dialogue, action, png, orientation, palette_alpha))
     return panels, fps
 
 
@@ -370,6 +378,8 @@ def export(panels, fps, destination, layout):
             draw.rectangle((x, y, x + cell_w, y + cell_h), outline='#333333', width=2)
             with Image.open(io.BytesIO(panel.png)) as source:
                 source.load()
+                if panel.palette_alpha is not None:
+                    source.info['transparency'] = panel.palette_alpha
                 # Pillow expands 2- and 4-bit grayscale to L but leaves tRNS
                 # in the original sample range. IHDR bit depth is byte 24.
                 depth = panel.png[24]
