@@ -284,10 +284,12 @@ class _Welded:
     topology: dict
     boundary: np.ndarray
     locked: np.ndarray
+    shared: set[int]
 
 
 @dataclass
 class _Source:
+    mesh: Mesh
     low: np.ndarray
     scale: float
     local: np.ndarray
@@ -299,9 +301,23 @@ class _Source:
     locked: np.ndarray
 
 
+def _referenced_mesh(mesh):
+    """Keep source order for tie breaking, even with a shared glTF accessor."""
+    triangles = np.asarray(mesh.triangles, dtype=np.intp)
+    used = np.unique(triangles)
+    if len(used) == len(mesh.positions):
+        return mesh
+    result = copy.copy(mesh)
+    result.positions = np.asarray(mesh.positions)[used]
+    result.triangles = np.searchsorted(used, triangles)
+    result.attributes = {name: np.asarray(values)[used] for name, values in mesh.attributes.items()}
+    return result
+
+
 def _source_topology(mesh):
     """Measure exact source borders before any approximate joins."""
     _check_attributes(mesh)
+    mesh = _referenced_mesh(mesh)
     points = np.asarray(mesh.positions, dtype=np.float64)
     low = points.min(axis=0)
     with np.errstate(over='ignore', invalid='ignore'):
@@ -317,22 +333,19 @@ def _source_topology(mesh):
     require(valid.any(), 'MODEL3D_LOD_EMPTY', 'Every triangle of the mesh is closed at the weld tolerance.',
             asset=mesh.id, stage='lod')
     faces = faces[valid]
-    return _Source(low, scale, local, exact, valid, faces, *_topology(faces))
+    return _Source(mesh, low, scale, local, exact, valid, faces, *_topology(faces))
 
 
-def _shared_borders(meshes, sources):
-    """An exact boundary edge occurs at most once per mesh, regardless of winding."""
-    borders = [source.boundary for source in sources]
-    if sum(bool(len(border)) for border in borders) < 2:
-        return [()] * len(meshes)
-    corners = np.concatenate([np.asarray(mesh.positions, dtype=np.float64)[edges]
-                              for mesh, edges in zip(meshes, borders)])
-    _, ids = np.unique(corners.reshape(-1, 3), axis=0, return_inverse=True)
-    edges = np.sort(ids.reshape(-1, 2), axis=1)
-    _, inverse, counts = np.unique(edges, axis=0, return_inverse=True, return_counts=True)
-    shared = counts[inverse.ravel()] > 1
-    masks = np.split(shared, np.cumsum([len(border) for border in borders[:-1]]))
-    return [border[mask].ravel() for border, mask in zip(borders, masks)]
+def _shared_borders(sources):
+    """On a manifold, a fan split across meshes is open in each of them."""
+    if sum(bool(len(source.boundary)) for source in sources) < 2:
+        return [()] * len(sources)
+    vertices = [np.unique(source.boundary) for source in sources]
+    points = np.concatenate([np.asarray(source.mesh.positions, dtype=np.float64)[indices]
+                             for source, indices in zip(sources, vertices)])
+    _, inverse, counts = np.unique(points, axis=0, return_inverse=True, return_counts=True)
+    masks = np.split(counts[inverse.ravel()] > 1, np.cumsum([len(v) for v in vertices[:-1]]))
+    return [indices[mask] for indices, mask in zip(vertices, masks)]
 
 
 def _join_facets(source, tolerance, protected, positions):
@@ -397,6 +410,7 @@ def _check_attributes(mesh):
 
 def _prepare(mesh, weld_tolerance, source_info=None, protected=()):
     source_info = source_info or _source_topology(mesh)
+    mesh = source_info.mesh
     low, scale, local = source_info.low, source_info.scale, source_info.local
     valid, faces = source_info.valid, source_info.faces
     topology, boundary = source_info.topology, source_info.boundary
@@ -413,7 +427,7 @@ def _prepare(mesh, weld_tolerance, source_info=None, protected=()):
     wedge = first[inverse.reshape(-1)]
     source = local[mesh.triangles]
     return _Welded(mesh, low, scale, local, owner, owner[faces], wedge[mesh.triangles][valid], source,
-                   _Surface(source), topology, boundary, locked)
+                   _Surface(source), topology, boundary, locked, set(map(int, protected)))
 
 
 def _quadrics(data, seam_weight):
@@ -524,6 +538,12 @@ def _collapse(data, target, limit, seam_weight):
         common = {i for f in around_u for i in faces[f]} & {i for f in around_v for i in faces[f]}
         if len(common) != 4:
             return None
+        # Open fans are locked, so u is interior. On a manifold the only
+        # neighbors missing from the local link check are across the rim
+        # at v. Never add a diagonal another mesh could also use.
+        if v in data.shared and any(i in data.shared and i not in common
+                                    for f in around_u for i in faces[f]):
+            return None
         a, b = common - {u, v}
         if (any(a in faces[f] and b in faces[f] for f in around_u)
                 and any(a in faces[f] and b in faces[f] for f in around_v)):
@@ -620,6 +640,7 @@ def split_normals_by_angle(mesh, angle_rad=CREASE_ANGLE):
     _check_attributes(mesh)
     require(type(angle_rad) in (int, float) and 0 <= angle_rad <= math.pi, 'MODEL3D_LOD_POLICY',
             'The crease angle must be between 0 and pi radians.', stage='lod')
+    mesh = _referenced_mesh(mesh)
     points = np.asarray(mesh.positions, dtype=np.float64)
     low = points.min(axis=0)
     points = (points - low) / (np.abs(points - low).max() or 1)
@@ -653,7 +674,7 @@ def split_normals_by_angle(mesh, angle_rad=CREASE_ANGLE):
     if fallback.any():
         groups, first = np.unique(labels[fallback], return_index=True)
         total[groups] = normal[np.flatnonzero(fallback)[first] // 3]
-    keys = np.stack([np.asarray(mesh.triangles).reshape(-1), labels], axis=1)
+    keys = np.stack([np.asarray(mesh.triangles, dtype=np.intp).reshape(-1), labels], axis=1)
     _, seen, inverse = np.unique(keys, axis=0, return_index=True, return_inverse=True)
     rank = np.argsort(np.argsort(seen))  # Number vertices in the order the triangles use them.
     chosen = np.sort(seen)
@@ -834,10 +855,10 @@ def generate_lods(geometry, *, ratios=RATIOS, crease_angle_rad=CREASE_ANGLE, sea
     require(geometry.triangle_count * 3500 + geometry.vertex_count * 600 <= limits['memory_bytes'], 'RIG_LIMIT_MEMORY',
             'LOD generation would exceed the memory budget.', stage='lod')
     sources = [_source_topology(mesh) for mesh in geometry.meshes]
-    borders = _shared_borders(geometry.meshes, sources)
+    shared = _shared_borders(sources)
     meshes = [_prepare(mesh, settings['weld_tolerance_m'], source, protected)
-              for mesh, source, protected in zip(geometry.meshes, sources, borders)]
-    del sources, borders
+              for mesh, source, protected in zip(geometry.meshes, sources, shared)]
+    del sources, shared
     levels, records = [geometry], []
     tool = dict(name='creative-studio', version=VERSION)
 
@@ -855,8 +876,8 @@ def generate_lods(geometry, *, ratios=RATIOS, crease_angle_rad=CREASE_ANGLE, sea
                             max_error_m=max(item['max_error_m'] for item in entries),
                             error_bound_m=max(item['error_bound_m'] for item in entries), meshes=entries))
 
-    previous = [(data.mesh, dict(data.topology, open_boundary_preserved=True, max_error_m=0., error_bound_m=0.))
-                for data in meshes]
+    previous = [(mesh, dict(data.topology, open_boundary_preserved=True, max_error_m=0., error_bound_m=0.))
+                for mesh, data in zip(geometry.meshes, meshes)]
     record(1, previous)
     for ratio in ratios:
         if backend == 'qem':

@@ -104,8 +104,10 @@ def _obj_payloads(geometry, limits):
     return payloads
 
 
-def _corner_classes(corners):
+def _corner_classes(geometry):
     """Label each corner by the first corner at exactly the same position."""
+    from model3d_coordinates import _positions
+    corners = np.concatenate([_positions(mesh)[mesh.triangles] for mesh in geometry.meshes])
     _, first, inverse = np.unique(corners.reshape(-1, 3), axis=0, return_index=True, return_inverse=True)
     return first[inverse.ravel()]
 
@@ -172,9 +174,6 @@ def export_mesh(geometry: Geometry, destination: str | Path, *, format='glb', li
             require(len(before.positions) == len(after.positions), 'MODEL3D_EXPORT_ROUNDTRIP', 'Encoded artifact lost vertices.')
             original_corners = _positions(before)[before.triangles]
             encoded_corners = _positions(after)[after.triangles]
-            if preserve_coincidence:
-                require(np.array_equal(_corner_classes(original_corners), _corner_classes(encoded_corners)),
-                        'MODEL3D_EXPORT_ROUNDTRIP', 'Encoded precision changed which mesh corners coincide.')
             span = np.max(np.abs(original_corners[:, 1:]-original_corners[:, :1]), axis=(1, 2))
             error = np.max(np.abs(original_corners-encoded_corners), axis=(1, 2))
             require(np.all(error <= span*1e-3), 'MODEL3D_EXPORT_ROUNDTRIP',
@@ -187,6 +186,9 @@ def export_mesh(geometry: Geometry, destination: str | Path, *, format='glb', li
             require(original_degenerate.shape == encoded_degenerate.shape
                     and not np.any(~original_degenerate & encoded_degenerate),
                     'MODEL3D_EXPORT_ROUNDTRIP', 'Encoded precision collapsed nondegenerate faces.')
+        if preserve_coincidence:
+            require(np.array_equal(_corner_classes(geometry), _corner_classes(encoded)),
+                    'MODEL3D_EXPORT_ROUNDTRIP', 'Encoded precision changed which mesh corners coincide.')
         if editable_bytes is not None:
             payloads['editable.json'] = editable_bytes
             (stage/'editable.json').write_bytes(editable_bytes)

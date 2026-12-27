@@ -24,13 +24,15 @@ before writing files.
 
 1. Exactly coincident corners share a position. For STL-style facets, nearby corners
    can also join if they form one closed fan without closing a triangle or moving a
-   remaining border. Exact borders shared by meshes stay fixed. Joins that flatten
+   remaining border. Shared border positions stay fixed. Joins that flatten
    or reverse a valid face are refused. The distance limit is the smaller of `--weld-tolerance` (one
    micrometer by default) and a hundred-thousandth of the mesh diagonal. Use zero for exact joins.
    Positive tolerances below 2⁻⁶⁸ times the mesh diagonal are refused. Different
    UV or color values at one position stay separate.
 2. Quadric-error edge collapse removes the cheapest vertex next. A vertex always moves onto
    an existing neighbor, so every position, UV and color in a level also occurs in the source.
+   A collapse cannot add an edge between two shared border positions.
+   This keeps two materials from adding the same diagonal across a common rim.
 3. Normals are rebuilt last, and split where faces meet at more than `--crease-angle-deg`
    (35 degrees). The authored normals are not used.
 
@@ -58,6 +60,8 @@ surroundings alone can leave a valid edge untried.
 The quadric cost estimates error. After each attempt the simplifier measures the whole
 mesh against the source. If the bound exceeds `--max-error-ratio` (5% of that mesh's
 bounding-box diagonal by default), it retries from the source with a tighter estimate.
+Only positions referenced by the mesh's triangles count toward its diagonal or
+participate in welding. LOD0 keeps the full source buffers.
 If even the final attempt exceeds the limit, generation fails.
 
 If a retry would give a mesh more triangles than the preceding level, the previous mesh
@@ -107,4 +111,4 @@ error limit is refused.
   These flags measure connectivity. The error measures shape, excluding texture stretching.
 - Measurements are taken before the file is written. The exporter then allows a relative
   coordinate change of up to 1e-3 of an edge. Export fails if rounding changes
-  which corners coincide exactly within a mesh.
+  which corners coincide exactly, including corners in different meshes.

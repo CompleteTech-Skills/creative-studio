@@ -164,6 +164,35 @@ class SimplifyTests(LodCase):
         changed = Mesh('left', points, left.triangles[1:])
         self.assertFalse(lod._measure(lod._prepare(left, 1e-6), changed, .05)['open_boundary_preserved'])
 
+    def test_material_fans_cannot_create_a_four_sided_diagonal(self):
+        faces = np.array([[i, (i + 1) % 4, 4] for i in range(4)])
+        points = np.array([[0., 0, 0], [1, 0, 0], [1, 1, 0], [0, 1, 0], [.1, .1, .001]])
+        top = Mesh('top', points, faces)
+        bottom = Mesh('bottom', points * [1, 1, -1], faces[:, ::-1], material=1)
+        chain = generate_lods(Geometry([top, bottom], [MATERIAL, MATERIAL]))
+        for level in chain.levels:
+            uses = edge_uses(level.meshes[0]) + edge_uses(level.meshes[1])
+            for (a, b), count in uses.items():
+                self.assertEqual((count, uses[b, a]), (1, 1))
+
+    def test_shared_positions_do_not_enlarge_a_primitive_error_limit(self):
+        faces = np.array([[i, (i + 1) % 4, 4] for i in range(4)])
+        points = np.array([[0., 0, 0], [1, 0, 0], [1, 1, 0], [0, 1, 0], [.5, .5, .5]])
+        shared = np.vstack([points, [[100., 0, 0], [101, 0, 0], [100, 1, 0]]])
+        far = Mesh('far', shared, np.array([[5, 6, 7]]))
+        alone = generate_lods(Geometry([Mesh('fan', points, faces)], [MATERIAL]), ratios=(.5,))
+        chain = generate_lods(Geometry([Mesh('fan', shared, faces), far], [MATERIAL]), ratios=(.5,))
+        self.assertIs(chain.levels[0].meshes[0].positions, shared)
+        self.assertEqual(chain.record['levels'][0]['meshes'][0]['vertices'], len(shared))
+        self.assertLessEqual(chain.record['levels'][1]['meshes'][0]['error_bound_m'], .075)
+        self.assertEqual(edge_uses(chain.levels[1].meshes[0]), edge_uses(alone.levels[1].meshes[0]))
+
+    def test_unused_position_cannot_block_a_facet_join(self):
+        points = np.array([[0., 0, 0], [1, 0, 0], [0, 1, 0], [0, 0, 1], [5e-7, 0, 0], [2e-7, 0, 0]])
+        faces = np.array([[4, 1, 2], [0, 2, 3], [0, 3, 1], [1, 3, 2]])
+        chain = generate_lods(Geometry([Mesh('split', points, faces)], [MATERIAL]), ratios=(.9,))
+        self.assert_closed(chain.levels[1].meshes[0])
+
     def test_thin_prism_keeps_both_material_rims(self):
         points = np.array([[x, y, z] for z in (0., 5e-7) for x, y in ((0, 0), (1, 0), (0, 1))])
         caps = Mesh('caps', points, np.array([[0, 2, 1], [3, 4, 5]]))
@@ -494,6 +523,12 @@ class MeasurementTests(LodCase):
         np.testing.assert_allclose(squared, exact, rtol=1e-12)
         self.assertEqual(len(nearest), 200)
 
+    def test_normal_helper_accepts_uint64_indices(self):
+        mesh = Mesh('triangle', np.eye(3), np.array([[0, 1, 2]], dtype=np.uint64))
+        result = split_normals_by_angle(mesh)
+        np.testing.assert_array_equal(result.positions, mesh.positions)
+        np.testing.assert_allclose(result.attributes['NORMAL'], np.ones((3, 3)) / math.sqrt(3))
+
     def test_tiny_corner_normal_follows_the_face(self):
         mesh = Mesh('thin', np.array([[0., 0, 0], [1, 0, 0], [1, 0, 5e-10]]), np.array([[0, 1, 2]]))
         result = split_normals_by_angle(mesh)
@@ -608,6 +643,15 @@ class PublishTests(LodCase):
             uses = edge_uses(decoded.meshes[0])
             self.assertTrue(all(uses[edge[::-1]] == 1 for edge in uses))
         self.assertEqual([level['target_ratio'] for level in record['levels']], [1., .6, .3])
+
+    def test_export_refuses_rounding_that_joins_separate_meshes(self):
+        points = np.vstack([np.zeros(3), np.eye(3)])
+        faces = np.array([[0, 1, 2], [0, 2, 3], [0, 3, 1], [1, 3, 2]])
+        left = Mesh('left', points + [16., 0, 0], faces)
+        right = Mesh('right', -points + [16. - 1e-7, 0, 0], faces[:, ::-1], material=1)
+        chain = generate_lods(Geometry([left, right], [MATERIAL, MATERIAL]))
+        self.refuses('MODEL3D_EXPORT_ROUNDTRIP',
+                     lambda: export_lods(chain, self.root / 'joined', name='joined'))
 
     def test_export_refuses_rounded_shell_pinch(self):
         points = np.vstack([np.zeros(3), np.eye(3)])
