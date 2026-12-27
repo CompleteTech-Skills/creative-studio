@@ -520,6 +520,23 @@ def validate_handoff(destination):
             "application_integration": "not-performed", "handoff_sha256": file_hash(destination/"handoff.json")}
 
 
+class _KritaCleanupError(Exception):
+    def __init__(self, error_number):
+        self.error_number = error_number
+
+
+@contextmanager
+def _krita_temporary_directory():
+    temporary = tempfile.TemporaryDirectory(prefix="hatch-krita-")
+    try:
+        yield temporary.name
+    finally:
+        try:
+            temporary.cleanup()
+        except OSError as exc:
+            raise _KritaCleanupError(exc.errno) from None
+
+
 def exercise_krita(destination, *, executable=None, timeout=60):
     """Exercise an available Krita in temporary isolated configuration.
 
@@ -544,24 +561,30 @@ def exercise_krita(destination, *, executable=None, timeout=60):
     evidence.mkdir(exist_ok=True)
     source = safe_path(destination, manifest["drawings"][0]["path"])
     commands = []
+    stage = "temporary setup"
     try:
-        with tempfile.TemporaryDirectory(prefix="hatch-krita-") as temporary:
+        with _krita_temporary_directory() as temporary:
             environment = dict(os.environ)
             environment.update({"QT_QPA_PLATFORM": "offscreen", "XDG_CONFIG_HOME": temporary+"/config",
                                 "XDG_CACHE_HOME": temporary+"/cache", "XDG_DATA_HOME": temporary+"/data"})
+            stage = "invocation"
             version = subprocess.run([str(executable), "--version"], env=environment, capture_output=True,
                                      text=True, timeout=timeout)
             report["version"] = (version.stdout+version.stderr).strip()[:1000]
             for suffix in ("png", "ora"):
                 output = output_paths[suffix]
                 command = [str(executable), str(source), "--export", "--export-filename", str(output)]
+                stage = "invocation"
                 run = subprocess.run(command, env=environment, capture_output=True, text=True, timeout=timeout)
                 commands.append({"arguments": ["krita", source.name, "--export", "--export-filename", output.name],
                                  "returncode": run.returncode, "diagnostics": (run.stdout+run.stderr)[-4000:]})
+                stage = "output verification"
                 if run.returncode or not output.is_file():
                     raise ValueError("Available Krita could not import and export the layered snapshot.")
+            stage = "output verification"
             original, original_info = read_openraster(source)
             restored, restored_info = read_openraster(evidence/"krita-roundtrip.ora")
+            stage = "PNG verification"
             with Image.open(evidence/"krita-roundtrip.png") as output:
                 exported = output.convert("RGBA")
                 same_size = exported.size == original.size and restored.size == original.size
@@ -571,13 +594,19 @@ def exercise_krita(destination, *, executable=None, timeout=60):
                 exported.close()
             original.close()
             restored.close()
+            stage = "output verification"
             layers_preserved = restored_info["layer_count"] == original_info["layer_count"]
             report.update(application_integration="verified" if same_size and maximum <= 1 and restored_delta <= 1 and layers_preserved else "failed",
                           commands=commands, maximum_png_channel_difference=maximum,
                           maximum_ora_channel_difference=restored_delta, layers_preserved=layers_preserved)
+    except _KritaCleanupError as exc:
+        reason = os.strerror(exc.error_number) if isinstance(exc.error_number, int) else "system error"
+        report.update(application_integration="failed", commands=commands, reason="Krita temporary cleanup failed: " + reason)
     except OSError as exc:
         reason = os.strerror(exc.errno) if isinstance(exc.errno, int) else "system error"
-        report.update(application_integration="failed", commands=commands, reason="Krita invocation failed: " + reason)
+        if stage == "PNG verification" and exc.errno is None:
+            reason = "unreadable PNG output"
+        report.update(application_integration="failed", commands=commands, reason="Krita " + stage + " failed: " + reason)
     except subprocess.TimeoutExpired:
         report.update(application_integration="failed", commands=commands, reason="Krita invocation timed out.")
     except ValueError as exc:
