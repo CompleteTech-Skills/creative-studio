@@ -1,5 +1,9 @@
 # Asset Library foundation (issue #138)
 
+New libraries now use [durable canonical records and a rebuildable SQLite index](asset-library-storage.md).
+The original SQLite-only foundation described below remains readable and can be
+explicitly migrated without changing source bytes or immutable references.
+
 This additive foundation follows the merged [baseline audit](asset-library-audit.md).
 It supplies the canonical new library contract and real-file registration/resolution
 facade. It does not complete #129 or #128, implement 3D import/technical validation
@@ -14,6 +18,16 @@ reference. `generate_asset_library_schemas.py --check` checks those definitions;
 the schema drift test also runs through existing test discovery. Existing
 schemas and native manifests are unchanged. Runtime validation uses the same
 JSON Schema definitions, followed by semantic evidence/inventory/reference checks.
+`asset_library_types.py` exposes `TypedDict` request/response records for all eleven
+conceptual contracts, including optional evidence fields and explicit status enums.
+Public registration, resolution, annotation and scene-reference methods use these
+records in their annotations. A parity regression checks fields, required/optional
+keys, literal values and nested provenance records against the canonical schemas.
+It also checks the public return annotations, including the scene reference shape.
+Registration accepts logical-path dictionaries with string paths, path-like objects
+or a mix of both. Runtime admission still uses the schema and semantic validators,
+and annotations grant no payload, geometry, licensing or review approval.
+
 Timestamps are checked with a built-in RFC3339 spelling/calendar validator,
 including standalone identity/provenance contracts, without optional format packages.
 Canonical library encoding rejects unencodable escaped-surrogate text and other
@@ -60,6 +74,20 @@ Identical bytes share a blob while distinct manifests retain their own provenanc
 The registry is the library authority, not a competing native rig or production
 version authority. There is no separate search index in this slice.
 
+Use local folders for the library, jobs folder and search index. SQLite requires
+file locks that some network drives do not preserve. Windows device namespace
+paths such as `\\?\` are rejected before creating a library. Share paths use
+an empty-authority SQLite URI, but opening a real Windows share has not been
+verified here. Search and managed index jobs are not part of this slice; their
+owners must integrate the shared URI helper and verify existing shared indexes.
+
+The asset search command proposed in #1216 is not available on this baseline.
+The `SearchIndex` module (#501) and the managed asset operations and index-job
+interface on which that command depends are absent. The existing SQLite storage
+index is not the search index described by that proposal. Once those owners are
+integrated, their maintainers can implement and test the read-only command against
+the actual search and job contracts.
+
 - `read_source_bytes(path, limit=64_MiB)` exposes the bounded no-follow source
   reader for integrations; limits must be positive finite integers no larger than 64 MiB. Mathematically
   whole JSON numbers such as `43.0` are accepted; booleans are rejected.
@@ -80,12 +108,23 @@ version authority. There is no separate search index in this slice.
   favorite=..., note=...)` use compare-and-swap revisions. A stale writer fails;
   annotations cannot alter a version digest or source/provenance content.
 
+Failures are `RigError` reports that never show a local path. A missing or
+unreadable root reports `LIBRARY_ROOT` and an absent or unopenable database
+reports `LIBRARY_DATABASE`, so callers no longer see `FileNotFoundError` or
+`FileExistsError` when opening or creating a library. `LIBRARY_SOURCE` gives the
+system's reason, and `asset` holds only the source file's own name when the path
+can be converted. Logical file paths inside a version stay complete. Database
+open and staged index SQLite failures report the SQLite error name when available,
+without exposing the original SQLite diagnostic.
+
 JSON Schema integer values retain their mathematical meaning: finite whole
 floating spellings such as `43.0` are accepted for byte counts and revision
 inputs. Only validated local I/O/CAS bounds are converted to Python integers;
 immutable manifest spelling, canonical bytes, digests and original payloads
-remain unchanged. Schema-version constants and preview dimensions follow the
-same schema semantics without rewriting user records. Boolean, fractional,
+remain unchanged. The schema-version fields in `AssetVersion` and
+`AssetAnnotations` are typed as `int | float` because both `1` and `1.0` represent
+the same v1 constant. Runtime validation still requires that exact value.
+Preview dimensions also retain their input spelling. Boolean, fractional,
 nonfinite, negative and excessive values fail with structured diagnostics.
 
 This initial strict store requires every inventoried file and exact dependency,

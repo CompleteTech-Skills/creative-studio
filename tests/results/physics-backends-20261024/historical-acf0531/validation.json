@@ -13,7 +13,7 @@
     {
       "name": "lifecycle",
       "command": [
-        "/home/complete/.cache/hatch-fleet/rig-py312/bin/python",
+        "/local/redactx/.cache/xxxxxxxxxxx/rig-py312/bin/python",
         "-B",
         "-m",
         "unittest",
@@ -33,7 +33,7 @@
     {
       "name": "physics-contracts",
       "command": [
-        "/home/complete/.cache/hatch-fleet/rig-py312/bin/python",
+        "/local/redactx/.cache/xxxxxxxxxxx/rig-py312/bin/python",
         "-B",
         "-m",
         "unittest",
@@ -53,7 +53,7 @@
     {
       "name": "scene-contracts",
       "command": [
-        "/home/complete/.cache/hatch-fleet/rig-py312/bin/python",
+        "/local/redactx/.cache/xxxxxxxxxxx/rig-py312/bin/python",
         "-B",
         "-m",
         "unittest",
@@ -73,7 +73,7 @@
     {
       "name": "existing-schema-math",
       "command": [
-        "/home/complete/.cache/hatch-fleet/rig-py312/bin/python",
+        "/local/redactx/.cache/xxxxxxxxxxx/rig-py312/bin/python",
         "-B",
         "scripts/test_rig_gate.py",
         "schema-math"
@@ -87,7 +87,7 @@
     {
       "name": "existing-isolation",
       "command": [
-        "/home/complete/.cache/hatch-fleet/rig-py312/bin/python",
+        "/local/redactx/.cache/xxxxxxxxxxx/rig-py312/bin/python",
         "-B",
         "-m",
         "unittest",
@@ -107,7 +107,7 @@
     {
       "name": "schema-check",
       "command": [
-        "/home/complete/.cache/hatch-fleet/rig-py312/bin/python",
+        "/local/redactx/.cache/xxxxxxxxxxx/rig-py312/bin/python",
         "-B",
         "scripts/generate_schemas.py",
         "--check"
@@ -121,7 +121,7 @@
     {
       "name": "physics-schema-check",
       "command": [
-        "/home/complete/.cache/hatch-fleet/rig-py312/bin/python",
+        "/local/redactx/.cache/xxxxxxxxxxx/rig-py312/bin/python",
         "-B",
         "scripts/physics_contracts.py",
         "--check"
@@ -135,7 +135,7 @@
     {
       "name": "template-check",
       "command": [
-        "/home/complete/.cache/hatch-fleet/rig-py312/bin/python",
+        "/local/redactx/.cache/xxxxxxxxxxx/rig-py312/bin/python",
         "-B",
         "scripts/generate_rig_templates.py",
         "--check"
@@ -149,7 +149,7 @@
     {
       "name": "source-delivery",
       "command": [
-        "/home/complete/.cache/hatch-fleet/rig-py312/bin/python",
+        "/local/redactx/.cache/xxxxxxxxxxx/rig-py312/bin/python",
         "-B",
         "scripts/production_sources.py",
         "verify-delivery"
@@ -163,7 +163,7 @@
     {
       "name": "blender-probe",
       "command": [
-        "/home/complete/.cache/hatch-fleet/rig-py312/bin/python",
+        "/local/redactx/.cache/xxxxxxxxxxx/rig-py312/bin/python",
         "-B",
         "scripts/physics_backends.py",
         "probe",
@@ -172,32 +172,40 @@
       "exit_code": 0,
       "elapsed_seconds": 14.279823872027919,
       "log": "tests/results/physics-backends-20261024/blender-probe.log",
-      "sha256": "81a92af8d397a98972651e8adc5bb79cba4972a6dce551f29092a6e0d4177aac",
-      "bytes": 9005
+      "sha256": "0607e68f653def5d3ab01cf4685017341054b73dbee5a0165b04fd0f48aa29b0",
+      "bytes": 9005,
+      "original_log": {
+        "commit": "2438104ee954df7c581f697d3ca8f06d05f35309",
+        "sha256": "81a92af8d397a98972651e8adc5bb79cba4972a6dce551f29092a6e0d4177aac"
+      }
     },
     {
       "name": "pybullet-probe",
       "command": [
-        "/home/complete/.cache/hatch-fleet/rig-py312/bin/python",
+        "/local/redactx/.cache/xxxxxxxxxxx/rig-py312/bin/python",
         "-B",
         "scripts/physics_backends.py",
         "probe",
         "--backend",
         "pybullet",
         "--python",
-        "/home/complete/.cache/hatch-fleet/pybullet311/bin/python",
+        "/local/redactx/.cache/xxxxxxxxxxx/pybullet311/bin/python",
         "--smoke"
       ],
       "exit_code": 0,
       "elapsed_seconds": 5.21375915594399,
       "log": "tests/results/physics-backends-20261024/pybullet-probe.log",
-      "sha256": "845798b83d7985008f73c39db78b0eb42a6977e9f63c166e388523afd06dbb36",
-      "bytes": 5853
+      "sha256": "d322ab57322b7135e1b4d5f17b820e23f30ed9308a464a3020d4a07ddfb64e20",
+      "bytes": 5853,
+      "original_log": {
+        "commit": "2438104ee954df7c581f697d3ca8f06d05f35309",
+        "sha256": "845798b83d7985008f73c39db78b0eb42a6977e9f63c166e388523afd06dbb36"
+      }
     },
     {
       "name": "blender-demo",
       "command": [
-        "/home/complete/.cache/hatch-fleet/rig-py312/bin/python",
+        "/local/redactx/.cache/xxxxxxxxxxx/rig-py312/bin/python",
         "-B",
         "scripts/physics_backends.py",
         "demo",
@@ -212,14 +220,14 @@
     {
       "name": "pybullet-demo",
       "command": [
-        "/home/complete/.cache/hatch-fleet/rig-py312/bin/python",
+        "/local/redactx/.cache/xxxxxxxxxxx/rig-py312/bin/python",
         "-B",
         "scripts/physics_backends.py",
         "demo",
         "--backend",
         "pybullet",
         "--python",
-        "/home/complete/.cache/hatch-fleet/pybullet311/bin/python",
+        "/local/redactx/.cache/xxxxxxxxxxx/pybullet311/bin/python",
         "/tmp/hatch-physics168/tests/results/physics-backends-20261024/pybullet-demo"
       ],
       "exit_code": 0,
@@ -231,7 +239,7 @@
     {
       "name": "blender-cache",
       "command": [
-        "/home/complete/.cache/hatch-fleet/rig-py312/bin/python",
+        "/local/redactx/.cache/xxxxxxxxxxx/rig-py312/bin/python",
         "-B",
         "scripts/physics_backends.py",
         "verify",
@@ -246,7 +254,7 @@
     {
       "name": "pybullet-cache",
       "command": [
-        "/home/complete/.cache/hatch-fleet/rig-py312/bin/python",
+        "/local/redactx/.cache/xxxxxxxxxxx/rig-py312/bin/python",
         "-B",
         "scripts/physics_backends.py",
         "verify",
@@ -261,7 +269,7 @@
     {
       "name": "blender-frame12",
       "command": [
-        "/home/complete/.cache/hatch-fleet/rig-py312/bin/python",
+        "/local/redactx/.cache/xxxxxxxxxxx/rig-py312/bin/python",
         "-B",
         "scripts/physics_backends.py",
         "inspect",
@@ -278,7 +286,7 @@
     {
       "name": "host-versions",
       "command": [
-        "/home/complete/.cache/hatch-fleet/rig-py312/bin/python",
+        "/local/redactx/.cache/xxxxxxxxxxx/rig-py312/bin/python",
         "-m",
         "pip",
         "freeze"
@@ -292,7 +300,7 @@
     {
       "name": "optional-versions",
       "command": [
-        "/home/complete/.cache/hatch-fleet/pybullet311/bin/python",
+        "/local/redactx/.cache/xxxxxxxxxxx/pybullet311/bin/python",
         "-m",
         "pip",
         "freeze"
@@ -324,5 +332,6 @@
     "Unsigned retained execution evidence; no human or production-art approval.",
     "Solver continuation/checkpoint restart unsupported.",
     "Other physics categories and generalized rigid-body requirements remain open."
-  ]
+  ],
+  "sanitization_receipt": "tests/results/evidence-path-sanitization-1185.json"
 }

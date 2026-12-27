@@ -136,26 +136,37 @@ def consumption_control(root, job):
         consumption_demonstrated=cache_error <= 1e-5 and distance > .01)
 
 
+def sample_bodies(bodies, *, initial):
+    graph = bpy.context.evaluated_depsgraph_get()
+    states = []
+    for body in bodies:
+        obj = bpy.data.objects.get(body['id'])
+        if obj is None:
+            raise ValueError('A physical object disappeared during simulation.')
+        native_matrix = obj.evaluated_get(graph).matrix_world
+        matrix = BASIS.transposed() @ native_matrix @ BASIS
+        translation, rotation, scale = matrix.decompose()
+        if initial:
+            # Bullet takes the object origin and extracts its quaternion in
+            # native coordinates. Rotate the vector part back to Y-up exactly.
+            q = native_matrix.to_quaternion()
+            rotation = [q.x, q.z, -q.y, q.w]
+        else:
+            rotation = [rotation.x, rotation.y, rotation.z, rotation.w]
+        if not all(math.isfinite(v) for v in (*translation, *rotation, *scale)) or max(map(abs, translation)) > 1_000_000:
+            raise NativeFailure('PHYSICS_NUMERICAL_INSTABILITY','Nonfinite or excessive physical state.')
+        if any(abs(s - 1.) > 1e-5 for s in scale):
+            raise NativeFailure('PHYSICS_NUMERICAL_INSTABILITY','Unexpected body scale after native evaluation.')
+        states.append(dict(id=body['id'], translation=list(translation), rotation=rotation))
+    return states
+
+
 def samples(scene, bodies, frames):
     global LAST_VALID_FRAME
     result = []
     for frame in frames:
         scene.frame_set(frame + 1)
-        graph = bpy.context.evaluated_depsgraph_get()
-        states = []
-        for body in bodies:
-            obj = bpy.data.objects.get(body['id'])
-            if obj is None:
-                raise ValueError('A physical object disappeared during simulation.')
-            matrix = BASIS.transposed() @ obj.evaluated_get(graph).matrix_world @ BASIS
-            translation, rotation, scale = matrix.decompose()
-            values = [*translation, rotation.x, rotation.y, rotation.z, rotation.w, *scale]
-            if not all(math.isfinite(v) for v in values) or max(abs(v) for v in translation) > 1_000_000:
-                raise NativeFailure('PHYSICS_NUMERICAL_INSTABILITY','Nonfinite or excessive physical state.')
-            if any(abs(s - 1.) > 1e-5 for s in scale):
-                raise NativeFailure('PHYSICS_NUMERICAL_INSTABILITY','Unexpected body scale after native evaluation.')
-            states.append(dict(id=body['id'], translation=list(translation),
-                               rotation=[rotation.x, rotation.y, rotation.z, rotation.w]))
+        states = sample_bodies(bodies, initial=frame == 0)
         result.append(dict(frame=frame, bodies=states))
         LAST_VALID_FRAME=frame
     return result
@@ -305,6 +316,11 @@ def create(root, job):
     cache.frame_start = 1
     cache.frame_end = scene.frame_end
     scene.frame_set(1)
+    bpy.context.view_layer.update()
+    starting_poses = sample_bodies(world['bodies'], initial=True)
+    failure = blender_initial_overlap(world, starting_poses, job['meshes'])
+    if failure is not None:
+        raise NativeFailure('PHYSICS_INITIAL_OVERLAP', failure)
     bpy.ops.wm.save_as_mainfile(filepath=str(root / 'scene.blend'))
     with bpy.context.temp_override(scene=scene, point_cache=cache):
         outcome = bpy.ops.ptcache.bake(bake=True)
@@ -596,6 +612,7 @@ if __name__ == '__main__':
         if root.name.startswith('hatch-physics-prepared-'):
             emit(root,dict(ok=False,error=dict(code=getattr(exc,'code','PHYSICS_BACKEND_CRASH'),
                 message=str(exc)[:2048],last_valid_frame=LAST_VALID_FRAME,
-                category='numerical-instability' if isinstance(exc,NativeFailure) else 'backend-crash',
+                category=('invalid-input' if getattr(exc,'code',None) == 'PHYSICS_INITIAL_OVERLAP' else
+                          'numerical-instability' if isinstance(exc,NativeFailure) else 'backend-crash'),
                 cache_valid=False,recoverable=False)))
         raise

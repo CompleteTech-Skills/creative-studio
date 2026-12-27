@@ -28,6 +28,8 @@ Turn a single existing character image into observed visual components, source-s
 
 The installed local pipeline does **not** contain a general-purpose semantic vision model. Running `decompose` without annotations creates a faithful, reviewable foreground with unassigned semantic regions. It never labels connected regions as heads, limbs or accessories merely because of their position. `analysis-request.json` records the actual normalized reference and expected annotation contract for optional external assistance; it does not represent a completed model call.
 
+An optional [resumable image-analysis controller](decomposition-analysis.md) can now execute the real local OpenCV human face/eye detector or ingest attributed external proposals. Its coarse photographic-region support is not a general-purpose anatomy model; it preserves pending review and unassigned pixels.
+
 The complete manual route is available offline and requires Pillow only. A separate analyzer may inspect the source and return the documented annotations. Treat its output as proposed annotations with real author/tool attribution, confidence and rationale. Do not fabricate a provider, API, model call or semantic success receipt. Semantic labels remain flexible: humanoids, quadrupeds, wings, robot housings, masks, symbols and abstract designs all use the same data-driven schema.
 
 ## Start a decomposition
@@ -48,6 +50,8 @@ Open the exported `review.html` locally. The starting manifest's semantic review
 Single-frame PNG, JPEG and WebP inputs are accepted. Animated files, SVG, GIF, video, empty images and files beyond the documented limits fail clearly. The importer archives original compressed bytes at `source/original.EXT` and records their SHA-256, then writes decoded RGBA `original.png`. These hashes serve different purposes: annotation identity binds the **original file bytes**, while normalized/raster hashes protect managed output pixels. Metadata includes the original format, dimensions, mode, attribution and EXIF orientation. EXIF orientation is recorded without silently rotating source-space pixels; inspect oriented JPEGs before assigning anatomical sides.
 
 `--background auto` uses existing alpha as foreground evidence when at least **1% of source pixels are fully transparent**. A few damaged or fractional-alpha pixels do not establish a background boundary. Otherwise, a near-uniform edge can support a proposal for edge-connected background removal. The operation preserves source RGB rather than repainting or decontaminating edges. A complex background is retained with an explicit unresolved warning until supplied evidence distinguishes foreground membership. Use `--foreground-mask ./mask.png` to provide a full-canvas binary mask, `--background alpha` to use alpha explicitly, or `--background keep` to retain the complete image deliberately. An opaque retained image still needs foreground review.
+
+If automatic edge-connected removal would leave no visible foreground, the source support is retained with an unresolved warning and requires manual review. Explicit solid/chroma selections that produce an empty mask still fail, as do empty supplied masks.
 
 Use `--pixel-art` for pixel artwork. Extraction never resizes the source or individual parts. Pixel previews and newly prepared forward profiles use nearest-neighbor handling, so hard pixel boundaries and palette entries are not smoothed. Fractional source alpha in other artwork is retained exactly; a segmentation mask is membership, not a second opacity layer.
 
