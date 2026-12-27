@@ -119,10 +119,17 @@ def estimate_beats(path):
     for candidate in lags:
         expected = candidate * _HOP / rate
         good = intervals[(intervals > expected * 0.8) & (intervals < expected * 1.2)]
+        if len(good) < 2:
+            continue
+        period = float(np.median(good))
+        # Two rounded sample positions can shift an interval by one sample.
+        if not 60 / 200 - 1 / rate <= period <= 60 / 60 + 1 / rate:
+            continue
         score = (len(good), corr[candidate])
         if score > best_score:
             best, best_score = good, score
     if len(best) < 2:
         return empty
     good = best
-    return {'status': 'ok', 'bpm': 60.0 / float(np.median(good)), 'beat_times_s': times}
+    period = min(60 / 60, max(60 / 200, float(np.median(good))))
+    return {'status': 'ok', 'bpm': 60.0 / period, 'beat_times_s': times}

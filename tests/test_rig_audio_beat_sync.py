@@ -1,14 +1,32 @@
 import tempfile
+import subprocess
+import sys
 import unittest
 import wave
 from pathlib import Path
 
 import numpy as np
 
-from scripts.audio_beat_sync import estimate_beats, MAX_DURATION_SECONDS
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
+from audio_beat_sync import estimate_beats, MAX_DURATION_SECONDS
 
 
 class BeatSyncTests(unittest.TestCase):
+    def test_delivery_discovery_without_checkout_on_path(self):
+        root = Path(__file__).resolve().parents[1]
+        code = (
+            "import sys, unittest; "
+            "sys.path[:] = [p for p in sys.path if p != sys.argv[1]]; "
+            "sys.path.insert(0, sys.argv[1] + '/scripts'); "
+            "loader = unittest.TestLoader(); "
+            "suite = loader.discover(sys.argv[1] + '/tests', "
+            "pattern='test_rig_audio_beat_sync.py'); "
+            "assert suite.countTestCases() > 0; "
+            "assert not loader.errors, loader.errors"
+        )
+        subprocess.run([sys.executable, '-I', '-c', code, str(root)],
+                       cwd=root / 'scripts', check=True)
+
     def write_wav(self, samples, rate):
         tmp = tempfile.NamedTemporaryFile(suffix='.wav', delete=False)
         tmp.close()
@@ -57,6 +75,15 @@ class BeatSyncTests(unittest.TestCase):
         times = result['beat_times_s']
         self.assertTrue(np.all(np.diff(times) > 0))
         np.testing.assert_allclose(times, clicks / rate, atol=0.015)
+
+    def test_tempo_outside_supported_range(self):
+        rate = 8000
+        clicks = 1096 + 2304 * np.arange(33)
+        samples = np.zeros(rate * 11, dtype=np.int16)
+        samples[clicks] = 20000
+        result = estimate_beats(self.write_wav(samples, rate))
+        self.assertEqual(result, {'status': 'insufficient_signal', 'bpm': None,
+                                  'beat_times_s': []})
 
     def test_silence_is_explicit(self):
         result = estimate_beats(self.write_wav(np.zeros(16000, dtype=np.int16), 16000))
