@@ -70,11 +70,33 @@ class PlaneTests(unittest.TestCase):
         np.testing.assert_array_equal(result.inlier_mask, [True] * 4 + [False])
 
     def test_extreme_patch_scales(self):
-        for side in (1e-200, 1e200):
-            with self.subTest(side=side):
-                points = [[x, y, 0.] for x in (0, side) for y in (0, side)]
+        for low, high in ((0, 1e-200), (0, 1e200), (0, 1e308), (-1e308, 1e308)):
+            with self.subTest(low=low, high=high), np.errstate(over='raise', invalid='raise'):
+                points = [[x, y, 0.] for x in (low, high) for y in (low, high)]
                 result = fit_plane(points, iterations=1)
                 np.testing.assert_allclose(result.normal, [0, 0, 1], atol=1e-12)
+                self.assertTrue(result.inlier_mask.all())
+                self.assertEqual(result.offset, 0.)
+                self.assertEqual(result.residuals['max'], 0.)
+
+    def test_scaling_cannot_erase_patch_height(self):
+        height = np.finfo(float).smallest_subnormal
+        points = [[x, y, height] for x in (0, 1e308) for y in (0, 1e308)]
+        with self.assertRaisesRegex(ValueError, 'precision'):
+            fit_plane(points, iterations=1)
+
+    def test_large_refined_inliers_and_residual_mean(self):
+        # The lowest layer drops out. Both rank checks and the sum of
+        # the twelve remaining residuals would overflow without scaling.
+        points = [[x, y, z] for z in (0, 4e307, 4e307, -4e307)
+                  for x in (0, 1e308) for y in (0, 1e308)]
+        with patch('pointcloud_fit.np.random.default_rng') as rng, np.errstate(over='raise', invalid='raise'):
+            rng.return_value.choice.return_value = [0, 1, 2]
+            result = fit_plane(points, threshold_m=4.5e307, iterations=1,
+                               normals=[[0, 0, 2]] * len(points))
+        np.testing.assert_array_equal(result.inlier_mask, [True] * 12 + [False] * 4)
+        self.assertAlmostEqual(result.offset / 1e307, -1.)
+        self.assertAlmostEqual(result.residuals['mean'] / 1e307, 7/3)
 
     def test_large_distance_tie_and_rms(self):
         # Both samples have eight votes. The second pair of layers is closer.
@@ -170,11 +192,17 @@ class PlaneTests(unittest.TestCase):
         # Rounding x and y independently gives edges (0, 2) and (2, 4).
         base = 2**53
         line = [(base + i, base + i + 1, 0) for i in range(3)]
-        cases = [np.array(line, dtype=np.int64), np.array(line, dtype=np.uint64),
-                 -np.array(line, dtype=np.int64), np.array(line, dtype=object),
-                 [(x, y, 0.) for x, y, _ in line]]
+        cases = [np.array(line, dtype=np.uint64), -np.array(line, dtype=np.int64),
+                 np.array(line, dtype=object), [(x, y, 0.) for x, y, _ in line]]
+        dtypes = [np.int64]
         if np.finfo(np.longdouble).nmant > np.finfo(np.float64).nmant:
-            cases.append(np.array(line, dtype=np.longdouble))
+            dtypes.append(np.longdouble)
+        for dtype in dtypes:
+            numeric = np.array(line, dtype=dtype)
+            wrapped = np.empty(numeric.shape, dtype=object)
+            for index, value in np.ndenumerate(numeric):
+                wrapped[index] = np.array(value)
+            cases.extend([numeric, wrapped])
         for points in cases:
             with self.subTest(points=points), self.assertRaisesRegex(ValueError, 'precision'):
                 fit_plane(points, iterations=1)
@@ -198,6 +226,17 @@ class PlaneTests(unittest.TestCase):
                 with self.subTest(value=value, options=options):
                     with self.assertRaisesRegex(ValueError, 'precision'):
                         fit_plane(positions, iterations=1, **options)
+
+    def test_wrapped_normal_precision(self):
+        points = [[0, 0, 0], [1, 0, 0], [0, 1, 0]]
+        normals = np.zeros((3, 3), dtype=object)
+        normals[0, 2] = np.array(2**63 + 1, dtype=np.uint64)
+        with self.assertRaisesRegex(ValueError, 'precision'):
+            fit_plane(points, normals=normals, iterations=1)
+        normals[0, 2] = np.array(-2**63, dtype=np.int64)
+        result = fit_plane(points, normals=normals, iterations=1)
+        np.testing.assert_allclose(result.normal, [0, 0, -1], atol=1e-12)
+        self.assertIsInstance(normals[0, 2], np.ndarray)
 
     def test_collinear_and_invalid_inputs(self):
         with self.assertRaises(ValueError):

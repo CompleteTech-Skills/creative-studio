@@ -23,9 +23,18 @@ def _real_array(value, message):
         # Type inference on mixed sequences can round integers before we
         # even request float64. Keep the original scalars for validation.
         array = np.asarray(value, dtype=None if isinstance(value, np.ndarray) else object)
-        if np.iscomplexobj(array) or (array.dtype.kind == 'O' and
-                                      any(np.iscomplexobj(item) for item in array.flat)):
+        if np.iscomplexobj(array):
             raise ValueError(message)
+        if array.dtype.kind == 'O':
+            # Unbox scalar arrays before both conversion and validation.
+            # Do not let NumPy coerce nested or nonscalar cells to floats.
+            array = array.copy()
+            for index, item in enumerate(array.flat):
+                if isinstance(item, np.ndarray) and item.ndim == 0:
+                    item = item[()]
+                    array.flat[index] = item
+                if isinstance(item, np.ndarray) or np.iscomplexobj(item):
+                    raise ValueError(message)
         converted = np.asarray(array, dtype=np.float64)
     except (TypeError, ValueError, OverflowError):
         raise ValueError(message) from None
@@ -46,6 +55,24 @@ def _real_array(value, message):
     if lossy:
         raise ValueError('insufficient precision to represent input as float64')
     return converted
+
+
+def _working_coordinates(points_m):
+    # A difference projected onto a unit normal is bounded by 2*sqrt(3)
+    # times the largest coordinate. Reserve three bits for the sum of two
+    # such projections and enough for reductions over the whole cloud.
+    exponent = math.frexp(np.abs(points_m).max())[1]
+    headroom = 3 + len(points_m).bit_length()
+    shift = exponent + headroom - np.finfo(float).maxexp
+    if shift <= 0:
+        return points_m, 1.
+
+    # A common power of two preserves angles and singular value ratios.
+    meters_per_unit = math.ldexp(1., shift)
+    points = points_m / meters_per_unit
+    if not np.array_equal(points * meters_per_unit, points_m):
+        raise ValueError('insufficient precision to scale positions')
+    return points, meters_per_unit
 
 
 def _rms(distances):
@@ -69,12 +96,14 @@ def fit_plane(positions, *, threshold_m=0.01, iterations=500, seed=0, normals=No
     Integer and extended floating-point values in positions, normals and
     threshold_m must be exactly representable as float64.
     Raises ValueError for invalid inputs, a degenerate fit, or loss of
-    precision in the global equation. Its mask must match exactly and its
-    distances must agree within 1e-12 relative plus the smaller of 1e-10 m
-    and 1e-7 times the threshold.
+    precision when scaling positions or restoring the global equation.
+    The equation's mask must match exactly and its distances must agree
+    within 1e-12 relative plus the smaller of 1e-10 m and 1e-7 times the
+    threshold.
     """
-    points = _real_array(positions, 'positions must be a finite N x 3 array with N >= 3')
-    if points.ndim != 2 or points.shape[1:] != (3,) or len(points) < 3 or not np.isfinite(points).all():
+    points_m = _real_array(positions, 'positions must be a finite N x 3 array with N >= 3')
+    if (points_m.ndim != 2 or points_m.shape[1:] != (3,) or len(points_m) < 3
+            or not np.isfinite(points_m).all()):
         raise ValueError('positions must be a finite N x 3 array with N >= 3')
     if isinstance(threshold_m, (bool, np.bool_)) or not np.isscalar(threshold_m):
         raise ValueError('threshold_m must be finite and positive')
@@ -87,11 +116,13 @@ def fit_plane(positions, *, threshold_m=0.01, iterations=500, seed=0, normals=No
         raise ValueError('seed must be a nonnegative integer')
     if normals is not None:
         normals = _real_array(normals, 'normals must be a finite N x 3 array')
-        if normals.shape != points.shape or not np.isfinite(normals).all():
+        if normals.shape != points_m.shape or not np.isfinite(normals).all():
             raise ValueError('normals must be a finite N x 3 array')
 
+    points, meters_per_unit = _working_coordinates(points_m)
+    threshold = threshold_m / meters_per_unit
+    distance_atol = min(1e-10, threshold_m * 1e-7) / meters_per_unit
     rng = np.random.default_rng(seed)
-    distance_atol = min(1e-10, threshold_m * 1e-7)
     best_mask = None
     best_score = (0, -math.inf)
     for _ in range(iterations):
@@ -107,7 +138,7 @@ def fit_plane(positions, *, threshold_m=0.01, iterations=500, seed=0, normals=No
             continue
         normal = cross / length
         distances = np.abs((points - a) @ normal)
-        mask = distances <= threshold_m
+        mask = distances <= threshold
         count = int(mask.sum())
         if count < 3 or count < best_score[0]:
             continue
@@ -123,7 +154,7 @@ def fit_plane(positions, *, threshold_m=0.01, iterations=500, seed=0, normals=No
         middle = count // 2
         origin = np.partition(points[mask], middle, axis=0)[middle]
         checked = np.abs((points - origin) @ normal + (origin - a) @ normal)
-        if (not np.array_equal(checked <= threshold_m, mask)
+        if (not np.array_equal(checked <= threshold, mask)
                 or not np.allclose(checked[mask], distances[mask], rtol=1e-12, atol=distance_atol)):
             continue
         best_score, best_mask = score, mask
@@ -140,7 +171,7 @@ def fit_plane(positions, *, threshold_m=0.01, iterations=500, seed=0, normals=No
         raise ValueError('plane inliers are collinear')
     normal = vh[-1]
     distances = np.abs((centered - centroid) @ normal)
-    mask = distances <= threshold_m
+    mask = distances <= threshold
     if np.count_nonzero(mask) < 3:
         raise ValueError('refined plane has fewer than three inliers')
     if not np.array_equal(mask, best_mask):
@@ -164,16 +195,17 @@ def fit_plane(positions, *, threshold_m=0.01, iterations=500, seed=0, normals=No
         alignment = normal[np.argmax(np.abs(normal))]
     if alignment < 0:
         normal = -normal
-    offset = -float(np.dot(normal, anchor + centroid))
+    offset = -float(np.dot(normal, (anchor + centroid) * meters_per_unit))
     # Restoring the anchor or evaluating the equation at large coordinates
     # can lose a displacement that was significant in the local frame.
-    equation_distances = np.abs(points @ normal + offset)
+    equation_distances = np.abs(points_m @ normal + offset)
+    scaled_distances = equation_distances / meters_per_unit
     if (not np.isfinite(equation_distances).all()
             or not np.array_equal(equation_distances <= threshold_m, mask)
-            or not np.allclose(equation_distances, distances, rtol=1e-12,
+            or not np.allclose(scaled_distances, distances, rtol=1e-12,
                                atol=distance_atol)):
         raise ValueError('insufficient precision to represent the refined plane in global coordinates')
     values = equation_distances[mask]
-    residuals = {'mean': float(values.mean()), 'rms': _rms(values),
+    residuals = {'mean': float(scaled_distances[mask].mean() * meters_per_unit), 'rms': _rms(values),
                  'p95': float(np.percentile(values, 95)), 'max': float(values.max())}
     return PlaneFit(normal, offset, mask, residuals)
