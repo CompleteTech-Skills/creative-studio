@@ -1,0 +1,90 @@
+"""Evaluate explicitly supplied joint-driven corrective morphs on a solved pose.
+
+Call after bone solving and before deformation. Bindings are dictionaries with
+``bone``, ``target`` (exact ``mesh::morph``), ``min_rad``, ``max_rad``, and
+optional ``axis``. Without an axis the measure is shortest quaternion angular
+distance from local rest; with one it is signed twist in the bone's rest-local
+frame, in [-pi, pi). The ramp produces an absolute morph weight in [0, 1].
+Owned targets must not already appear in the pose or in gaze eyelid bindings.
+The caller owns scheduling; bindings are not persisted or installed as drivers.
+"""
+from __future__ import annotations
+
+from copy import deepcopy
+import math
+
+from rig_errors import RigError, require
+from rig_math import qangle, qinverse, qmul, quaternion, signed_twist, unit
+from rig_skeleton import evaluate_fk
+
+
+def evaluate_correctives(rig, pose: dict, corrective_morphs: list[dict]) -> dict:
+    """Return an independent pose with validated corrective weights applied."""
+    require(isinstance(pose, dict) and isinstance(pose.get('bones'), dict)
+            and isinstance(pose.get('morphs'), dict), 'RIG_PSD_POSE',
+            'Correctives require a native solved pose with bones and morphs.')
+    require(isinstance(corrective_morphs, (list, tuple)), 'RIG_PSD_BINDING',
+            'Corrective bindings must be a sequence.')
+    evaluate_fk(rig.skeleton, pose)  # Also checks the hierarchy and pose references.
+    bones = {bone['id']: bone for bone in rig.skeleton['bones']}
+    meshes = rig.geometry.by_id()
+    gaze = rig.manifest.get('facial', {}).get('eyelids', [])
+    owned = {(entry.get('mesh'), entry.get('morph')) for entry in gaze}
+    targets = set()
+    prepared = []
+    for binding in corrective_morphs:
+        require(isinstance(binding, dict) and set(binding) <= {'bone', 'target', 'min_rad', 'max_rad', 'axis'}
+                and {'bone', 'target', 'min_rad', 'max_rad'} <= set(binding),
+                'RIG_PSD_BINDING', 'A corrective needs a bone, target and activation ramp.')
+        bone_id, target = binding['bone'], binding['target']
+        require(isinstance(bone_id, str) and bone_id in bones, 'RIG_PSD_BONE',
+                'Corrective bone must exist in the skeleton.')
+        require(isinstance(target, str) and target.count('::') == 1, 'RIG_PSD_TARGET',
+                'Corrective target must be an explicit mesh::morph.')
+        mesh_id, morph = target.split('::')
+        require(mesh_id in meshes and morph in meshes[mesh_id].morphs, 'RIG_PSD_TARGET',
+                'Corrective target must reference an existing mesh morph.', asset=target)
+        key = (mesh_id, morph)
+        weights = pose['morphs'].get(mesh_id, {})
+        require(isinstance(weights, dict), 'RIG_PSD_POSE', 'Morph weights must be a mapping.')
+        require(key not in targets and key not in owned and morph not in weights,
+                'RIG_PSD_CONFLICT', 'Corrective target has competing bindings or pose weights.', asset=target)
+        targets.add(key)
+        low, high = binding['min_rad'], binding['max_rad']
+        try:
+            valid_range = (type(low) in (int, float) and type(high) in (int, float)
+                           and math.isfinite(low) and math.isfinite(high) and low < high)
+        except OverflowError:
+            valid_range = False
+        require(valid_range, 'RIG_PSD_RANGE', 'Activation ramp must have finite increasing endpoints.')
+        try:
+            axis = unit(binding['axis']) if 'axis' in binding else None
+        except (TypeError, ValueError, OverflowError) as exc:
+            if isinstance(exc, RigError):
+                raise
+            raise RigError('RIG_PSD_AXIS', 'Axis must be a finite nonzero 3-vector.') from exc
+        bone = bones[bone_id]
+        rest = quaternion(bone['rest']['rotation'], strict=True)
+        posed = quaternion(pose['bones'].get(bone_id, {}).get('rotation', rest), strict=True)
+        if axis is None:
+            angle = qangle(rest, posed)
+        else:
+            relative = quaternion(qmul(qinverse(rest), posed))
+            # Select one quaternion at the 180-degree sign tie as well.
+            if relative[3] == 0 and next((x for x in relative[:3] if x != 0), 0) < 0:
+                relative = -relative
+            angle = signed_twist(relative, axis)
+        if angle <= low:
+            weight = 0.
+        elif angle >= high:
+            weight = 1.
+        else:
+            span = high - low
+            # Halve only when subtraction overflows, preserving tiny ramps.
+            weight = ((angle - low) / span if math.isfinite(span) else
+                      (angle / 2 - low / 2) / (high / 2 - low / 2))
+        prepared.append((mesh_id, morph, weight))
+    result = deepcopy(pose)
+    for mesh_id, morph, weight in prepared:
+        result['morphs'].setdefault(mesh_id, {})[morph] = weight
+    return result
