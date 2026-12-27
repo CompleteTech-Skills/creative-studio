@@ -1,0 +1,154 @@
+"""Single indexed mesh, orthographic +Z hidden-line SVG.
+
+Positions are in canonical metres; SVG coordinates and dimension labels are in
+millimetres. Face winding must be consistent and shared edges must use shared
+indices. Degenerate faces are rejected. Work is bounded by the edge/triangle
+pair limit; this is a small-mesh drawing routine, not a general CAD renderer.
+"""
+from collections import defaultdict
+import math
+import xml.etree.ElementTree as ET
+
+
+_MAX_PAIRS = 1_000_000
+
+
+def _cross(a, b):
+    return a[0] * b[1] - a[1] * b[0]
+
+
+def _sub(a, b):
+    return tuple(x - y for x, y in zip(a, b))
+
+
+def _normal(a, b, c):
+    u, v = _sub(b, a), _sub(c, a)
+    n = (u[1]*v[2]-u[2]*v[1], u[2]*v[0]-u[0]*v[2], u[0]*v[1]-u[1]*v[0])
+    length = math.hypot(*n)
+    if not math.isfinite(length) or length == 0:
+        raise ValueError('mesh contains a degenerate triangle')
+    return tuple(x / length for x in n)
+
+
+def _clip_positive(lo, hi, a, b):
+    """Restrict [lo, hi] to a + b*t >= 0."""
+    if b == 0:
+        return (lo, hi) if a >= 0 else None
+    t = -a / b
+    if b > 0:
+        lo = max(lo, t)
+    else:
+        hi = min(hi, t)
+    return (lo, hi) if lo < hi else None
+
+
+def _covered_interval(p, q, triangle, depth_epsilon):
+    a, b, c = triangle
+    area = _cross(_sub(b, a), _sub(c, a))
+    if area == 0:
+        return None
+    # Barycentric coordinates and triangle depth are affine along the edge.
+    def weights(point):
+        return (_cross(_sub(b, point), _sub(c, point)) / area,
+                _cross(_sub(c, point), _sub(a, point)) / area,
+                _cross(_sub(a, point), _sub(b, point)) / area)
+    wp, wq = weights(p), weights(q)
+    interval = (0.0, 1.0)
+    for x, y in zip(wp, wq):
+        interval = _clip_positive(*interval, x, y-x)
+        if interval is None:
+            return None
+    zp = sum(w * v[2] for w, v in zip(wp, triangle)) - p[2] - depth_epsilon
+    zq = sum(w * v[2] for w, v in zip(wq, triangle)) - q[2] - depth_epsilon
+    return _clip_positive(*interval, zp, zq-zp)
+
+
+def blueprint_svg(mesh, crease_angle_deg=30.0):
+    """Return a deterministic SVG string for one indexed rig_models.Mesh.
+
+    The eye is at +Z. Boundaries, silhouettes and dihedral angles at least the
+    threshold are drawn; coplanar seams are omitted even at zero threshold.
+    Hidden portions have a dashed stroke. Input is limited to one million
+    candidate edge/triangle pairs and finite, nondegenerate triangles.
+    """
+    if isinstance(crease_angle_deg, bool) or not isinstance(crease_angle_deg, (int, float)) or not math.isfinite(crease_angle_deg) or not 0 <= crease_angle_deg <= 180:
+        raise ValueError('crease angle must be between 0 and 180 degrees')
+    try:
+        positions = [tuple(float(x) for x in p) for p in mesh.positions]
+        faces = [tuple(int(i) for i in face) for face in mesh.triangles]
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise ValueError('invalid mesh') from exc
+    if not positions or not faces or any(len(p) != 3 or not all(math.isfinite(x) for x in p) for p in positions):
+        raise ValueError('mesh needs finite 3D positions and triangles')
+    if len(faces) * len(faces) * 3 > _MAX_PAIRS * 2:
+        raise ValueError('mesh exceeds drawing work limit')
+    if any(len(f) != 3 or any(i < 0 or i >= len(positions) or i != raw for i, raw in zip(f, original)) for f, original in zip(faces, mesh.triangles)):
+        raise ValueError('invalid triangle indices')
+    normals = []
+    adjacency = defaultdict(list)
+    for index, face in enumerate(faces):
+        normals.append(_normal(*(positions[i] for i in face)))
+        for a, b in ((face[0], face[1]), (face[1], face[2]), (face[2], face[0])):
+            adjacency[tuple(sorted((a, b)))].append(index)
+    edges = []
+    for edge, adjacent in sorted(adjacency.items()):
+        selected = len(adjacent) != 2
+        if not selected:
+            n, m = (normals[i] for i in adjacent)
+            dot = max(-1.0, min(1.0, sum(x*y for x, y in zip(n, m))))
+            angle = math.degrees(math.acos(dot))
+            selected = (n[2] * m[2] < 0 or (angle > 1e-7 and angle >= crease_angle_deg))
+        if selected:
+            edges.append((edge, adjacent))
+    if len(edges) * len(faces) > _MAX_PAIRS:
+        raise ValueError('mesh exceeds drawing work limit')
+    minx, maxx = min(p[0] for p in positions), max(p[0] for p in positions)
+    miny, maxy = min(p[1] for p in positions), max(p[1] for p in positions)
+    span = max(maxx-minx, maxy-miny, max(p[2] for p in positions)-min(p[2] for p in positions))
+    epsilon = span * 1e-9
+    width, height = (maxx-minx)*1000, (maxy-miny)*1000
+    if not all(math.isfinite(x) for x in (span, width, height)):
+        raise ValueError('mesh dimensions are too large')
+    def fmt(x):
+        return format(0.0 if abs(x) < 1e-12 else x, '.12g')
+    root = ET.Element('svg', xmlns='http://www.w3.org/2000/svg', viewBox=f'0 0 {fmt(max(width, 1))} {fmt(max(height, 1) + 20)}', width=f'{fmt(max(width, 1))}mm', height=f'{fmt(max(height, 1) + 20)}mm')
+    triangles = [tuple(positions[i] for i in f) for f in faces]
+    for (i, j), adjacent in edges:
+        p, q = positions[i], positions[j]
+        if p[:2] == q[:2]:
+            continue
+        intervals = []
+        for k, tri in enumerate(triangles):
+            if k not in adjacent:
+                interval = _covered_interval(p, q, tri, epsilon)
+                if interval is not None:
+                    intervals.append(interval)
+        merged = []
+        for lo, hi in sorted(intervals):
+            if merged and lo <= merged[-1][1] + 1e-12:
+                merged[-1] = (merged[-1][0], max(merged[-1][1], hi))
+            else:
+                merged.append((lo, hi))
+        pieces = []
+        start = 0.0
+        for lo, hi in merged:
+            if lo > start + 1e-12:
+                pieces.append((start, lo, False))
+            if hi > lo + 1e-12:
+                pieces.append((lo, hi, True))
+            start = max(start, hi)
+        if start < 1 - 1e-12:
+            pieces.append((start, 1.0, False))
+        for lo, hi, hidden in pieces:
+            def point(t):
+                return ((p[0] + (q[0]-p[0])*t-minx)*1000,
+                        (maxy-p[1]-(q[1]-p[1])*t)*1000)
+            x1, y1 = point(lo)
+            x2, y2 = point(hi)
+            attrs = {'class': 'edge', 'x1': fmt(x1), 'y1': fmt(y1), 'x2': fmt(x2), 'y2': fmt(y2), 'stroke': 'black', 'stroke-width': '0.4'}
+            if hidden:
+                attrs['stroke-dasharray'] = '4,4'
+            ET.SubElement(root, 'line', attrs)
+    label = ET.SubElement(root, 'text', {'x': '0', 'y': fmt(max(height, 1)+10), 'font-size': '5'})
+    label.text = f'Width: {fmt(width)} mm; Height: {fmt(height)} mm'
+    return ET.tostring(root, encoding='unicode', short_empty_elements=True)
