@@ -150,6 +150,27 @@ class PackTests(unittest.TestCase):
                 self.assertEqual(caught.exception.report['code'], 'TEXTURE_FORMAT')
                 opened.assert_not_called()
 
+    def test_png_verification_ids_before_image_open(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            src = Path(tmp) / 'source.png'
+            png(src, [[[10, 20, 30]]])
+            original = src.read_bytes()
+            for kind, position in ((b'IDAT', 33), (b'aAAa', len(original) - 12)):
+                with self.subTest(kind=kind):
+                    src.write_bytes(original[:position] + chunk(kind, b'') * 10000 + original[position:])
+                    self.assert_metadata_limit(src, 256 * 1024)
+
+    def test_png_join_buffer_before_image_open(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            src = Path(tmp) / 'source.png'
+            png(src, [[[10, 20, 30]]])
+            original = src.read_bytes()
+            mib = 1024 * 1024
+            for kind, budget in ((b'aaAa', 7 * mib), (b'aAAa', 5 * mib)):
+                with self.subTest(kind=kind):
+                    src.write_bytes(original[:33] + chunk(kind, bytes(2 * mib)) + original[33:])
+                    self.assert_metadata_limit(src, budget)
+
     def test_private_png_chunks_before_image_open(self):
         with tempfile.TemporaryDirectory() as tmp:
             src = Path(tmp) / 'source.png'
@@ -402,7 +423,8 @@ class PackTests(unittest.TestCase):
             second_4x4 = CountingStream(10000)
             streams_4x4 = {'a.png': first_4x4, 'b.png': second_4x4}
             # 4x4 with 2 inputs -> pixel_cost = 16 * (160*2 + 128) = 7168; leave 80 working bytes (= 40 encoded bytes).
-            working_cap = 16 * (160 * 2 + 128) + 2 * len(small_4x4_bytes) + 80
+            working_cap = (16 * (160 * 2 + 128) + 2 * len(small_4x4_bytes)
+                           + lookdev_pack.metadata_cost(small_4x4_bytes) + 80)
             with mock.patch.object(builtins, 'open', side_effect=lambda p, m='r': streams_4x4[p]):
                 with self.assertRaises(RigError) as caught:
                     lookdev_pack.read_inputs({'occlusion': 'a.png', 'roughness': 'b.png'},

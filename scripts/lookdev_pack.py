@@ -69,7 +69,11 @@ def metadata_cost(data):
     require(len(data) >= 33 and data[8:16] == b'\x00\x00\x00\x0dIHDR',
             'TEXTURE_DECODE', 'Invalid PNG header.')
     require(data[24] == 8, 'TEXTURE_FORMAT', 'PNG inputs require 8-bit samples.')
+    from PIL import ImageFile
+
     cost = 0
+    seen_idat = False
+    join_buffer = 0
     offset = 8
     while offset < len(data):
         require(offset + 12 <= len(data), 'TEXTURE_DECODE', 'Invalid PNG chunk.')
@@ -77,6 +81,18 @@ def metadata_cost(data):
         end = offset + 12 + size
         require(end <= len(data), 'TEXTURE_DECODE', 'Invalid PNG chunk length.')
         kind = data[offset + 4:offset + 8]
+        if kind == b'IEND':
+            break
+        if kind == b'IDAT':
+            seen_idat = True
+        if seen_idat:
+            # Pillow verify() keeps each four-byte ID from the first IDAT
+            # until IEND. Include bytes object overhead and list capacity.
+            cost += 64
+        if size > ImageFile.SAFEBLOCK:
+            # _safe_read joins blocks while they are still live. Only one
+            # chunk is joined at a time, even during nested image opens.
+            join_buffer = max(join_buffer, size)
         require(kind not in (b'zTXt', b'iCCP'), 'TEXTURE_LIMIT',
                 'Compressed PNG metadata is not permitted within the working budget.')
         if kind == b'iTXt':
@@ -98,9 +114,7 @@ def metadata_cost(data):
             # Pillow stores private chunks as (kind, payload[, after_idat]).
             cost += 256 + size
         offset = end
-        if kind == b'IEND':
-            break
-    return cost
+    return cost + join_buffer
 
 
 def input_dimensions(data, role):
