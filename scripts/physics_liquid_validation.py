@@ -120,6 +120,24 @@ def _vertex_error(vertices,evaluated,translation):
     return maximum
 
 
+def _has_area(a,b,c):
+    # At least one component of (b-a) cross (c-a) must be nonzero.
+    x,y,z=b[0]-a[0],b[1]-a[1],b[2]-a[2]
+    u,v,w=c[0]-a[0],c[1]-a[1],c[2]-a[2]
+    return y*w!=z*v or z*u!=x*w or x*v!=y*u
+
+
+def _surface(vertices,triangles,*,local=None):
+    # Test BOBJ faces before translation can round collinear points off the line.
+    points=vertices if local is None else local
+    faces=[face for face in triangles if _has_area(points[face[0]],points[face[1]],points[face[2]])]
+    used={index for face in faces for index in face}
+    if len(used)==len(vertices):
+        return vertices,faces
+    remap={old:new for new,old in enumerate(sorted(used))}
+    return [vertices[i] for i in remap],[[remap[i] for i in face] for face in faces]
+
+
 def _surface_digest(vertices,triangles):
     """Ignore storage order while retaining face multiplicity and winding."""
     points=[tuple(float(x) or 0. for x in vertex) for vertex in vertices]
@@ -138,6 +156,7 @@ def verify_geometry(reader,world,*,require_replay=True):
     native=validate_samples(core.parse(reader.read('mesh-samples.json',64*1024**2)),world)
     replay=validate_samples(core.parse(reader.read('replay-mesh-samples.json',64*1024**2)),world,reverse=True) if require_replay else None
     d=world['components'][0];reports=[];evaluated_digests=set()
+    nontrivial=False
     for frame,sample in native.items():
         path=f'cache/mesh/fluid_mesh_{frame+1:04d}.bobj.gz'
         payload=reader.read(path,16*1024**2)
@@ -153,21 +172,17 @@ def verify_geometry(reader,world,*,require_replay=True):
             core.require(replay[frame]==sample,'PHYSICS_CACHE_CORRUPT','Reopening the native cache changed liquid geometry.')
         data=reader.read(f'cache/data/fluid_data_{frame+1:04d}.vdb',core.MAX_CACHE_BYTES)
         validate_vdb(data)
-        # Compare all samples above, but only face vertices describe the surface.
-        triangles=mesh['triangles']
-        evaluated=sample['vertices']
-        used={index for face in triangles for index in face}
-        if len(used)!=len(vertices):
-            remap={old:new for new,old in enumerate(sorted(used))}
-            vertices=[vertices[i] for i in remap]
-            evaluated=[evaluated[i] for i in remap]
-            triangles=[[remap[i] for i in face] for face in triangles]
+        # Filter independently so rounding in one mesh cannot make the other move.
+        vertices,triangles=_surface(vertices,mesh['triangles'],local=mesh['vertices'])
+        evaluated,faces=_surface(sample['vertices'],sample['triangles'])
+        if len(vertices)>8 and len(evaluated)>8:
+            nontrivial=True
         # Gzip headers and compression can vary for identical surfaces.
         geometry_sha256=_surface_digest(vertices,triangles)
-        evaluated_digests.add(_surface_digest(evaluated,triangles))
+        evaluated_digests.add(_surface_digest(evaluated,faces))
         reports.append(dict(frame=frame,mesh_sha256=core.digest(payload),geometry_sha256=geometry_sha256,
             native_vertex_error=error,**measurements(vertices,triangles)))
-    core.require(any(r['vertex_count']>8 for r in reports),'PHYSICS_OUTPUT_MISSING','Native liquid never produced a nontrivial surface.')
+    core.require(nontrivial,'PHYSICS_OUTPUT_MISSING','Native liquid never produced a nontrivial surface.')
     core.require(len({r['geometry_sha256'] for r in reports})>1,'PHYSICS_OUTPUT_MISSING','Native liquid mesh did not evolve.')
     core.require(len(evaluated_digests)>1,
         'PHYSICS_OUTPUT_MISSING','Evaluated liquid mesh did not evolve.')

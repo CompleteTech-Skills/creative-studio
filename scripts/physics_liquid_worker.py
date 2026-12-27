@@ -68,6 +68,20 @@ def observe_inlet(obj):
         inflow_keys=keys)
 
 
+def observe_obstacle_motion(objects,names):
+    result={}
+    for name in names:
+        animation=objects[name].animation_data
+        curves=[]
+        if animation and animation.action:
+            for curve in animation.action.fcurves:
+                if curve.data_path=='location':
+                    keys=[[point.co[0],point.co[1] or 0.,point.interpolation] for point in curve.keyframe_points]
+                    curves.append(dict(axis=curve.array_index,keys=keys))
+        result[name]=sorted(curves,key=lambda curve:curve['axis'])
+    return result
+
+
 def observe_scene(scene):
     return dict(gravity=[x or 0. for x in BASIS.to_3x3().transposed()@Vector(scene.gravity)],
         fps=scene.render.fps,fps_base=scene.render.fps_base)
@@ -95,11 +109,13 @@ def main():
         if hashlib.sha256(path.read_bytes()).hexdigest()!=job['expected_blend_sha256']:raise ValueError('Native liquid project changed.')
         bpy.ops.wm.open_mainfile(filepath=str(path),load_ui=False,use_scripts=False)
         scene=bpy.context.scene;domain=bpy.data.objects[d['id']]
+        obstacle_motion=observe_obstacle_motion(bpy.data.objects,d['colliders'])
         samples=sample(scene,domain,reversed(range(frames)),world['budgets']['vertices'],world['budgets']['triangles'])
         render(scene,root,settings,'replay-')
         (root/'replay-mesh-samples.json').write_bytes(canonical(dict(samples=samples)))
         (root/'replay-report.json').write_bytes(canonical(dict(mode='reopen',blend_sha256=job['expected_blend_sha256'],
             job_sha256=hashlib.sha256(canonical(job)).hexdigest(),domain_name=domain.name,
+            obstacle_motion=obstacle_motion,
             frames=list(range(frames)),version=bpy.app.version_string,build=bpy.app.build_hash.decode())))
         return
     if job['mode']!='simulate' or job['expected_blend_sha256'] is not None:raise ValueError('Invalid liquid operation.')
@@ -149,6 +165,7 @@ def main():
     for name,value in settings['boundaries'].items():setattr(ds,'use_collision_border_'+name,value)
     observed=dict(**observe_scene(scene),
         inlets={name:observe_inlet(objects[name]) for name in d['emitters']},
+        obstacle_motion=observe_obstacle_motion(objects,d['colliders']),
         surface_distances={name:objects[name].modifiers['Native liquid obstacle'].effector_settings.surface_distance
                            for name in d['colliders']},
         resolution=ds.resolution_max,mesh_scale=ds.mesh_scale,particle_radius=ds.particle_radius,

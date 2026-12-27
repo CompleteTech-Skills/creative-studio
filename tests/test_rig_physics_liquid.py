@@ -16,7 +16,7 @@ import unittest
 from contextlib import contextmanager
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]/'scripts'))
 import physics_backends as core
-from physics_liquid import _expected_inlet,_native_float,simulate,verify_cache
+from physics_liquid import _expected_inlet,_expected_location_curves,_native_float,simulate,verify_cache
 from physics_liquid_example import build_liquid_inputs
 
 
@@ -146,6 +146,24 @@ class LiquidWorkerSampleTests(unittest.TestCase):
         flow.use_initial_velocity=False
         self.assertNotEqual(observe(obj),_expected_inlet(settings))
 
+    def test_obstacle_motion_reads_native_axes_fractional_frames_and_interpolation(self):
+        with patch.dict(sys.modules,bpy=Mock(),mathutils=Mock()):
+            observe=runpy.run_path(str(Path(core.__file__).with_name('physics_liquid_worker.py')))['observe_obstacle_motion']
+        motion=dict(fps=dict(numerator=30,denominator=1),interpolation='step',
+                    keys=[dict(frame=0,value=[0,.1,2]),dict(frame=1,value=[1,.2,3])])
+        expected=_expected_location_curves(motion,dict(numerator=24,denominator=1))
+        curves=[]
+        for axis,(start,end) in enumerate([(-0.,1.),(-2.,-3.),(_native_float(.1),.2)]):
+            points=[SimpleNamespace(co=(1.,start),interpolation='CONSTANT'),
+                    SimpleNamespace(co=(_native_float(1.8),_native_float(end)),interpolation='CONSTANT')]
+            curves.append(SimpleNamespace(data_path='location',array_index=axis,keyframe_points=points))
+        paddle=Mock()
+        paddle.animation_data.action.fcurves=curves[::-1]+[Mock(data_path='scale')]
+        objects=dict(paddle=paddle,floor=SimpleNamespace(animation_data=None))
+        self.assertEqual(core.canonical(observe(objects,objects)),core.canonical(dict(paddle=expected,floor=[])))
+        curves[1].keyframe_points[0].interpolation='LINEAR'
+        self.assertNotEqual(observe(objects,objects)['paddle'],expected)
+
     def test_empty_bobj_rejects_stale_replay(self):
         class Identity:
             def __init__(self,*args):pass
@@ -182,8 +200,8 @@ class LiquidWorkerSampleTests(unittest.TestCase):
 
 
 class LiquidAdmissionAndCacheTests(unittest.TestCase):
-    def _minimal_cache(self,root,*,backend_override=None,report_override=None,world_override=None):
-        world,payloads,settings=build_liquid_inputs(frames=3,resolution=8)
+    def _minimal_cache(self,root,*,backend_override=None,report_override=None,world_override=None,moving=False):
+        world,payloads,settings=build_liquid_inputs(frames=3,resolution=8,moving=moving)
         if world_override is not None:world_override(world)
         world_bytes=core.canonical(world);settings_bytes=core.canonical(settings)
         world_hash=core.digest(world_bytes);settings_hash=core.digest(settings_bytes)
@@ -199,8 +217,13 @@ class LiquidAdmissionAndCacheTests(unittest.TestCase):
         job=dict(protocol=1,mode='reopen',expected_blend_sha256=core.digest(blend),world=world,settings=settings,
             meshes=meshes,worker_sha256=core.digest(worker),world_sha256=world_hash,settings_sha256=settings_hash)
         core._write(root/'liquid-job.json',core.canonical(job))
+        obstacle_motion={name:[] for name in world['components'][0]['colliders']}
+        if moving:
+            obstacle_motion['paddle']=[dict(axis=i,keys=[[1.,a,'LINEAR'],[3.,b,'LINEAR']])
+                for i,(a,b) in enumerate([(-.5,.5),(0.,0.),(_native_float(.45),_native_float(.45))])]
         core._write(root/'replay-report.json',core.canonical(dict(mode='reopen',blend_sha256=core.digest(blend),
             job_sha256=core.digest(core.canonical(job)),domain_name=world['components'][0]['id'],
+            obstacle_motion=obstacle_motion,
             frames=[0,1,2],version='4.5.3 LTS',build=core.SUPPORTED_BLENDER_BUILD)))
         backend=dict(id='blender',adapter_version=core.ADAPTER_VERSION,application_version='Blender 4.5.3 LTS',
             platform='linux',executable_sha256=core.digest(b'fixture'),
@@ -215,6 +238,7 @@ class LiquidAdmissionAndCacheTests(unittest.TestCase):
                 resolution=world['components'][0]['resolution'][0],
                 viscosity=_native_float(world['components'][0]['viscosity']),
                 viscosity_enabled=world['components'][0]['viscosity']>0,
+                obstacle_motion=obstacle_motion,
                 inlets={'inlet':dict(flow_type='LIQUID',flow_behavior='INFLOW',use_initial_velocity=True,
                     velocity_coord=[0.,0.,0.],inflow_keys=[[1.,1.],[2.,1.],[3.,0.]])},
                 surface_distances={name:_native_float(settings['collision_distance']) for name in world['components'][0]['colliders']},
@@ -270,8 +294,13 @@ class LiquidAdmissionAndCacheTests(unittest.TestCase):
             job=path.read_bytes()
             path.write_bytes(job+b'\n')
             bpy=Mock()
-            requested=core.parse(job)['world']['components'][0]['id']
-            bpy.data.objects={requested:SimpleNamespace(name='observed-domain')}
+            domain=core.parse(job)['world']['components'][0]
+            bpy.data.objects={name:SimpleNamespace(animation_data=None) for name in domain['colliders']}
+            bpy.data.objects[domain['id']]=SimpleNamespace(name='observed-domain')
+            floor=Mock()
+            floor.action.fcurves=[Mock(data_path='location',array_index=2,
+                keyframe_points=[SimpleNamespace(co=(2.,.25),interpolation='LINEAR')])]
+            bpy.data.objects['floor'].animation_data=floor
             bpy.app.version_string='4.5.3 LTS'
             bpy.app.build_hash=core.SUPPORTED_BLENDER_BUILD.encode()
             with patch.dict(sys.modules,bpy=bpy,mathutils=Mock()),patch.object(sys,'argv',['worker','--',str(path)]):
@@ -281,6 +310,7 @@ class LiquidAdmissionAndCacheTests(unittest.TestCase):
             replay=core.parse((root/'replay-report.json').read_bytes())
             self.assertEqual(replay['job_sha256'],core.digest(job))
             self.assertEqual(replay['domain_name'],'observed-domain')
+            self.assertEqual(replay['obstacle_motion']['floor'],[dict(axis=2,keys=[[2.,.25,'LINEAR']])])
 
     def test_renamed_domain_rejects_stale_replay(self):
         with self._cache() as (root,manifest):
@@ -306,6 +336,58 @@ class LiquidAdmissionAndCacheTests(unittest.TestCase):
             replay['job_sha256']='0'*64
             path.write_bytes(core.canonical(replay))
             self._reject(root,manifest,'replay binding')
+
+    @unittest.skipUnless(os.name=='posix','Liquid cache inspection requires POSIX')
+    def test_rehashed_paddle_interpolation_requires_new_observations(self):
+        with self._cache(moving=True) as (root,manifest):
+            inputs=root/'inputs'
+            clip=inputs/'paddle-motion.json'
+            animation=core.parse(clip.read_bytes())
+            animation['tracks'][0]['interpolation']='step'
+            clip.write_bytes(core.canonical(animation))
+            project=core.parse((inputs/'project.json').read_bytes())
+            world=core.parse((root/'world.json').read_bytes())
+            for ref in project['animations']+project['dependency_lock']+world['assets']:
+                if ref['path']==clip.name:
+                    ref['sha256']=core.digest(clip.read_bytes())
+            (inputs/'project.json').write_bytes(core.canonical(project))
+            (root/'world.json').write_bytes(core.canonical(world))
+            manifest['world_sha256']=core.digest(core.canonical(world))
+            _,meshes,_,_=core._source_admission(inputs,world,'project.json')
+            for name in ('liquid-job.json','liquid-report.json'):
+                path=root/name
+                record=core.parse(path.read_bytes())
+                if name=='liquid-job.json':record.update(world=world,meshes=meshes)
+                record['world_sha256']=manifest['world_sha256']
+                path.write_bytes(core.canonical(record))
+            self._refresh_replay_job(root)
+            self._reject(root,manifest,'native setting.*obstacle_motion')
+            # Even a matching bake report cannot substitute for a fresh read after reopen.
+            path=root/'liquid-report.json'
+            report=core.parse(path.read_bytes())
+            for curve in report['observed']['obstacle_motion']['paddle']:
+                for key in curve['keys']:key[2]='CONSTANT'
+            path.write_bytes(core.canonical(report))
+            self._reject(root,manifest,'Reopened liquid obstacle_motion')
+
+    @unittest.skipUnless(os.name=='posix','Liquid cache inspection requires POSIX')
+    def test_obstacle_motion_checks_every_axis_key_and_static_object(self):
+        with self._cache(moving=True) as (root,manifest):
+            for name in ('liquid-report.json','replay-report.json'):
+                path=root/name
+                original=path.read_bytes()
+                for field in ('time','value','axis','static'):
+                    with self.subTest(name=name,field=field):
+                        record=core.parse(original)
+                        motion=record.get('observed',record)['obstacle_motion']
+                        curve=motion['paddle'][2]
+                        if field=='time':curve['keys'][1][0]=2.
+                        if field=='value':curve['keys'][0][1]=.5
+                        if field=='axis':curve['axis']=1
+                        if field=='static':motion['floor']=[curve]
+                        path.write_bytes(core.canonical(record))
+                        self._reject(root,manifest,'obstacle_motion')
+                path.write_bytes(original)
 
     def test_rehashed_source_settings_must_match_native_observations(self):
         for field,value in [('collision_distance',.5),('initial_velocity',[1,2,3]),
@@ -447,6 +529,45 @@ class LiquidAdmissionAndCacheTests(unittest.TestCase):
                 path.write_bytes(path.read_bytes()+b' ')
                 with self.assertRaisesRegex(core.BackendError,'storage limits'):
                     verify_cache(root)
+
+    @unittest.skipUnless(os.name=='posix','Liquid cache inspection requires POSIX')
+    def test_manifest_file_limit_on_verification(self):
+        limit=64*1024
+        with self._cache(world_override=lambda w:w['budgets'].update(bake_file_bytes=limit)) as (root,manifest):
+            path=root/'liquid-cache.json'
+            path.write_bytes(path.read_bytes().ljust(limit))
+            verify_cache(root)
+            path.write_bytes(path.read_bytes()+b' ')
+            with self.assertRaisesRegex(core.BackendError,'storage limits') as error:
+                verify_cache(root)
+            self.assertEqual(error.exception.report['code'],'PHYSICS_CACHE_CORRUPT')
+
+    @unittest.skipUnless(os.name=='posix','Liquid staging requires POSIX')
+    def test_manifest_file_limit_before_writing(self):
+        world,payloads,settings=build_liquid_inputs(frames=3,resolution=8)
+        limit=world['budgets']['bake_file_bytes']=64*1024
+        canonical=core.canonical
+        def serialize(value):
+            payload=canonical(value)
+            if isinstance(value,dict) and value.get('kind')=='hatch-native-liquid-cache':
+                return payload.ljust(size)
+            return payload
+        def process(command,stage,*,label,**kwargs):
+            if label=='simulate':core._write(stage/'scene.blend',b'placeholder')
+            return {}
+        for size in (limit,limit+1):
+            with self.subTest(size=size),tempfile.TemporaryDirectory() as name, \
+                    patch.object(core.BlenderBackend,'_discover',return_value={}), \
+                    patch.object(core,'_run_process',process),patch('physics_liquid.verify_geometry'), \
+                    patch.object(core,'canonical',serialize),patch.object(core,'_write',wraps=core._write) as write, \
+                    patch('physics_liquid.verify_cache',side_effect=RuntimeError('verification reached')):
+                expected=(self.assertRaisesRegex(RuntimeError,'verification reached') if size==limit else
+                          self.assertRaisesRegex(core.BackendError,'output exceeds admitted storage'))
+                with expected:
+                    simulate(world,payloads,Path(name)/'out',settings=settings)
+                writes=[len(c.args[1]) for c in write.call_args_list if c.args[0].name=='liquid-cache.json']
+                self.assertEqual(writes,[limit] if size==limit else [])
+                self.assertEqual(list(Path(name).iterdir()),[])
 
     def test_cancelled_at_entry_skips_admission(self):
         token=Event()

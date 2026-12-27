@@ -37,6 +37,20 @@ def _expected_inlet(settings):
         velocity_coord=[_native_float(v) for v in (x,-z,y)],inflow_keys=keys)
 
 
+def _expected_location_curves(motion,fps):
+    if motion is None:
+        return []
+    frame_scale=core._ratio(fps)/core._ratio(motion['fps'])
+    interpolation={'linear':'LINEAR','step':'CONSTANT'}[motion['interpolation']]
+    curves=[dict(axis=axis,keys=[]) for axis in range(3)]
+    for key in motion['keys']:
+        frame=_native_float(1+float(key['frame']*frame_scale))
+        x,y,z=key['value']
+        for curve,value in zip(curves,(x,-z,y)):
+            curve['keys'].append([frame,_native_float(value),interpolation])
+    return curves
+
+
 def _storage_limit(budgets):
     return min(256*1024**2,budgets['cache_bytes'],budgets['temporary_bytes'])
 
@@ -89,6 +103,7 @@ def verify_cache(root, *, expected_world_sha256=None):
         world=core.parse(reader.read('world.json',1024*1024));settings=core.parse(reader.read('liquid-settings.json',1024*1024))
         world,settings=admit(world,settings)
         core.require(total<=_storage_limit(world['budgets']) and
+            len(manifest_bytes)<=world['budgets']['bake_file_bytes'] and
             all(entry['bytes']<=world['budgets']['bake_file_bytes'] for entry in files),
             'PHYSICS_CACHE_CORRUPT','Liquid cache exceeds admitted world storage limits.')
         _verify_resources(manifest['resources'],world['budgets'])
@@ -142,6 +157,7 @@ def verify_cache(root, *, expected_world_sha256=None):
             fps=world['fps']['numerator'],fps_base=_native_float(world['fps']['denominator']),
             render_samples=settings['render_samples'],
             inlets={name:_expected_inlet(settings) for name in d['emitters']},
+            obstacle_motion={name:_expected_location_curves(meshes[name].get('motion'),world['fps']) for name in d['colliders']},
             surface_distances={name:_native_float(settings['collision_distance']) for name in d['colliders']},
             resolution=d['resolution'][0],mesh_scale=settings['mesh_scale'],
             particle_radius=_native_float(settings['particle_radius']),
@@ -154,6 +170,8 @@ def verify_cache(root, *, expected_world_sha256=None):
         for key,value in observed.items():
             core.require(core.canonical(actual[key])==core.canonical(value),
                 'PHYSICS_CACHE_CORRUPT','Liquid native setting differs: '+key)
+        core.require(core.canonical(replay.get('obstacle_motion'))==core.canonical(observed['obstacle_motion']),
+            'PHYSICS_CACHE_CORRUPT','Reopened liquid obstacle_motion differs.')
         core.require(type(report.get('frame_count')) is int and report['frame_count']==world['frame_range']['end'] and
             core.canonical(report.get('render_frames'))==core.canonical(settings['render_frames']) and
             report.get('cache_format')=='OPENVDB+BOBJECT' and report.get('build')==core.SUPPORTED_BLENDER_BUILD and
@@ -249,7 +267,8 @@ def simulate(world, source_payloads, destination, *, settings, executable=None, 
         total=len(manifest_bytes)+sum(x['bytes'] for x in manifest['files'])
         # verify_cache copies the retained inputs to a private source directory.
         core.require(total<=limit and total+input_bytes<=budgets['temporary_bytes'] and
-            all(x['bytes']<=world['budgets']['bake_file_bytes'] for x in manifest['files']),
+            len(manifest_bytes)<=budgets['bake_file_bytes'] and
+            all(x['bytes']<=budgets['bake_file_bytes'] for x in manifest['files']),
             'PHYSICS_RESOURCE_LIMIT','Liquid output exceeds admitted storage limits.')
         core._write(stage/'liquid-cache.json',manifest_bytes)
         result=verify_cache(stage,expected_world_sha256=job['world_sha256'])
