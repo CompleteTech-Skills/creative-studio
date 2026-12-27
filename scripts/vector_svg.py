@@ -53,7 +53,7 @@ INHERITED = {'color': 'black', 'fill': 'black', 'fill-opacity': '1', 'fill-rule'
              'stroke-miterlimit': '4', 'stroke-dasharray': 'none', 'paint-order': 'normal', 'visibility': 'visible',
              'marker-start': 'none', 'marker-mid': 'none', 'marker-end': 'none'}
 OWN = {'opacity': '1', 'display': 'inline', 'clip-path': 'none', 'mask': 'none', 'filter': 'none',
-       'mix-blend-mode': 'normal', 'vector-effect': 'none', 'transform-origin': '0 0', 'transform-box': 'view-box'}
+       'mix-blend-mode': 'normal', 'vector-effect': 'none', 'transform-origin': None, 'transform-box': 'view-box'}
 # Resolve aliases into the same cascade as their unprefixed properties.
 ALIASES = {'mask-image': 'mask', '-webkit-mask': 'mask', '-webkit-mask-image': 'mask',
            '-webkit-clip-path': 'clip-path', '-webkit-filter': 'filter',
@@ -999,7 +999,7 @@ class _Builder:
         line, matrix = element.line, _transform(element.attributes.get('transform', ''), element.line)
         if own['transform-box'].lower() != 'view-box':
             _fail('SVG_TRANSFORM', 'Only transform-box: view-box is supported.', line)
-        if own['transform-origin'] == OWN['transform-origin']:
+        if own['transform-origin'] is None:
             return matrix, None
         words = re.findall(r'[^\s,]+', own['transform-origin'].lower(), re.ASCII)
         if not words:

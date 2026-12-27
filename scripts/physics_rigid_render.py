@@ -74,7 +74,8 @@ def _png(payload):
             image.verify()
         with Image.open(BytesIO(payload)) as image:
             image.load()
-    except (UnidentifiedImageError, OSError, ValueError, SyntaxError, IndexError) as exc:  # Cut-short iCCP chunk.
+    except (UnidentifiedImageError, Image.DecompressionBombError, OSError, ValueError,
+            SyntaxError, IndexError) as exc:  # Cut-short iCCP chunk.
         raise p.BackendError('PHYSICS_REPLAY_FAILED', 'Replay PNG cannot be decoded: '+str(exc)) from exc
 
 

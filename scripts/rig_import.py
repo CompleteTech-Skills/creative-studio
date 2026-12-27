@@ -547,7 +547,8 @@ def _gltf_model(path, *, scale=1., limits=None, source_reader=None, _animation_t
             matrix = np.diag([scale, scale, scale, 1.]) @ world[node_id]
             skin = None
             if 'skin' in node:
-                original = document.json['skins'][_index(node['skin'], len(document.json.get('skins', [])), 'skin')]
+                skins = document.json.get('skins', [])
+                original = skins[_index(node['skin'], len(skins), 'skin')]
                 joints = original['joints']
                 matrices = document.accessor(original['inverseBindMatrices']).reshape(-1, 4, 4).transpose(0, 2, 1) if 'inverseBindMatrices' in original else np.tile(np.eye(4), (len(joints), 1, 1))
                 require(len(matrices) >= len(joints), 'RIG_BIND_MATRIX', 'Imported inverse bind array is incomplete.')
@@ -654,5 +655,10 @@ def load_character_model(path: str | Path, *, scale=1., limits=None, blender=Non
         from rig_blender import import_blend
         return import_blend(path, scale=scale, limits=limits, executable=blender)
     require(suffix in ('.gltf', '.glb'), 'RIG_FORMAT', 'Supported model inputs are GLB, glTF, OBJ and Blender.')
-    return _gltf_model(path, scale=scale, limits=limits, source_reader=source_reader,
-                       _animation_targets=_animation_targets)
+    try:
+        return _gltf_model(path, scale=scale, limits=limits, source_reader=source_reader,
+                           _animation_targets=_animation_targets)
+    except RigError:
+        raise
+    except (AttributeError, TypeError, ValueError, KeyError, IndexError, OverflowError, RecursionError) as exc:
+        raise RigError('RIG_GLTF_DECODE', 'Malformed glTF data: ' + type(exc).__name__) from None
