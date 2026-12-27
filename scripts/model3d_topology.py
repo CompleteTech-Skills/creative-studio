@@ -588,6 +588,56 @@ def _pair_angles(cross, faces):
     return np.degrees(np.arctan2(np.linalg.norm(np.cross(a, b), axis=1), np.sum(a * b, axis=1)))
 
 
+def _sliver_pairs(mesh, edges, measurable):
+    """Find indexed corners across overlapping edges connected by slivers."""
+    parent = list(range(len(mesh.triangles)))
+    for (a, b), uses in edges.items():
+        if a == b or np.array_equal(mesh.positions[a], mesh.positions[b]):
+            continue
+        slivers = [ref[0] for ref in uses if not measurable[ref[0]]]
+        for face in slivers[1:]:
+            _join(parent, slivers[0], face)
+    groups = {}
+    for (a, b), uses in edges.items():
+        slivers = [ref[0] for ref in uses if not measurable[ref[0]]]
+        if not slivers or a == b:
+            continue
+        real = [ref for ref in uses if measurable[ref[0]]]
+        if real:
+            groups.setdefault(_root(parent, slivers[0]), []).extend((a, b, ref) for ref in real)
+    pairs = []
+    work = 0
+    # Bound comparisons and generated pairs, including non-manifold input.
+    budget = 24 * len(mesh.triangles)
+    for records in groups.values():
+        for i, (a, b, first) in enumerate(records):
+            for c, d, second in records[i+1:]:
+                work += 1
+                require(work <= budget, 'MODEL3D_TOPOLOGY_LIMIT',
+                        'Sliver traversal exceeds topology work budget.')
+                if first[0] == second[0]:
+                    continue
+                shared = {a, b} & {c, d}
+                if not shared:
+                    continue
+                x, y, z, w = exact_coordinates(mesh.positions[[a, b, c, d]])
+                direction = [y[k] - x[k] for k in range(3)]
+                axis = max(range(3), key=lambda k: abs(direction[k]))
+                if direction[axis] == 0:
+                    continue
+                if any((z[k]-x[k])*direction[axis] != (z[axis]-x[axis])*direction[k]
+                       or (w[k]-x[k])*direction[axis] != (w[axis]-x[axis])*direction[k]
+                       for k in range(3)):
+                    continue
+                if max(min(x[axis], y[axis]), min(z[axis], w[axis])) >= min(max(x[axis], y[axis]), max(z[axis], w[axis])):
+                    continue
+                for vertex in shared:
+                    ca = first[1] if vertex == a else first[2]
+                    cb = second[1] if vertex == c else second[2]
+                    pairs.append(((first[0], ca, ca), (second[0], cb, cb)))
+    return pairs
+
+
 def _smooth_corners(mesh, cross, logs, error, position, crease_angle_deg):
     """Group face corners joined through edges no sharper than the crease angle."""
     measurable = np.isfinite(logs)
@@ -602,7 +652,8 @@ def _smooth_corners(mesh, cross, logs, error, position, crease_angle_deg):
     # Count all indexed edges at those positions, including already linked
     # edges, so a seam cannot borrow a face from another touching shell.
     position = position.tolist()
-    seams, pairs, fans = {}, [], []
+    seams, fans = {}, []
+    pairs = _sliver_pairs(mesh, edges, measurable) if not measurable.all() else []
     # Consume edge records as the seam table grows. Both can span every corner.
     while edges:
         (a, b), uses = edges.popitem()
@@ -691,7 +742,9 @@ def split_normals_by_angle(mesh: Mesh, crease_angle_deg=30.0, *, limits=None) ->
     A unique pair of coincident open edges can smooth across a UV seam or weld
     unindexed smooth faces. Ambiguous coincident edge groups stay separate.
 
-    Zero-area faces never join two smooth regions. A vertex used by no measurable
+    Indexed collinear zero-area faces can connect overlapping real edges; only
+    the real face normals determine the crease and contribute to shading.
+    A vertex used by no measurable
     face stays distinct and keeps its supplied normal direction, or +Y without a
     usable normal. Authored tangents and directional morphs are rejected, as in
     shade_mesh, and exactly cancelling faces have no normal and fail.
