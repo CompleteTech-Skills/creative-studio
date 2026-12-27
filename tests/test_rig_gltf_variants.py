@@ -87,6 +87,52 @@ class VariantsTests(unittest.TestCase):
         self.assertEqual(read_variants(empty), ([], []))
         self.assertEqual(empty['extensionsUsed'], ['EXT_other'])
 
+    def test_removal_cleans_used_and_required_registrations(self):
+        for other in (False, True):
+            with self.subTest(other=other):
+                doc = attach_variants({'materials': [], 'meshes': []}, ['red'], [])
+                doc['extensionsRequired'] = ['KHR_materials_variants']
+                if other:
+                    doc['extensionsUsed'].insert(0, 'EXT_other')
+                    doc['extensionsRequired'].insert(0, 'EXT_other')
+                removed = attach_variants(doc, [], [])
+                for field in ('extensionsUsed', 'extensionsRequired'):
+                    if other:
+                        self.assertEqual(removed[field], ['EXT_other'])
+                    else:
+                        self.assertNotIn(field, removed)
+
+    def test_metadata_follows_semantic_identity(self):
+        ext = 'KHR_materials_variants'
+        doc = attach_variants(self.document, self.variants, self.assignments)
+        root = doc['extensions'][ext]
+        root['extras'] = {'root': True}
+        root['variants'][0].update(extras={'variant': 'red'}, extensions={'EXT_other': {'v': 1}})
+        payload = doc['meshes'][0]['primitives'][0]['extensions'][ext]
+        payload.update(extras={'primitive': True}, extensions={'EXT_other': {'p': 1}})
+        payload['mappings'][0].update(extras={'mapping': True}, extensions={'EXT_other': {'m': 1}})
+        original = copy.deepcopy(doc)
+        names, assignments = read_variants(doc)
+        names.reverse()
+        assignments[0]['mappings'].reverse()
+        assignments[0]['mappings'][1]['variants'].reverse()
+        result = attach_variants(doc, names, assignments)
+        self.assertEqual(doc, original)
+        new_root = result['extensions'][ext]
+        self.assertEqual(new_root['extras'], {'root': True})
+        self.assertEqual(new_root['variants'][2], root['variants'][0])
+        new_payload = result['meshes'][0]['primitives'][0]['extensions'][ext]
+        self.assertEqual(new_payload['extras'], payload['extras'])
+        self.assertEqual(new_payload['extensions'], payload['extensions'])
+        self.assertEqual(new_payload['mappings'][1]['extras'], {'mapping': True})
+        self.assertEqual(new_payload['mappings'][1]['extensions'], {'EXT_other': {'m': 1}})
+        self.assertEqual(read_variants(result), (names, assignments))
+        assignments[0]['mappings'][1]['material'] = 0
+        changed = attach_variants(doc, names, assignments)
+        mapping = changed['meshes'][0]['primitives'][0]['extensions'][ext]['mappings'][1]
+        self.assertNotIn('extras', mapping)
+        self.assertNotIn('extensions', mapping)
+
     def test_no_extension_and_replacement(self):
         self.assertEqual(read_variants(self.document), ([], []))
         doc = attach_variants(self.document, self.variants, self.assignments)

@@ -53,10 +53,11 @@ def _inventory(document):
                 _object(primitive['extensions'], 'primitive extensions')
     if 'extensions' in document:
         _object(document['extensions'], 'root extensions')
-    if 'extensionsUsed' in document:
-        used = _array(document['extensionsUsed'], 'extensionsUsed')
-        if any(not isinstance(name, str) for name in used):
-            raise ValueError('extensionsUsed must contain strings')
+    for field in ('extensionsUsed', 'extensionsRequired'):
+        if field in document:
+            registrations = _array(document[field], field)
+            if any(not isinstance(name, str) for name in registrations):
+                raise ValueError(f'{field} must contain strings')
     return materials, meshes
 
 
@@ -106,7 +107,7 @@ def read_variants(document):
 def attach_variants(document, names, assignments):
     """Replace variant data after validating every reference, returning a copy."""
     materials, meshes = _inventory(document)
-    read_variants(document)
+    old_names, _ = read_variants(document)
     _names(names)
     _array(assignments, 'assignments')
     indices = {name: index for index, name in enumerate(names)}
@@ -144,6 +145,14 @@ def attach_variants(document, names, assignments):
         resolved.append((mesh, primitive, output))
 
     result = deepcopy(document)
+    old_root = result.get('extensions', {}).get(EXTENSION, {})
+    old_entries = {entry['name']: entry for entry in old_root.get('variants', [])}
+    old_payloads = {}
+    for mesh_index, mesh in enumerate(result.get('meshes', [])):
+        for primitive_index, primitive in enumerate(mesh.get('primitives', [])):
+            payload = primitive.get('extensions', {}).get(EXTENSION)
+            if payload is not None:
+                old_payloads[(mesh_index, primitive_index)] = payload
     for mesh in result.get('meshes', []):
         for primitive in mesh.get('primitives', []):
             extensions = primitive.get('extensions')
@@ -153,7 +162,7 @@ def attach_variants(document, names, assignments):
                     del primitive['extensions']
     if names or resolved:
         root = result.setdefault('extensions', {}).setdefault(EXTENSION, {})
-        root['variants'] = [{'name': name} for name in names]
+        root['variants'] = [old_entries.get(name, {'name': name}) for name in names]
         used = result.setdefault('extensionsUsed', [])
         if EXTENSION not in used:
             used.append(EXTENSION)
@@ -169,12 +178,29 @@ def attach_variants(document, names, assignments):
             result['extensionsUsed'] = unique
         for mesh, primitive, mappings in resolved:
             target = result['meshes'][mesh]['primitives'][primitive]
-            target.setdefault('extensions', {})[EXTENSION] = {'mappings': mappings}
+            payload = old_payloads.get((mesh, primitive), {})
+            old_mappings = {
+                (item['material'], frozenset(old_names[index] for index in item['variants'])): item
+                for item in payload.get('mappings', [])
+            }
+            for mapping in mappings:
+                key = (mapping['material'], frozenset(names[index] for index in mapping['variants']))
+                old_mapping = old_mappings.get(key)
+                if old_mapping is not None:
+                    old_mapping.update(mapping)
+                    mapping.update(old_mapping)
+            payload['mappings'] = mappings
+            target.setdefault('extensions', {})[EXTENSION] = payload
     else:
         extensions = result.get('extensions', {})
         extensions.pop(EXTENSION, None)
         if not extensions:
             result.pop('extensions', None)
-        if 'extensionsUsed' in result:
-            result['extensionsUsed'] = [item for item in result['extensionsUsed'] if item != EXTENSION]
+        for field in ('extensionsUsed', 'extensionsRequired'):
+            if field in result:
+                registrations = [item for item in result[field] if item != EXTENSION]
+                if registrations:
+                    result[field] = registrations
+                else:
+                    del result[field]
     return result
