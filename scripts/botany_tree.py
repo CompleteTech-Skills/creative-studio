@@ -97,7 +97,7 @@ def grow_tree(*, seed, depth, branching, segment_budget, length, radius,
             if child_length < 1e-6:
                 continue
             end = tuple(parent.end[i] + direction[i]*child_length for i in range(3))
-            if end[1] < 0.0 or end == parent.end:
+            if end[1] <= 0.0 or end == parent.end:
                 continue
             candidates.append((end, direction, child_length))
         if not candidates:

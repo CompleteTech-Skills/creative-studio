@@ -58,6 +58,13 @@ class TreeSkeletonTests(unittest.TestCase):
             with self.subTest(changes=changes), self.assertRaises(ValueError):
                 grow_tree(**dict(params, **changes))
 
+    def test_shoot_reaching_ground_is_pruned(self):
+        nodes = grow_tree(seed=42, depth=2, branching=1, segment_budget=3,
+                          length=1, radius=0.1, length_scale=1,
+                          variation=0, branch_angle=math.pi)
+        self.assertEqual(len(nodes), 1)
+        self.assertIsNone(nodes[0].parent)
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -21,4 +21,4 @@ class TreeDiscoveryTests(unittest.TestCase):
                 cwd=directory, capture_output=True, text=True,
             )
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertIn('Ran 3 tests', result.stderr)
+        self.assertIn('Ran 4 tests', result.stderr)
