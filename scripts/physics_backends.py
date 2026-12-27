@@ -298,17 +298,36 @@ def _write(path, payload):
         stream.write(payload)
 
 
-def _publish(stage,destination):
+def _publish(destination, build_files):
     try:
-        from atomic_publish import _rename_no_replace
+        from physics_publication import DirectoryCleanupError, publish_checked_directory
     except ImportError as exc:
-        raise BackendError('PHYSICS_DEPENDENCY','Install the reviewed shared exclusive publication primitive (#198).') from exc
+        raise BackendError('PHYSICS_DEPENDENCY', 'Install the reviewed shared exclusive publication primitive (#198).') from exc
     try:
-        _rename_no_replace(stage,destination)
+        return publish_checked_directory(destination, build_files), None
+    except BackendError:
+        raise
+    except DirectoryCleanupError as exc:
+        return exc.receipt, str(exc.__cause__)
     except FileExistsError as exc:
-        raise BackendError('PHYSICS_DESTINATION_EXISTS','A destination created during staging was preserved.',category='invalid-input') from exc
-    except OSError as exc:
-        raise BackendError('PHYSICS_PUBLICATION_UNAVAILABLE','Exclusive output publication failed safely: '+str(exc),category='setup-error') from exc
+        raise BackendError('PHYSICS_DESTINATION_EXISTS', 'A destination created during staging was preserved.', category='invalid-input') from exc
+    except (OSError, ValueError) as exc:
+        raise BackendError('PHYSICS_PUBLICATION_UNAVAILABLE', 'Exclusive output publication failed safely: '+str(exc), category='setup-error') from exc
+
+
+def _snapshot_workspace(root):
+    # Read recursively through a held descriptor, rejecting links and special files.
+    with _Reader(root) as reader:
+        names = reader.names()
+        return {name: reader.read(name) for name in sorted(names)}
+
+
+def _published_path(requested, receipt):
+    try:
+        info = os.stat(requested, follow_symlinks=False)
+        return str(requested) if (info.st_dev, info.st_ino) == receipt['identity'] else None
+    except OSError:
+        return None
 
 
 class _Reader:
@@ -1525,33 +1544,42 @@ class BlenderBackend:
     def bake(self, result, destination):
         owner = self._owner(result)
         require(self._results.get(result.token) == result, 'PHYSICS_OWNERSHIP', 'Only this attempt\'s unmodified actual simulation result may be published.')
-        destination = _new_destination(destination)
-        with _temporary_workspace(prefix='.' + destination.name + '.physics-', dir=destination.parent) as stage:
-            with _Reader(result.root) as reader:
-                for file in result.files:
-                    payload = reader.read(file['path'])
-                    require(digest(payload) == file['sha256'] and len(payload) == file['bytes'], 'PHYSICS_CACHE_CORRUPT', 'Simulation artifacts changed before publication.', category='cache-corruption')
-                    _write(stage/file['path'], payload)
-            world = owner['world']
-            cache = dict(schema_version=1, kind='hatch-3d-physics-cache', id='cache-' + result.token,
-                world_sha256=result.world_sha256, physics_input_sha256=result.world_sha256, backend=result.backend,
-                frame_range=world['frame_range'], fps=world['fps'], fixed_step=world['solver']['fixed_step'],
-                substeps=world['solver']['substeps'], sample_count=world['frame_range']['end'], files=list(result.files),
-                upstream_hashes=sorted({item['sha256'] for item in owner['inventory'].values()}),
-                seed=world['solver']['seed'], reproducibility='verified-cache-replay', numerical_tolerance=1e-5,
-                usage=result.usage, fixture=result.fixture, review_status='unreviewed')
-            validator, error_type = _contracts()
-            try:
-                validator(cache, 'PhysicsCache')
-            except error_type as exc:
-                raise BackendError('PHYSICS_SCHEMA', str(exc), category='invalid-input') from exc
-            _write(stage/'cache.json', canonical(cache))
-            verify_cache(stage, expected_world_sha256=result.world_sha256)
-            # Reuse the reviewed common exclusive publication primitive (#198).
-            _publish(stage, destination)
-            return dict(status='baked-and-verified', destination=str(destination), cache_sha256=digest((destination/'cache.json').read_bytes()),
-                        world_sha256=result.world_sha256, sample_count=cache['sample_count'], fixture=result.fixture,
-                        review_status='unreviewed')
+        requested = Path(destination).absolute()
+        destination = _destination_path(requested)
+        def build_files():
+            with _temporary_workspace(prefix='.physics-bake-') as stage:
+                with _Reader(result.root) as reader:
+                    for file in result.files:
+                        payload = reader.read(file['path'])
+                        require(digest(payload) == file['sha256'] and len(payload) == file['bytes'], 'PHYSICS_CACHE_CORRUPT', 'Simulation artifacts changed before publication.', category='cache-corruption')
+                        _write(stage/file['path'], payload)
+                world = owner['world']
+                cache = dict(schema_version=1, kind='hatch-3d-physics-cache', id='cache-' + result.token,
+                    world_sha256=result.world_sha256, physics_input_sha256=result.world_sha256, backend=result.backend,
+                    frame_range=world['frame_range'], fps=world['fps'], fixed_step=world['solver']['fixed_step'],
+                    substeps=world['solver']['substeps'], sample_count=world['frame_range']['end'], files=list(result.files),
+                    upstream_hashes=sorted({item['sha256'] for item in owner['inventory'].values()}),
+                    seed=world['solver']['seed'], reproducibility='verified-cache-replay', numerical_tolerance=1e-5,
+                    usage=result.usage, fixture=result.fixture, review_status='unreviewed')
+                validator, error_type = _contracts()
+                try:
+                    validator(cache, 'PhysicsCache')
+                except error_type as exc:
+                    raise BackendError('PHYSICS_SCHEMA', str(exc), category='invalid-input') from exc
+                _write(stage/'cache.json', canonical(cache))
+                verify_cache(stage, expected_world_sha256=result.world_sha256)
+                files = _snapshot_workspace(stage)
+                require(set(files) == {item['path'] for item in result.files} | {'cache.json'} and
+                        all(len(files[item['path']]) == item['bytes'] and digest(files[item['path']]) == item['sha256']
+                            for item in result.files) and files['cache.json'] == canonical(cache),
+                        'PHYSICS_CACHE_CORRUPT', 'Verified cache changed before publication.', category='cache-corruption')
+                return files
+        receipt, cleanup_diagnostic = _publish(destination, build_files)
+        return dict(status='baked-and-verified', destination=_published_path(requested, receipt),
+                    requested_destination=str(requested), cleanup_diagnostic=cleanup_diagnostic,
+                    cache_sha256=receipt['sha256']['cache.json'], world_sha256=result.world_sha256,
+                    sample_count=owner['world']['frame_range']['end'], fixture=result.fixture,
+                    review_status='unreviewed')
 
     def inspect(self, cache, frame):
         return inspect_cache(cache, frame)
@@ -2239,36 +2267,68 @@ def export_animation(root, destination, *, format='native-transform-json'):
 def demonstrate(destination,backend):
     from physics_backend_example import build_inputs
     world,payloads=build_inputs(backend=backend.backend_id)
-    destination=_new_destination(destination)
-    with ExitStack() as cleanup:
-        stage=_workspace_in(cleanup,prefix='.'+destination.name+'.physics-',dir=destination.parent)
-        for path,payload in payloads.items():_write(stage/'sources'/path,payload)
-        _write(stage/'physics-world.json',canonical(world))
-        prepared=backend._prepare(world,payloads,cleanup)
-        result=backend.simulate(prepared,verify_consumption=backend.backend_id=='blender')
-        cache_report=backend.bake(result,stage/'cache')
-        export_report=backend.export_animation(stage/'cache',stage/'animation')
-        source=parse((prepared.root/'states.json').read_bytes())
-        heights=[next(body for body in source['samples'][frame]['bodies'] if body['id']=='ball')['translation'][1] for frame in (0,12,48)]
-        freefall_error=abs(heights[1]-(3-.5*9.81*.5**2))
-        resting_error=abs(heights[2]-.5)
-        require(heights[0]>heights[1] and freefall_error<=.02 and resting_error<=.03,
-                'PHYSICS_DEMO_NUMERICS','Actual demonstration failed its independent gravity/resting-height tolerances.',category='numerical-instability')
-        report=dict(status='executed-and-verified',fixture=True,review_status='unreviewed',backend=result.backend,
-            source_files=len(payloads),world_sha256=result.world_sha256,
-            native_source='Scene3D contract/hash closure plus genuine decoded OBJ meshes',
-            simulation_usage=result.usage,cache=verify_cache(stage/'cache'),cache_manifest_sha256=cache_report['cache_sha256'],
-            animation={**export_report, 'destination': 'animation' if export_report['destination'] else None,
-                       'requested_destination': 'animation'},
-            numerical=dict(frames=[0,12,48],actual_heights_m=heights,continuous_freefall_error_m=freefall_error,
-                           freefall_tolerance_m=.02,resting_height_error_m=resting_error,resting_tolerance_m=.03),
-            native_restart='unsupported; clean restart only',visual_review='not-performed')
-        if (prepared.root/'native-consumption.json').is_file():
-            report['native_consumption_control']=parse((prepared.root/'native-consumption.json').read_bytes())
-        _write(stage/'acceptance.json',canonical(report))
-        _publish(stage,destination)
-        return dict(status='executed-and-verified',destination=str(destination),world_sha256=result.world_sha256,
-                    fixture=True,review_status='unreviewed',sample_count=world['frame_range']['end'])
+    requested=Path(destination).absolute()
+    destination=_destination_path(requested)
+    result_info = {}
+    def build_files():
+        with ExitStack() as cleanup:
+            stage=_workspace_in(cleanup,prefix='.physics-demo-')
+            for path,payload in payloads.items():_write(stage/'sources'/path,payload)
+            _write(stage/'physics-world.json',canonical(world))
+            prepared=backend._prepare(world,payloads,cleanup)
+            result=backend.simulate(prepared,verify_consumption=backend.backend_id=='blender')
+            result_info['world_sha256'] = result.world_sha256
+            cache_report=backend.bake(result,stage/'cache')
+            export_report=backend.export_animation(stage/'cache',stage/'animation')
+            source=parse((prepared.root/'states.json').read_bytes())
+            heights=[next(body for body in source['samples'][frame]['bodies'] if body['id']=='ball')['translation'][1] for frame in (0,12,48)]
+            freefall_error=abs(heights[1]-(3-.5*9.81*.5**2))
+            resting_error=abs(heights[2]-.5)
+            require(heights[0]>heights[1] and freefall_error<=.02 and resting_error<=.03,
+                    'PHYSICS_DEMO_NUMERICS','Actual demonstration failed its independent gravity/resting-height tolerances.',category='numerical-instability')
+            checked_files = _snapshot_workspace(stage)
+            cache_verification = verify_cache(stage/'cache')
+            animation_metadata = parse(checked_files['animation/export.json'])
+            cache_manifest = parse(checked_files['cache/cache.json'])
+            expected_names = ({'physics-world.json', 'cache/cache.json',
+                               'animation/export.json', 'animation/transforms.json'} |
+                              {'sources/' + name for name in payloads} |
+                              {'cache/' + item['path'] for item in cache_manifest['files']})
+            require(set(checked_files) == expected_names and
+                    checked_files['physics-world.json'] == canonical(world) and
+                    all(checked_files.get('sources/' + name) == value for name, value in payloads.items()) and
+                    {name for name in checked_files if name.startswith('sources/')} ==
+                        {'sources/' + name for name in payloads} and
+                    digest(checked_files['cache/cache.json']) == cache_report['cache_sha256'] and
+                    digest(checked_files['animation/transforms.json']) == export_report['sha256'] == animation_metadata['sha256'] and
+                    len(checked_files['animation/transforms.json']) == animation_metadata['bytes'] and
+                    {name for name in checked_files if name.startswith('animation/')} ==
+                        {'animation/export.json', 'animation/transforms.json'},
+                    'PHYSICS_CACHE_CORRUPT', 'Demonstration outputs differ from their verified inputs or receipts.',
+                    category='cache-corruption')
+            require(_snapshot_workspace(stage) == checked_files, 'PHYSICS_CACHE_CORRUPT',
+                    'Demonstration files changed during verification.', category='cache-corruption')
+            report=dict(status='executed-and-verified',fixture=True,review_status='unreviewed',backend=result.backend,
+                source_files=len(payloads),world_sha256=result.world_sha256,
+                native_source='Scene3D contract/hash closure plus genuine decoded OBJ meshes',
+                simulation_usage=result.usage,cache=cache_verification,cache_manifest_sha256=cache_report['cache_sha256'],
+                animation={**export_report, 'destination': 'animation' if export_report['destination'] else None,
+                           'requested_destination': 'animation'},
+                numerical=dict(frames=[0,12,48],actual_heights_m=heights,continuous_freefall_error_m=freefall_error,
+                               freefall_tolerance_m=.02,resting_height_error_m=resting_error,resting_tolerance_m=.03),
+                native_restart='unsupported; clean restart only',visual_review='not-performed')
+            if (prepared.root/'native-consumption.json').is_file():
+                report['native_consumption_control']=parse((prepared.root/'native-consumption.json').read_bytes())
+            _write(stage/'acceptance.json',canonical(report))
+            checked_files['acceptance.json'] = canonical(report)
+            require(_snapshot_workspace(stage) == checked_files, 'PHYSICS_CACHE_CORRUPT',
+                    'Demonstration files changed before publication.', category='cache-corruption')
+            return checked_files
+    receipt, cleanup_diagnostic = _publish(destination, build_files)
+    return dict(status='executed-and-verified', destination=_published_path(requested, receipt),
+                requested_destination=str(requested), cleanup_diagnostic=cleanup_diagnostic,
+                world_sha256=result_info['world_sha256'], fixture=True, review_status='unreviewed',
+                sample_count=world['frame_range']['end'])
 
 
 def main():

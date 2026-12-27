@@ -252,19 +252,20 @@ finally:
     backend.cleanup(prepared)
 ```
 
-Animation export writes and verifies its exact file inventory through pinned
+Bake, demonstration and animation export write and verify their exact file inventories through pinned
 POSIX directory descriptors immediately before exclusive publication. It refuses
 where descriptor staging is unavailable, including Windows. If the destination
-parent is moved during export, publication remains in the pinned parent. The
+parent is moved during publication, the result remains in the pinned parent. The
 success report gives the requested destination separately; its destination is null
 if that path no longer identifies the published directory. A cleanup diagnostic
 on a success report means publication committed but cleanup failed; do not retry
-the export as though it had failed. The private stage does not isolate hostile
-processes running as the same user. Animation export retains an empty
+the operation as though it had failed. The private stage does not isolate hostile
+processes running as the same user. These publishers retain an empty
 `.physics-export-*` wrapper after success or failure when cleanup succeeds; it
 may retain contents if cleanup fails. The outer name is never removed because it
-could have been replaced. A demo can include this wrapper beside its animation.
-The other physics publishers retain their existing path-based publication behavior.
+could have been replaced. The demonstration publishes its nested files without
+including the empty wrappers from its internal publishers. Direct-cache rendering
+retains its existing path-based publication behavior.
 
 The destination parent must exist, and each destination must be new. Complete
 staging precedes the reviewed exclusive native rename. A destination or dangling

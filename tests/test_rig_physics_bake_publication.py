@@ -1,0 +1,109 @@
+"""Publication regressions using retained cache bytes and a stand-in solver."""
+import errno
+import json
+import os
+from pathlib import Path
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
+import atomic_publish
+import physics_backends as physics
+import physics_publication as publication
+
+CACHE = Path(__file__).resolve().parent / 'results/physics-backends-20261024/pybullet-demo/cache'
+
+
+@unittest.skipUnless(atomic_publish.private_stage_fd_supported(), 'descriptor staging unavailable')
+class BakePublicationTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        self.dest = self.root / 'out'
+        manifest = json.loads((CACHE / 'cache.json').read_bytes())
+        world = json.loads((CACHE / 'world.json').read_bytes())
+        self.backend = physics.BlenderBackend()
+        self.backend.backend_id = 'pybullet'
+        token = 'retained'
+        info = CACHE.stat()
+        self.backend._owned[token] = dict(root=CACHE, inode=(info.st_dev, info.st_ino), world=world,
+            inventory={str(i): {'sha256': h} for i, h in enumerate(manifest['upstream_hashes'])})
+        self.result = physics.SimulationResult(token, CACHE, manifest['world_sha256'], manifest['backend'],
+            tuple(manifest['files']), manifest['usage'], {}, manifest['fixture'])
+        self.backend._results[token] = self.result
+        self.backend._prepare = lambda world, payloads, cleanup: type('Prepared', (), {'root': CACHE})()
+        self.backend.simulate = lambda prepared, **kwargs: self.result
+
+    def publish(self, kind):
+        if kind == 'bake':
+            return self.backend.bake(self.result, self.dest)
+        return physics.demonstrate(self.dest, self.backend)
+
+    def test_complete_results_and_moved_stage(self):
+        rename = publication.rename_no_replace_at
+        for kind in ('bake', 'demo'):
+            with self.subTest(kind=kind):
+                self.dest = self.root / kind
+                def move(srcfd, src, dstfd, dst):
+                    # Nested demo publishers also use this helper; intercept only the final result.
+                    if dst == kind:
+                        stage = next(p for p in self.root.glob('.physics-export-*') if (p / 'payload').exists())
+                        stage.rename(stage.with_name(stage.name + '-moved'))
+                        stage.mkdir()
+                        (stage / 'foreign').write_text('keep')
+                    return rename(srcfd, src, dstfd, dst)
+                with patch.object(publication, 'rename_no_replace_at', side_effect=move):
+                    report = self.publish(kind)
+                self.assertEqual(report['status'], 'baked-and-verified' if kind == 'bake' else 'executed-and-verified')
+                cache = self.dest if kind == 'bake' else self.dest / 'cache'
+                self.assertEqual(physics.verify_cache(cache)['status'], 'hash-and-contract-verified')
+                if kind == 'demo':
+                    self.assertTrue((self.dest / 'animation/transforms.json').is_file())
+                    self.assertTrue((self.dest / 'acceptance.json').is_file())
+                self.assertTrue(any((p / 'foreign').is_file() for p in self.root.glob('.physics-export-*')))
+
+    def test_race_tampering_and_write_failure(self):
+        for kind in ('bake', 'demo'):
+            for failure in ('destination', 'tamper', 'write'):
+                with self.subTest(kind=kind, failure=failure):
+                    self.dest = self.root / (kind + failure)
+                    rename = publication.rename_no_replace_at
+                    verify = publication._verify_payload
+                    write = publication._write_file
+                    def compete(srcfd, src, dstfd, dst):
+                        if dst == self.dest.name:
+                            self.dest.mkdir()
+                            (self.dest / 'foreign').write_text('keep')
+                        return rename(srcfd, src, dstfd, dst)
+                    def mutate(fd, expected):
+                        # Only alter final payload, not demo's nested publishers.
+                        target = 'cache/states.json' if kind == 'demo' else 'states.json'
+                        if target in expected and (kind != 'demo' or 'acceptance.json' in expected):
+                            parts = target.split('/')
+                            child = os.dup(fd)
+                            try:
+                                for part in parts[:-1]:
+                                    nxt = os.open(part, os.O_RDONLY | os.O_DIRECTORY, dir_fd=child)
+                                    os.close(child); child = nxt
+                                with os.fdopen(os.open(parts[-1], os.O_WRONLY | os.O_TRUNC, dir_fd=child), 'wb') as stream:
+                                    stream.write(b'tampered')
+                            finally:
+                                os.close(child)
+                        return verify(fd, expected)
+                    def fail_write(fd, name, data):
+                        if name == ('acceptance.json' if kind == 'demo' else 'cache.json'):
+                            raise OSError(errno.ENOSPC, 'disk full')
+                        return write(fd, name, data)
+                    with patch.object(publication, 'rename_no_replace_at', side_effect=compete if failure == 'destination' else rename), \
+                         patch.object(publication, '_verify_payload', side_effect=mutate if failure == 'tamper' else verify), \
+                         patch.object(publication, '_write_file', side_effect=fail_write if failure == 'write' else write):
+                        with self.assertRaises(physics.BackendError) as error:
+                            self.publish(kind)
+                    if failure == 'destination':
+                        self.assertEqual(error.exception.report['code'], 'PHYSICS_DESTINATION_EXISTS')
+                        self.assertEqual((self.dest / 'foreign').read_text(), 'keep')
+                    else:
+                        self.assertFalse(self.dest.exists())
