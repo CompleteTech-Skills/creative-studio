@@ -28,6 +28,7 @@ class OptimizationDocumentationTests(unittest.TestCase):
         self.assertIn("--distance-budget", guide)
         self.assertIn("comparison.volume", guide)
         self.assertIn("CAD", guide)
+        self.assertIn("`python examples/model3d-optimization/demo.py --destination NEW_DIRECTORY`", guide)
 
 
 class OptimizationTests(unittest.TestCase):
@@ -197,9 +198,9 @@ class OptimizationTests(unittest.TestCase):
 
         orig_d2=opt._point_tri_d2
         count=[0]
-        def counting_d2(p,a,b,c):
+        def counting_d2(p,a,b,c,**kwargs):
             count[0]+=math.prod(np.broadcast_shapes(p.shape[:-1],a.shape[:-1],b.shape[:-1],c.shape[:-1]))
-            return orig_d2(p,a,b,c)
+            return orig_d2(p,a,b,c,**kwargs)
 
         # 1. Tetrahedron compared to itself: 4*8=32 BVH tests plus convexity tests on mixed-face triangles.
         tet_v=np.array([[0.,0.,0.],[1.,0.,0.],[0.,1.,0.],[0.,0.,1.]])
@@ -276,6 +277,52 @@ class OptimizationTests(unittest.TestCase):
         with self.assertRaises(RigError) as mem_err:
             compare_meshes(overlapping,overlapping,limits={'memory_bytes':1024})
         self.assertEqual(mem_err.exception.report['code'],'RIG_LIMIT_MEMORY')
+
+    def test_subdivision_queue_respects_memory_limit(self):
+        import tracemalloc
+        vertices = np.array([[0.,0.,0.], [1.,0.,1.], [1.,1.,1.], [0.,1.,0.]])
+        a = Mesh('square', vertices, np.array([[0,1,3], [1,2,3]]))
+        b = Mesh('square', vertices, np.array([[0,1,2], [0,2,3]]))
+        limit = 256 * 1024
+        # The other diagonal crosses both faces. At zero tolerance the
+        # projection margin leaves a growing frontier of unresolved children.
+        tracemalloc.start()
+        try:
+            with self.assertRaises(RigError) as caught:
+                compare_meshes(a, b, _stop_above=0., distance_budget=30_000,
+                               limits={'memory_bytes': limit})
+            _, peak = tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
+        self.assertEqual(caught.exception.report['code'], 'RIG_LIMIT_MEMORY')
+        self.assertIn('subdivision', str(caught.exception))
+        self.assertLess(peak, limit)
+
+    def test_shifted_corner_survives_long_triangle_offsets(self):
+        length, gap = 2.**33, 2.**-22
+        for face in ([0,1,2], [0,2,1], [1,2,0]):
+            original = Mesh('triangle', np.array([[length,0.,0.], [0.,0.,0.],
+                                                   [length,length,length]]), np.array([face]))
+            moved = copy.deepcopy(original)
+            moved.positions[1,0] = gap
+            for src, tgt in ((original, moved), (moved, original)):
+                with self.subTest(face=face, moved_first=src is moved):
+                    result = compare_meshes(src, tgt, _stop_above=1e-8)
+                    self.assertGreaterEqual(result['surface_distance_max'], gap)
+                    self.assertLessEqual(result['surface_distance_lower_bound'], gap)
+                    field = 'reverse' if src is moved else 'forward'
+                    self.assertGreaterEqual(result[f'surface_distance_{field}_max'], gap)
+
+    def test_edge_and_face_projection_roundoff(self):
+        from model3d_optimization import _point_tri_d2
+        gap = 2.**-56
+        a, b, c = np.array([[.5,.5,0.], [gap,0.,0.], [.5,.5,.5]])
+        # The plane is x - (1 - 2*gap)y = gap. Both points project
+        # above the short end of AB, one on AB and one inside the face.
+        for z in (0., gap):
+            with self.subTest(z=z):
+                p = np.array([2*gap, 2*gap, z])
+                self.assertGreaterEqual(np.sqrt(_point_tri_d2(p, a, b, c)), .7*gap)
 
     def test_mixed_offset_gap_survives_distance_normalization(self):
         floor = -2.**33
@@ -429,6 +476,27 @@ class OptimizationTests(unittest.TestCase):
                           cell_sizes=[0.08*2.5e10,0.16*2.5e10],source_version='v1',
                           regenerate_normals=True,max_distance=0.15*2.5e10,min_silhouette_iou=0.85)
         self.assertEqual(caught.exception.report['code'],'MODEL3D_LOD_NUMERIC')
+
+    def test_large_shell_cancellation_in_volume_report(self):
+        from model3d_optimization_remesh import closed_mesh_volume, compare_mesh_volumes
+        count, gap = 32768, 2.**-22
+        # Split BC and fan to A and D. Subtracting A loses every x offset
+        # along BC, though the original samples have distinct coordinates.
+        edge = np.column_stack((np.linspace(0., gap, count+1), np.ones(count+1), np.zeros(count+1)))
+        vertices = np.vstack(([[2.**33,0.,0.], [0.,1.,1.]], edge))
+        i = np.arange(2, count+2)
+        faces = np.vstack((np.column_stack((np.zeros_like(i), i, i+1)),
+                           np.column_stack((np.ones_like(i), i+1, i)),
+                           [[0,1,2], [0,count+2,1]]))
+        source = closed_mesh_volume(vertices, faces)
+        vertices[1,2] = .5
+        target = closed_mesh_volume(vertices, faces)
+        report = compare_mesh_volumes(source, target)
+        self.assertTrue(report['available'])
+        self.assertEqual(report['source_m3'], gap/6)
+        self.assertEqual(report['target_m3'], gap/12)
+        self.assertEqual(report['delta_m3'], -gap/12)
+        self.assertEqual(report['ratio'], .5)
 
     def test_closed_mesh_volume_before_after_and_cad_shrinkage(self):
         from model3d_optimization_remesh import closed_mesh_volume

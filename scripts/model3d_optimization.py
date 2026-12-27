@@ -78,6 +78,7 @@ DISTANCE_RTOL = 1e-3
 DISTANCE_ATOL_SCALE = 1e-7
 _INV_SQRT3 = 1.0 / math.sqrt(3.0)
 _MAX_DISTANCE_SUBDIVISIONS = 200_000
+_EPS = np.finfo(float).eps
 
 
 def _morton3d(coords_01):
@@ -92,8 +93,8 @@ def _morton3d(coords_01):
     return (part1by2(q[:, 0]) << np.uint64(2)) | (part1by2(q[:, 1]) << np.uint64(1)) | part1by2(q[:, 2])
 
 
-def _point_tri_d2(p, a, b, c):
-    """Exact squared Euclidean distance from point(s) p to triangle(s) (a, b, c) in local offsets."""
+def _point_tri_d2(p, a, b, c, *, with_lower=False):
+    """Bound squared distance from above and optionally linear distance from below."""
     ab = b - a
     ac = c - a
     ap = p - a
@@ -119,8 +120,6 @@ def _point_tri_d2(p, a, b, c):
 
     v = np.zeros_like(d1)
     w = np.zeros_like(d1)
-    v = np.where(m_b, 1.0, v)
-    w = np.where(m_c, 1.0, w)
     den_ab = d1 - d3
     v = np.where(m_ab, np.clip(np.where(den_ab > 0.0, d1 / np.where(den_ab > 0.0, den_ab, 1.0), 0.0), 0.0, 1.0), v)
     den_ac = d2 - d6
@@ -133,10 +132,35 @@ def _point_tri_d2(p, a, b, c):
     den_f = va + vb + vc
     safe_den = np.where(den_f > 0.0, den_f, 1.0)
     valid_f = m_face & (den_f > 0.0)
-    v = np.where(valid_f, vb / safe_den, v)
-    w = np.where(valid_f, vc / safe_den, w)
+    # Even if the region tests or barycentrics lose precision, use a
+    # witness inside the triangle (up to rounding of 1-v).
+    v = np.clip(np.where(valid_f, vb / safe_den, v), 0., 1.)
+    w = np.clip(np.where(valid_f, vc / safe_den, w), 0., 1. - v)
     diff = ap - v[..., None] * ab - w[..., None] * ac
-    return np.einsum('...i,...i->...', diff, diff)
+    # Reconstructing B or C from A can erase the entire separation.
+    diff = np.where(m_b[..., None], bp, np.where(m_c[..., None], cp, diff))
+    norm2 = np.einsum('...i,...i->...', diff, diff)
+    # Bound subtraction, the dot product and square root. Preserve exact
+    # coincidences but don't let a nonzero offset square to zero.
+    tiny = np.finfo(float).tiny
+    norm2 = np.where((norm2 < tiny) & np.any(diff != 0., axis=-1), tiny, norm2)
+    upper = np.sqrt(norm2) * (1. + 8.*_EPS)
+    # Each weighted edge includes a subtraction and product, followed by
+    # two subtractions from ap. Allow also for rounding 1-v. Since both
+    # weights are bounded, the absolute loss scales with the edge lengths.
+    edges = np.sqrt(np.einsum('...i,...i->...', ab, ab) + np.einsum('...i,...i->...', ac, ac))
+    upper += np.where(m_a | m_b | m_c, 0., 16.*_EPS * edges)
+    if not with_lower:
+        return upper * upper
+    # A rounded witness need not be closest. Project all three offsets
+    # onto diff/upper (length <= 1). The smallest projection bounds the
+    # whole convex hull from below. BVH coordinates lie in [0,1], so an
+    # absolute allowance covers subtraction, three products and division.
+    support = np.minimum(np.einsum('...i,...i->...', ap, diff),
+                         np.minimum(np.einsum('...i,...i->...', bp, diff),
+                                    np.einsum('...i,...i->...', cp, diff)))
+    lower = np.maximum(0., support / np.where(upper > 0., upper, 1.) - 16.*_EPS)
+    return upper * upper, lower
 
 
 class _TriangleBVH:
@@ -213,10 +237,11 @@ class _TriangleBVH:
     def query(self, points, *, budget, used, memory_bytes=DEFAULT_LIMITS['memory_bytes']):
         n_pts = len(points)
         if n_pts == 0:
-            return np.zeros(0), np.zeros(0, dtype=np.int64), used
+            return np.zeros(0), np.zeros(0, dtype=np.int64), used, 0.
         out_d2 = np.full(n_pts, np.inf)
         out_tri = np.zeros(n_pts, dtype=np.int64)
         tests = used
+        lower = 0.
         branch = self.BRANCH
         leaf = self.LEAF_SIZE
         depth = len(self.levels_min) - 1
@@ -248,7 +273,9 @@ class _TriangleBVH:
             tests += m * leaf
             require(tests <= budget, 'MODEL3D_LOD_METRIC_BUDGET', 'Surface distance work budget exceeded.',
                     expected=budget, observed=tests, correction='Increase distance_budget within its allowed range.')
-            d2_leaf = _point_tri_d2(pts[:, None, :], self.pad_a[node], self.pad_b[node], self.pad_c[node])
+            d2_leaf, low = _point_tri_d2(pts[:, None, :], self.pad_a[node], self.pad_b[node],
+                                         self.pad_c[node], with_lower=True)
+            best_low = low.min(axis=1)
             best_k = np.argmin(d2_leaf, axis=1)
             best_d2 = d2_leaf[np.arange(m), best_k]
             best_tri = np.minimum(node * leaf + best_k, self.n_tris - 1)
@@ -262,7 +289,9 @@ class _TriangleBVH:
                 tests += len(idx_m) * leaf
                 require(tests <= budget, 'MODEL3D_LOD_METRIC_BUDGET', 'Surface distance work budget exceeded.',
                         expected=budget, observed=tests, correction='Increase distance_budget within its allowed range.')
-                d2_m = _point_tri_d2(pts[idx_m, None, :], self.pad_a[lm], self.pad_b[lm], self.pad_c[lm])
+                d2_m, low = _point_tri_d2(pts[idx_m, None, :], self.pad_a[lm], self.pad_b[lm],
+                                          self.pad_c[lm], with_lower=True)
+                best_low[idx_m] = np.minimum(best_low[idx_m], low.min(axis=1))
                 bk = np.argmin(d2_m, axis=1)
                 bd = d2_m[np.arange(len(idx_m)), bk]
                 imp = bd < best_d2[idx_m]
@@ -297,7 +326,9 @@ class _TriangleBVH:
                             tests += len(sbp) * leaf
                             require(tests <= budget, 'MODEL3D_LOD_METRIC_BUDGET', 'Surface distance work budget exceeded.',
                                     expected=budget, observed=tests, correction='Increase distance_budget within its allowed range.')
-                            d2_l = _point_tri_d2(pts[sbp, None, :], self.pad_a[sbn], self.pad_b[sbn], self.pad_c[sbn])
+                            d2_l, low = _point_tri_d2(pts[sbp, None, :], self.pad_a[sbn], self.pad_b[sbn],
+                                                      self.pad_c[sbn], with_lower=True)
+                            np.minimum.at(best_low, sbp, low.min(axis=1))
                             bk = np.argmin(d2_l, axis=1)
                             bd = d2_l[np.arange(len(sbp)), bk]
                             bt = np.minimum(sbn * leaf + bk, self.n_tris - 1)
@@ -335,8 +366,9 @@ class _TriangleBVH:
 
             out_d2[start:stop] = best_d2
             out_tri[start:stop] = best_tri
+            lower = max(lower, float(best_low.max()))
 
-        return np.sqrt(np.maximum(0.0, out_d2)), out_tri, tests
+        return np.sqrt(np.maximum(0.0, out_d2)), out_tri, tests, lower
 
     def _ensure_adjacency(self):
         if self._adj_list is not None:
@@ -597,13 +629,21 @@ def _directed_surface_distance(src_pos, src_tri, tgt_bvh, *, distance_budget,
                                init_lower=0.0, stop_above=None,
                                rtol=DISTANCE_RTOL, atol=DISTANCE_ATOL_SCALE):
     """Compute guaranteed (lower, upper) bounds on sup_{p in src} d(p, tgt)."""
-    v_dist, v_tri, tests = tgt_bvh.query(src_pos, budget=distance_budget, used=0,
-                                         memory_bytes=memory_bytes)
-    lower = max(float(init_lower), float(v_dist.max()))
-    if stop_above is not None and lower > stop_above:
-        return lower, lower, tests
-
     work_bytes = max(65536, min(int(memory_bytes) // 8, 64 * 1024 * 1024))
+    # Keep input/BVH storage and scratch for queries, child construction
+    # and bound calculations separate from the subdivision queue. Each
+    # pending face has 9 coordinates, 3 distances, 3 indices, an upper
+    # bound and a cumulative midpoint error.
+    # Reserve four copies for filtering, sorting and joining the frontier.
+    fixed = _distance_storage(src_pos, src_tri, tgt_bvh.positions, tgt_bvh.triangles_orig)
+    queue_bytes = memory_bytes - fixed - 3 * work_bytes
+    bytes_per_face = 4 * 17 * 8
+    queue_limit = queue_bytes // bytes_per_face
+    require(len(src_tri) <= queue_limit, 'RIG_LIMIT_MEMORY',
+            'Surface distance subdivision storage exceeds memory budget.')
+    v_dist, v_tri, tests, vertex_lower = tgt_bvh.query(
+        src_pos, budget=distance_budget, used=0, memory_bytes=memory_bytes)
+    lower = max(float(init_lower), vertex_lower)
     ub_batch = max(1, min(65536, work_bytes // 2048))
     sub_batch = max(1, min(4096, work_bytes // 8192))
 
@@ -640,7 +680,7 @@ def _directed_surface_distance(src_pos, src_tri, tgt_bvh, *, distance_budget,
             ),
         )
         same = (t_tri[:, 0] == t_tri[:, 1]) & (t_tri[:, 1] == t_tri[:, 2])
-        ub = np.where(same, d_tri.max(axis=1), ub_lip)
+        ub = np.where(same, d_tri.max(axis=1), ub_lip * (1. + 8.*_EPS))
         diff_idx = np.flatnonzero(~same)
         for dstart in range(0, len(diff_idx), ub_batch):
             cidx = diff_idx[dstart:dstart + ub_batch]
@@ -659,8 +699,12 @@ def _directed_surface_distance(src_pos, src_tri, tgt_bvh, *, distance_budget,
             ub[cidx] = best_c
         return ub
 
-    pruned_ub = 0.0
+    # Subdivision cannot improve the witness at an original vertex. Keep
+    # its uncertainty in the upper bound even if the lower bound is zero.
+    pruned_ub = float(v_dist.max())
     ub = compute_ub(pts, vd, vt)
+    if stop_above is not None and pruned_ub > stop_above:
+        return lower, max(pruned_ub, float(ub.max())), tests
     thresh = prune_threshold(lower)
     keep = ub > thresh
     if not keep.all():
@@ -669,9 +713,9 @@ def _directed_surface_distance(src_pos, src_tri, tgt_bvh, *, distance_budget,
 
     if len(pts):
         cen = pts.mean(axis=1)
-        cd, ct, tests = tgt_bvh.query(cen, budget=distance_budget, used=tests,
-                                      memory_bytes=memory_bytes)
-        cmax = float(cd.max())
+        cd, ct, tests, cmax = tgt_bvh.query(cen, budget=distance_budget, used=tests,
+                                            memory_bytes=memory_bytes)
+        cmax -= 4.*_EPS  # The rounded centroid may be off the source face.
         if cmax > lower:
             lower = cmax
             if stop_above is not None and lower > stop_above:
@@ -688,7 +732,7 @@ def _directed_surface_distance(src_pos, src_tri, tgt_bvh, *, distance_budget,
             d2_c = _point_tri_d2(c_pts_slice, ta, tb, tc)
             ub_c[cstart:cstop] = np.sqrt(np.maximum(0.0, d2_c.max(axis=1)))
         rc = np.linalg.norm(pts - cen[:, None, :], axis=2).max(axis=1)
-        ub = np.minimum(ub, np.minimum(ub_c, cd + rc))
+        ub = np.minimum(ub, np.minimum(ub_c, (cd + rc) * (1. + 8.*_EPS)))
         thresh = prune_threshold(lower)
         keep = ub > thresh
         if not keep.all():
@@ -696,12 +740,16 @@ def _directed_surface_distance(src_pos, src_tri, tgt_bvh, *, distance_budget,
         pts, vd, vt, ub, ct = pts[keep], vd[keep], vt[keep], ub[keep], ct[keep]
 
         if len(pts):
+            # Projection builds Python adjacency and coordinate lists that
+            # remain live through subdivision, plus temporary edge arrays.
+            queue_bytes -= 192 * len(tgt_bvh.positions) + 1024 * tgt_bvh.n_tris
+            queue_limit = queue_bytes // bytes_per_face
+            require(len(pts) <= queue_limit, 'RIG_LIMIT_MEMORY',
+                    'Surface distance projection and subdivision exceed memory budget.')
             thresh = prune_threshold(lower)
             surv = np.ones(len(pts), dtype=bool)
-            pts_list = pts.tolist()
-            ct_list = ct.tolist()
             for idx_i in range(len(pts)):
-                pb = tgt_bvh.projection_patch_bound(pts_list[idx_i], ct_list[idx_i], thresh)
+                pb = tgt_bvh.projection_patch_bound(pts[idx_i].tolist(), int(ct[idx_i]), thresh)
                 if pb < ub[idx_i]:
                     ub[idx_i] = pb
                 if ub[idx_i] <= thresh:
@@ -711,6 +759,7 @@ def _directed_surface_distance(src_pos, src_tri, tgt_bvh, *, distance_budget,
             pts, vd, vt, ub = pts[surv], vd[surv], vt[surv], ub[surv]
 
     subs = 0
+    errors = np.zeros(len(pts))
     while len(pts):
         thresh = prune_threshold(lower)
         keep = ub > thresh
@@ -720,38 +769,40 @@ def _directed_surface_distance(src_pos, src_tri, tgt_bvh, *, distance_budget,
             pts = pts[:0]
             ub = ub[:0]
             break
-        pts, vd, vt, ub = pts[keep], vd[keep], vt[keep], ub[keep]
+        if not keep.all():
+            pts, vd, vt, ub, errors = pts[keep], vd[keep], vt[keep], ub[keep], errors[keep]
         if subs >= _MAX_DISTANCE_SUBDIVISIONS:
             break
-        k_sub = min(len(pts), sub_batch, _MAX_DISTANCE_SUBDIVISIONS - subs)
+        # Each parent may leave four children. Check before allocating any
+        # copies, including the sorted remainder and the unfiltered children.
+        k_sub = min(len(pts), sub_batch, _MAX_DISTANCE_SUBDIVISIONS - subs,
+                    (queue_limit - len(pts)) // 3)
+        require(k_sub > 0, 'RIG_LIMIT_MEMORY',
+                'Surface distance subdivision queue exceeds memory budget.')
         if k_sub < len(pts):
             order_ub = np.argsort(-ub, kind='mergesort')
             part = order_ub[:k_sub]
             rest = order_ub[k_sub:]
-            p_sub, d_sub, t_sub, ub_sub = pts[part], vd[part], vt[part], ub[part]
-            p_rem, d_rem, t_rem, ub_rem = pts[rest], vd[rest], vt[rest], ub[rest]
         else:
-            p_sub, d_sub, t_sub, ub_sub = pts, vd, vt, ub
-            p_rem = d_rem = t_rem = ub_rem = None
+            part, rest = slice(None), None
+        p_sub, d_sub, t_sub, ub_sub = pts[part], vd[part], vt[part], ub[part]
 
         subs += len(p_sub)
         m01 = 0.5 * (p_sub[:, 0] + p_sub[:, 1])
         m12 = 0.5 * (p_sub[:, 1] + p_sub[:, 2])
         m20 = 0.5 * (p_sub[:, 2] + p_sub[:, 0])
         mids = np.vstack([m01, m12, m20])
-        md, mt, tests = tgt_bvh.query(mids, budget=distance_budget, used=tests,
-                                      memory_bytes=memory_bytes)
-        mmax = float(md.max())
+        md, mt, tests, mmax = tgt_bvh.query(mids, budget=distance_budget, used=tests,
+                                            memory_bytes=memory_bytes)
+        # A rounded midpoint is at most two epsilons from the exact
+        # average in the normalized cube. Interpolation carries forward
+        # at most the largest existing displacement on the parent.
+        child_error = errors[part] + 2.*_EPS
+        mmax -= float(child_error.max())
         if mmax > lower:
             lower = mmax
             if stop_above is not None and lower > stop_above:
-                upper_now = max(
-                    lower,
-                    pruned_ub,
-                    float(ub_sub.max()),
-                    float(ub_rem.max()) if p_rem is not None and len(ub_rem) else 0.0,
-                )
-                return lower, upper_now, tests
+                return lower, max(lower, pruned_ub, float(ub.max())), tests
         n = len(p_sub)
         d01, d12, d20 = md[:n], md[n:2 * n], md[2 * n:]
         t01, t12, t20 = mt[:n], mt[n:2 * n], mt[2 * n:]
@@ -775,23 +826,23 @@ def _directed_surface_distance(src_pos, src_tri, tgt_bvh, *, distance_budget,
             np.stack([t20, t12, t_sub[:, 2]], axis=1),
             np.stack([t01, t12, t20], axis=1),
         ], axis=0)
-        c_ub = np.minimum(compute_ub(c_pts, c_vd, c_vt), np.tile(ub_sub, 4))
+        c_errors = np.tile(child_error, 4)
+        c_ub = np.minimum(compute_ub(c_pts, c_vd, c_vt) + c_errors, np.tile(ub_sub, 4))
         thresh = prune_threshold(lower)
         ck = c_ub > thresh
         if not ck.all():
             pruned_ub = max(pruned_ub, float(c_ub[~ck].max()))
         c_pts, c_vd, c_vt, c_ub = c_pts[ck], c_vd[ck], c_vt[ck], c_ub[ck]
 
-        if p_rem is not None:
-            rk = ub_rem > thresh
-            if not rk.all():
-                pruned_ub = max(pruned_ub, float(ub_rem[~rk].max()))
-            pts = np.concatenate([p_rem[rk], c_pts], axis=0)
-            vd = np.concatenate([d_rem[rk], c_vd], axis=0)
-            vt = np.concatenate([t_rem[rk], c_vt], axis=0)
-            ub = np.concatenate([ub_rem[rk], c_ub], axis=0)
+        if rest is not None:
+            pts = np.concatenate([pts[rest], c_pts])
+            vd = np.concatenate([vd[rest], c_vd])
+            vt = np.concatenate([vt[rest], c_vt])
+            ub = np.concatenate([ub[rest], c_ub])
+            errors = np.concatenate([errors[rest], c_errors[ck]])
         else:
             pts, vd, vt, ub = c_pts, c_vd, c_vt, c_ub
+            errors = c_errors[ck]
 
     upper = max(lower, pruned_ub, float(ub.max()) if len(ub) else 0.0)
     return lower, upper, tests
@@ -806,13 +857,14 @@ def _translation_errors(positions, origin, local):
     return np.max(np.abs(residual), axis=0)
 
 
+def _distance_storage(src_pos, src_tri, tgt_pos, tgt_tri):
+    return (len(src_pos) + len(tgt_pos)) * 128 + (len(src_tri) + len(tgt_tri)) * 512
+
+
 def _surface_distance(source, target, distance_budget, *,
                       memory_bytes=DEFAULT_LIMITS['memory_bytes'], stop_above=None):
     """Symmetric spatially indexed surface-to-surface distance bound in both directions."""
-    est_bytes = (
-        (len(source.positions) + len(target.positions)) * 128
-        + (len(source.triangles) + len(target.triangles)) * 512
-    )
+    est_bytes = _distance_storage(source.positions, source.triangles, target.positions, target.triangles)
     require(est_bytes <= memory_bytes, 'RIG_LIMIT_MEMORY',
             'Surface distance working estimate exceeds memory budget before allocation.')
     # A shared corner keeps nearby coordinates small, but subtracting it
@@ -850,6 +902,7 @@ def _surface_distance(source, target, distance_budget, *,
         s_pos, s_tri, bvh_target, distance_budget=distance_budget,
         memory_bytes=memory_bytes, stop_above=stop_scaled,
     )
+    del bvh_target
 
     def upper_m(value):
         meters = math.ldexp(value, exp)

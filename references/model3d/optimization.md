@@ -27,10 +27,12 @@ small raised spikes on unsampled vertices or holes and ridges inside triangles
 cannot slip past `max_distance`. `distance_budget` (`--distance-budget`, 1 to
 200,000,000, default 50,000,000) caps all point-to-triangle distance tests per
 mesh direction (BVH queries, convexity checks, centroid checks and subdivision
-bounds) and BVH traversal batches live pair arrays against the native
-`memory_bytes` limit so dense or overlapping meshes stay bounded in both work
-and memory. Distance bounds include rounding from shifting both meshes
-to a common origin. A large coordinate span can therefore widen the reported
+bounds). BVH traversal batches live pair arrays against the native
+`memory_bytes` limit. Subdivision reserves space for pending faces, their
+children and temporary copies. If the queue cannot fit another split, the
+comparison raises `RIG_LIMIT_MEMORY`. Distance bounds account for rounding
+when shifting to a common origin, projecting onto edges and faces, and
+subdividing triangles. A large coordinate span can therefore widen the reported
 interval and prevent acceptance at a very tight distance limit. The comparison
 rejects coordinates that lose precision during float64 conversion or scaling.
 
@@ -79,7 +81,9 @@ For closed, manifold, consistently wound meshes (including manifold vertex
 links), `comparison.volume` (and `remesh.volume`, plus the per-level `volume`
 summary when all parts have available volumes) records `available: true`, `closed: true`,
 `unit: "cubic_meter"`, `source_m3`, `target_m3`, `delta_m3`, `relative_change`,
-and `ratio`. For multi-shell meshes, the comparison checks for surface
+and `ratio`. When cancellation makes a shell's volume sum unreliable, the
+comparison recomputes it in batches with exact arithmetic at any face count.
+For multi-shell meshes, the comparison checks for surface
 contact before using winding to classify nested cavities. Separate solids
 add even with opposite windings. Intersecting, touching or ambiguously wound
 shells record `closed: true` and `available: false`. The same applies when
@@ -135,7 +139,7 @@ python scripts/model3d_optimization.py --input source.glb --destination output/n
   --max-distance 0.15 --min-silhouette-iou 0.85
 ```
 
-Run `examples/model3d-optimization/demo.py --destination NEW_DIRECTORY` for a
+Run `python examples/model3d-optimization/demo.py --destination NEW_DIRECTORY` for a
 one-meter procedural sphere with three actual levels and reimported measurements.
 These are engineering fixtures, not production artwork approval. Full #48
 acceptance still needs rich-attribute optimization, registry-level derivative

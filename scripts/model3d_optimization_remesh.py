@@ -277,15 +277,16 @@ def closed_mesh_volume(positions, triangles) -> dict:
             diff = (forward - reverse).sum(axis=1)
             vol6 = math.fsum(diff.tolist())
             term_mag = float(np.sum(np.abs(forward)) + np.sum(np.abs(reverse)))
-            if not math.isfinite(vol6) or (abs(vol6) <= 64.0 * eps * term_mag and len(local_tris) <= 50_000):
-                exact6 = _exact_closed_volume6(comp_pos, local_tris)
-                vol_c = float(exact6) / 6.0
-            else:
-                try:
+            try:
+                # The exact helper batches faces, so even large shells can
+                # recover coordinates lost when subtracting the local origin.
+                if not math.isfinite(vol6) or abs(vol6) <= 64.0 * eps * term_mag:
+                    vol_c = float(_exact_closed_volume6(comp_pos, local_tris) / 6)
+                else:
                     vol_c = math.ldexp(vol6 / 6.0, 3 * exp)
-                except OverflowError:
-                    return dict(available=False, closed=True, volume_m3=None,
-                                reason='enclosed volume exceeds float64 range')
+            except OverflowError:
+                return dict(available=False, closed=True, volume_m3=None,
+                            reason='enclosed volume exceeds float64 range')
             if not math.isfinite(vol_c):
                 return dict(available=False, closed=True, volume_m3=None,
                             reason='enclosed volume exceeds float64 range')
