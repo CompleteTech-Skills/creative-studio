@@ -9,6 +9,7 @@ should review and edit the result for the intended character and dialogue.
 from __future__ import annotations
 
 import math
+import os
 import wave
 
 import numpy as np
@@ -19,21 +20,29 @@ from rig_facial import VISEMES, expression_catalog
 from rig_skeleton import neutral_pose
 
 _MAX_BYTES = 64 * 1024 * 1024
+_SCORED_VISEMES = ('viseme-oh', 'viseme-aa', 'viseme-SS', 'viseme-PP')
 
 
 def _read_pcm(path, duration_limit):
     try:
-        with wave.open(str(path), 'rb') as source:
-            channels, width, rate, count = (source.getnchannels(), source.getsampwidth(),
-                                             source.getframerate(), source.getnframes())
-            require(source.getcomptype() == 'NONE' and channels in (1, 2) and width in (1, 2, 3, 4)
-                    and 0 < rate <= 192000 and 0 < count <= duration_limit * rate
-                    and count * channels * width <= _MAX_BYTES,
-                    'RIG_LIPSYNC_AUDIO', 'WAV must be bounded nonempty mono or stereo PCM.')
-            raw = source.readframes(count)
-            require(len(raw) == count * channels * width, 'RIG_LIPSYNC_AUDIO', 'WAV PCM data is truncated.')
+        with open(path, 'rb') as handle:
+            require(os.fstat(handle.fileno()).st_size <= _MAX_BYTES,
+                    'RIG_LIPSYNC_AUDIO', 'WAV file exceeds the size limit.')
+            with wave.open(handle, 'rb') as source:
+                return _decode_pcm(source, duration_limit)
     except (wave.Error, EOFError, OSError) as exc:
         raise RigError('RIG_LIPSYNC_AUDIO', 'Cannot read PCM WAV: ' + str(exc)) from exc
+
+
+def _decode_pcm(source, duration_limit):
+    channels, width, rate, count = (source.getnchannels(), source.getsampwidth(),
+                                    source.getframerate(), source.getnframes())
+    require(source.getcomptype() == 'NONE' and channels in (1, 2) and width in (1, 2, 3, 4)
+            and 0 < rate <= 192000 and 0 < count <= duration_limit * rate
+            and count * channels * width <= _MAX_BYTES,
+            'RIG_LIPSYNC_AUDIO', 'WAV must be bounded nonempty mono or stereo PCM.')
+    raw = source.readframes(count)
+    require(len(raw) == count * channels * width, 'RIG_LIPSYNC_AUDIO', 'WAV PCM data is truncated.')
     if width == 1:
         samples = (np.frombuffer(raw, dtype=np.uint8).astype(np.float64) - 128) / 128
     elif width == 3:
@@ -64,11 +73,12 @@ def _bindings(rig):
             targets.extend(matches)
         if targets:
             result[semantic] = targets
-    require('viseme-sil' in result and any('viseme-' + v in result for v in VISEMES if v != 'sil'),
+    require('viseme-sil' in result and any(any(weight > 0 for _, _, weight in result.get(name, ()))
+                                           for name in _SCORED_VISEMES),
             'RIG_LIPSYNC_BINDING', 'Lip sync needs authored silence and at least one speech viseme morph.')
     owners = [pair[:2] for targets in result.values() for pair in targets]
     require(len(owners) == len(set(owners)), 'RIG_LIPSYNC_BINDING', 'Lip sync controls cannot share a morph target.')
-    return result
+    return result, {name: authored.get(name, catalog.get(name))['incompatible'] for name in result}
 
 
 def _features(window, rate):
@@ -102,7 +112,7 @@ def generate_lipsync(rig, audio, *, fps=24, identifier='audio-lipsync'):
     from rig_contracts import DEFAULT_LIMITS
     limits = limits or DEFAULT_LIMITS
     require(type(fps) is int and 1 <= fps <= min(60, limits['fps']), 'RIG_LIPSYNC_FPS', 'FPS must be a supported positive integer.')
-    bindings = _bindings(rig)
+    bindings, incompatible = _bindings(rig)
     samples, rate = _read_pcm(audio, min(120, limits['duration']))
     duration = len(samples) / rate
     count = math.ceil(duration * fps)
@@ -122,9 +132,13 @@ def generate_lipsync(rig, audio, *, fps=24, identifier='audio-lipsync'):
         state += alpha * (target - state)
         state[state < 1e-5] = 0.
         strength = min(1., float(state.sum()))
-        amounts = {'viseme-sil': 1 - strength, 'viseme-oh': float(state[0]),
-                   'viseme-aa': float(state[1]), 'viseme-SS': float(state[2]),
-                   'viseme-PP': float(state[3]), 'jaw-open': min(1., float(state[0] + state[1]))}
+        amounts = {'viseme-sil': 1 - strength, **dict(zip(_SCORED_VISEMES, map(float, state))),
+                   'jaw-open': min(1., float(state[0] + state[1]))}
+        active = {name for name, targets in bindings.items()
+                  if amounts.get(name, 0.) > 0 and any(weight > 0 for _, _, weight in targets)}
+        for name in active:
+            require(not set(incompatible[name]) & active, 'RIG_EXPRESSION_CONFLICT',
+                    'Incompatible facial expressions were combined.', asset=name)
         pose = neutral_pose(rig.skeleton)
         for semantic, targets in bindings.items():
             for mesh, name, weight in targets:

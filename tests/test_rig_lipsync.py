@@ -1,4 +1,5 @@
 import math
+import struct
 import tempfile
 import unittest
 import wave
@@ -113,6 +114,45 @@ class LipSyncTests(unittest.TestCase):
         self.wav(np.zeros(1000))
         with self.assertRaises(RigError):
             generate_lipsync(self.rig, self.path)
+
+    def test_requires_drivable_positive_speech_binding(self):
+        mesh = self.rig.geometry.meshes[0]
+        for name in list(mesh.morphs):
+            if name not in ('viseme_sil', 'viseme_FF'):
+                del mesh.morphs[name]
+        self.wav(np.ones(1000) * 25000)
+        with self.assertRaises(RigError) as error:
+            generate_lipsync(self.rig, self.path)
+        self.assertEqual(error.exception.report['code'], 'RIG_LIPSYNC_BINDING')
+        mesh.morphs['viseme_aa'] = mesh.morphs['viseme_FF']
+        self.rig.manifest['facial']['expressions']['viseme-aa'] = dict(
+            schema_version=1, morphs={'viseme_aa': 0.}, bones={}, incompatible=[])
+        with self.assertRaises(RigError) as error:
+            generate_lipsync(self.rig, self.path)
+        self.assertEqual(error.exception.report['code'], 'RIG_LIPSYNC_BINDING')
+
+    def test_active_incompatible_controls_rejected(self):
+        self.rig.manifest['facial']['expressions']['viseme-PP'] = dict(
+            schema_version=1, morphs={'viseme_PP': 1.}, bones={}, incompatible=['jaw-open'])
+        self.wav((np.sin(2 * math.pi * 300 * np.arange(4000) / 8000) * 25000).astype('<i2'))
+        with self.assertRaises(RigError) as error:
+            generate_lipsync(self.rig, self.path)
+        self.assertEqual(error.exception.report['code'], 'RIG_EXPRESSION_CONFLICT')
+        self.wav(np.zeros(1000))
+        generate_lipsync(self.rig, self.path)
+
+    def test_oversized_container_rejected(self):
+        self.wav(np.zeros(8000))
+        wav = self.path.read_bytes()
+        junk_size = 65 * 1024 * 1024
+        with self.path.open('wb') as out:
+            out.write(b'RIFF' + struct.pack('<I', len(wav) - 8 + 8 + junk_size) + b'WAVE')
+            out.write(b'JUNK' + struct.pack('<I', junk_size))
+            out.seek(junk_size, 1)
+            out.write(wav[12:])
+        with self.assertRaises(RigError) as error:
+            generate_lipsync(self.rig, self.path)
+        self.assertEqual(error.exception.report['code'], 'RIG_LIPSYNC_AUDIO')
 
     def test_bad_audio_and_fps_rejected(self):
         self.wav(np.zeros(100))
