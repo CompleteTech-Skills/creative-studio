@@ -1,10 +1,26 @@
 # Shared private staging and exclusive publication
 
 `atomic_publish` remains standard-library-only. Existing
-`_rename_no_replace(source, destination)` behavior is unchanged: default path
+`_rename_no_replace(source, destination)` retains its exclusive semantics: default path
 calls retain Windows exclusive rename and the existing Linux/macOS platform
 operations. Optional `source_dir_fd` and `destination_dir_fd` must be supplied
 together, identify open directories, and use basenames without traversal.
+
+Publication requires a drive and operating system that support an atomic
+exclusive rename, so a destination is never replaced. When the drive
+explicitly rejects the operation as unsupported, choose a folder on another
+drive. Some network or WSL-mounted drives may lack this support. On Windows,
+both path and handle renames report this advice for `ERROR_NOT_SUPPORTED`.
+A missing C library function, `ENOSYS` or Windows `ERROR_CALL_NOT_IMPLEMENTED`
+indicates that the operation is unavailable on the system.
+
+On Linux, `EINVAL` can mean that the destination is inside the source directory.
+Publication preserves that error if the destination is nested or ancestry cannot
+be checked. Otherwise, the system or drive may lack support for exclusive rename.
+glibc can return `EINVAL` for a missing `renameat2` system call when flags are
+set. Switching drives can help only if the system supports exclusive rename.
+Publication never falls back to a replacing rename or checks support before
+staging begins.
 
 New publishers use this additive API:
 

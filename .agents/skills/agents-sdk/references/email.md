@@ -135,10 +135,14 @@ async email(message, env) {
 ## Utilities
 
 ```typescript
-import { isAutoReplyEmail } from "agents/email";
+import { isAutoReplyEmail, type AgentEmail } from "agents/email";
+import PostalMime from "postal-mime";
 
 async onEmail(email: AgentEmail) {
-  if (isAutoReplyEmail(email.headers)) {
+  const raw = await email.getRaw();
+  const parsed = await PostalMime.parse(raw);
+
+  if (isAutoReplyEmail(parsed.headers)) {
     // Skip auto-replies (vacation, out-of-office, etc.)
     return;
   }

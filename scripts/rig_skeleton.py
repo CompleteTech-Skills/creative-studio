@@ -33,6 +33,17 @@ def hierarchy_order(skeleton: dict) -> list[str]:
     return result
 
 
+def bone_world(bone: dict, values: dict, parent_world: np.ndarray | None) -> np.ndarray:
+    """One FK step: place a bone's rest TRS, with `values` overriding it, under its parent."""
+    local = dict(bone['rest'])
+    local.update(values)
+    quaternion(local['rotation'], strict=True)
+    transform = transform_matrix(local)
+    world = parent_world @ transform if bone['parent'] else transform
+    require(np.isfinite(world).all(), 'RIG_NONFINITE', 'Evaluated transform is nonfinite.', asset=bone['id'])
+    return world
+
+
 def evaluate_fk(skeleton: dict, pose: dict | None = None) -> dict[str, np.ndarray]:
     """Evaluate absolute local TRS overrides; omitted properties use the rest pose."""
     bones = {b['id']: b for b in skeleton['bones']}
@@ -41,12 +52,7 @@ def evaluate_fk(skeleton: dict, pose: dict | None = None) -> dict[str, np.ndarra
     result = {}
     for name in hierarchy_order(skeleton):
         bone = bones[name]
-        local = dict(bone['rest'])
-        local.update(overrides.get(name, {}))
-        quaternion(local['rotation'], strict=True)
-        transform = transform_matrix(local)
-        result[name] = result[bone['parent']] @ transform if bone['parent'] else transform
-        require(np.isfinite(result[name]).all(), 'RIG_NONFINITE', 'Evaluated transform is nonfinite.', asset=name)
+        result[name] = bone_world(bone, overrides.get(name, {}), result.get(bone['parent']))
     return result
 
 

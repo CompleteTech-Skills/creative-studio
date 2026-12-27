@@ -331,9 +331,12 @@ class RecipeTests(unittest.TestCase):
 
 
 class RecordTests(unittest.TestCase):
-    def test_skill_links_to_the_generator_guide(self):
-        section = (ROOT / 'SKILL.md').read_text(encoding='utf-8').split('## 3D document foundations')[1]
-        self.assertIn('](references/lookdev-procedural-textures.md)', section.split('\n## ')[0])
+    def test_skill_links_to_both_pbr_guides_once(self):
+        skill = (ROOT / 'SKILL.md').read_text(encoding='utf-8')
+        foundations = skill.split('## 3D document foundations\n', 1)[1].split('\n## ', 1)[0]
+        for guide in ('pbr-material-presets.md', 'lookdev-procedural-textures.md'):
+            with self.subTest(guide=guide):
+                self.assertEqual(foundations.count(f'](references/{guide})'), 1)
 
     def test_records_match_the_files_and_name_the_recipe(self):
         spec, maps = small('woven_fabric')
