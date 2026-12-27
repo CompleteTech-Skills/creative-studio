@@ -842,6 +842,10 @@ def rebuild_from_annotation(root, annotation, reason='Component correction', aut
     mask = intersect(decode_mask(supplied, original.size, base, original), binary(original.getchannel('A'))) if supplied else old_mask
     if not count(mask):
         raise ValueError('corrected foreground is empty')
+    if 'foreground_analysis' in previous['extensions']:
+        # A supplied mask contributes membership only. Pillow can copy its
+        # transparency and color profile into the derived ownership masks.
+        mask.info.clear()
     info = {key: copy.deepcopy(previous['foreground'][key]) for key in ('method', 'confidence', 'review_required', 'warnings')}
     if mask.tobytes() != old_mask.tobytes():
         info = {'method': 'manually-corrected-mask', 'confidence': 1.0, 'review_required': True,

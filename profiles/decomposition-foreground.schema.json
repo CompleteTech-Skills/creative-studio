@@ -4,6 +4,7 @@
   "additionalProperties": false,
   "properties": {
     "schema_version": {
+      "type": "integer",
       "const": 1
     },
     "kind": {
@@ -115,6 +116,7 @@
           "maximum": 300
         },
         "max_pixels": {
+          "type": "integer",
           "const": 1500000
         }
       },
@@ -262,6 +264,7 @@
           ]
         },
         "torch_interop_threads": {
+          "type": "integer",
           "const": 1
         }
       },

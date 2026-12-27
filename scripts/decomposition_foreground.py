@@ -10,7 +10,6 @@ import hashlib
 import io
 import importlib.metadata
 import json
-import math
 import os
 from pathlib import Path
 import struct
@@ -18,6 +17,7 @@ import subprocess
 import sys
 import time
 from types import FunctionType
+import zlib
 from PIL import Image, ImageDraw, ImageFont
 from PIL.ImageFont import load_default as _pillow_default
 
@@ -55,14 +55,14 @@ OVERLAP_NOTE = 'Selected pixels shared with another candidate; not owned by this
 CANDIDATE = obj({'id': TEXT, 'category': TEXT, 'confidence': CONFIDENCE,
                  'mask': ASSET, 'bbox': array({'type': 'integer', 'minimum': 0}, 4, 4),
                  'pixels': {'type': 'integer', 'minimum': 1}})
-RECEIPT = obj({'schema_version': {'const': 1}, 'kind': {'const': 'foreground-proposals'},
+RECEIPT = obj({'schema_version': {'type': 'integer', 'const': 1}, 'kind': {'const': 'foreground-proposals'},
     'source': obj({'asset': ASSET, 'width': {'type': 'integer', 'minimum': 1},
                    'height': {'type': 'integer', 'minimum': 1}, 'origin': TEXT, 'fixture': BOOLEAN}),
     'backend': obj({'name': {'const': 'torchvision-maskrcnn-coco-v1'}, 'weights_sha256': HASH,
                     'torch': TEXT, 'torchvision': TEXT, 'execution': {'const': 'local'}}),
     'parameters': obj({'score_threshold': CONFIDENCE, 'mask_threshold': {'const': .5},
                         'threads': {'type': 'integer', 'enum': [1, 2]}, 'max_seconds': {'type': 'integer', 'minimum': 1, 'maximum': 300},
-                        'max_pixels': {'const': MAX_PIXELS}}),
+                        'max_pixels': {'type': 'integer', 'const': MAX_PIXELS}}),
     'elapsed_seconds': {'type': 'number', 'minimum': 0},
     'candidates': array(CANDIDATE, MAX_CANDIDATES), 'overlap': ASSET,
     'overlay': ASSET, 'uncertainty': array(TEXT, 16, 1),
@@ -70,7 +70,7 @@ RECEIPT = obj({'schema_version': {'const': 1}, 'kind': {'const': 'foreground-pro
 
 # Optional on historical v1 receipts; current workers retain actual runtime counts.
 RECEIPT['properties']['runtime'] = obj({'torch_threads': {'type': 'integer', 'enum': [1, 2]},
-    'torch_interop_threads': {'const': 1}})
+    'torch_interop_threads': {'type': 'integer', 'const': 1}})
 RECEIPT['properties']['overlay_renderer'] = {'const': OVERLAY_RENDERER}
 
 
@@ -78,53 +78,64 @@ def _safe_sha(path, maximum=MAX_SOURCE_BYTES):
     return hashlib.sha256(_record_bytes(path, maximum)).hexdigest()
 
 
-def _check_overlay_png(data):
-    # Pillow decodes 16-bit RGBA as 8-bit RGBA. Check the original IHDR.
-    if (len(data) < 33 or data[:8] != b'\x89PNG\r\n\x1a\n' or
-            data[8:16] != b'\x00\x00\x00\x0dIHDR' or data[24:26] != b'\x08\x06'):
+def _check_png(data, *, mask, overlay):
+    # Pillow can discard low sample bits and silently apply palette expansion.
+    if len(data) < 33 or data[8:16] != b'\x00\x00\x00\x0dIHDR':
+        raise ValueError('invalid PNG header')
+    if overlay and data[24:26] != b'\x08\x06':
         raise ValueError('foreground overlay must be encoded as 8-bit RGBA PNG')
-    # The worker emits only these chunks. This excludes color profiles, gamma,
-    # orientation, and presentation extensions even after the image data.
+    if mask and data[24:26] != b'\x08\x00':
+        raise ValueError('foreground masks must be encoded as 8-bit grayscale PNG')
+
+    # Image.verify() stops at the first IEND header without checking its CRC.
+    # Walk chunk boundaries so a second end marker cannot hide a damaged one.
     offset = 33
     while offset + 12 <= len(data):
         length, kind = struct.unpack_from('>I4s', data, offset)
         offset += length + 12
-        if kind == b'IDAT':
-            continue
-        if kind == b'IEND' and length == 0 and offset == len(data):
-            if data[offset - 4:offset] != b'\xae\x42\x60\x82':
-                raise ValueError('foreground overlay has an invalid PNG checksum')
+        if kind == b'IEND':
+            if length or offset != len(data):
+                raise ValueError('invalid PNG end chunk')
+            if data[-4:] != b'\xae\x42\x60\x82':
+                raise ValueError('invalid PNG checksum for end chunk')
             return
-        raise ValueError('foreground overlay contains display metadata or noncanonical PNG chunks')
-    raise ValueError('foreground overlay has an invalid PNG chunk layout')
+        # Only the original source may carry presentation metadata.
+        if (mask or overlay) and kind != b'IDAT':
+            raise ValueError('foreground artifact contains display metadata or noncanonical PNG chunks')
+    raise ValueError('invalid PNG chunk layout')
+
+
+def _image_bytes(path):
+    if Path(path).suffix.lower() not in IMAGE_SUFFIXES:
+        raise ValueError('unsupported foreground image type')
+    return _record_bytes(path, MAX_SOURCE_BYTES)
 
 
 def _verified_image(path, expected_hash=None, *, png_only=False, overlay=False):
     """Hash and decode the same bounded admitted bytes, never reopening a path."""
-    path = Path(path)
-    if path.suffix.lower() not in IMAGE_SUFFIXES:
-        raise ValueError('unsupported foreground image type')
-    data = _record_bytes(path, MAX_SOURCE_BYTES)
+    data = _image_bytes(path)
     if expected_hash is not None and hashlib.sha256(data).hexdigest() != expected_hash:
         raise ValueError('proposal artifact hash mismatch: ' + str(path))
-    if overlay:
-        _check_overlay_png(data)
+    if (png_only or overlay) and Path(path).suffix != '.png':
+        raise ValueError('foreground artifact must be encoded as PNG')
+    return _decode_image(data, mask=png_only, overlay=overlay)
+
+
+def _decode_image(data, *, mask=False, overlay=False):
+    if data.startswith(b'\x89PNG\r\n\x1a\n'):
+        _check_png(data, mask=mask, overlay=overlay)
+    elif mask or overlay:
+        raise ValueError('foreground artifact must be encoded as PNG')
     try:
         with Image.open(io.BytesIO(data)) as image:
             if image.format not in ('PNG', 'WEBP', 'JPEG') or getattr(image, 'n_frames', 1) != 1:
                 raise ValueError('foreground requires a single PNG/WebP/JPEG image')
-            if png_only and (path.suffix != '.png' or image.format != 'PNG'):
-                raise ValueError('foreground artifact must be encoded as PNG')
             if image.width * image.height > MAX_PIXELS:
                 raise ValueError('source exceeds foreground pixel bound')
             image.verify()
         with Image.open(io.BytesIO(data)) as image:
-            if png_only:
-                image.load()
-                if 'transparency' in image.info or image.getexif().get(274, 1) != 1:
-                    raise ValueError('foreground artifact contains display metadata that changes opacity or orientation')
             return image.copy()
-    except (OSError, SyntaxError, Image.DecompressionBombError) as exc:
+    except (OSError, SyntaxError, struct.error, zlib.error, Image.DecompressionBombError) as exc:
         raise ValueError('invalid bounded foreground image: ' + str(exc)) from exc
 
 
@@ -407,20 +418,20 @@ def propose(source, destination, *, weights, enabled=False, origin, fixture=Fals
             score_threshold=.7, max_seconds=120):
     if enabled is not True:
         raise ValueError('foreground inference requires explicit enabled=True (--enable-analysis)')
-    if type(score_threshold) not in (float, int) or not math.isfinite(score_threshold) or not .05 <= score_threshold <= .99:
+    if type(score_threshold) not in (float, int) or not .05 <= score_threshold <= .99:
         raise ValueError('score threshold must be finite between .05 and .99')
     if type(max_seconds) is not int or not 1 <= max_seconds <= 300:
         raise ValueError('runtime limit must be an integer between 1 and 300 seconds')
-    if type(fixture) is not bool or not isinstance(origin, str) or not origin.strip():
-        raise ValueError('provide source attribution and an explicit fixture boolean')
+    validate_structure(origin, TEXT, 'foreground source attribution')
+    validate_structure(fixture, BOOLEAN, 'foreground fixture flag')
     backend_capability = capabilities(weights)
     if not backend_capability['available']:
         raise ValueError('foreground backend unavailable: ' + '; '.join(backend_capability['unavailable_reasons']))
     weights = _weight(weights)
-    source = Path(source).expanduser().resolve()
-    width, height = _verified_image(source).size
-    if width * height > MAX_PIXELS:
-        raise ValueError('source exceeds foreground resource limit')
+    source = Path(source).expanduser().absolute()
+    source_data = _image_bytes(source)
+    width, height = _decode_image(source_data).size
+    source_hash = hashlib.sha256(source_data).hexdigest()
     destination = Path(destination).expanduser().absolute()
     if destination.exists() or destination.is_symlink():
         raise ValueError('proposal destination must be new')
@@ -429,11 +440,12 @@ def propose(source, destination, *, weights, enabled=False, origin, fixture=Fals
             stage = capability.path / 'payload'
             stage.mkdir()
             (stage / 'source').mkdir(); (stage / 'masks').mkdir()
-            source_hash = _safe_sha(source); relative = 'source/original' + source.suffix.lower()
-            (stage / relative).write_bytes(_record_bytes(source, MAX_SOURCE_BYTES))
+            relative = 'source/original' + source.suffix.lower()
+            (stage / relative).write_bytes(source_data)
+            del source_data
             if _safe_sha(source) != source_hash or _safe_sha(stage / relative) != source_hash:
                 raise ValueError('source changed during snapshot')
-            source_record = {'asset': _asset(stage, relative), 'width': width, 'height': height,
+            source_record = {'asset': {'path': relative, 'sha256': source_hash}, 'width': width, 'height': height,
                              'origin': origin, 'fixture': fixture}
             atomic_json(stage / 'input.json', source_record)
             started = time.monotonic()

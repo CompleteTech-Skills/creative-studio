@@ -542,6 +542,25 @@ class ForegroundContracts(unittest.TestCase):
         self.assertNotEqual(corrected['foreground']['mask'], record['selected_mask'])
         self.assertEqual(load_decomposition(restored)['extensions']['foreground_analysis'], record)
 
+    @requires_foreground_publication
+    def test_corrected_mask_drops_inherited_display_metadata(self):
+        home = Path(self.temp.name)
+        run = home / 'selected'
+        manifest = fg.select(self.root, ['candidate-1'], run)
+        annotation = json.loads((run / manifest['annotation']['path']).read_bytes())
+        path = home / 'correction.png'
+        correction = Image.new('L', (8, 6))
+        correction.paste(255, (1, 1, 4, 5))
+        correction.save(path, transparency=255)
+        annotation['foreground_mask'] = {'path': str(path)}
+        rebuild_from_annotation(run, annotation)
+        current = load_decomposition(run)
+        with Image.open(run / current['foreground']['mask']['path']) as saved:
+            self.assertNotIn('transparency', saved.info)
+            self.assertEqual(saved.tobytes(), correction.tobytes())
+        self.assertEqual(current['extensions']['foreground_analysis'],
+                         manifest['extensions']['foreground_analysis'])
+
     def assert_load_and_export_reject(self, run, message):
         archive = run.with_suffix('.zip')
         with self.subTest(operation='load'), self.assertRaisesRegex(ValueError, message):
@@ -773,19 +792,59 @@ class ForegroundContracts(unittest.TestCase):
                     self.receipt = original_receipt
                     self.save()
 
-        overlay = self.root / 'overlay.png'
-        original_overlay = overlay.read_bytes()
-        original_receipt = copy.deepcopy(self.receipt)
-        try:
-            overlay.write_bytes(corrupt_png_chunk_crc(original_overlay, b'IEND'))
-            self.receipt['overlay'] = fg._asset(self.root, 'overlay.png')
-            self.save()
-            with self.assertRaisesRegex(ValueError, 'invalid PNG checksum'):
-                fg.load(self.root)
-        finally:
-            overlay.write_bytes(original_overlay)
-            self.receipt = original_receipt
-            self.save()
+    def test_png_end_is_verified_for_sources_masks_and_overlays(self):
+        for descriptor in (self.receipt['source']['asset'], self.receipt['candidates'][0]['mask'],
+                           self.receipt['overlap'], self.receipt['overlay']):
+            path = self.root / descriptor['path']
+            original = path.read_bytes()
+            damaged = corrupt_png_chunk_crc(original, b'IEND')
+            for kind, data in [('bad CRC', damaged), ('missing CRC', original[:-4]),
+                               ('extra end', damaged + original[-12:])]:
+                with self.subTest(role=descriptor['path'], kind=kind):
+                    path.write_bytes(data)
+                    descriptor['sha256'] = sha(path)
+                    self.save()
+                    try:
+                        with self.assertRaisesRegex(ValueError, 'invalid PNG'):
+                            fg.load(self.root)
+                    finally:
+                        path.write_bytes(original)
+                        descriptor['sha256'] = sha(path)
+                        self.save()
+
+    def test_mask_requires_original_eight_bit_grayscale_encoding(self):
+        descriptor = self.receipt['candidates'][0]['mask']
+        path = self.root / descriptor['path']
+        with Image.open(path) as mask:
+            expected = mask.tobytes()
+        # Five white pixels and three black pixels, packed at two bits per sample.
+        header = struct.pack('>2I5B', 8, 6, 2, 0, 0, 0, 0)
+        path.write_bytes(b'\x89PNG\r\n\x1a\n' + png_chunk(b'IHDR', header)
+                         + png_chunk(b'IDAT', zlib.compress(b'\0\xff\xc0' * 6)) + png_chunk(b'IEND', b''))
+        with Image.open(path) as mask:
+            self.assertEqual(mask.mode, 'L')
+            self.assertEqual(mask.tobytes(), expected)
+        descriptor['sha256'] = sha(path)
+        self.save()
+        with self.assertRaisesRegex(ValueError, '8-bit grayscale'):
+            fg.load(self.root)
+
+    def test_mask_presentation_must_match_source_coordinates(self):
+        for descriptor in (self.receipt['candidates'][0]['mask'], self.receipt['overlap']):
+            path = self.root / descriptor['path']
+            original = path.read_bytes()
+            aspect = png_chunk(b'pHYs', struct.pack('>IIB', 2, 1, 0))
+            with self.subTest(role=descriptor['path']):
+                path.write_bytes(original[:33] + aspect + original[33:])
+                descriptor['sha256'] = sha(path)
+                self.save()
+                try:
+                    with self.assertRaisesRegex(ValueError, 'display metadata'):
+                        fg.load(self.root)
+                finally:
+                    path.write_bytes(original)
+                    descriptor['sha256'] = sha(path)
+                    self.save()
 
     def test_current_runtime_counts_are_bound_and_historical_threads_remain_readable(self):
         self.assertEqual(fg.load(self.root)['parameters']['threads'],2)
@@ -798,7 +857,8 @@ class ForegroundContracts(unittest.TestCase):
     def test_receipt_thread_counts_require_integers(self):
         self.receipt['parameters']['threads'] = 1
         self.receipt['runtime'] = {'torch_threads': 1, 'torch_interop_threads': 1}
-        for section, field in [('parameters', 'threads'), ('runtime', 'torch_threads')]:
+        for section, field in [('parameters', 'threads'), ('runtime', 'torch_threads'),
+                               ('runtime', 'torch_interop_threads')]:
             for invalid in (True, False, 1.0):
                 with self.subTest(section=section, field=field, invalid=repr(invalid)):
                     self.receipt[section][field] = invalid
@@ -806,6 +866,17 @@ class ForegroundContracts(unittest.TestCase):
                     with self.assertRaisesRegex(ValueError, rf'{section}\.{field}: expected integer'):
                         fg.load(self.root)
                     self.receipt[section][field] = 1
+
+    def test_receipt_integer_constants_and_oversized_numbers(self):
+        for key, value in [('schema_version', 1.0), ('max_pixels', float(fg.MAX_PIXELS)),
+                           ('elapsed_seconds', 10 ** 400)]:
+            with self.subTest(key=key):
+                record = copy.deepcopy(self.receipt)
+                target = record['parameters'] if key == 'max_pixels' else record
+                target[key] = value
+                fg.atomic_json(self.root / fg.RECEIPT_NAME, record)
+                with self.assertRaises(ValueError):
+                    fg.load(self.root)
 
     @requires_foreground_publication
     def test_unknown_duplicate_empty_selection_rejected(self):
@@ -858,6 +929,27 @@ class ForegroundContracts(unittest.TestCase):
              patch.object(fg.subprocess, 'run', side_effect=self.proposal_worker):
             return fg.propose(self.root / 'source/original.png', destination, weights='unused', enabled=True,
                               origin='Synthetic source', fixture=True, score_threshold=.81)
+
+    @requires_foreground_publication
+    def test_proposal_rejects_source_replaced_after_initial_read(self):
+        source = self.root / 'source/original.png'
+        destination = Path(self.temp.name) / 'changed'
+        read = fg._record_bytes
+        original = source.read_bytes()
+
+        def replace_after_read(path, maximum):
+            data = read(path, maximum)
+            if path == source and data == original:
+                # Same dimensions and pixels, different source bytes.
+                note = png_chunk(b'tEXt', b'Comment\0replacement')
+                source.write_bytes(data[:33] + note + data[33:])
+            return data
+
+        with patch.object(fg, '_record_bytes', side_effect=replace_after_read), \
+             patch.object(self, 'proposal_worker', side_effect=AssertionError('worker called')):
+            with self.assertRaisesRegex(ValueError, 'source changed'):
+                self.propose_synthetically(destination)
+        self.assertFalse(destination.exists())
 
     @requires_foreground_publication
     def test_propose_publishes_valid_receipt_with_backend_provenance(self):
@@ -1008,6 +1100,12 @@ class ForegroundContracts(unittest.TestCase):
             self.skipTest(str(exc))
         with self.assertRaisesRegex(ValueError, 'symbolic links'):
             fg.load(self.root)
+
+        with patch.object(fg, 'capabilities', return_value={'available': True, 'versions': {}}), \
+             patch.object(fg, '_weight', return_value=Path('unused')), \
+             patch.object(fg.subprocess, 'run', side_effect=AssertionError('worker called')):
+            with self.assertRaisesRegex(ValueError, 'safely|reparse'):
+                fg.propose(path, self.root / 'unused', weights='unused', enabled=True, origin='fixture')
 
     def test_admitted_image_hash_and_decode_share_the_same_bytes(self):
         path = self.root/'source/original.png'
@@ -1169,9 +1267,11 @@ class ForegroundContracts(unittest.TestCase):
         with self.assertRaises(ValueError):fg._weight(self.root/'source/original.png')
 
     def test_invalid_options_fail_before_any_model_call(self):
-        for kwargs in [{'score_threshold':float('nan')},{'score_threshold':True},
-                       {'score_threshold':1},{'max_seconds':False},{'fixture':1}]:
-            with self.subTest(kwargs=kwargs),self.assertRaises(ValueError):
-                fg.propose('absent','unused',weights='absent',origin='Test',enabled=True,**kwargs)
+        for kwargs in [{'score_threshold': float('nan')}, {'score_threshold': True},
+                       {'score_threshold': 10 ** 400}, {'score_threshold': 1},
+                       {'max_seconds': False}, {'fixture': 1}, {'origin': 'x' * 8193}]:
+            with self.subTest(field=next(iter(kwargs))), self.assertRaises(ValueError), \
+                 patch.object(fg, 'capabilities', side_effect=AssertionError('backend checked')):
+                fg.propose('absent', 'unused', weights='absent', enabled=True, **{'origin': 'Test', **kwargs})
 
 if __name__=='__main__':unittest.main()

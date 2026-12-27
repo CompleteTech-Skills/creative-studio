@@ -159,9 +159,13 @@ def validate_structure(value, spec, label='decomposition'):
             if not matches or (join == 'oneOf' and matches != 1):
                 raise ValueError(label + ': value does not match the supported alternatives')
     kind = spec.get('type')
+    try:
+        finite_number = type(value) in (int, float) and math.isfinite(value)
+    except OverflowError as exc:
+        raise ValueError(label + ': number outside supported bounds') from exc
     tests = {'object': isinstance(value, dict), 'array': isinstance(value, list),
              'string': isinstance(value, str), 'integer': type(value) is int,
-             'number': type(value) in (int, float) and math.isfinite(value),
+             'number': finite_number,
              'boolean': type(value) is bool, 'null': value is None}
     if kind and not tests[kind]:
         raise ValueError(label + ': expected ' + kind)

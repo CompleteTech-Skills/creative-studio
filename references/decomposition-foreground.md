@@ -66,11 +66,14 @@ masks and a configurable wall-clock limit (default 120 seconds, maximum 300).
 Current receipts retain actual Torch/interop counts. Historical v1 receipts
 with two threads remain readable; current execution uses one.
 The generated schema is `profiles/decomposition-foreground.schema.json`.
-Source images and proposal artifacts are admitted through bounded regular-file
-reads. Hash verification and image decoding use the same captured bytes, and
-selection rechecks the original digest before creating the selected run. Image
-inputs retain the existing 64 MiB encoded-byte bound; JSON records retain the
-8 MiB analysis bound. Checkpoint loading hashes and deserializes the same captured
+Supply a regular source file directly. A symbolic link in place of the file
+is rejected. The proposal step uses one bounded snapshot for image decoding,
+hashing and staging. It checks the source again before starting inference.
+Selection rechecks the original digest before creating the selected run.
+Image inputs have a 64 MiB encoded-byte limit. The 8 MiB limit applies to
+proposal receipts and analysis job records. Canonical annotations use the
+decomposition limit of 64 MiB and the review limits below.
+Checkpoint loading hashes and deserializes the same captured
 bytes within the explicit 200 MB checkpoint bound. These checks reject malformed
 or replaced inputs; they do not provide isolation from a hostile process with the
 same operating-system account.
@@ -85,9 +88,11 @@ each instance and clips its outline and bitmap label to the mask's half-open
 bounding box. A receipt without the marker must match the historical worker's
 full-canvas labels and inclusive Pillow outlines. The reader accepts exact replay
 with either of the historical fonts, Aileron Regular or Pillow's bitmap fallback,
-independently of the reader's default font and FreeType support. The preview is
-an 8-bit RGBA PNG without embedded profiles, orientation or other display
-metadata. The retained source keeps its original bytes and color metadata.
+independently of the reader's default font and FreeType support.
+The preview uses 8-bit RGBA and the masks use 8-bit grayscale. These derived
+PNGs contain only the header, image data and end chunk. The reader checks PNG
+checksums through the end chunk, including on the source. The retained source
+keeps its original bytes and color metadata.
 Candidate masks can overlap: no detection silently steals pixels from another.
 Explicitly selecting several IDs unions their masks into one imported character;
 select each separately into separate new runs for multiple characters. The union
