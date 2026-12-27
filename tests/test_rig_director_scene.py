@@ -12,7 +12,7 @@ from asset_library import read_source_bytes
 from atomic_publish import rename_no_replace_at
 from director_scene_publish import publish_scene
 from rig_demo import create_demo
-from rig_errors import sha256, object_hash, RigError
+from rig_errors import atomic_json, sha256, object_hash, RigError
 from rig_import import load_character_model
 from subprocess import CompletedProcess
 import numpy as np
@@ -20,7 +20,7 @@ from director_assets import _generate_assets, LAB_PARTS, _bundle_inventory
 from rig_math import transform_points
 from rig_skeleton import evaluate_fk
 from director_scene import (KEY_IN_HAND, author_clip, scene_document, evaluate_frame, validate_visibility,
-                            _copy_assets, build_performance, _run_blender, _verify_laboratory)
+                            _copy_assets, build_performance, _run_blender, _verify_laboratory, _verify_sources)
 from rig_animation import evaluate_animation
 from rig_models import load_rig
 from rig_jobs import save_rig
@@ -298,6 +298,43 @@ class DirectorSceneTests(unittest.TestCase):
             with self.assertRaisesRegex(RigError, 'rig provenance'):
                 build_performance(source, target)
         self.assertFalse(target.exists())
+
+    def test_builder_rejects_artwork_approval_with_updated_inventory(self):
+        source = self.root / 'approved-assets'
+        shutil.copytree(self.root / 'assets', source)
+        change_rig_provenance(source / 'rig-moss', approved_artwork=True)
+        self._refresh_inventory(source)
+        target = self.root / 'approved-performance'
+        with patch('director_scene.author_clip', side_effect=AssertionError('Started authoring')):
+            with self.assertRaisesRegex(RigError, 'artwork approval'):
+                build_performance(source, target)
+        self.assertFalse(target.exists())
+
+    def test_captured_artwork_approval_must_be_explicitly_false(self):
+        assets = self.root / 'assets'
+        report = json.loads((assets / 'assets.json').read_bytes())
+        report['assets']['aster']['identity']['artistic_approval'] = 0
+        with self.assertRaisesRegex(RigError, 'artwork approval'):
+            _verify_sources(assets, report)
+
+        for name in ('aster', 'access-key'):
+            with self.subTest(name=name):
+                source = self.root / ('approval-' + name)
+                source.mkdir()
+
+                # Change the identity before the generator hashes and seals it.
+                def write(path, value):
+                    if path.name == name + '-identity.json':
+                        if name == 'aster':
+                            value['artistic_approval'] = True
+                        else:
+                            del value['artistic_approval']
+                    atomic_json(path, value)
+
+                with patch('director_assets.atomic_json', side_effect=write):
+                    _generate_assets(source, seed=0)
+                with self.assertRaisesRegex(RigError, 'artwork approval'):
+                    _copy_assets(source, self.root / ('snapshot-' + name))
 
     def test_builder_rejects_saved_finger_weights_before_authoring(self):
         source = self.root / 'reweighted-assets'

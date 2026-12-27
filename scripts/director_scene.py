@@ -224,6 +224,10 @@ def _verify_sources(root, report):
                 and identity['origin'] == 'procedural-fixture'
                 and identity['source_sha256'] == sha256(root/source),
                 'DIRECTOR_SOURCE', 'Captured source identity differs for '+name+'.')
+        # Python dict equality alone would also accept a numeric zero in the receipt.
+        require(identity.get('artistic_approval') is False
+                and record['identity'].get('artistic_approval') is False,
+                'DIRECTOR_SOURCE', 'Procedural fixture '+name+' must declare artwork approval false.')
         manifest = load_manifest((root/(name+'-asset.json')).read_bytes())
         owner, meta, provenance = manifest['identity'], manifest['metadata'], manifest['provenance']
         require(owner['id'] == name and manifest['version'] == VERSION
@@ -249,12 +253,18 @@ def _verify_sources(root, report):
 def _verify_actor_geometry(rig, identity, sealed):
     from director_assets import geometry_digest
     from rig_import import load_character_model
+    from rig_load_limits import LoadBudget
 
     # load_rig checks local agreement. The fixture classification must also
     # agree with the independently verified actor before export or binding.
     rig_source = rig.manifest['source']
     require(rig_source['fixture'] is identity['fixture'] and rig_source['origin'] == identity['origin'],
             'DIRECTOR_SOURCE', 'Working rig provenance differs from the captured actor.')
+    native_identity = LoadBudget(rig.manifest['limits']).json(
+        rig.root / 'identity.json', expected_hash=rig.manifest['character']['identity_sha256'],
+        hash_code='RIG_IDENTITY_CHANGED')
+    require(native_identity['approved_artwork'] is False,
+            'DIRECTOR_SOURCE', 'Working rig claims artwork approval for a procedural fixture.')
     captured = load_character_model(rig.root / rig_source['path']).geometry
     original = captured.by_id()
 

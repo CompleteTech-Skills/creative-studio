@@ -12,6 +12,8 @@ fixture flag, origin and geometry digest against the verified actor identity.
 They also compare positions, triangles, mesh metadata, material assignments,
 vertex attributes, morph deltas, default weights, embedded images, textures,
 samplers and extension declarations with the decoded source GLB.
+Each procedural asset identity and each native rig identity must explicitly
+record that the artwork is unapproved.
 Before authoring or binding, they export the working actor without clips and
 compare its node hierarchy, joint assignments, weights and inverse bind matrices
 with the sealed rigged GLB at export precision. Saving a weight edit and
@@ -90,5 +92,6 @@ status. Published jobs use paths relative to the performance directory.
 Live jobs stay private. Logs retain the operation and exit code only, since
 Blender console output may contain local paths.
 The Scene3D project adapter supplies relative, hash-locked runtime files for
-rendering. This operation does not render frames or encode a film; the shared
-Render3D owner performs those later steps.
+rendering. Binding the four fixtures marks the generated scene as a fixture
+and preserves the input bytes in `source-scene.json`.
+The shared Render3D owner handles frame rendering and film encoding later.

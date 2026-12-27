@@ -245,6 +245,7 @@ def bind_scene_project(performance_root, destination, key_frames):
                 item['metadata']={'owner_after_frame':72,'owner_id':'aster','ownership_kind':'single-owner-no-handoff','sampled_from':'native-hand.right','pickup_frame':72}
             scene['nodes'].append(item)
         scene['dependencies']=assets+list(key_refs.values());scene['shots']=['establish','discovery']
+        scene['provenance']['fixture'] = True
         scene_ref=_write(stage,'scene.json',scene)
         shots=[]
         for identifier,camera,start,end in [('establish','wide',0,60),('discovery','investigation',60,120)]:

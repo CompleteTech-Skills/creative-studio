@@ -90,6 +90,25 @@ class SceneBindingTests(unittest.TestCase):
         rigfile.write_bytes(rigfile.read_bytes()+b' ')
         with self.assertRaises(ValueError):load_project(relocation)
 
+    def test_authored_scene_inherits_fixture_flag_without_changing_source(self):
+        source = self.root / 'authored'
+        shutil.copytree(self.source, source)
+        path = source / 'scene.json'
+        scene = json.loads(path.read_bytes())
+        scene['provenance'].update(origin='authored', fixture=False)
+        original = json.dumps(scene, indent=2).encode('utf-8')
+        path.write_bytes(original)
+
+        target = self.root / 'authored-project'
+        bind_scene_project(source, target, self.frames)
+        bundle = load_project(target)
+        bound = bundle['documents']['scene.json']
+        self.assertIs(bundle['project']['provenance']['fixture'], True)
+        self.assertIs(bound['provenance']['fixture'], True)
+        self.assertEqual(bound['provenance']['origin'], 'authored')
+        self.assertEqual((target / 'source-scene.json').read_bytes(), original)
+        self.assertEqual(path.read_bytes(), original)
+
     def test_rejects_missing_source_clip_and_keeps_destination_absent(self):
         source=self.root/'missing';shutil.copytree(self.source,source)
         rig=load_rig(source/'rig-aster');del rig.clips['aster-discovery'];save_rig(rig)
@@ -126,6 +145,16 @@ class SceneBindingTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, 'rig provenance'):
                     bind_scene_project(source, target, self.frames)
                 self.assertFalse(target.exists())
+
+    def test_binder_rejects_artwork_approval_with_matching_export(self):
+        source = self.root / 'approved'
+        shutil.copytree(self.source, source)
+        change_rig_provenance(source / 'rig-aster', approved_artwork=True)
+        export_gltf(load_rig(source / 'rig-aster'), source / 'aster-animated.glb')
+        target = self.root / 'approved-project'
+        with self.assertRaisesRegex(ValueError, 'artwork approval'):
+            bind_scene_project(source, target, self.frames)
+        self.assertFalse(target.exists())
 
     def test_binder_rejects_saved_skin_edits_with_matching_export(self):
         for edit in ('fingers', 'inverse-bind'):

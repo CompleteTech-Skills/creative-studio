@@ -7,7 +7,8 @@ def change_rig_provenance(root, **changes):
     identity = root / 'identity.json'
     atomic_json(identity, dict(read_json(identity), **changes))
     manifest = read_json(root / 'rig.json')
-    manifest['source'].update(changes)
+    # Artwork approval belongs only to the character identity.
+    manifest['source'].update({k: v for k, v in changes.items() if k != 'approved_artwork'})
     manifest['character']['identity_sha256'] = sha256(identity)
     atomic_json(root / 'rig.json', manifest)
 
