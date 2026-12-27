@@ -20,6 +20,8 @@ def generate_blade_textures(*, shape, size, length, width, vein_count,
 
     Sizes are bounded to 16..512 pixels. Dimensions are in (0, 1], vein
     widths in [1e-6, 0.1], and 1..32 pairs of secondary veins are supported.
+    Raises ValueError if the blade is too small to intersect the sampling grid
+    at the requested size; increase its length, width, or image size.
     Pillow is loaded only when generation is requested.
     """
     if shape not in ('ovate', 'lanceolate'):
@@ -78,7 +80,9 @@ def generate_blade_textures(*, shape, size, length, width, vein_count,
                     fade = math.sin(math.pi * u) ** 2
                     secondary += g * fade
                     slope = -2 * d / secondary_width**2 * g
-                    height_x += 0.0006 * slope * fade * (1 if x >= 0 else -1)
+                    # At the symmetric cusp the average of the two slopes is zero.
+                    side = 1 if x > 0 else -1 if x < 0 else 0
+                    height_x += 0.0006 * slope * fade * side
                     height_y += 0.0006 / length * (slope * -width * 0.75 * fade
                                   + g * math.pi / 0.22 * math.sin(2 * math.pi * u))
             tint = min(1.0, 0.75 * mid + 0.55 * secondary)
@@ -88,6 +92,8 @@ def generate_blade_textures(*, shape, size, length, width, vein_count,
             n = (-height_x / mag, -height_y / mag, 1 / mag)
             normal.extend((*[round((v * 0.5 + 0.5) * 255) for v in n], a))
             subsurface.append(max(1, round(a * (0.65 - 0.25 * tint))))
+    if not any(alpha):
+        raise ValueError('blade is too small for the sampling grid at this size')
     return {
         'albedo': Image.frombytes('RGBa', (size, size), bytes(albedo)),
         'alpha': Image.frombytes('L', (size, size), bytes(alpha)),

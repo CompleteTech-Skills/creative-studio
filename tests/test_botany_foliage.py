@@ -65,6 +65,34 @@ class BladeTextureTests(unittest.TestCase):
                 partial |= alpha < 255
         self.assertTrue(partial)
 
+    def test_odd_size_normal_directions_are_symmetric(self):
+        maps = botany_foliage.generate_blade_textures(
+            shape='ovate', size=101, length=1, width=0.05,
+            vein_count=32, secondary_width=0.012)
+        normal = maps['normal']
+        self.assertIn(normal.getpixel((50, 50))[0], (127, 128))
+        for y in range(101):
+            center = normal.getpixel((50, y))
+            if center[3]:
+                self.assertIn(center[0], (127, 128))
+            for x in range(50):
+                left, right = normal.getpixel((x, y)), normal.getpixel((100 - x, y))
+                self.assertEqual(left[3], right[3])
+                if left[3]:
+                    self.assertLessEqual(abs(left[0] + right[0] - 255), 1)
+                    self.assertEqual(left[1:], right[1:])
+
+    def test_unsampled_blades_are_rejected(self):
+        base = dict(size=16, length=1, width=1, vein_count=2)
+        for shape in ('ovate', 'lanceolate'):
+            for dimensions in ({'width': 0.01}, {'length': 0.01}):
+                with self.subTest(shape=shape, dimensions=dimensions):
+                    with self.assertRaisesRegex(ValueError, 'too small.*sampling grid'):
+                        botany_foliage.generate_blade_textures(
+                            shape=shape, **(base | dimensions))
+            maps = botany_foliage.generate_blade_textures(shape=shape, **base)
+            self.assertIsNotNone(maps['alpha'].getbbox())
+
     def test_deterministic_and_vein_parameters_matter(self):
         a, b = self.make(), self.make()
         self.assertEqual({k: v.tobytes() for k, v in a.items()},
