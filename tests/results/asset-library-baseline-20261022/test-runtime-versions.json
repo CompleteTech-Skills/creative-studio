@@ -37,7 +37,7 @@
   },
   {
     "command": [
-      "/root/.cache/ms-playwright/chromium_headless_shell-1248/chrome-headless-shell-linux64/chrome-headless-shell",
+      "<cache-dir>/ms-playwright/chromium_headless_shell-1248/chrome-headless-shell-linux64/chrome-headless-shell",
       "--version"
     ],
     "exit_code": 0,

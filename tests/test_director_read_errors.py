@@ -59,12 +59,22 @@ class DirectorReadErrorTests(unittest.TestCase):
             self.assert_safe_error(lambda: dc._read_json_file(path), 'embedded null',
                                    'bad', [root, 'private-folder'])
 
-    @unittest.skipIf(os.name == 'nt', 'backslash is a path separator on Windows')
     def test_posix_filename_with_backslash(self):
+        if os.name == 'nt':
+            return  # Backslash is a path separator on Windows.
         with tempfile.TemporaryDirectory() as root:
             path = Path(root) / 'private-folder' / r'chapter\draft.json'
             self.assert_safe_error(lambda: dc._read_json_file(path), os.strerror(errno.ENOENT),
                                    repr(path.name), [root, 'private-folder'])
+
+    def test_posix_filename_case_does_not_skip_on_windows(self):
+        case = DirectorReadErrorTests('test_posix_filename_with_backslash')
+        result = unittest.TestResult()
+        with patch.object(os, 'name', 'nt'):
+            case.run(result)
+        self.assertEqual(result.testsRun, 1)
+        self.assertEqual(result.skipped, [])
+        self.assertTrue(result.wasSuccessful(), (result.errors, result.failures))
 
     def test_unc_share_without_filename(self):
         for path in (r'\\private-server\private-share', '//private-server/private-share'):

@@ -108,10 +108,12 @@ def evaluate_animation(rig: RigAsset, clip: dict | str, time: float, *, loop=Fal
     reports = []
     if contacts:
         chains = {c['id']: c for c in controller_data['ik']}
+        pole_pose = deepcopy(pose)  # Contact solves may rotate the root.
         for contact in clip['contacts']:
             if not contact_is_active(contact, local_time, duration):continue
             target = np.array(contact['target'])+cycles*root_cycle
-            result = solve_ik(rig.skeleton, pose, chains[contact['chain']], target,
+            chain = chains[contact['chain']]
+            result = solve_ik(rig.skeleton, pose, chain, target, contact_pose=pole_pose,
                               constraints=ordered, orientation=contact.get('orientation'))
             pose = result.pose
             reports.append(dict(id=contact['id'], chain=contact['chain'], target=target.tolist(),
@@ -196,7 +198,7 @@ def clip_from_poses(rig: RigAsset, identifier: str, times: list[float], poses: l
     if not tracks:
         bone = rig.skeleton['bones'][0]
         tracks = [dict(schema_version=1, target=bone['id'], path='rotation', interpolation='LINEAR',
-                       times=[times[0], times[-1]], values=[bone['rest']['rotation']]*2)]
+                       times=[times[0], times[-1]], values=[list(bone['rest']['rotation']) for _ in range(2)])]
     if provenance is None:
         from rig_errors import timestamp
         provenance=dict(schema_version=1, tool_version='1.0.0', operation='Authored pose keyframes', created_at=timestamp(), input_hashes={}, ancestry=[])

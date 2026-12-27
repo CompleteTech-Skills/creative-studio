@@ -28,7 +28,11 @@ verification, audio-bearing negatives, source/publication replacement and
 legacy AAC review CLI. Actual OpenCV passed both cases without skips, with real
 face/eye proposals, one-attempt resume, source fidelity and explicit unsupported
 blank imagery. Generated schema parity passed. Raw logs are hash-bound in the
-receipt; original source receipts remain unchanged.
+receipt. The source receipts were unchanged at tested merge `f95b2345`.
+
+On 2026-12-25 local paths were redacted in the retained Cinematics3D, silent-video
+and media foundations receipts. The [scrub receipt](../local-path-scrub-20261225/receipt.json)
+maps the hashes in `integration.json` to those of the current copies.
 
 This evidence does not approve the combined candidate. A newly spawned reviewer
 must inspect its complete final head, and required CI must pass on that head.

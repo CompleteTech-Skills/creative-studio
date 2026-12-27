@@ -6,6 +6,16 @@ from rig_gltf import export_gltf
 from rig_models import rig_signature
 
 
+_VIEWER_ASSETS = Path(__file__).resolve().parents[1]/'assets/rig-viewer'
+
+
+def review_ui_complete(destination: Path) -> bool:
+    """Check that every generated and copied viewer file is present."""
+    return (all((destination/name).is_file() for name in ('character.glb', 'review.json'))
+            and all((destination/asset.relative_to(_VIEWER_ASSETS)).is_file()
+                    for asset in _VIEWER_ASSETS.rglob('*') if asset.is_file()))
+
+
 def create_review_ui(rig,destination,*,clip_aliases=None,reduced_motion_clip=None):
     aliases={} if clip_aliases is None else clip_aliases
     require(isinstance(aliases,dict) and len(aliases)<=256 and all(
@@ -28,7 +38,7 @@ def create_review_ui(rig,destination,*,clip_aliases=None,reduced_motion_clip=Non
     require(all(w.indices.shape[1]<=4 for w in rig.weights.values()),'RIG_VIEWER_INFLUENCES',
             'The pinned Three.js viewer supports four influences; use an eight-influence-capable external consumer for that profile.')
     destination=Path(destination).absolute();require(not destination.exists(),'RIG_VIEWER_EXISTS','Use a new review destination.')
-    assets=Path(__file__).resolve().parents[1]/'assets/rig-viewer';shutil.copytree(assets,destination)
+    shutil.copytree(_VIEWER_ASSETS,destination)
     export_gltf(rig,destination/'character.glb')
     atomic_json(destination/'review.json',dict(schema_version=1,rig_sha256=rig_signature(rig.manifest),rig=rig.manifest,clips=rig.clips,
                                              clip_aliases=dict(aliases),reduced_motion_clip=reduced))
