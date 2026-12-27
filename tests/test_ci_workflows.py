@@ -60,11 +60,36 @@ class WorkflowTests(unittest.TestCase):
             with self.subTest(path=path.name):
                 self.assertIn(f"-s {path.parent.relative_to(ROOT).as_posix()} -p {path.name} ", text)
 
+    def test_filesystem_tests_keep_their_systems(self):
+        text = WORKFLOWS['filesystem-publication.yml']
+        self.assertIn('os: [ubuntu-latest, macos-latest, windows-latest]', text)
+        steps = dict(re.findall(r'-p (test_\w+)\.py [^\n]*\n(?:        if: ([^\n]+)\n)?', text))
+        self.assertEqual({name: steps[name] for name in (
+            'test_atomic_private_stage', 'test_atomic_fd_stage', 'test_atomic_verified_file',
+            'test_atomic_verified_file_posix', 'test_atomic_capability_linux',
+            'test_atomic_private_stage_linux', 'test_atomic_windows', 'test_atomic_windows_native')}, {
+            'test_atomic_private_stage': '', 'test_atomic_fd_stage': '', 'test_atomic_verified_file': '',
+            'test_atomic_verified_file_posix': "runner.os != 'Windows'",
+            'test_atomic_capability_linux': "runner.os == 'Linux'",
+            'test_atomic_private_stage_linux': "runner.os == 'Linux'",
+            'test_atomic_windows': "runner.os == 'Windows'",
+            'test_atomic_windows_native': "runner.os == 'Windows'"})
+        macos = text.split('snapshots on macOS\n', 1)[1].split('      - name: ', 1)[0]
+        self.assertIn("if: runner.os == 'macOS'", macos)
+        self.assertEqual(len(re.findall(r'test_\w+\.\w+\.test_\w+ ', macos)), 4)
+        windows = text.split('snapshots on Windows\n', 1)[1]
+        self.assertIn("if: runner.os == 'Windows'", windows)
+        self.assertIn("HATCH_SCENE3D_WINDOWS_SNAPSHOT: '1'", windows)
+        self.assertIn('test_scene3d_snapshot_publication_windows.py', windows)
+
     def test_strict_jpeg_runs_on_every_system(self):
         gate = (ROOT / 'scripts/test_rig_gate.py').read_text(encoding='utf-8')
         for name in ('test_rig_jpeg.py', 'test_rig_texture_integrity.py'):
             self.assertIn(repr(name), gate)
             self.assertIn('-p ' + name, WORKFLOWS['model3d-contracts.yml'])
+        self.assertIn('os: [ubuntu-latest, windows-latest, macos-latest]', WORKFLOWS['model3d-contracts.yml'])
+        self.assertIn("- name: Strict JPEG decoder admission\n        if: runner.os != 'Linux'\n",
+                      WORKFLOWS['model3d-contracts.yml'])
 
 
 if __name__ == '__main__':
