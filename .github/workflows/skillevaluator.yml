@@ -42,6 +42,7 @@ jobs:
         working-directory: hatch-pet
         env:
           SKILLEVALUATOR_CI_REDACTION: ${{ github.workspace }}/skillevaluator-ci-tools/ci/secret_redaction.py
+          SKILLEVALUATOR_RUNTIME_DIR: ${{ runner.temp }}/skillevaluator-runtime
         run: python scripts/skillevaluator_ci.py
       - name: Upload reports
         if: always()
@@ -51,3 +52,6 @@ jobs:
           path: ${{ runner.temp }}/skillevaluator-reports/
           if-no-files-found: ignore
           retention-days: 30
+      - name: Remove downloaded scanners
+        if: always()
+        run: rm -rf "$RUNNER_TEMP/skillevaluator-runtime"

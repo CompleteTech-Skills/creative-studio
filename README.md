@@ -109,7 +109,7 @@ Use $hatch-pet to split ./character.png into editable layers.
 Use $hatch-pet to rig ./robot.glb and make it walk.
 ```
 
-Commands you run yourself need Python 3.12. 3D work, films and Blender files need [optional tools](docs/setup.md#environments-and-optional-tools).
+Commands you run yourself are tested with Python 3.12, and [ordinary 2D work](references/workflow.md) runs from Python 3.10 with Pillow 10.1. 3D work, films and Blender files need [optional tools](docs/setup.md#environments-and-optional-tools).
 
 ## How It Works
 

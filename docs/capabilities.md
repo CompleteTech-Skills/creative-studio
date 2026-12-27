@@ -1,6 +1,6 @@
 # Creative Studio capabilities
 
-Creative Studio keeps the [hatch-pet skill](../SKILL.md) name. Run scripts from the repository root with `python scripts/NAME.py` on Python 3.12. **Works** means a command or Python function performs the stated task and a test exercises it. **Contract only** means you can write and validate records but cannot produce the described result. **Planned** means no implementation exists for that task. A fixture, a local adapter check and a live integration provide different evidence. Visual approval requires separate review.
+Creative Studio keeps the [hatch-pet skill](../SKILL.md) name. Run scripts from the repository root with `python scripts/NAME.py`. Python 3.12 is the tested version. **Works** means a command or Python function performs the stated task and a test exercises it. **Contract only** means you can write and validate records but cannot produce the described result. **Planned** means no implementation exists for that task. A fixture, a local adapter check and a live integration provide different evidence. Visual approval requires separate review.
 
 ## 2D characters and Codex pets
 

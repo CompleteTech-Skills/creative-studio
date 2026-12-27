@@ -37,14 +37,15 @@ jobs:
             sudo apt-get install -y ffmpeg
           fi
       # Pull requests run every 2D test file here once, in parallel worker processes.
+      # The results go outside the checkout, because the script stops when the checkout changes.
       # Delivery (ubuntu-latest) then covers the rest of the delivery and doesn't repeat them.
       - name: Run all 2D regressions in parallel
         if: github.event_name == 'pull_request'
-        run: python scripts/verify_public_delivery.py --destination compatibility-2d --tests --test-scope 2d 2>&1 | tee rig-compatibility-2d.log
+        run: python scripts/verify_public_delivery.py --destination "$RUNNER_TEMP/compatibility-2d" --tests --test-scope 2d 2>&1 | tee "$RUNNER_TEMP/rig-compatibility-2d.log"
       # The schedule runs them in one process too, to find tests that disturb each other.
       - name: Run all 2D regressions in a single process
         if: github.event_name != 'pull_request'
-        run: python scripts/test_rig_gate.py compatibility 2>&1 | tee rig-compatibility-2d.log
+        run: python scripts/test_rig_gate.py compatibility 2>&1 | tee "$RUNNER_TEMP/rig-compatibility-2d.log"
         env:
           HATCH_DECOMPOSITION_BROWSER_TEST: '1'
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
@@ -52,9 +53,9 @@ jobs:
         with:
           name: rig-compatibility-2d-test-log
           path: |
-            rig-compatibility-2d.log
-            compatibility-2d/report.json
-            compatibility-2d/tests.log
+            ${{ runner.temp }}/rig-compatibility-2d.log
+            ${{ runner.temp }}/compatibility-2d/report.json
+            ${{ runner.temp }}/compatibility-2d/tests.log
   schema-math:
     name: 3D contracts and mathematical expectations
     runs-on: [self-hosted, linux, x64, cs-linux]
