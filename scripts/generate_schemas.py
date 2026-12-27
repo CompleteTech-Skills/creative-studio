@@ -52,6 +52,7 @@ def build():
         '$defs':{'identity':identity,'source':source,'annotation':annotation},
         'oneOf':[{'$ref':'#/$defs/'+name} for name in ('identity','source','annotation')]}
     from style_registry import catalog_schema
+    from packaging_contracts import schemas as packaging_schemas
     from decomposition_spec import schemas as decomposition_schemas
     from rig_contracts import schemas as rig_schemas
     from model3d_contracts import schemas as model3d_schemas
@@ -72,6 +73,7 @@ def build():
     from vector_rig2d_contracts import schemas as vector_rig2d_schemas
     from continuity_capabilities import schemas as continuity_capability_schemas
     return {ROOT/'profiles/profile.schema.json':profile,ROOT/'profiles/asset-inputs.schema.json':inputs,
+            **{ROOT / 'profiles' / name: value for name, value in packaging_schemas().items()},
             ROOT/'profiles/style-catalog.schema.json':catalog_schema(),
             **{ROOT / 'profiles' / name: value for name, value in decomposition_schemas().items()},
             **{ROOT / 'profiles' / name: value for name, value in rig_schemas().items()},
