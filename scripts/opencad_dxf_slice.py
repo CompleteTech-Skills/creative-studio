@@ -1,10 +1,10 @@
-"""Slice indexed native Geometry at Z in meters and emit XY ASCII DXF.
+"""Slice indexed native Geometry at native Y heights in meters and emit ASCII DXF.
 
 Only shared vertex indices connect triangles; separate meshes and coincident but
 unshared vertices are never welded. A plane exactly on a face is ambiguous and
 is rejected. Point and edge tangencies contribute no contour. Intersections
 with open or branching contours are rejected. Arbitrary planes and SVG are not
-implemented. Coordinates retain the native basis: XY is projected, Z is cut.
+implemented. Native X and Z map to DXF X and Y, respectively.
 """
 from __future__ import annotations
 
@@ -17,18 +17,18 @@ import numpy as np
 from rig_mesh_precision import exact_coordinates
 
 
-def slice_geometry(geometry, z):
-    """Return deterministic closed rings as lists of (x, y), without a repeated endpoint.
+def slice_geometry(geometry, y):
+    """Return deterministic closed rings as lists of (x, z), without a repeated endpoint.
 
-    Exact Z comparisons identify on-plane vertices; no spatial tolerance or
+    Exact Y comparisons identify on-plane vertices; no spatial tolerance or
     coordinate welding is applied. Mesh topology must share indices at seams.
     A fully coplanar triangle or an open/branching intersection raises ValueError.
     """
-    if (isinstance(z, bool) or not isinstance(z, (int, float))
-            or (isinstance(z, float) and not math.isfinite(z))):
-        raise ValueError('slice Z must be finite')
-    cut = Fraction(z)
-    z = float(z) if isinstance(z, float) else z
+    if (isinstance(y, bool) or not isinstance(y, (int, float))
+            or (isinstance(y, float) and not math.isfinite(y))):
+        raise ValueError('slice Y must be finite')
+    cut = Fraction(y)
+    y = float(y) if isinstance(y, float) else y
     rings = []
     for mesh in geometry.meshes:
         positions = np.asarray(mesh.positions)
@@ -45,27 +45,27 @@ def slice_geometry(geometry, z):
         plane_edges = defaultdict(list)
 
         def side(index):
-            height = positions[index, 2].item()
+            height = positions[index, 1].item()
             # longdouble.item() can retain a NumPy scalar that rounds integer cuts.
             if isinstance(height, np.longdouble):
                 height = Fraction(*height.as_integer_ratio())
                 return (height > cut) - (height < cut)
-            return (height > z) - (height < z)
+            return (height > y) - (height < y)
 
         def vertex(index):
             key = ('v', index, index)
-            nodes[key] = tuple(map(float, positions[index, :2]))
+            nodes[key] = tuple(map(float, positions[index, ::2]))
             return key
 
         def crossing(a, b):
             a, b = sorted((a, b))
             key = ('e', a, b)
             if key not in nodes:
-                # Round only the final coordinates. A rounded Z weight or XY
+                # Round only the final coordinates. A rounded Y weight or XZ
                 # difference can erase distinct hits near an apex or across zero.
                 (px, py, pz), (qx, qy, qz) = exact_coordinates(positions[[a, b]])
-                t = (cut - pz) / (qz - pz)
-                nodes[key] = (float(px + t * (qx - px)), float(py + t * (qy - py)))
+                t = (cut - py) / (qy - py)
+                nodes[key] = (float(px + t * (qx - px)), float(pz + t * (qz - pz)))
             return key
 
         def add(a, b):
