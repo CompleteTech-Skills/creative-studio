@@ -1,0 +1,153 @@
+"""Propose unreviewed revolute axes from nearby cylindrical mesh vertices.
+
+Positions are in metres in the common Geometry coordinate frame. Each mesh is
+considered one part. This is a conservative heuristic, not a joint contract;
+complex surfaces, partial arcs and sampled meshes may produce no candidate.
+"""
+from __future__ import annotations
+
+import itertools
+import math
+
+import numpy as np
+
+
+def _fit(points, direction):
+    direction = direction / np.linalg.norm(direction)
+    # Construct a stable cross-section basis.
+    basis = np.eye(3)[np.argmin(np.abs(direction))]
+    u = np.cross(direction, basis)
+    u /= np.linalg.norm(u)
+    v = np.cross(direction, u)
+    origin = points.mean(axis=0)
+    relative = points - origin
+    xy = np.column_stack((relative @ u, relative @ v))
+    matrix = np.column_stack((2 * xy, np.ones(len(xy))))
+    solution, _, rank, _ = np.linalg.lstsq(matrix, (xy * xy).sum(axis=1), rcond=None)
+    if rank != 3:
+        return None
+    center = solution[:2]
+    distances = np.linalg.norm(xy - center, axis=1)
+    radius = float(distances.mean())
+    if radius <= 1e-9:
+        return None
+    residual = float(np.sqrt(np.mean((distances - radius) ** 2)))
+    if residual > radius * .025:
+        return None
+    # A few points on a short arc do not establish a circular section.
+    angles = np.arctan2(xy[:, 1] - center[1], xy[:, 0] - center[0])
+    bins = np.floor((angles + np.pi) * (12 / (2 * np.pi))).astype(int) % 12
+    if len(np.unique(bins)) < 10:
+        return None
+    axial = relative @ direction
+    lo, hi = float(axial.min()), float(axial.max())
+    if hi - lo < radius * .05:
+        return None
+    point = origin + center[0] * u + center[1] * v
+    return point, radius, residual, lo + float(origin @ direction), hi + float(origin @ direction)
+
+
+
+def _sections(points, direction):
+    """Split distinct concentric radii around a preliminary circle center."""
+    origin = points.mean(axis=0)
+    basis = np.eye(3)[np.argmin(np.abs(direction))]
+    u = np.cross(direction, basis)
+    u /= np.linalg.norm(u)
+    v = np.cross(direction, u)
+    xy = np.column_stack(((points - origin) @ u, (points - origin) @ v))
+    matrix = np.column_stack((2 * xy, np.ones(len(xy))))
+    solution, _, rank, _ = np.linalg.lstsq(matrix, (xy * xy).sum(axis=1), rcond=None)
+    if rank != 3:
+        return []
+    radii = np.linalg.norm(xy - solution[:2], axis=1)
+    order = np.argsort(radii)
+    sorted_radii = radii[order]
+    # Limit the number of sections and do not promote isolated outliers.
+    cuts = np.flatnonzero(np.diff(sorted_radii) > max(1e-7, .04 * np.median(radii))) + 1
+    if len(cuts) > 16:
+        return []
+    groups = np.split(order, cuts)
+    fits = []
+    for group in groups:
+        if len(group) >= max(12, len(points) // 20):
+            fit = _fit(points[group], direction)
+            if fit is not None:
+                fits.append(fit)
+    return fits
+
+def find_revolute_axes(geometry, *, max_pairs=4096, max_vertices=4096, proximity_m=.001):
+    """Return deterministic candidate dictionaries, capped by pairs and vertices.
+
+    At most 256 meshes and ``max_pairs`` ordered input pairs are examined. Large
+    meshes are sampled uniformly by index to ``max_vertices`` per part. Limits
+    are explicit because sampling and truncation can miss real joints.
+    """
+    if type(max_pairs) is not int or not 0 <= max_pairs <= 4096:
+        raise ValueError('max_pairs must be an integer from 0 to 4096')
+    if type(max_vertices) is not int or not 12 <= max_vertices <= 4096:
+        raise ValueError('max_vertices must be an integer from 12 to 4096')
+    if not math.isfinite(proximity_m) or proximity_m < 0 or proximity_m > 1:
+        raise ValueError('proximity_m must be finite and between 0 and 1 metre')
+    meshes = geometry.meshes[:256]
+    prepared = []
+    for mesh in meshes:
+        values = np.asarray(mesh.positions)
+        if values.ndim != 2 or values.shape[1] != 3 or len(values) < 12:
+            prepared.append(None)
+            continue
+        indices = np.linspace(0, len(values) - 1, min(len(values), max_vertices), dtype=int)
+        points = np.asarray(values[indices], dtype=float)
+        if not np.isfinite(points).all():
+            prepared.append(None)
+            continue
+        prepared.append((points, points.min(axis=0), points.max(axis=0)))
+    result = []
+    for i, j in itertools.islice(itertools.combinations(range(len(meshes)), 2), max_pairs):
+        if prepared[i] is None or prepared[j] is None:
+            continue
+        a, amin, amax = prepared[i]
+        b, bmin, bmax = prepared[j]
+        if np.any(amin > bmax + proximity_m) or np.any(bmin > amax + proximity_m):
+            continue
+        # Keep only vertices near the other part's bounds. Padding accommodates
+        # pin clearance and neighboring sections without admitting distant geometry.
+        padding = max(proximity_m, .2 * max(np.max(amax - amin), np.max(bmax - bmin)))
+        aa = a[np.all((a >= bmin - padding) & (a <= bmax + padding), axis=1)]
+        bb = b[np.all((b >= amin - padding) & (b <= amax + padding), axis=1)]
+        if len(aa) < 12 or len(bb) < 12:
+            continue
+        directions = []
+        for points in (aa, bb):
+            centered = points - points.mean(axis=0)
+            _, vectors = np.linalg.eigh(centered.T @ centered)
+            directions.extend(vectors.T)
+        fits = []
+        for direction in directions:
+            if direction[np.argmax(np.abs(direction))] < 0:
+                direction = -direction
+            for fa, fb in itertools.product(_sections(aa, direction), _sections(bb, direction)):
+                pa, ra, ea, alo, ahi = fa
+                pb, rb, eb, blo, bhi = fb
+                if abs(ra - rb) > .1 * max(ra, rb):
+                    continue
+                offset = np.linalg.norm(np.cross(pa - pb, direction))
+                if offset > min(.001, .1 * min(ra, rb)):
+                    continue
+                if min(ahi, bhi) - max(alo, blo) < .05 * min(ahi - alo, bhi - blo):
+                    continue
+                residual = math.sqrt((ea * ea + eb * eb) / 2)
+                fits.append((residual + offset, direction, (pa + pb) / 2, residual, max(ra, rb)))
+        if not fits:
+            continue
+        _, direction, point, residual, radius = min(fits, key=lambda fit: fit[0])
+        evidence = dict(source='geometry-fit', reference='Cylindrical vertex fit; review required',
+                        confidence=float(max(0, min(.9, .8 * (1 - residual / radius)))))
+        result.append(dict(type='revolute', parts=[meshes[i].id, meshes[j].id],
+                           axis_point=point.tolist(), axis_direction=direction.tolist(),
+                           rms_residual_m=residual, evidence=evidence,
+                           uncertainties=[dict(element=meshes[i].id + ':' + meshes[j].id,
+                                               code='axis-fit-pending',
+                                               message='Confirm joint axis and mechanical function.',
+                                               evidence=evidence.copy(), resolution='pending')]))
+    return result
