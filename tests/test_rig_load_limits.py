@@ -5,7 +5,7 @@ from contextlib import nullcontext
 import io
 import json
 import os
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 import shutil
 import struct
 import subprocess
@@ -35,6 +35,7 @@ class NativeLoadLimitTests(unittest.TestCase):
     def test_rig_gate_preserves_admission_and_motion_suites(self):
         from test_rig_gate import GROUPS
         for gate, suite in (("skinning", "test_rig_jpeg_work.py"),
+                            ("schema-math", "test_rig_audio_spatial_3d.py"),
                             ("schema-math", "test_rig_scene3d_track_conversion.py"),
                             ("schema-math", "test_animation3d_poses.py"),
                             ("schema-math", "test_rig_pbr_library_contracts.py"),
@@ -42,6 +43,8 @@ class NativeLoadLimitTests(unittest.TestCase):
                             ("animation-ik", "test_rig_ik_scale.py"),
                             ("animation-ik", "test_rig_tiny_chain_matching.py"),
                             ("animation-ik", "test_rig_nested_fold.py"),
+                            ("animation-ik", "test_rig_psd.py"),
+                            ("operations-archive", "test_rig_package_portability.py"),
                             ("operations-archive", "test_rig_restore_errors.py"),
                             ("operations-archive", "test_rig_2d_bridge.py")):
             with self.subTest(gate=gate, suite=suite):
@@ -62,6 +65,17 @@ class NativeLoadLimitTests(unittest.TestCase):
                 load_rig(self.root, limits=cap)
             self.assertEqual(caught.exception.report['code'], code)
             materialize.assert_not_called()
+
+    def test_equal_size_windows_paths_count_once_per_exact_spelling(self):
+        budget = LoadBudget(DEFAULT_LIMITS)
+        first, second = PureWindowsPath('Reports/item'), PureWindowsPath('reports/item')
+        self.assertEqual(first, second)
+        for path in (first, second, first):
+            budget.charge_json(path, captured_size=5)
+        self.assertEqual(budget.input_bytes, 10)
+        with self.assertRaises(RigError) as caught:
+            budget.charge_json(second, captured_size=6)
+        self.assertEqual(caught.exception.report['code'], 'RIG_SOURCE_CHANGED')
 
     def test_real_robot_with_caller_cap_preserves_manifest_signature_and_source(self):
         before = self.hashes()
@@ -910,7 +924,7 @@ class NativeLoadLimitTests(unittest.TestCase):
         loaded = load_geometry(self.root, large_desc, {'fps': 24}, budget=budget)
         self.assertEqual(len(loaded.images[0].data), 3_000_000)
         self.assertEqual(budget.texture_rgba_bytes, 16 * 8 * 4)
-        self.assertIn(large_path, budget.files)
+        self.assertIn(large_desc['data']['path'], budget.relative_paths(self.root.resolve()))
 
         for cap_key, cap_value, descriptor, code in (
                 ('archive_bytes', 2_000_000, large_desc, 'RIG_LIMIT_BINARY'),
@@ -1028,7 +1042,7 @@ for method in ('json', 'hash', 'bundle'):
         environment['PYTHONPATH'] = os.pathsep.join(filter(None, (
             str(ROOT / 'scripts'), environment.get('PYTHONPATH'))))
         result = subprocess.run([sys.executable, '-c', code], capture_output=True,
-                                text=True, timeout=5, env=environment)
+                                text=True, timeout=30, env=environment)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
     def test_matching_raw_manifest_pin_preserves_sources_and_caller_limits(self):

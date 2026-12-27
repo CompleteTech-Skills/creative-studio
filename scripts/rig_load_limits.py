@@ -144,7 +144,8 @@ class LoadBudget:
         self.limits = limits
         self._lock = RLock()
         self.memory = 0
-        self.files = {}
+        # Windows Path equality folds case even in case-sensitive directories.
+        self.files: dict[str, tuple[Path, int]] = {}
         self.input_bytes = 0
         self.json_bytes = 0
         self.array_bytes = 0
@@ -173,15 +174,22 @@ class LoadBudget:
             cap = self.limits['source_bytes'] if source else self.limits['dependency_bytes']
             require(size <= cap, 'RIG_LIMIT_BINARY', 'Input exceeds its byte budget.',
                     asset=path.name, expected=cap, observed=size)
-            require(path not in self.files or self.files[path] == size, 'RIG_SOURCE_CHANGED',
-                    'Input size changed during admission.', asset=path.name)
-            if path not in self.files:
-                self.files[path] = size
+            key = str(path)
+            previous = self.files.get(key)
+            if previous is not None:
+                require(previous[1] == size, 'RIG_SOURCE_CHANGED',
+                        'Input size changed during admission.', asset=path.name)
+            else:
+                self.files[key] = (path, size)
                 self.input_bytes += size
                 require(self.input_bytes <= self.limits['dependency_bytes'], 'RIG_LIMIT_BINARY',
                         'Aggregate native input files exceed the dependency byte budget.',
                         expected=self.limits['dependency_bytes'], observed=self.input_bytes)
         return size
+
+    def relative_paths(self, root: Path) -> frozenset[str]:
+        with self._lock:
+            return frozenset(path.relative_to(root).as_posix() for path, _ in self.files.values())
 
     def hash(self, path: Path):
         size = self.file(path)

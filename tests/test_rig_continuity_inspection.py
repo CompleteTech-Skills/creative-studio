@@ -685,6 +685,24 @@ class ContinuityInspectionTests(unittest.TestCase):
         with self.assertRaisesRegex(Exception,'REFERENCE|NATIVE_DOCUMENT|SKIN|skin'):
             inspect_asset(self.root,pointer(self.root,self.root/'bad-skin.glb'),dependencies=[texture])
 
+    def test_missing_or_empty_skins_reports_invalid_reference(self):
+        from rig_errors import RigError
+        from rig_import import load_character_model
+
+        for extension in ('glb', 'gltf'):
+            for missing in (True, False):
+                for index in (0, 99, -1):
+                    with self.subTest(extension=extension, missing=missing, index=index):
+                        path, builder = gltf(self.root, 'bad-skin.' + extension)
+                        builder.json['nodes'][1]['skin'] = index
+                        if not missing:
+                            builder.json['skins'] = []
+                        builder.write(path)
+                        with self.assertRaises(RigError) as caught:
+                            load_character_model(path)
+                        self.assertEqual(caught.exception.report['code'], 'RIG_GLTF_REFERENCE')
+                        self.assertIn('Invalid skin index.', str(caught.exception))
+
     def test_source_hash_path_symlink_limits_unknown_fields_and_untrusted_scripts_fail_closed(self):
         path,b=gltf(self.root);good=pointer(self.root,path)
         for bad in [dict(good,sha256='0'*64),dict(good,path='../source.glb'),dict(good,arbitrary=True)]:
