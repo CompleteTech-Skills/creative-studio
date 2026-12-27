@@ -23,6 +23,9 @@ def constraint_order(skeleton: dict, constraints: list[dict]) -> list[dict]:
         if c['type'] in ('hinge', 'swing-twist', 'translation'):
             require('minimum' in c and 'maximum' in c and c['minimum'] <= c['maximum'],
                     'RIG_CONSTRAINT_RANGE', 'Constraint limits must be ordered.')
+        if c['type'] in ('hinge', 'swing-twist'):
+            require(-math.pi <= c['minimum'] <= c['maximum'] <= math.pi,
+                    'RIG_CONSTRAINT_RANGE', 'Angular limits must be within [-pi, pi] radians.')
         if c['type'] in ('hinge', 'swing-twist', 'aim'):
             unit(c.get('axis', [0, 1, 0]))
         if c['type'] in ('ball', 'swing-twist'):
@@ -44,6 +47,21 @@ def constraint_order(skeleton: dict, constraints: list[dict]) -> list[dict]:
     return sorted(constraints, key=lambda c: (priority[c['bone']], c['type'] in ('hinge', 'ball', 'swing-twist', 'locked'), c['id']))
 
 
+def clamp_twist(angle: float, minimum: float, maximum: float) -> float:
+    """Clamp an angle to an arc, measuring endpoint distance around the circle."""
+    # The half turn has two representations, either of which can be in range.
+    for candidate in (angle, angle + math.tau, angle - math.tau):
+        if minimum <= candidate <= maximum:
+            return candidate
+    def distance(endpoint):
+        return abs((angle - endpoint + math.pi) % math.tau - math.pi)
+    lower, upper = distance(minimum), distance(maximum)
+    if math.isclose(lower, upper, rel_tol=0., abs_tol=1e-14):
+        # Preserve the original linear clamp's choice for symmetric limits.
+        return float(np.clip(angle, minimum, maximum))
+    return minimum if lower < upper else maximum
+
+
 def apply_constraints(skeleton: dict, pose: dict, constraints: list[dict], *, ordered=False) -> tuple[dict, list[dict]]:
     result = deepcopy(pose)
     bones = {b['id']: b for b in skeleton['bones']}
@@ -59,7 +77,7 @@ def apply_constraints(skeleton: dict, pose: dict, constraints: list[dict], *, or
         kind = c['type']
         if kind in ('hinge', 'swing-twist'):
             swing, twist = swing_twist(delta, axis)
-            angle = np.clip(signed_twist(twist, axis), c['minimum'], c['maximum'])
+            angle = clamp_twist(signed_twist(twist, axis), c['minimum'], c['maximum'])
             if kind == 'hinge':swing = np.array(IDENTITY_Q)
             elif qangle(swing) > c.get('swing', math.pi):
                 swing = slerp(IDENTITY_Q, swing, c['swing']/qangle(swing))
