@@ -109,12 +109,12 @@ The validation signature covers the receipt digest in
 `foreground.selection_receipt_sha256`, which survives mask corrections.
 Keep new proposals in a sibling directory of the run. The run's
 `foreground-analysis/` directory is reserved for selection evidence.
-Readers also check historical receipt references and retained proposal files.
-For historical records without a receipt path, readers treat a valid
-`receipt_sha256` (64 lowercase hexadecimal digits) paired with a `selected_ids`
-entry from `candidate-1` through `candidate-32` as evidence of a native selection.
-Other applications can reuse those IDs with their own receipt path or with a
-missing or null digest when no other native evidence is present.
+The identity marker, manifest digest, canonical receipt path and retained
+proposal files each trigger verification independently. Without a receipt path,
+a valid `receipt_sha256` and a `selected_ids` entry from `candidate-1` through
+`candidate-32` trigger verification only when `selected_mask` and
+`ambiguous_overlap.overlap_mask` also name the native mask paths. This lets
+manual tools reuse candidate IDs and record an external receipt digest.
 
 The `ambiguous_overlap` record gives the unresolved pixel count, source-space runs
 and retained overlap-mask digest for selected pixels shared with another
@@ -151,8 +151,8 @@ or model-quality evidence. Optional real-model tests in `tests/optional/` run th
 job, keeping optional dependencies outside the strict core delivery suite. They
 verify the pinned digests of the retained
 [NASA astronaut photograph](../examples/decomposition/analysis/README.md) and the
-external Penn-Fudan photograph and ground truth. Dataset
-masks are used only after inference to measure output quality, never as inputs.
+external Penn-Fudan photograph and ground truth. The test captures and verifies
+the mask bytes before inference and decodes those same bytes afterward for scoring.
 Even accurate foreground segmentation is insufficient to close automatic
 anatomy, broad character diversity, or complete semantic-decomposition issues.
 

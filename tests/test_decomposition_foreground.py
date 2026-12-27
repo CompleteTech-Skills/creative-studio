@@ -504,14 +504,19 @@ class ForegroundContracts(unittest.TestCase):
         self.assertEqual(load_decomposition(run)['extensions']['foreground_analysis']['ambiguous_overlap'],
                          overlap)
 
+    def pathless_selection(self):
+        return {'receipt_sha256': sha(self.root / fg.RECEIPT_NAME), 'selected_ids': ['candidate-1'],
+                'selected_mask': {'path': 'masks/foreground-' + 'a' * 24 + '.png', 'sha256': 'b' * 64},
+                'ambiguous_overlap': fg._ambiguity(
+                    fg._mask(self.root, self.receipt['overlap'], (8, 6)), self.receipt['overlap'])}
+
     def test_native_evidence_in_either_copy_requires_selection_without_files(self):
+        pathless = self.pathless_selection()
         for evidence in ({'identity_method': fg.SELECTION_IDENTITY},
                          {'identity_method': fg.SELECTION_IDENTITY, 'receipt': 'studio/brush.json'},
                          {'receipt': fg.RETAINED_RECEIPT},
-                         {'receipt_sha256': '0' * 64, 'selected_ids': ['candidate-1']},
-                         {'receipt': None, 'receipt_sha256': '0' * 64, 'selected_ids': ['candidate-1']},
-                         {'receipt': '', 'receipt_sha256': '0' * 64, 'selected_ids': ['candidate-1']},
-                         {'receipt_sha256': '0' * 64, 'selected_ids': ['hair', f'candidate-{fg.MAX_CANDIDATES}']}):
+                         pathless, {**pathless, 'receipt': None}, {**pathless, 'receipt': ''},
+                         {**pathless, 'selected_ids': ['hair', f'candidate-{fg.MAX_CANDIDATES}']}):
             native = {'extensions': {'foreground_analysis': evidence}}
             manual = {'extensions': {'foreground_analysis': {'method': 'hand-painted'}}}
             for manifest, annotation in ((native, manual), (manual, native)):
@@ -520,9 +525,10 @@ class ForegroundContracts(unittest.TestCase):
                         fg.verify_selection(self.root, manifest, annotation)
 
     def test_studio_receipt_without_native_candidate_ids_is_not_a_selection(self):
+        pathless = self.pathless_selection()
         for ids in (None, [], 'candidate-1', [{'id': 'hair'}], ['candidate-hair', 'candidate-01']):
             with self.subTest(ids=ids):
-                self.assertFalse(fg.is_native_selection({'receipt_sha256': '0' * 64, 'selected_ids': ids}))
+                self.assertFalse(fg.is_native_selection({**pathless, 'selected_ids': ids}))
 
     def test_manual_foreground_extension_survives_edit_and_zip(self):
         for identifier in ('hair', 'candidate-1'):
@@ -533,10 +539,27 @@ class ForegroundContracts(unittest.TestCase):
     def test_pathless_manual_extension_with_null_digest_survives_edit_and_zip(self):
         self.check_manual_foreground_round_trip('candidate-1', receipt_sha256=None)
 
+    def test_pathless_manual_extension_with_external_digest_survives_edit_and_zip(self):
+        digest = hashlib.sha256(b'{"method":"hand-painted"}').hexdigest()
+        self.check_manual_foreground_round_trip('candidate-1', receipt_sha256=digest)
+
+    def test_pathless_selection_requires_native_mask_and_overlap(self):
+        pathless = self.pathless_selection()
+        for field in ('selected_mask', 'ambiguous_overlap'):
+            with self.subTest(field=field):
+                partial = pathless.copy()
+                del partial[field]
+                self.assertFalse(fg.is_native_selection(partial))
+                self.assertFalse(fg.is_native_selection({**partial, field: None}))
+        studio = {'path': 'studio/matte.png', 'sha256': 'a' * 64}
+        self.assertFalse(fg.is_native_selection({**pathless, 'selected_mask': studio}))
+        self.assertFalse(fg.is_native_selection({**pathless, 'ambiguous_overlap': {'overlap_mask': studio}}))
+
     def test_pathless_selection_requires_a_valid_digest(self):
+        pathless = self.pathless_selection()
         for digest in (False, 1, [], {}, '', '0' * 63, '0' * 65, 'g' * 64, '0' * 64 + '\n'):
             with self.subTest(digest=digest):
-                record = {'receipt_sha256': digest, 'selected_ids': ['candidate-1']}
+                record = {**pathless, 'receipt_sha256': digest}
                 self.assertFalse(fg.is_native_selection(record))
 
     def check_manual_foreground_round_trip(self, identifier, **receipt_fields):

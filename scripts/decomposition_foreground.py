@@ -600,10 +600,20 @@ def is_native_selection(record):
     receipt = record.get('receipt')
     if isinstance(receipt, str) and receipt.strip():
         return receipt == RETAINED_RECEIPT
-    # Other applications can use the same candidate IDs. Fall back to the
-    # digest and IDs only for historical records missing a receipt path.
+    # Manual tools can store external receipt digests and reuse candidate IDs.
+    # Recognize a stripped receipt path only alongside both native mask paths.
     digest = record.get('receipt_sha256')
     if not isinstance(digest, str) or not re.fullmatch(HASH['pattern'], digest):
+        return False
+    selected = record.get('selected_mask')
+    overlap = record.get('ambiguous_overlap')
+    if not isinstance(selected, dict) or not isinstance(overlap, dict):
+        return False
+    path = selected.get('path')
+    overlap_mask = overlap.get('overlap_mask')
+    if not (isinstance(path, str) and re.fullmatch(r'masks/foreground-[0-9a-f]{24}\.png', path)
+            and isinstance(overlap_mask, dict)
+            and overlap_mask.get('path') == f'{RETAINED_DIRECTORY}/masks/overlap.png'):
         return False
     identifiers = record.get('selected_ids')
     return (isinstance(identifiers, list) and
