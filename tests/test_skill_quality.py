@@ -160,6 +160,19 @@ class SkillQuality(unittest.TestCase):
                 with self.subTest(guide=guide, snippet=snippet):
                     self.assertIn(snippet, content)
 
+    def test_entry_point_does_not_grow_past_main_and_keeps_execution_guidance(self):
+        # Main's entry point at integration was 14,978 bytes.
+        self.assertLessEqual(len(TEXT.encode("utf-8")), 14_978)
+        execution = section("Execute and preserve evidence")
+        self.assertIn("](references/workflow.md#execution-and-evidence-checklist)", execution)
+        guide = (ROOT / "references/workflow.md").read_text(encoding="utf-8")
+        for detail in ("Keep inferred brand guidance separate, attributed and subordinate",
+                       "Keep the existing claim/token until its output is ingested",
+                       "never disable validation globally", "warning-specific notes",
+                       "exact output locations separately from integration status"):
+            with self.subTest(detail=detail):
+                self.assertIn(detail, guide)
+
     def test_listed_scripts_run(self):
         table = rows("Available Scripts")
         self.assertTrue(table)
