@@ -100,6 +100,19 @@ class SliceTests(unittest.TestCase):
             self.assertEqual(int(next(v for c, v in entity if c == 90)), sum(c == 10 for c, _ in entity))
         self.assertEqual(dxf_text(loops), dxf_text(slice_geometry(tube(), 0.)))
 
+    def test_integer_cut_between_adjacent_float_heights(self):
+        expected = slice_geometry(box(), 0)
+        self.assertEqual(len(expected), 1)
+        for bottom in (2**53, -2**53 - 2):
+            with self.subTest(bottom=bottom):
+                geometry = box()
+                heights = geometry.meshes[0].positions[:, 2]
+                heights[:] = np.where(heights < 0, bottom, bottom + 2)
+                self.assertEqual(slice_geometry(geometry, bottom + 1), expected)
+
+    def test_integer_cut_beyond_float_range(self):
+        self.assertEqual(slice_geometry(box(), 10**400), [])
+
     def test_box_empty_and_coplanar(self):
         loop, = slice_geometry(box(), 0.)
         self.assertEqual((min(x for x,y in loop), max(x for x,y in loop)), (3., 5.))

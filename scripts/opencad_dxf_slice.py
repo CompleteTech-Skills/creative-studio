@@ -22,7 +22,8 @@ def slice_geometry(geometry, z):
     coordinate welding is applied. Mesh topology must share indices at seams.
     A fully coplanar triangle or an open/branching intersection raises ValueError.
     """
-    if isinstance(z, bool) or not isinstance(z, (int, float)) or not math.isfinite(z):
+    if (isinstance(z, bool) or not isinstance(z, (int, float))
+            or (isinstance(z, float) and not math.isfinite(z))):
         raise ValueError('slice Z must be finite')
     cut = Fraction(z)
     rings = []
@@ -65,7 +66,9 @@ def slice_geometry(geometry, z):
             indices = [int(i) for i in face]
             if len(set(indices)) != 3:
                 raise ValueError(f'degenerate triangle in mesh {mesh.id}')
-            signs = [int(positions[i, 2] > z) - int(positions[i, 2] < z) for i in indices]
+            # Python float comparisons preserve integer cuts between adjacent floats.
+            heights = (float(positions[i, 2]) for i in indices)
+            signs = [int(height > z) - int(height < z) for height in heights]
             zeros = [i for i, s in zip(indices, signs) if s == 0]
             if len(zeros) == 3:
                 raise ValueError(f'coplanar triangle in mesh {mesh.id}')
