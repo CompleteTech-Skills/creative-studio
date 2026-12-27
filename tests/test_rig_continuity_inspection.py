@@ -122,6 +122,19 @@ class ContinuityInspectionTests(unittest.TestCase):
         self.assertEqual(d['hierarchy'][1]['skin'], 0)
         self.assertFalse(d['visual_approval']);self.assertEqual(d['semantic_equivalence'],'unverified')
 
+    def test_inspects_non_object_extras_with_generic_morph_name(self):
+        for extras in (None, 'notes', [], {'targetNames': 'smile'}):
+            with self.subTest(extras=extras):
+                path, builder = gltf(self.root, skinned=True)
+                builder.json['asset']['extras'] = None
+                builder.json['nodes'][2]['extras'] = ['notes']
+                builder.json['meshes'][0]['extras'] = extras
+                builder.write(path)
+                inspection = inspect_asset(self.root, pointer(self.root, path))['inspection']
+                self.assertFalse(inspection['fixture'])
+                self.assertIn(digest('morph-0'), inspection['meshes'][0]['morphs'])
+                self.assertEqual(len(inspection['skins']['mesh-1-0']['joints']), 2)
+
     def test_saved_and_restored_native_rig_inspection_is_read_only(self):
         from rig_package import package_rig, restore_rig
         from rig_test_helpers import fixture
