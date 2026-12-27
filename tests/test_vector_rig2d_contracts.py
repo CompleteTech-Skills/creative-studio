@@ -4,6 +4,7 @@ from copy import deepcopy
 import io
 import hashlib
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -417,13 +418,35 @@ class CommandTests(unittest.TestCase):
                 self.assertEqual('Permission denied' in report['message'], isinstance(error, OSError))
 
     def test_symbolic_links_and_link_loops_are_refused(self):
-        for name, target in (('linked.json', 'document.json'), ('loop', 'loop')):
+        for name, target in (('linked.json', 'document.json'), ('loop', 'loop'), ('broken', 'missing')):
             try:
                 (self.root / name).symlink_to(target)
             except OSError:
                 return  # The delivery gate counts a skip as a failure, and some Windows accounts cannot link.
             self.rejects('VECTOR_RIG2D_FILE', self.root / name)
         self.rejects('VECTOR_RIG2D_FILE', self.root / 'loop/document.json')
+        if os.name == 'posix':
+            for bad in (self.root / 'loop/../document.json', self.root / 'broken/../document.json'):
+                with self.subTest(path=str(bad)):
+                    self.rejects('VECTOR_RIG2D_FILE', bad)
+
+    def test_invalid_parent_segments_before_dotdot_are_refused_on_posix(self):
+        present = self.root / 'present'
+        present.mkdir()
+        status, result = self.run_cli('validate', '--file', str(present / '../document.json'))
+        self.assertEqual((status, result['ok']), (0, True))
+        if os.name == 'posix':
+            for bad in (
+                    self.root / 'alice_absent/../document.json',
+                    EXAMPLES / 'absent/../mascot.rig.json',
+                    self.manifest / '../document.json',
+                    str(self.manifest) + '/',
+                    str(self.manifest) + '/.',
+            ):
+                with self.subTest(path=str(bad)):
+                    report = self.rejects('VECTOR_RIG2D_FILE', bad)
+                    self.assertNotIn('alice', json.dumps(report))
+                    self.assertNotIn('absent', json.dumps(report))
 
     def isolated(self, body, packages, *arguments):
         """Run the command with stand-ins for the named packages that execute body."""
