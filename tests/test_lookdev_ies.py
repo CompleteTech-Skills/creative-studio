@@ -133,6 +133,16 @@ class IESTests(unittest.TestCase):
         expected = 1e100 * math.ulp(0.0) / 90
         self.assertAlmostEqual(data.sample_candela(90, -math.ulp(0.0)) / expected, 1)
 
+    def test_subnormal_interpolation_across_rows(self):
+        q = math.ulp(0.0)
+        for upper, expected in ((90, q), (450, 3 * q)):
+            data = parse_ies(fixture(vertical='0 90', horizontal='0 90',
+                                     counts='2 2', samples=f'0 90 0 {upper}'))
+            with self.subTest(upper=upper):
+                self.assertEqual(data.sample_candela(q, 0), q)
+                self.assertEqual(data.sample_candela(q, 90), (upper // 90) * q)
+                self.assertEqual(data.sample_candela(q, 45), expected)
+
     def test_negative_azimuth_near_full_wrap(self):
         data = parse_ies(fixture(vertical='0 90', horizontal='0 270 360',
                                  counts='2 3', samples='0 0 0 9e16 0 0'))

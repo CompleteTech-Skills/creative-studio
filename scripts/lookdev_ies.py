@@ -61,11 +61,14 @@ class Photometry:
         if not vertical[0] <= theta_deg <= vertical[-1]:
             return 0.0
         v_near, v_far, distance, width = _bracket(vertical, theta_deg)
+        # Preserve tiny vertical contributions until the horizontal blend is
+        # complete. The sample bound leaves ample headroom for this scale.
+        scale = 2.0**128
         def row_value(row):
-            return _interpolate(row[v_near], row[v_far], distance, width)
+            return _interpolate(row[v_near] * scale, row[v_far] * scale, distance, width)
         horizontal = self.horizontal_angles
         if len(horizontal) == 1:
-            return row_value(self.candela[0])
+            return row_value(self.candela[0]) / scale
         if horizontal[-1] in (90, 180):
             # Keep integer offsets exact until the whole turns are removed.
             period = 2 * int(horizontal[-1])
@@ -78,7 +81,7 @@ class Photometry:
                 phi += 360
         h_near, h_far, offset, span = _bracket(horizontal, phi)
         return _interpolate(row_value(self.candela[h_near]), row_value(self.candela[h_far]),
-                            offset, span)
+                            offset, span) / scale
 
     def luminous_flux(self):
         """Integrate the interpolated distribution over the sphere, in lumens."""
