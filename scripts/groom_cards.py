@@ -74,12 +74,14 @@ def generate_geometry(guide):
 
     positions = []
     uv = []
+    tangents = []
     previous_tangent = frame = None
     width_parameters = np.linspace(0, 1, len(widths))
     for row in range(segments + 1):
         t = row / segments
         center, derivative = _sample(points, spline, t)
         tangent = _unit(derivative)
+        tangents.append(tangent)
         if frame is None:
             axis = np.eye(3)[np.argmin(np.abs(tangent))]
             frame = _unit(np.cross(tangent, axis))
@@ -119,6 +121,21 @@ def generate_geometry(guide):
         portable = positions.astype(np.float32).astype(float)
     if not np.isfinite(portable).all():
         raise ValueError('Geometry cannot be represented in glTF')
+    if sides > 1:
+        rings = portable.reshape(segments + 1, stride, 3)[:, :sides]
+        for a in range(sides):
+            for b in range(a + 1, sides):
+                if np.any(np.all(rings[:, a] == rings[:, b], axis=1)):
+                    raise ValueError('Guide produces collapsed float32 tube ring')
+        # Translate before taking cross products to avoid cancellation at large coordinates.
+        relative = rings - rings[:, :1]
+        area = np.cross(relative, np.roll(relative, -1, axis=1)).sum(axis=1)
+        tangents = np.asarray(tangents)
+        edges = np.roll(rings, -1, axis=1) - rings
+        turns = np.cross(edges, np.roll(edges, -1, axis=1))
+        if (np.any(np.sum(area * tangents, axis=1) <= 0)
+                or np.any(np.sum(turns * tangents[:, None, :], axis=2) < 0)):
+            raise ValueError('Guide produces collapsed or inverted float32 tube ring')
     faces = positions[triangles]
     face_normals = np.cross(faces[:, 1]-faces[:, 0], faces[:, 2]-faces[:, 0])
     portable_faces = portable[triangles]
