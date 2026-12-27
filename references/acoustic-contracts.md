@@ -129,8 +129,11 @@ Walls are named by coordinate because left and right depend on who looks. For a 
 Store source and listener positions and listener directions in room coordinates. The inverse
 transform uses `-turn_deg`. `room_coordinates(geometry, scene_vector, direction=False)` applies
 it to a Scene3D position. Pass `direction=True` for a direction. Both geometries use room axes
-for their reflection planes. Other shapes, furniture, openings and two materials on one wall
-have no field. For a wall of two materials, add a material that averages them by area.
+for their reflection planes. Other shapes, furniture, openings and multiple materials on one wall
+have no field. For a wall with multiple materials, add a combined material: in each band, average
+`absorption` by area, and weight `scattering` by returning energy `area * (1 - absorption)` (the
+sum of `area * (1 - absorption) * scattering` divided by the sum of `area * (1 - absorption)`, or
+`0` when nothing returns).
 
 The source and the listener must be at least 0.01 m from every wall and from each other.
 The length of each of `forward` and `up` must be within 0.000001 of 1, and the absolute value

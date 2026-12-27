@@ -685,6 +685,53 @@ class ContractTests(unittest.TestCase):
         self.assertIn('Molleton curtain, 18 oz per square yard', value['materials'][5]['source'])
         self.assertIn('Molleton curtain, 18 oz per square yard', GUIDE.read_text(encoding='utf-8'))
 
+    def test_mixed_wall_material_guide_weights_scattering_by_returning_energy(self):
+        guide = ' '.join(GUIDE.read_text(encoding='utf-8').split())
+        self.assertNotIn('averages them by area', guide)
+        self.assertIn('average `absorption` by area', guide)
+        self.assertIn('area * (1 - absorption) * scattering', guide)
+        self.assertIn('sum of `area * (1 - absorption)`', guide)
+        self.assertIn('`0` when nothing returns', guide)
+
+        def combine(patches):
+            total_area = sum(area for area, _ in patches)
+            absorption, scattering = [], []
+            for band in range(len(BANDS_HZ)):
+                a = sum(area * mat['absorption'][band] for area, mat in patches) / total_area
+                returning = sum(area * (1 - mat['absorption'][band]) for area, mat in patches)
+                s = (sum(area * (1 - mat['absorption'][band]) * mat['scattering'][band]
+                         for area, mat in patches) / returning if returning > 0 else 0.0)
+                absorption.append(a)
+                scattering.append(s)
+            return dict(id='mixed', absorption=absorption, scattering=scattering, source='combined by area')
+
+        by_id = {item['id']: item for item in standard_materials()['materials']}
+        half_foam_concrete = combine([(1, by_id['acoustic_foam']), (1, by_id['concrete'])])
+        self.assertAlmostEqual(half_foam_concrete['absorption'][5], 0.51)
+        self.assertAlmostEqual(half_foam_concrete['scattering'][5], 0.05)
+        self.assertAlmostEqual((1 - half_foam_concrete['absorption'][5]) * half_foam_concrete['scattering'][5], 0.0245)
+        self.assertAlmostEqual((1 - half_foam_concrete['absorption'][5]) * (1 - half_foam_concrete['scattering'][5]),
+                               0.4655)
+
+        unequal = [(2, by_id['acoustic_foam']), (3, by_id['carpet']), (5, by_id['concrete'])]
+        three_way = combine(unequal)
+        total_area = sum(area for area, _ in unequal)
+        for band in range(len(BANDS_HZ)):
+            a, s = three_way['absorption'][band], three_way['scattering'][band]
+            expected_return = sum(area * (1 - mat['absorption'][band]) for area, mat in unequal) / total_area
+            expected_diffuse = sum(area * (1 - mat['absorption'][band]) * mat['scattering'][band]
+                                   for area, mat in unequal) / total_area
+            expected_specular = sum(area * (1 - mat['absorption'][band]) * (1 - mat['scattering'][band])
+                                    for area, mat in unequal) / total_area
+            self.assertAlmostEqual(1 - a, expected_return)
+            self.assertAlmostEqual((1 - a) * s, expected_diffuse)
+            self.assertAlmostEqual((1 - a) * (1 - s), expected_specular)
+
+        dead = combine([(1, material('a', 1, 0.2)), (3, material('b', 1, 0.8))])
+        self.assertEqual(dead['absorption'], [1.0] * 6)
+        self.assertEqual(dead['scattering'], [0.0] * 6)
+        validate_contract(table(half_foam_concrete, dict(three_way, id='three-way'), dict(dead, id='dead')))
+
     def test_skill_links_to_acoustics_from_3d_foundations(self):
         skill = (ROOT / 'SKILL.md').read_text(encoding='utf-8')
         foundations = skill.split('## 3D document foundations\n', 1)[1].split('\n## ', 1)[0]
