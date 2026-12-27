@@ -1,7 +1,11 @@
 import math
+import subprocess
+import sys
 import unittest
+from pathlib import Path
 
-from scripts.cad_kinematics_couplers import FourBarError, solve_four_bar
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
+from cad_kinematics_couplers import FourBarError, solve_four_bar
 
 
 class FourBarTests(unittest.TestCase):
@@ -51,6 +55,22 @@ class FourBarTests(unittest.TestCase):
                 self.assertEqual(caught.exception.code, code)
                 self.assertNotIn('nan', str(caught.exception).lower())
                 self.assertNotIn('inf', str(caught.exception).lower())
+
+    def test_world_coordinate_precision_loss(self):
+        offset = 2**53
+        for branch in ('elbow_up', 'elbow_down'):
+            with self.subTest(branch=branch), self.assertRaisesRegex(ValueError, 'precision'):
+                solve_four_bar((offset, offset), (offset + 2, offset),
+                               1, 1, 1, 0, branch)
+
+    def test_import_with_delivery_runner_paths(self):
+        root = Path(__file__).resolve().parents[1]
+        code = ("import sys; sys.path[:0] = sys.argv[1:]; "
+                "import test_rig_cad_four_bar")
+        result = subprocess.run([sys.executable, '-I', '-c', code,
+                                 str(root / 'scripts'), str(root / 'tests')],
+                                capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_invalid_inputs(self):
         for args in [((0, 0), (1, 0), 0, 1, 1, 0, 'elbow_up'),

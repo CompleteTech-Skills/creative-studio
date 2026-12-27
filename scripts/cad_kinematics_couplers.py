@@ -38,6 +38,8 @@ def solve_four_bar(fixed_input, fixed_output, input_length, coupler_length,
     Lengths must be positive; all inputs and resulting coordinates must be
     finite. Near-degenerate configurations within floating-point tolerance
     are reported as singular or coincident instead of selecting a branch.
+    If world coordinates cannot preserve the solution to relative precision
+    2e-12 per link, a ValueError is raised.
     """
     try:
         a = tuple(float(v) for v in fixed_input)
@@ -84,6 +86,24 @@ def solve_four_bar(fixed_input, fixed_output, input_length, coupler_length,
     c = (a[0] + cx * scale, a[1] + cy * scale)
     if not all(math.isfinite(v) for v in (*b, *c)):
         raise ValueError("linkage coordinates exceed the finite numeric range")
-    return FourBarResult(b, c, math.atan2(by, bx),
-                         math.atan2(cy - by, cx - bx),
-                         math.atan2(cy - dy / scale, cx - dx / scale))
+    # Check each rounded world-space link against its local solution, including
+    # direction: lengths alone cannot detect a rotated or reflected link.
+    actual = tuple(((q[0] - p[0]) / scale, (q[1] - p[1]) / scale)
+                   for p, q in ((a, b), (b, c), (d, c)))
+    expected = ((bx, by), (cx - bx, cy - by),
+                (cx - dx / scale, cy - dy / scale))
+    for (x, y), (ex, ey) in zip(actual, expected):
+        length = math.hypot(ex, ey)
+        if (not all(math.isfinite(v) for v in (x, y)) or length == 0 or
+                math.hypot(x - ex, y - ey) > 2e-12 * length):
+            raise ValueError("insufficient precision for world coordinates")
+    # Use normalized vectors for the orientation test to avoid overflow.
+    (ix, iy), (kx, ky), (ox, oy) = actual
+    vx, vy = kx - ox, ky - oy  # fixed output minus input pivot
+    vlen, klen = math.hypot(vx, vy), math.hypot(kx, ky)
+    if (vlen == 0 or klen == 0 or
+            side * ((vx / vlen) * (ky / klen) -
+                    (vy / vlen) * (kx / klen)) <= 0):
+        raise ValueError("insufficient precision for branch orientation")
+    return FourBarResult(b, c, math.atan2(iy, ix),
+                         math.atan2(ky, kx), math.atan2(oy, ox))
