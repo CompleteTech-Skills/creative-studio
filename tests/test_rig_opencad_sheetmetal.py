@@ -42,6 +42,29 @@ class SheetMetalTests(unittest.TestCase):
             self.assertEqual(line.attrib['y1'], '0')
             self.assertEqual(float(line.attrib['y2']), 12)
 
+    def test_svg_uses_plain_numbers_for_numeric_subclasses(self):
+        class WrappedFloat(float):
+            def __repr__(self):
+                return f'WrappedFloat({float(self)})'
+
+        class WrappedInt(int):
+            def __repr__(self):
+                return f'WrappedInt({int(self)})'
+
+        for width, expected in ((WrappedFloat(12.5), '12.5'),
+                                (WrappedInt(2**53 + 1), '9007199254740993')):
+            with self.subTest(width=width):
+                flanges = (Flange(20, WrappedInt(90), 'up'), Flange(20))
+                flat = unfold(SheetMetalSpec(1, 0, width, flanges))
+                root = ET.fromstring(to_svg(flat))
+                self.assertEqual(root.get('height'), expected + 'mm')
+                self.assertEqual(root.get('viewBox').split()[3], expected)
+                points = root.find('.//{*}polygon').get('points').split()
+                self.assertEqual([p.split(',')[1] for p in points], ['0', '0', expected, expected])
+                line = root.find('.//{*}line')
+                self.assertEqual(line.get('y2'), expected)
+                self.assertEqual(line.get('data-angle-deg'), '90')
+
     def test_svg_preserves_small_dimensions_and_near_edge_bends(self):
         ns = {'s': 'http://www.w3.org/2000/svg'}
         for width in (5, 1e-7):

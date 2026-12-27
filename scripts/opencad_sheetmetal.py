@@ -127,9 +127,11 @@ def unfold(spec: SheetMetalSpec) -> FlatPattern:
 
 def to_svg(pattern: FlatPattern) -> str:
     """Serialize the pattern as an SVG with millimeter dimensions and layers."""
-    # repr preserves every finite float on a round trip, including tiny widths
-    # and bend coordinates close to an edge.
-    fmt = repr
+    # Use the built-in representations to preserve precision without subclass
+    # wrappers such as np.float64(...), which are invalid SVG numbers.
+    def fmt(value):
+        return int.__repr__(value) if isinstance(value, int) else float.__repr__(value)
+
     svg = ET.Element('svg', {'xmlns': 'http://www.w3.org/2000/svg',
                             'width': fmt(pattern.length_mm) + 'mm',
                             'height': fmt(pattern.width_mm) + 'mm',
