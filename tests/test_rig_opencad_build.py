@@ -79,6 +79,26 @@ class OpenCADBuildTests(unittest.TestCase):
         value['artifacts'][0]['file']['path'] = 'part-two/mesh.glb'
         contracts.validate_contract(value)
 
+    def test_space_padded_device_stems(self):
+        for field, path in (('output', 'NUL .glb'), ('source', 'aux .scad'),
+                            ('dependency', 'lib/CoNoUt$   .dir.v1/part.scad')):
+            with self.subTest(path=path):
+                value = copy.deepcopy(self.build)
+                records = dict(source=value['source']['file'], dependency=value['dependencies'][0],
+                               output=value['artifacts'][0]['file'])
+                records[field]['path'] = path
+                self.rejected(value)
+
+    def test_component_utf8_byte_limit(self):
+        for stem in ('a' * 251, 'é' * 125 + 'a'):
+            for pattern in ('out/{}.glb', 'out/{}.dir/mesh.glb'):
+                with self.subTest(pattern=pattern, stem=stem):
+                    output = self.build['artifacts'][0]['file']
+                    output['path'] = pattern.format(stem)
+                    contracts.validate_contract(self.build)
+                    output['path'] = pattern.format(stem + 'a')
+                    self.rejected(self.build, 'OPENCAD_PATH')
+
     def test_malformed_records(self):
         cases = []
         def case(mutate):

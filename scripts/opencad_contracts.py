@@ -3,16 +3,15 @@
 A valid receipt is a declaration, not evidence that CAD ran or files match.
 """
 from copy import deepcopy
-import re
 import unicodedata
 
+from portable_paths import is_windows_device_name
 from rig_contracts import COORDINATES, arr, obj
 from rig_errors import RigError, finite_json, portable_name, require
 
 LIMITS = dict(file_bytes=256 * 1024**2, total_bytes=1024**3, files=4096,
               vertices=1_000_000, triangles=2_000_000, parts=4096,
               memory_bytes=2 * 1024**3, parameters=256, timeout_seconds=300)
-_NUMBERED_DEVICE = re.compile(r'(?:com|lpt)[0-9¹²³] *(?:[.]|$)', re.IGNORECASE)
 
 
 def schemas():
@@ -69,8 +68,10 @@ def validate_contract(value):
     files, aliases = {}, {}
     for item in inputs + outputs:
         path = portable_name(item['path'])
-        require(not any(_NUMBERED_DEVICE.match(part) for part in path.split('/')),
-                'OPENCAD_PATH', 'Windows device names cannot be file paths.')
+        for part in path.split("/"):
+            require(not is_windows_device_name(part), 'OPENCAD_PATH', 'Windows device names cannot be file paths.')
+            require(len(part.encode('utf-8')) <= 255, 'OPENCAD_PATH',
+                    'Path components cannot exceed 255 UTF-8 bytes.')
         alias = unicodedata.normalize('NFC', path).casefold()
         require(path == unicodedata.normalize('NFC', path), 'OPENCAD_PATH', 'Paths must use Unicode NFC.')
         require(alias not in aliases or aliases[alias] == path, 'OPENCAD_PATH', 'Case-colliding paths.')
