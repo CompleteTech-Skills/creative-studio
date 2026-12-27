@@ -11,8 +11,10 @@ from pathlib import Path
 import sys
 import tempfile
 import traceback
+import tracemalloc
 import unittest
 from unittest import mock
+import warnings
 import wave
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -20,6 +22,7 @@ sys.path.insert(0, str(ROOT / 'scripts'))
 import production_contracts as contracts
 import production_foley as foley
 import production_performance as performance
+import production_render as render
 from production_contracts import load_project, validate_structure
 from production_fixture import build_fixture_project, refresh_project_hashes
 from production_render import audio_fixture, render_scene, sample_at_frame, validate_render
@@ -50,6 +53,23 @@ def brightness(samples, rate):
 
 
 class SynthesisTests(unittest.TestCase):
+    def test_long_mix_does_not_need_a_python_index_per_sample(self):
+        # A run of nonzero samples with a one-unit rounding residue.
+        count = 100000
+        tracing = tracemalloc.is_tracing()
+        if not tracing:
+            tracemalloc.start()
+        try:
+            before = tracemalloc.get_traced_memory()[0]
+            tracemalloc.reset_peak()
+            samples = foley._quantize(1 if n % 2 else -1 for n in range(count + 1))
+            peak = tracemalloc.get_traced_memory()[1] - before
+        finally:
+            if not tracing:
+                tracemalloc.stop()
+        self.assertEqual(0, sum(samples))
+        self.assertLess(peak, count * 10)
+
     def test_every_sound_is_exact_unclipped_centered_and_silent_at_both_ends(self):
         for sound in foley.SOUNDS:
             for rate in foley.SAMPLE_RATES:
@@ -331,6 +351,18 @@ class CueTests(unittest.TestCase):
                                 {'frame': 3, 'value': offset}, {'frame': 4, 'value': [0, 0]}]}}}}
                     self.assertEqual(expected, self.steps(shot='reuse'))
 
+    def test_exact_stillness_threshold_is_silent(self):
+        self.feet((0, 2))
+        with self.edit('second-scene.json') as scene:
+            # At world Y=100, subtracting 99.99 rounds just above .01.
+            scene['continuity'] = []
+            actor = scene['shots'][0]['instances'][0]
+            actor['position'][1] = 100
+            actor['clips'][0]['start_frame'] = 4
+            actor['tracks'] = {'root': {'offset': {'interpolation': 'step',
+                'keys': [{'frame': 0, 'value': [0, -.01]}, {'frame': 4, 'value': [0, 0]}]}}}
+        self.assertEqual([], self.steps(shot='reuse'))
+
     def test_a_hidden_actor_makes_no_sound(self):
         self.feet((3, 6), (8, 12))
         with self.edit('first-scene.json') as scene:
@@ -518,6 +550,40 @@ class CueTests(unittest.TestCase):
                 else:
                     self.rejects('FOLEY_RATE', foley.cue_sheet, bundle, shot_id='exchange')
 
+    def test_existing_scene_audio_must_be_renderable_and_unchanged(self):
+        self.second_shot()
+        self.speak(shot=1)
+        path = self.root / 'audio' / 'line.wav'
+        bundle = load_project(self.root)
+        data = path.read_bytes()
+        path.write_bytes(data[:-2])
+        self.rejects('FOLEY_PROJECT_AUDIO', foley.cue_sheet, bundle, shot_id='exchange')
+        with self.edit('first-scene.json') as scene:
+            scene['shots'][1]['audio'][0]['file']['sha256'] = contracts.file_sha(path)
+        # A matching hash alone cannot make a truncated stream playable.
+        self.rejects('FOLEY_PROJECT_AUDIO', foley.cue_sheet, load_project(self.root), shot_id='exchange')
+        path.write_bytes(data[:-1] + bytes([data[-1] ^ 1]))
+        self.rejects('FOLEY_PROJECT_AUDIO', foley.cue_sheet, bundle, shot_id='exchange')
+
+    def test_full_stereo_scene_must_fit_even_for_one_short_track(self):
+        self.second_shot()
+        bundle = load_project(self.root)
+        count = sample_at_frame(24, 48000, bundle['project']['render']['fps'])
+        size = 44 + 4 * count
+        for name, limit in [('MAX_AUDIO_BYTES', size), ('MAX_AUDIO_SAMPLES', count)]:
+            with self.subTest(limit=name), mock.patch.object(render, name, limit - 1):
+                self.rejects('FOLEY_LIMIT', foley.cue_sheet, bundle, shot_id='exchange')
+            with mock.patch.object(render, name, limit):
+                foley.cue_sheet(bundle, shot_id='exchange')
+
+        # With 24 kHz scene audio the longer, silent second shot is still
+        # rendered at 48 kHz on its own before the scene can be assembled.
+        with self.edit('first-scene.json') as scene:
+            scene['shots'][1]['duration_frames'] = 24
+        with mock.patch.object(render, 'MAX_AUDIO_BYTES', size - 1):
+            self.rejects('FOLEY_LIMIT', foley.cue_sheet, load_project(self.root),
+                         shot_id='exchange', sample_rate=24000)
+
     def test_a_second_foley_track_and_a_full_scene_are_refused(self):
         self.second_shot()
         self.speak(shot=1)
@@ -616,6 +682,13 @@ class CueTests(unittest.TestCase):
         self.assertFalse(target.exists())
         self.assertEqual(edited, (self.root / path).read_bytes())
 
+    def test_rewritten_scene_must_not_break_other_hash_references(self):
+        with self.edit('cast.json') as cast:
+            cast['characters'][0]['provenance']['references'] = [self.read('project.json')['scenes'][0]]
+        target = self.home / 'cues'
+        self.rejects('FOLEY_EXISTS', foley.export_cues, self.root, target, shot_id='exchange')
+        self.assertFalse(target.exists())
+
     def test_source_budget_includes_rewritten_scene_and_only_new_wavs(self):
         self.second_shot()
         _, sheet, folder = self.export()
@@ -659,6 +732,17 @@ class CueTests(unittest.TestCase):
         frames = [call.args[3] for call in evaluate.call_args_list if call.args[1]['id'] == 'answer']
         self.assertEqual(7, max(frames))
 
+    def test_excess_footfall_stops_before_collecting_later_placement_markers(self):
+        self.feet((0, 1), mode='loop')
+        with self.edit('second-scene.json') as scene:
+            scene['continuity'] = []
+            actor = scene['shots'][0]['instances'][0]
+            actor['clips'] = [dict(actor['clips'][0], start_frame=n, end_frame=n + 2) for n in range(0, 12, 2)]
+        bundle = load_project(self.root)
+        with mock.patch.object(foley, '_played_feet', wraps=foley._played_feet) as markers:
+            self.rejects('FOLEY_LIMIT', foley.shot_events, bundle, 'reuse', remaining=0)
+        self.assertLessEqual(markers.call_count, 1)
+
     def test_excess_handoff_stops_before_next_shot(self):
         self.second_shot()
         bundle = load_project(self.root)
@@ -673,6 +757,17 @@ class CueTests(unittest.TestCase):
             self.rejects('FOLEY_LIMIT', foley.cue_sheet, bundle, shot_id='exchange')
         with mock.patch.object(foley, 'MAX_TRACK_SECONDS', .1):
             self.rejects('FOLEY_LIMIT', foley.cue_sheet, bundle, shot_id='exchange')
+
+    def test_export_cannot_create_directories_inside_the_project(self):
+        target = self.root / 'new' / 'cues'
+        self.rejects('FOLEY_OUTPUT', foley.export_cues, self.root / 'project.json', target, shot_id='exchange')
+        self.assertFalse(target.parent.exists())
+
+    def test_cleanup_failure_cannot_undo_publication(self):
+        target = self.home / 'tap.wav'
+        with mock.patch.object(tempfile.TemporaryDirectory, '_rmtree', side_effect=PermissionError):
+            result = foley.write_sound('prop_handoff_tap', target)
+        self.assertEqual(result['sha256'], contracts.file_sha(target))
 
     def test_failures_name_no_local_path_and_leave_nothing_behind(self):
         target = self.home / 'new' / 'cues'
@@ -697,6 +792,18 @@ class CueTests(unittest.TestCase):
             self.rejects('FOLEY_DEPENDENCY', foley.export_cues, self.root, target, shot_id='exchange')
 
     if os.name == 'posix':
+        def test_output_parent_cannot_redirect_a_write(self):
+            alias = self.home / 'alias'
+            alias.symlink_to(self.root, target_is_directory=True)
+            self.rejects('FOLEY_OUTPUT', foley.export_cues, self.root, alias / 'cues', shot_id='exchange')
+            self.assertFalse((self.root / 'cues').exists())
+
+        def test_output_cannot_traverse_a_regular_file(self):
+            blocked = self.home / 'file'
+            blocked.touch()
+            self.rejects('FOLEY_OUTPUT', foley.write_sound, 'prop_handoff_tap', blocked / '..' / 'tap.wav')
+            self.assertFalse((self.home / 'tap.wav').exists())
+
         def test_a_dangling_destination_link_is_refused(self):
             target = self.home / 'link'
             missing = self.home / 'missing'
@@ -705,6 +812,22 @@ class CueTests(unittest.TestCase):
             self.rejects('FOLEY_EXISTS', foley.export_cues, self.root, target, shot_id='exchange')
             self.assertEqual(missing, target.readlink())
             self.assertFalse(missing.exists())
+
+    def test_cli_usage_and_decoder_diagnostics_are_path_free(self):
+        def noisy_load(project):
+            warnings.warn(str(project))
+            raise ValueError
+
+        for code, args in [('FOLEY_PROJECT', ['cues', '--project', str(self.root), '--shot', 'exchange',
+                                              '--destination', str(self.home / 'out')]),
+                           ('FOLEY_USAGE', ['synthesize', '--sound', str(self.root)]),
+                           ('FOLEY_USAGE', ['cues', '--seed', str(self.root)])]:
+            errors = io.StringIO()
+            with self.subTest(code=code, command=args[0]), mock.patch.object(
+                    contracts, 'load_project', side_effect=noisy_load), contextlib.redirect_stderr(errors):
+                self.assertEqual(2, foley.main(args))
+                self.assertNotIn(self.home.name, errors.getvalue())
+                self.assertEqual(code, json.loads(errors.getvalue())['error']['code'])
 
     def test_command_line(self):
         def run(*args):

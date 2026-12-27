@@ -217,19 +217,21 @@ python scripts/production_foley.py synthesize \
 
 The sounds are `footstep_soft`, `footstep_stone`, `prop_handoff_tap`, `servo_whir` and `chime_gentle`. Each is a mono 16-bit WAV at 24 or 48 kHz, from 0.01 to 10 seconds long. It starts and ends at zero, its samples sum to zero, and it peaks at -12 dBFS. The same sound, seed, rate and duration give the same bytes on every platform. `synthesize` is the way to get the servo and the chime, which no authored event asks for.
 
-`cues` reads the project and never changes it. It writes a new folder with `cue-sheet.json` and one WAV per shot that has events. A shot gets a single track however many steps it has, because a render mixes at most 32 tracks for a whole scene.
+`cues` reads the project and never changes it. Choose a new destination outside the project. The folder contains `cue-sheet.json` and one WAV per shot that has events. A shot gets a single track however many steps it has, because a render mixes at most 32 tracks for a whole scene. A sheet can contain up to 4,096 cues and each track can span up to ten minutes.
 
 - **Footfalls** start on the first frame of an authored `foot` contact during clip playback when the character and foot component are visible. Add a contact to the clip for each landing you want to hear. A contact that continues across a loop or a cut between clips sounds only once. A retained pose can carry an existing contact through a gap. At a clip entry, if the previous frame was outside playback or the outgoing placement never played a foot marker for that same component and anchor, a new contact sounds only if its anchor came down by more than 0.01 world pixels since the previous frame. When adjacent shots declare position continuity for the character, frame 0 uses the preceding shot’s last displayed frame and the same clip entry rule. Otherwise only a looping clip can cue a step at frame 0, using the last frame of its cycle.
 - **Handoffs** use `prop_handoff_tap` on the frame of an ownership change when the prop is visible.
-- **Rate:** the WAVs use the rate of the audio already in the scene, or 48 kHz when it has none.
+- **Rate** follows the existing scene audio. All tracks must be 16-bit mono or stereo PCM WAVs at the same supported rate. With no existing audio, the default is 48 kHz. Even with `--shot`, the full scene and each shot must fit the renderer's 512 MiB stereo WAV limit.
 - **Timing** uses the scene timeline even with `--shot`. Each cue's `start_sample` is the rounded scene sample of the event minus the rounded scene sample of the shot's first frame. A standalone shot render reuses the same WAV, so a cue can differ from its rounded shot-local position by one sample.
 - **Evidence:** `cues` in the sheet lists each event's frame, source, sound, seed and samples. Every track's provenance has the origin `synthetic-foley`.
 
-To use the sheet, work on a copy of the project:
+The WAV generator writes standard little-endian PCM. Use a little-endian host for scene mixing. The existing renderer swaps native samples an extra time on big-endian hosts, which can affect gain and overlapping tracks.
+
+To use the sheet, work on a copy of the project. If another source records the scene's hash as evidence, preserve that scene and give the editable version its own path before exporting.
 
 1. Copy only missing WAVs to the paths listed in the sheet, creating missing directories under `audio/foley`. Never replace files or follow links. Skip an existing regular file only if its SHA-256 matches the sheet. Stop if a file differs or a directory is blocked.
 2. Append `shots.<shot-id>.audio` from the sheet to the `audio` list of that shot in its scene file. To match the exporter's checks for the 16 MiB scene and 1 GiB project source limits, save the updated scene with `scene_path.write_bytes((json.dumps(scene, indent=2) + "\n").encode("utf-8"))`.
-3. Put the scene file's new SHA-256 in `project.json`, then run `production.py validate`.
+3. Replace the scene's SHA-256 in `project.json` without changing the file's formatting, then run `production.py validate`.
 
 This changes the shot, so its reviews need renewal. Lower `gain` in a record to make its track quieter; run `cues` again with another seed for different steps. Nobody has listened to the result, so listen before approving it.
 

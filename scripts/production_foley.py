@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import argparse
 from array import array
+from contextlib import suppress
 from fractions import Fraction
 import hashlib
 import io
@@ -20,6 +21,7 @@ from random import Random
 import stat
 import sys
 import tempfile
+import warnings
 import wave
 
 from atomic_publish import _rename_no_replace
@@ -36,7 +38,6 @@ PEAK = 8192
 MAX_PEAK = 29000
 MAX_CUES = 4096
 MAX_TRACK_SECONDS = 600
-MAX_SCENE_TRACKS = 32  # production_render mixes at most this many tracks
 STILL_PIXELS = .01
 
 
@@ -172,9 +173,22 @@ def _quantize(values):
     """Round to 16 bits so that the samples still sum to exactly zero."""
     result = array('h', map(round, values))
     residue = -sum(result)
-    sounding = [index for index, value in enumerate(result) if value]
-    for step in range(abs(residue)):
-        result[sounding[step * len(sounding) // abs(residue)]] += 1 if residue > 0 else -1
+    if not residue:
+        return result
+    # Spread corrections over nonzero samples without storing millions of indices.
+    sounding = len(result) - result.count(0)
+    corrections = abs(residue)
+    step = rank = next_rank = 0
+    for index, value in enumerate(result):
+        if not value:
+            continue
+        while rank == next_rank:
+            result[index] += 1 if residue > 0 else -1
+            step += 1
+            if step == corrections:
+                return result
+            next_rank = step * sounding // corrections
+        rank += 1
     return result
 
 
@@ -300,15 +314,15 @@ def shot_events(bundle, shot_id, *, remaining=None):
     predecessors = _previous_actors(bundle, shot_id)
 
     for instance in shot['instances']:
-        placements = instance['clips']
-        clips = [bundle['clips'][placement['clip']] for placement in placements]
-        markers = [_played_feet(clip, placement) for clip, placement in zip(clips, placements)]
-        if not any(markers):
-            continue
         previous_end = 0
         outgoing, down = set(), set()
-        for placement, clip, marked in zip(placements, clips, markers):
+        for placement in instance['clips']:
+            clip = bundle['clips'][placement['clip']]
             start, end = placement['start_frame'], _playback_end(clip, placement)
+            marked = _played_feet(clip, placement)
+            if not marked:
+                previous_end, outgoing, down = end, set(), set()
+                continue
             prior = (shot, instance, start - 1) if start else predecessors.get(instance['id'])
             if not start and prior:
                 down = _feet(performance.evaluate_instance_performance(bundle, *prior)['contacts'])
@@ -345,7 +359,7 @@ def shot_events(bundle, shot_id, *, remaining=None):
                     if (component, anchor) in needs_drop:
                         # World Y increases downwards. Ignore sideways slides and tiny drift.
                         before = previous['components'][component]['anchors'][anchor]
-                        if part['anchors'][anchor][1] - before[1] <= STILL_PIXELS:
+                        if part['anchors'][anchor][1] <= before[1] + STILL_PIXELS:
                             continue
                     add({'frame': frame, 'event': 'foot_contact', 'instance': instance['id'],
                          'component': component, 'anchor': anchor})
@@ -361,12 +375,13 @@ def shot_events(bundle, shot_id, *, remaining=None):
 
 def _existing_rate(bundle, shots):
     """The common sample rate of the audio these shots are mixed with, or None."""
-    contracts, _, _ = _production()
+    _, _, render = _production()
     rates = set()
+    sources = {audio['file']['path']: audio['file'] for shot in shots for audio in shot['audio']}
     try:
-        for path in {audio['file']['path'] for shot in shots for audio in shot['audio']}:
-            with open(contracts.safe_path(bundle['root'], path), 'rb') as stream, wave.open(stream, 'rb') as source:
-                rates.add(source.getframerate())
+        for reference in sources.values():
+            _, _, info = render._wave_info(bundle['root'], reference)
+            rates.add(info['sample_rate'])
     except (OSError, EOFError, ValueError, RuntimeError, wave.Error):
         rates = None
     _fail_unless(rates is not None, 'FOLEY_PROJECT_AUDIO', 'The audio already in the scene could not be read.',
@@ -375,6 +390,21 @@ def _existing_rate(bundle, shots):
                  'The audio already in the scene must share one rate of 24000 or 48000 Hz.',
                  observed=sorted(rates), correction='Convert that audio first; a render never resamples.')
     return next(iter(rates), None)
+
+
+def _check_mix_size(bundle, shots, rate, events):
+    """The renderer writes full stereo WAVs even for silent frames."""
+    _, _, render = _production()
+    fps = bundle['project']['render']['fps']
+    frames = sum(shot['duration_frames'] for shot in shots)
+    samples = render.sample_at_frame(frames, rate, fps)
+    # Empty shots get a separate 48 kHz silent render before scene assembly.
+    for shot in shots:
+        if not shot['audio'] and not events.get(shot['id']):
+            samples = max(samples, render.sample_at_frame(shot['duration_frames'], 48000, fps))
+    limit = min(render.MAX_AUDIO_SAMPLES, (render.MAX_AUDIO_BYTES - 44) // 4)
+    _fail_unless(samples <= limit, 'FOLEY_LIMIT', 'The stereo output exceeds the audio mixing limits.',
+                 expected=limit, observed=samples, correction='Split the scene or shorten the shots.')
 
 
 def _track(bundle, shot, events, footstep, seed, rate, *, scene_start):
@@ -401,7 +431,7 @@ def _track(bundle, shot, events, footstep, seed, rate, *, scene_start):
     _fail_unless(count <= MAX_TRACK_SECONDS * rate, 'FOLEY_LIMIT',
                  'The events of one shot span more time than one foley track can hold.', asset=shot['id'],
                  expected=MAX_TRACK_SECONDS, correction='Split the shot.')
-    mix = array('i', bytes(array('i').itemsize * count))
+    mix = array('i', [0]) * count
     for cue in cues:
         start = cue['start_sample'] - base
         for index, value in enumerate(_clip(cue['sound'], cue['seed'], rate, cue['sample_count']), start):
@@ -409,7 +439,9 @@ def _track(bundle, shot, events, footstep, seed, rate, *, scene_start):
     highest = max(max(mix), -min(mix))
     if highest > MAX_PEAK:
         mix = _quantize(value * MAX_PEAK / highest for value in mix)
-    payload = wav_bytes(array('h', mix), rate)
+    else:
+        mix = array('h', mix)
+    payload = wav_bytes(mix, rate)
     digest = hashlib.sha256(payload).hexdigest()
     kinds = [name for kind, name in (('foot_contact', 'footsteps'), ('handoff', 'prop handoff'))
              if any(event['event'] == kind for event in events)]
@@ -475,6 +507,12 @@ def _check_inventory(bundle, scene, result, files):
                  'The scene with foley would exceed the manifest size limit.',
                  expected=contracts.MAX_MANIFEST_BYTES, observed=scene_bytes, correction='Split the scene.')
     scene_path = bundle['paths']['scenes'][scene['id']]
+    # The import updates the project entry only. Other references must keep
+    # their original hashes, for example when a scene is provenance evidence.
+    for manifest in (bundle['cast'], *bundle['clips'].values(), *bundle['scenes']):
+        _fail_unless(all(ref['path'] != scene_path for ref, _ in contracts._walk_refs(manifest)),
+                     'FOLEY_EXISTS', 'Another project source depends on the original scene hash.',
+                     correction='Preserve the referenced scene and edit a separate copy.')
     projected = sum(item['bytes'] for item in inventory.values()) - inventory[scene_path]['bytes']
     projected += scene_bytes + sum(len(files[path]) for path in new_paths)
     _fail_unless(projected <= contracts.MAX_PROJECT_BYTES, 'FOLEY_LIMIT',
@@ -500,10 +538,7 @@ def cue_sheet(bundle, *, scene_id=None, shot_id=None, seed=0, footstep='footstep
     shots = [shot for shot in scene['shots'] if shot_id in (None, shot['id'])]
     _fail_unless(not any(audio['id'] == 'foley' for shot in shots for audio in shot['audio']), 'FOLEY_EXISTS',
                  'A chosen shot already has a foley track.', correction='Remove that track first.')
-    existing = _existing_rate(bundle, scene['shots'])
-    rate = sample_rate or existing or 48000
-    _fail_unless(existing in (None, rate), 'FOLEY_RATE', 'The sample rate differs from the audio already in the scene.',
-                 expected=existing, observed=rate, correction='Leave the sample rate out to match that audio.')
+    _, _, render = _production()
     events, remaining = {}, MAX_CUES
     for shot in shots:
         events[shot['id']] = shot_events(bundle, shot['id'], remaining=remaining)
@@ -512,8 +547,14 @@ def cue_sheet(bundle, *, scene_id=None, shot_id=None, seed=0, footstep='footstep
     _fail_unless(remaining < MAX_CUES, 'FOLEY_EMPTY', 'There is no visible footfall or prop handoff to place a sound on.',
                  correction='Author foot contacts in the clips or ownership changes in the shot.')
     tracks = sum(len(shot['audio']) for shot in scene['shots']) + sum(map(bool, events.values()))
-    _fail_unless(tracks <= MAX_SCENE_TRACKS, 'FOLEY_LIMIT', 'The scene would have more audio tracks than a render mixes.',
-                 expected=MAX_SCENE_TRACKS, observed=tracks, correction='Combine or remove tracks in the scene.')
+    _fail_unless(tracks <= render.MAX_AUDIO_TRACKS, 'FOLEY_LIMIT',
+                 'The scene would have more audio tracks than a render mixes.',
+                 expected=render.MAX_AUDIO_TRACKS, observed=tracks, correction='Combine or remove tracks in the scene.')
+    existing = _existing_rate(bundle, scene['shots'])
+    rate = sample_rate or existing or 48000
+    _fail_unless(existing in (None, rate), 'FOLEY_RATE', 'The sample rate differs from the audio already in the scene.',
+                 expected=existing, observed=rate, correction='Leave the sample rate out to match that audio.')
+    _check_mix_size(bundle, scene['shots'], rate, events)
     result, files = {}, {}
     scene_start = 0
     for shot in scene['shots']:
@@ -529,7 +570,29 @@ def cue_sheet(bundle, *, scene_id=None, shot_id=None, seed=0, footstep='footstep
             'listened': False, 'shots': result}, files
 
 
-def _publish(destination, write):
+def _output_parent(parent, project_root):
+    """Check the existing prefix before creating any missing directories."""
+    missing = []
+    while True:
+        try:
+            parent.lstat()
+            break
+        except FileNotFoundError:
+            if parent.name == '..' or parent == parent.parent:
+                raise
+            missing.append(parent.name)
+            parent = parent.parent
+    parent = parent.resolve(strict=True)
+    if project_root is not None:
+        # samefile also catches differently cased paths on macOS.
+        if any(project_root.samefile(folder) for folder in (parent, *parent.parents)):
+            raise ValueError('Choose a destination outside the project.')
+    parent = parent.joinpath(*reversed(missing))
+    parent.mkdir(parents=True, exist_ok=True)
+    return parent
+
+
+def _publish(destination, write, *, project_root=None):
     """Write a new file or folder completely or not at all, and never replace anything."""
     destination = Path(destination)
     # The system call that publishes the result would cut the name off at a NUL.
@@ -537,18 +600,22 @@ def _publish(destination, write):
     _fail_unless(not os.path.lexists(destination), 'FOLEY_EXISTS', 'The destination already exists.',
                  correction='Choose a new path; existing files are never replaced.')
     try:
-        parent = destination.parent.resolve()
-        parent.mkdir(parents=True, exist_ok=True)
-        with tempfile.TemporaryDirectory(prefix='.hatch-foley-', dir=parent) as temporary:
-            stage = Path(temporary) / 'foley'
+        parent = _output_parent(destination.parent, project_root)
+        temporary = tempfile.TemporaryDirectory(prefix='.hatch-foley-', dir=parent)
+        try:
+            stage = Path(temporary.name) / 'foley'
             write(stage)
             _rename_no_replace(stage, parent / destination.name)
+        finally:
+            # Once published, cleanup failure cannot roll back the rename.
+            with suppress(OSError):
+                temporary.cleanup()
         return
     except (OSError, ValueError, RuntimeError):  # Older Python reports a link loop as RuntimeError.
         pass
     # Raised outside the handler, so no local path survives in the error's context.
     raise RigError('FOLEY_OUTPUT', 'The output could not be written.', stage='foley',
-                   correction='Choose a new path in a writable location.')
+                   correction='Choose a new path in a writable location outside the project.')
 
 
 def write_sound(sound, destination, *, seed=0, sample_rate=48000, duration_s=None):
@@ -565,7 +632,11 @@ def export_cues(project, destination, **options):
     """Validate a project and write cue-sheet.json and its WAV files into a new folder."""
     contracts, _, _ = _production()
     try:
-        bundle = contracts.load_project(project)
+        # Decoder warnings can include local paths and break the CLI's JSON.
+        with warnings.catch_warnings():
+            warnings.simplefilter('ignore')
+            warnings.simplefilter('error', contracts.Image.DecompressionBombWarning)
+            bundle = contracts.load_project(project)
     except Exception:  # A damaged image can raise almost anything from its decoder.
         bundle = None
     _fail_unless(bundle is not None, 'FOLEY_PROJECT', 'The project could not be read or is not valid.',
@@ -577,14 +648,21 @@ def export_cues(project, destination, **options):
         for name, payload in files.items():
             (stage / name).write_bytes(payload)
         (stage / 'cue-sheet.json').write_bytes(json.dumps(sheet, indent=2).encode() + b'\n')
-    _publish(destination, write)
+    _publish(destination, write, project_root=bundle['root'])
     return {'ok': True, **{key: sheet[key] for key in ('project_id', 'scene_id', 'fixture', 'seed', 'sample_rate')},
             'cues': {shot: len(value['cues']) for shot, value in sheet['shots'].items()},
             'files': ['cue-sheet.json', *files], 'listened': False}
 
 
+class _FoleyParser(argparse.ArgumentParser):
+    def error(self, message):
+        # The default message can include arbitrary arguments and local paths.
+        raise RigError('FOLEY_USAGE', 'Invalid foley arguments.', stage='foley',
+                       correction='Run production_foley.py --help for usage.')
+
+
 def main(argv=None):
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = _FoleyParser(description=__doc__)
     commands = parser.add_subparsers(dest='command', required=True)
     single = commands.add_parser('synthesize', help='Write one sound to a new WAV file.')
     single.add_argument('--sound', required=True, choices=SOUNDS)
@@ -600,8 +678,8 @@ def main(argv=None):
         command.add_argument('--seed', type=int, default=0)
         command.add_argument('--sample-rate', type=int, choices=SAMPLE_RATES,
                              help='Default 48000; a cue sheet follows the audio already in the scene.')
-    args = parser.parse_args(argv)
     try:
+        args = parser.parse_args(argv)
         if args.command == 'synthesize':
             result = write_sound(args.sound, args.destination, seed=args.seed,
                                  sample_rate=args.sample_rate or 48000, duration_s=args.duration_s)
