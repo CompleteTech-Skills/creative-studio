@@ -42,8 +42,13 @@ def _read_pcm(path, duration_limit):
                         and start + data_size <= min(riff_end, size),
                         'RIG_LIPSYNC_AUDIO', 'WAV PCM data is incomplete or outside the container.')
                 return _decode_pcm(source, duration_limit)
-    except (wave.Error, EOFError, OSError) as exc:
-        raise RigError('RIG_LIPSYNC_AUDIO', 'Cannot read PCM WAV: ' + str(exc)) from exc
+    except OSError as exc:
+        reason = os.strerror(exc.errno) if exc.errno is not None else 'I/O error'
+    except (wave.Error, EOFError, RuntimeError):
+        # wave can raise RuntimeError when skipping a chunk past the RIFF end.
+        reason = 'Invalid or incomplete WAV container.'
+    # Leave the handler so the original filename cannot leak through __context__.
+    raise RigError('RIG_LIPSYNC_AUDIO', 'Cannot read PCM WAV: ' + reason)
 
 
 def _decode_pcm(source, duration_limit):

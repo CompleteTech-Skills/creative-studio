@@ -1,6 +1,7 @@
 import math
 import struct
 import tempfile
+import traceback
 import unittest
 import wave
 from pathlib import Path
@@ -108,6 +109,28 @@ class LipSyncTests(unittest.TestCase):
                 with self.assertRaises(RigError) as error:
                     generate_lipsync(self.rig, self.path)
                 self.assertEqual(error.exception.report['code'], 'RIG_LIPSYNC_AUDIO')
+
+    def test_missing_audio_keeps_path_out_of_diagnostics(self):
+        folder = self.path.resolve().parent / 'private-recordings'
+        folder.mkdir()
+        missing = folder / 'unreleased-dialogue.wav'
+        try:
+            generate_lipsync(self.rig, missing)
+        except RigError as error:
+            self.assertEqual(error.report['code'], 'RIG_LIPSYNC_AUDIO')
+            for diagnostic in (str(error.report), traceback.format_exc()):
+                self.assertNotIn(folder.name, diagnostic)
+                self.assertNotIn(missing.name, diagnostic)
+            self.assertIsNone(error.__cause__)
+            self.assertIsNone(error.__context__)
+        else:
+            self.fail('Expected a missing recording to raise RigError')
+
+    def test_metadata_extending_past_riff_rejected(self):
+        self.path.write_bytes(struct.pack('<4sI4s4sI', b'RIFF', 12, b'WAVE', b'JUNK', 100))
+        with self.assertRaises(RigError) as error:
+            generate_lipsync(self.rig, self.path)
+        self.assertEqual(error.exception.report['code'], 'RIG_LIPSYNC_AUDIO')
 
     def test_pcm_after_padded_metadata(self):
         self.wav([0, 0, 0, 0], channels=2)
