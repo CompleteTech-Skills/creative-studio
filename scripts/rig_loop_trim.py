@@ -5,11 +5,13 @@ are absolute coordinates; displacement at a key is its coordinate minus the
 first coordinate. Keeping absolute keys avoids rounding loss on restoration.
 Tangents are derivatives per second, matching native cubic interpolation.
 Contacts need time-varying target rebasing and are deliberately refused.
+Looping clips with net vertical travel are also refused: in-place playback
+does not accumulate any cycle displacement.
 """
 from copy import deepcopy
 import math
 
-from rig_animation import validate_animation
+from rig_animation import evaluate_track, validate_animation
 from rig_errors import object_hash, require
 
 
@@ -26,23 +28,32 @@ def _check_input(rig, clip, mode):
             'Clip root motion mode does not match the requested conversion.')
 
 
+def _check_vertical_loop(clip, track):
+    if clip['loop'] and track is not None:
+        start = evaluate_track(track, 0)[1]
+        end = evaluate_track(track, clip['duration'])[1]
+        require(start == end, 'RIG_ROOT_MOTION_VERTICAL_LOOP',
+                'Looping root motion with vertical travel cannot be converted safely.')
+
+
 def extract_root_motion(rig, clip):
     """Return (in-place clip, companion), preserving the initial XZ position."""
     _check_input(rig, clip, 'embedded')
+    source = _root_track(rig, clip)
+    _check_vertical_loop(clip, source)
     result = deepcopy(clip)
     track = _root_track(rig, result)
     companion = dict(version=1, rig_id=clip['rig_id'], clip_id=clip['id'],
                      root=rig.skeleton['root'], duration=clip['duration'], track=None)
     if track is not None:
-        data = dict(times=deepcopy(track['times']), interpolation=track['interpolation'],
-                    values=[[v[0], v[2]] for v in track['values']])
-        for value in track['values']:
-            value[0], value[2] = data['values'][0]
+        data = dict(times=deepcopy(source['times']), interpolation=source['interpolation'],
+                    values=[[v[0], v[2]] for v in source['values']])
+        x, z = data['values'][0]
+        track['values'] = [[x, v[1], z] for v in source['values']]
         if track['interpolation'] == 'CUBICSPLINE':
             for field in ('in_tangents', 'out_tangents'):
-                data[field] = [[v[0], v[2]] for v in track[field]]
-                for value in track[field]:
-                    value[0] = value[2] = 0
+                data[field] = [[v[0], v[2]] for v in source[field]]
+                track[field] = [[0, v[1], 0] for v in source[field]]
         data['stationary_hash'] = object_hash(track)
         companion['track'] = data
     result['root_motion'] = 'in-place'
@@ -80,11 +91,13 @@ def restore_root_motion(rig, clip, companion):
                     and all(isinstance(row, list) and len(row) == 2
                             and all(type(x) in (int, float) and math.isfinite(x) for x in row)
                             for row in rows), code, 'Invalid root motion samples or tangents.')
-            for value, horizontal in zip(track[field], rows):
-                value[0], value[2] = horizontal
+            source_rows = _root_track(rig, clip)[field]
+            track[field] = [[horizontal[0], value[1], horizontal[1]]
+                            for value, horizontal in zip(source_rows, rows)]
         original = _root_track(rig, clip)['values'][0]
         require(data['values'][0] == [original[0], original[2]],
                 code, 'Root motion origin does not match the in-place track.')
+    _check_vertical_loop(result, track)
     result['root_motion'] = 'embedded'
     validate_animation(rig, result)
     return result

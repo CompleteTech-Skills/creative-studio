@@ -4,7 +4,7 @@ import unittest
 
 import numpy as np
 from rig_test_helpers import fixture
-from rig_animation import evaluate_track, validate_animation
+from rig_animation import evaluate_animation, evaluate_track, validate_animation
 from rig_errors import RigError
 from rig_loop_trim import extract_root_motion, restore_root_motion
 
@@ -21,6 +21,7 @@ class RootMotionTests(unittest.TestCase):
                           values=[[2., 1., -3.], [3., 2., -1.], [5., .5, 4.]])
         self.clip['tracks'].append(self.track)
         self.clip['root_motion'] = 'embedded'
+        self.clip['loop'] = False
 
     def test_round_trip_interpolations(self):
         for mode in ('LINEAR', 'STEP', 'CUBICSPLINE'):
@@ -48,6 +49,45 @@ class RootMotionTests(unittest.TestCase):
                     np.testing.assert_allclose(again, original, atol=1e-10, rtol=0)
                     for a, b in zip(before['tracks'][:-1], stationary['tracks'][:-1]):
                         np.testing.assert_allclose(evaluate_track(a, time), evaluate_track(b, time))
+
+    def test_vertical_loop_rejected_and_level_loop_playback(self):
+        self.clip['loop'] = True
+        with self.assertRaises(RigError) as caught:
+            extract_root_motion(self.rig, self.clip)
+        self.assertEqual(caught.exception.report['code'], 'RIG_ROOT_MOTION_VERTICAL_LOOP')
+        self.track['values'][-1][1] = self.track['values'][0][1]
+        stationary, motion = extract_root_motion(self.rig, self.clip)
+        restored = restore_root_motion(self.rig, stationary, motion)
+        for time in (0.99, 1.0, 1.25, 2.25):
+            def root(clip):
+                return evaluate_animation(self.rig, clip, time, loop=True, constraints=False, contacts=False)['pose']['bones'][self.root]['translation']
+            original, fixed, again = root(self.clip), root(stationary), root(restored)
+            self.assertAlmostEqual(fixed[1], original[1])
+            np.testing.assert_allclose(again, original)
+            np.testing.assert_allclose([fixed[0], fixed[2]], [2., -3.])
+
+    def test_shared_rows_round_trip(self):
+        self.track['interpolation'] = 'CUBICSPLINE'
+        tangents = [[1., 0., 2.], [2., 1., 3.], [3., 2., 4.]]
+        self.track['in_tangents'] = tangents
+        self.track['out_tangents'] = tangents
+        other = next(b['id'] for b in self.rig.skeleton['bones'] if b['id'] != self.root)
+        other_track = dict(schema_version=1, target=other, path='translation',
+                           interpolation='LINEAR', times=self.track['times'],
+                           values=self.track['values'])
+        self.clip['tracks'].append(other_track)
+        before = deepcopy(self.clip)
+        stationary, motion = extract_root_motion(self.rig, self.clip)
+        self.assertEqual(stationary['tracks'][-1], before['tracks'][-1])
+        restored = restore_root_motion(self.rig, stationary, motion)
+        self.assertEqual(restored, before)
+        for time in np.linspace(0, 1, 21):
+            np.testing.assert_allclose(evaluate_track(restored['tracks'][-2], time),
+                                       evaluate_track(before['tracks'][-2], time))
+        # Restoration must also leave aliased non-root rows alone.
+        stationary['tracks'][-1]['values'] = stationary['tracks'][-2]['values']
+        restored = restore_root_motion(self.rig, stationary, motion)
+        self.assertEqual(restored['tracks'][-1], stationary['tracks'][-1])
 
     def test_absent_root_track(self):
         self.clip['tracks'].pop()
