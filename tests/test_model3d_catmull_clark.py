@@ -14,6 +14,21 @@ from subd_catmull_clark import subdivide
 
 
 class CatmullClarkTests(unittest.TestCase):
+    def test_boundary_preserves_distant_plane_exactly(self):
+        x = 14_000_000_000_000_006.0
+        cage = editable_mesh([[x, 0, 0], [x, 1, 0], [x, 1, 1], [x, 0, 1]],
+                             [(0, 1, 2, 3)])
+        np.testing.assert_array_equal(subdivide(cage).source_positions[:, 0], x)
+
+    def test_triangle_fan_preserves_distant_plane_exactly(self):
+        x = 7_000_000_000_000_002.0
+        cage = editable_mesh([[x, 0, 0], [x, 2, 0], [x, 0, 2], [x, -2, -2]],
+                             [(0, 1, 2), (0, 2, 3), (0, 3, 1)])
+        for creases in (None, {(0, 1): .8, (0, 2): .6, (0, 3): .2}):
+            with self.subTest(creases=creases):
+                result = subdivide(cage, creases=creases)
+                np.testing.assert_array_equal(result.source_positions[:, 0], x)
+
     def test_integer_positions_match_float64_refinement(self):
         cage = editable_mesh([[32, 0, 0], [32, 8, 0], [32, 8, 8], [32, 0, 8]],
                              [(0, 1, 2, 3)])

@@ -127,28 +127,45 @@ def subdivide(cage, *, levels=1, creases=None, limits=None):
     for level in range(levels):
         if level:
             edges, incident, neighbors = _topology(faces, len(positions))
-        face_points = [np.mean(positions[list(face)], axis=0) for face in faces]
+        # Keep face centers as local offsets until each mask is complete.
+        # Rounding an absolute center first can lose detail far from the origin.
+        origins = [positions[face[0]] for face in faces]
+        offsets = [np.mean(positions[list(face)] - origin, axis=0)
+                   for face, origin in zip(faces, origins)]
+
+        def face_delta(index, p):
+            return (origins[index] - p) + offsets[index]
+
         edge_keys = sorted(edges)
         edge_index = {edge: len(positions)+i for i, edge in enumerate(edge_keys)}
         edge_points = []
         for a, b in edge_keys:
             refs = edges[(a, b)]
-            midpoint = (positions[a]+positions[b])/2
-            sharpness = 1.0 if len(refs) == 1 else min(1.0, weights.get((a,b), 0.0))
-            smooth = midpoint if len(refs) == 1 else (positions[a]+positions[b]+face_points[refs[0][0]]+face_points[refs[1][0]])/4
-            edge_points.append((1-sharpness)*smooth + sharpness*midpoint)
+            p = positions[a]
+            midpoint_delta = (positions[b] - p) / 2
+            sharpness = min(1.0, weights.get((a, b), 0.0))
+            delta = midpoint_delta
+            if len(refs) == 2 and sharpness < 1:
+                left, right = (face_delta(ref[0], p) for ref in refs)
+                smooth_delta = (2 * midpoint_delta + left + right) / 4
+                delta = (1 - sharpness) * smooth_delta + sharpness * midpoint_delta
+            edge_points.append(p + delta)
         vertex_points = []
         for i, adjacent in enumerate(neighbors):
             p = positions[i]; n = len(adjacent)
-            fmean = np.mean([face_points[j] for j in incident[i]], axis=0)
-            rmean = np.mean([(p+positions[j])/2 for j in adjacent], axis=0)
-            smooth = (fmean + 2*rmean + (n-3)*p)/n
+            # In coordinates relative to p, twice the mean edge midpoint
+            # is the mean neighbor offset and the (n-3)*p term vanishes.
+            face_mean = np.mean([face_delta(j, p) for j in incident[i]], axis=0)
+            neighbor_mean = np.mean(positions[adjacent] - p, axis=0)
+            smooth_delta = (face_mean + neighbor_mean) / n
             ranked = sorted(((1.0 if len(edges[_edge(i,j)]) == 1 else min(1.0, weights.get(_edge(i,j), 0.0)), j)
                              for j in adjacent), key=lambda x: (-x[0], x[1]))
             second = ranked[1][0] if n >= 2 else 0
             third = ranked[2][0] if n >= 3 else 0
-            crease = (6*p + positions[ranked[0][1]] + positions[ranked[1][1]])/8
-            vertex_points.append((1-second)*smooth + (second-third)*crease + third*p)
+            a, b = ranked[0][1], ranked[1][1]
+            crease_delta = ((positions[a] - p) + (positions[b] - p)) / 8
+            delta = (1 - second) * smooth_delta + (second - third) * crease_delta
+            vertex_points.append(p + delta)
         face_offset = len(positions)+len(edge_keys)
         child_faces = []
         for fi, face in enumerate(faces):
@@ -161,6 +178,7 @@ def subdivide(cage, *, levels=1, creases=None, limits=None):
                 mid = edge_index[(a,b)]
                 new_weights[_edge(a, mid)] = value-1
                 new_weights[_edge(b, mid)] = value-1
+        face_points = [origin + delta for origin, delta in zip(origins, offsets)]
         next_positions = np.asarray(vertex_points+edge_points+face_points)
         # Parents within the native planarity tolerance define a front. Check
         # both child triangles, including at intermediate refinement levels.
