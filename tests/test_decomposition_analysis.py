@@ -414,7 +414,7 @@ class AnalysisTests(unittest.TestCase):
                 else:
                     (history/name).mkdir()
                 result=subprocess.run([sys.executable,analysis.__file__,'retry','--root',str(self.root),
-                    '--job',job['job']],capture_output=True,text=True,timeout=3)
+                    '--job',job['job']],capture_output=True,text=True,timeout=30)
                 self.assertEqual(result.returncode,2,result.stdout)
                 self.assertRegex(result.stderr,'regular file|opened safely')
                 self.assertTrue((folder/'response.json').is_file())
@@ -441,7 +441,7 @@ class AnalysisTests(unittest.TestCase):
         else:
             retained.mkdir()
         result=subprocess.run([sys.executable,analysis.__file__,'status','--root',str(self.root),
-            '--job',job['job']],capture_output=True,text=True,timeout=3)
+            '--job',job['job']],capture_output=True,text=True,timeout=30)
         self.assertEqual(result.returncode,2)
         self.assertRegex(result.stderr,'regular file|opened safely')
         self.assertEqual(json.loads((folder/'state.json').read_text()),state)

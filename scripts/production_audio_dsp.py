@@ -1,6 +1,10 @@
 #!/usr/bin/env python3
 """Measure 16-bit PCM loudness and, on request, normalize and limit a mix.
 
+For normalized floating-point samples, measure(samples, sample_rate) and
+process() use ungated whole-program loudness and sample peaks. PCM signals
+and WAV files use gated loudness and 4x oversampling for true peaks.
+
 Standard library only, so the ordinary 2D environment is enough. Only WAV
 validation runs in a production render unless mastering is requested. Levels are
 measurements of samples, never a claim that anyone listened to the result.
@@ -22,7 +26,10 @@ import sys
 import tempfile
 import wave
 
-from rig_errors import RigError, is_local_filename, open_local_file, require, sha256
+if __package__:
+    from .rig_errors import RigError, is_local_filename, open_local_file, require, sha256
+else:
+    from rig_errors import RigError, is_local_filename, open_local_file, require, sha256
 
 VERSION = '1.0.0'
 FULL_SCALE = 32768
@@ -262,10 +269,99 @@ def _public(measurement):
     return {key: _rounded(value) for key, value in measurement.items()}
 
 
-def measure(signal):
-    """Return rounded levels; a level that silence leaves undefined is None."""
+def _frames(samples, sample_rate):
+    if type(sample_rate) is not int or not MIN_RATE <= sample_rate <= MAX_RATE:
+        raise ValueError('sample_rate must be an integer between 8000 and 192000')
+    frames = []
+    channels = None
+    scalar = None
+    for item in samples:
+        is_scalar = not isinstance(item, (tuple, list))
+        values = (item,) if is_scalar else tuple(item)
+        if scalar is None:
+            scalar, channels = is_scalar, len(values)
+        if is_scalar != scalar or len(values) != channels or channels not in (1, 2):
+            raise ValueError('samples must have consistent mono or stereo frames')
+        if any(type(v) not in (int, float) or not math.isfinite(v) or abs(v) > 1e6 for v in values):
+            raise ValueError('samples must be finite and within the supported range')
+        frames.append(tuple(float(v) for v in values))
+    return frames, bool(scalar)
+
+
+def _measure_frames(frames, rate):
+    if not frames:
+        return {'peak_dbfs': None, 'rms_dbfs': None, 'lufs_approx': None}
+    channels = len(frames[0])
+    peak = max(abs(v) for frame in frames for v in frame)
+    rms = math.sqrt(math.fsum(v*v for frame in frames for v in frame) / (len(frames)*channels))
+    shelf, highpass = k_weighting(rate)
+    filters = (shelf, (1, -2, 1, *highpass))
+    states = [[[0.0]*4 for _ in filters] for _ in range(channels)]
+    energies = [0.0] * channels
+    for frame in frames:
+        for channel, value in enumerate(frame):
+            for stage, (b0, b1, b2, a1, a2) in enumerate(filters):
+                state = states[channel][stage]
+                x1, x2, y1, y2 = state
+                y = b0*value + b1*x1 + b2*x2 - a1*y1 - a2*y2
+                state[:] = [value, x1, y, y1]
+                value = y
+            energies[channel] += value*value
+    weighted = sum(energies) / len(frames)
+    loudness = _lufs(weighted) if weighted > 0 else None
+    return {'peak_dbfs': _decibels(peak), 'rms_dbfs': _decibels(rms), 'lufs_approx': loudness}
+
+
+def measure(samples=None, sample_rate=None, *, signal=None):
+    """Measure normalized samples at sample_rate, or a PCM Signal at its own rate.
+
+    Floating-point levels use ungated loudness and sample peaks. A Signal
+    returns rounded, gated levels including true peak. Silence yields None.
+    """
+    if isinstance(samples, Signal) and signal is None:
+        signal, samples = samples, None
+    if signal is None:
+        frames, _ = _frames(samples, sample_rate)
+        return _measure_frames(frames, sample_rate)
+    if samples is not None or sample_rate is not None:
+        raise TypeError('Pass either a Signal or samples and a sample rate')
     _check_duration(signal.count, signal.rate)
     return _public(_measure(signal))
+
+
+def process(samples, sample_rate, *, enabled=False, target_lufs=-16.0, ceiling_dbfs=-1.0):
+    """Return (samples, report); disabled processing is a lossless bypass.
+
+    Use normalized mono samples or mono/stereo frames. With processing enabled,
+    apply gain from ungated loudness followed by a stereo-linked
+    soft knee with a final sample ceiling. Limiting can prevent reaching target.
+    """
+    if type(enabled) is not bool:
+        raise ValueError('enabled must be a boolean')
+    for name, value in (('target_lufs', target_lufs), ('ceiling_dbfs', ceiling_dbfs)):
+        if type(value) not in (int, float) or not math.isfinite(value) or not -120 <= value <= 0:
+            raise ValueError(name + ' must be finite and between -120 and 0 dB')
+    frames, scalar = _frames(samples, sample_rate)
+    before = _measure_frames(frames, sample_rate)
+    gain = 1.0
+    output = frames
+    if enabled and before['lufs_approx'] is not None:
+        gain = 10 ** ((target_lufs - before['lufs_approx']) / 20)
+        ceiling = 10 ** (ceiling_dbfs / 20)
+        knee = .8 * ceiling
+        output = []
+        for frame in frames:
+            scaled = tuple(v * gain for v in frame)
+            peak = max(abs(v) for v in scaled)
+            if peak > knee:
+                distance = min(peak - knee, 2 * (ceiling - knee))
+                limited = knee + distance - distance*distance / (4 * (ceiling-knee))
+                factor = min(ceiling, limited) / peak
+                scaled = tuple(v * factor for v in scaled)
+            output.append(scaled)
+    after = _measure_frames(output, sample_rate) if enabled else before.copy()
+    result = [frame[0] if scalar else tuple(frame) for frame in output]
+    return result, {'enabled': enabled, 'gain_db': _decibels(gain), 'before': before, 'after': after}
 
 
 def _reduction(level_db, ceiling_db):
@@ -602,7 +698,10 @@ def audio_stage(parent):
 @_path_free_wav_errors
 def master_wav(path, destination, *, target_lufs=None, ceiling_dbfs=None):
     """Write a mastered copy to a new file; the input is never changed."""
-    from atomic_publish import _rename_no_replace, _validate_publication_path
+    if __package__:
+        from .atomic_publish import _rename_no_replace, _validate_publication_path
+    else:
+        from atomic_publish import _rename_no_replace, _validate_publication_path
     settings = mastering_settings(target_lufs, ceiling_dbfs)
     _need(settings is not None, 'AUDIO_SETTINGS', 'Give a loudness target, a peak ceiling or both.')
     destination = _wav_path(destination, destination=True)

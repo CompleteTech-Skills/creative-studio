@@ -65,6 +65,70 @@ def hits(seconds, starts, amplitude, decay):
     return result
 
 
+class FloatMixTests(unittest.TestCase):
+    def test_sine_levels(self):
+        samples = [0.5 * math.sin(2 * math.pi * 1000 * i / 48000) for i in range(48000)]
+        levels = dsp.measure(samples, 48000)
+        self.assertAlmostEqual(levels['peak_dbfs'], 20 * math.log10(.5), places=6)
+        self.assertAlmostEqual(levels['rms_dbfs'], 20 * math.log10(.5 / math.sqrt(2)), places=6)
+        self.assertAlmostEqual(levels['lufs_approx'], -9.03, delta=.05)
+
+    def test_overlapping_stereo_and_length(self):
+        mix = [(1.8 * math.sin(2 * math.pi * 440 * i / 48000),
+                .9 * math.sin(2 * math.pi * 440 * i / 48000)) for i in range(4800)]
+        output, report = dsp.process(mix, 48000, enabled=True, target_lufs=-8, ceiling_dbfs=-1)
+        self.assertEqual(len(output), len(mix))
+        self.assertLessEqual(max(abs(v) for frame in output for v in frame), 10 ** (-1 / 20) + 1e-12)
+        for original, frame in zip(mix, output):
+            if abs(original[0]) > 1e-6:
+                self.assertAlmostEqual(frame[1] / frame[0], .5, places=10)
+        self.assertTrue(report['enabled'])
+
+    def test_bypass_and_silence(self):
+        mix = [(2.0, -1.0), (0.0, 0.0)]
+        output, report = dsp.process(mix, 48000)
+        self.assertEqual(output, mix)
+        self.assertFalse(report['enabled'])
+        output, report = dsp.process([0.0] * 100, 48000, enabled=True)
+        self.assertEqual(output, [0.0] * 100)
+        json.dumps(report, allow_nan=False)
+        self.assertIsNone(report['before']['lufs_approx'])
+        self.assertIsNone(report['after']['peak_dbfs'])
+
+    def test_invalid_parameters(self):
+        for options in ({'target_lufs': float('nan')}, {'target_lufs': 1},
+                        {'ceiling_dbfs': float('inf')}, {'ceiling_dbfs': 1},
+                        {'target_lufs': -1000}, {'ceiling_dbfs': -1000}):
+            with self.subTest(options=options), self.assertRaises(ValueError):
+                dsp.process([.1], 48000, enabled=True, **options)
+        for samples, rate in (([float('nan')], 48000), ([(.1, .2), (.1,)], 48000), ([.1], 0)):
+            with self.subTest(samples=samples, rate=rate), self.assertRaises(ValueError):
+                dsp.measure(samples, rate)
+
+    def test_measure_keeps_float_and_pcm_metering_distinct(self):
+        values = tone(440, 8192, 1) + [0] * (3 * RATE)
+        samples = [value / dsp.FULL_SCALE for value in values]
+        signal = dsp.raw_signal(io.BytesIO(array('h', values).tobytes()), 'h', 1, RATE, len(values))
+        pcm = dsp.measure(signal=signal)
+        floating = dsp.measure(samples=samples, sample_rate=RATE)
+        self.assertEqual(pcm, dsp.measure(signal))
+        self.assertEqual(floating, dsp.process(samples, RATE)[1]['before'])
+        self.assertNotIn('true_peak_dbtp', floating)
+        self.assertGreaterEqual(pcm['true_peak_dbtp'], pcm['peak_dbfs'])
+        self.assertAlmostEqual(floating['peak_dbfs'], pcm['peak_dbfs'], places=3)
+        # Only the PCM meter gates out the long silent tail.
+        self.assertGreater(pcm['lufs_approx'] - floating['lufs_approx'], 5)
+
+    def test_float_api_imports_from_project_root(self):
+        program = ('import sys; sys.path.insert(0, sys.argv[1]); '
+                   'from scripts.production_audio_dsp import measure, process; '
+                   'print(measure(process([1.0], 48000)[0], 48000)["peak_dbfs"])')
+        result = subprocess.run([sys.executable, '-I', '-c', program, str(Path(dsp.__file__).parents[1])],
+                                capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.strip(), '0.0')
+
+
 class AudioDspTests(unittest.TestCase):
     def setUp(self):
         temporary = tempfile.TemporaryDirectory(prefix='hatch-audio-')
@@ -797,6 +861,19 @@ class AudioDspTests(unittest.TestCase):
             self.assertEqual('AUDIO_OUTPUT', self.failure(
                 'master', '--input', self.home / 'real.wav', '--destination', self.home / 'loop' / 'a.wav',
                 '--ceiling-dbfs', '-1'))
+
+    def test_package_wav_reader_can_import_macos_path_helper(self):
+        source = write_wav(self.home / 'in.wav', [0] * RATE)
+        program = ('import sys; sys.path.insert(0, sys.argv[1]); '
+                   'from types import SimpleNamespace; from scripts import rig_errors; '
+                   'from scripts.production_audio_dsp import master_wav, measure_wav; '
+                   'rig_errors.sys = SimpleNamespace(platform="darwin"); '
+                   'master_wav(sys.argv[2], sys.argv[3], ceiling_dbfs=-1); '
+                   'print(measure_wav(sys.argv[3])["sample_count"])')
+        result = subprocess.run([sys.executable, '-I', '-c', program, str(Path(dsp.__file__).parents[1]),
+                                 str(source), str(self.home / 'out.wav')], capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.strip(), str(RATE))
 
     def test_command_needs_neither_pillow_nor_numpy(self):
         source = write_wav(self.home / 'in.wav', tone(440, 3000, 1))

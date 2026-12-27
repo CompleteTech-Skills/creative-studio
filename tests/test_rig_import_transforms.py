@@ -443,3 +443,106 @@ class RigImportScaleNoiseTests(unittest.TestCase):
                     head = evaluate_fk(model.skeleton, pose)[child][:3, 3]
                     np.testing.assert_allclose(head, np.asarray(offset)*unit_scale*lengths+[0, 0, shift],
                                                atol=1e-10, rtol=0)
+
+
+class RigMalformedGltfTests(unittest.TestCase):
+    def setUp(self):
+        import struct
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+        self.fixture = ROOT/'examples/rig-3d/robotic/exports/character.glb'
+        data = self.fixture.read_bytes()
+        size = struct.unpack_from('<I', data, 12)[0]
+        self.document = json.loads(data[20:20+size])
+        self.rest = data[20+size:]
+
+    def write_changed(self, change, extension='glb'):
+        import base64
+        import copy
+        import struct
+        doc = copy.deepcopy(self.document)
+        change(doc)
+        path = self.root/('changed.'+extension)
+        if extension == 'gltf':
+            binary_size = struct.unpack_from('<I', self.rest)[0]
+            doc['buffers'][0]['uri'] = 'data:application/octet-stream;base64,' + base64.b64encode(
+                self.rest[8:8+binary_size]).decode('ascii')
+            path.write_text(json.dumps(doc), encoding='utf-8')
+        else:
+            text = json.dumps(doc).encode('utf-8')
+            text += b' ' * (-len(text) % 4)
+            path.write_bytes(b'glTF'+struct.pack('<III', 2, 20+len(text)+len(self.rest), len(text))
+                             +b'JSON'+text+self.rest)
+        return path
+
+    def test_six_independent_malformed_values_and_valid_fixture(self):
+        cases = [
+            ('node', lambda d: d['nodes'].__setitem__(7, []), 'AttributeError'),
+            ('mesh', lambda d: d['meshes'].__setitem__(0, 1.5), 'AttributeError'),
+            ('children', lambda d: d['nodes'][0].update(children=None), 'TypeError'),
+            ('translation', lambda d: d['nodes'][0].update(translation=[0, 0, 'x']), 'ValueError'),
+            ('scale', lambda d: d['nodes'][0].update(scale=[10**400, 1, 1]), 'OverflowError'),
+            ('sampler', lambda d: d['animations'][2]['samplers'].__setitem__(0, {}), 'KeyError'),
+        ]
+        self.assertTrue(load_character_model(self.fixture).clips)
+        for extension in ('glb', 'gltf'):
+            for name, change, error_type in cases:
+                with self.subTest(extension=extension, case=name):
+                    path = self.write_changed(change, extension)
+                    with self.assertRaises(RigError) as caught:
+                        load_character_model(path)
+                    self.assertEqual(caught.exception.report['code'], 'RIG_GLTF_DECODE')
+                    self.assertIn(error_type, str(caught.exception))
+                    self.assertNotIn(str(self.root), str(caught.exception))
+
+    def test_decoder_preserves_typed_and_resource_failures(self):
+        from unittest.mock import patch
+        typed = RigError('RIG_EXISTING', 'existing diagnostic')
+        for error in (typed, OSError('disk failure'), MemoryError('resource exhaustion')):
+            with self.subTest(error=type(error).__name__), patch('rig_import._gltf_model', side_effect=error):
+                with self.assertRaises(type(error)) as caught:
+                    load_character_model(self.fixture)
+                self.assertIs(caught.exception, error)
+
+    def test_cli_error_does_not_publish_changes(self):
+        import shutil
+        import subprocess
+        import sys
+        run = self.root/'robotic'
+        shutil.copytree(ROOT/'examples/rig-3d/robotic', run)
+        path = self.write_changed(lambda d: d['nodes'].__setitem__(7, []))
+        def snapshot():
+            return {str(p.relative_to(run)): p.read_bytes() for p in run.rglob('*') if p.is_file()}
+        before = snapshot()
+        result = subprocess.run([sys.executable, str(ROOT/'scripts/rig.py'), 'animation-import',
+                                 '--run-dir', str(run), '--source', str(path)],
+                                capture_output=True, text=True)
+        self.assertNotEqual(result.returncode, 0)
+        output = json.loads(result.stdout)
+        self.assertFalse(output['ok'])
+        self.assertEqual(output['error']['code'], 'RIG_GLTF_DECODE')
+        self.assertIn('AttributeError', output['error']['message'])
+        self.assertNotIn(str(self.root), output['error']['message'])
+        self.assertNotIn('Traceback', result.stdout+result.stderr)
+        self.assertEqual(snapshot(), before)
+
+    def test_malformed_document_corpus_returns_model_or_typed_error(self):
+        # Each mutation starts from the same valid animated model.
+        cases = []
+        for section in ('nodes', 'meshes', 'skins', 'accessors', 'animations'):
+            for value in (None, [], 1.5, 'invalid', {}):
+                cases.append((section, value))
+        for value in (None, [], 1.5, 'invalid', {'hatchBone': []}):
+            cases.append(('extras', value))
+        for section, value in cases:
+            def change(doc):
+                if section == 'extras':
+                    doc['nodes'][0]['extras'] = value
+                else:
+                    doc[section][0] = value
+            with self.subTest(section=section, value=value):
+                try:
+                    load_character_model(self.write_changed(change))
+                except RigError:
+                    pass

@@ -29,7 +29,11 @@ def import_obj(path: Path, *, scale=1., limits=None, source_reader=None, geometr
                     message='OBJ source exceeds its byte budget.', allow_empty=False):
         if source_reader is None:
             size = source.stat().st_size
-            require(size <= maximum, code, message)
+            if code == 'RIG_LIMIT_SOURCE':
+                require(size <= maximum, code, f'{source.name} is {size} bytes; the source limit is {maximum}.',
+                        asset=source.name, expected=maximum, observed=size)
+            else:
+                require(size <= maximum, code, message)
             if geometry_only:
                 require(32 * size <= limits['memory_bytes'], 'RIG_LIMIT_MEMORY',
                         'OBJ text exceeds its parsing workspace.')

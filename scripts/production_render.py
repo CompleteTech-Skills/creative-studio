@@ -1076,10 +1076,15 @@ def mux_video(output_dir, *, filename="review.mp4", ffmpeg=None, ffprobe=None):
         raise ValueError("review mux supports .mp4; PNG/WAV retain lossless RGBA/PCM masters")
     fps = fps_fraction(manifest["fps"])
     temporary = target.with_name(target.stem+".partial.mp4")
+    # Bound the image input at the end of the requested frame sequence.
+    # An output frame limit can stop audio consumption early on older FFmpeg.
+    input_us = round(Fraction(manifest["frame_count"], 1)/fps*1000000)
+    input_duration = f"{input_us//1000000}.{input_us%1000000:06d}"
     command = [str(executable), "-hide_banner", "-loglevel", "error", "-nostdin", "-y",
                "-framerate", f"{fps.numerator}/{fps.denominator}", "-start_number", "0",
-               "-i", str(output_dir/"frames/%06d.png"), "-i", str(output_dir/manifest["audio"]["path"]),
-               "-map", "0:v:0", "-map", "1:a:0", "-frames:v", str(manifest["frame_count"]),
+               "-t", input_duration, "-i", str(output_dir/"frames/%06d.png"),
+               "-i", str(output_dir/manifest["audio"]["path"]),
+               "-map", "0:v:0", "-map", "1:a:0",
                "-c:v", "libx264", "-preset", "veryfast", "-crf", "18", "-pix_fmt", "yuv420p",
                "-vf", "pad=ceil(iw/2)*2:ceil(ih/2)*2", "-c:a", "aac", "-b:a", "160k",
                "-threads", "1", "-map_metadata", "-1", "-fflags", "+bitexact", "-flags:v", "+bitexact",
