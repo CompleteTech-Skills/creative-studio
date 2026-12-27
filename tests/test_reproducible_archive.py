@@ -542,11 +542,12 @@ class ReproducibleArchiveTests(unittest.TestCase):
         archive = self.write(zip_bytes([('file', b'content')]))
         source = self.tree('source', {'file': b'content'})
         missing = self.root / 'missing'
-        for dest in (missing / 'a\\b', str(missing / 'a\\b'), f'{missing / "a\\b"}/', missing / '\\'):
+        invalid = missing / 'a\\b'
+        for dest in (invalid, str(invalid), f'{invalid}/', missing / '\\'):
             with self.subTest(operation='extract-api', dest=dest):
                 self.refuses('ARCHIVE_DESTINATION', archives.extract, archive, dest, allow_empty_stage=False)
                 self.assertFalse(missing.exists())
-        for raw in (missing / 'a\\b', f'{missing / "a\\b"}/'):
+        for raw in (invalid, f'{invalid}/'):
             with self.subTest(operation='extract-cli', dest=raw):
                 code, output, errors = self.run_cli('extract', archive, raw)
                 self.assertEqual((code, output, json.loads(errors)['error']['code']), (2, '', 'ARCHIVE_DESTINATION'))
@@ -578,6 +579,7 @@ class ReproducibleArchiveTests(unittest.TestCase):
             missing / 'out?',
             missing / 'COM\u00b9',
             missing / 'bad.' / 'out',
+            'C:relative',
             '//server/share/missing/out',
         )
         pack_targets = (
@@ -660,6 +662,46 @@ class ReproducibleArchiveTests(unittest.TestCase):
         for name in ('aux.zip', 'CON.tar.gz', 'bad?.tgz'):
             with self.subTest(name=name):
                 self.refuses('RIG_PATH', archives.pack, source, self.root / name)
+
+    def test_invalid_inputs_are_refused_before_staging(self):
+        missing = self.root / 'missing'
+        with self.subTest(name=''), contextlib.chdir(self.tree('cwd', {'file': b'content'})):
+            self.refuses('ARCHIVE_SOURCE', archives.pack, '', self.root / 'out.zip', allow_empty_stage=False)
+        for name in ('aux.zip', 'bad?.tgz', 'bad\0.zip'):
+            with self.subTest(name=name):
+                code = 'ARCHIVE_PATH' if '\0' in name else 'RIG_PATH'
+                self.refuses(code, archives.extract, self.root / name, missing / 'out', allow_empty_stage=False)
+        self.refuses('RIG_MISSING_ASSET', archives.extract, self.root / 'absent.zip',
+                     missing / 'out', allow_empty_stage=False)
+
+    def test_destination_component_limits_are_checked_before_staging(self):
+        archive = self.write(zip_bytes([('file', b'content')]))
+        source = self.tree('source', {'file': b'content'})
+        missing = self.root / 'missing'
+        for action, arg, name in ((archives.pack, source, 'x' * 252 + '.zip'),
+                                  (archives.extract, archive, 'x' * 256)):
+            for target in (missing / name, missing / ('d' * 256) / 'out.zip'):
+                with self.subTest(action=action.__name__, leaf=target.name):
+                    self.refuses('ARCHIVE_DESTINATION', action, arg, target, allow_empty_stage=False)
+
+    def test_unresolvable_parents_are_not_silently_collapsed(self):
+        if os.name == 'nt':
+            return  # Win32 collapses parent traversal before filesystem lookup.
+        archive = self.write(zip_bytes([('file', b'right')]), 'release.zip')
+        source = self.tree('source', {'file': b'content'})
+        loop = self.root / 'loop'
+        loop.symlink_to(loop)
+        for index, parent in enumerate((self.root / 'absent' / '..', archive / '..', loop)):
+            for op, arg, dest, code in (
+                    ('pack', source, parent / f'out-{index}.zip', 'ARCHIVE_DESTINATION'),
+                    ('extract', archive, parent / f'out-{index}', 'ARCHIVE_DESTINATION'),
+                    ('extract', parent / archive.name, self.root / 'missing' / str(index), 'ARCHIVE_PATH')):
+                with self.subTest(parent=parent, op=op, code=code):
+                    before = set(self.root.iterdir())
+                    status, output, errors = self.run_cli(op, arg, dest)
+                    self.assertEqual((status, output), (2, ''))
+                    self.assertEqual(json.loads(errors)['error']['code'], code)
+                    self.assertEqual(set(self.root.iterdir()), before)
 
     def test_parent_after_directory_link(self):
         projects = self.root / 'projects'
@@ -830,13 +872,14 @@ class ReproducibleArchiveTests(unittest.TestCase):
         padded = good[:start] + bytes(size) + evil[:start]
         shifted = padded + directory(good, 0) + directory(evil, start) + trailer(size, len(padded))
         # A ZIP64 record hidden in the last comment points to a directory in that comment.
-        members = good[:start] + evil[:start]
+        members = evil[:start] + good[:start]
         inner = len(members) + size
-        comment = (directory(evil, start)
+        comment = (directory(evil, 0)
                    + struct.pack('<4sQ2H2L4Q', b'PK\x06\x06', 44, 45, 45, 0, 0, 1, 1, size, inner)
                    + struct.pack('<4sLQL', b'PK\x06\x07', 0, inner + size, 1))
-        zip64 = members + directory(good, 0, comment) + trailer(size + len(comment), len(members))
-        for label, payload in (('shifted', shifted), ('zip64', zip64)):
+        zip64 = members + directory(good, start, comment) + trailer(size + len(comment), len(members))
+        longest = zip64[:-2] + struct.pack('<H', 65535) + b'x' * 65535
+        for label, payload in (('shifted', shifted), ('zip64', zip64), ('long comment', longest)):
             with self.subTest(label=label):
                 self.refuses_archive('ARCHIVE_INVALID', payload)
 
@@ -883,12 +926,58 @@ class ReproducibleArchiveTests(unittest.TestCase):
         stored[stored.index(b'payload')] ^= 1
         self.refuses_archive('ARCHIVE_INVALID', bytes(stored))
         short = bytearray(zip_bytes([('a.txt', b'x' * 100)], compression=zipfile.ZIP_DEFLATED))
+        struct.pack_into('<L', short, 22, 5000)
         struct.pack_into('<L', short, short.index(b'PK\x01\x02') + 24, 5000)  # Declares more than it holds.
         self.refuses_archive('ARCHIVE_INVALID', bytes(short))
         packed = tar_bytes([('a.txt', b'payload' * 1000)])
         self.refuses_archive('ARCHIVE_INVALID', packed[:-8] + bytes(4) + packed[-4:])
         self.refuses_archive('ARCHIVE_INVALID', packed[:len(packed) // 2])
         self.refuses_archive('ARCHIVE_INVALID', gzip.compress(b'not a tar' * 200))
+
+    def test_zip_local_metadata_must_agree_with_the_directory(self):
+        original = zip_bytes([('entry', b'content')])
+        for label, offset in (('encrypted', 6), ('method', 8), ('crc', 14),
+                              ('compressed size', 18), ('size', 22)):
+            with self.subTest(label=label):
+                data = bytearray(original)
+                data[offset] ^= 1
+                self.refuses_archive('ARCHIVE_INVALID', data, destination=label)
+    def test_zip_deferred_and_extended_sizes_match_the_directory(self):
+        class NonSeekable(io.BytesIO):
+            def seek(self, *args):
+                raise io.UnsupportedOperation()
+
+        for deferred, extended in ((True, False), (True, True), (False, True)):
+            with self.subTest(deferred=deferred, extended=extended):
+                stream = NonSeekable() if deferred else io.BytesIO()
+                with zipfile.ZipFile(stream, 'w', zipfile.ZIP_DEFLATED) as writer:
+                    with writer.open('entry', 'w', force_zip64=extended) as member:
+                        member.write(b'content')
+                data = bytearray(stream.getvalue())
+                label = f'{deferred}-{extended}'
+                destination = self.root / label
+                archives.extract(self.write(data), destination)
+                self.assertEqual((destination / 'entry').read_bytes(), b'content')
+                # Corrupt the descriptor CRC or the size in the ZIP64 extra field.
+                offset = data.index(b'PK\x07\x08') + 4 if deferred else 30 + len('entry') + 4
+                data[offset] ^= 1
+                self.refuses_archive('ARCHIVE_INVALID', data, destination='bad-' + label)
+
+    def test_directory_and_sparse_metadata_cannot_label_regular_files(self):
+        entry = bytearray(zip_bytes([('entry', b'content')]))
+        entry[entry.index(b'PK\x01\x02') + 38] |= 0x10  # DOS directory attribute
+        with self.subTest(kind='DOS directory'):
+            self.refuses_archive('ARCHIVE_TYPE', entry, destination='directory')
+        for fields in ({'GNU.sparse.realsize': '1'}, {'GNU.sparse.name': 'other'},
+                       {'SCHILY.filetype': 'sparse'}):
+            with self.subTest(fields=fields):
+                self.refuses_archive('ARCHIVE_TYPE', tar_bytes([('file', b'x', dict(pax_headers=fields))]),
+                                     destination=next(iter(fields)))
+
+    def test_tar_pax_must_not_silently_rewrite_malformed_metadata(self):
+        for fields, code in (({'path': 'folder/'}, 'ARCHIVE_PATH'), ({'size': 'bad'}, 'ARCHIVE_INVALID')):
+            with self.subTest(fields=fields):
+                self.refuses_archive(code, tar_bytes([('file', b'', dict(pax_headers=fields))]), destination=code)
 
     def test_zip_members_larger_than_declared_are_refused(self):
         for method in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED):

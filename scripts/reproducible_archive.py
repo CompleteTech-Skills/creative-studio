@@ -15,7 +15,7 @@ import gzip
 import hashlib
 import json
 import os
-from pathlib import Path, PurePosixPath, PureWindowsPath
+from pathlib import Path, PurePosixPath
 import re
 import shutil
 import stat
@@ -30,7 +30,7 @@ import zlib
 import atomic_publish
 from atomic_publish import (_validate_publication_path, pinned_directory_fd, private_stage_fd,
                             rename_no_replace_at, windows_private_stage)
-from rig_errors import RigError, object_hash, open_payload, portable_name, require
+from rig_errors import RigError, object_hash, open_payload, portable_name, require, safe_path
 
 VERSION = 1
 KIND = 'reproducible-archive'
@@ -121,14 +121,29 @@ def _raw_path(path, *, code, allow_trailing_sep):
     if not allow_trailing_sep:
         require(not raw.endswith(seps), code, 'Choose a file path, not a directory path.', stage=STAGE)
     stripped = raw.rstrip(''.join(seps))
-    if os.name == 'nt' and len(stripped) >= 2 and stripped[1] == ':' and not any(sep in stripped[2:] for sep in seps):
-        leaf = stripped[2:]
-    else:
-        leaf = stripped[max((stripped.rfind(sep) for sep in seps), default=-1) + 1:]
+    leaf = os.path.basename(stripped)
     require(leaf not in ('', '.', '..'), code, 'Choose a path with a file or folder name.', stage=STAGE)
     result = Path(raw)
     require(result.name not in ('', '.', '..'), code, 'Choose a path with a file or folder name.', stage=STAGE)
     return result
+
+
+def _resolve_parent(path, *, destination):
+    """Only an ordinary suffix of a destination's parent may be missing."""
+    parent = path.parent
+    missing = []
+    try:
+        # Non-strict resolve can turn missing/../file or regular-file/../file
+        # into a different, existing file. Check the original filesystem walk.
+        while destination and parent.name and parent.name != '..' and not os.path.lexists(parent):
+            missing.append(parent.name)
+            parent = parent.parent
+        if not parent.is_dir():
+            raise NotADirectoryError()
+        return parent.resolve(strict=True).joinpath(*reversed(missing), path.name)
+    except (OSError, RuntimeError) as exc:
+        raise RigError('ARCHIVE_DESTINATION' if destination else 'ARCHIVE_PATH',
+                       'Cannot resolve the parent directory.', asset=path.name, stage=STAGE) from exc
 
 
 def _new_destination(path, *, directory=False, portable=False):
@@ -139,19 +154,24 @@ def _new_destination(path, *, directory=False, portable=False):
     require('/' not in path.name and '\\' not in path.name, 'ARCHIVE_DESTINATION',
             'Choose a single destination filename without path separators.',
             asset=path.name, stage=STAGE)
-    if _is_windows():
-        drive = PureWindowsPath(os.fspath(path)).drive
-        require(not drive or bool(re.fullmatch(r'[A-Za-z]:', drive)), 'ARCHIVE_DESTINATION',
-                'Windows handle publication requires an ordinary local drive path.',
-                asset=path.name, stage=STAGE)
-    # On POSIX, a directory link must be followed before a subsequent "..".
-    path = path.parent.resolve() / path.name
+    for part in path.parts:
+        size = len(part.encode('utf-16le', 'surrogatepass')) // 2 if _is_windows() else len(os.fsencode(part))
+        require(size <= 255, 'ARCHIVE_DESTINATION', 'Destination component is too long.', stage=STAGE)
     if _is_windows():
         from atomic_windows import validate_destination as validate_windows_destination
         try:
-            validate_windows_destination(path)
+            # Win32 collapses ".." before following junctions. Check the spelling
+            # before any lookup, then check where a junction actually leads.
+            original = validate_windows_destination(os.path.normpath(path))
+            path = _resolve_parent(path, destination=True)
+            if path != original:
+                validate_windows_destination(path)
+        except RigError:
+            raise
         except ValueError as exc:
             raise RigError('ARCHIVE_DESTINATION', str(exc), asset=path.name, stage=STAGE) from exc
+    else:
+        path = _resolve_parent(path, destination=True)
     require(not os.path.lexists(path), 'ARCHIVE_EXISTS', 'Choose a new destination; existing files are preserved.',
             asset=path.name, stage=STAGE)
     return path
@@ -296,7 +316,8 @@ def pack(source, destination, *, source_date_epoch=None, max_files=MAX_FILES, ma
         epoch = max(epoch, ZIP_EPOCH) // 2 * 2
     try:
         raw_source = os.fspath(source)
-        require(isinstance(raw_source, str), 'ARCHIVE_SOURCE', 'Choose an existing folder, not a link.', stage=STAGE)
+        require(isinstance(raw_source, str) and raw_source, 'ARCHIVE_SOURCE',
+                'Choose an existing folder, not a link.', stage=STAGE)
         _validate_publication_path(raw_source)
         source = Path(raw_source)
     except ValueError as exc:
@@ -376,6 +397,46 @@ def _check_zip_directory(stream, max_files):
     valid(actual == count)
 
 
+def _check_zip_header(stream, info):
+    """zipfile takes the method, flags, sizes and CRC from the directory alone."""
+    def valid(condition):
+        require(condition, 'ARCHIVE_INVALID', 'ZIP member metadata disagrees with the directory.',
+                asset=info.orig_filename, stage=STAGE)
+
+    stream.seek(info.header_offset)
+    flags, method, crc, compressed, size, name_len, extra_len = struct.unpack('<6xHH4xLLLHH', stream.read(30))
+    valid(flags == info.flag_bits and method == info.compress_type)
+    data_start = stream.tell() + name_len + extra_len
+    # A small ZIP can still use a ZIP64 local header. Its extra field holds
+    # both sizes, in the reverse order from the fixed header.
+    extended = 0xffffffff in (size, compressed)
+    if extended:
+        stream.seek(name_len, os.SEEK_CUR)
+        extra = stream.read(extra_len)
+        offset = 0
+        while offset < len(extra):
+            tag, length = struct.unpack_from('<HH', extra, offset)
+            offset += 4
+            valid(offset + length <= len(extra))
+            if tag == 1:
+                valid(length >= 16)
+                size, compressed = struct.unpack_from('<QQ', extra, offset)
+                break
+            offset += length
+        else:
+            valid(False)
+    if flags & 8:
+        # Streaming writers defer the final values to a descriptor. Its
+        # signature is optional, and can also occur as a legitimate CRC.
+        valid(crc in (0, info.CRC) and size in (0, info.file_size) and compressed in (0, info.compress_size))
+        stream.seek(data_start + info.compress_size)
+        expected = struct.pack('<LQQ' if extended else '<LLL', info.CRC, info.compress_size, info.file_size)
+        descriptor = stream.read(len(expected) + 4)
+        valid(descriptor.startswith(expected) or descriptor == b'PK\x07\x08' + expected)
+    else:
+        valid((crc, compressed, size) == (info.CRC, info.compress_size, info.file_size))
+
+
 def _zip_members(stream, max_files, _):
     _check_zip_directory(stream, max_files)
     with zipfile.ZipFile(stream) as archive:
@@ -386,9 +447,11 @@ def _zip_members(stream, max_files, _):
                 'ZIP members share their data.', stage=STAGE)
         for info in members:
             mode = info.external_attr >> 16
-            require(stat.S_IFMT(mode) in (0, stat.S_IFREG) and not info.flag_bits & 1
+            require(stat.S_IFMT(mode) in (0, stat.S_IFREG) and not info.external_attr & 0x10
+                    and not info.flag_bits & 1
                     and info.compress_type in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED),
                     'ARCHIVE_TYPE', 'Only plain regular files can be extracted.', asset=info.orig_filename, stage=STAGE)
+            _check_zip_header(stream, info)
             # Give zipfile one byte of room to detect output beyond the declared size.
             size = info.file_size
             info.file_size = size + 1
@@ -463,8 +526,17 @@ def _tar_members(stream, max_files, max_bytes):
             while (info := archive.next()) is not None:
                 archive.members.clear()
                 bounded.local_header_bytes = 0
-                require(info.type in (tarfile.REGTYPE, tarfile.AREGTYPE) and not info.issparse() and info.size >= 0,
+                pax = info.pax_headers
+                require(info.type in (tarfile.REGTYPE, tarfile.AREGTYPE) and not info.issparse() and info.size >= 0
+                        and not any(key.startswith('GNU.sparse.') for key in pax)
+                        and pax.get('SCHILY.filetype') != 'sparse',
                         'ARCHIVE_TYPE', 'Only plain regular files can be extracted.', asset=info.name, stage=STAGE)
+                # tarfile strips terminal slashes and substitutes zero for a bad PAX size.
+                require(pax.get('path', info.name) == info.name, 'ARCHIVE_PATH',
+                        'TAR path was rewritten.', asset=info.name, stage=STAGE)
+                if 'size' in pax:
+                    require(re.fullmatch('[0-9]+', pax['size']) and int(pax['size']) == info.size,
+                            'ARCHIVE_INVALID', 'Invalid TAR size.', asset=info.name, stage=STAGE)
                 with archive.extractfile(info) as source:
                     yield info.name, bool(info.mode & stat.S_IXUSR), info.size, source
             # tarfile stops on a damaged later header as if it reached the end.
@@ -558,8 +630,7 @@ def _read(path, max_files, max_bytes, *, target=None, expected=None):
     if type(path) is int:
         name, opener = 'payload', _open_archive_fd(path)
     else:
-        path = _raw_path(path, code='ARCHIVE_PATH', allow_trailing_sep=False)
-        name, opener = path.name, open_payload(path.parent.resolve(), path.name)
+        name, opener = path.name, open_payload(path.parent, path.name)
     # One open file is hashed and unpacked, and open_payload rejects changes to it.
     with opener as (stream, info):
         require(info.st_size <= _container_limit(max_files, max_bytes), 'ARCHIVE_LIMIT',
@@ -594,6 +665,8 @@ def extract(archive, destination, *, expected_sha256=None, max_files=MAX_FILES, 
     _limits(max_files, max_bytes)
     destination = _new_destination(destination, directory=True)
     archive = _raw_path(archive, code='ARCHIVE_PATH', allow_trailing_sep=False)
+    archive = _resolve_parent(archive, destination=False)
+    safe_path(archive.parent, archive.name, exists=True)
     _require_staging_support()
     destination.parent.mkdir(parents=True, exist_ok=True)
     if _is_windows():
