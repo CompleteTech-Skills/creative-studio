@@ -9,7 +9,8 @@ root-to-tip parameters; widths are full ribbon width or tube diameter.
 Twist is the total radians applied linearly from root to tip. Sampling is
 uniform in spline parameter, not arc length. Tube seams duplicate vertices.
 For tubes, twist per segment must be less than one cross-section side angle;
-increase segments when a guide exceeds that limit.
+increase segments when a guide exceeds that limit. Float32 intersection
+checks cover each strip and its immediate neighbors.
 """
 from __future__ import annotations
 
@@ -114,17 +115,8 @@ def _segment_hits_triangle(p, q, a, b, c):
     return True
 
 
-def _check_tube_triangles(rows, triangles):
-    """Compare nonincident edges and faces within each two-ring strip."""
-    stride = rows.shape[1]
-    sides = stride - 1
-    # Every strip repeats the first strip's topology. Weld the UV seam
-    # on each ring before collecting edges and testing incidence.
-    faces = [tuple(i - sides if i % stride == sides else i for i in face)
-             for face in triangles[:2*sides].tolist()]
-    edges = {tuple(sorted((u, v))) for face in faces
-             for u, v in zip(face, face[1:] + face[:1])}
-    strips = np.concatenate((rows[:-1], rows[1:]), axis=1)
+def _check_edge_faces(strips, edges, faces):
+    """Check nonincident edges and faces in each window of rounded rows."""
     for face in faces:
         a, b, c = (strips[:, i] for i in face)
         low = np.minimum(np.minimum(a, b), c)
@@ -137,7 +129,42 @@ def _check_tube_triangles(rows, triangles):
             upper = np.minimum(high, np.maximum(p, q))
             for row in np.flatnonzero(np.all(lower <= upper, axis=1)):
                 if _segment_hits_triangle(*(_exact_point(x[row]) for x in (p, q, a, b, c))):
-                    raise ValueError('A float32 tube edge intersects a nonincident triangle')
+                    raise ValueError('A float32 edge intersects a nonincident triangle')
+
+
+def _check_strip_triangles(rows, triangles):
+    """Check rounded triangles within strips and across each shared row."""
+    stride = rows.shape[1]
+    sides = stride - 1
+    # All strips repeat the same topology. Weld only the duplicate tube seam.
+    faces = [tuple(i - sides if sides > 1 and i % stride == sides else i for i in face)
+             for face in triangles[:2*sides].tolist()]
+    edges = {tuple(sorted((u, v))) for face in faces
+             for u, v in zip(face, face[1:] + face[:1])}
+    strips = np.concatenate((rows[:-1], rows[1:]), axis=1)
+    if sides > 1:
+        _check_edge_faces(strips, edges, faces)
+    if len(strips) < 2:
+        return
+
+    # Triangles incident to a shared row edge intersect beyond it exactly
+    # when both opposite vertices lie in the same open half-plane.
+    for col in range(sides):
+        for a, b, p, q in zip(rows[1:-1, col], rows[1:-1, col+1],
+                              rows[:-2, col+1], rows[2:, col]):
+            a, b, p, q = map(_exact_point, (a, b, p, q))
+            edge = _difference(b, a)
+            normal = _cross(edge, _difference(p, a))
+            other = _difference(q, a)
+            if _dot(normal, other) == 0 and _dot(normal, _cross(edge, other)) > 0:
+                raise ValueError('Adjacent float32 strips overlap at their shared row')
+
+    # Test each strip's edges against its neighbor's faces in both directions.
+    # The shared perimeter was already checked within each strip.
+    pairs = np.concatenate((strips[:-1], rows[2:]), axis=1)
+    next_faces = [tuple(i + stride for i in face) for face in faces]
+    _check_edge_faces(pairs, [(u, v) for u, v in edges if u < stride], next_faces)
+    _check_edge_faces(pairs, [(u + stride, v + stride) for u, v in edges if v >= stride], faces)
 
 
 def _sample(points, spline, t):
@@ -288,8 +315,7 @@ def generate_geometry(guide):
     if (not np.isfinite(face_normals).all() or np.any(np.linalg.norm(face_normals, axis=1) <= 1e-12)
             or np.any(np.sum(face_normals * portable_normals, axis=1) <= 0)):
         raise ValueError('Guide produces degenerate geometry')
-    if sides > 1:
-        _check_tube_triangles(rows, triangles)
+    _check_strip_triangles(rows, triangles)
     normals = np.zeros_like(positions)
     for corner in range(3):
         np.add.at(normals, triangles[:, corner], face_normals)

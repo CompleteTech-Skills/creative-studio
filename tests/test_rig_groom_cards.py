@@ -61,6 +61,38 @@ class GroomCardsTests(unittest.TestCase):
         groom_cards.generate_geometry(guide(segments=1, twist_rad=0, width_profile=[.25, .25],
                                             control_points=[[1, y, z] for y, z in bend]))
 
+    def test_float32_adjacent_ribbon_overlap(self):
+        # The return strip folds onto the first only when X rounds back to 4.
+        for prefix, widths in (([], [.25, .25]), ([[4, 3, 4]], [.25, .25, .25, .125])):
+            points = prefix + [[4, 4, 4], [4, 5, 4], [4.00000001, 4, 4]]
+            case = guide(spline='catmull-rom', segments=len(points) - 1, twist_rad=0,
+                         width_profile=widths, control_points=points)
+            with self.subTest(widths=widths):
+                with self.assertRaisesRegex(ValueError, 'overlap'):
+                    groom_cards.generate_geometry(case)
+                case['control_points'][-1][0] = 4.000001
+                groom_cards.generate_geometry(case)
+
+    def test_adjacent_ribbon_triangle_crossing(self):
+        # Twisting takes the return strip through the plane of the first.
+        case = guide(spline='catmull-rom', segments=2, twist_rad=.2,
+                     width_profile=[.25, .25],
+                     control_points=[[4, 4, 4], [4, 5, 4], [4.01, 4, 4]])
+        with self.assertRaisesRegex(ValueError, 'triangle'):
+            groom_cards.generate_geometry(case)
+        groom_cards.generate_geometry(dict(case, twist_rad=0))
+
+    def test_adjacent_tube_triangle_crossing(self):
+        # The two arms of this bend intersect only with the larger diameter.
+        for section in ('tube4', 'tube6'):
+            case = guide(spline='catmull-rom', cross_section=section, segments=2,
+                         twist_rad=0, width_profile=[.625, .625],
+                         control_points=[[4, 4, 4], [4.25, 5, 4], [4.5, 4, 4]])
+            with self.subTest(section=section):
+                with self.assertRaisesRegex(ValueError, 'triangle'):
+                    groom_cards.generate_geometry(case)
+                groom_cards.generate_geometry(dict(case, width_profile=[.25, .25]))
+
     def test_float32_twisted_ribbon_length(self):
         case = guide(segments=1, twist_rad=math.pi / 2, width_profile=[.25, .25],
                      control_points=[[0, 4096 + i * .00005, 0] for i in range(4)])
