@@ -170,6 +170,27 @@ class Output(unittest.TestCase):
                     write_3mf(g, limits={'memory_bytes': 65536})
                 self.assertEqual(error.exception.report['code'], 'MODEL3D_3MF_GEOMETRY')
 
+    def test_position_precision_before_solid_checks(self):
+        if np.dtype(np.longdouble).itemsize <= 8:
+            # Some platforms store longdouble as binary64.
+            g = fixture()
+            g.meshes[0].positions = g.meshes[0].positions.astype(np.longdouble)
+            self.assertEqual(write_3mf(g), write_3mf(fixture()))
+            return
+
+        # Two opposite fans are closed but coplanar. Exact volume would
+        # retain all 102 coordinate ratios together, even for a rejected mesh.
+        i = np.arange(1, 35, dtype=np.longdouble)
+        exponent = max(-16000, np.finfo(np.longdouble).minexp)
+        points = np.ldexp(np.column_stack((i, i*i, i+1)), exponent)
+        faces = [[j, (j+1) % 32, 32] for j in range(32)]
+        faces += [[(j+1) % 32, j, 33] for j in range(32)]
+        g = Geometry([Mesh('a', points, np.array(faces))], [{}])
+        with patch('opencad_3mf._solid', side_effect=AssertionError('unexpected solid check')):
+            with self.assertRaises(RigError) as error:
+                write_3mf(g, limits={'memory_bytes': 200000})
+        self.assertEqual(error.exception.report['code'], 'MODEL3D_3MF_GEOMETRY')
+
     def test_source_node_checked_before_copy(self):
         g = fixture()
         g.meshes[1].source_node = 7

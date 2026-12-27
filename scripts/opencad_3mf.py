@@ -152,8 +152,9 @@ def write_3mf(geometry: Geometry, *, limits=None) -> bytes:
     Limits can lower the Model3D ceilings for parts, vertices, triangles,
     memory, member bytes, and total package bytes. Material and mesh order in
     the input determines stable resource IDs. Positions and normals must be
-    real numeric Nx3 NumPy arrays and triangles must be integer Nx3 NumPy
-    arrays. Unsupported appearances fail.
+    real numeric Nx3 NumPy arrays. Position elements must be at most 64
+    bits wide. Triangles must be integer Nx3 NumPy arrays. Unsupported
+    appearances fail.
     """
     budget = _limits(limits)
     require(isinstance(geometry, Geometry), 'MODEL3D_3MF_GEOMETRY', 'Expected Geometry.')
@@ -162,6 +163,10 @@ def write_3mf(geometry: Geometry, *, limits=None) -> bytes:
             'MODEL3D_3MF_APPEARANCE', 'Texture resources and extensions are unsupported.')
     for mesh in geometry.meshes:
         _check_array(mesh.positions, 'fiu')
+        # Source solid checks precede float64 conversion. Wider floats can
+        # require thousands of bytes per denominator in an exact volume batch.
+        require(mesh.positions.dtype.itemsize <= 8, 'MODEL3D_3MF_GEOMETRY',
+                'Position elements must be at most 64 bits wide.')
         _check_array(mesh.triangles, 'iu')
         require(type(mesh.source_node) is int, 'MODEL3D_3MF_GEOMETRY',
                 'Mesh source_node must be an integer.')
