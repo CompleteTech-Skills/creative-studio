@@ -131,7 +131,8 @@ def _check_paths(files, *, allow_shared=False):
         parts = path.split('/')
         directory = root
         for index, part in enumerate(parts):
-            key = unicodedata.normalize('NFC', part.casefold())
+            # Canonical caseless matching requires decomposition before and after folding.
+            key = unicodedata.normalize('NFD', unicodedata.normalize('NFD', part).casefold())
             reference = item if index == len(parts) - 1 else None
             if key in directory:
                 spelling, previous, children = directory[key]

@@ -197,6 +197,22 @@ class WardrobeContractTests(unittest.TestCase):
                 extension = dict(namespace='studio.notes', payload=payload)
                 self.rejects(dict(item, extensions=[extension]), 'WARDROBE_PATH')
 
+    def test_paths_are_decomposed_before_casefolding(self):
+        # Both spellings are NFC. Folding first puts the iota before the accent.
+        upper, lower = 'items/\u1fbc\u0342', 'items/\u1fb7'
+        for mesh, payload in ((upper + '.glb', lower + '.glb'),
+                              (upper + '.glb', lower + '.glb/notes.json'),
+                              (upper + '/helmet.glb', lower + '/notes.json')):
+            item = edit(ITEM, 'mesh/path', mesh)
+            extension = dict(namespace='studio.notes', payload=record(payload))
+            with self.subTest(mesh=mesh, payload=payload, scope='item'):
+                self.rejects(dict(item, extensions=[extension]), 'WARDROBE_PATH')
+            with self.subTest(mesh=mesh, payload=payload, scope='loadout'):
+                loadout = dict(LOADOUT, extensions=[extension])
+                validate_contract(loadout)
+                validate_contract(item)
+                self.rejects(loadout, 'WARDROBE_PATH', lambda value: check_loadout_items(value, {'helmet': item}))
+
     def test_portable_directories_have_one_spelling_and_bounded_components(self):
         item = edit(ITEM, 'mesh/path', 'items/\u0390/helmet.glb')
         for folder in ('ITEMS/\u0390', 'items/\u03aa\u0301'):
