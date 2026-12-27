@@ -21,6 +21,7 @@ from unittest.mock import patch
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'scripts'))
 from asset_library_contracts import portable_path as asset_path
+from camera3d_contracts import portable_path as camera3d_path
 from portable_paths import existing_relative
 from production_delivery import BUNDLES
 from production_sources import _path as delivery_path
@@ -28,6 +29,12 @@ from production_sources import _path as delivery_path
 # The documented assistant:/root reviewer and its sub-agents are IDs.
 REVIEWER = re.compile(r'(?<![\w.-])assistant:/root', re.IGNORECASE)
 WEB_URL = re.compile(r"""\bhttps?://[^\s<>"'`]+""", re.IGNORECASE)
+# Repository-approved redacted path placeholders act as relative bases.
+PLACEHOLDER = re.compile(
+    r'(?<![\w.-])(?:(?:(?<![/\\])/)?<local-cache-folder>'
+    r'|<local-work-dir>|<cache-dir>|<media-workdir>|<media-tool-dir>)(?=[/\\])',
+    re.IGNORECASE,
+)
 
 # Match paths in prose as well as standalone values, without matching URL paths.
 LOCAL_PATH = re.compile(
@@ -78,6 +85,8 @@ def contains_local_path(value):
                 current = WEB_URL.sub(' ', current)
             if ':/' in current:
                 current = REVIEWER.sub('reviewer', current)
+            if '<' in current:
+                current = PLACEHOLDER.sub('placeholder', current)
             if LOCAL_PATH.search(current):
                 return True
         elif isinstance(current, dict):
@@ -138,17 +147,130 @@ def evidence_paths(item):
                 stack.append((item[index], f'{location}[{index}]'))
 
 
+def asset_record_mismatch(record, location, inventory):
+    path = field(record, 'path')
+    if not isinstance(path, str) or inventory.get(path) != record:
+        yield Reference(None, location, 'asset')
+
+
+def asset_record_list_mismatches(records, location, inventory, *, required=False):
+    if not isinstance(records, list) or (required and not records):
+        yield Reference(None, location, 'asset')
+        return
+    for index, record in enumerate(records):
+        yield from asset_record_mismatch(record, f'{location}[{index}].path', inventory)
+
+
+def asset_library_references(value):
+    files = value.get('files')
+    inventory = {}
+    if not isinstance(files, list) or not files:
+        yield Reference(None, 'files', 'asset')
+    else:
+        seen = set()
+        for index, record in enumerate(files):
+            path = field(record, 'path')
+            if isinstance(path, str):
+                folded = path.casefold()
+                if folded in seen:
+                    yield Reference(None, f'files[{index}].path', 'asset')
+                    continue
+                seen.add(folded)
+                inventory[path] = record
+            yield Reference(path, f'files[{index}].path', 'asset')
+
+    provenance = value.get('provenance')
+    if not isinstance(provenance, dict):
+        yield Reference(None, 'provenance', 'asset')
+    else:
+        yield from asset_record_list_mismatches(
+            provenance.get('sources'), 'provenance.sources', inventory, required=True)
+        yield from asset_record_list_mismatches(
+            provenance.get('license_evidence'), 'provenance.license_evidence', inventory, required=True)
+        yield from asset_record_list_mismatches(
+            provenance.get('permissions'), 'provenance.permissions', inventory)
+        provider = provenance.get('provider')
+        if not isinstance(provider, list):
+            yield Reference(None, 'provenance.provider', 'asset')
+        else:
+            for index, item in enumerate(provider):
+                yield from asset_record_mismatch(
+                    field(item, 'receipt'), f'provenance.provider[{index}].receipt.path', inventory)
+        if 'source_records' in provenance:
+            records = provenance['source_records']
+            if not isinstance(records, list):
+                yield Reference(None, 'provenance.source_records', 'asset')
+            else:
+                for index, item in enumerate(records):
+                    yield from asset_record_mismatch(
+                        field(item, 'file'), f'provenance.source_records[{index}].file.path', inventory)
+        if 'conversions' in provenance:
+            conversions = provenance['conversions']
+            if not isinstance(conversions, list):
+                yield Reference(None, 'provenance.conversions', 'asset')
+            else:
+                for index, item in enumerate(conversions):
+                    if not isinstance(item, dict):
+                        yield Reference(None, f'provenance.conversions[{index}]', 'asset')
+                        continue
+                    for section in ('inputs', 'outputs'):
+                        yield from asset_record_list_mismatches(
+                            item.get(section), f'provenance.conversions[{index}].{section}',
+                            inventory, required=True)
+        if 'edit_history' in provenance:
+            edits = provenance['edit_history']
+            if not isinstance(edits, list):
+                yield Reference(None, 'provenance.edit_history', 'asset')
+            else:
+                for index, item in enumerate(edits):
+                    if not isinstance(item, dict):
+                        yield Reference(None, f'provenance.edit_history[{index}]', 'asset')
+                        continue
+                    yield from asset_record_list_mismatches(
+                        item.get('evidence'), f'provenance.edit_history[{index}].evidence', inventory)
+
+    previews = value.get('previews')
+    if not isinstance(previews, list):
+        yield Reference(None, 'previews', 'asset')
+    else:
+        for index, preview in enumerate(previews):
+            if not isinstance(preview, dict):
+                yield Reference(None, f'previews[{index}]', 'asset')
+                continue
+            for key in ('file', 'settings_file', 'camera_file', 'lighting_file'):
+                yield from asset_record_mismatch(
+                    preview.get(key), f'previews[{index}].{key}.path', inventory)
+
+    published = field(value, 'publication', 'inventory')
+    if not isinstance(published, list) or not published:
+        yield Reference(None, 'publication.inventory', 'asset')
+    else:
+        seen_published = set()
+        for index, path in enumerate(published):
+            if not isinstance(path, str) or path not in inventory or path in seen_published:
+                yield Reference(None, f'publication.inventory[{index}]', 'asset')
+            else:
+                seen_published.add(path)
+        if seen_published != set(inventory):
+            yield Reference(None, 'publication.inventory', 'asset')
+
+
 def manifest_references(name, value):
     """Yield fields whose formats explicitly describe retained files or bundles."""
     if not isinstance(value, dict):
         if name in ('manifest.json', 'rig.json', 'delivery-manifest.json', 'acceptance.json',
-                    'sources-index.json'):
+                    'sources-index.json', 'registry.json'):
             yield Reference(None, 'manifest')
         return
     kind = value.get('kind')
-    if kind == 'asset-library-version' or (name == 'manifest.json' and value.get('package') == 'three'):
-        yield from path_records(value.get('files') or None, 'files', 'path',
-                                kind='asset' if kind == 'asset-library-version' else 'file')
+    if kind == 'asset-library-version':
+        yield from asset_library_references(value)
+    elif name == 'manifest.json' and value.get('package') == 'three':
+        yield from path_records(value.get('files') or None, 'files', 'path')
+    elif kind == 'camera3d-registry' and (
+        'resources' in value or 'schema_version' in value or not ('ok' in value and 'validation' in value)
+    ):
+        yield from path_records(value.get('resources') or None, 'resources', 'path', kind='camera3d')
     elif kind == 'hatch-3d-physics-cache':
         yield from path_records(value.get('files'), 'files', 'path')
     elif kind == 'hatch-asset-library-baseline-evidence':
@@ -311,6 +433,11 @@ def audit_file(root, name, mode='100644', tracked=None):
                 relative = asset_path(relative)
             except ValueError:
                 relative = None
+        elif reference.kind == 'camera3d' and isinstance(relative, str):
+            try:
+                relative = str(camera3d_path(relative))
+            except ValueError:
+                relative = None
         if not reference_exists(base, relative, reference.kind == 'bundle', root=root, tracked=tracked,
                                 delivery=path.name in ('delivery-manifest.json', 'sources-index.json')):
             problems.append(f'{label}: missing or invalid reference at {reference.location}')
@@ -398,37 +525,54 @@ class EvidenceAuditBehavior(unittest.TestCase):
         self.assertEqual(list(manifest_references('delivery-manifest.json', delivery)),
                          [Reference('project.json', 'project_files[0].path'),
                           Reference('bundle', 'bundles[0].path', 'bundle')])
-        self.assertTrue(reference_exists(ROOT, 'CONTRIBUTING.md'))
-        self.assertFalse(reference_exists(ROOT, 'missing-evidence.json'))
-        self.assertFalse(reference_exists(ROOT, '../outside'))
-        self.assertFalse(reference_exists(ROOT, 'C:' + '\\' + 'outside'))
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder).resolve()
+            (root / 'CONTRIBUTING.md').touch()
+            tracked = {'CONTRIBUTING.md': '100644'}
+            self.assertTrue(reference_exists(root, 'CONTRIBUTING.md', root=root, tracked=tracked))
+            self.assertFalse(reference_exists(root, 'missing-evidence.json', root=root, tracked=tracked))
+            self.assertFalse(reference_exists(root, '../outside', root=root, tracked=tracked))
+            self.assertFalse(reference_exists(root, 'C:' + '\\' + 'outside', root=root, tracked=tracked))
 
     def test_duplicate_keys_are_rejected_before_path_scan(self):
         with self.assertRaises(ValueError):
             parse_finite_json('{"note":"/tmp/private", "note":"safe"}')
 
+    @staticmethod
+    def _minimal_asset_manifest(path):
+        record = {'path': path}
+        return {
+            'kind': 'asset-library-version',
+            'files': [record],
+            'provenance': {'sources': [dict(record)], 'license_evidence': [dict(record)],
+                           'permissions': [], 'provider': []},
+            'previews': [],
+            'publication': {'inventory': [path]},
+        }
+
     def test_inventory_formats_report_missing_files(self):
-        with tempfile.TemporaryDirectory(dir=ROOT) as folder:
-            base = Path(folder)
-            for marker in ({'kind': 'asset-library-version'}, {'package': 'three'}):
-                with self.subTest(marker=marker):
-                    (base / 'manifest.json').write_text(json.dumps(
-                        {**marker, 'files': [{'path': 'missing.obj'}]}), encoding='utf-8')
-                    self.assertEqual(audit_file(ROOT, str((base / 'manifest.json').relative_to(ROOT))),
-                                     [f'{(base / "manifest.json").relative_to(ROOT)}: missing or invalid reference at files[0].path'])
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder).resolve()
+            for label, payload in (
+                ('asset-library-version', self._minimal_asset_manifest('missing.obj')),
+                ('three', {'package': 'three', 'files': [{'path': 'missing.obj'}]}),
+            ):
+                with self.subTest(format=label):
+                    (root / 'manifest.json').write_text(json.dumps(payload), encoding='utf-8')
+                    self.assertEqual(audit_file(root, 'manifest.json', tracked={}),
+                                     ['manifest.json: missing or invalid reference at files[0].path'])
 
     def test_symlink_and_non_regular_files_are_rejected(self):
-        with tempfile.TemporaryDirectory(dir=ROOT) as folder:
-            base = Path(folder)
-            (base / 'receipt.json').write_text('{}', encoding='utf-8')
-            name = str((base / 'receipt.json').relative_to(ROOT))
-            self.assertIn('not a regular', audit_file(ROOT, name, '120000')[0])
-            (base / 'receipt.json').unlink()
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder).resolve()
+            (root / 'receipt.json').write_text('{}', encoding='utf-8')
+            self.assertIn('not a regular', audit_file(root, 'receipt.json', '120000', tracked={})[0])
+            (root / 'receipt.json').unlink()
             try:
-                (base / 'receipt.json').symlink_to(base / 'missing')
+                (root / 'receipt.json').symlink_to(root / 'missing')
             except (OSError, NotImplementedError):
                 return  # Windows may not grant symlink creation privileges.
-            self.assertIn('not a regular', audit_file(ROOT, name)[0])
+            self.assertIn('not a regular', audit_file(root, 'receipt.json', tracked={})[0])
 
     def test_rejects_symlinked_ancestor_inside_checkout(self):
         with tempfile.TemporaryDirectory() as folder:
@@ -444,11 +588,11 @@ class EvidenceAuditBehavior(unittest.TestCase):
             self.assertEqual(audit_file(root, name), [f'{name}: not a regular contained file'])
 
     def test_reference_diagnostic_hides_value(self):
-        with tempfile.TemporaryDirectory(dir=ROOT) as folder:
-            path = Path(folder) / 'acceptance.json'
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder).resolve()
             secret = '/tmp/private-account/receipt.json'
-            path.write_text(json.dumps({'performance_evidence': secret}), encoding='utf-8')
-            problems = audit_file(ROOT, str(path.relative_to(ROOT)))
+            (root / 'acceptance.json').write_text(json.dumps({'performance_evidence': secret}), encoding='utf-8')
+            problems = audit_file(root, 'acceptance.json', tracked={})
             self.assertTrue(any('performance_evidence' in problem for problem in problems))
             self.assertNotIn(secret, '\n'.join(problems))
 
@@ -559,7 +703,7 @@ class EvidenceAuditBehavior(unittest.TestCase):
             self.assertFalse(reference_exists(root, 'mesh.obj', root=root))
             self.assertFalse(reference_exists(root, 'bundle', True, root=root))
             (root / 'manifest.json').write_text(json.dumps(
-                {'kind': 'asset-library-version', 'files': [{'path': 'mesh.obj'}]}), encoding='utf-8')
+                self._minimal_asset_manifest('mesh.obj')), encoding='utf-8')
             self.assertTrue(audit_file(root, 'manifest.json'))
             git('add', 'mesh.obj', 'bundle/sources-index.json')
             self.assertFalse(audit_file(root, 'manifest.json'))
@@ -687,10 +831,10 @@ class EvidenceAuditBehavior(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder).resolve()
             (root / 'bad name.obj').touch()
-            (root / 'manifest.json').write_text(json.dumps({
-                'kind': 'asset-library-version', 'files': [{'path': 'bad name.obj'}],
-            }), encoding='utf-8')
-            self.assertTrue(audit_file(root, 'manifest.json', tracked={'bad name.obj': '100644'}))
+            (root / 'manifest.json').write_text(json.dumps(
+                self._minimal_asset_manifest('bad name.obj')), encoding='utf-8')
+            self.assertEqual(audit_file(root, 'manifest.json', tracked={'bad name.obj': '100644'}),
+                             ['manifest.json: missing or invalid reference at files[0].path'])
 
     def test_delivery_cannot_substitute_another_tracked_bundle(self):
         with tempfile.TemporaryDirectory() as folder:
@@ -735,3 +879,177 @@ class EvidenceAuditBehavior(unittest.TestCase):
                                 cwd=ROOT / 'tests', env=env, capture_output=True, text=True)
         self.assertIn(result.returncode, (0, 5), result.stderr)
         self.assertIn('Ran 0 tests', result.stderr)
+
+    def test_asset_library_checks_provenance_previews_and_publication_inventory(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder).resolve()
+            base = root / 'examples' / 'asset-library-foundation'
+            for relative in ('mesh/triangle.obj', 'source/license.txt', 'source/perm.txt',
+                             'source/receipt.json', 'source/raw.obj', 'source/converted.obj',
+                             'source/edit.json', 'previews/thumb.png', 'previews/settings.json',
+                             'previews/camera.json', 'previews/lighting.json', 'README.md'):
+                target = base / relative
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.touch()
+            records = {
+                relative: {'path': relative, 'role': 'payload', 'sha256': '0' * 64, 'bytes': 1}
+                for relative in ('mesh/triangle.obj', 'source/license.txt', 'source/perm.txt',
+                                 'source/receipt.json', 'source/raw.obj', 'source/converted.obj',
+                                 'source/edit.json', 'previews/thumb.png', 'previews/settings.json',
+                                 'previews/camera.json', 'previews/lighting.json')
+            }
+            tracked = {f'examples/asset-library-foundation/{path}': '100644'
+                       for path in (*records, 'README.md')}
+            name = 'examples/asset-library-foundation/manifest.json'
+
+            def make_manifest():
+                return {
+                    'kind': 'asset-library-version',
+                    'files': [dict(record) for record in records.values()],
+                    'provenance': {
+                        'sources': [dict(records['mesh/triangle.obj'])],
+                        'license_evidence': [dict(records['source/license.txt'])],
+                        'permissions': [dict(records['source/perm.txt'])],
+                        'provider': [{'name': 'gen', 'receipt': dict(records['source/receipt.json'])}],
+                        'source_records': [{'file': dict(records['source/raw.obj'])}],
+                        'conversions': [{
+                            'inputs': [dict(records['source/raw.obj'])],
+                            'outputs': [dict(records['source/converted.obj'])],
+                        }],
+                        'edit_history': [{'evidence': [dict(records['source/edit.json'])]}],
+                    },
+                    'previews': [{
+                        'file': dict(records['previews/thumb.png']),
+                        'settings_file': dict(records['previews/settings.json']),
+                        'camera_file': dict(records['previews/camera.json']),
+                        'lighting_file': dict(records['previews/lighting.json']),
+                    }],
+                    'publication': {'inventory': list(records)},
+                }
+
+            (root / name).write_text(json.dumps(make_manifest()), encoding='utf-8')
+            self.assertEqual(audit_file(root, name, tracked=tracked), [])
+
+            def mutate_and_audit(mutate):
+                manifest = make_manifest()
+                mutate(manifest)
+                (root / name).write_text(json.dumps(manifest), encoding='utf-8')
+                return audit_file(root, name, tracked=tracked)
+
+            cases = [
+                ('missing license path',
+                 lambda m: m['provenance']['license_evidence'][0].update(path='source/missing.txt'),
+                 'provenance.license_evidence[0].path'),
+                ('uninventoried tracked license path',
+                 lambda m: m['provenance']['license_evidence'][0].update(path='README.md'),
+                 'provenance.license_evidence[0].path'),
+                ('mismatched license record',
+                 lambda m: m['provenance']['license_evidence'][0].update(path='mesh/triangle.obj', role='license'),
+                 'provenance.license_evidence[0].path'),
+                ('missing source path',
+                 lambda m: m['provenance']['sources'][0].update(path='mesh/missing.obj'),
+                 'provenance.sources[0].path'),
+                ('missing permission path',
+                 lambda m: m['provenance']['permissions'][0].update(path='source/missing-perm.txt'),
+                 'provenance.permissions[0].path'),
+                ('missing provider receipt',
+                 lambda m: m['provenance']['provider'][0]['receipt'].update(path='source/missing-receipt.json'),
+                 'provenance.provider[0].receipt.path'),
+                ('missing source record file',
+                 lambda m: m['provenance']['source_records'][0]['file'].update(path='source/missing-raw.obj'),
+                 'provenance.source_records[0].file.path'),
+                ('missing conversion output',
+                 lambda m: m['provenance']['conversions'][0]['outputs'][0].update(path='source/missing-out.obj'),
+                 'provenance.conversions[0].outputs[0].path'),
+                ('missing edit evidence',
+                 lambda m: m['provenance']['edit_history'][0]['evidence'][0].update(path='source/missing-edit.json'),
+                 'provenance.edit_history[0].evidence[0].path'),
+                ('missing preview camera file',
+                 lambda m: m['previews'][0]['camera_file'].update(path='previews/missing-camera.json'),
+                 'previews[0].camera_file.path'),
+                ('omitted publication inventory path',
+                 lambda m: m['publication']['inventory'].remove('source/license.txt'),
+                 'publication.inventory'),
+                ('extra publication inventory path',
+                 lambda m: m['publication']['inventory'].append('README.md'),
+                 f'publication.inventory[{len(records)}]'),
+                ('duplicate publication inventory path',
+                 lambda m: m['publication']['inventory'].append('source/license.txt'),
+                 f'publication.inventory[{len(records)}]'),
+            ]
+            for label, mutate, location in cases:
+                with self.subTest(case=label):
+                    self.assertEqual(mutate_and_audit(mutate),
+                                     [f'{name}: missing or invalid reference at {location}'])
+
+    def test_camera3d_registry_requires_tracked_resources(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder).resolve()
+            base = root / 'examples' / 'camera3d'
+            base.mkdir(parents=True)
+            files = ('optics.json', 'render.json', 'main-camera.json')
+            for filename in files:
+                (base / filename).write_text('{}', encoding='utf-8')
+            name = 'examples/camera3d/registry.json'
+            registry = {
+                'schema_version': 1,
+                'kind': 'camera3d-registry',
+                'resources': [{'path': filename} for filename in files],
+            }
+            (root / name).write_text(json.dumps(registry), encoding='utf-8')
+            tracked = {f'examples/camera3d/{filename}': '100644' for filename in files}
+            self.assertEqual(audit_file(root, name, tracked=tracked), [])
+
+            dropped = dict(tracked)
+            dropped.pop('examples/camera3d/render.json')
+            self.assertEqual(audit_file(root, name, tracked=dropped),
+                             [f'{name}: missing or invalid reference at resources[1].path'])
+
+            (base / 'render.json').unlink()
+            self.assertEqual(audit_file(root, name, tracked=tracked),
+                             [f'{name}: missing or invalid reference at resources[1].path'])
+            (base / 'render.json').write_text('{}', encoding='utf-8')
+
+            registry['resources'][1]['path'] = './render.json'
+            (root / name).write_text(json.dumps(registry), encoding='utf-8')
+            self.assertEqual(audit_file(root, name, tracked=tracked),
+                             [f'{name}: missing or invalid reference at resources[1].path'])
+
+            report_name = 'tests/results/camera3d-contracts/registry-example.json'
+            (root / report_name).parent.mkdir(parents=True)
+            (root / report_name).write_text(json.dumps({
+                'ok': True, 'kind': 'camera3d-registry', 'validation': 'registry-byte-closure',
+            }), encoding='utf-8')
+            self.assertEqual(audit_file(root, report_name, tracked={}), [])
+
+    def test_default_behavior_tests_do_not_query_checkout_git_index(self):
+        error = subprocess.CalledProcessError(128, ['git', 'ls-files'])
+        with patch.object(sys.modules[__name__], 'tracked_files', side_effect=error):
+            self.test_manifest_references_and_containment()
+            self.test_inventory_formats_report_missing_files()
+            self.test_symlink_and_non_regular_files_are_rejected()
+            self.test_reference_diagnostic_hides_value()
+
+    def test_approved_placeholders_are_relative_bases(self):
+        for note in (
+            '<local-work-dir>/tmp/render.png',
+            '<local-work-dir>/' + 'home' + '/operator/render.png',
+            '<local-work-dir>\\' + 'tmp\\render.png',
+            '<cache-dir>/tmp/work',
+            '/<local-cache-folder>/tmp/cache',
+            '<media-workdir>/tmp/frame.png',
+            '<media-tool-dir>/usr/bin/ffmpeg',
+            'TMPDIR=<cache-dir>/tmp/work',
+        ):
+            with self.subTest(allowed=note):
+                self.assertFalse(contains_local_path({'note': note}))
+        for note in (
+            '<local-work-dir>/tmp/render.png copied from /tmp/real.png',
+            '<local-work-dir>/tmp/render.png and C:' + '\\' + 'exports\\real.png',
+            '<local-work-dir> /tmp/render.png',
+            '<other>/tmp/render.png',
+            'bad<local-work-dir>/tmp/render.png',
+            '/tmp/<local-work-dir>/render.png',
+        ):
+            with self.subTest(rejected=note):
+                self.assertTrue(contains_local_path({'note': note}))
