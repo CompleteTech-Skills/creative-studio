@@ -7,6 +7,7 @@ from __future__ import annotations
 import math
 import io
 import time as clock
+from fractions import Fraction
 from pathlib import Path
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont
@@ -17,6 +18,13 @@ from rig_math import unit
 from rig_models import rig_signature
 from rig_skeleton import evaluate_fk, neutral_pose
 from rig_skinning import evaluate_deformation
+
+
+def _minimum_alpha(factor,cutoff,maximum):
+    # Decimal material values define equality. Round only the final texel threshold.
+    if cutoff==0:return 0
+    if factor==0:return maximum+1
+    return min(maximum+1,math.ceil(maximum*Fraction(str(cutoff))/Fraction(str(factor))))
 
 
 def render_rig_preview(rig,destination=None,*,clip=None,time=0.,pose=None,width=512,height=512,
@@ -57,7 +65,7 @@ def render_rig_preview(rig,destination=None,*,clip=None,time=0.,pose=None,width=
     depth=np.full((height,width),-np.inf,dtype=np.float64);light=unit([-1,2,3])
     # Decode each referenced image at most once, after enforcing the same pixel
     # and aggregate working-memory limits used during texture admission.
-    textures={}; total_pixels=0; textured=False; opaque=[]; blended=[]
+    textures={}; texture_bytes=0; thresholds={}; textured=False; opaque=[]; blended=[]
     for mesh in rig.geometry.meshes:
         check_deadline()
         positions=evaluated[mesh.id]['positions'];normals=evaluated[mesh.id]['normals'];screen=project(positions)
@@ -71,14 +79,24 @@ def render_rig_preview(rig,destination=None,*,clip=None,time=0.,pose=None,width=
             binding=rig.geometry.textures[info['index']];index=binding['source']
             if index not in textures:
                 data=rig.geometry.images[index].data;w,h=image_dimensions(data);pixels=w*h
+                png16=data.startswith(b'\x89PNG') and data[24]==16
+                # Include the compressed stream copy and LookDev's filter workspace.
+                workspace=160*pixels+2*len(data) if png16 else 16*pixels
                 require(len(data)<=rig.manifest['limits']['source_bytes'] and 0<pixels<=16_777_216 and
-                        fixed+(total_pixels+pixels)*16+1024<=budget,
+                        fixed+texture_bytes+workspace+1024<=budget,
                         'RIG_LIMIT_TEXTURE','Decoded textures exceed the pixel/memory budget.')
-                with Image.open(io.BytesIO(data)) as image:
-                    textures[index]=np.asarray(image.convert('RGBA')).copy()
-                total_pixels+=pixels
+                if png16:
+                    from lookdev_textures import png16_samples
+                    textures[index],_=png16_samples(data,check_deadline)
+                else:
+                    with Image.open(io.BytesIO(data)) as image:
+                        textures[index]=np.asarray(image.convert('RGBA')).copy()
+                texture_bytes+=textures[index].nbytes
             texture=textures[index];sampler=rig.geometry.samplers[binding['sampler']] if 'sampler' in binding else {}
-        item=(mesh,screen,material,base,colors,intensity,texture,sampler)
+        maximum=65535 if texture is not None and texture.dtype==np.uint16 else 255
+        if texture is not None and material.get('alphaMode')=='MASK' and mesh.material not in thresholds:
+            thresholds[mesh.material]=_minimum_alpha(base[3],material.get('alphaCutoff',.5),maximum)
+        item=(mesh,screen,material,base,colors,intensity,texture,sampler,maximum)
         (blended if material.get('alphaMode','OPAQUE')=='BLEND' else opaque).append(item)
 
     def wrap(values,mode):
@@ -87,13 +105,13 @@ def render_rig_preview(rig,destination=None,*,clip=None,time=0.,pose=None,width=
             value=np.mod(values,2);return np.where(value<=1,value,2-value)
         return np.mod(values,1)
 
-    tile_pixels=min(1024,(budget-fixed-total_pixels*16)//1024)
+    tile_pixels=min(1024,(budget-fixed-texture_bytes)//1024)
     require(tile_pixels>=1,'RIG_RENDER_BUDGET','Preview has no space for raster work.')
     tile_side=max(1,int(math.sqrt(tile_pixels)))
 
     def fragments(item,triangle):
         nonlocal textured
-        mesh,screen,material,base,colors,intensity,texture,sampler=item
+        mesh,screen,material,base,colors,intensity,texture,sampler,maximum=item
         # Equivalent faces must use the same arithmetic even across meshes
         # with different vertex numbering or winding.
         tri=screen[triangle]
@@ -105,6 +123,8 @@ def render_rig_preview(rig,destination=None,*,clip=None,time=0.,pose=None,width=
         if x1<x0 or y1<y0:return
         a,b,c=tri;den=(b[1]-c[1])*(a[0]-c[0])+(c[0]-b[0])*(a[1]-c[1])
         if abs(den)<1e-10:return
+        if texture is not None:
+            uv=mesh.attributes['TEXCOORD_0'][triangle].astype(np.float64)
         for ty0 in range(y0,y1+1,tile_side):
             for tx0 in range(x0,x1+1,tile_side):
                 check_deadline()
@@ -130,29 +150,26 @@ def render_rig_preview(rig,destination=None,*,clip=None,time=0.,pose=None,width=
                 color=wa[:,:,None]*colors[triangle[0]]+wb[:,:,None]*colors[triangle[1]]+wc[:,:,None]*colors[triangle[2]]
                 alpha=np.full(wa.shape,base[3],dtype=float)
                 if texture is not None:
-                    uv=mesh.attributes['TEXCOORD_0'][triangle]
                     coords=uv[0]+wb[:,:,None]*(uv[1]-uv[0])+wc[:,:,None]*(uv[2]-uv[0])
                     u=wrap(coords[:,:,0],sampler.get('wrapS',10497));v=wrap(coords[:,:,1],sampler.get('wrapT',10497))
                     h,w=texture.shape[:2];tx=np.minimum((u*w).astype(int),w-1);ty=np.minimum((v*h).astype(int),h-1)
-                    sample=texture[ty,tx].astype(float)
+                    sample=texture[ty,tx]
                     # Texture RGB is sRGB; multiply factors and lighting in linear space.
-                    rgb=sample[:,:,:3]/255;rgb=np.where(rgb<=.04045,rgb/12.92,((rgb+.055)/1.055)**2.4)
+                    rgb=sample[:,:,:3]/maximum;rgb=np.where(rgb<=.04045,rgb/12.92,((rgb+.055)/1.055)**2.4)
                     shade=wa*intensity[triangle[0]]+wb*intensity[triangle[1]]+wc*intensity[triangle[2]]
                     linear=np.clip(rgb*base[:3]*shade[:,:,None],0,1)
                     color=np.where(linear<=.0031308,linear*12.92,1.055*linear**(1/2.4)-.055)*255
                     textured=True
                 mode=material.get('alphaMode','OPAQUE')
                 if mode=='MASK':
-                    cutoff=material.get('alphaCutoff',.5)
                     if texture is not None:
-                        # Compare in texel units, allowing one ULP for product rounding.
-                        mask &= sample[:,:,3]*base[3]>=math.nextafter(cutoff*255,-math.inf)
+                        mask &= sample[:,:,3]>=thresholds[mesh.material]
                     else:
-                        mask &= alpha>=cutoff
+                        mask &= alpha>=material.get('alphaCutoff',.5)
                     alpha[:]=1
                 elif mode=='OPAQUE':alpha[:]=1
                 elif texture is not None:
-                    alpha*=sample[:,:,3]/255
+                    alpha*=sample[:,:,3]/maximum
                 yield (slice(ty0,ty1+1),slice(tx0,tx1+1)),z,mask,color,alpha
 
     for item in opaque:

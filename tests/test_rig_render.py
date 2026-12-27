@@ -86,19 +86,72 @@ class TexturePreviewTests(unittest.TestCase):
         from io import BytesIO
         from PIL import Image
         from rig_models import TextureImage
-        data=BytesIO()
-        Image.new('RGBA',(1,1),(255,0,0,200)).save(data,format='PNG')
-        self.geometry.images=[TextureImage('red','image/png',data.getvalue())]
         self.geometry.meshes=[self.card('front',1,0),self.card('back',0,1)]
-        for factor,visible in ((.6375,0),(.6374999999999999,2)):
-            with self.subTest(factor=factor):
+        for alpha,factor,cutoff,visible in ((200,.6375,.5,0),(200,.6374999999999999,.5,2),
+                                           (85,.1881,.0627,0),(255,.49999999999999994,.5,2),
+                                           (0,0,0,0),(255,0,.1,2)):
+            with self.subTest(alpha=alpha,factor=factor,cutoff=cutoff):
+                data=BytesIO()
+                Image.new('RGBA',(1,1),(255,0,0,alpha)).save(data,format='PNG')
+                self.geometry.images=[TextureImage('red','image/png',data.getvalue())]
                 pbr=dict(baseColorFactor=[1,1,1,factor],baseColorTexture=dict(index=0))
-                self.geometry.materials=[dict(pbrMetallicRoughness=pbr,alphaMode='MASK'),
+                self.geometry.materials=[dict(pbrMetallicRoughness=pbr,alphaMode='MASK',alphaCutoff=cutoff),
                                          dict(pbrMetallicRoughness=dict(baseColorFactor=[0,0,1,1]))]
                 pixel=self.render()[49,30]
                 self.assertGreater(pixel[visible],200)
                 self.assertEqual(pixel[2-visible],0)
                 self.assertEqual(pixel[3],255)
+
+    def test_descending_unsigned_uvs_match_float(self):
+        self.geometry.materials=[dict(pbrMetallicRoughness=dict(baseColorTexture=dict(index=0)))]
+        card=self.card('card',0,0)
+        self.geometry.meshes=[card]
+        self.uv[:,0]=1-self.uv[:,0]
+        expected=self.render()
+        self.assertGreater(expected[60,70,0],200)
+        card.attributes['TEXCOORD_0']=self.uv.astype(np.uint8)
+        np.testing.assert_array_equal(self.render(),expected)
+
+    def set_png16(self,color,raster,width=2,height=1,interlace=0):
+        import struct,zlib
+        from rig_models import TextureImage
+        def chunk(kind,data):
+            return struct.pack('>I',len(data))+kind+data+struct.pack('>I',zlib.crc32(kind+data))
+        header=struct.pack('>IIBBBBB',width,height,16,color,0,0,interlace)
+        data=(b'\x89PNG\r\n\x1a\n'+chunk(b'IHDR',header)+chunk(b'IDAT',zlib.compress(raster))
+              +chunk(b'IEND',b''))
+        self.geometry.images=[TextureImage('hi','image/png',data)]
+        self.geometry.materials=[dict(pbrMetallicRoughness=dict(baseColorTexture=dict(index=0)))]
+        self.geometry.meshes=[self.card('front',1,0)]
+
+    def test_png16_grayscale_and_blend(self):
+        self.set_png16(0,b'\0'+np.array([32768,65535],'>u2').tobytes())
+        gray=self.render()[49,30]
+        self.assertTrue(115<gray[0]<125)
+        self.assertEqual(len(set(gray[:3])),1)
+        self.set_png16(4,b'\0'+np.array([65535,255,65535,65280],'>u2').tobytes())
+        self.geometry.materials[0]['alphaMode']='BLEND'
+        self.assertEqual(self.render()[49,[30,70],3].tolist(),[1,254])
+
+    def test_png16_mask_preserves_low_bit(self):
+        red=np.array([[65535,0,0,65534],[65535,0,0,65535]],'>u2')
+        for interlace in (0,1):
+            with self.subTest(interlace=interlace):
+                # Adam7 puts these two pixels in separate passes.
+                self.set_png16(6,b'\0'+red[0].tobytes()+bytes(interlace)+red[1].tobytes(),interlace=interlace)
+                self.geometry.materials[0].update(alphaMode='MASK',alphaCutoff=1)
+                self.geometry.materials.append(dict(pbrMetallicRoughness=dict(baseColorFactor=[0,0,1,1])))
+                self.geometry.meshes.append(self.card('back',0,1))
+                image=self.render()
+                self.assertGreater(image[49,30,2],200)
+                self.assertGreater(image[49,70,0],200)
+
+    def test_png16_decoder_workspace_counts_toward_budget(self):
+        self.set_png16(6,bytes(64*(1+64*8)),64,64)
+        self.rig.manifest['limits']['memory_bytes']=2800000
+        with self.assertRaises(RigError) as error:
+            self.render()
+        self.assertEqual(error.exception.report['code'],'RIG_LIMIT_TEXTURE')
 
     def test_coincident_blends_keep_uniform_order(self):
         self.geometry.materials=[dict(pbrMetallicRoughness=dict(baseColorFactor=color),alphaMode='BLEND')
