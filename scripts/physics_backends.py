@@ -55,6 +55,9 @@ MAX_DYNAMIC_MASS_RATIO = 20
 # Bullet tests for contact once per step. Above 1/2 of the two bodies' combined
 # thickness, a fall can tunnel or not depending on where its last step lands.
 MAX_STEP_TRAVEL = Fraction(2, 3)
+# Source geometry may differ from the analytic primitive by this much.
+MESH_RTOL = 1e-5
+MESH_ATOL = 1e-7
 LEGACY_WORKERS = {
     'blender':'bb5acec20ceb5210c48e29c1dc7f0247c82264d133c84b158ac867f68e58d7d5',
     'pybullet':'93536f325e1eac20343f8a99eca629a57b9dee8b00bc2dcbf7b8fa688f89fca0',
@@ -723,13 +726,20 @@ def _box_axes(body):
             (2*(x*z+y*w), 2*(y*z-x*w), 1-2*(x*x+y*y)))
 
 
-def _half_extent(body, direction):
+def _mesh_error(half):
+    return MESH_ATOL + MESH_RTOL*half
+
+
+def _half_extent(body, direction, *, blender=False):
     """Collider half extent along a world vector, scaled by that vector's length."""
     shape = body['colliders'][0]['shape']
     if shape['type'] == 'sphere':
-        return shape['radius'] * math.hypot(*direction)
-    axes = _box_axes(body)
-    return sum(abs(sum(a*d for a, d in zip(axis, direction)))*size/2 for axis, size in zip(axes, shape['size']))
+        radius = shape['radius']
+        return (radius + (_mesh_error(radius) if blender else 0)) * math.hypot(*direction)
+    half = [size/2 for size in shape['size']]
+    if blender:
+        half = [h + _mesh_error(h) for h in half]
+    return sum(abs(sum(a*d for a, d in zip(axis, direction)))*h for axis, h in zip(_box_axes(body), half))
 
 
 def _bounds_overlap(left, right):
@@ -766,19 +776,23 @@ def _level_support(body, floor, up, *, blender):
             supported = abs(height - size/2 - _half_extent(body, up)) <= 1e-12
         else:
             # A sphere's contact point is directly below its center.
-            width = _half_extent(body, axis) if box else 0.
+            # The native floor may be smaller and the resting box larger.
+            width = _half_extent(body, axis, blender=blender) if box else 0.
+            if blender:
+                width += _mesh_error(size/2)
             if abs(sum(x*y for x, y in zip(offset, axis))) + width + inset > size/2:
                 return False
     return supported
 
 
 def _magnitude(vector):
-    # Preserve the exact decimal value of axial motion, including relative
-    # velocities computed by subtracting two rational components.
-    components = [v for v in vector if v]
-    if len(components) == 1:
-        return Fraction(str(abs(components[0])))
-    return Fraction(str(math.hypot(*components)))
+    # sqrt(n/d) = sqrt(n*d)/d. Keep rational roots exact, including
+    # diagonal relative velocities. Round irrational roots up with 64
+    # extra binary digits so a tiny excess cannot round down to equality.
+    squared = sum((Fraction(str(v))**2 for v in vector if v), Fraction())
+    scaled = (squared.numerator * squared.denominator) << 128
+    root = math.isqrt(scaled)
+    return Fraction(root + (root*root < scaled), squared.denominator << 64)
 
 
 def _step_travel_pairs(world):
@@ -816,7 +830,8 @@ def _step_travel_pairs(world):
     dynamic = [body for body in world['bodies'] if body['mode'] == 'dynamic']
     fixed = [body for body in world['bodies'] if body['mode'] != 'dynamic']
     axes = ((1, 0, 0), (0, 1, 0), (0, 0, 1))
-    contact_bounds = {body['id']: (body['transform']['translation'], [_half_extent(body, axis) for axis in axes])
+    blender = world['solver']['backend'] == 'blender'
+    contact_bounds = {body['id']: (body['transform']['translation'], [_half_extent(body, axis, blender=blender) for axis in axes])
                       for body in fixed if body['mode'] == 'static'}
     has_kinematic = len(contact_bounds) != len(fixed)
     driven, extra, swept, radii = {}, {}, {}, {}
@@ -829,6 +844,9 @@ def _step_travel_pairs(world):
                       zip(body['linear_velocity'], axis_momentum.get(identifier, (0, 0, 0)))]
         shape = body['colliders'][0]['shape']
         radius = math.hypot(*shape['size'])/2 if shape['type'] == 'box' else shape['radius']
+        if blender:
+            radius += (math.hypot(*(_mesh_error(size/2) for size in shape['size']))
+                       if shape['type'] == 'box' else _mesh_error(radius))
         radii[identifier] = radius
         # Rotation can move the collider center by twice the COM offset.
         reach = radius + 2*math.hypot(*body['mass']['center_of_mass'])
@@ -853,30 +871,28 @@ def _step_travel_pairs(world):
             if (key in forced or any(body['linear_velocity']) or any(body['angular_velocity'])
                     or any(body['mass']['center_of_mass'])):
                 continue
-            bounds = (body['transform']['translation'], [_half_extent(body, axis) for axis in axes])
+            bounds = (body['transform']['translation'], [_half_extent(body, axis, blender=blender) for axis in axes])
             contacts = [other for other in possible_contacts[key] if _bounds_overlap(bounds, contact_bounds[other])]
             if (len(contacts) == 1 and contacts[0] in static and
-                    _level_support(body, static[contacts[0]], up, blender=world['solver']['backend'] == 'blender')):
+                    _level_support(body, static[contacts[0]], up, blender=blender)):
                 resting[key] = static[contacts[0]]
     # A first impact anywhere can send a body beyond its sweep and into
     # another body, including one apparently at rest on isolated support.
-    redirectable = {key for key, contacts in possible_contacts.items() if contacts and key not in resting}
-    if redirectable:
-        resting.clear()
-    isolated = not has_kinematic and not redirectable
+    # Every resting bound was checked against all free sweeps above.
+    # A resting body's hypothetical free fall cannot cause a first impact.
+    redirectable = {key for key, contacts in possible_contacts.items()
+                    if key not in resting and contacts.difference(resting)}
+    if not has_kinematic and not redirectable:
+        # Only isolated supports need checking, for one gravity step.
+        return effective, [(body, resting[body['id']], effective*gravity_size)
+                           for body in dynamic if body['id'] in resting]
     pairs = []
     for body in dynamic:
         identifier = body['id']
-        if isolated and not possible_contacts[identifier]:
-            continue
-        if identifier in resting:
-            # No fall distance on isolated support, only one gravity step.
-            pairs.append((body, resting[identifier], effective*gravity_size))
-            continue
         timed = driven[identifier] + gravity_gain
         for other in fixed:
             offset = [b-a for a, b in zip(body['transform']['translation'], other['transform']['translation'])]
-            work = max(0., sum(a*b for a, b in zip(gravity, offset)) + _half_extent(other, gravity) + radii[identifier]*gravity_size)
+            work = max(0., sum(a*b for a, b in zip(gravity, offset)) + _half_extent(other, gravity, blender=blender) + radii[identifier]*gravity_size)
             # Forces and impulses may act after a fall or launch an excursion.
             energy = Fraction(str(math.sqrt(2*work))) + driven[identifier] + effective*gravity_size
             pairs.append((body, other, min(timed, energy)))
@@ -884,10 +900,6 @@ def _step_travel_pairs(world):
     for index, body in enumerate(dynamic):
         for other in dynamic[index+1:]:
             a, b = body['id'], other['id']
-            if a in resting and b in resting:
-                continue
-            if isolated and not (possible_contacts[a] or possible_contacts[b]):
-                continue
             # A fixed collider's distance cannot bound a collision elsewhere
             # between dynamic bodies. Use the clip duration for this pair.
             speed = driven[a] + driven[b] + gravity_gain
@@ -1184,12 +1196,12 @@ def _source_admission(root, world, project_manifest):
                         'PHYSICS_GEOMETRY', 'Primitive source must describe a convex physical surface.', category='invalid-input')
             shape = body['colliders'][0]['shape']
             if shape['type'] == 'sphere':
-                require(np.allclose(np.linalg.norm(points, axis=1), shape['radius'], rtol=1e-5, atol=1e-7),
+                require(np.allclose(np.linalg.norm(points, axis=1), shape['radius'], rtol=MESH_RTOL, atol=MESH_ATOL),
                         'PHYSICS_GEOMETRY', 'Sphere source vertices disagree with its analytic collision proxy.', category='invalid-input')
                 expected_bounds = np.array([-np.ones(3)*shape['radius'], np.ones(3)*shape['radius']])
             else:
                 half = np.asarray(shape['size'])/2
-                require(np.allclose(np.abs(points), half, rtol=1e-5, atol=1e-7) and len(np.unique(points, axis=0)) == 8,
+                require(np.allclose(np.abs(points), half, rtol=MESH_RTOL, atol=MESH_ATOL) and len(np.unique(points, axis=0)) == 8,
                         'PHYSICS_GEOMETRY', 'Box source must contain all eight actual box corners.', category='invalid-input')
                 expected_bounds = np.array([-half, half])
             actual_bounds = np.array([points.min(axis=0), points.max(axis=0)])

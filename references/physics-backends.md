@@ -139,11 +139,14 @@ than the world schema.
   speed passed on by collisions are not predicted. Dynamic pairs use a time-based
   bound, so long resting stacks can be refused conservatively. A stationary
   sphere or flat box resting on a level static box face is charged only one
-  step of gravity against its support. Two such bodies skip their pair check.
+  step of gravity against its support. Its pair check is skipped
+  with another resting body or a free body whose sweep misses it.
   This requires centered mass, zero initial motion, no applied forces or impulses,
   no other potential contact at the resting position and no kinematic colliders.
   Blender also requires clearance from the support edges to allow for
-  single-precision rounding of positions and dimensions.
+  single-precision rounding of positions and dimensions. Both this clearance
+  and the swept bounds allow for differences between admitted mesh vertices
+  and the declared primitive.
   A positive PyBullet `contact_penetration_tolerance` disables this shortcut
   because the body can fall into its support. Common gravity
   cancels for pairs with equal linear damping and sleeping disabled when neither

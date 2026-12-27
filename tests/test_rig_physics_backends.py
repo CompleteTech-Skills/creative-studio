@@ -257,6 +257,58 @@ class PhysicsBackendAdmissionTests(unittest.TestCase):
                 error = error_code(self, 'PHYSICS_TIME_UNSUPPORTED', lambda: self.backend.validate_scene(world))
                 self.assertIn('against floor', str(error))
 
+    def test_blender_mesh_tolerance_at_support_and_sweep_edges(self):
+        from physics_backend_example import _box, _sphere
+
+        for edge in (499.9955, 500.0045):
+            with self.subTest(edge=edge):
+                # Build real OBJ assets with bounds matching the vertices.
+                with patch('physics_backend_example._box', return_value=_box([2*edge, .002, 10])), \
+                        patch('physics_backend_example._sphere', return_value=_sphere(.001)):
+                    world, payloads = build_inputs()
+                ball, shelf = self.drop(.001, .002, .001)['bodies']
+                world['bodies'] = [ball, shelf]
+                shelf['colliders'][0]['shape']['size'][0] = 1000
+                ball['transform']['translation'] = [499.998, .001, 0] if edge < 500 else [500.002, 2, 0]
+                scene = json.loads(payloads['physics-scene.json'])
+                for node, body in zip(scene['nodes'], world['bodies']):
+                    node['transform']['translation'] = body['transform']['translation']
+                payloads['physics-scene.json'] = physics.canonical(scene)
+                digest = physics.digest(payloads['physics-scene.json'])
+                world['scene']['sha256'] = digest
+                project = json.loads(payloads['project.json'])
+                for ref in project['scenes'] + project['dependency_lock']:
+                    if ref['id'] == scene['id']:
+                        ref['sha256'] = digest
+                payloads['project.json'] = physics.canonical(project)
+                for path, data in payloads.items():
+                    (self.root/path).write_bytes(data)
+                physics._source_admission(self.root, world, 'project.json')
+
+                if edge < 500:
+                    # The ball can miss the shelf and reach the slab below.
+                    world['bodies'].append(self.body('slab', shelf, dict(type='box', size=[10, .002, 10]),
+                                                     [500, -2.001, 0], 0))
+                error = error_code(self, 'PHYSICS_TIME_UNSUPPORTED', lambda: self.backend.validate_scene(world))
+                self.assertIn('against slab' if edge < 500 else 'against floor', str(error))
+
+    def test_isolated_fall_beside_supported_body(self):
+        for backend in (self.backend, physics.PyBulletBackend('/missing')):
+            for reverse in (False, True):
+                with self.subTest(backend=backend.backend_id, reverse=reverse):
+                    world = self.drop(.001, .002, .001)
+                    world['solver']['backend'] = backend.backend_id
+                    ball, floor = world['bodies']
+                    falling = self.body('falling', ball, dict(type='sphere', radius=.001), [100, 2, 0], 1)
+                    world['bodies'] = [falling, ball, floor] if reverse else [ball, falling, floor]
+                    backend.validate_scene(world)
+                    # The two free sweeps overlap here, but the falling
+                    # sphere cannot reach the floor or the resting sphere.
+                    falling['transform']['translation'] = [0, -45, 0]
+                    backend.validate_scene(world)
+                    falling['transform']['translation'] = [0, 2, 0]
+                    error_code(self, 'PHYSICS_TIME_UNSUPPORTED', lambda: backend.validate_scene(world))
+
     def test_flat_plate_on_isolated_level_support(self):
         for backend in (self.backend, physics.PyBulletBackend('/missing')):
             with self.subTest(backend=backend.backend_id):
@@ -310,6 +362,25 @@ class PhysicsBackendAdmissionTests(unittest.TestCase):
         backend.validate_scene(world)
         velocity[1] = -4.800000000000001
         error_code(self, 'PHYSICS_TIME_UNSUPPORTED', lambda: backend.validate_scene(world))
+
+    def test_diagonal_travel_boundary_and_recommendation(self):
+        backend = physics.PyBulletBackend('/missing')
+        world = self.drop(.002, .0025625, .04)
+        world['solver'].update(backend='pybullet', fixed_step=dict(numerator=1, denominator=24))
+        world['gravity'] = [0, 0, 0]
+        ball = world['bodies'][0]
+        for count in (1, 2):
+            with self.subTest(count=count):
+                velocity = ball['linear_velocity'] = [.063*count, -.084*count, 0]
+                world['solver']['substeps'] = 1
+                if count > 1:
+                    error = error_code(self, 'PHYSICS_TIME_UNSUPPORTED', lambda: backend.validate_scene(world))
+                    self.assertIn('Use 2 substeps', str(error))
+                world['solver']['substeps'] = count
+                backend.validate_scene(world)
+                velocity[0] = math.nextafter(velocity[0], math.inf)
+                error = error_code(self, 'PHYSICS_TIME_UNSUPPORTED', lambda: backend.validate_scene(world))
+                self.assertIn(f'Use {count+1} substeps', str(error))
 
     def test_inclusive_travel_for_combined_speeds(self):
         backend = physics.PyBulletBackend('/missing')
