@@ -1,11 +1,14 @@
 """Pure KHR_materials_variants helpers for parsed glTF JSON objects.
 
-``read_variants`` returns (names, assignments). Names are unique strings in
-root-table order. Each assignment is a dict with integer ``mesh`` and
-``primitive`` indices and ``mappings`` containing a material index and a list
-of variant names. ``attach_variants`` replaces that variant data on a deep copy;
-other extensions, primitive defaults, and the input remain untouched. This
-module neither loads nor validates complete glTF files.
+``read_variants`` returns (entries, assignments). Entries are copies of the
+root variant objects in table order, including their names and metadata. Each
+assignment has integer ``mesh`` and ``primitive`` indices and ``mappings``
+containing a material index and root-table variant indices. When reordering the
+table, callers must update these indices. ``attach_variants`` replaces the data
+on a deep copy; other extensions, primitive defaults, and the input remain
+untouched. Mapping metadata follows unchanged root entries and materials;
+identical entries are matched in occurrence order. This module neither loads
+nor validates complete glTF files.
 """
 from copy import deepcopy
 
@@ -32,13 +35,12 @@ def _index(value, length, label):
     return value
 
 
-def _names(names):
-    _array(names, 'variant names')
-    if any(not isinstance(name, str) for name in names):
-        raise ValueError('variant names must be strings')
-    if len(set(names)) != len(names):
-        raise ValueError('duplicate variant name')
-    return names
+def _entries(entries):
+    _array(entries, 'variants')
+    for entry in entries:
+        if not isinstance(_object(entry, 'variant').get('name'), str):
+            raise ValueError('variant names must be strings')
+    return entries
 
 
 def _inventory(document):
@@ -68,12 +70,12 @@ def read_variants(document):
     materials, meshes = _inventory(document)
     root = document.get('extensions', {}).get(EXTENSION)
     if root is None:
-        names = []
+        entries = []
     else:
         _object(root, 'variants extension')
         entries = _array(root.get('variants'), 'variants')
-        names = _names([_object(entry, 'variant').get('name') for entry in entries])
-        if not names:
+        _entries(entries)
+        if not entries:
             raise ValueError('variants extension must have at least one variant')
     assignments = []
     for mesh_index, mesh in enumerate(meshes):
@@ -93,26 +95,25 @@ def read_variants(document):
                 indices = _array(mapping.get('variants'), 'mapping variants')
                 if not indices:
                     raise ValueError('mapping must name at least one variant')
-                mapped_names = []
+                mapped_indices = []
                 for variant in indices:
-                    index = _index(variant, len(names), 'variant')
+                    index = _index(variant, len(entries), 'variant')
                     if index in seen:
                         raise ValueError('variant assigned more than once in primitive')
                     seen.add(index)
-                    mapped_names.append(names[index])
-                resolved.append({'material': material, 'variants': mapped_names})
+                    mapped_indices.append(index)
+                resolved.append({'material': material, 'variants': mapped_indices})
             assignments.append({'mesh': mesh_index, 'primitive': primitive_index,
                                 'mappings': resolved})
-    return names, assignments
+    return deepcopy(entries), assignments
 
 
-def attach_variants(document, names, assignments):
+def attach_variants(document, entries, assignments):
     """Replace variant data after validating every reference, returning a copy."""
     materials, meshes = _inventory(document)
-    old_names, _ = read_variants(document)
-    _names(names)
+    old_entries, _ = read_variants(document)
+    _entries(entries)
     _array(assignments, 'assignments')
-    indices = {name: index for index, name in enumerate(names)}
     resolved = []
     seen_primitives = set()
     for assignment in assignments:
@@ -136,19 +137,26 @@ def attach_variants(document, names, assignments):
             if not mapped:
                 raise ValueError('mapping must name at least one variant')
             variants = []
-            for name in mapped:
-                if not isinstance(name, str) or name not in indices:
-                    raise ValueError('unknown variant name')
-                if name in seen:
+            for value in mapped:
+                index = _index(value, len(entries), 'variant')
+                if index in seen:
                     raise ValueError('variant assigned more than once in primitive')
-                seen.add(name)
-                variants.append(indices[name])
+                seen.add(index)
+                variants.append(index)
             output.append({'material': material, 'variants': variants})
         resolved.append((mesh, primitive, output))
 
     result = deepcopy(document)
-    old_root = result.get('extensions', {}).get(EXTENSION, {})
-    old_entries = {entry['name']: entry for entry in old_root.get('variants', [])}
+    # Match unchanged entries one-to-one, so mapping metadata follows them
+    # when the table is reordered, including entries with the same name.
+    remaining = list(range(len(old_entries)))
+    old_indices = {}
+    for new_index, entry in enumerate(entries):
+        for old_index in remaining:
+            if entry == old_entries[old_index]:
+                old_indices[new_index] = old_index
+                remaining.remove(old_index)
+                break
     old_payloads = {}
     for mesh_index, mesh in enumerate(result.get('meshes', [])):
         for primitive_index, primitive in enumerate(mesh.get('primitives', [])):
@@ -162,9 +170,9 @@ def attach_variants(document, names, assignments):
                 del extensions[EXTENSION]
                 if not extensions:
                     del primitive['extensions']
-    if names or resolved:
+    if entries or resolved:
         root = result.setdefault('extensions', {}).setdefault(EXTENSION, {})
-        root['variants'] = [old_entries.get(name, {'name': name}) for name in names]
+        root['variants'] = deepcopy(entries)
         used = result.setdefault('extensionsUsed', [])
         if EXTENSION not in used:
             used.append(EXTENSION)
@@ -182,11 +190,15 @@ def attach_variants(document, names, assignments):
             target = result['meshes'][mesh]['primitives'][primitive]
             payload = old_payloads.get((mesh, primitive), {})
             old_mappings = {
-                (item['material'], frozenset(old_names[int(index)] for index in item['variants'])): item
+                (item['material'], frozenset(int(index) for index in item['variants'])): item
                 for item in payload.get('mappings', [])
             }
             for mapping in mappings:
-                key = (mapping['material'], frozenset(names[index] for index in mapping['variants']))
+                indices = mapping['variants']
+                key = None
+                if all(index in old_indices for index in indices):
+                    key = (mapping['material'],
+                           frozenset(old_indices[index] for index in indices))
                 old_mapping = old_mappings.get(key)
                 if old_mapping is not None:
                     old_mapping.update(mapping)

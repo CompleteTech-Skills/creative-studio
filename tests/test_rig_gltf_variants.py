@@ -9,6 +9,40 @@ from lookdev_gltf_variants import attach_variants, read_variants
 
 
 class VariantsTests(unittest.TestCase):
+    def test_duplicate_names_roundtrip_and_reorder(self):
+        ext = 'KHR_materials_variants'
+        doc = {
+            'materials': [{}, {}], 'extensionsUsed': [ext],
+            'extensions': {ext: {'variants': [
+                {'name': 'red', 'extras': {'id': 1}},
+                {'name': 'red', 'extras': {'id': 2}}]}},
+            'meshes': [{'primitives': [{'extensions': {ext: {'mappings': [
+                {'material': 0, 'variants': [0], 'extras': {'id': 1}},
+                {'material': 1, 'variants': [1], 'extras': {'id': 2}}]}}}]}],
+        }
+        original = copy.deepcopy(doc)
+        entries, assignments = read_variants(doc)
+        self.assertEqual(entries, doc['extensions'][ext]['variants'])
+        self.assertEqual([m['variants'] for m in assignments[0]['mappings']], [[0], [1]])
+        self.assertEqual(attach_variants(doc, entries, assignments), doc)
+        entries.reverse()
+        for mapping in assignments[0]['mappings']:
+            mapping['variants'] = [1 - mapping['variants'][0]]
+        result = attach_variants(doc, entries, assignments)
+        mappings = result['meshes'][0]['primitives'][0]['extensions'][ext]['mappings']
+        self.assertEqual([m['extras']['id'] for m in mappings], [1, 2])
+        self.assertEqual(read_variants(result), (entries, assignments))
+        self.assertEqual(doc, original)
+
+        # Equal names, including empty names, can refer to distinct variants
+        # even when the material is the same.
+        entries[0]['name'] = entries[1]['name'] = ''
+        assignments[0]['mappings'][1]['material'] = 0
+        replaced = attach_variants(doc, entries, assignments)
+        self.assertEqual(read_variants(replaced), (entries, assignments))
+        entries[0]['extras']['id'] = 99
+        self.assertEqual(replaced['extensions'][ext]['variants'][0]['extras']['id'], 2)
+
     def setUp(self):
         self.document = {
             'asset': {'version': '2.0'},
@@ -20,14 +54,14 @@ class VariantsTests(unittest.TestCase):
                 {'primitives': [{'material': 1}]},
             ],
         }
-        self.variants = ['red', 'blue', 'steel']
+        self.variants = [{'name': 'red'}, {'name': 'blue'}, {'name': 'steel'}]
         self.assignments = [
             {'mesh': 0, 'primitive': 0, 'mappings': [
-                {'material': 1, 'variants': ['red', 'blue']},
-                {'material': 2, 'variants': ['steel']}]},
+                {'material': 1, 'variants': [0, 1]},
+                {'material': 2, 'variants': [2]}]},
             {'mesh': 1, 'primitive': 0, 'mappings': [
-                {'material': 2, 'variants': ['red']},
-                {'material': 0, 'variants': ['blue']}]},
+                {'material': 2, 'variants': [0]},
+                {'material': 0, 'variants': [1]}]},
         ]
 
     def test_roundtrip_preserves_other_content_and_input(self):
@@ -41,7 +75,7 @@ class VariantsTests(unittest.TestCase):
         self.assertEqual(result['meshes'][0]['primitives'][1], {})
         self.assertEqual(result['meshes'][1]['primitives'][0]['material'], 1)
         self.assertEqual(result['extensions']['KHR_materials_variants']['variants'],
-                         [{'name': name} for name in self.variants])
+                         self.variants)
 
     def test_empty_variant_name_roundtrip_and_replacement(self):
         ext = 'KHR_materials_variants'
@@ -51,25 +85,23 @@ class VariantsTests(unittest.TestCase):
             'mappings': [{'material': 1, 'variants': [0]}]}
 
         names, assignments = read_variants(doc)
-        self.assertEqual(names, [''])
+        self.assertEqual(names, [{'name': ''}])
         self.assertEqual(assignments, [{'mesh': 0, 'primitive': 0, 'mappings': [
-            {'material': 1, 'variants': ['']}]}])
+            {'material': 1, 'variants': [0]}]}])
         self.assertEqual(attach_variants(doc, names, assignments), doc)
 
-        assignments[0]['mappings'][0]['variants'] = ['red']
-        replaced = attach_variants(doc, ['red'], assignments)
-        self.assertEqual(read_variants(replaced), (['red'], assignments))
+        assignments[0]['mappings'][0]['variants'] = [0]
+        replaced = attach_variants(doc, [{'name': 'red'}], assignments)
+        self.assertEqual(read_variants(replaced), ([{'name': 'red'}], assignments))
 
     def test_invalid_input_rejected_without_mutation(self):
         cases = [
-            (['red', 'red'], self.assignments),
-            (['', ''], []),
-            ([None], []),
+            ([{'name': None}], []),
             (self.variants, [{'mesh': 2, 'primitive': 0, 'mappings': []}]),
             (self.variants, [{'mesh': 0, 'primitive': -1, 'mappings': []}]),
-            (self.variants, [{'mesh': 0, 'primitive': 0, 'mappings': [{'material': 3, 'variants': ['red']}]}]),
-            (self.variants, [{'mesh': 0, 'primitive': 0, 'mappings': [{'material': 0, 'variants': ['missing']}]}]),
-            (self.variants, [{'mesh': 0, 'primitive': 0, 'mappings': [{'material': 0, 'variants': ['red']}, {'material': 1, 'variants': ['red']}]}]),
+            (self.variants, [{'mesh': 0, 'primitive': 0, 'mappings': [{'material': 3, 'variants': [0]}]}]),
+            (self.variants, [{'mesh': 0, 'primitive': 0, 'mappings': [{'material': 0, 'variants': [3]}]}]),
+            (self.variants, [{'mesh': 0, 'primitive': 0, 'mappings': [{'material': 0, 'variants': [0]}, {'material': 1, 'variants': [0]}]}]),
             (self.variants, self.assignments + [self.assignments[0]]),
         ]
         for names, assignments in cases:
@@ -79,12 +111,12 @@ class VariantsTests(unittest.TestCase):
                     attach_variants(self.document, names, assignments)
                 self.assertEqual(self.document, before)
 
-    def test_invalid_serialized_references_and_duplicate_names(self):
+    def test_invalid_serialized_references(self):
         doc = attach_variants(self.document, self.variants, self.assignments)
         def root(d): return d['extensions']['KHR_materials_variants']['variants']
         def mappings(d): return d['meshes'][0]['primitives'][0]['extensions']['KHR_materials_variants']['mappings']
         mutations = [
-            lambda d: root(d).append({'name': 'red'}),
+            lambda d: root(d).append({'name': None}),
             lambda d: mappings(d)[0].update(material=True),
             lambda d: mappings(d)[0].update(material=3),
             lambda d: mappings(d)[0].update(variants=[3]),
@@ -113,7 +145,7 @@ class VariantsTests(unittest.TestCase):
         original = copy.deepcopy(doc)
         names, assignments = read_variants(doc)
         self.assertEqual(assignments, [{'mesh': 0, 'primitive': 0, 'mappings': [
-            {'material': 0, 'variants': ['red']}]}])
+            {'material': 0, 'variants': [0]}]}])
         self.assertIs(type(assignments[0]['mappings'][0]['material']), int)
         assignments[0]['mesh'] = 0.0
         assignments[0]['primitive'] = 0.0
@@ -168,7 +200,7 @@ class VariantsTests(unittest.TestCase):
     def test_removal_cleans_used_and_required_registrations(self):
         for other in (False, True):
             with self.subTest(other=other):
-                doc = attach_variants({'materials': [], 'meshes': []}, ['red'], [])
+                doc = attach_variants({'materials': [], 'meshes': []}, [{'name': 'red'}], [])
                 doc['extensionsRequired'] = ['KHR_materials_variants']
                 if other:
                     doc['extensionsUsed'].insert(0, 'EXT_other')
@@ -192,6 +224,9 @@ class VariantsTests(unittest.TestCase):
         original = copy.deepcopy(doc)
         names, assignments = read_variants(doc)
         names.reverse()
+        for assignment in assignments:
+            for mapping in assignment['mappings']:
+                mapping['variants'] = [2 - index for index in mapping['variants']]
         assignments[0]['mappings'].reverse()
         assignments[0]['mappings'][1]['variants'].reverse()
         result = attach_variants(doc, names, assignments)
@@ -214,8 +249,8 @@ class VariantsTests(unittest.TestCase):
     def test_no_extension_and_replacement(self):
         self.assertEqual(read_variants(self.document), ([], []))
         doc = attach_variants(self.document, self.variants, self.assignments)
-        replaced = attach_variants(doc, ['new'], [{'mesh': 0, 'primitive': 1, 'mappings': [{'material': 0, 'variants': ['new']}]}])
-        self.assertEqual(read_variants(replaced), (['new'], [{'mesh': 0, 'primitive': 1, 'mappings': [{'material': 0, 'variants': ['new']}]}]))
+        replaced = attach_variants(doc, [{'name': 'new'}], [{'mesh': 0, 'primitive': 1, 'mappings': [{'material': 0, 'variants': [0]}]}])
+        self.assertEqual(read_variants(replaced), ([{'name': 'new'}], [{'mesh': 0, 'primitive': 1, 'mappings': [{'material': 0, 'variants': [0]}]}]))
         self.assertEqual(replaced['meshes'][0]['primitives'][0]['extensions'], {'EXT_other': {'a': 1}})
 
 
