@@ -797,6 +797,15 @@ def _directed_surface_distance(src_pos, src_tri, tgt_bvh, *, distance_budget,
     return lower, upper, tests
 
 
+def _translation_errors(positions, origin, local):
+    """Largest absolute subtraction residual on each axis, in meters."""
+    # TwoDiff recovers the exact low part of positions - origin even when
+    # both the subtraction and the inverse translation would round.
+    virtual_origin = positions - local
+    residual = (positions - (local + virtual_origin)) + (virtual_origin - origin)
+    return np.max(np.abs(residual), axis=0)
+
+
 def _surface_distance(source, target, distance_budget, *,
                       memory_bytes=DEFAULT_LIMITS['memory_bytes'], stop_above=None):
     """Symmetric spatially indexed surface-to-surface distance bound in both directions."""
@@ -806,8 +815,8 @@ def _surface_distance(source, target, distance_budget, *,
     )
     require(est_bytes <= memory_bytes, 'RIG_LIMIT_MEMORY',
             'Surface distance working estimate exceeds memory budget before allocation.')
-    # Translate to a common exact minimum corner and apply bit-exact power-of-two scaling
-    # so distance arithmetic is invariant across scales (1e-9..5e9 m) and far from origin.
+    # A shared corner keeps nearby coordinates small, but subtracting it
+    # can erase features on a distant component. Bound both displacements.
     origin = np.minimum(source.positions.min(axis=0), target.positions.min(axis=0))
     s_local = source.positions - origin
     t_local = target.positions - origin
@@ -815,8 +824,18 @@ def _surface_distance(source, target, distance_budget, *,
     require(max_span > 0.0 and math.isfinite(max_span),
             'MODEL3D_LOD_NUMERIC', 'Metrics support finite nonflat geometry in bounded canonical coordinates.')
     _, exp = math.frexp(max_span)
-    s_pos = np.ldexp(s_local, -exp)
-    t_pos = np.ldexp(t_local, -exp)
+    # Barycentric interpolation moves every face point by at most the
+    # maximum vertex displacement. Sum the two L1 bounds, rounding outwards.
+    error = math.fsum([*_translation_errors(source.positions, origin, s_local),
+                       *_translation_errors(target.positions, origin, t_local)])
+    if error:
+        error = math.nextafter(error, math.inf)
+    with np.errstate(under='ignore'):
+        s_pos = np.ldexp(s_local, -exp)
+        t_pos = np.ldexp(t_local, -exp)
+    require(np.array_equal(np.ldexp(s_pos, exp), s_local)
+            and np.array_equal(np.ldexp(t_pos, exp), t_local),
+            'MODEL3D_LOD_NUMERIC', 'Distance scaling loses coordinate precision.')
     s_tri = np.asarray(source.triangles, dtype=np.int64)
     t_tri = np.asarray(target.triangles, dtype=np.int64)
     for pos, tri in ((s_pos, s_tri), (t_pos, t_tri)):
@@ -831,37 +850,61 @@ def _surface_distance(source, target, distance_budget, *,
         s_pos, s_tri, bvh_target, distance_budget=distance_budget,
         memory_bytes=memory_bytes, stop_above=stop_scaled,
     )
+
+    def upper_m(value):
+        meters = math.ldexp(value, exp)
+        return math.nextafter(meters + error, math.inf) if error else meters
+
+    def lower_m(value):
+        meters = math.ldexp(value, exp)
+        return max(0., math.nextafter(meters - error, -math.inf)) if error else meters
+
     if stop_scaled is not None and fl > stop_scaled:
-        scale_val = lambda x: float(math.ldexp(x, exp))
         return dict(
-            lower_bound=scale_val(fl),
-            upper_bound=scale_val(fu),
-            forward_max=scale_val(fu),
+            lower_bound=lower_m(fl),
+            upper_bound=upper_m(fu),
+            forward_max=upper_m(fu),
             reverse_max=None,
             tests=[ft, 0],
-            tolerance=dict(relative=DISTANCE_RTOL, absolute_m=scale_val(DISTANCE_ATOL_SCALE)),
+            tolerance=dict(relative=DISTANCE_RTOL, absolute_m=math.ldexp(DISTANCE_ATOL_SCALE, exp)),
         )
     bvh_source = _TriangleBVH(s_pos, s_tri)
     rl, ru, rt = _directed_surface_distance(
         t_pos, t_tri, bvh_source, distance_budget=distance_budget,
         memory_bytes=memory_bytes, stop_above=stop_scaled,
     )
-    scale_val = lambda x: float(math.ldexp(x, exp))
-    lower = max(fl, rl)
-    upper = max(fu, ru)
     return dict(
-        lower_bound=scale_val(lower),
-        upper_bound=scale_val(upper),
-        forward_max=scale_val(fu),
-        reverse_max=scale_val(ru),
+        lower_bound=lower_m(max(fl, rl)),
+        upper_bound=upper_m(max(fu, ru)),
+        forward_max=upper_m(fu),
+        reverse_max=upper_m(ru),
         tests=[ft, rt],
-        tolerance=dict(relative=DISTANCE_RTOL, absolute_m=scale_val(DISTANCE_ATOL_SCALE)),
+        tolerance=dict(relative=DISTANCE_RTOL, absolute_m=math.ldexp(DISTANCE_ATOL_SCALE, exp)),
     )
 
 
-def _silhouette(mesh,axes,bounds,resolution,pixel_budget):
+def _raster_tile(mask, triangle, x, y):
+    positive = np.ones(mask.shape, dtype=bool)
+    negative = np.ones(mask.shape, dtype=bool)
+    for i in range(3):
+        a, b = triangle[i-1], triangle[i]
+        edge = (b[0]-a[0]) * (y-a[1]) - (b[1]-a[1]) * (x-a[0])
+        positive &= edge >= 0
+        negative &= edge <= 0
+    mask |= positive | negative
+
+
+def _silhouette(mesh,axes,bounds,resolution,pixel_budget,memory_bytes):
     minimum,maximum=bounds;extent=maximum-minimum
     require(np.all(extent>0),'MODEL3D_LOD_METRIC','Silhouette planes need nonzero extents.')
+    # Reserve both masks and their union, projected vertices and faces,
+    # plus the coordinate vector and small fixed arrays. A row tile holds
+    # two edge arrays during reassignment, sign masks and ufunc scratch.
+    fixed = 3*resolution**2 + 64*(len(mesh.positions) + len(mesh.triangles)) + 8192
+    tile_pixels = (memory_bytes - fixed) // 64
+    require(tile_pixels >= resolution, 'RIG_LIMIT_MEMORY',
+            'Silhouette masks and raster working space exceed memory budget.')
+    centers = np.arange(resolution, dtype=np.float64) + .5
     uv=(mesh.positions[:,axes]-minimum)/extent*(resolution-2)+.5
     mask=np.zeros((resolution,resolution),dtype=bool);operations=0
     for t in uv[mesh.triangles]:
@@ -869,11 +912,12 @@ def _silhouette(mesh,axes,bounds,resolution,pixel_budget):
         operations+=int(np.prod(high-low+1))
         require(operations<=pixel_budget,'MODEL3D_LOD_METRIC_BUDGET','Silhouette raster budget exceeded.',
                 expected=pixel_budget,observed=operations,correction='Increase pixel_budget within its allowed range.')
-        x,y=np.meshgrid(np.arange(low[0],high[0]+1)+.5,np.arange(low[1],high[1]+1)+.5)
-        signs=[]
-        for a,b in zip(t,np.roll(t,-1,axis=0)):signs.append((b[0]-a[0])*(y-a[1])-(b[1]-a[1])*(x-a[0]))
-        signs=np.asarray(signs);inside=np.all(signs>=0,axis=0)|np.all(signs<=0,axis=0)
-        mask[low[1]:high[1]+1,low[0]:high[0]+1]|=inside
+        x0, y0 = low
+        x1, y1 = high + 1
+        rows = tile_pixels // int(x1-x0)
+        for start in range(y0, y1, rows):
+            stop = min(start+rows, y1)
+            _raster_tile(mask[start:stop, x0:x1], t, centers[None, x0:x1], centers[start:stop, None])
     return mask
 
 
@@ -890,18 +934,22 @@ def compare_meshes(source,target,*,resolution=64,distance_budget=DEFAULT_DISTANC
     # Canonical geometry bounds ensure numerically stable metric units and raster indices.
     source,target=copy.copy(source),copy.copy(target)
     for m in (source,target):
-        m.positions=np.asarray(m.positions,dtype=np.float64)
+        positions = _portable_vertex_data(np.asarray(m.positions), m.id+':positions')
+        m.positions=np.asarray(positions,dtype=np.float64)
         require(np.isfinite(m.positions).all() and np.max(np.abs(m.positions))<=1e10
                 and np.min(np.ptp(m.positions,axis=0))>=1e-10,
                 'MODEL3D_LOD_NUMERIC','Metrics support finite nonflat geometry in bounded canonical coordinates.')
     dist=_surface_distance(source,target,distance_budget,memory_bytes=limits['memory_bytes'],stop_above=_stop_above)
+    minimum = np.minimum(source.positions.min(axis=0), target.positions.min(axis=0))
+    maximum = np.maximum(source.positions.max(axis=0), target.positions.max(axis=0))
     views={}
     for label,axes in [('front',(0,1)),('side',(2,1)),('top',(0,2))]:
-        points=np.concatenate([source.positions[:,axes],target.positions[:,axes]])
-        bounds=(points.min(axis=0),points.max(axis=0))
-        a=_silhouette(source,axes,bounds,resolution,pixel_budget);b=_silhouette(target,axes,bounds,resolution,pixel_budget)
+        bounds=(minimum[list(axes)], maximum[list(axes)])
+        a=_silhouette(source,axes,bounds,resolution,pixel_budget,limits['memory_bytes'])
+        b=_silhouette(target,axes,bounds,resolution,pixel_budget,limits['memory_bytes'])
         union=int(np.count_nonzero(a|b));require(union>0,'MODEL3D_LOD_METRIC','Silhouette contains no sampled pixels.')
         views[label]=dict(iou=float(np.count_nonzero(a&b)/union),source_pixels=int(a.sum()),target_pixels=int(b.sum()))
+        del a, b
     volume=compare_mesh_volumes(
         closed_mesh_volume(source.positions,source.triangles),
         closed_mesh_volume(target.positions,target.triangles),
@@ -980,7 +1028,7 @@ def _aggregate_volume(parts):
                         source_m3=float(src),target_m3=float(tgt),delta_m3=float(delta),
                         relative_change=float(rel) if rel is not None else None,
                         ratio=float(ratio) if ratio is not None else None)
-    return dict(available=False,closed=False,unit='cubic_meter',
+    return dict(available=False,closed=all(v['closed'] for v in vols),unit='cubic_meter',
                 source_m3=None,target_m3=None,delta_m3=None,
                 relative_change=None,ratio=None,
                 reason='one or more parts do not have an enclosed volume')

@@ -29,12 +29,17 @@ cannot slip past `max_distance`. `distance_budget` (`--distance-budget`, 1 to
 mesh direction (BVH queries, convexity checks, centroid checks and subdivision
 bounds) and BVH traversal batches live pair arrays against the native
 `memory_bytes` limit so dense or overlapping meshes stay bounded in both work
-and memory.
+and memory. Distance bounds include rounding from shifting both meshes
+to a common origin. A large coordinate span can therefore widen the reported
+interval and prevent acceptance at a very tight distance limit. The comparison
+rejects coordinates that lose precision during float64 conversion or scaling.
 
 The silhouette check also has a work limit. `pixel_budget` (`--pixel-budget`,
 1 to 20,000,000, default 4,000,000) caps raster tests for each mesh in each
 view. The check counts pixels in each triangle's projected bounding box,
-including repeated visits where triangles overlap. Exceeding either work
+including repeated visits where triangles overlap. The rasterizer divides
+large boxes into rows sized to fit `memory_bytes`. It raises `RIG_LIMIT_MEMORY`
+if the masks, projected geometry and one row cannot fit. Exceeding either work
 limit raises `MODEL3D_LOD_METRIC_BUDGET`. The report records both work limits
 in `policy`, actual distance test counts in `distance_tests`, and the
 symmetric upper bound (`surface_distance_max`), measured lower bound
@@ -72,12 +77,17 @@ Opposite orthographic views have the same silhouette.
 
 For closed, manifold, consistently wound meshes (including manifold vertex
 links), `comparison.volume` (and `remesh.volume`, plus the per-level `volume`
-summary when all parts are closed) records `available: true`, `closed: true`,
+summary when all parts have available volumes) records `available: true`, `closed: true`,
 `unit: "cubic_meter"`, `source_m3`, `target_m3`, `delta_m3`, `relative_change`,
-and `ratio`. Multi-shell meshes classify disjoint solids versus nested cavities
-so separate shells with opposite windings add rather than cancel, while
-intersecting, touching, or ambiguously wound nested shells record
-`available: false`. Open surfaces (or non-manifold / pinched / inconsistently
+and `ratio`. For multi-shell meshes, the comparison checks for surface
+contact before using winding to classify nested cavities. Separate solids
+add even with opposite windings. Intersecting, touching or ambiguously wound
+shells record `closed: true` and `available: false`. The same applies when
+shell classification exhausts its work budget. Each volume measurement
+allows 5,000,000 units. Each candidate pair along the sweep axis, face box
+test and winding contribution costs one unit. Each exact triangle separation
+test costs 256 units. The part report explains why a volume is unavailable.
+Open surfaces (or non-manifold / pinched / inconsistently
 wound meshes) record `available: false`, `closed: false`, `delta_m3: null`,
 `relative_change: null`, `ratio: null`, and a `reason` string.
 

@@ -277,6 +277,60 @@ class OptimizationTests(unittest.TestCase):
             compare_meshes(overlapping,overlapping,limits={'memory_bytes':1024})
         self.assertEqual(mem_err.exception.report['code'],'RIG_LIMIT_MEMORY')
 
+    def test_mixed_offset_gap_survives_distance_normalization(self):
+        floor = -2.**33
+        gap = 2.**-22
+        xy = np.array([[0., 0.], [1., 0.], [0., 1.]])
+        def layers(z):
+            heights = np.repeat([floor, z], 3)
+            return Mesh('layers', np.column_stack((np.tile(xy, (2, 1)), heights)),
+                        np.array([[0, 1, 2], [3, 4, 5]]))
+
+        for a, b in [(0., gap), (gap, 0.), (-gap, gap), (gap, 3*gap), (3*gap, 5*gap)]:
+            with self.subTest(a=a, b=b):
+                comparison = compare_meshes(layers(a), layers(b))
+                self.assertLessEqual(comparison['surface_distance_lower_bound'], abs(a-b))
+                for field in ('forward_max', 'reverse_max', 'max'):
+                    self.assertGreaterEqual(comparison['surface_distance_'+field], abs(a-b))
+                gated = compare_meshes(layers(a), layers(b), _stop_above=1e-8)
+                self.assertGreater(gated['surface_distance_max'], 1e-8)
+        self.assertEqual(compare_meshes(layers(0.), layers(0.))['surface_distance_max'], 0.)
+        # Scaling by the full span would underflow this nonzero x coordinate.
+        tiny = layers(0.)
+        tiny.positions[0, 0] = np.finfo(float).smallest_subnormal
+        with self.assertRaises(RigError) as caught:
+            compare_meshes(tiny, layers(0.))
+        self.assertEqual(caught.exception.report['code'], 'MODEL3D_LOD_NUMERIC')
+
+    def test_wide_metric_positions_must_round_trip(self):
+        wide = copy.deepcopy(self.mesh)
+        wide.positions = wide.positions.astype(np.longdouble)
+        self.assertLess(compare_meshes(self.mesh, wide)['surface_distance_max'], 1e-12)
+        if np.finfo(np.longdouble).eps == np.finfo(float).eps:
+            return
+        wide.positions[0, 1] = np.nextafter(wide.positions[0, 1], np.longdouble(1))
+        with self.assertRaises(RigError) as caught:
+            compare_meshes(self.mesh, wide)
+        self.assertEqual(caught.exception.report['code'], 'RIG_GEOMETRY_PRECISION')
+
+    def test_raster_memory_for_full_view_faces(self):
+        import tracemalloc
+        tetra = Mesh('tetra', np.array([[0.,0.,0.], [1.,0.,0.], [0.,1.,0.], [0.,0.,1.]]),
+                     np.array([[0,1,2], [0,2,3], [0,3,1], [1,3,2]]))
+        expected = compare_meshes(tetra, tetra, resolution=256)
+        limit = 256 * 1024
+        tracemalloc.start()
+        try:
+            actual = compare_meshes(tetra, tetra, resolution=256, limits={'memory_bytes': limit})
+            _, peak = tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
+        self.assertEqual(actual, expected)
+        self.assertLess(peak, limit)
+        with self.assertRaises(RigError) as caught:
+            compare_meshes(tetra, tetra, resolution=256, limits={'memory_bytes': 65536})
+        self.assertEqual(caught.exception.report['code'], 'RIG_LIMIT_MEMORY')
+
     def test_surface_distance_bound_holds_across_shapes_scales_and_offsets(self):
         from model3d_topology import subdivide_mesh
         rng=np.random.default_rng(2026)
@@ -433,6 +487,57 @@ class OptimizationTests(unittest.TestCase):
         self.assertLess(pvol['target_m3'],pvol['source_m3'])
         self.assertLess(pvol['relative_change'],-0.02)
 
+    def test_shell_crossing_without_interior_corners(self):
+        from model3d_optimization import _aggregate_volume
+        from model3d_optimization_remesh import closed_mesh_volume, vertex_cluster_remesh
+        x, y = box(4, 1, 1), box(1, 4, 2)
+        crossed = Mesh('crossed', np.vstack([x.positions, y.positions]),
+                       np.vstack([x.triangles, y.triangles + len(x.positions)]))
+        volume = closed_mesh_volume(crossed.positions, crossed.triangles)
+        self.assertFalse(volume['available'])
+        self.assertTrue(volume['closed'])
+        self.assertIsNone(volume['volume_m3'])
+        self.assertIn('intersect', volume['reason'])
+        for src, dst in [(crossed, x), (y, crossed)]:
+            comparison = compare_meshes(src, dst)
+            level = _aggregate_volume([dict(comparison=comparison)])
+            for report in (comparison['volume'], level):
+                self.assertFalse(report['available'])
+                self.assertIsNone(report['delta_m3'])
+                self.assertTrue(report['closed'])
+        remesh = vertex_cluster_remesh(crossed, cell_size=.1, source_version='v')
+        self.assertFalse(remesh.report['volume']['available'])
+        self.assertTrue(remesh.report['volume']['closed'])
+
+    def test_shell_sweep_separation_and_budget(self):
+        from unittest.mock import patch
+        import model3d_optimization_remesh as remesh
+        tetra = np.array([[0.,0.,0.], [1.,0.,0.], [0.,1.,0.], [0.,0.,1.]])
+        faces = np.array([[0,1,2], [0,2,3], [0,3,1], [1,3,2]])
+        def measure(offsets):
+            positions = (tetra + offsets[:, None, :]).reshape(-1, 3)
+            triangles = (faces + 4*np.arange(len(offsets))[:, None, None]).reshape(-1, 3)
+            return remesh.closed_mesh_volume(positions, triangles)
+
+        # The diagonal faces have overlapping boxes. The shells separate
+        # strictly at a half-unit shift but cross at a quarter-unit shift.
+        separated = measure(np.array([[0.,0.,0.], [.5,.5,.5]]))
+        self.assertAlmostEqual(separated['volume_m3'], 1/3)
+        self.assertFalse(measure(np.array([[0.,0.,0.], [.25,.25,.25]]))['available'])
+        with patch.object(remesh, '_MAX_SHELL_WORK', 20):
+            self.assertIn('budget', measure(np.array([[0.,0.,0.], [.5,.5,.5]]))['reason'])
+
+        # A long row has no candidate pairs on Y. A grid has candidates on
+        # every axis, even though all pairs separate on at least one axis.
+        with patch.object(remesh, '_MAX_SHELL_WORK', 1000):
+            row = np.arange(10000)[:, None] * np.array([0., 2., 0.])
+            self.assertAlmostEqual(measure(row)['volume_m3'], len(row)/6)
+            grid = 2*np.indices((5, 5, 5)).reshape(3, -1).T
+            exhausted = measure(grid)
+            self.assertFalse(exhausted['available'])
+            self.assertIn('budget', exhausted['reason'])
+            self.assertIsNone(exhausted['volume_m3'])
+
     def test_closed_mesh_volume_disjoint_nested_and_pinched_shells(self):
         from model3d_optimization_remesh import closed_mesh_volume
         unit=box(name='cube');unit.attributes={}
@@ -453,9 +558,12 @@ class OptimizationTests(unittest.TestCase):
             closed_mesh_volume(disjoint_opp_v,np.vstack([unit.triangles,unit.triangles+n]))['volume_m3'],
             2.0,places=12,
         )
-        # Face-touching disjoint cubes (x in [-0.5,0.5] and [0.5,1.5]) with opposite windings add to 2 m^3.
-        touch_v=np.vstack([unit.positions,unit.positions+np.array([1.,0.,0.])])
-        self.assertAlmostEqual(closed_mesh_volume(touch_v,disjoint_opp_f)['volume_m3'],2.0,places=12)
+        # Separate indices and opposite winding do not make face, edge or point contact safe.
+        for shift in ([1.,0.,0.], [0.,1.,0.], [0.,0.,1.], [1.,1.,0.], [1.,1.,1.]):
+            touch_v=np.vstack([unit.positions,unit.positions+shift])
+            touch=closed_mesh_volume(touch_v,disjoint_opp_f)
+            self.assertFalse(touch['available'])
+            self.assertIn('touch',touch['reason'])
 
         # 2. Nested cavities subtract in both global winding conventions, and combine cleanly with disjoint solids.
         outer=copy.deepcopy(unit);outer.positions=outer.positions*2.0  # +8

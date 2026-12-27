@@ -58,6 +58,87 @@ def _shell_winding_number(point, comp_pos, local_tris):
     return None
 
 
+_MAX_SHELL_WORK = 5_000_000
+
+
+class _ShellBudgetExceeded(Exception):
+    pass
+
+
+def _shell_pairs(bmins, bmaxs, charge):
+    """Sweep the axis with fewest overlapping intervals, including contact."""
+    count = len(bmins)
+    best = None
+    for axis in range(3):
+        order = np.argsort(bmins[:, axis], kind='mergesort')
+        ends = np.searchsorted(bmins[order, axis], bmaxs[order, axis], side='right')
+        pairs = int(ends.sum(dtype=np.int64)) - count*(count+1)//2
+        if best is None or pairs < best[0]:
+            best = pairs, order, ends
+    pairs, order, ends = best
+    # Charge the entire sweep before filtering pairs on the other axes.
+    charge(pairs)
+    for start, i in enumerate(order):
+        ids = order[start+1:ends[start]]
+        if len(ids):
+            overlap = np.all((bmins[ids] <= bmaxs[i]) & (bmaxs[ids] >= bmins[i]), axis=1)
+            for j in ids[overlap]:
+                yield i, j
+
+
+def _triangles_separated(first, second):
+    """Prove strict separation using exact projections of float64 vertices."""
+    # Float denominators are powers of two. A common integer scale makes
+    # even a one-ulp gap distinguishable from contact on every test axis.
+    ratios = [[x.as_integer_ratio() for x in p] for tri in (first, second) for p in tri]
+    scale = max(d for row in ratios for _, d in row)
+    points = [tuple(n*(scale//d) for n, d in row) for row in ratios]
+
+    def edges(tri):
+        return [tuple(a-b for a, b in zip(tri[i], tri[i-1])) for i in range(3)]
+
+    def cross(a, b):
+        return (a[1]*b[2]-a[2]*b[1], a[2]*b[0]-a[0]*b[2], a[0]*b[1]-a[1]*b[0])
+
+    def separates(axis):
+        x, y, z = axis
+        dots = [x*a + y*b + z*c for a, b, c in points]
+        return max(dots[:3]) < min(dots[3:]) or max(dots[3:]) < min(dots[:3])
+
+    a, b = edges(points[:3]), edges(points[3:])
+    na, nb = cross(a[0], a[1]), cross(b[0], b[1])
+    # Face normals, edge cross products and in-plane axes for coplanar faces.
+    return (separates(na) or separates(nb)
+            or any(separates(cross(u, v)) for u in a for v in b)
+            or any(separates(cross(na, u)) for u in a+b))
+
+
+def _shells_separated(first, second, charge):
+    def candidates(shell, other):
+        positions, triangles, _, _ = shell
+        charge(len(triangles))
+        faces = positions[triangles]
+        low, high = faces.min(axis=1), faces.max(axis=1)
+        keep = np.all((low <= other[3]) & (high >= other[2]), axis=1)
+        return faces[keep], low[keep], high[keep]
+
+    a, amin, amax = candidates(first, second)
+    if not len(a):
+        return True
+    b, bmin, bmax = candidates(second, first)
+    charge(len(a)*len(b))
+    # Vectorize over the larger set without allocating a Cartesian product.
+    if len(a) > len(b):
+        a, amin, amax, b, bmin, bmax = b, bmin, bmax, a, amin, amax
+    for face, low, high in zip(a, amin, amax):
+        overlap = np.all((bmin <= high) & (bmax >= low), axis=1)
+        for j in np.flatnonzero(overlap):
+            charge(256)  # Bound the more expensive exact projection tests too.
+            if not _triangles_separated(face, b[j]):
+                return False
+    return True
+
+
 def closed_mesh_volume(positions, triangles) -> dict:
     """Measure enclosed volume for a closed, manifold, consistently wound mesh.
 
@@ -65,10 +146,9 @@ def closed_mesh_volume(positions, triangles) -> dict:
     Translates each edge-connected shell to a local vertex origin and applies
     power-of-two scaling with exact floating summation (and rational fallback on
     near-cancelling sums) so far-from-origin and extreme-scale meshes keep precision.
-    When multiple shells are present, classifies disjoint solids versus nested
-    cavities using solid-angle winding numbers so opposite-wound disjoint shells
-    add rather than cancel, while intersecting or ambiguously wound nested shells
-    return available=False. Open or non-manifold meshes return available=False.
+    Checks shell surfaces for strict separation before using solid-angle winding
+    numbers to classify cavities. Intersecting, touching, ambiguously wound or
+    over-budget shell pairs return available=False. Open or non-manifold meshes return available=False.
     """
     pos = np.asarray(positions, dtype=np.float64)
     tris = np.asarray(triangles, dtype=np.int64)
@@ -213,14 +293,7 @@ def closed_mesh_volume(positions, triangles) -> dict:
         if len(groups) > 1:
             bmin = comp_pos.min(axis=0)
             bmax = comp_pos.max(axis=0)
-            ext_idx = []
-            seen_idx = set()
-            for ax in range(3):
-                for ei in (int(np.argmin(comp_pos[:, ax])), int(np.argmax(comp_pos[:, ax]))):
-                    if ei not in seen_idx:
-                        seen_idx.add(ei)
-                        ext_idx.append(ei)
-            comp_data.append((comp_pos, local_tris, bmin, bmax, comp_pos[ext_idx]))
+            comp_data.append((comp_pos, local_tris, bmin, bmax))
     k = len(comp_vols)
     if k == 1:
         volume = abs(comp_vols[0])
@@ -231,78 +304,44 @@ def closed_mesh_volume(positions, triangles) -> dict:
     if any(vc == 0.0 for vc in comp_vols):
         return dict(available=False, closed=True, volume_m3=None,
                     reason='degenerate zero-volume shell in multi-shell mesh')
-    # Classify disjoint solids versus nested cavities using AABB sweep-and-prune
-    # and exact solid-angle winding numbers.
-    bmins = np.asarray([d[2] for d in comp_data], dtype=np.float64)
-    bmaxs = np.asarray([d[3] for d in comp_data], dtype=np.float64)
-    order_x = np.argsort(bmins[:, 0], kind='mergesort').tolist()
+    bmins = np.asarray([d[2] for d in comp_data])
+    bmaxs = np.asarray([d[3] for d in comp_data])
     parents = [set() for _ in range(k)]
-    winding_ops = 0
-    max_winding_ops = 5_000_000
+    remaining = _MAX_SHELL_WORK
 
-    def classify_shell(src_i, dst_i):
-        nonlocal winding_ops
-        dst_pos, dst_tris, dst_bmin, dst_bmax, _ = comp_data[dst_i]
-        dst_vol = comp_vols[dst_i]
-        n_inside = 0
-        n_outside = 0
-        for pt in comp_data[src_i][4]:
-            if bool(np.any(pt < dst_bmin) or np.any(pt > dst_bmax)):
-                n_outside += 1
-                continue
-            winding_ops += len(dst_tris)
-            if winding_ops > max_winding_ops:
-                return 'budget'
-            w = _shell_winding_number(pt, dst_pos, dst_tris)
-            if w is None:
-                return 'touch'
-            if w == 0:
-                n_outside += 1
-            else:
-                if (w > 0) != (dst_vol > 0):
-                    return 'ambiguous'
-                n_inside += 1
-        if n_inside > 0 and n_outside > 0:
-            return 'intersect'
-        return 'inside' if n_inside > 0 else 'outside'
+    def charge(work):
+        nonlocal remaining
+        remaining -= work
+        if remaining < 0:
+            raise _ShellBudgetExceeded
 
-    for pos_a in range(k):
-        i = order_x[pos_a]
-        bi_max_x = bmaxs[i, 0]
-        for pos_b in range(pos_a + 1, k):
-            j = order_x[pos_b]
-            if bmins[j, 0] >= bi_max_x:
-                break
-            # Strict AABB interior overlap check; shells touching only on a plane have disjoint interiors.
-            if not (bool(np.all(bmins[i] < bmaxs[j])) and bool(np.all(bmins[j] < bmaxs[i]))):
-                continue
-            rel_ij = classify_shell(i, j)
-            if rel_ij == 'budget':
-                return dict(available=False, closed=True, volume_m3=None,
-                            reason='too many overlapping shell bounding boxes to classify nesting')
-            if rel_ij in ('touch', 'intersect', 'ambiguous'):
-                return dict(available=False, closed=True, volume_m3=None,
-                            reason='intersecting or touching closed shells')
-            rel_ji = classify_shell(j, i)
-            if rel_ji == 'budget':
-                return dict(available=False, closed=True, volume_m3=None,
-                            reason='too many overlapping shell bounding boxes to classify nesting')
-            if rel_ji in ('touch', 'intersect', 'ambiguous'):
+    def inside(src, dst):
+        # Once the connected surfaces are proven disjoint, winding is
+        # constant on src. Only a strictly enclosing box can contain it.
+        if np.any(bmins[src] <= bmins[dst]) or np.any(bmaxs[src] >= bmaxs[dst]):
+            return False
+        positions, faces, _, _ = comp_data[dst]
+        charge(len(faces))
+        winding = _shell_winding_number(comp_data[src][0][0], positions, faces)
+        if winding is None or (winding and (winding > 0) != (comp_vols[dst] > 0)):
+            return None
+        return winding != 0
+
+    try:
+        for i, j in _shell_pairs(bmins, bmaxs, charge):
+            if not _shells_separated(comp_data[i], comp_data[j], charge):
                 return dict(available=False, closed=True, volume_m3=None,
                             reason='intersecting or touching closed shells')
-            if rel_ij == 'inside' and rel_ji == 'inside':
-                return dict(available=False, closed=True, volume_m3=None,
-                            reason='intersecting or touching closed shells')
-            if rel_ij == 'inside':
-                if not (abs(comp_vols[j]) > abs(comp_vols[i])):
+            for child, parent in ((i, j), (j, i)):
+                nested = inside(child, parent)
+                if nested is None or (nested and abs(comp_vols[parent]) <= abs(comp_vols[child])):
                     return dict(available=False, closed=True, volume_m3=None,
-                                reason='intersecting or ambiguous nested closed shells')
-                parents[i].add(j)
-            elif rel_ji == 'inside':
-                if not (abs(comp_vols[i]) > abs(comp_vols[j])):
-                    return dict(available=False, closed=True, volume_m3=None,
-                                reason='intersecting or ambiguous nested closed shells')
-                parents[j].add(i)
+                                reason='ambiguous nested closed shells')
+                if nested:
+                    parents[child].add(parent)
+    except _ShellBudgetExceeded:
+        return dict(available=False, closed=True, volume_m3=None,
+                    reason='closed shell comparison work budget exceeded')
 
     depths = [len(p) for p in parents]
     child_vol_sum = [0.0] * k
@@ -362,7 +401,7 @@ def compare_mesh_volumes(source_vol: dict, target_vol: dict) -> dict:
     reason = reasons[0] if len(set(reasons)) == 1 else (
         f"source: {source_vol.get('reason', 'closed')}; target: {target_vol.get('reason', 'closed')}"
     )
-    return dict(available=False, closed=False, unit='cubic_meter',
+    return dict(available=False, closed=source_vol['closed'] and target_vol['closed'], unit='cubic_meter',
                 source_m3=source_vol['volume_m3'], target_m3=target_vol['volume_m3'],
                 delta_m3=None, relative_change=None, ratio=None, reason=reason)
 
