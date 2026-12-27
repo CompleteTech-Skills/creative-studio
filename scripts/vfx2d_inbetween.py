@@ -4,7 +4,8 @@
 returns an RGBA image. NumPy and Pillow are needed only when it is called.
 Masks use alpha >= 128 (or positive alpha for entirely faint drawings). Empty
 masks fade the nonempty image; endpoints retain every original byte. Matching
-translated masks resample alpha to preserve subpixel coverage. A bounded separable
+translated masks resample premultiplied RGBA. Other masks use distance-based
+coverage scaled by interpolated foreground opacity. A bounded separable
 squared-distance transform avoids a pixel-by-pixel distance table.
 """
 import math
@@ -117,47 +118,49 @@ def interpolate(a, b, t, align_centroids=True):
 
     centers = [(np.nonzero(mask)[1].mean(), np.nonzero(mask)[0].mean()) for mask in masks]
     target = tuple((1-t)*centers[0][i] + t*centers[1][i] for i in (0, 1))
-    fields, colors, offsets = [], [], []
-    for data, mask, center in zip((aa, bb), masks, centers):
-        dx, dy = (center[0]-target[0], center[1]-target[1]) if align_centroids else (0, 0)
-        # Cover every bilinear sampling neighbor, including outside the canvas.
-        # The shifts are bounded by the canvas dimensions.
-        left, right = max(1, math.ceil(-dx)), max(1, math.ceil(dx))
-        top, bottom = max(1, math.ceil(-dy)), max(1, math.ceil(dy))
-        padded = np.pad(mask, ((top, bottom), (left, right)))
-        inside, _, _ = _edt(~padded, np)
-        outside, ny, nx = _edt(padded, np)
-        fields.append(inside - outside)
-        offsets.append((left, top))
-        # Extend visible colors to transparent pixels without using hidden RGB.
-        ny = ny[top:top+h, left:left+w] - top
-        nx = nx[top:top+h, left:left+w] - left
-        visible = data[:, :, 3] > 0
-        colors.append(np.where(visible[:, :, None], data[:, :, :3], data[ny, nx, :3]).astype(float))
     yy, xx = np.indices((h, w), dtype=float)
-    sampled_fields, sampled_colors, sampled_alpha = [], [], []
-    for field, color, center, data, (left, top) in zip(fields, colors, centers, (aa, bb), offsets):
+    blended = np.zeros((h, w, 4), dtype=float)
+    distance = np.zeros((h, w), dtype=float)
+    for data, mask, center, weight in zip((aa, bb), masks, centers, (1-t, t)):
         dx, dy = (center[0]-target[0], center[1]-target[1]) if align_centroids else (0, 0)
-        sampled_fields.append(_sample(field, xx+dx+left, yy+dy+top, 0, np))
-        if translated:
-            sampled_alpha.append(_sample(data[:, :, 3], xx+dx, yy+dy, 0, np) / 255)
-        # Clamp color samples at the canvas edge; alpha controls visibility.
-        sampled_colors.append(_sample(color, np.clip(xx+dx, 0, w-1), np.clip(yy+dy, 0, h-1), 0, np))
-    distance = (1-t)*sampled_fields[0] + t*sampled_fields[1]
-    alpha = ((1-t)*sampled_alpha[0] + t*sampled_alpha[1] if translated
-             else np.clip(distance + .5, 0, 1))
-    rgb = (1-t)*sampled_colors[0] + t*sampled_colors[1]
+        x, y = xx + dx, yy + dy
+        rgba = data.astype(float)
+        if not translated:
+            # Cover every bilinear sampling neighbor, including outside the canvas.
+            left, right = max(1, math.ceil(-dx)), max(1, math.ceil(dx))
+            top, bottom = max(1, math.ceil(-dy)), max(1, math.ceil(dy))
+            padded = np.pad(mask, ((top, bottom), (left, right)))
+            inside, _, _ = _edt(~padded, np)
+            outside, ny, nx = _edt(padded, np)
+            distance += weight * _sample(inside - outside, x+left, y+top, 0, np)
+            # The field supplies coverage. Extend foreground opacity and color
+            # together so transparent pixels do not attenuate the shape twice.
+            ny = ny[top:top+h, left:left+w] - top
+            nx = nx[top:top+h, left:left+w] - left
+            hidden = data[:, :, 3] == 0
+            rgba[hidden] = data[ny[hidden], nx[hidden]]
+            x, y = np.clip(x, 0, w-1), np.clip(y, 0, h-1)
+
+        # Keep RGB premultiplied through both spatial and temporal filtering.
+        rgba[:, :, :3] *= rgba[:, :, 3:]
+        blended += weight * _sample(rgba, x, y, 0, np)
+
+    alpha = blended[:, :, 3]
+    rgb = blended[:, :, :3]
+    np.divide(rgb, alpha[..., None], out=rgb, where=alpha[..., None] > 0)
+    if not translated:
+        alpha *= np.clip(distance + .5, 0, 1)
     output = np.empty((h, w, 4), dtype=np.uint8)
     output[:, :, :3] = np.rint(np.clip(rgb, 0, 255)).astype(np.uint8)
     if translated:
         # Largest remainders preserve the rounded total; stable order breaks ties.
-        values = np.clip(alpha * 255, 0, 255)
+        values = np.clip(alpha, 0, 255)
         rounded = np.floor(values)
         count = int(np.rint(values.sum()) - rounded.sum())
         order = np.argsort(-(values - rounded).ravel(), kind='stable')
         rounded.flat[order[:count]] += 1
         output[:, :, 3] = rounded.astype(np.uint8)
     else:
-        output[:, :, 3] = np.rint(alpha * 255).astype(np.uint8)
+        output[:, :, 3] = np.rint(alpha).astype(np.uint8)
     output[output[:, :, 3] == 0, :3] = 0
     return Image.fromarray(output, 'RGBA')

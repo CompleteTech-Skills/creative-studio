@@ -57,6 +57,34 @@ class InbetweenTests(unittest.TestCase):
                 self.assertAlmostEqual(distances[y, x], min(math.hypot(y-1, x-7), math.hypot(y-5, x-2)))
                 self.assertTrue(features[ys[y, x], xs[y, x]])
 
+    def test_unequal_strokes_keep_foreground_opacity(self):
+        for start, end in ((1, 1), (32, 96), (160, 240)):
+            with self.subTest(start=start, end=end):
+                a = Image.new('RGBA', (8, 8))
+                b = Image.new('RGBA', (8, 8))
+                ImageDraw.Draw(a).line((2, 3, 4, 3), fill=(255, 0, 0, start))
+                ImageDraw.Draw(b).line((1, 3, 5, 3), fill=(255, 0, 0, end))
+                result = vfx2d_inbetween.interpolate(a, b, .5)
+                self.assertEqual(result.getpixel((3, 3))[3], (start + end) // 2)
+                self.assertEqual(result.getpixel((1, 3))[3], round((start + end) / 4))
+
+    def test_translation_weights_neighbors_by_alpha(self):
+        a = Image.new('RGBA', (8, 8))
+        b = Image.new('RGBA', (8, 8))
+        for image, x in ((a, 1), (b, 4)):
+            image.putpixel((x, 2), (255, 0, 0, 255))
+            image.putpixel((x+1, 2), (0, 0, 255, 1))
+        result = vfx2d_inbetween.interpolate(a, b, .5)
+        self.assertEqual(result.getpixel((3, 2)), (254, 0, 1, 128))
+
+    def test_color_blend_weights_frames_by_alpha(self):
+        a = Image.new('RGBA', (8, 8))
+        b = Image.new('RGBA', (8, 8))
+        a.putpixel((0, 2), (255, 0, 0, 255))
+        b.putpixel((3, 2), (0, 0, 255, 85))
+        result = vfx2d_inbetween.interpolate(a, b, .5)
+        self.assertEqual(result.getpixel((1, 2)), (191, 0, 64, 85))
+
     def test_opposite_edge_strokes_keep_coverage(self):
         a = Image.new('RGBA', (8, 8))
         b = Image.new('RGBA', (8, 8))
