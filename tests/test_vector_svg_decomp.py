@@ -6,6 +6,8 @@ import subprocess
 import tempfile
 import unittest
 
+from PIL import Image
+
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
 from character_decomposition import load_decomposition, recompose, validate_decomposition
 from vector_svg import load_svg, rasterize
@@ -66,6 +68,31 @@ class SvgDecompositionTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     convert_svg(source, self.root / 'bad')
                 self.assertFalse((self.root / 'bad').exists())
+
+    def test_root_opacity_does_not_erase_front_ownership(self):
+        source = self.root / 'faded.svg'
+        source.write_text('<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10" opacity="0.1">'
+                          '<g id="back"><rect width="2" height="2"/><rect x="5" y="5" width="2" height="2" fill-opacity="0.016"/></g>'
+                          '<g id="front"><rect x="8" y="8" width="2" height="2"/><rect x="5" y="5" width="2" height="2" fill-opacity="0.016"/></g></svg>')
+        target = self.root / 'faded'
+        result = convert_svg(source, target)
+        self.assertEqual(len(result['components']), 2)
+        by_id = {c['id']: c for c in result['components']}
+        with Image.open(target / by_id['front']['mask']['path']) as mask:
+            self.assertEqual(mask.getpixel((5, 5)), 255)
+        with Image.open(target / by_id['back']['mask']['path']) as mask:
+            self.assertEqual(mask.getpixel((5, 5)), 0)
+        self.assertEqual(recompose(target).tobytes(), rasterize(load_svg(source)).tobytes())
+
+    def test_reserved_identifier_and_prefixed_collision(self):
+        for ids in [('AUX', 'layer-aux'), ('layer-aux', 'AUX')]:
+            with self.subTest(ids=ids):
+                source = self.write_svg(f'<rect id="{ids[0]}" width="3" height="3"/>'
+                                        f'<rect id="{ids[1]}" x="10" width="3" height="3"/>')
+                result = convert_svg(source, self.root / ids[0])
+                identifiers = [c['id'] for c in result['components']]
+                self.assertEqual(len(set(identifiers)), 2)
+                self.assertTrue(all(identifier.startswith('layer-aux') for identifier in identifiers))
 
 
 if __name__ == '__main__':

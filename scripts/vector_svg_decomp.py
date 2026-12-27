@@ -6,16 +6,22 @@ pixel ownership. Pivots and layer names are suggestions requiring review.
 import hashlib
 import re
 import tempfile
+from dataclasses import replace
 from pathlib import Path
 
 from asset_contracts import sha
 from character_decomposition import create_decomposition
 from decomposition_masks import MAX_COMPONENTS, MAX_MASK_PIXELS, MAX_TOTAL_RUNS, binary, mask_to_runs
+from decomposition_spec import check_slug
 from vector_svg import _apply, _viewport, load_svg, rasterize
 
 
 def _identifier(layer_id, used):
     slug = re.sub(r'[^a-z0-9]+', '-', layer_id.lower()).strip('-')[:75] or 'layer'
+    try:
+        check_slug(slug)
+    except ValueError:
+        slug = ('layer-' + slug)[:75]
     candidate = slug
     if candidate in used:
         candidate = slug[:75] + '-' + hashlib.sha256(layer_id.encode('utf-8')).hexdigest()[:16]
@@ -41,9 +47,10 @@ def convert_svg(source, run_dir, *, width=None, height=None, dpi=None,
     if len(layers) > MAX_COMPONENTS or len(layers) * flattened.width * flattened.height > MAX_MASK_PIXELS:
         raise ValueError('SVG layers exceed decomposition mask working-set bounds')
     _, viewport = _viewport(document, width, height, dpi)
+    ownership_document = replace(document, opacity=1)
     components, used, used_runs = [], set(), 0
     for index, layer in enumerate(layers):
-        rendered = rasterize(document, layer.id, **options)
+        rendered = rasterize(ownership_document, layer.id, **options)
         mask = binary(rendered.getchannel('A'))
         bounds = mask.getbbox()
         if bounds is None:
