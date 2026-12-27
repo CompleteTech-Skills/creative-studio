@@ -29,6 +29,14 @@ def _real_array(value, message):
         raise ValueError(message) from None
 
 
+def _rms(distances):
+    # Scale before squaring so even the sum of squares stays in range.
+    peak = distances.max()
+    if peak == 0:
+        return 0.
+    return float(peak * np.sqrt(np.mean((distances / peak) ** 2)))
+
+
 def fit_plane(positions, *, threshold_m=0.01, iterations=500, seed=0, normals=None):
     """Fit one plane using bounded RANSAC followed by orthogonal least squares.
 
@@ -71,17 +79,23 @@ def fit_plane(positions, *, threshold_m=0.01, iterations=500, seed=0, normals=No
     for _ in range(iterations):
         a, b, c = points[rng.choice(len(points), 3, replace=False)]
         u, v = b - a, c - a
+        # Scale each edge by a power of two to keep the cross product
+        # in range without rounding away differences between directions.
+        u = np.ldexp(u, -math.frexp(np.abs(u).max())[1])
+        v = np.ldexp(v, -math.frexp(np.abs(v).max())[1])
         cross = np.cross(u, v)
-        length = np.linalg.norm(cross)
-        scale = np.linalg.norm(u) * np.linalg.norm(v)
-        if scale == 0 or length <= scale * 1e-12:
+        length = math.hypot(*cross)
+        if not math.isfinite(length) or length <= math.hypot(*u) * math.hypot(*v) * 1e-12:
             continue
         normal = cross / length
         distances = np.abs((points - a) @ normal)
         mask = distances <= threshold_m
         count = int(mask.sum())
-        score = (count, -float(np.dot(distances[mask], distances[mask])))
-        if count < 3 or score <= best_score:
+        if count < 3 or count < best_score[0]:
+            continue
+        # At equal counts RMS orders candidates like squared distance.
+        score = (count, -_rms(distances[mask]))
+        if score <= best_score:
             continue
 
         # Subtracting a distant sample can collapse distinct patch points.
@@ -142,6 +156,6 @@ def fit_plane(positions, *, threshold_m=0.01, iterations=500, seed=0, normals=No
                                atol=distance_atol)):
         raise ValueError('insufficient precision to represent the refined plane in global coordinates')
     values = equation_distances[mask]
-    residuals = {'mean': float(values.mean()), 'rms': float(np.sqrt(np.mean(values ** 2))),
+    residuals = {'mean': float(values.mean()), 'rms': _rms(values),
                  'p95': float(np.percentile(values, 95)), 'max': float(values.max())}
     return PlaneFit(normal, offset, mask, residuals)

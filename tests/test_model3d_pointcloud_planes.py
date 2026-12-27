@@ -62,6 +62,30 @@ class PlaneTests(unittest.TestCase):
                 for name in ('mean', 'rms', 'p95', 'max'):
                     self.assertAlmostEqual(result.residuals[name], 0, places=12)
 
+    def test_large_cross_product_cannot_outvote_patch(self):
+        corners = [[x, y, 0.] for x in (0, 2) for y in (0, 2)]
+        with patch("pointcloud_fit.np.random.default_rng") as rng:
+            rng.return_value.choice.side_effect = [[0, 1, 2], [0, 2, 4]]
+            result = fit_plane([*corners, [0, 0, 1e154]], iterations=2)
+        np.testing.assert_array_equal(result.inlier_mask, [True] * 4 + [False])
+
+    def test_extreme_patch_scales(self):
+        for side in (1e-200, 1e200):
+            with self.subTest(side=side):
+                points = [[x, y, 0.] for x in (0, side) for y in (0, side)]
+                result = fit_plane(points, iterations=1)
+                np.testing.assert_allclose(result.normal, [0, 0, 1], atol=1e-12)
+
+    def test_large_distance_tie_and_rms(self):
+        # Both samples have eight votes. The second pair of layers is closer.
+        points = np.array([[x, y, z] for z in (0, 3, 8, 10)
+                           for x in (0, 8) for y in (0, 8)]) * 1e154
+        with patch("pointcloud_fit.np.random.default_rng") as rng:
+            rng.return_value.choice.side_effect = [[0, 1, 2], [8, 9, 10]]
+            result = fit_plane(points, iterations=2, threshold_m=3.5e154)
+        np.testing.assert_array_equal(result.inlier_mask, [False] * 8 + [True] * 8)
+        self.assertAlmostEqual(result.residuals["rms"] / 1e154, 1.)
+
     def test_distant_sample_cannot_outvote_patch(self):
         d = 2**58
         points = np.array([[d, 0, d], [d, d, d], [0, 0, 5], [1, 2, 5],
