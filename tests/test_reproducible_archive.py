@@ -112,6 +112,19 @@ class ReproducibleArchiveTests(unittest.TestCase):
                     with self.subTest(name=name, kind=kind), self.assertRaisesRegex(ValueError, 'not portable'):
                         archive.pack(root, [name], self.base / 'bad', kind)
 
+    def test_nonportable_names_rejected_before_lookup(self):
+        root = self.tree('a')
+        names = ('NUL .txt', 'lpt9 .files/frame', 'COM¹ .txt',
+                 'a\x7fb', 'dir/a\x7fb', 'a\udcffb', 'dir/a\udcffb')
+        destination = self.base / 'bad'
+        destination.write_bytes(b'unchanged')
+        for name in names:
+            for kind in ('zip', 'tar.gz'):
+                with self.subTest(name=ascii(name), kind=kind):
+                    with self.assertRaises(ValueError):
+                        archive.pack(root, [name], destination, kind)
+                    self.assertEqual(destination.read_bytes(), b'unchanged')
+
     def test_rejects_hard_links(self):
         root = self.tree('a')
         os.link(root / 'run.sh', root / 'other')

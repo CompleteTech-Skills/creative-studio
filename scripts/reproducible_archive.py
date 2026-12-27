@@ -16,6 +16,8 @@ import tempfile
 import unicodedata
 import zipfile
 
+from portable_paths import existing_relative, is_windows_device_name
+
 
 DEFAULT_MAX_MEMBERS = 10000
 DEFAULT_MAX_BYTES = 1024 * 1024 * 1024
@@ -51,14 +53,14 @@ def _inventory(root, names, max_members, max_bytes):
         if not isinstance(name, str) or not name or '\\' in name or '\0' in name:
             raise ValueError('member must be a portable relative path')
         parts = name.split('/')
-        if any(not p or p in ('.', '..') or ':' in p or any(ord(c) < 32 for c in p) for p in parts):
-            raise ValueError('member must be a portable relative path')
-        reserved = {'CON', 'PRN', 'AUX', 'NUL', 'CONIN$', 'CONOUT$',
-                    *(f'{prefix}{n}' for prefix in ('COM', 'LPT') for n in '123456789¹²³')}
-        if any(p[-1] in ' .' or any(c in '<>"|?*' for c in p) or p.split('.')[0].upper() in reserved for p in parts):
-            raise ValueError('member name is not portable')
         normalized = [unicodedata.normalize('NFC', p) for p in parts]
         canonical = '/'.join(normalized)
+        try:
+            existing_relative(canonical)
+        except ValueError as exc:
+            raise ValueError('member name is not portable') from exc
+        if any(is_windows_device_name(part) for part in normalized):
+            raise ValueError('member name is not portable')
         key = canonical.casefold()
         if key in seen:
             raise ValueError('duplicate or colliding member')
