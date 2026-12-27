@@ -576,7 +576,12 @@ def _load_document(path, diagnostic_path, path_style):
         if Path(path).is_symlink():
             _error('FILE', 'Editor document input must not be a symbolic link.')
         fd = os.open(path, flags)
-        with os.fdopen(fd, 'rb') as stream:
+        try:
+            stream = os.fdopen(fd, 'rb')
+        except BaseException:
+            os.close(fd)
+            raise
+        with stream:
             observed = os.fstat(stream.fileno())
             if not stat.S_ISREG(observed.st_mode):
                 _error('FILE', 'Editor documents must be regular files.')
@@ -615,7 +620,8 @@ def main(argv=None):
     for path, content in generated_files().items():
         if args.check:
             require(path.is_file() and path.read_text(encoding='utf-8') == content,
-                    'EDITOR3D_DRIFT', 'Generated editor contract differs.', asset=str(path))
+                    'EDITOR3D_DRIFT', 'Generated editor contract differs.',
+                    asset=path.relative_to(Path(__file__).resolve().parents[1]).as_posix())
         else:
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text(content, encoding='utf-8')

@@ -93,17 +93,26 @@ An unmerged owner is unavailable, never silently parsed as a different format.
     declared = reference['file']
     if declared['media_type'] != 'application/json' or declared['bytes'] > MAX_DOCUMENT_BYTES:
         _error('REFERENCE', 'Native manifests must be bounded JSON documents.')
-    path = declared['path']
+    name = declared['path']
     try:
-        path = safe_path(root, declared['path'], exists=True)
+        path = safe_path(root, name, exists=True)
         fd = os.open(path, os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_NONBLOCK', 0))
-        with os.fdopen(fd, 'rb') as stream:
+        try:
+            stream = os.fdopen(fd, 'rb')
+        except BaseException:
+            os.close(fd)
+            raise
+        with stream:
             observed = os.fstat(stream.fileno())
             if not stat.S_ISREG(observed.st_mode) or observed.st_size != declared['bytes']:
                 _error('BYTES', 'Native manifest byte count differs.')
             payload = stream.read(MAX_DOCUMENT_BYTES + 1)
     except OSError as exc:
-        raise RigError("EDITOR3D_FILE", str(exc), stage="editor3d", asset=str(path)) from exc
+        reason = os.strerror(exc.errno) if type(exc.errno) is int else type(exc).__name__
+    else:
+        reason = None
+    if reason is not None:
+        raise RigError("EDITOR3D_FILE", reason, stage="editor3d", asset=name)
     if len(payload) != declared['bytes'] or hashlib.sha256(payload).hexdigest() != declared['sha256']:
         _error('HASH', 'Native manifest bytes changed.')
     value = decode_json(payload)
