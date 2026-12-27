@@ -182,7 +182,7 @@ class EdgeTests(unittest.TestCase):
         for meta, fields in (
                 (0x00, b'\x00\x01'), (0x20, b'\x00'), (0x20, b'\x0f'),
                 (0x21, b'\x01'), (0x54, b'\x77\x3b\x3b\x1d\x63'),
-                (0x70, b'')):
+                (0x70, b''), (0x7f, b'\x7d'), (0x7f, b'\x00\x01\x02')):
             for payload in (fields, fields + b'\xff'):
                 event = bytes([0, 0xff, meta, len(payload)]) + payload
                 with self.subTest(meta=meta, payload=payload):
@@ -196,7 +196,8 @@ class EdgeTests(unittest.TestCase):
                 (0x00, [b'\x01']),
                 (0x20, [b'', b'\x10', b'\xff\x00']),
                 (0x21, [b'']),
-                (0x54, [bytes(n) for n in range(5)])):
+                (0x54, [bytes(n) for n in range(5)]),
+                (0x7f, [b'', b'\x00', b'\x00\x01', b'\x80', b'\x00\x80\x01', b'\x00\x01\xff'])):
             for payload in payloads:
                 event = bytes([0, 0xff, meta, len(payload)]) + payload
                 with self.subTest(meta=meta, payload=payload), self.assertRaises(ValueError):
@@ -207,7 +208,7 @@ class EdgeTests(unittest.TestCase):
         for event in (b'\xff\x00\x02\x00\x01', b'\xff\x00\x00', b'\xff\x54\x05' + bytes(5)):
             with self.subTest(event=event, delta=1), self.assertRaises(ValueError):
                 self.read(smf(b'\x01' + event + END, fmt=0))
-            for prior in (b'\x00\xc0\x05', b'\x00\xd0\x01', b'\x00\xf0\x01\xf7', b'\x00\xf7\x01\xf8'):
+            for prior in (b'\x00\xc0\x05', b'\x00\xd0\x01', b'\x00\xf0\x02\x7d\xf7', b'\x00\xf7\x01\xf8'):
                 # An intervening meta event clears running status but cannot undo transmission.
                 track = prior + b'\x00\xff\x01\x00\x00' + event + end
                 with self.subTest(event=event, prior=prior), self.assertRaises(ValueError):
@@ -262,6 +263,38 @@ class EdgeTests(unittest.TestCase):
             _, notices = self.read(smf(b'\x00\xf7' + packet + end, fmt=0))
             self.assertEqual([n['kind'] for n in notices], ['system-event-omitted'])
 
+    def test_sysex_id_across_packets(self):
+        def track(*packets):
+            events = b''.join(bytes([0, 0xf7 if i else 0xf0, len(data)]) + data
+                              for i, data in enumerate(packets))
+            return events + b'\x01\xff\x2f\x00'
+
+        for packets in ((b'\x00\x01\x02\xf7',),
+                        (b'\xf8', b'\x7d\xf7'),
+                        (b'\x00', b'\x01\x02\xf7'),
+                        (b'\x00\x01', b'\x02\xf7'),
+                        (b'', b'\xf8\x00', b'\x01\xfe', b'\x02', b'\xf7')):
+            with self.subTest(packets=packets):
+                _, notices = self.read(smf(track(*packets), fmt=0))
+                self.assertEqual(notices, [dict(kind='system-event-omitted', track=0, tick=0)] * len(packets))
+
+        for packets in ((b'\xf7',), (b'\x00\xf7',), (b'\x00\x01\xf7',),
+                        (b'\xf8', b'\xf7'),
+                        (b'\x00', b'\x01\xf7'),
+                        (b'\x00\x01', b'\xf7'),
+                        (b'\xf8\x00', b'\xfe', b'\x01\xf8\xf7')):
+            with self.subTest(packets=packets), self.assertRaisesRegex(ValueError, 'Incomplete MIDI ID'):
+                self.read(smf(track(*packets), fmt=0))
+
+    def test_sysex_id_resets_after_terminator(self):
+        complete = b'\x00\xf0\x02\x7d\xf7'
+        end = b'\x01\xff\x2f\x00'
+        with self.assertRaisesRegex(ValueError, 'Incomplete MIDI ID'):
+            self.read(smf(complete + b'\x00\xf0\x01\xf7' + end, fmt=0))
+        # The same payload in a standalone escape needs no ID.
+        _, notices = self.read(smf(complete + b'\x00\xf7\x01\xf7' + end, fmt=0))
+        self.assertEqual(notices, [dict(kind='system-event-omitted', track=0, tick=0)] * 2)
+
     def test_sysex_completion_and_escape(self):
         end = b'\x01\xff\x2f\x00'
         for events in (b'\x00\xf0\x03\x7d\xf8\xf7',
@@ -275,7 +308,7 @@ class EdgeTests(unittest.TestCase):
         for events in (b'\x00\xf0\x02\x7d\x01',
                        b'\x00\xf0\x01\x7d\x00\xf7\x01\x01',
                        b'\x00\xf0\x01\x7d\x00\xc0\x05\x00\xf7\x01\xf7',
-                       b'\x00\xf0\x01\x7d\x00\xf0\x01\xf7'):
+                       b'\x00\xf0\x01\x7d\x00\xf0\x02\x7d\xf7'):
             with self.subTest(events=events), self.assertRaises(ValueError):
                 self.read(smf(events + end, fmt=0))
 
@@ -350,7 +383,7 @@ class EdgeTests(unittest.TestCase):
         with self.assertRaises(ValueError) as caught:
             self.read(smf(b'\x00\xff\x80\x00\x01\xff\x2f\x00', fmt=0))
         self.assertNotIn('song.mid', str(caught.exception))
-        _, notices = self.read(smf(b'\x00\xff\x7f\x00\x01\xff\x2f\x00', fmt=0))
+        _, notices = self.read(smf(b'\x00\xff\x7f\x01\x7d\x01\xff\x2f\x00', fmt=0))
         self.assertEqual([n['kind'] for n in notices], ['meta-event-omitted'])
 
     def test_track_name_decoding_notice(self):

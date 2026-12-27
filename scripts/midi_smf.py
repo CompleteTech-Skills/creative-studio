@@ -45,6 +45,39 @@ def _load(path):
         raise ValueError('Cannot read MIDI input.') from None
 
 
+def _validate_midi_id(data):
+    # Both SysEx and sequencer-specific meta events use seven-bit ID bytes.
+    size = 3 if data.startswith(b'\x00') else 1
+    if len(data) < size:
+        _fail('Incomplete MIDI ID.')
+    if any(byte >= 128 for byte in data[:size]):
+        _fail('Invalid MIDI ID.')
+
+
+def _sysex_packet(status, payload, prefix):
+    if status == 0xf0:
+        if prefix is not None:
+            _fail('Unfinished system exclusive message.')
+        prefix = bytearray()
+    elif prefix is None:
+        # A standalone F7 escape can carry arbitrary bytes.
+        return None
+
+    # Keep at most three data bytes across packets. Real-time messages
+    # can occur anywhere and do not contribute to the ID.
+    for byte in payload.removesuffix(b'\xf7'):
+        if byte >= 0xf8:
+            continue
+        if byte >= 0x80:
+            _fail('Invalid system exclusive data.')
+        if len(prefix) < 3:
+            prefix.append(byte)
+    if payload.endswith(b'\xf7'):
+        _validate_midi_id(prefix)
+        return None
+    return prefix
+
+
 def _validate_omitted_meta(meta, payload):
     # A sequence number can be implicit (empty) or use two bytes.
     if meta == 0x00 and len(payload) == 1:
@@ -53,6 +86,8 @@ def _validate_omitted_meta(meta, payload):
         _fail('Invalid MIDI channel prefix.')
     if meta == 0x21 and not payload:
         _fail('Missing MIDI port.')
+    if meta == 0x7f:
+        _validate_midi_id(payload)
     if meta == 0x54:
         if len(payload) < 5:
             _fail('Incomplete SMPTE offset.')
@@ -134,7 +169,8 @@ def read_smf(path):
         track = dict(id=f'track-{track_index + 1}', name=None, notes=[], controls=[], programs=[])
         active = {}
         same_tick_hits = {}
-        tick, running, ended, sysex_open = 0, None, False, False
+        tick, running, ended = 0, None, False
+        sysex_prefix = None
 
         def notice(kind):
             notices.append(dict(kind=kind, track=track_index, tick=tick))
@@ -163,7 +199,7 @@ def read_smf(path):
             if status != 0xff:
                 transmitted = True
             if 0x80 <= status <= 0xef:
-                if sysex_open:
+                if sysex_prefix is not None:
                     _fail('Channel event interrupts system exclusive message.')
                 running = status
                 kind, channel = status >> 4, status & 15
@@ -253,20 +289,13 @@ def read_smf(path):
             elif status in (0xf0, 0xf7):
                 running = None
                 payload = reader.take(reader.vlq())
-                if status == 0xf0 and sysex_open:
-                    _fail('Unfinished system exclusive message.')
-                # A standalone F7 escape can carry arbitrary bytes. Within SysEx,
-                # only real-time statuses can occur before the final F7.
-                if status == 0xf0 or sysex_open:
-                    if any(0x80 <= byte < 0xf8 for byte in payload.removesuffix(b'\xf7')):
-                        _fail('Invalid system exclusive data.')
-                    sysex_open = not payload.endswith(b'\xf7')
+                sysex_prefix = _sysex_packet(status, payload, sysex_prefix)
                 notice('system-event-omitted')
             else:
                 _fail('Unsupported system event.')
         if not ended:
             _fail('Missing end of track.')
-        if sysex_open:
+        if sysex_prefix is not None:
             _fail('Unfinished system exclusive message.')
         length = max(length, tick)
         track['notes'] = [note for note in track['notes'] if not note.get('discard')]
