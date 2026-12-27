@@ -1,0 +1,96 @@
+"""Offline nine-slice packing and pixel/metadata checks."""
+import json
+from pathlib import Path
+import sys
+import tempfile
+import unittest
+
+from PIL import Image
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
+import vector_nineslice as ns
+
+
+def frame():
+    # Asymmetric rounded corners with a repeated center strip on both axes.
+    im = Image.new('RGBA', (13, 11))
+    px = im.load()
+    for y in range(11):
+        for x in range(13):
+            xx = x if x < 4 else 4 if x < 8 else x - 3
+            yy = y if y < 3 else 3 if y < 7 else y - 3
+            if (xx < 2 and yy < 2 and xx + yy < 2) or (xx > 6 and yy > 5 and xx + yy > 12):
+                px[x, y] = (0, 0, 0, 0)
+            else:
+                px[x, y] = (xx * 22, yy * 29, (xx * 17 + yy * 11) % 256, 255)
+    return im
+
+
+class NineSliceTests(unittest.TestCase):
+    def test_detect_pack_corners_and_metadata(self):
+        im = frame()
+        self.assertEqual(ns.detect_margins(im), (4, 3, 5, 4))
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            im.save(root / 'frame.png')
+            result = ns.pack_nineslice(root / 'frame.png', root / 'out', padding=(2, 1, 3, 2))
+            meta = json.loads((root / 'out' / 'metadata.json').read_text())
+            self.assertEqual(meta, result)
+            self.assertEqual(meta['margins'], dict(left=4, top=3, right=5, bottom=4))
+            self.assertEqual(meta['css']['border_image_slice'], [3, 5, 4, 4])
+            self.assertEqual(meta['godot4']['texture_margin'], dict(left=4, top=3, right=5, bottom=4))
+            self.assertEqual(meta['godot4']['content_margin'], dict(left=2, top=1, right=3, bottom=2))
+            self.assertEqual(meta['ninepatch']['stretch'], dict(left=4, top=3, right=5, bottom=4))
+            nine = Image.open(root / 'out' / meta['ninepatch']['file']).convert('RGBA')
+            self.assertEqual(nine.crop((1, 1, 14, 12)).tobytes(), im.tobytes())
+            self.assertEqual([nine.getpixel((x, 0)) for x in range(1, 14)], [(0,0,0,255) if 4 <= x-1 < 8 else (0,0,0,0) for x in range(1,14)])
+            self.assertEqual([nine.getpixel((x, 12)) for x in range(1, 14)], [(0,0,0,255) if 2 <= x-1 < 10 else (0,0,0,0) for x in range(1,14)])
+            self.assertEqual([nine.getpixel((0, y)) for y in range(1, 12)], [(0,0,0,255) if 3 <= y-1 < 7 else (0,0,0,0) for y in range(1,12)])
+            self.assertEqual([nine.getpixel((14, y)) for y in range(1, 12)], [(0,0,0,255) if 1 <= y-1 < 9 else (0,0,0,0) for y in range(1,12)])
+            for point in ((0,0), (14,0), (0,12), (14,12)):
+                self.assertEqual(nine.getpixel(point), (0,0,0,0))
+            for size in ((39, 33), (200, 80), (420, 160)):
+                out = ns.stretch(im, (4, 3, 5, 4), size) if size == (39, 33) else Image.open(root / 'out' / f'preview-{size[0]}x{size[1]}.png').convert('RGBA')
+                for x0, x1, dx in ((0, 4, 0), (8, 13, size[0] - 5)):
+                    for y0, y1, dy in ((0, 3, 0), (7, 11, size[1] - 4)):
+                        self.assertEqual(im.crop((x0,y0,x1,y1)).tobytes(), out.crop((dx,dy,dx+x1-x0,dy+y1-y0)).tobytes())
+
+    def test_uniform_ambiguous_and_missing_band(self):
+        with self.assertRaisesRegex(ValueError, 'reliable'):
+            ns.detect_margins(Image.new('RGBA', (8, 8), 'red'))
+        im = Image.new('RGBA', (8, 8))
+        for y in range(8):
+            for x in range(8):
+                im.putpixel((x,y), ((x if x < 3 else x-1 if x < 6 else x-2)*20, y*20, 0, 255))
+        with self.assertRaisesRegex(ValueError, 'reliable'):
+            ns.detect_margins(im)
+
+    def test_invalid_before_writing_and_explicit(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            frame().save(root/'source.png')
+            for margins, padding in [((7, 0, 6, 0), (0,0,0,0)), ((-1,0,0,0),(0,0,0,0)), ((1,1,1,1),(0,6,0,5)), ((1.5,1,1,1),(0,0,0,0))]:
+                with self.subTest(margins=margins, padding=padding), self.assertRaises(ValueError):
+                    ns.pack_nineslice(root/'source.png', root/'out', margins=margins, padding=padding)
+                self.assertFalse((root/'out').exists())
+            ns.pack_nineslice(root/'source.png', root/'out', margins=(2,2,3,3))
+
+    def test_preview_margins_and_input_limits(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            Image.new('RGBA', (220, 12), 'red').save(root/'source.png')
+            with self.assertRaises(ValueError):
+                ns.pack_nineslice(root/'source.png', root/'out', margins=(100, 2, 100, 2))
+            self.assertFalse((root/'out').exists())
+            with self.assertRaises(ValueError):
+                ns.stretch(frame(), (4,3,5,4), (9, 10))
+            (root/'bad.png').write_bytes(b'not a PNG')
+            with self.assertRaises(ValueError):
+                ns.pack_nineslice(root/'bad.png', root/'out', margins=(1,1,1,1))
+
+    def test_svg_input(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root/'frame.svg').write_text('<svg xmlns="http://www.w3.org/2000/svg" width="10" height="8"><rect width="10" height="8" fill="red"/></svg>')
+            result = ns.pack_nineslice(root/'frame.svg', root/'out', margins=(2,2,2,2))
+            self.assertEqual(result['source_size'], [10,8])

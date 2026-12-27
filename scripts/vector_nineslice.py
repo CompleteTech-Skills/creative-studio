@@ -1,0 +1,184 @@
+#!/usr/bin/env python3
+"""Offline nine-slice packer.
+
+Call pack_nineslice(source, destination, margins=None, padding=None). Sides are
+(left, top, right, bottom), either a four-tuple or a mapping. Padding defaults
+to the margins. Automatic detection selects the unique longest run of identical
+whole columns and rows on each axis. A run must contain at least two pixels and
+have pixels on both sides; uniform images, ties and absent runs need explicit
+margins. This conservative rule cannot infer artistic intent.
+
+The destination must be new. The metadata records CSS slices in top, right,
+bottom, left order and Godot/Android values by side name. Preview corners are
+copied without resampling; the other five regions use nearest-neighbor scaling.
+"""
+from __future__ import annotations
+
+import io
+import json
+import os
+from pathlib import Path
+import shutil
+
+from PIL import Image, UnidentifiedImageError
+
+from rig_errors import open_payload
+from vector_svg import load_svg, rasterize
+
+SIDES = ('left', 'top', 'right', 'bottom')
+MAX_BYTES = 16 * 1024 * 1024
+MAX_SIDE = 16384
+MAX_PIXELS = 2 ** 24
+PREVIEWS = ((200, 80), (420, 160))
+
+
+def _size(size):
+    if (len(size) != 2 or any(type(v) is not int or not 0 < v <= MAX_SIDE for v in size)
+            or size[0] * size[1] > MAX_PIXELS):
+        raise ValueError('Dimensions exceed the supported whole-pixel size.')
+
+
+def _sides(value, size, name):
+    if isinstance(value, dict):
+        if set(value) != set(SIDES):
+            raise ValueError(f'{name} must specify left, top, right and bottom.')
+        value = tuple(value[side] for side in SIDES)
+    elif isinstance(value, (tuple, list)) and len(value) == 4:
+        value = tuple(value)
+    else:
+        raise ValueError(f'{name} must have four sides.')
+    if (any(type(v) is not int or v < 0 for v in value)
+            or value[0] + value[2] >= size[0] or value[1] + value[3] >= size[1]):
+        raise ValueError(f'{name} must be nonnegative whole pixels and leave an interior pixel.')
+    return value
+
+
+def _load(source):
+    source = Path(source)
+    if source.suffix.lower() == '.svg':
+        image = rasterize(load_svg(source))
+    elif source.suffix.lower() == '.png':
+        if source.is_symlink():
+            raise ValueError('Source must be a regular PNG file.')
+        try:
+            with open_payload(Path(os.path.realpath(source.parent)), source.name) as (stream, _):
+                data = stream.read(MAX_BYTES + 1)
+            if len(data) > MAX_BYTES:
+                raise ValueError('PNG file exceeds the byte limit.')
+            with Image.open(io.BytesIO(data), formats=['PNG']) as png:
+                _size(png.size)
+                if getattr(png, 'n_frames', 1) != 1:
+                    raise ValueError('Animated PNG is not supported.')
+                image = png.convert('RGBA')
+        except (OSError, UnidentifiedImageError) as exc:
+            raise ValueError('Cannot read the PNG.') from exc
+    else:
+        raise ValueError('Source must be a PNG or SVG.')
+    _size(image.size)
+    return image
+
+
+def _band(image, axis):
+    length = image.size[axis]
+    # Transpose once so each whole column can be compared as a row.
+    scan = image.transpose(Image.Transpose.TRANSPOSE) if axis == 0 else image
+    raw = scan.tobytes()
+    stride = scan.width * 4
+    runs = []
+    start = 0
+    for index in range(1, length + 1):
+        if index == length or raw[(index-1)*stride:index*stride] != raw[index*stride:(index+1)*stride]:
+            if index - start >= 2:
+                runs.append((start, index))
+            start = index
+    if not runs:
+        raise ValueError('No reliable uniform interior stretch band; supply explicit margins.')
+    longest = max(end - start for start, end in runs)
+    best = [(start, end) for start, end in runs if end - start == longest]
+    if len(best) != 1 or best[0][0] == 0 or best[0][1] == length:
+        raise ValueError('No reliable uniform interior stretch band; supply explicit margins.')
+    return best[0]
+
+
+def detect_margins(image):
+    """Return detected (left, top, right, bottom), or explain why detection failed."""
+    _size(image.size)
+    image = image.convert('RGBA')
+    left, xend = _band(image, 0)
+    top, yend = _band(image, 1)
+    return left, top, image.width - xend, image.height - yend
+
+
+def stretch(image, margins, size):
+    """Stretch the five non-corner slices to size, preserving every corner pixel."""
+    _size(image.size)
+    _size(size)
+    left, top, right, bottom = _sides(margins, image.size, 'margins')
+    _sides((left, top, right, bottom), size, 'margins')
+    xs = (0, left, image.width - right, image.width)
+    ys = (0, top, image.height - bottom, image.height)
+    xd = (0, left, size[0] - right, size[0])
+    yd = (0, top, size[1] - bottom, size[1])
+    out = Image.new('RGBA', size)
+    image = image.convert('RGBA')
+    for y in range(3):
+        for x in range(3):
+            sw, sh = xs[x+1] - xs[x], ys[y+1] - ys[y]
+            dw, dh = xd[x+1] - xd[x], yd[y+1] - yd[y]
+            if not sw or not sh or not dw or not dh:
+                continue
+            part = image.crop((xs[x], ys[y], xs[x+1], ys[y+1]))
+            if (sw, sh) != (dw, dh):
+                part = part.resize((dw, dh), Image.Resampling.NEAREST)
+            out.paste(part, (xd[x], yd[y]))
+    return out
+
+
+def _ninepatch(image, margins, padding):
+    w, h = image.size
+    left, top, right, bottom = margins
+    pl, pt, pr, pb = padding
+    out = Image.new('RGBA', (w + 2, h + 2))
+    out.paste(image, (1, 1))
+    black = (0, 0, 0, 255)
+    for x in range(left, w-right):
+        out.putpixel((x+1, 0), black)
+    for y in range(top, h-bottom):
+        out.putpixel((0, y+1), black)
+    for x in range(pl, w-pr):
+        out.putpixel((x+1, h+1), black)
+    for y in range(pt, h-pb):
+        out.putpixel((w+1, y+1), black)
+    return out
+
+
+def pack_nineslice(source, destination, *, margins=None, padding=None):
+    """Write two previews, a source PNG, Android nine-patch and metadata JSON."""
+    image = _load(source)
+    margins = _sides(detect_margins(image) if margins is None else margins, image.size, 'margins')
+    padding = _sides(margins if padding is None else padding, image.size, 'padding')
+    # Validate every output before making the destination.
+    for size in PREVIEWS:
+        _size(size)
+        _sides(margins, size, 'margins')
+    _size((image.width + 2, image.height + 2))
+    named = dict(zip(SIDES, margins))
+    content = dict(zip(SIDES, padding))
+    meta = dict(source_size=list(image.size), margins=named, padding=content,
+                css=dict(source='frame.png', border_image_slice=[margins[i] for i in (1, 2, 3, 0)],
+                         border_image_repeat='stretch'),
+                godot4=dict(texture='frame.png', texture_margin=named, content_margin=content),
+                ninepatch=dict(file='frame.9.png', stretch=named, padding=content),
+                previews=[f'preview-{w}x{h}.png' for w, h in PREVIEWS])
+    destination = Path(destination)
+    destination.mkdir(parents=False, exist_ok=False)
+    try:
+        image.save(destination / 'frame.png')
+        _ninepatch(image, margins, padding).save(destination / 'frame.9.png')
+        for size, filename in zip(PREVIEWS, meta['previews']):
+            stretch(image, margins, size).save(destination / filename)
+        (destination / 'metadata.json').write_text(json.dumps(meta, indent=2) + '\n', encoding='utf-8')
+    except Exception:
+        shutil.rmtree(destination)
+        raise
+    return meta
