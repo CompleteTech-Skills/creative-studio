@@ -1,5 +1,6 @@
 """Offline OpenCAD build receipt contract and graph integration tests."""
 import copy
+import json
 import unittest
 import sys
 from pathlib import Path
@@ -48,12 +49,20 @@ class OpenCADBuildTests(unittest.TestCase):
                 self.graph_case.check_opencad()
 
     def test_graph_includes_optional_spec(self):
-        digest = self.graph_case.write('spec.json', b'{}')
-        self.build['spec'] = dict(path='spec.json', sha256=digest, bytes=2)
+        payload = json.dumps({'kind': 'opencad-spec'}).encode()
+        digest = self.graph_case.write('spec.json', payload)
+        self.build['spec'] = dict(path='spec.json', sha256=digest, bytes=len(payload))
         self.graph_case.write('build.json', self.build)
-        _, edges = self.graph_case.summary(self.graph_case.graph('build.json'))
+        statuses, edges = self.graph_case.summary(self.graph_case.graph('build.json'))
+        self.assertEqual(set(statuses.values()), {'verified'})
         self.assertEqual(set(edges), {('spec.json', 'build.json'), ('bracket.scad', 'build.json'),
                                      ('lib/screws.scad', 'build.json'), ('build.json', 'bracket.glb')})
+        self.assertEqual(self.graph_case.code('spec.json'), 'OPENCAD_KIND')
+        self.graph_case.write('spec.json', b'{"kind":"opencad-spec", "changed":true}')
+        statuses, _ = self.graph_case.summary(self.graph_case.graph('build.json'))
+        self.assertEqual(statuses['spec.json'], 'stale')
+        self.assertEqual(statuses['build.json'], 'affected')
+        self.assertEqual(statuses['bracket.glb'], 'affected')
 
     def test_file_paths_cannot_be_directory_ancestors(self):
         for parent, child in (('source', 'output'), ('output', 'source'),
@@ -84,6 +93,9 @@ class OpenCADBuildTests(unittest.TestCase):
         case(lambda v: v['artifacts'][0]['file'].update(sha256='A' * 64))
         case(lambda v: v['dependencies'][0].update(path='../escape'))
         case(lambda v: v['artifacts'][0]['file'].update(path='CON.glb'))
+        case(lambda v: v['artifacts'][0]['file'].update(path='COM¹.glb'))
+        case(lambda v: v['dependencies'][0].update(path='LPT²/part.glb'))
+        case(lambda v: v['source']['file'].update(path='dir/com³ .scad'))
         case(lambda v: v['coordinates'].update(unit='feet'))
         case(lambda v: v.update(tessellation=dict(deflection=float('nan'), angular=0.2)))
         case(lambda v: v.update(tessellation=dict(deflection=0, angular=0.2)))

@@ -300,7 +300,8 @@ class _Graph:
             node['sha256'], payload = self.read(key[1], profile)
             node['status'] = 'verified'
             value, family = (None, None) if payload is None else _decode_manifest(payload)
-            if family is not None and (family != 'opencad' or _opencad() is not None):
+            if family is not None and (family != 'opencad' or
+                                       (value['kind'] == 'opencad-build' and _opencad() is not None)):
                 self.expand(key, value)
         except (OSError, ValueError, ArithmeticError, RecursionError) as exc:
             code = exc.report['code'] if isinstance(exc, RigError) else ''
