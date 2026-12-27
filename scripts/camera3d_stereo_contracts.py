@@ -5,6 +5,7 @@ Equirectangular eyes are 2:1, VR180 eyes are square, and cube faces are square.
 Budgets count six cube faces or two stereo eyes, including anaglyph inputs.
 """
 from copy import deepcopy
+from decimal import Decimal
 import json
 
 from camera3d_contracts import _problem, _read_payload
@@ -47,6 +48,47 @@ def schemas():
     return {kind + '.schema.json': deepcopy(schema) for kind, schema in _SCHEMAS.items()}
 
 
+class _JsonFloat(float):
+    """Keep the original decimal for admission checks on JSON numbers."""
+    def __new__(cls, token):
+        value = super().__new__(cls, token)
+        value.exact = Decimal(token)
+        return value
+
+    def __lt__(self, other):
+        return self.exact < _exact(other)
+
+    def __le__(self, other):
+        return self.exact <= _exact(other)
+
+    def __gt__(self, other):
+        return self.exact > _exact(other)
+
+    def __ge__(self, other):
+        return self.exact >= _exact(other)
+
+
+def _exact(value):
+    return value.exact if isinstance(value, _JsonFloat) else value
+
+
+def _check_exact_numbers(value, schema):
+    if not isinstance(value, dict):
+        return
+    for name, field in schema['properties'].items():
+        number = value.get(name)
+        if not isinstance(number, _JsonFloat):
+            continue
+        exact = number.exact
+        if field.get('type') == 'integer' and exact != exact.to_integral_value():
+            raise ValueError('Stereo schema: ' + name + ' must be an integer')
+        for key, invalid in (('minimum', lambda x, y: x < y),
+                             ('maximum', lambda x, y: x > y),
+                             ('exclusiveMinimum', lambda x, y: x <= y)):
+            if key in field and invalid(exact, field[key]):
+                raise ValueError('Stereo schema: ' + name + ' violates ' + key)
+
+
 def validate(value):
     """Admit a complete contract, including cross-field and total pixel limits."""
     finite_json(value)
@@ -59,13 +101,14 @@ def validate(value):
     kind = value.get('kind') if isinstance(value, dict) else None
     if not isinstance(kind, str) or kind not in _SCHEMAS:
         raise ValueError('Unknown stereo contract kind')
+    _check_exact_numbers(value, _SCHEMAS[kind])
     problem = _problem(value, _SCHEMAS[kind], {}, kind)
     if problem:
         raise ValueError('Stereo schema: ' + problem)
     if kind == 'stereo-camera-rig':
-        if value['far_clip_m'] <= value['near_clip_m']:
+        if _exact(value['far_clip_m']) <= _exact(value['near_clip_m']):
             raise ValueError('far clip must be beyond near clip')
-        if value['convergence_distance_m'] <= value['near_clip_m']:
+        if _exact(value['convergence_distance_m']) <= _exact(value['near_clip_m']):
             raise ValueError('convergence must be beyond near clip')
     else:
         layout, width, height = value['layout'], int(value['width']), int(value['height'])
@@ -79,4 +122,4 @@ def validate(value):
 
 
 def load(path):
-    return validate(decode_json(_read_payload(path), max_bytes=MAX_BYTES))
+    return validate(decode_json(_read_payload(path), max_bytes=MAX_BYTES, parse_float=_JsonFloat))

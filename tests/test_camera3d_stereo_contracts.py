@@ -54,6 +54,35 @@ class StereoContractsTests(unittest.TestCase):
             with self.subTest(change=change), self.assertRaises(ValueError):
                 contracts.validate(pano(**change))
 
+    def test_cli_exact_decimal_validation(self):
+        cases = [
+            (pano(), '"width": 200', '"width": 200.000000000000001', False),
+            (pano(), '"height": 100', '"height": 99.999999999999999', False),
+            (rig(), '"schema_version": 1', '"schema_version": 1.00000000000000001', False),
+            (rig(), '"schema_version": 1', '"schema_version": 1.0', True),
+            (rig(), '"ipd_m": 0.063', '"ipd_m": 1e-400', True),
+            (rig(ipd_m=1000000000), '"ipd_m": 1000000000',
+             '"ipd_m": 999999999.999999999', True),
+            (rig(comfort_max_disparity_deg=180), '"comfort_max_disparity_deg": 180',
+             '"comfort_max_disparity_deg": 180.000000000000001', False),
+            (rig(ipd_m=1000000000), '"ipd_m": 1000000000',
+             '"ipd_m": 1000000000.000000001', False),
+            (rig(near_clip_m=1, far_clip_m=1), '"far_clip_m": 1',
+             '"far_clip_m": 1.00000000000000001', True),
+            (rig(near_clip_m=1, convergence_distance_m=1), '"convergence_distance_m": 1',
+             '"convergence_distance_m": 0.99999999999999999', False),
+        ]
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'spec.json'
+            for value, old, new, valid in cases:
+                with self.subTest(token=new):
+                    payload = json.dumps(value)
+                    self.assertIn(old, payload)
+                    path.write_text(payload.replace(old, new), encoding='utf-8')
+                    result = subprocess.run([sys.executable, '-S', str(CLI), 'validate',
+                                             '--file', str(path)], capture_output=True, text=True)
+                    self.assertEqual(result.returncode == 0, valid, result.stderr)
+
     def test_schemas_and_cli_without_site_packages(self):
         schemas = contracts.schemas()
         self.assertEqual(set(schemas), {'stereo-camera-rig.schema.json', 'pano360-spec.schema.json'})
