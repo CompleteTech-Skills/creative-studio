@@ -7,6 +7,7 @@ registration verifies bytes and evidence, never geometry or production approval.
 from __future__ import annotations
 
 from contextlib import contextmanager
+import errno
 import hashlib
 import json
 import math
@@ -251,18 +252,20 @@ def _create_stage(destination: Path) -> Path:
     size = len(name.encode('utf-16-le')) // 2 if os.name == 'nt' else len(os.fsencode(name))
     rng = random.SystemRandom()
     # ASCII occupies one byte or UTF-16 unit. Omit vowels and 'l' to avoid Windows
-    # device names such as CON, NUL, COM1 and LPT1.
-    alphabet = 'bcdfghjkmnpqrstvwxyz0123456789_-'
+    # device names such as CON, NUL, COM1 and LPT1; skip PRN explicitly below.
+    safe_alphabet = 'bcdfghjkmnpqrstvwxyz0123456789_-'
+    excluded = {name.rstrip(' .').casefold(), name.casefold(), 'prn'}
+
     candidates: Iterable[str]
     if size == 1:
         # Try every single character once, even in a crowded parent.
-        alphabet += 'aeioul'
-        candidates = rng.sample(alphabet, len(alphabet))
+        single_alphabet = safe_alphabet + 'aeioul'
+        candidates = rng.sample(single_alphabet, len(single_alphabet))
     else:
-        candidates = (''.join(rng.choices(alphabet, k=size)) for _ in range(256))
+        candidates = (''.join(rng.choices(safe_alphabet, k=size)) for _ in range(256))
 
     for candidate in candidates:
-        if candidate == name.rstrip(' .').casefold():
+        if candidate in excluded:
             continue
         stage = destination.with_name(candidate)
         try:
@@ -270,6 +273,31 @@ def _create_stage(destination: Path) -> Path:
         except FileExistsError:
             continue
         return stage
+
+    # If equal-length candidates are exhausted, fall back to the shortest longer
+    # unique sibling that fits the parent and SQLite's pathname budget.
+    for extra in (1, 2, 4, 8, 16):
+        length = size + extra
+        if length > 255:
+            break
+        too_long = False
+        for _ in range(64):
+            candidate = ''.join(rng.choices(safe_alphabet, k=length))
+            if candidate in excluded:
+                continue
+            stage = destination.with_name(candidate)
+            try:
+                stage.mkdir(mode=0o700)
+            except FileExistsError:
+                continue
+            except OSError as exc:
+                if exc.errno == errno.ENAMETOOLONG or getattr(exc, 'winerror', None) in (3, 206):
+                    too_long = True
+                    break
+                raise
+            return stage
+        if too_long:
+            break
     _fail('ROOT', 'No free staging directory name.')
 
 
@@ -325,6 +353,13 @@ class AssetLibrary:
         self.root = destination
         self.database = destination / 'library.sqlite3'
         self.storage.root = destination / 'records'
+        try:
+            with self._connect() as db:
+                db.execute('DROP TABLE IF EXISTS creation_stage')
+        except RigError:
+            # Publication already succeeded; destination is openable even if
+            # clearing the stage marker is interrupted.
+            pass
 
     def _private_root_identity(self) -> tuple[int, int]:
         info = _lstat(self.root, 'ROOT', 'Library root is missing or unreadable')
@@ -333,6 +368,44 @@ class AssetLibrary:
         if sys.platform != 'win32' and (info.st_uid != os.geteuid() or info.st_mode & 0o077):
             _fail('ROOT', 'Library root must be owned by this user with mode 0700.')
         return info.st_dev, info.st_ino
+
+    def _is_stage_path(self, stage_name: str) -> bool:
+        if self.root.name not in ('', '.', '..'):
+            candidate = self.root.parent / stage_name
+            try:
+                info = candidate.lstat()
+            except FileNotFoundError:
+                pass
+            except (OSError, ValueError) as exc:
+                _os_fail('ROOT', 'Library directory could not be verified', exc)
+            else:
+                if (info.st_dev, info.st_ino) == self._root_identity:
+                    return True
+            if '..' not in self.root.parts:
+                return False
+        try:
+            resolved = self.root.resolve(strict=True)
+        except (OSError, RuntimeError) as exc:
+            _os_fail('ROOT', 'Library directory could not be verified', exc)
+        try:
+            info = (resolved.parent / stage_name).lstat()
+        except FileNotFoundError:
+            return False
+        except (OSError, ValueError) as exc:
+            _os_fail('ROOT', 'Library directory could not be verified', exc)
+        return (info.st_dev, info.st_ino) == self._root_identity
+
+    def _reject_unpublished_stage(self, db: sqlite3.Connection, durable_required: bool) -> None:
+        if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='creation_stage'").fetchone():
+            return
+        rows = db.execute('SELECT name FROM creation_stage').fetchall()
+        if len(rows) != 1 or not isinstance(rows[0][0], str):
+            _fail('ROOT', 'Library directory is an incomplete stage.')
+        stage_name = rows[0][0]
+        if not stage_name or '/' in stage_name or '\\' in stage_name or stage_name in ('.', '..'):
+            _fail('ROOT', 'Library directory is an incomplete stage.')
+        if not durable_required or self._is_stage_path(stage_name):
+            _fail('ROOT', 'Library directory is not yet published.')
 
     def _initialize(self, create: bool) -> None:
         self.database = self.root / 'library.sqlite3'
@@ -343,12 +416,18 @@ class AssetLibrary:
             except OSError as exc:
                 _os_fail('DATABASE', 'Library database could not be created', exc)
             with self._connect(initial=True) as db:
+                db.execute('BEGIN IMMEDIATE')
+                db.execute('CREATE TABLE creation_stage(name TEXT NOT NULL)')
+                db.execute('INSERT INTO creation_stage VALUES(?)', (self.root.name,))
+                db.commit()
                 db.executescript(INDEX_SCHEMA)
         with self._connect() as db:
+            durable_required = self._durable_flag(db)
+            if not create:
+                self._reject_unpublished_stage(db, durable_required)
             if db.execute('SELECT version FROM settings').fetchall() != [(1,)]:
                 _fail('VERSION', 'Unsupported library storage schema.')
             db.execute('CREATE TABLE IF NOT EXISTS asset_events(stream TEXT NOT NULL, revision INTEGER NOT NULL, document BLOB NOT NULL, PRIMARY KEY(stream,revision))')
-            durable_required = self._durable_flag(db)
         from asset_library_storage import Storage
         self.storage: Storage | None
         with _typed_io('Canonical storage marker is unreadable'):

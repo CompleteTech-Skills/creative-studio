@@ -1,6 +1,6 @@
 """SQLite URI and failure behavior independent of the host OS."""
 import os
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from pathlib import Path, PureWindowsPath
 import shutil
 import sqlite3
@@ -9,7 +9,7 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
-from asset_library import AssetLibrary, read_source_bytes, sqlite_file_uri
+from asset_library import INDEX_SCHEMA, AssetLibrary, read_source_bytes, sqlite_file_uri
 from rig_errors import RigError
 
 
@@ -308,3 +308,167 @@ class AssetLibraryUriTests(unittest.TestCase):
                     self.assertEqual(encoded_length(stages[0].name), encoded_length(root.name))
                     AssetLibrary(root)
                     shutil.rmtree(root)
+
+    def test_unpublished_stage_rejects_ordinary_open_through_rename(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            parent = Path(tmp).resolve()
+            root = parent / 'x'
+            stage = parent / 'b'
+            connect = sqlite3.connect
+            creator_calls = 0
+            checked = []
+
+            def intercept_connect(*args, **kwargs):
+                nonlocal creator_calls
+                creator_calls += 1
+                if creator_calls in (2, 3):
+                    if creator_calls == 3:
+                        self.assertTrue((stage / 'records' / 'READY').exists())
+                    with patch('asset_library.sqlite3.connect', connect):
+                        with self.assertRaises(RigError) as opener:
+                            AssetLibrary(stage)
+                        self.assertEqual(opener.exception.report['code'], 'LIBRARY_ROOT')
+                        self.assertNotIn(str(stage), str(opener.exception.report))
+                        checked.append(creator_calls)
+                    if creator_calls == 3:
+                        raise sqlite3.OperationalError('private share')
+                return connect(*args, **kwargs)
+
+            with patch('random.SystemRandom.sample', return_value=['b']), \
+                 patch('asset_library.sqlite3.connect', side_effect=intercept_connect):
+                with self.assertRaises(RigError) as failure:
+                    AssetLibrary(root, create=True)
+            self.assertEqual(checked, [2, 3])
+            self.assertEqual(failure.exception.report['code'], 'LIBRARY_DATABASE')
+            self.assertEqual(list(parent.iterdir()), [])
+
+        # Also reject opening the stage after durability commits but before the final rename.
+        with tempfile.TemporaryDirectory() as tmp:
+            parent = Path(tmp).resolve()
+            root = parent / 'x'
+            stage = parent / 'b'
+            checked_before_rename = False
+
+            def block_rename(src, dst):
+                nonlocal checked_before_rename
+                self.assertEqual(src, stage)
+                self.assertEqual(dst, root)
+                for candidate in (stage, stage / 'records' / '..'):
+                    with self.assertRaises(RigError) as opener:
+                        AssetLibrary(candidate)
+                    self.assertEqual(opener.exception.report['code'], 'LIBRARY_ROOT')
+                checked_before_rename = True
+                raise FileExistsError('destination raced')
+
+            with patch('random.SystemRandom.sample', return_value=['b']), \
+                 patch('atomic_publish._rename_no_replace', side_effect=block_rename):
+                with self.assertRaises(RigError) as failure:
+                    AssetLibrary(root, create=True)
+            self.assertTrue(checked_before_rename)
+            self.assertEqual(failure.exception.report['code'], 'LIBRARY_ROOT')
+            self.assertEqual(list(parent.iterdir()), [])
+
+        # Publication remains openable immediately at rename, even if post-rename cleanup
+        # is interrupted; normal creation clears the stage marker and preserves legacy opens.
+        with tempfile.TemporaryDirectory() as tmp:
+            parent = Path(tmp).resolve()
+            root = parent / 'x'
+            connect = sqlite3.connect
+            calls = 0
+
+            def fail_after_rename(*args, **kwargs):
+                nonlocal calls
+                calls += 1
+                if calls == 4:
+                    raise sqlite3.OperationalError('transient lock')
+                return connect(*args, **kwargs)
+
+            with patch('random.SystemRandom.sample', return_value=['b']), \
+                 patch('asset_library.sqlite3.connect', side_effect=fail_after_rename):
+                AssetLibrary(root, create=True)
+            self.assertEqual(calls, 4)
+            with closing(sqlite3.connect(root / 'library.sqlite3')) as db:
+                self.assertIsNotNone(
+                    db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='creation_stage'").fetchone()
+                )
+            reopened = AssetLibrary(root)
+            self.assertTrue(reopened.storage_status()['durable'])
+
+            # Normal creation removes the stage marker so renaming to the old stage name
+            # and reopening as legacy both work.
+            normal = parent / 'y'
+            with patch('random.SystemRandom.sample', return_value=['c']):
+                AssetLibrary(normal, create=True)
+            with closing(sqlite3.connect(normal / 'library.sqlite3')) as db:
+                self.assertIsNone(
+                    db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='creation_stage'").fetchone()
+                )
+            renamed = parent / 'c'
+            normal.rename(renamed)
+            self.assertTrue(AssetLibrary(renamed).storage_status()['durable'])
+
+            shutil.rmtree(renamed / 'records')
+            with closing(sqlite3.connect(renamed / 'library.sqlite3')) as db, db:
+                db.execute('DROP TABLE durability')
+            self.assertFalse(AssetLibrary(renamed).storage_status()['durable'])
+
+            legacy = parent / 'legacy'
+            legacy.mkdir(mode=0o700)
+            database = legacy / 'library.sqlite3'
+            database.touch(mode=0o600)
+            with closing(sqlite3.connect(database)) as db, db:
+                db.executescript(INDEX_SCHEMA)
+            self.assertFalse(AssetLibrary(legacy).storage_status()['durable'])
+
+    def test_crowded_short_parent_uses_longer_unique_stage(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            parent = Path(tmp).resolve()
+            root = parent / 'x'
+            occupied = set()
+            for char in 'abcdefghijklmnopqrstuvwxyz0123456789_-':
+                if char == 'x':
+                    continue
+                entry = parent / char
+                entry.mkdir()
+                occupied.add(entry)
+            sentinel = parent / 'a' / 'keep'
+            sentinel.write_bytes(b'preserved')
+
+            stages = []
+            initialize = AssetLibrary._initialize
+
+            def record_stage(library, create):
+                if create:
+                    stages.append(library.root)
+                return initialize(library, create)
+
+            with patch.object(AssetLibrary, '_initialize', record_stage):
+                AssetLibrary(root, create=True)
+            self.assertEqual(len(stages), 1)
+            self.assertEqual(stages[0].parent, parent)
+            self.assertNotEqual(stages[0], root)
+            self.assertGreater(len(stages[0].name), 1)
+            self.assertEqual(sentinel.read_bytes(), b'preserved')
+            self.assertEqual(set(parent.iterdir()), occupied | {root})
+            self.assertTrue(AssetLibrary(root).storage_status()['durable'])
+
+    if os.name == 'posix':
+        def test_crowded_short_parent_near_sqlite_path_limit(self):
+            with tempfile.TemporaryDirectory() as tmp:
+                parent = Path(tmp).resolve()
+                while (remaining := 479 - len(os.fsencode(parent))) > 0:
+                    step = remaining if remaining <= 128 else 64
+                    parent /= 'd' * (step - 1)
+                    parent.mkdir()
+                occupied = set()
+                for char in 'abcdefghijklmnopqrstuvwxyz0123456789_-':
+                    if char == 'x':
+                        continue
+                    entry = parent / char
+                    entry.mkdir()
+                    occupied.add(entry)
+
+                root = parent / 'x'
+                AssetLibrary(root, create=True)
+                AssetLibrary(root)
+                self.assertEqual(set(parent.iterdir()), occupied | {root})
