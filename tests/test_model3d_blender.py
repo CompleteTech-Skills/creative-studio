@@ -31,8 +31,8 @@ def fixture_geometry():
                         'baseColorFactor': [.5, .25, .125, 1], 'metallicFactor': .2, 'roughnessFactor': .75}}])
 
 
-def simulated_blender(geometry, *, recolor=True):
-    """Write real GLBs for both stages, optionally omitting just the RGB edit."""
+def simulated_blender(geometry, *, recolor=True, mutate_export=None):
+    """Write real GLBs, optionally changing an export independently of the scene."""
     scene = deepcopy(geometry)
     for mesh in scene.meshes:
         mesh.positions = mesh.positions.astype(np.float32).astype(np.float64)
@@ -44,7 +44,10 @@ def simulated_blender(geometry, *, recolor=True):
         if 'output' in job:
             Path(job['output']).write_bytes(b'blend placeholder')
         if 'export' in job:
-            builder = build_static_gltf(scene)
+            exported = deepcopy(scene)
+            if mutate_export:
+                mutate_export(Path(job['export']).name, exported)
+            builder = build_static_gltf(exported)
             for node in builder.json['nodes']:
                 node['extras'] = {'hatchFixture': True}
             builder.write(job['export'])
@@ -346,6 +349,45 @@ class NamedBlenderPartTests(unittest.TestCase):
         with self.assertRaisesRegex(RigError, 'Install Blender'):
             roundtrip_named_part(self.geometry, self.dest, executable=self.dest.parent / 'absent',
                                  **{**self.args, 'offset_m': [float(above), 0, 0]})
+
+    def test_reopened_exports_reject_unused_vertices(self):
+        for filename in ('reopened-source.glb', 'edited.glb'):
+            for part in ('body', 'fin'):
+                with self.subTest(export=filename, part=part):
+                    def add_unused_vertex(name, scene):
+                        if name != filename:
+                            return
+                        mesh = scene.by_id()[part]
+                        if part == 'body':
+                            mesh.positions = np.vstack((mesh.positions, [100, 0, 0]))
+                        else:
+                            # Leave an unused interior index without changing the bounds.
+                            mesh.positions = np.vstack((mesh.positions, mesh.positions[1]))
+                            mesh.triangles[mesh.triangles == 1] = len(mesh.positions) - 1
+
+                    run = simulated_blender(self.geometry, mutate_export=add_unused_vertex)
+                    destination = self.dest.parent / f'{filename}-{part}'
+                    with mock.patch('model3d_blender._run', run):
+                        with self.assertRaisesRegex(RigError, 'unused') as caught:
+                            roundtrip_named_part(self.geometry, destination, **self.args)
+                    self.assertEqual(caught.exception.report['code'], 'MODEL3D_BLENDER_VERIFY')
+                    self.assertEqual(caught.exception.report['asset'], part)
+                    self.assertEqual(list(self.dest.parent.iterdir()), [])
+
+    def test_reopened_exports_allow_fully_referenced_normal_splits(self):
+        def split_vertex(name, scene):
+            body = scene.by_id()['body']
+            # Give the first face its own copy of vertex zero and hence its own normal.
+            body.positions = np.vstack((body.positions, body.positions[0]))
+            body.triangles[0, 0] = len(body.positions) - 1
+
+        with mock.patch('model3d_blender._run', simulated_blender(self.geometry, mutate_export=split_vertex)):
+            receipt = roundtrip_named_part(self.geometry, self.dest, **self.args)
+        self.assertEqual(receipt['verified_parts'], ['body', 'fin'])
+        for filename in ('reopened-source.glb', 'edited.glb'):
+            body = load_character_model(self.dest / filename).geometry.by_id()['body']
+            np.testing.assert_array_equal(body.positions[0], body.positions[-1])
+            self.assertFalse(np.array_equal(body.attributes['NORMAL'][0], body.attributes['NORMAL'][-1]))
 
     def test_reopened_target_rgb_must_change_even_when_color_tolerances_overlap(self):
         # Both exports can contain 0.5 after import even though the requested

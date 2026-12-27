@@ -69,6 +69,12 @@ def _require_scene_extent(positions, stage):
             f'The {stage} scene must span more than {MIN_SCENE_EXTENT_M:g} meters on at least one axis.')
 
 
+def _all_vertices_referenced(mesh):
+    # Geometry validation already bounds the indices. Count distinct indices
+    # rather than positions because normal splits can share coordinates.
+    return len(np.unique(mesh.triangles)) == len(mesh.positions)
+
+
 def _profile(geometry, part, delta, color):
     require(isinstance(geometry, Geometry) and 1 <= len(geometry.meshes) <= 64
             and 1 <= len(geometry.materials) <= len(geometry.meshes)
@@ -87,7 +93,7 @@ def _profile(geometry, part, delta, color):
         require(not (mesh.attributes or mesh.morphs or mesh.morph_defaults)
                 and isinstance(mesh.region, str) and len(mesh.region) <= 128
                 and positions.dtype.kind in 'iuf' and positions.min() >= -10000 and positions.max() <= 10000
-                and len(np.unique(mesh.triangles)) == len(mesh.positions),
+                and _all_vertices_referenced(mesh),
                 'MODEL3D_BLENDER_PROFILE', 'Expected referenced static positions within 10000 meters and triangle indices only.')
         points = np.asarray(positions, dtype=np.float32)
         require(len(np.unique(points, axis=0)) == len(points), 'MODEL3D_BLENDER_PROFILE',
@@ -185,6 +191,8 @@ def _verify(path, geometry, part, delta, color, material_name, fixture):
     rgb_by_part = {}
     for actual in decoded.meshes:
         source = by_id[actual.id]
+        require(_all_vertices_referenced(actual), 'MODEL3D_BLENDER_VERIFY',
+                'Exported part contains unused vertices.', asset=source.id)
         positions = np.asarray(source.positions, dtype=np.float32)
         if source.id == part:
             positions = positions + delta
