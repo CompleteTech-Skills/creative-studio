@@ -43,7 +43,7 @@ def _is_executable(path):
 def capabilities():
     """Discover local modules and executables without importing or running them."""
     modules = {}
-    for name in ('pxr', 'pygltflib'):
+    for name in ('pxr', 'pygltflib', 'io_scene_vrm'):
         try:
             available = importlib.util.find_spec(name) is not None
         except (ImportError, ValueError, AttributeError):

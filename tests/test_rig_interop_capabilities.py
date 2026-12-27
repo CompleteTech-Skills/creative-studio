@@ -21,9 +21,29 @@ class InteropCapabilitiesTests(unittest.TestCase):
             self.assertFalse(result['export_executed'])
             self.assertEqual(result['modules']['pxr']['available'], present)
             self.assertEqual(result['modules']['pygltflib']['available'], present)
+            self.assertEqual(result['modules']['io_scene_vrm']['available'], present)
             self.assertEqual(result['tools']['usdchecker']['available'], present)
             self.assertEqual(result['tools']['blender']['available'], present)
             self.assertEqual(result['blender_usd_support'], 'unverified')
+
+    def test_vrm_addon_discovered_independently_without_import(self):
+        for installed in ('io_scene_vrm', 'pygltflib'):
+            with self.subTest(installed=installed), tempfile.TemporaryDirectory() as folder:
+                package = Path(folder, installed)
+                package.mkdir()
+                (package / '__init__.py').write_text(
+                    "raise AssertionError('optional module imported')", encoding='utf-8'
+                )
+                result = subprocess.run(
+                    [sys.executable, '-S', interop.__file__, 'capabilities'],
+                    env={**os.environ, 'PYTHONPATH': folder},
+                    capture_output=True, text=True, check=True,
+                )
+                report = json.loads(result.stdout)
+                for name in ('io_scene_vrm', 'pygltflib'):
+                    self.assertIs(report['modules'][name]['available'], name == installed)
+                self.assertEqual(report['blender_usd_support'], 'unverified')
+                self.assertFalse(report['export_executed'])
 
     def test_configured_blender_takes_precedence_over_path(self):
         with tempfile.TemporaryDirectory() as folder:
