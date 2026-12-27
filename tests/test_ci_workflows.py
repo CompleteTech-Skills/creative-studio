@@ -17,6 +17,12 @@ class WorkflowTests(unittest.TestCase):
                 self.assertNotRegex(text, r'(?m)^on:.*\bpush\b|^  push:')
                 self.assertRegex(text, r'(?m)^  cancel-in-progress: ')
 
+    def test_only_macos_jobs_use_hosted_runners(self):
+        for name, text in WORKFLOWS.items():
+            with self.subTest(name=name):
+                for runner in re.findall(r'(?m)^    runs-on: (.+)$', text):
+                    self.assertRegex(runner, r'self-hosted|^macos-')
+
     def test_every_job_has_a_time_limit(self):
         for name, text in WORKFLOWS.items():
             with self.subTest(name=name):

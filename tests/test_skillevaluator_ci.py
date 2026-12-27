@@ -154,10 +154,10 @@ def redaction_module():
 
 
 class SkillEvaluatorCI(unittest.TestCase):
-    def test_workflow_uses_hosted_runner_and_all_pull_requests(self):
+    def test_workflow_uses_own_runner_and_leaves_pull_requests_alone(self):
         workflow = ADVISORY_WORKFLOW.read_text(encoding='utf-8')
-        self.assertIn('runs-on: ubuntu-latest', workflow)
-        self.assertIn('  pull_request:\npermissions:', workflow)
+        self.assertIn('runs-on: [self-hosted, linux, x64, cs-linux]', workflow)
+        self.assertNotIn('pull_request', workflow)
         install = next(line.strip().removeprefix('run: ') for line in workflow.splitlines()
                        if line.strip().startswith('run: python -m pip install '))
         self.assertIn('skillevaluator[security]==1.5.0', shlex.split(install))

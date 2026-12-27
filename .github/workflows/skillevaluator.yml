@@ -1,7 +1,10 @@
 name: SkillEvaluator Tier 1 (advisory)
+# An advisory scan of about 20 minutes that never fails a change. skillevaluator-gate.yml
+# checks changes to the scan itself, so this one doesn't run on pull requests.
 on:
+  schedule:
+    - cron: '17 6 * * 1,4'
   workflow_dispatch:
-  pull_request:
 permissions:
   contents: read
 concurrency:
@@ -10,7 +13,7 @@ concurrency:
 jobs:
   skillevaluator:
     name: SkillEvaluator Tier 1 (advisory)
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, linux, x64, cs-linux]
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
