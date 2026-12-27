@@ -169,11 +169,46 @@ class SupportSiteTests(unittest.TestCase):
         self.assertEqual(site['clearance'], 0)
 
     def test_angle_is_strict(self):
-        # normal (0, -cos(a), sin(a))
-        a = math.radians(45)
-        vertices = [(0,0,0), (1,0,0), (0, math.sin(a), math.cos(a))]
-        self.assertEqual(select_support_sites(vertices, [(0,1,2)], overhang_deg=45)['clusters'], [])
-        self.assertEqual(select_support_sites(vertices, [(0,1,2)], overhang_deg=46)['clusters'], [[0]])
+        for rise, expected in ((math.nextafter(1, 0), [[0]]), (1, []),
+                               (math.nextafter(1, math.inf), [])):
+            with self.subTest(rise=rise):
+                vertices = [(0, 0, 0), (1, 0, 0), (0, rise, 1)]
+                result = select_support_sites(vertices, [(0, 1, 2)])
+                self.assertEqual(result['clusters'], expected)
+                self.assertEqual(result['buildplate_faces'], [0] if expected else [])
+                self.assertEqual(select_support_sites(vertices, [(0, 1, 2)],
+                                                      overhang_deg=46)['clusters'], [[0]])
+
+    def test_integer_ledge_above_translated_plate(self):
+        plate = 2**53
+        vertices = [(x, y, z) for y in (plate + 4, plate + 1)
+                    for x, z in ((0, 0), (3, 0), (0, 3))]
+        site = select_support_sites(vertices, [(0, 1, 2), (3, 5, 4)],
+                                    buildplate_y=plate, tip_gap=2)['sites'][0]
+        self.assertEqual(site['status'], 'obstructed')
+        self.assertEqual(site['blocking_faces'], [1])
+        self.assertEqual(site['clearance'], 1)
+
+    def test_integer_projection_and_radius(self):
+        offset = 2**53
+        # The disk touches a vertical wall in both cases. Rounding either
+        # the wall coordinate or radius down by one would lose the contact.
+        for x, wall, radius in ((offset + 2, offset + 1, 1), (-1, offset, offset + 1)):
+            with self.subTest(x=x, radius=radius):
+                vertices = [(x - 2, 3, -1), (x + 4, 3, -1), (x - 2, 3, 2),
+                            (wall, 1, -1), (wall, 1, 1), (wall, 2, 0)]
+                site = select_support_sites(vertices, [(0, 1, 2), (3, 4, 5)],
+                                            buildplate_y=0, tip_gap=1,
+                                            pillar_radius=radius)['sites'][0]
+                self.assertEqual(site['blocking_faces'], [1])
+
+    def test_integer_gap_and_plate(self):
+        offset = 2**53
+        roof = 2 * offset + 4
+        vertices = [(0, roof, 0), (3, roof, 0), (0, roof, 3)]
+        site = select_support_sites(vertices, [(0, 1, 2)], buildplate_y=offset + 1,
+                                    tip_gap=offset + 1)['sites'][0]
+        self.assertEqual(site['clearance'], 2)
 
     def test_limits_and_invalid_input(self):
         v = [(0,1,0), (1,1,0), (0,1,1)]

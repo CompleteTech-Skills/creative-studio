@@ -16,7 +16,8 @@ from numbers import Integral, Real
 def _number(value, name):
     if isinstance(value, bool) or not isinstance(value, Real) or not math.isfinite(value):
         raise ValueError(f'{name} must be finite')
-    return float(value)
+    # Preserve integer offsets beyond the precision of a binary64 float.
+    return int(value) if isinstance(value, Integral) else float(value)
 
 
 def _limit(value, name):
@@ -109,7 +110,10 @@ def select_support_sites(vertices, triangles, *, overhang_deg=45, buildplate_y=N
     grid, grid_radius, scale = _integer_grid(points, radius)
     # Compare squared slopes on the integer grid. Use the complementary
     # angle near vertical so the cosine reaches zero exactly at 90 degrees.
-    if angle <= 45:
+    if angle == 45:
+        # The cutoff is exactly unit slope, even if sin and cos round differently.
+        sine = cosine = 1
+    elif angle < 45:
         radians = math.radians(angle)
         sine, cosine = math.sin(radians), math.cos(radians)
         if radians < math.ulp(1.0):
@@ -168,7 +172,7 @@ def select_support_sites(vertices, triangles, *, overhang_deg=45, buildplate_y=N
         height = Fraction(sum(grid[i][1] for i in faces[idx]), 3 * scale)
         xz = tuple(sum(projected[i][axis] for i in faces[idx]) // 3 for axis in (0, 1))
         center = (xz[0] / scale, float(height), xz[1] / scale)
-        exact_tip = height - Fraction.from_float(gap)
+        exact_tip = height - Fraction(gap)
         try:
             tip = float(exact_tip)
         except OverflowError:
@@ -190,7 +194,7 @@ def select_support_sites(vertices, triangles, *, overhang_deg=45, buildplate_y=N
                     highest = max(highest, high)
         status = 'insufficient_clearance' if not above_plate else ('obstructed' if blockers else 'clear')
         try:
-            clearance = float(max(0, exact_tip - Fraction.from_float(highest)))
+            clearance = float(max(0, exact_tip - Fraction(highest)))
         except OverflowError:
             clearance = math.inf  # Opposite finite heights can span more than a float.
         sites.append({'face': idx, 'position': center, 'tip_y': tip,
