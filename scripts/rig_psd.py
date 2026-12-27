@@ -86,5 +86,7 @@ def evaluate_correctives(rig, pose: dict, corrective_morphs: list[dict]) -> dict
         prepared.append((mesh_id, morph, weight))
     result = deepcopy(pose)
     for mesh_id, morph, weight in prepared:
-        result['morphs'].setdefault(mesh_id, {})[morph] = weight
+        weights = result['morphs'].get(mesh_id, {}).copy()
+        weights[morph] = weight
+        result['morphs'][mesh_id] = weights
     return result

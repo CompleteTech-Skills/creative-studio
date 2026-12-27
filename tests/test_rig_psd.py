@@ -50,6 +50,25 @@ class CorrectiveTests(unittest.TestCase):
             self.assertAlmostEqual(a['morphs']['strip']['jaw'], expected)
             self.assertAlmostEqual(b['morphs']['strip']['jaw'], expected)
 
+    def test_shared_mesh_weights_do_not_spread_correctives(self):
+        coat = deepcopy(self.mesh)
+        coat.id = 'coat'
+        coat.morphs.clear()
+        self.rig.geometry.meshes.append(coat)
+        self.rig.weights['coat'] = deepcopy(self.rig.weights['strip'])
+        self.rig.weights['coat'].mesh = 'coat'
+        pose = self.pose_at(.5)
+        pose['morphs'] = dict.fromkeys(['strip', 'coat'], {})
+        result = evaluate_correctives(self.rig, pose, [self.binding])
+        self.assertAlmostEqual(result['morphs']['strip']['jaw'], .5)
+        self.assertEqual(result['morphs']['coat'], {})
+        self.assertEqual(pose['morphs'], {'strip': {}, 'coat': {}})
+        actual = evaluate_deformation(self.rig, result)
+        base = evaluate_deformation(self.rig, pose)
+        np.testing.assert_allclose(actual['coat']['positions'], base['coat']['positions'])
+        np.testing.assert_allclose(actual['strip']['positions'][:2] - base['strip']['positions'][:2],
+                                   self.delta[:2] * .5, atol=1e-12)
+
     def test_local_rest_rotation_and_unsigned_distance(self):
         bone = self.rig.skeleton['bones'][1]
         bone['rest']['rotation'] = axis_angle([0, 0, 1], .6).tolist()
