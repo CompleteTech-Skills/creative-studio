@@ -13,6 +13,7 @@ import numpy as np
 from rig_errors import RigError
 from rig_gltf import export_geometry
 from rig_models import Geometry, Mesh
+import model3d_compress
 from model3d_compress import compress_glb
 
 
@@ -161,6 +162,52 @@ class CompressionTests(unittest.TestCase):
                     make_glb(self.output)
                     edit_glb(getattr(self, side), lambda doc: add_mesh(doc, extra_scene))
                     self.assert_code('MODEL3D_COMPRESS_CORRESPONDENCE')
+
+    def test_optional_gpu_instances_rejected_on_both_sides(self):
+        def add_instances(doc):
+            node = next(node for node in doc['nodes'] if 'mesh' in node)
+            position = doc['meshes'][node['mesh']]['primitives'][0]['attributes']['POSITION']
+            node['extensions'] = {'EXT_mesh_gpu_instancing': {'attributes': {'TRANSLATION': position}}}
+            doc['extensionsUsed'] = ['EXT_mesh_gpu_instancing']
+        for side in ('source', 'output'):
+            with self.subTest(side=side):
+                make_glb(self.source)
+                make_glb(self.output)
+                edit_glb(getattr(self, side), add_instances)
+                self.assert_code('MODEL3D_COMPRESS_CORRESPONDENCE')
+
+    def test_shared_mesh_preflight_before_import_on_both_sides(self):
+        def add_instances(doc):
+            mesh_node = next(node for node in doc['nodes'] if 'mesh' in node)
+            for _ in range(4):
+                doc['nodes'].append({'mesh': mesh_node['mesh']})
+                doc['scenes'][0]['nodes'].append(len(doc['nodes']) - 1)
+        limits = {**model3d_compress.DEFAULT_LIMITS, 'vertices': 12}
+        for side, calls in (('source', 0), ('output', 1)):
+            with self.subTest(side=side):
+                make_glb(self.source)
+                make_glb(self.output)
+                edit_glb(getattr(self, side), add_instances)
+                with patch.object(model3d_compress, 'DEFAULT_LIMITS', limits), \
+                     patch.object(model3d_compress, 'load_character_model', wraps=model3d_compress.load_character_model) as load:
+                    self.assert_code('MODEL3D_COMPRESS_CORRESPONDENCE')
+                    self.assertEqual(load.call_count, calls)
+
+    def test_output_preflight_reserves_original_geometry(self):
+        real_preflight = model3d_compress.preflight_gltf
+        def preflight(document, *, encoded_bytes, limits):
+            result = real_preflight(document, encoded_bytes=encoded_bytes, limits=limits)
+            if preflight.calls == 0:
+                result['estimated_memory_bytes'] = limits['memory_bytes'] - 1
+            preflight.calls += 1
+            return result
+        preflight.calls = 0
+        model = type('Model', (), {'geometry': Geometry([Mesh('part', np.zeros((3, 3)),
+                                                             np.array([[0, 1, 2]]))])})()
+        with patch.object(model3d_compress, 'preflight_gltf', side_effect=preflight), \
+             patch.object(model3d_compress, 'load_character_model', return_value=model) as load:
+            self.assert_code('MODEL3D_COMPRESS_CORRESPONDENCE')
+            self.assertEqual(load.call_count, 1)
 
     def test_invalid_parameters_rejected(self):
         for kwargs in ({'timeout': 0}, {'timeout': 121}, {'tolerance_m': float('nan')},

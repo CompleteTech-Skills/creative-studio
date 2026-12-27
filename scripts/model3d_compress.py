@@ -19,7 +19,7 @@ import numpy as np
 from rig_contracts import DEFAULT_LIMITS
 from rig_errors import RigError, decode_json, require
 from rig_import import load_character_model
-from rig_gltf import scene_graph
+from rig_gltf import preflight_gltf, read_gltf, scene_graph
 from rig_interop import validate_gltf
 
 _PROFILES = frozenset(('quantize', 'meshopt', 'draco'))
@@ -53,7 +53,7 @@ def _document(raw):
         raise RigError('MODEL3D_COMPRESS_INPUT', 'Invalid GLB document.') from exc
 
 
-def _decoded(path, doc):
+def _decoded(path, doc, *, reserved=0):
     # The native importer must not silently read an uncompressed fallback in
     # place of the compressed payload whose fidelity we are evaluating.
     def has_codec(value):
@@ -71,13 +71,25 @@ def _decoded(path, doc):
         referenced = {nodes[i]['mesh'] for i in order if 'mesh' in nodes[i]}
         require(referenced == set(range(len(meshes))), 'MODEL3D_COMPRESS_CORRESPONDENCE',
                 'Every mesh must be reachable in the scene.')
-        geometry = load_character_model(path).geometry
+        require(not any('EXT_mesh_gpu_instancing' in node.get('extensions', {})
+                        for node in nodes), 'MODEL3D_COMPRESS_CORRESPONDENCE',
+                'GPU instances cannot yet be compared.')
+        available = DEFAULT_LIMITS['memory_bytes'] - reserved
+        require(available > 0, 'RIG_LIMIT_MEMORY', 'No memory remains for output decoding.')
+        limits = {**DEFAULT_LIMITS, 'memory_bytes': available}
+        document = read_gltf(path, limits)
+        preflight = preflight_gltf(document, encoded_bytes=path.stat().st_size, limits=limits)
+        estimate = preflight['estimated_memory_bytes']
+        require(estimate < available, 'RIG_LIMIT_MEMORY', 'No memory remains for texture decoding.')
+        del document
+        decode_limits = {**limits, 'memory_bytes': available - estimate}
+        geometry = load_character_model(path, limits=decode_limits).geometry
     except (RigError, ValueError, KeyError, IndexError, TypeError) as exc:
         raise RigError('MODEL3D_COMPRESS_CORRESPONDENCE', 'Geometry could not be decoded for comparison.') from exc
     require(bool(geometry.meshes), 'MODEL3D_COMPRESS_CORRESPONDENCE', 'No comparable mesh geometry was decoded.')
     require(not any(mesh.morphs for mesh in geometry.meshes), 'MODEL3D_COMPRESS_CORRESPONDENCE',
             'Morph targets cannot yet be compared.')
-    return geometry
+    return geometry, estimate
 
 
 def _error(before, after):
@@ -98,7 +110,7 @@ def compress_glb(source, *, profile='quantize', tolerance_m=0.001, timeout=120):
 
     Comparison requires matching mesh partitions and triangle index order. The
     caller must use canonical meter-space unrigged GLBs without morph targets,
-    with one scene containing every mesh. A topology-preserving
+    with one scene containing every mesh and no GPU instancing. A topology-preserving
     index order is the correspondence contract, not a general remeshing match.
     """
     require(isinstance(profile, str) and profile in _PROFILES, 'MODEL3D_COMPRESS_PROFILE', 'Unknown compression profile.')
@@ -119,7 +131,7 @@ def compress_glb(source, *, profile='quantize', tolerance_m=0.001, timeout=120):
     with tempfile.TemporaryDirectory(prefix='model3d-compress-') as directory:
         src, out = Path(directory)/'input.glb', Path(directory)/'output.glb'
         src.write_bytes(raw)
-        original = _decoded(src, doc)
+        original, reserve = _decoded(src, doc)
         try:
             result = subprocess.run([executable, profile, str(src), str(out)], stdin=subprocess.DEVNULL,
                                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
@@ -136,7 +148,7 @@ def compress_glb(source, *, profile='quantize', tolerance_m=0.001, timeout=120):
         validation = validate_gltf(out, timeout=timeout)
         require(isinstance(validation, dict) and validation.get('ok') is True,
                 'MODEL3D_COMPRESS_VALIDATION', 'Compressed GLB did not pass validation.')
-        decoded = _decoded(out, output_doc)
+        decoded, _ = _decoded(out, output_doc, reserved=reserve)
         maximum = _error(original, decoded)
         require(math.isfinite(maximum) and maximum <= tolerance_m, 'MODEL3D_COMPRESS_TOLERANCE',
                 'Position error exceeds the requested tolerance.', expected=tolerance_m, observed=maximum)
