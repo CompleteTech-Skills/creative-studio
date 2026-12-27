@@ -1,0 +1,72 @@
+"""Layered SVG proposals retain exact flattened source pixels."""
+import hashlib
+from pathlib import Path
+import sys
+import subprocess
+import tempfile
+import unittest
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
+from character_decomposition import load_decomposition, recompose, validate_decomposition
+from vector_svg import load_svg, rasterize
+from vector_svg_decomp import convert_svg
+
+
+class SvgDecompositionTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+
+    def write_svg(self, body):
+        path = self.root / 'art.svg'
+        path.write_text('<svg xmlns="http://www.w3.org/2000/svg" width="20" height="20" viewBox="0 0 20 20">' + body + '</svg>')
+        return path
+
+    def test_transformed_overlap_and_fractional_edge(self):
+        source = self.write_svg('<g id="body"><rect x="2" y="2" width="12" height="12" fill="red"/></g>'
+                                '<g id="head" transform="translate(3 2)" style="transform-origin: 4px 4px">'
+                                '<circle cx="7" cy="7" r="5" fill="blue"/></g>')
+        target = self.root / 'package'
+        result = convert_svg(source, target)
+        flat = rasterize(load_svg(source))
+        self.assertTrue(any(0 < p < 255 for p in flat.getchannel('A').tobytes()))
+        self.assertEqual(recompose(target).tobytes(), flat.tobytes())
+        self.assertTrue(validate_decomposition(target, write=False)['ok'])
+        self.assertEqual(len(result['components']), 2)
+        by_name = {c['name']: c for c in result['components']}
+        self.assertEqual(by_name['head']['pivot'], [7, 6])
+        self.assertEqual(by_name['body']['pivot'], [8, 8])
+        self.assertLess(by_name['body']['z_index'], by_name['head']['z_index'])
+        self.assertTrue(all(c['review']['status'] == 'pending' for c in result['components']))
+        self.assertEqual(load_decomposition(target)['extensions']['vector_svg']['sha256'], hashlib.sha256(source.read_bytes()).hexdigest())
+        cli = subprocess.run([sys.executable, str(Path(__file__).resolve().parents[1] / 'scripts/hatch.py'),
+                              'decompose-validate', '--run-dir', str(target)], capture_output=True, text=True)
+        self.assertEqual(cli.returncode, 0, cli.stderr)
+
+    def test_viewbox_hidden_layer_and_colliding_names(self):
+        source = self.root / 'offset.svg'
+        source.write_text('<svg xmlns="http://www.w3.org/2000/svg" width="40" height="20" viewBox="10 20 20 10">'
+                          '<g id="A_B" style="transform-origin: 12px 22px" transform="translate(1 0)">'
+                          '<rect x="11" y="21" width="3" height="3"/></g>'
+                          '<rect id="hidden" display="none" width="4" height="4"/>'
+                          '<rect id="a-b" x="25" y="21" width="3" height="3"/></svg>')
+        first = convert_svg(source, self.root / 'one')
+        second = convert_svg(source, self.root / 'two')
+        self.assertEqual([c['id'] for c in first['components']], [c['id'] for c in second['components']])
+        self.assertEqual(len(set(c['id'] for c in first['components'])), 2)
+        self.assertEqual(first['components'][0]['pivot'], [6, 4])
+        self.assertEqual(recompose(self.root / 'one').tobytes(), rasterize(load_svg(source)).tobytes())
+
+    def test_refuses_hidden_and_unsupported(self):
+        for body in ('<rect id="back" width="10" height="10"/><rect id="front" width="10" height="10"/>',
+                     '<text x="0" y="10">hello</text>'):
+            with self.subTest(body=body):
+                source = self.write_svg(body)
+                with self.assertRaises(ValueError):
+                    convert_svg(source, self.root / 'bad')
+                self.assertFalse((self.root / 'bad').exists())
+
+
+if __name__ == '__main__':
+    unittest.main()
