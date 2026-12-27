@@ -611,17 +611,31 @@ class TrajectoryCheckTests(unittest.TestCase):
                     path.append(struct.unpack('3f',struct.pack('3f',*point)))
                 self.assertIsNone(self.check([ball],dict(ball=path),fps=fps,step=fps,gravity=gravity))
 
-    def test_stationary_offset_cannot_hide_a_bounce(self):
-        for x in (0,-10000,10000):
+    def test_sideways_offset_cannot_hide_a_bounce(self):
+        # Each sideways step after impact is exact in float32 at either offset.
+        for x,drift in ((0,0),(-10000,0),(10000,0),(0,1/1024),(9999,1/1024)):
             for rate in (1,4):
-                with self.subTest(x=x,rate=rate):
-                    path=[(x,f32(y/rate**2),0) for y in self.BOUNCE_1]
+                with self.subTest(x=x,rate=rate,drift=drift):
+                    path=[(x+max(0,k-14)*drift,f32(y/rate**2),0) for k,y in enumerate(self.BOUNCE_1)]
                     ball=self.body('ball','dynamic',.25/rate**2,path[0])
                     floor=self.body('floor','static',(4,.2,4),(x,-.1,0))
                     failure=self.trajectory_failure([ball,floor],dict(ball=path),fps=24*rate,step=240*rate)
                     self.assertIsNotNone(failure)
                     self.assertEqual(failure.body_ids,['ball'])
                     self.assertEqual(self.worker['LAST_VALID_FRAME'],15)
+
+    def test_drift_of_light_neighbor_cannot_hide_height_gain(self):
+        # The endpoint alone exceeds the budget. The interval average does not.
+        for x in (0,9999):
+            with self.subTest(x=x):
+                ball=[(x,2,0),(x,f32(2.0035),0)]
+                neighbor=[(x,2,.5),(x+1/1024,2,.5)]
+                bodies=[self.body('ball','dynamic',.25,ball[0]),
+                        self.body('neighbor','dynamic',.25,neighbor[0],mass=.01)]
+                failure=self.trajectory_failure(bodies,dict(ball=ball,neighbor=neighbor))
+                self.assertIsNotNone(failure)
+                self.assertEqual(failure.body_ids,['ball','neighbor'])
+                self.assertEqual(self.worker['LAST_VALID_FRAME'],0)
 
     def test_later_fall_cannot_increase_rounding_allowance_for_a_bounce(self):
         heights=self.elastic(4.9543,.25,24,60,1.04)

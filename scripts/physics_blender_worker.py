@@ -468,9 +468,17 @@ def energy_gain(world, tracks, dt, periods, overlapping):
     mass = {body['id']: body['mass']['kilograms'] for body in world['bodies'] if body['mode'] == 'dynamic'}
     solver = world['solver']
     step = solver['fixed_step']['numerator']/solver['fixed_step']['denominator']/solver['substeps']
+    step_allowance = pull*step
     half_gravity_interval = pull*dt/2
     speed_scale = math.sqrt(1+ENERGY_GAIN_LIMIT)
     speed_offset = half_gravity_interval*speed_scale
+
+    def chord_squared(start, end):
+        # Subtract the float32 endpoint uncertainty on each axis before
+        # squaring. It can only reduce that component of this body's motion.
+        return sum(max(0., abs(b-a)-2.**-22*max(1., abs(a), abs(b)))**2
+                   for a, b in zip(start, end))
+
     found = None
     for start, stop, members in periods:
         if overlapping.intersection(members) or (found and start >= found[0]):
@@ -492,14 +500,7 @@ def energy_gain(world, tracks, dt, periods, overlapping):
         rounding = max(map(potential_error, range(start+1)))
         for k in range(start, stop):
             rounding = max(rounding, potential_error(k+1))
-            moving = max((max(abs(a), abs(b)) for track, _ in weights
-                          for a, b in zip(track[k], track[k+1]) if a != b), default=0.)
-            # Squaring a speed with error dv adds speed*dv and dv**2/2.
-            speed_rounding = 2.**-22*max(1., moving)/dt
-            step_allowance = pull*step+speed_rounding
-            rounding_energy = rounding+speed_rounding**2/2
-            speed_padding = step_allowance/speed_scale+math.sqrt(2*rounding_energy)
-            kinetic = sum(share*math.dist(track[k], track[k+1])**2 for track, share in weights)/(2*dt*dt)
+            kinetic = sum(share*chord_squared(track[k], track[k+1]) for track, share in weights)/(2*dt*dt)
             energy = max(potential[k+1], kinetic+(potential[k]+potential[k+1])/2-(pull*dt)**2/24)
             sampled_release = max(sampled_release, -potential[k+1])
             # If the trajectory stays within budget, its center-of-mass speed
@@ -508,9 +509,10 @@ def energy_gain(world, tracks, dt, periods, overlapping):
             # The deepest drop is within half an interval of a sampled pose.
             # Solve release <= sampled_release + g*dt/2 * speed_bound for
             # sqrt(2*release) to allow for a drop hidden between samples.
+            speed_padding = step_allowance/speed_scale+math.sqrt(2*rounding)
             speed = speed_offset+math.sqrt(speed_offset**2+2*(sampled_release+half_gravity_interval*speed_padding))
             released = speed**2/2
-            tolerance = ENERGY_GAIN_LIMIT*released+step_allowance*speed+rounding_energy
+            tolerance = ENERGY_GAIN_LIMIT*released+step_allowance*speed+rounding
             if energy > tolerance:
                 if found is None or k < found[0]:
                     found = (k, f'Bodies gained at least {energy:.3g} J/kg in a world with gravity only',
