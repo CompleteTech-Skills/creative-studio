@@ -145,6 +145,43 @@ class EdgeTests(unittest.TestCase):
             with self.subTest(meta=meta, case='short'), self.assertRaises(ValueError):
                 self.read(smf(prefix + bytes([len(fields) - 1]) + fields[:-1] + end, fmt=0))
 
+    def test_omitted_meta_fields(self):
+        end = b'\x01\xff\x2f\x00'
+        seq, notices = self.read(smf(b'\x00\xff\x00\x00' + end, fmt=0))
+        self.assertEqual(seq['length_ticks'], 1)
+        self.assertEqual(notices, [dict(kind='meta-event-omitted', track=0, tick=0)])
+        for meta, fields in (
+                (0x00, b'\x00\x01'), (0x20, b'\x00'), (0x20, b'\x0f'),
+                (0x21, b'\x01'), (0x54, b'\x77\x3b\x3b\x1d\x63'),
+                (0x70, b'')):
+            for payload in (fields, fields + b'\xff'):
+                event = bytes([0, 0xff, meta, len(payload)]) + payload
+                with self.subTest(meta=meta, payload=payload):
+                    seq, notices = self.read(smf(event + end, fmt=0))
+                    self.assertEqual(seq['length_ticks'], 1)
+                    self.assertEqual(notices, [dict(kind='meta-event-omitted', track=0, tick=0)])
+
+    def test_malformed_omitted_meta_fields(self):
+        end = b'\x01\xff\x2f\x00'
+        for meta, payloads in (
+                (0x00, [b'\x01']),
+                (0x20, [b'', b'\x10', b'\xff\x00']),
+                (0x21, [b'']),
+                (0x54, [bytes(n) for n in range(5)])):
+            for payload in payloads:
+                event = bytes([0, 0xff, meta, len(payload)]) + payload
+                with self.subTest(meta=meta, payload=payload), self.assertRaises(ValueError):
+                    self.read(smf(event + end, fmt=0))
+
+    def test_smpte_offset_ranges(self):
+        for fields in ((128, 0, 0, 0, 0), (24, 0, 0, 0, 0), (0, 60, 0, 0, 0),
+                       (0, 0, 60, 0, 0), (0, 0, 0, 0, 100),
+                       (0, 0, 0, 24, 0), (32, 0, 0, 25, 0),
+                       (64, 0, 0, 30, 0), (96, 0, 0, 30, 0)):
+            event = b'\x00\xff\x54\x05' + bytes(fields)
+            with self.subTest(fields=fields), self.assertRaises(ValueError):
+                self.read(smf(event + b'\x01\xff\x2f\x00', fmt=0))
+
     def test_end_event_extension_must_finish_track(self):
         end = b'\x01\xff\x2f\x01\xff'
         seq, _ = self.read(smf(end, fmt=0))

@@ -45,6 +45,25 @@ def _load(path):
         raise ValueError('Cannot read MIDI input.') from None
 
 
+def _validate_omitted_meta(meta, payload):
+    # A sequence number can be implicit (empty) or use two bytes.
+    if meta == 0x00 and len(payload) == 1:
+        _fail('Incomplete sequence number.')
+    if meta == 0x20 and (not payload or payload[0] > 15):
+        _fail('Invalid MIDI channel prefix.')
+    if meta == 0x21 and not payload:
+        _fail('Missing MIDI port.')
+    if meta == 0x54:
+        if len(payload) < 5:
+            _fail('Incomplete SMPTE offset.')
+        hour, minute, second, frame, subframe = payload[:5]
+        # Bits 5 and 6 select 24, 25, 30 drop-frame or 30 non-drop.
+        fps = (24, 25, 30, 30)[(hour >> 5) & 3]
+        if (hour >= 128 or (hour & 31) >= 24 or minute >= 60 or second >= 60
+                or frame >= fps or subframe >= 100):
+            _fail('Invalid SMPTE offset.')
+
+
 class _Reader:
     def __init__(self, data):
         self.data = data
@@ -213,6 +232,7 @@ def read_smf(path):
                     track['name'] = clean
                     name_tick = tick
                 else:
+                    _validate_omitted_meta(meta, payload)
                     notice('meta-event-omitted')
                 if meta in (0x51, 0x58, 0x59) and fmt == 1 and track_index:
                     notice('map-event-in-later-track')
