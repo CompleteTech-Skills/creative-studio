@@ -54,8 +54,10 @@ instance's `tracks.root.visible` step track overrides this default during both
 placements and gaps. Only drawings follow visibility changes. Contacts remain
 on the chart even when the actor is hidden.
 
-Shot boundaries appear on the Cuts lane. An explicit placement cut
-appears on the instance lane at the placement start, even in a standalone scene.
+Shot boundaries appear on the Cuts lane. Each placement transition appears
+on the instance lane, even in a standalone scene. A cut marks the placement
+start. An `interpolate` bar starts there and lasts `transition.frames` frames,
+once per placement even when the clip loops.
 
 Audio lanes group clips and mouth cues by speaker. Sounds without a speaker
 share a separate lane. Audio starts at the shot start plus `start_frame`
@@ -67,6 +69,9 @@ Animation3D sequence placement and shot
 positions are already sequence-relative. The chart groups enabled
 placements by actor and layer, or by layer alone when the actor is absent.
 Overlapping placements in the same group use additional numbered rows.
+On the placement lane, a `blend_in` bar covers the first `blend_in_frames`
+sequence frames and a `blend_out` bar covers the last `blend_out_frames`.
+Zero-length blends have no bar.
 
 The chart treats inline `actor_overrides` keys as offsets from the shot start
 and `weight_track` keys as offsets from the placement start. Both use sequence

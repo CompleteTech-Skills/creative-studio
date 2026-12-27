@@ -335,6 +335,31 @@ class DopesheetTests(unittest.TestCase):
             self.assertIn('Milo', label)
             self.assertIn('upper' if 'wave' in title else 'base', label)
 
+    def test_sequence_placement_blends_use_sequence_boundaries(self):
+        walk = {'id': 'walk', 'clip': {'id': 'walk'}, 'layer_id': 'body', 'enabled': True,
+                'start_frame': 0, 'duration_frames': 12, 'blend_in_frames': 2, 'blend_out_frames': 2}
+        turn = dict(walk, id='turn', clip={'id': 'turn'}, actor_id='Milo', start_frame=15,
+                    blend_in_frames=3, blend_out_frames=1, source_in_frame=5,
+                    playback_rate={'numerator': 2, 'denominator': 1})
+        still = dict(walk, id='still', start_frame=27, blend_in_frames=0, blend_out_frames=0)
+        sequence = {'total_frames': 39, 'shots': [
+            {'id': 'a', 'start_frame': 0, 'duration_frames': 12, 'clip_placements': [walk]},
+            {'id': 'b', 'start_frame': 12, 'duration_frames': 27,
+             'clip_placements': [turn, still, dict(turn, id='off', enabled=False)]}]}
+        chart = ds.from_animation3d_sequence(sequence)
+        svg = ds.to_svg(chart)
+        self.assertIn(svg, ds.to_html(chart))
+        bars = [(lane.findtext('{*}text'), bar.get('data-kind'), bar.get('data-frame'), bar.get('data-end'))
+                for lane in ET.fromstring(svg).findall('{*}g') for bar in lane.findall('{*}rect')]
+        self.assertCountEqual(bars, [
+            ('Layer: body', 'clip', '0', '12'),
+            ('Layer: body', 'blend_in', '0', '2'),
+            ('Layer: body', 'blend_out', '10', '12'),
+            ('Milo / Layer: body', 'clip', '15', '27'),
+            ('Milo / Layer: body', 'blend_in', '15', '18'),
+            ('Milo / Layer: body', 'blend_out', '26', '27'),
+            ('Layer: body', 'clip', '27', '39')])
+
     def test_sequence_inline_keys_use_shot_and_placement_origins(self):
         override = {'id': 'turn', 'keys': [{'time': {'frame': 3, 'subframe_ticks': 500000}}]}
         weight = {'id': 'fade', 'keys': [{'time': {'frame': 1, 'subframe_ticks': 125000}}]}
@@ -392,7 +417,7 @@ class DopesheetTests(unittest.TestCase):
                     self.assertNotEqual(result.returncode, 0)
                     self.assertEqual({p: p.read_bytes() for p in base.iterdir()}, original)
 
-    def test_production_placement_cuts_use_shot_origin_with_or_without_clips(self):
+    def test_production_placement_transitions_use_shot_origin_with_or_without_clips(self):
         placements = [
             {'clip': 'walk@1', 'start_frame': 2, 'end_frame': 8,
              'transition': {'kind': 'cut', 'frames': 0}},
@@ -411,11 +436,18 @@ class DopesheetTests(unittest.TestCase):
                 'tracks': {'root': {'keys': [{'frame': 0}]}}}
         for clips in ([], [clip]):
             with self.subTest(loaded=bool(clips)):
-                root = ET.fromstring(ds.to_svg(ds.from_production([scene], clips)))
+                chart = ds.from_production([scene], clips)
+                svg = ds.to_svg(chart)
+                self.assertIn(svg, ds.to_html(chart))
+                root = ET.fromstring(svg)
                 cuts = {lane.find('{*}text').text:
                         [mark.get('data-frame') for mark in lane.findall("{*}line[@data-kind='cut']")]
                         for lane in root.findall('{*}g')}
                 self.assertEqual(cuts, {'Cuts': ['144', '312'], 'Milo': ['314', '326']})
+                blends = [(lane.findtext('{*}text'), bar.get('data-frame'), bar.get('data-end'))
+                          for lane in root.findall('{*}g')
+                          for bar in lane.findall('{*}rect[@data-kind="interpolate"]')]
+                self.assertEqual(blends, [('Milo', '320', '322')])
 
     def test_production_overlap_gap_cuts_and_escaping(self):
         scene = {'shots': [

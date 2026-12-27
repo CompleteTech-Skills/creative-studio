@@ -186,9 +186,14 @@ def from_production(scenes, clips=()):
             placements = instance.get('clips', [])
             for i, placement in enumerate(placements):
                 start, end = placement['start_frame'], placement['end_frame']
-                add(lane, 'clip', origin + start, origin + end, placement['clip'])
-                if placement.get('transition', {}).get('kind') == 'cut':
-                    add(lane, 'cut', origin + start, label=placement['clip'])
+                placement_start = origin + start
+                add(lane, 'clip', placement_start, origin + end, placement['clip'])
+                transition = placement.get('transition', {})
+                if transition.get('kind') == 'cut':
+                    add(lane, 'cut', placement_start, label=placement['clip'])
+                elif transition.get('kind') == 'interpolate':
+                    add(lane, 'interpolate', placement_start, placement_start + transition['frames'],
+                        placement['clip'])
                 clip = lookup.get(placement['clip'])
                 if not clip:
                     continue
@@ -204,12 +209,12 @@ def from_production(scenes, clips=()):
                 # An early stop freezes elapsed time before exit can take effect.
                 drawing_visibility = visibility
                 if not visibility and clip.get('completion') == 'exit' and end - start >= duration:
-                    drawing_visibility = [(origin + start + duration, False)]
+                    drawing_visibility = [(placement_start + duration, False)]
                 if loop and (end - start + duration - 1) // duration > MAX_MARKS:
                     raise ValueError('Too many clip repetitions')
                 offsets = range(0, end - start, duration) if loop else (0,)
                 for offset in offsets:
-                    base = origin + start + offset
+                    base = placement_start + offset
                     limit = min(origin + end, base + duration)
                     for frame in clip_keys:
                         if base + frame <= limit and (not hold or frame == 0):
@@ -319,8 +324,14 @@ def from_animation3d_sequence(sequence):
             ends[row] = end
         lane = chart.lane(label if row == 0 else f'{label} ({row + 1})', 'Placement')
         ref = placement['clip']
-        add(lane, 'clip', start, end,
-            ref.get('id', placement.get('id', 'clip')) if isinstance(ref, dict) else ref)
+        clip_label = ref.get('id', placement.get('id', 'clip')) if isinstance(ref, dict) else ref
+        add(lane, 'clip', start, end, clip_label)
+        blend_in = placement.get('blend_in_frames', 0)
+        blend_out = placement.get('blend_out_frames', 0)
+        if blend_in:
+            add(lane, 'blend_in', start, start + blend_in, clip_label)
+        if blend_out:
+            add(lane, 'blend_out', end - blend_out, end, clip_label)
         if 'weight_track' in placement:
             track = placement['weight_track']
             add_track_keys(lane, track, start, f"Weight: {track['id']}")
@@ -408,7 +419,11 @@ def to_svg(chart):
     root = ET.Element('{' + SVG + '}svg', {'width': str(width), 'height': str(height),
                                           'viewBox': f'0 0 {width} {height}', 'role': 'img'})
     ET.SubElement(root, 'title').text = 'Read-only timing chart'
-    ET.SubElement(root, 'style').text = '.lane-label,.tick{font:12px monospace;fill:#202735}.clip{fill:#729ccc}.contact{fill:#e0a04c}.full_frame{fill:#278477}.audio{fill:#6355a5}.mouth_cue{fill:#bc5068}.key{fill:#242f45}.cut{stroke:#b44;stroke-width:%d}.event{fill:#a64c79}' % CUT_WIDTH
+    ET.SubElement(root, 'style').text = (
+        '.lane-label,.tick{font:12px monospace;fill:#202735}.clip{fill:#729ccc}'
+        '.interpolate,.blend_in{fill:#397448}.blend_out{fill:#b55521}'
+        '.contact{fill:#e0a04c}.full_frame{fill:#278477}.audio{fill:#6355a5}.mouth_cue{fill:#bc5068}'
+        '.key{fill:#242f45}.cut{stroke:#b44;stroke-width:%d}.event{fill:#a64c79}' % CUT_WIDTH)
     def fmt(value):
         return f'{value:.6f}'.rstrip('0').rstrip('.')
     for i in range(TICK_INTERVALS + 1):
