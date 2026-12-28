@@ -22,8 +22,9 @@ def capabilities():
                 limits=dict(LIMITS, record_bytes=MAX_RECORD_BYTES),
                 tolerances=dict(shortest_edge_m=MIN_EDGE_M, smallest_gap_m=MIN_GAP_M,
                                 seam_length_difference_m=LENGTH_TOLERANCE_M),
-                implemented=['strict-contract-validation', 'hash-bound-payload-verification'],
-                not_implemented=['panel-meshing', 'seam-stitching', 'cloth-simulation', 'body-collision',
+                implemented=['strict-contract-validation', 'hash-bound-payload-verification',
+                             'simple-panel-meshing-python-api'],
+                not_implemented=['internal-cutout-and-dart-meshing', 'tack-meshing', 'seam-stitching', 'cloth-simulation', 'body-collision',
                                  'blender-drape', 'fabric-textures'],
                 network_calls=False)
 
