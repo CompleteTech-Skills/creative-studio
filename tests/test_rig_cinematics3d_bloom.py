@@ -313,6 +313,40 @@ class BloomTests(unittest.TestCase):
                 np.testing.assert_allclose(result[4, 4], [expected, 0, 0, coverage], rtol=1e-14)
                 self.assertTrue(np.isfinite(result).all())
 
+    def test_hdr_glow_roundoff_at_float64_limit(self):
+        red = 9.98718408256842e307
+        image = frame(5)[:4]
+        image[..., 0] = red
+        doc = effect('glow', threshold=0, radius_pixels=2)
+        expected = float(Fraction(red) * 9 / 5)
+        for alpha in ('straight', 'premultiplied'):
+            with self.subTest(alpha=alpha), np.errstate(over='raise'):
+                result = apply_effect(image, doc, alpha=alpha)
+                self.assertEqual(result[2, 2, 0], expected)
+                self.assertTrue(np.isfinite(result).all())
+
+    def test_hdr_bloom_roundoff_at_float64_limit(self):
+        # The center sees the full image in a 9 by 9 window. Rounding
+        # before amplification can move the sum across the range boundary.
+        image = frame(7)[:, :2]
+        green = 1.1838466985678664e308
+        image[..., 1] = green
+        doc = effect('bloom', threshold=0, strength=3)
+        expected = float(Fraction(green) * (1 + Fraction(14 * 3, 81)))
+        with np.errstate(over='raise'):
+            result = apply_effect(image, doc, alpha='straight')
+        self.assertEqual(result[3, 0, 1], expected)
+
+    def test_hdr_bloom_roundoff_masks_overflow(self):
+        image = frame(4)[:, :3]
+        blue = 8.226731295132632e307
+        image[..., 2] = blue
+        doc = effect('bloom', threshold=0, strength=8)
+        with self.assertRaises(OverflowError):
+            float(Fraction(blue) * (1 + Fraction(12 * 8, 81)))
+        with np.errstate(over='raise'), self.assertRaisesRegex(ValueError, 'numeric range'):
+            apply_effect(image, doc, alpha='premultiplied')
+
     def test_hdr_bloom_rejects_unrepresentable_sum(self):
         image = frame(9)
         image[..., 0] = 5e307

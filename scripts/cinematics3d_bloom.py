@@ -129,7 +129,7 @@ def _signed_box(values, peak, coverage, threshold, premultiplied, radius,
     return result
 
 
-def _blur(rgb, coverage, threshold, premultiplied, radius, target, strength):
+def _blur(rgb, coverage, threshold, premultiplied, radius, strength):
     # Compare in covered units so small alpha cannot overflow straight RGB.
     with np.errstate(under='ignore'):
         cutoff = threshold * coverage if premultiplied else threshold
@@ -167,17 +167,13 @@ def _blur(rgb, coverage, threshold, premultiplied, radius, target, strength):
         floor = math.inf
     exact |= np.any((rgb > 0) & (excess > 0) & (light < floor), axis=(0, 1))
 
-    precise = {}
     for channel in range(3):
         plane = light[..., channel:channel + 1]
         if exact[channel]:
-            precise[channel] = _signed_box(
-                rgb[..., channel], peak[..., 0], coverage[..., 0], threshold,
-                premultiplied, radius, target[..., channel], strength)
             plane[:] = 0
         elif radius:
             plane[:] = _box_axis(_box_axis(plane, radius, 1), radius, 0)
-    return light, precise
+    return light, peak[..., 0], exact
 
 
 def apply_effect(frame, effect, *, alpha):
@@ -215,9 +211,10 @@ def apply_effect(frame, effect, *, alpha):
         raise ValueError('Filter exceeds work budget')
     coverage = result[..., 3:4]
     rgb = np.where(coverage > 0, result[..., :3], 0)
-    light, precise = _blur(rgb, coverage, params['threshold'], alpha == 'premultiplied',
-                           radius, result[..., :3], strength)
-    destination = coverage if alpha == 'premultiplied' else (coverage > 0)
+    premultiplied = alpha == 'premultiplied'
+    light, peak, exact = _blur(rgb, coverage, params['threshold'], premultiplied,
+                               radius, strength)
+    destination = coverage if premultiplied else (coverage > 0)
     # Two tiny factors can underflow together even for a bright halo.
     # For amplification, combine with coverage first to avoid overflow.
     if strength < 1:
@@ -233,12 +230,20 @@ def apply_effect(frame, effect, *, alpha):
     rescale = (gain > 1) & (np.abs(light) > limit / scale)
     light[rescale] /= scale
     target[rescale] /= scale
-    # Report true output overflow through the range check below.
     with np.errstate(over='ignore'):
         target += light * gain
         target[rescale] *= scale
-    for channel, values in precise.items():
-        target[..., channel] = values
+    # Rounding can either produce infinity or hide overflow. Allow for a
+    # kernel of additions per axis plus bright-pass and gain arithmetic.
+    # Only nonnegative channels take the fast path, so errors cannot be
+    # amplified by cancellation. Recompute from the untouched input.
+    margin = (2 * kernel + 16) * np.finfo(np.float64).eps
+    maxima = np.max(target, axis=(0, 1))
+    exact |= ~np.isfinite(maxima) | (maxima >= limit * (1 - margin))
+    for channel in np.flatnonzero(exact):
+        target[..., channel] = _signed_box(
+            rgb[..., channel], peak, coverage[..., 0], params['threshold'],
+            premultiplied, radius, frame[..., channel], strength)
     if not np.isfinite(result).all():
         raise ValueError('Frame values exceed numeric range')
     return result
