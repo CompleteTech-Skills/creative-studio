@@ -1,8 +1,10 @@
 """Offline handoff from tessellated CAD parts to native geometry."""
 import tempfile
 import unittest
+from fractions import Fraction
 from pathlib import Path
 import sys
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
 import numpy as np
@@ -59,7 +61,7 @@ class TessellationHandoffTests(unittest.TestCase):
                     np.testing.assert_array_equal(actual.triangles, expected.triangles)
 
     def test_invalid_input(self):
-        for bad in (0, -1, float('nan'), float('inf'), True, 1e10):
+        for bad in (0, -1, float('nan'), float('inf'), True, 1e10, Fraction(1, 10**400), 10**400):
             for key in ('linear_deflection', 'angular_deflection'):
                 args = dict(unit='mm', linear_deflection=0.01, angular_deflection=0.5)
                 args[key] = bad
@@ -70,6 +72,27 @@ class TessellationHandoffTests(unittest.TestCase):
                 prepare_parts([TessellatedPart('A', part('A').points, indices)], unit='m', linear_deflection=1, angular_deflection=1)
         with self.assertRaises(RigError):
             prepare_parts([part('A')], unit='in', linear_deflection=1, angular_deflection=1)
+
+    def test_rows_rejected_before_numpy_conversion(self):
+        valid_points = [[0, 0, 0], [1, 0, 0], [0, 1, 1]]
+        valid_faces = [[0, 1, 2]]
+        malformed = [([[0] * 100000] * 100000, valid_faces),
+                     (valid_points, [[0] * 100000] * 10),
+                     ([[[0], 0, 0]], valid_faces),
+                     (valid_points, [[0, [1], 2]]),
+                     (np.zeros((3, 3, 3)), valid_faces),
+                     (valid_points, np.zeros((1, 3, 1), dtype=int)),
+                     (np.zeros((3, 3), dtype=object), valid_faces)]
+        for points, faces in malformed:
+            with self.subTest(shape=(type(points), type(faces))), patch('opencad_step.np.asarray', side_effect=AssertionError('converted too early')):
+                with self.assertRaises(RigError):
+                    prepare_parts([TessellatedPart('A', points, faces)], unit='m', linear_deflection=1, angular_deflection=1)
+
+    def test_sequence_rows_are_accepted(self):
+        result = prepare_parts([TessellatedPart('A', [[0, 0, 0], [1, 0, 0], [0, 1, 1]],
+                                                  [(0, 1, 2)])],
+                               unit='m', linear_deflection=Fraction(1, 10), angular_deflection=1)
+        self.assertEqual(result.tessellation, {'deflection': 0.1, 'angular': 1.0})
 
     def test_cumulative_limits(self):
         for limits in ({'parts': 1}, {'vertices': 5}, {'triangles': 1}):

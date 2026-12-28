@@ -38,10 +38,17 @@ def prepare_parts(parts, *, unit, linear_deflection, angular_deflection, limits=
     Source arrays are not modified; each part retains its own index namespace.
     """
     require(isinstance(unit, str) and unit in ('mm', 'm'), 'OPENCAD_UNIT', 'Unit must be mm or m.')
+    deflections = []
     for value in (linear_deflection, angular_deflection):
-        require(isinstance(value, numbers.Real) and not isinstance(value, (bool, np.bool_))
-                and 0 < value <= 1e9 and math.isfinite(value),
+        require(isinstance(value, numbers.Real) and not isinstance(value, (bool, np.bool_)),
                 'OPENCAD_TESSELLATION', 'Deflections must be finite positive numbers at most 1e9.')
+        try:
+            value = float(value)
+        except (ValueError, TypeError, OverflowError):
+            require(False, 'OPENCAD_TESSELLATION', 'Deflections must be finite positive numbers at most 1e9.')
+        require(math.isfinite(value) and 0 < value <= 1e9,
+                'OPENCAD_TESSELLATION', 'Deflections must be finite positive numbers at most 1e9.')
+        deflections.append(value)
     ceilings = {key: LIMITS[key] for key in ('parts', 'vertices', 'triangles')}
     require(limits is None or isinstance(limits, dict), 'OPENCAD_LIMIT', 'Limits must be a mapping.')
     if limits is not None:
@@ -64,6 +71,18 @@ def prepare_parts(parts, *, unit, linear_deflection, angular_deflection, limits=
         triangles += len(part.triangles)
         require(vertices <= ceilings['vertices'] and triangles <= ceilings['triangles'],
                 'OPENCAD_LIMIT', 'Aggregate geometry exceeds the part budget.')
+        for values, kinds, scalar_type in ((part.points, 'fiu', numbers.Real),
+                                            (part.triangles, 'iu', numbers.Integral)):
+            if isinstance(values, np.ndarray):
+                require(values.ndim == 2 and values.shape[1] == 3 and values.dtype.kind in kinds,
+                        'OPENCAD_PARTS', 'Expected numeric Nx3 arrays.')
+            else:
+                for row in values:
+                    require(isinstance(row, (list, tuple, np.ndarray)) and
+                            (not isinstance(row, np.ndarray) or row.ndim == 1) and len(row) == 3 and
+                            all(isinstance(item, scalar_type) and not isinstance(item, (bool, np.bool_))
+                                for item in row),
+                            'OPENCAD_PARTS', 'Expected rows of three numeric scalars.')
     meshes = []
     for index, part in enumerate(parts):
         try:
@@ -87,4 +106,4 @@ def prepare_parts(parts, *, unit, linear_deflection, angular_deflection, limits=
                 'OPENCAD_PARTS', 'Converted bounds exceed the receipt range.')
         records.append(dict(id=mesh.id, name=mesh.name, vertices=len(mesh.positions),
                             triangles=len(mesh.triangles), bounds_m=dict(minimum=lower.tolist(), maximum=upper.tolist())))
-    return PreparedParts(geometry, records, dict(deflection=float(linear_deflection), angular=float(angular_deflection)))
+    return PreparedParts(geometry, records, dict(deflection=deflections[0], angular=deflections[1]))
