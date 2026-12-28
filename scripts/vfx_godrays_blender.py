@@ -48,11 +48,19 @@ def blocker_intersects_frustum(center, half_u, half_v, world_matrix, projection_
         for sign in (1, -1):
             if not polygon:
                 return False
+            def plane_distance(point):
+                distance = point[3] + sign * point[axis]
+                # Account for rounding in the projection and plane sum, while
+                # retaining the homogeneous scale of the clip coordinates.
+                tolerance = (8 * np.finfo(float).eps
+                             * max(abs(point[3]), abs(point[axis])))
+                return 0.0 if abs(distance) <= tolerance else distance
+
             clipped = []
             previous = polygon[-1]
-            prev_distance = previous[3] + sign * previous[axis]
+            prev_distance = plane_distance(previous)
             for current in polygon:
-                distance = current[3] + sign * current[axis]
+                distance = plane_distance(current)
                 if (distance >= 0) != (prev_distance >= 0):
                     fraction = prev_distance / (prev_distance - distance)
                     clipped.append(previous + fraction * (current - previous))

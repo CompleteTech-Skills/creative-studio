@@ -37,6 +37,18 @@ class BlockerPlacementTests(unittest.TestCase):
         self.assertFalse(self.intersects([0, 0, -.4], [.2, 0, 0], [0, .2, 0]))
         self.assertFalse(self.intersects([0, 0, -11], [.2, 0, 0], [0, .2, 0]))
 
+    def test_depth_plane_roundoff_and_real_gaps(self):
+        # Near 1 and far 100 yield a small negative distance at near contact.
+        projection = np.array([[1, 0, 0, 0], [0, 1, 0, 0],
+                               [0, 0, -101/99, -200/99], [0, 0, -1, 0]])
+        for scale in (1e-12, 1.0, 1e12):
+            self.projection = projection * scale
+            for depth, expected in ((-1, True), (-100, True),
+                                    (-1 + 1e-9, False), (-100 - 1e-9, False)):
+                with self.subTest(scale=scale, depth=depth):
+                    self.assertEqual(self.intersects([0, 0, depth], [.2, 0, 0],
+                                                     [0, .2, 0]), expected)
+
     def test_translated_rotated_camera(self):
         angle = math.pi / 2
         world = np.array([[math.cos(angle), 0, math.sin(angle), 5],
