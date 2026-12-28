@@ -69,6 +69,37 @@ class AxisTests(unittest.TestCase):
         pin = cylinder(.0098, [-.003, .003])
         self.assertEqual(find_revolute_axes(Geometry([mesh('flat', flat), mesh('pin', pin)])), [])
 
+    def test_short_cylinder_axes_must_align(self):
+        levels = [-.001, .001]
+        angle = np.deg2rad(5)
+        rotation = np.array([[1, 0, 0], [0, np.cos(angle), -np.sin(angle)],
+                             [0, np.sin(angle), np.cos(angle)]])
+        bore = cylinder(.01, levels)
+        pin = cylinder(.0098, levels)
+        for first, second, expected in [(bore, pin, 1), (bore @ rotation.T, pin, 0),
+                                        (bore, pin @ rotation.T, 0),
+                                        (bore @ rotation.T, pin @ rotation.T, 1)]:
+            geometry = Geometry([mesh('bore', first), mesh('pin', second)])
+            with self.subTest(expected=expected):
+                self.assertEqual(len(find_revolute_axes(geometry)), expected)
+
+    def test_point_cloud_ears_do_not_bridge_gap(self):
+        ears = mesh('ears', cylinder(.01, [-.03, -.02, .02, .03]))
+        for length, expected in [(.015, 0), (.019, 0), (.035, 1)]:
+            pin = mesh('pin', cylinder(.0098, [-length, length]))
+            for budget in (4096, 180):
+                with self.subTest(length=length, budget=budget):
+                    result = find_revolute_axes(Geometry([ears, pin]), max_vertices=budget)
+                    self.assertEqual(len(result), expected)
+
+    def test_dense_point_cloud_ears_do_not_bridge_gap(self):
+        band = np.linspace(.02, .021, 20)
+        ears = mesh('ears', cylinder(.01, np.concatenate([-band, band]), count=32))
+        for length, expected in [(.015, 0), (.025, 1)]:
+            pin = mesh('pin', cylinder(.0098, [-length, length]))
+            with self.subTest(length=length):
+                self.assertEqual(len(find_revolute_axes(Geometry([ears, pin]))), expected)
+
     def test_disconnected_meshed_ears_do_not_bridge_gap(self):
         count = 64
         def surface(levels):

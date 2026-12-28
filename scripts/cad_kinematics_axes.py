@@ -12,6 +12,9 @@ import math
 import numpy as np
 
 
+_MIN_ALIGNMENT = math.cos(math.radians(1))
+
+
 def _fit(points, direction):
     direction = direction / np.linalg.norm(direction)
     # Construct a stable cross-section basis.
@@ -47,9 +50,42 @@ def _fit(points, direction):
     lo, hi = float(axial.min()), float(axial.max())
     if hi - lo < radius * .05:
         return None
+    # Estimate each patch's own axis from the drift of its circle center
+    # with height. Linearizing squared radius for center c + slope * z
+    # adds two columns to the circle fit. Refit the constant center too,
+    # since the rings need not have identical angular sampling.
+    radial = xy - center
+    drift = np.column_stack((matrix, 2 * axial[:, None] * radial))
+    coefficients, _, rank, _ = np.linalg.lstsq(drift, (radial * radial).sum(axis=1), rcond=None)
+    if rank != 5:
+        return None
+    axis = direction + coefficients[3] * u + coefficients[4] * v
+    axis /= np.linalg.norm(axis)
+    if axis @ direction < _MIN_ALIGNMENT:
+        return None
     point = origin + center[0] * u + center[1] * v
-    return point, radius, residual, lo + float(origin @ direction), hi + float(origin @ direction)
+    height = float(origin @ direction)
+    return point, radius, residual, lo + height, hi + height, axis
 
+
+def _cloud_labels(axial, selected, radius):
+    """Find gaps between axial bands using the sample before proximity clipping."""
+    # Compare each gap with the distance to the next distinct height on
+    # either side. Look past within-ring scatter even on dense surfaces.
+    # Two end rings alone cannot distinguish a gap from a solid cylinder.
+    heights = np.sort(axial)
+    gaps = np.diff(heights)
+    tolerance = .01 * radius
+    steps = np.flatnonzero(gaps > 2 * tolerance)
+    low, high = heights[steps], heights[steps + 1]
+    left = np.searchsorted(heights, low - tolerance, side='right') - 1
+    right = np.searchsorted(heights, high + tolerance)
+    supported = (left >= 0) & (right < len(heights))
+    spacing = np.maximum(low[supported] - heights[left[supported]],
+                         heights[right[supported]] - high[supported])
+    interior = steps[supported]
+    cuts = interior[gaps[interior] > 2 * spacing]
+    return np.searchsorted(heights[cuts] + gaps[cuts] / 2, selected)
 
 
 def _sections(points, direction, vertices, triangles, indices):
@@ -75,25 +111,25 @@ def _sections(points, direction, vertices, triangles, indices):
     groups = np.split(order, cuts)
     fits = []
     boundaries = (sorted_radii[cuts - 1] + sorted_radii[cuts]) / 2
-    if triangles.size:
-        full_xy = np.column_stack(((vertices - origin) @ u, (vertices - origin) @ v))
-        full_radii = np.linalg.norm(full_xy - solution[:2], axis=1)
+    full_xy = np.column_stack(((vertices - origin) @ u, (vertices - origin) @ v))
+    full_radii = np.linalg.norm(full_xy - solution[:2], axis=1)
     for number, group in enumerate(groups):
         if len(group) >= max(12, len(points) // 20):
+            # Use the full topology or the entire bounded cloud sample.
+            # Other radii cannot supply support between bearing surfaces.
+            lower = radii[group].min() - band_margin
+            upper = radii[group].max() + band_margin
+            if number:
+                lower = max(lower, boundaries[number - 1])
+            if number < len(boundaries):
+                upper = min(upper, boundaries[number])
+            members = (full_radii >= lower) & (full_radii <= upper)
             if triangles.size:
-                # Classify the full mesh so paths through unsampled vertices
-                # remain connected, but paths through other radii cannot join
-                # distinct bearing surfaces.
-                lower = radii[group].min() - band_margin
-                upper = radii[group].max() + band_margin
-                if number:
-                    lower = max(lower, boundaries[number - 1])
-                if number < len(boundaries):
-                    upper = min(upper, boundaries[number])
-                members = (full_radii >= lower) & (full_radii <= upper)
                 labels = _surface_labels(triangles, members, indices[group])
             else:
-                labels = np.zeros(len(group), dtype=int)
+                labels = _cloud_labels((vertices[members] - origin) @ direction,
+                                       (points[group] - origin) @ direction,
+                                       np.median(radii[group]))
             for label in np.unique(labels):
                 patch = points[group[labels == label]]
                 if len(patch) >= 12:
@@ -190,7 +226,7 @@ def find_revolute_axes(geometry, *, max_pairs=4096, max_vertices=4096, proximity
             prepared.append(None)
             continue
         triangles = np.asarray(mesh.triangles)
-        vertices = np.asarray(values, dtype=float) if triangles.size else None
+        vertices = np.asarray(values, dtype=float) if triangles.size else points
         prepared.append((points, labels, points.min(axis=0), points.max(axis=0),
                          vertices, triangles, indices))
     result = []
@@ -222,8 +258,10 @@ def find_revolute_axes(geometry, *, max_pairs=4096, max_vertices=4096, proximity
             for fa, fb in itertools.product(
                     _component_sections(aa, aa_labels, direction, avertices, atriangles, aindices[amask]),
                     _component_sections(bb, bb_labels, direction, bvertices, btriangles, bindices[bmask])):
-                pa, ra, ea, alo, ahi = fa
-                pb, rb, eb, blo, bhi = fb
+                pa, ra, ea, alo, ahi, axis_a = fa
+                pb, rb, eb, blo, bhi, axis_b = fb
+                if axis_a @ axis_b < _MIN_ALIGNMENT:
+                    continue
                 if abs(ra - rb) > .1 * max(ra, rb):
                     continue
                 offset = np.linalg.norm(np.cross(pa - pb, direction))
