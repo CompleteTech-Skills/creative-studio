@@ -24,17 +24,27 @@ export function inspectIntersection(intersection, snap = 'point') {
   const indices = [face.a, face.b, face.c];
   const vertices = indices.map(index => object.getVertexPosition(index, new THREE.Vector3()).applyMatrix4(worldMatrix));
   const triangle = new THREE.Triangle(...vertices);
-  // getBarycoord returns null for a zero-area triangle.
   if (triangle.getArea() === 0) throw new Error('Degenerate posed triangle');
-  let selected = point.clone();
-  if (snap === 'vertex') {
-    selected = vertices.reduce((best, v) => v.distanceToSquared(point) < best.distanceToSquared(point) ? v : best).clone();
-  } else if (snap === 'edge') {
-    const candidates = vertices.map((v, i) => new THREE.Line3(v, vertices[(i + 1) % 3]).closestPointToPoint(point, true, new THREE.Vector3()));
-    selected = candidates.reduce((best, v) => v.distanceToSquared(point) < best.distanceToSquared(point) ? v : best).clone();
+  const selected = point.clone();
+  const barycentric = new THREE.Vector3();
+  if (snap === 'point') {
+    if (!triangle.getBarycoord(point, barycentric)) throw new Error('Degenerate posed triangle');
+  } else {
+    // Keep excluded corners exactly zero, even when a barycentric solve would round.
+    let bestDistance = Infinity;
+    for (let i = 0; i < 3; i++) {
+      const next = (i + 1) % 3;
+      const segment = new THREE.Line3(vertices[i], vertices[next]);
+      const t = snap === 'vertex' ? 0 : segment.closestPointToPointParameter(point, true);
+      const candidate = t === 0 ? segment.start : t === 1 ? segment.end : segment.at(t, new THREE.Vector3());
+      const distance = candidate.distanceToSquared(point);
+      if (distance < bestDistance) {
+        bestDistance = distance;
+        selected.copy(candidate);
+        barycentric.set(0, 0, 0).setComponent(i, 1 - t).setComponent(next, t);
+      }
+    }
   }
-  const barycentric = triangle.getBarycoord(selected, new THREE.Vector3());
-  if (!barycentric) throw new Error('Degenerate posed triangle');
   const factors = barycentric.toArray(), geometry = object.geometry;
   const uvAttribute = geometry.getAttribute('uv');
   const uv = uvAttribute ? indices.reduce((value, index, i) => value.addScaledVector(new THREE.Vector2().fromBufferAttribute(uvAttribute, index), factors[i]), new THREE.Vector2()) : null;

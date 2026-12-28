@@ -48,6 +48,26 @@ assert.deepEqual(posed.joints.map(j => j.name), ['joint0', 'joint1', 'joint2', '
 near(posed.fullWeightSum, 1); near(posed.retainedWeightSum, 1);
 const snapped = inspectIntersection(skinHit, 'vertex');
 vector(snapped.point, [1, 2, 3]); near(snapped.uv.x, 0); near(snapped.uv.y, 0);
+
+// A distinct joint at each corner exposes even tiny contributions from off-snap vertices.
+const corners = new THREE.BufferGeometry();
+corners.setAttribute('position', new THREE.Float32BufferAttribute([0,0,0, 7,0,0, 0,1,0], 3));
+corners.setAttribute('skinIndex', new THREE.Uint16BufferAttribute([0,0,0,0, 1,0,0,0, 2,0,0,0], 4));
+corners.setAttribute('skinWeight', new THREE.Float32BufferAttribute([1,0,0,0, 1,0,0,0, 1,0,0,0], 4));
+const cornerMesh = new THREE.SkinnedMesh(corners, skin.material);
+cornerMesh.bind(new THREE.Skeleton([new THREE.Bone(), new THREE.Bone(), new THREE.Bone()]));
+cornerMesh.updateMatrixWorld(true);
+for (const [mode, x, y, ids, factors] of [
+  ['vertex', 6.5, .02, [1], [0, 1, 0]],
+  ['edge', 5.24, .18, [1, 2], [0, .75, .25]],
+]) {
+  const cornerRay = new THREE.Raycaster(new THREE.Vector3(x, y, 1), new THREE.Vector3(0, 0, -1));
+  const result = inspectIntersection(cornerRay.intersectObject(cornerMesh)[0], mode);
+  assert.deepEqual(result.joints.map(j => j.index), ids);
+  vector(result.barycentric, factors);
+  assert.equal(result.barycentric.x, 0);
+}
+
 // Half-float attributes must be decoded just as they are during skinning.
 const halfIndices = new THREE.Float16BufferAttribute(new Uint16Array(12), 4);
 const halfWeights = new THREE.Float16BufferAttribute(new Uint16Array(12), 4);
