@@ -109,6 +109,8 @@ def expand_pattern(pattern, plane, *, max_instances=MAX_INSTANCES):
             pitch_y = _number(pattern['pitch_y'], 'pitch_y', zero=rows == 1)
             if (columns > 1 and pitch_x < diameter) or (rows > 1 and pitch_y < diameter):
                 raise ValueError('bore clearance circles overlap or coincide')
+            step_x = tuple(pitch_x * a for a in x)
+            step_y = tuple(pitch_y * b for b in y)
             extent_x = (columns - 1) / 2 * pitch_x
             extent_y = (rows - 1) / 2 * pitch_y
             # Translation can cancel most of an offset, hiding its rounding
@@ -147,16 +149,32 @@ def expand_pattern(pattern, plane, *, max_instances=MAX_INSTANCES):
     # Neighboring coordinates differ by at most three diameters. For huge
     # bores scale before subtraction so even a sum of three products fits.
     scale = 0.125 if diameter > sys.float_info.max / 16 else 1.0
+    placement_tolerance = diameter * 1e-6
+
+    def check_step(previous, current, expected):
+        actual = tuple(b - a for a, b in zip(previous, current))
+        if math.dist(actual, expected) > placement_tolerance:
+            raise ValueError('world coordinates cannot preserve the grid pitch')
+
+    points = []
     buckets = {}
     for point, offset in centers():
         # Translation can distort the pattern within the plane even when
         # the rounded centers still satisfy clearance. Check all three axes.
-        allowance = min(diameter * 1e-6,
+        allowance = min(placement_tolerance,
                         2 * math.hypot(*(math.ulp(c) for c in point))
                         + 8 * math.ulp(diameter))
         displacement = tuple(p - c for p, c in zip(point, center))
         if math.dist(displacement, offset) > allowance:
             raise ValueError('world coordinates cannot preserve the bore offset')
+        # Combining projected offsets can erase a small step even at the
+        # origin. Compare row-major neighbors with independently projected pitches.
+        if kind == 'rect_grid':
+            if len(points) % columns:
+                check_step(points[-1], point, step_x)
+            if len(points) >= columns:
+                check_step(points[-columns], point, step_y)
+        points.append(point)
         key = tuple((n * dd) // (d * dn)
                     for n, d in (coordinate.as_integer_ratio() for coordinate in point))
         scaled_point = tuple(c * scale for c in point)
@@ -168,11 +186,11 @@ def expand_pattern(pattern, plane, *, max_instances=MAX_INSTANCES):
                                       math.fsum(a*b for a, b in zip(difference, y)))
                 # Permit normal coordinate rounding, but never hide a material
                 # loss of clearance at very large translations.
-                pair_allowance = min(diameter * 1e-6,
+                pair_allowance = min(placement_tolerance,
                                      allowance + other_allowance + offset_allowance)
                 if distance < (diameter - pair_allowance) * scale:
                     raise ValueError('world coordinates cannot preserve bore clearance')
         buckets.setdefault(key, []).append((scaled_point, allowance))
 
     return [{'center': point, 'x_axis': x, 'y_axis': y, 'z_axis': z}
-            for point, _ in centers()]
+            for point in points]

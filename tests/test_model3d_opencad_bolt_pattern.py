@@ -159,6 +159,24 @@ class BoltPatternTests(unittest.TestCase):
             with self.subTest(pattern=pattern), self.assertRaises(ValueError):
                 expand_pattern(pattern, plane)
 
+    def test_rotated_grid_must_preserve_both_pitch_vectors(self):
+        plane = {'center': (0, 0, 0), 'normal': (0, 0, 1), 'reference': (1, 1, 0)}
+        grid = {'type': 'rect_grid', 'columns': 2, 'rows': 2,
+                'clearance_diameter': .002}
+        for px, py in ((.004, 2**44), (2**44, .004)):
+            pattern = {**grid, 'pitch_x': px, 'pitch_y': py}
+            with self.subTest(px=px, py=py):
+                # At 45 degrees the short pitch shrinks to about 2.76 mm.
+                with self.assertRaises(ValueError):
+                    expand_pattern(pattern, plane)
+                aligned = {**plane, 'reference': (1, 0, 0)}
+                self.assertEqual(len(expand_pattern(pattern, aligned)), 4)
+
+        # The step can retain its length but lose its Y component entirely.
+        with self.assertRaises(ValueError):
+            expand_pattern({**grid, 'pitch_x': 2**-8, 'pitch_y': 2**44},
+                           {**plane, 'reference': (1, .001, 0)})
+
     def test_world_rounding_cannot_destroy_clearance(self):
         plane = {'center': (1e15, 0, 0), 'normal': (0, 0, 1), 'reference': (1, 0, 0)}
         grid = {'type': 'rect_grid', 'columns': 2, 'rows': 1,
