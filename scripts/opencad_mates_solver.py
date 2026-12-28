@@ -113,6 +113,20 @@ def _step(state, parts, step):
     return updated
 
 
+def _same_angular_branches(sample, reference, mates):
+    """Unwrap sampled direction logarithms near pi for differentiation."""
+    start = 0
+    for mate in mates:
+        start += 1 if mate['type'] == 'coplanar' else 3
+        angular = sample[start:start+3]
+        base = reference[start:start+3]
+        angle = np.linalg.norm(angular)
+        if angle > math.pi / 2 and np.linalg.norm(base) > math.pi / 2 and angular @ base < 0:
+            angular *= (angle - 2 * math.pi) / angle
+        start += 3
+    return sample
+
+
 def solve_mates(graph, datum_sets, transforms, *, max_iterations=100,
                 position_tolerance=1e-5, angle_tolerance=1e-4):
     """Solve supported mates without mutating inputs, anchored at the supplied pose.
@@ -160,8 +174,10 @@ def solve_mates(graph, datum_sets, transforms, *, max_iterations=100,
         h = 1e-6
         for col in range(jac.shape[1]):
             delta = np.zeros(jac.shape[1]); delta[col] = h
-            jac[:, col] = (_evaluate(mates, datums, _step(state, parts, delta))[0] -
-                           _evaluate(mates, datums, _step(state, parts, -delta))[0]) / (2*h)
+            plus = _evaluate(mates, datums, _step(state, parts, delta))[0]
+            minus = _evaluate(mates, datums, _step(state, parts, -delta))[0]
+            jac[:, col] = (_same_angular_branches(plus, residual, mates) -
+                           _same_angular_branches(minus, residual, mates)) / (2*h)
         gradient = jac.T @ residual
         # Do not declare stationarity at a scale larger than the requested accuracy.
         stationarity = min(1e-10, position_tolerance * 1e-3, angle_tolerance * 1e-3)

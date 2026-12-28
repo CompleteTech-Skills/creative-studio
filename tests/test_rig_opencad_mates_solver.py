@@ -1,5 +1,6 @@
 """Numeric mate solver behavior and input preservation."""
 from copy import deepcopy
+import math
 from pathlib import Path
 import sys
 import unittest
@@ -62,6 +63,23 @@ class MateSolverTest(unittest.TestCase):
         self.assertEqual(result['diagnostic'], 'CONVERGED')
         np.testing.assert_allclose(result['transforms']['spacer']['translation'], untouched['translation'])
         self.assertTrue(all(r['angle_rad'] < 1e-4 for r in result['residuals']))
+
+    def test_near_antiparallel_mates_converge(self):
+        for mate_type in ('coplanar', 'coaxial', 'concentric'):
+            for ground_b in (False, True):
+                for gap in (7.5e-7, 1e-8):
+                    with self.subTest(mate_type=mate_type, ground_b=ground_b, gap=gap):
+                        sets, graph, poses = fixture()
+                        mate = dict(graph['mates'][1 if mate_type == 'coplanar' else 0], type=mate_type)
+                        mate.pop('offset_m', None)
+                        graph['mates'] = [mate]
+                        if ground_b:
+                            graph['grounded_part_id'] = 'flange'
+                        poses['shaft'] = dict(translation=[0, 0, 0], quaternion=[0, 0, 0, 1])
+                        poses['flange'] = dict(translation=[0, 0, 0], quaternion=[math.cos(gap/2), 0, 0, math.sin(gap/2)])
+                        result = solver.solve_mates(graph, sets, poses)
+                        self.assertEqual(result['diagnostic'], 'CONVERGED')
+                        self.assertLessEqual(result['residuals'][0]['angle_rad'], 1e-4)
 
     def test_small_plane_error_is_corrected(self):
         sets, graph, poses = fixture()
