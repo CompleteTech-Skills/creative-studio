@@ -62,6 +62,31 @@ class TruePositionTests(unittest.TestCase):
         self.assertTrue(self.evaluate(modifier="RFS", dx_m=0.00004).passed)
         self.assertFalse(self.evaluate(modifier="RFS", dx_m=0.00004001).passed)
 
+    def test_bonus_boundary(self):
+        for surface, modifier in (("hole", "MMC"), ("shaft", "LMC")):
+            with self.subTest(surface=surface, modifier=modifier):
+                args = dict(surface=surface, modifier=modifier,
+                            minimum_m=0.0079, maximum_m=0.008,
+                            largest_inscribed_m=0.00793, smallest_circumscribed_m=0.00799)
+                self.assertTrue(self.evaluate(**args, dx_m=0.000055).passed)
+                self.assertFalse(self.evaluate(**args, dx_m=0.00005500000000001).passed)
+
+    def test_each_diameter_must_meet_size_limits(self):
+        for surface in ("hole", "shaft"):
+            for modifier in ("MMC", "LMC", "RFS"):
+                for sizes in (dict(largest_inscribed_m=0.00449),
+                              dict(smallest_circumscribed_m=0.00471)):
+                    with self.subTest(surface=surface, modifier=modifier, **sizes):
+                        result = self.evaluate(surface=surface, modifier=modifier, dx_m=0, **sizes)
+                        self.assertFalse(result.passed)
+                        self.assertEqual(result.bonus_m, 0)
+
+    def test_measured_diameter_order(self):
+        with self.assertRaises(ValueError):
+            self.evaluate(largest_inscribed_m=0.00465, smallest_circumscribed_m=0.00455)
+        self.assertTrue(self.evaluate(largest_inscribed_m=0.0046,
+                                      smallest_circumscribed_m=0.0046).passed)
+
     def test_two_axis_deviation(self):
         self.assertAlmostEqual(self.evaluate(dx_m=0.00003, dy_m=0.00004).deviation_m, 0.0001)
 
