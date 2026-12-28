@@ -607,7 +607,7 @@ def _slot(slot_root=None):
 
 
 def _run_process(command, root, *, memory_bytes, output_bytes, timeout=None, deadline=None,
-                 cancel_token=None, progress=None, label='simulation', slot_root=None):
+                 cancel_token=None, progress=None, label='simulation', slot_root=None, environment_root=None):
     stdout = root / (label + '-stdout.log')
     stderr = root / (label + '-stderr.log')
     start = time.monotonic()
@@ -615,6 +615,9 @@ def _run_process(command, root, *, memory_bytes, output_bytes, timeout=None, dea
         deadline = min(deadline, start + timeout) if deadline is not None else start + timeout
     peak = 0
     process = None
+
+    def output_size():
+        return _tree_size(root) + (_tree_size(environment_root) if environment_root is not None and environment_root != root else 0)
 
     def check_deadline():
         if cancel_token is not None and cancel_token.is_set():
@@ -627,12 +630,12 @@ def _run_process(command, root, *, memory_bytes, output_bytes, timeout=None, dea
         with _slot(slot_root) as lock, stdout.open('wb') as out, stderr.open('wb') as err, \
                 guarded_worker(command, lock=lock, stop=_stop, check_launch=check_deadline,
                                cwd=root, stdin=subprocess.DEVNULL,
-                               stdout=out, stderr=err, env=_environment(root)) as process:
+                               stdout=out, stderr=err, env=_environment(environment_root or root)) as process:
             while process.poll() is None:
                 check_deadline()
                 peak = max(peak, _rss(process.pid))
                 require(peak <= memory_bytes, 'PHYSICS_RESOURCE_LIMIT', 'Worker RSS exceeded the configured memory cap.', category='resource-exhaustion')
-                require(_tree_size(root) <= output_bytes and stdout.stat().st_size <= MAX_LOG_BYTES and stderr.stat().st_size <= MAX_LOG_BYTES,
+                require(output_size() <= output_bytes and stdout.stat().st_size <= MAX_LOG_BYTES and stderr.stat().st_size <= MAX_LOG_BYTES,
                         'PHYSICS_RESOURCE_LIMIT', 'Worker files/logs exceeded the configured output cap.', category='resource-exhaustion')
                 if progress is not None:
                     progress(dict(status='running', elapsed_seconds=time.monotonic()-start,
@@ -643,7 +646,7 @@ def _run_process(command, root, *, memory_bytes, output_bytes, timeout=None, dea
             # than its budget. Stop any owned descendants before checking the
             # settled inventory and before trusting or reading worker reports.
             _stop(process)
-            require(_tree_size(root) <= output_bytes and stdout.stat().st_size <= MAX_LOG_BYTES and stderr.stat().st_size <= MAX_LOG_BYTES,
+            require(output_size() <= output_bytes and stdout.stat().st_size <= MAX_LOG_BYTES and stderr.stat().st_size <= MAX_LOG_BYTES,
                     'PHYSICS_RESOURCE_LIMIT', 'Worker files/logs exceeded the configured output cap.', category='resource-exhaustion')
             if process.returncode != 0 and (root/'worker-report.json').is_file() and (root/'worker-report.json').stat().st_size <= 32768:
                 failure=parse((root/'worker-report.json').read_bytes())

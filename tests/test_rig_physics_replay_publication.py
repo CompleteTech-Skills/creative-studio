@@ -5,6 +5,7 @@ from pathlib import Path
 import shutil
 import sys
 import tempfile
+import time
 import unittest
 from unittest.mock import patch
 
@@ -39,6 +40,14 @@ class ReplayPublicationTests(unittest.TestCase):
 
     def worker(self, command, root, **kwargs):
         job = p.parse((root / 'worker-job.json').read_bytes())
+        runtime = kwargs['environment_root']
+        self.assertNotEqual(runtime, root)
+        cache = runtime / '.config/blender/4.5/extensions/.cache/compat.dat'
+        cache.parent.mkdir(parents=True, exist_ok=True)
+        cache.write_bytes(b'Blender runtime cache')
+        for stream in ('stdout', 'stderr'):
+            (root / (kwargs['label'] + '-' + stream + '.log')).write_bytes(
+                (kwargs['label'] + ' ' + stream).encode() if stream == 'stdout' else b'')
         count = len(p.parse((root / 'source-cache/states.json').read_bytes())['samples'])
         scene = root / 'scene.blend'
         previews = []
@@ -77,22 +86,28 @@ class ReplayPublicationTests(unittest.TestCase):
         self.assertEqual((next(self.root.glob('.physics-export-*')) / 'foreign').read_bytes(), b'keep')
         manifest = p.parse((self.out / 'replay.json').read_bytes())
         self.assertEqual(manifest['reports'], result['reports'])
+        names = {item['path'] for item in manifest['files']}
+        self.assertEqual(names | {'replay.json'},
+                         {path.relative_to(self.out).as_posix() for path in self.out.rglob('*') if path.is_file()})
+        self.assertTrue({mode + '-' + stream + '.log' for mode in ('render-replay', 'reopen-replay')
+                         for stream in ('stdout', 'stderr')} <= names)
         for item in manifest['files']:
             data = (self.out / item['path']).read_bytes()
             self.assertEqual((len(data), p.digest(data)), (item['bytes'], item['sha256']))
 
     def test_workspace_changed_before_copy(self):
         publish = publication.publish_checked_directory
-        for name in ('preview.png', 'scene.blend', 'source-cache/states.json', 'extra', 'link'):
+        for name in ('preview.png', 'scene.blend', 'source-cache/states.json', 'render-replay-stdout.log',
+                     'reopen-replay-stderr.log', 'extra', 'link'):
             with self.subTest(name=name):
-                def mutate(destination, build):
+                def mutate(destination, build, **kwargs):
                     def changed():
                         root = Path(self.workspace)
                         if name == 'extra': (root / name).write_bytes(b'extra')
                         elif name == 'link': (root / name).symlink_to(root / 'scene.blend')
                         else: (root / name).write_bytes(b'changed')
                         return build()
-                    return publish(destination, changed)
+                    return publish(destination, changed, **kwargs)
                 def capture(command, root, **kwargs):
                     self.workspace = root
                     self.worker(command, root, **kwargs)
@@ -102,6 +117,24 @@ class ReplayPublicationTests(unittest.TestCase):
                      patch.object(p, '_run_process', side_effect=capture):
                     with self.assertRaises(p.BackendError): replay.render_direct_cache(self.cache, self.out)
                 self.assertFalse(self.out.exists())
+
+    def test_deadline_expires_after_staged_verification(self):
+        verify = publication._verify_payload
+        monotonic = time.monotonic
+        elapsed = 0
+
+        def verify_late(fd, expected):
+            nonlocal elapsed
+            verify(fd, expected)
+            elapsed = 301
+
+        with patch.object(publication, '_verify_payload', side_effect=verify_late), \
+             patch.object(time, 'monotonic', side_effect=lambda: monotonic() + elapsed):
+            with self.assertRaises(p.BackendError) as caught:
+                self.run_replay()
+        self.assertEqual(elapsed, 301)
+        self.assertEqual(caught.exception.report['code'], 'PHYSICS_TIMEOUT')
+        self.assertFalse(self.out.exists())
 
     def test_staged_changes_rejected_and_existing_destination_preserved(self):
         verify = publication._verify_payload

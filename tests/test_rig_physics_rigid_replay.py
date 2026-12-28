@@ -137,15 +137,15 @@ class NativeReplayTests(unittest.TestCase):
     def test_expired_replay_deadline_prevents_publication(self):
         cache = Path(__file__).resolve().parent/'results/physics-backends-20261024/pybullet-demo/cache'
         import physics_publication as publication
-        monotonic, publish = time.monotonic, publication.publish_checked_directory
+        monotonic, verify = time.monotonic, publication._verify_payload
         elapsed = 0
 
-        def publish_late(destination, build_files):
+        def verify_late(fd, expected):
             nonlocal elapsed
-            elapsed = 301  # Both workers have exited before publication.
-            return publish(destination, build_files)
+            verify(fd, expected)
+            elapsed = 301  # Staging and verification have completed.
 
-        with tempfile.TemporaryDirectory() as tmp, patch.object(publication, 'publish_checked_directory', side_effect=publish_late), \
+        with tempfile.TemporaryDirectory() as tmp, patch.object(publication, '_verify_payload', side_effect=verify_late), \
                 patch.object(time, 'monotonic', side_effect=lambda: monotonic() + elapsed):
             destination = Path(tmp)/'replay'
             with self.assertRaises(p.BackendError) as raised:

@@ -943,6 +943,13 @@ class PhysicsBackendAdmissionTests(unittest.TestCase):
         self.assertFalse((self.root/'locked-stdout.log').exists())
         with physics._slot(shared):pass
 
+    def test_separate_worker_home_counts_toward_output_budget(self):
+        with tempfile.TemporaryDirectory() as runtime:
+            code = 'import os;open(os.path.join(os.environ["HOME"],"cache"),"wb").write(b"x"*70000)'
+            error_code(self, 'PHYSICS_RESOURCE_LIMIT', lambda: physics._run_process(
+                [sys.executable, '-I', '-c', code], self.root, timeout=5, memory_bytes=1024**3,
+                output_bytes=65536, environment_root=Path(runtime)))
+
     def test_default_slot_stays_shared_and_isolation_is_opt_in(self):
         with patch.object(physics.tempfile,'gettempdir',return_value=str(self.root)):
             with patch.dict(os.environ):

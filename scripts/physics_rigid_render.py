@@ -89,7 +89,8 @@ def render_direct_cache(cache, destination, executable=None):
     started = time.monotonic()
     destination = p._new_destination(destination)
     initial = p.verify_cache(cache)
-    with tempfile.TemporaryDirectory(prefix='hatch-physics-prepared-') as temporary:
+    with tempfile.TemporaryDirectory(prefix='hatch-physics-prepared-') as temporary, \
+            tempfile.TemporaryDirectory(prefix='hatch-physics-runtime-') as runtime:
         root = Path(temporary)
         source = root/'source-cache'
         source.mkdir(mode=0o700)
@@ -155,7 +156,14 @@ def render_direct_cache(cache, destination, executable=None):
             if report_path.exists(): report_path.unlink()
             p._run_process(backend._command(root), root, deadline=deadline,
                            memory_bytes=world['budgets']['memory_bytes'],
-                           output_bytes=min(world['budgets']['temporary_bytes'], p.MAX_CACHE_BYTES), label=mode)
+                           output_bytes=min(world['budgets']['temporary_bytes'], p.MAX_CACHE_BYTES), label=mode,
+                           environment_root=Path(runtime))
+            with p._Reader(root) as reader:
+                for stream in ('stdout', 'stderr'):
+                    name = mode+'-'+stream+'.log'
+                    payload = reader.read(name, p.MAX_LOG_BYTES)
+                    bindings[name] = p.digest(payload)
+                    sizes[name] = len(payload)
             _unchanged(root, bindings)
             with p._Reader(root) as reader:
                 report_bytes = reader.read('worker-report.json', p.MAX_DOCUMENT_BYTES)
@@ -238,7 +246,7 @@ def render_direct_cache(cache, destination, executable=None):
         except ImportError as exc:
             raise p.BackendError('PHYSICS_DEPENDENCY', 'Install the reviewed shared exclusive publication primitive (#198).') from exc
         try:
-            publish_checked_directory(destination, build_files)
+            publish_checked_directory(destination, build_files, before_commit=lambda: p._remaining(deadline))
         except p.BackendError:
             raise
         except DirectoryCleanupError:
