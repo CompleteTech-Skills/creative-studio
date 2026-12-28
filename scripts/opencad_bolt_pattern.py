@@ -12,6 +12,7 @@ instance. Output centers and frame axes are tuples in world coordinates. This
 checks planar clearance between equal circular bores, not solid interference.
 """
 import math
+import sys
 from collections.abc import Mapping, Sequence
 from itertools import product
 
@@ -86,6 +87,7 @@ def expand_pattern(pattern, plane, *, max_instances=MAX_INSTANCES):
         x = _cross(y, z)
         diameter = _number(pattern['clearance_diameter'], 'clearance_diameter')
         kind = pattern['type']
+        angle_allowance = 0.0
         if kind == 'bolt_circle':
             count = _count(pattern['count'], 'count')
             if count > limit:
@@ -96,6 +98,9 @@ def expand_pattern(pattern, plane, *, max_instances=MAX_INSTANCES):
                     chord, diameter, rel_tol=2 * math.ulp(1.0)):
                 raise ValueError('bore clearance circles overlap or coincide')
             extent_x = extent_y = pitch / 2
+            # Multiplication and division round each angle. Allow two ulps
+            # of a full turn per endpoint, converted to arc length.
+            angle_allowance = 4 * math.ulp(math.tau) * extent_x
         elif kind == 'rect_grid':
             columns = _count(pattern['columns'], 'columns')
             rows = _count(pattern['rows'], 'rows')
@@ -135,6 +140,10 @@ def expand_pattern(pattern, plane, *, max_instances=MAX_INSTANCES):
     # before allocating placement dictionaries. Integer ratios avoid overflow
     # and loss of precision when coordinates are large or the diameter is tiny.
     dn, dd = diameter.as_integer_ratio()
+
+    # Neighboring coordinates differ by at most three diameters. For huge
+    # bores scale before subtraction so even a sum of three products fits.
+    scale = 0.125 if diameter > sys.float_info.max / 16 else 1.0
     buckets = {}
     for point, offset in centers():
         # Translation can distort the pattern within the plane even when
@@ -147,19 +156,20 @@ def expand_pattern(pattern, plane, *, max_instances=MAX_INSTANCES):
             raise ValueError('world coordinates cannot preserve the bore offset')
         key = tuple((n * dd) // (d * dn)
                     for n, d in (coordinate.as_integer_ratio() for coordinate in point))
+        scaled_point = tuple(c * scale for c in point)
         for delta in product((-2, -1, 0, 1, 2), repeat=3):
             neighbor = tuple(k + step for k, step in zip(key, delta))
             for other, other_allowance in buckets.get(neighbor, ()):
-                difference = tuple(a - b for a, b in zip(point, other))
+                difference = tuple(a - b for a, b in zip(scaled_point, other))
                 distance = math.hypot(math.fsum(a*b for a, b in zip(difference, x)),
                                       math.fsum(a*b for a, b in zip(difference, y)))
                 # Permit normal coordinate rounding, but never hide a material
                 # loss of clearance at very large translations.
                 pair_allowance = min(diameter * 1e-6,
-                                     allowance + other_allowance)
-                if distance < diameter - pair_allowance:
+                                     allowance + other_allowance + angle_allowance)
+                if distance < (diameter - pair_allowance) * scale:
                     raise ValueError('world coordinates cannot preserve bore clearance')
-        buckets.setdefault(key, []).append((point, allowance))
+        buckets.setdefault(key, []).append((scaled_point, allowance))
 
     return [{'center': point, 'x_axis': x, 'y_axis': y, 'z_axis': z}
             for point, _ in centers()]

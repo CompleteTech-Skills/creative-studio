@@ -92,6 +92,27 @@ class BoltPatternTests(unittest.TestCase):
             expand_pattern({**pattern, 'count': 2, 'pitch_diameter': 2 * tiny,
                             'clearance_diameter': 3 * tiny}, plane)
 
+    def test_dense_circle_tangency_and_overlap(self):
+        plane = {'center': (0, 0, 0), 'normal': (0, 0, 1), 'reference': (1, 0, 0)}
+        chord = .2 * math.sin(math.pi / 360)
+        pattern = {'type': 'bolt_circle', 'count': 360, 'pitch_diameter': .2,
+                   'clearance_diameter': chord}
+        self.assertEqual(len(expand_pattern(pattern, plane)), 360)
+        with self.assertRaisesRegex(ValueError, 'overlap'):
+            expand_pattern({**pattern, 'clearance_diameter': chord * (1 + 1e-12)}, plane)
+
+    def test_large_tangent_grid_projection(self):
+        grid = {'type': 'rect_grid', 'columns': 3, 'rows': 1,
+                'pitch_x': 1e308, 'pitch_y': 0, 'clearance_diameter': 1e308}
+        for reference in ((1, 1, 0), (1, 0, 0)):
+            plane = {'center': (0, 0, 0), 'normal': (0, 0, 1), 'reference': reference}
+            with self.subTest(reference=reference):
+                centers = [p['center'] for p in expand_pattern(grid, plane)]
+                self.assertEqual(len(centers), 3)
+                self.assertEqual(centers[1], (0, 0, 0))
+                for outer in (centers[0], centers[2]):
+                    self.assertTrue(math.isclose(math.hypot(*outer), 1e308))
+
     def test_oblique_rounding_cannot_hide_overlap(self):
         plane = {'center': (1e15, 0, 0), 'normal': (1, -1, 0),
                  'reference': (1, 1, 0)}
