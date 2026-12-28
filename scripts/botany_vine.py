@@ -2,7 +2,8 @@
 
 ``grow_vines`` returns branches of (position, outward unit normal) pairs. Mesh
 winding defines outward; callers must supply a consistently oriented surface.
-Distances and coordinates are in metres. No geometry or assets are generated.
+Coordinates use metres with +Y up and X and Z horizontal.
+No geometry or assets are generated.
 """
 
 import math
@@ -166,7 +167,7 @@ def grow_vines(triangles, roots, *, standoff_m=0.05, step_m=0.15,
         branch = [(point, normal)]
         branches.append(branch)
         for _ in range(steps):
-            up = _sub((0, 0, 1), _mul(normal, normal[2]))
+            up = _sub((0, 1, 0), _mul(normal, normal[1]))
             up = _unit(up)
             if direction is None:
                 direction = up or _unit(_cross(normal, (1, 0, 0))) or _unit(_cross(normal, (0, 1, 0)))

@@ -5,24 +5,36 @@ from scripts.botany_vine import grow_vines
 
 
 def wall():
-    return [((-5, 0, 0), (5, 0, 0), (5, 0, 8)),
-            ((-5, 0, 0), (5, 0, 8), (-5, 0, 8))]
+    return [((-5, 0, 0), (5, 0, 0), (5, 8, 0)),
+            ((-5, 0, 0), (5, 8, 0), (-5, 8, 0))]
 
 
 def cylinder(n=24):
     vertices = [(math.cos(2 * math.pi * i / n), math.sin(2 * math.pi * i / n)) for i in range(n)]
     faces = []
     for i in range(n):
-        x, y = vertices[i]
+        x, z = vertices[i]
         a, b = vertices[(i + 1) % n]
-        faces.extend([((x, y, 0), (a, b, 0), (a, b, 8)),
-                      ((x, y, 0), (a, b, 8), (x, y, 8))])
+        faces.extend([((x, 0, z), (a, 8, b), (a, 0, b)),
+                      ((x, 0, z), (x, 8, z), (a, 8, b))])
     return faces
 
 
 class VineTests(unittest.TestCase):
+    def test_stem_climbs_along_y_on_x_facing_wall(self):
+        face = ((0, 0, 0), (0, 4, 0), (0, 0, 4))
+        for bias in (0.8, 1.0):
+            with self.subTest(bias=bias):
+                stem, = grow_vines([face], [(0.05, 1, 1)], steps=4,
+                                   branch_probability=0, upward_bias=bias)
+                self.assertEqual(len(stem), 5)
+                for i, ((x, y, z), normal) in enumerate(stem):
+                    self.assertAlmostEqual(x, 0.05)
+                    self.assertAlmostEqual(y, 1 + i * 0.15)
+                    self.assertAlmostEqual(z, 1)
+
     def test_wall_branching_and_reproducibility(self):
-        kwargs = dict(roots=[(0, -0.1, 0.5)], seed=13, step_m=0.15,
+        kwargs = dict(roots=[(0, 0.5, 0.1)], seed=13, step_m=0.15,
                       standoff_m=0.05, steps=50, branch_probability=0.3,
                       min_spacing_m=0.1, max_branches=8)
         branches = grow_vines(wall(), **kwargs)
@@ -30,27 +42,28 @@ class VineTests(unittest.TestCase):
         self.assertGreater(sum(len(branch) > 1 for branch in branches), 1)
         nodes = [node for branch in branches for node in branch]
         self.assertGreater(len(nodes), 20)
-        self.assertGreaterEqual(sum(0 <= -p[1] <= 0.125 for p, n in nodes) / len(nodes), .95)
-        self.assertTrue(all(p[1] <= 1e-9 and n[1] < -0.99 for p, n in nodes))
-        self.assertGreater(max(p[2] for p, n in nodes), 1)
+        self.assertGreaterEqual(sum(0 <= p[2] <= 0.125 for p, n in nodes) / len(nodes), .95)
+        self.assertTrue(all(p[2] >= -1e-9 and n[2] > 0.99 for p, n in nodes))
+        self.assertGreater(max(p[1] for p, n in nodes), 1)
 
     def test_faceted_cylinder(self):
         triangles = cylinder()
-        branches = grow_vines(triangles, roots=[(1.1, 0, 0.5)], seed=2,
+        branches = grow_vines(triangles, roots=[(1.1, 0.5, 0)], seed=2,
                               step_m=.12, standoff_m=.04, steps=45,
                               branch_probability=.2, max_branches=5)
         nodes = [node for branch in branches for node in branch]
         self.assertGreater(len(nodes), 20)
+        self.assertGreater(branches[0][-1][0][1], 5)
         # Distance to each supporting plane, constrained to this convex polygon.
         apothem = math.cos(math.pi / 24)
-        distances = [max(p[0] * math.cos((2*i+1)*math.pi/24) + p[1] * math.sin((2*i+1)*math.pi/24) - apothem for i in range(24)) for p, n in nodes]
+        distances = [max(p[0] * math.cos((2*i+1)*math.pi/24) + p[2] * math.sin((2*i+1)*math.pi/24) - apothem for i in range(24)) for p, n in nodes]
         self.assertTrue(all(d >= -1e-8 for d in distances))
         self.assertGreaterEqual(sum(0 <= d <= .1 for d in distances) / len(nodes), .95)
-        self.assertTrue(all(p[0]*n[0]+p[1]*n[1] > 0 for p, n in nodes))
+        self.assertTrue(all(p[0]*n[0]+p[2]*n[2] > 0 for p, n in nodes))
 
     def test_degenerate_and_distant_mesh_terminate(self):
         self.assertEqual(grow_vines([((0, 0, 0),)*3], roots=[(0, 0, 0)], steps=100), [])
-        self.assertEqual(grow_vines(wall(), roots=[(0, -20, 0)], steps=100), [])
+        self.assertEqual(grow_vines(wall(), roots=[(0, 0, 20)], steps=100), [])
 
     def test_ties_follow_input_triangle_order(self):
         first = ((0, 0, 0), (1, 0, 0), (0, 1, 0))
@@ -177,7 +190,7 @@ class VineTests(unittest.TestCase):
             self.assertEqual(node[1], (0, 0, 1))
 
     def test_roots_are_spaced_after_projection(self):
-        result = grow_vines(wall(), roots=[(0, -.05, 1), (0, -.15, 1)], steps=1, min_spacing_m=.1)
+        result = grow_vines(wall(), roots=[(0, 1, .05), (0, 1, .15)], steps=1, min_spacing_m=.1)
         self.assertEqual(len(result), 1)
 
 
