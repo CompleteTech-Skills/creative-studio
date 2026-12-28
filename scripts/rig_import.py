@@ -1,6 +1,7 @@
 """Preserve source bytes, decode real geometry and retain compatible existing rigs."""
 from __future__ import annotations
 
+from contextlib import closing, contextmanager
 from copy import deepcopy
 from dataclasses import dataclass, field
 import io
@@ -123,7 +124,13 @@ def _verify_png_raster(data: bytes, size: tuple[int, int]) -> None:
 
 
 def _decode_texture(data: bytes, limits: dict, total_pixels: int = 0) -> tuple[str, int]:
-    """Verify containers and decode pixels before accepting immutable source bytes.
+    with verified_texture(data, limits, total_pixels) as (image, mime):
+        return mime, image.width * image.height
+
+
+@contextmanager
+def verified_texture(data: bytes, limits: dict, total_pixels: int = 0):
+    """Yield a loaded image after verifying its container and pixels.
 
     ``verify`` alone does not decode JPEG entropy data. Keep the existing
     aggregate working-memory bound ahead of either pixel allocation and never
@@ -153,16 +160,18 @@ def _decode_texture(data: bytes, limits: dict, total_pixels: int = 0) -> tuple[s
                 image.verify()
             # Reopen the same immutable bytes: verify invalidates the first
             # parser and does not establish that its actual pixels can decode.
-            with Image.open(io.BytesIO(data)) as image:
+            # Release the pixel storage even if the caller retains the image
+            # variable while starting verification of the next source.
+            with closing(Image.open(io.BytesIO(data))) as image:
                 image.load()
-        return mime, pixels
+                yield image, mime
     except RigError:
         raise
     except (Image.DecompressionBombError, Image.DecompressionBombWarning) as exc:
         raise RigError('RIG_LIMIT_TEXTURE', 'Texture exceeds Pillow decoding safeguards.') from exc
     except MemoryError as exc:
         raise RigError('RIG_LIMIT_TEXTURE', 'Texture working-memory allocation failed.') from exc
-    except (OSError, ValueError, SyntaxError, IndexError, zlib.error) as exc:  # IndexError: cut-short iCCP chunk.
+    except (OSError, ValueError, SyntaxError, IndexError, OverflowError, struct.error, zlib.error) as exc:  # IndexError: cut-short iCCP chunk.
         raise RigError('RIG_TEXTURE_DECODE', 'Texture pixels or container cannot be decoded: ' + str(exc)) from exc
 
 

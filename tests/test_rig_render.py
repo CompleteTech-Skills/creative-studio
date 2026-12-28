@@ -35,6 +35,38 @@ class RigRenderTests(unittest.TestCase):
         self.assertEqual(error.exception.report['code'],'RIG_RENDER_TIMEOUT')
         self.assertEqual(list(root.iterdir()),[root/'frame-0000.png'])
 
+    def test_saved_damaged_textures_fail_before_publication(self):
+        from io import BytesIO
+        from PIL import Image
+        from rig_jobs import save_rig
+        from rig_models import TextureImage, load_rig
+
+        def encoded(mode, fmt):
+            stream = BytesIO()
+            Image.new(mode, (2, 2)).save(stream, format=fmt)
+            return stream.getvalue()
+
+        png16 = bytearray(encoded('I;16', 'PNG'))
+        png16[-13] ^= 1  # Last IDAT CRC byte, immediately before IEND.
+        for name, mime, data in (
+                ('crc', 'image/png', bytes(png16)),
+                ('header', 'image/png', encoded('RGBA', 'PNG')[:33]),
+                ('entropy', 'image/jpeg', encoded('RGB', 'JPEG')[:-2]),
+                ('trailing', 'image/jpeg', encoded('RGB', 'JPEG') + b'extra')):
+            with self.subTest(name=name):
+                geometry = self.rig.geometry
+                geometry.images = [TextureImage(name, mime, data)]
+                geometry.textures = [dict(source=0)]
+                geometry.meshes[0].attributes['TEXCOORD_0'] = np.zeros((4, 2))
+                geometry.materials[0]['pbrMetallicRoughness'] = dict(baseColorTexture=dict(index=0))
+                save_rig(self.rig, operation='test-texture')
+                rig = load_rig(self.rig.root)
+                target = Path(self.temp.name)/(name + '.png')
+                with self.assertRaises(RigError) as error:
+                    render_rig_preview(rig, target, width=64, height=64)
+                self.assertEqual(error.exception.report['code'], 'RIG_TEXTURE_DECODE')
+                self.assertFalse(target.exists())
+
     def test_frame_memory_budget_fails_before_allocation(self):
         self.rig.manifest['limits']['memory_bytes']=4096
         with self.assertRaises(RigError):render_frame_sequence(self.rig,Path(self.temp.name)/'big',clip='bend',fps=60,width=2048,height=2048)
@@ -187,6 +219,28 @@ class TexturePreviewTests(unittest.TestCase):
                                                 bounds=[[-1,-1,-1],[1,1,1]]))
             pixel=image[49,30]
             self.assertGreater(pixel[0],100);self.assertGreater(pixel[2],100);self.assertEqual(pixel[3],255)
+
+    def test_close_depth_is_independent_of_transparent_mesh(self):
+        self.geometry.materials = [
+            dict(pbrMetallicRoughness=dict(baseColorTexture=dict(index=0))),
+            dict(pbrMetallicRoughness=dict(baseColorFactor=[0,0,1,1])),
+            dict(alphaMode='BLEND', pbrMetallicRoughness=dict(baseColorFactor=[1,1,1,0]))]
+        red = self.card('red', 0, 0)
+        red.positions[:,0] = red.positions[:,2] = [-.25,.75,.75,-.25]
+        red.attributes['TEXCOORD_0'] = np.zeros_like(self.uv)
+        blue = self.card('blue', -2.**-55, 1)
+        clear = self.card('clear', 1, 2)
+        for mode in ('MASK', 'OPAQUE'):
+            self.geometry.materials[0]['alphaMode'] = mode
+            for cards in ([red, blue], [blue, red]):
+                for blend in (False, True):
+                    with self.subTest(mode=mode, first=cards[0].id, blend=blend):
+                        self.geometry.meshes = cards + ([clear] if blend else [])
+                        frame = render_rig_preview(self.rig, width=107, height=107,
+                            camera='front', bounds=[[-1]*3, [1]*3])
+                        r, g, b, a = frame.getpixel((53, 21))
+                        self.assertGreater(r, 200)
+                        self.assertEqual((g,b,a), (0,0,255))
 
     def test_depth_cancellation_at_pixel_center(self):
         # At column 79, x = 29.5/39 is exactly 5/39 across the narrow
@@ -425,9 +479,13 @@ class TexturePreviewTests(unittest.TestCase):
         self.geometry.images=[TextureImage('colors','image/png',data.getvalue())]
         self.geometry.materials=[dict(pbrMetallicRoughness=dict(baseColorFactor=[.5,1,1,1],baseColorTexture=dict(index=0)))]
         self.geometry.meshes=[self.card('front',1,0),self.card('back',0,0)]
-        with patch('rig_render.Image.open',wraps=Image.open) as decoder:
+        from rig_import import _verify_png_raster
+        from lookdev_textures import texture_rgba8
+        with patch('rig_import._verify_png_raster', wraps=_verify_png_raster) as verify, \
+                patch('lookdev_textures.texture_rgba8', wraps=texture_rgba8) as decoder:
             pixels=self.render()
-            self.assertEqual(decoder.call_count,1)
+            verify.assert_called_once()
+            decoder.assert_called_once()
         self.assertTrue(160<pixels[49,30,0]<190);self.assertEqual(pixels[49,30,1],0)
         self.assertGreater(pixels[49,70,1],200);self.assertEqual(pixels[49,70,0],0)
     def test_textured_blend_over_opaque_in_both_orders(self):
@@ -487,9 +545,12 @@ class TexturePreviewTests(unittest.TestCase):
         self.geometry.images=[TextureImage('red','image/png',data.getvalue())]
         self.geometry.materials=[dict(pbrMetallicRoughness=dict(baseColorTexture=dict(index=0)))]
         self.geometry.meshes=[self.card('front',0,0)]
-        # 128 KiB frame + 256 KiB decode fit alone. The 192x190 RGB sheet
+        # 128 KiB frame + 512 KiB verification fit alone. The 192x190 RGB sheet
         # needs another 142.5 KiB in Pillow's four-byte pixel storage.
-        self.rig.manifest['limits']['memory_bytes']=512*1024
+        with self.assertRaises(RigError) as refused:
+            render_rig_preview(self.rig,width=64,height=64,memory_bytes=512*1024)
+        self.assertEqual(refused.exception.report['code'],'RIG_LIMIT_TEXTURE')
+        self.rig.manifest['limits']['memory_bytes']=768*1024
         frame=render_rig_preview(self.rig,width=64,height=64)
         self.assertEqual(frame.info['texture_shading'],'base-color-texture')
         frame.close()

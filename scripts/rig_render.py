@@ -5,7 +5,6 @@ material base colors and embedded base-color textures, without full PBR shading.
 """
 from __future__ import annotations
 import math
-import io
 import tempfile
 import time as clock
 from fractions import Fraction
@@ -156,7 +155,7 @@ def _preview_budget(rig,width,height,reserved_bytes,memory_bytes=None):
     # Reserve space for frame arrays, geometry/deformation and bounded shading tiles.
     mesh_bytes=sum(m.positions.nbytes + m.triangles.nbytes + sum(a.nbytes for a in m.attributes.values()) + sum(a.nbytes for morph in m.morphs.values() for a in morph.values()) for m in rig.geometry.meshes)
     mesh_bytes+=sum(sum(getattr(w,k).nbytes for k in ('indices','weights','inverse_bind','locked') if hasattr(w,k)) for w in getattr(rig,'weights',{}).values())
-    # RGBA, depth and output copies need no depth-peeling or compositing arrays.
+    # RGBA, depth, face IDs and output copies need no depth-peeling or compositing arrays.
     has_blend=any(rig.geometry.materials[m.material].get('alphaMode')=='BLEND' for m in rig.geometry.meshes)
     frame_bytes=width*height*(256 if has_blend else 32)
     fixed=(frame_bytes + mesh_bytes*8 + 256*sum(len(m.triangles) for m in rig.geometry.meshes)
@@ -166,7 +165,7 @@ def _preview_budget(rig,width,height,reserved_bytes,memory_bytes=None):
         budget=min(budget,memory_bytes)
     if fixed+1024>budget:
         raise PreviewMemoryError('RIG_RENDER_BUDGET','Preview exceeds its estimated processing memory budget.')
-    return budget,fixed,has_blend
+    return budget,fixed
 
 
 def render_rig_preview(rig,destination=None,*,clip=None,time=0.,pose=None,width=512,height=512,
@@ -178,7 +177,7 @@ def render_rig_preview(rig,destination=None,*,clip=None,time=0.,pose=None,width=
     def check_deadline():
         require(clock.monotonic()<deadline,'RIG_RENDER_TIMEOUT','Frame processing exceeded its deadline.')
     check_deadline()
-    budget,fixed,has_blend=_preview_budget(rig,width,height,_reserved_bytes,memory_bytes)
+    budget,fixed=_preview_budget(rig,width,height,_reserved_bytes,memory_bytes)
     if pose is None:pose=evaluate_animation(rig,clip,time)['pose'] if clip else neutral_pose(rig.skeleton)
     evaluated=evaluate_deformation(rig,pose,normals=True)
     all_points=np.concatenate([v['positions'] for v in evaluated.values()])
@@ -219,7 +218,9 @@ def render_rig_preview(rig,destination=None,*,clip=None,time=0.,pose=None,width=
             require(len(data)<=rig.manifest['limits']['source_bytes'] and 0<pixels<=16_777_216,
                     'RIG_LIMIT_TEXTURE','Texture exceeds the source or pixel limit.')
             png16=data.startswith(b'\x89PNG') and data[24]==16
-            workspace=160*pixels+2*len(data) if png16 else 16*pixels
+            # Native verification reserves half its budget for 16 bytes/pixel.
+            # Include encoded buffers and the larger lossless PNG16 workspace.
+            workspace=(160 if png16 else 32)*pixels + 2*len(data)
             retained=pixels*(8 if png16 else 4)
             planned[index]=(png16,workspace,retained)
     # Release the largest temporary workspaces first, breaking ties by image index.
@@ -238,16 +239,19 @@ def render_rig_preview(rig,destination=None,*,clip=None,time=0.,pose=None,width=
         bindings.clear();decode_order.clear();texture_bytes=0
     textures={}
     for index in decode_order:
-        png16,_,_=planned[index]
+        from rig_import import verified_texture
+        from lookdev_textures import png16_samples, texture_rgba8
+        png16,workspace,_=planned[index]
         check_deadline()
-        data=rig.geometry.images[index].data
-        if png16:
-            from lookdev_textures import png16_samples
-            textures[index],_=png16_samples(data,check_deadline)
-        else:
-            from lookdev_textures import texture_rgba8
-            with Image.open(io.BytesIO(data)) as image:
-                textures[index]=np.asarray(texture_rgba8(image,data)).copy()
+        source=rig.geometry.images[index]
+        limits=dict(rig.manifest['limits'], memory_bytes=workspace)
+        with verified_texture(source.data, limits) as (image, mime):
+            require(mime == source.mime_type, 'RIG_TEXTURE_FORMAT', 'Texture MIME does not match its actual bytes.')
+            check_deadline()
+            if png16:
+                textures[index],_=png16_samples(source.data,check_deadline)
+            else:
+                textures[index]=np.asarray(texture_rgba8(image,source.data)).copy()
 
     thresholds={}; textured=False; opaque=[]; blended=[]
     for mesh in rig.geometry.meshes:
@@ -274,32 +278,30 @@ def render_rig_preview(rig,destination=None,*,clip=None,time=0.,pose=None,width=
         raise PreviewMemoryError('RIG_RENDER_BUDGET','Preview has no space for raster work.')
     tile_side=max(1,int(math.sqrt(tile_pixels)))
 
-    if has_blend or bindings:
-        exact_center = [Fraction(float(x)) for x in center]
-        exact_basis = [list(map(Fraction, axis)) for axis in basis.T]
-        pixel_size = 1 / Fraction(scale)
-        pixel_grid = ((Fraction(.5)-Fraction(origin_x))*pixel_size,
-                      (Fraction(origin_y)-Fraction(.5))*pixel_size, pixel_size)
+    exact_center = [Fraction(float(x)) for x in center]
+    exact_basis = [list(map(Fraction, axis)) for axis in basis.T]
+    pixel_size = 1 / Fraction(scale)
+    pixel_grid = ((Fraction(.5)-Fraction(origin_x))*pixel_size,
+                  (Fraction(origin_y)-Fraction(.5))*pixel_size, pixel_size)
 
     def centered_points(mesh, triangle):
         points = evaluated[mesh.id]['positions'][triangle]
         return [[Fraction(float(x))-y for x,y in zip(point,exact_center)] for point in points]
 
-    if has_blend:
-        # Preserve opaque submission order, then rank blends by mesh ID and
-        # triangle index. Keep only a bounded cache of the rational planes.
-        faces = [(item,i) for item in opaque for i in range(len(item[0].triangles))]
-        blend_start = len(faces)
-        faces.extend((item,i) for item in sorted(blended,key=lambda item:item[0].id)
-                     for i in range(len(item[0].triangles)))
-        errors = np.zeros(len(faces)+1)  # Last entry is for empty pixels (-1).
-        depth_id = np.full((height,width),-1,dtype=np.int64)
+    # Preserve opaque submission order, then rank blends by mesh ID and
+    # triangle index. Keep only a bounded cache of the rational planes.
+    faces = [(item,i) for item in opaque for i in range(len(item[0].triangles))]
+    blend_start = len(faces)
+    faces.extend((item,i) for item in sorted(blended,key=lambda item:item[0].id)
+                 for i in range(len(item[0].triangles)))
+    errors = np.zeros(len(faces)+1)  # Last entry is for empty pixels (-1).
+    depth_id = np.full((height,width),-1,dtype=np.int64)
 
-        @lru_cache(maxsize=64)
-        def plane_for(rank):
-            item, index = faces[rank]
-            mesh = item[0]
-            return _depth_plane(centered_points(mesh,mesh.triangles[index]), exact_basis, pixel_grid)
+    @lru_cache(maxsize=64)
+    def plane_for(rank):
+        item, index = faces[rank]
+        mesh = item[0]
+        return _depth_plane(centered_points(mesh,mesh.triangles[index]), exact_basis, pixel_grid)
 
     def fragments(item,triangle,rank):
         nonlocal textured
@@ -315,14 +317,13 @@ def render_rig_preview(rig,destination=None,*,clip=None,time=0.,pose=None,width=
         if x1<x0 or y1<y0:return
         a,b,c=tri;den=(b[1]-c[1])*(a[0]-c[0])+(c[0]-b[0])*(a[1]-c[1])
         if abs(den)<1e-10:return
-        if has_blend:
-            plane = plane_for(rank)
-            if plane is None:return
-            z0, zx, zy = map(float,plane)
-            # Bound coefficient rounding, multiplies and additions before
-            # cancellation, over every pixel where this face can be stored.
-            magnitude = abs(z0) + abs(zx)*x1 + abs(zy)*y1
-            errors[rank] = 8*np.finfo(float).eps*magnitude + np.finfo(float).tiny
+        plane = plane_for(rank)
+        if plane is None:return
+        z0, zx, zy = map(float,plane)
+        # Bound coefficient rounding, multiplies and additions before
+        # cancellation, over every pixel where this face can be stored.
+        magnitude = abs(z0) + abs(zx)*x1 + abs(zy)*y1
+        errors[rank] = 8*np.finfo(float).eps*magnitude + np.finfo(float).tiny
         if texture is not None:
             centered = centered_points(mesh,triangle)
             uv=mesh.attributes['TEXCOORD_0'][triangle].astype(np.float64)
@@ -356,10 +357,7 @@ def render_rig_preview(rig,destination=None,*,clip=None,time=0.,pose=None,width=
                     return (edge>eps) | ((np.abs(edge)<=eps) & inclusive)
                 mask=owns(b,c)&owns(c,a)&owns(a,b)
                 if not np.any(mask):continue
-                if has_blend:
-                    z=z0+zx*cols+zy*rows
-                else:
-                    z=a[2]+wb*(b[2]-a[2])+wc*(c[2]-a[2])
+                z=z0+zx*cols+zy*rows
                 color=wa[:,:,None]*colors[triangle[0]]+wb[:,:,None]*colors[triangle[1]]+wc[:,:,None]*colors[triangle[2]]
                 alpha=np.full(wa.shape,base[3],dtype=float)
                 if texture is not None:
@@ -391,11 +389,8 @@ def render_rig_preview(rig,destination=None,*,clip=None,time=0.,pose=None,width=
             check_deadline()
             for region,z,mask,color,alpha in fragments(item,triangle,rank):
                 d=depth[region]
-                if has_blend:
-                    _depth_test(mask,region,z,rank,depth,depth_id,errors,plane_for)
-                    depth_id[region][mask]=rank
-                else:
-                    mask &= z>d
+                _depth_test(mask,region,z,rank,depth,depth_id,errors,plane_for)
+                depth_id[region][mask]=rank
                 rgba[region][:,:,:3][mask]=np.clip(color[mask],0,255).astype(np.uint8)
                 rgba[region][:,:,3][mask]=np.rint(alpha[mask]*255).astype(np.uint8);d[mask]=z[mask]
 
