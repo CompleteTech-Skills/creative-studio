@@ -19,23 +19,27 @@ MAX_TOTAL_BYTES = 256 * 1024 * 1024
 MAX_PATH_BYTES = 1024
 
 
+def _validate_name(name):
+    if not isinstance(name, str):
+        raise ValueError('Archive path must be a string.')
+    if len(name) > MAX_PATH_BYTES or len(name.encode('utf-8')) > MAX_PATH_BYTES:
+        raise ValueError('Archive path is too long.')
+    existing_relative(name)
+
+
 def _inventory(root_layer, companions):
     if isinstance(companions, (str, bytes)):
         raise ValueError('Companions must be an iterable of relative names.')
+    _validate_name(root_layer)
     names = [root_layer]
     for name in companions:
         if len(names) >= MAX_FILES:
             raise ValueError('Too many archive files.')
+        _validate_name(name)
         names.append(name)
-    if not names or len(names) > MAX_FILES:
-        raise ValueError('Too many archive files.')
     entries = {}
     next_node = 1
     for name in names:
-        existing_relative(name)
-        encoded = name.encode('utf-8')
-        if len(encoded) > MAX_PATH_BYTES:
-            raise ValueError('Archive path is too long.')
         parts = name.split('/')
         if any(len(part.encode('utf-8')) > 255 or is_windows_device_name(part)
                or unicodedata.normalize('NFC', part) != part for part in parts):

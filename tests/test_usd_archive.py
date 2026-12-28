@@ -91,6 +91,25 @@ class UsdzTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     usd_archive._inventory('root.usda', names)
 
+    def test_oversized_or_non_string_names_rejected_before_parsing_or_iteration(self):
+        def companions(first):
+            yield first
+            self.fail('inventory consumed a second companion')
+
+        invalid_names = [None, b'name', 'x' * (usd_archive.MAX_PATH_BYTES + 1),
+                         'é' * (usd_archive.MAX_PATH_BYTES // 2 + 1)]
+        for name in invalid_names:
+            with self.subTest(name=repr(name)[:30], position='root'):
+                with patch.object(usd_archive, 'existing_relative') as parse:
+                    with self.assertRaises(ValueError):
+                        usd_archive._inventory(name, companions('valid'))
+                    parse.assert_not_called()
+            with self.subTest(name=repr(name)[:30], position='companion'):
+                with patch.object(usd_archive, 'existing_relative') as parse:
+                    with self.assertRaises(ValueError):
+                        usd_archive._inventory('root.usda', companions(name))
+                    self.assertNotIn(unittest.mock.call(name), parse.call_args_list)
+
     def test_deep_inventory_memory_is_linear_in_components(self):
         names = [f'{i:04x}/' + '/'.join(['x'] * 200) for i in range(160)]
         tracemalloc.start()
