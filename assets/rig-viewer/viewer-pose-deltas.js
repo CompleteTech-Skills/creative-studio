@@ -1,13 +1,13 @@
-import {Box3, MathUtils, Quaternion, Vector3} from './vendor/build/three.module.min.js';
+import {Box3, Matrix4, MathUtils, Quaternion, Vector3} from './vendor/build/three.module.min.js';
 
 /* Inputs are already evaluated: their matrixWorld and bone transforms must be current.
    Extents are world-axis aligned, so placement changes do not affect their sizes.
    Counts are position entries and complete triangles, summed per mesh. Deltas are B - A. */
 function measure(root) {
   let vertices = 0, triangles = 0;
-  const box = new Box3(), point = new Vector3(), bones = new Map();
+  const box = new Box3(), point = new Vector3(), instanceMatrix = new Matrix4(), bones = new Map();
   root.traverse(object => {
-    if (object.isBone) {
+    if (object.isBone || object.userData.hatchBone?.id) {
       const id = object.userData.hatchBone?.id || object.name || '';
       if (!bones.has(id)) bones.set(id, []);
       bones.get(id).push(object);
@@ -16,9 +16,14 @@ function measure(root) {
     const geometry = object.geometry, count = geometry.attributes.position.count;
     vertices += count;
     triangles += Math.floor((geometry.index?.count ?? count) / 3);
-    for (let i = 0; i < count; i++) {
-      object.getVertexPosition(i, point).applyMatrix4(object.matrixWorld);
-      box.expandByPoint(point);
+    const instances = object.isInstancedMesh ? object.count : 1;
+    for (let instance = 0; instance < instances; instance++) {
+      if (object.isInstancedMesh) object.getMatrixAt(instance, instanceMatrix);
+      for (let i = 0; i < count; i++) {
+        object.getVertexPosition(i, point);
+        if (object.isInstancedMesh) point.applyMatrix4(instanceMatrix);
+        box.expandByPoint(point.applyMatrix4(object.matrixWorld));
+      }
     }
   });
   return {metrics: {vertices, triangles, extents: box.isEmpty() ? [0, 0, 0] : box.getSize(new Vector3()).toArray()}, bones};

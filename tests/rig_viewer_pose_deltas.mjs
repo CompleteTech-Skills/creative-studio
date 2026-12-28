@@ -72,4 +72,33 @@ assert.ok(edge.joints.some(j => j.id === 'canonical'));
 assert.deepEqual(edge.ambiguous, ['']);
 assert.deepEqual(edge.a.extents, [0, 0, 0]);
 
+// GLTFLoader leaves non-deforming tagged parents as ordinary objects.
+function taggedRig(degrees) {
+  const root = new THREE.Group(), parent = new THREE.Group(), child = new THREE.Bone();
+  parent.userData.hatchBone = {id: 'parent'};
+  parent.rotation.z = THREE.MathUtils.degToRad(degrees);
+  child.name = 'child'; parent.add(child); root.add(parent);
+  const mesh = new THREE.SkinnedMesh(skinGeometry);
+  root.add(mesh); root.updateMatrixWorld(true); mesh.bind(new THREE.Skeleton([child]));
+  root.updateMatrixWorld(true);
+  return root;
+}
+const tagged = comparePoses(taggedRig(0), taggedRig(15));
+assert.ok(Math.abs(tagged.joints.find(j => j.id === 'parent').degrees - 15) < 1e-6);
+assert.equal(tagged.joints.find(j => j.id === 'parent').flagged, true);
+
+// Instance matrices are local to the mesh, and only active instances count.
+const instances = new THREE.InstancedMesh(morph, undefined, 3);
+instances.setMatrixAt(0, new THREE.Matrix4().makeTranslation(0, 0, 0));
+instances.setMatrixAt(1, new THREE.Matrix4().makeTranslation(10, 0, 0));
+instances.setMatrixAt(2, new THREE.Matrix4().makeTranslation(100, 0, 0));
+instances.count = 2;
+instances.rotation.z = Math.PI / 2;
+const instanceRoot = new THREE.Group(); instanceRoot.add(instances); instanceRoot.updateMatrixWorld(true);
+const instanceMetrics = comparePoses(instanceRoot, instanceRoot).a;
+assert.ok(Math.abs(instanceMetrics.extents[0] - 1) < 1e-6);
+assert.ok(Math.abs(instanceMetrics.extents[1] - 11) < 1e-6);
+instances.count = 0;
+assert.deepEqual(comparePoses(instanceRoot, instanceRoot).a.extents, [0, 0, 0]);
+
 console.log('pose delta tests passed');
