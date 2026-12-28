@@ -18,6 +18,29 @@ def hinge(name, parent, child, capacity=20, origin=(0, 0, 0), axis=(0, 1, 0)):
 
 
 class GravityTest(unittest.TestCase):
+    def test_mixed_inertia_shortfall(self):
+        n = 2**53
+        body = link('base', 1, [0, 0, 0])
+        body['principal_inertia_kg_m2'] = [0.5, n + 3, n + 4]
+        with self.assertRaisesRegex(ValueError, 'impossible principal inertia'):
+            validation.gravity_loads([body], [])
+
+    def test_mixed_inertia_equality(self):
+        n = 2**53
+        body = link('base', 1, [0, 0, 0])
+        body['principal_inertia_kg_m2'] = [n + 2, 1.0, n + 1]
+        self.assertEqual(validation.gravity_loads([body], []), {})
+
+    def test_margin_before_rounding_capacity_or_demand(self):
+        n = 2**53
+        for demand, capacity in ((n, n + 1), (n + 1, n + 2), (n + 11, n)):
+            with self.subTest(demand=demand, capacity=capacity):
+                links = [link('base', 1, [0, 0, 0]), link('arm', 1, [demand, 0, 0])]
+                joint = hinge('shoulder', 'base', 'arm', capacity)
+                result = validation.gravity_loads(links, [joint], (0, 0, -1))['shoulder']
+                self.assertEqual(result, dict(demand_nm=float(demand), margin_nm=capacity - demand,
+                                              underpowered=demand > capacity))
+
     def test_one_metre_lever_at_large_integer_coordinates(self):
         x = 2**53
         for origin, center in ((x, x + 1), (x + 1, x)):

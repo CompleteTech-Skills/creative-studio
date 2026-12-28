@@ -61,7 +61,8 @@ def gravity_loads(links, joints, gravity_m_s2=(0, 0, -9.81)):
                 raise ValueError(f'{name}: mass must be positive')
             com = _vector(link['com_m'], 3, f'{name} com_m')
             inertia = _vector(link['principal_inertia_kg_m2'], 3, f'{name} inertia')
-            if min(inertia) < 0 or max(inertia) > sum(sorted(inertia)[:2]):
+            smallest, middle, largest = sorted(map(Fraction, inertia))
+            if smallest < 0 or largest > smallest + middle:
                 raise ValueError(f'{name}: impossible principal inertia')
             bodies[name] = (Fraction(mass), tuple(map(Fraction, com)))
         children = {name: [] for name in bodies}
@@ -135,8 +136,9 @@ def gravity_loads(links, joints, gravity_m_s2=(0, 0, -9.81)):
                 cross = (lever[1]*gravity[2] - lever[2]*gravity[1],
                          lever[2]*gravity[0] - lever[0]*gravity[2],
                          lever[0]*gravity[1] - lever[1]*gravity[0])
-                demand = float(abs(sum(axis[i] * cross[i] for i in range(3))))
-                margin = capacity - demand
+                load = abs(sum(axis[i] * cross[i] for i in range(3)))
+                margin = float(Fraction(capacity) - load)
+                demand = float(load)
                 if not math.isfinite(demand) or not math.isfinite(margin):
                     raise ValueError(f'{name}: non-finite torque')
                 limit = capacity
