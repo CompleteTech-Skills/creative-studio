@@ -163,7 +163,10 @@ def rename_no_replace_at(source_fd, source_name, destination_fd, destination_nam
 
 def windows_private_stage_supported():
     """Whether the separate native Windows handle-pinning adapter exists."""
-    from atomic_windows import supported
+    if __package__:
+        from .atomic_windows import supported
+    else:
+        from atomic_windows import supported
     return supported()
 
 
@@ -174,7 +177,10 @@ def windows_private_stage(parent, **policies):
     is active, finish all I/O, then publish the held payload through its method.
     This additive platform adapter does not alter the POSIX staging defaults.
     """
-    from atomic_windows import private_stage
+    if __package__:
+        from .atomic_windows import private_stage
+    else:
+        from atomic_windows import private_stage
     return private_stage(parent, **policies)
 
 
