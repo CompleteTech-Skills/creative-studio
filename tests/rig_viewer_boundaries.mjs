@@ -69,6 +69,24 @@ assert.equal(segments(nearOverlay.lines).length, 7);
 assert.ok(!segments(nearOverlay.lines).includes('0,0,0|1,0,0'));
 assert.ok(segments(nearOverlay.lines).some(s => s.includes('1.0000009536743164')));
 nearOverlay.dispose();
+// Distinct decoded positions must not collapse in the float32 output.
+const rounded = new THREE.BufferGeometry();
+rounded.setAttribute('position', new THREE.Uint32BufferAttribute([
+  16777216,0,0, 16777217,0,0, 16777216,1,0,
+], 3));
+assert.throws(() => createBoundaryOverlay(rounded), /float32.*precision/i);
+const underflow = new THREE.BufferGeometry();
+underflow.setAttribute('position', new THREE.BufferAttribute(new Float64Array([
+  0,0,0, Number.MIN_VALUE,0,0, 0,1,0,
+]), 3));
+assert.throws(() => createBoundaryOverlay(underflow), /float32.*precision/i);
+// A collision across different triangles is just as invalid as one within a triangle.
+const across = new THREE.BufferGeometry();
+across.setAttribute('position', new THREE.Uint32BufferAttribute([
+  16777216,0,0, 0,1,0, 0,0,1,
+  16777217,0,0, 0,2,0, 0,0,2,
+], 3));
+assert.throws(() => createBoundaryOverlay(across), /float32.*precision/i);
 assert.throws(() => createBoundaryOverlay(threeFaces, {maxTriangles: 2}), /limit/i);
 assert.throws(() => createBoundaryOverlay(threeFaces, {maxTriangles: MAX_TRIANGLES + 1}), /limit/i);
 console.log('boundary overlay tests passed');

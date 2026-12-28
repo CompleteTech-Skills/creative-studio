@@ -7,7 +7,8 @@ export const MAX_TRIANGLES = 200000;
  * Build a static, local-space overlay for an entire triangle BufferGeometry.
  * Vertices with exactly equal decoded XYZ numbers are welded, including across
  * index/UV/normal seams; +0 and -0 are equal. No tolerance is applied. This
- * treats coincident disconnected surfaces as connected. Draw ranges, groups,
+ * treats coincident disconnected surfaces as connected. Distinct positions that
+ * collide at float32 precision are rejected. Draw ranges, groups,
  * skinning, morphs and instances are not evaluated. Rebuild after edits.
  *
  * The caller positions/parents `lines` in the source geometry's coordinate
@@ -25,7 +26,7 @@ export function createBoundaryOverlay(geometry, {maxTriangles = MAX_TRIANGLES} =
   if (count / 3 > maxTriangles) throw new RangeError('Triangle limit exceeded.');
   if (index && index.itemSize !== 1) throw new Error('Invalid index attribute.');
 
-  const vertices = new Map(), edges = new Map();
+  const vertices = new Map(), floatVertices = new Map(), edges = new Map();
   function vertex(offset) {
     const i = index ? index.getX(offset) : offset;
     if (!Number.isSafeInteger(i) || i < 0 || i >= position.count)
@@ -35,7 +36,14 @@ export function createBoundaryOverlay(geometry, {maxTriangles = MAX_TRIANGLES} =
       throw new Error(`Position at vertex ${i} must be finite and representable as float32.`);
     const key = JSON.stringify(xyz); // JSON canonicalizes signed zero; no rounding or epsilon.
     let v = vertices.get(key);
-    if (!v) { v = {id: vertices.size, xyz}; vertices.set(key, v); }
+    if (!v) {
+      const floatKey = JSON.stringify(xyz.map(Math.fround));
+      if (floatVertices.has(floatKey))
+        throw new Error(`Position at vertex ${i} collides at float32 precision.`);
+      v = {id: vertices.size, xyz};
+      vertices.set(key, v);
+      floatVertices.set(floatKey, v.id);
+    }
     return v;
   }
   function edge(a, b) {
