@@ -231,12 +231,12 @@ class SpatialTests(unittest.TestCase):
             self.validate(scene())
 
     def write_extensible_pcm(self, bits, valid_bits, cb_size=22, extra=b''):
-        width = bits // 8
+        width = (bits + 7) // 8
         fmt = struct.pack('<HHIIHHHHI16s', wave.WAVE_FORMAT_EXTENSIBLE, 1,
                           48000, 48000 * width, width, bits, cb_size, valid_bits,
                           4, wave.KSDATAFORMAT_SUBTYPE_PCM) + extra
         body = b'WAVEfmt ' + struct.pack('<I', len(fmt)) + fmt
-        body += b'data' + struct.pack('<I', width) + bytes(width)
+        body += b'data' + struct.pack('<I', width) + bytes(width) + bytes(width % 2)
         (self.root / 'source.wav').write_bytes(
             b'RIFF' + struct.pack('<I', len(body)) + body)
 
@@ -250,6 +250,14 @@ class SpatialTests(unittest.TestCase):
             with self.subTest(cb_size=cb_size, extra=extra):
                 self.write_extensible_pcm(16, 16, cb_size, extra)
                 self.assertTrue(self.validate(scene())['valid'])
+
+    def test_extensible_pcm_container_requires_whole_bytes(self):
+        # Both headers describe one three-byte frame with 20 valid bits.
+        self.write_extensible_pcm(24, 20)
+        self.assertTrue(self.validate(scene())['valid'])
+        self.write_extensible_pcm(20, 20)
+        with self.assertRaisesRegex(ValueError, 'whole bytes'):
+            self.validate(scene())
 
     def test_extensible_pcm_valid_bits_fit_container(self):
         for bits, valid_bits in ((16, 24), (32, 24), (16, 16), (32, 33)):

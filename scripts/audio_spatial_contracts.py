@@ -133,6 +133,9 @@ class _PCMReader(wave.Wave_read):
             # cbSize counts bytes after the 18-byte WAVEFORMATEX header.
             if not 22 <= cb_size <= chunk.chunksize - 18:
                 raise ValueError('invalid WAV extension size')
+            # wave rounds the container width up to the next byte.
+            if bits % 8:
+                raise ValueError('extensible WAV container width must be in whole bytes')
             if valid_bits > bits:
                 raise ValueError('WAV valid bits exceed container width')
         chunk.seek(0)
