@@ -61,6 +61,14 @@ class BlockerPlacementTests(unittest.TestCase):
         self.assertTrue(self.intersects(point([0, 0, -2]), direction([1, 0, 0]), direction([0, 1, 0]), world))
         self.assertFalse(self.intersects(point([8, 0, -2]), direction([1, 0, 0]), direction([0, 1, 0]), world))
 
+    def test_translated_camera_near_contact_and_gap(self):
+        world = np.eye(4)
+        world[2, 3] = 57
+        for depth, expected in ((56, True), (56 + 1e-9, False)):
+            with self.subTest(depth=depth):
+                self.assertEqual(self.intersects([0, 0, depth], [.2, 0, 0],
+                                                 [0, .2, 0], world), expected)
+
     def test_orthographic_projection(self):
         self.projection = np.diag([0.5, 0.5, -2/9, 1.0])
         self.projection[2, 3] = -11/9

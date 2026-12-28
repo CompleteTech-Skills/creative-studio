@@ -36,9 +36,16 @@ def blocker_intersects_frustum(center, half_u, half_v, world_matrix, projection_
             raise ValueError('blocker half-edges must be nonzero and perpendicular')
         world = camera3d_math._matrix(world_matrix, rigid=True)
         projection = camera3d_math._matrix(projection_matrix)
-        transform = projection @ np.linalg.inv(world)
-        corners = [center - u - v, center + u - v, center + u + v, center - u + v]
-        polygon = [transform @ np.r_[corner, 1.] for corner in corners]
+        # Subtract translation before rotating and projecting so that large
+        # world coordinates do not cancel in the projection matrix product.
+        inverse_rotation = np.linalg.inv(world[:3, :3])
+        camera_center = inverse_rotation @ (center - world[:3, 3])
+        camera_u, camera_v = inverse_rotation @ u, inverse_rotation @ v
+        corners = [camera_center - camera_u - camera_v,
+                   camera_center + camera_u - camera_v,
+                   camera_center + camera_u + camera_v,
+                   camera_center - camera_u + camera_v]
+        polygon = [projection @ np.r_[corner, 1.] for corner in corners]
     if not np.isfinite(polygon).all():
         raise ValueError('blocker projection must be finite')
 
