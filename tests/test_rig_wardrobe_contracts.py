@@ -77,13 +77,16 @@ class WardrobeContractTests(unittest.TestCase):
 
         for filename in (
             Path(__file__).name,
+            "test_rig_wardrobe_loadout.py",
+            "test_rig_vfx_volume_fields.py",
             "test_rig_vrm_humanoid.py",
             "test_rig_audio_spatial_3d.py",
             "test_rig_scene3d_track_conversion.py",
             "test_animation3d_poses.py",
             "test_rig_pbr_library_contracts.py",
         ):
-            self.assertEqual(GROUPS["schema-math"].count(filename), 1, filename)
+            with self.subTest(filename=filename):
+                self.assertEqual(GROUPS["schema-math"].count(filename), 1, filename)
 
     def test_valid_records(self):
         for value in (ITEM, LOADOUT):
