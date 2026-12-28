@@ -14,7 +14,8 @@ actuators do not impose a joint velocity ceiling: max_velocity_rad_s is only a
 control bound in velocity mode. No simulation or model generation is done.
 
 To avoid guessing inherited joint settings, joint defaults and indirect
-existing actuator transmissions are rejected. The original tree is never
+existing actuator transmissions are rejected. Explicit keyframe controls are
+also rejected because adding actuators changes their required length. The original tree is never
 modified, including on failure. MJCF include files must be expanded first.
 """
 import copy
@@ -25,10 +26,20 @@ from robotics_sim_contracts import validate
 
 
 def _number(value):
-    value = float(value)
-    if not math.isfinite(value):
-        raise ValueError('derived actuator value is not finite')
-    return format(value, '.17g')
+    converted = float(value)
+    if not math.isfinite(converted) or (value != 0 and converted == 0):
+        raise ValueError('unrepresentable actuator value')
+    return format(converted, '.17g')
+
+
+def _gain(value, gear):
+    converted = float(value)
+    if value != 0 and converted == 0:
+        raise ValueError('unrepresentable actuator gain')
+    scaled = converted / gear / gear
+    if value != 0 and scaled == 0:
+        raise ValueError('unrepresentable actuator gain')
+    return _number(scaled)
 
 
 def attach_actuators(tree, profile):
@@ -46,6 +57,9 @@ def attach_actuators(tree, profile):
     root = tree.getroot()
     if root.findall('.//include'):
         raise ValueError('expand MJCF includes first')
+    if any('ctrl' in key.attrib for keyframe in root.findall('keyframe')
+           for key in keyframe.findall('key')):
+        raise ValueError('explicit keyframe ctrl must be removed before attachment')
     if any(default.find('joint') is not None for default in root.iter('default')):
         raise ValueError('joint defaults must be expanded first')
     world = root.findall('worldbody')
@@ -92,14 +106,11 @@ def attach_actuators(tree, profile):
             speed = float(item['max_velocity_rad_s']) * gear
             if force <= 0 or speed <= 0:
                 raise ValueError('unrepresentable actuator limits')
-            # Divide sequentially to avoid overflow in gear squared.
-            kp = float(item['kp']) / gear / gear
-            kv = float(item['kv']) / gear / gear
             attrs = {'joint': name, 'gear': _number(gear), 'forcelimited': 'true',
                      'forcerange': _number(-force) + ' ' + _number(force)}
             mode = item['control_mode']
             if mode == 'position':
-                attrs.update(kp=_number(kp), kv=_number(kv))
+                attrs.update(kp=_gain(item['kp'], gear), kv=_gain(item['kv'], gear))
                 limited = joint.get('limited', 'auto')
                 if limited not in ('true', 'false', 'auto'):
                     raise ValueError('invalid joint limited setting')
@@ -116,7 +127,7 @@ def attach_actuators(tree, profile):
                 else:
                     attrs['ctrllimited'] = 'false'
             elif mode == 'velocity':
-                attrs.update(kv=_number(kv), ctrllimited='true',
+                attrs.update(kv=_gain(item['kv'], gear), ctrllimited='true',
                              ctrlrange=_number(-speed) + ' ' + _number(speed))
             else:
                 attrs.update(ctrllimited='true', ctrlrange=_number(-force) + ' ' + _number(force))

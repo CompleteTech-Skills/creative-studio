@@ -1,4 +1,5 @@
 import copy
+from decimal import Decimal
 from pathlib import Path
 import sys
 import unittest
@@ -23,6 +24,44 @@ def tree():
 
 
 class ActuatorsTest(unittest.TestCase):
+    def test_explicit_keyframe_controls_are_rejected(self):
+        t = tree()
+        a = ET.SubElement(t.getroot(), 'actuator')
+        ET.SubElement(a, 'motor', joint='other')
+        keys = ET.SubElement(t.getroot(), 'keyframe')
+        ET.SubElement(keys, 'key', ctrl='0.5')
+        before = ET.tostring(t.getroot())
+        with self.assertRaisesRegex(ValueError, 'keyframe.*ctrl'):
+            robotics_actuators.attach_actuators(t, profile())
+        self.assertEqual(ET.tostring(t.getroot()), before)
+        keys[0].attrib.pop('ctrl')
+        self.assertEqual(len(robotics_actuators.attach_actuators(t, profile()).getroot().find('actuator')), 2)
+
+    def test_unrepresentable_positive_gains_and_passive_values_are_rejected(self):
+        for mode, field in [('position', 'kp'), ('position', 'kv'), ('velocity', 'kv'),
+                            ('torque', 'damping'), ('torque', 'armature'), ('torque', 'friction_loss')]:
+            with self.subTest(mode=mode, field=field):
+                p = profile(mode)
+                p['joints'][0].update(gear_ratio=1e-170, max_torque_nm=1,
+                                      max_velocity_rad_s=1, kp=0, kv=0)
+                p['joints'][0][field] = Decimal('1e-340')
+                t = tree()
+                before = ET.tostring(t.getroot())
+                with self.assertRaises(ValueError):
+                    robotics_actuators.attach_actuators(t, p)
+                self.assertEqual(ET.tostring(t.getroot()), before)
+        p = profile()
+        p['joints'][0].update(gear_ratio=1e100, kp=1e-300)
+        with self.assertRaises(ValueError):
+            robotics_actuators.attach_actuators(tree(), p)
+
+    def test_unused_gains_do_not_block_other_modes(self):
+        for mode, field in [('velocity', 'kp'), ('torque', 'kp'), ('torque', 'kv')]:
+            with self.subTest(mode=mode, field=field):
+                p = profile(mode)
+                p['joints'][0][field] = Decimal('1e-340')
+                robotics_actuators.attach_actuators(tree(), p)
+
     def test_modes_and_units(self):
         for mode, tag in [('position', 'position'), ('velocity', 'velocity'), ('torque', 'motor')]:
             with self.subTest(mode=mode):
