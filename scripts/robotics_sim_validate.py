@@ -105,21 +105,25 @@ def gravity_loads(links, joints, gravity_m_s2=(0, 0, -9.81)):
     if len(order) != len(bodies):
         raise ValueError('links must form one connected tree')
 
-    totals = {}
     results = {}
     for node in reversed(order):
         mass, com = bodies[node]
         try:
             origin = records[node][1] if node in records else com
-            total_mass = math.fsum([mass] + [totals[c][0] for c in children[node]])
-            moment = tuple(math.fsum(
-                [mass * (com[i] - origin[i])] +
-                [totals[c][1][i] + totals[c][0] * (records[c][1][i] - origin[i])
-                 for c in children[node]])
+            # Sum each descendant about this origin directly. Shifting a rounded
+            # child moment can manufacture torque when the true offsets cancel.
+            subtree = []
+            pending = [node]
+            while pending:
+                descendant = pending.pop()
+                subtree.append(bodies[descendant])
+                pending.extend(children[descendant])
+            total_mass = math.fsum(body_mass for body_mass, _ in subtree)
+            moment = tuple(math.fsum(body_mass * (body_com[i] - origin[i])
+                                     for body_mass, body_com in subtree)
                            for i in range(3))
             if not all(math.isfinite(v) for v in (total_mass, *moment)):
                 raise ValueError('non-finite mass or first moment')
-            totals[node] = (total_mass, moment)
             if node in records:
                 name, origin, axis, capacity = records[node]
                 lever = moment
@@ -130,7 +134,10 @@ def gravity_loads(links, joints, gravity_m_s2=(0, 0, -9.81)):
                 margin = capacity - demand
                 if not math.isfinite(demand) or not math.isfinite(margin):
                     raise ValueError(f'{name}: non-finite torque')
-                if margin < 0 and -margin <= 4 * max(math.ulp(demand), math.ulp(capacity)):
+                limit = capacity
+                for _ in range(4):
+                    limit = math.nextafter(limit, math.inf)
+                if margin < 0 and demand <= limit:
                     margin = 0.0
                 results[name] = dict(demand_nm=demand, margin_nm=margin,
                                      underpowered=margin < 0)

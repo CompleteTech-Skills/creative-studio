@@ -18,6 +18,35 @@ def hinge(name, parent, child, capacity=20, origin=(0, 0, 0), axis=(0, 1, 0)):
 
 
 class GravityTest(unittest.TestCase):
+    def test_shifted_hinge_cancellation_and_real_offset(self):
+        links = [link('base', 1, [0, 0, 0])] + [
+            link(name, 1, [0, 0, 0]) for name in ('a', 'b', 'c')]
+        joints = [hinge('first', 'base', 'a', 0),
+                  hinge('middle', 'a', 'b', origin=(.1, 0, 0)),
+                  hinge('last', 'b', 'c', origin=(.4, 0, 0))]
+        first = validation.gravity_loads(links, joints)['first']
+        self.assertEqual(first['demand_nm'], 0)
+        self.assertFalse(first['underpowered'])
+        links[-1]['com_m'][0] = 1e-17
+        first = validation.gravity_loads(links, joints)['first']
+        self.assertAlmostEqual(first['demand_nm'] / 9.81e-17, 1)
+        self.assertTrue(first['underpowered'])
+
+    def test_capacity_tolerance_counts_float_steps(self):
+        links = [link('base', 1, [0, 0, 0]), link('arm', 1, [1, 0, 0])]
+        capacity = 1.0
+        for steps in range(1, 7):
+            capacity = math.nextafter(capacity, -math.inf)
+            with self.subTest(steps=steps):
+                joint = hinge('shoulder', 'base', 'arm', capacity)
+                result = validation.gravity_loads(links, [joint], (0, 0, -1))['shoulder']
+                self.assertEqual(result['demand_nm'], 1)
+                self.assertEqual(result['underpowered'], steps > 4)
+                if steps <= 4:
+                    self.assertEqual(result['margin_nm'], 0)
+                else:
+                    self.assertLess(result['margin_nm'], 0)
+
     def test_limits_must_include_zero(self):
         links = [link('base', 1, [0, 0, 0]), link('arm', 1, [1, 0, 0])]
         joint = hinge('shoulder', 'base', 'arm')
