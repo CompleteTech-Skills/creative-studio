@@ -314,3 +314,119 @@ class TemplateReplacementRegressionTests(unittest.TestCase):
         with self.assertRaises(RigError) as caught:
             build_retarget_profile(other, restored)
         self.assertEqual(caught.exception.report['code'], 'RIG_RETARGET_ARCHETYPE')
+
+
+class ImportedRestCorrectionTests(unittest.TestCase):
+    def setUp(self):
+        from pathlib import Path
+        from rig_gltf import export_gltf
+        from rig_jobs import create_run
+        from rig_math import axis_angle
+        from rig_skinning import generate_skin_weights
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        authored = fixture(self.temp.name, name='authored')
+        authored.manifest['skeleton']['bones'][-1]['rest']['rotation'] = axis_angle([0, 1, 0], .7).tolist()
+        authored.weights = generate_skin_weights(authored.geometry, authored.skeleton)
+        source = Path(self.temp.name) / 'skinned.glb'
+        export_gltf(authored, source, bake=False)
+        self.source = source
+        self.rig = create_run(source, Path(self.temp.name) / 'imported', identifier='imported', scale=2)
+        from rig_jobs import save_rig
+        self.rig.manifest['uncertainties'] = [dict(element=self.rig.skeleton['bones'][-1]['id'],
+            code='RIG_ANATOMY_UNCERTAIN', message='Independent evidence',
+            evidence=dict(source='human-landmark', reference='Prior evidence', confidence=.8), resolution='pending')]
+        save_rig(self.rig, operation='test-prior-revision')
+        self.rig = load_rig(self.rig.root)
+
+    def correction(self, edits):
+        return dict(schema_version=1, kind='hatch-3d-rig-correction',
+                    rig_id=self.rig.manifest['id'], rig_version=self.rig.manifest['version'],
+                    expected_sha256=rig_signature(self.rig.manifest), author='fixture',
+                    reason='Imported rest regression', created_at=timestamp(), edits=edits)
+
+    def snapshot(self):
+        return {p: p.read_bytes() for p in self.rig.root.rglob('*')
+                if p.is_file() and ('revisions' in p.parts or 'source' in p.parts or 'validation' in p.parts)}
+
+    def test_role_preserves_imported_rest_skin_and_evidence_after_reload(self):
+        import numpy as np
+        from rig_jobs import next_version
+        from rig_skeleton import evaluate_fk
+        before = self.rig
+        skeleton = deepcopy(before.skeleton)
+        fk = evaluate_fk(skeleton)
+        files = self.snapshot()
+        self.assertTrue(any('revisions' in path.parts for path in files))
+        source = self.source.read_bytes()
+        self.assertTrue(before.clips)
+        leaf = skeleton['bones'][-1]['id']
+        self.assertEqual(skeleton['bones'][0]['rest']['scale'], [2., 2., 2.])
+        self.assertNotEqual(skeleton['bones'][-1]['rest']['rotation'], [0., 0., 0., 1.])
+        updated, report = apply_rig_corrections(before, self.correction(
+            [dict(operation='bone-update', target=leaf, value={'role': 'new-role'})]))
+        after = load_rig(updated.root)
+        self.assertEqual(after.skeleton['version'], next_version(skeleton['version']))
+        for old, new in zip(skeleton['bones'], after.skeleton['bones']):
+            self.assertEqual(old['rest'], new['rest'])
+            self.assertEqual(old['evidence'], new['evidence'])
+            np.testing.assert_allclose(fk[old['id']], evaluate_fk(after.skeleton)[old['id']])
+        self.assertEqual(after.skeleton['bones'][-1]['role'], 'new-role')
+        self.assertNotIn('skins', report['invalidated'])
+        self.assertIn('animations', report['invalidated'])
+        self.assertFalse(after.clips)
+        self.assertEqual(before.manifest['uncertainties'], after.manifest['uncertainties'])
+        self.assertEqual(before.manifest['geometry']['data'], after.manifest['geometry']['data'])
+        self.assertEqual(set(before.weights), set(after.weights))
+        for key, skin in before.weights.items():
+            other = after.weights[key]
+            self.assertEqual(skin.joints, other.joints)
+            for attr in ('indices', 'weights', 'inverse_bind', 'locked'):
+                np.testing.assert_array_equal(getattr(skin, attr), getattr(other, attr))
+        self.assertEqual(source, self.source.read_bytes())
+        for path, contents in files.items():
+            self.assertEqual(path.read_bytes(), contents)
+
+    def test_leaf_relocation_preserves_authored_orientation_and_roll_edit_changes_it(self):
+        import numpy as np
+        from rig_skeleton import evaluate_fk
+        before = self.rig.skeleton
+        leaf = before['bones'][-1]
+        original = evaluate_fk(before)[leaf['id']]
+        for distance in (.01, .5, 2., 10.):
+            with self.subTest(distance=distance):
+                offset = np.array([distance, 0., 0.])
+                value = dict(role='relocated', head=(np.array(leaf['head'])+offset).tolist(),
+                             tail=(np.array(leaf['tail'])+offset).tolist())
+                moved, report = apply_rig_corrections(self.rig, self.correction(
+                    [dict(operation='bone-update', target=leaf['id'], value=value)]), persist=False)
+                world = evaluate_fk(moved.skeleton)[leaf['id']]
+                np.testing.assert_allclose(world[:3, :3], original[:3, :3])
+                np.testing.assert_allclose(world[:3, 3], original[:3, 3]+offset)
+                self.assertIn('skins', report['invalidated'])
+        changed, _ = apply_rig_corrections(self.rig, self.correction(
+            [dict(operation='bone-update', target=leaf['id'], value={'roll': leaf['roll']+.4})]), persist=False)
+        self.assertFalse(np.allclose(evaluate_fk(changed.skeleton)[leaf['id']][:3, :3], original[:3, :3]))
+
+    def test_mixed_geometry_and_role_rebuilds_and_rejected_edit_is_atomic(self):
+        import numpy as np
+        from rig_skeleton import evaluate_fk
+        before = deepcopy(self.rig.skeleton)
+        fk = evaluate_fk(before)
+        leaf = before['bones'][-1]
+        new_tail = list(leaf['tail']); new_tail[0] += .3
+        updated, report = apply_rig_corrections(self.rig, self.correction([
+            dict(operation='bone-update', target=leaf['id'], value={'role': 'new-role', 'tail': new_tail})]))
+        self.assertIn('skins', report['invalidated'])
+        self.assertFalse(updated.weights)
+        self.assertNotEqual(updated.skeleton['bones'][-1]['rest']['rotation'], leaf['rest']['rotation'])
+        for old, new in zip(before['bones'][:-1], updated.skeleton['bones'][:-1]):
+            self.assertEqual(old['rest'], new['rest'])
+            np.testing.assert_allclose(fk[old['id']], evaluate_fk(updated.skeleton)[old['id']])
+        self.rig = load_rig(updated.root)
+        files = {p: p.read_bytes() for p in self.rig.root.rglob('*') if p.is_file() and p.name != '.rig.lock'}
+        leaf = self.rig.skeleton['bones'][-1]
+        with self.assertRaises(RigError):
+            apply_rig_corrections(self.rig, self.correction([dict(operation='bone-update', target=leaf['id'],
+                value={'head': leaf['tail']})]))
+        self.assertEqual(files, {p: p.read_bytes() for p in self.rig.root.rglob('*') if p.is_file() and p.name != '.rig.lock'})

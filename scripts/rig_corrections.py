@@ -6,7 +6,8 @@ from rig_contracts import validate_contract
 from rig_errors import atomic_json, job_lock, object_hash, require, safe_path, sha256
 from rig_jobs import next_version, save_rig
 from rig_models import load_rig, rig_signature
-from rig_skeleton import skeleton_from_heads, validate_skeleton
+from rig_skeleton import evaluate_fk, hierarchy_order, skeleton_from_heads, validate_skeleton
+from rig_math import bone_matrix, decompose
 from rig_ik import validate_controllers
 from rig_skinning import edit_weights, copy_weights, smooth_weights, validate_skin
 
@@ -42,18 +43,20 @@ def apply_rig_corrections(rig, correction, *, persist=True, resolve_template=Non
 def _apply_rig_corrections(rig, correction, *, persist=True, resolve_template=None):
     """Shared implementation; persisted callers must already hold the job lock."""
     validate_correction_binding(rig, correction)
-    result=deepcopy(rig);skeleton_changed=False;invalidated=[]
+    result=deepcopy(rig);skeleton_changed=False;rebuild=False;template_changed=False;invalidated=[]
     previous_skeleton=rig.manifest['skeleton']
-    specs=[];evidence={}
+    specs=[];evidence={};original_ids={};corrected_elements=set()
     if result.manifest['skeleton']:
         for bone in result.skeleton['bones']:
             specs.append({k:deepcopy(bone[k]) for k in ('id','role','parent','head','tail','deform','mirror','roll')})
-            evidence[bone['id']]=deepcopy(bone['evidence'])
+            evidence[bone['id']]=deepcopy(bone['evidence']);original_ids[bone['id']]=bone['id']
     for edit in correction['edits']:
         operation,target,value=edit['operation'],edit['target'],deepcopy(edit['value'])
+        structural_edit=operation in ('bone-add','bone-remove')
         index={b['id']:b for b in specs}
         if operation in ('bone-add','bone-update','bone-remove'):
             if operation=='bone-add':
+                rebuild=True
                 require(target not in index and isinstance(value,dict), 'RIG_BONE_EDIT', 'New bone ID must be unique.')
                 require(set(value) <= {'id','role','parent','head','tail','deform','mirror','roll'} and
                         {'role','parent','head','tail','deform'} <= set(value), 'RIG_BONE_EDIT', 'Provide bone role, parent, head, tail and deform flag.')
@@ -62,8 +65,10 @@ def _apply_rig_corrections(rig, correction, *, persist=True, resolve_template=No
             else:
                 require(target in index, 'RIG_BONE_EDIT', 'Bone does not exist: '+target)
                 if operation=='bone-remove':
+                    rebuild=True
                     require(not any(b['parent']==target for b in specs), 'RIG_BONE_CHILDREN', 'Reparent or remove children before deleting a bone.')
                     specs=[b for b in specs if b['id']!=target]
+                    original_ids.pop(target,None)
                     for b in specs:
                         if b.get('mirror')==target:b['mirror']=None
                     result.manifest['controllers']['ik']=[c for c in result.manifest['controllers']['ik'] if target not in c['bones']]
@@ -77,9 +82,12 @@ def _apply_rig_corrections(rig, correction, *, persist=True, resolve_template=No
                     require(isinstance(value,dict) and set(value) <= {'id','role','parent','head','tail','deform','mirror','roll'},
                             'RIG_BONE_EDIT', 'Unsupported bone correction field.')
                     renamed=value.get('id',target)
+                    structural_edit=any(field != 'role' and value[field]!=index[target].get(field) for field in value)
+                    if structural_edit:rebuild=True
                     require(renamed==target or renamed not in index, 'RIG_BONE_EDIT', 'Renamed bone ID already exists.')
                     index[target].update(value)
                     if renamed!=target:
+                        if target in original_ids:original_ids[renamed]=original_ids.pop(target)
                         for uncertainty in result.manifest['uncertainties']:
                             if uncertainty['code']=='RIG_ANATOMY_UNCERTAIN' and uncertainty['element']==target:
                                 uncertainty['element']=renamed
@@ -98,7 +106,9 @@ def _apply_rig_corrections(rig, correction, *, persist=True, resolve_template=No
                         for expression in result.manifest['facial']['expressions'].values():
                             if target in expression['bones']:expression['bones'][renamed]=expression['bones'].pop(target)
                         target=renamed
-            evidence[target]=dict(source='human-landmark',reference='Correction by '+correction['author']+': '+correction['reason'],confidence=1.)
+            if structural_edit:
+                corrected_elements.add(target)
+                evidence[target]=dict(source='human-landmark',reference='Correction by '+correction['author']+': '+correction['reason'],confidence=1.)
             skeleton_changed=True
         elif operation=='weights':
             require(not skeleton_changed, 'RIG_CORRECTION_ORDER', 'Regenerate binding after skeletal edits before editing weights.')
@@ -167,17 +177,51 @@ def _apply_rig_corrections(rig, correction, *, persist=True, resolve_template=No
             require(isinstance(value,dict) and set(value) <= {'template','landmarks'} and 'template' in value,'RIG_TEMPLATE_EDIT','Specify a template and optional landmarks.')
             template=value['template'] if resolve_template is None else resolve_template(value['template'])
             fitted=generate_skeleton(result.geometry,template,landmarks=value.get('landmarks'),character_id=result.manifest['character']['id'])
+            corrected_elements.clear()
             for key in ('skeleton','controllers','attachments','uncertainties'):result.manifest[key]=fitted[key]
             result.manifest['archetype']=fitted['template_id']
             specs=[{k:b[k] for k in ('id','role','parent','head','tail','deform','mirror','roll')} for b in fitted['skeleton']['bones']]
-            evidence={b['id']:b['evidence'] for b in fitted['skeleton']['bones']};skeleton_changed=True
+            evidence={b['id']:b['evidence'] for b in fitted['skeleton']['bones']};skeleton_changed=True;rebuild=True;template_changed=True
     if skeleton_changed:
-        skeleton=skeleton_from_heads(specs,identifier=result.skeleton['id'],version=next_version((previous_skeleton or result.skeleton)['version']))
-        for b in skeleton['bones']:b['evidence']=evidence[b['id']]
+        version=next_version((previous_skeleton or result.skeleton)['version'])
+        if not rebuild:
+            skeleton=deepcopy(result.skeleton)
+            skeleton['version']=version
+            for bone, spec in zip(skeleton['bones'], specs):bone['role']=spec['role']
+        else:
+            skeleton=skeleton_from_heads(specs,identifier=result.skeleton['id'],version=version)
+            if previous_skeleton and not template_changed:
+                # Keep authored world frames for unchanged bones. Re-express a local
+                # frame only when its parent frame has actually changed.
+                old_bones={b['id']:b for b in previous_skeleton['bones']}
+                old_world=evaluate_fk(previous_skeleton)
+                new_bones={b['id']:b for b in skeleton['bones']}
+                worlds={}
+                for name in hierarchy_order(skeleton):
+                    bone=new_bones[name];old=old_bones.get(original_ids.get(name))
+                    parent=bone['parent'];parent_world=worlds.get(parent)
+                    unchanged=old is not None and all(bone[k]==old[k] for k in ('head','tail','roll'))
+                    same_parent=old is not None and original_ids.get(parent)==old['parent']
+                    parent_unchanged=(parent is None or (same_parent and np.array_equal(parent_world,old_world[old['parent']])))
+                    if unchanged and same_parent and parent_unchanged:
+                        bone['rest']=deepcopy(old['rest']);worlds[name]=old_world[old['id']]
+                    else:
+                        translated=(old is not None and bone['roll']==old['roll'] and
+                            np.allclose(np.subtract(bone['head'],old['head']),
+                                        np.subtract(bone['tail'],old['tail']), rtol=0, atol=1e-12))
+                        if unchanged or translated:
+                            world=old_world[old['id']].copy();world[:3,3]=bone['head']
+                        else:
+                            world=bone_matrix(bone['head'],bone['tail'],bone['roll'])
+                        bone['rest']=decompose(np.linalg.inv(parent_world) @ world if parent is not None else world)
+                        worlds[name]=world
+            for b in skeleton['bones']:b['evidence']=evidence[b['id']]
         result.manifest['skeleton']=skeleton
-        invalidated=['skins','animations','state_mapping','review','validation'];result.weights={};result.clips={};result.manifest['state_mapping']={}
+        invalidated=['animations','state_mapping','review','validation'];result.clips={};result.manifest['state_mapping']={}
+        if rebuild:invalidated.insert(0,'skins');result.weights={}
         for u in result.manifest['uncertainties']:
-            if evidence.get(u['element'],{}).get('source')=='human-landmark':u['resolution']='corrected'
+            if ((template_changed and evidence.get(u['element'],{}).get('source')=='human-landmark')
+                    or u['element'] in corrected_elements):u['resolution']='corrected'
     validate_skeleton(result.skeleton,result.manifest['limits'])
     validate_controllers(result.skeleton,result.manifest['controllers'])
     bone_ids={b['id'] for b in result.skeleton['bones']}
