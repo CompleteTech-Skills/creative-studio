@@ -21,6 +21,7 @@ also rejected because adding actuators changes their required length. Nonzero
 joint springdamper settings are rejected because they can override damping.
 The original tree is never modified, including on failure. MJCF include files
 and replicate blocks containing target joints must be expanded first.
+Active joint actuator force ranges must contain the profile's torque range.
 """
 import copy
 import math
@@ -62,6 +63,28 @@ def _joint_range(joint, autolimits):
     if limited == 'true' and bounds is None:
         raise ValueError('limited joint has no range')
     return None if limited == 'false' else bounds
+
+
+def _check_joint_force_range(joint, autolimits, torque):
+    limited = joint.get('actuatorfrclimited', 'auto')
+    bounds = joint.get('actuatorfrcrange')
+    if limited not in ('true', 'false', 'auto'):
+        raise ValueError('invalid joint actuatorfrclimited setting')
+    if limited == 'auto' and bounds is not None and autolimits == 'false':
+        raise ValueError('joint actuatorfrcrange requires explicit actuatorfrclimited when autolimits is false')
+    if limited == 'false' or (limited == 'auto' and bounds is None):
+        return
+    if bounds is None:
+        raise ValueError('limited joint has no actuatorfrcrange')
+    try:
+        values = [float(x) for x in bounds.split()]
+    except ValueError as exc:
+        raise ValueError('invalid joint actuatorfrcrange') from exc
+    if (len(values) != 2 or not all(map(math.isfinite, values))
+            or values[0] >= values[1]):
+        raise ValueError('invalid joint actuatorfrcrange')
+    if values[0] > -torque or values[1] < torque:
+        raise ValueError('joint actuatorfrcrange conflicts with profile torque')
 
 
 def attach_actuators(tree, profile):
@@ -140,6 +163,7 @@ def attach_actuators(tree, profile):
         joint = matches[0]
         bounds = _joint_range(joint, autolimits)
         try:
+            _check_joint_force_range(joint, autolimits, float(item['max_torque_nm']))
             springdamper = joint.get('springdamper')
             if springdamper is not None:
                 try:

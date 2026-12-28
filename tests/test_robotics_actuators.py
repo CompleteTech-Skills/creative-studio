@@ -24,6 +24,44 @@ def tree():
 
 
 class ActuatorsTest(unittest.TestCase):
+    def test_joint_actuator_force_clamps(self):
+        cases = [
+            ('true', '15 20', 'true', False),
+            ('true', '-11 20', 'true', False),
+            ('true', '-20 11', 'true', False),
+            ('true', '-12 12', 'false', True),
+            ('true', '-20 20', 'true', True),
+            ('auto', '15 20', 'true', False),
+            (None, '15 20', 'true', False),
+            ('auto', '-12 12', 'true', True),
+            ('false', '15 20', 'true', True),
+            ('auto', '15 20', 'false', False),
+            ('auto', None, 'false', True),
+            ('true', None, 'true', False),
+            ('true', 'nan 20', 'true', False),
+            ('true', '20 -20', 'true', False),
+            ('invalid', '-20 20', 'true', False),
+        ]
+        for mode in ('position', 'velocity', 'torque'):
+            for limited, bounds, autolimits, accepted in cases:
+                with self.subTest(mode=mode, limited=limited, bounds=bounds, autolimits=autolimits):
+                    t = tree()
+                    t.find('compiler').set('autolimits', autolimits)
+                    joint = t.find('.//joint')
+                    joint.set('limited', 'true')
+                    if limited is not None:
+                        joint.set('actuatorfrclimited', limited)
+                    if bounds is not None:
+                        joint.set('actuatorfrcrange', bounds)
+                    before = ET.tostring(t.getroot())
+                    if accepted:
+                        result = robotics_actuators.attach_actuators(t, profile(mode))
+                        self.assertEqual(result.find('.//joint').get('actuatorfrcrange'), bounds)
+                    else:
+                        with self.assertRaises(ValueError):
+                            robotics_actuators.attach_actuators(t, profile(mode))
+                    self.assertEqual(ET.tostring(t.getroot()), before)
+
     def test_bounded_controls_require_effective_clamping(self):
         t = tree()
         root = t.getroot()
