@@ -91,14 +91,20 @@ def explode(parts, factor=1.0, *, clearance=0.01, max_moves=10000):
                        [item for child in children[key] for item in leaves[child]])
     offsets = {key: [0.0, 0.0, 0.0] for key in nodes}
 
-    def envelope(key):
+    def envelope(key, positions=offsets):
         members = leaves[key]
-        return ([min(_finite(nodes[k]['lo'][i] + offsets[k][i]) for k in members) for i in range(3)],
-                [max(_finite(nodes[k]['hi'][i] + offsets[k][i]) for k in members) for i in range(3)])
+        return ([min(_finite(nodes[k]['lo'][i] + positions[k][i]) for k in members) for i in range(3)],
+                [max(_finite(nodes[k]['hi'][i] + positions[k][i]) for k in members) for i in range(3)])
 
     def overlap(a, b):
         return all(a[0][i] < b[1][i] and b[0][i] < a[1][i] for i in range(3))
 
+    def separated(a, b):
+        return any(b[0][i] - a[1][i] >= clearance or
+                   a[0][i] - b[1][i] >= clearance for i in range(3))
+
+    # Only moves establish clearance. Originally touching siblings may stay so.
+    cleared_pairs = {key: {} for key in children}
     moves = 0
     pair_checks = 0
 
@@ -151,19 +157,24 @@ def explode(parts, factor=1.0, *, clearance=0.01, max_moves=10000):
                                          for i in range(3)]
                             for descendant in subtrees[key]
                         }
-                        members = leaves[key]
-                        moved = (
-                            [min(_finite(nodes[k]['lo'][i] + proposed[k][i]) for k in members)
-                             for i in range(3)],
-                            [max(_finite(nodes[k]['hi'][i] + proposed[k][i]) for k in members)
-                             for i in range(3)],
-                        )
-                        if any(moved[0][i] - a[1][i] >= clearance or
-                               a[0][i] - moved[1][i] >= clearance for i in range(3)):
+                        moved = envelope(key, proposed)
+                        if separated(a, moved):
                             break
                         distance = _finite(math.nextafter(distance, math.inf))
                     else:
                         raise ValueError('requested clearance cannot be achieved after rounding')
+                    # A common translation can round differently at each leaf.
+                    # Recheck gaps still present before this move, since earlier
+                    # child expansion may itself have introduced new overlaps.
+                    for parent in subtrees[key]:
+                        for left, right in cleared_pairs[parent]:
+                            if pair_checks >= _MAX_PAIR_CHECKS:
+                                return
+                            pair_checks += 1
+                            if (not separated(envelope(left, proposed), envelope(right, proposed))
+                                    and separated(envelope(left), envelope(right))):
+                                raise ValueError('nested clearance lost after rounding')
+                    cleared_pairs[nodes[key]['parent']][other, key] = None
                     offsets.update(proposed)
                     boxes[key] = moved
                     moves += 1

@@ -122,6 +122,30 @@ class ExplodedTests(unittest.TestCase):
                 self.assertGreaterEqual(gap, 4)
                 self.assertEqual(result['unresolved'], [])
 
+    def test_ancestor_move_preserves_nested_clearance(self):
+        box = [[0, 0, 0], [2, 1, 1]]
+        # Expansion inside the inner assembly triggers a bottom-up outer move.
+        # Rounding can leave either touching faces or a positive but short gap.
+        for end in (1e16, 2**45):
+            parts = [
+                {"id": "wall", "bounds": [[2, 0, 0], [end, 1, 1]]},
+                {"id": "outer", "bounds": box, "axis": [1, 0, 0]},
+                {"id": "inner", "parent": "outer", "bounds": box},
+                {"id": "a", "parent": "inner", "bounds": box},
+                {"id": "b", "parent": "inner", "bounds": box},
+            ]
+            with self.subTest(end=end), self.assertRaisesRegex(ValueError, "clearance"):
+                explode(parts)
+            result = explode(parts, clearance=4)
+            offsets = result["offsets"]
+            self.assertGreaterEqual(offsets["b"][0] - (2 + offsets["a"][0]), 4)
+            # Four comparisons locate the outer collision. Without a fifth
+            # for validation, leave the move pending and report the overlap.
+            with mock.patch.object(opencad_exploded, "_MAX_PAIR_CHECKS", 4):
+                limited = explode(parts)
+            self.assertEqual(limited["offsets"]["outer"], [0, 0, 0])
+            self.assertEqual(limited["unresolved"], [["wall", "b"]])
+
     def test_invalid_inputs(self):
         for axis in ([0, 0, 0], [math.nan, 0, 1], [1, 2]):
             with self.subTest(axis=axis), self.assertRaisesRegex(ValueError, 'axis'):
