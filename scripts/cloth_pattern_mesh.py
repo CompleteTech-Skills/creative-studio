@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import math
 
-from cloth_pattern_contracts import place_point, _inside, _rotate
+from cloth_pattern_contracts import place_point, _cylinder_span, _inside, _rotate
 from cloth_pattern_seams import sample_boundaries
 
 MAX_VERTICES = 2000
@@ -24,21 +24,16 @@ def _cross_3d(points):
 
 
 def _chord(a, b, radius):
-    """Cylinder edge in the tangent, axial and radial basis at a."""
-    circumference = math.tau * radius
-    dx = math.remainder(b[0] - a[0], circumference)
-    # Both stored endpoints may have rounded before their difference was taken.
-    uncertainty = (math.ulp(b[0]) + math.ulp(a[0])) / 2 + math.ulp(circumference)
-    if abs(dx) <= uncertainty:
-        dx = 0.0
+    """Return the local cylinder chord and its arc length uncertainty."""
+    dx, error = _cylinder_span(a[0], b[0], radius)
     angle = dx / radius
     return (radius * math.sin(angle), b[1] - a[1],
-            -2 * radius * math.sin(angle / 2) ** 2)
+            -2 * radius * math.sin(angle / 2) ** 2), error
 
 
 def _cylinder_cross(a, b, c, radius):
     # Each edge must be measured directly to account for endpoint rounding.
-    return min(_cross_3d([(0, 0, 0), _chord(u, v, radius), _chord(u, w, radius)])
+    return min(_cross_3d([(0, 0, 0), _chord(u, v, radius)[0], _chord(u, w, radius)[0]])
                for u, v, w in ((a, b, c), (b, c, a), (c, a, b)))
 
 
@@ -46,13 +41,45 @@ def _placed_edge(placement, a, b):
     # Form differences before either translation can perturb a projection.
     radius = placement['cylinder_radius_m']
     if radius is None:
+        error = 0.
         edge = (b[0] - a[0], b[1] - a[1], 0.)
     else:
-        x, y, z = _chord(a, b, radius)
-        angle = (a[0] - placement['pattern_origin_m'][0]) / radius
+        (x, y, z), span_error = _chord(a, b, radius)
+        arc, phase_error = _cylinder_span(placement['pattern_origin_m'][0], a[0], radius)
+        angle = arc / radius
+        # A phase error rotates the horizontal chord by phase_error / radius.
+        error = span_error + math.hypot(x, z) * phase_error / radius
         sine, cosine = math.sin(angle), math.cos(angle)
         edge = (x * cosine + z * sine, y, z * cosine - x * sine)
-    return _rotate(placement['rotation'], edge)
+    rotation = placement['rotation']
+    if any(rotation[:3]):
+        # Rotation itself may cancel a component before projection.
+        error += 8 * math.ulp(math.hypot(*edge))
+    return _rotate(rotation, edge), error
+
+
+def _has_rank_two_or_more(matrix):
+    # Normalize each nonzero row so the rank test is independent of units.
+    rows = []
+    for row in matrix[:3]:
+        scale = max(map(abs, row[:3]))
+        if scale:
+            direction = tuple(x / scale for x in row[:3])
+            if any(_cross_3d(((0, 0, 0), other, direction)) > 8 * math.ulp(1.) for other in rows):
+                return True
+            rows.append(direction)
+    return False
+
+
+def _project_edge(matrix, edge, error):
+    products = [tuple(x * y for x, y in zip(row, edge)) for row in matrix[:3]]
+    projected = tuple(map(sum, products))
+    # Cancellation can make the result much smaller than the terms being added.
+    magnitude = math.hypot(*(sum(map(abs, row)) for row in products))
+    bound = 8 * math.ulp(magnitude)
+    if error:
+        bound += error * math.hypot(*(x for row in matrix[:3] for x in row[:3]))
+    return projected, bound
 
 
 def _triangulate(points, boundary, target, budget):
@@ -187,6 +214,8 @@ def mesh_pattern(pattern, *, anchors=None, max_vertices=MAX_VERTICES):
                 any(not math.isfinite(v) for row in matrix for v in row) or
                 list(matrix[3]) != [0,0,0,1]):
                 raise ValueError('invalid anchor transform')
+            if not _has_rank_two_or_more(matrix):
+                raise ValueError('collapsed placed triangle; anchor rank below two')
         radius = p['placement']['cylinder_radius_m']
         wrapped = [place_point(p['placement'], point) for point in pts]
         for a, b, c in triangles:
@@ -203,19 +232,20 @@ def mesh_pattern(pattern, *, anchors=None, max_vertices=MAX_VERTICES):
             xyz = [result['positions'][offset+i] for i in (a, b, c)]
             cross = _cross_3d(xyz)
             flat_edge = max(math.dist(pts[i], pts[j]) for i, j in ((a,b), (b,c), (c,a)))
-            edges = [_placed_edge(p['placement'], pts[a], pts[k]) for k in (b, c)]
-            linear = [tuple(sum(matrix[i][j] * edge[j] for j in range(3)) for i in range(3))
-                      for edge in edges]
-            linear_points = [(0, 0, 0), *linear]
+            (u, du), (v, dv) = [_project_edge(matrix, *_placed_edge(p['placement'], pts[a], pts[k]))
+                                for k in (b, c)]
+            # Bound the change in |u x v| when each edge is uncertain.
+            area_error = du * math.hypot(*v) + dv * math.hypot(*u) + du * dv
+            linear_points = [(0, 0, 0), u, v]
             linear_scale = max(math.dist(linear_points[i], linear_points[j])
                                for i, j in ((0, 1), (1, 2), (2, 0))) / flat_edge
             linear_cross = _cross_3d(linear_points)
-            if (not math.isfinite(linear_cross) or
-                    linear_cross <= abs(_cross(pts[a], pts[b], pts[c])) * linear_scale * linear_scale * 1e-12):
-                raise ValueError('collapsed placed triangle; refine the mesh or change placement')
             placed_edge = max(math.dist(xyz[i], xyz[j]) for i, j in ((0,1), (1,2), (2,0)))
             placed_scale = placed_edge / flat_edge
-            if not math.isfinite(cross) or cross <= abs(_cross(pts[a], pts[b], pts[c])) * placed_scale * placed_scale * 1e-12:
+            threshold = abs(_cross(pts[a], pts[b], pts[c])) * 1e-12
+            if (not all(map(math.isfinite, (linear_cross, cross, area_error))) or
+                    linear_cross <= max(area_error, threshold * linear_scale * linear_scale) or
+                    cross <= max(area_error, threshold * placed_scale * placed_scale)):
                 raise ValueError('collapsed placed triangle; refine the mesh or change placement')
         result['panels'][name] = dict(offset=offset, count=len(pts), triangles=[tuple(offset+i for i in t) for t in triangles])
         cursor += width + gap

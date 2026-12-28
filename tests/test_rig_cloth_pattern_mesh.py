@@ -3,6 +3,7 @@ import math
 import unittest
 
 from test_cloth_pattern_contracts import panel, pattern, seam, validate_contract
+from cloth_pattern_contracts import place_point
 from cloth_pattern_mesh import mesh_pattern
 from cloth_pattern_seams import sample_boundaries
 
@@ -26,6 +27,46 @@ def area_3d(points, tri):
 
 
 class MeshTests(unittest.TestCase):
+    def test_whole_turns_preserve_cylinder_positions(self):
+        h = 1 / 256
+        p = panel('a', [[0, 0], [h, 0], [0, h / 2]])
+        placement = p['placement']
+        placement.update(pattern_origin_m=[-h, 0], cylinder_radius_m=4 * h / math.tau)
+        expected = [place_point(placement, point) for point in p['contour_m']]
+        placement['pattern_origin_m'][0] -= 96  # 6144 whole turns
+        self.assertEqual([place_point(placement, point) for point in p['contour_m']], expected)
+
+    def test_distant_quarter_turn_projection(self):
+        for h, shift in ((1 / 256, 96), (.004, 96)):
+            with self.subTest(h=h):
+                p = panel('a', [[0, 0], [h, 0], [0, h / 2]])
+                p['placement'].update(anchor_role='torso', pattern_origin_m=[-shift - h, 0],
+                                      cylinder_radius_m=4 * h / math.tau)
+                value = pattern(p)
+                validate_contract(value)
+                matrix = [[1, 0, -1, 0], [0, 1, 0, 0], [0, 0, 0, 0], [0, 0, 0, 1]]
+                with self.assertRaisesRegex(ValueError, 'collapsed.*triangle'):
+                    mesh_pattern(value, anchors={'torso': matrix})
+                matrix[0][2] = 1
+                mesh = mesh_pattern(value, anchors={'torso': matrix})
+                self.assertAlmostEqual(area_3d(mesh['positions'], (0, 1, 2)),
+                                       h * p['placement']['cylinder_radius_m'] / 2, delta=1e-16)
+
+    def test_anchor_product_cancellation(self):
+        p = panel('a', [[0, 0], [.6, .5999], [.3, .3003]])
+        p['triangle_target_edge_m'] = 1
+        p['placement']['anchor_role'] = 'torso'
+        value = pattern(p)
+        validate_contract(value)
+        for z in (0, 1):
+            # The second row can be independent yet proportional on the panel.
+            matrix = [[1, -1, 0, 0], [3, -3, z, 0], [0, 0, 0, 0], [0, 0, 0, 1]]
+            with self.subTest(z=z), self.assertRaisesRegex(ValueError, 'collapsed.*triangle'):
+                mesh_pattern(value, anchors={'torso': matrix})
+        matrix[1][1] = -2
+        mesh = mesh_pattern(value, anchors={'torso': matrix})
+        self.assertAlmostEqual(area_3d(mesh['positions'], (0, 1, 2)), .000105)
+
     def test_panels_seams_and_uv(self):
         a, b = rectangle('a'), rectangle('b', 2, 1, .18)
         value = pattern(a, b, seams=[seam('s', 'a', 1, 'b', 3)])

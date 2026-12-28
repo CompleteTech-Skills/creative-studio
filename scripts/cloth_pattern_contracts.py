@@ -175,12 +175,27 @@ def dart_edges(dart):
     return [(index, count - 1 - index) for index in range(count // 2)]
 
 
+def _cylinder_span(start, end, radius):
+    """Signed arc modulo one turn and its rounding uncertainty in meters."""
+    circumference = math.tau * radius
+    span = end - start
+    arc = math.remainder(span, circumference)
+    turns = abs(round(span / circumference))
+    # Allow for stored endpoints, subtraction and repeated circumference error.
+    error = (math.ulp(start) + math.ulp(end) + math.ulp(span)) / 2 + turns * math.ulp(circumference)
+    return (0. if abs(arc) <= error else arc), error
+
+
 def place_point(placement, point):
     """Return where a pattern point starts: meters from the anchor, in the canonical axes."""
     x, y = (value - origin for value, origin in zip(point, placement['pattern_origin_m']))
     radius = placement['cylinder_radius_m']
     # The cylinder is unrolled onto the pattern, so wrapping stretches nothing.
-    x, z = (x, 0.) if radius is None else (radius * math.sin(x / radius), radius * math.cos(x / radius))
+    z = 0.
+    if radius is not None:
+        arc, _ = _cylinder_span(placement['pattern_origin_m'][0], point[0], radius)
+        angle = arc / radius
+        x, z = radius * math.sin(angle), radius * math.cos(angle)
     turned = _rotate(placement['rotation'], (x, y, z))
     return tuple(a + b for a, b in zip(turned, placement['translation_m']))
 
