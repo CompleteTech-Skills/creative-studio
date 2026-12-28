@@ -83,6 +83,23 @@ class PackRegressionTests(unittest.TestCase):
         self.assertIn(r'a\|b', table)
         self.assertIn(r'stale \| artifact<br>new line', table)
 
+    def test_markdown_distinguishes_whitespace_in_identities(self):
+        names = ['fox', 'fox ', ' fox', 'fox  cub', 'fox\tcub',
+                 'fox\ncub', 'fox\u00a0cub', r'fox\u0020']
+        baseline = [row(name) for name in names]
+        current = copy.deepcopy(baseline)
+        current[1]['metrics']['mesh_count'] += 1
+        result = regression.compare_pack(current, baseline, TOLERANCES)
+        cells = {line.split(' | ')[0][2:]: line.split(' | ')[1]
+                 for line in regression.render_markdown(result).splitlines()[4:]}
+        self.assertEqual(cells['fox'], 'pass')
+        self.assertEqual(cells[r'fox\\u0020'], 'fail')
+        for encoded in (r'\\u0020fox', r'fox\\u0020\\u0020cub',
+                        r'fox\\u0009cub', r'fox\\u000acub',
+                        r'fox\\u00a0cub', r'fox\\\\u0020'):
+            self.assertEqual(cells[encoded], 'pass')
+        self.assertEqual(len(cells), len(names))
+
     def test_empty_pack_reports_failure_and_no_coverage(self):
         result = regression.compare_pack([], [], TOLERANCES)
         self.assertEqual(json.loads(json.dumps(result)), {'status': 'fail', 'rows': []})

@@ -1,4 +1,4 @@
-"""Compare supplied pack measurements with a baseline; no measurements are collected.
+r"""Compare supplied pack measurements with a baseline; no measurements are collected.
 
 ``compare_pack`` accepts two iterables of rows. Each row has a nonempty string
 ``identity``, a ``metrics`` mapping containing the five names in METRICS, and
@@ -8,6 +8,8 @@ are nonnegative absolute differences, one per metric; equality passes. Counts
 are nonnegative integers. All other measurements are nonnegative finite
 numbers. Missing rows and an empty pack fail rather than implying coverage.
 The returned JSON-compatible object can be rendered with ``render_markdown``.
+In Markdown identities, whitespace is shown as Unicode escapes (``\u`` or
+``\U`` followed by hexadecimal digits) and literal backslashes are doubled.
 When a floating-point difference rounds, ``difference_exact`` contains its
 exact decimal value as text; Markdown uses that value for the comparison.
 The caller is responsible for supplying measurements and provenance findings.
@@ -114,6 +116,15 @@ def _cell(value):
     return value.replace('\r\n', '\n').replace('\r', '\n').replace('\n', '<br>')
 
 
+def _identity_cell(identity):
+    # Escape backslashes too, so literal escape-like names remain distinct.
+    visible = ''.join('\\\\' if char == '\\' else
+                      (f'\\u{ord(char):04x}' if ord(char) <= 0xffff else
+                       f'\\U{ord(char):08x}') if char.isspace() else char
+                      for char in identity)
+    return _cell(visible)
+
+
 def render_markdown(summary):
     """Render the same ordered results, including all metric and failure details."""
     lines = [f"Overall status: {_cell(summary['status'])}", '']
@@ -130,6 +141,6 @@ def render_markdown(summary):
                        [f'provenance: {value}' for value in row['provenance_failures']] +
                        [f'baseline rubric: {value}' for value in row['baseline_rubric_failures']] +
                        [f'baseline provenance: {value}' for value in row['baseline_provenance_failures']])
-        lines.append(f"| {_cell(row['identity'])} | {row['status']} | {metrics} | "
+        lines.append(f"| {_identity_cell(row['identity'])} | {row['status']} | {metrics} | "
                      f"{'<br>'.join(_cell(item) for item in diagnostics)} |")
     return '\n'.join(lines) + '\n'
