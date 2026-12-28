@@ -1,0 +1,72 @@
+import io
+from pathlib import Path
+import sys
+import unittest
+
+import numpy as np
+from PIL import Image
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
+from bridge_2d3d_passes import encode_passes
+
+
+class PassTests(unittest.TestCase):
+    def setUp(self):
+        self.color = Image.new('RGBA', (3, 2))
+        self.color.putdata([(1, 2, 3, a) for a in (255, 128, 0, 1, 255, 255)])
+        # Camera looks down -Z; a surface facing the camera points along +Z.
+        self.normals = np.array([[[1, 0, 0], [0, 1, 0], [float('nan'), 0, 0]],
+                                 [[0, 0, 1], [-1, 0, 0], [0, 0, -1]]], dtype=float)
+        self.depth = np.array([[1., 2., np.nan], [1.5, 1., 2.]])
+        self.slots = np.array([[0, 1, -1], [1, 0, 1]])
+        self.palette = {0: (255, 10, 20), 1: (10, 20, 255)}
+
+    def encode(self, **changes):
+        args = dict(color=self.color, normals=self.normals, depth=self.depth,
+                    material_indices=self.slots, palette=self.palette, z_min_m=1., z_max_m=2.)
+        args.update(changes)
+        return encode_passes(**args)
+
+    def test_png_round_trip_stepped_surface(self):
+        images, bounds = self.encode()
+        self.assertEqual(bounds, {'z_min_m': 1., 'z_max_m': 2.})
+        expected = {
+            'normal': [(255,128,128,255), (128,255,128,128), (128,128,255,0),
+                       (128,128,255,1), (0,128,128,255), (128,128,0,255)],
+            'depth': [(0,0,0,255), (255,255,255,128), (0,0,0,0),
+                      (128,128,128,1), (0,0,0,255), (255,255,255,255)],
+            'matid': [(255,10,20,255), (10,20,255,128), (0,0,0,0),
+                      (10,20,255,1), (255,10,20,255), (10,20,255,255)],
+        }
+        for name, image in images.items():
+            with self.subTest(name=name):
+                buf = io.BytesIO()
+                image.save(buf, format='PNG')
+                buf.seek(0)
+                with Image.open(buf) as decoded:
+                    self.assertEqual(decoded.size, self.color.size)
+                    self.assertEqual(list(decoded.getdata()), expected[name])
+
+    def test_invalid_inputs(self):
+        for changes in (
+            {'normals': self.normals[:1]}, {'depth': self.depth[:, :2]},
+            {'material_indices': self.slots[:1]}, {'z_max_m': 1.},
+            {'z_max_m': float('inf')}, {'z_min_m': 3.},
+            {'palette': {0: (0, 0, 0)}},
+            {'depth': np.full((2, 3), np.nan)},
+            {'normals': np.full((2, 3, 3), np.inf)},
+            {'material_indices': np.full((2, 3), np.nan)},
+            {'material_indices': np.full((2, 3), 0.5)},
+        ):
+            with self.subTest(changes=changes), self.assertRaises(ValueError):
+                self.encode(**changes)
+
+    def test_clamping_outside_depth_bounds(self):
+        depth = np.array([[-2., 5., np.nan], [1.5, 1., 2.]])
+        images, _ = self.encode(depth=depth)
+        self.assertEqual(images['depth'].getpixel((0, 0)), (0, 0, 0, 255))
+        self.assertEqual(images['depth'].getpixel((1, 0)), (255, 255, 255, 128))
+
+
+if __name__ == '__main__':
+    unittest.main()
