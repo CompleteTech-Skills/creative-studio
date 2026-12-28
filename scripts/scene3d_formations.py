@@ -6,9 +6,11 @@ as world-space axis-aligned {min, max} XYZ boxes. Radii and clearances are in
 meters. Obstacles are projected onto XZ. Slots retain actor order and contain
 {id, position, yaw}; yaw rotates local +Z forward about +Y, in radians.
 
-The circle faces the anchor. The wedge is behind the anchor's projected forward
-and faces the same direction. The optional leader_radius reserves a circular
-footprint at the anchor, including for a conversation focus. The bounded search
+The circle faces the anchor and preserves each intended ground-plane offset to
+within 1e-7 of the circle radius. Wedge rows advance strictly behind one
+another along the anchor's projected forward and face the same direction. The
+optional leader_radius reserves a circular footprint at the anchor, including
+for a conversation focus. The bounded search
 tries whole arrangements, so failure does not prove that no layout exists.
 This module neither moves actors nor plans paths.
 """
@@ -121,6 +123,11 @@ def plan_formation(kind, actors, anchor, *, obstacles=(), leader_radius=0, clear
                 return False
             for j, (other_x, other_z) in enumerate(points[:i]):
                 dx, dz = _finite(x - other_x, z - other_z)
+                # Every member of a later row must be behind the whole
+                # preceding row, even after world-coordinate rounding.
+                if kind == 'wedge' and j // 2 == i // 2 - 1:
+                    if _finite(dx * fx + dz * fz) >= 0:
+                        return False
                 if _finite(math.hypot(dx, dz)) < _finite(radius + parsed[j][1] + clearance):
                     return False
             for lo, hi in boxes:
@@ -134,12 +141,19 @@ def plan_formation(kind, actors, anchor, *, obstacles=(), leader_radius=0, clear
     for scale in range(8):
         for turn in range(16 if kind == 'circle_conversation' else 1):
             points = []
+            shape_ok = True
             for i in range(count):
                 if kind == 'circle_conversation':
                     angle = yaw + 2 * math.pi * (i / count + turn / 16)
                     distance = _finite(circle_radius + scale * step)
-                    x = origin[0] + distance * math.sin(angle)
-                    z = origin[2] + distance * math.cos(angle)
+                    offset_x = distance * math.sin(angle)
+                    offset_z = distance * math.cos(angle)
+                    x = _finite(origin[0] + offset_x)
+                    z = _finite(origin[2] + offset_z)
+                    actual_x, actual_z = _finite(x - origin[0], z - origin[2])
+                    error_x, error_z = _finite(actual_x - offset_x, actual_z - offset_z)
+                    if math.hypot(error_x / distance, error_z / distance) > 1e-7:
+                        shape_ok = False
                 else:
                     row = i // 2 + 1
                     side = -1 if i % 2 == 0 else 1
@@ -148,7 +162,7 @@ def plan_formation(kind, actors, anchor, *, obstacles=(), leader_radius=0, clear
                     x = origin[0] - back * math.sin(yaw) + lateral * math.cos(yaw)
                     z = origin[2] - back * math.cos(yaw) - lateral * math.sin(yaw)
                 points.append((x, z))
-            if clear(points):
+            if shape_ok and clear(points):
                 return [{'id': actor_id, 'position': [x, origin[1], z],
                          'yaw': math.atan2(origin[0] - x, origin[2] - z) if kind == 'circle_conversation' else yaw}
                         for (actor_id, _), (x, z) in zip(parsed, points)]

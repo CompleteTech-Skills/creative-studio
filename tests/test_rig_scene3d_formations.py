@@ -71,6 +71,25 @@ class FormationTests(unittest.TestCase):
         with self.assertRaises(FormationError):
             plan_formation('wedge', actors, anchor)
 
+    def test_wedge_rows_remain_ordered_after_translation(self):
+        for depth, radius in ((1e16, .5), (805306368, 2**-25)):
+            actors = [{'id': str(i), 'radius': radius} for i in range(4)]
+            anchor = dict(self.anchor, translation=[0, 0, depth])
+            slots = plan_formation('wedge', actors, anchor)
+            depths = [s['position'][2] for s in slots]
+            self.assertLess(max(depths[2:4]), min(depths[:2]))
+        actors = [{'id': str(i), 'radius': .5} for i in range(5)]
+        slots = plan_formation('wedge', actors, self.anchor)
+        depths = [s['position'][2] for s in slots]
+        self.assertLess(depths[4], min(depths[2:4]))
+
+    def test_circle_rejects_shape_lost_to_translation(self):
+        for x, radius in ((1e18, .5), (1e9, 2**-30)):
+            actors = [{'id': str(i), 'radius': radius} for i in range(3)]
+            anchor = dict(self.anchor, translation=[x, 0, 0])
+            with self.assertRaises(FormationError):
+                plan_formation('circle_conversation', actors, anchor)
+
     def test_invalid_obstacle_collections(self):
         for obstacles in (None, '', {}, 42, 'box'):
             with self.subTest(obstacles=obstacles), self.assertRaises(ValueError):
