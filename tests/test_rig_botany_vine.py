@@ -120,6 +120,23 @@ class VineTests(unittest.TestCase):
                 paths = grow_vines([wall_face], [(x, 0, 0)], steps=0, search_radius_m=1)
                 self.assertEqual(len(paths), count)
 
+    def test_search_radius_at_large_cell_indices(self):
+        x = 2**53 + 1
+        # Either the query or the face can round a cell away from its neighbor.
+        for root_x, face_x in ((x, x + 1), (x + 1, x), (-x, -x - 1), (-x - 1, -x)):
+            with self.subTest(root_x=root_x, face_x=face_x):
+                face = ((face_x, 0, 0), (face_x, 1, 0), (face_x, 0, 1))
+                paths = grow_vines([face], [(root_x, 0, 0)], steps=0,
+                                   standoff_m=0, search_radius_m=1)
+                self.assertEqual(paths, [[((float(face_x), 0, 0), (1, 0, 0))]])
+
+    def test_search_radius_with_cell_index_beyond_float_range(self):
+        x, radius = 1e300, 1e-100
+        face = ((x, 0, 0), (x, radius, 0), (x, 0, radius))
+        paths = grow_vines([face], [(x, -radius, 0)], steps=0,
+                           standoff_m=0, search_radius_m=radius)
+        self.assertEqual(paths, [[((x, 0, 0), (1, 0, 0))]])
+
     def test_thin_face_search_radius(self):
         radius = 0.001
         for height in (1e-6, 1e-8):

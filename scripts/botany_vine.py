@@ -70,16 +70,15 @@ def _closest(p, a, b, c):
 
 class _Surface:
     def __init__(self, triangles, cell):
-        self.cell = cell
+        self.cell = Fraction(cell)
         self.faces = []
         self.cells = {}
         entries = 0
         for triangle in triangles:
             if len(triangle) != 3 or any(len(v) != 3 or not all(math.isfinite(x) for x in v) for v in triangle):
                 raise ValueError('triangles must contain finite 3D vertices')
-            a, b, c = (tuple(v) for v in triangle)
-            exact_a, exact_b, exact_c = (tuple(map(Fraction, v)) for v in (a, b, c))
-            cross = _cross(_sub(exact_b, exact_a), _sub(exact_c, exact_a))
+            a, b, c = (tuple(map(Fraction, v)) for v in triangle)
+            cross = _cross(_sub(b, a), _sub(c, a))
             scale = max(map(abs, cross))
             if not scale:
                 continue
@@ -87,8 +86,10 @@ class _Surface:
             # converting the cross product to a floating-point unit normal.
             scaled = tuple(float(component / scale) for component in cross)
             normal = _mul(scaled, 1 / math.hypot(*scaled))
-            lo = [math.floor(min(v[i] for v in (a, b, c)) / cell) for i in range(3)]
-            hi = [math.floor(max(v[i] for v in (a, b, c)) / cell) for i in range(3)]
+            # Exact floors keep hits within one cell of the query even at
+            # indices too large to represent as consecutive floats.
+            lo = [min(axis) // self.cell for axis in zip(a, b, c)]
+            hi = [max(axis) // self.cell for axis in zip(a, b, c)]
             entries += math.prod(hi[i]-lo[i]+1 for i in range(3))
             if entries > 1000000:
                 raise ValueError('surface exceeds spatial hash capacity; increase search_radius_m')
@@ -100,7 +101,8 @@ class _Surface:
                         self.cells.setdefault((x, y, z), []).append(index)
 
     def project(self, point):
-        center = [math.floor(v / self.cell) for v in point]
+        p = tuple(map(Fraction, point))
+        center = [v // self.cell for v in p]
         candidates = set()
         for x in range(center[0]-1, center[0]+2):
             for y in range(center[1]-1, center[1]+2):
@@ -109,12 +111,11 @@ class _Surface:
         # Thin faces can lose most of the significant digits in the
         # barycentric products, even for interior hits. Keep the projection
         # and distance exact until the winning point is known.
-        p = tuple(map(Fraction, point))
-        limit = Fraction(self.cell)**2
+        limit = self.cell**2
         result = None
         for index in sorted(candidates):
             a, b, c, normal = self.faces[index]
-            nearest = _closest(p, *(tuple(map(Fraction, v)) for v in (a, b, c)))
+            nearest = _closest(p, a, b, c)
             delta = _sub(p, nearest)
             distance = _dot(delta, delta)
             # Include the radius boundary and retain the first face on ties.
