@@ -87,14 +87,34 @@ def wall_thickness_report(mesh, min_wall_mm=1.2, *, max_intersections=_MAX_INTER
         qvec = np.cross(tvec, edge1)
         v = np.einsum('j,ij->i', direction, qvec) * inv
         distance = np.einsum('ij,ij->i', edge2, qvec) * inv
-        valid &= (u >= -eps) & (v >= -eps) & (u + v <= 1 + eps) & (distance > eps)
+        valid &= (u >= -eps) & (v >= -eps) & (u + v <= 1 + eps) & (distance >= -eps)
         valid[source] = False
+        near = np.flatnonzero(valid & (distance <= eps))
+        if len(near):
+            unresolved.append(dict(source_face=source, reason='ambiguous near-origin hit',
+                                   hit_face=int(near[0])))
+            continue
         candidates = np.flatnonzero(valid)
         if not len(candidates):
             unresolved.append(dict(source_face=source, reason='no forward hit'))
             continue
         hit = int(candidates[np.argmin(distance[candidates])])
         coincident = candidates[np.abs(distance[candidates] - distance[hit]) <= eps]
+        # Parallel faces cannot produce a ray/triangle intersection above.
+        # Check whether the first contact lies on one of them: the ray then
+        # travels along that face, so the contact is tangent and ambiguous.
+        contact = centers[source] + distance[hit] * direction
+        parallel = np.abs(det) <= eps * lengths
+        parallel[source] = False
+        on_plane = np.abs(np.einsum('ij,ij->i', contact - points[:, 0], normals)) <= eps
+        inside = np.ones(count, dtype=bool)
+        for i in range(3):
+            edge = points[:, (i + 1) % 3] - points[:, i]
+            side = np.einsum('ij,ij->i', np.cross(edge, contact - points[:, i]), normals)
+            inside &= side >= -eps * np.linalg.norm(edge, axis=1)
+        if np.any(parallel & on_plane & inside):
+            unresolved.append(dict(source_face=source, reason='ambiguous first hit', hit_face=hit))
+            continue
         projections = normals[coincident] @ normals[source]
         if np.any(projections < -eps) and np.any(projections >= -eps):
             unresolved.append(dict(source_face=source, reason='ambiguous first hit', hit_face=hit))

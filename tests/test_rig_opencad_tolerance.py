@@ -19,6 +19,18 @@ def box(dimensions):
     return Mesh('box', p, t)
 
 
+def notched_prism(polygon):
+    positions = np.array([(x, y, z) for z in (0, 1) for x, y in polygon])
+    top = [(0, 1, 4), (0, 4, 5), (0, 5, 7), (5, 6, 7),
+           (1, 2, 3), (1, 3, 4)]
+    caps = [tuple(reversed(face)) for face in top] + [tuple(i + 8 for i in face) for face in top]
+    sides = []
+    for i in range(8):
+        j = (i + 1) % 8
+        sides.extend([(i, j, j + 8), (i, j + 8, i + 8)])
+    return Mesh('notch', positions, np.array(caps + sides))
+
+
 class WallTests(unittest.TestCase):
     def test_translated_integer_box(self):
         mesh = box([3, 6, 6])
@@ -55,6 +67,23 @@ class WallTests(unittest.TestCase):
         cube_report = wall_thickness_report(cube)
         sample = next(item for item in cube_report['samples'] if item['source_face'] == 0)
         self.assertAlmostEqual(sample['thickness_mm'], 1000)
+
+    def test_ray_along_notch_floor_is_unresolved(self):
+        mesh = notched_prism([(0, 0), (3, 0), (3, 3), (2, 3),
+                              (2, 2), (1, 2), (1, 3), (0, 3)])
+        for swap in (False, True):
+            if swap:
+                mesh.triangles[[20, 22]] = mesh.triangles[[22, 20]]
+            report = wall_thickness_report(mesh)
+            self.assertIn(27, [item['source_face'] for item in report['unresolved_samples']])
+            self.assertNotIn(27, [item['source_face'] for item in report['samples']])
+
+    def test_near_origin_notch_is_unresolved(self):
+        mesh = notched_prism([(0, 0), (1, 0), (1, 1), (6e-13, 1),
+                              (6e-13, .5), (3e-13, .5), (3e-13, 1), (0, 1)])
+        report = wall_thickness_report(mesh)
+        self.assertIn(27, [item['source_face'] for item in report['unresolved_samples']])
+        self.assertNotIn(27, [item['source_face'] for item in report['samples']])
 
     def test_plate_and_rotation(self):
         mesh = box([.01, .01, .0004])
