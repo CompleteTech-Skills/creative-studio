@@ -288,6 +288,20 @@ class FontBubbles(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'drawing limit'):
                 bubbles.render_bubble('é', font=self.path, **self.options)
 
+    def test_thin_glyph_without_samples_is_refused_before_publication(self):
+        thin = [(0, 0), (0, 700), (16, 700), (16, 0)]
+        cmap = (pack('HHIII', 12, 0, 40, 0, 2) + pack('III', ord('A'), ord('A'), 1) +
+                pack('III', ord('I'), ord('I'), 2))
+        metrics = pack('HhHhHh', 500, 0, 500, 0, 500, 242)
+        self.path.write_bytes(make_font([b'', polygon(SQUARE), polygon(thin)], code=ord('I'),
+                                        first_map=cmap, metrics=metrics))
+        for text in ('I', 'AIA'):
+            with self.subTest(text=text):
+                dest = Path(self.tmp.name) / text
+                with self.assertRaisesRegex(ValueError, r'no filled samples.*U\+0049'):
+                    bubbles.write_bubble(dest, text, font=self.path, font_size=6, **self.options)
+                self.assertFalse(dest.exists())
+
     def test_opposite_winding_overlapping_letters(self):
         cmap = pack('HHIII', 12, 0, 28, 0, 1) + pack('III', ord('A'), ord('B'), 1)
         glyphs = [b'', polygon(SQUARE), polygon(SQUARE[::-1])]

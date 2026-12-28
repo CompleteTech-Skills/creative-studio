@@ -679,7 +679,7 @@ def _mask(size, shapes):
     return mask
 
 
-def _winding_mask(size, letters):
+def _winding_mask(size, letters, characters=None):
     """Union the nonzero fill of each glyph at PNG sample resolution."""
     Image, ImageDraw = _pillow()[:2]
     starts = {}
@@ -702,6 +702,7 @@ def _winding_mask(size, letters):
 
     mask = Image.new('L', size)
     active = []
+    filled = set()
     for top in range(0, size[1], _STRIP):
         rows = min(_STRIP, size[1] - top) * _SCALE
         strip = None
@@ -719,7 +720,7 @@ def _winding_mask(size, letters):
             for _, glyph, x, y, slope, direction in active:
                 at = math.ceil(x + (sample - y) * slope)
                 crossings.setdefault(glyph, []).append((at, direction))
-            for edges in crossings.values():
+            for glyph, edges in crossings.items():
                 winding = 0
                 for at, delta in sorted(edges):
                     if winding == 0:
@@ -727,8 +728,14 @@ def _winding_mask(size, letters):
                     winding += delta
                     if winding == 0 and left < at:
                         draw.line((left, row, at - 1, row), fill=255)
+                        if max(left, 0) < min(at, size[0] * _SCALE):
+                            filled.add(glyph)
         if strip is not None:
             mask.paste(strip.reduce(_SCALE), (0, top))
+    if characters is not None:
+        for glyph, char in enumerate(characters):
+            if not char.isspace() and glyph not in filled:
+                raise ValueError(f'font glyph has no filled samples at this size: U+{ord(char):04X}')
     return mask
 
 
@@ -798,6 +805,7 @@ def render_bubble(text, *, speaker_xy, bubble_rect, frame, style='speech', font_
     tail, tip = _tail(style, body, side, speaker, frame, outline)
     shape = [_round(ring) for ring in (*body.rings, *tail)]
     letters = [[_round(ring) for ring in rings] for rings in _letter_rings(lines, body.text, font, size, top, bottom, bounds)]
+    characters = [char for line in lines for char in line if font.outlines[char]] if chosen else None
 
     bubble, words = _path(shape), ' '.join(word for words in paragraphs for word in words)
     paths = letters if chosen else [[ring for rings in letters for ring in rings]]
@@ -814,7 +822,7 @@ def render_bubble(text, *, speaker_xy, bubble_rect, frame, style='speech', font_
     for color, shapes in ((ink, [*solid, *(part for points in outlines for part in _thick(points, outline * _SCALE - .5))]),
                           (fill, solid), (ink, None if chosen else _letter_shapes(letters))):
         layer = Image.new('RGBA', frame, color)
-        layer.putalpha(_winding_mask(frame, letters) if shapes is None else _mask(frame, shapes))
+        layer.putalpha(_winding_mask(frame, letters, characters) if shapes is None else _mask(frame, shapes))
         image.alpha_composite(layer)
     return svg, image, {
         'schema_version': 1, 'kind': 'vfx2d-bubble', 'style': style, 'frame': list(frame), 'bubble_rect': list(rect),
