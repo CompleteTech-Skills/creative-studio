@@ -147,7 +147,6 @@ def grow_vines(triangles, roots, *, standoff_m=0.05, step_m=0.15,
     surface = _Surface(triangles, search_radius_m)
     rng = random.Random(seed)
     branches, occupied, queue = [], [], []
-    spacing2 = min_spacing_m ** 2
     for root in roots:
         if len(root) != 3 or not all(math.isfinite(x) for x in root):
             raise ValueError('roots must contain finite 3D points')
@@ -156,7 +155,7 @@ def grow_vines(triangles, roots, *, standoff_m=0.05, step_m=0.15,
             continue
         point, normal = hit
         point = _add(point, _mul(normal, standoff_m))
-        if any(_dot(_sub(point, p), _sub(point, p)) < spacing2 for p in occupied):
+        if any(math.dist(point, p) < min_spacing_m for p in occupied):
             continue
         if len(queue) >= max_branches:
             break
@@ -183,10 +182,10 @@ def grow_vines(triangles, roots, *, standoff_m=0.05, step_m=0.15,
                 break
             projected, new_normal = hit
             new_point = _add(projected, _mul(new_normal, standoff_m))
-            if _dot(_sub(new_point, point), _sub(new_point, point)) < 1e-16:
+            if new_point == point:
                 break
             # Ignore only the current node for the normal forward step.
-            if any(p != point and _dot(_sub(new_point, p), _sub(new_point, p)) < spacing2 for p in occupied):
+            if any(p != point and math.dist(new_point, p) < min_spacing_m for p in occupied):
                 break
             point, normal, direction = new_point, new_normal, tangent
             branch.append((point, normal))

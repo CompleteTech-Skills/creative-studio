@@ -189,9 +189,28 @@ class VineTests(unittest.TestCase):
                               search_radius_m=4*scale)[0][0]
             self.assertEqual(node[1], (0, 0, 1))
 
+    def test_tiny_step_advances_until_wall_edge(self):
+        for y, expected in ((1, [1, 1 + 1e-9]), (8, [8])):
+            with self.subTest(y=y):
+                stem, = grow_vines(wall(), [(0, y, 0)], steps=1, step_m=1e-9,
+                                   min_spacing_m=0, branch_probability=0)
+                self.assertEqual([point[1] for point, _ in stem], expected)
+
+    def test_tiny_spacing_blocks_growth_onto_another_root(self):
+        for spacing, count in ((1e-200, 1), (0, 2)):
+            with self.subTest(spacing=spacing):
+                first, second = grow_vines(wall(), [(0, 1, 0), (0, 1.25, 0)],
+                                           steps=1, step_m=.25, branch_probability=0,
+                                           min_spacing_m=spacing)
+                self.assertEqual(len(first), count)
+                self.assertEqual(len(second), 2)
+
     def test_roots_are_spaced_after_projection(self):
-        result = grow_vines(wall(), roots=[(0, 1, .05), (0, 1, .15)], steps=1, min_spacing_m=.1)
-        self.assertEqual(len(result), 1)
+        for spacing, count in ((.1, 1), (1e-200, 1), (0, 2), (1e200, 1)):
+            with self.subTest(spacing=spacing):
+                result = grow_vines(wall(), roots=[(0, 1, .05), (0, 1, .15)],
+                                    steps=0, min_spacing_m=spacing)
+                self.assertEqual(len(result), count)
 
 
 if __name__ == '__main__':
