@@ -100,16 +100,17 @@ class AxisTests(unittest.TestCase):
                     a, b = k * count + i, k * count + (i + 1) % count
                     faces.extend([(a, b, a + count), (b, b + count, a + count)])
             return vertices, np.array(faces)
-        vertices, faces = rings([.01, .01, .015, .015, .01, .01],
-                                [-.03, -.02, -.02, .02, .02, .03])
-        bore = Mesh('bore', vertices, faces)
-        for levels, expected in [([-.018, .018], 0), ([-.035, .035], 1)]:
-            vertices, faces = rings([.0098, .0098], levels)
-            pin = Mesh('pin', vertices, faces)
-            for budget in (4096, 300):
-                with self.subTest(levels=levels, budget=budget):
-                    self.assertEqual(len(find_revolute_axes(Geometry([bore, pin]),
-                                                            max_vertices=budget)), expected)
+        for step_radius in (.015, .04):
+            vertices, faces = rings([.01, .01, step_radius, step_radius, .01, .01],
+                                    [-.03, -.02, -.02, .02, .02, .03])
+            bore = Mesh('bore', vertices, faces)
+            for levels, expected in [([-.018, .018], 0), ([-.035, .035], 1)]:
+                vertices, faces = rings([.0098, .0098], levels)
+                pin = Mesh('pin', vertices, faces)
+                for budget in (4096, 300):
+                    with self.subTest(step_radius=step_radius, levels=levels, budget=budget):
+                        self.assertEqual(len(find_revolute_axes(Geometry([bore, pin]),
+                                                                max_vertices=budget)), expected)
 
     def test_limits_and_distant_parts(self):
         geometry, _, _ = fixture()

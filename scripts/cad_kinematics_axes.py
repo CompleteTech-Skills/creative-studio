@@ -68,7 +68,8 @@ def _sections(points, direction, vertices, triangles, indices):
     order = np.argsort(radii)
     sorted_radii = radii[order]
     # Limit the number of sections and do not promote isolated outliers.
-    cuts = np.flatnonzero(np.diff(sorted_radii) > max(1e-7, .04 * np.median(radii))) + 1
+    band_margin = max(1e-7, .04 * np.median(radii))
+    cuts = np.flatnonzero(np.diff(sorted_radii) > band_margin) + 1
     if len(cuts) > 16:
         return []
     groups = np.split(order, cuts)
@@ -83,9 +84,13 @@ def _sections(points, direction, vertices, triangles, indices):
                 # Classify the full mesh so paths through unsampled vertices
                 # remain connected, but paths through other radii cannot join
                 # distinct bearing surfaces.
-                lower = boundaries[number - 1] if number else -np.inf
-                upper = boundaries[number] if number < len(boundaries) else np.inf
-                members = (full_radii >= lower) & (full_radii < upper)
+                lower = radii[group].min() - band_margin
+                upper = radii[group].max() + band_margin
+                if number:
+                    lower = max(lower, boundaries[number - 1])
+                if number < len(boundaries):
+                    upper = min(upper, boundaries[number])
+                members = (full_radii >= lower) & (full_radii <= upper)
                 labels = _surface_labels(triangles, members, indices[group])
             else:
                 labels = np.zeros(len(group), dtype=int)
