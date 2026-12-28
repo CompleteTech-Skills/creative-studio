@@ -1,0 +1,76 @@
+import unittest
+
+from scripts.opencad_mates_disassembly import Part, plan_disassembly
+
+
+def part(name, category, lo, hi, move, after=()):
+    return Part(name, category, lo, hi, move, after)
+
+
+class DisassemblyTests(unittest.TestCase):
+    def fixture(self):
+        return [
+            part('bolt-b', 'fastener', (3, 0, 1), (4, 1, 2), (0, 0, 4)),
+            part('cover', 'cover', (0, 0, 0), (5, 2, 1), (0, 0, 3), ('bolt-a', 'bolt-b')),
+            part('shaft', 'shaft', (0, 0, -2), (1, 1, 0), (0, 0, -3), ('cover',)),
+            part('bolt-a', 'fastener', (1, 0, 1), (2, 1, 2), (0, 0, 4)),
+        ]
+
+    def test_order_and_reordered_input(self):
+        parts = self.fixture()
+        plan = plan_disassembly(parts)
+        self.assertIsNone(plan.diagnostic)
+        self.assertEqual([s.part for s in plan.stages], ['bolt-a', 'bolt-b', 'cover', 'shaft'])
+        self.assertEqual(plan.stages[0].start_offset, (0, 0, 0))
+        self.assertEqual(plan.stages[0].end_offset, (0, 0, 4))
+        self.assertEqual(plan, plan_disassembly(list(reversed(parts))))
+
+    def test_midway_obstacle_and_updated_bounds(self):
+        moving = part('a', 'fastener', (0, 0, 0), (1, 1, 1), (4, 0, 0))
+        obstacle = part('b', 'cover', (2, 0, 0), (3, 1, 1), (0, 3, 0))
+        result = plan_disassembly([moving, obstacle])
+        self.assertEqual(result.diagnostic.kind, 'blocked')
+        self.assertEqual(result.diagnostic.pair, ('a', 'b'))
+        # A moved part remains an obstacle at its final position.
+        first = part('a', 'fastener', (0, 0, 0), (1, 1, 1), (2, 0, 0))
+        second = part('b', 'cover', (4, 0, 0), (5, 1, 1), (-2, 0, 0))
+        result = plan_disassembly([first, second])
+        self.assertEqual(result.diagnostic.pair, ('b', 'a'))
+        self.assertEqual(len(result.stages), 1)
+
+    def test_contact_and_interior_overlap(self):
+        wall = part('wall', 'cover', (1, 0, 0), (2, 1, 1), (0, 2, 0))
+        for move, blocked in [((-1, 0, 0), False), ((1, 0, 0), True), ((0, 1, 0), False)]:
+            moving = part('moving', 'fastener', (0, 0, 0), (1, 1, 1), move)
+            self.assertEqual(plan_disassembly([moving, wall]).diagnostic is not None, blocked)
+        overlap = part('moving', 'fastener', (0.5, 0, 0), (1.5, 1, 1), (-2, 0, 0))
+        self.assertEqual(plan_disassembly([overlap, wall]).diagnostic.pair, ('moving', 'wall'))
+
+    def test_extreme_coordinates_do_not_overflow_interval_math(self):
+        moving = part('moving', 'fastener', (-1e308, 0, 0), (-9e307, 1, 1), (1.7e308, 0, 0))
+        wall = part('wall', 'cover', (7e307, 0, 0), (8e307, 1, 1), (0, 2, 0))
+        self.assertEqual(plan_disassembly([moving, wall]).diagnostic.pair, ('moving', 'wall'))
+
+    def test_cycle_including_priority_edges(self):
+        a = part('a', 'fastener', (0, 0, 0), (1, 1, 1), (0, 1, 0), ('b',))
+        b = part('b', 'cover', (4, 0, 0), (5, 1, 1), (0, 1, 0))
+        result = plan_disassembly([a, b])
+        self.assertEqual(result.diagnostic.kind, 'cycle')
+        self.assertEqual(result.diagnostic.cycle, ('a', 'b', 'a'))
+        self.assertEqual(result.stages, ())
+
+    def test_input_validation_and_pair_budget(self):
+        p = self.fixture()[0]
+        with self.assertRaises(ValueError):
+            plan_disassembly([p, p])
+        with self.assertRaises(ValueError):
+            plan_disassembly([part('x', 'shaft', (0, 0, 0), (1, 1, 1), (0, 0, 1), ('missing',))])
+        with self.assertRaises(ValueError):
+            plan_disassembly([part('x', 'shaft', (0, 0, 0), (1, 1, 1), (float('nan'), 0, 0))])
+        result = plan_disassembly(self.fixture(), max_pair_checks=1)
+        self.assertEqual(result.diagnostic.kind, 'budget')
+        self.assertLessEqual(result.pair_checks, 1)
+
+
+if __name__ == '__main__':
+    unittest.main()
