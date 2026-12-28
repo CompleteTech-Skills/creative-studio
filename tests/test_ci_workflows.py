@@ -11,6 +11,22 @@ sys.path.insert(0, str(ROOT / 'scripts'))
 
 
 class WorkflowTests(unittest.TestCase):
+    def test_compositor_cancels_superseded_runs_and_limits_job_time(self):
+        text = WORKFLOWS['vfx-compositor.yml']
+        self.assertIn('concurrency:\n  group: ${{ github.workflow }}-${{ github.ref }}\n'
+                      '  cancel-in-progress: true\n', text)
+        job = text.split('\n  compositor:\n', 1)[1]
+        self.assertRegex(job, r'(?m)^    timeout-minutes: [1-9]\d*$')
+
+    def test_compositor_delivery_and_numerical_suites_are_selected(self):
+        from verify_public_delivery import regression_modules
+        delivery = regression_modules('2d')
+        self.assertIn('test_vfx_compositor_delivery.py', delivery)
+        self.assertIn('test_vfx_compositor_fx.py', delivery)
+        job = WORKFLOWS['vfx-compositor.yml'].split('\n  compositor:\n', 1)[1]
+        self.assertIn("discover('tests/optional', pattern='test_vfx_compositor_fx.py')", job)
+        self.assertIn('sys.exit(not result.wasSuccessful() or bool(result.skipped) or result.testsRun == 0)', job)
+
     def test_mouth_cue_export_tests_are_selected_for_2d(self):
         from verify_public_delivery import load_module, regression_modules
         name = 'test_lipsync_2d_export.py'
