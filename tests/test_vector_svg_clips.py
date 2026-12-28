@@ -99,6 +99,18 @@ class ClipTests(unittest.TestCase):
                        'stroke="blue" stroke-width="1" clip-path="url(#c)"/>')
         self.assertEqual(rasterize(doc).getpixel((1, 5)), (128, 0, 128, 255))
 
+    def test_clipped_group_rounds_after_combining_colors(self):
+        for opacity, alpha in (('.3', 77), ('.2999999999999999', 76)):
+            with self.subTest(opacity=opacity):
+                doc = document('<defs><clipPath id="c"><rect width="10" height="10"/></clipPath></defs>'
+                               f'<g clip-path="url(#c)" opacity="{opacity}">'
+                               '<rect width="1.5" height="1" fill="red"/>'
+                               '<rect x="1.5" width="1.5" height="1" fill="blue"/></g>')
+                image = rasterize(doc)
+                self.assertEqual([image.getpixel((x, 0)) for x in range(4)],
+                                 [(255, 0, 0, alpha), (128, 0, 128, alpha),
+                                  (0, 0, 255, alpha), (0, 0, 0, 0)])
+
     def test_group_composites_before_averaging_clip_edges(self):
         for edge in ('x="0.5"', 'y="0.5"'):
             with self.subTest(edge=edge):

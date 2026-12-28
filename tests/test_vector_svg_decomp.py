@@ -48,6 +48,25 @@ class SvgDecompositionTests(unittest.TestCase):
                               'decompose-validate', '--run-dir', str(target)], capture_output=True, text=True)
         self.assertEqual(cli.returncode, 0, cli.stderr)
 
+    def test_full_clip_preserves_half_alpha_rounding_and_layer_masks(self):
+        source = self.root / 'pixel.svg'
+        for width, paint, alpha in (('.03125', 'fill="#ff000010"', 1),
+                                    ('1', 'fill="red" opacity=".3"', 77)):
+            with self.subTest(width=width):
+                masks = []
+                for name, clip in [('plain', ''), ('clipped', 'clip-path="url(#c)"')]:
+                    source.write_text('<svg xmlns="http://www.w3.org/2000/svg" width="1" height="1">'
+                                      '<defs><clipPath id="c"><rect width="1" height="1"/></clipPath></defs>'
+                                      f'<rect width="{width}" height="1" {paint} {clip}/></svg>')
+                    image = rasterize(load_svg(source))
+                    self.assertEqual(image.getpixel((0, 0)), (255, 0, 0, alpha))
+                    target = self.root / f'{name}-{alpha}'
+                    result = convert_svg(source, target)
+                    with Image.open(target / result['components'][0]['mask']['path']) as mask:
+                        self.assertEqual(mask.getbbox(), (0, 0, 1, 1))
+                        masks.append(mask.tobytes())
+                self.assertEqual(masks[0], masks[1])
+
     def test_clipped_layers_keep_explicit_origin_and_use_clipped_bounds_for_default(self):
         source = self.write_svg('<defs><clipPath id="window"><rect x="2" y="1" width="4" height="4"/>'
                                 '</clipPath></defs>'

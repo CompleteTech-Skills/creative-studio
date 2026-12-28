@@ -1478,6 +1478,16 @@ def _stroke_pieces(canvas, subpath, stroke, matrix):
 
 SAMPLES = 16   # Scanlines per output row. Along a scanline the coverage is exact to 1/256 pixel.
 
+# Every finite float is an integer multiple of the smallest positive float.
+# A shared denominator lets signed span endpoints cancel exactly, with just
+# four integer sums per position even when many colors share a pixel.
+_CHANNEL_SCALE = math.ulp(0.0).as_integer_ratio()[1]
+
+
+def _scaled_channel(value):
+    numerator, denominator = value.as_integer_ratio()
+    return numerator * (_CHANNEL_SCALE // denominator)
+
 
 def _spans(crossings, rule):
     """Yield spans directly from sorted crossings without storing another row."""
@@ -1732,16 +1742,22 @@ class _Canvas:
     def paint_clipped(self, image, node, matrix, opacity):
         """Average only after all children, paints, clips and opacities are resolved."""
         samples = self.node_samples(node, matrix, opacity)
+        total = 256 * SAMPLES * _CHANNEL_SCALE
+        previous = None
         for row, lines in groupby(samples, key=lambda item: item[0] // SAMPLES):
-            changes = defaultdict(lambda: [0.0] * 4)
+            changes = defaultdict(lambda: [0] * 4)
             for _, spans in lines:
                 for left, end, color in spans:
+                    if color != previous:
+                        scaled = tuple(_scaled_channel(v) for v in color)
+                        previous = color
                     for pos, weight in ((left >> 8, 256 - (left & 255)),
                                         ((left >> 8) + 1, left & 255),
                                         (end >> 8, -(256 - (end & 255))),
                                         ((end >> 8) + 1, -(end & 255))):
+                        delta = changes[pos]
                         for channel in range(4):
-                            changes[pos][channel] += weight * color[channel]
+                            delta[channel] += weight * scaled[channel]
             if not changes:
                 continue
             low, high = min(changes), min(self.width, max(changes))
@@ -1749,13 +1765,13 @@ class _Canvas:
                 continue
             self.spend('painted_pixels', high - low)
             pixels = bytearray()
-            values = [0.0] * 4
+            values = [0] * 4
             positions = sorted(changes)
             for x, end in zip(positions, positions[1:]):
                 if x >= high:
                     break
                 values = [a + b for a, b in zip(values, changes[x])]
-                alpha = max(0, min(255, int(values[3] * 255 / (256 * SAMPLES) + .5)))
+                alpha = max(0, min(255, int(values[3] * 255 / total + .5)))
                 rgb = [max(0, min(255, int(v / values[3] + .5))) if alpha and values[3] > 0 else 0
                        for v in values[:3]]
                 pixels.extend(bytes((*rgb, alpha)) * (min(end, high) - x))
