@@ -69,15 +69,22 @@ def validate_file(path, rig=None):
                 payloads_verified=False, network_calls=False)
 
 
+class _ArgumentParser(argparse.ArgumentParser):
+    def error(self, message):
+        # argparse's message can contain the user's file paths.
+        raise RigError('VECTOR_CLIP2D_ARGUMENT', 'Invalid command arguments.', stage='vector-clip2d',
+                       correction='Use --help to check the command syntax.')
+
+
 def main(argv=None):
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = _ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest='command', required=True)
     commands.add_parser('capabilities', help='Report the contract and what is not implemented yet.')
     validate = commands.add_parser('validate', help='Validate one puppet clip.')
     validate.add_argument('--file', required=True, help='Clip JSON document.')
     validate.add_argument('--rig', help='Rig JSON document; checks that the clip fits it.')
-    args = parser.parse_args(argv)
     try:
+        args = parser.parse_args(argv)
         result = capabilities() if args.command == 'capabilities' else validate_file(args.file, args.rig)
         print(json.dumps(result, indent=2, allow_nan=False))
         return 0

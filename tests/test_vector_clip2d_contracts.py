@@ -433,6 +433,19 @@ class CommandTests(unittest.TestCase):
         self.assertEqual((status, value['ok'], value['error']['code']), (2, False, code), value)
         return value['error']
 
+    def test_invalid_arguments_return_json_without_echoing_inputs(self):
+        for arguments in (('validate', '--file', str(self.document), '--rigg', str(self.rig)),
+                          ('validate', '--rig', str(self.rig)),
+                          ('validate', '--file', str(self.document), '--rig'),
+                          ('capabilities', str(self.document)), (str(self.rig),), ()):
+            with self.subTest(arguments=arguments):
+                status, result = self.run_cli(*arguments)
+                self.assertEqual((status, result['ok']), (2, False))
+                error = result['error']
+                self.assertEqual((error['code'], error['stage']), ('VECTOR_CLIP2D_ARGUMENT', 'vector-clip2d'))
+                self.assertEqual(error['message'], 'Invalid command arguments.')
+                self.assertNotIn('--rigg', json.dumps(result))
+
     def test_validate_says_what_was_checked(self):
         for arguments, checked in (((), False), (('--rig', str(self.rig)), True)):
             status, result = self.run_cli('validate', '--file', str(self.document), *arguments)
