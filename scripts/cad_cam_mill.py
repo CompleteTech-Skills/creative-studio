@@ -3,6 +3,7 @@
 This module does not calculate offsets or produce machine instructions.
 """
 
+from fractions import Fraction
 import math
 
 
@@ -113,8 +114,12 @@ def plan_holding_tabs(contour, pass_depths, tab_centers_mm, tab_width_mm, tab_he
     if not centers:
         return shallow + [[(x, y, depths[-1]) for x, y in clean]]
 
+    # Keep unrounded sums of the measured lengths for boundary validation.
+    # A short tab can be much smaller than the precision of a long prefix.
+    prefixes = [Fraction(0)]
     cumulative = [0.0]
     for length in lengths:
+        prefixes.append(prefixes[-1] + Fraction(length))
         cumulative.append(cumulative[-1] + length)
     # Use the same perimeter for wrapping and the closing vertex even when
     # sum() is more accurate than the running additions above.
@@ -167,18 +172,15 @@ def plan_holding_tabs(contour, pass_depths, tab_centers_mm, tab_width_mm, tab_he
         if distance in transitions:
             boundary_points.append((x, y))
             z, center, offset, wrap = transitions[distance]
-            # Measure from the original edges. Subtract the requested
-            # position in the same sum so a large prefix cannot hide a
-            # small displacement. Count wrapped starts back from the seam.
-            local = math.dist(clean[edge], (x, y))
-            terms = [-center, -offset, local]
-            if wrap < 0:
-                terms.extend(-length for length in lengths[edge:])
-            else:
-                if wrap > 0:
-                    terms.extend(lengths)
-                terms.extend(lengths[:edge])
-            if abs(math.fsum(terms)) > width * 1e-9:
+            # Compare both components in edge-local coordinates. A sideways
+            # shift can leave the distance from the edge start almost unchanged.
+            local = Fraction(center) + Fraction(offset) - wrap * prefixes[-1] - prefixes[edge]
+            fraction = local / Fraction(lengths[edge])
+            error = []
+            for start, end, emitted in zip(clean[edge], clean[edge + 1], (x, y)):
+                intended = fraction * (Fraction(end) - Fraction(start))
+                error.append(Fraction(emitted) - Fraction(start) - intended)
+            if math.hypot(*error) > width * 1e-9:
                 raise ValueError('tab boundary displaced by rounding')
             if z == tab_top:
                 run += 1

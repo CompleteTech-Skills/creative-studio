@@ -103,6 +103,21 @@ class HoldingTabsTests(unittest.TestCase):
             final, = plan_holding_tabs(both, [-3], [center], 8, 1)
             self.assertEqual(horizontal_lengths(final)[-2], 8)
 
+    def test_reject_transverse_boundary_rounding(self):
+        n = 2**43
+        contour = [(n, 0), (n + 1 / 512, 200), (n + 10, 200), (n + 10, 0), (n, 0)]
+        # Both boundaries round to X=n, preserving the measured width
+        # while moving the raised segment off the first edge.
+        for path in (contour, [(y, x) for x, y in contour]):
+            with self.subTest(path=path), self.assertRaises(ValueError):
+                plan_holding_tabs(path, [-3], [50], 50, 1)
+
+        # A translated diagonal with representable boundaries still works.
+        exact = [(n, 0), (n + 120, 160), (n + 120, 0), (n, 0)]
+        final, = plan_holding_tabs(exact, [-3], [50], 50, 1)
+        self.assertIn((n + 15, 20, -2), final)
+        self.assertIn((n + 45, 60, -2), final)
+
     def test_reject_shift_from_rounded_edge_start(self):
         n = 2**53
         contour = [(0, 0), (0, n), (3, n), (3, n + 10), (20, n + 10), (20, 0), (0, 0)]
