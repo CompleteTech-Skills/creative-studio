@@ -5,6 +5,7 @@ supported. Crease sharpness is one nonnegative finite value per chain, in USD
 units; no normalized-weight conversion, scene composition or evaluation occurs.
 """
 from dataclasses import dataclass
+from decimal import Decimal, InvalidOperation
 import math
 import re
 
@@ -52,20 +53,53 @@ def _validate(cage):
         raise ValueError('face counts do not match indices')
     if any(type(i) is not int or i < 0 or i >= len(cage.points) for i in cage.face_indices):
         raise ValueError('face index out of range')
-    edges = set()
+    edges = {}
+    incident = [[] for _ in cage.points]
     pos = 0
-    for count in cage.face_counts:
+    for fi, count in enumerate(cage.face_counts):
         face = cage.face_indices[pos:pos + count]
         pos += count
         if len(set(face)) != len(face):
             raise ValueError('face must have distinct vertices')
         for a, b in zip(face, face[1:] + face[:1]):
-            edges.add(tuple(sorted((a, b))))
+            key = tuple(sorted((a, b)))
+            edges.setdefault(key, []).append((fi, a, b))
+            incident[a].append(fi)
+    graph = [{} for _ in cage.points]
+    boundary = [0] * len(cage.points)
+    for (a, b), uses in edges.items():
+        if len(uses) > 2:
+            raise ValueError('edge has more than two incident faces')
+        if len(uses) == 2:
+            if uses[0][1:] != uses[1][1:][::-1]:
+                raise ValueError('inconsistent face winding')
+            x, y = uses[0][0], uses[1][0]
+            for vertex in (a, b):
+                graph[vertex].setdefault(x, []).append(y)
+                graph[vertex].setdefault(y, []).append(x)
+        else:
+            boundary[a] += 1
+            boundary[b] += 1
+    for vertex, faces in enumerate(incident):
+        if not faces:
+            raise ValueError('unused vertex')
+        if boundary[vertex] not in (0, 2):
+            raise ValueError('nonmanifold vertex boundary')
+        seen = {faces[0]}
+        stack = [faces[0]]
+        while stack:
+            for neighbor in graph[vertex].get(stack.pop(), []):
+                if neighbor not in seen:
+                    seen.add(neighbor)
+                    stack.append(neighbor)
+        if len(seen) != len(faces):
+            raise ValueError('disconnected vertex fan')
     if len(cage.crease_chains) != len(cage.sharpnesses):
         raise ValueError('crease chains and sharpness counts differ')
     if any(not _number(s) or s < 0 or s > MAX_FLOAT32 for s in cage.sharpnesses):
         raise ValueError('crease sharpness must be finite, nonnegative and float32')
     total = 0
+    crease_edges = set()
     for chain in cage.crease_chains:
         if not isinstance(chain, (list, tuple)) or len(chain) < 2:
             raise ValueError('crease chain must contain at least two indices')
@@ -74,8 +108,13 @@ def _validate(cage):
             raise ValueError('crease indices exceed limit')
         if any(type(i) is not int or i < 0 or i >= len(cage.points) for i in chain):
             raise ValueError('crease index out of range')
-        if any(tuple(sorted((a, b))) not in edges for a, b in zip(chain, chain[1:])):
-            raise ValueError('crease chain must follow cage edges')
+        for a, b in zip(chain, chain[1:]):
+            edge = tuple(sorted((a, b)))
+            if edge not in edges:
+                raise ValueError('crease chain must follow cage edges')
+            if edge in crease_edges:
+                raise ValueError('duplicate crease edge')
+            crease_edges.add(edge)
 
 
 def write_usda(cage):
@@ -133,15 +172,17 @@ def read_usda(text):
             raise ValueError('unsupported USDA: expected ' + expected + ', got ' + value)
         return value
 
-    def number(integer=False):
+    def number(integer=False, sharpness=False):
         value = take()
         try:
             if integer:
                 if not re.fullmatch(r'[+-]?\d+', value):
                     raise ValueError()
                 return int(value)
+            if sharpness and Decimal(value) < 0:
+                raise ValueError('negative crease sharpness')
             return float(value)
-        except ValueError:
+        except (ValueError, InvalidOperation):
             raise ValueError('invalid USDA number: ' + value) from None
 
     def array(kind):
@@ -156,7 +197,7 @@ def read_usda(text):
                 take(')')
                 result.append((item[0], item[2], item[4]))
             else:
-                result.append(number(kind == 'int'))
+                result.append(number(kind == 'int', sharpness=kind == 'sharpness'))
             if pos < len(tokens) and tokens[pos] != ']':
                 take(',')
         take(']')
@@ -188,7 +229,7 @@ def read_usda(text):
     fields = {}
     types = {'points': ('point3f', 'point'), 'faceVertexCounts': ('int', 'int'),
              'faceVertexIndices': ('int', 'int'), 'creaseIndices': ('int', 'int'),
-             'creaseLengths': ('int', 'int'), 'creaseSharpnesses': ('float', 'float')}
+             'creaseLengths': ('int', 'int'), 'creaseSharpnesses': ('float', 'sharpness')}
     while pos < len(tokens) and tokens[pos] != '}':
         typ = take()
         if typ == 'uniform':

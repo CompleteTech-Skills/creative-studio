@@ -43,6 +43,54 @@ class SubdInterchangeTest(unittest.TestCase):
             read_usda(text.replace('0, 1, 4, 3, 1, 2, 5, 4',
                                    '0, 1, 4, 1, 1, 2, 5, 4'))
 
+    def test_invalid_topology_on_both_paths(self):
+        cases = [
+            ('edge incidence', 5, [[0, 1, 2], [1, 0, 3], [0, 1, 4]]),
+            ('winding', 4, [[0, 1, 2], [0, 1, 3]]),
+            ('boundary', 5, [[0, 1, 2], [0, 3, 4]]),
+            ('disconnected fan', 7, [[0, 2, 1], [0, 1, 3], [1, 2, 3], [2, 0, 3],
+                                     [0, 5, 4], [0, 4, 6], [4, 5, 6], [5, 0, 6]]),
+            ('unused vertex', 4, [[0, 1, 2]]),
+        ]
+        for label, count, faces in cases:
+            with self.subTest(label=label):
+                cage = Cage([(0, 0, 0)] * count, [len(f) for f in faces],
+                            [v for f in faces for v in f], [], [])
+                with self.assertRaises(ValueError):
+                    write_usda(cage)
+                # Construct independently because the writer rejects this cage.
+                text = ("#usda 1.0\n(metersPerUnit = 1 upAxis = \"Y\")\n"
+                        "def Mesh \"Cage\" {\n"
+                        f"point3f[] points = [{', '.join('(0,0,0)' for _ in cage.points)}]\n"
+                        f"int[] faceVertexCounts = {cage.face_counts}\n"
+                        f"int[] faceVertexIndices = {cage.face_indices}\n"
+                        'uniform token subdivisionScheme = "catmullClark"\n}\n')
+                with self.assertRaises(ValueError):
+                    read_usda(text)
+
+    def test_duplicate_crease_edges_on_both_paths(self):
+        for chains in ([[0, 1, 4], [4, 1]], [[0, 1, 0]]):
+            with self.subTest(chains=chains):
+                self.setUp()
+                text = write_usda(self.cage)
+                self.cage.crease_chains = chains
+                self.cage.sharpnesses = [2.5] * len(chains)
+                with self.assertRaisesRegex(ValueError, 'duplicate crease'):
+                    write_usda(self.cage)
+                indices = [v for chain in chains for v in chain]
+                text = text.replace('creaseIndices = [0, 1, 4, 2, 5]', f'creaseIndices = {indices}')
+                text = text.replace('creaseLengths = [3, 2]', f'creaseLengths = {[len(c) for c in chains]}')
+                text = text.replace('creaseSharpnesses = [2.5, 7.0]', f'creaseSharpnesses = {self.cage.sharpnesses}')
+                with self.assertRaisesRegex(ValueError, 'duplicate crease'):
+                    read_usda(text)
+
+    def test_negative_underflow_sharpness_rejected(self):
+        text = write_usda(self.cage)
+        with self.assertRaises(ValueError):
+            read_usda(text.replace('creaseSharpnesses = [2.5, 7.0]',
+                                   'creaseSharpnesses = [-1e-400, 7.0]'))
+        self.assertEqual(read_usda(text.replace('2.5, 7.0', '1e-400, 7.0')).sharpnesses[0], 0.0)
+
     def test_float32_range_on_both_paths(self):
         for field, old, new in [('points', '(0, 0, 0)', '(1e40, 0, 0)'),
                                 ('sharpnesses', '[2.5, 7.0]', '[1e40, 7.0]')]:
