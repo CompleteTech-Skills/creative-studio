@@ -1,11 +1,14 @@
 import json
+import os
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
 from studio_provenance_ledger import record, verify, history
+from rig_errors import object_hash
 
 
 class LedgerTests(unittest.TestCase):
@@ -44,6 +47,67 @@ class LedgerTests(unittest.TestCase):
         self.assertEqual(verify(self.ledger, self.root)['status'], 'VALID')
         (self.root / 'reference.png').write_bytes(b'changed')
         self.assertEqual(verify(self.ledger, self.root)['status'], 'SOURCE_MODIFIED')
+
+    def test_failed_publication_preserves_history(self):
+        first = record(self.ledger, self.root, **self.args)
+        original = self.ledger.read_bytes()
+        real_fdopen = os.fdopen
+
+        class PartialWriter:
+            def __init__(self, fd, mode):
+                self.stream = real_fdopen(fd, mode)
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                self.stream.close()
+
+            def write(self, data):
+                self.stream.write(data[:10])
+                raise OSError('simulated full disk')
+
+        with patch('rig_errors.os.fdopen', side_effect=PartialWriter):
+            with self.assertRaises(OSError):
+                record(self.ledger, self.root, **self.args)
+        self.assertEqual(self.ledger.read_bytes(), original)
+        self.assertEqual(history(self.ledger), [first])
+        self.assertEqual(set(self.root.iterdir()), {self.ledger, self.root / 'reference.png', self.root / 'frame.png'})
+        record(self.ledger, self.root, **self.args)
+        self.assertEqual(len(history(self.ledger)), 2)
+
+    def test_ledger_and_hard_link_cannot_be_assets(self):
+        record(self.ledger, self.root, **self.args)
+        original = self.ledger.read_bytes()
+        names = ['ledger.jsonl']
+        try:
+            os.link(self.ledger, self.root / 'alias.jsonl')
+        except (OSError, NotImplementedError):
+            pass
+        else:
+            names.append('alias.jsonl')
+        for name in names:
+            for kind in ('references', 'outputs'):
+                with self.subTest(name=name, kind=kind):
+                    args = dict(self.args)
+                    args[kind] = [{'path': name, 'origin': 'fixture'}] if kind == 'references' else [name]
+                    with self.assertRaises(ValueError):
+                        record(self.ledger, self.root, **args)
+                    self.assertEqual(self.ledger.read_bytes(), original)
+                    self.assertEqual(verify(self.ledger, self.root)['status'], 'VALID')
+
+    def test_invalid_portable_paths_are_invalid_records(self):
+        entry = record(self.ledger, self.root, **self.args)
+        for kind in ('references', 'outputs'):
+            for name in ('../frame.png', '/absolute.png', 'dir\\frame.png'):
+                with self.subTest(kind=kind, name=name):
+                    modified = json.loads(json.dumps(entry))
+                    modified[kind][0]['path'] = name
+                    modified['entry_sha256'] = object_hash({k: v for k, v in modified.items() if k != 'entry_sha256'})
+                    self.ledger.write_text(json.dumps(modified) + '\n')
+                    with self.assertRaises(ValueError):
+                        history(self.ledger)
+                    self.assertEqual(verify(self.ledger, self.root)['status'], 'INVALID_RECORD')
 
     def test_prior_revision_and_review_metadata_remain_visible(self):
         self.args['review'] = {'receipt': 'prior review evidence'}

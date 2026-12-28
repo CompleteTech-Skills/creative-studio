@@ -10,7 +10,7 @@ import json
 import re
 from pathlib import Path
 
-from rig_errors import finite_json, object_hash, safe_path, sha256
+from rig_errors import atomic_bytes, finite_json, object_hash, portable_name, safe_path, sha256
 
 MAX_ENTRY = 1024 * 1024
 MAX_LEDGER = 32 * 1024 * 1024
@@ -61,6 +61,7 @@ def _descriptor(item, reference):
         raise ValueError('invalid asset descriptor')
     if not isinstance(item['path'], str) or not item['path'] or len(item['path']) > 4096:
         raise ValueError('invalid asset path')
+    portable_name(item['path'])
     if not isinstance(item['sha256'], str) or not HEX.fullmatch(item['sha256']):
         raise ValueError('invalid asset digest')
     if reference and (not isinstance(item['origin'], str) or item['origin'] not in ORIGINS):
@@ -95,8 +96,7 @@ def _validate(entry, index, previous):
         raise ValueError('entry digest mismatch')
 
 
-def history(ledger):
-    """Return validated entries in insertion order; malformed history raises ValueError."""
+def _read_history(ledger):
     try:
         with Path(ledger).open('rb') as stream:
             raw = stream.read(MAX_LEDGER + 1)
@@ -111,26 +111,39 @@ def history(ledger):
             _validate(entry, len(entries) + 1, previous)
             entries.append(entry)
             previous = entry['entry_sha256']
-        return entries
+        return entries, raw
     except (OSError, UnicodeError, json.JSONDecodeError, RecursionError) as exc:
         raise ValueError('cannot read ledger') from exc
+
+
+def history(ledger):
+    """Return validated entries in insertion order; malformed history raises ValueError."""
+    return _read_history(ledger)[0]
 
 
 def record(ledger, root, *, request, seed, references, transforms, outputs, review=None):
     """Append a bounded revision. Caller must serialize writers to this ledger."""
     ledger = Path(ledger)
-    entries = history(ledger) if ledger.exists() or ledger.is_symlink() else []
+    if ledger.is_symlink():
+        raise ValueError('ledger cannot be a symbolic link')
+    entries, raw = _read_history(ledger) if ledger.exists() else ([], b'')
     if not isinstance(request, dict) or not request or not isinstance(transforms, dict):
         raise ValueError('request and transforms must be objects')
     _json(request)
     if not isinstance(references, list) or not isinstance(outputs, list) or not 1 <= len(references) <= MAX_ASSETS or not 1 <= len(outputs) <= MAX_ASSETS:
         raise ValueError('references and outputs are required')
+    def asset_path(name):
+        path = _path(root, name)
+        if ledger.exists() and path.samefile(ledger):
+            raise ValueError('ledger cannot be an asset')
+        return path
+
     refs = []
     for item in references:
         if not isinstance(item, dict) or set(item) != {'path', 'origin'} or not isinstance(item['origin'], str) or item['origin'] not in ORIGINS:
             raise ValueError('invalid reference')
-        refs.append({'path': item['path'], 'origin': item['origin'], 'sha256': sha256(_path(root, item['path']))})
-    derived = [{'path': name, 'sha256': sha256(_path(root, name))} for name in outputs]
+        refs.append({'path': item['path'], 'origin': item['origin'], 'sha256': sha256(asset_path(item['path']))})
+    derived = [{'path': name, 'sha256': sha256(asset_path(name))} for name in outputs]
     entry = {'version': 1, 'sequence': len(entries) + 1,
              'previous_sha256': entries[-1]['entry_sha256'] if entries else None,
              'request_sha256': object_hash(request), 'seed': seed, 'references': refs,
@@ -138,11 +151,9 @@ def record(ledger, root, *, request, seed, references, transforms, outputs, revi
     entry['entry_sha256'] = object_hash(entry)
     _validate(entry, len(entries) + 1, entry['previous_sha256'])
     encoded = _json(entry) + b'\n'
-    size = ledger.stat().st_size if entries else 0
-    if size + len(encoded) > MAX_LEDGER:
+    if len(raw) + len(encoded) > MAX_LEDGER:
         raise ValueError('ledger exceeds size limit')
-    with ledger.open('ab') as stream:
-        stream.write(encoded)
+    atomic_bytes(ledger, raw + encoded)
     return entry
 
 
