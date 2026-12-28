@@ -780,6 +780,58 @@ class CueTests(unittest.TestCase):
         self.rejects('FOLEY_OUTPUT', foley.export_cues, self.root / 'project.json', target, shot_id='exchange')
         self.assertFalse(target.parent.exists())
 
+    def test_damaged_staged_files_are_never_published(self):
+        self.second_shot()
+
+        def open_file(name, mode='r', *args, **kwargs):
+            stream = open(name, mode, *args, **kwargs)
+            if mode not in ('wb', 'xb'):
+                return stream
+            filename = 'sound' if isinstance(name, int) else Path(name).name
+            if filename.startswith(part):
+                write = stream.write
+
+                def damage(data):
+                    # Flip one PCM byte past the WAV header, or the first JSON byte.
+                    offset = 44 if data.startswith(b'RIFF') else 0
+                    damaged.append(filename)
+                    if truncate:
+                        return write(data[:-1])
+                    return write(data[:offset] + bytes([data[offset] ^ 1]) + data[offset + 1:])
+
+                stream.write = damage
+            return stream
+
+        for part in ('sound', 'answer-', 'cue-sheet.json'):
+            for truncate in (False, True):
+                damaged = []
+                target = self.home / f'{part}-{truncate}'
+                with self.subTest(part=part, truncate=truncate), mock.patch.object(
+                        foley, 'open', open_file, create=True), mock.patch.object(io, 'open', open_file):
+                    if part == 'sound':
+                        self.rejects('FOLEY_OUTPUT', foley.write_sound, 'prop_handoff_tap', target)
+                    else:
+                        self.rejects('FOLEY_OUTPUT', foley.export_cues, self.root, target, scene_id='first-scene')
+                    self.assertEqual(1, len(damaged))
+                    self.assertFalse(target.exists())
+
+    def test_cue_publication_checks_the_complete_folder_after_writing(self):
+        write_cues = foley._write_cues
+
+        def change(stage, files):
+            write_cues(stage, files)
+            if os.name == 'nt':
+                (stage.path / name).write_bytes(b'changed')
+            else:
+                with open(name, 'wb', opener=lambda path, flags: os.open(path, flags, dir_fd=stage)) as stream:
+                    stream.write(b'changed')
+
+        for name in ('cue-sheet.json', 'extra.wav'):
+            target = self.home / name
+            with self.subTest(name=name), mock.patch.object(foley, '_write_cues', change):
+                self.rejects('FOLEY_OUTPUT', foley.export_cues, self.root, target, shot_id='exchange')
+                self.assertFalse(target.exists())
+
     def test_cleanup_failure_cannot_undo_publication(self):
         target = self.home / 'tap.wav'
         if os.name == 'nt':
