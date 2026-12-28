@@ -2,6 +2,8 @@
 
 Part bounds are in a common assembled coordinate system; extraction is a full
 translation vector in the same units. `after` lists IDs that must move first.
+Integer vector components must be exactly representable as floats, and each
+dependency list may contain at most as many entries as there are parts.
 Categories have strict global priority: fastener, cover, then bearing/shaft/
 internal. Every part, including one already moved, remains a stationary obstacle
 at its current bounds while another moves. Face/edge contact is permitted;
@@ -63,12 +65,15 @@ def _vector(value, name):
     for item in value:
         if isinstance(item, bool) or not isinstance(item, (int, float)):
             raise ValueError(f'{name} must contain three finite numbers')
+        original = item
         try:
             item = float(item)
         except OverflowError:
             raise ValueError(f'{name} must contain three finite numbers') from None
         if not math.isfinite(item):
             raise ValueError(f'{name} must contain three finite numbers')
+        if isinstance(original, int) and item != original:
+            raise ValueError(f'{name} integers must be exactly representable as floats')
         result.append(item)
     return tuple(result)
 
@@ -123,7 +128,11 @@ def plan_disassembly(parts, *, max_pair_checks=_MAX_PAIR_CHECKS):
             raise ValueError('translated bounds must be finite')
         if any(a + v >= b + v for a, b, v in zip(lo, hi, move)):
             raise ValueError('translated bounds lose positive volume')
-        if not isinstance(p.after, (tuple, list)) or any(not isinstance(x, str) for x in p.after):
+        if not isinstance(p.after, (tuple, list)):
+            raise ValueError('after must contain part IDs')
+        if len(p.after) > len(parts):
+            raise ValueError('too many dependencies')
+        if any(not isinstance(x, str) for x in p.after):
             raise ValueError('after must contain part IDs')
         by_id[p.id] = (p, lo, hi, move)
     ids = sorted(by_id)

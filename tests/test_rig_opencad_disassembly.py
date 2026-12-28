@@ -55,6 +55,33 @@ class DisassemblyTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'too many parts'):
             plan_disassembly(excessive_parts(), max_pair_checks=0)
 
+    def test_inexact_integer_vectors_are_rejected(self):
+        n = 2**53
+        bolt = part('bolt', 'fastener', (n-2, 0, 0), (n+1, 1, 1), (0, 2, 0))
+        cover = part('cover', 'cover', (n, 0, 0), (n+4, 1, 1), (0, -2, 0))
+        with self.assertRaisesRegex(ValueError, 'exactly representable'):
+            plan_disassembly([bolt, cover])
+        for p in (
+            part('x', 'shaft', (n+1, 0, 0), (n+4, 1, 1), (0, 2, 0)),
+            part('x', 'shaft', (0, 0, 0), (1, 1, 1), (n+1, 0, 0)),
+        ):
+            with self.subTest(p=p), self.assertRaisesRegex(ValueError, 'exactly representable'):
+                plan_disassembly([p])
+
+    def test_dependency_list_limit_precedes_iteration(self):
+        class UnscannableList(list):
+            def __iter__(self):
+                self.fail_if_scanned()
+
+            def fail_if_scanned(self):
+                raise AssertionError('oversized dependencies were scanned')
+
+        bolt = part('bolt', 'fastener', (0, 0, 0), (1, 1, 1), (0, 2, 0))
+        cover = part('cover', 'cover', (2, 0, 0), (3, 1, 1), (0, 2, 0),
+                     UnscannableList(['bolt'] * 3))
+        with self.assertRaisesRegex(ValueError, 'too many dependencies'):
+            plan_disassembly([bolt, cover], max_pair_checks=0)
+
     def test_contact_and_interior_overlap(self):
         wall = part('wall', 'cover', (1, 0, 0), (2, 1, 1), (0, 2, 0))
         for move, blocked in [((-1, 0, 0), False), ((1, 0, 0), True), ((0, 1, 0), False)]:
