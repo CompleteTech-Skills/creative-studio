@@ -8,8 +8,9 @@ force limits are joint torque / gear, and PD gains are joint gains / gear**2.
 Position controls use geared radians, velocity controls geared rad/s, and
 motor controls motor-side Nm. Passive joint properties are not geared again.
 
-Position control bounds follow an explicitly limited joint's asymmetric range;
-velocity controls are bounded by the profile's speed. Bounded controls require
+Position control bounds follow the joint's effective range. When autolimits
+is disabled, a target joint with a range must specify limited as true or false.
+Velocity controls are bounded by the profile's speed. Bounded controls require
 MJCF control clamping to be enabled. MJCF position and motor
 actuators do not impose a joint velocity ceiling: max_velocity_rad_s is only a
 control bound in velocity mode. No simulation or model generation is done.
@@ -49,6 +50,18 @@ def _scaled(value, gear, power):
 
 def _gain(value, gear):
     return _number(_scaled(value, gear, -2))
+
+
+def _joint_range(joint, autolimits):
+    limited = joint.get('limited', 'auto')
+    bounds = joint.get('range')
+    if limited not in ('true', 'false', 'auto'):
+        raise ValueError('invalid joint limited setting')
+    if limited == 'auto' and bounds is not None and autolimits == 'false':
+        raise ValueError('joint range requires explicit limited when autolimits is false')
+    if limited == 'true' and bounds is None:
+        raise ValueError('limited joint has no range')
+    return None if limited == 'false' else bounds
 
 
 def attach_actuators(tree, profile):
@@ -125,6 +138,7 @@ def attach_actuators(tree, profile):
         if len(matches) != 1 or matches[0].tag != 'joint' or matches[0].get('type', 'hinge') != 'hinge':
             raise ValueError('missing, ambiguous, or non-hinge joint: ' + name)
         joint = matches[0]
+        bounds = _joint_range(joint, autolimits)
         try:
             springdamper = joint.get('springdamper')
             if springdamper is not None:
@@ -145,14 +159,7 @@ def attach_actuators(tree, profile):
             mode = item['control_mode']
             if mode == 'position':
                 attrs.update(kp=_gain(item['kp'], gear), kv=_gain(item['kv'], gear))
-                limited = joint.get('limited', 'auto')
-                if limited not in ('true', 'false', 'auto'):
-                    raise ValueError('invalid joint limited setting')
-                bounds = joint.get('range')
-                is_limited = limited == 'true' or (limited == 'auto' and bounds is not None and autolimits == 'true')
-                if is_limited:
-                    if bounds is None:
-                        raise ValueError('limited joint has no range')
+                if bounds is not None:
                     try:
                         precise = [Decimal(x) for x in bounds.split()]
                         values = [float(x) for x in precise]

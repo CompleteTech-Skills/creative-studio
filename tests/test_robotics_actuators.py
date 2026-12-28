@@ -67,19 +67,61 @@ class ActuatorsTest(unittest.TestCase):
                 self.assertEqual(ET.tostring(t.getroot()), before)
 
     def test_compiler_settings_follow_document_order(self):
-        for first, second, expected in [
-                (dict(autolimits='true'), dict(angle='radian'), '-2 5'),
-                (dict(angle='radian'), dict(autolimits='false'), None),
+        for first, second in [
+                (dict(autolimits='true'), dict(angle='radian')),
                 (dict(angle='degree', autolimits='false'),
-                 dict(angle='radian', autolimits='true'), '-2 5')]:
+                 dict(angle='radian', autolimits='true'))]:
             with self.subTest(first=first, second=second):
                 t = tree()
                 t.getroot().find('compiler').attrib = first
                 ET.SubElement(t.getroot(), 'compiler', second)
-                result = robotics_actuators.attach_actuators(t, profile())
-                actuator = result.getroot().find('actuator/position')
+                actuator = robotics_actuators.attach_actuators(t, profile()).find('actuator/position')
+                self.assertEqual(actuator.get('ctrlrange'), '-2 5')
+                self.assertEqual(actuator.get('ctrllimited'), 'true')
+
+        t = tree()
+        ET.SubElement(t.getroot(), 'compiler', autolimits='false')
+        joint = t.find('.//joint')
+        for limited in (None, 'auto'):
+            if limited is not None:
+                joint.set('limited', limited)
+            before = ET.tostring(t.getroot())
+            for mode in ('position', 'velocity', 'torque'):
+                with self.subTest(limited=limited, mode=mode):
+                    with self.assertRaisesRegex(ValueError, 'autolimits'):
+                        robotics_actuators.attach_actuators(t, profile(mode))
+                    self.assertEqual(ET.tostring(t.getroot()), before)
+
+        for limited, expected in [('false', None), ('true', '-2 5')]:
+            with self.subTest(limited=limited):
+                joint.set('limited', limited)
+                actuator = robotics_actuators.attach_actuators(t, profile()).find('actuator/position')
+                self.assertEqual(actuator.get('ctrllimited'), limited)
                 self.assertEqual(actuator.get('ctrlrange'), expected)
-                self.assertEqual(actuator.get('ctrllimited'), 'false' if expected is None else 'true')
+
+    def test_disabled_autolimits_without_a_joint_range(self):
+        t = tree()
+        t.find('compiler').set('autolimits', 'false')
+        ET.SubElement(t.getroot(), 'compiler', angle='degree')
+        joint = t.find('.//joint')
+        del joint.attrib['range']
+        actuator = robotics_actuators.attach_actuators(t, profile()).find('actuator/position')
+        self.assertEqual(actuator.get('ctrllimited'), 'false')
+        self.assertIsNone(actuator.get('ctrlrange'))
+        joint.set('range', '-90 45')
+        with self.assertRaisesRegex(ValueError, 'autolimits'):
+            robotics_actuators.attach_actuators(t, profile())
+
+    def test_invalid_target_joint_limits_are_rejected_in_all_modes(self):
+        for limited in ('true', 'invalid'):
+            t = tree()
+            joint = t.find('.//joint')
+            joint.set('limited', limited)
+            del joint.attrib['range']
+            for mode in ('position', 'velocity', 'torque'):
+                with self.subTest(limited=limited, mode=mode):
+                    with self.assertRaisesRegex(ValueError, 'limited'):
+                        robotics_actuators.attach_actuators(t, profile(mode))
 
     def test_springdamper_conflicts_are_rejected(self):
         for mode in ('position', 'velocity', 'torque'):
