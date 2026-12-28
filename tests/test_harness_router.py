@@ -2,6 +2,7 @@
 import pathlib
 import sys
 import unittest
+from fractions import Fraction
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1] / 'scripts'))
 from harness_router import RouteError, route_waypoints
@@ -68,6 +69,26 @@ class WaypointTests(unittest.TestCase):
             for x, lo, hi in zip(point, low, high):
                 self.assertLessEqual(lo, x)
                 self.assertLessEqual(x, hi)
+
+    def test_underflowing_bend_does_not_cross_obstacle(self):
+        s, d = 1e-150, 1e-200
+        path = route_waypoints((-s / 2, d, 0), (s, 0, 0),
+                               bounds=((-s, 0, 0), (s, d, 0)),
+                               grid_spacing=s, wire_diameter=0,
+                               obstacles=[((0, d / 2, 0), (0, .8 * d, 0))])
+        self.assertIn((0, 0, 0), path)
+        for a, b in zip(path, path[1:]):
+            if a[0] <= 0 <= b[0] and a[0] != b[0]:
+                t = -Fraction(a[0]) / (Fraction(b[0]) - Fraction(a[0]))
+                y = Fraction(a[1]) + t * (Fraction(b[1]) - Fraction(a[1]))
+                self.assertFalse(Fraction(d / 2) <= y <= Fraction(.8 * d))
+
+    def test_inflation_preserves_diagonal_approach_clearance(self):
+        r = 2**-54
+        start, end = (1, -2*r, 0), (1+4*r, 6*r, 0)
+        with self.assertRaises(RouteError):
+            route_waypoints(start, end, bounds=(start, end), grid_spacing=1,
+                            wire_diameter=2*r, obstacles=[((1, 0, 0), (1, 0, 0))])
 
     def test_exhaustion_and_invalid_inputs(self):
         with self.assertRaises(RouteError):

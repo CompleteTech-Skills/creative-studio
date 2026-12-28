@@ -8,6 +8,7 @@ This stage does not fit curves or produce harness files or geometry.
 import heapq
 import itertools
 import math
+import sys
 from fractions import Fraction
 
 
@@ -78,12 +79,14 @@ def route_waypoints(start, end, *, anchors=(), wire_diameter, grid_spacing,
         raise ValueError('diameter must be nonnegative and spacing positive')
     if isinstance(max_nodes, bool) or not isinstance(max_nodes, int) or max_nodes < 1:
         raise ValueError('max_nodes must be a positive integer')
-    radius = diameter / 2
+    # Preserve even subnormal half-diameters and faces between float values.
+    radius = Fraction(diameter) / 2
     boxes = []
     for item in obstacles:
         lo, hi = _box(item)
-        inflated = (tuple(x - radius for x in lo), tuple(x + radius for x in hi))
-        if not all(math.isfinite(x) for corner in inflated for x in corner):
+        inflated = (tuple(Fraction(x) - radius for x in lo),
+                    tuple(Fraction(x) + radius for x in hi))
+        if any(abs(x) > sys.float_info.max for corner in inflated for x in corner):
             raise ValueError('inflated box exceeds finite coordinates')
         boxes.append(inflated)
     if bounds is None:
@@ -164,8 +167,8 @@ def route_waypoints(start, end, *, anchors=(), wire_diameter, grid_spacing,
             nodes.append(position(best_goal))
             best_goal = parents[best_goal]
         raw = [start_point, *reversed(nodes), end_point]
-        # Remove only intermediate collinear, forward points; all segments have
-        # already been checked, and the caller retains each leg's endpoints.
+        # Check each replacement too: floating-point collinearity can underflow.
+        # The caller retains each leg's endpoints.
         simplified = []
         for p in raw:
             if simplified and p == simplified[-1]:
@@ -175,7 +178,8 @@ def route_waypoints(start, end, *, anchors=(), wire_diameter, grid_spacing,
                 ab = tuple(b[i] - a[i] for i in range(3))
                 bc = tuple(p[i] - b[i] for i in range(3))
                 cross = (ab[1]*bc[2]-ab[2]*bc[1], ab[2]*bc[0]-ab[0]*bc[2], ab[0]*bc[1]-ab[1]*bc[0])
-                if cross != (0, 0, 0) or sum(ab[i]*bc[i] for i in range(3)) <= 0:
+                if (cross != (0, 0, 0) or sum(ab[i]*bc[i] for i in range(3)) <= 0
+                        or not clear(a, p)):
                     break
                 simplified.pop()
             simplified.append(p)
