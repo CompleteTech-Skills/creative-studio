@@ -23,6 +23,17 @@ FIELDS = {'version', 'sequence', 'previous_sha256', 'request_sha256', 'seed',
 
 def _json(value):
     finite_json(value, strict_container_depth=True)
+    pending = [value]
+    while pending:
+        item = pending.pop()
+        if isinstance(item, str):
+            if any('\ud800' <= char <= '\udfff' for char in item):
+                raise ValueError('surrogate code point in JSON string')
+        elif isinstance(item, dict):
+            pending.extend(item.keys())
+            pending.extend(item.values())
+        elif isinstance(item, list):
+            pending.extend(item)
     try:
         data = json.dumps(value, sort_keys=True, separators=(',', ':'), allow_nan=False).encode('utf-8')
     except (ValueError, TypeError, RecursionError) as exc:

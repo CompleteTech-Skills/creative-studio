@@ -76,6 +76,25 @@ class LedgerTests(unittest.TestCase):
         record(self.ledger, self.root, **self.args)
         self.assertEqual(len(history(self.ledger)), 2)
 
+    def test_surrogates_in_metadata_are_rejected_without_losing_history(self):
+        first = record(self.ledger, self.root, **self.args)
+        original = self.ledger.read_bytes()
+        collision = {'\U0001f600': 1, '\ud83d\ude00': 2}
+        for field, value in (('request', {'nested': [collision]}),
+                             ('transforms', {'nested': [collision]}),
+                             ('review', {'nested': [collision]}),
+                             ('transforms', {'nested': ['\ud800']})):
+            with self.subTest(field=field, value=value):
+                args = dict(self.args, **{field: value})
+                with self.assertRaises(ValueError):
+                    record(self.ledger, self.root, **args)
+                self.assertEqual(self.ledger.read_bytes(), original)
+                self.assertEqual(history(self.ledger), [first])
+                self.assertEqual(verify(self.ledger, self.root)['status'], 'VALID')
+        args = dict(self.args, transforms={'\U0001f600': 'valid'})
+        second = record(self.ledger, self.root, **args)
+        self.assertEqual(history(self.ledger), [first, second])
+
     def test_ledger_and_hard_link_cannot_be_assets(self):
         record(self.ledger, self.root, **self.args)
         original = self.ledger.read_bytes()
