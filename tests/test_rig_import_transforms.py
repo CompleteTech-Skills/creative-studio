@@ -236,14 +236,67 @@ class RigBindShapeScaleTests(unittest.TestCase):
                 dict(POSITION=builder.accessor(values, 'VEC3', bounds=True)) for values, _ in morphs]
             mesh['weights'] = [weight for _, weight in morphs]
         if animation:
-            node, target, values = animation
             times = builder.accessor([0, 1], 'SCALAR', bounds=True)
-            output = builder.accessor(values, 'SCALAR' if target == 'weights' else 'VEC4' if target == 'rotation' else 'VEC3')
-            builder.json['animations'] = [dict(samplers=[dict(input=times, output=output, interpolation=interpolation)],
-                                               channels=[dict(sampler=0, target=dict(node=node, path=target))])]
+            samplers, channels = [], []
+            tracks = animation if isinstance(animation, list) else [animation]
+            for node, target, values in tracks:
+                kind = 'SCALAR' if target == 'weights' else 'VEC4' if target == 'rotation' else 'VEC3'
+                output = builder.accessor(values, kind)
+                channels.append(dict(sampler=len(samplers), target=dict(node=node, path=target)))
+                samplers.append(dict(input=times, output=output, interpolation=interpolation))
+            builder.json['animations'] = [dict(samplers=samplers, channels=channels)]
         path = self.root/'synthetic.glb'
         builder.write(path)
         return path
+
+    def test_morph_narrow_crossing_between_keys(self):
+        # Near weight 4/3 the two tip heights have opposite signs for
+        # less than 3e-9 of the weight range.
+        lower = [[0, 0, 0]]*2 + [[0, -.75, 0]]
+        path = self.synthetic(1, 0, child_y=.17, morphs=[(lower, 0)],
+                              animation=(2, 'weights', [0, 2]))
+        with self.assertRaises(RigError) as caught:
+            load_character_model(path)
+        self.assertEqual(caught.exception.report['code'], 'RIG_BIND_SHAPE')
+
+    def test_common_rotation_keeps_direction_with_rounded_weights(self):
+        vertices = [[0, 0, 0], [1, 0, 0], [0, 1e-5, 0]]
+        turn = axis_angle([1, 0, 0], np.pi/2).tolist()
+        for offset in (0, 1024, 2**24):
+            with self.subTest(offset=offset):
+                path = self.synthetic(1, offset, child_x=0, child_y=.1, child_weight=.9,
+                                      vertices=vertices,
+                                      animation=(0, 'rotation', [[0, 0, 0, 1], turn]))
+                self.assertTrue(load_character_model(path).clips)
+
+    def test_common_rotation_can_move_offset_across_base(self):
+        vertices = [[0, 0, 0], [1, 0, 0], [0, 1e-5, 0]]
+        # The tip has slightly less total mass. In the rotating frame
+        # its offset can either increase the height or reverse the face.
+        for sign in (1, -1):
+            turn = axis_angle([0, 0, 1], sign*np.pi/2).tolist()
+            path = self.synthetic(1, 1024, child_x=0, child_y=.1, child_weight=.9,
+                                  vertices=vertices,
+                                  animation=(0, 'rotation', [[0, 0, 0, 1], turn]))
+            if sign > 0:
+                self.assertTrue(load_character_model(path).clips)
+            else:
+                with self.assertRaises(RigError) as caught:
+                    load_character_model(path)
+                self.assertEqual(caught.exception.report['code'], 'RIG_BIND_SHAPE')
+
+    def test_rotating_root_scales_error_in_rest_axes(self):
+        turn = axis_angle([1, 0, 0], np.pi/2).tolist()
+        for end in ([1000, 1, 1], [1, 1000, 1]):
+            tracks = [(0, 'rotation', [[0, 0, 0, 1], turn]),
+                      (0, 'scale', [[1, 1, 1], end])]
+            path = self.synthetic(1, 0, child_y=10.1, animation=tracks)
+            if end[0] == 1000:
+                self.assertTrue(load_character_model(path).clips)
+            else:
+                with self.assertRaises(RigError) as caught:
+                    load_character_model(path)
+                self.assertEqual(caught.exception.report['code'], 'RIG_BIND_SHAPE')
 
     def test_common_translation_keeps_direction_with_rounded_weights(self):
         vertices = [[0, 0, 0], [1, 0, 0], [0, 1e-5, 0]]

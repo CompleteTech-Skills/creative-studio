@@ -642,6 +642,53 @@ def _preserves_winding(triangles, baked, shifts):
     return True
 
 
+def _single_morph_winding(ab, ac, u, v, sa, sc, su, sv):
+    """Certify positive normal agreement on [-2, 2] by exact subdivision."""
+    # The minimum can be much smaller than roundoff in the expanded
+    # quartic. Clear the common binary denominator of the stored edges
+    # before forming either normal, including the source corrections.
+    values = np.asarray([ab, ac, u, v, sa, sc, su, sv])
+    if not np.all(np.isfinite(values)):
+        return False
+    ratios = [float(x).as_integer_ratio() for x in values.flat]
+    scale = max(d for _, d in ratios)
+    integers = [n*(scale//d) for n, d in ratios]
+    base, shift = integers[:12], integers[12:]
+    source = [x+y for x, y in zip(base, shift)]
+
+    def endpoints(data):
+        return [[x+t*y for x, y in zip(data[:6], data[6:])] for t in (-2, 2)]
+
+    def cross(a, b):
+        return (a[1]*b[5]-a[2]*b[4], a[2]*b[3]-a[0]*b[5], a[0]*b[4]-a[1]*b[3])
+
+    def normals(left, right):
+        # Quadratic Bernstein coefficients with the middle factor 2 included.
+        mixed = tuple(x+y for x, y in zip(cross(left, right), cross(right, left)))
+        return cross(left, left), mixed, cross(right, right)
+
+    def split(left, right):
+        # Double both endpoints to keep the midpoint integral.
+        mid = [x+y for x, y in zip(left, right)]
+        return ([2*x for x in left], mid), (mid, [2*x for x in right])
+
+    def certify(baked, original, depth):
+        # Positive coefficients prove positivity throughout this interval.
+        # The omitted quartic binomial divisors are all positive.
+        coefficients = [0]*5
+        before = normals(*original)
+        for i, a in enumerate(normals(*baked)):
+            for j, b in enumerate(before):
+                coefficients[i+j] += sum(x*y for x, y in zip(a, b))
+        if min(coefficients) > 0:
+            return True
+        if coefficients[0] <= 0 or coefficients[-1] <= 0 or depth == 64:
+            return False
+        return all(certify(a, b, depth+1) for a, b in zip(split(*baked), split(*original)))
+
+    return certify(endpoints(base), endpoints(source), 0)
+
+
 def _preserves_morph_winding(triangles, baked, shifts, morph_edges, memory_bytes):
     # Bound the change in each normal over the full independent [-2, 2]
     # weight box. Refuse faces for which that bound cannot prove agreement.
@@ -685,15 +732,7 @@ def _preserves_morph_winding(triangles, baked, shifts, morph_edges, memory_bytes
             u, v = delta[b[i]] - delta[a[i]], delta[c[i]] - delta[a[i]]
             su = shift_delta[b[i]] - shift_delta[a[i]]
             sv = shift_delta[c[i]] - shift_delta[a[i]]
-            def coefficients(x, y, dx, dy):
-                return np.array([np.cross(x, y), np.cross(dx, y) + np.cross(x, dy), np.cross(dx, dy)])
-            baked_poly = coefficients(ab[i], ac[i], u, v)
-            source_poly = coefficients(ab[i] + sa[i], ac[i] + sc[i], u + su, v + sv)
-            poly = sum(np.convolve(baked_poly[:, j], source_poly[:, j]) for j in range(3))
-            derivative = np.polynomial.polynomial.polyder(poly)
-            roots = np.polynomial.polynomial.polyroots(derivative)
-            samples = [-2., 2.] + [r.real for r in roots if abs(r.imag) < 1e-10 and -2 < r.real < 2]
-            if any(np.polynomial.polynomial.polyval(t, poly) <= 0 for t in samples):
+            if not _single_morph_winding(ab[i], ac[i], u, v, sa[i], sc[i], su, sv):
                 return False
     return True
 
@@ -858,8 +897,8 @@ def _bind_motion(clips, ids, nodes, parents, world, scale):
 
         # Factor W(t) W(rest)^-1 into local changes conjugated by each
         # rest parent. Static links cancel, including nonuniform scales.
-        # Keep the scalar gain for a cheap first pass. When rotations
-        # are fixed, also retain the local changes in joint-to-root order.
+        # Keep a scalar gain and, where possible, the directional
+        # changes in joint-to-root order.
         factors = {}
         for i in ids:
             parent = parents.get(i)
@@ -871,7 +910,9 @@ def _bind_motion(clips, ids, nodes, parents, world, scale):
                 gain = np.max(np.abs(ratios))
                 axes = world[parent][:3, :3] if parent is not None else np.eye(3)
                 rest = qmatrix(nodes[i].get('rotation', IDENTITY_Q))
-                rotation = _constant_rotation(local.get('rotation'), rest)
+                # Root rotation acts last and preserves length. Retain the
+                # inverse rest basis and scale ratios even while it varies.
+                rotation = np.eye(3) if parent is None else _constant_rotation(local.get('rotation'), rest)
                 if rotation is None:
                     gain *= np.linalg.cond(axes)
                     # If all quaternion controls rotate about one axis,
@@ -988,6 +1029,12 @@ def _local_motion(node, tracks, lo, hi):
     # Fixed rotation preserves the length of the per-axis scale error.
     # With rotation motion, use the operator norm of each difference.
     deviation = ds if not dr else np.max(ds) + dr*np.max(np.abs(scale))
+    if dr:
+        active = np.any(q[:, :3] != 0, axis=0)
+        if active.sum() == 1 and np.all(np.asarray(rotation)[:3][~active] == 0):
+            # The fixed axis and its perpendicular plane remain orthogonal.
+            # Only scaling can move the component on the axis.
+            deviation = np.where(active, ds, np.max(ds[~active]) + dr*np.max(np.abs(scale[~active])))
     return qmatrix(rotation)*scale, translation, deviation, dt, slide, np.max(np.abs(scales))
 
 
@@ -1095,7 +1142,7 @@ def _animated_winding(triangles, positions, morphs, skin, shapes, joints, nodes,
     # rigid rotation just because the individual vertices travel far.
     common = set.intersection(*(set(path) for path in paths.values()))
     condition = 1.
-    offset = 0.
+    minima = {}
     for i in world:
         if i not in common:
             continue
@@ -1106,17 +1153,13 @@ def _animated_winding(triangles, positions, morphs, skin, shapes, joints, nodes,
             minimum = controls.min()
             if minimum <= 0:
                 common.clear()
-                condition, offset = 1., 0.
+                condition = 1.
                 break
             condition *= np.max(controls.max(axis=1)/controls.min(axis=1))
         else:
             high, _, minimum = np.linalg.svd(matrix[:3, :3], compute_uv=False)
             condition *= high/minimum
-        # Weight sums may differ by rounding. In the common frame a
-        # translation contributes A^-1 t times the difference of the sums.
-        translations = (_curve_controls(local['translation']) if 'translation' in local
-                        else matrix[None, :3, 3])
-        offset = (offset + np.linalg.norm(translations, axis=1).max())/minimum
+        minima[i] = minimum
     order = [i for i in reversed(world) if i in ancestors and i not in common]
     batch = max(1, min(2048 // ((1+len(morphs))*len(used)) or 1,
                        memory_bytes // (512 * 33 * (1+len(morphs)) * len(used)) or 1))
@@ -1174,29 +1217,25 @@ def _animated_winding(triangles, positions, morphs, skin, shapes, joints, nodes,
                     contribution = tuple(a+b for a, b in zip(pending[parent], contribution))
                 pending[parent] = contribution
             edge, error, mass, radius, uncertainty, slide = next(iter(pending.values()))
-            # Resolve common translations in the common frame whenever its
-            # linear transforms are fixed. Retain direction and time slope.
+            # Rounded weight sums leave a signed translation in the
+            # common frame. Carry its reference value and linear slide
+            # through each inverse, bounding only the residual motion.
             center = np.zeros(3)
             velocity = np.zeros(3)
             spread = 0.
-            fixed = True
             for i in world:
                 if i not in common:
                     continue
                 linear, translation, dl, dt, step, _ = local_motion(i, lo, hi)
-                if np.any(dl):
-                    fixed = False
-                    break
                 inverse = np.linalg.inv(linear)
                 center = inverse @ (center + translation)
                 velocity = inverse @ (velocity + (step if step is not None else 0.))
-                spread = np.linalg.norm(inverse, 2)*(spread + dt)
-            if fixed:
-                edge = edge + mass[..., None]*center
-                slide = slide + mass[0, ..., None]*velocity
-                radius = radius + spread*np.abs(mass)
-            else:
-                radius = radius + offset*np.abs(mass)
+                # A(t)^-1 - A^-1 = A(t)^-1 (A - A(t)) A^-1.
+                spread = (spread + dt + np.linalg.norm(dl*center)
+                          + np.linalg.norm(dl*velocity))/minima[i]
+            edge = edge + mass[..., None]*center
+            slide = slide + mass[0, ..., None]*velocity
+            radius = radius + spread*np.abs(mass)
             moving = np.any(slide)
             if _edge_agreement(edge, error, radius, uncertainty,
                                condition, slide=slide if moving else None):
