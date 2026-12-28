@@ -24,6 +24,32 @@ def tree():
 
 
 class ActuatorsTest(unittest.TestCase):
+    def test_bounded_controls_require_effective_clamping(self):
+        t = tree()
+        root = t.getroot()
+        ET.SubElement(ET.SubElement(root, 'option'), 'flag', clampctrl='enable')
+        ET.SubElement(ET.SubElement(root, 'option'), 'flag', clampctrl='disable')
+        ET.SubElement(ET.SubElement(root, 'option'), 'flag', contact='disable')
+        before = ET.tostring(root)
+        for mode in ('velocity', 'position', 'torque'):
+            with self.subTest(mode=mode):
+                with self.assertRaisesRegex(ValueError, 'clampctrl'):
+                    robotics_actuators.attach_actuators(t, profile(mode))
+                self.assertEqual(ET.tostring(t.getroot()), before)
+
+        p = profile()
+        p['joints'][0]['joint_id'] = 'other'
+        result = robotics_actuators.attach_actuators(t, p)
+        self.assertEqual(result.find('actuator/position').get('ctrllimited'), 'false')
+        p['joints'].extend(profile('velocity')['joints'])
+        with self.assertRaisesRegex(ValueError, 'clampctrl'):
+            robotics_actuators.attach_actuators(t, p)
+        self.assertEqual(ET.tostring(t.getroot()), before)
+
+        ET.SubElement(ET.SubElement(root, 'option'), 'flag', clampctrl='enable')
+        result = robotics_actuators.attach_actuators(t, profile('velocity'))
+        self.assertEqual(result.find('actuator/velocity').get('ctrlrange'), '-12 12')
+
     def test_replicated_targets_require_expansion(self):
         t = tree()
         body = t.getroot().find('worldbody/body')

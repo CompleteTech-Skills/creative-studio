@@ -9,7 +9,8 @@ Position controls use geared radians, velocity controls geared rad/s, and
 motor controls motor-side Nm. Passive joint properties are not geared again.
 
 Position control bounds follow an explicitly limited joint's asymmetric range;
-velocity controls are bounded by the profile's speed. MJCF position and motor
+velocity controls are bounded by the profile's speed. Bounded controls require
+MJCF control clamping to be enabled. MJCF position and motor
 actuators do not impose a joint velocity ceiling: max_velocity_rad_s is only a
 control bound in velocity mode. No simulation or model generation is done.
 
@@ -97,6 +98,9 @@ def attach_actuators(tree, profile):
                 raise ValueError('indirect actuator transmission is ambiguous')
             if joint in targets:
                 raise ValueError('conflicting controller for ' + joint)
+    clampctrl = 'enable'
+    for flag in root.findall('option/flag'):
+        clampctrl = flag.get('clampctrl', clampctrl)
     angle = 'degree'
     autolimits = 'true'
     for compiler in root.findall('compiler'):
@@ -178,6 +182,8 @@ def attach_actuators(tree, profile):
                              ctrlrange=_number(-speed) + ' ' + _number(speed))
             else:
                 attrs.update(ctrllimited='true', ctrlrange=_number(-force) + ' ' + _number(force))
+            if attrs['ctrllimited'] == 'true' and clampctrl == 'disable':
+                raise ValueError('bounded controls require clampctrl enabled')
             joint.set('damping', _number(item['damping']))
             joint.set('armature', _number(item['armature']))
             joint.set('frictionloss', _number(item['friction_loss']))
