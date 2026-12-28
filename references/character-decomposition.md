@@ -344,6 +344,8 @@ Each part in the production character must have a matching component ID and pare
 
 `loss_report.json` follows `profiles/spine-loss-report.schema.json`. Each feature is `preserved`, `approximated` or `unsupported`, with a count and, unless preserved, a reason. The report lists dropped masks, full-frame artwork, inferred artwork, nearest-neighbor filtering from either input, contact intervals and named decomposition attachment points. It also counts production drawings that no exported clip shows, such as shot-only mouth shapes, and named production anchors. Joint anchors still inform the bone positions. The command prints the affected features as `not_preserved`.
 
+The exporter copies observed pixels without applying layer effects such as blur or glow. The `decomposition-extension` entry counts each distinct extension name and JSON value once across the verified manifest and annotation. If generated metadata such as `palette` or `segmentation_diagnostics` replaces an annotation value, the report counts both values. The 4.2 report omits the extension names and values themselves.
+
 `source.fixture` and `production.fixture` record the input flags. The command prints `fixture: true` if either input is a fixture. The manifest hashes identify the exact bytes loaded for the export.
 
 The exporter checks its own output against `profiles/spine-skeleton.schema.json`, which describes only the subset it writes. It does not run a Spine editor or runtime, pack a texture atlas, or read binary `.skel` files. Spine is a trademark of Esoteric Software, whose own license covers the Spine editor and runtimes; this project is not affiliated with it.

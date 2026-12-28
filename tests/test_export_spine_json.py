@@ -369,7 +369,8 @@ class SetupPoseTests(SpineCase):
             self.assertEqual(parents[item['id']], item['parent_id'] or 'root')
         self.assertIsNone(report['production'])
         self.assertNotIn('fps', document['skeleton'])
-        self.assertEqual(self.features(report), {('component', 'preserved'): 11, ('nearest-filter', 'unsupported'): 1})
+        self.assertEqual(self.features(report), {('component', 'preserved'): 11, ('nearest-filter', 'unsupported'): 1,
+                                                 ('decomposition-extension', 'unsupported'): 4})
 
     def test_outputs_match_the_checked_in_schemas_and_their_own_hashes(self):
         for name, schema in spine_contracts.schemas().items():
@@ -443,7 +444,8 @@ class SetupPoseTests(SpineCase):
                                              {'name': 'arm', 'parent': 'root', 'x': 12, 'y': 4}])
         self.assertEqual([slot['name'] for slot in document['slots']], ['arm', 'root'])
         self.assertEqual(self.features(report), {('component', 'preserved'): 2, ('pivot', 'approximated'): 1,
-                                                 ('attachment-point', 'unsupported'): 1})
+                                                 ('attachment-point', 'unsupported'): 1,
+                                                 ('decomposition-extension', 'unsupported'): 2})
         self.assertTrue(all('reason' in item for item in report['features'] if item['disposition'] != 'preserved'))
         self.assertIs(report['source']['fixture'], False)
 
@@ -596,6 +598,7 @@ class AnimationTests(SpineCase):
         document, report = self.read()
         self.assertEqual(self.features(report), {
             ('component', 'preserved'): 11, ('nearest-filter', 'unsupported'): 1, ('clip', 'preserved'): 7,
+            ('decomposition-extension', 'unsupported'): 4,
             ('static-component', 'approximated'): 1, ('component-mask', 'unsupported'): 1,
             ('full-frame-drawing', 'unsupported'): 1, ('actor-scale', 'approximated'): 1,
             ('loop-root-motion', 'approximated'): 1, ('playback-rules', 'unsupported'): 7, ('event', 'preserved'): 2,
@@ -1099,6 +1102,21 @@ class RejectionTests(SpineCase):
         with mock.patch.object(decomposition_package, 'verify_package', side_effect=verify_then_change):
             self.rejects('SPINE_DECOMPOSITION', source=package)
 
+    def test_changed_annotation_cannot_supply_extension_losses(self):
+        run = self.decompose()
+        verify = decomposition_package._verified_snapshot
+
+        def verify_then_change(root, receipt):
+            snapshot = verify(root, receipt)
+            path = root / snapshot[0]['annotation']['path']
+            annotation = json.loads(path.read_bytes())
+            annotation['extensions']['secret'] = True
+            path.write_bytes(json.dumps(annotation).encode())
+            return snapshot
+
+        with mock.patch.object(decomposition_package, '_verified_snapshot', side_effect=verify_then_change):
+            self.rejects('SPINE_DECOMPOSITION', source=run)
+
     def test_changed_clip_cannot_pass_as_the_verified_reference(self):
         project = build_project(self.home / 'project', self.run_dir, clips()[:1])
         target = project / 'clip-0.json'
@@ -1252,6 +1270,21 @@ class SpineExportTests(unittest.TestCase):
         self.run = self.root / 'run'
         self.manifest = create_decomposition(fixture.source, self.run, annotations=fixture.annotation,
                                              origin=FIXTURE_ORIGIN, fixture=True)
+
+    def test_named_export_counts_distinct_extensions_including_overwritten_effects(self):
+        output = self.root / 'spine'
+        stdout = io.StringIO()
+        with contextlib.redirect_stdout(stdout):
+            code = export_spine_json.main(['--source', str(self.run), '--destination', str(output)])
+        self.assertEqual(code, 0)
+        report = json.loads((output / 'loss_report.json').read_bytes())
+        losses = [item for item in report['features'] if item['feature'] == 'decomposition-extension']
+        self.assertEqual(len(losses), 1)
+        self.assertEqual(losses[0]['disposition'], 'unsupported')
+        # Three shared effects plus two versions each of palette and segmentation_diagnostics.
+        self.assertEqual(losses[0]['count'], 7)
+        self.assertIn('layer effects', losses[0]['reason'])
+        self.assertIn('decomposition-extension', json.loads(stdout.getvalue())['not_preserved'])
 
     def test_all_extensions_are_reported_with_their_values(self):
         output = self.root / 'spine'

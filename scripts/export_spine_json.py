@@ -79,7 +79,7 @@ class Losses:
 
 @contextmanager
 def _decomposition(source, require_approved):
-    """Yield the root, verified manifest and digest for a run or package."""
+    """Yield the root, verified manifest, digest and omitted extension count for a run or package."""
     temporary = None
     try:
         with _reading('DECOMPOSITION', 'The source is not a valid, current character decomposition.',
@@ -95,9 +95,10 @@ def _decomposition(source, require_approved):
                 receipt = verify_package(source) if os.path.lexists(source / RECEIPT) else None
                 root = source.resolve()
                 manifest, digest, accepted = _verified_snapshot(root, receipt)
+            extension_count = len(_extension_losses(root, manifest))
         _need(accepted or not require_approved, 'APPROVAL', 'The decomposition has no current approval.',
               correction='Approve every component, or leave out --require-approved.')
-        yield root, manifest, digest
+        yield root, manifest, digest, extension_count
     finally:
         if temporary is not None:
             with _reading('DECOMPOSITION', 'Could not remove the temporary decomposition.',
@@ -471,8 +472,10 @@ def export_spine(source, destination, project=None, character=None, clips=None, 
         # Before Python 3.13, resolving a link loop raises RuntimeError.
         raise _error('PATH', 'A source or destination path cannot be used.') from exc
     losses, animations, events, production, animator = Losses(), {}, {}, None, None
-    with _decomposition(source, require_approved) as (root, manifest, digest):
+    with _decomposition(source, require_approved) as (root, manifest, digest, extension_count):
         skeleton = Skeleton(root, manifest, losses)
+        losses.add('decomposition-extension', extension_count,
+                   'The exporter copies observed artwork without applying layer effects or exporting extension metadata.')
         nearest = skeleton.canvas['pixel_art']
         if project is not None:
             bundle, actor, costume, chosen = _load_production(project, character, clips, costume)
@@ -513,7 +516,7 @@ def export_spine(source, destination, project=None, character=None, clips=None, 
             'integration_verified': False}
 
 
-def _pose(manifest, annotation):
+def _pose(root, manifest):
     """Spine 4.1 uses bottom-left coordinates and explicit image paths."""
     components = manifest['components']
     by_id = {part['id']: part for part in components}
@@ -567,6 +570,23 @@ def _pose(manifest, annotation):
         if part['provenance'].get('reconstruction'):
             losses.append({'component': ident, 'kind': 'inferred-artwork',
                            'detail': 'Only the observed component image was exported.'})
+    losses.extend(_extension_losses(root, manifest))
+    return ({'skeleton': {'spine': '4.1', 'width': manifest['canvas']['width'], 'height': height},
+             'bones': bones, 'slots': slots,
+             'skins': [{'name': 'default', 'attachments': attachments}], 'animations': {}},
+            {'losses': losses, 'scope': 'Observed setup pose only; animation and layer effects are not exported.'})
+
+
+def _extension_losses(root, manifest):
+    """Include annotation values replaced by generated metadata in the manifest."""
+    from character_decomposition import _decode_json, _read_json_bytes
+    from decomposition_spec import safe_path
+
+    descriptor = manifest['annotation']
+    payload = _read_json_bytes(safe_path(root, descriptor['path']))
+    if hashlib.sha256(payload).hexdigest() != descriptor['sha256']:
+        raise ValueError('source annotation changed during export')
+    annotation = _decode_json(payload)
     extensions = {}
     for source, values in (('manifest', manifest.get('extensions', {})),
                            ('annotation', annotation.get('extensions', {}))):
@@ -580,11 +600,7 @@ def _pose(manifest, annotation):
                         'sources': [source],
                         'detail': 'Extension metadata, including any layer effects, is not applied.'}
                 extensions[identity] = loss
-                losses.append(loss)
-    return ({'skeleton': {'spine': '4.1', 'width': manifest['canvas']['width'], 'height': height},
-             'bones': bones, 'slots': slots,
-             'skins': [{'name': 'default', 'attachments': attachments}], 'animations': {}},
-            {'losses': losses, 'scope': 'Observed setup pose only; animation and layer effects are not exported.'})
+    return list(extensions.values())
 
 
 def export_spine_json(source, destination):
@@ -602,11 +618,7 @@ def export_spine_json(source, destination):
     if destination == source or destination.is_relative_to(source) or source.is_relative_to(destination):
         raise ValueError('export requires a new destination outside the source tree')
     manifest, _, _ = _validated(source)
-    annotation_bytes = safe_path(source, manifest['annotation']['path']).read_bytes()
-    if hashlib.sha256(annotation_bytes).hexdigest() != manifest['annotation']['sha256']:
-        raise ValueError('source annotation changed during export')
-    annotation = json.loads(annotation_bytes)
-    skeleton, losses = _pose(manifest, annotation)
+    skeleton, losses = _pose(source, manifest)
     _check_output_parents(destination, [source])
     destination.parent.mkdir(parents=True, exist_ok=True)
     stage = Path(tempfile.mkdtemp(prefix='.spine-export-', dir=destination.parent))
