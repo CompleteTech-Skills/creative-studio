@@ -23,7 +23,7 @@ and replicate blocks containing target joints must be expanded first.
 import copy
 import math
 import xml.etree.ElementTree as ET
-from decimal import Decimal, InvalidOperation
+from decimal import Context, Decimal, InvalidOperation, MAX_EMAX, MIN_EMIN, localcontext
 
 from robotics_sim_contracts import validate
 
@@ -35,14 +35,19 @@ def _number(value):
     return format(converted, '.17g')
 
 
+def _scaled(value, gear, power):
+    # Use the emitted gear value, but retain the original input precision until
+    # after scaling. A fixed context also isolates this from caller settings.
+    with localcontext(Context(prec=50, Emin=MIN_EMIN, Emax=MAX_EMAX)):
+        scaled = Decimal(value) * Decimal(gear) ** power
+        converted = float(scaled)
+    if not math.isfinite(converted) or (value != 0 and converted == 0):
+        raise ValueError('unrepresentable actuator value')
+    return converted
+
+
 def _gain(value, gear):
-    converted = float(value)
-    if value != 0 and converted == 0:
-        raise ValueError('unrepresentable actuator gain')
-    scaled = converted / gear / gear
-    if value != 0 and scaled == 0:
-        raise ValueError('unrepresentable actuator gain')
-    return _number(scaled)
+    return _number(_scaled(value, gear, -2))
 
 
 def attach_actuators(tree, profile):
@@ -128,9 +133,8 @@ def attach_actuators(tree, profile):
             gear = float(item['gear_ratio'])
             if not math.isfinite(gear) or gear <= 0:
                 raise ValueError('unrepresentable gear ratio')
-            force = float(item['max_torque_nm']) / gear
-            speed = float(item['max_velocity_rad_s']) * gear
-            if force <= 0 or speed <= 0:
+            force = _scaled(item['max_torque_nm'], gear, -1)
+            if force <= 0:
                 raise ValueError('unrepresentable actuator limits')
             attrs = {'joint': name, 'gear': _number(gear), 'forcelimited': 'true',
                      'forcerange': _number(-force) + ' ' + _number(force)}
@@ -156,7 +160,8 @@ def attach_actuators(tree, profile):
                         raise ValueError('unrepresentable joint range')
                     scale = math.pi / 180 if angle == 'degree' else 1
                     radians = [x * scale for x in values]
-                    scaled = [x * gear for x in radians]
+                    with localcontext(Context(prec=50, Emin=MIN_EMIN, Emax=MAX_EMAX)):
+                        scaled = [float(x * Decimal(scale) * Decimal(gear)) for x in precise]
                     if (any(not math.isfinite(x) for x in scaled)
                             or any(x != 0 and y == 0 for x, y in zip(values, radians))
                             or any(x != 0 and y == 0 for x, y in zip(radians, scaled))
@@ -166,6 +171,7 @@ def attach_actuators(tree, profile):
                 else:
                     attrs['ctrllimited'] = 'false'
             elif mode == 'velocity':
+                speed = _scaled(item['max_velocity_rad_s'], gear, 1)
                 attrs.update(kv=_gain(item['kv'], gear), ctrllimited='true',
                              ctrlrange=_number(-speed) + ' ' + _number(speed))
             else:

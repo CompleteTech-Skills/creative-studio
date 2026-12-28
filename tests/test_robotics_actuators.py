@@ -135,7 +135,7 @@ class ActuatorsTest(unittest.TestCase):
                 p = profile(mode)
                 p['joints'][0].update(gear_ratio=1e-170, max_torque_nm=1,
                                       max_velocity_rad_s=1, kp=0, kv=0)
-                p['joints'][0][field] = Decimal('1e-340')
+                p['joints'][0][field] = Decimal('1e-700')
                 t = tree()
                 before = ET.tostring(t.getroot())
                 with self.assertRaises(ValueError):
@@ -152,6 +152,44 @@ class ActuatorsTest(unittest.TestCase):
                 p = profile(mode)
                 p['joints'][0][field] = Decimal('1e-340')
                 robotics_actuators.attach_actuators(tree(), p)
+
+    def test_precise_values_are_scaled_before_float_conversion(self):
+        for mode, field in [('position', 'kp'), ('position', 'kv'), ('velocity', 'kv')]:
+            with self.subTest(mode=mode, field=field):
+                p = profile(mode)
+                p['joints'][0].update(gear_ratio=1e-160, max_torque_nm=1e-160,
+                                      kp=0, kv=0)
+                p['joints'][0][field] = Decimal('3e-324')
+                actuator = robotics_actuators.attach_actuators(tree(), p).getroot().find('actuator/' + mode)
+                self.assertAlmostEqual(float(actuator.get(field)), 0.0003, delta=1e-18)
+        p = profile('torque')
+        p['joints'][0].update(gear_ratio=1e-160, max_torque_nm=Decimal('3e-324'))
+        actuator = robotics_actuators.attach_actuators(tree(), p).getroot().find('actuator/motor')
+        self.assertAlmostEqual(float(actuator.get('forcerange').split()[1]), 3e-164, delta=1e-178)
+        self.assertEqual(actuator.get('forcerange'), actuator.get('ctrlrange'))
+        t = tree()
+        t.getroot().find('.//joint').set('range', '-3e-324 3e-324')
+        p = profile()
+        p['joints'][0].update(gear_ratio=1e12, kp=0, kv=0)
+        actuator = robotics_actuators.attach_actuators(t, p).getroot().find('actuator/position')
+        self.assertAlmostEqual(float(actuator.get('ctrlrange').split()[1]), 3e-312, delta=1e-323)
+
+    def test_unused_unrepresentable_speed_does_not_block_attachment(self):
+        for mode in ('position', 'torque', 'velocity'):
+            with self.subTest(mode=mode):
+                p = profile(mode)
+                p['joints'][0]['max_velocity_rad_s'] = Decimal('1e-340')
+                t = tree()
+                before = ET.tostring(t.getroot())
+                if mode == 'velocity':
+                    with self.assertRaises(ValueError):
+                        robotics_actuators.attach_actuators(t, p)
+                else:
+                    actuator = robotics_actuators.attach_actuators(t, p).getroot().find('actuator/' + ('motor' if mode == 'torque' else mode))
+                    self.assertEqual(actuator.get('forcerange'), '-3 3')
+                    if mode == 'torque':
+                        self.assertEqual(actuator.get('ctrlrange'), '-3 3')
+                self.assertEqual(ET.tostring(t.getroot()), before)
 
     def test_modes_and_units(self):
         for mode, tag in [('position', 'position'), ('velocity', 'velocity'), ('torque', 'motor')]:
