@@ -8,7 +8,8 @@ meters. Obstacles are projected onto XZ. Slots retain actor order and contain
 
 The circle faces the anchor and preserves each intended ground-plane offset to
 within 1e-7 of the circle radius. Wedge rows advance strictly behind one
-another along the anchor's projected forward and face the same direction. The
+another along the anchor's projected forward and face the same direction.
+Slots alternate strictly left and right of the leader's centerline. The
 optional leader_radius reserves a circular footprint at the anchor, including
 for a conversation focus. The bounded search
 tries whole arrangements, so failure does not prove that no layout exists.
@@ -111,14 +112,21 @@ def plan_formation(kind, actors, anchor, *, obstacles=(), leader_radius=0, clear
     circle_radius = max(_finite(leader_radius + max_radius + clearance),
                         _finite(step / (2 * math.sin(math.pi / count))) if count > 1 else 0)
 
+    def wedge_side(i):
+        return -1 if i % 2 == 0 else 1
+
     def clear(points):
         for i, (x, z) in enumerate(points):
             _finite(x, z)
             radius = parsed[i][1]
             dx, dz = _finite(x - origin[0], z - origin[2])
-            # World-space rounding can erase the backward offset.
-            if kind == 'wedge' and _finite(dx * fx + dz * fz) >= 0:
-                return False
+            # Check both axes after world-space rounding.
+            if kind == 'wedge':
+                if _finite(dx * fx + dz * fz) >= 0:
+                    return False
+                lateral = _finite(dx * fz - dz * fx)
+                if wedge_side(i) * lateral <= 0:
+                    return False
             if _finite(math.hypot(dx, dz)) < _finite(radius + leader_radius + clearance):
                 return False
             for j, (other_x, other_z) in enumerate(points[:i]):
@@ -156,9 +164,8 @@ def plan_formation(kind, actors, anchor, *, obstacles=(), leader_radius=0, clear
                         shape_ok = False
                 else:
                     row = i // 2 + 1
-                    side = -1 if i % 2 == 0 else 1
                     back = _finite(leader_radius + max_radius + clearance + (row - 1 + scale) * step)
-                    lateral = _finite(side * row * step * (1 + scale) / 2)
+                    lateral = _finite(wedge_side(i) * row * step * (1 + scale) / 2)
                     x = origin[0] - back * math.sin(yaw) + lateral * math.cos(yaw)
                     z = origin[2] - back * math.cos(yaw) - lateral * math.sin(yaw)
                 points.append((x, z))

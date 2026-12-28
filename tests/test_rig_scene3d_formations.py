@@ -57,6 +57,19 @@ class FormationTests(unittest.TestCase):
         a, b = (slot['position'] for slot in slots)
         self.assertGreaterEqual(math.hypot(a[0] - b[0], a[2] - b[2]), .6)
 
+    def test_wedge_rejects_both_slots_on_one_wing(self):
+        actors = [{'id': 'a', 'radius': .5}, {'id': 'b', 'radius': .5}]
+        for half_yaw in (math.pi / 8, -math.pi / 8):
+            rotation = [0, math.sin(half_yaw), 0, math.cos(half_yaw)]
+            anchor = dict(self.anchor, translation=[1e18, 0, 0], rotation=rotation)
+            with self.subTest(half_yaw=half_yaw), self.assertRaises(FormationError):
+                plan_formation('wedge', actors, anchor)
+
+    def test_wedge_retries_when_lone_slot_rounds_to_centerline(self):
+        anchor = dict(self.anchor, translation=[1e16, 0, 0])
+        slots = plan_formation('wedge', [{'id': 'a', 'radius': .5}], anchor)
+        self.assertLess(slots[0]['position'][0], anchor['translation'][0])
+
     def test_wedge_retries_when_rounding_erases_backward_offset(self):
         actors = [{'id': 'a', 'radius': .5}, {'id': 'b', 'radius': .5}]
         anchor = dict(self.anchor, translation=[0, 0, 1e16])
