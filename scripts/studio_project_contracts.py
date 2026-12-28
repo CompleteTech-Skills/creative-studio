@@ -74,7 +74,9 @@ def validate_project(project):
                 if any(len(part.encode('utf-8')) > 255 for part in path.split('/')):
                     raise ValueError('STUDIO_PROJECT_SCHEMA: path component exceeds 255 UTF-8 bytes')
                 if field == 'outputs':
-                    outputs.append((unicodedata.normalize('NFD', path.casefold()), identifier))
+                    # Reorder combining marks before folding turns an iota subscript into a letter.
+                    decomposed = unicodedata.normalize('NFD', path)
+                    outputs.append((unicodedata.normalize('NFD', decomposed.casefold()), identifier))
     seen = set()
     for path, _ in sorted(outputs):
         parts = path.split('/')
