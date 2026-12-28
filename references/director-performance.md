@@ -19,6 +19,10 @@ Before authoring or binding, they export the working actor without clips and
 compare its node hierarchy, joint assignments, weights and inverse bind matrices
 with the sealed rigged GLB at export precision. Saving a weight edit and
 regenerating the animated GLB cannot override that check.
+Before authoring either robot, the builder also compares the source rig
+signature with the one in its sealed rigged GLB. This catches controller
+edits even when the asset inventory has been refreshed. The standalone
+binder verifies the edited rig against its own animated export.
 They check the separate identities, identity hashes, sealed manifests,
 license and registered library payloads before assigning
 fixture provenance. The builder recreates the library under `assets/` from the
@@ -42,8 +46,10 @@ math, pose clips, forward kinematics and inverse kinematics. Their head and
 arm channels are independently authored. Aster reaches a tabletop key and
 lifts it. Moss faces the console, turns its head and raises its left arm.
 From frame 96 through the final boundary the shoulder-to-wrist direction
-aims at the center of the screen. The reach is rejected
-if its measured native IK residual exceeds one centimeter. This does not claim
+aims at the center of the screen. At all 121 frame boundaries, the builder
+evaluates Aster's clip with live constraints. The right hand must be less
+than one centimeter from its target and within 0.00001 radians of its
+authored orientation. This does not claim
 a general-purpose grasp, collision solver or human-approved acting.
 
 Aster raises and turns the wrist before reaching over the bench. The key rests

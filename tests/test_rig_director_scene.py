@@ -368,6 +368,33 @@ class DirectorSceneTests(unittest.TestCase):
                 build_performance(source, target)
         self.assertFalse(target.exists())
 
+    def test_builder_rejects_locked_arm_with_updated_inventory_before_authoring(self):
+        for actor, bone in [('aster', 'upper-arm.right'), ('moss', 'upper-arm.left')]:
+            with self.subTest(actor=actor):
+                source = self.root / ('locked-' + actor)
+                shutil.copytree(self.root / 'assets', source)
+                rig = load_rig(source / ('rig-' + actor))
+                rig.manifest['controllers']['constraints'].append(
+                    dict(schema_version=1, id='lock-arm', bone=bone, type='locked'))
+                atomic_json(rig.root / 'rig.json', rig.manifest)
+                self._refresh_inventory(source)
+                target = self.root / ('locked-performance-' + actor)
+                with patch('director_scene.author_clip', side_effect=AssertionError('Started authoring')):
+                    with self.assertRaisesRegex(RigError, 'rig signature'):
+                        build_performance(source, target)
+                self.assertFalse(target.exists())
+
+    def test_reach_checks_playback_position_and_orientation(self):
+        # Locking just the wrist leaves its position unchanged but tilts the key.
+        for bone, error in [('upper-arm.right', 'position'), ('hand.right', 'orientation')]:
+            with self.subTest(bone=bone):
+                rig = load_rig(self.root / 'assets/rig-aster')
+                rig.manifest['controllers']['constraints'].append(
+                    dict(schema_version=1, id='lock', bone=bone, type='locked'))
+                with self.assertRaisesRegex(RigError, error):
+                    author_clip(rig, 'aster')
+                self.assertFalse(rig.clips)
+
     def test_moss_points_at_screen_through_hold_and_stays_in_frame(self):
         lab = load_character_model(self.root / 'assets/laboratory.glb').geometry
         screen = lab.by_id()['console-screen'].positions.mean(axis=0)

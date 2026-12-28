@@ -17,11 +17,11 @@ from rig_animation import clip_from_poses, evaluate_animation
 from rig_blender import find_blender
 from rig_contracts import COORDINATES
 from rig_errors import RigError, atomic_json, require, sha256, decode_json, object_hash
-from rig_gltf import export_gltf, read_gltf
+from rig_gltf import export_gltf, extras_object, read_gltf
 from rig_ik import solve_ik
 from rig_jobs import save_rig
-from rig_math import axis_angle, matrix_quaternion, qbetween, qmatrix, slerp, transform_points
-from rig_models import load_rig
+from rig_math import axis_angle, matrix_quaternion, qangle, qbetween, qmatrix, slerp, transform_points
+from rig_models import load_rig, rig_signature
 from rig_skeleton import neutral_pose, rotate_bone, evaluate_fk
 from rig_skinning import evaluate_deformation
 from scene3d_example import node
@@ -66,6 +66,7 @@ def _point_at_console(skeleton):
 def author_clip(rig, actor):
     times = [frame/24 for frame in range(121)]
     poses = []
+    reach_targets = []
     chains = {chain['id']: chain for chain in rig.manifest['controllers']['ik']}
     if actor == 'aster':
         rest = evaluate_fk(rig.skeleton)['hand.right']
@@ -84,9 +85,8 @@ def author_clip(rig, actor):
             height = 1.025 + .03 - KEY_IN_HAND[0, 3]
             target = raised*(1-reach) + np.array([.30, height+.25*lift, .37-.17*lift])*reach
             orientation = slerp(matrix_quaternion(rest), level, prepare)
-            solved = solve_ik(rig.skeleton, pose, chains['arm.right'], target, orientation=orientation)
-            require(solved.residual_m < .01, 'DIRECTOR_CONTACT', 'Authored reach exceeds one-centimeter residual.', observed=solved.residual_m)
-            pose = solved.pose
+            reach_targets.append((target, orientation))
+            pose = solve_ik(rig.skeleton, pose, chains['arm.right'], target, orientation=orientation).pose
         else:
             gesture = min(1., max(0., (time-2.)/2.))
             pose = rotate_bone(rig.skeleton, pose, 'head', axis_angle([0,1,0], .35*(1-gesture)))
@@ -97,6 +97,17 @@ def author_clip(rig, actor):
     clip = clip_from_poses(rig, actor+'-investigation', times, poses, fps=24,
                           provenance=dict(schema_version=1, tool_version='1.0.0', operation='Director authored laboratory investigation',
                                           created_at='2026-11-12T00:00:00Z', input_hashes={'source':rig.manifest['source']['sha256']}, ancestry=[]))
+    # Playback applies live constraints to the stored keys. Check that pose
+    # against the authored targets before using the hand to place the key.
+    for frame, (target, orientation) in enumerate(reach_targets):
+        sampled = evaluate_animation(rig, clip, times[frame], _validated=True)
+        hand = evaluate_fk(rig.skeleton, sampled['pose'])['hand.right']
+        residual = float(np.linalg.norm(hand[:3, 3] - target))
+        require(residual < .01, 'DIRECTOR_CONTACT',
+                f'Aster missed the hand position at frame {frame}.', observed=residual)
+        angle = qangle(matrix_quaternion(hand), orientation)
+        require(angle <= 1e-5, 'DIRECTOR_CONTACT',
+                f'Aster missed the hand orientation at frame {frame}.', observed=angle)
     segments = {}
     for name, offset in [('establish', 0), ('discovery', 60)]:
         segment = clip_from_poses(rig, actor+'-'+name, [frame/24 for frame in range(61)],
@@ -320,8 +331,13 @@ def _working_rigs(stage, report):
         require(rig.manifest['id'] == actor and
                 rig.manifest['source']['sha256'] == report['assets'][actor]['identity']['source_sha256'],
                 'DIRECTOR_SOURCE', 'Native rig source differs from the original actor GLB.')
-        _verify_actor_geometry(rig, report['assets'][actor]['identity'],
-                               read_gltf(stage/'assets'/(actor+'-rigged.glb')))
+        sealed = read_gltf(stage/'assets'/(actor+'-rigged.glb'))
+        _verify_actor_geometry(rig, report['assets'][actor]['identity'], sealed)
+        # Only the untouched source can match this signature. It covers the
+        # controllers that the clip-free geometry comparison cannot see.
+        original = extras_object(sealed.json['asset'], 'hatchRig')
+        require(original.get('sha256') == rig_signature(rig.manifest), 'DIRECTOR_SOURCE',
+                f'Source rig signature differs from the sealed rig for {actor}.')
         rigs[actor] = rig
     return rigs
 
