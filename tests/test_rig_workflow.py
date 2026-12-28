@@ -470,6 +470,16 @@ class RigWorkflowTests(unittest.TestCase):
         retained = Path(__file__).resolve().parents[1]/'examples/rig-3d/humanoid/review-ui'
         self.assertTrue(review_ui_complete(retained))
 
+    def test_retained_viewer_requires_picking_only_when_imported(self):
+        from rig_viewer import create_review_ui, review_ui_complete
+        retained = self.rig.root/'review-ui'
+        create_review_ui(self.rig, retained)
+        (retained/'viewer-picking.js').unlink()
+        self.assertTrue(review_ui_complete(retained))
+        with (retained/'viewer.js').open('a', encoding='utf-8') as entry:
+            entry.write("\nimport './viewer-picking.js'\n")
+        self.assertFalse(review_ui_complete(retained))
+
     def test_demo_verification_links_only_complete_retained_viewers(self):
         import verify_rig_demos
         from rig_viewer import create_review_ui
@@ -477,6 +487,7 @@ class RigWorkflowTests(unittest.TestCase):
         retained = rig.root/'review-ui'
         create_review_ui(rig, retained)
         # Simulate a bundle generated before the standalone analysis modules shipped.
+        (retained/'viewer-picking.js').unlink()
         (retained/'viewer-pose-deltas.js').unlink()
         (retained/'viewer-boundaries.js').unlink()
         rig.clips.update({str(i): rig.clips['bend'] for i in range(6)})
