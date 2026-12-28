@@ -265,10 +265,16 @@ class PreviewTests(unittest.TestCase):
         script = html.split('<script>')[1].split('</script>')[0]
         image = Image.open(self.frame).convert('RGBA')
         pixels = list(image.tobytes())
-        for size in ((3, 3), (8, 7), (4, 3), (5, 4)):
-            js = script + '\nconsole.log(JSON.stringify(Array.from(ninePixels(' + json.dumps(pixels) + ',5,4,[1,1,1,1],' + str(size[0]) + ',' + str(size[1]) + '))));'
-            result = subprocess.run([node, '-e', js], check=True, capture_output=True, text=True)
-            self.assertEqual(json.loads(result.stdout), list(stretch(image, (1, 1, 1, 1), size).tobytes()))
+        margins = (1, 1, 1, 1)
+        cases = [(size, margins) for size in ((3, 3), (8, 7), (4, 3), (5, 4), (5, 9))]
+        # Expand two pixels to seven along both axes to exercise midpoint rounding.
+        cases.append(((10, 9), (1, 1, 2, 1)))
+        for size, margins in cases:
+            with self.subTest(size=size, margins=margins):
+                args = json.dumps([pixels, *image.size, margins, *size])
+                js = script + f'\nconsole.log(JSON.stringify(Array.from(ninePixels(...{args}))));'
+                result = subprocess.run([node, '-e', js], check=True, capture_output=True, text=True)
+                self.assertEqual(json.loads(result.stdout), list(stretch(image, margins, size).tobytes()))
         js = script + '\nconsole.log(JSON.stringify([logicalPoint(0,0,100,80,5,4),logicalPoint(100,80,100,80,5,4),sheetPoint(4.9,3.9,4,20,16)]));'
         result = subprocess.run([node, '-e', js], check=True, capture_output=True, text=True)
         self.assertEqual(json.loads(result.stdout), [[0, 0], [4.999999, 3.999999], [19, 15]])

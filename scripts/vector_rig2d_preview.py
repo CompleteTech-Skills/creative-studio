@@ -122,13 +122,20 @@ body{font:16px system-ui,sans-serif;margin:2rem;background:#f4f4f4;color:#222} c
 // Pure pixel mapping matches Pillow's nearest-neighbor center sampling.
 function ninePixels(src, sw, sh, m, dw, dh) {
   const [l,t,r,b]=m, out=new Uint8ClampedArray(dw*dh*4);
-  function map(i, d, s, a, z) {
-    if (i<a) return i;
-    if (i>=d-z) return s-(d-i);
-    return a+Math.floor((i-a+0.5)*(s-a-z)/(d-a-z));
+  function axisMap(source, dest, start, end) {
+    const indices=new Uint32Array(dest);
+    const step=(source-start-end)/(dest-start-end);
+    // Pillow accumulates from half a step within the cropped slice.
+    // Multiplying by the index can round to a different pixel at ties.
+    let pos=step/2;
+    for(let i=0;i<start;i++) indices[i]=i;
+    for(let i=start;i<dest-end;i++,pos+=step) indices[i]=start+Math.floor(pos);
+    for(let i=dest-end;i<dest;i++) indices[i]=source-(dest-i);
+    return indices;
   }
+  const xs=axisMap(sw,dw,l,r), ys=axisMap(sh,dh,t,b);
   for(let y=0;y<dh;y++) for(let x=0;x<dw;x++) {
-    const from=(map(y,dh,sh,t,b)*sw+map(x,dw,sw,l,r))*4, to=(y*dw+x)*4;
+    const from=(ys[y]*sw+xs[x])*4, to=(y*dw+x)*4;
     for(let c=0;c<4;c++) out[to+c]=src[from+c];
   }
   return out;
