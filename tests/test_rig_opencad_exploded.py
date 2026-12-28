@@ -114,6 +114,32 @@ class ExplodedTests(unittest.TestCase):
         self.assertEqual(result["leaders"]["part"],
                          {"start": [1, 0.5, 0.5], "end": [1, 0.5, 0.5]})
 
+    def test_leader_end_after_midpoint_cancellation(self):
+        x = 2**54
+        parts = [
+            {"id": "wall", "bounds": [[8, 0, 0], [x + 4, 1, 1]]},
+            {"id": "part", "bounds": [[x, 0, 0], [x + 4, 1, 1]], "axis": [-1, 0, 0]},
+        ]
+        # The start rounds down from x + 2, but both shifted centers are exact.
+        for factor, end in ((1, 2), (0.5, x // 2 + 2)):
+            with self.subTest(factor=factor):
+                result = explode(parts, factor=factor, clearance=4)
+                self.assertEqual(result["offsets"]["part"], [-x * factor, 0, 0])
+                self.assertEqual(result["leaders"]["part"],
+                                 {"start": [x, 0.5, 0.5], "end": [end, 0.5, 0.5]})
+
+    def test_leader_end_overflow_for_assembly(self):
+        x = 2.0**1023
+        box = [[0, 0, 0], [x / 2, 1, 1]]
+        # Only the assembly's leader overflows. The moving leaf stays finite.
+        parts = [
+            {"id": "wall", "bounds": box},
+            {"id": "group", "bounds": [[x, 0, 0], [1.5 * x, 1, 1]], "axis": [1, 0, 0]},
+            {"id": "part", "parent": "group", "bounds": box},
+        ]
+        with self.assertRaisesRegex(ValueError, "finite"):
+            explode(parts, clearance=x / 2)
+
     def test_leader_midpoint_with_subnormal_bounds(self):
         unit = math.ulp(0.0)
         box = [[0, unit, 0], [1, 5 * unit, 1]]

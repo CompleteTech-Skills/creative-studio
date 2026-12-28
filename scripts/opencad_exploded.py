@@ -43,9 +43,15 @@ def _extreme(faces, choose):
     return _Face(choose(f.rounded for f in faces), choose(f.exact for f in faces))
 
 
-def _midpoint(a, b):
-    # Round once, after cancellation, without overflowing a float sum.
-    return float((Fraction(a) + Fraction(b)) / 2)
+def _leader(node, offset):
+    # Round each endpoint independently. Translation can cancel the large
+    # part of a midpoint and expose bits lost in the rounded start.
+    center = [(Fraction(a) + Fraction(b)) / 2 for a, b in zip(node['lo'], node['hi'])]
+    try:
+        end = [float(c + Fraction(d)) for c, d in zip(center, offset)]
+    except OverflowError as exc:
+        raise ValueError("derived geometry must be finite") from exc
+    return {'start': [float(c) for c in center], 'end': end}
 
 
 def _unit_direction(vector):
@@ -304,8 +310,5 @@ def explode(parts, factor=1.0, *, clearance=0.01, max_moves=10000):
     if 0 < factor < 1:
         for key in leaf_ids:
             translated_bounds(key, scaled)
-    leaders = {}
-    for key, node in nodes.items():
-        center = [_midpoint(a, b) for a, b in zip(node['lo'], node['hi'])]
-        leaders[key] = {'start': center, 'end': [_finite(a + b) for a, b in zip(center, scaled[key])]}
+    leaders = {key: _leader(node, scaled[key]) for key, node in nodes.items()}
     return {'offsets': scaled, 'leaders': leaders, 'unresolved': unresolved}
