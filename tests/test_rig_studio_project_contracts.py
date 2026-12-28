@@ -79,6 +79,21 @@ class StudioProjectTests(unittest.TestCase):
                     value['targets'][0][field] = [pattern.format('é' * 128)]
                     self.reject(value)
 
+    def test_hfs_component_limit(self):
+        # U+1F82 expands to four BMP characters on HFS+.
+        prefix = '\u1f82' * 63
+        for field in ('inputs', 'outputs'):
+            for pattern in ('dir/{}', '{}/file'):
+                with self.subTest(field=field, pattern=pattern):
+                    value = project()
+                    for suffix in ('', 'abc', '≠≠≠', '😀a'):
+                        value['targets'][0][field] = [pattern.format(prefix + suffix)]
+                        validate_project(value)
+                    for suffix in ('\u1f82', '😀aa'):
+                        value['targets'][0][field] = [pattern.format(prefix + suffix)]
+                        with self.assertRaisesRegex(ValueError, '255 UTF-16'):
+                            validate_project(value)
+
     def test_graph_errors(self):
         value = project(); value['targets'].append(deepcopy(value['targets'][0])); self.reject(value)
         value = project(); value['targets'][0]['depends_on'].append('missing'); self.reject(value)

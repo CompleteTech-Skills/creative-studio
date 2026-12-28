@@ -47,6 +47,20 @@ def schemas():
     return {'studio-project.schema.json': schema}
 
 
+def _hfs_units(component):
+    # TN1150 uses Unicode 3.2 decomposition with these BMP exclusions.
+    # Reordering combining marks cannot change the number of UTF-16 units.
+    units = 0
+    for char in component:
+        if ord(char) > 0xffff:
+            units += 2
+        elif '\u2000' <= char <= '\u2fff' or '\uf900' <= char <= '\ufaff':
+            units += 1
+        else:
+            units += len(unicodedata.ucd_3_2_0.normalize('NFD', char))
+    return units
+
+
 def _canonical_fold(path):
     return unicodedata.normalize('NFD', unicodedata.normalize('NFD', path).casefold())
 
@@ -84,8 +98,11 @@ def validate_project(project):
         for field in ('inputs', 'outputs'):
             for path in target[field]:
                 existing_relative(path, profile='scene3d')
-                if any(len(part.encode('utf-8')) > 255 for part in path.split('/')):
-                    raise ValueError('STUDIO_PROJECT_SCHEMA: path component exceeds 255 UTF-8 bytes')
+                for part in path.split('/'):
+                    if len(part.encode('utf-8')) > 255:
+                        raise ValueError('STUDIO_PROJECT_SCHEMA: path component exceeds 255 UTF-8 bytes')
+                    if _hfs_units(part) > 255:
+                        raise ValueError('STUDIO_PROJECT_SCHEMA: path component exceeds 255 UTF-16 units on HFS+')
                 if field == 'outputs':
                     outputs.append(path)
     # Decomposition can move marks across an iota subscript before it folds
