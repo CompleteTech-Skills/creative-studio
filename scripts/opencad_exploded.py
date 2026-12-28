@@ -7,6 +7,7 @@ Unresolved leaf pairs refer to the full explosion, regardless of factor.
 This calculation makes no claim about collision-free movement between states.
 """
 import math
+import sys
 from collections import namedtuple
 from fractions import Fraction
 
@@ -44,6 +45,15 @@ def _face(bound, offset):
 
 def _midpoint(a, b):
     return a / 2 + b / 2
+
+
+def _retry_limit(initial, component, clearance):
+    """Largest float within one extra clearance along the limiting axis."""
+    limit = Fraction(initial) + Fraction(clearance) / abs(Fraction(component))
+    distance = float(min(limit, sys.float_info.max))
+    if distance > limit:
+        distance = math.nextafter(distance, -math.inf)
+    return distance
 
 
 def _vector(value, label):
@@ -194,7 +204,8 @@ def explode(parts, factor=1.0, *, clearance=0.01, max_moves=10000):
                     component = direction[axis]
                     side = 0 if component > 0 else 1
                     outward = math.copysign(math.inf, component)
-                    for attempt in range(8):
+                    limit = None
+                    for retries_left in range(7, -1, -1):
                         proposed = {
                             descendant: [_finite(offsets[descendant][i] + distance * direction[i])
                                          for i in range(3)]
@@ -203,25 +214,31 @@ def explode(parts, factor=1.0, *, clearance=0.01, max_moves=10000):
                         moved = envelope(key, proposed)
                         if separated(a, moved):
                             break
-                        # One world-space step can span many distance ULPs.
-                        # Advance the limiting face, but reject coarse grids
-                        # requiring more than one extra clearance of travel
-                        # along this axis.
+                        if limit is None:
+                            limit = _retry_limit(initial, component, clearance)
+                        if distance >= limit:
+                            break
                         face = moved[side][axis].rounded
-                        step = (math.nextafter(face, outward) - face) / component
-                        distance = max(distance + step, math.nextafter(distance, math.inf))
-                        # A large inherited offset can absorb both steps.
-                        # Convert each limiting leaf's next total offset back
-                        # to a distance along the common direction.
+                        target = math.nextafter(face, outward)
+                        # A shorter move can still round outward. Reserve the
+                        # final attempt for the largest allowed distance.
+                        if retries_left == 1 or not math.isfinite(target):
+                            distance = limit
+                            continue
+                        # The exact translated face may already be partway
+                        # to the next float. Measure the whole move from the
+                        # original exact envelope, including inherited offsets.
+                        travel = (Fraction(target) - b[side][axis].exact) / Fraction(component)
+                        # A large inherited offset can absorb the face change.
+                        # Advance each limiting leaf's total offset as well.
                         bound = "lo" if side == 0 else "hi"
                         for leaf in leaves[key]:
                             total = proposed[leaf][axis]
                             if _face(nodes[leaf][bound][axis], total).rounded == face:
-                                target = math.nextafter(total, outward)
-                                travel = (target - offsets[leaf][axis]) / component
-                                distance = max(distance, travel)
-                        if (distance - initial) * abs(component) > clearance:
-                            break
+                                next_total = math.nextafter(total, outward)
+                                travel = max(travel, (next_total - offsets[leaf][axis]) / component)
+                        candidate = max(math.nextafter(distance, math.inf), travel)
+                        distance = float(min(candidate, limit))
                     if not separated(a, moved):
                         raise ValueError('requested clearance cannot be achieved after rounding')
                     # A common translation can round differently at each leaf.

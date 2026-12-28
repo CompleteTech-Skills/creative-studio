@@ -121,6 +121,55 @@ class ExplodedTests(unittest.TestCase):
                 self.assertEqual(dy, dx / 2 if axis == [2, 1, 0] else 0)
                 self.assertEqual(dz, 0)
 
+    def test_retry_credits_partial_face_step(self):
+        x = 2**26
+        clearance = 2**-27
+        for sign, slope in ((1, 0), (-1, 0), (1, 0.5)):
+            with self.subTest(sign=sign, slope=slope):
+                lo, hi = sorted((sign * x, sign * (x + 1)))
+                box = [[lo, 0, 0], [hi, 1, 1]]
+                parts = [{"id": "a", "bounds": box},
+                         {"id": "b", "bounds": box, "axis": [sign, slope, 0]}]
+                result = explode(parts, clearance=clearance)
+                dx, dy, _ = result["offsets"]["b"]
+                self.assertEqual(result["unresolved"], [])
+                self.assertEqual(dy, slope * sign * dx)
+                self.assertGreaterEqual(sign * dx - 1, clearance)
+                self.assertLessEqual(sign * dx - 1, 2 * clearance)
+                self.assertEqual(x + sign * dx - (x + 1), 2 * clearance)
+                self.assertEqual((hi + dx) - (lo + dx), 1)
+
+    def test_retry_credits_inherited_partial_face_step(self):
+        x = 2**26
+        clearance = 2**-27
+        box = [[x - 1, 0, 0], [x, 1, 1]]
+        parts = [
+            {"id": "wall", "bounds": [[x - 1, 0, 0], [x - 0.5, 1, 1]]},
+            {"id": "group", "bounds": box, "axis": [1, 0, 0]},
+            {"id": "a", "parent": "group", "bounds": box},
+            {"id": "b", "parent": "group", "bounds": box},
+        ]
+        # The inherited offset is exact below x, but its clearance rounds
+        # away at the upper face, where the spacing doubles.
+        result = explode(parts, clearance=clearance)
+        self.assertEqual(result["offsets"]["a"][0], 0.5 + clearance)
+        self.assertEqual(result["offsets"]["b"][0], 1.5 + 2 * clearance)
+        self.assertEqual(result["unresolved"], [])
+
+    def test_retry_targets_next_face_within_travel_limit(self):
+        x = 2**26
+        step = math.ulp(float(x))
+        box = [[x, 0, 0], [x + 1, 1, 1]]
+        parts = [{"id": "a", "bounds": box}, {"id": "b", "bounds": box}]
+        # The cap can round outward short of the target, coincide with it,
+        # or leave room beyond it that the move need not use.
+        for clearance, gap in ((3 * step / 8, 3 * step / 4),
+                               (step / 2, step), (5 * step / 4, 2 * step)):
+            with self.subTest(clearance=clearance):
+                dx = explode(parts, clearance=clearance)["offsets"]["b"][0]
+                self.assertEqual(dx - 1, gap)
+                self.assertGreaterEqual(x + dx - (x + 1), clearance)
+
     def test_rounded_faces_after_group_translation(self):
         parts = [
             {"id": "wall", "bounds": [[0, 0, 0], [1e8, 1, 1]]},
