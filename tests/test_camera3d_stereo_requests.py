@@ -90,6 +90,30 @@ class StereoContractsTests(unittest.TestCase):
             with self.subTest(change=change), self.assertRaises(ValueError):
                 contracts.validate(pano(**change))
 
+    def test_cli_malformed_requests_keep_standalone_errors(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'spec.json'
+            for request, field in ((pano(), 'width'), (rig(), 'ipd_m')):
+                kind = request['kind']
+                missing = request.copy()
+                del missing[field]
+                no_kind = request.copy()
+                del no_kind['kind']
+                cases = (
+                    (missing, f'Stereo schema: {kind} lacks required field {field}'),
+                    (dict(request, unexpected=0.5), f'Stereo schema: {kind} has an unsupported field'),
+                    (no_kind, 'Unknown stereo contract kind'),
+                )
+                for value, message in cases:
+                    path.write_text(json.dumps(value), encoding='utf-8')
+                    for flags in ([], ['-S']):
+                        with self.subTest(kind=kind, error=message, flags=flags):
+                            result = subprocess.run([sys.executable, *flags, str(CLI), 'validate',
+                                                     '--file', str(path)], capture_output=True, text=True)
+                            self.assertEqual(result.returncode, 1, result.stderr)
+                            self.assertEqual(result.stdout, '')
+                            self.assertEqual(result.stderr.strip(), 'Validation failed: ' + message)
+
     def test_cli_exact_decimal_validation(self):
         cases = [
             (pano(), '"width": 200', '"width": 200.000000000000001', False),

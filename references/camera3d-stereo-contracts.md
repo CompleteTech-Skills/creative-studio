@@ -41,9 +41,12 @@ A standalone panorama has only `schema_version`, `kind`, `layout`, `width`, `hei
 `horizon_level_stabilization`. These requests need only the standard library.
 They cannot serve as referenced documents or mix in document fields.
 
-For these exact field sets, success reports `valid: true` and validation failures
-start with `Validation failed:` and exit with status 1. File and JSON decoding errors
-use the structured errors above. In Python, `schemas()`, `validate()` and `load()` keep
+A document-only field such as `id`, `camera` or `view_width_px` selects Camera3D
+validation, even in a mixed record. Otherwise the command recognizes a standalone
+request by its kind or its rig or panorama settings. Success reports `valid: true`.
+Validation failures, including missing or unknown fields, start with
+`Validation failed:` and exit with status 1. File and JSON decoding errors use
+the structured errors above. In Python, `schemas()`, `validate()` and `load()` keep
 the standalone interface. Use `contract_schemas()` and `validate_contract()` for
 the Camera3D documents below. The generated profiles describe those documents.
 

@@ -285,10 +285,17 @@ def schemas():
     return {kind + '.schema.json': deepcopy(schema) for kind, schema in _REQUESTS.items()}
 
 
+_REQUEST_FIELDS = {name for schema in _REQUESTS.values() for name in schema['properties']}
+_REQUEST_SETTINGS = _REQUEST_FIELDS - {'kind', 'schema_version'}
+_DOCUMENT_ONLY = {name for schema in _definitions().values() for name in schema['properties']} - _REQUEST_FIELDS
+
+
 def is_request(value):
-    """Only the complete standalone shape can bypass document and reference checks."""
-    return (isinstance(value, dict) and value.get('kind') in KINDS
-            and value.keys() == _REQUESTS[value['kind']]['properties'].keys())
+    """Route by format, leaving missing and unsupported fields to the validator."""
+    if not isinstance(value, dict) or not _DOCUMENT_ONLY.isdisjoint(value):
+        return False
+    # Settings also identify a standalone request when its kind is missing or invalid.
+    return value.get('kind') in KINDS or not _REQUEST_SETTINGS.isdisjoint(value)
 
 
 def _decimal(token):
@@ -338,7 +345,7 @@ def validate_document(value):
 
 def validate_request(value):
     """Validate a decoded standalone request and return ordinary JSON numbers."""
-    if is_request(value):
+    if isinstance(value, dict) and value.get('kind') in KINDS:
         _convert_numbers(value, _REQUESTS[value['kind']])
     return validate(value)
 
@@ -346,18 +353,19 @@ def validate_request(value):
 def validate(value):
     """Validate a standalone request, including cross-field and total pixel limits."""
     finite_json(value)
-    try:
-        data = json.dumps(value, allow_nan=False, ensure_ascii=True).encode('ascii')
-    except (TypeError, ValueError, RecursionError) as exc:
-        raise ValueError('Expected bounded JSON data') from exc
-    if len(data) > MAX_BYTES:
-        raise ValueError('Document exceeds 8 MiB')
+    # Reject unknown fields before serialization. Their decimals have no schema to convert them.
     kind = value.get('kind') if isinstance(value, dict) else None
     if not isinstance(kind, str) or kind not in _REQUESTS:
         raise ValueError('Unknown stereo contract kind')
     problem = _problem(value, _REQUESTS[kind], {}, kind)
     if problem:
         raise ValueError('Stereo schema: ' + problem)
+    try:
+        data = json.dumps(value, allow_nan=False, ensure_ascii=True).encode('ascii')
+    except (TypeError, ValueError, RecursionError) as exc:
+        raise ValueError('Expected bounded JSON data') from exc
+    if len(data) > MAX_BYTES:
+        raise ValueError('Document exceeds 8 MiB')
     if kind == STEREO_RIG:
         if value['far_clip_m'] <= value['near_clip_m']:
             raise ValueError('far clip must be beyond near clip')

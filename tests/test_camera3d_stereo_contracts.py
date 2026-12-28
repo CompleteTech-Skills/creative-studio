@@ -424,6 +424,10 @@ class FileTests(unittest.TestCase):
                     validate_contract(request)
                 for extra in (dict(id='sample'), dict(version='1.0.0'), dict(camera=None), dict(extensions=[])):
                     self.fails(dict(request, **extra), 'STEREO_SCHEMA', '/')
+        for extra in (dict(view_width_px=200), dict(horizon=None), dict(eye_placement=None),
+                      dict(view_projection='equirectangular'), dict(packing=None)):
+            with self.subTest(extra=extra):
+                self.fails(dict(compact_pano, **extra), 'STEREO_SCHEMA', '/')
         # A compact rig cannot satisfy a hash-bound reference, even with a matching digest.
         data = self.write('rig.json', compact_rig)
         link = reference('rig.json', data, STEREO_RIG, 'sample')
