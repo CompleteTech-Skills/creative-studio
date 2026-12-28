@@ -36,7 +36,8 @@ def visualize_deviation(nominal, perturbed, reference_normals, *, scale_m):
 
     The signed value is dot(perturbed - nominal, reference normal), in meters.
     Positions must be real and convertible to float64 without rounding.
-    Unit normals are accepted within an absolute length tolerance of 1e-6.
+    Both meshes must have zero default morph weights because we measure base positions.
+    Normals must have integer or floating dtype and unit length within 1e-6.
     The caller is responsible for correspondence and the choice of normals.
     """
     if isinstance(scale_m, (bool, np.bool_)) or not isinstance(scale_m, (int, float, np.integer, np.floating)):
@@ -49,15 +50,17 @@ def visualize_deviation(nominal, perturbed, reference_normals, *, scale_m):
     if len(nominal.meshes) != 1 or len(perturbed.meshes) != 1:
         raise ValueError('exactly one mesh per geometry is required')
     a, b = nominal.meshes[0], perturbed.meshes[0]
+    if any(a.morph_defaults.values()) or any(b.morph_defaults.values()):
+        raise ValueError('both meshes must have zero default morph weights')
     if a.positions.shape != b.positions.shape or not np.array_equal(a.triangles, b.triangles):
         raise ValueError('vertex counts and ordered triangle connectivity must match')
     try:
         normals = np.asarray(reference_normals)
-        if np.iscomplexobj(normals):
-            raise ValueError('reference normals must be real')
-        normals = np.asarray(normals, dtype=np.float64)
     except (TypeError, ValueError, OverflowError) as exc:
         raise ValueError('reference normals must be finite unit vectors') from exc
+    if normals.dtype.kind not in 'iuf':
+        raise ValueError('reference normals must have a real numeric dtype')
+    normals = np.asarray(normals, dtype=np.float64)
     if normals.shape != a.positions.shape or not np.isfinite(normals).all():
         raise ValueError('reference normals must match vertices and be finite')
     with np.errstate(over='ignore', invalid='ignore'):

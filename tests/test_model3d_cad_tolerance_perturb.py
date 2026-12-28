@@ -85,6 +85,30 @@ class DeviationTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             visualize_deviation(self.nominal, self.perturbed, normals, scale_m=1)
 
+    def test_object_normals_with_complex_scalars_are_rejected(self):
+        normals = np.array([[0, 0, np.complex128(1 + 2j)]] * 5, dtype=object)
+        with self.assertRaises(ValueError):
+            visualize_deviation(self.nominal, self.perturbed, normals, scale_m=1)
+
+    def test_active_morph_defaults_are_rejected_on_either_mesh(self):
+        for index in (0, 1):
+            for weight in (1., -.5):
+                with self.subTest(mesh=index, weight=weight):
+                    pair = [deepcopy(self.nominal), deepcopy(self.nominal)]
+                    mesh = pair[index].meshes[0]
+                    mesh.morphs['lift'] = {'POSITION': self.normals.copy()}
+                    mesh.morph_defaults['lift'] = weight
+                    with self.assertRaisesRegex(ValueError, 'morph'):
+                        visualize_deviation(*pair, self.normals, scale_m=1)
+
+    def test_zero_morph_default_preserves_base_displacement(self):
+        mesh = self.perturbed.meshes[0]
+        mesh.morphs['lift'] = {'POSITION': self.normals.copy()}
+        mesh.morph_defaults['lift'] = 0.
+        colored, report = visualize_deviation(self.nominal, self.perturbed, self.normals, scale_m=1)
+        self.assertEqual((report['minimum_m'], report['maximum_m']), (-2, 2))
+        self.assertEqual(colored.meshes[0].morph_defaults, {'lift': 0.})
+
     def test_complex_positions_are_rejected_on_either_mesh(self):
         for index in (0, 1):
             with self.subTest(mesh=index):
