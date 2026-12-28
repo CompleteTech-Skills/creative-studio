@@ -105,6 +105,26 @@ def _conversion_geometry(meshes):
     return Geometry(parts, [{}])
 
 
+# Nested shells can overlap at every level of both trees. Bound traversal
+# separately from the more expensive exact arithmetic on candidate faces.
+_MAX_CAVITY_BOX_TESTS = 2_000_000
+_MAX_CAVITY_EXACT_TESTS = 50_000
+
+
+class _CavityBudget:
+    def __init__(self):
+        self.boxes = _MAX_CAVITY_BOX_TESTS
+        self.exact = _MAX_CAVITY_EXACT_TESTS
+
+    def box_test(self):
+        require(self.boxes > 0, 'MODEL3D_3MF_LIMIT', 'Cavity box comparison budget exceeded.')
+        self.boxes -= 1
+
+    def exact_test(self):
+        require(self.exact > 0, 'MODEL3D_3MF_LIMIT', 'Exact cavity comparison budget exceeded.')
+        self.exact -= 1
+
+
 class _BoxTree:
     """Index shell or face bounds without building a table of all pairs."""
 
@@ -122,14 +142,16 @@ class _BoxTree:
             self.children = (_BoxTree(lower, upper, order[:mid]),
                              _BoxTree(lower, upper, order[mid:]))
 
-    def overlapping(self, low, high):
+    def overlapping(self, low, high, budget):
+        budget.box_test()
         if (self.high < low).any() or (self.low > high).any():
             return
         if self.children:
             for child in self.children:
-                yield from child.overlapping(low, high)
+                yield from child.overlapping(low, high, budget)
         else:
             for lo, hi, index in self.items:
+                budget.box_test()
                 if (hi >= low).all() and (lo <= high).all():
                     yield index
 
@@ -178,7 +200,7 @@ def _ray_crossing(point, triangle):
     return (1 if area > 0 else -1) if height > 0 else 0
 
 
-def _check_cavities(mesh, groups, cavities):
+def _check_cavities(mesh, groups, cavities, budget):
     faces = mesh.positions[mesh.triangles]
     lower, upper = faces.min(axis=1), faces.max(axis=1)
     low = np.array([lower[group].min(axis=0) for group in groups])
@@ -191,26 +213,31 @@ def _check_cavities(mesh, groups, cavities):
             trees[i] = _BoxTree(lower, upper, np.asarray(groups[i]))
         return trees[i]
 
+    checked = set()
     for i in cavities:
         origin = faces[groups[i][0], 0]
         point, = exact_coordinates(origin[None, :])
         winding = 0
-        for j in shells.overlapping(low[i], high[i]):
+        for j in shells.overlapping(low[i], high[i], budget):
             if i == j:
                 continue
-            # Winding is constant across a connected shell only if the
-            # surfaces are disjoint. A single interior vertex is insufficient.
-            small, large = sorted((i, j), key=lambda k: len(groups[k]))
-            for f in groups[small]:
-                for g in tree(large).overlapping(lower[f], upper[f]):
-                    require(not _triangles_touch(exact_coordinates(faces[f]), exact_coordinates(faces[g])),
-                            'MODEL3D_3MF_SOLID', 'Cavity walls must not touch or cross another shell.')
+            # A single point suffices only for disjoint surfaces. Contact
+            # is symmetric, but each cavity still needs its own winding.
+            if j not in checked:
+                small, large = sorted((i, j), key=lambda k: len(groups[k]))
+                for f in groups[small]:
+                    for g in tree(large).overlapping(lower[f], upper[f], budget):
+                        budget.exact_test()
+                        require(not _triangles_touch(exact_coordinates(faces[f]), exact_coordinates(faces[g])),
+                                'MODEL3D_3MF_SOLID', 'Cavity walls must not touch or cross another shell.')
             if (low[j] < origin).all() and (origin < high[j]).all():
                 end = origin.copy()
                 end[2] = high[j, 2]
-                for face in tree(j).overlapping(origin, end):
+                for face in tree(j).overlapping(origin, end, budget):
+                    budget.exact_test()
                     winding += _ray_crossing(point, exact_coordinates(faces[face]))
         require(winding > 0, 'MODEL3D_3MF_SOLID', 'An inward shell must lie inside positive material.')
+        checked.add(i)
 
 
 def _shell_groups(mesh):
@@ -242,7 +269,7 @@ def _shell_groups(mesh):
     return list(groups.values())
 
 
-def _solid(mesh):
+def _solid(mesh, cavity_budget):
     # Release edge and face-vector storage before indexing any cavity walls.
     groups = _shell_groups(mesh)
     signs = {}
@@ -259,7 +286,7 @@ def _solid(mesh):
     if cavities:
         # Positive fill counts all enclosing shells, including other voids.
         require(len(cavities) < len(groups), 'MODEL3D_3MF_SOLID', 'A solid needs an outward shell.')
-        _check_cavities(mesh, groups, cavities)
+        _check_cavities(mesh, groups, cavities, cavity_budget)
     return signs
 
 
@@ -283,7 +310,9 @@ def write_3mf(geometry: Geometry, *, limits=None) -> bytes:
     must be a dictionary containing at most NORMAL. Unsupported appearances fail.
     Inward shells must be strictly enclosed in positive material of the same
     mesh. Cavity walls may not touch or intersect other shells. Conversion
-    must preserve each shell's orientation.
+    must preserve each shell's orientation. All meshes share a limit of
+    2,000,000 bounding box tests and 50,000 exact contact or ray tests
+    across the source and converted cavity checks.
     """
     budget = _limits(limits)
     require(isinstance(geometry, Geometry), 'MODEL3D_3MF_GEOMETRY', 'Expected Geometry.')
@@ -332,7 +361,8 @@ def write_3mf(geometry: Geometry, *, limits=None) -> bytes:
     longest = max(len(name) for name in object_names + material_names)
     estimate += 2 * (6 * longest + 2) * 4
     require(estimate <= budget['memory_bytes'], 'MODEL3D_3MF_LIMIT', 'Name memory budget exceeded.')
-    source_signs = [_solid(mesh) for mesh in geometry.meshes]
+    cavity_budget = _CavityBudget()
+    source_signs = [_solid(mesh, cavity_budget) for mesh in geometry.meshes]
     colors = [_color(geometry.materials[i]) for i in used]
     matrix = conversion_matrix(target_basis='right-handed-z-up', unit_scale=1000)
     converted = transform_geometry(_conversion_geometry(geometry.meshes), matrix, limits=native_limits)
@@ -341,7 +371,7 @@ def write_3mf(geometry: Geometry, *, limits=None) -> bytes:
         canonical = target.positions[:, [0, 2, 1]] * [1, 1, -1]
         require(preserves_face_winding(source.positions, source.triangles, canonical, target.triangles),
                 'MODEL3D_3MF_SOLID', 'Coordinate conversion collapsed or flipped a face.')
-        require(_solid(target) == signs, 'MODEL3D_3MF_SOLID',
+        require(_solid(target, cavity_budget) == signs, 'MODEL3D_3MF_SOLID',
                 'Coordinate conversion reversed the orientation of a shell.')
     # Reserve space for both the ZIP buffer and the returned bytes.
     remaining = budget['memory_bytes'] - estimate

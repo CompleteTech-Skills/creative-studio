@@ -14,6 +14,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
 from rig_errors import RigError
 from rig_models import Geometry, Mesh
 from model3d_topology import _closed_volume_sign
+import opencad_3mf
 from opencad_3mf import write_3mf
 
 CORE = '{http://schemas.microsoft.com/3dmanufacturing/core/2015/02}'
@@ -122,6 +123,45 @@ class Output(unittest.TestCase):
                 a, b, c = vertices[faces].transpose(1, 0, 2)
                 volume6 = np.einsum('ij,ij->i', a, np.cross(b, c))
                 np.testing.assert_allclose(volume6.reshape(-1, 4).sum(axis=1), 24e9 * np.array(scales)**3)
+
+    def test_nested_cavity_work_is_bounded(self):
+        # Start with the innermost void so every other shell needs a ray test.
+        g = nested_tetrahedra(*(i if i % 2 == 0 else -i for i in range(1, 33)))
+        with (patch('opencad_3mf._MAX_CAVITY_EXACT_TESTS', 64, create=True),
+              patch('opencad_3mf._triangles_touch', wraps=opencad_3mf._triangles_touch) as touch,
+              patch('opencad_3mf._ray_crossing', wraps=opencad_3mf._ray_crossing) as ray):
+            with self.assertRaises(RigError) as error:
+                write_3mf(g)
+            self.assertEqual(error.exception.report['code'], 'MODEL3D_3MF_LIMIT')
+            self.assertGreater(touch.call_count, 0)
+            self.assertGreater(ray.call_count, 0)
+            self.assertEqual(touch.call_count + ray.call_count, 64)
+
+    def test_cavity_budgets_span_meshes_and_conversion(self):
+        g = nested_tetrahedra(2, -1)
+        second = copy.deepcopy(g.meshes[0])
+        second.id = 'two'
+        g.meshes.append(second)
+        # Per mesh and pass, the shell query tests a root and two boxes.
+        # Four contact queries and one ray each test a root and four boxes,
+        # including misses. Only the sloping outer face needs exact tests.
+        for name, per_pass in (('_MAX_CAVITY_BOX_TESTS', 3 + 5 * 5),
+                               ('_MAX_CAVITY_EXACT_TESTS', 5)):
+            with self.subTest(name=name):
+                with patch('opencad_3mf.' + name, 4 * per_pass, create=True):
+                    write_3mf(g)
+                with patch('opencad_3mf.' + name, 4 * per_pass - 1, create=True):
+                    with self.assertRaises(RigError) as error:
+                        write_3mf(g)
+                    self.assertEqual(error.exception.report['code'], 'MODEL3D_3MF_LIMIT')
+
+    def test_cavity_contacts_checked_once_per_pair(self):
+        g = nested_tetrahedra(4, -3, 2, -1)
+        with patch('opencad_3mf._triangles_touch', wraps=opencad_3mf._triangles_touch) as touch:
+            write_3mf(g)
+        # Five pairs involve a cavity. Each has four candidate face pairs
+        # in both coordinate systems, even when both shells are cavities.
+        self.assertEqual(touch.call_count, 5 * 4 * 2)
 
     def test_cavities_under_shared_edges(self):
         # Rays from each first vertex hit the cube's top diagonal in both
