@@ -313,6 +313,65 @@ class BloomTests(unittest.TestCase):
                 np.testing.assert_allclose(result[4, 4], [expected, 0, 0, coverage], rtol=1e-14)
                 self.assertTrue(np.isfinite(result).all())
 
+    def test_glow_residual_at_subnormal_midpoint(self):
+        tiny = math.ulp(0.)
+        image = frame(12)[:, :11]
+        # (2/3 + 4/3 + 23/2) / 9 = 1.5 subnormal units, rounding to even.
+        # Repeat ties across overlapping windows and after gaps on both axes.
+        for row, sign in ((0, 1), (2, -1), (8, 1)):
+            triple = [[tiny, 3], [2 * tiny, 3], [23 * tiny, 2]]
+            image[row, :6, :2] = triple * 2
+            image[row, 8:, :2] = triple
+            image[row, :, 0] *= sign
+        doc = effect('glow', threshold=1, radius_pixels=1)
+        light = np.zeros(image.shape[:2], dtype=object)
+        for y, x in np.ndindex(light.shape):
+            red, peak = image[y, x, :2]
+            if peak:
+                light[y, x] = Fraction(red) * (1 - 1 / Fraction(peak))
+        padded = np.pad(light, 1)
+        for alpha in ('straight', 'premultiplied'):
+            with self.subTest(alpha=alpha):
+                result = apply_effect(image, doc, alpha=alpha)
+                for y, x in np.ndindex(light.shape):
+                    halo = sum(padded[y:y + 3, x:x + 3].flat, Fraction()) / 9
+                    expected = float(Fraction(image[y, x, 0]) + halo)
+                    self.assertEqual(result[y, x, 0], expected, (y, x))
+
+    def test_hdr_residual_below_overflow_midpoint(self):
+        limit = sys.float_info.max
+        tiny = 2.0**-600
+        image = frame(2)
+        image[0, 0] = [limit, 0, 0, 2.0**-54]
+        image[0, 1, 0] = 2.0**973
+        image[1, 0, 0] = 2.0**917
+        image[1, 1] = [-tiny, 1, 0, tiny]
+        # The three positive samples put the first pixel exactly halfway
+        # to overflow. Even the smallest negative correction breaks the tie.
+        midpoint = Fraction(limit) + 2**970
+        self.assertEqual(float(midpoint - Fraction(tiny)**2 / 9), limit)
+        # Both windows cover the frame and have effective weight 1/9.
+        for doc in (effect('glow', threshold=0, radius_pixels=1),
+                    effect('bloom', threshold=0, strength=9)):
+            with self.subTest(kind=doc['operation']['type']), np.errstate(over='raise'):
+                result = apply_effect(image, doc, alpha='straight')
+                self.assertEqual(result[0, 0, 0], limit)
+                self.assertTrue(np.isfinite(result).all())
+
+    def test_hdr_residual_at_overflow_midpoint(self):
+        image = frame(3)[:2]
+        image[0, 1] = [sys.float_info.max, 0, 0, 2.0**-54]
+        image[0, 0, 0] = 2.0**973
+        image[0, 2, 0] = 2.0**917
+        # Thresholding removes 2 + 2**-54 from the top row. The bottom
+        # row restores it exactly, but rounding 2/3 and 4/3 down hides overflow.
+        image[1, :, :2] = [[1, 3], [2, 3], [2.0**-53, 2]]
+        for doc in (effect('glow', threshold=1, radius_pixels=1),
+                    effect('bloom', threshold=1, strength=9)):
+            with self.subTest(kind=doc['operation']['type']), np.errstate(over='raise'):
+                with self.assertRaisesRegex(ValueError, 'numeric range'):
+                    apply_effect(image, doc, alpha='straight')
+
     def test_hdr_glow_roundoff_at_float64_limit(self):
         red = 9.98718408256842e307
         image = frame(5)[:4]

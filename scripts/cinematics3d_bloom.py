@@ -15,6 +15,7 @@ supported, including hidden RGB in straight input. No display transform occurs.
 from __future__ import annotations
 
 import math
+from fractions import Fraction
 
 import numpy as np
 
@@ -61,6 +62,36 @@ def _box_axis(values, radius, axis):
     return np.moveaxis(sums, 0, axis)
 
 
+def _rolling_sum(length, radius, sample):
+    """Sum windows requested in nondecreasing order, skipping unused gaps."""
+    start = stop = total = 0
+
+    def at(center):
+        nonlocal start, stop, total
+        left = max(0, center - radius)
+        right = min(length, center + radius + 1)
+        if left >= stop:
+            start = stop = left
+            total = 0
+        while start < left:
+            total -= sample(start)
+            start += 1
+        while stop < right:
+            total += sample(stop)
+            stop += 1
+        return total
+
+    return at
+
+
+def _rounded_ratio(numerator, denominator):
+    # A bound can overflow even if the exact result is finite.
+    try:
+        return float(numerator / denominator)
+    except OverflowError:
+        return -math.inf if numerator < 0 else math.inf
+
+
 def _signed_box(values, peak, coverage, threshold, premultiplied, radius,
                 target, strength):
     # A horizontal subtotal can lose a small term that survives cancellation
@@ -74,10 +105,10 @@ def _signed_box(values, peak, coverage, threshold, premultiplied, radius,
     t_num, t_den = float(threshold).as_integer_ratio()
     s_num, s_den = float(strength).as_integer_ratio()
 
-    def units(y, x):
+    def unit_ratio(y, x):
         value = values[y, x]
         if not value or not peak[y, x]:
-            return 0
+            return 0, 1
         # In covered units the bright pass is covered source minus
         # value * threshold * coverage / peak for either alpha mode.
         # Combine those terms as integers so even a sub-ulp correction
@@ -89,43 +120,70 @@ def _signed_box(values, peak, coverage, threshold, premultiplied, radius,
             p_num, p_den = float(peak[y, x]).as_integer_ratio()
             weight_num = weight_num * t_den * p_num - t_num * a_num * p_den
             if weight_num <= 0:
-                return 0
+                return 0, 1
             weight_den *= t_den * p_num
-        numerator, denominator = float(abs(value)).as_integer_ratio()
+        numerator, denominator = float(value).as_integer_ratio()
         scaled = numerator << (unit_denominator.bit_length() - denominator.bit_length())
-        magnitude = scaled * weight_num // weight_den
-        return -magnitude if value < 0 else magnitude
+        return scaled * weight_num, weight_den
 
     height, width = values.shape
     result = np.empty_like(values)
     divisor = (2 * radius + 1)**2 * unit_denominator
     columns = [0] * width
+    errors = [0] * width
+
+    def update_columns(y, sign):
+        for x in range(width):
+            # Floor even negative samples. Each nonzero remainder adds
+            # strictly less than one unit to the lower bound.
+            lower, remainder = divmod(*unit_ratio(y, x))
+            columns[x] += sign * lower
+            if remainder:
+                errors[x] += sign
+
+    # Only ambiguous windows need fractions. Roll these sums too, so a
+    # run of midpoint ties never requires rescanning each entire window.
+    exact_columns = [
+        _rolling_sum(height, radius, lambda y, col=x: Fraction(*unit_ratio(y, col)))
+        for x in range(width)
+    ]
+
     for row in range(-radius, height):
         if row + radius < height:
-            for x in range(width):
-                columns[x] += units(row + radius, x)
+            update_columns(row + radius, 1)
         if row < 0:
             continue
         if row > radius:
-            for x in range(width):
-                columns[x] -= units(row - radius - 1, x)
+            update_columns(row - radius - 1, -1)
+        exact_total = _rolling_sum(width, radius, lambda col: exact_columns[col](row))
         total = sum(columns[:radius])
+        error = sum(errors[:radius])
         for x in range(width):
             if x + radius < width:
                 total += columns[x + radius]
+                error += errors[x + radius]
             if x > radius:
                 total -= columns[x - radius - 1]
+                error -= errors[x - radius - 1]
             d_num, d_den = float(target[row, x]).as_integer_ratio()
             if premultiplied:
                 a_num, a_den = float(coverage[row, x]).as_integer_ratio()
             else:
                 a_num, a_den = (1, 1) if coverage[row, x] > 0 else (0, 1)
-            numerator = d_num * divisor * s_den * a_den + total * s_num * a_num * d_den
+            base = d_num * divisor * s_den * a_den
+            gain = s_num * a_num * d_den
             denominator = d_den * divisor * s_den * a_den
-            try:
-                result[row, x] = numerator / denominator
-            except OverflowError:
-                raise ValueError('Frame values exceed numeric range') from None
+            lower = base + total * gain
+            # Gain is nonnegative. If both bounds round alike, every
+            # possible remainder yields that same float64 result.
+            rounded = _rounded_ratio(lower, denominator)
+            if error and gain:
+                upper = lower + error * gain
+                if lower < 0 < upper or rounded != _rounded_ratio(upper, denominator):
+                    rounded = _rounded_ratio(base + exact_total(x) * gain, denominator)
+            if not math.isfinite(rounded):
+                raise ValueError('Frame values exceed numeric range')
+            result[row, x] = rounded
     return result
 
 
