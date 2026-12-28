@@ -47,8 +47,9 @@ def inventory():
     except OSError:
         found_blender = False
     tools['blender'] = _tool('Blender (check HATCH_BLENDER)', found_blender)
-    for name in ('ffprobe', 'openscad', 'freecadcmd', 'usdchecker'):
+    for name in ('ffprobe', 'openscad', 'usdchecker'):
         tools[name] = _tool(name, shutil.which(name))
+    tools['freecadcmd'] = _tool('freecadcmd', shutil.which('freecadcmd') or shutil.which('FreeCADCmd'))
     tools['khronos_validator'] = _tool('Khronos glTF Validator', rig['khronos_validator'])
 
     if found_blender:

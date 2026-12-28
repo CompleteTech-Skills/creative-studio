@@ -26,6 +26,17 @@ class DiscoveryTests(unittest.TestCase):
         script = self.root / 'scripts' / 'rig_doctor.py'
         self.enterContext(mock.patch.object(studio_doctor.rig_doctor, '__file__', str(script)))
 
+    def test_freecad_command_spellings(self):
+        for name in ("freecadcmd", "FreeCADCmd", None):
+            with self.subTest(name=name):
+                studio_doctor.shutil.which.side_effect = {name: name}.get
+                item = studio_doctor.inventory()["tools"]["freecadcmd"]
+                self.assertEqual(item["available"], name is not None)
+                if name:
+                    self.assertIsNone(item["hint"])
+                else:
+                    self.assertIn("freecadcmd", item["hint"])
+
     def test_bare_blender_override_probes_local_file(self):
         os.environ['HATCH_BLENDER'] = 'blender'
         with contextlib.chdir(self.root):
