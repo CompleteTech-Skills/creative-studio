@@ -91,6 +91,17 @@ class StudioProjectTests(unittest.TestCase):
         value['targets'][0]['outputs'] = ['a', 'a-', 'a/child']
         self.reject(value)
 
+    def test_casefolded_canonical_output_conflicts(self):
+        for first, second in (('out/ß\u0301', 'out/sś'),
+                              ('out/ß\u0301', 'out/sś/child'),
+                              ('out/ß\u0301/child', 'out/sś')):
+            with self.subTest(first=first, second=second):
+                value = project()
+                value['targets'][0]['outputs'] = [first]
+                value['targets'][1]['outputs'] = [second]
+                with self.assertRaisesRegex(ValueError, 'conflicting output ownership'):
+                    validate_project(value)
+
 
 if __name__ == '__main__':
     unittest.main()

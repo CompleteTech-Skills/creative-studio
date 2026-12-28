@@ -5,6 +5,7 @@ The returned order is a list of target IDs, with lexical tie-breaking among
 currently ready targets. The supplied project and its records are untouched.
 """
 from heapq import heappop, heappush
+import unicodedata
 
 from portable_paths import existing_relative
 
@@ -73,7 +74,7 @@ def validate_project(project):
                 if any(len(part.encode('utf-8')) > 255 for part in path.split('/')):
                     raise ValueError('STUDIO_PROJECT_SCHEMA: path component exceeds 255 UTF-8 bytes')
                 if field == 'outputs':
-                    outputs.append((path.casefold(), identifier))
+                    outputs.append((unicodedata.normalize('NFD', path.casefold()), identifier))
     seen = set()
     for path, _ in sorted(outputs):
         parts = path.split('/')
