@@ -7,7 +7,9 @@ Paths and endpoints must already be evaluated in a common coordinate frame.
 These checks do not evaluate joints, route wires, or detect pinching.
 """
 
+from decimal import Context, Decimal, localcontext
 import math
+from itertools import chain, pairwise
 
 
 def _point(value):
@@ -65,11 +67,33 @@ def make_cut_list(wires):
             for wire, length in _lengths(wires)]
 
 
+def _decimal_distance(a, b):
+    deltas = (Decimal(str(x)) - Decimal(str(y)) for x, y in zip(a, b))
+    return sum(d * d for d in deltas).sqrt()
+
+
+def _tension_lengths(path, pair, length, chord, required):
+    # Subtraction can lose precision at the scale of the coordinates. Allow
+    # for both endpoints of every segment and the chord in the fallback test.
+    coordinate_scale = max(abs(x) for point in chain(path, pair) for x in point)
+    scale = max(length, required, coordinate_scale)
+    if abs(length - required) > 8 * len(path) * math.ulp(scale):
+        return length, chord, required
+
+    with localcontext(Context(prec=60)) as ctx:
+        routed = sum(_decimal_distance(a, b) for a, b in pairwise(path))
+        chord = _decimal_distance(*pair)
+        required = chord * Decimal('1.02')
+        # Discard guard digits from independently rounded square roots.
+        ctx.prec = 40
+        return +routed, +chord, +required
+
+
 def check_tension(wires, poses):
     """Return each wire/pose failing 1.02 times the endpoint chord in meters.
 
     Exactly two named poses and endpoint pairs for every wire are required.
-    Allow one floating-point step below the computed margin for roundoff.
+    Near the margin, compare distances from the decimal coordinate strings.
     """
     lengths = _lengths(wires)
     if not isinstance(poses, dict) or len(poses) != 2:
@@ -87,8 +111,9 @@ def check_tension(wires, poses):
             required = chord * 1.02
             if not math.isfinite(required):
                 raise ValueError('required length is not finite')
-            if length < math.nextafter(required, 0.0):
+            routed, chord, required = _tension_lengths(wire['path_m'], pair, length, chord, required)
+            if routed < required:
                 failures.append({'wire_id': wire['wire_id'], 'pose': pose,
-                                 'chord_m': chord, 'required_length_m': required,
-                                 'routed_length_m': length})
+                                 'chord_m': float(chord), 'required_length_m': float(required),
+                                 'routed_length_m': float(routed)})
     return failures
