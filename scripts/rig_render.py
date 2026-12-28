@@ -34,10 +34,10 @@ def _save_before_deadline(image, target, check_deadline, **options):
         temporary.unlink(missing_ok=True)
 
 
-def _depth_plane(points, center, basis):
+def _depth_plane(centered, basis):
     # Compute ratios exactly before rounding to float. Any triangle on the
     # same plane then gives identical coefficients, even across diagonals.
-    a, b, c = [[Fraction(float(x)) for x in point] for point in points]
+    a, b, c = centered
     u = [x-y for x,y in zip(b,a)]
     v = [x-y for x,y in zip(c,a)]
     normal = [u[i]*v[j]-u[j]*v[i] for i,j in ((1,2),(2,0),(0,1))]
@@ -46,11 +46,11 @@ def _depth_plane(points, center, basis):
     right, up, forward = map(dot, basis)
     if not forward:
         return None
-    offset = dot([x-y for x,y in zip(a,center)])
+    offset = dot(a)
     return float(offset/forward), float(-right/forward), float(-up/forward)
 
 
-def _texel_sampler(tri, values, size, mode, origin_x, origin_y):
+def _texel_sampler(view_tri, values, size, mode, pixel_grid):
     """Build one affine texel coordinate over integer pixel indices."""
     def wrap(scaled, unit):
         # The exact path keeps the denominator through reflection and repeat.
@@ -73,16 +73,17 @@ def _texel_sampler(tri, values, size, mode, origin_x, origin_y):
 
     # Solve exactly once so cancellation in the determinant or gradients
     # cannot affect the error bound for evaluating the plane.
-    (ax, ay), (bx, by), (cx, cy) = [tuple(map(Fraction, point[:2])) for point in tri]
+    (ax, ay), (bx, by), (cx, cy) = view_tri
     a, b, c = (Fraction(float(v)) * size for v in values)
     det = (bx-ax)*(cy-ay) - (cx-ax)*(by-ay)
     if not det:
         return None
     dx = ((b-a)*(cy-ay) - (c-a)*(by-ay)) / det
     dy = ((c-a)*(bx-ax) - (b-a)*(cx-ax)) / det
-    first_x = Fraction(.5) - Fraction(origin_x)
-    first_y = Fraction(.5) - Fraction(origin_y)
+    # Map pixel centers into the unscaled view. Rows increase downwards.
+    first_x, first_y, pixel_size = pixel_grid
     start = a + dx*(first_x-ax) + dy*(first_y-ay)
+    dx, dy = dx*pixel_size, -dy*pixel_size
     unit = math.lcm(start.denominator, dx.denominator, dy.denominator)
     base, step_x, step_y = (int(v * unit) for v in (start, dx, dy))
     offset, gx, gy = map(float, (start, dx, dy))
@@ -232,9 +233,13 @@ def render_rig_preview(rig,destination=None,*,clip=None,time=0.,pose=None,width=
     require(tile_pixels>=1,'RIG_RENDER_BUDGET','Preview has no space for raster work.')
     tile_side=max(1,int(math.sqrt(tile_pixels)))
 
-    if has_blend:
-        exact_center = list(map(Fraction, center))
+    if has_blend or bindings:
+        exact_center = [Fraction(float(x)) for x in center]
         exact_basis = [list(map(Fraction, axis)) for axis in basis.T]
+    if bindings:
+        pixel_size = 1 / Fraction(scale)
+        pixel_grid = ((Fraction(.5)-Fraction(origin_x))*pixel_size,
+                      (Fraction(origin_y)-Fraction(.5))*pixel_size, pixel_size)
 
     def fragments(item,triangle):
         nonlocal textured
@@ -250,15 +255,22 @@ def render_rig_preview(rig,destination=None,*,clip=None,time=0.,pose=None,width=
         if x1<x0 or y1<y0:return
         a,b,c=tri;den=(b[1]-c[1])*(a[0]-c[0])+(c[0]-b[0])*(a[1]-c[1])
         if abs(den)<1e-10:return
+        if has_blend or texture is not None:
+            points = evaluated[mesh.id]['positions'][triangle]
+            centered = [[Fraction(float(x))-y for x,y in zip(point,exact_center)] for point in points]
         if has_blend:
-            plane = _depth_plane(evaluated[mesh.id]['positions'][triangle], exact_center, exact_basis)
+            plane = _depth_plane(centered, exact_basis)
             if plane is None:return
             z0, zx, zy = plane
         if texture is not None:
             uv=mesh.attributes['TEXCOORD_0'][triangle].astype(np.float64)
             h,w=texture.shape[:2]
-            sample_u=_texel_sampler(tri,uv[:,0],w,sampler.get('wrapS',10497),origin_x,origin_y)
-            sample_v=_texel_sampler(tri,uv[:,1],h,sampler.get('wrapT',10497),origin_x,origin_y)
+            # Rounding each projected vertex separately can split an affine
+            # mask edge at a triangle boundary. Share the exact view for U and V.
+            view_tri = [[sum(x*y for x,y in zip(point,axis)) for axis in exact_basis[:2]]
+                        for point in centered]
+            sample_u=_texel_sampler(view_tri,uv[:,0],w,sampler.get('wrapS',10497),pixel_grid)
+            sample_v=_texel_sampler(view_tri,uv[:,1],h,sampler.get('wrapT',10497),pixel_grid)
             if sample_u is None or sample_v is None:return
         for ty0 in range(y0,y1+1,tile_side):
             for tx0 in range(x0,x1+1,tile_side):

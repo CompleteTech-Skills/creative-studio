@@ -84,6 +84,43 @@ class TexturePreviewTests(unittest.TestCase):
                     self.assertTrue(np.all(image[rows,middle,2]>200))
                     self.assertTrue(np.all(image[rows,middle-1,0]>200))
 
+    def test_trapezoid_mask_edge_survives_viewport_scaling(self):
+        # At scale 99.45, scaling .75 and .25 separately breaks their 3:1 ratio.
+        # U (or V) = x + .25 puts the entire center column on texel 1.
+        for axis,(width,height) in enumerate(((4,1),(1,4))):
+            pixels=np.zeros((height,width,4),dtype=np.uint8)
+            pixels[0,0]=[255,0,0,255]
+            raster=b''.join(b'\0'+row.tobytes() for row in pixels)
+            self.set_png(6,raster,width,height,depth=8)
+            self.geometry.materials[0]['alphaMode']='MASK'
+            self.geometry.materials.append(dict(pbrMetallicRoughness=dict(baseColorFactor=[0,0,1,1])))
+            front=self.geometry.meshes[0]
+            self.geometry.meshes.append(self.card('back',0,1))
+            front.positions[:,0]=[-.25,.75,.25,-.25]
+            self.uv.fill(0)
+            self.uv[:,axis]=front.positions[:,0]+.25
+            for triangles in (self.triangles,np.array([[0,1,3],[1,2,3]])):
+                with self.subTest(axis=axis,triangles=triangles.tolist()):
+                    front.triangles=triangles
+                    image=np.asarray(render_rig_preview(self.rig,width=255,height=255,camera='front',transparent=True))
+                    self.assertTrue(np.all(image[25:224,127,2]>200))
+                    self.assertTrue(np.all(image[25:224,126,0]>200))
+
+    def test_mask_edge_survives_view_center_subtraction(self):
+        self.geometry.materials=[dict(pbrMetallicRoughness=dict(baseColorTexture=dict(index=0)),alphaMode='MASK'),
+                                 dict(pbrMetallicRoughness=dict(baseColorFactor=[0,0,1,1]))]
+        front=self.card('front',1,0)
+        back=self.card('back',0,1)
+        back.positions[:,0]+=.5
+        # U=x. Subtracting the view center .5 in float loses the small
+        # negative X at the left edge, but its UV still affects interpolation.
+        front.positions[:,0]=[-2.**-55,1,1,-2.**-55]
+        self.uv[:,0]=front.positions[:,0]
+        self.geometry.meshes=[front,back]
+        image=np.asarray(render_rig_preview(self.rig,width=125,height=125,camera='front',transparent=True))
+        self.assertTrue(np.all(image[12:110,62,2]>200))
+        self.assertTrue(np.all(image[12:110,61,0]>200))
+
     def test_diagonal_mask_boundary_survives_gradient_cancellation(self):
         from io import BytesIO
         from PIL import Image
