@@ -51,13 +51,20 @@ def wall_thickness_report(mesh, min_wall_mm=1.2, *, max_intersections=_MAX_INTER
         raise ValueError('shell must have outward winding and positive volume')
 
     # Normalize to a local unit box to make numerical tolerances scale-relative.
-    positions = np.asarray(mesh.positions, dtype=np.float64)
-    origin = positions[mesh.triangles[0, 0]]
-    local = positions - origin
+    vertex_ids, inverse = np.unique(mesh.triangles, return_inverse=True)
+    positions = np.asarray(mesh.positions)[vertex_ids]
+    # Python integers avoid overflow as well as rounding when subtracting
+    # large signed or unsigned coordinates. Keep wider floats until after
+    # subtraction, too.
+    if np.issubdtype(positions.dtype, np.integer):
+        positions = positions.astype(object)
+    else:
+        positions = positions.astype(np.result_type(positions.dtype, np.float64))
+    local = np.asarray(positions - positions[0], dtype=np.float64)
     scale = float(np.max(np.abs(local)))
     if not math.isfinite(scale) or scale <= 0:
         raise ValueError('mesh scale is not suitable for ray casting')
-    points = local[mesh.triangles] / scale
+    points = (local / scale)[inverse.reshape(-1, 3)]
     edge1 = points[:, 1] - points[:, 0]
     edge2 = points[:, 2] - points[:, 0]
     normals = np.cross(edge1, edge2)
@@ -87,6 +94,11 @@ def wall_thickness_report(mesh, min_wall_mm=1.2, *, max_intersections=_MAX_INTER
             unresolved.append(dict(source_face=source, reason='no forward hit'))
             continue
         hit = int(candidates[np.argmin(distance[candidates])])
+        coincident = candidates[np.abs(distance[candidates] - distance[hit]) <= eps]
+        projections = normals[coincident] @ normals[source]
+        if np.any(projections < -eps) and np.any(projections >= -eps):
+            unresolved.append(dict(source_face=source, reason='ambiguous first hit', hit_face=hit))
+            continue
         if np.dot(normals[source], normals[hit]) >= -eps:
             unresolved.append(dict(source_face=source, reason='first hit is not opposing', hit_face=hit))
             continue
