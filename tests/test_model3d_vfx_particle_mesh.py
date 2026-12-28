@@ -99,6 +99,18 @@ class FractureTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             fracture_convex(Mesh('nested', positions, triangles), [[0, 0, 0]])
 
+    def test_translated_octahedron_impulse_at_and_near_center(self):
+        c = 1.5 + 2**-51
+        vertices = np.array([[1., 0, 0], [0, 1, 0], [-1, 0, 0], [0, -1, 0],
+                             [0, 0, 1], [0, 0, -1]]) * .25 + [c, 0, 0]
+        triangles = np.array([[4, 0, 1], [4, 1, 2], [4, 2, 3], [4, 3, 0],
+                              [5, 1, 0], [5, 2, 1], [5, 3, 2], [5, 0, 3]])
+        mesh = Mesh('octahedron', vertices, triangles)
+        for x, speed in ((c, 0), (np.nextafter(c, 2), 1)):
+            with self.subTest(x=x):
+                piece, = fracture_convex(mesh, [[x, 0, 0]])
+                np.testing.assert_array_equal(piece.velocity, [speed, 0, 0])
+
     def test_small_off_center_impulse(self):
         piece, = fracture_convex(box(2, 2, 2), [[1e-9, 0, 0]])
         np.testing.assert_array_equal(piece.velocity, [1, 0, 0])

@@ -6,6 +6,7 @@ units. This module does not simulate the returned initial velocities.
 """
 from collections import Counter
 from dataclasses import dataclass
+from fractions import Fraction
 import math
 
 import numpy as np
@@ -23,6 +24,21 @@ CLIP_TOL = 1e-12
 class DebrisPiece:
     mesh: Mesh
     velocity: np.ndarray
+
+
+def _impulse_directions(vertices, seeds):
+    # Sum seed-minus-vertex offsets exactly as n * seed - sum(vertices).
+    # Even one rounding error at the centroid can become a full-speed impulse.
+    totals = [sum(map(Fraction, axis)) for axis in vertices.T]
+    for seed in seeds:
+        offsets = [len(vertices) * Fraction(x) - total for x, total in zip(seed, totals)]
+        scale = max(map(abs, offsets))
+        if not scale:
+            yield np.zeros(3)
+            continue
+        # Scale before conversion to keep extreme offsets in float range.
+        direction = np.array([float(x / scale) for x in offsets])
+        yield direction / math.hypot(*direction)
 
 
 def _validated(mesh, seeds, impulse):
@@ -52,6 +68,7 @@ def _validated(mesh, seeds, impulse):
         origin = np.array([math.fsum(axis) / len(p) for axis in p.T])
     except OverflowError as exc:
         raise ValueError('Centroid sum exceeds numerical range.') from exc
+    world_vertices = p
     p = (p - origin) / span
     world_seeds = s
     s = (world_seeds - origin) / span
@@ -99,7 +116,8 @@ def _validated(mesh, seeds, impulse):
             midpoint = (seed + s[j]) / 2
             planes[i].append((normal, midpoint))
             planes[j].append((-normal, midpoint))
-    return p, raw.astype(int), s, speed, origin, span, normals, planes
+    directions = _impulse_directions(world_vertices, world_seeds)
+    return p, raw.astype(int), directions, speed, origin, span, normals, planes
 
 
 def _clip(vertices, faces, normal, midpoint):
@@ -197,9 +215,9 @@ def fracture_convex(mesh, seeds, *, impulse=1.0):
     a seed at that centroid receives zero velocity. Invalid input or shards that
     cannot be represented inside their cells without collapsed faces raise ValueError.
     """
-    p, triangles, s, speed, origin, span, normals, planes = _validated(mesh, seeds, impulse)
+    p, triangles, directions, speed, origin, span, normals, planes = _validated(mesh, seeds, impulse)
     pieces = []
-    for i, seed in enumerate(s):
+    for i, direction in enumerate(directions):
         vertices = [v.copy() for v in p]
         faces = [list(tri) for tri in triangles]
         for normal, midpoint in planes[i]:
@@ -210,9 +228,7 @@ def fracture_convex(mesh, seeds, *, impulse=1.0):
         tris = []
         for face in faces:
             tris.extend(_triangulate([remap[k] for k in face], result))
-        # The normalized seed is already relative to the vertex centroid.
-        length = math.hypot(*seed)
-        velocity = (seed / length) * speed if length > 0 else np.zeros(3)
+        velocity = direction * speed
         positions = result * span + origin
         indices = np.asarray(tris, dtype=int)
         # Check the actual float coordinates, not just the pre-restoration mesh.
