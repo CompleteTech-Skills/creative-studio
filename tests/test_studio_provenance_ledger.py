@@ -1,5 +1,6 @@
 import json
 import os
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -23,6 +24,74 @@ class LedgerTests(unittest.TestCase):
         self.args = dict(request={'b': 2, 'a': 1}, seed=42,
                          references=[{'path': 'reference.png', 'origin': 'fixture'}],
                          transforms={'scale': 1}, outputs=['frame.png'])
+
+    @unittest.skipUnless(hasattr(os, 'mkfifo'), 'requires POSIX FIFOs')
+    def test_fifo_ledger_is_rejected_without_a_writer(self):
+        os.mkfifo(self.ledger)
+        probe = """
+import json, sys
+from pathlib import Path
+from studio_provenance_ledger import history, record, verify
+
+ledger = Path(sys.argv[1])
+args = json.loads(sys.argv[2])
+for call in (lambda: history(ledger), lambda: record(ledger, ledger.parent, **args)):
+    try:
+        call()
+    except ValueError:
+        continue
+    raise AssertionError('accepted FIFO ledger')
+if verify(ledger, ledger.parent)['status'] != 'INVALID_RECORD':
+    raise AssertionError('verified FIFO ledger')
+"""
+        subprocess.run([sys.executable, '-c', probe, str(self.ledger), json.dumps(self.args)],
+                       cwd=Path(__file__).resolve().parents[1] / 'scripts', check=True, timeout=5)
+
+    def test_size_budget_stops_before_hashing_and_preserves_history(self):
+        first = record(self.ledger, self.root, **self.args)
+        original = self.ledger.read_bytes()
+
+        class Samples(list):
+            def __iter__(self):
+                for index, sample in enumerate(super().__iter__()):
+                    if index >= 16:
+                        raise AssertionError('continued past the byte limit')
+                    yield sample
+
+        # The first 16 values alone exhaust the limit, even before punctuation.
+        samples = Samples(['x' * 65536] * 64)
+        for field in ('request', 'transforms', 'review'):
+            with self.subTest(field=field):
+                metadata = {'samples': samples}
+                args = dict(self.args, **{field: metadata})
+
+                def checked_hash(value):
+                    if value is metadata or value.get(field) is metadata:
+                        self.fail('hashed oversized metadata')
+                    return object_hash(value)
+
+                with patch('studio_provenance_ledger.object_hash', checked_hash):
+                    with self.assertRaisesRegex(ValueError, 'size limit'):
+                        record(self.ledger, self.root, **args)
+                self.assertEqual(self.ledger.read_bytes(), original)
+                self.assertEqual(history(self.ledger), [first])
+
+    def test_size_budget_counts_escapes_and_digest_at_exact_limit(self):
+        args = dict(self.args, transforms={'label': '\U0001f600'}, review={'note': 'é'})
+        entry = record(self.ledger, self.root, **args)
+        original = self.ledger.read_bytes()
+        self.ledger.unlink()
+        limit = len(original) - 1  # the line terminator is outside the entry
+        with patch('studio_provenance_ledger.MAX_ENTRY', limit - 1):
+            with patch('studio_provenance_ledger.object_hash', wraps=object_hash) as hashed:
+                with self.assertRaisesRegex(ValueError, 'size limit'):
+                    record(self.ledger, self.root, **args)
+                hashed.assert_called_once_with(args['request'])
+            self.assertFalse(self.ledger.exists())
+        with patch('studio_provenance_ledger.MAX_ENTRY', limit):
+            self.assertEqual(record(self.ledger, self.root, **args), entry)
+            self.assertEqual(self.ledger.read_bytes(), original)
+            self.assertEqual(history(self.ledger), [entry])
 
     def test_file_changes_and_missing_files(self):
         record(self.ledger, self.root, **self.args)

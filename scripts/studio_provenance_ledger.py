@@ -7,10 +7,12 @@ not signed and cannot detect removal of its final entries without an external
 checkpoint. Review metadata is descriptive and never changes the review store.
 """
 import json
+import os
 import re
+import stat
 from pathlib import Path
 
-from rig_errors import atomic_bytes, finite_json, object_hash, portable_name, safe_path, sha256
+from rig_errors import atomic_bytes, object_hash, portable_name, safe_path, sha256
 
 MAX_ENTRY = 1024 * 1024
 MAX_LEDGER = 32 * 1024 * 1024
@@ -21,26 +23,47 @@ FIELDS = {'version', 'sequence', 'previous_sha256', 'request_sha256', 'seed',
           'references', 'transforms', 'outputs', 'review', 'entry_sha256'}
 
 
-def _json(value):
-    finite_json(value, strict_container_depth=True)
-    pending = [value]
-    while pending:
-        item = pending.pop()
-        if isinstance(item, str):
-            if any('\ud800' <= char <= '\udfff' for char in item):
-                raise ValueError('surrogate code point in JSON string')
-        elif isinstance(item, dict):
-            pending.extend(item.keys())
-            pending.extend(item.values())
-        elif isinstance(item, (list, tuple)):
-            pending.extend(item)
-    try:
-        data = json.dumps(value, sort_keys=True, separators=(',', ':'), allow_nan=False).encode('utf-8')
-    except (ValueError, TypeError, RecursionError) as exc:
-        raise ValueError('invalid JSON value') from exc
-    if len(data) > MAX_ENTRY:
-        raise ValueError('entry exceeds size limit')
-    return data
+def _check_size(value):
+    """Count compact ASCII JSON bytes before sorting, hashing or buffering."""
+    remaining = MAX_ENTRY
+
+    def charge(size):
+        nonlocal remaining
+        remaining -= size
+        if remaining < 0:
+            raise ValueError('entry exceeds size limit')
+
+    def visit(item, depth):
+        if isinstance(item, (dict, list, tuple)):
+            if depth >= 64:
+                raise ValueError('JSON nesting exceeds 64 levels')
+            charge(2 + max(0, len(item) - 1))  # brackets and commas
+            if isinstance(item, dict):
+                for key, child in item.items():
+                    if not isinstance(key, str):
+                        raise ValueError('JSON keys must be strings')
+                    visit(key, depth + 1)
+                    charge(1)  # colon
+                    visit(child, depth + 1)
+            else:
+                for child in item:
+                    visit(child, depth + 1)
+        elif isinstance(item, str):
+            charge(2)  # quotes
+            for start in range(0, len(item), 8192):
+                chunk = item[start:start + 8192]
+                if re.search(r'[\ud800-\udfff]', chunk):
+                    raise ValueError('surrogate code point in JSON string')
+                charge(len(json.encoder.encode_basestring_ascii(chunk)) - 2)
+        else:
+            if isinstance(item, int) and item.bit_length() > 4 * remaining:
+                raise ValueError('entry exceeds size limit')
+            try:
+                charge(len(json.dumps(item, allow_nan=False)))
+            except TypeError as exc:
+                raise ValueError('invalid JSON value') from exc
+
+    visit(value, 0)
 
 
 def _pairs(pairs):
@@ -79,7 +102,7 @@ def _descriptor(item, reference):
         raise ValueError('invalid origin')
 
 
-def _validate(entry, index, previous):
+def _validate_fields(entry, index, previous):
     if not isinstance(entry, dict) or set(entry) != FIELDS:
         raise ValueError('incomplete ledger entry')
     if type(entry['version']) is not int or entry['version'] != 1 or type(entry['sequence']) is not int or entry['sequence'] != index:
@@ -101,7 +124,11 @@ def _validate(entry, index, previous):
             _descriptor(item, key == 'references')
         if len({item['path'] for item in items}) != len(items):
             raise ValueError('duplicate asset path')
-    _json(entry)
+    _check_size(entry)
+
+
+def _validate(entry, index, previous):
+    _validate_fields(entry, index, previous)
     payload = {key: value for key, value in entry.items() if key != 'entry_sha256'}
     if object_hash(payload) != entry['entry_sha256']:
         raise ValueError('entry digest mismatch')
@@ -109,7 +136,14 @@ def _validate(entry, index, previous):
 
 def _read_history(ledger):
     try:
-        with Path(ledger).open('rb') as stream:
+        def nonblocking(path, flags):
+            return os.open(path, flags | getattr(os, 'O_NONBLOCK', 0))
+
+        if not Path(ledger).is_file():
+            raise ValueError('ledger is not a regular file')
+        with open(ledger, 'rb', opener=nonblocking) as stream:
+            if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+                raise ValueError('ledger is not a regular file')
             raw = stream.read(MAX_LEDGER + 1)
         if not raw or len(raw) > MAX_LEDGER or not raw.endswith(b'\n'):
             raise ValueError('empty, oversized or incomplete ledger')
@@ -140,7 +174,8 @@ def record(ledger, root, *, request, seed, references, transforms, outputs, revi
     entries, raw = _read_history(ledger) if ledger.exists() else ([], b'')
     if not isinstance(request, dict) or not request or not isinstance(transforms, dict):
         raise ValueError('request and transforms must be objects')
-    _json(request)
+    _check_size(request)
+    request_digest = object_hash(request)
     if not isinstance(references, list) or not isinstance(outputs, list) or not 1 <= len(references) <= MAX_ASSETS or not 1 <= len(outputs) <= MAX_ASSETS:
         raise ValueError('references and outputs are required')
     def asset_path(name):
@@ -157,11 +192,14 @@ def record(ledger, root, *, request, seed, references, transforms, outputs, revi
     derived = [{'path': name, 'sha256': sha256(asset_path(name))} for name in outputs]
     entry = {'version': 1, 'sequence': len(entries) + 1,
              'previous_sha256': entries[-1]['entry_sha256'] if entries else None,
-             'request_sha256': object_hash(request), 'seed': seed, 'references': refs,
+             'request_sha256': request_digest, 'seed': seed, 'references': refs,
              'transforms': transforms, 'outputs': derived, 'review': review}
+    # Reserve the exact space for the digest before hashing the payload.
+    _validate_fields(dict(entry, entry_sha256='0' * 64), len(entries) + 1, entry['previous_sha256'])
     entry['entry_sha256'] = object_hash(entry)
-    _validate(entry, len(entries) + 1, entry['previous_sha256'])
-    encoded = _json(entry) + b'\n'
+    encoded = json.dumps(entry, sort_keys=True, separators=(',', ':'), allow_nan=False).encode('ascii') + b'\n'
+    if len(encoded) - 1 > MAX_ENTRY:
+        raise ValueError('entry exceeds size limit')
     if len(raw) + len(encoded) > MAX_LEDGER:
         raise ValueError('ledger exceeds size limit')
     atomic_bytes(ledger, raw + encoded)
