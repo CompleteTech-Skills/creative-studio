@@ -1,11 +1,32 @@
 import copy
 import json
+from pathlib import Path
+import subprocess
+import sys
 import unittest
 
-from scripts.vrm_mtoon import serialize_mtoon_material
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
+from vrm_mtoon import serialize_mtoon_material
 
 
 class MToonMaterialTests(unittest.TestCase):
+    def test_delivery_discovery_without_checkout_root_on_path(self):
+        root = Path(__file__).resolve().parents[1]
+        probe = '''
+import sys, unittest
+from pathlib import Path
+root = Path(sys.argv[1])
+sys.path.insert(0, str(root / "scripts"))
+sys.path.insert(0, str(root / "tests"))
+loader = unittest.TestLoader()
+suite = loader.discover(str(root / "tests"), pattern="test_rig_vrm_mtoon.py")
+assert not loader.errors, loader.errors
+assert suite.countTestCases() >= 6, suite.countTestCases()
+'''
+        result = subprocess.run([sys.executable, '-I', '-c', probe, str(root)],
+                                capture_output=True, text=True, timeout=30)
+        self.assertEqual(result.returncode, 0, result.stderr)
+
     def test_complete_material_and_input_isolation(self):
         material = {"name": "toon", "pbrMetallicRoughness": {"roughnessFactor": 0.5},
                     "extensions": {"OTHER_extension": {"value": [1]}}}
