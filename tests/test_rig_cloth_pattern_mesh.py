@@ -101,6 +101,28 @@ class MeshTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'collapsed.*triangle'):
             mesh_pattern(value)
 
+    def test_translated_contour_full_wrap_and_shorter_span(self):
+        p = rectangle('a', .008, .002, .02)
+        p['contour_m'] = [[90.002, 0], [90.010, 0], [90.010, .002], [90.002, .002]]
+        p['placement']['cylinder_radius_m'] = .008 / math.tau
+        value = pattern(p)
+        validate_contract(value)
+        with self.assertRaisesRegex(ValueError, 'collapsed.*triangle'):
+            mesh_pattern(value)
+        p['contour_m'] = [[90.002, 0], [90.009, 0], [90.009, .002], [90.002, .002]]
+        validate_contract(value)
+        self.assertTrue(mesh_pattern(value)['panels']['a']['triangles'])
+
+    def test_rejects_translated_rank_one_anchor(self):
+        p = panel('a', [[0, 0], [.002, 0], [0, .001]])
+        p['triangle_target_edge_m'] = .02
+        p['placement']['anchor_role'] = 'torso'
+        value = pattern(p)
+        validate_contract(value)
+        matrix = [[1, 1, 0, 100], [1, 1, 0, 0], [0, 0, 0, 0], [0, 0, 0, 1]]
+        with self.assertRaisesRegex(ValueError, 'collapsed.*triangle'):
+            mesh_pattern(value, anchors={'torso': matrix})
+
     def test_smooth_panel_minimum_angle(self):
         points = [[math.cos(2*math.pi*i/20), math.sin(2*math.pi*i/20)] for i in range(20)]
         p = panel('round', points)

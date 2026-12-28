@@ -26,7 +26,12 @@ def _cross_3d(points):
 def _cylinder_cross(a, b, c, radius):
     # Measure chords relative to a before a distant origin can perturb the angles.
     def chord(point):
-        dx = math.remainder(point[0] - a[0], math.tau * radius)
+        circumference = math.tau * radius
+        dx = math.remainder(point[0] - a[0], circumference)
+        # Both stored endpoints may have rounded before their difference was taken.
+        uncertainty = (math.ulp(point[0]) + math.ulp(a[0])) / 2 + math.ulp(circumference)
+        if abs(dx) <= uncertainty:
+            dx = 0.0
         angle = dx / radius
         return (radius * math.sin(angle), point[1] - a[1],
                 -2 * radius * math.sin(angle / 2) ** 2)
@@ -182,6 +187,16 @@ def mesh_pattern(pattern, *, anchors=None, max_vertices=MAX_VERTICES):
             xyz = [result['positions'][offset+i] for i in (a, b, c)]
             cross = _cross_3d(xyz)
             flat_edge = max(math.dist(pts[i], pts[j]) for i, j in ((a,b), (b,c), (c,a)))
+            edges = [[wrapped[k][j] - wrapped[a][j] for j in range(3)] for k in (b, c)]
+            linear = [tuple(sum(matrix[i][j] * edge[j] for j in range(3)) for i in range(3))
+                      for edge in edges]
+            linear_points = [(0, 0, 0), *linear]
+            linear_scale = max(math.dist(linear_points[i], linear_points[j])
+                               for i, j in ((0, 1), (1, 2), (2, 0))) / flat_edge
+            linear_cross = _cross_3d(linear_points)
+            if (not math.isfinite(linear_cross) or
+                    linear_cross <= abs(_cross(pts[a], pts[b], pts[c])) * linear_scale * linear_scale * 1e-12):
+                raise ValueError('collapsed placed triangle; refine the mesh or change placement')
             placed_edge = max(math.dist(xyz[i], xyz[j]) for i, j in ((0,1), (1,2), (2,0)))
             placed_scale = placed_edge / flat_edge
             if not math.isfinite(cross) or cross <= abs(_cross(pts[a], pts[b], pts[c])) * placed_scale * placed_scale * 1e-12:
