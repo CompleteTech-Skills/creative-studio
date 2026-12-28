@@ -119,10 +119,16 @@ def _exact_geometry(vertices, triangles, seeds, origin):
     for point, normal in zip(a, normals):
         if np.any((sites - point) @ normal >= 0):
             raise ValueError('Seeds must be strictly inside the mesh.')
+    source = points[:len(vertices)]
     # Paired edges can still wind around the seed more than once.
-    if _winding(points[:len(vertices)], triangles, sites[0]) != 1:
+    if _winding(source, triangles, sites[0]) != 1:
         raise ValueError('Mesh must wind exactly once around an interior seed.')
-    return points[:len(vertices)], sites, unit_normals, offset, scale
+    # Even a tiny positive distance can span the thickness of a sloping
+    # shell. Test the supporting planes with their exact integer normals.
+    for point, normal in zip(a, normals):
+        if np.any(source @ normal > point @ normal):
+            raise ValueError('Mesh must be outward and convex.')
+    return source, sites, unit_normals, offset, scale
 
 
 def _winding(vertices, triangles, seed):
@@ -267,20 +273,20 @@ def _clip(vertices, faces, plane):
 
 
 def _triangulate(face, points):
-    # A fixed fan can collapse along a subdivided cap edge. Clip convex
-    # ears, favoring cuts with substantial area on both sides of the chord
-    # so the remaining polygon cannot be just a chain of collinear points.
+    # Use the output integer grid throughout. Scaling axes in floats can
+    # make every turn of a narrow, oblique polygon appear collinear.
     while len(face) > 3:
         polygon = points[face]
-        # Scaling each nonconstant axis preserves convexity and keeps
-        # squared areas representable even on the smallest caps.
-        extent = np.ptp(polygon, axis=0)
-        polygon = (polygon - polygon[0]) / np.where(extent == 0, 1, extent)
         edges = np.roll(polygon, -1, axis=0) - polygon
         turns = np.cross(np.roll(edges, 1, axis=0), edges)
         normal = np.cross(polygon, edges).sum(axis=0)
+        # Project onto the polygon normal. Both the ear and the remainder
+        # must have positive area, even along subdivided cap edges.
         areas = turns @ normal
-        i = int(np.argmax(np.minimum(areas, normal @ normal - areas)))
+        scores = np.minimum(areas, normal @ normal - areas)
+        i = int(np.argmax(scores))
+        if scores[i] <= 0:
+            raise ValueError('Shard face has no nondegenerate triangulation.')
         yield [face[i-1], face[i], face[(i+1) % len(face)]]
         face.pop(i)
     yield face
@@ -296,10 +302,9 @@ def _check_plane(points, restored, point, normal, extent, boundary):
         raise ValueError(f'Shard cannot be represented on its {boundary} boundary.')
 
 
-def _check_volume(positions, indices, numerators, denominators):
+def _check_volume(points, grid, indices, numerators, denominators):
     # Check the rounded output itself. Dividing every axis by the longest
     # span can underflow both the area and the volume of a slender shard.
-    points, grid = _integer_grid(positions)
     a, b, c = points[indices].transpose(1, 0, 2)
     cross = np.cross(b - a, c - a)
     volume6 = ((a - points[0]) * cross).sum()
@@ -347,9 +352,6 @@ def fracture_convex(mesh, seeds, *, impulse=1.0):
     origin = np.asarray(centroid, dtype=float)
     points, sites, normals, offset, scale = _exact_geometry(source, triangles, seeds, origin)
     p = (source - origin) / span
-    for point, normal in zip(p[triangles[:, 0]], normals):
-        if np.max((p - point) @ normal) > 1e-9:
-            raise ValueError('Mesh must be outward and convex.')
     planes = _bisectors(sites, scale, span)
     velocities = _impulse_velocities(centroid, seeds, speed)
     extent = np.ptp(p, axis=0)
@@ -368,9 +370,10 @@ def fracture_convex(mesh, seeds, *, impulse=1.0):
         numerators = clipped[:, :3] + clipped[:, 3:] * offset
         result = np.asarray(clipped[:, :3] / denominators[:, None], dtype=float) / span
         positions = np.asarray(numerators / denominators[:, None], dtype=float)
+        rounded, grid = _integer_grid(positions)
         tris = []
         for face in faces:
-            tris.extend(_triangulate([remap[k] for k in face], positions))
+            tris.extend(_triangulate([remap[k] for k in face], rounded))
         indices = np.asarray(tris, dtype=int)
         # Check the actual float coordinates, not just the pre-restoration mesh.
         # A large world-space origin can move a cap into a neighboring cell.
@@ -379,7 +382,7 @@ def fracture_convex(mesh, seeds, *, impulse=1.0):
             _check_plane(result, restored, midpoint, normal, extent, 'Voronoi cell')
         for point, normal in zip(p[triangles[:, 0]], normals):
             _check_plane(result, restored, point, normal, extent, 'source mesh')
-        _check_volume(positions, indices, numerators, denominators)
+        _check_volume(rounded, grid, indices, numerators, denominators)
         shard = Mesh(f'debris-{i}', positions, indices)
         pieces.append(DebrisPiece(shard, velocity))
     return pieces

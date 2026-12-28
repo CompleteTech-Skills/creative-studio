@@ -134,6 +134,49 @@ class FractureTests(unittest.TestCase):
                 np.testing.assert_array_equal(piece.velocity, [0, 0, 0])
                 self.assertAlmostEqual(volume(piece.mesh) / volume(mesh), 1.0)
 
+    def test_narrow_prism_cap_has_positive_exact_ears(self):
+        cube = box(2, 2, 2)
+        e = 2**-29
+        a = np.array([1, 1 + e])
+        b = np.array([2 - 2 * e, 2])
+        positions = cube.positions.copy()
+        positions[:, :2] = [[0, 0], a, a + b, b] * 2
+        x, y = (a + b) / 2
+        seeds = np.array([[x, y, -.5], [x, y, .5]])
+        # The two terms of the XY determinant round to the same float.
+        # Sum exact signed tetrahedra about each interior seed instead.
+        for axis in range(3):
+            mesh = Mesh('prism', np.roll(positions, axis, axis=1), cube.triangles)
+            sites = np.roll(seeds, axis, axis=1)
+            with self.subTest(axis=axis):
+                pieces = fracture_convex(mesh, sites)
+                self.assertEqual(len(pieces), 2)
+                for piece, site in zip(pieces, sites):
+                    shard = piece.mesh
+                    offsets = np.array([[Fraction(x) - Fraction(y) for x, y in zip(p, site)]
+                                        for p in shard.positions])
+                    u, v, w = offsets[shard.triangles].transpose(1, 0, 2)
+                    volumes6 = (u * np.cross(v, w)).sum(axis=1)
+                    self.assertTrue(np.all(volumes6 > 0))
+                    self.assertEqual(sum(volumes6) / 6, 2 * Fraction(e)**2)
+
+    def test_thin_box_rejects_dented_top_fan(self):
+        cube = box(2, 2, 2)
+        h = 2**-44
+        fan = [[4, 5, 8], [5, 6, 8], [6, 7, 8], [7, 4, 8]]
+        triangles = np.vstack((cube.triangles[np.any(cube.triangles < 4, axis=1)], fan))
+        for slope in (0, 1):
+            with self.subTest(slope=slope):
+                positions = np.vstack((cube.positions * [1, 1, h], [0, 0, h]))
+                positions[:, 2] += slope * positions[:, 0]
+                flat = Mesh('flat', positions, triangles)
+                piece, = fracture_convex(flat, [[0, 0, 0]])
+                np.testing.assert_array_equal(piece.mesh.positions, positions)
+                dented = positions.copy()
+                dented[-1, 2] = h / 2
+                with self.assertRaisesRegex(ValueError, 'convex'):
+                    fracture_convex(Mesh('dent', dented, triangles), [[0, 0, 0]])
+
     def test_slender_box_with_tiny_end_faces(self):
         cube = box(1, 1, 1)
         for long, short in ((1, 2**-31), (2.0**400, 2.0**-200)):
