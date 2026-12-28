@@ -111,6 +111,18 @@ class BoltPatternTests(unittest.TestCase):
             with self.subTest(pattern=pattern):
                 self.assertEqual(len(expand_pattern(pattern, plane)), count)
 
+    def test_in_plane_rounding_can_distort_well_spaced_patterns(self):
+        plane = {'center': (1e15, 0, 0), 'normal': (0, 0, 1), 'reference': (1, 0, 0)}
+        # The circle becomes a line and the grid pitch shrinks to .25 m.
+        # Both still leave more than enough space between bores.
+        circle = {'type': 'bolt_circle', 'count': 3, 'pitch_diameter': .04,
+                  'clearance_diameter': .004}
+        grid = {'type': 'rect_grid', 'columns': 2, 'rows': 1,
+                'pitch_x': .3, 'pitch_y': 0, 'clearance_diameter': .004}
+        for pattern in (circle, grid):
+            with self.subTest(pattern=pattern), self.assertRaises(ValueError):
+                expand_pattern(pattern, plane)
+
     def test_world_rounding_cannot_destroy_clearance(self):
         plane = {'center': (1e15, 0, 0), 'normal': (0, 0, 1), 'reference': (1, 0, 0)}
         grid = {'type': 'rect_grid', 'columns': 2, 'rows': 1,

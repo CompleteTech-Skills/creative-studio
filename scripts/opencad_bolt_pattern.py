@@ -128,7 +128,7 @@ def expand_pattern(pattern, plane, *, max_instances=MAX_INSTANCES):
                        for row in range(rows) for col in range(columns))
         for u, v in offsets:
             offset = tuple(u*a + v*b for a, b in zip(x, y))
-            point = tuple(c + u*a + v*b for c, a, b in zip(center, x, y))
+            point = tuple(c + o for c, o in zip(center, offset))
             yield point, offset
 
     # Spatial buckets find all potentially overlapping rounded world centers
@@ -137,15 +137,14 @@ def expand_pattern(pattern, plane, *, max_instances=MAX_INSTANCES):
     dn, dd = diameter.as_integer_ratio()
     buckets = {}
     for point, offset in centers():
-        # Bound rounding along the bore axis. Otherwise a 3D bucket search
-        # could miss axes that are close in the plane but far apart in Z.
+        # Translation can distort the pattern within the plane even when
+        # the rounded centers still satisfy clearance. Check all three axes.
         allowance = min(diameter * 1e-6,
                         2 * math.hypot(*(math.ulp(c) for c in point))
                         + 8 * math.ulp(diameter))
-        drift = math.fsum(((p - c) - o) * axis
-                          for p, c, o, axis in zip(point, center, offset, z))
-        if abs(drift) > allowance:
-            raise ValueError('world coordinates cannot preserve the flange plane')
+        displacement = tuple(p - c for p, c in zip(point, center))
+        if math.dist(displacement, offset) > allowance:
+            raise ValueError('world coordinates cannot preserve the bore offset')
         key = tuple((n * dd) // (d * dn)
                     for n, d in (coordinate.as_integer_ratio() for coordinate in point))
         for delta in product((-2, -1, 0, 1, 2), repeat=3):
