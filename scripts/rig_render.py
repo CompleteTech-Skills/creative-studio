@@ -9,11 +9,12 @@ import io
 import tempfile
 import time as clock
 from fractions import Fraction
+from functools import lru_cache
 from pathlib import Path
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 from rig_animation import evaluate_animation
-from rig_errors import atomic_json, require, sha256
+from rig_errors import RigError, atomic_json, require, sha256
 from rig_load_limits import image_dimensions
 from rig_math import unit
 from rig_models import rig_signature
@@ -34,9 +35,8 @@ def _save_before_deadline(image, target, check_deadline, **options):
         temporary.unlink(missing_ok=True)
 
 
-def _depth_plane(centered, basis):
-    # Compute ratios exactly before rounding to float. Any triangle on the
-    # same plane then gives identical coefficients, even across diagonals.
+def _depth_plane(centered, basis, pixel_grid):
+    """Exact depth at pixel (0, 0) and increments per column and row."""
     a, b, c = centered
     u = [x-y for x,y in zip(b,a)]
     v = [x-y for x,y in zip(c,a)]
@@ -46,8 +46,41 @@ def _depth_plane(centered, basis):
     right, up, forward = map(dot, basis)
     if not forward:
         return None
-    offset = dot(a)
-    return float(offset/forward), float(-right/forward), float(-up/forward)
+    first_x, first_y, pixel_size = pixel_grid
+    start = (dot(a) - right*first_x - up*first_y) / forward
+    return start, -right*pixel_size/forward, up*pixel_size/forward
+
+
+def _integer_plane(start, dx, dy):
+    unit = math.lcm(start.denominator, dx.denominator, dy.denominator)
+    return int(start*unit), int(dx*unit), int(dy*unit), unit
+
+
+def _depth_test(mask, region, z, rank, depths, ranks, errors, plane_for, *, behind=False):
+    """Keep nearer fragments, or those after the previous layer when peeling."""
+    other = ranks[region]
+    delta = z - depths[region]
+    passed = delta < 0 if behind else delta > 0
+    # An empty buffer has rank -1 and infinite depth. A face cannot be
+    # behind itself, even when two consecutive passes evaluate the same tile.
+    uncertain = mask & (other >= 0) & (other != rank) & (abs(delta) <= errors[rank] + errors[other])
+    if np.any(uncertain):
+        rows, cols = np.nonzero(uncertain)
+        previous = other[uncertain]
+        for old in np.unique(previous):
+            select = previous == old
+            y, x = rows[select], cols[select]
+            # Subtract before rounding. The common denominator is positive,
+            # so only the integer numerator at each pixel center is needed.
+            base, dx, dy, _ = _integer_plane(*(a-b for a,b in zip(plane_for(rank),plane_for(int(old)))))
+            diff = base + dx*(x+region[1].start).astype(object) + dy*(y+region[0].start).astype(object)
+            if behind:
+                passed[y,x] = (diff < 0) | ((diff == 0) & (rank > old))
+            else:
+                # Candidates arrive in rank order. Earlier faces win ties,
+                # including opaque faces before any blended face.
+                passed[y,x] = diff > 0
+    mask &= passed
 
 
 def _texel_sampler(view_tri, values, size, mode, pixel_grid):
@@ -84,8 +117,7 @@ def _texel_sampler(view_tri, values, size, mode, pixel_grid):
     first_x, first_y, pixel_size = pixel_grid
     start = a + dx*(first_x-ax) + dy*(first_y-ay)
     dx, dy = dx*pixel_size, -dy*pixel_size
-    unit = math.lcm(start.denominator, dx.denominator, dy.denominator)
-    base, step_x, step_y = (int(v * unit) for v in (start, dx, dy))
+    base, step_x, step_y, unit = _integer_plane(start, dx, dy)
     offset, gx, gy = map(float, (start, dx, dy))
 
     def sample(x, y, mask):
@@ -116,7 +148,11 @@ def _check_render_size(width,height):
             'RIG_RENDER_SIZE','Use dimensions from 64 to 2048 pixels.')
 
 
-def _preview_budget(rig,width,height,reserved_bytes):
+class PreviewMemoryError(RigError):
+    """Preview workspace refusal, distinct from source and pixel limits."""
+
+
+def _preview_budget(rig,width,height,reserved_bytes,memory_bytes=None):
     # Reserve space for frame arrays, geometry/deformation and bounded shading tiles.
     mesh_bytes=sum(m.positions.nbytes + m.triangles.nbytes + sum(a.nbytes for a in m.attributes.values()) + sum(a.nbytes for morph in m.morphs.values() for a in morph.values()) for m in rig.geometry.meshes)
     mesh_bytes+=sum(sum(getattr(w,k).nbytes for k in ('indices','weights','inverse_bind','locked') if hasattr(w,k)) for w in getattr(rig,'weights',{}).values())
@@ -126,20 +162,23 @@ def _preview_budget(rig,width,height,reserved_bytes):
     fixed=(frame_bytes + mesh_bytes*8 + 256*sum(len(m.triangles) for m in rig.geometry.meshes)
            + sum(len(image.data) for image in rig.geometry.images) + reserved_bytes)
     budget=rig.manifest['limits']['memory_bytes']
-    require(fixed+1024<=budget,'RIG_RENDER_BUDGET','Preview exceeds its estimated processing memory budget.')
+    if memory_bytes is not None:
+        budget=min(budget,memory_bytes)
+    if fixed+1024>budget:
+        raise PreviewMemoryError('RIG_RENDER_BUDGET','Preview exceeds its estimated processing memory budget.')
     return budget,fixed,has_blend
 
 
 def render_rig_preview(rig,destination=None,*,clip=None,time=0.,pose=None,width=512,height=512,
                        camera='three-quarter',transparent=False,skeleton=False,bounds=None, deadline=None, _reserved_bytes=0,
-                       _allow_texture_fallback=False):
+                       _allow_texture_fallback=False, memory_bytes=None):
     _check_render_size(width,height)
     require(camera in ('front','side','back','three-quarter'),'RIG_CAMERA','Unknown camera view.')
     if deadline is None:deadline=clock.monotonic()+rig.manifest['limits'].get('timeout_seconds',30)
     def check_deadline():
         require(clock.monotonic()<deadline,'RIG_RENDER_TIMEOUT','Frame processing exceeded its deadline.')
     check_deadline()
-    budget,fixed,has_blend=_preview_budget(rig,width,height,_reserved_bytes)
+    budget,fixed,has_blend=_preview_budget(rig,width,height,_reserved_bytes,memory_bytes)
     if pose is None:pose=evaluate_animation(rig,clip,time)['pose'] if clip else neutral_pose(rig.skeleton)
     evaluated=evaluate_deformation(rig,pose,normals=True)
     all_points=np.concatenate([v['positions'] for v in evaluated.values()])
@@ -194,7 +233,8 @@ def render_rig_preview(rig,destination=None,*,clip=None,time=0.,pose=None,width=
         texture_bytes+=retained
     fallback=fixed+peak+1024>budget
     if fallback:
-        require(_allow_texture_fallback,'RIG_LIMIT_TEXTURE','Decoded textures exceed the memory budget.')
+        if not _allow_texture_fallback:
+            raise PreviewMemoryError('RIG_LIMIT_TEXTURE','Decoded textures exceed the memory budget.')
         bindings.clear();decode_order.clear();texture_bytes=0
     textures={}
     for index in decode_order:
@@ -230,18 +270,38 @@ def render_rig_preview(rig,destination=None,*,clip=None,time=0.,pose=None,width=
         (blended if material.get('alphaMode','OPAQUE')=='BLEND' else opaque).append(item)
 
     tile_pixels=min(1024,(budget-fixed-texture_bytes)//1024)
-    require(tile_pixels>=1,'RIG_RENDER_BUDGET','Preview has no space for raster work.')
+    if tile_pixels<1:
+        raise PreviewMemoryError('RIG_RENDER_BUDGET','Preview has no space for raster work.')
     tile_side=max(1,int(math.sqrt(tile_pixels)))
 
     if has_blend or bindings:
         exact_center = [Fraction(float(x)) for x in center]
         exact_basis = [list(map(Fraction, axis)) for axis in basis.T]
-    if bindings:
         pixel_size = 1 / Fraction(scale)
         pixel_grid = ((Fraction(.5)-Fraction(origin_x))*pixel_size,
                       (Fraction(origin_y)-Fraction(.5))*pixel_size, pixel_size)
 
-    def fragments(item,triangle):
+    def centered_points(mesh, triangle):
+        points = evaluated[mesh.id]['positions'][triangle]
+        return [[Fraction(float(x))-y for x,y in zip(point,exact_center)] for point in points]
+
+    if has_blend:
+        # Preserve opaque submission order, then rank blends by mesh ID and
+        # triangle index. Keep only a bounded cache of the rational planes.
+        faces = [(item,i) for item in opaque for i in range(len(item[0].triangles))]
+        blend_start = len(faces)
+        faces.extend((item,i) for item in sorted(blended,key=lambda item:item[0].id)
+                     for i in range(len(item[0].triangles)))
+        errors = np.zeros(len(faces)+1)  # Last entry is for empty pixels (-1).
+        depth_id = np.full((height,width),-1,dtype=np.int64)
+
+        @lru_cache(maxsize=64)
+        def plane_for(rank):
+            item, index = faces[rank]
+            mesh = item[0]
+            return _depth_plane(centered_points(mesh,mesh.triangles[index]), exact_basis, pixel_grid)
+
+    def fragments(item,triangle,rank):
         nonlocal textured
         mesh,screen,material,base,colors,intensity,texture,sampler,maximum=item
         # Equivalent faces must use the same arithmetic even across meshes
@@ -255,14 +315,16 @@ def render_rig_preview(rig,destination=None,*,clip=None,time=0.,pose=None,width=
         if x1<x0 or y1<y0:return
         a,b,c=tri;den=(b[1]-c[1])*(a[0]-c[0])+(c[0]-b[0])*(a[1]-c[1])
         if abs(den)<1e-10:return
-        if has_blend or texture is not None:
-            points = evaluated[mesh.id]['positions'][triangle]
-            centered = [[Fraction(float(x))-y for x,y in zip(point,exact_center)] for point in points]
         if has_blend:
-            plane = _depth_plane(centered, exact_basis)
+            plane = plane_for(rank)
             if plane is None:return
-            z0, zx, zy = plane
+            z0, zx, zy = map(float,plane)
+            # Bound coefficient rounding, multiplies and additions before
+            # cancellation, over every pixel where this face can be stored.
+            magnitude = abs(z0) + abs(zx)*x1 + abs(zy)*y1
+            errors[rank] = 8*np.finfo(float).eps*magnitude + np.finfo(float).tiny
         if texture is not None:
+            centered = centered_points(mesh,triangle)
             uv=mesh.attributes['TEXCOORD_0'][triangle].astype(np.float64)
             h,w=texture.shape[:2]
             # Rounding each projected vertex separately can split an affine
@@ -295,7 +357,7 @@ def render_rig_preview(rig,destination=None,*,clip=None,time=0.,pose=None,width=
                 mask=owns(b,c)&owns(c,a)&owns(a,b)
                 if not np.any(mask):continue
                 if has_blend:
-                    z=z0+(zx*xs-zy*ys)/scale
+                    z=z0+zx*cols+zy*rows
                 else:
                     z=a[2]+wb*(b[2]-a[2])+wc*(c[2]-a[2])
                 color=wa[:,:,None]*colors[triangle[0]]+wb[:,:,None]*colors[triangle[1]]+wc[:,:,None]*colors[triangle[2]]
@@ -322,30 +384,37 @@ def render_rig_preview(rig,destination=None,*,clip=None,time=0.,pose=None,width=
                     alpha*=sample[:,:,3]/maximum
                 yield (slice(ty0,ty1+1),slice(tx0,tx1+1)),z,mask,color,alpha
 
+    rank = -1
     for item in opaque:
         for triangle in item[0].triangles:
+            rank += 1
             check_deadline()
-            for region,z,mask,color,alpha in fragments(item,triangle):
-                d=depth[region];mask &= z>d
+            for region,z,mask,color,alpha in fragments(item,triangle,rank):
+                d=depth[region]
+                if has_blend:
+                    _depth_test(mask,region,z,rank,depth,depth_id,errors,plane_for)
+                    depth_id[region][mask]=rank
+                else:
+                    mask &= z>d
                 rgba[region][:,:,:3][mask]=np.clip(color[mask],0,255).astype(np.uint8)
                 rgba[region][:,:,3][mask]=np.rint(alpha[mask]*255).astype(np.uint8);d[mask]=z[mask]
 
-    # Order equal-depth fragments by stable mesh ID and triangle index.
     if blended:
-        ordered=sorted(((item[0].id, index, item, tri) for item in blended
-                        for index,tri in enumerate(item[0].triangles)),key=lambda x:(x[0],x[1]))
         ceiling=np.full((height,width),np.inf);ceiling_id=np.full((height,width),-1,dtype=np.int64)
         accum=np.zeros((height,width,3));coverage=np.zeros((height,width))
         while True:
             check_deadline()
             nearest=np.full((height,width),-np.inf);nearest_id=np.full((height,width),-1,dtype=np.int64)
             layer=np.zeros((height,width,4))
-            for rank,(_,_,item,triangle) in enumerate(ordered):
+            for rank in range(blend_start,len(faces)):
                 check_deadline()
-                for region,z,mask,color,alpha in fragments(item,triangle):
-                    cd=ceiling[region];ci=ceiling_id[region];nd=nearest[region];ni=nearest_id[region]
-                    mask &= (z>depth[region]) & ((z<cd)|((z==cd)&(rank>ci))) & ((z>nd)|((z==nd)&((ni<0)|(rank<ni)))) & (alpha>0)
-                    nd[mask]=z[mask];ni[mask]=rank
+                item,index=faces[rank]
+                for region,z,mask,color,alpha in fragments(item,item[0].triangles[index],rank):
+                    mask &= alpha>0
+                    _depth_test(mask,region,z,rank,depth,depth_id,errors,plane_for)
+                    _depth_test(mask,region,z,rank,ceiling,ceiling_id,errors,plane_for,behind=True)
+                    _depth_test(mask,region,z,rank,nearest,nearest_id,errors,plane_for)
+                    nearest[region][mask]=z[mask];nearest_id[region][mask]=rank
                     layer[region][:,:,:3][mask]=color[mask];layer[region][:,:,3][mask]=alpha[mask]
             found=np.isfinite(nearest)
             if not np.any(found):break

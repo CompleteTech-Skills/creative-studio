@@ -188,6 +188,46 @@ class TexturePreviewTests(unittest.TestCase):
             pixel=image[49,30]
             self.assertGreater(pixel[0],100);self.assertGreater(pixel[2],100);self.assertEqual(pixel[3],255)
 
+    def test_depth_cancellation_at_pixel_center(self):
+        # At column 79, x = 29.5/39 is exactly 5/39 across the narrow
+        # card. Its depth is zero, even though the plane terms are large.
+        narrow=self.card('z',[-5/64,34/64,34/64,-5/64],0)
+        narrow.positions[:,0]=np.array([198287,198298,198298,198287])/262144
+        for mode in ('OPAQUE','BLEND'):
+            self.geometry.materials=[dict(pbrMetallicRoughness=dict(baseColorFactor=[1,0,0,.5]),alphaMode='BLEND'),
+                                     dict(pbrMetallicRoughness=dict(baseColorFactor=[0,0,1,.5]),alphaMode=mode)]
+            for gap in (1e-12,0.,-1e-12):
+                flat=self.card('a',gap,1)
+                for meshes in ([narrow,flat],[flat,narrow]):
+                    with self.subTest(mode=mode,gap=gap,first=meshes[0].id):
+                        self.geometry.meshes=meshes
+                        image=np.asarray(render_rig_preview(self.rig,width=100,height=100,camera='front',
+                                                           transparent=True,bounds=[[-1,-1,-1],[1,1,1]]))
+                        column=image[10:88,79]
+                        if mode=='OPAQUE':
+                            self.assertTrue(np.all((column[:,0]>0)==(gap<0)))
+                            self.assertTrue(np.all(column[:,3]==255))
+                        else:
+                            # Both layers survive peeling. Flat wins ties by mesh ID.
+                            self.assertTrue(np.all((column[:,0]>column[:,2])==(gap<0)))
+                            self.assertTrue(np.all(column[:,3]==191))
+
+    def test_blend_against_opaque_slope_with_sub_ulp_depth_gap(self):
+        # The slope's depth at column 79 differs from .3125 by less than
+        # half an ulp. Rounding each depth once would still lose the gap.
+        self.geometry.materials=[dict(pbrMetallicRoughness=dict(baseColorFactor=[1,0,0,.5]),alphaMode='BLEND'),
+                                 dict(pbrMetallicRoughness=dict(baseColorFactor=[0,0,1,1]))]
+        flat=self.card('flat',.3125,0)
+        for direction in (0.,1.):
+            right=np.nextafter(54/64,direction)
+            slope=self.card('slope',[15/64,right,right,15/64],1)
+            slope.positions[:,0]=np.array([198287,198298,198298,198287])/262144
+            self.geometry.meshes=[flat,slope]
+            with self.subTest(direction=direction):
+                image=np.asarray(render_rig_preview(self.rig,width=100,height=100,camera='front',
+                                                     transparent=True,bounds=[[-1,-1,-1],[1,1,1]]))
+                self.assertTrue(np.all((image[10:88,79,0]>0)==(direction==0.)))
+
     def test_fractional_mask_cutoff(self):
         from io import BytesIO
         from PIL import Image
@@ -547,6 +587,8 @@ class TexturePreviewTests(unittest.TestCase):
         def deformation(rig,pose=None,normals=True):
             return {m.id:dict(positions=m.positions,normals=np.tile([0.,0.,1.],(len(m.positions),1))) for m in rig.geometry.meshes}
         owner=object.__new__(RigOwner);owner._rig=self.rig;owner._capability='visual-reference';owner._bound={}
+        self.rig.resource_usage={'estimated_memory_bytes':0}
+        owner._native_limits=lambda retained: dict(memory_bytes=30000000-retained)
         with patch('rig_skinning.evaluate_deformation',deformation), patch('rig_models.rig_signature',return_value='signature'), patch.object(RigOwner,'_emit',return_value={}):
             with self.subTest(consumer='scene'):
                 report=_preview(self.rig,Path(self.temp.name)/'scene.png')
