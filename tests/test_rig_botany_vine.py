@@ -249,6 +249,20 @@ class VineTests(unittest.TestCase):
                 self.assertEqual(len(first), count)
                 self.assertEqual(len(second), 2)
 
+    def test_root_iteration_stops_at_branch_limit(self):
+        def guarded_roots(points):
+            yield from points
+            self.fail('read another root after filling the branch budget')
+
+        first = (0, 1, 0)
+        second = (1, 1, 0)
+        for limit, points in ((0, []), (1, [first]),
+                              (2, [first, first, (0, 1, 20), second])):
+            with self.subTest(limit=limit):
+                branches = grow_vines(wall(), guarded_roots(points), steps=1,
+                                      max_branches=limit)
+                self.assertEqual([len(branch) for branch in branches], [2] * limit)
+
     def test_roots_are_spaced_after_projection(self):
         for spacing, count in ((.1, 1), (1e-200, 1), (0, 2), (1e200, 1)):
             with self.subTest(spacing=spacing):

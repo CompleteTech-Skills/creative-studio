@@ -140,6 +140,7 @@ def grow_vines(triangles, roots, *, standoff_m=0.05, step_m=0.15,
                max_branches=16, search_radius_m=None, upward_bias=0.8):
     """Grow bounded, seeded paths; terminate when projection or spacing fails.
 
+    Roots are read only until max_branches have been accepted.
     Search is limited to ``search_radius_m`` (default based on step/standoff).
     Branch origins share their parent's node; other nodes obey minimum spacing,
     except consecutive nodes on the same branch. Ties use input triangle order.
@@ -155,6 +156,8 @@ def grow_vines(triangles, roots, *, standoff_m=0.05, step_m=0.15,
         raise ValueError('invalid growth parameters')
     surface = _Surface(triangles, search_radius_m)
     rng = random.Random(seed)
+    if max_branches == 0:
+        return []
     branches, occupied, queue = [], [], []
     for root in roots:
         if len(root) != 3 or not all(math.isfinite(x) for x in root):
@@ -166,10 +169,10 @@ def grow_vines(triangles, roots, *, standoff_m=0.05, step_m=0.15,
         point = _offset(point, normal, standoff_m)
         if any(math.dist(point, p) < min_spacing_m for p in occupied):
             continue
-        if len(queue) >= max_branches:
-            break
         occupied.append(point)
         queue.append((point, normal, None))
+        if len(queue) >= max_branches:
+            break
     while queue and len(branches) < max_branches:
         point, normal, direction = queue.pop(0)
         branch = [(point, normal)]
