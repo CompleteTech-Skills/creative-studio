@@ -1,8 +1,8 @@
 # Sewing pattern and cloth material contracts
 
 Two strict, versioned records describe a garment before it is draped: the flat pieces and how
-they are sewn, and how the cloth behaves. This foundation validates records. It does not mesh a
-panel, simulate cloth, collide with a body or draw a texture.
+they are sewn, and how the cloth behaves. This foundation validates records and provides an offline pre-drape mesher for simple panels.
+It does not simulate cloth, collide with a body or draw a texture.
 
 ```sh
 python scripts/cloth_pattern.py capabilities
@@ -120,6 +120,33 @@ Before allocating sample arrays the sampler bounds the sum of contour vertices a
 conservative count of stitch entries to `max_samples` (at most one million), raising `ValueError`
 if exceeded. This is a boundary limit, not a bound on future interior triangulation. Tacks,
 triangles, UV packing, placement and dynamics remain outside this sampler.
+
+### Pre-drape mesh
+
+`scripts/cloth_pattern_mesh.py` provides `mesh_pattern(pattern, *, anchors=None,
+max_vertices=2000)`. First validate the pattern with `validate_contract`. It accepts simple
+outer contours, including concave outlines and outline darts expressed as seams. Internal
+cutouts, internal darts and tacks are rejected rather than silently filled or omitted.
+
+The result has global `positions` (3D meters), `pattern_coordinates` (2D meters),
+`texcoord_0` (normalized 2D coordinates), `panels` and `stitch_pairs`. Each panel gives an
+`offset`, `count` and global-indexed `triangles`. Stitch entries are `(vertex_a, vertex_b,
+0.0)` in sampler order. The original sampled boundary vertices retain their local order;
+interior vertices follow them. A bounded staggered lattice and unconstrained edge flips
+improve the triangulation without moving or splitting boundary samples. Quality is not
+guaranteed for sharp corners, narrow features or incompatible boundary spacings.
+The vertex limit also bounds prospective lattice work and sampling, and can reject a valid
+but overly dense pattern.
+After placement, triangles with effectively zero 3D area are rejected; an under-resolved
+full cylindrical wrap can cause this. Use a finer target or change the placement.
+
+Panel bounding rectangles are packed side by side with a gap and a shared scale, so their
+UV areas preserve flat-pattern area ratios. Placement applies `place_point` followed by a
+caller-supplied row-major affine 4 by 4 transform for each non-null anchor role. Missing
+anchors are rejected; a null anchor uses the identity. Callers must supply transforms
+consistent with the rig's anchor convention. No body geometry is inspected, so placement
+does not establish clearance, fit or a successful drape. Ease and numerical slack in seams
+remain as described by the boundary sampler.
 
 ## Tacks
 

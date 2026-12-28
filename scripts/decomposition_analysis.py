@@ -141,6 +141,15 @@ def _record_sha(path, maximum=MAX_RESPONSE_BYTES):
 
 
 def _record_json(path):
+    return _parse_record_json(_record_bytes(path))
+
+
+def _canonical_annotation(root, manifest):
+    path = safe_path(root, manifest['annotation']['path'])
+    return _parse_record_json(_record_bytes(path, MAX_JSON_BYTES))
+
+
+def _parse_record_json(data):
     def unique(pairs):
         result = {}
         for key, value in pairs:
@@ -149,7 +158,7 @@ def _record_json(path):
             result[key] = value
         return result
     try:
-        return json.loads(_record_bytes(path).decode('utf-8'), object_pairs_hook=unique,
+        return json.loads(data.decode('utf-8'), object_pairs_hook=unique,
             parse_constant=lambda value: (_ for _ in ()).throw(ValueError('nonfinite JSON number')))
     except (json.JSONDecodeError, UnicodeError, RecursionError) as exc:
         raise ValueError('invalid analysis JSON: ' + str(exc)) from exc
@@ -348,7 +357,7 @@ def prepare(root, backend, *, enabled=False, taxonomy=None, prompt='', max_secon
     # Applying this exact analysis changes the manifest revision. Repeating the
     # high-level analyze command must still reuse that accepted result instead
     # of spending another detector/provider call on its own output revision.
-    annotation = _record_json(safe_path(root, manifest['annotation']['path']))
+    annotation = _canonical_annotation(root, manifest)
     previous_id = annotation.get('extensions', {}).get('decomposition_analysis', {}).get('job')
     if previous_id:
         previous_job = _job(root, previous_id)
@@ -698,7 +707,7 @@ def apply(root, identifier):
     current = load_decomposition(root)
     # Recover a crash after the atomic decomposition replacement but before the
     # job state acknowledgement without creating another revision.
-    current_annotation = _record_json(safe_path(root, current['annotation']['path']))
+    current_annotation = _canonical_annotation(root, current)
     if current_annotation.get('extensions', {}).get('decomposition_analysis') != evidence:
         if _record_sha(Path(root) / 'decomposition.json', MAX_JSON_BYTES) != info['request']['base_manifest_sha256']:
             raise ValueError('decomposition changed since analysis request; preserve reviewer edits')
