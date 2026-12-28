@@ -5,6 +5,7 @@ It accepts records already checked by typography_contracts.validate_contract.
 File fonts, bent glyphs and 3D extrusion are deliberately outside this API.
 """
 from bisect import bisect_right
+from decimal import Context, Decimal, localcontext
 from functools import lru_cache
 import math
 
@@ -161,6 +162,18 @@ def _split(part, t):
     return [part[0], a, d, center], [center, e, c, part[-1]]
 
 
+def _part_length(part):
+    # Subtract the round-trip decimal coordinates before converting offsets
+    # to floats. Otherwise 10.3 - 10 can move a join many ulps past .3.
+    # Widening the snap tolerance by a world-coordinate ulp would also
+    # snap genuinely distinct distances near exactly represented controls.
+    with localcontext(Context(prec=34)):
+        origin = [Decimal(str(x)) for x in part[0]]
+        local = [tuple(float(Decimal(str(x))-a) for x, a in zip(point, origin))
+                 for point in part]
+    return math.dist(*local) if len(part) == 2 else _integral(local, 1)
+
+
 class _Path:
     def __init__(self, curve, alignment='left'):
         self.curve = curve
@@ -176,7 +189,7 @@ class _Path:
         cubic = self.kind == 'cubic_bezier'
         stride = 3 if cubic else 1
         self.parts = [points[i:i+stride+1] for i in range(0, len(points)-1, stride)]
-        lengths = [_integral(part, 1) if cubic else math.dist(*part) for part in self.parts]
+        lengths = [_part_length(part) for part in self.parts]
         self.length = math.fsum(lengths)
         # Signed distances keep short suffixes precise even on long paths.
         if alignment == 'right':

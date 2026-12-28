@@ -205,6 +205,25 @@ class LayoutTests(unittest.TestCase):
         self.assertEqual(glyphs[-1]['character'], 'C')
         self.assertEqual(glyphs[-1]['line'], 1)
 
+    def test_translated_decimal_join(self):
+        for kind in ('polyline', 'cubic_bezier'):
+            for alignment, start, corner, height in (
+                    ('left', 10, 10.3, 1),
+                    ('right', 9, 10, .3),
+                    ('center', 768, 768.3, .3)):
+                with self.subTest(kind=kind, alignment=alignment):
+                    y = 768 if alignment == 'right' else 0
+                    points = [[start, y], [corner, y], [corner, y+height]]
+                    if kind == 'cubic_bezier':
+                        points[1:1] = [[start+.1, y], [start+.2, y]]
+                        points[-1:-1] = [[corner, y+.1], [corner, y+.2]]
+                    s = spec('A')
+                    s.update(alignment=alignment, curve=dict(
+                        type=kind, glyph_fit='rigid', points_m=points))
+                    g = layout(s)['glyphs'][0]
+                    self.assertEqual(g['center'], (corner, y))
+                    self.assertEqual(g['origin'], (corner, y-.3))
+
     def test_join_uses_outgoing_tangent(self):
         curves = [
             dict(type='polyline', points_m=[[0, 0], [.9, 0], [.9, 2]], glyph_fit='rigid'),
