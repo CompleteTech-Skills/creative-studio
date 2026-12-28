@@ -627,28 +627,68 @@ def _consistent_bind_translations(translations, joint_worlds, inverses, toleranc
     return _halfspaces_intersect(constraints)
 
 
-def _bind_bake_preserves_positions(shapes, positions, skin, mesh_extent):
-    """Limit the sum of weighted bind errors to 0.01% of the transformed mesh span."""
+def _preserves_winding(triangles, baked, shifts):
+    """Compare face normals before any common reflection correction."""
+    for start in range(0, len(triangles), 8192):
+        a, b, c = triangles[start:start + 8192].T
+        ab, ac = baked[b] - baked[a], baked[c] - baked[a]
+        after = np.cross(ab, ac)
+        before = np.cross(ab + (shifts[b] - shifts[a]), ac + (shifts[c] - shifts[a]))
+        # A face already degenerate in both meshes has no winding to lose.
+        unchanged = np.all(before == after, axis=1)
+        if not np.all(unchanged | (np.einsum('ij,ij->i', before, after) > 0)):
+            return False
+    return True
+
+
+def _bind_bake_preserves_positions(shapes, positions, skin, baked, triangles, morphs):
+    """Limit weighted bind errors to 0.01% of the transformed base mesh span."""
     require(skin.indices.min() >= 0 and skin.indices.max() < len(shapes),
             'RIG_SKIN_INDEX', 'Joint indices must reference the skin joint array.')
-    # Subtract before applying the matrices so a common world offset cancels.
-    # The replacement binds all give the first shape at rest. Independent
-    # joint rotations can align shifts that cancel at rest, so sum lengths.
+    require(len(triangles) and triangles.min() >= 0 and triangles.max() < len(positions),
+            'RIG_TRIANGLES', 'Triangle indices are invalid.', asset=skin.mesh)
     differences = shapes[:, :3] - shapes[0, :3]
+    if not np.any(differences):
+        return True
+    limit = 1e-4 * np.max(np.ptp(baked, axis=0))
+    # Add signed weighted errors to the reference edges to recover the
+    # source edges without introducing a common world translation.
+    shifts = np.zeros_like(baked)
+    default_shifts = np.zeros_like(baked) if any(weight for _, weight in morphs) else None
     for start in range(0, len(positions), 8192):
         batch = slice(start, start + 8192)
         points = positions[batch]
         drift = np.zeros(len(points))
         for k in range(skin.indices.shape[1]):
+            weights = skin.weights[batch, k].astype(float, copy=False)
+            if not np.any(weights):
+                continue
             delta = differences[skin.indices[batch, k]]
             shift = np.einsum('nij,nj->ni', delta[:, :, :3], points) + delta[:, :, 3]
-            drift += np.hypot.reduce(shift, axis=1) * skin.weights[batch, k]
-        if not np.all(drift <= 1e-4 * mesh_extent):
+            shifts[batch] += shift * weights[:, None]
+            # Independent joint rotations can align errors. Morph weights
+            # can independently reach either end of [-2, 2], even when idle.
+            bound = np.hypot.reduce(shift, axis=1)
+            for values, amount in morphs:
+                change = np.einsum('nij,nj->ni', delta[:, :, :3], values[batch])
+                bound += 2 * np.hypot.reduce(change, axis=1)
+                if amount:
+                    default_shifts[batch] += change * (weights[:, None] * amount)
+            drift += bound * weights
+        if not np.all(drift <= limit):
             return False
+    if not _preserves_winding(triangles, baked, shifts):
+        return False
+    if default_shifts is not None:
+        default_shifts += shifts
+        for values, amount in morphs:
+            if amount:
+                baked += ((values - values[0]) @ shapes[0, :3, :3].T) * amount
+        return _preserves_winding(triangles, baked, default_shifts)
     return True
 
 
-def _consistent_bind_shapes(shapes, joint_worlds, positions, inverses=None, skin=None):
+def _consistent_bind_shapes(shapes, joint_worlds, positions, inverses=None, skin=None, triangles=None, morphs=()):
     """Compare in source units, with no tolerance derived from the world origin.
 
     glTF inverse binds are float32. Allow 64 float32 epsilons for accumulated
@@ -673,7 +713,7 @@ def _consistent_bind_shapes(shapes, joint_worlds, positions, inverses=None, skin
     return (np.all(np.hypot.reduce(linear - linear[0], axis=1) <= epsilon * linear_size)
             and _consistent_bind_translations(shapes[:, :3, 3], joint_worlds, inverses, epsilon * extent)
             and np.all(np.abs(shapes[:, 3, :] - shapes[0, 3, :]) <= epsilon)
-            and (skin is None or _bind_bake_preserves_positions(shapes, positions, skin, np.max(mesh_span))))
+            and (skin is None or _bind_bake_preserves_positions(shapes, positions, skin, mesh_offsets, triangles, morphs)))
 
 
 def _gltf_model(path, *, scale=1., limits=None, source_reader=None, _animation_targets=None) -> ImportedModel:
@@ -731,8 +771,6 @@ def _gltf_model(path, *, scale=1., limits=None, source_reader=None, _animation_t
                     js.append(ji);ws.append(we)
                 skin = SkinWeights(name, [ids[j] for j in joints], np.concatenate(js, axis=1), np.concatenate(ws, axis=1),
                                    np.array([np.linalg.inv(normalized[j]) for j in joints]), method='imported')
-                require(_consistent_bind_shapes(source_shapes, [world[j] for j in joints], positions, matrices, skin), 'RIG_BIND_SHAPE',
-                        'Inconsistent source bind shapes need explicit Blender repair; original bytes are preserved.')
                 matrix = np.diag([scale, scale, scale, 1.]) @ source_shapes[0]
             elif skeleton is not None:
                 skin = SkinWeights(name, [ids[node_id]], np.zeros((len(positions), 4), dtype=np.uint16),
@@ -769,18 +807,32 @@ def _gltf_model(path, *, scale=1., limits=None, source_reader=None, _animation_t
                     values = document.accessor(accessor).astype(float)
                     require(semantic in ('POSITION', 'NORMAL', 'TANGENT') and values.shape == positions.shape,
                             'RIG_MORPH_TOPOLOGY', 'Morph topology differs from source geometry.')
+                    if semantic == 'POSITION':
+                        # Keep source deltas until the bind replacement has been checked.
+                        fields[semantic] = values
+                        continue
                     linear = np.linalg.inv(matrix[:3, :3]) if semantic == 'NORMAL' else matrix[:3, :3].T
                     transformed = values @ linear
-                    if semantic != 'POSITION':
-                        require(semantic in direction_lengths, 'RIG_MORPH_ATTRIBUTE',
-                                'Direction morphs require the corresponding base attribute.')
-                        # Divide deltas by the SAME base length: normalization of
-                        # base + weighted deltas then commutes with this baking.
-                        transformed = transformed/direction_lengths[semantic]
-                    fields[semantic] = transformed
-                fields.setdefault('POSITION', np.zeros_like(positions));morphs[morph_name] = fields
+                    require(semantic in direction_lengths, 'RIG_MORPH_ATTRIBUTE',
+                            'Direction morphs require the corresponding base attribute.')
+                    # Divide deltas by the SAME base length: normalization of
+                    # base + weighted deltas then commutes with this baking.
+                    fields[semantic] = transformed/direction_lengths[semantic]
+                morphs[morph_name] = fields
             defaults = node.get('weights', source_mesh.get('weights', [0.]*len(morphs)))
             require(len(defaults) == len(morphs), 'RIG_MORPH_TOPOLOGY', 'Default morph weight count is invalid.')
+            if 'skin' in node:
+                require(all(isinstance(w, (int, float)) and -2 <= w <= 2 for w in defaults),
+                        'RIG_MORPH_RANGE', 'Default morph weights must reference targets within [-2, 2].')
+                deltas = [(fields['POSITION'], amount) for fields, amount in zip(morphs.values(), defaults)
+                          if 'POSITION' in fields]
+                require(_consistent_bind_shapes(source_shapes, [world[j] for j in joints], positions,
+                                                matrices, skin, triangles, deltas), 'RIG_BIND_SHAPE',
+                        'Inconsistent source bind shapes need explicit Blender repair; original bytes are preserved.')
+                del deltas
+            for fields in morphs.values():
+                fields['POSITION'] = (fields['POSITION'] @ matrix[:3, :3].T if 'POSITION' in fields
+                                      else np.zeros_like(positions))
             if np.linalg.det(matrix[:3, :3]) < 0:triangles = triangles[:, [0, 2, 1]]
             mesh = Mesh(name, transform_points(matrix, positions), triangles,
                         primitive.get('material', default_material), decoded_attributes, morphs,

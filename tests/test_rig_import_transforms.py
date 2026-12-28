@@ -197,9 +197,9 @@ class RigBindShapeScaleTests(unittest.TestCase):
         self.assertFalse(_consistent_bind_shapes(shapes, worlds, positions))
 
     def synthetic(self, size, offset, delta=0, linear=0, *, x_scale=1, y_delta=0, child_x=None,
-                  y_columns=None, child_weight=1):
+                  y_columns=None, child_weight=1, vertices=None, x_shear=0, morphs=()):
         builder = GltfBuilder()
-        positions = builder.accessor([[0, 0, 0], [size, 0, 0], [0, size, 0]], 'VEC3', bounds=True)
+        positions = builder.accessor(vertices or [[0, 0, 0], [size, 0, 0], [0, size, 0]], 'VEC3', bounds=True)
         joints = builder.accessor([[0, 0, 0, 0]]*2 + [[0, 1, 0, 0]], 'VEC4', 5123)
         weights = builder.accessor([[1, 0, 0, 0]]*2 + [[1-child_weight, child_weight, 0, 0]], 'VEC4')
         inverse = [np.eye(4), np.eye(4)]
@@ -212,6 +212,7 @@ class RigBindShapeScaleTests(unittest.TestCase):
         inverse[1][1, 3] += delta
         inverse[1][1, 1] += y_delta
         inverse[1][0, 0] += linear
+        inverse[1][1, 0] += x_shear
         if y_columns is not None:
             for matrix, column in zip(inverse, y_columns):
                 matrix[:3, 1] = column
@@ -220,9 +221,42 @@ class RigBindShapeScaleTests(unittest.TestCase):
                                    dict(translation=child), dict(mesh=0, skin=0)],
                             skins=[dict(joints=[0, 1], inverseBindMatrices=builder.accessor(inverse, 'MAT4'))],
                             scenes=[dict(nodes=[0, 2])])
+        if morphs:
+            mesh = builder.json['meshes'][0]
+            mesh['primitives'][0]['targets'] = [
+                dict(POSITION=builder.accessor(values, 'VEC3', bounds=True)) for values, _ in morphs]
+            mesh['weights'] = [weight for _, weight in morphs]
         path = self.root/'synthetic.glb'
         builder.write(path)
         return path
+
+    def test_different_joint_translations_cannot_reverse_thin_triangle(self):
+        for height in (.001, 1):
+            with self.subTest(height=height):
+                # In the second case only the default morph makes the face thin.
+                vertices = [[0, 0, 0], [1000, 0, 0], [0, height, 0]]
+                morphs = () if height == .001 else [([[0, 0, 0]]*2 + [[0, -.999, 0]], 1)]
+                source = self.synthetic(1, 0, -.0005, vertices=vertices, morphs=morphs)
+                self.assertIsNotNone(load_character_model(source).skeleton)
+                changed = self.synthetic(1, 0, -.002, vertices=vertices, morphs=morphs)
+                with self.assertRaises(RigError) as caught:
+                    load_character_model(changed)
+                self.assertEqual(caught.exception.report['code'], 'RIG_BIND_SHAPE')
+
+    def test_morphs_expose_bind_error_on_unused_base_axis(self):
+        vertices = [[0, 0, 0], [0, 1, 0], [0, 0, 1]]
+        # X is unused at rest. Two idle targets can add at opposite weight limits.
+        for shear, defaults in ((.05, [1]), (.00003, [0, 0]), (.00002, [0, 0])):
+            with self.subTest(shear=shear):
+                morphs = [([[(-1)**i, 0, 0]]*3, weight) for i, weight in enumerate(defaults)]
+                source = self.synthetic(1, 0, vertices=vertices, x_scale=10000, x_shear=shear, morphs=morphs)
+                if shear == .00002:
+                    mesh = load_character_model(source).geometry.meshes[0]
+                    np.testing.assert_array_equal(mesh.morphs['morph-0']['POSITION'], [[10000, 0, 0]]*3)
+                else:
+                    with self.assertRaises(RigError) as caught:
+                        load_character_model(source)
+                    self.assertEqual(caught.exception.report['code'], 'RIG_BIND_SHAPE')
 
     def test_large_x_scale_cannot_hide_weighted_y_mismatch(self):
         valid = self.synthetic(1, 0, x_scale=10000)
