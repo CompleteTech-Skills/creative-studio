@@ -113,6 +113,46 @@ class MeshTests(unittest.TestCase):
         validate_contract(value)
         self.assertTrue(mesh_pattern(value)['panels']['a']['triangles'])
 
+    def test_wrap_on_each_triangle_edge(self):
+        for start in range(3):
+            with self.subTest(start=start):
+                right = [90.010, 0]
+                contour = [[90.006, .005], [90.002, 0], right]
+                p = panel('a', contour[start:] + contour[:start])
+                p['placement']['cylinder_radius_m'] = .008 / math.tau
+                value = pattern(p)
+                validate_contract(value)
+                with self.assertRaisesRegex(ValueError, 'collapsed.*triangle'):
+                    mesh_pattern(value)
+                right[0] = 90.009
+                validate_contract(value)
+                self.assertEqual(len(mesh_pattern(value)['panels']['a']['triangles']), 1)
+
+    def test_projection_after_rotated_placement_translation(self):
+        p = panel('a', [[0, 0], [.004, 0], [0, .002]])
+        p['placement'].update(anchor_role='torso', translation_m=[100, 0, -40],
+                              rotation=[0, math.sin(math.pi/8), 0, math.cos(math.pi/8)])
+        matrix = [[1, 0, 1, 0], [0, 1, 0, 0], [0, 0, 0, 0], [0, 0, 0, 1]]
+        value = pattern(p)
+        validate_contract(value)
+        with self.assertRaisesRegex(ValueError, 'collapsed.*triangle'):
+            mesh_pattern(value, anchors={'torso': matrix})
+        matrix[0][2] = .5
+        self.assertEqual(len(mesh_pattern(value, anchors={'torso': matrix})['panels']['a']['triangles']), 1)
+
+    def test_projection_of_translated_quarter_turn(self):
+        p = panel('a', [[0, 0], [.004, 0], [0, .002]])
+        # From pi/2 to pi, the chord loses one radius in both x and z.
+        p['placement'].update(anchor_role='torso', translation_m=[100, 0, -40],
+                              pattern_origin_m=[-.004, 0], cylinder_radius_m=.008 / math.pi)
+        matrix = [[1, 0, -1, 0], [0, 1, 0, 0], [0, 0, 0, 0], [0, 0, 0, 1]]
+        value = pattern(p)
+        validate_contract(value)
+        with self.assertRaisesRegex(ValueError, 'collapsed.*triangle'):
+            mesh_pattern(value, anchors={'torso': matrix})
+        matrix[0][2] = 1
+        self.assertEqual(len(mesh_pattern(value, anchors={'torso': matrix})['panels']['a']['triangles']), 1)
+
     def test_rejects_translated_rank_one_anchor(self):
         p = panel('a', [[0, 0], [.002, 0], [0, .001]])
         p['triangle_target_edge_m'] = .02

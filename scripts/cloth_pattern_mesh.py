@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import math
 
-from cloth_pattern_contracts import place_point, _inside
+from cloth_pattern_contracts import place_point, _inside, _rotate
 from cloth_pattern_seams import sample_boundaries
 
 MAX_VERTICES = 2000
@@ -23,20 +23,36 @@ def _cross_3d(points):
     return math.hypot(u[1]*v[2]-u[2]*v[1], u[2]*v[0]-u[0]*v[2], u[0]*v[1]-u[1]*v[0])
 
 
-def _cylinder_cross(a, b, c, radius):
-    # Measure chords relative to a before a distant origin can perturb the angles.
-    def chord(point):
-        circumference = math.tau * radius
-        dx = math.remainder(point[0] - a[0], circumference)
-        # Both stored endpoints may have rounded before their difference was taken.
-        uncertainty = (math.ulp(point[0]) + math.ulp(a[0])) / 2 + math.ulp(circumference)
-        if abs(dx) <= uncertainty:
-            dx = 0.0
-        angle = dx / radius
-        return (radius * math.sin(angle), point[1] - a[1],
-                -2 * radius * math.sin(angle / 2) ** 2)
+def _chord(a, b, radius):
+    """Cylinder edge in the tangent, axial and radial basis at a."""
+    circumference = math.tau * radius
+    dx = math.remainder(b[0] - a[0], circumference)
+    # Both stored endpoints may have rounded before their difference was taken.
+    uncertainty = (math.ulp(b[0]) + math.ulp(a[0])) / 2 + math.ulp(circumference)
+    if abs(dx) <= uncertainty:
+        dx = 0.0
+    angle = dx / radius
+    return (radius * math.sin(angle), b[1] - a[1],
+            -2 * radius * math.sin(angle / 2) ** 2)
 
-    return _cross_3d([(0, 0, 0), chord(b), chord(c)])
+
+def _cylinder_cross(a, b, c, radius):
+    # Each edge must be measured directly to account for endpoint rounding.
+    return min(_cross_3d([(0, 0, 0), _chord(u, v, radius), _chord(u, w, radius)])
+               for u, v, w in ((a, b, c), (b, c, a), (c, a, b)))
+
+
+def _placed_edge(placement, a, b):
+    # Form differences before either translation can perturb a projection.
+    radius = placement['cylinder_radius_m']
+    if radius is None:
+        edge = (b[0] - a[0], b[1] - a[1], 0.)
+    else:
+        x, y, z = _chord(a, b, radius)
+        angle = (a[0] - placement['pattern_origin_m'][0]) / radius
+        sine, cosine = math.sin(angle), math.cos(angle)
+        edge = (x * cosine + z * sine, y, z * cosine - x * sine)
+    return _rotate(placement['rotation'], edge)
 
 
 def _triangulate(points, boundary, target, budget):
@@ -187,7 +203,7 @@ def mesh_pattern(pattern, *, anchors=None, max_vertices=MAX_VERTICES):
             xyz = [result['positions'][offset+i] for i in (a, b, c)]
             cross = _cross_3d(xyz)
             flat_edge = max(math.dist(pts[i], pts[j]) for i, j in ((a,b), (b,c), (c,a)))
-            edges = [[wrapped[k][j] - wrapped[a][j] for j in range(3)] for k in (b, c)]
+            edges = [_placed_edge(p['placement'], pts[a], pts[k]) for k in (b, c)]
             linear = [tuple(sum(matrix[i][j] * edge[j] for j in range(3)) for i in range(3))
                       for edge in edges]
             linear_points = [(0, 0, 0), *linear]

@@ -181,11 +181,16 @@ def place_point(placement, point):
     radius = placement['cylinder_radius_m']
     # The cylinder is unrolled onto the pattern, so wrapping stretches nothing.
     x, z = (x, 0.) if radius is None else (radius * math.sin(x / radius), radius * math.cos(x / radius))
-    i, j, k, w = placement['rotation']
-    turn = (2 * (j * z - k * y), 2 * (k * x - i * z), 2 * (i * y - j * x))
-    turned = (x + w * turn[0] + j * turn[2] - k * turn[1], y + w * turn[1] + k * turn[0] - i * turn[2],
-              z + w * turn[2] + i * turn[1] - j * turn[0])
+    turned = _rotate(placement['rotation'], (x, y, z))
     return tuple(a + b for a, b in zip(turned, placement['translation_m']))
+
+
+def _rotate(rotation, vector):
+    x, y, z = vector
+    i, j, k, w = rotation
+    turn = (2 * (j * z - k * y), 2 * (k * x - i * z), 2 * (i * y - j * x))
+    return (x + w * turn[0] + j * turn[2] - k * turn[1], y + w * turn[1] + k * turn[0] - i * turn[2],
+            z + w * turn[2] + i * turn[1] - j * turn[0])
 
 
 def _check(condition, code, message, where, **details):
