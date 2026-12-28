@@ -8,8 +8,16 @@ export function inspectIntersection(intersection, snap = 'point') {
   if (!['point', 'edge', 'vertex'].includes(snap)) throw new Error('Unknown snap mode');
   const {object, face, point} = intersection;
   if (!object?.isMesh || !face || !point) throw new Error('A mesh triangle intersection is required');
+  let worldMatrix = object.matrixWorld;
+  if (object.isInstancedMesh || object.isBatchedMesh) {
+    const id = object.isInstancedMesh ? intersection.instanceId : intersection.batchId;
+    if (!Number.isInteger(id) || id < 0) throw new Error('An instance or batch ID is required');
+    const localMatrix = new THREE.Matrix4();
+    object.getMatrixAt(id, localMatrix);
+    worldMatrix = new THREE.Matrix4().multiplyMatrices(object.matrixWorld, localMatrix);
+  }
   const indices = [face.a, face.b, face.c];
-  const vertices = indices.map(index => object.getVertexPosition(index, new THREE.Vector3()).applyMatrix4(object.matrixWorld));
+  const vertices = indices.map(index => object.getVertexPosition(index, new THREE.Vector3()).applyMatrix4(worldMatrix));
   const triangle = new THREE.Triangle(...vertices);
   // getBarycoord returns null for a zero-area triangle.
   if (triangle.getArea() === 0) throw new Error('Degenerate posed triangle');

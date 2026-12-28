@@ -51,4 +51,37 @@ geo.deleteAttribute('uv'); assert.equal(inspectIntersection(skinHit).uv, null);
 geo.setAttribute('position', new THREE.Float32BufferAttribute([0,0,0, 0,0,0, 0,0,0], 3));
 assert.throws(() => inspectIntersection(skinHit), /degenerate/i);
 assert.throws(() => inspectIntersection(hit, 'bad'), /snap/i);
+
+// Per-instance transforms are applied before the mesh's world transform.
+const instanceGeometry = new THREE.BufferGeometry();
+instanceGeometry.setAttribute('position', new THREE.Float32BufferAttribute([0,0,0, 2,0,0, 0,2,0], 3));
+instanceGeometry.setAttribute('uv', new THREE.Float32BufferAttribute([0,0, 1,0, 0,1], 2));
+const instanceMaterial = new THREE.MeshBasicMaterial({side: THREE.DoubleSide});
+const instances = new THREE.InstancedMesh(instanceGeometry, instanceMaterial, 2);
+instances.setMatrixAt(0, new THREE.Matrix4().makeTranslation(-10, 0, 0));
+instances.setMatrixAt(1, new THREE.Matrix4().makeTranslation(10, 0, 0));
+instances.position.set(3, 4, 0); instances.scale.set(2, 3, 1); instances.updateMatrixWorld(true);
+const instanceHit = new THREE.Raycaster(new THREE.Vector3(23.5, 4.75, 5), new THREE.Vector3(0,0,-1)).intersectObject(instances)[0];
+assert.equal(instanceHit.instanceId, 1);
+const instancePick = inspectIntersection(instanceHit);
+vector(instancePick.point, [23.5, 4.75, 0]); near(instancePick.uv.x, .125); near(instancePick.uv.y, .125);
+vector(inspectIntersection(instanceHit, 'vertex').point, [23, 4, 0]);
+vector(inspectIntersection(instanceHit, 'edge').point, [23, 4.75, 0]);
+assert.throws(() => inspectIntersection({...instanceHit, instanceId: undefined}), /ID/);
+
+const batch = new THREE.BatchedMesh(2, 6, 6, instanceMaterial);
+batch.addGeometry(instanceGeometry); // The hit geometry starts at a nonzero vertex offset.
+const geometryId = batch.addGeometry(instanceGeometry);
+batch.addInstance(geometryId);
+const batchId = batch.addInstance(geometryId);
+batch.setMatrixAt(0, new THREE.Matrix4().makeTranslation(-10, 0, 0));
+batch.setMatrixAt(batchId, new THREE.Matrix4().makeTranslation(10, 0, 0));
+batch.position.set(3, 4, 0); batch.scale.set(2, 3, 1); batch.updateMatrixWorld(true);
+const batchHit = new THREE.Raycaster(new THREE.Vector3(23.5, 4.75, 5), new THREE.Vector3(0,0,-1)).intersectObject(batch)[0];
+assert.equal(batchHit.batchId, batchId);
+const batchPick = inspectIntersection(batchHit);
+vector(batchPick.point, [23.5, 4.75, 0]); near(batchPick.uv.x, .125); near(batchPick.uv.y, .125);
+vector(inspectIntersection(batchHit, 'vertex').point, [23, 4, 0]);
+vector(inspectIntersection(batchHit, 'edge').point, [23, 4.75, 0]);
+assert.throws(() => inspectIntersection({...batchHit, batchId: undefined}), /ID/);
 console.log('surface picking tests passed');
