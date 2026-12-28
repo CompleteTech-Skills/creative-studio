@@ -617,7 +617,7 @@ class FileTests(unittest.TestCase):
                 self.fails(payload, code, '--file')
         self.fails(b'"alice"', 'STEREO_KIND', '/')
         self.fails(edit(rig(), 'kind', 'alice'), 'STEREO_KIND', '/kind')
-        with mock.patch.object(camera3d_stereo, 'MAX_RECORD_BYTES', 10):
+        with mock.patch.object(camera3d_contracts, 'MAX_BYTES', 10):
             self.fails(rig(camera=None), 'STEREO_LIMIT', '--file')
 
     def test_overlong_folder_is_private(self):
@@ -632,7 +632,7 @@ class FileTests(unittest.TestCase):
                             (RigError('RIG_PAYLOAD_IO', HOME), 'RIG_PAYLOAD_IO'),
                             (RuntimeError(HOME), 'STEREO_IO')):
             with self.subTest(code=code), mock.patch.object(camera3d_stereo, 'open_payload', side_effect=error):
-                report = self.fails(None, code, '--file')
+                report = self.fails(rig(), code, '/camera')
                 self.assertEqual(report['message'], 'Cannot safely open this file.')
 
     def test_locations_are_not_repeated(self):
@@ -642,11 +642,15 @@ class FileTests(unittest.TestCase):
             self.fails(None, 'STEREO_IO')
         self.fails(rig(camera=None), 'STEREO_IO', root=self.root / 'missing')
         self.assertFalse(self.run_cli('validate', '--file', self.root)['ok'])
-        with mock.patch.object(camera3d_stereo, 'open_payload', side_effect=PermissionError(13, 'denied', HOME)):
+        with mock.patch.object(camera3d_contracts, '_read_payload', side_effect=PermissionError(13, 'denied', HOME)):
             self.fails(rig(camera=None), 'STEREO_IO', '--file')
 
     # Creating a link needs a privilege on Windows, and a skipped test would fail the delivery check there.
     if os.name != 'nt':
+        def test_document_filename_must_be_portable(self):
+            report = self.fails(rig(camera=None), 'RIG_PATH', '--file', name='alice:01.json')
+            self.assertEqual(report['message'], 'Cannot safely open this file.')
+
         def test_links_are_refused(self):
             (self.root / 'link.json').symlink_to(self.root / 'main-camera.json')
             self.fails(rig(camera=reference('link.json', self.camera)), 'RIG_SYMLINK', '/camera')

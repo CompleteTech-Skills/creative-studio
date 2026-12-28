@@ -15,7 +15,7 @@ from camera3d_stereo_contracts import (CAMERA, CUBE_FACES, DEFAULT_IPD_M, EYES, 
                                        MAX_FILE_BYTES, MAX_PIXELS, MAX_SIDE, PACKINGS, PROJECTION_MODES,
                                        STAGE, VERSION, decode_record, file_references, is_request, register_path,
                                        validate_document, validate_request)
-from rig_errors import RigError, decode_json, open_payload, require
+from rig_errors import RigError, decode_json, open_payload, portable_name, require
 
 MAX_RECORD_BYTES = camera3d_contracts.MAX_BYTES
 
@@ -56,9 +56,23 @@ def _open(root, name, where):
                        stage=STAGE) from None
 
 
-def _read_record(root, name, where, sha256=None, *, camera=False):
-    with _open(root, name, where) as (stream, _):
-        payload = stream.read(MAX_RECORD_BYTES + 1)
+def _read_input(path):
+    """Standalone requests accept local filenames. Never expose reader errors."""
+    try:
+        return camera3d_contracts._read_payload(path)
+    except FileNotFoundError:
+        code = 'RIG_MISSING_ASSET'
+    except camera3d_contracts.DocumentSymlinkError:
+        code = 'RIG_SYMLINK'
+    except camera3d_contracts.DocumentSizeError:
+        raise RigError('STEREO_LIMIT', 'The JSON record is too large.', stage=STAGE,
+                       asset='--file', expected=MAX_RECORD_BYTES) from None
+    except (OSError, RuntimeError, ValueError):
+        code = 'STEREO_IO'
+    raise RigError(code, 'Cannot safely open this file.', stage=STAGE, asset='--file')
+
+
+def _decode_record(payload, where, sha256=None, *, camera=False):
     require(len(payload) <= MAX_RECORD_BYTES, 'STEREO_LIMIT', 'The JSON record is too large.', stage=STAGE,
             asset=where, expected=MAX_RECORD_BYTES)
     digest = hashlib.sha256(payload).hexdigest()
@@ -90,7 +104,9 @@ def _verify(root, value, paths, referenced, prefix=''):
             require(digest.hexdigest() == item['sha256'], 'STEREO_HASH',
                     'File content does not match its declared SHA-256.', stage=STAGE, asset=where)
             continue
-        document, _ = _read_record(root, item['path'], where, item['sha256'], camera=item['kind'] == CAMERA)
+        with _open(root, item['path'], where) as (stream, _):
+            payload = stream.read(MAX_RECORD_BYTES + 1)
+        document, _ = _decode_record(payload, where, item['sha256'], camera=item['kind'] == CAMERA)
         try:
             if item['kind'] == CAMERA:
                 camera3d_contracts.validate(document, 'camera')
@@ -156,13 +172,17 @@ def validate_file(path, root=None):
     parent, name = os.path.split(os.fspath(path))
     folder = _resolve_directory(parent or '.', 'The folder of --file')
     root = folder if root is None else _resolve_directory(os.fspath(root), '--root')
-    document, digest = _read_record(folder, name, '--file')
+    document, digest = _decode_record(_read_input(path), '--file')
     if is_request(document):
         try:
             validate_request(document)
         except ValueError as exc:
             raise RequestError('Validation failed: ' + str(exc)) from None
         return dict(valid=True, kind=document['kind'], schema_version=1)
+    try:
+        portable_name(name)
+    except RigError:
+        raise RigError('RIG_PATH', 'Cannot safely open this file.', stage=STAGE, asset='--file') from None
     value = validate_document(document)
     files, referenced = {}, set()
     relative = _relative_under_root(folder, name, root)

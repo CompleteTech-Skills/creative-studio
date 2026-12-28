@@ -1,4 +1,5 @@
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -89,6 +90,19 @@ class StereoContractsTests(unittest.TestCase):
                        dict(width=0), dict(height=True), dict(layout='unknown')):
             with self.subTest(change=change), self.assertRaises(ValueError):
                 contracts.validate(pano(**change))
+
+    if os.name == 'posix':
+        def test_cli_local_request_filename(self):
+            with tempfile.TemporaryDirectory() as directory:
+                path = Path(directory) / 'shot:01.json'
+                for request in (rig(), pano()):
+                    with self.subTest(kind=request['kind']):
+                        path.write_text(json.dumps(request), encoding='utf-8')
+                        result = subprocess.run([sys.executable, '-S', str(CLI), 'validate', '--file', str(path)],
+                                                capture_output=True, text=True)
+                        self.assertEqual(result.returncode, 0, result.stderr)
+                        self.assertEqual(json.loads(result.stdout),
+                                         dict(valid=True, kind=request['kind'], schema_version=1))
 
     def test_cli_malformed_requests_keep_standalone_errors(self):
         with tempfile.TemporaryDirectory() as directory:
