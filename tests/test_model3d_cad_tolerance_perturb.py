@@ -80,6 +80,26 @@ class DeviationTests(unittest.TestCase):
         with self.assertRaises((ValueError, RigError)):
             visualize_deviation(self.nominal, changed, self.normals, scale_m=1)
 
+    def test_complex_normals_are_rejected_before_conversion(self):
+        normals = np.tile(np.array([0, 0, 1 + 2j]), (5, 1))
+        with self.assertRaises(ValueError):
+            visualize_deviation(self.nominal, self.perturbed, normals, scale_m=1)
+
+    def test_integer_coordinates_outside_float64_exact_range_are_rejected(self):
+        for dtype, coordinate in [(np.int64, 2**53 + 1),
+                                  (np.int64, -(2**53 + 1)),
+                                  (np.uint64, 2**53 + 1)]:
+            for bad_mesh in ('nominal', 'perturbed'):
+                with self.subTest(dtype=dtype, coordinate=coordinate, mesh=bad_mesh):
+                    positions = np.array([[2**53, 0, 0], [2**53, 1, 0],
+                                          [2**53, 0, 1]], dtype=dtype)
+                    nominal = Geometry([Mesh('part', positions, np.array([[0, 1, 2]]))], materials=[{}])
+                    perturbed = deepcopy(nominal)
+                    target = nominal if bad_mesh == 'nominal' else perturbed
+                    target.meshes[0].positions[:, 0] = coordinate
+                    with self.assertRaises((ValueError, RigError)):
+                        visualize_deviation(nominal, perturbed, np.tile([1., 0., 0.], (3, 1)), scale_m=.5)
+
 
 if __name__ == '__main__':
     unittest.main()

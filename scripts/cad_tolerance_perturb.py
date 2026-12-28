@@ -37,7 +37,10 @@ def visualize_deviation(nominal, perturbed, reference_normals, *, scale_m):
     if a.positions.shape != b.positions.shape or not np.array_equal(a.triangles, b.triangles):
         raise ValueError('vertex counts and ordered triangle connectivity must match')
     try:
-        normals = np.asarray(reference_normals, dtype=np.float64)
+        normals = np.asarray(reference_normals)
+        if np.iscomplexobj(normals):
+            raise ValueError('reference normals must be real')
+        normals = np.asarray(normals, dtype=np.float64)
     except (TypeError, ValueError, OverflowError) as exc:
         raise ValueError('reference normals must be finite unit vectors') from exc
     if normals.shape != a.positions.shape or not np.isfinite(normals).all():
@@ -46,6 +49,11 @@ def visualize_deviation(nominal, perturbed, reference_normals, *, scale_m):
         lengths = np.linalg.norm(normals, axis=1)
     if not np.all(np.isfinite(lengths) & (np.abs(lengths - 1) <= 1e-6)):
         raise ValueError('reference normals must be unit vectors')
+    for positions in (a.positions, b.positions):
+        if positions.dtype.kind in 'iu' and (
+                np.any(positions > 2**53) or
+                (positions.dtype.kind == 'i' and np.any(positions < -(2**53)))):
+            raise ValueError('integer coordinates exceed exact float64 precision')
     with np.errstate(over='ignore', invalid='ignore'):
         delta = np.asarray(b.positions, dtype=np.float64) - np.asarray(a.positions, dtype=np.float64)
         signed = np.einsum('ij,ij->i', delta, normals)
