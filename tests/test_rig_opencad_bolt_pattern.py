@@ -92,6 +92,25 @@ class BoltPatternTests(unittest.TestCase):
             expand_pattern({**pattern, 'count': 2, 'pitch_diameter': 2 * tiny,
                             'clearance_diameter': 3 * tiny}, plane)
 
+    def test_oblique_rounding_cannot_hide_overlap(self):
+        plane = {'center': (1e15, 0, 0), 'normal': (1, -1, 0),
+                 'reference': (1, 1, 0)}
+        grid = {'type': 'rect_grid', 'columns': 2, 'rows': 1,
+                'pitch_x': .01, 'pitch_y': 0, 'clearance_diameter': .006}
+        with self.assertRaises(ValueError):
+            expand_pattern(grid, plane)
+
+    def test_translated_tangent_patterns(self):
+        plane = {'center': (3, 0, 0), 'normal': (0, 0, 1),
+                 'reference': (1, 0, 0)}
+        grid = {'type': 'rect_grid', 'columns': 2, 'rows': 1,
+                'pitch_x': .004, 'pitch_y': 0, 'clearance_diameter': .004}
+        circle = {'type': 'bolt_circle', 'count': 6, 'pitch_diameter': .008,
+                  'clearance_diameter': .004}
+        for pattern, count in ((grid, 2), (circle, 6)):
+            with self.subTest(pattern=pattern):
+                self.assertEqual(len(expand_pattern(pattern, plane)), count)
+
     def test_world_rounding_cannot_destroy_clearance(self):
         plane = {'center': (1e15, 0, 0), 'normal': (0, 0, 1), 'reference': (1, 0, 0)}
         grid = {'type': 'rect_grid', 'columns': 2, 'rows': 1,

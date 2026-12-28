@@ -127,26 +127,40 @@ def expand_pattern(pattern, plane, *, max_instances=MAX_INSTANCES):
                         (row - (rows - 1) / 2) * pitch_y)
                        for row in range(rows) for col in range(columns))
         for u, v in offsets:
-            yield tuple(c + u*a + v*b for c, a, b in zip(center, x, y))
+            offset = tuple(u*a + v*b for a, b in zip(x, y))
+            point = tuple(c + u*a + v*b for c, a, b in zip(center, x, y))
+            yield point, offset
 
     # Spatial buckets find all potentially overlapping rounded world centers
     # before allocating placement dictionaries. Integer ratios avoid overflow
     # and loss of precision when coordinates are large or the diameter is tiny.
     dn, dd = diameter.as_integer_ratio()
     buckets = {}
-    for point in centers():
+    for point, offset in centers():
+        # Bound rounding along the bore axis. Otherwise a 3D bucket search
+        # could miss axes that are close in the plane but far apart in Z.
+        allowance = min(diameter * 1e-6,
+                        2 * math.hypot(*(math.ulp(c) for c in point))
+                        + 8 * math.ulp(diameter))
+        drift = math.fsum(((p - c) - o) * axis
+                          for p, c, o, axis in zip(point, center, offset, z))
+        if abs(drift) > allowance:
+            raise ValueError('world coordinates cannot preserve the flange plane')
         key = tuple((n * dd) // (d * dn)
                     for n, d in (coordinate.as_integer_ratio() for coordinate in point))
-        for delta in product((-1, 0, 1), repeat=3):
+        for delta in product((-2, -1, 0, 1, 2), repeat=3):
             neighbor = tuple(k + step for k, step in zip(key, delta))
-            for other in buckets.get(neighbor, ()):
-                distance = math.dist(point, other)
-                # Projection and distance need a few more rounding steps than
-                # the local chord. Keep the allowance relative to bore size.
-                if distance < diameter and not math.isclose(
-                        distance, diameter, rel_tol=8 * math.ulp(1.0)):
+            for other, other_allowance in buckets.get(neighbor, ()):
+                difference = tuple(a - b for a, b in zip(point, other))
+                distance = math.hypot(math.fsum(a*b for a, b in zip(difference, x)),
+                                      math.fsum(a*b for a, b in zip(difference, y)))
+                # Permit normal coordinate rounding, but never hide a material
+                # loss of clearance at very large translations.
+                pair_allowance = min(diameter * 1e-6,
+                                     allowance + other_allowance)
+                if distance < diameter - pair_allowance:
                     raise ValueError('world coordinates cannot preserve bore clearance')
-        buckets.setdefault(key, []).append(point)
+        buckets.setdefault(key, []).append((point, allowance))
 
     return [{'center': point, 'x_axis': x, 'y_axis': y, 'z_axis': z}
-            for point in centers()]
+            for point, _ in centers()]
