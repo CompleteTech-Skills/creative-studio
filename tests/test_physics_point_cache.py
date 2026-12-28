@@ -1,4 +1,6 @@
 """Tests for the deliberately narrow, fixed-topology USDA cache."""
+from ctypes import c_float
+import hashlib
 import math
 from pathlib import Path
 import re
@@ -34,6 +36,30 @@ class PointCacheTests(unittest.TestCase):
             for point, result in zip(points, actual):
                 for expected, got in zip(point, result):
                     self.assertLessEqual(abs(expected - got), 1e-5)
+
+    def test_point3f_rounding_and_underflow_before_writing_and_hashing(self):
+        points = [(100000001.0, 1e-50, -1e-50), (0.1, -0.3, 2**-149),
+                  (1, 0, 0), (0, 1, 0)]
+        expected = [tuple(c_float(v).value for v in point) for point in points]
+        payload = ', '.join(map(str, expected)).encode('ascii')
+        digest = hashlib.sha256(payload).hexdigest()
+        time = 100000001.0
+        data = encode_cache(self.triangles, [(time, points)])
+        self.assertIn(b'100000001.0: [' + payload + b']', data)
+        self.assertEqual(frame_hash(points), digest)
+        _, samples = decode_cache(data, self.triangles, {time: digest})
+        self.assertEqual(samples, [(time, expected)])
+
+    def test_rejects_noncanonical_point3f_even_with_matching_hash(self):
+        points = [(100000000.0, 0.0, 0.0)] * 4
+        data = encode_cache(self.triangles, [(0, points)])
+        for value in (100000001.0, 1e-50):
+            altered = [(value, 0.0, 0.0)] + points[1:]
+            raw = ', '.join(map(str, altered)).encode('ascii')
+            modified = data.replace(b'100000000.0', str(value).encode('ascii'), 1)
+            for digest in (hashlib.sha256(raw).hexdigest(), frame_hash(altered)):
+                with self.subTest(value=value, digest=digest), self.assertRaises(ValueError):
+                    decode_cache(modified, self.triangles, {0: digest})
 
     def test_requires_polygonal_mesh(self):
         data = encode_cache(self.triangles, self.samples)

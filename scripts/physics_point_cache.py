@@ -3,7 +3,8 @@
 This is an intentionally closed ASCII profile, not a general USD parser. Times
 are USD time codes (the caller chooses their rate). `decode_cache` requires
 independently retained topology and SHA-256 identities keyed by every time.
-Hashes cover the canonical ASCII representation of each ordered point array.
+Positions round to float32 before writing and hashing, including underflow
+to signed zero. Hashes cover the canonical ASCII text of each ordered array.
 Neither hashes nor topology authenticate an untrusted source by themselves.
 """
 from __future__ import annotations
@@ -11,6 +12,7 @@ from __future__ import annotations
 import hashlib
 import math
 import re
+import struct
 
 from model3d_contracts import LIMITS
 
@@ -22,6 +24,7 @@ SUBDIVISION = '    uniform token subdivisionScheme = "none"\n'
 # Bound Python object overhead as well as the serialized file.
 MAX_TOTAL_POINTS = min(MAX_BYTES // 64, LIMITS['memory_bytes'] // 256)
 MAX_FLOAT32 = 3.4028234663852886e38
+_POINT3F = struct.Struct(">3f")
 
 
 def _number(value):
@@ -50,6 +53,12 @@ def _time(value):
     return result
 
 
+def _point3f(vector):
+    if any(abs(v) > MAX_FLOAT32 for v in vector):
+        raise ValueError('Coordinate exceeds point3f range')
+    return _POINT3F.unpack(_POINT3F.pack(*vector))
+
+
 def _points(points):
     if not isinstance(points, (list, tuple)) or not 1 <= len(points) <= MAX_VERTICES:
         raise ValueError('Invalid vertex count')
@@ -58,9 +67,7 @@ def _points(points):
         if not isinstance(point, (tuple, list)) or len(point) != 3:
             raise ValueError('Expected three coordinates')
         vector = tuple(_number(v) for v in point)
-        if any(abs(v) > MAX_FLOAT32 for v in vector):
-            raise ValueError('Coordinate exceeds point3f range')
-        result.append(vector)
+        result.append(_point3f(vector))
     return result
 
 
@@ -171,8 +178,8 @@ def decode_cache(data, expected_triangles, expected_identities):
                     len(samples) * (len(samples[0][1]) if samples else 0) + len(points) >= MAX_TOTAL_POINTS):
                 raise ValueError('Invalid points or vertex limit exceeded')
             vector = tuple(_parse_number(v) for v in m.groups())
-            if any(abs(v) > MAX_FLOAT32 for v in vector):
-                raise ValueError('Coordinate exceeds point3f range')
+            if vector != _point3f(vector):
+                raise ValueError('Noncanonical point3f coordinate')
             points.append(vector)
             pos = m.end()
             if pos < end:
