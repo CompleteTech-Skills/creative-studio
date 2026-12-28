@@ -191,6 +191,24 @@ class HoldingTabsTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             plan_holding_tabs(SQUARE, [-0.201, -1.2], [5], 2, 1)
 
+    def test_rounded_tab_path_must_remain_simple(self):
+        u = math.ulp(1.0)
+        # Both tab boundaries round to X=1. The raised segment then
+        # retraces an edge, crosses an edge, or touches a distant vertex.
+        for tail in [
+            [(1, 9)],
+            [(1 + u, 21.5), (1 - u / 2, 0.5)],  # Crosses X=1 at Y=7.5.
+            [(0, 20), (1, 5), (0, 0)],
+        ]:
+            contour = [(1, 0), (1 + u, 20), *tail, (1, 0)]
+            with self.subTest(tail=tail), self.assertRaises(ValueError):
+                plan_holding_tabs(contour, [-3], [5], 6, 1)
+
+        # A slightly wider triangle keeps the rounded tab clear of the return.
+        contour = [(1, 0), (1 + 6 * u, 20), (1, 9), (1, 0)]
+        final, = plan_holding_tabs(contour, [-3], [5], 6, 1)
+        self.assertEqual(horizontal_lengths(final)[-2], 6)
+
     def test_tabs_require_simple_contour(self):
         u = math.ulp(10.0)
         for contour in [

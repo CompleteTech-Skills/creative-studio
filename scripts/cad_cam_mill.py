@@ -4,6 +4,7 @@ This module does not calculate offsets or produce machine instructions.
 """
 
 from fractions import Fraction
+from itertools import groupby
 import math
 
 
@@ -55,7 +56,7 @@ def plan_holding_tabs(contour, pass_depths, tab_centers_mm, tab_width_mm, tab_he
     Centers are distances from its first point along that traversal, in [0, length).
     Z=0 is the stock surface; passes are negative, ordered shallow to deepest,
     and only the final pass is raised. Tabs must be separated, including at the
-    seam. With tabs, the contour must be simple (no crossings or retracing),
+    seam. With tabs, both the input and rounded XY paths must be simple
     and earlier passes must not cut below the tab top. Vertical segments at
     boundaries represent the rectangular transitions. Tab widths and heights
     must be representable to within a relative error of 1e-9. Boundary
@@ -81,10 +82,7 @@ def plan_holding_tabs(contour, pass_depths, tab_centers_mm, tab_width_mm, tab_he
         raise ValueError('invalid tab width or height')
 
     # Discard repeated consecutive vertices, not the closing point.
-    clean = [points[0]]
-    for point in points[1:]:
-        if point != clean[-1]:
-            clean.append(point)
+    clean = [point for point, _ in groupby(points)]
     lengths = [math.dist(a, b) for a, b in zip(clean, clean[1:])]
     total = sum(lengths)
     if not math.isfinite(total) or total <= 0 or width >= total:
@@ -194,4 +192,9 @@ def plan_holding_tabs(contour, pass_depths, tab_centers_mm, tab_width_mm, tab_he
     if any(not math.isclose(math.fsum(parts), width) for parts in runs):
         raise ValueError('tab width distorted by coordinate rounding')
     add(result[0])
+    # Even a tiny rounding error can move a tab onto another edge.
+    # Collapse only consecutive XY repeats from vertical moves.
+    path = [xy for xy, _ in groupby(point[:2] for point in result)]
+    if not _simple_contour(path):
+        raise ValueError('rounding makes the tabbed contour non-simple')
     return shallow + [result]
