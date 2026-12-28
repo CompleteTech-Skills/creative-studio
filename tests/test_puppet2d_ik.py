@@ -299,6 +299,42 @@ class PlanarIKTests(unittest.TestCase):
         turn = math.atan2(c[1]-b[1], c[0]-b[0]) - math.atan2(b[1]-a[1], b[0]-a[0])
         self.assertAlmostEqual(turn, math.pi / 2)
 
+    def test_fabrik_rotates_fixed_turn_to_pin(self):
+        chain = [(0, 0), (1, 0), (2, 0)]
+        for sign in (1, -1):
+            with self.subTest(sign=sign):
+                turn = sign * math.pi / 2
+                target = (1, -sign)
+                result = solve_fabrik(chain, target, limits=[(turn, turn)])
+                self.assert_pose(result, [1, 1], target, 1e-12)
+                x, y = result.joints[1]
+                self.assertAlmostEqual(x, 0)
+                self.assertAlmostEqual(y, -sign)
+
+    def test_fabrik_rotates_bounded_chain_about_moved_root(self):
+        chain = [(0, 0), (1, 0), (2, 0), (3, 0)]
+        root = (10, 20)
+        target = (11, 18)
+        limits = [(0, 0), (0.2, math.pi / 2)]
+        result = solve_fabrik(chain, target, root=root, limits=limits)
+        self.assert_pose(result, [1]*3, target, 1e-5)
+        self.assertEqual(result.joints[0], root)
+        for i in (1, 2):
+            x, y = result.joints[i]
+            self.assertAlmostEqual(x, root[0], delta=1e-5)
+            self.assertAlmostEqual(y, root[1]-i, delta=1e-5)
+
+    def test_fabrik_one_sided_turn_from_straight_chain(self):
+        chain = [(0, 0), (1, 0), (2, 0)]
+        for sign in (1, -1):
+            bounds = sorted((0, sign * math.pi / 2))
+            for target in ((1, -sign), (1.5, 0)):
+                with self.subTest(sign=sign, target=target):
+                    result = solve_fabrik(chain, target, limits=[bounds])
+                    self.assert_pose(result, [1, 1], target, 1e-5)
+                    x, y = result.joints[1]
+                    self.assertGreater(sign * (x*target[1] - y*target[0]), 0)
+
     def test_fabrik_coincident_joints_in_backward_pass(self):
         for sign in (1, -1):
             chain = [(0, 0), (1, 0), (2, 0), (3, 0), (3, sign)]
@@ -379,6 +415,23 @@ class PlanarIKTests(unittest.TestCase):
             pose = result.joints
             self.assertEqual(pose[0], root)
             self.assert_pose(result, [1]*4, pin)
+
+    def test_integer_coordinates_must_survive_float_conversion(self):
+        n = 2**53
+        chain = [(n-2, 0), (n-1, 0), (n, 0)]
+        for solver in (solve_two_link, solve_fabrik):
+            for joints, target, root in (
+                    (chain, (n+1, 0), None),
+                    (chain, (2**1024, 0), None),
+                    (chain[:-1] + [(n+1, 0)], (n, 0), None),
+                    ([(0, 0), (1, 0), (2, 0)], (2, -n), (0, -n-1))):
+                with self.subTest(solver=solver.__name__, joints=joints, target=target, root=root):
+                    with self.assertRaisesRegex(ValueError, 'exactly'):
+                        solver(joints, target, root=root)
+
+            # Even above 2**53, some integer coordinates are still exact.
+            exact = [(n, 0), (n+2, 0), (n+4, 0)]
+            self.assertEqual(solver(exact, exact[-1]).joints, tuple(exact))
 
     def test_invalid_inputs(self):
         for chain in ([(0, 0), (0, 0), (1, 0)], [(0, 0), (float('nan'), 0), (1, 0)]):

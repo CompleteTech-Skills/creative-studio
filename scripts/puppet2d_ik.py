@@ -6,6 +6,7 @@ elbow to the left of the root-to-target vector in the supplied coordinates.
 FABRIK limits are signed turns from one segment to the next, in radians, in
 [-pi, pi]; there is no absolute root orientation limit. A previous result
 can be passed as joints with a new root to seed a moving-root world pin.
+Integer coordinates must be exactly representable as finite floats.
 Both solvers raise ValueError if world-coordinate precision cannot preserve
 a segment length to within 1e-8 relative error. The two-link solver also
 raises ValueError if rounding loses or reverses a required bend. FABRIK raises
@@ -27,9 +28,16 @@ class IKResult:
 
 def _point(value):
     if (not isinstance(value, (tuple, list)) or len(value) != 2 or
-            any(type(x) not in (int, float) or not math.isfinite(x) for x in value)):
+            any(type(x) not in (int, float) for x in value)):
         raise ValueError('points must contain two finite coordinates')
-    return (float(value[0]), float(value[1]))
+    message = 'coordinates must be exactly representable as finite floats'
+    try:
+        point = (float(value[0]), float(value[1]))
+    except OverflowError as exc:
+        raise ValueError(message) from exc
+    if not all(map(math.isfinite, point)) or point != tuple(value):
+        raise ValueError(message)
+    return point
 
 
 def _input(joints, target, root):
@@ -206,9 +214,32 @@ def solve_fabrik(joints, target, *, root=None, limits=None, tolerance=1e-5, max_
         except OverflowError as exc:
             raise ValueError("insufficient world-coordinate precision to translate pose") from exc
 
-    def forward(candidate):
+    constrained = any(bounds != (-math.pi, math.pi) for bounds in checked)
+    target_angle = math.atan2(target[1]-root[1], target[0]-root[0])
+
+    def valid_pose(pose):
+        return _preserves_lengths(pose, lengths) and _within_limits(pose, checked)
+
+    def align_tip(pose, angles):
+        # Projection can undo the same backward correction on every pass.
+        # Rotating about the free root preserves all relative turns.
+        tip = pose[-1]
+        if target == root or tip == root or math.dist(tip, target) <= tolerance:
+            return pose
+        rotation = target_angle - math.atan2(tip[1]-root[1], tip[0]-root[0])
+        rotated = [root]
+        for angle, length in zip(angles, lengths):
+            rotated.append((rotated[-1][0]+length*math.cos(angle+rotation),
+                            rotated[-1][1]+length*math.sin(angle+rotation)))
+        # World-space rounding can spoil an otherwise valid rotation.
+        if (math.dist(rotated[-1], target) < math.dist(tip, target) and
+                (valid_pose(rotated) or not valid_pose(pose))):
+            return rotated
+        return pose
+
+    def forward(candidate, root_angle=None):
         result = [root]
-        previous_angle = None
+        angles = []
         for i, length in enumerate(lengths):
             dx = candidate[i+1][0]-result[i][0]
             dy = candidate[i+1][1]-result[i][1]
@@ -216,19 +247,19 @@ def solve_fabrik(joints, target, *, root=None, limits=None, tolerance=1e-5, max_
                 dx = points[i+1][0]-points[i][0]
                 dy = points[i+1][1]-points[i][1]
             angle = math.atan2(dy, dx)
-            if previous_angle is not None:
-                turn = _turn(angle, previous_angle)
-                angle = previous_angle + _project_turn(turn, checked[i-1])
+            if i == 0 and root_angle is not None:
+                angle = root_angle
+            elif angles:
+                turn = _turn(angle, angles[-1])
+                angle = angles[-1] + _project_turn(turn, checked[i-1])
             result.append((result[-1][0]+length*math.cos(angle),
                            result[-1][1]+length*math.sin(angle)))
-            previous_angle = angle
-        return result
+            angles.append(angle)
+        return align_tip(result, angles) if constrained else result
 
     # Reconstructing an already valid pin with sin/cos can displace a
     # short link by more than its length near the origin.
-    if (math.dist(points[-1], target) <= tolerance and
-            _preserves_lengths(points, lengths) and
-            _within_limits(points, checked)):
+    if math.dist(points[-1], target) <= tolerance and valid_pose(points):
         return _result(points, target, 0, lengths, checked)
     best = forward(points)
     best_error = math.dist(best[-1], target)
@@ -273,14 +304,24 @@ def solve_fabrik(joints, target, *, root=None, limits=None, tolerance=1e-5, max_
     for iteration in range(1, max_iterations+1):
         previous_child = points[-1]
         points[-1] = target
+        child_angle = None
         for i in range(len(lengths)-1, -1, -1):
             parent, child = points[i], points[i+1]
             # If the moved child lands on its parent, keep the old bend.
             reference = previous_child if parent == child else child
-            ux, uy = _unit(parent[0]-reference[0], parent[1]-reference[1])
+            vx, vy = _unit(parent[0]-reference[0], parent[1]-reference[1])
+            if constrained:
+                # Both headings point towards the tip. The child is fixed
+                # on this pass, so subtract the bounded turn from its angle.
+                angle = math.atan2(-vy, -vx)
+                if child_angle is not None:
+                    turn = _turn(child_angle, angle)
+                    angle = child_angle - _project_turn(turn, checked[i])
+                    vx, vy = -math.cos(angle), -math.sin(angle)
+                child_angle = angle
             previous_child = parent
-            points[i] = (points[i+1][0]+lengths[i]*ux, points[i+1][1]+lengths[i]*uy)
-        points = forward(points)
+            points[i] = (points[i+1][0]+lengths[i]*vx, points[i+1][1]+lengths[i]*vy)
+        points = forward(points, child_angle)
         error = math.dist(points[-1], target)
         if error < best_error:
             best, best_error = points[:], error
