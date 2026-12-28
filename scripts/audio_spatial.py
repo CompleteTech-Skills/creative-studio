@@ -7,6 +7,7 @@ import sys
 
 from audio_spatial_contracts import (MAX_RECORD_BYTES, OUTPUT_MODES, SAMPLE_RATES,
                                      regular_input, schemas, validate_scene)
+from rig_errors import decode_json
 
 
 def main():
@@ -25,7 +26,8 @@ def main():
                 data = stream.read(MAX_RECORD_BYTES + 1)
             if len(data) > MAX_RECORD_BYTES:
                 raise ValueError('scene file exceeds size limit')
-            result = validate_scene(json.loads(data), args.file.resolve().parent)
+            scene = decode_json(data, max_bytes=MAX_RECORD_BYTES)
+            result = validate_scene(scene, args.file.resolve().parent)
         print(json.dumps(result, allow_nan=False))
         return 0
     except (ValueError, OSError, UnicodeError, RecursionError) as exc:

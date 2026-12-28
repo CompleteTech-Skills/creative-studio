@@ -312,6 +312,25 @@ class SpatialTests(unittest.TestCase):
         self.assertIn('validation failed:', result.stderr)
         self.assertNotIn('Traceback', result.stderr)
 
+    def test_cli_rejects_duplicate_json_keys(self):
+        spec = self.root / 'scene.json'
+        raw = json.dumps(scene())
+        for key, extra in (
+            ('output_mode', '"output_mode": "stereo_vbap"'),
+            ('wav_ref', '"wav_ref": "../missing.wav"'),
+            ('time_s', r'"time\u005fs": 0'),
+        ):
+            with self.subTest(key=key):
+                field = f'"{key}":'
+                spec.write_text(raw.replace(field, f'{extra}, {field}', 1), encoding='utf-8')
+                result = subprocess.run(
+                    [sys.executable, '-S', str(ROOT / 'scripts/audio_spatial.py'),
+                     'validate', '--file', str(spec)], capture_output=True, text=True)
+                self.assertEqual(result.returncode, 1, result.stdout)
+                self.assertEqual(result.stdout, '')
+                self.assertIn(f'Duplicate JSON key: {key}', result.stderr)
+                self.assertNotIn('Traceback', result.stderr)
+
     def test_cli_without_site_packages(self):
         spec = self.root / 'scene.json'; spec.write_text(json.dumps(scene()))
         command = [sys.executable, '-S', str(ROOT / 'scripts/audio_spatial.py')]
