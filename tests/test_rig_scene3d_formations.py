@@ -70,6 +70,12 @@ class FormationTests(unittest.TestCase):
         slots = plan_formation('wedge', [{'id': 'a', 'radius': .5}], anchor)
         self.assertLess(slots[0]['position'][0], anchor['translation'][0])
 
+    def test_quarter_turn_wedge_rejects_centerline_at_every_scale(self):
+        q = math.sqrt(.5)
+        anchor = {'translation': [0, 0, 1e18], 'rotation': [0, -q, 0, q]}
+        with self.assertRaises(FormationError):
+            plan_formation('wedge', [{'id': 'a', 'radius': .5}], anchor)
+
     def test_wedge_retries_when_rounding_erases_backward_offset(self):
         actors = [{'id': 'a', 'radius': .5}, {'id': 'b', 'radius': .5}]
         anchor = dict(self.anchor, translation=[0, 0, 1e16])

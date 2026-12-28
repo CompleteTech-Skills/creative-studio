@@ -72,7 +72,8 @@ def plan_formation(kind, actors, anchor, *, obstacles=(), leader_radius=0, clear
     qx, qy, qz, qw = (v / norm for v in (qx, qy, qz, qw))
     # Rotate local +Z, then project onto the ground.
     fx = 2 * (qx * qz + qw * qy)
-    fz = 1 - 2 * (qx * qx + qy * qy)
+    # Pair equal squares so exact quarter turns retain a zero Z component.
+    fz = (qw * qw - qy * qy) + (qz * qz - qx * qx)
     if math.hypot(fx, fz) < 1e-10:
         raise ValueError('anchor forward must have a ground-plane direction')
     yaw = math.atan2(fx, fz)
