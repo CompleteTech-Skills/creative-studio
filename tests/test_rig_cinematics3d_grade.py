@@ -86,6 +86,19 @@ class GradeTests(unittest.TestCase):
         pixels = np.array([[[1e308, 0, 0, 1]]])
         with self.assertRaises(RigError): apply_grade(pixels, self._effect(gain=10))
 
+    def test_reject_masked_arrays(self):
+        for enabled in (True, False):
+            effect = copy.deepcopy(self.effect)
+            effect['enabled'] = enabled
+            for channel, value in ((0, float('nan')), (3, 1.1), (None, None)):
+                pixels = np.ma.array(self.pixels.copy(), mask=False)
+                if channel is not None:
+                    pixels.data[0, 0, channel] = value
+                    pixels.mask[0, 0, channel] = True
+                with self.subTest(enabled=enabled, channel=channel):
+                    with self.assertRaises(RigError):
+                        apply_grade(pixels, effect)
+
 
 if __name__ == '__main__':
     unittest.main()

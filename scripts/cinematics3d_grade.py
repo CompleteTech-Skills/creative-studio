@@ -2,6 +2,7 @@
 
 ``apply_grade`` accepts an H x W x 4 float32/float64 NumPy array of straight
 RGBA, with finite RGB (including negative and HDR values) and alpha in [0, 1].
+Masked arrays are unsupported.
 It returns an independent float64 array and never changes either input. Hidden
 RGB under zero alpha is graded too; alpha is copied unchanged.
 
@@ -28,9 +29,10 @@ def apply_grade(pixels, effect):
     effect = validate_document(effect)
     require(effect['kind'] == 'cinematics3d-effect' and effect['operation']['type'] == 'color-grade',
             'GRADE_EFFECT', 'Expected a color-grade effect document.')
-    require(isinstance(pixels, np.ndarray) and pixels.ndim == 3 and pixels.shape[2] == 4
+    require(isinstance(pixels, np.ndarray) and not np.ma.isMaskedArray(pixels)
+            and pixels.ndim == 3 and pixels.shape[2] == 4
             and pixels.dtype in (np.dtype('float32'), np.dtype('float64')),
-            'GRADE_PIXELS', 'Expected an H x W x 4 float32 or float64 array.')
+            'GRADE_PIXELS', 'Expected an unmasked H x W x 4 float32 or float64 array.')
     height, width, _ = pixels.shape
     require(height > 0 and width > 0 and height * width <= MAX_PIXELS,
             'GRADE_LIMIT', 'Image must contain between 1 and 1,000,000 pixels.')
