@@ -6,6 +6,11 @@ limits. Holes have a unique ``name``, XY ``center``, and positive ``radius``;
 they extend through all heights. Touching counts as a conflict. The returned
 list is sorted by conflict type and name, independent of input order.
 
+XY contact includes rounding a translated center to the nearest float
+(half a step per coordinate, projected onto the test axis). Rotations and
+corner distances allow a few additional local arithmetic rounding steps.
+Z endpoints one float step apart count as contact for computed heights.
+
 This module does not load board schemas or build solids. Numbers are bounded
 for reliable floating-point geometry; at most 100,000 pairs may be checked.
 """
@@ -73,37 +78,46 @@ def _dot(a, b):
     return a[0]*b[0] + a[1]*b[1]
 
 
-def _greater(a, b, error=0.0, rel_tol=1e-12):
-    # Roundoff at exact contact should not create a false clearance.
-    return a > b and not math.isclose(a, b, rel_tol=rel_tol, abs_tol=error)
+def _half_step(x, y):
+    # Use the spacing towards contact, which can halve at a power of two.
+    return max(abs(math.nextafter(x, y) - x), abs(math.nextafter(y, x) - y)) / 2
 
 
-def _projection_error(first, second, axis):
-    # Subtracting translated coordinates loses precision before projection.
-    return 4 * sum((math.ulp(first[i]) + math.ulp(second[i])) * abs(axis[i])
-                   for i in (0, 1))
+def _projection_gap(first, second, axis, extents):
+    if axis == (1, 0) or axis == (0, 1):
+        i = 0 if axis == (1, 0) else 1
+        low, high = sorted((first[i], second[i]))
+        # Keep the center subtraction and widths in one sum. Rounding
+        # the difference first can move a decimal contact past half a step.
+        return math.fsum((high, -low, -_half_step(low, high), *(-e for e in extents)))
+    x = (second[0] - first[0]) * axis[0]
+    y = (second[1] - first[1]) * axis[1]
+    extent = math.fsum(extents)
+    allowance = sum(_half_step(a, b) * abs(weight)
+                    for a, b, weight in zip(first, second, axis))
+    # Include product and sum rounding even when the products cancel.
+    allowance += 4 * math.ulp(max(abs(x), abs(y), extent))
+    return abs(x + y) - extent - allowance
 
 
 def _overlap(a, b):
-    if (_greater(a[3][0], b[3][1], 4 * (math.ulp(a[3][0]) + math.ulp(b[3][1])), 0.0) or
-            _greater(b[3][0], a[3][1], 4 * (math.ulp(b[3][0]) + math.ulp(a[3][1])), 0.0)):
+    if (a[3][0] > math.nextafter(b[3][1], math.inf) or
+            b[3][0] > math.nextafter(a[3][1], math.inf)):
         return False
-    delta = (b[1][0]-a[1][0], b[1][1]-a[1][1])
     for axis in a[4] + b[4]:
-        distance = abs(_dot(delta, axis))
-        extent = sum(part[2][i] * abs(_dot(part[4][i], axis))
-                     for part in (a, b) for i in (0, 1))
-        if _greater(distance, extent, _projection_error(a[1], b[1], axis)):
+        extents = (part[2][i] * abs(_dot(part[4][i], axis))
+                   for part in (a, b) for i in (0, 1))
+        if _projection_gap(a[1], b[1], axis, extents) > 0:
             return False
     return True
 
 
 def _hole_overlap(part, hole):
-    delta = (hole[1][0]-part[1][0], hole[1][1]-part[1][1])
-    excess = (max(abs(_dot(delta, axis)) - part[2][i] -
-                  _projection_error(part[1], hole[1], axis), 0.0)
+    dx, dy = (max(_projection_gap(part[1], hole[1], axis, (part[2][i],)), 0.0)
               for i, axis in enumerate(part[4]))
-    return not _greater(math.hypot(*excess), hole[2])
+    if not dx or not dy:
+        return max(dx, dy) <= hole[2]
+    return math.hypot(dx, dy) <= hole[2] + 2 * math.ulp(hole[2])
 
 
 def check_clearances(components, holes):

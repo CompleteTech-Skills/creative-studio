@@ -86,6 +86,43 @@ class ClearanceTests(unittest.TestCase):
                     self.assertEqual(len(check_clearances([part], [contact])), 1)
                     self.assertEqual(check_clearances([part], [separated]), [])
 
+    def test_translation_along_separation_axis(self):
+        for origin in (2048, -2048):
+            for axis in (0, 1):
+                def point(value):
+                    return (value, 0) if axis == 0 else (0, value)
+
+                a = component('a', point(origin), size=(.002, .002))
+                for kind, offset in (('hole', .001025), ('rectangle', .002)):
+                    contact = origin + offset
+                    for position in (contact, math.nextafter(contact, math.inf), contact + 1e-12):
+                        with self.subTest(origin=origin, axis=axis, kind=kind, position=position):
+                            if kind == 'hole':
+                                conflicts = check_clearances([a], [hole('h', point(position), .000025)])
+                            else:
+                                b = component('b', point(position), size=a['size'])
+                                conflicts = check_clearances([a, b], [])
+                            self.assertEqual(bool(conflicts), position == contact)
+
+    def test_decimal_center_contact_and_gap(self):
+        a = component('a', (.1, 0), size=(.3, .3))
+        b = component('b', (.4, 0), size=a['size'])
+        self.assertEqual(len(check_clearances([a, b], [])), 1)
+        b['center'] = (math.nextafter(.4, math.inf), 0)
+        self.assertEqual(check_clearances([a, b], []), [])
+
+    def test_small_gaps_at_large_dimensions(self):
+        a = component('a', size=(2000, 2000))
+        b = component('b', (2000 + 1e-10, 0), size=a['size'])
+        h = hole('h', (2000 + 1e-10, 0), 1000)
+        self.assertEqual(check_clearances([a, b], []), [])
+        self.assertEqual(check_clearances([a], [h]), [])
+
+    def test_translated_height_gap(self):
+        a = component('a', z=(2047, 2048))
+        b = component('b', z=(2048 + 1e-12, 2049))
+        self.assertEqual(check_clearances([a, b], []), [])
+
     def test_computed_height_contact_and_gap(self):
         a = component('a', z=(0, .3))
         b = component('b', z=(.1 + .2, 1))
