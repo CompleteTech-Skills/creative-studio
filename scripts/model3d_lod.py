@@ -62,6 +62,11 @@ def _exact_owners(points):
     return first[inverse.reshape(-1)]
 
 
+def _distinct_corners(faces):
+    """Check each triangle after mapping its corners to exact position owners."""
+    return (faces != np.roll(faces, -1, axis=1)).all(axis=1)
+
+
 def _nearby_owners(points, owner, tolerance):
     """Look up nearby distinct positions and check their distances in meters."""
     unique = np.unique(owner)
@@ -368,7 +373,7 @@ def _source_topology(mesh):
             asset=mesh.id, stage='lod')
     exact = _exact_owners(points)
     faces = exact[mesh.triangles]
-    valid = (faces != np.roll(faces, -1, axis=1)).all(axis=1)
+    valid = _distinct_corners(faces)
     require(valid.any(), 'MODEL3D_LOD_EMPTY', 'Every triangle of the mesh has a repeated position.',
             asset=mesh.id, stage='lod')
     # LOD0 retains every source triangle. Filtering even one here can hide
@@ -910,6 +915,10 @@ def _blender_level(meshes, ratio, settings, executable, timeout):
         mesh = copy.copy(data.mesh)
         mesh.positions = result[f'{index}.points'][faces.reshape(-1)[first]] * data.scale + data.origin
         mesh.triangles = inverse.reshape(-1, 3).astype(np.int64)
+        # Blender uses float32. Distinct indices can coincide after the round trip to meters.
+        corners = _exact_owners(mesh.positions)[mesh.triangles]
+        require(_distinct_corners(corners).all(), 'MODEL3D_LOD_BLENDER',
+                'Blender returned a triangle with a repeated position.', asset=mesh.id, stage='lod')
         mesh.attributes = {name: result[f'{index}.{name}'][first] for name in names}
         mesh = split_normals_by_angle(mesh, settings['crease_angle_rad'])
         measured = _measure(data, mesh, settings['max_error_ratio'])
@@ -962,6 +971,8 @@ def generate_lods(geometry, *, ratios=RATIOS, crease_angle_rad=CREASE_ANGLE, sea
     """
     limits = _limits(limits)
     require(isinstance(geometry, Geometry), 'MODEL3D_LOD_INPUT', 'Expected native geometry.', stage='lod')
+    require(all(isinstance(mesh.id, str) for mesh in geometry.meshes), 'MODEL3D_LOD_INPUT',
+            'Mesh IDs must be strings.', stage='lod')
     validate_geometry(geometry, limits)
     require(isinstance(ratios, (list, tuple)) and 1 <= len(ratios) < MAX_LEVELS
             and all(type(value) in (int, float) and 0 < value < 1 for value in ratios)

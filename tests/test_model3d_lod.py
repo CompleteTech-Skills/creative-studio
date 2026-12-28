@@ -784,6 +784,13 @@ class MeasurementTests(LodCase):
 
 
 class RefusalTests(LodCase):
+    def test_non_string_mesh_ids_are_refused_before_geometry_validation(self):
+        for mesh_id in (7, ['invalid']):
+            with self.subTest(mesh_id=mesh_id):
+                geometry = Geometry([grid(2), grid(2, mesh_id=mesh_id, uv=True)], [MATERIAL])
+                error = self.refuses('MODEL3D_LOD_INPUT', lambda: generate_lods(geometry))
+                self.assertIsNone(error['asset'])
+
     def test_repeated_position_cannot_hide_a_four_use_edge(self):
         points = np.vstack([np.zeros(3), np.eye(3), [1., 0., 0.]])
         tetra = np.array([[0, 1, 2], [0, 2, 3], [0, 3, 1], [1, 3, 2]])
@@ -928,6 +935,30 @@ class PublishTests(LodCase):
                 chain = generate_lods(Geometry([mesh], [MATERIAL]))
                 self.refuses('MODEL3D_EXPORT_ROUNDTRIP',
                              lambda: export_lods(chain, self.root / channel, name='square', format='gltf'))
+
+    def test_numeric_mesh_id_returns_private_json(self):
+        points = np.array([[0., 0, 0], [1, 0, 0], [0, 1, 0]])
+        mesh = Mesh('triangle', points, np.array([[0, 1, 2]]))
+        lod.export_mesh(Geometry([mesh], [MATERIAL]), self.root / 'input', format='gltf')
+        source = self.root / 'input/model.gltf'
+        document = json.loads(source.read_text(encoding='utf-8'))
+        part = document['meshes'][0]
+        attributes = part['primitives'][0]['attributes']
+        part['primitives'][0]['attributes'] = {'POSITION': attributes['POSITION']}
+        part['extras']['hatchMeshId'] = 7
+        source.write_text(json.dumps(document), encoding='utf-8')
+        destination = self.root / 'out'
+        result = subprocess.run([sys.executable, str(ROOT / 'scripts/model3d_lod.py'),
+                                 '--file', str(source), '--destination', str(destination)],
+                                capture_output=True, text=True)
+        self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertEqual(result.stdout, '')
+        report = json.loads(result.stderr)
+        self.assertFalse(report['ok'])
+        self.assertEqual(report['error']['code'], 'MODEL3D_LOD_INPUT')
+        self.assertIsNone(report['error']['asset'])
+        self.assertNotIn(self.root.name, result.stderr)
+        self.assertFalse(destination.exists())
 
     def test_oversized_uv_returns_private_json(self):
         source = self.root / 'large.obj'
@@ -1229,6 +1260,14 @@ if os.environ.get('HATCH_BLENDER'):  # Defined only where the optional backend c
                 self.assertTrue(0 < record['max_error_m'] <= record['error_bound_m'] < .1)
                 chart = level.meshes[0].attributes['TEXCOORD_0']
                 self.assertTrue(chart.min() > -.1 and chart.max() < 1.1)
+
+        def test_decimate_refuses_positions_merged_by_float32_rounding(self):
+            # With a one-face target Blender keeps the indices, but the two
+            # normalized x coordinates near 0.6 round to the same float32.
+            points = np.array([[-3., 0, 0], [0, 4, 0], [1e-8, 4, 0]])
+            mesh = Mesh('thin', points, np.array([[0, 1, 2]]))
+            self.refuses('MODEL3D_LOD_BLENDER', lambda: generate_lods(
+                Geometry([mesh], [MATERIAL]), ratios=(.5,), backend='blender'))
 
         def test_decimate_beyond_the_error_limit_is_refused(self):
             self.refuses('MODEL3D_LOD_QUALITY', lambda: generate_lods(
