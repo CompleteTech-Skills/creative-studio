@@ -89,6 +89,13 @@ class HoldingTabsTests(unittest.TestCase):
         self.assertEqual(horizontal_lengths(final), {-3: 38, -2: 2})
         self.assertEqual(len(plan_holding_tabs(SQUARE, [-2.5, -3], [], 2, 1)), 2)
 
+    def test_previous_pass_decimal_tab_top_rounding(self):
+        shallow, final = plan_holding_tabs(SQUARE, [-0.2, -1.2], [5], 2, 1)
+        self.assertEqual(shallow, [(x, y, -0.2) for x, y in SQUARE])
+        self.assertAlmostEqual(horizontal_lengths(final)[-1.2 + 1], 2)
+        with self.assertRaises(ValueError):
+            plan_holding_tabs(SQUARE, [-0.201, -1.2], [5], 2, 1)
+
     def test_tabs_require_simple_contour(self):
         for contour in [
             [(0, 0), (10, 0), (0, 0)],

@@ -84,8 +84,12 @@ def plan_holding_tabs(contour, pass_depths, tab_centers_mm, tab_width_mm, tab_he
         raise ValueError('invalid contour length or tab width')
     if any(c < 0 or c >= total for c in centers):
         raise ValueError('tab center outside contour')
-    if centers and len(depths) > 1 and depths[-2] < depths[-1] + height:
-        raise ValueError('previous pass cuts below tab top')
+    if centers and len(depths) > 1:
+        tab_top = depths[-1] + height
+        # Addition can round the top above an otherwise equal earlier pass.
+        tolerance = math.ulp(max(abs(depths[-1]), height))
+        if tab_top - depths[-2] > tolerance:
+            raise ValueError('previous pass cuts below tab top')
     if centers and not _simple_contour(clean):
         raise ValueError('tabs require a simple closed contour')
     centers.sort()
