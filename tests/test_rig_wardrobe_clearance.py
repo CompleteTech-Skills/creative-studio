@@ -28,6 +28,28 @@ def vest():
 
 
 class ClearanceTests(unittest.TestCase):
+    def test_overlapping_bodies_surface_does_not_hide_penetration(self):
+        first = torso().meshes[0]
+        first.positions = first.positions * [5, 10/3, 10]
+        second = deepcopy(first)
+        second.id = 'second'
+        second.positions += [1, 0, 0]
+        body = Geometry([first, second])
+        point = np.array([[0., 0., 0.]])
+        item = Geometry([Mesh('item', point, np.empty((0, 3), dtype=int))])
+
+        _, report = correct_clearance(item, body, 0, max_iterations=0)
+        self.assertEqual(len(report['unresolved']), 1)
+        self.assertAlmostEqual(report['unresolved'][0]['clearance_m'], -1)
+
+        result, report = correct_clearance(item, body, 0)
+        self.assertEqual(report['unresolved'], [])
+        # The corrected point must lie outside both boxes.
+        p = result.meshes[0].positions[0]
+        for mesh in body.meshes:
+            low, high = mesh.positions.min(axis=0), mesh.positions.max(axis=0)
+            self.assertTrue(np.any(p <= low) or np.any(p >= high))
+
     def test_clear_vertex_beyond_thin_triangle(self):
         vertices = np.array([[0., 0., 0.], [1., 0., 0.],
                              [1., 1e-9, 0.], [0., 0., -1.]])

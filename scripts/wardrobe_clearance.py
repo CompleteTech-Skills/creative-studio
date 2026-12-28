@@ -40,7 +40,7 @@ def _body_triangles(body):
         chunks.append(tri)
     if not chunks:
         raise ValueError('Body is empty')
-    return np.concatenate(chunks)
+    return chunks
 
 
 def _query(point, triangles):
@@ -86,6 +86,12 @@ def _query(point, triangles):
     return distance, closest, normal, inside
 
 
+def _query_bodies(point, bodies):
+    """Return the most restrictive signed clearance among the body meshes."""
+    queries = (_query(point, triangles) for triangles in bodies)
+    return min(queries, key=lambda q: -q[0] if q[3] else q[0])
+
+
 def correct_clearance(fitted, body, fit_padding_m, *, max_iterations=8):
     """Return (copied Geometry, report) with per-vertex clearance corrections.
 
@@ -114,7 +120,7 @@ def correct_clearance(fitted, body, fit_padding_m, *, max_iterations=8):
             for i in face:
                 neighbors[int(i)].update(int(j) for j in face if j != i)
         for iteration in range(max_iterations):
-            queries = [_query(p, triangles) for p in points]
+            queries = [_query_bodies(p, triangles) for p in points]
             offsets = np.zeros_like(points)
             offenders = []
             for i, (distance, closest, normal, inside) in enumerate(queries):
@@ -140,7 +146,7 @@ def correct_clearance(fitted, body, fit_padding_m, *, max_iterations=8):
             points += offsets
         mesh.positions = points
         for i, p in enumerate(points):
-            distance, _, _, inside = _query(p, triangles)
+            distance, _, _, inside = _query_bodies(p, triangles)
             signed = -distance if inside else distance
             if inside or signed < fit_padding_m - 1e-4:
                 unresolved.append({'mesh': mesh.id, 'vertex': i, 'clearance_m': signed})
