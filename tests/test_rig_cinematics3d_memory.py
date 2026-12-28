@@ -40,6 +40,18 @@ class MemoryTests(unittest.TestCase):
         self.assertEqual(result['bytes_per_frame'], 16384**2 * 49)
         self.assertEqual(result['simultaneous_bytes'], 16384**2 * 98)
 
+    def test_integral_float_dimensions_keep_one_byte_overrun(self):
+        count = 9007199254740993
+        for width, height in [(1.0, 1), (1, 1.0), (1.0, 1.0)]:
+            with self.subTest(width=width, height=height):
+                result = estimate_memory(render(width, height),
+                    [dict(type='scalar', bytes_per_component=1, count=count)],
+                    concurrent_frames=1, budget_bytes=count - 1)
+                self.assertEqual(result['passes'][0]['bytes_per_frame'], count)
+                self.assertIs(type(result['simultaneous_bytes']), int)
+                self.assertEqual(result['simultaneous_bytes'], count)
+                self.assertFalse(result['within_budget'])
+
     def test_variable_layout_requires_explicit_channels(self):
         entry = dict(type='cryptomatte', bytes_per_component=4, count=2)
         with self.assertRaises(RigError): estimate_memory(render(), [entry], concurrent_frames=1, budget_bytes=10000)

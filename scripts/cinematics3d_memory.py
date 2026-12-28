@@ -42,7 +42,7 @@ def estimate_memory(render, passes, *, concurrent_frames, budget_bytes):
     require(isinstance(passes, list) and bool(passes), 'CINEMATICS_MEMORY_INPUT',
             'Expected a nonempty list of requested passes.')
     contracts = pass_contracts()
-    pixels = render['width'] * render['height']
+    pixels = int(render['width']) * int(render['height'])
     result = []
     seen = set()
     for entry in passes:
