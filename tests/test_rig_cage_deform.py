@@ -46,6 +46,54 @@ def center_slopes():
 
 
 class CageTests(unittest.TestCase):
+    def test_float64_precision_at_distant_integer_origin(self):
+        origin = np.array([2**54, 0, 0], dtype=np.int64)
+        local = tetra().positions.astype(np.int64) * 16
+        cage = Mesh('cage', local + origin, tetra().triangles)
+        triangle = np.array([[0,0,0], [1,0,0], [0,1,0]], dtype=np.int64)
+        target = Mesh('target', triangle + origin, np.array([[0,1,2]]))
+        # Rounding the unit step here would collapse the translated triangle.
+        with self.assertRaisesRegex(ValueError, 'float64'):
+            bind_cage(target, cage)
+
+        triangle[1, 0] = 4  # One float64 spacing at this origin.
+        target.positions = triangle + origin
+        result = deform_with_cage(target, bind_cage(target, cage), local)
+        np.testing.assert_array_equal(result.positions, triangle)
+        np.testing.assert_array_equal(result.attributes['NORMAL'], np.tile([0,0,1], (3,1)))
+
+    def test_float64_precision_for_controls_and_morph_offsets(self):
+        target = mesh([[0,0,0]], [])
+        cage = tetra()
+        binding = bind_cage(target, cage)
+        controls = cage.positions.astype(np.uint64) * 4096
+        controls[:, 0] += 2**63
+        controls[1, 0] += 1
+        with self.subTest('rest cage'), self.assertRaisesRegex(ValueError, 'float64'):
+            bind_cage(target, Mesh('cage', controls, cage.triangles))
+        with self.subTest('moved cage'), self.assertRaisesRegex(ValueError, 'float64'):
+            deform_with_cage(target, binding, controls)
+        for step in (-2**54 + 1, np.iinfo(np.int64).max):
+            target.morphs['slide'] = {'POSITION': np.array([[step, 0, 0]], dtype=np.int64)}
+            with self.subTest(step=step), np.errstate(invalid='raise'):
+                with self.assertRaisesRegex(ValueError, 'float64'):
+                    deform_with_cage(target, binding, cage.positions)
+
+    def test_float64_precision_before_array_promotion(self):
+        cage = tetra()
+        target = mesh([[0,0,0]], [])
+        binding = bind_cage(target, cage)
+        controls = cage.positions.tolist()
+        for x in (2**54 + 1, np.int64(2**54 + 1)):
+            controls[1][0] = x
+            with self.subTest(scalar=type(x)), self.assertRaisesRegex(ValueError, 'float64'):
+                deform_with_cage(target, binding, controls)
+        if np.finfo(np.longdouble).nmant > np.finfo(np.float64).nmant:
+            wide = cage.positions.astype(np.longdouble)
+            wide[1, 0] += np.finfo(np.longdouble).eps
+            with self.assertRaisesRegex(ValueError, 'float64'):
+                deform_with_cage(target, binding, wide)
+
     def test_large_cage_preserves_small_triangle_and_rest_positions(self):
         for cage in (tetra(), box()):
             if len(cage.positions) == 4:

@@ -2,6 +2,7 @@
 
 Bindings retain the target topology and are independent of subsequent mesh edits.
 Cage positions supplied for evaluation must use the original vertex ordering.
+Positions and morph offsets must be exactly representable as finite float64 values.
 """
 from copy import deepcopy
 from dataclasses import dataclass
@@ -35,11 +36,29 @@ class CageBinding:
 
 def _positions(value):
     try:
-        p = np.asarray(value, dtype=np.float64)
+        # Inferring a common dtype for a mixed sequence can already round integers.
+        source = np.asarray(value, dtype=None if isinstance(value, np.ndarray) else object)
+        if source.dtype.kind not in 'biufO':
+            raise ValueError('expected real coordinates')
+        with np.errstate(over='ignore', under='ignore'):
+            p = source.astype(np.float64, copy=False)
     except (TypeError, ValueError, OverflowError) as exc:
         raise ValueError('positions must be finite N by 3 arrays') from exc
     if p.ndim != 2 or p.shape[1] != 3 or not np.isfinite(p).all():
         raise ValueError('positions must be finite N by 3 arrays')
+    if source is p or (source.dtype.kind != 'O' and source.itemsize <= 4):
+        return p
+
+    # Comparing int64 with float64 directly promotes both to float64.
+    # Round-trip arrays instead, including when rounding exceeds the integer range.
+    if source.dtype.kind == 'O':
+        exact = all((int(x) if isinstance(x, np.integer) else x) == float(y)
+                    for x, y in zip(source.flat, p.flat))
+    else:
+        with np.errstate(invalid='ignore'):
+            exact = np.array_equal(source, p.astype(source.dtype, copy=False))
+    if not exact:
+        raise ValueError('positions must be exactly representable as float64')
     return p
 
 
