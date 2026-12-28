@@ -138,6 +138,44 @@ class LottieTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'Fixed stroke'):
             export_lottie(rig, profile)
 
+    def test_large_fitted_stroke_width_modes(self):
+        rig, profile = fixtures()
+        rig['view_box'] = [0, 0, 1, 1]
+        profile.update(width=8192, height=8192)
+        body, head = rig['bones']
+        path = rig['paths'][2]
+        rig['paths'] = [path]
+        points = [[0, 262144], [1, 262144]]
+        vertices = [dict(point=p, handle_in=p, handle_out=p, mode='corner') for p in points]
+        path['outline'] = [dict(closed=False, vertices=vertices)]
+        path['stroke'].update(width=524288, cap='butt')
+        head.update(pivot=[0, 0], matrix=[1, 0, 0, 1, 0, 0])
+        validate_contract(profile)
+        scale = 1 + 2**-30
+        # Scaling the fixed half-width would move the top edge by two pixels.
+        for mode, sx in (('fixed', scale), ('uniform', 1)):
+            with self.subTest(mode=mode):
+                body.update(pivot=[0, 0], matrix=[sx, 0, 0, scale, 0, 0])
+                path['stroke']['width_mode'] = mode
+                validate_contract(rig)
+                with self.assertRaisesRegex(ValueError, mode.capitalize() + ' stroke'):
+                    export_lottie(rig, profile)
+
+    def test_fixed_stroke_uses_exact_combined_scale(self):
+        rig, profile = fixtures()
+        rig['paths'] = [rig['paths'][2]]
+        body, head = rig['bones']
+        for parent, child in ((2, .5), (1 + 2**-30, 1 - 2**-30)):
+            body.update(pivot=[0, 0], matrix=[parent, 0, 0, parent, 0, 0])
+            head.update(pivot=[0, 0], matrix=[child, 0, 0, child, 0, 0])
+            validate_contract(rig)
+            if parent == 2:
+                export_lottie(rig, profile)
+            else:
+                # The product rounds to one in floating point.
+                with self.assertRaisesRegex(ValueError, 'Fixed stroke'):
+                    export_lottie(rig, profile)
+
     def test_pivot_rounding_amplified_by_ancestors(self):
         rig, profile = fixtures()
         rig['paths'] = [rig['paths'][1]]

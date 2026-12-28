@@ -67,7 +67,21 @@ def _stroke_error_sq(stroke, contour, source, emitted):
     return linear_sq * reach_sq * (Fraction(stroke['width']) / 2)**2
 
 
-def _check_artwork(paths, bones, transforms):
+def _check_stroke_transform(stroke, source, fit):
+    if not stroke or stroke['width_mode'] == 'transform':
+        return
+    # Even an exactly reconstructed layer scales its stroke. Check the exact
+    # world columns before rounding can hide a change in width.
+    a, b, c, d = source[:4]
+    scale_sq = a*a + b*b
+    similar = scale_sq > 0 and scale_sq == c*c + d*d and a*c + b*d == 0
+    if stroke['width_mode'] == 'uniform' and not similar:
+        raise ValueError('Uniform stroke under nonuniform transform is unsupported')
+    if stroke['width_mode'] == 'fixed' and (not similar or scale_sq != Fraction(fit)**2):
+        raise ValueError('Fixed stroke under scaling is unsupported')
+
+
+def _check_artwork(paths, bones, transforms, fit):
     # Bones need not be in parent order. Compose both chains once, including
     # the translations of descendants of a rounded rotation or scale.
     worlds = {}
@@ -86,6 +100,7 @@ def _check_artwork(paths, bones, transforms):
             worlds[key] = source, emitted
             current = key
         source, emitted = worlds[path['bone']]
+        _check_stroke_transform(path['stroke'], source, fit)
         for contour in path['outline']:
             # A Bezier curve's error is bounded by its largest control point error.
             error_sq = 0
@@ -102,13 +117,6 @@ def _check_artwork(paths, bones, transforms):
                     error_sq = max(error_sq, (u - x)**2 + (v - y)**2)
             stroke_sq = _stroke_error_sq(path['stroke'], contour, source, emitted)
             _check_precision(error_sq, 'Path geometry', stroke_sq)
-
-
-def _similar(matrix):
-    a, b, c, d = matrix
-    x, y = math.hypot(a, b), math.hypot(c, d)
-    return (x > 0 and y > 0 and math.isclose(x, y, rel_tol=1e-9, abs_tol=0.0)
-            and abs((a/x)*(c/y)+(b/x)*(d/y)) <= 1e-9)
 
 
 def _color(value):
@@ -191,14 +199,6 @@ def export_lottie(rig, profile):
         for part in reversed(chain):
             matrix = _multiply(matrix, part)
         return matrix
-    for path in rig['paths']:
-        stroke = path['stroke']
-        if stroke:
-            matrix = world(path['bone'])
-            if stroke['width_mode'] == 'uniform' and not _similar(matrix):
-                raise ValueError('Uniform stroke under nonuniform transform is unsupported')
-            if stroke['width_mode'] == 'fixed' and (not _similar(matrix) or not math.isclose(math.hypot(*matrix[:2]), fit, rel_tol=1e-9, abs_tol=0.0)):
-                raise ValueError('Fixed stroke under scaling is unsupported')
     transforms = {}
     layers = []
     for bone in rig['bones']:
@@ -240,7 +240,7 @@ def export_lottie(rig, profile):
         if bone['parent'] is not None:
             layer['parent'] = indices[bone['parent']]
         layers.append(layer)
-    _check_artwork(rig['paths'], bones, transforms)
+    _check_artwork(rig['paths'], bones, transforms, fit)
     # Layers are front-to-back; bones without artwork can sit anywhere.
     order = {bone_id: i for i, bone_id in enumerate(dict.fromkeys(p['bone'] for p in rig['paths']))}
     layers.sort(key=lambda layer: order.get(rig['bones'][layer['ind']-1]['id'], -1), reverse=True)
