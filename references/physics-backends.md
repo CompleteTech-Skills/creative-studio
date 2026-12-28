@@ -252,19 +252,25 @@ finally:
     backend.cleanup(prepared)
 ```
 
-Animation export and DIRECT replay write and verify their exact file inventories
+Animation export, DIRECT replay, bake and demo write and verify their exact file inventories
 through pinned POSIX directory descriptors immediately before exclusive publication.
-Both refuse publication where descriptor staging is unavailable, including Windows.
+All four refuse publication where descriptor staging is unavailable, including Windows.
 If the destination parent moves during staging, publication stays in the pinned
 parent. The private stage does not isolate hostile processes running as the same
 user. Once created, the `.physics-export-*` wrapper remains because another
 process could have replaced its name. Successful cleanup leaves the wrapper
 empty after either success or failure. For example, a DIRECT replay timeout
 after staged verification leaves an empty wrapper and no replay destination.
-If cleanup fails, the wrapper may still contain files. A demo can include this
-wrapper beside its animation.
+If cleanup fails, the wrapper may still contain files.
 
-Animation export and DIRECT replay return the absolute form of the
+Bake verifies its inventory in memory. Source verification still uses temporary
+storage for retained inputs. The demo stages nested outputs on the destination
+filesystem and leaves an empty `.physics-demo-*` wrapper after successful cleanup.
+It excludes internal staging wrappers from the published files and reports
+nested cache and animation cleanup failures in `nested_cleanup_diagnostics`
+in both its result and `acceptance.json`.
+
+All four commands return the absolute form of the
 requested path in `requested_destination`. After commit, `destination` is that path
 only if its device and inode still match the published directory. It is null
 if the path is missing, cannot be checked, or names a different entry.
@@ -272,9 +278,6 @@ A non-null `cleanup_diagnostic` reports a failure after commit. Neither case
 means publication should be retried. DIRECT replay returns `committed: true`
 in all these cases. These publication fields appear only in the return value
 and stay out of `replay-report.json` and `replay.json`.
-
-The remaining physics publishers use path-based publication and remove only
-their own stage.
 
 The destination parent must exist, and each destination must be new. Complete
 staging precedes the reviewed exclusive native rename. A destination or dangling

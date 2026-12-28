@@ -1714,14 +1714,14 @@ class BlenderPhysicsLifecycleTests(unittest.TestCase):
     def test_immutable_result_ownership_and_exclusive_destination_races(self):
         modified=replace(self.result,usage={**self.result.usage,'solver_steps':0})
         error_code(self,'PHYSICS_OWNERSHIP',lambda:self.backend.bake(modified,self.path/'forged'))
-        import atomic_publish
-        original=atomic_publish._rename_no_replace
+        import physics_publication
+        original=physics_publication.rename_no_replace_at
         target=self.path/'racing'
         unrelated=self.path/'.unrelated-stage';unrelated.mkdir();(unrelated/'sentinel').write_bytes(b'preserve')
-        def racing(stage,destination):
-            Path(destination).mkdir()
-            return original(stage,destination)
-        with patch.object(atomic_publish,'_rename_no_replace',racing):
+        def racing(stage_fd, stage, destination_fd, destination):
+            os.mkdir(destination, dir_fd=destination_fd)
+            return original(stage_fd, stage, destination_fd, destination)
+        with patch.object(physics_publication,'rename_no_replace_at',racing):
             error_code(self,'PHYSICS_DESTINATION_EXISTS',lambda:self.backend.bake(self.result,target))
         self.assertTrue(target.is_dir());self.assertEqual(list(target.iterdir()),[])
         self.assertEqual((unrelated/'sentinel').read_bytes(),b'preserve')

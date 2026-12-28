@@ -1,4 +1,5 @@
 """Publish an exact inventory through pinned, private directory descriptors."""
+from contextlib import ExitStack, contextmanager, nullcontext
 import errno
 import hashlib
 import os
@@ -7,6 +8,7 @@ import stat
 
 import atomic_publish
 from atomic_publish import pinned_directory_fd, private_stage_fd, rename_no_replace_at
+from physics_worker_guard import defer_termination
 
 
 def _write_file(directory, name, data):
@@ -82,7 +84,43 @@ def _inventory(files):
     return expected
 
 
-def publish_checked_directory(destination, build_files, *, before_commit=None):
+def write_inventory(payload, files):
+    expected = _inventory(files)
+    for name, data in files.items():
+        parts = name.split('/')
+        current = os.dup(payload)
+        try:
+            for part in parts[:-1]:
+                try:
+                    os.mkdir(part, 0o700, dir_fd=current)
+                except FileExistsError:
+                    pass
+                child = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=current)
+                os.close(current)
+                current = child
+            _write_file(current, parts[-1], data)
+        finally:
+            os.close(current)
+    return expected
+
+
+class _StageCleanup(ExitStack):
+    def __exit__(self, *exc_info):
+        # Finish clearing the pinned directory before its descriptors close.
+        with defer_termination():
+            return super().__exit__(*exc_info)
+
+
+@contextmanager
+def _publication_stage(parent, *, prefix):
+    # A signal can arrive after mkdir but before the stage descriptor is owned.
+    with _StageCleanup() as cleanup:
+        with defer_termination():
+            stage = cleanup.enter_context(private_stage_fd(parent, prefix=prefix))
+        yield stage
+
+
+def publish_checked_directory(destination, build_files, *, parent_fd=None, workspace=False, before_commit=None):
     """Admit, serialize and publish through one pinned parent."""
     # Without a parent descriptor we can still report a conflict, never publish.
     if not atomic_publish.private_stage_fd_supported() and os.path.lexists(destination):
@@ -90,34 +128,26 @@ def publish_checked_directory(destination, build_files, *, before_commit=None):
     committed = False
     receipt = None
     try:
-        with pinned_directory_fd(destination.parent, search_only=True) as parent:
+        parent_context = (pinned_directory_fd(destination.parent, search_only=True)
+                          if parent_fd is None else nullcontext(parent_fd))
+        with parent_context as parent:
             try:
                 os.stat(destination.name, dir_fd=parent, follow_symlinks=False)
             except FileNotFoundError:
                 pass
             else:
                 raise FileExistsError(errno.EEXIST, 'Destination already exists', destination.name)
-            files = build_files()
-            expected = _inventory(files)
-            with private_stage_fd(parent, prefix='.physics-export-') as stage:
+            if workspace:
+                # Release nested outputs before writing the final payload.
+                with _publication_stage(parent, prefix='.physics-demo-') as scratch:
+                    files = build_files(scratch)
+            else:
+                files = build_files()
+            with _publication_stage(parent, prefix='.physics-export-') as stage:
                 os.mkdir('payload', 0o700, dir_fd=stage)
                 payload = os.open('payload', os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=stage)
                 try:
-                    for name, data in files.items():
-                        parts = name.split('/')
-                        current = os.dup(payload)
-                        try:
-                            for part in parts[:-1]:
-                                try:
-                                    os.mkdir(part, 0o700, dir_fd=current)
-                                except FileExistsError:
-                                    pass
-                                child = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=current)
-                                os.close(current)
-                                current = child
-                            _write_file(current, parts[-1], data)
-                        finally:
-                            os.close(current)
+                    expected = write_inventory(payload, files)
                     _verify_payload(payload, expected)
                     held = os.fstat(payload)
                     named = os.stat('payload', dir_fd=stage, follow_symlinks=False)

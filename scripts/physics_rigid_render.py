@@ -246,24 +246,8 @@ def render_direct_cache(cache, destination, executable=None):
             p._remaining(deadline)
             return retained
 
-        try:
-            from physics_publication import DirectoryCleanupError, publish_checked_directory
-        except ImportError as exc:
-            raise p.BackendError('PHYSICS_DEPENDENCY', 'Install the reviewed shared exclusive publication primitive (#198).') from exc
-        try:
-            publication = publish_checked_directory(
-                destination, build_files, before_commit=lambda: p._remaining(deadline))
-        except p.BackendError:
-            raise
-        except DirectoryCleanupError as exc:
-            publication = exc.receipt
-            cleanup_diagnostic = str(exc.__cause__)
-        except FileExistsError as exc:
-            raise p.BackendError('PHYSICS_DESTINATION_EXISTS', 'A destination created during staging was preserved.', category='invalid-input') from exc
-        except (OSError, ValueError) as exc:
-            raise p.BackendError('PHYSICS_PUBLICATION_UNAVAILABLE', 'Exclusive output publication failed safely: '+str(exc), category='setup-error') from exc
-        else:
-            cleanup_diagnostic = None
+        publication, cleanup_diagnostic = p._publish_inventory(
+            destination, build_files, before_commit=lambda: p._remaining(deadline))
         return dict(result, committed=True, requested_destination=str(requested),
-                    destination=p._published_destination(requested, publication),
+                    destination=p._published_path(requested, publication),
                     cleanup_diagnostic=cleanup_diagnostic)
