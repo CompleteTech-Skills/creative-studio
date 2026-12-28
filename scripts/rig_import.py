@@ -520,12 +520,51 @@ def _repair_animation_clips(clips, skeleton, ids, parents, nodes, world, scale):
                     'Scale-noise repair may exceed the animation joint displacement limit in clip '+name+'.')
 
 
-def _consistent_bind_shapes(shapes, joint_worlds, positions):
+def _consistent_bind_translations(translations, joint_worlds, inverses, tolerance):
+    residual = translations - translations[0]
+    if np.all(np.abs(residual) <= tolerance):
+        return True
+    if inverses is None:
+        return False
+
+    # Each stored inverse translation represents the interval between the
+    # midpoints to its float32 neighbours. Work in deltas from the stored
+    # value so even a large offset never enters the rig-size tolerance.
+    stored = inverses[:, :3, 3].astype(np.float32)
+    with np.errstate(over='ignore', under='ignore'):
+        lower = (np.nextafter(stored, -np.inf).astype(float) - stored) / 2
+        upper = (np.nextafter(stored, np.inf).astype(float) - stored) / 2
+    # At the finite endpoints use the spacing on the interior side.
+    lower = np.where(np.isfinite(lower), lower, -upper)
+    upper = np.where(np.isfinite(upper), upper, -lower)
+
+    axes = np.asarray(joint_worlds)[:, :3, :3]
+
+    def fits(candidate):
+        local = np.linalg.solve(axes, (candidate - residual)[..., None])[..., 0]
+        correction = np.clip(local, lower, upper)
+        unexplained = residual + (axes @ correction[..., None])[..., 0] - candidate
+        return np.all(np.abs(unexplained) <= tolerance)
+
+    # Try the baked reference and the common identity bind first.
+    if fits(np.zeros(3)) or fits(-translations[0]):
+        return True
+
+    # The reference inverse can itself have rounded. Intersect the world
+    # bounds, then verify the candidate in joint space so a rotated axis
+    # cannot lend its rounding allowance to an unrelated direction.
+    lo = np.minimum(axes * lower[:, None, :], axes * upper[:, None, :]).sum(axis=2)
+    hi = np.maximum(axes * lower[:, None, :], axes * upper[:, None, :]).sum(axis=2)
+    candidate = np.clip(np.zeros(3), (residual + lo).max(axis=0), (residual + hi).min(axis=0))
+    return fits(candidate)
+
+
+def _consistent_bind_shapes(shapes, joint_worlds, positions, inverses=None):
     """Compare in source units, with no tolerance derived from the world origin.
 
     glTF inverse binds are float32. Allow 64 float32 epsilons for accumulated
-    storage and matrix-product rounding. Linear components use their own
-    dimensionless magnitude; translations use the larger of the joint span
+    storage and matrix-product rounding. Each linear column uses its own
+    reference length; translations use the larger of the joint span
     and the mesh span transformed by the reference linear part. Subtracting
     before transforming the mesh avoids making an offset part of its size.
     A zero extent has zero translation tolerance: with no measurable size
@@ -533,13 +572,13 @@ def _consistent_bind_shapes(shapes, joint_worlds, positions):
     """
     epsilon = 64 * np.finfo(np.float32).eps
     linear = shapes[:, :3, :3]
-    linear_size = np.max(np.abs(linear))
+    linear_size = np.hypot.reduce(linear[0], axis=0)
     joint_span = np.ptp(np.array([world[:3, 3] for world in joint_worlds]), axis=0)
     mesh_offsets = (positions - positions[0]) @ linear[0].T
     mesh_span = np.ptp(mesh_offsets, axis=0)
     extent = max(np.max(joint_span), np.max(mesh_span))
-    return (np.all(np.abs(linear - linear[0]) <= epsilon * linear_size)
-            and np.all(np.abs(shapes[:, :3, 3] - shapes[0, :3, 3]) <= epsilon * extent)
+    return (np.all(np.hypot.reduce(linear - linear[0], axis=1) <= epsilon * linear_size)
+            and _consistent_bind_translations(shapes[:, :3, 3], joint_worlds, inverses, epsilon * extent)
             and np.all(np.abs(shapes[:, 3, :] - shapes[0, 3, :]) <= epsilon))
 
 
@@ -587,7 +626,7 @@ def _gltf_model(path, *, scale=1., limits=None, source_reader=None, _animation_t
                 matrices = matrices[:len(joints)]
                 # Inverse binds belong to the source axes, so compare them before any noise was removed.
                 source_shapes = np.array([world[j] @ m for j, m in zip(joints, matrices)])
-                require(_consistent_bind_shapes(source_shapes, [world[j] for j in joints], positions), 'RIG_BIND_SHAPE',
+                require(_consistent_bind_shapes(source_shapes, [world[j] for j in joints], positions, matrices), 'RIG_BIND_SHAPE',
                         'Inconsistent source bind shapes need explicit Blender repair; original bytes are preserved.')
                 matrix = np.diag([scale, scale, scale, 1.]) @ source_shapes[0]
                 sets = sorted(int(k.split('_')[1]) for k in attributes if k.startswith('JOINTS_'))

@@ -196,22 +196,56 @@ class RigBindShapeScaleTests(unittest.TestCase):
         shapes[1, 0, 3] = 1e-12
         self.assertFalse(_consistent_bind_shapes(shapes, worlds, positions))
 
-    def synthetic(self, size, offset, delta=0, linear=0):
+    def synthetic(self, size, offset, delta=0, linear=0, *, x_scale=1, y_delta=0, child_x=None):
         builder = GltfBuilder()
         positions = builder.accessor([[0, 0, 0], [size, 0, 0], [0, size, 0]], 'VEC3', bounds=True)
-        joints = builder.accessor([[0, 0, 0, 0]]*3, 'VEC4', 5123)
+        joints = builder.accessor([[0, 0, 0, 0]]*2 + [[1, 0, 0, 0]], 'VEC4', 5123)
         weights = builder.accessor([[1, 0, 0, 0]]*3, 'VEC4')
         inverse = [np.eye(4), np.eye(4)]
-        inverse[1][1, 3] = -size + delta
+        child = [0, size, 0] if child_x is None else [child_x, 0, 0]
+        for matrix in inverse:
+            matrix[0, 0] = x_scale
+            if child_x is not None:
+                matrix[0, 3] = -offset
+        inverse[1][:3, 3] -= child
+        inverse[1][1, 3] += delta
+        inverse[1][1, 1] += y_delta
         inverse[1][0, 0] += linear
         builder.json.update(meshes=[dict(primitives=[dict(attributes=dict(POSITION=positions, JOINTS_0=joints, WEIGHTS_0=weights))])],
                             nodes=[dict(translation=[offset, 0, 0], children=[1]),
-                                   dict(translation=[0, size, 0]), dict(mesh=0, skin=0)],
+                                   dict(translation=child), dict(mesh=0, skin=0)],
                             skins=[dict(joints=[0, 1], inverseBindMatrices=builder.accessor(inverse, 'MAT4'))],
                             scenes=[dict(nodes=[0, 2])])
         path = self.root/'synthetic.glb'
         builder.write(path)
         return path
+
+    def test_large_x_scale_cannot_hide_weighted_y_mismatch(self):
+        valid = self.synthetic(1, 0, x_scale=10000)
+        self.assertIsNotNone(load_character_model(valid).skeleton)
+        changed = self.synthetic(1, 0, x_scale=10000, y_delta=.05)
+        with self.assertRaises(RigError) as caught:
+            load_character_model(changed)
+        self.assertEqual(caught.exception.report['code'], 'RIG_BIND_SHAPE')
+
+    def test_rounded_inverse_translations_after_world_offset(self):
+        for offset in (0, 1024, -1024, 1024.00005):
+            with self.subTest(offset=offset):
+                source = self.synthetic(1, offset, child_x=.1)
+                self.assertIsNotNone(load_character_model(source).skeleton)
+                with self.assertRaises(RigError) as caught:
+                    load_character_model(self.perturb(source, .00025))
+                self.assertEqual(caught.exception.report['code'], 'RIG_BIND_SHAPE')
+
+    def test_rotated_inverse_rounding_is_confined_to_its_axis(self):
+        worlds = np.array([np.eye(4), np.eye(4)])
+        worlds[:, :2, :2] = np.array([[1, -1], [1, 1]]) / np.sqrt(2)
+        worlds[:, :3, 3] = np.array([[1024], [1024.1]]) * worlds[:, :3, 0]
+        inverse = np.linalg.inv(worlds).astype(np.float32)
+        positions = np.eye(3)
+        self.assertTrue(_consistent_bind_shapes(worlds @ inverse, worlds, positions, inverse))
+        inverse[1, 1, 3] += .00003
+        self.assertFalse(_consistent_bind_shapes(worlds @ inverse, worlds, positions, inverse))
 
     def test_tiny_and_offset_rigs_reject_translation_and_linear_changes(self):
         for size, offset in ((1e-3, 0), (1, 1e6)):
