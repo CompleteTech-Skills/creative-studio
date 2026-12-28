@@ -193,6 +193,9 @@ def _wrap(paragraphs, widths, limit):
 
 def _cjk(char):
     code = ord(char)
+    # Ideographic zero and Hangzhou numerals also break like Han characters.
+    if code == 0x3007 or 0x3021 <= code <= 0x3029 or 0x3038 <= code <= 0x303a:
+        return True
     return (0x3400 <= code <= 0x9fff or 0x20000 <= code <= 0x323af or
             0x3040 <= code <= 0x30ff or 0x31f0 <= code <= 0x31ff or
             0xf900 <= code <= 0xfaff)

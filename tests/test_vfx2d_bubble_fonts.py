@@ -31,7 +31,7 @@ def fixture():
     glyphs = bubble_truetype._mapping(tables[b'cmap'][1], set(map(ord, ' Ae')))
     mapping = {' ': glyphs[32], 'é': glyphs[101], 'Ω': glyphs[65], 'Ж': glyphs[65],
                '你': glyphs[65], '好': glyphs[101], '日': glyphs[65], '本': glyphs[101]}
-    mapping.update(dict.fromkeys('スーパー時々', glyphs[65]))
+    mapping.update(dict.fromkeys('スーパー時々一〇年〡〸', glyphs[65]))
     groups = b''.join(struct.pack('>III', ord(c), ord(c), g) for c, g in sorted(mapping.items()))
     sub = struct.pack('>HHIII', 12, 0, 16 + len(groups), 0, len(mapping)) + groups
     tables[b'cmap'] = (0, struct.pack('>HHHHI', 0, 1, 3, 10, 12) + sub)
@@ -90,6 +90,14 @@ class FontBubbles(unittest.TestCase):
         _, _, record = bubbles.render_bubble(text, font=self.path, font_size=28, **self.options)
         self.assertGreater(len(record['lines']), 1)
         self.assertEqual(''.join(record['lines']), text)
+
+    def test_wrap_consecutive_ideographic_numerals(self):
+        for numeral in '〇〡〸':
+            with self.subTest(numeral=numeral):
+                text = '一' + numeral * 3 + '年'
+                _, _, record = bubbles.render_bubble(text, font=self.path, font_size=40,
+                    frame=(200, 260), bubble_rect=(0, 0, 110, 230), speaker_xy=(170, 230))
+                self.assertEqual(record['lines'], ['一' + numeral, numeral * 2, '年'])
 
     def test_refuses_missing_and_shaping(self):
         for text, error in [('Z', r'U\+005A'), ('مرحبا', 'right-to-left|shaping'),
