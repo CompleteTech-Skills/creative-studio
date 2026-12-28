@@ -123,6 +123,28 @@ class BlueprintTests(unittest.TestCase):
         self.assertTrue(contains(1000, 3000, True), lines)
         self.assertTrue(contains(3000, 4000, False), lines)
 
+        # At millimetre scale the hidden middle must still have a gap.
+        small = mesh(np.array(vertices) * 0.001, triangles)
+        root = ET.fromstring(blueprint_svg(small))
+        middle = [line for line in root.findall("{*}line")
+                  if float(line.get("y1")) == float(line.get("y2")) == 1
+                  and {float(line.get("x1")), float(line.get("x2"))} == {1, 3}]
+        self.assertEqual(len(middle), 1)
+        dash, gap = map(float, middle[0].attrib["stroke-dasharray"].split(","))
+        self.assertGreater(dash, 0)
+        self.assertGreater(gap, 0)
+        self.assertLess(dash + gap, 2)
+
+    def test_crease_threshold_includes_exact_sixty_degree_fold(self):
+        # Both normals face +Z and their cosine is exactly 1/2.
+        item = mesh([(0,0,0), (-1,-1,-1), (0,-1,1), (-1,1,0)],
+                    [(0,1,2), (1,0,3)])
+        shared = (1000, 1000, 0, 2000)
+        _, at_limit = segments(blueprint_svg(item, crease_angle_deg=60))
+        _, above = segments(blueprint_svg(item, crease_angle_deg=60.00000001))
+        self.assertIn((shared, False), at_limit)
+        self.assertNotIn(shared, [points for points, _ in above])
+
     def test_crease_threshold(self):
         item = mesh([(0,0,0),(2,0,0),(0,1,0),(2,1,1)], [(0,1,2),(1,3,2)])
         _, sharp = segments(blueprint_svg(item, crease_angle_deg=20))

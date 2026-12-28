@@ -97,7 +97,7 @@ def blueprint_svg(mesh, crease_angle_deg=30.0):
             cross = (n[1]*m[2]-n[2]*m[1], n[2]*m[0]-n[0]*m[2], n[0]*m[1]-n[1]*m[0])
             angle = math.degrees(math.atan2(math.hypot(*cross), dot))
             silhouette = (n[2] <= 0 <= m[2] or m[2] <= 0 <= n[2]) and (n[2] != 0 or m[2] != 0)
-            selected = silhouette or (angle > 1e-7 and angle >= crease_angle_deg)
+            selected = silhouette or (angle > 1e-7 and angle + 1e-12 >= crease_angle_deg)
         if selected:
             edges.append((edge, adjacent))
     if len(edges) * len(faces) > _MAX_PAIRS:
@@ -153,7 +153,9 @@ def blueprint_svg(mesh, crease_angle_deg=30.0):
             x2, y2 = point(hi)
             attrs = {'class': 'edge', 'x1': fmt(x1), 'y1': fmt(y1), 'x2': fmt(x2), 'y2': fmt(y2), 'stroke': 'black', 'stroke-width': '0.4'}
             if hidden:
-                attrs['stroke-dasharray'] = '4,4'
+                # Fit at least two dash-gap cycles along the projected piece.
+                dash = min(4.0, math.hypot(x2 - x1, y2 - y1) / 4)
+                attrs['stroke-dasharray'] = f'{dash:.12g},{dash:.12g}'
             ET.SubElement(root, 'line', attrs)
     label = ET.SubElement(root, 'text', {'x': '2', 'y': fmt(max(height, 1)+10), 'font-size': '5', 'font-family': 'monospace', 'textLength': fmt(label_width), 'lengthAdjust': 'spacingAndGlyphs'})
     label.text = label_text
