@@ -4,6 +4,8 @@ Coordinates are canonical Y-up world meters, with the camera looking along
 local -Z. This module checks geometry only; it does not import Blender,
 select lights, configure Cycles or verify rendered shadows.
 """
+import math
+
 import numpy as np
 
 import camera3d_math
@@ -39,7 +41,12 @@ def blocker_intersects_frustum(center, half_u, half_v, world_matrix, projection_
         # Subtract translation before rotating and projecting so that large
         # world coordinates do not cancel in the projection matrix product.
         inverse_rotation = np.linalg.inv(world[:3, :3])
-        camera_center = inverse_rotation @ (center - world[:3, 3])
+        translation = world[:3, 3]
+        camera_center = inverse_rotation @ (center - translation)
+        # Each stored coordinate can differ from its intended value by half
+        # a unit in the last place, even when subtraction itself is exact.
+        world_error = np.array([.5 * (math.ulp(c) + math.ulp(t))
+                                for c, t in zip(center, translation)])
         camera_u, camera_v = inverse_rotation @ u, inverse_rotation @ v
         corners = [camera_center - camera_u - camera_v,
                    camera_center + camera_u - camera_v,
@@ -55,11 +62,17 @@ def blocker_intersects_frustum(center, half_u, half_v, world_matrix, projection_
         for sign in (1, -1):
             if not polygon:
                 return False
+
+            # Combine the projection rows first so shared terms cancel (in
+            # particular at the far plane), then bound error along this normal.
+            normal = (projection[3, :3] + sign * projection[axis, :3]) @ inverse_rotation
+            translation_error = np.abs(normal) @ world_error
+
             def plane_distance(point):
                 distance = point[3] + sign * point[axis]
                 # Account for rounding in the projection and plane sum, while
                 # retaining the homogeneous scale of the clip coordinates.
-                tolerance = (8 * np.finfo(float).eps
+                tolerance = (translation_error + 8 * np.finfo(float).eps
                              * max(abs(point[3]), abs(point[axis])))
                 return 0.0 if abs(distance) <= tolerance else distance
 

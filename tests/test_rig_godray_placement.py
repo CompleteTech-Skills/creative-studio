@@ -69,6 +69,27 @@ class BlockerPlacementTests(unittest.TestCase):
                 self.assertEqual(self.intersects([0, 0, depth], [.2, 0, 0],
                                                  [0, .2, 0], world), expected)
 
+    def test_fractional_contact_after_translation(self):
+        near, far = .01, 100
+        projection = np.array([[1, 0, 0, 0], [0, 1, 0, 0],
+                               [0, 0, -(far + near)/(far - near),
+                                -2*far*near/(far - near)], [0, 0, -1, 0]])
+        u, v = [.002, 0, 0], [0, .002, 0]
+        for scale in (1e-12, 1., 1e12):
+            self.projection = projection * scale
+            for gap in (0., 1e-12):
+                with self.subTest(scale=scale, gap=gap, plane='near'):
+                    self.world[:3, 3] = [0, 0, 57]
+                    self.assertEqual(self.intersects([0, 0, 56.99 + gap], u, v), gap == 0)
+                with self.subTest(scale=scale, gap=gap, plane='rotated near'):
+                    world = np.array([[0, 0, 1, 57], [0, 1, 0, 0],
+                                      [-1, 0, 0, 0], [0, 0, 0, 1]])
+                    self.assertEqual(self.intersects([56.99 + gap, 0, 0],
+                                                     [0, 0, -.002], v, world), gap == 0)
+                with self.subTest(scale=scale, gap=gap, plane='right'):
+                    self.world[:3, 3] = [57, 0, 0]
+                    self.assertEqual(self.intersects([57.042 + gap, 0, -.04], u, v), gap == 0)
+
     def test_orthographic_projection(self):
         self.projection = np.diag([0.5, 0.5, -2/9, 1.0])
         self.projection[2, 3] = -11/9
