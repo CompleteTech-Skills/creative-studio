@@ -69,6 +69,21 @@ vector(inspectIntersection(instanceHit, 'vertex').point, [23, 4, 0]);
 vector(inspectIntersection(instanceHit, 'edge').point, [23, 4.75, 0]);
 assert.throws(() => inspectIntersection({...instanceHit, instanceId: undefined}), /ID/);
 
+// Instanced morphs are not used by Three.js raycasting or getVertexPosition.
+// The ray intersects both the base triangle and the triangle stretched at B.
+const morphGeometry = instanceGeometry.clone();
+morphGeometry.morphAttributes.position = [new THREE.Float32BufferAttribute([0,0,0, 4,0,0, 0,2,0], 3)];
+const morphInstances = new THREE.InstancedMesh(morphGeometry, instanceMaterial, 1);
+const morphSource = new THREE.Mesh(morphGeometry, instanceMaterial);
+morphSource.morphTargetInfluences[0] = 1;
+morphInstances.setMorphAt(0, morphSource);
+morphInstances.updateMatrixWorld(true);
+const morphHit = new THREE.Raycaster(new THREE.Vector3(1.5, .1, 5), new THREE.Vector3(0,0,-1)).intersectObject(morphInstances)[0];
+assert.ok(morphHit);
+for (const mode of ['point', 'edge', 'vertex']) {
+  assert.throws(() => inspectIntersection(morphHit, mode), /instance.*morph/i);
+}
+
 const batch = new THREE.BatchedMesh(2, 6, 6, instanceMaterial);
 batch.addGeometry(instanceGeometry); // The hit geometry starts at a nonzero vertex offset.
 const geometryId = batch.addGeometry(instanceGeometry);

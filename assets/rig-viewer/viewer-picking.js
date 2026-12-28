@@ -2,12 +2,16 @@ import * as THREE from './vendor/build/three.module.min.js';
 
 /** Inspect a Three.js raycast intersection. Update scene and skeleton world matrices before raycasting.
  * Coordinates are world-space meters; UVs and joint weights are evaluated at the snapped point.
- * Degenerate posed triangles cannot define barycentric coordinates and are rejected.
+ * Degenerate posed triangles and instances with per-instance morphs are rejected.
+ * Three.js raycasting does not account for per-instance morph weights.
  */
 export function inspectIntersection(intersection, snap = 'point') {
   if (!['point', 'edge', 'vertex'].includes(snap)) throw new Error('Unknown snap mode');
   const {object, face, point} = intersection;
   if (!object?.isMesh || !face || !point) throw new Error('A mesh triangle intersection is required');
+  if (object.isInstancedMesh && object.morphTexture) {
+    throw new Error('Instanced meshes with per-instance morphs are not supported');
+  }
   let worldMatrix = object.matrixWorld;
   if (object.isInstancedMesh || object.isBatchedMesh) {
     const id = object.isInstancedMesh ? intersection.instanceId : intersection.batchId;
