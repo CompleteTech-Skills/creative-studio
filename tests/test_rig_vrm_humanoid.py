@@ -70,6 +70,44 @@ class HumanoidMappingTests(unittest.TestCase):
         nodes.append({'children': [child]})
         self.assertEqual(resolve_human_bones(self.template, self.indices, nodes)['leftHand'], {'node': child})
 
+    def test_optional_bones_with_required_parents(self):
+        cases = []
+        for side in ('left', 'right'):
+            for finger, label, segments in (
+                ('thumb', 'Thumb', ('Metacarpal', 'Proximal', 'Distal')),
+                *[(finger, label, ('Proximal', 'Intermediate', 'Distal'))
+                  for finger, label in (('index', 'Index'), ('middle', 'Middle'),
+                                        ('ring', 'Ring'), ('pinky', 'Little'))],
+            ):
+                for number in (1, 2):
+                    cases.append((f'{finger}.{number}.{side}',
+                                  side + label + segments[number],
+                                  side + label + segments[number - 1]))
+        for bone_id, child, parent in cases:
+            indices = dict(self.indices)
+            del indices[bone_id]
+            with self.subTest(child=child, parent=parent):
+                with self.assertRaisesRegex(ValueError, f'{child}.*{parent}'):
+                    resolve_human_bones(self.template, indices, self.nodes)
+
+    def test_optional_neck_and_upper_body_omissions(self):
+        template = copy.deepcopy(self.template)
+        template['bones'].append({'id': 'upper-chest', 'role': 'upper-chest'})
+        nodes = copy.deepcopy(self.nodes)
+        chest = nodes[self.indices['chest']]
+        nodes.append({'children': chest.get('children', [])})
+        chest['children'] = [len(nodes) - 1]
+        all_indices = dict(self.indices, **{'upper-chest': len(nodes) - 1})
+        self.assertIn('upperChest', resolve_human_bones(template, all_indices, nodes))
+        missing_chest = dict(all_indices)
+        del missing_chest['chest']
+        with self.assertRaisesRegex(ValueError, 'upperChest.*chest'):
+            resolve_human_bones(template, missing_chest, nodes)
+        for omitted in (('neck',), ('upper-chest',), ('chest', 'upper-chest', 'neck')):
+            indices = {key: value for key, value in all_indices.items() if key not in omitted}
+            with self.subTest(omitted=omitted):
+                self.assertIn('head', resolve_human_bones(template, indices, nodes))
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -7,13 +7,14 @@ from __future__ import annotations
 
 
 # Values are (template role, canonical VRM parent). Optional ancestors may be
-# omitted; the closest present ancestor must then be used instead.
+# omitted where VRM permits it; the closest present ancestor is then used.
 _ROLES = {
     'hips': ('pelvis', None), 'spine': ('spine', 'hips'),
     'chest': ('chest', 'spine'), 'upperChest': ('upper-chest', 'chest'),
     'neck': ('neck', 'upperChest'), 'head': ('head', 'neck'),
     'jaw': ('jaw', 'head'),
 }
+_NEEDS_PARENT = {'upperChest'}
 for _side in ('left', 'right'):
     _prefix = _side
     for _name, _role, _parent in (
@@ -33,6 +34,8 @@ for _side in ('left', 'right'):
         for _number, _segment in enumerate(_segments, 1):
             _name = _prefix + _label + _segment
             _ROLES[_name] = (f'{_finger}.{_number}.{_side}', _parent)
+            if _number > 1:
+                _NEEDS_PARENT.add(_name)
             _parent = _name
 
 _REQUIRED = {'hips', 'spine', 'head'} | {
@@ -77,6 +80,11 @@ def resolve_human_bones(template, bone_nodes, nodes):
     missing = sorted(_REQUIRED - result.keys())
     if missing:
         raise ValueError('missing required human bones: ' + ', '.join(missing))
+
+    for name in sorted(_NEEDS_PARENT & result.keys()):
+        parent = _ROLES[name][1]
+        if parent not in result:
+            raise ValueError(f'{name} requires parent human bone {parent}')
 
     parents = {}
     for index, node in enumerate(nodes):
