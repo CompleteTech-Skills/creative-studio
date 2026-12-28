@@ -783,18 +783,27 @@ def _bind_bake_preserves_positions(shapes, positions, skin, baked, triangles, mo
             refined = _directional_drift(differences, positions, skin, morphs, start+failed, amplification)
             if not np.all(refined <= limit):
                 return False
+    # Skinning uses the stored weights without renormalizing. Subtract
+    # vertex zero *after* weighting, keeping the common origin separate
+    # so a large translation cancels exactly for equal weight sums.
+    mass = skin.weights.sum(axis=1, dtype=float)[:, None]
+    linear = shapes[0, :3, :3]
+    origin = linear @ positions[0] + shapes[0, :3, 3]
+    baked = baked*mass + (mass-mass[0])*origin
     if not _preserves_winding(triangles, baked, shifts):
         return False
-    if morphs and not _preserves_morph_winding(
-            triangles, baked, shifts,
-            [(values @ shapes[0, :3, :3].T, error)
-             for (values, _), error in zip(morphs, morph_errors)]):
+    morph_edges = []
+    for (values, _), error in zip(morphs, morph_errors):
+        offsets = (values-values[0]) @ linear.T
+        delta = offsets*mass + (mass-mass[0])*(linear @ values[0])
+        morph_edges.append((delta, error))
+    if morphs and not _preserves_morph_winding(triangles, baked, shifts, morph_edges):
         return False
     if default_shifts is not None:
         default_shifts += shifts
-        for values, amount in morphs:
+        for (delta, _), (_, amount) in zip(morph_edges, morphs):
             if amount:
-                baked += ((values - values[0]) @ shapes[0, :3, :3].T) * amount
+                baked += delta * amount
         return _preserves_winding(triangles, baked, default_shifts)
     return True
 
@@ -863,6 +872,19 @@ def _bind_motion(clips, ids, nodes, parents, world, scale):
                 rotation = _constant_rotation(local.get('rotation'), rest)
                 if rotation is None:
                     gain *= np.linalg.cond(axes)
+                    # If all quaternion controls rotate about one axis,
+                    # interpolation and normalization preserve that axis.
+                    # A diagonal D equal on the other two axes commutes
+                    # with every such R. Bound A R S (A Rrest)^-1 as
+                    # (A D^-1) R (D S (A Rrest)^-1) to cancel stretch.
+                    controls = _curve_controls(local['rotation'])
+                    active = np.any(controls[:, :3] != 0, axis=0)
+                    if active.sum() == 1:
+                        d = np.linalg.norm(axes, axis=0)
+                        d[~active] = d[~active].max()
+                        scaled = (d*ratios)[:, :, None] * np.linalg.inv(axes @ rest)
+                        gain = min(gain, np.linalg.norm(axes/d, 2)
+                                   * np.linalg.norm(scaled, ord=2, axis=(1, 2)).max())
                     changes = None
                 else:
                     inverse = np.linalg.inv(axes @ rest)
@@ -980,16 +1002,22 @@ def _edge_agreement(edges, errors, radii, uncertainty, condition=1., depth=0, sl
 
     a, b = edges[0]
     ra, rb = radii[0] + 2*(lengths(edges[1:]) + radii[1:]).sum(axis=0)
-    ea, eb = lengths(errors[0]) + uncertainty[0] + 2*(lengths(errors[1:]) + uncertainty[1:]).sum(axis=0)
+    da, db = errors[0]
+    ea, eb = uncertainty[0] + 2*(lengths(errors[1:]) + uncertainty[1:]).sum(axis=0)
     la, lb = lengths(a), lengths(b)
     margin = lengths(np.cross(a, b))
+    # Expand the signed normal difference before bounding the unknown
+    # deviations. A fixed error along the opposite edge can cancel exactly.
+    error = lengths(np.cross(da, b) + np.cross(a, db) + np.cross(da, db))
     if slide is not None:
         # Expand (a + t*u) x (b + t*v) before taking lengths. Motion
         # parallel to the opposite edge contributes no linear term.
         u, v = slide
         margin -= lengths(np.cross(a, v) + np.cross(u, b)) + lengths(np.cross(u, v))
         la, lb = la + lengths(u), lb + lengths(v)
-    error = ea*(lb+rb) + eb*(la+ra) + ea*eb
+        error += lengths(np.cross(da, v) + np.cross(u, db))
+    error += (ea*(lb+rb) + eb*(la+ra) + ea*eb
+              + lengths(da)*(rb+eb) + lengths(db)*(ra+ea))
     margin -= ra*lb + rb*la + ra*rb
     if not np.all(np.isfinite(error) & np.isfinite(margin)):
         return False

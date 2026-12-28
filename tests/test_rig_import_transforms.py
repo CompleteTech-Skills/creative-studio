@@ -198,7 +198,8 @@ class RigBindShapeScaleTests(unittest.TestCase):
 
     def synthetic(self, size, offset, delta=0, linear=0, *, x_scale=1, y_delta=0, child_x=None,
                   y_columns=None, child_weight=1, vertices=None, x_shear=0, morphs=(), animation=None,
-                  child_scale=1, child_y=None, interpolation='LINEAR', root_rotation=None):
+                  child_scale=1, child_y=None, interpolation='LINEAR', root_rotation=None,
+                  root_y=0, root_scale=1):
         builder = GltfBuilder()
         positions = builder.accessor(vertices or [[0, 0, 0], [size, 0, 0], [0, size, 0]], 'VEC3', bounds=True)
         joints = builder.accessor([[0, 0, 0, 0]]*2 + [[0, 1, 0, 0]], 'VEC4', 5123)
@@ -208,7 +209,7 @@ class RigBindShapeScaleTests(unittest.TestCase):
         if child_y is not None:
             child[1] = child_y
         for matrix in inverse:
-            matrix[0, 0] = x_scale
+            matrix[0, 0] = x_scale / root_scale
             if child_x is not None:
                 matrix[0, 3] = -offset
         inverse[1][:3, 3] -= child
@@ -221,7 +222,7 @@ class RigBindShapeScaleTests(unittest.TestCase):
             for matrix, column in zip(inverse, y_columns):
                 matrix[:3, 1] = column
         builder.json.update(meshes=[dict(primitives=[dict(attributes=dict(POSITION=positions, JOINTS_0=joints, WEIGHTS_0=weights))])],
-                            nodes=[dict(translation=[offset, 0, 0], children=[1]),
+                            nodes=[dict(translation=[offset, root_y, 0], scale=[root_scale, 1, 1], children=[1]),
                                    dict(translation=child, scale=[child_scale, 1, 1]), dict(mesh=0, skin=0)],
                             skins=[dict(joints=[0, 1], inverseBindMatrices=builder.accessor(inverse, 'MAT4'))],
                             scenes=[dict(nodes=[0, 2])])
@@ -241,6 +242,51 @@ class RigBindShapeScaleTests(unittest.TestCase):
         path = self.root/'synthetic.glb'
         builder.write(path)
         return path
+
+    def test_weighted_rest_and_morph_normals(self):
+        vertices = [[0, 0, 0], [1000, 0, 0], [0, 5e-7, 0]]
+        # The tip's two stored weights sum to slightly less than one.
+        # Moving all vertices up by 32 then skinning lowers only the tip.
+        root, child = np.array([.1, .9], dtype=np.float32).astype(float)
+        baked = np.array(vertices, dtype=np.float32).astype(float)
+        baked[:, 1] += 32
+        source = baked.copy()
+        baked[2] *= root + child
+        source[2] = root*source[2] + child*(source[2] + [0, 1+float(np.float32(-.999)), 0])
+
+        def normal(points):
+            return np.cross(points[1]-points[0], points[2]-points[0])
+
+        self.assertLess(normal(source) @ normal(baked), 0)
+        for y, morphs in ((32, ()), (0, [([[0, 32, 0]]*3, 0)])):
+            with self.subTest(root_y=y):
+                path = self.synthetic(1, 0, .001, child_weight=.9, vertices=vertices,
+                                      root_y=y, morphs=morphs)
+                with self.assertRaises(RigError) as caught:
+                    load_character_model(path)
+                self.assertEqual(caught.exception.report['code'], 'RIG_BIND_SHAPE')
+
+    def test_parallel_bind_error_under_translation(self):
+        vertices = [[0, 0, 0], [1, 0, 0], [0, .00001, 0]]
+        for motion in (None, (0, 'translation', [[1024, 0, 0], [1025, 0, 0]]),
+                       (1, 'translation', [[.1, 0, 0], [1.1, 0, 0]])):
+            with self.subTest(motion=motion):
+                path = self.synthetic(1, 1024, child_x=.1, vertices=vertices, animation=motion)
+                self.assertIsNotNone(load_character_model(path).skeleton)
+
+    def test_rotation_under_stretched_parent(self):
+        # Only the Z turn carries the rounded Y residual onto stretched X.
+        for axis, angle in (([1, 0, 0], .01), ([0, 0, 1], np.pi/2)):
+            with self.subTest(axis=axis):
+                keys = [[0, 0, 0, 1], axis_angle(axis, angle).tolist()]
+                path = self.synthetic(1, 0, child_y=10.1, root_scale=1000,
+                                      animation=(1, 'rotation', keys))
+                if axis[0]:
+                    self.assertTrue(load_character_model(path).clips)
+                else:
+                    with self.assertRaises(RigError) as caught:
+                        load_character_model(path)
+                    self.assertEqual(caught.exception.report['code'], 'RIG_BIND_SHAPE')
 
     def test_joint_motion_parallel_slide_preserves_thin_face(self):
         # The float32 inverse of .1 shifts the tip by only 1.49e-9 in Y.
