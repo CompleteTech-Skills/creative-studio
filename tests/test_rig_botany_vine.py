@@ -60,6 +60,27 @@ class VineTests(unittest.TestCase):
         self.assertEqual(a[0][0][1], (0, 0, 1))
         self.assertEqual(b[0][0][1], (1, 0, 0))
 
+    def test_distinct_equidistant_walls_follow_input_order(self):
+        flat = ((3, -1, 0), (-1, -1, 0), (3, -1, 1))
+        sloped = ((-1, 2, 0), (3, -1, 0), (3, -1, 1))
+        # The bottom edges project to (0, -1, 0) and (3/5, 4/5, 0).
+        # Moving along x changes only the distance to the sloped wall.
+        for faces in ([flat, sloped], [sloped, flat]):
+            for x, z, expected in ((0, 0, faces[0]), (0, 0.125, faces[0]),
+                                   (2**-54, 0, sloped), (-2**-54, 0, flat)):
+                with self.subTest(first=faces[0], x=x, z=z):
+                    root = [(x, 0, z)]
+                    actual = grow_vines(faces, root, steps=0, search_radius_m=2)
+                    self.assertEqual(actual, grow_vines([expected], root, steps=0,
+                                                        search_radius_m=2))
+
+    def test_projection_at_search_radius(self):
+        wall_face = ((-5, 5, 0), (3, -1, 0), (3, -1, 1))
+        for x, count in ((0, 1), (-2**-54, 0), (2**-54, 1)):
+            with self.subTest(x=x):
+                paths = grow_vines([wall_face], [(x, 0, 0)], steps=0, search_radius_m=1)
+                self.assertEqual(len(paths), count)
+
     def test_shared_edge_ties_follow_input_order(self):
         first = ((1, 0, 0), (0, 0, 0), (1, 1, 0))
         second = ((0, 0, 0), (1, 0, 0), (0, 0, 1))
