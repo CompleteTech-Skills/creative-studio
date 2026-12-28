@@ -1,0 +1,129 @@
+"""Attach joint-side dynamics profiles to an in-memory MJCF ElementTree.
+
+The profile's torque (Nm), velocity (rad/s), PD gains, damping, armature
+and friction loss are joint-side quantities. Gear is motor radians per joint
+radian. MJCF actuator length and velocity are gear times joint position and
+velocity, and joint torque is gear times actuator force. Therefore actuator
+force limits are joint torque / gear, and PD gains are joint gains / gear**2.
+Position controls use geared radians, velocity controls geared rad/s, and
+motor controls motor-side Nm. Passive joint properties are not geared again.
+
+Position control bounds follow an explicitly limited joint's asymmetric range;
+velocity controls are bounded by the profile's speed. MJCF position and motor
+actuators do not impose a joint velocity ceiling: max_velocity_rad_s is only a
+control bound in velocity mode. No simulation or model generation is done.
+
+To avoid guessing inherited joint settings, joint defaults and indirect
+existing actuator transmissions are rejected. The original tree is never
+modified, including on failure. MJCF include files must be expanded first.
+"""
+import copy
+import math
+import xml.etree.ElementTree as ET
+
+from robotics_sim_contracts import validate
+
+
+def _number(value):
+    value = float(value)
+    if not math.isfinite(value):
+        raise ValueError('derived actuator value is not finite')
+    return format(value, '.17g')
+
+
+def attach_actuators(tree, profile):
+    """Return a deep copy of an MJCF ElementTree with profile actuators added.
+
+    Targets must be unique named hinge joints in worldbody. Existing direct
+    controllers for a target, indirect controllers, unexpanded includes and
+    inherited joint defaults are rejected rather than silently overridden.
+    """
+    validate(profile)
+    if profile['kind'] != 'actuator-dynamics-profile':
+        raise ValueError('expected actuator-dynamics-profile')
+    if not isinstance(tree, ET.ElementTree) or tree.getroot().tag != 'mujoco':
+        raise ValueError('expected MJCF ElementTree')
+    root = tree.getroot()
+    if root.findall('.//include'):
+        raise ValueError('expand MJCF includes first')
+    if any(default.find('joint') is not None for default in root.iter('default')):
+        raise ValueError('joint defaults must be expanded first')
+    world = root.findall('worldbody')
+    if len(world) != 1:
+        raise ValueError('expected one worldbody')
+    sections = root.findall('actuator')
+    if len(sections) > 1:
+        raise ValueError('ambiguous actuator sections')
+    targets = {item['joint_id'] for item in profile['joints']}
+    if sections:
+        for controller in sections[0]:
+            joint = controller.get('joint') or controller.get('jointinparent')
+            if joint is None:
+                raise ValueError('indirect actuator transmission is ambiguous')
+            if joint in targets:
+                raise ValueError('conflicting controller for ' + joint)
+    compiler = root.find('compiler')
+    angle = compiler.get('angle', 'degree') if compiler is not None else 'degree'
+    if angle not in ('degree', 'radian'):
+        raise ValueError('invalid compiler angle')
+    autolimits = compiler.get('autolimits', 'true') if compiler is not None else 'true'
+    if autolimits not in ('true', 'false'):
+        raise ValueError('invalid autolimits')
+
+    # Work on a private copy even while checking later joints or conversions.
+    result = copy.deepcopy(tree)
+    output = result.getroot()
+    output_world = output.find('worldbody')
+    section = output.find('actuator')
+    if section is None:
+        section = ET.SubElement(output, 'actuator')
+    for item in profile['joints']:
+        name = item['joint_id']
+        matches = [j for j in output_world.iter()
+                   if j.tag in ('joint', 'freejoint') and j.get('name') == name]
+        if len(matches) != 1 or matches[0].tag != 'joint' or matches[0].get('type', 'hinge') != 'hinge':
+            raise ValueError('missing, ambiguous, or non-hinge joint: ' + name)
+        joint = matches[0]
+        try:
+            gear = float(item['gear_ratio'])
+            if not math.isfinite(gear) or gear <= 0:
+                raise ValueError('unrepresentable gear ratio')
+            force = float(item['max_torque_nm']) / gear
+            speed = float(item['max_velocity_rad_s']) * gear
+            if force <= 0 or speed <= 0:
+                raise ValueError('unrepresentable actuator limits')
+            # Divide sequentially to avoid overflow in gear squared.
+            kp = float(item['kp']) / gear / gear
+            kv = float(item['kv']) / gear / gear
+            attrs = {'joint': name, 'gear': _number(gear), 'forcelimited': 'true',
+                     'forcerange': _number(-force) + ' ' + _number(force)}
+            mode = item['control_mode']
+            if mode == 'position':
+                attrs.update(kp=_number(kp), kv=_number(kv))
+                limited = joint.get('limited', 'auto')
+                if limited not in ('true', 'false', 'auto'):
+                    raise ValueError('invalid joint limited setting')
+                bounds = joint.get('range')
+                is_limited = limited == 'true' or (limited == 'auto' and bounds is not None and autolimits == 'true')
+                if is_limited:
+                    if bounds is None:
+                        raise ValueError('limited joint has no range')
+                    values = [float(x) for x in bounds.split()]
+                    if len(values) != 2 or not all(map(math.isfinite, values)) or values[0] >= values[1]:
+                        raise ValueError('invalid joint range')
+                    scale = math.pi / 180 if angle == 'degree' else 1
+                    attrs.update(ctrllimited='true', ctrlrange=' '.join(_number(x * scale * gear) for x in values))
+                else:
+                    attrs['ctrllimited'] = 'false'
+            elif mode == 'velocity':
+                attrs.update(kv=_number(kv), ctrllimited='true',
+                             ctrlrange=_number(-speed) + ' ' + _number(speed))
+            else:
+                attrs.update(ctrllimited='true', ctrlrange=_number(-force) + ' ' + _number(force))
+            joint.set('damping', _number(item['damping']))
+            joint.set('armature', _number(item['armature']))
+            joint.set('frictionloss', _number(item['friction_loss']))
+            ET.SubElement(section, {'torque': 'motor'}.get(mode, mode), attrs)
+        except (OverflowError, ZeroDivisionError) as exc:
+            raise ValueError('unrepresentable actuator settings') from exc
+    return result

@@ -1,0 +1,101 @@
+import copy
+from pathlib import Path
+import sys
+import unittest
+import xml.etree.ElementTree as ET
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
+import robotics_actuators
+
+
+def profile(mode='position'):
+    return {'schema_version': 1, 'kind': 'actuator-dynamics-profile', 'joints': [
+        dict(joint_id='hinge', control_mode=mode, max_torque_nm=12,
+             max_velocity_rad_s=3, kp=80, kv=20, damping=2, armature=0.5,
+             gear_ratio=4, friction_loss=0.3)]}
+
+
+def tree():
+    return ET.ElementTree(ET.fromstring('''<mujoco><compiler angle="radian"/><worldbody><body>
+        <joint name="hinge" type="hinge" range="-0.5 1.25"/>
+        <joint name="other" type="hinge"/>
+        </body></worldbody></mujoco>'''))
+
+
+class ActuatorsTest(unittest.TestCase):
+    def test_modes_and_units(self):
+        for mode, tag in [('position', 'position'), ('velocity', 'velocity'), ('torque', 'motor')]:
+            with self.subTest(mode=mode):
+                original = tree()
+                before = ET.tostring(original.getroot())
+                result = robotics_actuators.attach_actuators(original, profile(mode))
+                self.assertEqual(ET.tostring(original.getroot()), before)
+                root = ET.fromstring(ET.tostring(result.getroot()))
+                joint = root.find('.//joint[@name="hinge"]')
+                for key, expected in [('damping', 2), ('armature', .5), ('frictionloss', .3)]:
+                    self.assertEqual(float(joint.get(key)), expected)
+                actuator = root.find('./actuator/' + tag)
+                self.assertIsNotNone(actuator)
+                self.assertEqual(actuator.get('joint'), 'hinge')
+                self.assertEqual(float(actuator.get('gear')), 4)
+                self.assertEqual(list(map(float, actuator.get('forcerange').split())), [-3, 3])
+                self.assertEqual(actuator.get('forcelimited'), 'true')
+                self.assertEqual(actuator.get('ctrllimited'), 'true')
+                expected = {'position': [-2, 5], 'velocity': [-12, 12], 'torque': [-3, 3]}
+                self.assertEqual(list(map(float, actuator.get('ctrlrange').split())), expected[mode])
+                if mode == 'position':
+                    self.assertEqual(float(actuator.get('kp')), 5)
+                    self.assertEqual(float(actuator.get('kv')), 1.25)
+                elif mode == 'velocity':
+                    self.assertEqual(float(actuator.get('kv')), 1.25)
+                    self.assertIsNone(actuator.get('kp'))
+                else:
+                    self.assertIsNone(actuator.get('kp'))
+                    self.assertIsNone(actuator.get('kv'))
+
+    def test_rejections_leave_input_unchanged(self):
+        cases = []
+        p = profile(); p['joints'].append(copy.deepcopy(p['joints'][0])); cases.append((tree(), p))
+        p = profile(); p['joints'][0]['kp'] = -1; cases.append((tree(), p))
+        p = profile(); p['joints'][0]['kv'] = float('nan'); cases.append((tree(), p))
+        p = profile(); p['joints'][0]['joint_id'] = 'missing'; cases.append((tree(), p))
+        t = tree(); ET.SubElement(t.getroot().find('.//body'), 'joint', name='hinge'); cases.append((t, profile()))
+        t = tree(); t.getroot().find('.//joint').set('type', 'slide'); cases.append((t, profile()))
+        t = tree(); a = ET.SubElement(t.getroot(), 'actuator'); ET.SubElement(a, 'motor', joint='hinge'); cases.append((t, profile()))
+        t = tree(); a = ET.SubElement(t.getroot(), 'actuator'); ET.SubElement(a, 'general', jointinparent='hinge'); cases.append((t, profile()))
+        t = tree(); a = ET.SubElement(t.getroot(), 'actuator'); ET.SubElement(a, 'motor', tendon='cable'); cases.append((t, profile()))
+        t = tree(); d = ET.SubElement(t.getroot(), 'default'); ET.SubElement(d, 'joint', type='slide'); cases.append((t, profile()))
+        t = tree(); ET.SubElement(t.getroot().find('.//body'), 'freejoint', name='hinge'); cases.append((t, profile()))
+        p = profile(); p['joints'].append(dict(p['joints'][0], joint_id='missing')); cases.append((tree(), p))
+        for t, p in cases:
+            with self.subTest(xml=ET.tostring(t.getroot()), profile=p):
+                before = ET.tostring(t.getroot())
+                with self.assertRaises(ValueError):
+                    robotics_actuators.attach_actuators(t, p)
+                self.assertEqual(ET.tostring(t.getroot()), before)
+
+    def test_degree_ranges_and_disabled_limits(self):
+        t = tree()
+        t.getroot().find('compiler').set('angle', 'degree')
+        t.getroot().find('.//joint').set('range', '-90 45')
+        a = robotics_actuators.attach_actuators(t, profile()).getroot().find('./actuator/position')
+        import math
+        lo, hi = map(float, a.get('ctrlrange').split())
+        self.assertAlmostEqual(lo, -2 * math.pi)
+        self.assertAlmostEqual(hi, math.pi)
+        t.getroot().find('.//joint').set('limited', 'false')
+        a = robotics_actuators.attach_actuators(t, profile()).getroot().find('./actuator/position')
+        self.assertEqual(a.get('ctrllimited'), 'false')
+
+    def test_unlimited_position_and_existing_unrelated_actuator(self):
+        t = tree(); t.getroot().find('.//joint').attrib.pop('range')
+        a = ET.SubElement(t.getroot(), 'actuator'); ET.SubElement(a, 'motor', joint='other')
+        result = robotics_actuators.attach_actuators(t, profile())
+        position = result.getroot().find('./actuator/position')
+        self.assertEqual(position.get('ctrllimited'), 'false')
+        self.assertIsNone(position.get('ctrlrange'))
+        self.assertIsNotNone(result.getroot().find('./actuator/motor'))
+
+
+if __name__ == '__main__':
+    unittest.main()
