@@ -1,0 +1,54 @@
+import assert from 'node:assert/strict';
+import * as THREE from '../assets/rig-viewer/vendor/build/three.module.min.js';
+import {inspectIntersection, measureRuler} from '../assets/rig-viewer/viewer-picking.js';
+
+const near = (a, b, eps = 1e-6) => assert.ok(Math.abs(a - b) < eps, `${a} != ${b}`);
+const vector = (a, b) => b.forEach((v, i) => near(a.getComponent(i), v));
+
+// A ray hits a cube through a transformed hierarchy, and its front material group.
+const group = new THREE.Group(); group.position.set(3, 4, 5); group.scale.set(2, 3, 4);
+const materials = Array.from({length: 6}, (_, i) => new THREE.MeshBasicMaterial({name: `side${i}`}));
+const cube = new THREE.Mesh(new THREE.BoxGeometry(1, 1, 1), materials); group.add(cube); group.updateMatrixWorld(true);
+const ray = new THREE.Raycaster(new THREE.Vector3(3.2, 4.6, 20), new THREE.Vector3(0, 0, -1));
+const hit = ray.intersectObject(cube)[0];
+const pick = inspectIntersection(hit);
+vector(pick.point, [3.2, 4.6, 7]);
+near(pick.uv.x, 0.6); near(pick.uv.y, 0.7);
+assert.equal(pick.materialIndex, 4); assert.equal(pick.materialName, 'side4');
+assert.deepEqual(pick.joints, []); near(pick.fullWeightSum, 0);
+const vertex = inspectIntersection(hit, 'vertex');
+assert.ok(vertex.vertices.some(v => v.distanceTo(vertex.point) < 1e-8));
+const edge = inspectIntersection(hit, 'edge');
+vector(edge.point, [3.338461538461538, 4.507692307692308, 7]);
+near(edge.uv.x, (edge.point.x - 2) / 2); near(edge.uv.y, (edge.point.y - 2.5) / 3);
+const ruler = measureRuler(pick.point, new THREE.Vector3(4.2, 2.6, 9));
+vector(ruler.deltaMeters, [1, -2, 2]); vector(ruler.deltaMillimeters, [1000, -2000, 2000]);
+near(ruler.distanceMeters, 3); near(ruler.distanceMillimeters, 3000);
+
+// Morph and skeleton both alter the picked triangle; six joints test aggregation and truncation.
+const geo = new THREE.BufferGeometry();
+geo.setAttribute('position', new THREE.Float32BufferAttribute([0,0,0, 2,0,0, 0,2,0], 3));
+geo.setAttribute('uv', new THREE.Float32BufferAttribute([0,0, 1,0, 0,1], 2));
+geo.setAttribute('skinIndex', new THREE.Uint16BufferAttribute([0,1,2,3, 0,1,4,5, 0,2,4,5], 4));
+geo.setAttribute('skinWeight', new THREE.Float32BufferAttribute([.4,.3,.2,.1, .4,.3,.2,.1, .4,.3,.2,.1], 4));
+geo.morphAttributes.position = [new THREE.Float32BufferAttribute([0,0,1, 0,0,1, 0,0,1], 3)]; geo.morphTargetsRelative = true;
+const bones = Array.from({length: 6}, (_, i) => { const b = new THREE.Bone(); b.name = `joint${i}`; return b; });
+const skin = new THREE.SkinnedMesh(geo, new THREE.MeshBasicMaterial({side: THREE.DoubleSide, name: 'skin'}));
+for (const bone of bones) skin.add(bone);
+skin.bind(new THREE.Skeleton(bones)); skin.morphTargetInfluences[0] = 1;
+for (const bone of bones) bone.position.z = 2;
+skin.position.set(1, 2, 0); skin.updateMatrixWorld(true);
+const skinHit = new THREE.Raycaster(new THREE.Vector3(1.5, 2.5, 10), new THREE.Vector3(0,0,-1)).intersectObject(skin)[0];
+const posed = inspectIntersection(skinHit);
+vector(posed.point, [1.5, 2.5, 3]); near(posed.uv.x, .25); near(posed.uv.y, .25);
+assert.equal(posed.materialName, 'skin'); assert.equal(posed.joints.length, 4);
+assert.deepEqual(posed.joints.map(j => j.name), ['joint0', 'joint1', 'joint2', 'joint4']);
+near(posed.fullWeightSum, 1); near(posed.retainedWeightSum, .9);
+const snapped = inspectIntersection(skinHit, 'vertex');
+vector(snapped.point, [1, 2, 3]); near(snapped.uv.x, 0); near(snapped.uv.y, 0);
+geo.deleteAttribute('uv'); assert.equal(inspectIntersection(skinHit).uv, null);
+// A face can become degenerate after posing, even though a prior raycast produced a hit.
+geo.setAttribute('position', new THREE.Float32BufferAttribute([0,0,0, 0,0,0, 0,0,0], 3));
+assert.throws(() => inspectIntersection(skinHit), /degenerate/i);
+assert.throws(() => inspectIntersection(hit, 'bad'), /snap/i);
+console.log('surface picking tests passed');

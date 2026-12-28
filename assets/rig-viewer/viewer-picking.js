@@ -1,0 +1,53 @@
+import * as THREE from './vendor/build/three.module.min.js';
+
+/** Inspect a Three.js raycast intersection. Update scene and skeleton world matrices before raycasting.
+ * Coordinates are world-space meters; UVs and joint weights are evaluated at the snapped point.
+ * Degenerate posed triangles cannot define barycentric coordinates and are rejected.
+ */
+export function inspectIntersection(intersection, snap = 'point') {
+  if (!['point', 'edge', 'vertex'].includes(snap)) throw new Error('Unknown snap mode');
+  const {object, face, point} = intersection;
+  if (!object?.isMesh || !face || !point) throw new Error('A mesh triangle intersection is required');
+  const indices = [face.a, face.b, face.c];
+  const vertices = indices.map(index => object.getVertexPosition(index, new THREE.Vector3()).applyMatrix4(object.matrixWorld));
+  const triangle = new THREE.Triangle(...vertices);
+  // getBarycoord returns null for a zero-area triangle.
+  if (triangle.getArea() === 0) throw new Error('Degenerate posed triangle');
+  let selected = point.clone();
+  if (snap === 'vertex') {
+    selected = vertices.reduce((best, v) => v.distanceToSquared(point) < best.distanceToSquared(point) ? v : best).clone();
+  } else if (snap === 'edge') {
+    const candidates = vertices.map((v, i) => new THREE.Line3(v, vertices[(i + 1) % 3]).closestPointToPoint(point, true, new THREE.Vector3()));
+    selected = candidates.reduce((best, v) => v.distanceToSquared(point) < best.distanceToSquared(point) ? v : best).clone();
+  }
+  const barycentric = triangle.getBarycoord(selected, new THREE.Vector3());
+  if (!barycentric) throw new Error('Degenerate posed triangle');
+  const factors = barycentric.toArray(), geometry = object.geometry;
+  const uvAttribute = geometry.getAttribute('uv');
+  const uv = uvAttribute ? indices.reduce((value, index, i) => value.addScaledVector(new THREE.Vector2().fromBufferAttribute(uvAttribute, index), factors[i]), new THREE.Vector2()) : null;
+  const weights = geometry.getAttribute('skinWeight'), skinIndices = geometry.getAttribute('skinIndex');
+  const contributions = new Map();
+  if (object.isSkinnedMesh && weights && skinIndices) {
+    indices.forEach((index, i) => {
+      for (let j = 0; j < 4; j++) {
+        const joint = skinIndices.getComponent(index, j), weight = weights.getComponent(index, j) * factors[i];
+        if (weight !== 0) contributions.set(joint, (contributions.get(joint) ?? 0) + weight);
+      }
+    });
+  }
+  const allJoints = [...contributions].map(([index, weight]) => ({index, name: object.skeleton.bones[index]?.name ?? '', weight}))
+    .sort((a, b) => b.weight - a.weight || a.index - b.index);
+  const joints = allJoints.slice(0, 4);
+  const sum = items => items.reduce((total, joint) => total + joint.weight, 0);
+  const materialIndex = face.materialIndex ?? 0;
+  const material = Array.isArray(object.material) ? object.material[materialIndex] : object.material;
+  return {point: selected, vertices, barycentric, uv, materialIndex, materialName: material?.name ?? '',
+    joints, retainedWeightSum: sum(joints), fullWeightSum: sum(allJoints)};
+}
+
+/** Signed delta is end minus start; both inputs are world-space meters. */
+export function measureRuler(start, end) {
+  const deltaMeters = end.clone().sub(start);
+  return {deltaMeters, deltaMillimeters: deltaMeters.clone().multiplyScalar(1000),
+    distanceMeters: deltaMeters.length(), distanceMillimeters: deltaMeters.length() * 1000};
+}
