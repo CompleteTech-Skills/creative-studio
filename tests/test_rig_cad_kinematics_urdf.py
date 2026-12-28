@@ -32,7 +32,7 @@ class ConversionTest(unittest.TestCase):
             ('continuous', (0, 1, 0), (.7, -math.pi/2, -1.2), (0, 1, 0), None),
             ('fixed', (0, 0, .4), (math.pi, 0, 0), None, None),
         ]
-        basis = [[0, 1, 0, 0], [0, 0, 1, 0], [1, 0, 0, 0], [0, 0, 0, 1]]
+        basis = [[0, -1, 0, 0], [0, 0, 1, 0], [1, 0, 0, 0], [0, 0, 0, 1]]
         inverse = [list(row) for row in zip(*basis)]
         original = converted = restored = transform((0, 0, 0), (0, 0, 0))
         for kind, xyz, rpy, axis, limits in joints:
@@ -41,7 +41,8 @@ class ConversionTest(unittest.TestCase):
             self.assertEqual(c['limits'], limits)
             self.assertEqual(u['limits'], limits)
             if axis:
-                self.assertEqual(tuple(c['axis']), (axis[1], axis[2], axis[0]))
+                sign = -1 if kind in ('revolute', 'continuous') else 1
+                self.assertEqual(tuple(c['axis']), (-sign*axis[1], sign*axis[2], sign*axis[0]))
                 self.assertEqual(tuple(u['axis']), axis)
             original = mul(original, transform(xyz, rpy))
             restored = mul(restored, transform(u['xyz'], u['rpy']))
@@ -62,14 +63,27 @@ class ConversionTest(unittest.TestCase):
         cross = (forward[1]*left[2] - forward[2]*left[1],
                  forward[2]*left[0] - forward[0]*left[2],
                  forward[0]*left[1] - forward[1]*left[0])
-        self.assertEqual(cross, up)
+        self.assertEqual(forward, (0, 0, 1))
+        self.assertEqual(left, (-1, 0, 0))
+        self.assertEqual(up, (0, 1, 0))
+        self.assertEqual(cross, tuple(-v for v in up))
         joint = urdf.to_canonical('revolute', (0, 0, 0), (0, 0, 0), (0, 0, 1), (-2, 2))
-        self.assertEqual(joint['axis'], (0, 1, 0))
-        # A positive quarter turn about canonical +Y takes +Z to +X.
-        self.assertEqual(mapped((0, 1, 0)), (1, 0, 0))
-        turn = transform((0, 0, 0), (0, math.pi/2, 0))
+        self.assertEqual(joint['axis'], (0, -1, 0))
+        # Positive ROS yaw turns forward towards left; canonical -Y does too.
+        turn = transform((0, 0, 0), (0, -math.pi/2, 0))
         endpoint = tuple(sum(turn[i][j] * forward[j] for j in range(3)) for i in range(3))
         for actual, expected in zip(endpoint, mapped((0, 1, 0))):
+            self.assertAlmostEqual(actual, expected, delta=1e-12)
+
+        slide = urdf.to_canonical('prismatic', (0, 1, 0), (0, 0, 0), (0, 1, 0), (0, 2))
+        self.assertEqual(slide['translation'], (-1, 0, 0))
+        self.assertEqual(slide['axis'], (-1, 0, 0))
+        self.assertEqual(tuple(slide['translation'][i] + slide['axis'][i] for i in range(3)), (-2, 0, 0))
+        # A positive source yaw maps forward to left, independently of axis conversion.
+        oriented = urdf.to_canonical('fixed', (0, 0, 0), (0, 0, math.pi/2))
+        x, y, z, w = oriented['rotation']
+        rotated_forward = (2*(x*z+y*w), 2*(y*z-x*w), 1-2*(x*x+y*y))
+        for actual, expected in zip(rotated_forward, left):
             self.assertAlmostEqual(actual, expected, delta=1e-12)
 
     def test_near_gimbal_lock_reconstructs_both_poles(self):

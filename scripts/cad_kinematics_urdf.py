@@ -1,16 +1,18 @@
 """Numeric URDF joint frame conversion, with column-vector transforms.
 
-ROS X forward/Y left/Z up maps to canonical Z forward/X left/Y up.
-The rig contract calls +X right; the ROS left label describes the source
-frame's orientation and does not relabel the canonical axis.
-Both parent and child bases change, so rotations are conjugated. RPY is
+ROS X forward/Y left/Z up maps to canonical Z forward/-X left/Y up,
+following the rig's side labels. This correspondence is a reflection, not a
+proper rotation: the two published forward/up/right labels have opposite
+handedness. Both parent and child bases change, so rotations are conjugated;
+revolute axes are axial vectors and gain an additional minus sign. Prismatic
+axes and translations are polar vectors. RPY is
 fixed-axis XYZ (Rz @ Ry @ Rx), in radians. Axis magnitudes are preserved.
 These helpers do not parse XML or define an assembly schema.
 """
 import math
 
-# ROS vector (x, y, z) becomes (y, z, x); determinant is +1.
-_C = ((0, 1, 0), (0, 0, 1), (1, 0, 0))
+# ROS polar vector (x, y, z) becomes (-y, z, x); determinant is -1.
+_C = ((0, -1, 0), (0, 0, 1), (1, 0, 0))
 _CT = tuple(zip(*_C))
 
 
@@ -30,6 +32,11 @@ def _matmul(a, b):
 
 def _map(c, v):
     return tuple(sum(c[i][j]*v[j] for j in range(3)) for i in range(3))
+
+
+def _axis_map(c, axis, kind):
+    mapped = _map(c, axis)
+    return tuple(-v for v in mapped) if kind in ('revolute', 'continuous') else mapped
 
 
 def _rpy_matrix(rpy):
@@ -100,7 +107,7 @@ def to_canonical(kind, xyz, rpy, axis=None, limits=None):
     axis, limits = _joint(kind, axis, limits)
     rotation = _matmul(_matmul(_C, _rpy_matrix(rpy)), _CT)
     return {'translation': _map(_C, _vector(xyz, 3)), 'rotation': _matrix_quaternion(rotation),
-            'axis': _map(_C, axis) if axis is not None else None, 'limits': limits}
+            'axis': _axis_map(_C, axis, kind) if axis is not None else None, 'limits': limits}
 
 
 def to_urdf(kind, translation, rotation, axis=None, limits=None):
@@ -108,4 +115,4 @@ def to_urdf(kind, translation, rotation, axis=None, limits=None):
     axis, limits = _joint(kind, axis, limits)
     matrix = _matmul(_matmul(_CT, _quaternion_matrix(rotation)), _C)
     return {'xyz': _map(_CT, _vector(translation, 3)), 'rpy': _matrix_rpy(matrix),
-            'axis': _map(_CT, axis) if axis is not None else None, 'limits': limits}
+            'axis': _axis_map(_CT, axis, kind) if axis is not None else None, 'limits': limits}
