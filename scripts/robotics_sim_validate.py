@@ -22,10 +22,11 @@ def _number(value, label):
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise ValueError(f'{label}: expected a finite number')
     try:
-        value = float(value)
+        # Check the float range but keep integers exact for moment cancellation.
+        finite = math.isfinite(value)
     except (OverflowError, ValueError):
         raise ValueError(f'{label}: expected a finite number') from None
-    if not math.isfinite(value):
+    if not finite:
         raise ValueError(f'{label}: expected a finite number')
     return value
 

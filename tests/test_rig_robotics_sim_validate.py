@@ -18,6 +18,24 @@ def hinge(name, parent, child, capacity=20, origin=(0, 0, 0), axis=(0, 1, 0)):
 
 
 class GravityTest(unittest.TestCase):
+    def test_one_metre_lever_at_large_integer_coordinates(self):
+        x = 2**53
+        for origin, center in ((x, x + 1), (x + 1, x)):
+            with self.subTest(origin=origin):
+                links = [link('base', 1, [x, 0, 0]), link('arm', 1, [center, 0, 0])]
+                joint = hinge('shoulder', 'base', 'arm', 0, origin=(origin, 0, 0))
+                result = validation.gravity_loads(links, [joint])['shoulder']
+                self.assertEqual(result, dict(demand_nm=9.81, margin_nm=-9.81, underpowered=True))
+
+    def test_large_integer_counterweights(self):
+        mass = 2**53
+        links = [link('base', 1, [0, 0, 0]), link('left', mass, [-1, 0, 0]),
+                 link('right', mass + 1, [1, 0, 0])]
+        joints = [hinge('first', 'base', 'left', 0), hinge('second', 'left', 'right')]
+        result = validation.gravity_loads(links, joints)['first']
+        self.assertEqual(result['demand_nm'], 9.81)
+        self.assertTrue(result['underpowered'])
+
     def test_displaced_hinge_between_opposing_loads(self):
         links = [link('base', 1, [0, 0, 0]), link('a', 1, [-1, 0, 0]),
                  link('b', 1, [1, 0, 0])]
