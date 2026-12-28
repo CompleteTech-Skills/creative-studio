@@ -44,6 +44,33 @@ class CircularJointLimitsTests(unittest.TestCase):
                     pose, _ = apply_constraints(self.rig.skeleton, self.pose(angle), [self.constraint(kind, lo, hi)])
                     self.assert_rotation(pose, expected)
 
+    def test_half_turn_tie_with_turned_rest_and_small_twist_projection(self):
+        from rig_math import qinverse, signed_twist
+
+        self.rest = [0., 0., .6, .8]
+        self.bone['rest']['rotation'] = self.rest
+        # The middle key is orthogonal to rest. A single step in its scalar
+        # moves the twist off the tie, amplified by the small X projection.
+        for kind in ('hinge', 'swing-twist'):
+            self.rig.manifest['controllers']['constraints'] = [self.constraint(kind, -90, 90)]
+            for sign in (1, -1):
+                for w, expected in ((math.nextafter(.6, 0.), -90), (.6, -90), (math.nextafter(.6, 1.), 90)):
+                    with self.subTest(kind=kind, sign=sign, w=w):
+                        pose = neutral_pose(self.rig.skeleton)
+                        pose['bones']['b1'] = {'rotation': [sign * x for x in (.0001, 0., -.8, w)]}
+                        clip = clip_from_poses(self.rig, 'held', [0., 1., 2.], [pose] * 3)
+                        track = clip['tracks'][0]
+                        for mode in ('LINEAR', 'CUBICSPLINE'):
+                            track['interpolation'] = mode
+                            if mode == 'CUBICSPLINE':
+                                track.update(in_tangents=[[0.] * 4] * 3, out_tangents=[[0.] * 4] * 3)
+                            for time in (0., .5, 1., 1.5, 2.):
+                                with self.subTest(mode=mode, time=time):
+                                    result = evaluate_animation(self.rig, clip, time)
+                                    rotation = result['pose']['bones']['b1']['rotation']
+                                    twist = signed_twist(qmul(qinverse(self.rest), rotation), self.axis)
+                                    self.assertAlmostEqual(twist, math.radians(expected), delta=1e-8)
+
     def test_clip_crosses_half_turn_with_turned_rest(self):
         for kind in ('hinge', 'swing-twist'):
             for lo, hi, start, end, expected in [(0, 150, 170, 190, 150),
