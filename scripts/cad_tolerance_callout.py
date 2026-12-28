@@ -10,7 +10,9 @@ need not sum to 100. Ties are ordered by label. A missing Cpk is unavailable,
 including when the spread is zero. This is an illustration, not certification.
 """
 import math
-from numbers import Real
+from fractions import Fraction
+from numbers import Rational, Real
+import sys
 import textwrap
 import xml.etree.ElementTree as ET
 
@@ -27,6 +29,14 @@ def _number(value, name):
         raise ValueError(f'{name} must be a finite number') from None
     if not math.isfinite(plotted):
         raise ValueError(f'{name} must be a finite number')
+    # Normalize before comparing or subtracting. Mixed scalar arithmetic can
+    # round the other operand to a NumPy scalar's lower precision.
+    if isinstance(value, Rational):
+        value = Fraction(int(value.numerator), int(value.denominator))
+    elif hasattr(value, 'as_integer_ratio'):
+        value = Fraction(*map(int, value.as_integer_ratio()))
+    else:
+        raise ValueError(f'{name} must support exact comparison')
     if plotted == 0 and value != 0:
         raise ValueError(f'{name} is too small to plot')
     return value
@@ -89,8 +99,8 @@ def render_inspection_svg(*, contributors, worst_case, mean, sigma, spec_limits,
         threshold = float(threshold)
     wc_lo, wc_hi = _pair(worst_case, 'worst_case')
     spec_lo, spec_hi = _pair(spec_limits, 'spec_limits', strict=True)
-    spec_lo, spec_hi, mean, wc_lo, wc_hi = _plot_values(spec_lo, spec_hi, mean, wc_lo, wc_hi)
-    sigma = float(sigma)
+    dimensions = (spec_lo, spec_hi, mean, wc_lo, wc_hi)
+    plotted = _plot_values(*dimensions)
     rows = []
     try:
         for name, percent in contributors:
@@ -105,15 +115,15 @@ def render_inspection_svg(*, contributors, worst_case, mean, sigma, spec_limits,
     rows.sort(key=lambda row: row[0])
     rows.sort(key=lambda row: row[1], reverse=True)
 
-    # Keep curve offsets smaller than the spacing between floats near the mean.
+    # Keep offsets exact until they have been scaled to the shared axis.
     lo = min(spec_lo - mean, wc_lo - mean, -4 * sigma)
     hi = max(spec_hi - mean, wc_hi - mean, 4 * sigma)
     span = hi - lo
-    if not all(math.isfinite(n) for n in (lo, hi, span)) or span <= 0:
+    if span > sys.float_info.max or span <= 0:
         raise ValueError('dimensional range is too large')
 
     def offset_x(offset):
-        return 100 + 700 * ((offset - lo) / span)
+        return 100 + 700 * float((offset - lo) / span)
 
     def xpos(value):
         return offset_x(value - mean)
@@ -145,11 +155,13 @@ def render_inspection_svg(*, contributors, worst_case, mean, sigma, spec_limits,
     baseline = top + 150
     text(root, 30, top, 'Dimensional distribution and worst-case interval', font_size=15)
     el(root, 'line', x1=100, y1=baseline, x2=800, y2=baseline, stroke='#222')
-    dimensions = (spec_lo, spec_hi, mean, wc_lo, wc_hi)
-    labels = [_fmt(value) for value in dimensions]
+    labels = [_fmt(value) for value in plotted]
     if any(a != b and x == y for i, (a, x) in enumerate(zip(dimensions, labels))
            for b, y in zip(dimensions[i+1:], labels[i+1:])):
-        labels = [repr(value) for value in dimensions]
+        labels = [repr(value) for value in plotted]
+    for i, value in enumerate(dimensions):
+        if value != plotted[i]:
+            labels[i] = str(value)
     for index, (ident, value, color, title) in enumerate((('spec-lower', spec_lo, '#b33', 'LSL'),
                                        ('spec-upper', spec_hi, '#b33', 'USL'),
                                        ('mean', mean, '#467', 'Mean'))):
@@ -169,7 +181,7 @@ def render_inspection_svg(*, contributors, worst_case, mean, sigma, spec_limits,
     if sigma:
         points = []
         for i in range(81):
-            z = -4 + i / 10
+            z = Fraction(i - 40, 10)
             x = offset_x(z * sigma)
             y = baseline - 110 * math.exp(-0.5 * z * z)
             points.append(f'{_fmt(x)},{_fmt(y)}')

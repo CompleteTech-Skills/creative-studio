@@ -35,6 +35,35 @@ class InspectionSheetTests(unittest.TestCase):
         self.assertEqual(badge.get('data-status'), 'fail')
         self.assertIn('1.33', ''.join(badge.itertext()))
 
+    def test_mixed_precision_capability(self):
+        root = ET.fromstring(make(cpk=np.float32(1), cpk_threshold=1.00000004))
+        badge = root.find('.//*[@id="capability"]')
+        self.assertEqual(badge.get('data-status'), 'fail')
+        self.assertIn('Cpk: 1.0 | threshold: 1.00000004 | FAIL', ''.join(badge.itertext()))
+        with self.assertRaises(ValueError):
+            make(cpk=np.float64(2**53), cpk_threshold=2**53 + 1)
+
+    def test_mixed_precision_ordering(self):
+        low, high = np.float32(1), 1.00000004
+        root = ET.fromstring(make(spec_limits=(low, high), worst_case=(low, high)))
+        self.assertIsNotNone(root.find('s:line[@id="worst-case"]', NS))
+        with self.assertRaises(ValueError):
+            make(worst_case=(high, low))
+
+    def test_mixed_precision_contributors(self):
+        root = ET.fromstring(make(contributors=[('A', np.float32(1)), ('B', 1.00000004)]))
+        self.assertEqual([bar.get('data-name') for bar in root.findall('s:rect', NS)],
+                         ['B', 'A'])
+
+    def test_large_integer_dimensions_keep_exact_midpoint_and_labels(self):
+        n = 10**16
+        bounds = (n, n + 6)
+        root = ET.fromstring(make(mean=n + 3, sigma=0, spec_limits=bounds,
+                                  worst_case=bounds, unit='mm'))
+        for marker in ('mean', 'zero-spread'):
+            self.assertEqual(root.find(f'.//*[@id="{marker}"]').get('x1'), '450')
+        self.assertIn(f'Mean: {n + 3} mm', list(root.itertext()))
+
     def test_unsigned_percentages_rank_full_bar_first(self):
         root = ET.fromstring(make(contributors=[('A', np.uint8(0)), ('B', np.uint8(100))]))
         bars = root.findall('s:rect', NS)
