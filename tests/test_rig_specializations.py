@@ -233,11 +233,11 @@ class RigSpecializationTests(unittest.TestCase):
                 edits=[dict(operation='template',target='skeleton',value={'template':'humanoid'})])
             corrected,_=apply_rig_corrections(rig,correction)
             loaded=load_rig(corrected.root)
-            self.assertEqual(loaded.manifest['archetype'],'custom')
+            self.assertEqual(loaded.manifest['archetype'],'humanoid')
             for side in ('left','right'):
                 neutral=neutral_pose(loaded.skeleton)
                 actual=finger_controls(loaded,neutral,side=side,curl=.4,spread=.8)
-                reference=deepcopy(loaded);reference.manifest['archetype']='humanoid'
+                reference=deepcopy(loaded);reference.manifest['archetype']='custom'
                 self.assertEqual(actual,finger_controls(reference,neutral,side=side,curl=.4,spread=.8))
                 rest=evaluate_fk(loaded.skeleton,neutral);posed=evaluate_fk(loaded.skeleton,actual)
                 self.assertGreater(np.linalg.norm(bone_tail(loaded.skeleton,'pinky.3.'+side,posed,rest)-

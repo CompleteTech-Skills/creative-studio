@@ -2,7 +2,7 @@
 
 Three strict, versioned records describe a piece of music as notes, the synthetic instruments
 that can play it, and which instrument plays what, how loud and from where. This foundation only
-validates them. It reads and writes no MIDI file, composes nothing and makes no sound.
+validates them. A separate reader imports MIDI files; it composes nothing and makes no sound.
 [Silent video](silent-video.md) uses none of this and still refuses every audio stream.
 
 ```sh
@@ -17,7 +17,8 @@ notes shade from light at velocity 1 to full color at velocity 127.
 There is no piano-roll CLI command.
 
 `capabilities` needs only the Python standard library. It lists the names, conventions and limits
-below and what is not built yet.
+below and what the validation CLI does not implement. MIDI file reading is available separately
+through the Python reader described below; it is not a CLI operation.
 
 `validate` needs `requirements-rig.txt`, but not NumPy or Pillow. It checks one record and the
 records it links to, and the size and SHA-256 of every file that any of them declares. Two kinds of
@@ -168,6 +169,23 @@ that the grid is valid or that the tempo of the piece fits it.
 
 ### From and to a MIDI file
 
+`scripts/midi_smf.py` provides `read_smf(path)`, returning `(sequence, notices)`.
+It reads regular, non-symlinked files of at most 8 MiB, with a budget of 50000
+input events and the sequence event limit. Input paths must not contain `..`
+components. It raises a path-free `ValueError`
+for malformed or unsupported input. Notices describe discarded or changed data,
+including dangling notes and conflicting map events. When the division is below
+48 PPQN, the reader emits one `ppqn-rescaled` notice per file with `source_ppqn`
+and `result_ppqn`. All notice ticks use the sequence's PPQN. Sequence and track
+names (`FF 03`) must occur at tick 0. The reader decodes them as UTF-8 with
+replacement for invalid bytes. It keeps the last name on each track and reports
+each displaced name by track and tick. The reader skips unknown chunks by their declared
+length and reports the number skipped. Missing tempo or meter at tick 0 becomes 120 bpm
+or 4/4 respectively. Type 1 track 0 without musical events is omitted unless
+it is needed to provide the required track. This reader does not serialize,
+quantize or make audio. `midi_seq.py` remains a record-validation CLI.
+
+
 This is how a [standard MIDI file](https://www.music.mcgill.ca/~ich/classes/mumt306/StandardMIDIfileformat.html)
 and a sequence correspond. Read types 0 and 1. Refuse type 2 because its tracks have independent
 timelines. Refuse any conversion that cannot meet the sequence limits.
@@ -213,6 +231,10 @@ On import, collect tempos, time signatures and keys from every track. Report any
 of a type 1 file. Sort by tick, then track number, then order within the track. At each tick keep
 only the last tempo, last time signature and last key, reporting discarded entries. Supply the
 defaults above for tempo and meter missing at tick 0.
+
+For each same-tick hit it keeps, the reader extends the duration from zero to one tick and
+emits a `note-duration-extended` notice with the zero-based source `track`, sequence `tick`,
+`channel` and `pitch`. This applies even when silence follows the hit.
 
 If a same-tick hit starts at the latest track end, extend the sequence by one tick for all such
 hits and report the extension. For example, if the hit and track both end at tick 1920, set `length_ticks` to 1921.

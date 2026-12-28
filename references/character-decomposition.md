@@ -301,7 +301,9 @@ The example retains `--fixture-mode` because it starts from the bundled syntheti
 
 ## Export to Spine-compatible JSON
 
-`export_spine_json.py` converts a decomposition into 2D skeleton JSON that follows the Spine 4.2 format, for game runtimes that read it:
+For the original Spine 4.1 setup pose, use `python scripts/export_spine_json.py SOURCE_DIR DESTINATION` or call `export_spine_json(source, destination)` in Python. This form takes a verified decomposition directory, uses the bottom-left corner as its origin and records omitted extension values from the manifest and annotation in `loss_report.json`. It accepts no clip or approval options.
+
+The rest of this section covers Spine 4.2. Use `export_spine` in Python or run the command with named options.
 
 ```bash
 python scripts/export_spine_json.py \

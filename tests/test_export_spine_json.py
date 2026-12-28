@@ -19,6 +19,9 @@ import zlib
 from jsonschema import Draft202012Validator
 from PIL import Image
 
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / 'scripts'))
+
 from asset_contracts import MAX_SOURCE_PIXELS
 from character_decomposition import create_decomposition, load_decomposition
 from decomposition_assisted import ingest_reconstruction, request_reconstruction
@@ -33,7 +36,6 @@ from production_render import _character_layers, transform_point
 from rig_errors import RigError
 import spine_contracts
 
-ROOT = Path(__file__).resolve().parents[1]
 IDENTITY = (1, 0, 0, 1, 0, 0)
 CHARACTER = 'robot@1.0.0'
 
@@ -299,6 +301,22 @@ class SpineCase(unittest.TestCase):
 
 
 class SetupPoseTests(SpineCase):
+    def test_command_selects_setup_format_by_argument_style(self):
+        setup = self.home / 'setup'
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+            code = export_spine_json.main([str(self.run_dir), str(setup)])
+        self.assertEqual((code, stdout.getvalue(), stderr.getvalue()), (0, '', ''))
+        old, losses = self.read(setup)
+        self.assertEqual(old['skeleton']['spine'], '4.1')
+        self.assertIn('losses', losses)
+        self.assertEqual(self.command()[0], 0)
+        new, report = self.read()
+        self.assertEqual(new['skeleton']['spine'], '4.2.0')
+        self.assertIsNone(report['production'])
+        self.assertEqual(old['slots'], new['slots'])
+        self.assertEqual(tree(setup / 'images'), tree(self.out / 'images'))
+
     def test_setup_pose_rebuilds_the_character_pixel_for_pixel(self):
         before = tree(self.run_dir)
         code, stdout, stderr = self.command()
@@ -801,6 +819,21 @@ class AnimationTests(SpineCase):
 
 
 class RejectionTests(SpineCase):
+    def test_positional_command_rejects_mixed_options_and_redacts_errors(self):
+        for args, expected in (
+                ([self.run_dir, self.out, '--require-approved'], 'SPINE_OPTIONS'),
+                ([self.run_dir, self.out, '--project', self.project, '--character', CHARACTER], 'SPINE_OPTIONS'),
+                ([self.run_dir, '--destination', self.out], 'SPINE_OPTIONS'),
+                ([self.home / 'secret', self.out], 'SPINE_DECOMPOSITION')):
+            with self.subTest(expected=expected, args=args):
+                stderr = io.StringIO()
+                with contextlib.redirect_stderr(stderr):
+                    self.assertEqual(export_spine_json.main(list(map(str, args))), 2)
+                self.assertEqual(json.loads(stderr.getvalue())['error']['code'], expected)
+                self.assertNotIn('secret', stderr.getvalue())
+                self.assertNotIn(self.home.name, stderr.getvalue())
+                self.assertFalse(self.out.exists())
+
     def test_argument_errors_do_not_echo_private_values(self):
         self.rejects('SPINE_OPTIONS', '--projet', self.home / 'secret')
         self.rejects('SPINE_OPTIONS', '--require-approved=secret')
@@ -850,6 +883,9 @@ class RejectionTests(SpineCase):
                     lookup = mock.patch.object(Path, 'stat', alias_stat)
                 with lookup:
                     self.rejects('SPINE_DESTINATION', *options, source=source, destination=target)
+                    if project is None:
+                        with self.assertRaises(ValueError):
+                            export_spine_json.export_spine_json(source, target)
                 self.assertFalse(target.parent.exists())
                 self.assertEqual(tree(root), before)
                 self.assertEqual(decomposition_package.verify_package(package), receipt)
@@ -1194,6 +1230,127 @@ class ContractTests(SpineCase):
         for broken in (silent, doubled):
             with self.assertRaises(RigError):
                 spine_contracts.validate_report(broken)
+
+
+class SpineExportTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+        fixture = make_fixture(self.root / 'art', 'creature')
+        annotation = json.loads(fixture.annotation.read_text())
+        pivots = {'torso': [62.5, 68], 'head': [38, 49.5], 'eye': [22, 43]}
+        for part in annotation['components']:
+            if part['id'] in pivots:
+                part['pivot'] = pivots[part['id']]
+        annotation['extensions']['layer_effects'] = {'eye': ['blur']}
+        annotation['extensions']['fixture'] = {'layer_effects': {'torso': ['glow']}}
+        annotation['extensions']['fixture_name'] = {'layer_effects': {'eye': ['shadow']}}
+        annotation['extensions']['palette'] = {'eye': {'effect': 'blur'}}
+        annotation['extensions']['segmentation_diagnostics'] = {'torso': {'effect': 'glow'}}
+        fixture.annotation.write_text(json.dumps(annotation))
+        self.run = self.root / 'run'
+        self.manifest = create_decomposition(fixture.source, self.run, annotations=fixture.annotation,
+                                             origin=FIXTURE_ORIGIN, fixture=True)
+
+    def test_all_extensions_are_reported_with_their_values(self):
+        output = self.root / 'spine'
+        export_spine_json.export_spine_json(self.run, output)
+        losses = json.loads((output / 'loss_report.json').read_text())['losses']
+        extensions = [loss for loss in losses if loss['kind'] == 'unsupported-extension']
+        annotation = json.loads((self.run / self.manifest['annotation']['path']).read_text())
+        for name, value in self.manifest['extensions'].items():
+            expected_sources = ['manifest']
+            if annotation['extensions'].get(name) == value and name in annotation['extensions']:
+                expected_sources.append('annotation')
+            self.assertIn((name, value, expected_sources),
+                          [(e['name'], e['value'], e['sources']) for e in extensions])
+        for name in ('palette', 'segmentation_diagnostics'):
+            self.assertNotEqual(annotation['extensions'][name], self.manifest['extensions'][name])
+            self.assertIn((name, annotation['extensions'][name], ['annotation']),
+                          [(e['name'], e['value'], e['sources']) for e in extensions])
+        self.assertEqual(len(extensions), len(self.manifest['extensions']) + 2)
+
+    def test_nested_corners_order_and_images(self):
+        output = self.root / 'spine'
+        self.assertEqual(export_spine_json.export_spine_json(self.run, output), output.resolve())
+        data = json.loads((output / 'skeleton.json').read_text())
+        losses = json.loads((output / 'loss_report.json').read_text())
+        self.assertIn('blur', json.dumps(losses))
+        self.assertEqual(data['animations'], {})
+        parts = {c['id']: c for c in self.manifest['components']}
+        ordered = sorted(parts.values(), key=lambda c: (c['z_index'], c['id']))
+        self.assertEqual([s['name'] for s in data['slots']], [c['id'] for c in ordered])
+        bones = {b['name']: b for b in data['bones']}
+        world = {}
+        for bone in data['bones']:
+            parent = bone.get('parent')
+            self.assertTrue(parent is None or parent in world)
+            px, py = world.get(parent, (0, 0))
+            world[bone['name']] = (px + bone.get('x', 0), py + bone.get('y', 0))
+        self.assertEqual(bones['eye']['parent'], 'head')
+        self.assertEqual(bones['head']['parent'], 'torso')
+        skin = data['skins'][0]['attachments']
+        for part in ordered:
+            ident = part['id']
+            attachment = skin[ident][ident]
+            self.assertEqual((output / (attachment['path'] + '.png')).read_bytes(),
+                             (self.run / part['asset']['path']).read_bytes())
+            bx, by = world[ident]
+            cx, cy = bx + attachment['x'], by + attachment['y']
+            w, h = attachment['width'], attachment['height']
+            x0, y0, x1, y1 = part['bbox']
+            height = self.manifest['canvas']['height']
+            self.assertEqual((cx-w/2, cy+h/2, cx+w/2, cy-h/2),
+                             (x0, height-y0, x1, height-y1))
+
+    def test_changed_source_and_missing_parent_rejected(self):
+        source = self.run / self.manifest['source']['path']
+        source.write_bytes(source.read_bytes() + b'changed')
+        with self.assertRaises(ValueError):
+            export_spine_json.export_spine_json(self.run, self.root / 'bad-source')
+        self.assertFalse((self.root / 'bad-source').exists())
+
+    def test_dangling_destination_symlink_is_preserved(self):
+        destination = self.root / 'spine-link'
+        target = self.root / 'missing-target'
+        try:
+            destination.symlink_to(target, target_is_directory=True)
+        except (OSError, NotImplementedError) as error:
+            self.skipTest(f'directory symlinks unavailable: {error}')
+        with self.assertRaises((ValueError, FileExistsError)):
+            export_spine_json.export_spine_json(self.run, destination)
+        self.assertTrue(destination.is_symlink())
+        self.assertFalse(target.exists())
+
+    def test_racing_directory_is_preserved(self):
+        import atomic_publish
+
+        destination = self.root / 'spine-race'
+        replace = os.replace
+        rename_no_replace = atomic_publish._rename_no_replace
+
+        def compete(operation, source, target):
+            destination.mkdir()
+            return operation(source, target)
+
+        with mock.patch('os.replace', side_effect=lambda src, dst: compete(replace, src, dst)), \
+             mock.patch('atomic_publish._rename_no_replace',
+                        side_effect=lambda src, dst: compete(rename_no_replace, src, dst)):
+            with self.assertRaises(FileExistsError):
+                export_spine_json.export_spine_json(self.run, destination)
+        self.assertTrue(destination.is_dir())
+        self.assertEqual(list(destination.iterdir()), [])
+        self.assertEqual(list(self.root.glob('.spine-export-*')), [])
+
+    def test_missing_parent_rejected(self):
+        manifest_path = self.run / 'decomposition.json'
+        manifest = json.loads(manifest_path.read_text())
+        manifest['components'][0]['parent_id'] = 'missing'
+        manifest_path.write_text(json.dumps(manifest))
+        with self.assertRaises(ValueError):
+            export_spine_json.export_spine_json(self.run, self.root / 'bad-parent')
+        self.assertFalse((self.root / 'bad-parent').exists())
 
 
 if __name__ == '__main__':
