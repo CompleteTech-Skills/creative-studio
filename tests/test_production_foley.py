@@ -965,41 +965,69 @@ class CueTests(unittest.TestCase):
                 self.assertNotIn(self.home.name, errors.getvalue())
                 self.assertEqual(code, json.loads(errors.getvalue())['error']['code'])
 
-    def test_command_line(self):
-        def run(*args):
-            out, err = io.StringIO(), io.StringIO()
-            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
-                status = foley.main(list(args))
-            self.assertNotIn(self.home.name, out.getvalue() + err.getvalue())
-            return status, json.loads(out.getvalue() or err.getvalue())
+    def run_cli(self, *args):
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            status = foley.main(list(args))
+        self.assertNotIn(self.home.name, out.getvalue() + err.getvalue())
+        return status, json.loads(out.getvalue() or err.getvalue())
 
+    def test_cli_duration_rounds_exact_decimal_samples_half_up(self):
+        for rate, seconds, count in ((48000, '1.00003124999999999', 48001),
+                                     (48000, '1.00003125', 48002),
+                                     (48000, '1.00003125000000001', 48002),
+                                     (24000, '1.01875e-2', 245),
+                                     (24000, '0.01', 240)):
+            with self.subTest(rate=rate, seconds=seconds):
+                target = self.home / f'{seconds}.wav'
+                status, result = self.run_cli('synthesize', '--sound', 'chime_gentle', '--sample-rate', str(rate),
+                                              '--duration-s', seconds, '--destination', str(target))
+                self.assertEqual(0, status)
+                with wave.open(str(target)) as source:
+                    self.assertEqual((count, count), (result['sample_count'], source.getnframes()))
+
+    def test_cli_duration_rejects_invalid_and_out_of_range_decimals(self):
+        for seconds, code in (('0.0099999999999999999', 'FOLEY_DURATION'),
+                              ('10.0000000000000001', 'FOLEY_DURATION'),
+                              ('NaN', 'FOLEY_DURATION'), ('Infinity', 'FOLEY_DURATION'),
+                              ('1e-999999999', 'FOLEY_DURATION'), ('invalid', 'FOLEY_USAGE'),
+                              ('1__0', 'FOLEY_USAGE')):
+            with self.subTest(seconds=seconds):
+                target = self.home / f'{seconds}.wav'
+                status, result = self.run_cli('synthesize', '--sound', 'chime_gentle', '--duration-s', seconds,
+                                              '--destination', str(target))
+                self.assertEqual(2, status)
+                self.assertEqual(code, result['error']['code'])
+                self.assertFalse(target.exists())
+
+    def test_command_line(self):
         target = self.home / 'chime.wav'
         options = ('synthesize', '--sound', 'chime_gentle', '--seed', '7', '--sample-rate', '24000',
                    '--destination', str(target))
-        status, result = run(*options)
+        status, result = self.run_cli(*options)
         self.assertEqual((0, 38400), (status, result['sample_count']))
         self.assertIs(result['listened'], False)
         self.assertEqual(result['sha256'], hashlib.sha256(target.read_bytes()).hexdigest())
         self.assertEqual(GOLDEN['chime_gentle', 24000], result['sha256'])
         with wave.open(str(target)) as source:
             self.assertEqual((1, 2, 24000, 38400), source.getparams()[:4])
-        status, result = run(*options)
+        status, result = self.run_cli(*options)
         self.assertEqual((2, 'FOLEY_EXISTS'), (status, result['error']['code']))
         short = self.home / 'short.wav'
-        status, result = run(*options[:-1], str(short), '--duration-s', '0.25')
+        status, result = self.run_cli(*options[:-1], str(short), '--duration-s', '0.25')
         self.assertEqual((0, 6000), (status, result['sample_count']))
         with wave.open(str(short)) as source:
             self.assertEqual(6000, source.getnframes())
-        status, result = run('cues', '--project', str(self.root), '--shot', 'exchange',
-                             '--destination', str(self.home / 'cues'))
+        status, result = self.run_cli('cues', '--project', str(self.root), '--shot', 'exchange',
+                                      '--destination', str(self.home / 'cues'))
         self.assertEqual((0, {'exchange': 1}), (status, result['cues']))
         self.assertEqual({'cue-sheet.json', *result['files'][1:]},
                          {path.relative_to(self.home / 'cues').as_posix()
                           for path in (self.home / 'cues').rglob('*') if path.is_file()})
         self.feet((3, 4))
         destination = self.home / 'scene-cues'
-        status, result = run('cues', '--project', str(self.root), '--scene', 'second-scene',
-                             '--seed', '91', '--footstep', 'footstep_stone', '--destination', str(destination))
+        status, result = self.run_cli('cues', '--project', str(self.root), '--scene', 'second-scene',
+                                      '--seed', '91', '--footstep', 'footstep_stone', '--destination', str(destination))
         self.assertEqual((0, 'second-scene', 91, {'reuse': 1}),
                          (status, result['scene_id'], result['seed'], result['cues']))
         sheet = json.loads((destination / 'cue-sheet.json').read_text(encoding='utf-8'))

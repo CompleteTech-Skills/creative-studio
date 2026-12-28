@@ -10,6 +10,7 @@ from __future__ import annotations
 import argparse
 from array import array
 from contextlib import ExitStack
+from decimal import Decimal, InvalidOperation
 from fractions import Fraction
 import hashlib
 import io
@@ -18,6 +19,7 @@ import math
 import os
 from pathlib import Path
 from random import Random
+import re
 import stat
 import sys
 import warnings
@@ -224,7 +226,8 @@ def synthesize(sound, *, seed=0, sample_rate=48000, duration_s=None):
     _check_sound(sound, seed, sample_rate)
     if duration_s is None:
         duration_s = SOUNDS[sound][1]
-    _fail_unless(type(duration_s) in (int, float) and MIN_SECONDS <= duration_s <= MAX_SECONDS, 'FOLEY_DURATION',
+    valid = type(duration_s) in (int, float) or (type(duration_s) is Decimal and duration_s.is_finite())
+    _fail_unless(valid and MIN_SECONDS <= duration_s <= MAX_SECONDS, 'FOLEY_DURATION',
                  f'The duration must be from {float(MIN_SECONDS)} to {MAX_SECONDS} seconds.')
     return _clip(sound, seed, sample_rate, math.floor(Fraction(duration_s) * sample_rate + Fraction(1, 2)))
 
@@ -755,6 +758,16 @@ def export_cues(project, destination, **options):
             'files': ['cue-sheet.json', *files], 'listened': False}
 
 
+def _parse_duration(token):
+    # Decimal ignores misplaced underscores. Only allow them between digits, as float did.
+    if re.search(r'(?<!\d)_|_(?!\d)', token):
+        raise argparse.ArgumentTypeError('Invalid duration.')
+    try:
+        return Decimal(token)
+    except InvalidOperation:
+        raise argparse.ArgumentTypeError('Invalid duration.') from None
+
+
 class _FoleyParser(argparse.ArgumentParser):
     def error(self, message):
         # The default message can include arbitrary arguments and local paths.
@@ -767,7 +780,7 @@ def main(argv=None):
     commands = parser.add_subparsers(dest='command', required=True)
     single = commands.add_parser('synthesize', help='Write one sound to a new WAV file.')
     single.add_argument('--sound', required=True, choices=SOUNDS)
-    single.add_argument('--duration-s', type=float, help='Seconds; default is the natural length of the sound.')
+    single.add_argument('--duration-s', type=_parse_duration, help='Seconds; default is the natural length of the sound.')
     sheet = commands.add_parser('cues', help='Write a cue sheet and WAV files for a production project.')
     sheet.add_argument('--project', required=True)
     target = sheet.add_mutually_exclusive_group(required=True)

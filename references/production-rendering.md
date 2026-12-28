@@ -217,6 +217,8 @@ python scripts/production_foley.py synthesize \
 
 The sounds are `footstep_soft`, `footstep_stone`, `prop_handoff_tap`, `servo_whir` and `chime_gentle`. Each is a mono 16-bit WAV at 24 or 48 kHz, from 0.01 to 10 seconds long. It starts and ends at zero, its samples sum to zero, and it peaks at -12 dBFS. The same sound, seed, rate and duration give the same bytes on every platform. `synthesize` is the way to get the servo and the chime, which no authored event asks for.
 
+`synthesize` rounds the decimal duration in `--duration-s` to the nearest sample. An exact half sample rounds up.
+
 `cues` reads the project and never changes it. Choose a new destination outside the project. Use a direct path without links, junctions or `..` for both commands. The [publisher](atomic-publication.md) leaves an empty private staging directory beside the output.
 
 The cue folder contains `cue-sheet.json` and one WAV per shot that has events. A shot gets a single track however many steps it has, because a render mixes at most 32 tracks for a whole scene. A sheet can contain up to 4,096 cues and each track can span up to ten minutes.
