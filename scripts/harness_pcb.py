@@ -66,9 +66,9 @@ def _component(item, seen):
     if angle == turns * quarter:
         if turns % 2:
             size = size[::-1]
-        return name, center, (size[0]/2, size[1]/2), z, _WORLD
+        return name, center, (size[0]/2, size[1]/2), z, _WORLD, 0.0
     c, s = math.cos(angle), math.sin(angle)
-    return (name, center, (size[0]/2, size[1]/2), z, ((c, s), (-s, c)))
+    return (name, center, (size[0]/2, size[1]/2), z, ((c, s), (-s, c)), angle)
 
 
 def _hole(item, seen):
@@ -127,6 +127,18 @@ def _extents(part, axis):
                  for size, direction in zip(part[2], part[4]))
 
 
+def _relative_rotation(first, second):
+    # Dot products of nearly perpendicular directions lose the small
+    # projection that a long edge contributes. Use the angle difference
+    # directly, retaining its rounding residual near multiples of pi/2.
+    delta = second - first
+    residual = math.fsum((second, -first, -delta))
+    c, s = math.cos(delta), math.sin(delta)
+    # With bounded angles |residual| <= 2**-33, so cos(residual)
+    # rounds to one and sin(residual) rounds to residual.
+    return abs(c - residual*s), abs(s + residual*c)
+
+
 def _overlap(a, b):
     if (a[3][0] > math.nextafter(b[3][1], math.inf) or
             b[3][0] > math.nextafter(a[3][1], math.inf)):
@@ -134,7 +146,16 @@ def _overlap(a, b):
     bounds = _uncertainty(a[1], b[1])
     # Include the normals of the uncertainty rectangle in the separating axes.
     rotated = a[4] != _WORLD or b[4] != _WORLD
-    for axis in dict.fromkeys(a[4] + b[4] + _WORLD):
+    if rotated:
+        c, s = _relative_rotation(a[5], b[5])
+        for owner, other in ((a, b), (b, a)):
+            if owner[4] == _WORLD:
+                continue
+            for i, axis in enumerate(owner[4]):
+                extents = (owner[2][i], other[2][i]*c, other[2][1-i]*s)
+                if _projection_gap(a[1], b[1], bounds, axis, extents, True) > 0:
+                    return False
+    for axis in _WORLD:
         extents = _extents(a, axis) + _extents(b, axis)
         if _projection_gap(a[1], b[1], bounds, axis, extents, rotated) > 0:
             return False

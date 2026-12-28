@@ -31,6 +31,20 @@ class ClearanceTests(unittest.TestCase):
         parts[1]['center'] = (0, .1)
         self.assertEqual(len(check_clearances(parts, [])), 1)
 
+    def test_nearly_parallel_long_edges(self):
+        a = component('a', size=(.2, .002), angle=.8)
+        # Each center gives about 1.5e-18 m of overlap on a's short axis.
+        # The last rotation also loses precision when subtracting angles.
+        for angle, size, y in (
+                (.801, a['size'], .0014630837296639428),
+                (2.3717963267948967, (.002, .2), .0014630837296639501),
+                (3.9425926535897933, a['size'], .0014630837296639415)):
+            for shift in (0, 1e-17):
+                center = (-.001506447420255047, y + shift)
+                b = component('b', center, size, angle)
+                with self.subTest(angle=angle, shift=shift):
+                    self.assertEqual(bool(check_clearances([a, b], [])), shift == 0)
+
     def test_quarter_turn_long_edge_contact_and_gap(self):
         for turns in (1, -1, 2, 3, 4, 11):
             part = component('a', size=(.2, .002), angle=turns * (math.pi / 2))
