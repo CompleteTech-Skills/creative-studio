@@ -216,12 +216,9 @@ def _blur(rgb, coverage, threshold, premultiplied, radius, strength):
     scale = 1 << kernel.bit_length()
     tiny = np.finfo(np.float64).tiny
     floor = tiny * kernel**2 * scale
-    # With partial destination coverage, strength below one is applied to
-    # light first. Above one it multiplies coverage first, so subnormal
-    # coverage can distort the gain for every contributing channel.
-    if premultiplied and strength < 1 and np.any((coverage > 0) & (coverage < 1)):
-        floor = max(floor, tiny * kernel**2 / strength)
-    elif premultiplied and strength > 1 and np.any((coverage > 0) & (coverage < tiny)):
+    # Amplification multiplies coverage first. Subnormal coverage can
+    # distort this gain even when the final contribution is normal.
+    if premultiplied and strength > 1 and np.any((coverage > 0) & (coverage < tiny)):
         floor = math.inf
     exact |= np.any((rgb > 0) & (excess > 0) & (light < floor), axis=(0, 1))
 
@@ -279,13 +276,15 @@ def apply_effect(frame, effect, *, alpha):
     light, peak, exact = _blur(rgb, coverage, params['threshold'], premultiplied,
                                radius, strength)
     destination = coverage if premultiplied else (coverage > 0)
+    # Remember positive contributions before either multiplier can erase them.
+    contributes = (light > 0) & (destination > 0)
     # Two tiny factors can underflow together even for a bright halo.
     # For amplification, combine with coverage first to avoid overflow.
-    if strength < 1:
-        light *= strength
-        gain = destination
-    else:
-        with np.errstate(under='ignore'):
+    with np.errstate(under='ignore'):
+        if strength < 1:
+            light *= strength
+            gain = destination
+        else:
             gain = strength * destination
     target = result[..., :3]
     # Bloom gain is at most 10. Leave room for both terms until a signed
@@ -294,14 +293,17 @@ def apply_effect(frame, effect, *, alpha):
     rescale = (gain > 1) & (np.abs(light) > limit / scale)
     light[rescale] /= scale
     target[rescale] /= scale
-    with np.errstate(over='ignore'):
-        target += light * gain
-        target[rescale] *= scale
-    # Rounding can either produce infinity or hide overflow. Allow for a
-    # kernel of additions per axis plus bright-pass and gain arithmetic.
-    # Only nonnegative channels take the fast path, so errors cannot be
-    # amplified by cancellation. Recompute from the untouched input.
+    with np.errstate(under='ignore'):
+        light *= gain
+    # Near either range boundary, recompute from the untouched input.
+    # Allow for a kernel of additions per axis plus bright-pass and gain
+    # arithmetic. Check the halo before adding it, even if it rounded to zero.
     margin = (2 * kernel + 16) * np.finfo(np.float64).eps
+    exact |= np.any(contributes & (light <= np.finfo(np.float64).tiny * (1 + margin)),
+                    axis=(0, 1))
+    with np.errstate(over='ignore'):
+        target += light
+        target[rescale] *= scale
     maxima = np.max(target, axis=(0, 1))
     exact |= ~np.isfinite(maxima) | (maxima >= limit * (1 - margin))
     for channel in np.flatnonzero(exact):

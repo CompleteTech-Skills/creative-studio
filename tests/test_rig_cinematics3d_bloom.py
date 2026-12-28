@@ -132,6 +132,45 @@ class BloomTests(unittest.TestCase):
                     result = apply_effect(image, doc, alpha='premultiplied')
                     self.assertEqual(result[0, 1, 0], expected)
 
+    def test_subnormal_glow_independent_of_distant_sign(self):
+        tiny = math.ulp(0.)
+        glow = effect('glow', threshold=0, radius_pixels=1)
+        image = frame(5)[:1]
+        image[0, 1, 3] = tiny
+        image[0, 2, 0] = 1e-20
+        # The weak source puts the halo just above 0.5 or 2.5 subnormal
+        # units. Rounding the blur first would produce 0 or 2 units.
+        for red, expected in ((4.5, tiny), (22.5, 3 * tiny)):
+            image[0, 0, 0] = red
+            for distant in (0, -1):
+                with self.subTest(red=red, distant=distant):
+                    image[0, -1, 0] = distant
+                    result = apply_effect(image, glow, alpha='premultiplied')
+                    self.assertEqual(result[0, 1, 0], expected)
+
+    def test_subnormal_bloom_rounds_after_strength_and_coverage(self):
+        tiny = math.ulp(0.)
+        bloom = effect('bloom', threshold=0, strength=tiny)
+        # Each main source alone gives half a subnormal unit at pixel 1.
+        # The second source tips the tie, even though the blur loses it.
+        cases = [
+            (bloom, 'straight', 40.5, 1e-20, 1),
+            (bloom, 'premultiplied', 40.5, 1e-20, 1),
+        ]
+        for strength in (.5, 2):
+            doc = effect('bloom', threshold=0, strength=strength)
+            cases.append((doc, 'premultiplied', 81 * 2.**-500 / strength, 2.**-600, 2.**-575))
+        for doc, alpha, main, residual, coverage in cases:
+            image = frame(7)[:1]
+            image[0, 0, 0] = main
+            image[0, 1, 3] = coverage
+            image[0, 2, 0] = residual
+            for distant in (0, -1):
+                with self.subTest(alpha=alpha, main=main, distant=distant):
+                    image[0, -1, 0] = distant
+                    result = apply_effect(image, doc, alpha=alpha)
+                    self.assertEqual(result[0, 1, 0], tiny)
+
     def test_signed_halo_combines_with_destination_before_rounding(self):
         doc = effect('glow', threshold=0, radius_pixels=1)
         image = frame(3)[:1].copy()
