@@ -82,12 +82,28 @@ class HoldingTabsTests(unittest.TestCase):
         final, = plan_holding_tabs(contour, [-3], [corner], width, 1)
         self.assertEqual(horizontal_lengths(final)[-2], width)
 
-    def test_reject_collapsed_xy_transitions(self):
+    def test_reject_distorted_xy_transitions(self):
         shifted = [(x + 2**53, y) for x, y in SQUARE]
-        # Distinct arc distances can still map to the same output coordinate.
-        for centers, width in [([4], 1), ([2, 6], 3)]:
+        # Rounding can collapse a tab or gap, stretch a tab, or shorten
+        # the portion of a seam tab that lies along X.
+        for centers, width in [([4], 1), ([2, 6], 3), ([3], 1), ([0], 2)]:
             with self.subTest(centers=centers), self.assertRaises(ValueError):
                 plan_holding_tabs(shifted, [-3], centers, width, 1)
+
+    def test_reject_compensating_width_errors(self):
+        shifted = [(x + 2**53, y) for x, y in SQUARE]
+        # The two runs measure 4 and 2, preserving only the total width.
+        with self.assertRaises(ValueError):
+            plan_holding_tabs(shifted, [-3], [2, 7], 3, 1)
+
+    def test_reject_lost_contour_vertices(self):
+        n = 2**53
+        for contour in [
+            [(0, 0), (n, 0), (n, 1), (0, 1), (0, 0)],
+            [(0, 0), (n, 0), (0, 1), (0, 0)],
+        ]:
+            with self.subTest(contour=contour), self.assertRaises(ValueError):
+                plan_holding_tabs(contour, [-3], [4], 4, 1)
 
     def test_touching_intervals_rejected(self):
         for centers, width in [([4, 8], 4), ([3.4, 5.4], 2), ([0.4, 38.4], 2)]:
@@ -119,6 +135,16 @@ class HoldingTabsTests(unittest.TestCase):
         self.assertEqual(shallow, [(x, y, -2) for x, y in SQUARE])
         self.assertEqual(horizontal_lengths(final), {-3: 38, -2: 2})
         self.assertEqual(len(plan_holding_tabs(SQUARE, [-2.5, -3], [], 2, 1)), 2)
+
+    def test_large_depth_preserves_requested_height(self):
+        bottom = -(2**53)
+        with self.assertRaises(ValueError):
+            plan_holding_tabs(SQUARE, [bottom + 1, bottom], [5], 2, 3)
+        with self.assertRaises(ValueError):
+            plan_holding_tabs(SQUARE, [bottom], [5], 2, 1.5)
+        shallow, final = plan_holding_tabs(SQUARE, [bottom + 3, bottom], [5], 2, 3)
+        self.assertEqual(shallow[0][2], bottom + 3)
+        self.assertEqual(horizontal_lengths(final)[bottom + 3], 2)
 
     def test_previous_pass_decimal_tab_top_rounding(self):
         shallow, final = plan_holding_tabs(SQUARE, [-0.2, -1.2], [5], 2, 1)

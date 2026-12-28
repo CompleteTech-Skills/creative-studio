@@ -52,7 +52,8 @@ def plan_holding_tabs(contour, pass_depths, tab_centers_mm, tab_width_mm, tab_he
     and only the final pass is raised. Tabs must be separated, including at the
     seam. With tabs, the contour must be simple (no crossings or retracing),
     and earlier passes must not cut below the tab top. Vertical segments at
-    boundaries represent the rectangular transitions.
+    boundaries represent the rectangular transitions. Tab widths and heights
+    must be representable to within a relative error of 1e-9.
     """
     def number(value):
         if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
@@ -85,12 +86,12 @@ def plan_holding_tabs(contour, pass_depths, tab_centers_mm, tab_width_mm, tab_he
     if any(c < 0 or c >= total for c in centers):
         raise ValueError('tab center outside contour')
     tab_top = depths[-1] + height
-    if centers and tab_top == depths[-1]:
+    if centers and not math.isclose(tab_top - depths[-1], height):
         raise ValueError('tab height lost to rounding')
     if centers and len(depths) > 1:
-        # Addition can round the top above an otherwise equal earlier pass.
-        tolerance = math.ulp(max(abs(depths[-1]), height))
-        if tab_top - depths[-2] > tolerance:
+        # Addition can round the top above an equal decimal pass. Check
+        # the available height directly before treating that as an overcut.
+        if depths[-2] < tab_top and depths[-2] - depths[-1] < height:
             raise ValueError('previous pass cuts below tab top')
     if centers and not _simple_contour(clean):
         raise ValueError('tabs require a simple closed contour')
@@ -115,6 +116,9 @@ def plan_holding_tabs(contour, pass_depths, tab_centers_mm, tab_width_mm, tab_he
     # Use the same perimeter for wrapping and the closing vertex even when
     # sum() is more accurate than the running additions above.
     cumulative[-1] = total
+    if any(a >= b for a, b in zip(cumulative, cumulative[1:])):
+        raise ValueError('contour edge lost to distance rounding')
+
     transitions = {}
     for center in centers:
         start = (center - width / 2) % total
@@ -147,15 +151,25 @@ def plan_holding_tabs(contour, pass_depths, tab_centers_mm, tab_width_mm, tab_he
     # depth at each cut, carrying the last depth around the seam.
     z = transitions[max(transitions)]
     boundary_points = []
+    # Index runs by their upward transition. A raised prefix belongs to
+    # the last run, which starts before the seam and ends after it.
+    runs = [[] for _ in centers]
+    run = -1
     for distance in cuts:
         x, y = position(distance)
         if result:
+            if z == tab_top:
+                runs[run].append(math.dist(result[-1][:2], (x, y)))
             add((x, y, z))
         if distance in transitions:
             boundary_points.append((x, y))
             z = transitions[distance]
+            if z == tab_top:
+                run += 1
         add((x, y, z))
     if any(point == boundary_points[i - 1] for i, point in enumerate(boundary_points)):
         raise ValueError('tab or gap lost to coordinate rounding')
+    if any(not math.isclose(math.fsum(parts), width) for parts in runs):
+        raise ValueError('tab width distorted by coordinate rounding')
     add(result[0])
     return shallow + [result]
