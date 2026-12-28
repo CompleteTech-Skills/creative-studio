@@ -73,20 +73,27 @@ def _dot(a, b):
     return a[0]*b[0] + a[1]*b[1]
 
 
-def _greater(a, b):
+def _greater(a, b, error=0.0, rel_tol=1e-12):
     # Roundoff at exact contact should not create a false clearance.
-    return a > b and not math.isclose(a, b, rel_tol=1e-12, abs_tol=0.0)
+    return a > b and not math.isclose(a, b, rel_tol=rel_tol, abs_tol=error)
+
+
+def _projection_error(first, second, axis):
+    # Subtracting translated coordinates loses precision before projection.
+    return 4 * sum((math.ulp(first[i]) + math.ulp(second[i])) * abs(axis[i])
+                   for i in (0, 1))
 
 
 def _overlap(a, b):
-    if a[3][0] > b[3][1] or b[3][0] > a[3][1]:
+    if (_greater(a[3][0], b[3][1], 4 * (math.ulp(a[3][0]) + math.ulp(b[3][1])), 0.0) or
+            _greater(b[3][0], a[3][1], 4 * (math.ulp(b[3][0]) + math.ulp(a[3][1])), 0.0)):
         return False
     delta = (b[1][0]-a[1][0], b[1][1]-a[1][1])
     for axis in a[4] + b[4]:
         distance = abs(_dot(delta, axis))
         extent = sum(part[2][i] * abs(_dot(part[4][i], axis))
                      for part in (a, b) for i in (0, 1))
-        if _greater(distance, extent):
+        if _greater(distance, extent, _projection_error(a[1], b[1], axis)):
             return False
     return True
 
@@ -95,7 +102,8 @@ def _hole_overlap(part, hole):
     delta = (hole[1][0]-part[1][0], hole[1][1]-part[1][1])
     dx = max(abs(_dot(delta, part[4][0])) - part[2][0], 0.0)
     dy = max(abs(_dot(delta, part[4][1])) - part[2][1], 0.0)
-    return not _greater(math.hypot(dx, dy), hole[2])
+    error = math.hypot(*(_projection_error(part[1], hole[1], axis) for axis in part[4]))
+    return not _greater(math.hypot(dx, dy), hole[2], error)
 
 
 def check_clearances(components, holes):

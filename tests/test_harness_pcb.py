@@ -68,6 +68,25 @@ class ClearanceTests(unittest.TestCase):
     def test_boundary_contact_is_collision(self):
         self.assertEqual(len(check_clearances([component('a'), component('b', (2, 0), z=(1, 2))], [])), 1)
 
+    def test_translated_hole_contact_and_gap(self):
+        part = component('a', center=(.5, 0), size=(.002, .002))
+        self.assertEqual(len(check_clearances([part], [hole('h', (.501025, 0), .000025)])), 1)
+        self.assertEqual(check_clearances([part], [hole('h', (.501025 + 1e-12, 0), .000025)]), [])
+
+    def test_computed_height_contact_and_gap(self):
+        a = component('a', z=(0, .3))
+        b = component('b', z=(.1 + .2, 1))
+        self.assertEqual(len(check_clearances([a, b], [])), 1)
+        b['z'] = (.3 + 1e-13, 1)
+        self.assertEqual(check_clearances([a, b], []), [])
+
+    def test_translated_rectangle_contact_and_gap(self):
+        a = component('a', center=(.5, 0), size=(.000001, .000001))
+        b = component('b', center=(.500001, 0), size=(.000001, .000001))
+        self.assertEqual(len(check_clearances([a, b], [])), 1)
+        b['center'] = (.500001 + 1e-12, 0)
+        self.assertEqual(check_clearances([a, b], []), [])
+
 
 if __name__ == '__main__':
     unittest.main()
