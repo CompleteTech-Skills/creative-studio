@@ -331,9 +331,14 @@ class SimplifyTests(LodCase):
         uv = points[:, :2].copy()
         uv[3] = [.5, 2.]
         faces = np.array([[0, 1, 3], [1, 2, 3], [2, 0, 3], [4, 5, 6]])
-        mesh = Mesh('fan', points, faces, attributes={'TEXCOORD_0': uv})
-        chain = generate_lods(Geometry([mesh], [MATERIAL]), ratios=(.5,), weld_tolerance_m=0.)
-        self.assertEqual(edge_uses(chain.levels[1].meshes[0]), edge_uses(mesh))
+        # Shrink just the fan until the product of its face areas underflows.
+        for scale in (1., 1e-90):
+            with self.subTest(scale=scale):
+                scaled = points.copy()
+                scaled[:4] *= scale
+                mesh = Mesh('fan', scaled, faces, attributes={'TEXCOORD_0': uv})
+                chain = generate_lods(Geometry([mesh], [MATERIAL]), ratios=(.5,), weld_tolerance_m=0.)
+                self.assertEqual(edge_uses(chain.levels[1].meshes[0]), edge_uses(mesh))
 
     def test_close_shells_do_not_share_a_tip(self):
         points = np.vstack([np.zeros(3), np.eye(3)])
@@ -721,6 +726,22 @@ class MeasurementTests(LodCase):
         mesh = Mesh('thin', np.array([[0., 0, 0], [1, 0, 0], [1, 0, 5e-10]]), np.array([[0, 1, 2]]))
         result = split_normals_by_angle(mesh)
         np.testing.assert_allclose(result.attributes['NORMAL'], [[0., -1., 0.]] * 3)
+
+    def test_opposite_normals_split_below_180_degrees(self):
+        mesh = Mesh('double', np.eye(3), np.array([[0, 1, 2], [0, 2, 1]]))
+        expected = np.ones((3, 3)) / math.sqrt(3)
+        for angle in (math.radians(179.999), math.nextafter(math.pi, 0.)):
+            with self.subTest(angle=angle):
+                result = split_normals_by_angle(mesh, angle)
+                normals = result.attributes['NORMAL'][result.triangles]
+                np.testing.assert_allclose(normals[0], expected)
+                np.testing.assert_allclose(normals[1], -expected)
+
+    def test_zero_crease_splits_a_shallow_fold(self):
+        points = np.array([[0., 0, 0], [1, 0, 0], [0, 1, 0], [0, -1, 1e-5]])
+        mesh = Mesh('fold', points, np.array([[0, 1, 2], [1, 0, 3]]))
+        self.assertEqual(len(split_normals_by_angle(mesh, 0.).positions), 6)
+        self.assertEqual(len(split_normals_by_angle(mesh, math.atan(1e-5)).positions), 4)
 
     def test_cancelled_normals_use_an_incident_face(self):
         mesh = Mesh('double', np.eye(3), np.array([[0, 1, 2], [0, 2, 1]]))
@@ -1134,6 +1155,19 @@ bpy.ops.wm.save_as_mainfile(filepath=sys.argv[-1])
                                 env=dict(os.environ, PYTHONPATH=path))
         self.assertEqual(result.returncode, 2)
         self.assertEqual(json.loads(result.stderr)['error']['code'], 'MODEL3D_DEPENDENCY')
+
+    def test_target_rounds_up_the_decimal_share(self):
+        # 12 * .9166666667 = 11.0000000004, so the unchanged box meets its target.
+        chain = generate_lods(primitive('box').geometry(), ratios=(.9166666667,))
+        record = export_lods(chain, self.root / 'out', name='box')
+        level = record['levels'][1]
+        self.assertEqual(level['triangles'], 12)
+        self.assertTrue(level['target_met'])
+        self.assertTrue(level['meshes'][0]['target_met'])
+        level['target_met'] = level['meshes'][0]['target_met'] = False
+        self.refuses('MODEL3D_LOD_RECORD', lambda: validate_lods(record))
+        # Binary multiplication alone would round this exact share up to eight.
+        self.assertEqual(triangle_target(100, .07), 7)
 
     def test_record_rejects_inconsistent_claims(self):
         valid = export_lods(self.chain, self.root / 'out', name='ball')

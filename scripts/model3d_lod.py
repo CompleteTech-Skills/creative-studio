@@ -674,7 +674,10 @@ def _collapse(data, target, limit, seam_weight):
             before = cross(*(positions[i] for i in face))
             now = cross(*(positions[i] for i in moved))
             old, new = math.hypot(*before), math.hypot(*now)
-            if before[0] * now[0] + before[1] * now[1] + before[2] * now[2] < _TURN * old * new:
+            # Normalize first: the product of two nonzero areas can underflow.
+            if not old or not new:
+                return None
+            if sum((a / old) * (b / new) for a, b in zip(before, now)) < _TURN:
                 return None
             # Below the rounding noise of a cross product, neither
             # direction is reliable enough to authorize a collapse.
@@ -757,8 +760,13 @@ def split_normals_by_angle(mesh, angle_rad=CREASE_ANGLE):
         _, _, one, other, consistent = _pairs(faces[measurable])
         corners = np.flatnonzero(np.repeat(measurable, 3))
         one, other = corners[one], corners[other]
-    first, second = normal[one // 3], normal[other // 3]
-    smooth = consistent & ((first * second).sum(axis=1) >= math.cos(angle_rad) - 1e-9)
+    smooth = consistent
+    if angle_rad < math.pi:
+        first, second = normal[one // 3], normal[other // 3]
+        # A cosine tolerance widens near both ends of the angular range.
+        sine = np.hypot.reduce(np.cross(first, second), axis=1)
+        angles = np.arctan2(sine, (first * second).sum(axis=1))
+        smooth = consistent & (angles < math.pi) & (angles <= angle_rad + 1e-9)
     labels = _fans(faces, one[smooth], other[smooth])
     total = np.zeros((len(labels), 3))
     weights = np.zeros(len(labels))

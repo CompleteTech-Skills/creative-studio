@@ -5,6 +5,7 @@ record alone does not prove that the named payloads exist or were measured.
 """
 from __future__ import annotations
 
+from fractions import Fraction
 from functools import lru_cache
 import math
 
@@ -66,7 +67,8 @@ def schemas():
 
 def triangle_target(triangles, ratio):
     """Triangles a tier may keep; both the generator and the validator use this rule."""
-    return max(1, math.ceil(triangles * ratio - 1e-9))
+    # Use the decimal ratio written to JSON, including at integer boundaries.
+    return max(1, math.ceil(int(triangles) * Fraction(str(ratio))))
 
 
 def validate_lods(value):
