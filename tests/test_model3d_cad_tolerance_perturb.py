@@ -88,6 +88,49 @@ class DeviationTests(unittest.TestCase):
         self.assertEqual((report['minimum_m'], report['maximum_m']), (-1, 1))
         self.assertEqual(report['scale_m'], 1)
 
+    def test_subtraction_preserves_small_normal_component(self):
+        component = 1 / np.sqrt(2)
+        self.nominal.meshes[0].positions[0] = [-1, 0, 0]
+        self.perturbed.meshes[0].positions[0] = [2**53, 2**53, 0]
+        self.normals[0] = [component, -component, 0]
+        self.perturbed.meshes[0].positions[:, 2] = 0
+        colored, report = visualize_deviation(self.nominal, self.perturbed, self.normals, scale_m=1)
+        self.assertEqual(report['maximum_m'], component)
+        np.testing.assert_allclose(colored.meshes[0].attributes['COLOR_0'][0],
+                                   [1, 1 - component, 1 - component, 1])
+
+    def test_projection_preserves_product_residual(self):
+        self.perturbed.meshes[0].positions[:] = self.nominal.meshes[0].positions
+        self.perturbed.meshes[0].positions[0] = [4, 3, 0]
+        self.normals[0] = [.6, -.8, 0]
+        # With these binary64 inputs, 4 * .6 - 3 * .8 is exactly -2**-52.
+        colored, report = visualize_deviation(self.nominal, self.perturbed, self.normals,
+                                               scale_m=2**-51)
+        self.assertEqual(report['minimum_m'], -2**-52)
+        np.testing.assert_array_equal(colored.meshes[0].attributes['COLOR_0'][0], [.5, .5, 1, 1])
+
+    @unittest.skipUnless(np.finfo(np.longdouble).nmant > np.finfo(np.float64).nmant,
+                         'longdouble has no additional precision')
+    def test_projection_preserves_extended_normal_precision(self):
+        normals = self.normals.astype(np.longdouble)
+        normals[0] = [.5 + np.longdouble(2)**-60, -.5, np.sqrt(.5)]
+        self.perturbed.meshes[0].positions[0] = [2**60, 2**60, 0]
+        self.perturbed.meshes[0].positions[:, 2] = 0
+        _, report = visualize_deviation(self.nominal, self.perturbed, normals, scale_m=1)
+        self.assertEqual(report['maximum_m'], 1)
+
+    def test_saturation_uses_unrounded_displacement(self):
+        self.nominal.meshes[0].positions[:2, 2] = [-2**-54, 2**-54]
+        self.perturbed.meshes[0].positions[:, 2] = [1, -1, 0, 1, -1]
+        _, report = visualize_deviation(self.nominal, self.perturbed, self.normals, scale_m=1)
+        self.assertEqual((report['negative_saturated'], report['positive_saturated']), (1, 1))
+
+    def test_unrepresentable_nonzero_projection_is_rejected(self):
+        self.perturbed.meshes[0].positions[0] = [0, 0, np.nextafter(0., 1.)]
+        self.normals[0] = [np.sqrt(.75), 0, .5]
+        with self.assertRaisesRegex(ValueError, 'underflow'):
+            visualize_deviation(self.nominal, self.perturbed, self.normals, scale_m=1)
+
     def test_invalid_inputs(self):
         for normals in [np.zeros((5, 3)), np.ones((5, 3)), np.full((5, 3), np.nan), np.ones((4, 3))]:
             with self.subTest(normals=normals), self.assertRaises((ValueError, RigError)):
