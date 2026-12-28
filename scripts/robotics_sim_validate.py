@@ -43,6 +43,19 @@ def _id(value, label):
     return value
 
 
+def _load_for_rounding(load_squared):
+    """Preserve float rounding of both the load and capacity minus load."""
+    # Every binary64 rounding midpoint is a multiple of 2**-1075, even
+    # after subtracting an integer or float capacity. Keep exact ties and
+    # represent any root between grid points by the middle of its interval.
+    scale = 1 << 1075
+    scaled = load_squared * scale**2
+    lower = math.isqrt(scaled.numerator // scaled.denominator)
+    if lower**2 == scaled:
+        return Fraction(lower, scale)
+    return Fraction(2 * lower + 1, 2 * scale)
+
+
 def gravity_loads(links, joints, gravity_m_s2=(0, 0, -9.81)):
     """Validate the tree and return joint-specific static holding demands."""
     gravity = tuple(map(Fraction, _vector(gravity_m_s2, 3, 'gravity_m_s2')))
@@ -93,9 +106,8 @@ def gravity_loads(links, joints, gravity_m_s2=(0, 0, -9.81)):
                 raise ValueError(f'{name}: capacity must be nonnegative')
             incoming[child] = name
             children[parent].append(child)
-            # A common exact divisor preserves the direction even for oblique axes.
-            unit_axis = tuple(Fraction(v) / Fraction(length) for v in axis)
-            records[child] = (name, tuple(map(Fraction, origin)), unit_axis, capacity)
+            records[child] = (name, tuple(map(Fraction, origin)), tuple(map(Fraction, axis)),
+                              Fraction(capacity))
     except (KeyError, TypeError) as exc:
         raise ValueError(f'malformed link or joint: {exc}') from None
 
@@ -136,8 +148,12 @@ def gravity_loads(links, joints, gravity_m_s2=(0, 0, -9.81)):
                 cross = (lever[1]*gravity[2] - lever[2]*gravity[1],
                          lever[2]*gravity[0] - lever[0]*gravity[2],
                          lever[0]*gravity[1] - lever[1]*gravity[0])
-                load = abs(sum(axis[i] * cross[i] for i in range(3)))
-                margin = float(Fraction(capacity) - load)
+                # Normalize in squared units so a rounded axis length cannot
+                # move a load across the four-step tolerance boundary.
+                projection = sum(axis[i] * cross[i] for i in range(3))
+                load_squared = projection**2 / sum(v**2 for v in axis)
+                load = _load_for_rounding(load_squared)
+                margin = float(capacity - load)
                 demand = float(load)
                 if not math.isfinite(demand) or not math.isfinite(margin):
                     raise ValueError(f'{name}: non-finite torque')
@@ -146,10 +162,11 @@ def gravity_loads(links, joints, gravity_m_s2=(0, 0, -9.81)):
                 remaining = 3 if limit > capacity else 4
                 for _ in range(remaining):
                     limit = math.nextafter(limit, math.inf)
-                if capacity < load <= limit:
+                underpowered = math.isfinite(limit) and load_squared > Fraction(limit)**2
+                if not underpowered and load_squared > capacity**2:
                     margin = 0.0
                 results[name] = dict(demand_nm=demand, margin_nm=margin,
-                                     underpowered=margin < 0)
+                                     underpowered=underpowered)
         except (OverflowError, ValueError) as exc:
             raise ValueError(f'{node}: invalid gravity calculation: {exc}') from None
     return results

@@ -91,6 +91,43 @@ class GravityTest(unittest.TestCase):
                 result = validation.gravity_loads(links, [joint], (0, 0, -1))['first']
                 self.assertEqual(result, dict(demand_nm=1, margin_nm=0, underpowered=False))
 
+    def test_normalized_load_at_four_step_limit(self):
+        # The fourth float above capacity is 1. All three demands round to 1.
+        capacity = 1 - 2**-51
+        axis = (1, 2**-27, 0)
+        for direction, x, margin in (
+                (axis, 2**-29, 0),
+                # (1 + 2**-55)**2 exceeds the squared axis length by 2**-110.
+                (axis, 2**-28, -2**-51),
+                # Here the axis length rounds up, hiding a real overload.
+                ((1, 2**-26, 2**-27), 3 * 2**-28, -(2**-51 + 2**-55))):
+            with self.subTest(axis=direction, x=x):
+                links = [link('base', 1, [0, 0, 0]), link('arm', 1, [x, -1, 0])]
+                joint = hinge('first', 'base', 'arm', capacity, axis=direction)
+                result = validation.gravity_loads(links, [joint], (0, 0, -1))['first']
+                self.assertEqual(result, dict(demand_nm=1, margin_nm=margin,
+                                              underpowered=margin < 0))
+
+    def test_normalized_margin_when_demand_rounds_to_capacity(self):
+        links = [link('base', 1, [0, 0, 0]), link('arm', 1, [0, -1, 0])]
+        for tilt in (2**-27, 2**-500):
+            with self.subTest(tilt=tilt):
+                joint = hinge('first', 'base', 'arm', 1, axis=(1, tilt, 0))
+                result = validation.gravity_loads(links, [joint], (0, 0, -1))['first']
+                # 1 - 1/sqrt(1 + tilt**2) rounds to tilt**2 / 2 for these tilts.
+                self.assertEqual(result, dict(demand_nm=1, margin_nm=tilt**2 / 2,
+                                              underpowered=False))
+
+    def test_normalized_demand_across_float_range(self):
+        links = [link('base', 1, [0, 0, 0]), link('arm', 1, [-2**-27, -1, 0])]
+        joint = hinge('first', 'base', 'arm', 0, axis=(1, 2**-27, 0))
+        for scale in (2**-600, 1, 2**600):
+            with self.subTest(scale=scale):
+                result = validation.gravity_loads(links, [joint], (0, 0, -scale))['first']
+                expected = math.nextafter(scale, 0)
+                self.assertEqual(result, dict(demand_nm=expected, margin_nm=-expected,
+                                              underpowered=True))
+
     def test_shifted_hinge_cancellation_and_real_offset(self):
         links = [link('base', 1, [0, 0, 0])] + [
             link(name, 1, [0, 0, 0]) for name in ('a', 'b', 'c')]
