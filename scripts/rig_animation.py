@@ -71,15 +71,14 @@ def _cubic_rotation_flip(track: dict, left: int) -> bool:
     # validation tolerance). Allow for four products and three additions.
     if abs(dot) <= 8 * math.ulp(1.):
         dot = sum(Fraction(float(x)) * Fraction(float(y)) for x, y in zip(a, b))
-    if dot >= 0:
-        return False
     dt = track['times'][left+1] - track['times'][left]
     m0 = dt*np.asarray(track['out_tangents'][left], dtype=float)
-    m1 = -dt*np.asarray(track['in_tangents'][left+1], dtype=float)
-    if _rotation_safe(_rotation_controls(a, -b, m0, m1)):
+    m1 = dt*np.asarray(track['in_tangents'][left+1], dtype=float)
+    if dot < 0 and _rotation_safe(_rotation_controls(a, -b, m0, -m1)):
         return True
-    require(_rotation_safe(_rotation_controls(a, b, m0, -m1)), 'RIG_QUATERNION',
-            'Both sign choices produce an unsafe cubic rotation segment.')
+    # Even identical keys can cancel against their tangents between samples.
+    require(_rotation_safe(_rotation_controls(a, b, m0, m1)), 'RIG_QUATERNION',
+            'Cubic rotation segment is unsafe with the permitted key signs.')
     return False
 
 

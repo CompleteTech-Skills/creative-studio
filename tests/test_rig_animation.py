@@ -104,6 +104,39 @@ class RigAnimationTests(unittest.TestCase):
             evaluate_track(track, .25)
         self.assertEqual(error.exception.report['code'], 'RIG_QUATERNION')
 
+    def test_cubic_rotation_rejects_unsafe_retained_signs(self):
+        from rig_animation import signed_cubic_rotation
+        from rig_validation import validate_rig
+        track = dict(schema_version=1, target='b1', path='rotation', times=[0., 1.],
+                     interpolation='CUBICSPLINE', rotation_signs='aligned',
+                     values=[[0, 0, 0, 1], [0, 0, 0, 1]],
+                     in_tangents=[[0]*4, [0, 0, 0, 4]],
+                     out_tangents=[[0, 0, 0, -4], [0]*4])
+        # Each key cancels its own tangent at .5, but .25 alone is regular.
+        with self.assertRaises(RigError) as error:
+            evaluate_track(track, .25)
+        self.assertEqual(error.exception.report['code'], 'RIG_QUATERNION')
+        with self.assertRaises(RigError):
+            signed_cubic_rotation(track)
+
+        self.rig.clips['bend']['tracks'] = [track]
+        checks = validate_rig(self.rig)['checks']
+        self.assertEqual(next(c['status'] for c in checks if c['name'] == 'clip:bend'), 'failed')
+
+        track['rotation_signs'] = 'authored'
+        np.testing.assert_array_equal(evaluate_track(track, .25), track['values'][0])
+        self.assertEqual(signed_cubic_rotation(track), track)
+
+    def test_cubic_rotation_rejects_unsafe_orthogonal_arc_without_flipping(self):
+        # Flipping the right key would avoid the zero at .5 but change the arc.
+        track = dict(times=[0., 1.], path='rotation', interpolation='CUBICSPLINE',
+                     values=[[0, 0, 0, 1], [0, 0, 1, 0]],
+                     in_tangents=[[0]*4, [0]*4],
+                     out_tangents=[[0, 0, -4, -4], [0]*4])
+        with self.assertRaises(RigError) as error:
+            evaluate_track(track, .25)
+        self.assertEqual(error.exception.report['code'], 'RIG_QUATERNION')
+
     def test_cubic_rotation_orientation_is_continuous_at_adjacent_keys(self):
         track = dict(times=[0., 1., 3.5], path='rotation', interpolation='CUBICSPLINE',
                      values=[[0, 0, 0, 1], [0, 0, 0, -1], [0, 0, -.6, -.8]],
