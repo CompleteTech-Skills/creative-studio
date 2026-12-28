@@ -1,5 +1,5 @@
 """Publish an exact inventory through pinned, private directory descriptors."""
-from contextlib import nullcontext
+from contextlib import ExitStack, contextmanager, nullcontext
 import errno
 import hashlib
 import os
@@ -8,6 +8,7 @@ import stat
 
 import atomic_publish
 from atomic_publish import pinned_directory_fd, private_stage_fd, rename_no_replace_at
+from physics_worker_guard import defer_termination
 
 
 def _write_file(directory, name, data):
@@ -103,6 +104,15 @@ def write_inventory(payload, files):
     return expected
 
 
+@contextmanager
+def _publication_stage(parent, *, prefix):
+    # A signal can arrive after mkdir but before the stage descriptor is owned.
+    with ExitStack() as cleanup:
+        with defer_termination():
+            stage = cleanup.enter_context(private_stage_fd(parent, prefix=prefix))
+        yield stage
+
+
 def publish_checked_directory(destination, build_files, *, parent_fd=None, workspace=False):
     """Admit, serialize and publish through one pinned parent."""
     # Without a parent descriptor we can still report a conflict, never publish.
@@ -122,11 +132,11 @@ def publish_checked_directory(destination, build_files, *, parent_fd=None, works
                 raise FileExistsError(errno.EEXIST, 'Destination already exists', destination.name)
             if workspace:
                 # Release nested outputs before writing the final payload.
-                with private_stage_fd(parent, prefix='.physics-demo-') as scratch:
+                with _publication_stage(parent, prefix='.physics-demo-') as scratch:
                     files = build_files(scratch)
             else:
                 files = build_files()
-            with private_stage_fd(parent, prefix='.physics-export-') as stage:
+            with _publication_stage(parent, prefix='.physics-export-') as stage:
                 os.mkdir('payload', 0o700, dir_fd=stage)
                 payload = os.open('payload', os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=stage)
                 try:

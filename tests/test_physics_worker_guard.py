@@ -268,16 +268,26 @@ import physics_backends as physics
 import physics_worker_guard as guard
 
 destination, phase, signame = Path(sys.argv[2]), sys.argv[3], sys.argv[4]
-mkdtemp, resolve = tempfile.mkdtemp, Path.resolve
+mkdir, mkdtemp, resolve = os.mkdir, tempfile.mkdtemp, Path.resolve
 def terminate():
     (destination.parent / 'signal-sent').touch()
     os.kill(os.getpid(), getattr(signal, signame))
 
+def make_stage(name, *args, **kwargs):
+    mkdir(name, *args, **kwargs)
+    if phase in ('stage created', 'export stage created') and str(name).startswith(stage_prefix):
+        # Interrupt before private_stage_fd has even opened the directory.
+        mkdir(name + '/marker', dir_fd=kwargs['dir_fd'])
+        terminate()
+
+stage_prefix = '.physics-export-' if phase == 'export stage created' else '.physics-demo-'
+# Keep descriptor support detection working with the instrumented mkdir.
+os.supports_dir_fd = os.supports_dir_fd | {make_stage}
+os.mkdir = make_stage
+
 def make_directory(*args, **kwargs):
     path = mkdtemp(*args, **kwargs)
-    prefix = Path(path).name
-    if (phase == 'stage created' and prefix.startswith('.demo.physics-')
-            or phase == 'workspace created' and prefix.startswith('hatch-physics-prepared-')):
+    if phase == 'workspace created' and Path(path).name.startswith('hatch-physics-prepared-'):
         terminate()
     return path
 
@@ -307,19 +317,30 @@ sys.argv = [physics.__file__, 'demo', str(destination)]
 with guard.end_on_signals():
     if phase == 'workspace handed off':
         sys.setprofile(on_return)
-    physics.main()
+    if phase == 'export stage created':
+        from physics_publication import publish_checked_directory
+        publish_checked_directory(destination, lambda: {'file': b'data'})
+    else:
+        physics.main()
 '''
         for number in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
-            for phase in ('stage created', 'workspace created', 'workspace resolved', 'workspace handed off'):
+            for phase in ('stage created', 'workspace created', 'workspace resolved',
+                          'workspace handed off', 'export stage created'):
                 with self.subTest(signal=number.name, phase=phase):
-                    (self.work / 'signal-sent').unlink(missing_ok=True)
-                    command = self.start(['-c', code, SCRIPTS, self.work / 'demo', phase, number.name],
+                    case = self.work / f'{number.name}-{phase}'
+                    case.mkdir()
+                    command = self.start(['-c', code, SCRIPTS, case / 'demo', phase, number.name],
                                          preexec_fn=reset_termination_signals)
                     self.assertEqual(command.wait(timeout=20), -number)
-                    self.assertTrue((self.work / 'signal-sent').exists())
+                    self.assertTrue((case / 'signal-sent').exists())
                     self.assertEqual(self.workspaces(), [])
-                    self.assertEqual(list(self.work.glob('.demo.physics-*')), [])
-                    self.assertFalse((self.work / 'demo').exists())
+                    # Only the empty outer wrapper is retained by descriptor publication.
+                    stages = list(case.glob('.physics-*-*'))
+                    self.assertEqual(len(stages), 1)
+                    prefix = '.physics-export-' if phase == 'export stage created' else '.physics-demo-'
+                    self.assertTrue(stages[0].name.startswith(prefix))
+                    self.assertEqual(list(stages[0].iterdir()), [])
+                    self.assertFalse((case / 'demo').exists())
 
     def test_command_killed_while_it_stops_its_worker_still_takes_it_along(self):
         command = self.probe()
