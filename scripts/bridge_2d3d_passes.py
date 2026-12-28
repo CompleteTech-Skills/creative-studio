@@ -11,6 +11,7 @@ Every output retains the color image's exact alpha, including partial coverage.
 """
 from collections.abc import Mapping
 import math
+from numbers import Real
 
 import numpy as np
 from PIL import Image
@@ -37,9 +38,9 @@ def encode_passes(color, normals, depth, material_indices, palette, z_min_m, z_m
 
     width, height = color.size
     try:
-        normals = np.asarray(normals, dtype=np.float64)
-        depth = np.asarray(depth, dtype=np.float64)
-        slots = np.asarray(material_indices, dtype=np.float64)
+        normals = np.asarray(normals, dtype=object)
+        depth = np.asarray(depth, dtype=object)
+        slots = np.asarray(material_indices, dtype=object)
     except (TypeError, ValueError, OverflowError) as exc:
         raise ValueError('auxiliary rasters must be numeric') from exc
     if normals.shape != (height, width, 3) or depth.shape != (height, width) or slots.shape != (height, width):
@@ -49,11 +50,19 @@ def encode_passes(color, normals, depth, material_indices, palette, z_min_m, z_m
     n = normals[visible]
     d = depth[visible]
     s = slots[visible]
-    if not np.isfinite(n).all() or not np.isfinite(d).all() or not np.isfinite(s).all():
+    if any(not isinstance(value, Real) for values in (n.flat, d.flat, s.flat) for value in values):
+        raise ValueError('foreground samples must be real numbers')
+    try:
+        n = n.astype(np.float64)
+        d = d.astype(np.float64)
+        slot_ids = [int(slot) for slot in s]
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise ValueError('foreground samples must be finite') from exc
+    if not np.isfinite(n).all() or not np.isfinite(d).all():
         raise ValueError('foreground samples must be finite')
     if (np.abs(n) > 1).any():
         raise ValueError('normal components must be in [-1, 1]')
-    if (s != np.floor(s)).any() or any(int(slot) not in colors for slot in s):
+    if any(slot != slot_id or slot_id not in colors for slot, slot_id in zip(s, slot_ids)):
         raise ValueError('unknown or non-integer visible material slot')
 
     normal_rgb = np.empty((height, width, 3), dtype=np.uint8)
@@ -63,7 +72,7 @@ def encode_passes(color, normals, depth, material_indices, palette, z_min_m, z_m
     encoded_depth = np.floor((np.clip(d, z_min_m, z_max_m) - z_min_m) / span * 255 + 0.5).astype(np.uint8)
     depth_rgb[visible] = encoded_depth[:, None]
     material_rgb = np.zeros((height, width, 3), dtype=np.uint8)
-    material_rgb[visible] = np.array([colors[int(slot)] for slot in s], dtype=np.uint8).reshape(-1, 3)
+    material_rgb[visible] = np.array([colors[slot] for slot in slot_ids], dtype=np.uint8).reshape(-1, 3)
 
     images = {}
     for name, rgb in (('normal', normal_rgb), ('depth', depth_rgb), ('matid', material_rgb)):

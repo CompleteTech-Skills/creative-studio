@@ -67,6 +67,36 @@ class PassTests(unittest.TestCase):
         self.assertEqual(images['depth'].getpixel((0, 0)), (0, 0, 0, 255))
         self.assertEqual(images['depth'].getpixel((1, 0)), (255, 255, 255, 128))
 
+    def test_large_adjacent_material_slots_keep_distinct_colors(self):
+        for dtype in (np.int64, np.uint64, object):
+            with self.subTest(dtype=dtype):
+                slots = np.array([[2**53, 2**53 + 1, 0],
+                                  [2**53 + 1, 2**53, 2**53 + 1]], dtype=dtype)
+                palette = {2**53: (1, 2, 3), 2**53 + 1: (4, 5, 6)}
+                images, _ = self.encode(material_indices=slots, palette=palette)
+                self.assertEqual(images['matid'].getpixel((0, 0)), (1, 2, 3, 255))
+                self.assertEqual(images['matid'].getpixel((1, 0)), (4, 5, 6, 128))
+
+    def test_non_real_visible_samples_are_rejected(self):
+        for name, source in (('normals', self.normals), ('depth', self.depth),
+                             ('material_indices', self.slots)):
+            for dtype in (complex, object):
+                with self.subTest(name=name, dtype=dtype):
+                    values = source.astype(dtype)
+                    values[0, 0] = 1 + 2j
+                    with self.assertRaises(ValueError):
+                        self.encode(**{name: values})
+
+    def test_non_real_transparent_samples_are_ignored(self):
+        normals = self.normals.astype(object)
+        depth = self.depth.astype(object)
+        slots = self.slots.astype(object)
+        normals[0, 2] = [1j, 2j, 3j]
+        depth[0, 2] = 1j
+        slots[0, 2] = 1j
+        images, _ = self.encode(normals=normals, depth=depth, material_indices=slots)
+        self.assertEqual(images['matid'].getpixel((2, 0)), (0, 0, 0, 0))
+
 
 if __name__ == '__main__':
     unittest.main()
