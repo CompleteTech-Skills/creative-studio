@@ -185,7 +185,11 @@ or 4/4 respectively. Type 1 track 0 without musical events is omitted unless
 it is needed to provide the required track. `write_smf(sequence, fmt=1)` returns bytes, with format 0 or 1 selected explicitly;
 the caller saves them. It uses whole-microsecond tempos, deterministic event ordering,
 and an end-of-track at the sequence length on every track. Format 1 writes a separate
-conductor track. Format 0 merges tracks, retaining only the first track name; it refuses
+conductor track. Players can merge simultaneous events from different tracks in any
+order. For that reason, if several tracks use one channel at the same tick, format 1
+accepts only a group of note starts or a group of note ends on that channel. Keep
+ordered events such as bank select and program change together on one track.
+Format 0 merges tracks, retaining only the first track name; it refuses
 same-channel, same-pitch overlaps across tracks. Track IDs, beat-grid links, extensions,
 and sequence identity have no SMF representation. Both formats enforce the 8 MiB,
 50000 encoded-event and four-byte delta limits. Names that the reader would trim are

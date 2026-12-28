@@ -430,7 +430,8 @@ def write_smf(sequence, fmt=1):
     """Return deterministic SMF bytes for a sequence, in format 0 or 1.
 
     Format 0 merges tracks and retains only the first track name. The caller
-    chooses where to save the returned bytes. Unsupported key modes are refused.
+    chooses where to save the returned bytes. Format 1 refuses same-channel
+    events whose required order would depend on how a player merges tracks.
     """
     from midi_contracts import key_sharps, tempo_microseconds
     _sequence_for_output(sequence)
@@ -462,6 +463,7 @@ def write_smf(sequence, fmt=1):
     groups = [sequence['tracks']] if fmt == 0 else [[track] for track in sequence['tracks']]
     if fmt == 1:
         groups.insert(0, [])
+    channel_events = {}
     count = 0
     for index, group in enumerate(groups):
         events = list(maps) if index == 0 else []
@@ -485,7 +487,16 @@ def write_smf(sequence, fmt=1):
             _fail('MIDI event budget exceeded.')
         data = bytearray()
         previous = 0
-        for tick, _, payload in events:
+        for tick, priority, payload in events:
+            if fmt == 1 and priority:
+                # A player can interleave tracks arbitrarily at one tick. Only
+                # simultaneous starts or simultaneous ends need no tie-break.
+                key = tick, payload[0] & 0x0f
+                tracks, priorities = channel_events.setdefault(key, (set(), set()))
+                tracks.add(index)
+                priorities.add(priority)
+                if len(tracks) > 1 and priorities not in ({1}, {4}):
+                    _fail('Cannot preserve same-tick channel event order across tracks.')
             data.extend(_vlq(tick - previous))
             data.extend(payload)
             previous = tick

@@ -71,6 +71,51 @@ class WriterTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             midi_smf.write_smf(seq, 0)
 
+    def test_type_one_requires_ordered_events_in_one_track(self):
+        def event(kind, value):
+            if kind == 'control':
+                return 'controls', dict(tick=10, channel=0, controller=0, value=value)
+            if kind == 'program':
+                return 'programs', dict(tick=10, channel=0, program=value)
+            return 'notes', dict(tick=0 if kind == 'off' else 10, duration_ticks=10,
+                                 channel=0, pitch=60, velocity=value)
+
+        for first in ('off', 'control', 'program', 'on'):
+            for second in ('off', 'control', 'program', 'on'):
+                if first == second and first in ('off', 'on'):
+                    continue
+                with self.subTest(first=first, second=second):
+                    seq = fixture()
+                    for track, kind, value in zip(seq['tracks'], (first, second), (1, 2)):
+                        track.update(notes=[], controls=[], programs=[])
+                        key, item = event(kind, value)
+                        track[key].append(item)
+                    with self.assertRaisesRegex(ValueError, 'across tracks'):
+                        midi_smf.write_smf(seq, 1)
+                    midi_smf.write_smf(seq, 0)
+                    item['channel'] = 1
+                    midi_smf.write_smf(seq, 1)
+
+    def test_type_one_parallel_notes(self):
+        seq = fixture()
+        lead, bass = seq['tracks']
+        bass['notes'][0].update(tick=24, duration_ticks=12)
+        lead['notes'] = lead['notes'][1:]
+        result = self.read(midi_smf.write_smf(seq))
+        self.assertEqual([t['notes'] for t in result['tracks']], [lead['notes'], bass['notes']])
+
+    def test_bank_select_before_program(self):
+        seq = fixture()
+        lead, bass = seq['tracks']
+        bass['controls'] = [dict(tick=0, channel=0, controller=0, value=2)]
+        with self.assertRaisesRegex(ValueError, 'across tracks'):
+            midi_smf.write_smf(seq)
+        ordered = bytes((0xb0, 7, 80, 0, 0xb0, 0, 2, 0, 0xc0, 4, 0, 0x90, 60, 101))
+        self.assertIn(ordered, midi_smf.write_smf(seq, 0))
+        lead['controls'].extend(bass['controls'])
+        bass['controls'] = []
+        self.assertIn(ordered, midi_smf.write_smf(seq, 1))
+
     def test_output_limits(self):
         with patch.object(midi_smf, 'MAX_EVENTS', 2), self.assertRaises(ValueError):
             midi_smf.write_smf(fixture())
@@ -101,7 +146,10 @@ class WriterTests(unittest.TestCase):
         result = midi_smf.quantize_starts(seq, 4)
         self.assertEqual([[n['tick'] for n in t['notes']] for t in result['tracks']],
                          [[0, 1], [0, 1]])
-        midi_smf.write_smf(result)
+        midi_smf._sequence_for_output(result)
+        # Both tracks now end and restart the same pitch at tick 1.
+        with self.assertRaisesRegex(ValueError, 'across tracks'):
+            midi_smf.write_smf(result)
         self.assertEqual(seq, before)
 
 
