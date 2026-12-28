@@ -18,6 +18,13 @@ def area(points, tri):
     return abs((b[0]-a[0])*(c[1]-a[1])-(b[1]-a[1])*(c[0]-a[0])) / 2
 
 
+def area_3d(points, tri):
+    a, b, c = (points[i] for i in tri)
+    u = [b[i]-a[i] for i in range(3)]
+    v = [c[i]-a[i] for i in range(3)]
+    return math.hypot(u[1]*v[2]-u[2]*v[1], u[2]*v[0]-u[0]*v[2], u[0]*v[1]-u[1]*v[0]) / 2
+
+
 class MeshTests(unittest.TestCase):
     def test_panels_seams_and_uv(self):
         a, b = rectangle('a'), rectangle('b', 2, 1, .18)
@@ -52,6 +59,7 @@ class MeshTests(unittest.TestCase):
         transform = [[1,0,0,2], [0,1,0,3], [0,0,1,4], [0,0,0,1]]
         m = mesh_pattern(pattern(p), anchors={'torso': transform})
         self.assertEqual(m['positions'][0], (2, 3, 5))
+        self.assertTrue(all(area_3d(m['positions'], t) > 1e-12 for t in m['panels']['a']['triangles']))
         flat = m['pattern_coordinates']
         angles = []
         for tri in m['panels']['a']['triangles']:
@@ -61,6 +69,20 @@ class MeshTests(unittest.TestCase):
                 u, v = (b[0]-a[0], b[1]-a[1]), (c[0]-a[0], c[1]-a[1])
                 angles.append(math.degrees(math.atan2(abs(u[0]*v[1]-u[1]*v[0]), u[0]*v[0]+u[1]*v[1])))
         self.assertGreaterEqual(min(angles), 20 - 1e-7)
+
+    def test_rejects_collapsed_placed_triangles(self):
+        p = rectangle('a', .2, .05, .25)
+        p['placement']['cylinder_radius_m'] = .2 / (2 * math.pi)
+        value = pattern(p)
+        validate_contract(value)
+        with self.assertRaisesRegex(ValueError, 'collapsed.*triangle'):
+            mesh_pattern(value)
+
+        p['placement']['cylinder_radius_m'] = None
+        p['placement']['anchor_role'] = 'torso'
+        matrix = [[0,0,0,0], [0,1,0,0], [0,0,1,0], [0,0,0,1]]
+        with self.assertRaisesRegex(ValueError, 'collapsed.*triangle'):
+            mesh_pattern(value, anchors={'torso': matrix})
 
     def test_smooth_panel_minimum_angle(self):
         points = [[math.cos(2*math.pi*i/20), math.sin(2*math.pi*i/20)] for i in range(20)]

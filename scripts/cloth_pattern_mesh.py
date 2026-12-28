@@ -154,6 +154,16 @@ def mesh_pattern(pattern, *, anchors=None, max_vertices=MAX_VERTICES):
             result['positions'].append(tuple(sum(matrix[i][j]*xyz[j] for j in range(3)) + matrix[i][3] for i in range(3)))
             result['pattern_coordinates'].append(point)
             result['texcoord_0'].append(((cursor + point[0]-x0)*scale, (point[1]-y0)*scale))
+        for a, b, c in triangles:
+            xyz = [result['positions'][offset+i] for i in (a, b, c)]
+            u = [xyz[1][i]-xyz[0][i] for i in range(3)]
+            v = [xyz[2][i]-xyz[0][i] for i in range(3)]
+            cross = math.hypot(u[1]*v[2]-u[2]*v[1], u[2]*v[0]-u[0]*v[2], u[0]*v[1]-u[1]*v[0])
+            flat_edge = max(math.dist(pts[i], pts[j]) for i, j in ((a,b), (b,c), (c,a)))
+            placed_edge = max(math.dist(xyz[i], xyz[j]) for i, j in ((0,1), (1,2), (2,0)))
+            placed_scale = placed_edge / flat_edge
+            if not math.isfinite(cross) or cross <= abs(_cross(pts[a], pts[b], pts[c])) * placed_scale * placed_scale * 1e-12:
+                raise ValueError('collapsed placed triangle; refine the mesh or change placement')
         result['panels'][name] = dict(offset=offset, count=len(pts), triangles=[tuple(offset+i for i in t) for t in triangles])
         cursor += width + gap
     for group in samples['stitches']:

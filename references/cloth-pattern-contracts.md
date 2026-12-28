@@ -137,6 +137,8 @@ improve the triangulation without moving or splitting boundary samples. Quality 
 guaranteed for sharp corners, narrow features or incompatible boundary spacings.
 The vertex limit also bounds prospective lattice work and sampling, and can reject a valid
 but overly dense pattern.
+After placement, triangles with effectively zero 3D area are rejected; an under-resolved
+full cylindrical wrap can cause this. Use a finer target or change the placement.
 
 Panel bounding rectangles are packed side by side with a gap and a shared scale, so their
 UV areas preserve flat-pattern area ratios. Placement applies `place_point` followed by a

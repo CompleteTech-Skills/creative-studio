@@ -133,7 +133,7 @@ Creative Studio keeps the [hatch-pet skill](../SKILL.md) name. Run scripts from 
 
 | Capability | Status | Command or module | Guide |
 | --- | --- | --- | --- |
-| Check flat pattern panels, seams, tacks and cloth materials. No meshing, sewing or draping. | Contract only | `cloth_pattern.py validate --file FILE` | [Patterns](../references/cloth-pattern-contracts.md) |
+| Check flat pattern panels, seams, tacks and cloth materials; mesh bounded simple panels through a Python API. Internal cutouts, darts and tacks are not meshed; no sewing or draping. | Works | `cloth_pattern.py validate --file FILE`, `cloth_pattern_mesh.mesh_pattern` (Python API) | [Patterns](../references/cloth-pattern-contracts.md) |
 | Check lettering on lines or curves, beveled letters and engraved, raised or cut-out signs. No glyphs, meshes or plates produced. | Contract only | `typography.py validate --file FILE` | [Typography](../references/typography-contracts.md) |
 | Check linked sequences, synth patches and score arrangements. No MIDI import or audio synthesis. | Contract only | `midi_seq.py validate --file FILE` | [Music](../references/midi-contracts.md) |
 | Validate 3D editor projects, sessions and runtime state. | Contract only | `editor3d_contracts.py`, `editor3d_adapters.py` | [3D conventions](../references/3d-foundations.md), [editor design](scene-editor/architecture.md) |
