@@ -80,8 +80,6 @@ def blueprint_svg(mesh, crease_angle_deg=30.0):
         raise ValueError('invalid mesh') from exc
     if not positions or not faces or any(len(p) != 3 or not all(math.isfinite(x) for x in p) for p in positions):
         raise ValueError('mesh needs finite 3D positions and triangles')
-    if len(faces) * len(faces) * 3 > _MAX_PAIRS * 2:
-        raise ValueError('mesh exceeds drawing work limit')
     if any(len(f) != 3 or any(i < 0 or i >= len(positions) or i != raw for i, raw in zip(f, original)) for f, original in zip(faces, mesh.triangles)):
         raise ValueError('invalid triangle indices')
     normals = []
@@ -98,7 +96,7 @@ def blueprint_svg(mesh, crease_angle_deg=30.0):
             dot = sum(x*y for x, y in zip(n, m))
             cross = (n[1]*m[2]-n[2]*m[1], n[2]*m[0]-n[0]*m[2], n[0]*m[1]-n[1]*m[0])
             angle = math.degrees(math.atan2(math.hypot(*cross), dot))
-            silhouette = (n[2] > 0 and m[2] <= 0) or (m[2] > 0 and n[2] <= 0)
+            silhouette = (n[2] <= 0 <= m[2] or m[2] <= 0 <= n[2]) and (n[2] != 0 or m[2] != 0)
             selected = silhouette or (angle > 1e-7 and angle >= crease_angle_deg)
         if selected:
             edges.append((edge, adjacent))

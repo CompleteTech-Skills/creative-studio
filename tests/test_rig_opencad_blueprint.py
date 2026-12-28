@@ -44,15 +44,42 @@ class BlueprintTests(unittest.TestCase):
         self.assertTrue(lines)
         self.assertTrue(all(p[0] == p[2] or p[1] == p[3] for p, _ in lines))
         self.assertTrue(any(not hidden for _, hidden in lines))
-        _, lines = segments(blueprint_svg(item, crease_angle_deg=100))
-        visible = {frozenset(((p[0], p[1]), (p[2], p[3])))
-                   for p, hidden in lines if not hidden}
-        self.assertEqual(visible, {
+        expected = {
             frozenset(((0, 0), (2000, 0))),
             frozenset(((0, 1000), (2000, 1000))),
             frozenset(((0, 0), (0, 1000))),
             frozenset(((2000, 0), (2000, 1000))),
-        })
+        }
+        for faces in (triangles, [tuple(reversed(f)) for f in triangles]):
+            with self.subTest(reversed_winding=faces is not triangles):
+                _, lines = segments(blueprint_svg(mesh(vertices, faces), crease_angle_deg=100))
+                visible = {frozenset(((p[0], p[1]), (p[2], p[3])))
+                           for p, hidden in lines if not hidden}
+                self.assertEqual(visible, expected)
+
+    def test_flat_grid_within_selected_pair_budget(self):
+        size = 30
+        vertices = [(x, y, 0) for y in range(size + 1) for x in range(size + 1)]
+        faces = []
+        for y in range(size):
+            for x in range(size):
+                a = y * (size + 1) + x
+                b, c, d = a + 1, a + size + 1, a + size + 2
+                faces.extend(((a, b, d), (a, d, c)))
+        _, lines = segments(blueprint_svg(mesh(vertices, faces)))
+        self.assertEqual(len(lines), 4 * size)
+        self.assertTrue(all(not hidden for _, hidden in lines))
+
+    def test_selected_pairs_over_budget_are_rejected(self):
+        vertices = []
+        faces = []
+        for x in range(578):
+            i = len(vertices)
+            vertices.extend(((2*x, 0, 0), (2*x+1, 0, 0), (2*x, 1, 0)))
+            faces.append((i, i+1, i+2))
+        # 1,734 boundary edges times 578 faces exceeds one million.
+        with self.assertRaisesRegex(ValueError, 'work limit'):
+            blueprint_svg(mesh(vertices, faces))
 
     def test_tilted_coplanar_seam_at_zero_threshold(self):
         item = mesh([(0,0,0), (1,0,1), (1,1,1), (0,1,0)],
@@ -112,5 +139,3 @@ class BlueprintTests(unittest.TestCase):
             blueprint_svg(mesh([(0,0,0),(1,0,0),(0,1,0)], [(0,1,3)]))
         with self.assertRaises(ValueError):
             blueprint_svg(mesh([(0,0,0),(1,0,0),(0,1,0)], [(0,1,2)]), -1)
-        with self.assertRaises(ValueError):
-            blueprint_svg(mesh([(0,0,0),(1,0,0),(0,1,0)], [(0,1,2)] * 1000))
