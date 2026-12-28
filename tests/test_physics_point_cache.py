@@ -59,6 +59,21 @@ class PointCacheTests(unittest.TestCase):
                 _, samples = decode_cache(data, self.triangles, {time: digest})
                 self.assertEqual(samples[0][0], time)
 
+    def test_rejects_rounded_time_labels_with_original_identities(self):
+        points = self.samples[0][1]
+        for sign in (1, -1):
+            time = sign * 2**53
+            data = encode_cache(self.triangles, [(time, points)])
+            altered = data.replace(f'{time}.0:'.encode('ascii'), f'{time + sign}:'.encode('ascii'))
+            with self.subTest(time=time), self.assertRaises(ValueError):
+                decode_cache(altered, self.triangles, {time: frame_hash(points)})
+
+    def test_rejects_rounded_coordinate_with_original_hash(self):
+        data = encode_cache(self.triangles, self.samples)
+        altered = data.replace(b'(0.0,', b'(1e-400,', 1)
+        with self.assertRaises(ValueError):
+            decode_cache(altered, self.triangles, self.identities)
+
     def test_non_lf_boundaries_rejected_before_line_parsing(self):
         with patch('physics_point_cache.MAX_BYTES', 4096), patch('physics_point_cache.MAX_FRAMES', 1):
             for separator in (b'\r', b'\v', b'\f', b'\x1c', b'\x1d', b'\x1e'):

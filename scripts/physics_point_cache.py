@@ -36,6 +36,13 @@ def _number(value):
     return value
 
 
+def _parse_number(token):
+    value = _number(float(token))
+    if token != str(value):
+        raise ValueError('Noncanonical number in cache')
+    return value
+
+
 def _time(value):
     result = _number(value)
     if type(value) is int and value != result:
@@ -154,7 +161,7 @@ def decode_cache(data, expected_triangles, expected_identities):
         match = sample_header.match(line)
         if not match or not line.endswith('],\n'):
             raise ValueError('Invalid sample syntax')
-        time = _number(float(match.group(1)))
+        time = _parse_number(match.group(1))
         if previous is not None and time <= previous or time not in identities:
             raise ValueError('Unexpected or duplicate sample time')
         pos, end, points = match.end(), len(line) - 3, []
@@ -163,7 +170,7 @@ def decode_cache(data, expected_triangles, expected_identities):
             if (m is None or len(points) >= MAX_VERTICES or
                     len(samples) * (len(samples[0][1]) if samples else 0) + len(points) >= MAX_TOTAL_POINTS):
                 raise ValueError('Invalid points or vertex limit exceeded')
-            vector = tuple(_number(float(v)) for v in m.groups())
+            vector = tuple(_parse_number(v) for v in m.groups())
             if any(abs(v) > MAX_FLOAT32 for v in vector):
                 raise ValueError('Coordinate exceeds point3f range')
             points.append(vector)
