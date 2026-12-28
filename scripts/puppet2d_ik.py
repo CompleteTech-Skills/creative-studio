@@ -80,6 +80,13 @@ def _preserves_lengths(points, lengths):
                for a, b, length in zip(points, points[1:], lengths))
 
 
+def _sqrt_fraction(value):
+    # Scale before conversion so the square need not fit in a float.
+    exponent = (value.numerator.bit_length() - value.denominator.bit_length()) // 2
+    scaled = value / (Fraction(2) ** (2 * exponent))
+    return math.ldexp(math.sqrt(float(scaled)), exponent)
+
+
 def _result(points, target, iterations, lengths, limits=None):
     # A pinned tip can still hide a link lost to world-space rounding.
     if not _preserves_lengths(points, lengths):
@@ -124,7 +131,23 @@ def solve_two_link(joints, target, *, bend_sign=1, root=None):
     # Subtract the two larger sides first so a tiny third side survives.
     inner_gap = distance - (long-short) if distance < long/2 else offset + short
     tip = target
-    if inner_gap <= 0 or offset >= short:
+    exact_bend = None
+    if distance and min(abs(inner_gap), abs(offset-short)) <= 8 * math.ulp(long):
+        def squared(p, q):
+            return sum((Fraction(x)-Fraction(y))**2 for x, y in zip(p, q))
+
+        first = squared(points[0], points[1])
+        second = squared(points[1], points[2])
+        short_sq, long_sq = (first, second) if a <= b else (second, first)
+        distance_sq = squared(root, target)
+        area_sq = 4*short_sq*distance_sq - (short_sq + distance_sq - long_sq)**2
+        if area_sq > 0:
+            exact_bend = (float((short_sq + distance_sq - long_sq) /
+                                (2 * Fraction(distance))),
+                          _sqrt_fraction(area_sq / (4*distance_sq)))
+    if exact_bend is not None:
+        projection, height = exact_bend
+    elif inner_gap <= 0 or offset >= short:
         projection = -short if inner_gap <= 0 else short
         height = 0.0
         if inner_gap < 0 or offset > short:

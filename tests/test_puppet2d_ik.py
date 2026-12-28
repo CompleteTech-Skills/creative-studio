@@ -126,6 +126,18 @@ class PlanarIKTests(unittest.TestCase):
                     self.assertGreater(sign * cross, 0)
             self.assertEqual(pose[1], elbow)
 
+    def test_two_link_moved_nearly_straight_and_folded_targets(self):
+        for chain, target, expected_x in (
+                ([(0, 0), (100, -1e-7), (200, 0)], (-200, 0), -100),
+                ([(0, 0), (200, -1e-7), (100, 0)], (-100, 0), -200)):
+            lengths = [math.dist(a, b) for a, b in zip(chain, chain[1:])]
+            for sign in (1, -1):
+                with self.subTest(chain=chain, sign=sign):
+                    result = solve_two_link(chain, target, bend_sign=sign)
+                    self.assert_pose(result, lengths, target, 0)
+                    self.assertAlmostEqual(result.joints[1][0], expected_x)
+                    self.assertAlmostEqual(result.joints[1][1], -sign * 1e-7, places=18)
+
     def test_two_link_rejects_unrepresentable_reflection(self):
         # Both reflected coordinates round back to the original elbow.
         chain = [(0, 0), (1, 1.1), (10, 11)]
