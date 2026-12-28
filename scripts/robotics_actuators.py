@@ -74,7 +74,7 @@ def attach_actuators(tree, profile):
     # controllers inherit the main class only, never its nested subclasses.
     actuator_defaults = {
         'general', 'motor', 'position', 'velocity', 'intvelocity', 'damper',
-        'cylinder', 'muscle', 'adhesion', 'dcmotor', 'plugin',
+        'cylinder', 'muscle', 'adhesion', 'dcmotor', 'plugin', 'pid', 'orientation',
     }
     if any(child.tag in actuator_defaults for default in root.findall('default')
            for child in default):
@@ -160,10 +160,12 @@ def attach_actuators(tree, profile):
                         raise ValueError('unrepresentable joint range')
                     scale = math.pi / 180 if angle == 'degree' else 1
                     radians = [x * scale for x in values]
+                    if (radians[0] >= radians[1]
+                            or any(x != 0 and y == 0 for x, y in zip(values, radians))):
+                        raise ValueError('unrepresentable joint range')
                     with localcontext(Context(prec=50, Emin=MIN_EMIN, Emax=MAX_EMAX)):
                         scaled = [float(x * Decimal(scale) * Decimal(gear)) for x in precise]
                     if (any(not math.isfinite(x) for x in scaled)
-                            or any(x != 0 and y == 0 for x, y in zip(values, radians))
                             or any(x != 0 and y == 0 for x, y in zip(radians, scaled))
                             or scaled[0] >= scaled[1]):
                         raise ValueError('unrepresentable control range')

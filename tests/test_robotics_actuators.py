@@ -82,8 +82,22 @@ class ActuatorsTest(unittest.TestCase):
                     robotics_actuators.attach_actuators(t, p)
                 self.assertEqual(ET.tostring(t.getroot()), before)
 
+    def test_degree_range_collapsing_before_gearing_is_rejected(self):
+        t = tree()
+        t.getroot().find('compiler').set('angle', 'degree')
+        # These bounds coincide in radians but remain distinct when geared directly.
+        t.getroot().find('.//joint').set('range', '30.000000000000007 30.00000000000001')
+        p = profile()
+        p['joints'][0]['gear_ratio'] = 3
+        before = ET.tostring(t.getroot())
+        with self.assertRaisesRegex(ValueError, 'range'):
+            robotics_actuators.attach_actuators(t, p)
+        self.assertEqual(ET.tostring(t.getroot()), before)
+
     def test_main_actuator_defaults_are_rejected(self):
         for mode, tag, attrs in [
+                ('position', 'pid', dict(inheritrange='1')),
+                ('position', 'orientation', dict(group='2')),
                 ('position', 'position', dict(inheritrange='1')),
                 ('position', 'position', dict(timeconst='0.1')),
                 ('velocity', 'general', dict(group='2')),
@@ -106,6 +120,8 @@ class ActuatorsTest(unittest.TestCase):
         root = t.getroot()
         defaults = ET.SubElement(root, 'default')
         ET.SubElement(defaults, 'geom', density='1000')
+        for tag in ('pid', 'orientation'):
+            ET.SubElement(ET.SubElement(defaults, 'default', {'class': tag}), tag)
         named = ET.SubElement(defaults, 'default', {'class': 'filtered'})
         ET.SubElement(named, 'position', timeconst='0.1')
         ET.SubElement(ET.SubElement(root, 'actuator'), 'position',
