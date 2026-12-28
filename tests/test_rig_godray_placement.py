@@ -114,6 +114,35 @@ class BlockerPlacementTests(unittest.TestCase):
                 self.assertEqual(self.intersects([401 + gap, 0, -2], [1, 0, 0],
                                                  [0, 1, 0]), gap == 0)
 
+    def test_exact_side_contact_and_gap_at_subnormal_scale(self):
+        # Near 1, far 3. All coefficients and ratios survive both scales
+        # exactly, even when a half-step is 1/32 of the lateral coefficient.
+        projection = np.array([[1., 0, 0, 0], [0, 1, 0, 0],
+                               [0, 0, -2, -3], [0, 0, -1, 0]])
+        for scale in (1., 2.**-1070):
+            self.projection = projection * scale
+            for axis in (0, 1):
+                for sign in (-1, 1):
+                    for gap in (0., 1/32):
+                        with self.subTest(scale=scale, axis=axis, sign=sign, gap=gap):
+                            center = [0, 0, -2]
+                            center[axis] = sign * (3 + gap)
+                            self.assertEqual(self.intersects(
+                                center, [1, 0, 0], [0, 1, 0]), gap == 0)
+
+    def test_subnormal_shift_cannot_expand_orthographic_side(self):
+        # A unit shift puts the right plane at x=0. Rounding the offset
+        # alone must not make positive x visible.
+        projection = np.diag([1., 1., -1., 1.])
+        projection[0, 3] = 1
+        projection[2, 3] = -2
+        for scale in (1., 2.**-1070):
+            for gap in (0., 1/32):
+                with self.subTest(scale=scale, gap=gap):
+                    self.assertEqual(blocker_intersects_frustum(
+                        [1 + gap, 0, -2], [1, 0, 0], [0, 1, 0], self.world,
+                        projection * scale, clip_distances=(1, 3)), gap == 0)
+
     def test_extreme_clip_ranges_contact_and_gap(self):
         # Each case gives depth, expected intersection and whether the
         # projection alone leaves the result ambiguous.

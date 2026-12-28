@@ -90,6 +90,8 @@ def blocker_intersects_frustum(center, half_u, half_v, world_matrix, projection_
     counts as an intersection. For translated positions, also accept contact
     in their round-trip decimal representation if the stored coordinates
     agree to 1e-12 relative to the camera-space plane terms.
+    Where projection rounding exceeds 1e-12 of a side-plane coefficient,
+    use the stored plane with ordinary relative precision.
 
     Supply the original Camera3D (near_clip_m, far_clip_m) as
     ``clip_distances`` to avoid cancellation in the depth planes. If the
@@ -184,14 +186,19 @@ def _intersects(polygon, projection, clip_distances, position_rtol):
                 # Use camera-space metres directly: -z - near and z + far.
                 near, far = clip_distances
                 plane = _exact_vector([0., 0., -sign, -near if sign == 1 else far])
-            error_weights = position_rtol * np.abs(plane)
-            if axis != 2 or clip_distances is None:
-                error_weights += coefficient_error
-
-            # Use the same outward bound for classification and interpolation
-            # so a crossing retains its allowance at the next plane.
+            plane_magnitude = np.abs(plane)
+            error_weights = position_rtol * plane_magnitude
             if axis != 2:
+                # A subnormal half-step can span a large part of the image.
+                # Fall back to the stored plane's relative precision in that
+                # case. Check the combined terms so a shift cancelling w
+                # cannot introduce a large allowance either.
+                error_weights += np.where(coefficient_error <= _CONTACT_RTOL * plane_magnitude,
+                                          coefficient_error, _PROJECTION_RTOL * plane_magnitude)
+                # Use the same bound for classification and interpolation.
                 plane = _expand_side_plane(plane, error_weights, axis)
+            elif clip_distances is None:
+                error_weights += coefficient_error
 
             distances = [plane @ point for point in polygon]
             if axis == 2:
@@ -205,7 +212,7 @@ def _intersects(polygon, projection, clip_distances, position_rtol):
                     if abs(distances[i]) <= tolerance:
                         distances[i] = 0
                         if (clip_distances is None
-                                and coefficient_error @ magnitude > _CONTACT_RTOL * (np.abs(plane) @ magnitude)):
+                                and coefficient_error @ magnitude > _CONTACT_RTOL * (plane_magnitude @ magnitude)):
                             ambiguous = True
                             continue
                     if distances[i] >= 0:
