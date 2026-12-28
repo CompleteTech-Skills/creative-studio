@@ -11,8 +11,9 @@ from __future__ import annotations
 
 import argparse
 from collections import defaultdict
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, fields
 from fractions import Fraction
+from functools import cached_property
 import hashlib
 import heapq
 import io
@@ -22,6 +23,7 @@ import math
 import os
 from pathlib import Path
 import re
+import reprlib
 import sys
 from urllib.parse import unquote
 from xml.parsers import expat
@@ -124,6 +126,40 @@ class Shape:
     clip: Clip | None = None
 
 
+def _artwork_equal(self, other):
+    """Compare shared clips once per pair, even across separate layers."""
+    if type(self) is not type(other):
+        return NotImplemented
+    compared = set()
+
+    def same(left, right):
+        if left is right:
+            return True
+        if type(left) is not type(right):
+            return False
+        if isinstance(left, Clip):
+            pair = id(left), id(right)
+            if pair in compared:
+                return True
+            compared.add(pair)
+        # Follow only artwork links. Geometry and paint retain ordinary value equality.
+        for item in fields(left):
+            if not item.compare:
+                continue
+            a, b = getattr(left, item.name), getattr(right, item.name)
+            if item.name in ('children', 'layers'):
+                if len(a) != len(b) or not all(same(x, y) for x, y in zip(a, b)):
+                    return False
+            elif item.name in ('node', 'clip'):
+                if not same(a, b):
+                    return False
+            elif a != b:
+                return False
+        return True
+
+    return same(self, other)
+
+
 @dataclass(frozen=True)
 class Group:
     svg_id: str | None
@@ -134,11 +170,29 @@ class Group:
     children: tuple
     clip: Clip | None = None
 
+    __eq__ = _artwork_equal
+
 
 @dataclass(frozen=True)
 class Clip:
     """A clip silhouette in the clipped element’s user space."""
     node: Group
+
+    __eq__ = _artwork_equal
+
+    def __repr__(self):
+        return f'Clip(svg_id={reprlib.repr(self.node.svg_id)})'
+
+    @cached_property
+    def _hash(self):
+        return hash(self.node)
+
+    def __hash__(self):
+        return self._hash
+
+    def __reduce__(self):
+        # Hashes of strings in the node can differ between processes.
+        return type(self), (self.node,)
 
 
 @dataclass(frozen=True)
@@ -171,6 +225,8 @@ class SvgDocument:
     unsupported: tuple
     sha256: str
     _exact_size: tuple | None = field(default=None, repr=False, compare=False)
+
+    __eq__ = _artwork_equal
 
 
 @dataclass

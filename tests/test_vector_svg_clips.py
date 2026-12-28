@@ -199,18 +199,66 @@ class ClipTests(unittest.TestCase):
         doc = document('<rect width="10" height="10" style="clip-path:circle(30%)"/>')
         self.assertEqual(omitted(doc)[0].feature, 'clip-path')
 
+    @staticmethod
+    def branching_document(width=5, branch_tag='rect width="10" height="10"'):
+        definitions = f'<clipPath id="c0"><rect width="{width}" height="10"/></clipPath>'
+        for i in range(1, 8):
+            branch = f'<{branch_tag} clip-path="url(#c{i-1})"/>'
+            definitions += f'<clipPath id="c{i}">{branch}{branch}</clipPath>'
+        shape = '<rect width="10" height="10" clip-path="url(#c7)"/>'
+        return document(f'<defs>{definitions}</defs><g>{shape}{shape}</g>{shape}')
+
+    def test_shared_clip_repr_is_short(self):
+        doc = self.branching_document()
+        self.assertFalse(omitted(doc))
+        description = repr(doc.layers[1].node.clip)
+        self.assertIn('c7', description)
+        self.assertLess(len(description), 100)
+        self.assertLess(len(repr(doc)), 4096)
+
+    def test_shared_clip_hash_visits_each_path_once(self):
+        import pickle
+        from unittest.mock import patch
+        from vector_svg import Subpath
+        first, second = self.branching_document(), self.branching_document()
+        serialized = pickle.dumps(first)
+        # 15 clip rectangles and three painted rectangles, across two layers.
+        with patch.object(Subpath, '__hash__', autospec=True, side_effect=Subpath.__hash__) as visits:
+            result = hash(first)
+            self.assertLessEqual(visits.call_count, 18)
+            self.assertEqual(hash(first), result)
+            self.assertLessEqual(visits.call_count, 21)
+        self.assertEqual(hash(second), result)
+        # A process-specific cached hash must not travel with the document.
+        self.assertEqual(pickle.dumps(first), serialized)
+
+    def test_shared_clip_equality_visits_each_path_pair_once(self):
+        from unittest.mock import patch
+        from vector_svg import Subpath
+        first, second = self.branching_document(), self.branching_document()
+        group = first.layers[0].node
+        clip = first.layers[1].node.clip
+        for left, right, limit in ((first, second, 18), (group, second.layers[0].node, 17),
+                                   (clip, second.layers[1].node.clip, 15)):
+            with self.subTest(limit=limit), patch.object(
+                    Subpath, '__eq__', autospec=True, side_effect=Subpath.__eq__) as visits:
+                self.assertEqual(left, right)
+                self.assertLessEqual(visits.call_count, limit)
+        # Compare clips directly so the document digest cannot mask a missed difference.
+        self.assertNotEqual(clip, self.branching_document(width=4).layers[1].node.clip)
+
     def test_repeated_references_are_bounded(self):
         from unittest.mock import patch
         import vector_svg
         from rig_errors import RigError
-        definitions = '<clipPath id="c0"><rect width="10" height="10"/></clipPath>'
-        for i in range(1, 8):
-            definitions += f'<clipPath id="c{i}"><g clip-path="url(#c{i-1})"/><g clip-path="url(#c{i-1})"/></clipPath>'
-        doc = document(f'<defs>{definitions}</defs><rect width="10" height="10" clip-path="url(#c7)"/>')
-        with patch.dict(vector_svg.LIMITS, elements=30):
-            with self.assertRaises(RigError) as caught:
-                rasterize(doc)
-            self.assertEqual(caught.exception.report['code'], 'SVG_LIMIT')
+        doc = self.branching_document()
+        image = rasterize(doc)
+        self.assertEqual([image.getpixel((x, 5))[3] for x in (2, 7)], [255, 0])
+        for drawing in (doc, self.branching_document(branch_tag='g')):
+            with patch.dict(vector_svg.LIMITS, elements=30):
+                with self.assertRaises(RigError) as caught:
+                    rasterize(drawing)
+                self.assertEqual(caught.exception.report['code'], 'SVG_LIMIT')
 
     def test_definition_ancestors_supply_inherited_styles(self):
         doc = document('<style>.holes {clip-rule: evenodd} .hidden {visibility:hidden}</style>'
