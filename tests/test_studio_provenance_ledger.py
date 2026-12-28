@@ -199,6 +199,39 @@ if verify(ledger, ledger.parent)['status'] != 'INVALID_RECORD':
         record(self.ledger, self.root, **self.args)
         self.assertEqual(len(history(self.ledger)), 2)
 
+    def test_custom_key_order_is_rejected_without_losing_history(self):
+        class FoldedKey(str):
+            def __lt__(self, other):
+                return self.lower() < other.lower()
+
+        first = record(self.ledger, self.root, **self.args)
+        original = self.ledger.read_bytes()
+        keys = {FoldedKey('a'): 1, FoldedKey('B'): 2}
+        for field, container in product(('request', 'transforms', 'review'), (list, tuple)):
+            with self.subTest(field=field, container=container):
+                self.ledger.write_bytes(original)
+                args = dict(self.args, **{field: {'nested': container([keys])}})
+                with self.assertRaisesRegex(ValueError, 'plain strings'):
+                    record(self.ledger, self.root, **args)
+                self.assertEqual(self.ledger.read_bytes(), original)
+                self.assertEqual(history(self.ledger), [first])
+
+    def test_metadata_changed_after_hashing_is_rejected_before_publication(self):
+        first = record(self.ledger, self.root, **self.args)
+        original = self.ledger.read_bytes()
+
+        def change_after_hash(value):
+            digest = object_hash(value)
+            if value.get('transforms') is self.args['transforms']:
+                value['transforms']['scale'] = 2
+            return digest
+
+        with patch('studio_provenance_ledger.object_hash', change_after_hash):
+            with self.assertRaisesRegex(ValueError, 'entry digest mismatch'):
+                record(self.ledger, self.root, **self.args)
+        self.assertEqual(self.ledger.read_bytes(), original)
+        self.assertEqual(history(self.ledger), [first])
+
     def test_surrogates_in_metadata_are_rejected_without_losing_history(self):
         first = record(self.ledger, self.root, **self.args)
         original = self.ledger.read_bytes()

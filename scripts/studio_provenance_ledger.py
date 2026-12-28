@@ -41,8 +41,8 @@ def _check_size(value):
             charge(2 + max(0, len(item) - 1))  # brackets and commas
             if isinstance(item, dict):
                 for key, child in item.items():
-                    if not isinstance(key, str):
-                        raise ValueError('JSON keys must be strings')
+                    if type(key) is not str:
+                        raise ValueError('JSON keys must be plain strings')
                     visit(key, depth + 1)
                     charge(1)  # colon
                     visit(child, depth + 1)
@@ -144,6 +144,14 @@ def _validate(entry, index, previous):
         raise ValueError('entry digest mismatch')
 
 
+def _decode_entry(line, index, previous):
+    if len(line) > MAX_ENTRY:
+        raise ValueError('entry exceeds size limit')
+    entry = json.loads(line, parse_constant=_constant, object_pairs_hook=_pairs)
+    _validate(entry, index, previous)
+    return entry
+
+
 def _read_history(ledger):
     try:
         def nonblocking(path, flags):
@@ -160,10 +168,7 @@ def _read_history(ledger):
         entries = []
         previous = None
         for line in raw.splitlines():
-            if len(line) > MAX_ENTRY:
-                raise ValueError('entry exceeds size limit')
-            entry = json.loads(line, parse_constant=_constant, object_pairs_hook=_pairs)
-            _validate(entry, len(entries) + 1, previous)
+            entry = _decode_entry(line, len(entries) + 1, previous)
             entries.append(entry)
             previous = entry['entry_sha256']
         return entries, raw
@@ -202,13 +207,13 @@ def record(ledger, root, *, request, seed, references, transforms, outputs, revi
     # Reserve the exact space for the digest before hashing the payload.
     _validate_fields(dict(entry, entry_sha256='0' * 64), len(entries) + 1, entry['previous_sha256'])
     entry['entry_sha256'] = object_hash(entry)
-    encoded = json.dumps(entry, sort_keys=True, separators=(',', ':'), allow_nan=False).encode('ascii') + b'\n'
-    if len(encoded) - 1 > MAX_ENTRY:
-        raise ValueError('entry exceeds size limit')
-    if len(raw) + len(encoded) > MAX_LEDGER:
+    line = json.dumps(entry, sort_keys=True, separators=(',', ':'), allow_nan=False).encode('ascii')
+    # Check the exact bytes readers will see before replacing a valid ledger.
+    revision = _decode_entry(line, len(entries) + 1, entry['previous_sha256'])
+    if len(raw) + len(line) + 1 > MAX_LEDGER:
         raise ValueError('ledger exceeds size limit')
-    atomic_bytes(ledger, raw + encoded)
-    return entry
+    atomic_bytes(ledger, raw + line + b'\n')
+    return revision
 
 
 def verify(ledger, root):
