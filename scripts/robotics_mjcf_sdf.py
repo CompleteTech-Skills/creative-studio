@@ -58,7 +58,7 @@ def _values(value, size, label):
 
 
 def _name(value):
-    if not isinstance(value, str) or not value or len(value) > 128 or any(ord(c) < 32 or ord(c) in (0xfffe, 0xffff) for c in value):
+    if not isinstance(value, str) or not value or len(value) > 128 or any(ord(c) < 32 or 0xd800 <= ord(c) <= 0xdfff or ord(c) in (0xfffe, 0xffff) for c in value):
         raise ValueError('invalid name')
     return value
 

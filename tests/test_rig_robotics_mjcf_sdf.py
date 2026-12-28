@@ -2,6 +2,7 @@ import math
 import pathlib
 import sys
 import unittest
+from unittest import mock
 import xml.etree.ElementTree as ET
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1] / 'scripts'))
@@ -29,6 +30,30 @@ class MjcfWriterTests(unittest.TestCase):
                      (0, 1, 0), Joint('elbow', 'hinge', (0, 1, 0), (0, 0, 0), (-0.5, 1.2)))
         return Link('base', (1, 2, 3), (0, 0, s, s), 3, (1, 2, 2),
                     (0, 0, 0), Joint('root', 'slide', (1, 0, 0), (0, 0, 0), (-1, 2)), [child])
+
+    def test_discovery_keeps_writer_out_of_2d_and_in_schema_math(self):
+        import test_rig_gate
+        import verify_public_delivery
+
+        filename = 'test_rig_robotics_mjcf_sdf.py'
+        self.assertTrue((pathlib.Path(__file__).parent / filename).is_file())
+        self.assertIn(filename, test_rig_gate.GROUPS['schema-math'])
+        self.assertNotIn(filename, verify_public_delivery.regression_modules('2d'))
+        with mock.patch.object(sys, 'argv', ['test_rig_gate.py', 'compatibility']), \
+             mock.patch.object(unittest.defaultTestLoader, 'discover', return_value=unittest.TestSuite()) as discover:
+            self.assertEqual(test_rig_gate.main(), 0)
+        selected = [call.kwargs['pattern'] for call in discover.call_args_list]
+        self.assertNotIn(filename, selected)
+
+    def test_names_reject_surrogates(self):
+        for codepoint in (0xd800, 0xdbff, 0xdc00, 0xdfff):
+            for target in ('link', 'joint'):
+                with self.subTest(codepoint=codepoint, target=target):
+                    link = self.arm()
+                    named = link if target == 'link' else link.joint
+                    named.name = 'bad' + chr(codepoint)
+                    with self.assertRaises(ValueError):
+                        write_mjcf(link)
 
     def test_rotated_arm(self):
         root = ET.fromstring(write_mjcf(self.arm()))
