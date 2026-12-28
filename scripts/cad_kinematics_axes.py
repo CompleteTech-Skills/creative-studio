@@ -52,7 +52,7 @@ def _fit(points, direction):
 
 
 
-def _sections(points, direction):
+def _sections(points, direction, vertices, triangles, indices):
     """Split distinct concentric radii around a preliminary circle center."""
     origin = points.mean(axis=0)
     basis = np.eye(3)[np.argmin(np.abs(direction))]
@@ -73,12 +73,48 @@ def _sections(points, direction):
         return []
     groups = np.split(order, cuts)
     fits = []
-    for group in groups:
+    boundaries = (sorted_radii[cuts - 1] + sorted_radii[cuts]) / 2
+    if triangles.size:
+        full_xy = np.column_stack(((vertices - origin) @ u, (vertices - origin) @ v))
+        full_radii = np.linalg.norm(full_xy - solution[:2], axis=1)
+    for number, group in enumerate(groups):
         if len(group) >= max(12, len(points) // 20):
-            fit = _fit(points[group], direction)
-            if fit is not None:
-                fits.append(fit)
+            if triangles.size:
+                # Classify the full mesh so paths through unsampled vertices
+                # remain connected, but paths through other radii cannot join
+                # distinct bearing surfaces.
+                lower = boundaries[number - 1] if number else -np.inf
+                upper = boundaries[number] if number < len(boundaries) else np.inf
+                members = (full_radii >= lower) & (full_radii < upper)
+                labels = _surface_labels(triangles, members, indices[group])
+            else:
+                labels = np.zeros(len(group), dtype=int)
+            for label in np.unique(labels):
+                patch = points[group[labels == label]]
+                if len(patch) >= 12:
+                    fit = _fit(patch, direction)
+                    if fit is not None:
+                        fits.append(fit)
     return fits
+
+
+def _surface_labels(triangles, members, indices):
+    """Connect vertices only along edges whose endpoints are in the section."""
+    parent = np.arange(len(members))
+
+    def root(index):
+        while parent[index] != index:
+            parent[index] = parent[parent[index]]
+            index = parent[index]
+        return index
+
+    for first, second in ((0, 1), (1, 2), (2, 0)):
+        edges = triangles[members[triangles[:, first]] & members[triangles[:, second]]]
+        for a, b in edges[:, [first, second]]:
+            root_a, root_b = root(a), root(b)
+            if root_a != root_b:
+                parent[root_b] = root_a
+    return np.array([root(index) for index in indices])
 
 def _components(mesh, vertex_count, sampled_indices):
     """Label samples by full-mesh connectivity, or group a point cloud."""
@@ -108,12 +144,13 @@ def _components(mesh, vertex_count, sampled_indices):
     return np.array([root(index) for index in sampled_indices])
 
 
-def _component_sections(points, labels, direction):
+def _component_sections(points, labels, direction, vertices, triangles, indices):
     fits = []
     for label in np.unique(labels):
-        part = points[labels == label]
+        mask = labels == label
+        part = points[mask]
         if len(part) >= 12:
-            fits.extend(_sections(part, direction))
+            fits.extend(_sections(part, direction, vertices, triangles, indices[mask]))
     return fits
 
 
@@ -147,13 +184,16 @@ def find_revolute_axes(geometry, *, max_pairs=4096, max_vertices=4096, proximity
         if labels is None:
             prepared.append(None)
             continue
-        prepared.append((points, labels, points.min(axis=0), points.max(axis=0)))
+        triangles = np.asarray(mesh.triangles)
+        vertices = np.asarray(values, dtype=float) if triangles.size else None
+        prepared.append((points, labels, points.min(axis=0), points.max(axis=0),
+                         vertices, triangles, indices))
     result = []
     for i, j in itertools.islice(itertools.combinations(range(len(meshes)), 2), max_pairs):
         if prepared[i] is None or prepared[j] is None:
             continue
-        a, alabels, amin, amax = prepared[i]
-        b, blabels, bmin, bmax = prepared[j]
+        a, alabels, amin, amax, avertices, atriangles, aindices = prepared[i]
+        b, blabels, bmin, bmax, bvertices, btriangles, bindices = prepared[j]
         if np.any(amin > bmax + proximity_m) or np.any(bmin > amax + proximity_m):
             continue
         # Keep only vertices near the other part's bounds. Padding accommodates
@@ -174,8 +214,9 @@ def find_revolute_axes(geometry, *, max_pairs=4096, max_vertices=4096, proximity
         for direction in directions:
             if direction[np.argmax(np.abs(direction))] < 0:
                 direction = -direction
-            for fa, fb in itertools.product(_component_sections(aa, aa_labels, direction),
-                                             _component_sections(bb, bb_labels, direction)):
+            for fa, fb in itertools.product(
+                    _component_sections(aa, aa_labels, direction, avertices, atriangles, aindices[amask]),
+                    _component_sections(bb, bb_labels, direction, bvertices, btriangles, bindices[bmask])):
                 pa, ra, ea, alo, ahi = fa
                 pb, rb, eb, blo, bhi = fb
                 if abs(ra - rb) > .1 * max(ra, rb):

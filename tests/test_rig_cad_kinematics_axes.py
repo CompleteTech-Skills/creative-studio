@@ -89,6 +89,28 @@ class AxisTests(unittest.TestCase):
             with self.subTest(levels=levels):
                 self.assertEqual(len(find_revolute_axes(Geometry([ears, pin]))), expected)
 
+    def test_connected_stepped_bore_does_not_bridge_gap(self):
+        count = 64
+        def rings(radii, levels):
+            vertices = np.concatenate([cylinder(r, [z], count=count)
+                                       for r, z in zip(radii, levels)])
+            faces = []
+            for k in range(len(levels) - 1):
+                for i in range(count):
+                    a, b = k * count + i, k * count + (i + 1) % count
+                    faces.extend([(a, b, a + count), (b, b + count, a + count)])
+            return vertices, np.array(faces)
+        vertices, faces = rings([.01, .01, .015, .015, .01, .01],
+                                [-.03, -.02, -.02, .02, .02, .03])
+        bore = Mesh('bore', vertices, faces)
+        for levels, expected in [([-.018, .018], 0), ([-.035, .035], 1)]:
+            vertices, faces = rings([.0098, .0098], levels)
+            pin = Mesh('pin', vertices, faces)
+            for budget in (4096, 300):
+                with self.subTest(levels=levels, budget=budget):
+                    self.assertEqual(len(find_revolute_axes(Geometry([bore, pin]),
+                                                            max_vertices=budget)), expected)
+
     def test_limits_and_distant_parts(self):
         geometry, _, _ = fixture()
         geometry.meshes.append(mesh('distant', geometry.meshes[1].positions + 10))
