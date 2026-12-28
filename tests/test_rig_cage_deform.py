@@ -3,12 +3,20 @@ from copy import deepcopy
 from itertools import permutations
 import numpy as np
 import rig_test_helpers  # Adds the scripts directory to the module path.
-from rig_models import Mesh
+from rig_models import Mesh, SkinWeights
+from rig_skinning import deform_mesh
 from cage_deform import bind_cage, deform_with_cage
 
 
 def mesh(p, t):
     return Mesh('mesh', np.array(p, dtype=float), np.array(t, dtype=int))
+
+
+def active_shape(target):
+    count = len(target.positions)
+    skin = SkinWeights(target.id, ['root'], np.zeros((count, 1), dtype=int),
+                       np.ones((count, 1)), np.eye(4)[None])
+    return deform_mesh(target, skin, {'root': np.eye(4)})
 
 
 def tetra():
@@ -175,6 +183,27 @@ class CageTests(unittest.TestCase):
         result = deform_with_cage(target, binding, np.zeros_like(cage.positions))
         np.testing.assert_allclose(result.attributes['NORMAL'], np.tile([0,1,0], (3,1)))
 
+    def test_active_morph_follows_nonuniform_box_deformation(self):
+        cage = box()
+        target = mesh([[0,0,0], [1,0,0], [1,1,0]], [[0,1,2]])
+        target.morphs['lift'] = {'POSITION': np.tile([0., 0., .5], (3, 1))}
+        target.morph_defaults['lift'] = 1
+        binding = bind_cage(target, cage)
+        moved = cage.positions.copy()
+        moved[6, 2] = 3
+        cage.triangles[:] = 0  # Evaluation must use the bound cage topology.
+        result = deform_with_cage(target, binding, moved)
+        np.testing.assert_allclose(active_shape(result), [[0,0,.5], [1,0,.5], [1,1,1.5]])
+
+    def test_invalid_morph_positions_are_rejected(self):
+        cage = tetra()
+        target = mesh([[0,0,0], [1,0,0], [0,1,0]], [[0,1,2]])
+        binding = bind_cage(target, cage)
+        for offsets in (np.zeros((1, 3)), np.full((3, 3), np.nan)):
+            target.morphs['shape'] = {'POSITION': offsets}
+            with self.subTest(offsets=offsets), self.assertRaises(ValueError):
+                deform_with_cage(target, binding, cage.positions)
+
     def test_deformation_invalidates_morph_normals(self):
         from rig_facial import create_morph_target
         cage = tetra()
@@ -188,7 +217,8 @@ class CageTests(unittest.TestCase):
         result = deform_with_cage(target, bind_cage(target, cage), cage.positions @ matrix.T)
         np.testing.assert_allclose(result.attributes['NORMAL'], np.tile([1,0,0], (3,1)), atol=1e-12)
         self.assertNotIn('NORMAL', result.morphs['shape'])
-        np.testing.assert_array_equal(result.morphs['shape']['POSITION'], delta)
+        np.testing.assert_allclose(active_shape(result), (target.positions + delta) @ matrix.T)
+        np.testing.assert_array_equal(target.morphs['shape']['POSITION'], delta)
         self.assertEqual(result.morph_defaults['shape'], 1)
         np.testing.assert_array_equal(target.morphs['shape']['NORMAL'], original.morphs['shape']['NORMAL'])
         np.testing.assert_array_equal(target.attributes['NORMAL'], original.attributes['NORMAL'])

@@ -20,6 +20,8 @@ class CageBinding:
     target_triangles: np.ndarray
     rest_target: np.ndarray
     rest_cage: np.ndarray
+    cage_faces: np.ndarray
+    cage_scale: float
 
 
 def _positions(value):
@@ -184,7 +186,7 @@ def bind_cage(target_mesh, cage_mesh):
     # One target at a time bounds temporary storage by cage topology size.
     for i, x in enumerate(target):
         weights[i] = _coordinates(x, p, faces, scale)
-    return CageBinding(weights, triangles, target.copy(), p.copy())
+    return CageBinding(weights, triangles, target.copy(), p.copy(), faces.copy(), scale)
 
 
 def _deformed_normals(positions, triangles):
@@ -209,22 +211,14 @@ def _deformed_normals(positions, triangles):
     return normals
 
 
-def deform_with_cage(target_mesh, weights, deformed_cage_positions):
-    """Return a copy with new normals; invalidate stale tangent and morph directions."""
-    target = _positions(target_mesh.positions)
-    t = _triangles(target_mesh.triangles, len(target))
-    cage = _positions(deformed_cage_positions)
-    if not isinstance(weights, CageBinding) or weights.weights.shape != (len(target), len(cage)) or not np.array_equal(t, weights.target_triangles) or not np.isfinite(weights.weights).all():
-        raise ValueError('binding does not match target or cage topology')
+def _evaluate(rest, w, cage, delta):
     # Rounded weights can erase small details at cage scale. Apply the
     # change to the saved target, using uniform translations directly.
-    w = weights.weights
     with np.errstate(over='ignore', invalid='ignore'):
-        delta = cage - weights.rest_cage
         uniform = np.all(delta == delta[0], axis=0)
         change = w @ delta
         change[:, uniform] = delta[0, uniform]
-        positions = weights.rest_target + change
+        positions = rest + change
 
         # A large contraction can cancel the rest position completely.
         # Prefer direct evaluation where its weighted terms are smaller,
@@ -236,11 +230,48 @@ def deform_with_cage(target_mesh, weights, deformed_cage_positions):
             np.copyto(positions, w @ cage, where=direct)
     if not np.isfinite(positions).all():
         raise ValueError('nonfinite deformed positions')
+    return positions
+
+
+def _morph_offsets(offsets, binding, cage, delta, positions):
+    offsets = _positions(offsets)
+    if offsets.shape != positions.shape:
+        raise ValueError('morph positions must match target topology')
+    if np.array_equal(cage, binding.rest_cage):
+        return offsets.copy()
+
+    # A nonlinear cage needs distinct coordinates for each displaced point.
+    # Stream them so morphs do not multiply the binding's weight storage.
+    result = np.zeros_like(offsets)
+    for i in np.flatnonzero(np.any(offsets, axis=1)):
+        with np.errstate(over='ignore'):
+            point = binding.rest_target[i] + offsets[i]
+        if not np.isfinite(point).all():
+            raise ValueError('nonfinite morph positions')
+        w = _coordinates(point, binding.rest_cage, binding.cage_faces, binding.cage_scale)
+        moved = _evaluate(point[None], w[None], cage, delta)
+        with np.errstate(over='ignore'):
+            result[i] = moved[0] - positions[i]
+    return _positions(result)
+
+
+def deform_with_cage(target_mesh, weights, deformed_cage_positions):
+    """Deform the base and each full morph target, then recompute base normals."""
+    target = _positions(target_mesh.positions)
+    t = _triangles(target_mesh.triangles, len(target))
+    cage = _positions(deformed_cage_positions)
+    if not isinstance(weights, CageBinding) or weights.weights.shape != (len(target), len(cage)) or not np.array_equal(t, weights.target_triangles) or not np.isfinite(weights.weights).all():
+        raise ValueError('binding does not match target or cage topology')
+    with np.errstate(over='ignore'):
+        delta = cage - weights.rest_cage
+    positions = _evaluate(weights.rest_target, weights.weights, cage, delta)
     result = deepcopy(target_mesh)
     result.positions = positions
     result.attributes['NORMAL'] = _deformed_normals(positions, t)
     result.attributes.pop('TANGENT', None)
     for morph in result.morphs.values():
+        if 'POSITION' in morph:
+            morph['POSITION'] = _morph_offsets(morph['POSITION'], weights, cage, delta, positions)
         morph.pop('TANGENT', None)
         morph.pop('NORMAL', None)
     return result
