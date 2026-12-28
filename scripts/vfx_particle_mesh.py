@@ -90,11 +90,28 @@ def _coordinates(values):
     return result
 
 
+def _check_interior(vertices, triangles, seeds):
+    # All binary float denominators are powers of two. In units of the
+    # smallest fraction we can test the sign of each plane distance exactly,
+    # even when a seed is one float away from a sloping face.
+    ratios = [x.as_integer_ratio() for x in np.vstack((vertices, seeds)).flat]
+    scale = max(d for _, d in ratios)
+    points = np.array([n * (scale // d) for n, d in ratios], dtype=object).reshape(-1, 3)
+    sites = points[len(vertices):]
+    a, b, c = points[triangles].transpose(1, 0, 2)
+    normals = np.cross(b - a, c - a)
+    for point, normal in zip(a, normals):
+        if np.any((sites - point) @ normal >= 0):
+            raise ValueError('Seeds must be strictly inside the mesh.')
+    # Paired edges can still wind around the seed more than once.
+    if _winding(points[:len(vertices)], triangles, sites[0]) != 1:
+        raise ValueError('Mesh must wind exactly once around an interior seed.')
+
+
 def _winding(vertices, triangles, seed):
     # The seed is behind every outward face. A +X ray therefore exits
     # through exactly the counterclockwise YZ triangles covering the seed.
-    y, z = map(Fraction, seed[1:])
-    projected = [(Fraction(vy) - y, Fraction(vz) - z) for vy, vz in vertices[:, 1:]]
+    projected = vertices[:, 1:] - seed[1:]
 
     def left(a, b):
         ay, az = projected[a]
@@ -117,16 +134,18 @@ def _validated(mesh, seeds, impulse):
         _check_triples(mesh.triangles, 4, MAX_INPUT_FACES, indices=True)
         _check_triples(seeds, 1, MAX_SEEDS)
         p = _coordinates(mesh.positions)
-        raw = np.asarray(mesh.triangles)
+        # Keep mixed signed and unsigned integers exact until bounds are checked.
+        raw = np.asarray(mesh.triangles, dtype=object)
         s = _coordinates(seeds)
         speed = float(impulse)
     except (TypeError, ValueError, OverflowError) as exc:
         raise ValueError('Invalid mesh, seeds or impulse.') from exc
     if (p.ndim != 2 or p.shape[1:] != (3,) or not 4 <= len(p) <= MAX_INPUT_VERTICES
             or not np.isfinite(p).all() or raw.ndim != 2 or raw.shape[1:] != (3,)
-            or not 4 <= len(raw) <= MAX_INPUT_FACES or raw.dtype.kind not in 'iu'
+            or not 4 <= len(raw) <= MAX_INPUT_FACES
             or np.any(raw < 0) or np.any(raw >= len(p))):
         raise ValueError('Invalid or oversized mesh.')
+    raw = raw.astype(np.intp)
     if (s.ndim != 2 or s.shape[1:] != (3,) or not 1 <= len(s) <= MAX_SEEDS
             or not np.isfinite(s).all() or isinstance(impulse, bool)
             or not math.isfinite(speed) or speed < 0):
@@ -173,39 +192,32 @@ def _validated(mesh, seeds, impulse):
     for point, normal in zip(faces[:, 0], normals):
         if np.max((p - point) @ normal) > tol:
             raise ValueError('Mesh must be outward and convex.')
-        if np.any((s - point) @ normal >= -tol):
-            raise ValueError('Seeds must be strictly inside the mesh.')
-    # Paired edges can still wind around the seed more than once.
-    if _winding(p, raw, s[0]) != 1:
-        raise ValueError('Mesh must wind exactly once around an interior seed.')
-    # Subtract before scaling so close seeds retain their bisector direction.
+    _check_interior(world_vertices, raw, world_seeds)
+    # Normalize the world-space difference by its own scale. Dividing by
+    # the mesh span first can erase a nonzero separation by underflow.
     planes = [[] for _ in s]
     for i, seed in enumerate(s):
         for j in range(i + 1, len(s)):
-            delta = (world_seeds[j] - world_seeds[i]) / span
-            length = math.hypot(*delta)
-            if length <= tol:
+            delta = world_seeds[j] - world_seeds[i]
+            scale = np.max(np.abs(delta))
+            if scale == 0:
                 raise ValueError('Seeds must be distinct.')
-            normal = delta / length
+            delta /= scale
+            normal = delta / math.hypot(*delta)
             midpoint = (seed + s[j]) / 2
             planes[i].append((normal, midpoint))
             planes[j].append((-normal, midpoint))
     directions = _impulse_directions(world_vertices, world_seeds)
-    return p, raw.astype(int), directions, speed, origin, span, normals, planes
+    return p, raw, directions, speed, origin, span, normals, planes
 
 
-def _clip(vertices, faces, normal, midpoint):
+def _clip(vertices, faces, normal, midpoint, extent):
+    # Bound roundoff from earlier intersections and the signed distance
+    # along the cut normal. A long perpendicular axis contributes nothing.
+    roundoff = 16 * np.finfo(float).eps * (extent @ np.abs(normal))
     distances = [float(np.dot(v - midpoint, normal)) for v in vertices]
-    # Keep this much smaller than the validated minimum seed separation.
-    # If snapping would suppress a whole cut, reject the ambiguous result.
-    used_distances = [distances[v] for face in faces for v in face]
-    distances = [0.0 if abs(d) <= CLIP_TOL else d for d in distances]
+    distances = [0.0 if abs(d) <= roundoff else d for d in distances]
     if max(distances[v] for face in faces for v in face) <= 0:
-        # Account for rounding in earlier intersections as well as the dot
-        # product; coordinates are normalized to roughly unit scale.
-        roundoff = 16 * np.finfo(float).eps
-        if roundoff < max(used_distances) <= CLIP_TOL:
-            raise ValueError('Clip is too close to an existing boundary to resolve.')
         return vertices, faces
     intersections = {}
     out = []
@@ -271,12 +283,13 @@ def _triangulate(face, points):
     yield face
 
 
-def _check_plane(points, restored, point, normal, boundary):
+def _check_plane(points, restored, point, normal, extent, boundary):
     # A vertex on the boundary must stay there. A one-sided containment
     # check alone would allow rounding to dent the shard inward.
+    tol = CLIP_TOL * min(1.0, extent @ np.abs(normal))
     distance = (restored - point) @ normal
-    on_plane = np.abs((points - point) @ normal) <= CLIP_TOL
-    if np.any(distance > CLIP_TOL) or np.any(distance[on_plane] < -CLIP_TOL):
+    on_plane = np.abs((points - point) @ normal) <= tol
+    if np.any(distance > tol) or np.any(distance[on_plane] < -tol):
         raise ValueError(f'Shard cannot be represented on its {boundary} boundary.')
 
 
@@ -292,12 +305,13 @@ def fracture_convex(mesh, seeds, *, impulse=1.0):
     cannot be represented inside their cells without collapsed faces raise ValueError.
     """
     p, triangles, directions, speed, origin, span, normals, planes = _validated(mesh, seeds, impulse)
+    extent = np.ptp(p, axis=0)
     pieces = []
     for i, direction in enumerate(directions):
         vertices = [v.copy() for v in p]
         faces = [list(tri) for tri in triangles]
         for normal, midpoint in planes[i]:
-            vertices, faces = _clip(vertices, faces, normal, midpoint)
+            vertices, faces = _clip(vertices, faces, normal, midpoint, extent)
         used = sorted({v for face in faces for v in face})
         remap = {old: new for new, old in enumerate(used)}
         result = np.asarray([vertices[k] for k in used])
@@ -311,9 +325,9 @@ def fracture_convex(mesh, seeds, *, impulse=1.0):
         # A large world-space origin can move a cap into a neighboring cell.
         restored = (positions - origin) / span
         for normal, midpoint in planes[i]:
-            _check_plane(result, restored, midpoint, normal, 'Voronoi cell')
+            _check_plane(result, restored, midpoint, normal, extent, 'Voronoi cell')
         for point, normal in zip(p[triangles[:, 0]], normals):
-            _check_plane(result, restored, point, normal, 'source mesh')
+            _check_plane(result, restored, point, normal, extent, 'source mesh')
         # Test the actual returned coordinates in a local, scaled frame. Large
         # translations can round distinct vertices to the same float.
         local = (positions - positions[0]) / span

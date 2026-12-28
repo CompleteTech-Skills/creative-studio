@@ -67,6 +67,54 @@ class FractureTests(unittest.TestCase):
                 np.testing.assert_array_equal(piece.velocity, [0, 0, 0])
                 self.assertAlmostEqual(volume(piece.mesh) / volume(mesh), 1.0)
 
+    def test_slender_box_short_axis_cuts(self):
+        mesh = box(10000, 0.0001, 0.0001)
+        for offset in (0.000004, 0.000045, np.nextafter(0., 1.)):
+            with self.subTest(offset=offset):
+                left, right = self.check_pieces(mesh, [[0, -offset, 0], [0, offset, 0]])
+                for piece in (left, right):
+                    self.assertAlmostEqual(volume(piece.mesh) / volume(mesh), 0.5)
+                self.assertEqual(left.mesh.positions[:, 1].max(), 0)
+                self.assertEqual(right.mesh.positions[:, 1].min(), 0)
+        for seeds in ([[0, 0.00005, 0]], [[0, 0.000004, 0]] * 2):
+            with self.subTest(seeds=seeds), self.assertRaises(ValueError):
+                fracture_convex(mesh, seeds)
+
+    def test_slender_box_narrow_cells(self):
+        mesh = box(10000, 0.0001, 0.0001)
+        # Distinct parallel cuts can be close to another cut or to a source face.
+        step = 2e-9
+        for center in (0, 0.00005 - 2 * step):
+            with self.subTest(center=center):
+                seeds = [[0, center + dy, 0] for dy in (-step, 0, step)]
+                left, middle, right = fracture_convex(mesh, seeds)
+                self.assertAlmostEqual(volume(middle.mesh) / volume(mesh), step / 0.0001,
+                                       delta=1e-14)
+                for a, b, plane in ((left, middle, center - step / 2),
+                                    (middle, right, center + step / 2)):
+                    self.assertAlmostEqual(a.mesh.positions[:, 1].max(), plane, delta=1e-18)
+                    self.assertAlmostEqual(b.mesh.positions[:, 1].min(), plane, delta=1e-18)
+
+    def test_slender_box_rounded_cap_is_rejected(self):
+        mesh = box(10000, 0.0001, 0.0001)
+        center = 2**24 + 8
+        translated = Mesh('translated', mesh.positions + [0, center, 0], mesh.triangles)
+        # An odd number of float steps puts the cut between representable values.
+        step = np.spacing(float(center))
+        seeds = [[0, center - 4096 * step, 0], [0, center + 4097 * step, 0]]
+        with self.assertRaisesRegex(ValueError, 'Voronoi cell'):
+            fracture_convex(translated, seeds)
+
+    def test_seed_next_to_sloping_face(self):
+        triangles = np.array([[0, 2, 1], [0, 1, 3], [0, 3, 2], [1, 2, 3]])
+        vertices = np.array([[0., 0, 0], [1, 0, 0], [0, 1, 0], [0, 0, 1]])
+        mesh = Mesh('tetrahedron', vertices, triangles)
+        piece, = fracture_convex(mesh, [[.5, .25, np.nextafter(.25, 0)]])
+        self.assertAlmostEqual(volume(piece.mesh), 1 / 6)
+        for z in (.25, np.nextafter(.25, 1)):
+            with self.subTest(z=z), self.assertRaises(ValueError):
+                fracture_convex(mesh, [[.5, .25, z]])
+
     def test_connected_double_winding_is_rejected(self):
         ring = np.array([[1., 0, 0], [0, 1, 0], [-1, 0, 0], [0, -1, 0]])
         positions = np.vstack((ring, ring * (1 - 2**-42), [0, 0, 1], [0, 0, -1]))
@@ -248,13 +296,21 @@ class FractureTests(unittest.TestCase):
     def test_integer_triangle_inputs(self):
         cube = box(2, 2, 2)
         indices = cube.triangles.astype(np.uint16)
-        cases = {'lists': indices.tolist(), 'array rows': list(indices),
+        mixed = list(cube.triangles.astype(np.int64))
+        mixed[0] = mixed[0].astype(np.uint64)
+        cases = {'lists': indices.tolist(), 'array rows': list(indices), 'mixed rows': mixed,
                  'array': indices, 'buffer': memoryview(indices)}
         for case, triangles in cases.items():
             with self.subTest(case=case):
                 mesh = Mesh('cube', cube.positions, triangles)
                 piece, = fracture_convex(mesh, [[0, 0, 0]])
                 np.testing.assert_array_equal(piece.mesh.triangles, cube.triangles)
+
+        for index in (-1, len(cube.positions), np.uint64(2**64 - 1), 2**64):
+            invalid = indices.tolist()
+            invalid[0][0] = index
+            with self.subTest(index=index), self.assertRaises(ValueError):
+                fracture_convex(Mesh('cube', cube.positions, invalid), [[0, 0, 0]])
 
     def test_reject_invalid_inputs(self):
         mesh = box(2, 2, 2)
