@@ -83,15 +83,14 @@ def encode_passes(color, normals, depth, material_indices, palette, z_min_m, z_m
     s = slots[visible]
     if any(not isinstance(value, Real) for values in (n.flat, d.flat, s.flat) for value in values):
         raise ValueError('foreground samples must be real numbers')
+    # Conversion to float64 can round an out-of-range component to ±1.
+    if any(not -1 <= value <= 1 for value in n.flat):
+        raise ValueError('normal components must be in [-1, 1]')
     try:
         n = n.astype(np.float64)
         slot_ids = [int(slot) for slot in s]
     except (TypeError, ValueError, OverflowError) as exc:
         raise ValueError('foreground samples must be finite') from exc
-    if not np.isfinite(n).all():
-        raise ValueError('foreground samples must be finite')
-    if (np.abs(n) > 1).any():
-        raise ValueError('normal components must be in [-1, 1]')
     if any(slot != slot_id or slot_id not in colors for slot, slot_id in zip(s, slot_ids)):
         raise ValueError('unknown or non-integer visible material slot')
 

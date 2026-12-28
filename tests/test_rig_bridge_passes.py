@@ -63,6 +63,19 @@ class PassTests(unittest.TestCase):
             with self.subTest(changes=changes), self.assertRaises(ValueError):
                 self.encode(**changes)
 
+    def test_normal_range_before_float64_conversion(self):
+        normals = self.normals.astype(object)
+        outside = [Fraction(2**54 + 1, 2**54)]
+        if np.finfo(np.longdouble).nmant > np.finfo(np.float64).nmant:
+            outside.append(np.nextafter(np.longdouble(1), np.longdouble(2)))
+        for magnitude in outside:
+            for component in (magnitude, -magnitude):
+                with self.subTest(component=component):
+                    self.assertEqual(abs(float(component)), 1.0)
+                    normals[0, 1, 2] = component
+                    with self.assertRaises(ValueError):
+                        self.encode(normals=normals)
+
     def test_clamping_outside_depth_bounds(self):
         depth = np.array([[-2., 5., np.nan], [1.5, 1., 2.]])
         images, _ = self.encode(depth=depth)
