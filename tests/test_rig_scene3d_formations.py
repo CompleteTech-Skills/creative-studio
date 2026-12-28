@@ -164,6 +164,24 @@ class FormationTests(unittest.TestCase):
         depths = [s['position'][2] for s in slots]
         self.assertLess(depths[4], min(depths[2:4]))
 
+    def test_circle_retries_when_subnormal_offsets_round_to_corners(self):
+        radius = math.ulp(0.0)
+        actors = [{'id': str(i), 'radius': radius} for i in range(4)]
+        anchor = {'translation': [0, 0, 0],
+                  'rotation': [0, math.sin(math.pi / 8), 0, math.cos(math.pi / 8)]}
+        slots = plan_formation('circle_conversation', actors, anchor)
+        # At one unit the diagonals distort the circle and the axes overlap.
+        # The first valid arrangement is axis-aligned at three units.
+        positions = [slot['position'] for slot in slots]
+        self.assertEqual([(x / radius, z / radius) for x, _, z in positions],
+                         [(3, 0), (0, -3), (-3, 0), (0, 3)])
+
+    def test_circle_rejects_unrepresentable_subnormal_triangle(self):
+        actors = [{'id': str(i), 'radius': math.ulp(0.0)} for i in range(3)]
+        anchor = dict(self.anchor, translation=[0, 0, 0])
+        with self.assertRaises(FormationError):
+            plan_formation('circle_conversation', actors, anchor)
+
     def test_circle_rejects_shape_lost_to_translation(self):
         for x, radius in ((1e18, .5), (1e9, 2**-30)):
             actors = [{'id': str(i), 'radius': radius} for i in range(3)]

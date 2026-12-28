@@ -178,13 +178,12 @@ def plan_formation(kind, actors, anchor, *, obstacles=(), leader_radius=0, clear
                 if kind == 'circle_conversation':
                     angle = yaw + 2 * math.pi * (i / count + turn / 16)
                     distance = _finite(circle_radius + scale * step)
-                    offset_x = distance * math.sin(angle)
-                    offset_z = distance * math.cos(angle)
-                    x = _finite(origin[0] + offset_x)
-                    z = _finite(origin[2] + offset_z)
+                    unit_x, unit_z = math.sin(angle), math.cos(angle)
+                    x = _finite(origin[0] + distance * unit_x)
+                    z = _finite(origin[2] + distance * unit_z)
                     actual_x, actual_z = _finite(x - origin[0], z - origin[2])
-                    error_x, error_z = _finite(actual_x - offset_x, actual_z - offset_z)
-                    if math.hypot(error_x / distance, error_z / distance) > 1e-7:
+                    # Scaling a unit vector can already round subnormal offsets.
+                    if math.hypot(actual_x / distance - unit_x, actual_z / distance - unit_z) > 1e-7:
                         shape_ok = False
                 else:
                     row = i // 2 + 1
