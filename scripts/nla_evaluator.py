@@ -17,7 +17,7 @@ from typing import Sequence
 import numpy as np
 
 from rig_errors import require
-from rig_math import IDENTITY_Q, qmul, quaternion, slerp, vector
+from rig_math import qmul, quaternion, vector
 
 
 def _local_delta(reference: np.ndarray, edited: np.ndarray) -> np.ndarray:
@@ -35,6 +35,20 @@ def _local_delta(reference: np.ndarray, edited: np.ndarray) -> np.ndarray:
             exact = -exact
         delta = exact.astype(float)
     return quaternion(delta)
+
+
+def _weighted_delta(delta: np.ndarray, weight: float) -> np.ndarray:
+    # Interpolate identity to the local delta on the shortest arc. atan2
+    # retains small angles even when the scalar component rounds to one.
+    if delta[3] < 0:
+        delta = -delta
+    angle = math.atan2(math.hypot(*delta[:3]), delta[3])
+
+    def sinc(value: float) -> float:
+        return math.sin(value) / value if value else 1.0
+
+    scale = weight * sinc(weight * angle) / sinc(angle)
+    return np.r_[delta[:3] * scale, math.cos(weight * angle)]
 
 
 def compose_rotation(underlying: Sequence[float], edited: Sequence[float],
@@ -58,4 +72,4 @@ def compose_rotation(underlying: Sequence[float], edited: Sequence[float],
         reference = vector(base, 4)
         quaternion(reference, strict=True)
     delta = _local_delta(reference, edited)
-    return quaternion(qmul(underlying, slerp(IDENTITY_Q, delta, weight)))
+    return quaternion(qmul(underlying, _weighted_delta(delta, weight)))

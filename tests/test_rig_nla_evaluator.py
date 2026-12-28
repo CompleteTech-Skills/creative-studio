@@ -63,6 +63,18 @@ class SampledRotationTests(unittest.TestCase):
             expected = qmatrix(underlying) @ qmatrix(axis_angle([0, 1, 0], .8 * weight))
             self.assert_orientation(compose_rotation(underlying, edited, weight, 'ADD', base=base), expected)
 
+    def test_small_angles_follow_spherical_interpolation(self):
+        identity = np.array([0., 0., 0., 1.])
+        for angle in (.06, .001, 1e-10):
+            edited = axis_angle([1, 0, 0], angle)
+            for weight in (.25, .7):
+                expected = axis_angle([1, 0, 0], angle * weight)
+                for sign in (1, -1):
+                    for mode in ('ADD', 'REPLACE'):
+                        with self.subTest(angle=angle, weight=weight, sign=sign, mode=mode):
+                            actual = compose_rotation(identity, sign * edited, weight, mode, base=identity)
+                            np.testing.assert_allclose(actual, expected, rtol=0, atol=1e-15)
+
     def test_mixed_component_half_turn_and_nearby_arcs(self):
         t = 2**-30
         reference = np.array([t, .6, -t, .8])
