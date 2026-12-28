@@ -2,10 +2,12 @@
 import base64
 import io
 import json
+import os
 import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -50,6 +52,49 @@ class ViewerTest(unittest.TestCase):
         oversized.save(output, format='PNG')
         with self.assertRaises(ValueError):
             generate_viewer(output.getvalue())
+
+    def test_exif_orientation_is_rejected(self):
+        for image_format in ('JPEG', 'PNG'):
+            for orientation in range(2, 9):
+                with self.subTest(format=image_format, orientation=orientation):
+                    output = io.BytesIO()
+                    exif = Image.Exif()
+                    exif[274] = orientation
+                    Image.new('RGB', (32, 16)).save(output, format=image_format, exif=exif)
+                    with self.assertRaisesRegex(ValueError, 'orientation'):
+                        generate_viewer(output.getvalue())
+            output = io.BytesIO()
+            exif = Image.Exif()
+            exif[274] = 1
+            Image.new('RGB', (32, 16)).save(output, format=image_format, exif=exif)
+            self.assertIn(base64.b64encode(output.getvalue()), generate_viewer(output.getvalue()))
+
+    def test_cli_rejects_input_aliases(self):
+        script = Path(__file__).resolve().parents[1] / 'scripts' / 'camera3d_vr_blender.py'
+        with tempfile.TemporaryDirectory() as temp:
+            source = Path(temp) / 'panorama.png'
+            original = png()
+            source.write_bytes(original)
+            aliases = [source, Path(temp) / '.' / source.name]
+            for name, make_link in (('symbolic', os.symlink), ('hard', os.link)):
+                alias = Path(temp) / (name + '.png')
+                try:
+                    make_link(source, alias)
+                except (OSError, NotImplementedError):
+                    continue  # Some platforms or filesystems cannot create links.
+                aliases.append(alias)
+            for alias in aliases:
+                with self.subTest(alias=alias.name):
+                    source.write_bytes(original)
+                    result = subprocess.run([sys.executable, str(script), str(source), str(alias)],
+                                            capture_output=True, text=True)
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertEqual(source.read_bytes(), original)
+            output = Path(temp) / 'viewer.html'
+            result = subprocess.run([sys.executable, str(script), str(source), str(output)],
+                                    capture_output=True, text=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn(base64.b64encode(original), output.read_bytes())
 
     def test_javascript_projection_on_labeled_panorama(self):
         node = shutil.which('node')

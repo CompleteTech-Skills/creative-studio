@@ -2,6 +2,7 @@
 
 Usage: python scripts/camera3d_vr_blender.py panorama.png review_pano360.html
 The input is limited to 16 MiB, 8192 pixels per side and 16,777,216 pixels.
+Images with nonidentity EXIF orientation are rejected.
 The viewer uses the camera3d_pano Y-up, -Z-forward coordinate convention.
 """
 import argparse
@@ -112,6 +113,8 @@ def generate_viewer(image_bytes):
             image.verify()
         with Image.open(io.BytesIO(image_bytes), formats=('PNG', 'JPEG')) as image:
             image.load()
+            if image.getexif().get(274, 1) != 1:
+                raise ValueError('panorama EXIF orientation must be identity')
     except (UnidentifiedImageError, OSError, SyntaxError, Image.DecompressionBombError) as exc:
         raise ValueError('invalid panorama image') from exc
     encoded = base64.b64encode(image_bytes).decode('ascii')
@@ -123,6 +126,11 @@ def main():
     parser.add_argument('image', type=Path)
     parser.add_argument('output', type=Path, nargs='?', default=Path('review_pano360.html'))
     args = parser.parse_args()
+    try:
+        if args.output.samefile(args.image):
+            parser.error('output must not identify the input image')
+    except FileNotFoundError:
+        pass  # A new output has no file identity yet.
     with args.image.open('rb') as source:
         data = source.read(_MAX_BYTES + 1)
     args.output.write_bytes(generate_viewer(data))
