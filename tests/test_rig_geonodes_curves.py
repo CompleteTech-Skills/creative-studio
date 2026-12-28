@@ -45,6 +45,19 @@ class CableSweepTests(unittest.TestCase):
         self.assertEqual(len(points), 4)
         self.assertTrue(all(a < b for a, b in zip(u, u[1:])))
 
+    def test_rejects_collapsed_horizontal_steps(self):
+        offset = 536870912.0
+        next_offset = math.nextafter(offset, math.inf)
+        for start, end in [
+            ((offset, 0, 0), (next_offset, 0, 0)),
+            ((0, 0, offset), (0, 0, next_offset)),
+            ((next_offset, 0, next_offset), (offset, 0, offset)),
+        ]:
+            for sag in (0, 1e-9):
+                with self.subTest(start=start, end=end, sag=sag):
+                    with self.assertRaises(ValueError):
+                        cable_sweep(start, end, sag, 3)
+
     def test_invalid_and_excessive_requests(self):
         for start, end, sag, samples in [
             ((0, 0, 0), (0, 0, 0), 0, 2),

@@ -38,7 +38,7 @@ def cable_sweep(start, end, sag, samples):
     Inputs are finite, coordinates bounded by 1e9 meters, horizontal span at
     least 1e-9 meters, and 2..4097 samples. Positive sag/span must be between
     1e-15 and 1000 inclusive and representable at the anchor height. Requests
-    whose sampled points or normalized distances collapse are rejected.
+    whose horizontal steps or normalized distances collapse are rejected.
     """
     start, end = _anchor(start), _anchor(end)
     sag = _number(sag, 'sag')
@@ -78,6 +78,8 @@ def cable_sweep(start, end, sag, samples):
             y = start[1]
         points.append([start[0] + dx * t, y, start[2] + dz * t])
     points.append(end)
+    if any(a[0] == b[0] and a[2] == b[2] for a, b in zip(points, points[1:])):
+        raise ValueError('sampled horizontal steps collapse at this precision')
     lengths = [math.dist(a, b) for a, b in zip(points, points[1:])]
     if any(length == 0 for length in lengths):
         raise ValueError('sampled points collapse at this precision')
