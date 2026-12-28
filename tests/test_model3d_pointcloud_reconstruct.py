@@ -11,6 +11,27 @@ from pointcloud_reconstruct import evaluate_mls_field, MAX_POINTS
 
 
 class FieldTests(unittest.TestCase):
+    def test_subnormal_grid_stays_bounded_and_supported(self):
+        t = np.nextafter(0., 1.)
+        # A single tangent plane through the origin returns the axis coordinate.
+        for axis, expected in enumerate(([0, 1, 1, 2, 2, 3], [-3, -2, -2, -1, -1, 0],
+                                         [-1, 0, 0, 0, 1])):
+            with self.subTest(axis=axis):
+                normal = np.eye(3)[axis]
+                bounds = [expected[0] * t * normal, expected[-1] * t * normal]
+                shape = [1, 1, 1]
+                shape[axis] = len(expected)
+                values = evaluate_mls_field([[0., 0., 0.]], [normal], bounds, shape, 3*t).ravel()
+                self.assertTrue(np.isfinite(values).all())
+                self.assertTrue(np.all(values[1:] >= values[:-1]))
+                np.testing.assert_array_equal(values, np.array(expected) * t)
+
+    def test_symmetric_grid_includes_both_radius_endpoints(self):
+        radius = 1 / 3
+        field = evaluate_mls_field([[0., 0., 0.]], [[1., 0., 0.]],
+                                   ((-1., 0., 0.), (1., 0., 0.)), (7, 1, 1), radius)
+        np.testing.assert_array_equal(field[2:5, 0, 0], [-radius, 0., radius])
+
     def test_projection_cancellation_preserves_original_difference(self):
         sample = [1e16, 1e16, 0.]
         for sign in (1., -1.):

@@ -78,6 +78,18 @@ def _integer_grid(values):
     return scale, tuple(n * (scale // d) for n, d in ratios)
 
 
+def _grid_axis(lower, upper, count):
+    if count == 1:
+        return np.array([lower])
+    # Rounding the step first can overshoot the endpoint for subnormal
+    # spacing. Interpolate in integers and round each coordinate only once.
+    scale, (lo, hi) = _integer_grid((lower, upper))
+    intervals = count - 1
+    denominator = scale * intervals
+    return np.array([((intervals - i) * lo + i * hi) / denominator
+                     for i in range(count)])
+
+
 def _offset(position, point, radius):
     scale, (x, y, z, px, py, pz, r) = _integer_grid((*position, *point, radius))
     return scale, (x - px, y - py, z - pz), r
@@ -193,7 +205,7 @@ def evaluate_mls_field(points, normals, bounds, shape, radius, *, max_work=MAX_W
     bins = {}
     for i, key in enumerate(np.floor(point_bins).astype(np.int64)):
         bins.setdefault(tuple(key), []).append(i)
-    axes = [np.linspace(bounds[0, i], bounds[1, i], shape[i]) for i in range(3)]
+    axes = [_grid_axis(bounds[0, i], bounds[1, i], shape[i]) for i in range(3)]
     # Generate bin keys using the exact coordinates that evaluation will use.
     axis_bins = [np.floor((axis - bounds[0, i]) / radius).astype(np.int64)
                  for i, axis in enumerate(axes)]
