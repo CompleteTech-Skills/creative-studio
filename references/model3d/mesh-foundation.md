@@ -115,7 +115,7 @@ requirements are needed. The source geometry and images are left unchanged.
 
 The deterministic shelf layout retains each whole PNG at its original size,
 including when the mesh uses only part of its texture. Each image receives the
-requested transparent padding on every side. glTF UVs and PNG coordinates both
+requested padding on every side. glTF UVs and PNG coordinates both
 start at the upper left. This is rectangle packing, not a UV unwrap or baking.
 UVs must be present and within the unit square; the packer checks them with
 `inspect_uvs`. Materials must have compatible identical non-texture properties,
@@ -125,9 +125,15 @@ rejected. The atlas uses 8-bit RGBA. Convert any 16-bit PNG to 8-bit before
 packing. Atlas and input images are subject to the native texture pixel and
 memory budgets.
 
+Set both `magFilter` and `minFilter` explicitly to nearest (9728) or linear
+(9729). Omitted filters leave sampling up to the renderer, and mipmaps can
+mix neighboring tiles, so the packer rejects both cases. If either filter is
+linear, reserve at least one pixel of padding. The packer fills that padding
+with copies of the nearest edge and corner texels to preserve clamp-to-edge
+sampling. With two nearest filters, padding is optional and stays transparent.
+
 For nearest filtering at the base level, the packer uses float32 source UVs
 and float32 multiplication to identify each vertex's texel. It rejects a
 mapping if the encoded UV cannot address that texel in the atlas with both
 float32 and double precision multiplication. Interpolation across triangles
-can still shift sampling boundaries. Transparent gutters do not replicate edge colors or guarantee
-freedom from filtering or mipmap bleed. Review the result for the intended renderer.
+can still shift sampling boundaries. Review the result for the intended renderer.

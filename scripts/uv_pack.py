@@ -1,7 +1,7 @@
 """Pack whole base-color PNGs into a shared glTF atlas without baking.
 
 Rectangles are (left, top, width, height) in pixels, in mesh order. The
-padding is a transparent border on *each* rectangle, including atlas edges.
+padding surrounds each rectangle, including at atlas edges.
 glTF UVs and PNG rows both use the upper-left origin. UVs address the whole
 source image, so partial UV bounds do not crop or stretch the source texture.
 """
@@ -57,6 +57,8 @@ def pack_atlas(source: Geometry, size: tuple[int, int], padding_px: int = 0):
     All materials must have identical non-texture properties and a base-color
     PNG on TEXCOORD_0. Only clamp-to-edge samplers are supported; texture
     transforms, other channels, extensions and differing samplers are rejected.
+    Both filters must explicitly select nearest or linear. Linear filtering
+    needs at least one pixel of padding to hold copies of the edge texels.
     Images retain their original resolution. Shelf packing follows mesh order.
     """
     if (len(size) != 2 or any(type(n) is not int or n <= 0 for n in size)
@@ -115,8 +117,14 @@ def pack_atlas(source: Geometry, size: tuple[int, int], padding_px: int = 0):
             or sampler.get('wrapS', 10497) != 33071 or sampler.get('wrapT', 10497) != 33071):
         raise ValueError('Unsupported sampler: clamp-to-edge is required')
 
-    nearest = (sampler.get('magFilter') == 9728
-               or sampler.get('minFilter') in (9728, 9984, 9986))
+    filters = (sampler.get('magFilter'), sampler.get('minFilter'))
+    if any(value not in (9728, 9729) for value in filters):
+        raise ValueError('Sampler filters must explicitly select nearest or linear without mipmaps')
+    nearest = 9728 in filters
+    linear = 9729 in filters
+    if linear and padding_px == 0:
+        raise ValueError('Linear filtering requires at least one pixel of padding')
+
     rects = []
     x = y = shelf = 0
     for _, (w, h) in images:
@@ -135,7 +143,13 @@ def pack_atlas(source: Geometry, size: tuple[int, int], padding_px: int = 0):
         _decode_texture(img.data, DEFAULT_LIMITS, atlas_pixels)
         with Image.open(BytesIO(img.data)) as picture:
             with picture.convert('RGBA') as tile:
-                atlas.paste(tile, (x, y))
+                if linear:
+                    # A bilinear footprint at a corner crosses both tile edges.
+                    border = ((padding_px, padding_px), (padding_px, padding_px), (0, 0))
+                    with Image.fromarray(np.pad(np.asarray(tile), border, mode='edge')) as padded:
+                        atlas.paste(padded, (x - padding_px, y - padding_px))
+                else:
+                    atlas.paste(tile, (x, y))
         mesh = deepcopy(original)
         uv = np.asarray(original.attributes['TEXCOORD_0'], dtype=np.float64)
         mesh.attributes['TEXCOORD_0'] = _map_uvs(uv, (x, y), (w, h), size, nearest)

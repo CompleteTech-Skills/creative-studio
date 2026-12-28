@@ -32,10 +32,57 @@ def fixture(sizes=((4, 6), (7, 3), (5, 5), (3, 4))):
         meshes.append(Mesh(str(i), np.array([[0., 0., 0.], [1., 0., 0.], [1., 1., 0.], [0., 1., 0.]]),
                            np.array([[0, 1, 2], [0, 2, 3]]), i,
                            {'TEXCOORD_0': np.array([[0., 0.], [1., 0.], [1., 1.], [0., 1.]])}))
-    return Geometry(meshes, materials, images, textures, [{'wrapS': 33071, 'wrapT': 33071}])
+    return Geometry(meshes, materials, images, textures, [{'wrapS': 33071, 'wrapT': 33071, 'magFilter': 9728, 'minFilter': 9728}])
 
 
 class AtlasTests(unittest.TestCase):
+    def test_unsafe_sampler_combinations(self):
+        for mag, minimum in [(9729, 9729), (9728, 9729), (9729, 9728)]:
+            with self.subTest(mag=mag, minimum=minimum):
+                g = fixture()
+                g.samplers[0].update(magFilter=mag, minFilter=minimum)
+                with self.assertRaisesRegex(ValueError, 'padding'):
+                    pack_atlas(g, (24, 24), 0)
+        for minimum in (9984, 9985, 9986, 9987):
+            with self.subTest(minimum=minimum):
+                g = fixture()
+                g.samplers[0]['minFilter'] = minimum
+                with self.assertRaisesRegex(ValueError, 'filter'):
+                    pack_atlas(g, (24, 24), 1)
+        for key in ('magFilter', 'minFilter'):
+            with self.subTest(missing=key):
+                g = fixture()
+                del g.samplers[0][key]
+                with self.assertRaisesRegex(ValueError, 'filter'):
+                    pack_atlas(g, (24, 24), 1)
+
+    def test_linear_edge_samples_after_export(self):
+        def bilinear(image, uv):
+            position = uv * image.size - 0.5
+            x, y = np.floor(position).astype(int)
+            dx, dy = position - (x, y)
+            return sum(np.array(image.getpixel((x+i, y+j))) * wx * wy
+                       for i, wx in enumerate((1-dx, dx))
+                       for j, wy in enumerate((1-dy, dy)))
+
+        for mag, minimum in [(9729, 9729), (9728, 9729), (9729, 9728)]:
+            with self.subTest(mag=mag, minimum=minimum), tempfile.TemporaryDirectory() as td:
+                g = fixture([(2, 2), (2, 2)])
+                g.samplers[0].update(magFilter=mag, minFilter=minimum)
+                destination = Path(td) / 'packed'
+                export_atlas(g, (8, 4), 1, destination)
+                doc = read_gltf(destination / 'model.glb')
+                self.assertEqual(doc.json['samplers'], g.samplers)
+                buffer, offset, length, _ = doc.view(doc.json['images'][0]['bufferView'])
+                with Image.open(io.BytesIO(buffer[offset:offset+length])) as image:
+                    for i, part in enumerate(doc.json['meshes']):
+                        uv = doc.accessor(part['primitives'][0]['attributes']['TEXCOORD_0'])
+                        for point, (u, v) in zip(uv, g.meshes[i].attributes['TEXCOORD_0']):
+                            np.testing.assert_allclose(bilinear(image, point),
+                                                       (40*i, 20*u, 20*v, 255), atol=1e-5)
+                        np.testing.assert_allclose(bilinear(image, (uv[1]+uv[2])/2),
+                                                   (40*i, 20, 10, 255), atol=1e-5)
+
     def assert_nearest_readback(self, g, size, index, coordinate, expected):
         g.samplers[0].update(magFilter=9728, minFilter=9728)
         g.meshes[index].attributes['TEXCOORD_0'][:] = coordinate
