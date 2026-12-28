@@ -44,13 +44,19 @@ class SkillManifestTests(unittest.TestCase):
                 self.assertIn(validator, entries[0])
                 self.assertEqual(foundations.count(validator), 1)
 
-    def test_acoustic_contract_lists_validator_and_guide_together(self):
+    def test_audio_capabilities_pair_each_command_with_its_guide_once(self):
         contracts = read('docs/capabilities.md').split('## Other contracts\n', 1)[1].split('\n## ', 1)[0]
-        rows = [line for line in contracts.splitlines()
-                if '../references/acoustic-contracts.md' in local_links(line)]
-        self.assertEqual(len(rows), 1)
-        self.assertIn('| Contract only |', rows[0])
-        self.assertIn('acoustic.py validate --file FILE', rows[0])
+        self.assertEqual(local_links(contracts).count('../references/acoustic-contracts.md'), 1)
+        for command, status, guide in (
+            ('acoustic.py validate --file FILE', 'Contract only', 'acoustic-contracts.md'),
+            ('midi_smf.read_smf(path)', 'Works', 'midi-contracts.md'),
+            ('midi_seq.py validate --file FILE', 'Contract only', 'midi-contracts.md'),
+        ):
+            with self.subTest(command=command):
+                rows = [line for line in contracts.splitlines() if f'`{command}`' in line]
+                self.assertEqual(len(rows), 1)
+                self.assertIn(f'| {status} |', rows[0])
+                self.assertIn('../references/' + guide, local_links(rows[0]))
 
     def test_entry_point_fits_the_smallest_read_budget(self):
         # Count UTF-16 units, as the harness does; these documents contain no CJK text.
@@ -82,6 +88,23 @@ class SkillManifestTests(unittest.TestCase):
             with self.subTest(guide=guide):
                 self.assertIn('references/' + guide, links)
 
+    def test_3d_foundations_keep_model_lighting_and_verification_guides(self):
+        foundations = self.skill.split("## 3D document foundations\n", 1)[1].split("\n## ", 1)[0]
+        self.assertNotRegex(foundations, r"(?m)^(?:<<<<<<<|=======|>>>>>>>)")
+        links = local_links(foundations)
+        for guide in (
+            "references/3d-animation-poses.md",
+            "references/model3d/ply.md",
+            "references/model3d/collider-vertex-limit-status.md",
+            "references/lookdev-gaffer.md",
+            "references/lookdev-hdri.md",
+            "references/render3d-verification.md",
+            "references/render3d-archives.md",
+            "references/model3d/blender-named-parts.md",
+        ):
+            with self.subTest(guide=guide):
+                self.assertIn(guide, links)
+
     def test_single_models_entry_links_all_model_guides(self):
         foundations = self.skill.split("## 3D document foundations\n", 1)[1].split("\n## ", 1)[0]
         entries = [line for line in self.skill.splitlines() if line.startswith("- **Models:**")]
@@ -97,12 +120,15 @@ class SkillManifestTests(unittest.TestCase):
         reference_map = self.skill.split('## Reference map\n', 1)[1].split('\n## ', 1)[0]
         self.assertIn('references/continuity-temporal.md', local_links(reference_map))
 
-    def test_foundations_link_pbr_preset_guide(self):
+    def test_materials_entry_links_both_pbr_guides(self):
         foundations = self.skill.split('## 3D document foundations\n', 1)[1].split('\n## ', 1)[0]
         entries = [line for line in self.skill.splitlines() if line.startswith('- **Materials**')]
         self.assertEqual(len(entries), 1)
         self.assertIn(entries[0], foundations.splitlines())
-        self.assertIn('references/pbr-material-presets.md', local_links(entries[0]))
+        links = local_links(entries[0])
+        for guide in ('pbr-material-presets.md', 'lookdev-procedural-textures.md'):
+            with self.subTest(guide=guide):
+                self.assertEqual(links.count('references/' + guide), 1)
 
     def test_models_link_to_ply_guide(self):
         models = next(line for line in self.skill.splitlines() if line.startswith('- **Models:**'))

@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import shutil
 import struct
+import subprocess
 import sys
 import tempfile
 from types import SimpleNamespace
@@ -14,7 +15,7 @@ import unittest
 from unittest.mock import patch
 import wave
 
-from PIL import Image
+from PIL import Image, PngImagePlugin
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]/"scripts"))
 from production_contracts import load_project
@@ -502,7 +503,9 @@ class ProductionRenderTests(unittest.TestCase):
         target = destination/"review.mp4"
         target.write_bytes(b"existing movie")
         probe = {"streams": [
-            {"codec_type": "video", "nb_read_frames": "6", "avg_frame_rate": "30000/1001"},
+            {"codec_type": "video", "nb_read_frames": "6", "avg_frame_rate": "30000/1001",
+             "color_range": "tv", "color_space": "smpte170m",
+             "color_transfer": "iec61966-2-1", "color_primaries": "bt709"},
             {"codec_type": "audio", "duration": "0.01"},
         ]}
         results = [SimpleNamespace(returncode=0, stderr=""),
@@ -516,10 +519,96 @@ class ProductionRenderTests(unittest.TestCase):
         bound = Fraction(command[command.index("-t")+1])
         self.assertLessEqual(abs(bound - Fraction(6*1001, 30000)), Fraction(1, 2000000))
         self.assertEqual(command[command.index("-framerate")+1], "30000/1001")
+        self.assertEqual(command[command.index("-color_trc")+1], "iec61966-2-1")
         self.assertEqual([command[i+1] for i, value in enumerate(command) if value == "-map"],
                          ["0:v:0", "1:a:0"])
         self.assertEqual(target.read_bytes(), b"existing movie")
         self.assertFalse((destination/"mux-receipt.json").exists())
+
+    def test_mux_rejects_each_wrong_or_missing_color_tag_before_publication(self):
+        destination = self.home/"movie"
+        render_shot(self.bundle, "first", destination)
+        target = destination/"review.mp4"
+        target.write_bytes(b"existing movie")
+        tags = {"color_range": "tv", "color_space": "smpte170m",
+                "color_transfer": "iec61966-2-1", "color_primaries": "bt709"}
+        for key in tags:
+            for wrong in (None, "bt709" if key == "color_transfer" else "wrong"):
+                with self.subTest(key=key, wrong=wrong):
+                    actual = dict(tags)
+                    if wrong is None:
+                        del actual[key]
+                    else:
+                        actual[key] = wrong
+                    probe = {"streams": [dict(codec_type="video", nb_read_frames="6",
+                                              avg_frame_rate="12/1", **actual),
+                                         {"codec_type": "audio", "duration": "0.5"}]}
+                    results = [SimpleNamespace(returncode=0, stderr=""),
+                               SimpleNamespace(returncode=0, stderr="", stdout=json.dumps(probe))]
+                    with patch("production_render.subprocess.run", side_effect=results):
+                        with self.assertRaisesRegex(ValueError, "color"):
+                            mux_video(destination, ffmpeg="ffmpeg", ffprobe="ffprobe")
+                    self.assertEqual(target.read_bytes(), b"existing movie")
+                    self.assertFalse((destination/"mux-receipt.json").exists())
+
+    @unittest.skipUnless(shutil.which("ffmpeg") and shutil.which("ffprobe"), "optional ffmpeg/ffprobe unavailable")
+    def test_movie_color_patches_at_sd_hd_and_odd_dimensions(self):
+        colors = [(32, 48, 64), (255, 0, 0), (0, 255, 0), (0, 0, 255),
+                  (200, 150, 120), (128, 128, 128)]
+        fps = {"numerator": 30000, "denominator": 1001}
+        for width, height in ((640, 480), (1280, 720), (1920, 1080), (641, 481)):
+            with self.subTest(size=(width, height)):
+                destination = self.home/f"patch-{width}-{height}"
+                (destination/"frames").mkdir(parents=True)
+                pnginfo = PngImagePlugin.PngInfo()
+                pnginfo.add(b"sRGB", b"\x00")
+                for index, color in enumerate(colors):
+                    Image.new("RGB", (width, height), color).save(
+                        destination/"frames"/f"{index:06d}.png", pnginfo=pnginfo)
+                audio_fixture(destination/"audio.wav", duration_frames=len(colors), fps=fps)
+                manifest = {"fps": fps, "frame_count": len(colors),
+                            "resolution": [width, height],
+                            "audio": {"path": "audio.wav", "sample_rate": 48000}}
+                (destination/"render-manifest.json").write_text(json.dumps(manifest))
+                with patch("production_render.validate_render"):
+                    receipt = mux_video(destination)
+                self.assertEqual(receipt["fps"], fps)
+                self.assertAlmostEqual(receipt["audio_duration_seconds"], len(colors)*1001/30000,
+                                       delta=receipt["audio_packet_tolerance_seconds"])
+                info = json.loads(subprocess.run(["ffprobe", "-v", "error", "-show_streams", "-of", "json",
+                                                  str(destination/"review.mp4")], check=True,
+                                                 capture_output=True, text=True).stdout)
+                video = next(s for s in info["streams"] if s["codec_type"] == "video")
+                self.assertEqual((video["width"], video["height"]), (width+(width%2), height+(height%2)))
+                self.assertEqual(video["color_space"], "bt709" if height >= 720 else "smpte170m")
+                self.assertEqual(video["color_range"], "tv")
+                self.assertEqual(video["color_transfer"], "iec61966-2-1")
+                self.assertEqual(video["color_primaries"], "bt709")
+                self.assertEqual(Fraction(video["avg_frame_rate"]), Fraction(30000, 1001))
+                self.assertEqual(sum(s["codec_type"] == "audio" for s in info["streams"]), 1)
+                samples = subprocess.run(["ffmpeg", "-v", "error", "-i", str(destination/"review.mp4"),
+                                          "-map", "0:a:0", "-f", "s16le", "-"],
+                                         check=True, capture_output=True).stdout
+                self.assertTrue(any(samples), "decoded audio must retain the fixture tone")
+                decoded = subprocess.run(["ffmpeg", "-v", "error", "-i", str(destination/"review.mp4"),
+                                          "-f", "rawvideo", "-pix_fmt", "rgb24", "-threads", "1", "-"],
+                                         check=True, capture_output=True).stdout
+                stride = video["width"]*video["height"]*3
+                self.assertEqual(len(decoded), stride*len(colors))
+                center = (height//2*video["width"] + width//2)*3
+                for index, color in enumerate(colors):
+                    pixel = decoded[index*stride+center:index*stride+center+3]
+                    tolerance = 2 if color == colors[0] and height < 720 else 3
+                    self.assertTrue(all(abs(a-b) <= tolerance for a, b in zip(pixel, color)),
+                                    (width, height, color, tuple(pixel)))
+                # Interpret the decoded gray using the transfer reported by ffprobe.
+                gray = decoded[5*stride+center]/255
+                if video["color_transfer"] == "iec61966-2-1":
+                    linear_gray = gray/12.92 if gray <= 0.04045 else ((gray+0.055)/1.055)**2.4
+                else:
+                    self.fail(f"unexpected transfer: {video['color_transfer']}")
+                expected_gray = ((128/255+0.055)/1.055)**2.4
+                self.assertAlmostEqual(linear_gray, expected_gray, delta=0.012)
 
     @unittest.skipUnless(shutil.which("ffmpeg") and shutil.which("ffprobe"), "optional ffmpeg/ffprobe unavailable")
     def test_actual_offline_movie_codec_frame_rate_and_audio_duration(self):
