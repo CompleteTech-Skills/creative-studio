@@ -642,11 +642,13 @@ def _preserves_winding(triangles, baked, shifts):
     return True
 
 
-def _preserves_morph_winding(triangles, baked, shifts, morph_edges):
+def _preserves_morph_winding(triangles, baked, shifts, morph_edges, memory_bytes):
     # Bound the change in each normal over the full independent [-2, 2]
     # weight box. Refuse faces for which that bound cannot prove agreement.
-    for start in range(0, len(triangles), 8192):
-        a, b, c = triangles[start:start + 8192].T
+    # Reserve room for temporary arrays and the 20-level subdivision stack.
+    batch = max(1, min(8192, memory_bytes // (512 * 21 * (1 + len(morph_edges)))))
+    for start in range(0, len(triangles), batch):
+        a, b, c = triangles[start:start + batch].T
         ab, ac = baked[b] - baked[a], baked[c] - baked[a]
         normal = np.linalg.norm(np.cross(ab, ac), axis=1)
         sa, sc = shifts[b] - shifts[a], shifts[c] - shifts[a]
@@ -736,7 +738,7 @@ def _directional_drift(differences, positions, skin, morphs, rows, amplification
     return drift
 
 
-def _bind_bake_preserves_positions(shapes, positions, skin, baked, triangles, morphs, amplification=None):
+def _bind_bake_preserves_positions(shapes, positions, skin, baked, triangles, morphs, amplification=None, memory_bytes=2**31):
     """Limit weighted bind errors to 0.01% of the transformed base mesh span."""
     require(skin.indices.min() >= 0 and skin.indices.max() < len(shapes),
             'RIG_SKIN_INDEX', 'Joint indices must reference the skin joint array.')
@@ -797,7 +799,7 @@ def _bind_bake_preserves_positions(shapes, positions, skin, baked, triangles, mo
         offsets = (values-values[0]) @ linear.T
         delta = offsets*mass + (mass-mass[0])*(linear @ values[0])
         morph_edges.append((delta, error))
-    if morphs and not _preserves_morph_winding(triangles, baked, shifts, morph_edges):
+    if morphs and not _preserves_morph_winding(triangles, baked, shifts, morph_edges, memory_bytes):
         return False
     if default_shifts is not None:
         default_shifts += shifts
@@ -808,7 +810,7 @@ def _bind_bake_preserves_positions(shapes, positions, skin, baked, triangles, mo
     return True
 
 
-def _consistent_bind_shapes(shapes, joint_worlds, positions, inverses=None, skin=None, triangles=None, morphs=(), amplification=None):
+def _consistent_bind_shapes(shapes, joint_worlds, positions, inverses=None, skin=None, triangles=None, morphs=(), amplification=None, memory_bytes=2**31):
     """Compare in source units, with no tolerance derived from the world origin.
 
     glTF inverse binds are float32. Allow 64 float32 epsilons for accumulated
@@ -833,7 +835,7 @@ def _consistent_bind_shapes(shapes, joint_worlds, positions, inverses=None, skin
     return (np.all(np.hypot.reduce(linear - linear[0], axis=1) <= epsilon * linear_size)
             and _consistent_bind_translations(shapes[:, :3, 3], joint_worlds, inverses, epsilon * extent)
             and np.all(np.abs(shapes[:, 3, :] - shapes[0, 3, :]) <= epsilon)
-            and (skin is None or _bind_bake_preserves_positions(shapes, positions, skin, mesh_offsets, triangles, morphs, amplification)))
+            and (skin is None or _bind_bake_preserves_positions(shapes, positions, skin, mesh_offsets, triangles, morphs, amplification, memory_bytes)))
 
 
 def _bind_motion(clips, ids, nodes, parents, world, scale):
@@ -990,34 +992,69 @@ def _local_motion(node, tracks, lo, hi):
 
 
 def _edge_agreement(edges, errors, radii, uncertainty, condition=1., depth=0, slide=None):
-    """Prove agreement for a box of morph weights and an interval of time.
+    """Certify morph boxes without retaining arrays for every split level."""
+    faces = np.arange(edges.shape[2])
+    stack = [(faces, ())]
+    while stack:
+        selected, path = stack.pop()
+        current = [array[:, :, selected].copy() for array in (edges, errors, radii, uncertainty)]
+        for index, sign in path:
+            for number, data in enumerate(current):
+                data[0] += (sign if number < 2 else 1)*data[index]
+                data[index] *= .5
+        result = _edge_agreement_box(*current, condition, depth+len(path),
+                                     None if slide is None else slide[:, selected])
+        if result is False:
+            return False
+        if result is True:
+            continue
+        uncertain, index = result
+        selected = selected[uncertain]
+        stack.append((selected, path + ((index, 1),)))
+        stack.append((selected, path + ((index, -1),)))
+    return True
 
-    Rows are the base and the morph coefficients of the two triangle edges.
-    Radii enclose their motion around the center pose. A perturbation shorter
-    than the baked normal cannot reverse it, even after a shared linear map
-    whose cofactor matrix has the same condition number as that map.
-    """
+
+def _edge_agreement_box(edges, errors, radii, uncertainty, condition, depth, slide):
+    """Bound signed normal coefficients and unknown deviations in one box."""
     def lengths(v):
         return np.linalg.norm(v, axis=-1)
 
     a, b = edges[0]
-    ra, rb = radii[0] + 2*(lengths(edges[1:]) + radii[1:]).sum(axis=0)
     da, db = errors[0]
-    ea, eb = uncertainty[0] + 2*(lengths(errors[1:]) + uncertainty[1:]).sum(axis=0)
-    la, lb = lengths(a), lengths(b)
+    # Keep the signed cross products of each polynomial coefficient. In
+    # particular, a morph parallel to the other edge contributes zero.
     margin = lengths(np.cross(a, b))
-    # Expand the signed normal difference before bounding the unknown
-    # deviations. A fixed error along the opposite edge can cancel exactly.
     error = lengths(np.cross(da, b) + np.cross(a, db) + np.cross(da, db))
+    for i in range(1, len(edges)):
+        u, v = edges[i]
+        du, dv = errors[i]
+        margin -= 2*lengths(np.cross(a, v) + np.cross(u, b))
+        error += 2*lengths(np.cross(da, v) + np.cross(a, dv)
+                           + np.cross(du, b) + np.cross(u, db)
+                           + np.cross(da, dv) + np.cross(du, db))
+        for j in range(1, len(edges)):
+            x, y = edges[j]
+            dx, dy = errors[j]
+            margin -= 4*lengths(np.cross(u, y))
+            error += 4*lengths(np.cross(du, y) + np.cross(u, dy) + np.cross(du, dy))
+    la, lb = lengths(a), lengths(b)
+    la += 2*lengths(edges[1:, 0]).sum(axis=0)
+    lb += 2*lengths(edges[1:, 1]).sum(axis=0)
+    ea, eb = lengths(da), lengths(db)
+    ea += 2*lengths(errors[1:, 0]).sum(axis=0)
+    eb += 2*lengths(errors[1:, 1]).sum(axis=0)
+    ra, rb = radii[0] + 2*radii[1:].sum(axis=0)
+    ua, ub = uncertainty[0] + 2*uncertainty[1:].sum(axis=0)
     if slide is not None:
-        # Expand (a + t*u) x (b + t*v) before taking lengths. Motion
-        # parallel to the opposite edge contributes no linear term.
         u, v = slide
         margin -= lengths(np.cross(a, v) + np.cross(u, b)) + lengths(np.cross(u, v))
-        la, lb = la + lengths(u), lb + lengths(v)
         error += lengths(np.cross(da, v) + np.cross(u, db))
-    error += (ea*(lb+rb) + eb*(la+ra) + ea*eb
-              + lengths(da)*(rb+eb) + lengths(db)*(ra+ea))
+        for i in range(1, len(edges)):
+            margin -= 2*lengths(np.cross(edges[i, 0], v) + np.cross(u, edges[i, 1]))
+            error += 2*lengths(np.cross(errors[i, 0], v) + np.cross(u, errors[i, 1]))
+        la, lb = la + lengths(u), lb + lengths(v)
+    error += ua*(lb+rb) + ub*(la+ra) + ua*ub + ea*(rb+ub) + eb*(ra+ua)
     margin -= ra*lb + rb*la + ra*rb
     if not np.all(np.isfinite(error) & np.isfinite(margin)):
         return False
@@ -1026,32 +1063,17 @@ def _edge_agreement(edges, errors, radii, uncertainty, condition=1., depth=0, sl
         return True
     if len(edges) == 1 or depth >= 20:
         return False
-    # Split the most influential weight, retaining the same [-2,2]
-    # parameterization in each half. Only revisit unresolved faces.
-    edges, errors = edges[:, :, uncertain], errors[:, :, uncertain]
-    if slide is not None:
-        slide = slide[:, uncertain]
-    radii, uncertainty = radii[:, :, uncertain], uncertainty[:, :, uncertain]
-    influence = lengths(edges[1:]) + lengths(errors[1:]) + radii[1:] + uncertainty[1:]
+    # Choose using unresolved faces only; the caller stores face indices and
+    # split parameters, then reconstructs each box from the original arrays.
+    influence = (lengths(edges[1:, :, uncertain]) + lengths(errors[1:, :, uncertain])
+                 + radii[1:, :, uncertain] + uncertainty[1:, :, uncertain])
     index = 1 + np.argmax(influence.sum(axis=(1, 2)))
-    # If time variation dominates, let the caller narrow the time interval.
-    if not np.any(influence) or np.max(radii[0]) > 4*np.max(influence):
+    if not np.any(influence) or np.max(radii[0, :, uncertain]) > 4*np.max(influence):
         return False
-
-    def half(data, direction):
-        result = data.copy()
-        result[0] += direction*data[index]
-        result[index] *= .5
-        return result
-
-    for sign in (-1, 1):
-        if not _edge_agreement(half(edges, sign), half(errors, sign), half(radii, 1),
-                               half(uncertainty, 1), condition, depth+1, slide):
-            return False
-    return True
+    return uncertain, index
 
 
-def _animated_winding(triangles, positions, morphs, skin, shapes, joints, nodes, parents, world, tracks, local_motion):
+def _animated_winding(triangles, positions, morphs, skin, shapes, joints, nodes, parents, world, tracks, local_motion, memory_bytes=2**31):
     """Propagate weighted edge contributions up the animated hierarchy."""
     used = np.unique(skin.indices[skin.weights != 0])
     if not len(used):
@@ -1096,7 +1118,8 @@ def _animated_winding(triangles, positions, morphs, skin, shapes, joints, nodes,
                         else matrix[None, :3, 3])
         offset = (offset + np.linalg.norm(translations, axis=1).max())/minimum
     order = [i for i in reversed(world) if i in ancestors and i not in common]
-    batch = max(16, 2048 // ((1+len(morphs))*len(used)))
+    batch = max(1, min(2048 // ((1+len(morphs))*len(used)) or 1,
+                       memory_bytes // (512 * 33 * (1+len(morphs)) * len(used)) or 1))
     for start in range(0, len(triangles), batch):
         vertices, faces = np.unique(triangles[start:start+batch], return_inverse=True)
         points = np.stack([positions[vertices]] + [values[vertices] for values, _ in morphs])
@@ -1151,8 +1174,31 @@ def _animated_winding(triangles, positions, morphs, skin, shapes, joints, nodes,
                     contribution = tuple(a+b for a, b in zip(pending[parent], contribution))
                 pending[parent] = contribution
             edge, error, mass, radius, uncertainty, slide = next(iter(pending.values()))
+            # Resolve common translations in the common frame whenever its
+            # linear transforms are fixed. Retain direction and time slope.
+            center = np.zeros(3)
+            velocity = np.zeros(3)
+            spread = 0.
+            fixed = True
+            for i in world:
+                if i not in common:
+                    continue
+                linear, translation, dl, dt, step, _ = local_motion(i, lo, hi)
+                if np.any(dl):
+                    fixed = False
+                    break
+                inverse = np.linalg.inv(linear)
+                center = inverse @ (center + translation)
+                velocity = inverse @ (velocity + (step if step is not None else 0.))
+                spread = np.linalg.norm(inverse, 2)*(spread + dt)
+            if fixed:
+                edge = edge + mass[..., None]*center
+                slide = slide + mass[0, ..., None]*velocity
+                radius = radius + spread*np.abs(mass)
+            else:
+                radius = radius + offset*np.abs(mass)
             moving = np.any(slide)
-            if _edge_agreement(edge, error, radius + offset*np.abs(mass), uncertainty,
+            if _edge_agreement(edge, error, radius, uncertainty,
                                condition, slide=slide if moving else None):
                 return True
             if depth >= 32 or lo == hi or not (moving or np.any(radius) or np.any(uncertainty)):
@@ -1291,20 +1337,20 @@ def _gltf_model(path, *, scale=1., limits=None, source_reader=None, _animation_t
                         source_mesh.get('name', name), region, node_id, dict(zip(morphs, defaults)))
             geometry.meshes.append(mesh);node_meshes.setdefault(node_id, []).append(name)
             if skin:weights[name] = skin
+    validate_geometry(geometry, document.limits)
     clips = _animations(document, ids, node_meshes, geometry, parents, scale)
     nodes = document.json['nodes']
     motion = list(_bind_motion(clips, ids, nodes, parents, world, scale)) if binds else []
     for shapes, joints, positions, matrices, skin, triangles, deltas in binds:
         amplification = [[factors[j] for _, factors, _ in motion] for j in joints]
         require(_consistent_bind_shapes(shapes, [world[j] for j in joints], positions,
-                                        matrices, skin, triangles, deltas, amplification)
+                                        matrices, skin, triangles, deltas, amplification, document.limits['memory_bytes'])
                 and (np.all(shapes == shapes[0]) or all(
                     _animated_winding(triangles, positions, deltas, skin, shapes, joints,
-                                      nodes, parents, world, tracks, local_motion)
+                                      nodes, parents, world, tracks, local_motion, document.limits['memory_bytes'])
                     for tracks, _, local_motion in motion)),
                 'RIG_BIND_SHAPE',
                 'Inconsistent source bind shapes need explicit Blender repair; original bytes are preserved.')
-    validate_geometry(geometry, document.limits)
     if weights:
         from rig_skinning import validate_skin
         for mesh in geometry.meshes:validate_skin(weights[mesh.id], mesh, skeleton, document.limits)

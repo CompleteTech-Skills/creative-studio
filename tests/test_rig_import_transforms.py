@@ -3,10 +3,12 @@ import json
 from pathlib import Path
 import tempfile
 import unittest
+from unittest.mock import patch
 import numpy as np
 
 from rig_gltf import GltfBuilder, export_geometry, node_matrix
-from rig_import import _consistent_bind_shapes, load_character_model
+from rig_contracts import merge_limits
+from rig_import import _consistent_bind_shapes, _preserves_morph_winding, load_character_model
 from rig_jobs import create_run
 from rig_errors import RigError, sha256
 from rig_math import axis_angle, decompose
@@ -242,6 +244,48 @@ class RigBindShapeScaleTests(unittest.TestCase):
         path = self.root/'synthetic.glb'
         builder.write(path)
         return path
+
+    def test_common_translation_keeps_direction_with_rounded_weights(self):
+        vertices = [[0, 0, 0], [1, 0, 0], [0, 1e-5, 0]]
+        for offset in (0, 1024):
+            with self.subTest(offset=offset):
+                path = self.synthetic(1, offset, child_x=0, child_y=.1, child_weight=.9,
+                                      vertices=vertices,
+                                      animation=(0, 'translation', [[offset, 0, 0], [offset+1, 0, 0]]))
+                load_character_model(path)
+
+    def test_parallel_morphs_with_common_root_motion(self):
+        vertices = [[0, 0, 0], [1, 0, 0], [0, .001, 0]]
+        parallel = [[0, 0, 0], [0, 0, 0], [1, 0, 0]]
+        for offset in (0, 1024):
+            with self.subTest(offset=offset):
+                path = self.synthetic(1, offset, child_x=0, child_y=.1, vertices=vertices,
+                                      morphs=[(parallel, 0), (parallel, 0)],
+                                      animation=(0, 'translation', [[offset, 0, 0], [offset+1, 0, 0]]))
+                load_character_model(path)
+
+    def test_morph_subdivision_batch_respects_memory_and_count(self):
+        count, targets, budget = 200, 8, 500000
+        baked = np.tile([[0., 0, 0], [1, 0, 0], [0, .1, 0]], (count, 1))
+        triangles = np.arange(3*count).reshape(-1, 3)
+        shifts = np.zeros_like(baked)
+        shifts[2::3, 1] = 1e-8
+        delta = np.zeros_like(baked)
+        delta[2::3, 2] = 1
+        morphs = [(delta, np.zeros_like(delta)) for _ in range(targets)]
+        with patch('rig_import._edge_agreement', return_value=False) as check:
+            self.assertFalse(_preserves_morph_winding(triangles, baked, shifts, morphs, budget))
+        self.assertTrue(check.called)
+        self.assertLessEqual(check.call_args.args[0].shape[2], budget // (512*21*(targets+1)))
+
+    def test_geometry_limits_precede_bind_subdivision(self):
+        delta = [[0, 0, 0], [0, 0, 0], [1, 0, 0]]
+        path = self.synthetic(1, 0, child_y=.1, morphs=[(delta, 0), (delta, 0)])
+        with patch('rig_import._consistent_bind_shapes') as check:
+            with self.assertRaises(RigError) as caught:
+                load_character_model(path, limits=merge_limits({'morphs': 1}))
+        self.assertEqual(caught.exception.report['code'], 'RIG_LIMIT_MORPHS')
+        check.assert_not_called()
 
     def test_weighted_rest_and_morph_normals(self):
         vertices = [[0, 0, 0], [1000, 0, 0], [0, 5e-7, 0]]
