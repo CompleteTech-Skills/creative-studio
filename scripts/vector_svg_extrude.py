@@ -12,12 +12,12 @@ from fractions import Fraction
 import numpy as np
 
 from rig_models import Geometry, Mesh
-from typography_caps import MAX_POINTS, _contains, _signed_area2, triangulate_rings
+from typography_caps import MAX_POINTS, _containers, _validate_rings, triangulate_rings
 from vector_svg import Shape, _apply
 
 
-def _source_windings(rings):
-    """Validate source contours and return exact winding signs before rounding."""
+def _source_topology(rings):
+    """Validate source contours and return exact winding signs and nesting before rounding."""
     def intersects(a, b, c, d):
         if any(max(x, y) < min(z, w) or max(z, w) < min(x, y)
                for x, y, z, w in zip(a, b, c, d)):
@@ -55,7 +55,7 @@ def _source_windings(rings):
         if area2 == 0:
             raise ValueError('Outline has no area.')
         signs.append(1 if area2 > 0 else -1)
-    return signs
+    return signs, _containers(exact_rings)
 
 
 def extrude_shape(shape, matrix, meters_per_unit, thickness_m):
@@ -102,7 +102,7 @@ def extrude_shape(shape, matrix, meters_per_unit, thickness_m):
                for point in points):
             raise ValueError('Invalid outline coordinate.')
         source_rings.append(points)
-    signs = _source_windings(source_rings)
+    signs, containers = _source_topology(source_rings)
     rings = []
     for points in source_rings:
         ring = []
@@ -110,20 +110,20 @@ def extrude_shape(shape, matrix, meters_per_unit, thickness_m):
             x, y = _apply(matrix, point)
             ring.append((x * meters_per_unit, -y * meters_per_unit))
         rings.append(ring)
-    # Validate all contours before dropping nonzero boundaries that do not
-    # change the filled region, so ignored rings cannot hide invalid geometry.
-    triangulate_rings(rings)
+    # Validate every boundary before nonzero fill can discard any of them.
+    rings, areas, transformed_containers = _validate_rings(rings)
+    if transformed_containers != containers:
+        raise ValueError('Transform rounding changed outline nesting.')
     # Positive scale preserves winding. Flipping Y reverses the matrix orientation.
     orientation = -1 if determinant > 0 else 1
-    for ring, sign in zip(rings, signs):
-        if _signed_area2(ring) * orientation * sign <= 0:
+    for area, sign in zip(areas, signs):
+        if area * orientation * sign <= 0:
             raise ValueError("Transform rounding changed outline winding.")
     if shape.fill_rule == 'nonzero':
         # A common sign change leaves zero winding sums unchanged.
         active = []
         for i, ring in enumerate(rings):
-            outside = sum(signs[j] for j, other in enumerate(rings)
-                          if i != j and _contains(other, ring[0]))
+            outside = sum(signs[j] for j in containers[i])
             if (outside == 0) != (outside + signs[i] == 0):
                 active.append(ring)
         rings = active
