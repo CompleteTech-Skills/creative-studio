@@ -51,8 +51,12 @@ def _color(material):
     require(not set(material) - {'name', 'pbrMetallicRoughness', 'alphaMode'},
             'MODEL3D_3MF_APPEARANCE', 'Only solid base colors are supported.')
     pbr = material.get('pbrMetallicRoughness', {})
-    require(not set(pbr) - {'baseColorFactor'} and material.get('alphaMode', 'OPAQUE') == 'OPAQUE',
-            'MODEL3D_3MF_APPEARANCE', 'Textures, PBR parameters and transparency are unsupported.')
+    require(not set(pbr) - {'baseColorFactor', 'metallicFactor', 'roughnessFactor'}
+            and material.get('alphaMode', 'OPAQUE') == 'OPAQUE',
+            'MODEL3D_3MF_APPEARANCE', 'Textures and transparency are unsupported.')
+    # Both factors default to 1 in glTF. Match the explicit Model3D diffuse profile.
+    require(pbr.get('metallicFactor') == 0 and pbr.get('roughnessFactor') == 0.65,
+            'MODEL3D_3MF_APPEARANCE', '3MF requires explicit metallicFactor=0 and roughnessFactor=0.65.')
     color = pbr.get('baseColorFactor', [1, 1, 1, 1])
     require(color[3] == 1, 'MODEL3D_3MF_APPEARANCE', 'Only opaque solid colors are supported.')
     def channel(v):
@@ -307,7 +311,9 @@ def write_3mf(geometry: Geometry, *, limits=None) -> bytes:
     the input determines stable resource IDs. Positions and normals must be
     real numeric Nx3 NumPy arrays. Position elements must be at most 64
     bits wide. Triangles must be integer Nx3 NumPy arrays. Vertex attributes
-    must be a dictionary containing at most NORMAL. Unsupported appearances fail.
+    must be a dictionary containing at most NORMAL. Each assigned material
+    must be opaque and specify metallicFactor=0 and roughnessFactor=0.65
+    in pbrMetallicRoughness. An omitted baseColorFactor means white.
     Inward shells must be strictly enclosed in positive material of the same
     mesh. Cavity walls may not touch or intersect other shells. Conversion
     must preserve each shell's orientation. All meshes share a limit of

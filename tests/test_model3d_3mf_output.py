@@ -22,13 +22,19 @@ REL = '{http://schemas.openxmlformats.org/package/2006/relationships}'
 CT = '{http://schemas.openxmlformats.org/package/2006/content-types}'
 
 
+def diffuse(name='white', color=None):
+    pbr = {'metallicFactor': 0, 'roughnessFactor': 0.65}
+    if color is not None:
+        pbr['baseColorFactor'] = color
+    return {'name': name, 'pbrMetallicRoughness': pbr}
+
+
 def fixture():
     points = np.array([[0., 0., 0.], [2., 0., 0.], [0., 3., 0.], [0., 0., 4.]])
     faces = np.array([[0, 2, 1], [0, 1, 3], [0, 3, 2], [1, 2, 3]])
     return Geometry([Mesh('one', points, faces, 0, name='Red & part'),
                      Mesh('two', points + [5, 1, 2], faces, 1, name='左側')],
-                    [{'name': 'red', 'pbrMetallicRoughness': {'baseColorFactor': [1, 0, 0, 1]}},
-                     {'name': '青', 'pbrMetallicRoughness': {'baseColorFactor': [0, 0, 1, 1]}}])
+                    [diffuse('red', [1, 0, 0, 1]), diffuse('青', [0, 0, 1, 1])])
 
 
 def nested_tetrahedra(*scales):
@@ -38,7 +44,7 @@ def nested_tetrahedra(*scales):
     mesh.positions = np.vstack([center + abs(s) * (mesh.positions - center) for s in scales])
     mesh.triangles = np.vstack([(mesh.triangles if s > 0 else mesh.triangles[:, ::-1]) + 4*i
                                 for i, s in enumerate(scales)])
-    return Geometry([mesh], [{}])
+    return Geometry([mesh], [diffuse()])
 
 
 def unit_cube():
@@ -95,6 +101,34 @@ class Output(unittest.TestCase):
         resources = root.find(CORE + 'resources')
         self.assertEqual(resources.find(CORE + 'basematerials')[0].get('displaycolor'), '#BC0A00FF')
         self.assertEqual([o.get('pindex') for o in resources.findall(CORE + 'object')], ['0', '0'])
+
+    def test_rejects_implicit_and_explicit_pbr_shading(self):
+        for material in (
+                {},
+                {'pbrMetallicRoughness': {}},
+                {'pbrMetallicRoughness': {'baseColorFactor': [1, 0, 0, 1]}},
+                {'pbrMetallicRoughness': {'metallicFactor': 0}},
+                {'pbrMetallicRoughness': {'roughnessFactor': 0.65}},
+                {'pbrMetallicRoughness': {'metallicFactor': 1, 'roughnessFactor': 1}},
+                {'pbrMetallicRoughness': {'metallicFactor': 0.5, 'roughnessFactor': 0.65}},
+                {'pbrMetallicRoughness': {'metallicFactor': 0, 'roughnessFactor': 1}}):
+            g = fixture()
+            g.meshes = g.meshes[1:]
+            g.materials[1] = material
+            with self.subTest(material=material):
+                with self.assertRaises(RigError) as error:
+                    write_3mf(g)
+                self.assertEqual(error.exception.report['code'], 'MODEL3D_3MF_APPEARANCE')
+
+    def test_diffuse_profile_defaults_to_white(self):
+        g = fixture()
+        g.materials[0] = diffuse()
+        g.materials[1] = {}
+        g.meshes[1].material = 0
+        with zipfile.ZipFile(io.BytesIO(write_3mf(g))) as z:
+            model = ET.fromstring(z.read('3D/3dmodel.model'))
+        base, = model.iter(CORE + 'base')
+        self.assertEqual(base.get('displaycolor'), '#FFFFFFFF')
 
     def test_volume_checks_only_scan_component_vertices(self):
         g = fixture()
@@ -325,7 +359,7 @@ class Output(unittest.TestCase):
         points = np.ldexp(np.column_stack((i, i*i, i+1)), exponent)
         faces = [[j, (j+1) % 32, 32] for j in range(32)]
         faces += [[(j+1) % 32, j, 33] for j in range(32)]
-        g = Geometry([Mesh('a', points, np.array(faces))], [{}])
+        g = Geometry([Mesh('a', points, np.array(faces))], [diffuse()])
         with patch('opencad_3mf._solid', side_effect=AssertionError('unexpected solid check')):
             with self.assertRaises(RigError) as error:
                 write_3mf(g, limits={'memory_bytes': 200000})
@@ -401,7 +435,7 @@ class Output(unittest.TestCase):
         for field in ('name', 'id', 'material'):
             mesh = fixture().meshes[0]
             mesh.id = 'a'
-            g = Geometry([mesh], [{}])
+            g = Geometry([mesh], [diffuse()])
             if field == 'material':
                 g.materials[0]['name'] = name
             elif field == 'id':
@@ -433,7 +467,7 @@ class Output(unittest.TestCase):
     def test_rejections_and_budgets(self):
         for mutate in (lambda g: g.meshes[0].attributes.update(COLOR_0=np.ones((4, 4))),
                        lambda g: g.materials[0].update(alphaMode='BLEND'),
-                       lambda g: g.materials[0]['pbrMetallicRoughness'].update(metallicFactor=0.5),
+                       lambda g: g.materials[0]['pbrMetallicRoughness'].update(baseColorFactor=[1, 0, 0, 0.5]),
                        lambda g: g.meshes[0].morphs.update(m={'POSITION': np.zeros((4, 3))}),
                        lambda g: setattr(g.meshes[0], 'name', 'bad\x00name'),
                        lambda g: setattr(g.meshes[0], 'name', 'bad\nname')):
