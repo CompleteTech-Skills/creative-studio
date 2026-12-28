@@ -32,7 +32,7 @@ class ConversionTest(unittest.TestCase):
             ('continuous', (0, 1, 0), (.7, -math.pi/2, -1.2), (0, 1, 0), None),
             ('fixed', (0, 0, .4), (math.pi, 0, 0), None, None),
         ]
-        basis = [[0, -1, 0, 0], [0, 0, 1, 0], [1, 0, 0, 0], [0, 0, 0, 1]]
+        basis = [[0, 1, 0, 0], [0, 0, 1, 0], [1, 0, 0, 0], [0, 0, 0, 1]]
         inverse = [list(row) for row in zip(*basis)]
         original = converted = restored = transform((0, 0, 0), (0, 0, 0))
         for kind, xyz, rpy, axis, limits in joints:
@@ -41,7 +41,7 @@ class ConversionTest(unittest.TestCase):
             self.assertEqual(c['limits'], limits)
             self.assertEqual(u['limits'], limits)
             if axis:
-                self.assertEqual(tuple(c['axis']), (-axis[1], axis[2], axis[0]))
+                self.assertEqual(tuple(c['axis']), (axis[1], axis[2], axis[0]))
                 self.assertEqual(tuple(u['axis']), axis)
             original = mul(original, transform(xyz, rpy))
             restored = mul(restored, transform(u['xyz'], u['rpy']))
@@ -53,6 +53,36 @@ class ConversionTest(unittest.TestCase):
             converted = mul(converted, q)
             self.assert_matrix(restored, original)
             self.assert_matrix(converted, mul(mul(basis, original), inverse))
+
+    def test_handedness_and_actuated_joint(self):
+        def mapped(v):
+            return urdf.to_canonical('fixed', v, (0, 0, 0))['translation']
+
+        forward, left, up = (mapped(v) for v in ((1, 0, 0), (0, 1, 0), (0, 0, 1)))
+        cross = (forward[1]*left[2] - forward[2]*left[1],
+                 forward[2]*left[0] - forward[0]*left[2],
+                 forward[0]*left[1] - forward[1]*left[0])
+        self.assertEqual(cross, up)
+        joint = urdf.to_canonical('revolute', (0, 0, 0), (0, 0, 0), (0, 0, 1), (-2, 2))
+        self.assertEqual(joint['axis'], (0, 1, 0))
+        # A positive quarter turn about canonical +Y takes +Z to +X.
+        self.assertEqual(mapped((0, 1, 0)), (1, 0, 0))
+        turn = transform((0, 0, 0), (0, math.pi/2, 0))
+        endpoint = tuple(sum(turn[i][j] * forward[j] for j in range(3)) for i in range(3))
+        for actual, expected in zip(endpoint, mapped((0, 1, 0))):
+            self.assertAlmostEqual(actual, expected, delta=1e-12)
+
+    def test_near_gimbal_lock_reconstructs_both_poles(self):
+        for sign in (-1, 1):
+            for cp in (1.2e-12, 5e-9, 2e-8):
+                with self.subTest(sign=sign, cp=cp):
+                    rpy = (.7, sign * (math.pi/2 - cp), -1.2)
+                    c = urdf.to_canonical('fixed', (0, 0, 0), rpy)
+                    u = urdf.to_urdf('fixed', c['translation'], c['rotation'])
+                    a, b = transform((0, 0, 0), rpy), transform(u['xyz'], u['rpy'])
+                    for row_a, row_b in zip(a, b):
+                        for actual, expected in zip(row_b, row_a):
+                            self.assertAlmostEqual(actual, expected, delta=1e-7)
 
     def test_invalid(self):
         for kind, axis, limits in [('revolute', (0,0,0), (0,1)), ('prismatic', (1,0,0), (2,1)),

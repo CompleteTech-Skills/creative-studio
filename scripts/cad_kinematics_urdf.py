@@ -1,14 +1,16 @@
 """Numeric URDF joint frame conversion, with column-vector transforms.
 
-ROS X forward/Y left/Z up maps to canonical Z forward/-X left/Y up.
+ROS X forward/Y left/Z up maps to canonical Z forward/X left/Y up.
+The rig contract calls +X right; the ROS left label describes the source
+frame's orientation and does not relabel the canonical axis.
 Both parent and child bases change, so rotations are conjugated. RPY is
 fixed-axis XYZ (Rz @ Ry @ Rx), in radians. Axis magnitudes are preserved.
 These helpers do not parse XML or define an assembly schema.
 """
 import math
 
-# ROS vector (x, y, z) becomes (-y, z, x); determinant is +1.
-_C = ((0, -1, 0), (0, 0, 1), (1, 0, 0))
+# ROS vector (x, y, z) becomes (y, z, x); determinant is +1.
+_C = ((0, 1, 0), (0, 0, 1), (1, 0, 0))
 _CT = tuple(zip(*_C))
 
 
@@ -65,10 +67,10 @@ def _quaternion_matrix(rotation):
 
 
 def _matrix_rpy(m):
-    # atan2 retains accuracy near gimbal lock; at the singularity choose yaw 0.
+    # Near gimbal lock, couple roll and yaw to avoid amplifying rounding error.
     cp = math.hypot(m[0][0], m[1][0])
     pitch = math.atan2(-m[2][0], cp)
-    if cp < 1e-12:
+    if cp < 1e-8:
         return (math.atan2(-m[1][2], m[1][1]), pitch, 0.0)
     return (math.atan2(m[2][1], m[2][2]), pitch, math.atan2(m[1][0], m[0][0]))
 
