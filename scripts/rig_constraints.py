@@ -127,10 +127,10 @@ def apply_constraints(skeleton: dict, pose: dict, constraints: list[dict], *, or
     locked = set()
     lock_changes = set()
     for c in batch:
-        # Position constraints finish first, then the hinge lock fixes the frame
+        # Scale and position constraints finish first, then the hinge lock fixes the frame
         # seen by aim/copy-rotation and all subsequent angular constraints.
         name = c['bone']
-        if c['type'] not in ('copy-position', 'translation') and name in locks and name not in locked:
+        if c['type'] not in ('scale', 'copy-position', 'translation') and name in locks and name not in locked:
             bone = bones[name]
             values = result['bones'].setdefault(name, {})
             if any(not np.allclose(values.get(key, bone['rest'][key]), bone['rest'][key], rtol=0, atol=1e-8)

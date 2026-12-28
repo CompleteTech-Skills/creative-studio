@@ -141,6 +141,7 @@ class CadRigTests(unittest.TestCase):
         constraints = self.compile()
         rest = evaluate_fk(self.skeleton)['arm']
         target = rest[:3, 3] + 2 * rest[:3, 1]
+        constraints.append(dict(schema_version=1, id='scale-arm', type='scale', bone='arm'))
         constraints.append(dict(schema_version=1, id='copy-arm', type='copy-position',
                                 bone='arm', target='other'))
         constraints.append(dict(schema_version=1, id='aim-arm', type='aim', bone='arm',
