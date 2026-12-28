@@ -18,6 +18,7 @@ from itertools import product
 
 MAX_INSTANCES = 10000
 _ORTHOGONAL_TOLERANCE = 1e-9
+_RELATIVE_PLACEMENT_TOLERANCE = 1e-6
 
 
 def _number(value, name, *, zero=False):
@@ -92,9 +93,12 @@ def expand_pattern(pattern, plane, *, max_instances=MAX_INSTANCES):
             if count > limit:
                 raise ValueError('pattern exceeds max_instances')
             pitch = _number(pattern['pitch_diameter'], 'pitch_diameter')
-            chord = pitch * math.sin(math.pi / count)
-            if count > 1 and chord < diameter and not math.isclose(
-                    chord, diameter, rel_tol=2 * math.ulp(1.0)):
+            # Compare in units of pitch so a subnormal chord cannot round
+            # up to the clearance diameter.
+            chord_ratio = math.sin(math.pi / count)
+            clearance_ratio = diameter / pitch
+            if count > 1 and chord_ratio < clearance_ratio and not math.isclose(
+                    chord_ratio, clearance_ratio, rel_tol=2 * math.ulp(1.0)):
                 raise ValueError('bore clearance circles overlap or coincide')
             extent_x = extent_y = pitch / 2
             # Multiplication and division round each angle. Allow two ulps
@@ -122,11 +126,6 @@ def expand_pattern(pattern, plane, *, max_instances=MAX_INSTANCES):
     except (KeyError, TypeError) as exc:
         raise ValueError('missing or invalid pattern or plane field') from exc
 
-    # Bound every world component before building the placement list.
-    if not all(math.isfinite(abs(c) + abs(a)*extent_x + abs(b)*extent_y)
-               for c, a, b in zip(center, x, y)):
-        raise ValueError('pattern coordinates exceed finite range')
-
     def centers():
         if kind == 'bolt_circle':
             offsets = ((extent_x * math.cos(2 * math.pi * i / count),
@@ -139,6 +138,9 @@ def expand_pattern(pattern, plane, *, max_instances=MAX_INSTANCES):
         for u, v in offsets:
             offset = tuple(u*a + v*b for a, b in zip(x, y))
             point = tuple(c + o for c, o in zip(center, offset))
+            # A rotated circle can fit even if its enclosing square overflows.
+            if not all(map(math.isfinite, point)):
+                raise ValueError('pattern coordinates exceed finite range')
             yield point, offset
 
     # Spatial buckets find all potentially overlapping rounded world centers
@@ -148,8 +150,17 @@ def expand_pattern(pattern, plane, *, max_instances=MAX_INSTANCES):
 
     # Neighboring coordinates differ by at most three diameters. For huge
     # bores scale before subtraction so even a sum of three products fits.
-    scale = 0.125 if diameter > sys.float_info.max / 16 else 1.0
-    placement_tolerance = diameter * 1e-6
+    point_scale = 0.125 if diameter > sys.float_info.max / 16 else 1.0
+    # Scale subnormal gaps up only after subtracting any common translation.
+    # Otherwise individual projection products can round by a large fraction
+    # of the gap before fsum sees them.
+    gap_scale = 1.0 / sys.float_info.min if diameter < sys.float_info.min else 1.0
+    clearance_scale = point_scale * gap_scale
+    scaled_diameter = diameter * clearance_scale
+    # In world units the cap can round up to a whole subnormal step or
+    # down to zero. Apply it separately in projection units for clearance.
+    scaled_tolerance = scaled_diameter * _RELATIVE_PLACEMENT_TOLERANCE
+    placement_tolerance = diameter * _RELATIVE_PLACEMENT_TOLERANCE
 
     def check_step(previous, current, expected):
         actual = tuple(b - a for a, b in zip(previous, current))
@@ -161,11 +172,9 @@ def expand_pattern(pattern, plane, *, max_instances=MAX_INSTANCES):
     for point, offset in centers():
         # Translation can distort the pattern within the plane even when
         # the rounded centers still satisfy clearance. Check all three axes.
-        allowance = min(placement_tolerance,
-                        2 * math.hypot(*(math.ulp(c) for c in point))
-                        + 8 * math.ulp(diameter))
+        allowance = 2 * math.hypot(*(math.ulp(c) for c in point)) + 8 * math.ulp(diameter)
         displacement = tuple(p - c for p, c in zip(point, center))
-        if math.dist(displacement, offset) > allowance:
+        if math.dist(displacement, offset) > min(placement_tolerance, allowance):
             raise ValueError('world coordinates cannot preserve the bore offset')
         # Combining projected offsets can erase a small step even at the
         # origin. Compare row-major neighbors with independently projected pitches.
@@ -177,18 +186,17 @@ def expand_pattern(pattern, plane, *, max_instances=MAX_INSTANCES):
         points.append(point)
         key = tuple((n * dd) // (d * dn)
                     for n, d in (coordinate.as_integer_ratio() for coordinate in point))
-        scaled_point = tuple(c * scale for c in point)
+        scaled_point = tuple(c * point_scale for c in point)
         for delta in product((-2, -1, 0, 1, 2), repeat=3):
             neighbor = tuple(k + step for k, step in zip(key, delta))
             for other, other_allowance in buckets.get(neighbor, ()):
-                difference = tuple(a - b for a, b in zip(scaled_point, other))
+                difference = tuple((a - b) * gap_scale for a, b in zip(scaled_point, other))
                 distance = math.hypot(math.fsum(a*b for a, b in zip(difference, x)),
                                       math.fsum(a*b for a, b in zip(difference, y)))
                 # Permit normal coordinate rounding, but never hide a material
                 # loss of clearance at very large translations.
-                pair_allowance = min(placement_tolerance,
-                                     allowance + other_allowance + offset_allowance)
-                if distance < (diameter - pair_allowance) * scale:
+                pair_allowance = (allowance + other_allowance + offset_allowance) * clearance_scale
+                if distance < scaled_diameter - min(scaled_tolerance, pair_allowance):
                     raise ValueError('world coordinates cannot preserve bore clearance')
         buckets.setdefault(key, []).append((scaled_point, allowance))
 

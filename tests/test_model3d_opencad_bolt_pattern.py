@@ -107,6 +107,50 @@ class BoltPatternTests(unittest.TestCase):
             expand_pattern({**pattern, 'count': 2, 'pitch_diameter': 2 * tiny,
                             'clearance_diameter': 3 * tiny}, plane)
 
+    def test_subnormal_clearance_projection(self):
+        tiny = math.ulp(0.)
+        plane = {'center': (0, 0, 0), 'normal': (0, 0, 1), 'reference': (1, 1, 0)}
+        circle = {'type': 'bolt_circle', 'count': 2, 'pitch_diameter': 6 * tiny,
+                  'clearance_diameter': 6 * tiny}
+        grid = {'type': 'rect_grid', 'columns': 3, 'rows': 1,
+                'pitch_x': 6 * tiny, 'pitch_y': 0, 'clearance_diameter': 6 * tiny}
+        # Both gaps round to (4, 4, 0) in units of tiny, shorter than six.
+        for pattern in (circle, grid):
+            with self.subTest(kind=pattern['type']), self.assertRaisesRegex(ValueError, 'clearance'):
+                expand_pattern(pattern, plane)
+        # A large common translation must cancel before scaling up the gap.
+        aligned = {**plane, 'reference': (1, 0, 0), 'center': (0, 0, 1e308)}
+        centers = [p['center'] for p in expand_pattern(circle, aligned)]
+        self.assertEqual(centers, [(3 * tiny, 0, 1e308), (-3 * tiny, 0, 1e308)])
+
+    def test_subnormal_clearance_tolerance_cannot_round_up(self):
+        # The rounded gap loses one unit, almost twice the permitted one ppm.
+        diameter = 500001 * math.ulp(0.)
+        plane = {'center': (0, 0, 0), 'normal': (0, 0, 1), 'reference': (1, 0, 0)}
+        circle = {'type': 'bolt_circle', 'count': 2, 'pitch_diameter': diameter,
+                  'clearance_diameter': diameter}
+        with self.assertRaisesRegex(ValueError, 'clearance'):
+            expand_pattern(circle, plane)
+
+    def test_subnormal_oblique_tangency(self):
+        # (3, 4, 12) has length 13. Both centers are exactly representable.
+        tiny = math.ulp(0.)
+        plane = {'center': (0, 0, 0), 'normal': (4, -3, 0), 'reference': (3, 4, 12)}
+        circle = {'type': 'bolt_circle', 'count': 2, 'pitch_diameter': 26 * tiny,
+                  'clearance_diameter': 26 * tiny}
+        centers = [p['center'] for p in expand_pattern(circle, plane)]
+        self.assertEqual(centers, [(3 * tiny, 4 * tiny, 12 * tiny),
+                                   (-3 * tiny, -4 * tiny, -12 * tiny)])
+
+    def test_subnormal_chord_cannot_round_up_to_clearance(self):
+        tiny = math.ulp(0.)
+        plane = {'center': (0, 0, 0), 'normal': (0, 0, 1), 'reference': (1, 0, 0)}
+        # The nominal chord is 7/sqrt(2) units, even though the radius rounds to 4.
+        circle = {'type': 'bolt_circle', 'count': 4, 'pitch_diameter': 7 * tiny,
+                  'clearance_diameter': 5 * tiny}
+        with self.assertRaisesRegex(ValueError, 'overlap'):
+            expand_pattern(circle, plane)
+
     def test_dense_circle_tangency_and_overlap(self):
         plane = {'center': (0, 0, 0), 'normal': (0, 0, 1), 'reference': (1, 0, 0)}
         chord = .2 * math.sin(math.pi / 360)
@@ -127,6 +171,20 @@ class BoltPatternTests(unittest.TestCase):
                 self.assertEqual(centers[1], (0, 0, 0))
                 for outer in (centers[0], centers[2]):
                     self.assertTrue(math.isclose(math.hypot(*outer), 1e308))
+
+    def test_large_translated_circle_checks_actual_centers(self):
+        plane = {'center': (8e307, 0, 0), 'normal': (0, 0, 1), 'reference': (1, 1, 0)}
+        circle = {'type': 'bolt_circle', 'count': 4, 'pitch_diameter': 1.6e308,
+                  'clearance_diameter': 1e307}
+        centers = [p['center'] for p in expand_pattern(circle, plane)]
+        self.assertEqual(len(centers), 4)
+        component = 8e307 / math.sqrt(2)
+        for (x, y, z), (sx, sy) in zip(centers, ((1, 1), (-1, 1), (-1, -1), (1, -1))):
+            self.assertTrue(math.isclose(x, 8e307 + sx * component))
+            self.assertTrue(math.isclose(y, sy * component))
+            self.assertEqual(z, 0)
+        with self.assertRaisesRegex(ValueError, 'finite range'):
+            expand_pattern(circle, {**plane, 'center': (1.3e308, 0, 0)})
 
     def test_oblique_rounding_cannot_hide_overlap(self):
         plane = {'center': (1e15, 0, 0), 'normal': (1, -1, 0),
