@@ -1,4 +1,4 @@
-import {Box3, Matrix4, MathUtils, Quaternion, Vector3} from './vendor/build/three.module.min.js';
+import {Box3, Matrix4, MathUtils, Mesh, Quaternion, Vector3} from './vendor/build/three.module.min.js';
 
 /* Inputs are already evaluated: their matrixWorld and bone transforms must be current.
    Extents are world-axis aligned, so placement changes do not affect their sizes.
@@ -17,10 +17,12 @@ function measure(root) {
     vertices += count;
     triangles += Math.floor((geometry.index?.count ?? count) / 3);
     const instances = object.isInstancedMesh ? object.count : 1;
+    const morphMesh = object.isInstancedMesh && object.morphTexture ? new Mesh(geometry) : null;
     for (let instance = 0; instance < instances; instance++) {
       if (object.isInstancedMesh) object.getMatrixAt(instance, instanceMatrix);
+      if (morphMesh) object.getMorphAt(instance, morphMesh);
       for (let i = 0; i < count; i++) {
-        object.getVertexPosition(i, point);
+        (morphMesh || object).getVertexPosition(i, point);
         if (object.isInstancedMesh) point.applyMatrix4(instanceMatrix);
         box.expandByPoint(point.applyMatrix4(object.matrixWorld));
       }
@@ -43,7 +45,8 @@ export function comparePoses(rootA, rootB) {
     const qa = new Quaternion().copy(as[0].quaternion).normalize();
     const qb = new Quaternion().copy(bs[0].quaternion).normalize();
     const degrees = MathUtils.radToDeg(2 * Math.acos(Math.min(1, Math.abs(qa.dot(qb)))));
-    joints.push({id, degrees, flagged: degrees > 1});
+    // acos magnifies floating-point error near zero; keep the boundary stable.
+    joints.push({id, degrees, flagged: degrees > 1 + 1e-9});
   }
   return {a, b, delta: {vertices: b.vertices - a.vertices, triangles: b.triangles - a.triangles,
     extents: b.extents.map((value, i) => value - a.extents[i])}, joints, ambiguous, unmatched};

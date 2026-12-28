@@ -62,12 +62,14 @@ assert.ok(Math.abs(posed[1] - Math.SQRT1_2) < 1e-6);
 
 const c = new THREE.Group(), d = new THREE.Group();
 bone(c, 'exact'); bone(d, 'exact', 1);
+bone(c, 'offsetExact', 22); bone(d, 'offsetExact', 23);
 bone(c, ''); bone(d, '');
 const idA = bone(c, 'differentA'), idB = bone(d, 'differentB');
 idA.userData.hatchBone = {id: 'canonical'}; idB.userData.hatchBone = {id: 'canonical'};
 c.updateMatrixWorld(true); d.updateMatrixWorld(true);
 const edge = comparePoses(c, d);
 assert.equal(edge.joints.find(j => j.id === 'exact').flagged, false);
+assert.equal(edge.joints.find(j => j.id === 'offsetExact').flagged, false);
 assert.ok(edge.joints.some(j => j.id === 'canonical'));
 assert.deepEqual(edge.ambiguous, ['']);
 assert.deepEqual(edge.a.extents, [0, 0, 0]);
@@ -98,6 +100,14 @@ const instanceRoot = new THREE.Group(); instanceRoot.add(instances); instanceRoo
 const instanceMetrics = comparePoses(instanceRoot, instanceRoot).a;
 assert.ok(Math.abs(instanceMetrics.extents[0] - 1) < 1e-6);
 assert.ok(Math.abs(instanceMetrics.extents[1] - 11) < 1e-6);
+// Each instance has its own morph weights, independent of the source mesh.
+m.morphTargetInfluences[0] = 0;
+instances.setMorphAt(0, m);
+m.morphTargetInfluences[0] = 1;
+instances.setMorphAt(1, m);
+const morphedInstanceMetrics = comparePoses(instanceRoot, instanceRoot).a;
+assert.ok(Math.abs(morphedInstanceMetrics.extents[0] - 1) < 1e-6);
+assert.ok(Math.abs(morphedInstanceMetrics.extents[1] - 12) < 1e-6);
 instances.count = 0;
 assert.deepEqual(comparePoses(instanceRoot, instanceRoot).a.extents, [0, 0, 0]);
 
