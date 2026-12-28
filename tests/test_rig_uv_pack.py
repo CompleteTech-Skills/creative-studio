@@ -35,6 +35,11 @@ def fixture(sizes=((4, 6), (7, 3), (5, 5), (3, 4))):
     return Geometry(meshes, materials, images, textures, [{'wrapS': 33071, 'wrapT': 33071, 'magFilter': 9728, 'minFilter': 9728}])
 
 
+def png_chunk(kind, data):
+    return (struct.pack('>I', len(data)) + kind + data
+            + struct.pack('>I', zlib.crc32(kind + data)))
+
+
 class AtlasTests(unittest.TestCase):
     def test_unsafe_sampler_combinations(self):
         for mag, minimum in [(9729, 9729), (9728, 9729), (9729, 9728)]:
@@ -159,6 +164,29 @@ class AtlasTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'budget'):
                 pack_atlas(fixture_prebuilt, (8192, 4096))
 
+    def test_grayscale_transparency_after_export(self):
+        # Each row contains the keyed sample followed by opaque black.
+        for depth, key, row, gray in [(1, 1, b'\x80', 255), (2, 1, b'\x40', 85),
+                                      (4, 9, b'\x90', 153), (8, 9, b'\x09\x00', 9)]:
+            with self.subTest(depth=depth), tempfile.TemporaryDirectory() as td:
+                header = struct.pack('>IIBBBBB', 2, 1, depth, 0, 0, 0, 0)
+                png = (b'\x89PNG\r\n\x1a\n' + png_chunk(b'IHDR', header)
+                       + png_chunk(b'tRNS', struct.pack('>H', key))
+                       + png_chunk(b'IDAT', zlib.compress(b'\0' + row))
+                       + png_chunk(b'IEND', b''))
+                g = fixture([(2, 1)])
+                g.materials[0]['alphaMode'] = 'MASK'
+                g.images[0] = TextureImage('gray', 'image/png', png)
+                destination = Path(td) / 'packed'
+                export_atlas(g, (2, 1), 0, destination)
+                doc = read_gltf(destination / 'model.glb')
+                buffer, offset, length, _ = doc.view(doc.json['images'][0]['bufferView'])
+                atlas = destination / 'atlas.png'
+                self.assertEqual(buffer[offset:offset+length], atlas.read_bytes())
+                with Image.open(atlas) as image:
+                    self.assertEqual(image.getpixel((0, 0)), (gray, gray, gray, 0))
+                    self.assertEqual(image.getpixel((1, 0)), (0, 0, 0, 255))
+
     def test_16_bit_grayscale_rejected(self):
         g = fixture()
         image = Image.fromarray(np.array([[16384, 49152]], dtype=np.uint16))
@@ -168,16 +196,12 @@ class AtlasTests(unittest.TestCase):
             pack_atlas(g, (24, 24))
 
     def test_16_bit_color_rejected_before_conversion(self):
-        def chunk(kind, data):
-            return (struct.pack('>I', len(data)) + kind + data
-                    + struct.pack('>I', zlib.crc32(kind + data)))
-
         for color_type, channels in [(2, 3), (4, 2), (6, 4)]:
             with self.subTest(color_type=color_type):
                 header = struct.pack('>IIBBBBB', 2, 1, 16, color_type, 0, 0, 0)
                 row = b'\0' + b'\x12\x00' * channels + b'\x12\xff' * channels
-                png = (b'\x89PNG\r\n\x1a\n' + chunk(b'IHDR', header)
-                       + chunk(b'IDAT', zlib.compress(row)) + chunk(b'IEND', b''))
+                png = (b'\x89PNG\r\n\x1a\n' + png_chunk(b'IHDR', header)
+                       + png_chunk(b'IDAT', zlib.compress(row)) + png_chunk(b'IEND', b''))
                 g = fixture()
                 g.images[0] = TextureImage('precise', 'image/png', png)
                 with self.assertRaisesRegex(ValueError, '16-bit'):

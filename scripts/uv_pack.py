@@ -142,6 +142,11 @@ def pack_atlas(source: Geometry, size: tuple[int, int], padding_px: int = 0):
     for original, (img, _), (x, y, w, h) in zip(source.meshes, images, rects):
         _decode_texture(img.data, DEFAULT_LIMITS, atlas_pixels)
         with Image.open(BytesIO(img.data)) as picture:
+            # Pillow expands 2- and 4-bit grayscale samples to 8 bits
+            # but leaves the tRNS key in the original sample range.
+            depth, color_type = img.data[24:26]
+            if color_type == 0 and depth in (2, 4) and 'transparency' in picture.info:
+                picture.info['transparency'] *= 255 // ((1 << depth) - 1)
             with picture.convert('RGBA') as tile:
                 if linear:
                     # A bilinear footprint at a corner crosses both tile edges.
