@@ -89,6 +89,22 @@ class RasterTests(unittest.TestCase):
                     self.assertEqual(out['instance'][4, 3], expected)
                     self.assertEqual(out['depth'][4, 3], 8/3)
 
+    def test_translated_coplanar_ties(self):
+        # Both faces lie on z = -4 - x. Also exchange X and Y to test
+        # translation along the other image axis.
+        for axis in (0, 1):
+            self.world[:3, 3] = 0
+            self.world[axis, 3] = .1
+            order = [axis, 1-axis, 2]
+            small = np.array([[-1, -1, -3], [-1, 1, -3], [1, 0, -5]])
+            large = np.array([[-2, -1, -2], [-2, 1, -2], [2, 0, -6]])
+            faces = [self.triangle(small[:, order], 7), self.triangle(large[:, order], 3)]
+            for scene in (faces, faces[::-1]):
+                with self.subTest(axis=axis, first=scene[0]['instance_id']):
+                    out = rasterize(scene, self.world, self.projection, 9, 9, 1, 20)
+                    self.assertEqual(out['instance'][4, 4], 3)
+                    self.assertEqual(out['depth'][4, 4], 4.1)
+
     def test_shared_edge_depth_ignores_third_vertex(self):
         a = [-1.5, 1.5, -3]
         for b in ([1.5, -1.5, -3], [2, -2, -4]):
@@ -135,6 +151,23 @@ class RasterTests(unittest.TestCase):
                     np.testing.assert_array_equal(out['depth'][mask], depth)
                 else:
                     self.assertFalse(mask.any())
+
+    def test_coarse_world_spacing_preserves_actual_depth(self):
+        self.world[2, 3] = 1e16
+        z = 1e16 - 2
+        tri = self.triangle([[-1, -1, z], [1, -1, z], [0, 1, z]])
+        # Each noninteger plane rounds to the same world Z as the face.
+        # In the last case even the two planes round to the same Z.
+        for near, far in ((2.9, 20), (1, 1.9), (1.9, 20), (1, 2.9),
+                          (2, np.nextafter(2., 3.))):
+            with self.subTest(near=near, far=far):
+                self.projection[2, 2:] = [-(far + near) / (far - near),
+                                          -2 * far * near / (far - near)]
+                out = rasterize([tri], self.world, self.projection, 9, 9, near, far)
+                if near <= 2 <= far:
+                    self.assertEqual(out['depth'][4, 4], 2)
+                else:
+                    self.assertFalse(out['instance'].any())
 
     def test_far_plane_inclusive_clipping(self):
         self.projection[2, 2], self.projection[2, 3] = -5/3, -8/3

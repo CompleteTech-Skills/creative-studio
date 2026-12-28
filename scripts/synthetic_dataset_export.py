@@ -19,6 +19,7 @@ import camera3d_math
 MAX_PIXELS = 1_048_576
 MAX_TRIANGLES = 10_000
 MAX_PIXEL_WORK = 20_000_000
+_PLANE_REL_TOL = 128 * Fraction(math.ulp(1.0))
 
 
 def _clip(poly, plane, keep_above):
@@ -110,23 +111,28 @@ def rasterize(triangles, world_matrix, projection_matrix, width, height, near, f
     if (not math.isclose(projection[2, 2], expected_a, rel_tol=4*np.finfo(float).eps)
             or not math.isclose(projection[2, 3], expected_b, rel_tol=4*np.finfo(float).eps)):
         raise ValueError('near and far must match the projection')
-    rotation = world[:3, :3]
-    # Compute axial coordinates exactly from the supplied floats. Even
-    # subtracting the origin can round an outside vertex onto a plane.
-    basis = [(i, Fraction(float(v))) for i, v in enumerate(rotation[:, 2]) if v]
-    origin_z = sum(Fraction(float(world[i, 3])) * v for i, v in basis)
+    # Convert before subtraction and rotation. Rounding even a lateral
+    # coordinate can separate coplanar faces on the same viewing ray.
+    exact = np.vectorize(lambda v: Fraction(float(v)), otypes=[object])
+    rotation = exact(world[:3, :3])
+    origin = exact(world[:3, 3])
+    optics = exact(projection[:2, :3])
     near, far = Fraction(float(near)), Fraction(float(far))
     boundaries = {}
+    basis = [(i, v) for i, v in enumerate(rotation[:, 2]) if v]
     if len(basis) == 1 and abs(basis[0][1]) == 1:
-        # Preserve inclusive axis-aligned planes at their representable
-        # world coordinates, without extending them to adjacent floats.
+        # Accept the rounded world coordinate of an axis-aligned plane
+        # only if its depth error is tiny relative to the plane distance.
         axis, sign = basis[0]
-        origin = float(world[axis, 3])
         for plane in (near, far):
-            boundary = origin - float(sign) * float(plane)
-            if boundary != origin:
-                boundaries[boundary] = -plane
-    optics = np.array([[Fraction(float(v)) for v in row] for row in projection[:2, :3]])
+            boundary = float(origin[axis]) - float(sign) * float(plane)
+            if math.isfinite(boundary):
+                z = (Fraction(boundary) - origin[axis]) * sign
+                # Never snap across half the clipping interval, even
+                # when both planes round to the same world coordinate.
+                error = abs(z + plane)
+                if error <= plane * _PLANE_REL_TOL and 2 * error < far - near:
+                    boundaries[z] = -plane
     prepared = []
     semantics = {}
     work = 0
@@ -146,16 +152,11 @@ def rasterize(triangles, world_matrix, projection_matrix, width, height, near, f
         vertices = vertices[np.lexsort((vertices[:, 2], vertices[:, 1], vertices[:, 0]))]
         # For row vectors the rigid inverse rotation is right multiplication
         # by the camera basis. Subtract the origin before the dot products.
-        relative = vertices - world[:3, 3]
-        camera = relative @ rotation
-        if not np.isfinite(camera).all():
-            raise ValueError('camera-space coordinates must be finite')
-        poly = []
-        for vertex, (x, y, _) in zip(vertices, camera):
-            z = sum(Fraction(float(vertex[i])) * v for i, v in basis) - origin_z
-            if boundaries:
-                z = boundaries.get(vertex[axis], z)
-            poly.append(np.array([Fraction(float(x)), Fraction(float(y)), z]))
+        camera = (exact(vertices) - origin) @ rotation
+        poly = list(camera)
+        if boundaries:
+            for point in poly:
+                point[2] = boundaries.get(point[2], point[2])
         poly = _clip(poly, near, True)
         poly = _clip(poly, far, False)
         projected = [_project(point, optics, width, height) for point in poly]
