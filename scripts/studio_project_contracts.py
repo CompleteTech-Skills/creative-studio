@@ -19,6 +19,9 @@ _END = r'(?![\s\S])'
 _ID = dict(type='string', pattern=r'^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}' + _END)
 _PATH = dict(type='string', minLength=1, maxLength=1024,
              pattern=r'^(?!/)(?!.*(?:^|/)\.{1,2}(?:/|$))(?!.*//)[^\\:<>"|?*\x00-\x1f]+(?<!/)' + _END)
+# Characters mapped to zero by HFS+ FastUnicodeCompare (TN1150).
+_HFS_IGNORABLE = frozenset(map(chr, (*range(0x200c, 0x2010), *range(0x202a, 0x202f),
+                                     *range(0x206a, 0x2070), 0xfeff)))
 
 
 def _object(properties):
@@ -99,6 +102,8 @@ def validate_project(project):
             for path in target[field]:
                 existing_relative(path, profile='scene3d')
                 for part in path.split('/'):
+                    if not _HFS_IGNORABLE.isdisjoint(part):
+                        raise ValueError('STUDIO_PROJECT_SCHEMA: HFS+ ignorable character in path')
                     if len(part.encode('utf-8')) > 255:
                         raise ValueError('STUDIO_PROJECT_SCHEMA: path component exceeds 255 UTF-8 bytes')
                     if _hfs_units(part) > 255:

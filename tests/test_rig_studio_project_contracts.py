@@ -106,6 +106,29 @@ class StudioProjectTests(unittest.TestCase):
         value['targets'][0]['outputs'] = ['a', 'a-', 'a/child']
         self.reject(value)
 
+    def test_hfs_ignorable_path_characters(self):
+        ignorables = (*range(0x200c, 0x2010), *range(0x202a, 0x202f),
+                      *range(0x206a, 0x2070), 0xfeff)
+        for codepoint in ignorables:
+            for field in ('inputs', 'outputs'):
+                for pattern in ('dir/a{}b', 'a{}b/file'):
+                    with self.subTest(codepoint=codepoint, field=field, pattern=pattern):
+                        value = project()
+                        value['targets'][0][field] = [pattern.format(chr(codepoint))]
+                        with self.assertRaisesRegex(ValueError, 'HFS\\+ ignorable'):
+                            validate_project(value)
+
+    def test_hfs_ignorable_output_aliases(self):
+        left, right = 'out/ab', 'out/a\u200cb'
+        for first, second in ((left, right), (left, right + '/child'),
+                              (left + '/child', right)):
+            with self.subTest(first=first, second=second):
+                value = project()
+                value['targets'][0]['outputs'] = [first]
+                value['targets'][1]['outputs'] = [second]
+                with self.assertRaises(ValueError):
+                    validate_project(value)
+
     def test_casefolded_canonical_output_conflicts(self):
         for left, right in (('out/ß\u0301', 'out/sś'),
                             ('out/\u1fb3\u0323', 'out/\u03b1\u0323\u03b9'),
