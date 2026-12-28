@@ -100,7 +100,7 @@ class ClipTests(unittest.TestCase):
         self.assertEqual(rasterize(doc).getpixel((1, 5)), (128, 0, 128, 255))
 
     def test_clipped_group_rounds_after_combining_colors(self):
-        for opacity, alpha in (('.3', 77), ('.2999999999999999', 76)):
+        for opacity, alpha in (('.3', 77), ('.2999999999999999', 76), ('.29999999999999999', 76)):
             with self.subTest(opacity=opacity):
                 doc = document('<defs><clipPath id="c"><rect width="10" height="10"/></clipPath></defs>'
                                f'<g clip-path="url(#c)" opacity="{opacity}">'
@@ -110,6 +110,32 @@ class ClipTests(unittest.TestCase):
                 self.assertEqual([image.getpixel((x, 0)) for x in range(4)],
                                  [(255, 0, 0, alpha), (128, 0, 128, alpha),
                                   (0, 0, 255, alpha), (0, 0, 0, 0)])
+
+    def test_clipped_stroke_rounds_after_paint_and_group_opacity(self):
+        # Ten alpha units at half strength and 70% opacity give 3.5.
+        for outer, inner in (('70%', '1'), ('1', '70%')):
+            with self.subTest(outer=outer):
+                doc = document('<defs><clipPath id="c"><rect width="10" height="10"/></clipPath></defs>'
+                               f'<g opacity="{outer}"><g clip-path="url(#c)" opacity="{inner}">'
+                               '<path d="M0 1H10" stroke="#ff00000a" stroke-opacity=".5" stroke-width="2"/>'
+                               '</g></g>')
+                self.assertEqual(rasterize(doc).getpixel((0, 0)), (255, 0, 0, 4))
+
+    def test_clipped_pixels_round_after_parent_fade(self):
+        body = ('<defs><clipPath id="c"><rect width="1" height="1"/></clipPath></defs>'
+                '<rect width="1" height="1" fill="#ff000032" clip-path="url(#c)"/>'
+                '<rect x="1" width="1" height="1"/>')
+        group = document(f'<g opacity="29%">{body}</g>')
+        root = parse_svg(('<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10" opacity="29%">'
+                          f'{body}</svg>').encode())
+        for doc in (group, root):
+            self.assertEqual(rasterize(doc).getpixel((0, 0)), (255, 0, 0, 15))
+
+    def test_clipped_overlay_rounds_color_channels_after_blending(self):
+        doc = document('<defs><clipPath id="c"><rect width="10" height="10"/></clipPath></defs>'
+                       '<g clip-path="url(#c)"><rect width="1" height="1"/>'
+                       '<rect width="1" height="1" fill="rgba(50,0,0,29%)"/></g>')
+        self.assertEqual(rasterize(doc).getpixel((0, 0)), (15, 0, 0, 255))
 
     def test_group_composites_before_averaging_clip_edges(self):
         for edge in ('x="0.5"', 'y="0.5"'):

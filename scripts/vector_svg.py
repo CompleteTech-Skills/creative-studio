@@ -100,6 +100,7 @@ class Subpath:
 class Paint:
     color: tuple
     opacity: float
+    _exact_opacity: Fraction | None = field(default=None, repr=False, compare=False)
 
 
 @dataclass(frozen=True)
@@ -110,6 +111,7 @@ class Stroke:
     cap: str
     join: str
     miter_limit: float
+    _exact_opacity: Fraction | None = field(default=None, repr=False, compare=False)
 
 
 @dataclass(frozen=True)
@@ -124,6 +126,7 @@ class Shape:
     fill_rule: str
     stroke: Stroke | None
     clip: Clip | None = None
+    _exact_opacity: Fraction | None = field(default=None, repr=False, compare=False)
 
 
 def _artwork_equal(self, other):
@@ -169,6 +172,7 @@ class Group:
     opacity: float
     children: tuple
     clip: Clip | None = None
+    _exact_opacity: Fraction | None = field(default=None, repr=False, compare=False)
 
     __eq__ = _artwork_equal
 
@@ -225,6 +229,7 @@ class SvgDocument:
     unsupported: tuple
     sha256: str
     _exact_size: tuple | None = field(default=None, repr=False, compare=False)
+    _exact_opacity: Fraction | None = field(default=None, repr=False, compare=False)
 
     __eq__ = _artwork_equal
 
@@ -452,24 +457,24 @@ def _fraction(text, line):
     match = _length.fullmatch(text.strip(_ASCII_SPACE))
     if not match or match[2] not in ('', '%'):
         _fail('SVG_NUMBER', 'Expected an opacity as a number or a percentage.', line)
-    return min(1.0, max(0.0, _bounded(match[1], line) / (100 if match[2] else 1)))
+    return min(1, max(0, _exact_number(match[1], line) / (100 if match[2] else 1)))
 
 
 def _color(text, line):
     """Return ((r, g, b), alpha) for a CSS hexadecimal, rgb(), hsl() or named color."""
     text = text.strip(_ASCII_SPACE).lower()
     if text == 'transparent':
-        return (0, 0, 0), 0.0
+        return (0, 0, 0), 0
     if re.fullmatch('#(?:[0-9a-f]{3,4}|[0-9a-f]{6}|[0-9a-f]{8})', text):
         digits = text[1:] if len(text) > 5 else ''.join(digit * 2 for digit in text[1:])
         channels = [int(digits[index:index + 2], 16) for index in range(0, len(digits), 2)]
-        return tuple(channels[:3]), channels[3] / 255 if len(channels) == 4 else 1.0
+        return tuple(channels[:3]), Fraction(channels[3], 255) if len(channels) == 4 else 1
     if text in ImageColor.colormap:
-        return ImageColor.getrgb(text)[:3], 1.0
+        return ImageColor.getrgb(text)[:3], 1
     match = re.fullmatch(r'(rgb|hsl)a?\(([^()]*)\)', text)
     parts = re.split(r'[\s,/]+', match[2].strip(_ASCII_SPACE), maxsplit=4, flags=re.ASCII) if match else ()
     if len(parts) in (3, 4):
-        alpha = _fraction(parts[3], line) if len(parts) == 4 else 1.0
+        alpha = _fraction(parts[3], line) if len(parts) == 4 else 1
         if match[1] == 'rgb':
             values = [_numbers(part.removesuffix('%'), line, 1, 'SVG_COLOR', 'Expected one RGB channel.')
                       for part in parts[:3]]
@@ -480,7 +485,7 @@ def _color(text, line):
         elif all(part.endswith('%') for part in parts[1:3]):
             hue = _numbers(parts[0].removesuffix('deg'), line, 1, 'SVG_COLOR', 'Expected one hue angle.')
             if len(hue) == 1:
-                saturation, light = (_fraction(part, line) for part in parts[1:3])
+                saturation, light = (float(_fraction(part, line)) for part in parts[1:3])
                 reach = saturation * min(light, 1 - light)
 
                 def channel(offset):
@@ -1038,9 +1043,9 @@ class _Builder:
         if attributes.get('transform', '').strip(_ASCII_SPACE) not in ('', 'none'):
             self.omit('root-transform', root)
         layers = self.layers(root, inherited, own['display'] != 'none')
-        return SvgDocument(width, height, view_box, self.aspect(root),
-                           _fraction(own['opacity'], line), layers, tuple(self.unsupported), digest,
-                           (width_exact, height_exact))
+        opacity = _fraction(own['opacity'], line)
+        return SvgDocument(width, height, view_box, self.aspect(root), float(opacity), layers,
+                           tuple(self.unsupported), digest, (width_exact, height_exact), opacity)
 
     @staticmethod
     def aspect(root):
@@ -1240,7 +1245,8 @@ class _Builder:
             clip = self.element_clip(element, own)
             self.effects(element, own)
             children = (self.node(child, inherited) for child in element.children)
-            return Group(name, element.label, matrix, origin, opacity, tuple(child for child in children if child), clip)
+            return Group(name, element.label, matrix, origin, float(opacity),
+                         tuple(child for child in children if child), clip, opacity)
         if inherited['visibility'] != 'visible':
             return None
         clip = self.element_clip(element, own)
@@ -1258,7 +1264,7 @@ class _Builder:
                 self.omit('paint-order', element)
         if any(inherited[key].lower() != 'none' for key in ('marker-start', 'marker-mid', 'marker-end')):
             self.omit('marker', element)
-        return Shape(name, element.tag, matrix, origin, opacity, subpaths, fill, rule, stroke, clip)
+        return Shape(name, element.tag, matrix, origin, float(opacity), subpaths, fill, rule, stroke, clip, opacity)
 
     def paint(self, kind, element, style):
         value = style[kind].strip(_ASCII_SPACE)
@@ -1276,7 +1282,8 @@ class _Builder:
             self.omit(self.servers.get(decoded, 'gradient'), element)
             return None
         color, alpha = _color(style['color'] if value.lower() == 'currentcolor' else value, element.line)
-        return Paint(color, alpha * _fraction(style[kind + '-opacity'], element.line))
+        opacity = alpha * _fraction(style[kind + '-opacity'], element.line)
+        return Paint(color, float(opacity), opacity)
 
     def stroke(self, element, style, own):
         line = element.line
@@ -1300,7 +1307,7 @@ class _Builder:
         limit = _numbers(style['stroke-miterlimit'], line, 1, 'SVG_STYLE', 'Expected one stroke miter limit.')
         if cap not in ('butt', 'round', 'square') or join not in ('miter', 'round', 'bevel') or len(limit) != 1 or limit[0] < 0:
             _fail('SVG_STYLE', 'The stroke cap, join or miter limit is not supported.', line)
-        return Stroke(paint.color, paint.opacity, width, cap, join, limit[0])
+        return Stroke(paint.color, paint.opacity, width, cap, join, limit[0], paint._exact_opacity)
 
 
 def parse_svg(data):
@@ -1478,15 +1485,26 @@ def _stroke_pieces(canvas, subpath, stroke, matrix):
 
 SAMPLES = 16   # Scanlines per output row. Along a scanline the coverage is exact to 1/256 pixel.
 
-# Every finite float is an integer multiple of the smallest positive float.
-# A shared denominator lets signed span endpoints cancel exactly, with just
-# four integer sums per position even when many colors share a pixel.
-_CHANNEL_SCALE = math.ulp(0.0).as_integer_ratio()[1]
+# A common integer scale keeps endpoint cancellation exact and bounds the
+# size of intermediate colors even under many translucent overlays. Allow
+# one byte alpha and one whole percentage per level of nesting.
+_CHANNEL_SCALE = (255 * 100) ** LIMITS['depth']
 
 
-def _scaled_channel(value):
-    numerator, denominator = value.as_integer_ratio()
-    return numerator * (_CHANNEL_SCALE // denominator)
+def _round_ratio(numerator, denominator):
+    return (numerator + denominator // 2) // denominator
+
+
+def _opacity(item, parent=1):
+    # Respect callers constructing or replacing nodes with public float fields.
+    exact = item._exact_opacity
+    if exact is None or float(exact) != item.opacity:
+        exact = Fraction(str(item.opacity))
+    combined = parent * exact
+    # Long decimal inputs must not grow without bound through nested groups.
+    if combined.denominator > _CHANNEL_SCALE:
+        return Fraction(_round_ratio(combined.numerator * _CHANNEL_SCALE, combined.denominator), _CHANNEL_SCALE)
+    return combined
 
 
 def _spans(crossings, rule):
@@ -1578,6 +1596,7 @@ class _Canvas:
         if not edges or opacity <= 0:
             return
         total, right = 256 * SAMPLES, self.width * 256
+        numerator, denominator = opacity.as_integer_ratio()
         shift = right.bit_length() + 1
         low_bits = (1 << shift - 1) - 1
         top, rows, active, following = edges[0][0] // SAMPLES, [], [], 0
@@ -1624,7 +1643,7 @@ class _Canvas:
             line, position, units = [], None, 0
             for pixel in sorted(changes):
                 if position is not None and pixel > position:
-                    line.append((position, pixel, int(units * 255 * opacity / total + .5)))
+                    line.append((position, pixel, _round_ratio(units * 255 * numerator, total * denominator)))
                 units += changes[pixel]
                 position = pixel
             line = [(a, min(b, self.width), value) for a, b, value in line if value and a < self.width]
@@ -1657,7 +1676,9 @@ class _Canvas:
         first, stop = edges[0][0], max(edge[1] for edge in edges)
         self.spend('rows', (stop - 1) // SAMPLES + 1 - first // SAMPLES)
         self.spend('crossings', sum(edge[1] - edge[0] for edge in edges))
-        color = (*(c * paint.opacity for c in paint.color), paint.opacity)
+        numerator, denominator = _opacity(paint).as_integer_ratio()
+        alpha = _round_ratio(numerator * _CHANNEL_SCALE, denominator)
+        color = (*(c * alpha for c in paint.color), alpha)
         right = self.width * 256
         active, following = [], 0
         for sample in range(first, stop):
@@ -1688,8 +1709,9 @@ class _Canvas:
             bottom, top = colors
             if previous < x and (bottom or top):
                 mixed = top or bottom
-                if bottom and top and top[3] < 1:
-                    mixed = tuple(t + b * (1 - top[3]) for b, t in zip(bottom, top))
+                if bottom and top and top[3] < _CHANNEL_SCALE:
+                    remaining = _CHANNEL_SCALE - top[3]
+                    mixed = tuple(t + _round_ratio(b * remaining, _CHANNEL_SCALE) for b, t in zip(bottom, top))
                 result.append((previous, x, mixed))
             colors[index] = color
             previous = x
@@ -1701,10 +1723,10 @@ class _Canvas:
             children = [child for child in node.children if child.opacity]
             if len(children) == 1:
                 child = children[0]
-                streams = [self.node_samples(child, self.node_matrix(matrix, child), opacity * child.opacity)]
+                streams = [self.node_samples(child, self.node_matrix(matrix, child), _opacity(child, opacity))]
                 opacity = 1
             else:
-                streams = [self.node_samples(child, self.node_matrix(matrix, child), child.opacity)
+                streams = [self.node_samples(child, self.node_matrix(matrix, child), _opacity(child))
                            for child in children]
         else:
             streams = [self.paint_samples(edges, rule, paint)
@@ -1714,6 +1736,7 @@ class _Canvas:
         if not clip and opacity == 1:
             yield from samples
             return
+        numerator, denominator = opacity.as_integer_ratio()
         for sample, spans in samples:
             if clip:
                 mask = self.clip_spans(clip, sample, self.width * 256)
@@ -1722,7 +1745,7 @@ class _Canvas:
                 if opacity < 1:
                     scaled = _SpanList(self)
                     for a, b, color in spans:
-                        scaled.append((a, b, tuple(v * opacity for v in color)))
+                        scaled.append((a, b, tuple(_round_ratio(v * numerator, denominator) for v in color)))
                     spans = scaled
                 yield sample, spans
 
@@ -1743,21 +1766,17 @@ class _Canvas:
         """Average only after all children, paints, clips and opacities are resolved."""
         samples = self.node_samples(node, matrix, opacity)
         total = 256 * SAMPLES * _CHANNEL_SCALE
-        previous = None
         for row, lines in groupby(samples, key=lambda item: item[0] // SAMPLES):
             changes = defaultdict(lambda: [0] * 4)
             for _, spans in lines:
                 for left, end, color in spans:
-                    if color != previous:
-                        scaled = tuple(_scaled_channel(v) for v in color)
-                        previous = color
                     for pos, weight in ((left >> 8, 256 - (left & 255)),
                                         ((left >> 8) + 1, left & 255),
                                         (end >> 8, -(256 - (end & 255))),
                                         ((end >> 8) + 1, -(end & 255))):
                         delta = changes[pos]
                         for channel in range(4):
-                            delta[channel] += weight * scaled[channel]
+                            delta[channel] += weight * color[channel]
             if not changes:
                 continue
             low, high = min(changes), min(self.width, max(changes))
@@ -1771,14 +1790,16 @@ class _Canvas:
                 if x >= high:
                     break
                 values = [a + b for a, b in zip(values, changes[x])]
-                alpha = max(0, min(255, int(values[3] * 255 / total + .5)))
-                rgb = [max(0, min(255, int(v / values[3] + .5))) if alpha and values[3] > 0 else 0
+                alpha = max(0, min(255, _round_ratio(values[3] * 255, total)))
+                rgb = [max(0, min(255, _round_ratio(v, values[3]))) if alpha and values[3] > 0 else 0
                        for v in values[:3]]
                 pixels.extend(bytes((*rgb, alpha)) * (min(end, high) - x))
             image.alpha_composite(Image.frombytes('RGBA', (high - low, 1), bytes(pixels)), (low, row))
 
     def fade(self, image, opacity):
-        image.putalpha(image.getchannel('A').point([int(value * opacity + .5) for value in range(256)]))
+        numerator, denominator = opacity.as_integer_ratio()
+        table = [_round_ratio(value * numerator, denominator) for value in range(256)]
+        image.putalpha(image.getchannel('A').point(table))
 
     def intersect(self, a, b):
         """Intersect sorted spans, retaining any paint carried by the first operand."""
@@ -1843,9 +1864,9 @@ class _Canvas:
             _fail('SVG_TRANSFORM', 'The combined transforms are too large.')
         return matrix
 
-    def draw(self, image, node, matrix, opacity=1.0):
+    def draw(self, image, node, matrix, opacity=1):
         matrix = self.node_matrix(matrix, node)
-        opacity *= node.opacity
+        opacity = _opacity(node, opacity)
         if opacity <= 0:
             return
         if node.clip:
@@ -1856,7 +1877,7 @@ class _Canvas:
         if opacity < 1 and len(parts) > 1:
             # Overlapping parts fade together, not one by one.
             target = self.new()
-            self.parts(target, node, matrix, 1.0)
+            self.parts(target, node, matrix, 1)
             self.fade(target, opacity)
             image.alpha_composite(target)
             self.buffers -= self.width * self.height
@@ -1869,7 +1890,7 @@ class _Canvas:
                 self.draw(image, child, matrix, opacity)
             return
         for edges, rule, paint in self.shape_paints(node, matrix):
-            self.paint(image, edges, rule, paint.color, paint.opacity * opacity)
+            self.paint(image, edges, rule, paint.color, _opacity(paint, opacity))
 
     def shape_paints(self, node, matrix):
         if node.fill:
@@ -1969,7 +1990,7 @@ def _rasterize(document, layers, missing, width, height, dpi, allow_unsupported)
         if layer.node:
             canvas.draw(image, layer.node, matrix)
     if document.opacity < 1:
-        canvas.fade(image, document.opacity)
+        canvas.fade(image, _opacity(document))
     # Fading can leave color under pixels that are now fully transparent.
     return Image.alpha_composite(Image.new('RGBA', size), image)
 
