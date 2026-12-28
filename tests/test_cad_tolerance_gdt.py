@@ -1,8 +1,11 @@
 """Tests for measured-cylinder position and material condition."""
 import math
+from pathlib import Path
+import sys
 import unittest
 
-from scripts.cad_tolerance_gdt import evaluate_true_position
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+from cad_tolerance_gdt import evaluate_true_position
 
 
 class TruePositionTests(unittest.TestCase):
