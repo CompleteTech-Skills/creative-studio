@@ -123,7 +123,9 @@ def route_waypoints(start, end, *, anchors=(), wire_diameter, grid_spacing,
         return [n for n in itertools.product(*choices) if clear(point, position(n))]
 
     def distance(a, b):
-        return math.dist(a, b)
+        # Keep all A* costs in grid steps. Even a single connector can
+        # overflow if its norm is computed before scaling.
+        return math.hypot(*((x - y) / spacing for x, y in zip(a, b)))
 
     def leg(start_point, end_point):
         if start_point == end_point:
@@ -156,7 +158,7 @@ def route_waypoints(start, end, *, anchors=(), wire_diameter, grid_spacing,
                     if not 0 <= neighbor[axis] < sizes[axis]:
                         continue
                     neighbor = tuple(neighbor)
-                    new_cost = cost + spacing
+                    new_cost = cost + 1
                     if new_cost < costs.get(neighbor, math.inf) and clear(p, position(neighbor)):
                         costs[neighbor], parents[neighbor] = new_cost, node
                         heapq.heappush(queue, (new_cost + distance(position(neighbor), end_point), new_cost, neighbor))

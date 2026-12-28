@@ -61,6 +61,21 @@ class WaypointTests(unittest.TestCase):
                             wire_diameter=.2,
                             obstacles=[((-1, .1, -1), (-.1, 2, 1))])
 
+    def test_grid_path_cost_can_exceed_float_range(self):
+        start, end = (0, 0, 0), (1e308, 1e308, 0)
+        path = route_waypoints(start, end, bounds=(start, end),
+                               grid_spacing=1e308, wire_diameter=0)
+        self.assertIn(path, ([start, (1e308, 0, 0), end],
+                             [start, (0, 1e308, 0), end]))
+
+    def test_off_grid_connector_norm_can_exceed_float_range(self):
+        origin, corner = (0, 0, 0), (1.1e308,) * 3
+        for start, end in ((origin, corner), (corner, origin)):
+            with self.subTest(start=start):
+                path = route_waypoints(start, end, bounds=(origin, corner),
+                                       grid_spacing=1.2e308, wire_diameter=0)
+                self.assertEqual(path, [start, end])
+
     def test_decimal_grid_positions_stay_within_bounds(self):
         low, high = (-.2, 0, 0), (.1, .4, 0)
         path = route_waypoints((.1, 0, 0), (.1, .4, 0), bounds=(low, high),
