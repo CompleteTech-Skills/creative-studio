@@ -103,6 +103,21 @@ class WallTests(unittest.TestCase):
             self.assertNotIn(source, [item['source_face'] for item in report['samples']])
             self.assertNotIn(source, [item['source_face'] for item in report['violations']])
 
+    def test_crease_excludes_triangle_extension(self):
+        # Face 27 casts along +x at y=.5. The nearer plane ends just
+        # below the ray. Cycle its vertices to exercise all three edges.
+        d = 2**-44
+        mesh = notched_prism([(0, 0), (1, 0), (1, 1), (.75, .375 - d),
+                              (.5, .5 - d), (.25, .75 - d), (.125, .875), (0, .75)])
+        for turn in range(3):
+            with self.subTest(turn=turn):
+                mesh.triangles[18] = np.roll(mesh.triangles[18], 1)
+                report = wall_thickness_report(mesh, min_wall_mm=500 - 1500*d)
+                sample = next(s for s in report['samples'] if s['source_face'] == 27)
+                self.assertEqual(sample['hit_face'], 21)
+                self.assertEqual(sample['thickness_mm'], 500 - 1000*d)
+                self.assertNotIn(sample, report['violations'])
+
     def test_coplanar_seams(self):
         # Face 0's ray lands on the diagonal shared by the two top faces.
         cube = box([1, 1, 1])

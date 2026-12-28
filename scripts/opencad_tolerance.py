@@ -18,26 +18,63 @@ from fractions import Fraction
 import numpy as np
 
 from opencad_manifold import solid_measure_report
-from rig_mesh_precision import exact_coordinates, exact_cross
+from rig_mesh_precision import exact_coordinates
 
 
 _MAX_INTERSECTIONS = 1_000_000
 
 
-def _hit_squared_mm(source, target):
-    """Recompute the selected centroid-to-plane distance in input precision."""
-    inward = [-x for x in exact_cross(source)]
-    normal = exact_cross(target)
-    projection = sum(a * b for a, b in zip(inward, normal))
-    # Three times the displacement from the centroid to a target vertex.
-    vertex, = exact_coordinates(target[:1])
-    offset = [3 * x - sum(axis) for x, axis in zip(vertex, zip(*exact_coordinates(source)))]
-    gap = sum(a * b for a, b in zip(offset, normal))
-    if projection <= 0 or gap <= 0:
-        return None
-    # The ray uses an unnormalized normal. Squaring keeps its length exact.
-    factor = Fraction(1000 * gap, 3 * projection)
-    return factor**2 * sum(x * x for x in inward)
+def _dot(a, b):
+    return a[0]*b[0] + a[1]*b[1] + a[2]*b[2]
+
+
+def _cross(a, b):
+    return (a[1]*b[2] - a[2]*b[1], a[2]*b[0] - a[0]*b[2], a[0]*b[1] - a[1]*b[0])
+
+
+def _exact_faces(positions, indices):
+    # Binary floating-point denominators are powers of two. A shared grid
+    # lets all ray predicates use Python integers, even for translated meshes.
+    coords = exact_coordinates(positions)
+    units = max(x.denominator for row in coords for x in row)
+    vertices = [tuple(int(x * units) for x in row) for row in coords]
+    faces = []
+    for i, j, k in indices:
+        a, b, c = vertices[i], vertices[j], vertices[k]
+        ab = tuple(y - x for x, y in zip(a, b))
+        ac = tuple(z - x for x, z in zip(a, c))
+        faces.append((a, ab, ac, _cross(ab, ac)))
+    return vertices, faces, units
+
+
+def _first_hit(source, faces):
+    """Find the nearest forward triangle using exact barycentric signs."""
+    a, ab, ac, normal = faces[source]
+    # Scale offsets by three to keep the source centroid integral.
+    origin = tuple(3*x + y + z for x, y, z in zip(a, ab, ac))
+    inward = tuple(-x for x in normal)
+    hit = nearest = None
+    for index, (vertex, edge1, edge2, target_normal) in enumerate(faces):
+        projection = _dot(inward, target_normal)
+        if index == source or not projection:
+            continue
+        offset = (3*vertex[0] - origin[0], 3*vertex[1] - origin[1], 3*vertex[2] - origin[2])
+        gap = _dot(offset, target_normal)
+        if gap and (gap < 0) != (projection < 0):
+            continue
+        # The signed areas opposite B and C share denominator 3*projection.
+        # Include exact edge contacts so a coplanar seam remains measurable.
+        area = _cross(inward, offset)
+        u, v = -_dot(area, edge2), _dot(area, edge1)
+        w = 3*projection - u - v
+        if min(u, v, w) < 0 < max(u, v, w):
+            continue
+        factor = Fraction(gap, 3*projection)
+        if nearest is None or factor < nearest:
+            nearest, hit = factor, index
+    if hit is None:
+        return None, None
+    return hit, nearest**2 * _dot(inward, inward)
 
 
 def _possible_contact(origin, contact, triangles, normals, eps):
@@ -101,26 +138,23 @@ def wall_thickness_report(mesh, min_wall_mm=1.2, *, max_intersections=_MAX_INTER
     # Normalize to a local unit box to make numerical tolerances scale-relative.
     vertex_ids, inverse = np.unique(mesh.triangles, return_inverse=True)
     positions = np.asarray(mesh.positions)[vertex_ids]
-    # Python integers avoid overflow as well as rounding when subtracting
-    # large signed or unsigned coordinates. Keep wider floats until after
-    # subtraction, too.
-    if np.issubdtype(positions.dtype, np.integer):
-        positions = positions.astype(object)
-    else:
-        positions = positions.astype(np.result_type(positions.dtype, np.float64))
-    local = np.asarray(positions - positions[0], dtype=np.float64)
-    scale = float(np.max(np.abs(local)))
-    if not math.isfinite(scale) or scale <= 0:
-        raise ValueError('mesh scale is not suitable for ray casting')
-    points = (local / scale)[inverse.reshape(-1, 3)]
-    edge1 = points[:, 1] - points[:, 0]
-    edge2 = points[:, 2] - points[:, 0]
-    normals = np.cross(edge1, edge2)
-    lengths = np.linalg.norm(normals, axis=1)
-    if not np.isfinite(lengths).all() or np.any(lengths == 0):
+    indices = inverse.reshape(-1, 3)
+    vertices, faces, units = _exact_faces(positions, indices)
+    # Use the same exact differences and normals for the floating-point
+    # contact check. Scale before conversion so large offsets cancel first.
+    local = [tuple(x - y for x, y in zip(row, vertices[0])) for row in vertices]
+    extent = max(abs(x) for row in local for x in row)
+    points = np.array([[x / extent for x in row] for row in local])[indices]
+    edges = np.roll(points, -1, axis=1) - points
+    if np.any(np.linalg.norm(edges, axis=2) == 0):
         raise ValueError('mesh faces are not suitable for ray casting')
-    normals /= lengths[:, None]
-    centers = points[:, 0] + (edge1 + edge2) / 3
+    normals = []
+    for _, _, _, normal in faces:
+        magnitude = max(map(abs, normal))
+        normals.append([x / magnitude for x in normal])
+    normals = np.array(normals)
+    normals /= np.linalg.norm(normals, axis=1, keepdims=True)
+    centers = points.mean(axis=1)
     samples, unresolved, violations = [], [], []
     if isinstance(min_wall_mm, numbers.Integral):
         limit = int(min_wall_mm)
@@ -131,32 +165,22 @@ def wall_thickness_report(mesh, min_wall_mm=1.2, *, max_intersections=_MAX_INTER
     limit_squared = limit**2
     minimum = minimum_squared = None
     eps = 1e-12
+    mm_per_unit_squared = Fraction(1000, units)**2
     for source in range(count):
-        direction = -normals[source]
-        pvec = np.cross(direction, edge2)
-        det = np.einsum('ij,ij->i', edge1, pvec)
-        valid = np.abs(det) > eps * lengths
-        inv = np.zeros(count)
-        inv[valid] = 1 / det[valid]
-        tvec = centers[source] - points[:, 0]
-        u = np.einsum('ij,ij->i', tvec, pvec) * inv
-        qvec = np.cross(tvec, edge1)
-        v = np.einsum('j,ij->i', direction, qvec) * inv
-        distance = np.einsum('ij,ij->i', edge2, qvec) * inv
-        valid &= (u >= -eps) & (v >= -eps) & (u + v <= 1 + eps) & (distance >= -eps)
-        valid[source] = False
-        near = np.flatnonzero(valid & (distance <= eps))
-        if len(near):
-            unresolved.append(dict(source_face=source, reason='ambiguous near-origin hit',
-                                   hit_face=int(near[0])))
-            continue
-        candidates = np.flatnonzero(valid)
-        if not len(candidates):
+        hit, grid_squared = _first_hit(source, faces)
+        if hit is None:
             unresolved.append(dict(source_face=source, reason='no forward hit'))
             continue
-        hit = int(candidates[np.argmin(distance[candidates])])
+        distance = math.sqrt(grid_squared / extent**2)
+        if distance <= eps:
+            unresolved.append(dict(source_face=source, reason='ambiguous near-origin hit', hit_face=hit))
+            continue
+        direction = -normals[source]
         projections = normals @ normals[source]
-        if projections[hit] >= -eps:
+        if abs(projections[hit]) <= eps:
+            unresolved.append(dict(source_face=source, reason='ambiguous first hit'))
+            continue
+        if projections[hit] > 0:
             unresolved.append(dict(source_face=source, reason='first hit is not opposing', hit_face=hit))
             continue
         # At a grazing edge, a shallow face amplifies spatial roundoff into
@@ -166,17 +190,13 @@ def wall_thickness_report(mesh, min_wall_mm=1.2, *, max_intersections=_MAX_INTER
         # Extend only the ambiguity check by the plane tolerance projected
         # along the ray. The measured distance stays at the original hit.
         uncertainty = eps / abs(projections[hit])
-        contact = centers[source] + (distance[hit] + uncertainty) * direction
-        ambiguous = (projections >= -eps) | (np.abs(det) <= eps * lengths)
+        contact = centers[source] + (distance + uncertainty) * direction
+        ambiguous = projections >= -eps
         ambiguous[source] = False
         if _possible_contact(centers[source], contact, points[ambiguous], normals[ambiguous], eps):
             unresolved.append(dict(source_face=source, reason='ambiguous first hit'))
             continue
-        squared = _hit_squared_mm(mesh.positions[mesh.triangles[source]],
-                                  mesh.positions[mesh.triangles[hit]])
-        if squared is None:
-            unresolved.append(dict(source_face=source, reason='ambiguous first hit', hit_face=hit))
-            continue
+        squared = grid_squared * mm_per_unit_squared
         # Take the root before converting to float to avoid range loss.
         with localcontext(Context(prec=40)):
             thickness = float((Decimal(squared.numerator) / squared.denominator).sqrt())
