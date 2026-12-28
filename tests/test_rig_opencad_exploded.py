@@ -206,6 +206,66 @@ class ExplodedTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "minimum"):
             explode([{"id": "reversed", "bounds": [[x + 1, 0, 0], [x, 1, 1]]}])
 
+    def test_integer_translation_cannot_collapse_leaf(self):
+        x = 2**54
+        parts = [
+            {"id": "wall", "bounds": [[x, 0, 0], [x + 4, 1, 1]]},
+            {"id": "part", "bounds": [[x, 0, 0], [x + 5, 1, 1]], "axis": [1, 0, 0]},
+        ]
+        dx = explode(parts, clearance=4)["offsets"]["part"][0]
+        self.assertLess(x + dx, (x + 5) + dx)
+        # Converting x+5 to float before adding 6 maps both ends to x+8.
+        self.assertEqual(x + dx * 0.75, (x + 5) + dx * 0.75)
+        for clearance, factor in ((2, 1), (4, 0.75)):
+            with self.subTest(factor=factor), self.assertRaisesRegex(ValueError, "collapse"):
+                explode(parts, clearance=clearance, factor=factor)
+
+    def test_integer_translation_preserves_clearance(self):
+        x = 2**54
+        for sign in (1, -1):
+            with self.subTest(sign=sign):
+                def box(lo, hi):
+                    a, b = sorted((sign * (x + lo), sign * (x + hi)))
+                    return [[a, 0, 0], [b, 1, 1]]
+
+                parts = [{"id": "wall", "bounds": box(0, 8)},
+                         {"id": "part", "bounds": box(1, 9), "axis": [sign, 0, 0]}]
+                dx = explode(parts, clearance=2)["offsets"]["part"][0]
+                self.assertGreaterEqual((x + 1) + sign * dx - (x + 8), 2)
+                self.assertGreaterEqual(sign * dx - 7, 2)
+                self.assertLessEqual(sign * dx, 12)
+
+    def test_integer_translation_group_extrema(self):
+        x = 2**55
+        # After a moves by 12, its high face is 25 exactly but rounds to
+        # 32 relative to x, or 39 exactly but rounds to 32. The stationary
+        # leaf b sets the other maximum. Mirror to exercise minima too.
+        for end, fixed, start in ((13, 26, 27), (27, 37, 38)):
+            for sign in (1, -1):
+                with self.subTest(end=end, sign=sign):
+                    def box(lo, hi, y=0):
+                        a, b = sorted((sign * (x + lo), sign * (x + hi)))
+                        return [[a, y, 0], [b, y + 1, 1]]
+
+                    parts = [
+                        {"id": "group", "bounds": box(0, fixed)},
+                        {"id": "wall", "parent": "group", "bounds": box(0, 8)},
+                        {"id": "a", "parent": "group", "bounds": box(0, end),
+                         "axis": [sign, 0, 0]},
+                        {"id": "b", "parent": "group", "bounds": box(0, fixed, 1)},
+                        {"id": "other", "bounds": box(start, start + 16),
+                         "axis": [sign, 0, 0]},
+                    ]
+                    limited = explode(parts, clearance=4, max_moves=1)
+                    self.assertEqual(limited["unresolved"], [["a", "other"]])
+                    full = explode(parts, clearance=4)
+                    self.assertEqual(full["unresolved"], [])
+                    da = sign * full["offsets"]["a"][0]
+                    dx = sign * full["offsets"]["other"][0]
+                    self.assertEqual(da, 12)
+                    self.assertGreaterEqual((x + start) + dx - max((x + end) + da, float(x + fixed)), 4)
+                    self.assertGreaterEqual(start + dx - max(end + da, fixed), 4)
+
     def test_inherited_translation_cannot_collapse_coincident_leaves(self):
         cube = [[0, 0, 0], [1, 1, 1]]
         parts = [

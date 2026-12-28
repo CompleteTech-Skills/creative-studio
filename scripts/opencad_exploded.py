@@ -28,19 +28,19 @@ def _check_extents(original_lo, original_hi, lo, hi):
             raise ValueError("positive bounds extent collapsed after rounding")
 
 
-# Tuple ordering breaks ties between rounded faces using the exact sum.
-# This also selects the true extreme leaf when forming a group envelope.
 _Face = namedtuple("_Face", "rounded exact")
 
 
 def _face(bound, offset):
-    if not offset:
-        return _Face(float(bound), Fraction(bound))
-    exact = Fraction(bound) + Fraction(offset)
-    try:
-        return _Face(_finite(float(exact)), exact)
-    except OverflowError as exc:
-        raise ValueError("derived geometry must be finite") from exc
+    # Applying a returned float offset converts an integer bound first.
+    rounded = _finite(float(bound) + offset)
+    exact = Fraction(bound) + Fraction(offset) if offset else Fraction(bound)
+    return _Face(rounded, exact)
+
+
+def _extreme(faces, choose):
+    # Different leaves can supply the two extremes after conversion.
+    return _Face(choose(f.rounded for f in faces), choose(f.exact for f in faces))
 
 
 def _midpoint(a, b):
@@ -70,7 +70,8 @@ def explode(parts, factor=1.0, *, clearance=0.01, max_moves=10000):
     A fresh full explosion is calculated on every call, then scaled by factor.
     Input order breaks ties. At most 512 nodes and max_moves translations are
     allowed. Sibling comparisons are also bounded; remaining leaf overlaps
-    are reported if either budget is exhausted. Moves that cannot achieve the
+    are reported if either budget is exhausted. Overlap in either exact or
+    float-translated bounds counts. Moves that cannot achieve the
     requested clearance after rounding raise ValueError, as do established
     gaps left short without an overlap after later moves. Rounding that
     collapses a positive leaf extent also raises ValueError.
@@ -142,10 +143,16 @@ def explode(parts, factor=1.0, *, clearance=0.01, max_moves=10000):
         if len(boxes) == 1:
             return boxes[0]
         lows, highs = zip(*boxes)
-        return list(map(min, zip(*lows))), list(map(max, zip(*highs)))
+        return ([_extreme(axis, min) for axis in zip(*lows)],
+                [_extreme(axis, max) for axis in zip(*highs)])
 
     def overlap(a, b):
-        return all(a[0][i] < b[1][i] and b[0][i] < a[1][i] for i in range(3))
+        # Test whole boxes independently. Mixing axes from different
+        # representations could report an overlap that exists in neither.
+        return (all(a[0][i].rounded < b[1][i].rounded and
+                    b[0][i].rounded < a[1][i].rounded for i in range(3)) or
+                all(a[0][i].exact < b[1][i].exact and
+                    b[0][i].exact < a[1][i].exact for i in range(3)))
 
     def has_clearance(left, right):
         return (right.rounded - left.rounded >= clearance and
@@ -195,10 +202,16 @@ def explode(parts, factor=1.0, *, clearance=0.01, max_moves=10000):
                             direction = (1.0, 0.0, 0.0)
                     distances = []
                     for i, component in enumerate(direction):
-                        if component > 0:
-                            distances.append(((a[1][i].rounded - b[0][i].rounded + clearance) / component, i))
-                        elif component < 0:
-                            distances.append(((b[1][i].rounded - a[0][i].rounded + clearance) / -component, i))
+                        if not component:
+                            continue
+                        left, right = (a, b) if component > 0 else (b, a)
+                        high, low = left[1][i], right[0][i]
+                        # The rounded faces may already be apart even when
+                        # the exact boxes overlap. Travel must cover both.
+                        depth = max(high.rounded - low.rounded, high.exact - low.exact)
+                        distance = ((float(depth) + clearance) / abs(component)
+                                    if depth <= sys.float_info.max else math.inf)
+                        distances.append((distance, i))
                     initial, axis = min(distances)
                     distance = _finite(initial)
                     component = direction[axis]
@@ -225,20 +238,21 @@ def explode(parts, factor=1.0, *, clearance=0.01, max_moves=10000):
                         if retries_left == 1 or not math.isfinite(target):
                             distance = limit
                             continue
-                        # The exact translated face may already be partway
-                        # to the next float. Measure the whole move from the
-                        # original exact envelope, including inherited offsets.
-                        travel = (Fraction(target) - b[side][axis].exact) / Fraction(component)
-                        # A large inherited offset can absorb the face change.
-                        # Advance each limiting leaf's total offset as well.
+                        # Measure from each limiting leaf's converted bound
+                        # before rounding the sum with its inherited offset.
+                        travel = math.nextafter(distance, math.inf)
                         bound = "lo" if side == 0 else "hi"
                         for leaf in leaves[key]:
+                            origin = float(nodes[leaf][bound][axis])
                             total = proposed[leaf][axis]
-                            if _face(nodes[leaf][bound][axis], total).rounded == face:
+                            if origin + total == face:
+                                inherited = offsets[leaf][axis]
+                                start = Fraction(origin) + Fraction(inherited)
+                                # A large inherited offset can absorb the face change.
                                 next_total = math.nextafter(total, outward)
-                                travel = max(travel, (next_total - offsets[leaf][axis]) / component)
-                        candidate = max(math.nextafter(distance, math.inf), travel)
-                        distance = float(min(candidate, limit))
+                                travel = max(travel, (Fraction(target) - start) / Fraction(component),
+                                             (next_total - inherited) / component)
+                        distance = float(min(travel, limit))
                     if not separated(a, moved):
                         raise ValueError('requested clearance cannot be achieved after rounding')
                     # A common translation can round differently at each leaf.
