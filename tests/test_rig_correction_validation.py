@@ -418,19 +418,19 @@ class RigDirectAuthorityTests(unittest.TestCase):
                     name = 'renamed' if first else 'b1'
                     np.testing.assert_allclose(evaluate_fk(actual.skeleton)[name], expected, atol=1e-12)
 
-    def test_viewer_single_endpoint_export_matches_sparse_bend(self):
+    def viewer_correction(self, rig, fields, *, translate=False):
         import json
         from pathlib import Path
         import shutil
         import subprocess
-        import numpy as np
-        from rig_skeleton import evaluate_fk, skeleton_from_heads
 
         node = shutil.which('node')
         if not node:
             self.skipTest('Node required for viewer correction download')
         # Run the download callback with form values and capture the JSON before Blob creation.
         viewer = Path(__file__).resolve().parents[1] / 'assets/rig-viewer/viewer.js'
+        page = viewer.with_name('index.html').read_text(encoding='utf-8')
+        self.assertRegex(page, r'<input\s+type="checkbox"\s+id="translate-bone"\s*>')
         source = viewer.read_text(encoding='utf-8')
         handler = source[source.index("$('download-correction').onclick"):source.index('let comparisonFile')]
         script = """
@@ -438,6 +438,17 @@ class RigDirectAuthorityTests(unittest.TestCase):
             const $ = id => form[id], fail = error => { throw error; };
             const jsonDownload = (_, data) => process.stdout.write(JSON.stringify(data));
         """ + handler + "\n$('download-correction').onclick();"
+        form = {'bone': {'value': 'b1'}, 'author': {'value': 'unit fixture'},
+                'translate-bone': {'checked': translate}, 'download-correction': {},
+                'correction-json': {'value': json.dumps(dict(parent=None, role='root', **fields))}}
+        config = dict(rig=rig.manifest, rig_sha256=rig_signature(rig.manifest))
+        return json.loads(subprocess.check_output(
+            [node, '-e', script], input=json.dumps(dict(config=config, form=form)), text=True))
+
+    def test_viewer_single_endpoint_export_matches_sparse_bend(self):
+        import numpy as np
+        from rig_skeleton import evaluate_fk, skeleton_from_heads
+
         rig = load_rig(self.root)
         x, d = 2. ** 29, 2. ** -23
         for field in ('tail', 'head'):
@@ -446,18 +457,41 @@ class RigDirectAuthorityTests(unittest.TestCase):
             original[field][0] = x+d
             rig.manifest['skeleton'] = skeleton_from_heads([
                 dict(id='b1', role='root', parent=None, **original)])
-            form = {'bone': {'value': 'b1'}, 'author': {'value': 'unit fixture'},
-                    'download-correction': {}, 'correction-json': {
-                        'value': json.dumps(dict(parent=None, role='root', **endpoints))}}
-            config = dict(rig=rig.manifest, rig_sha256=rig_signature(rig.manifest))
-            exported = json.loads(subprocess.check_output(
-                [node, '-e', script], input=json.dumps(dict(config=config, form=form)), text=True))
+            exported = self.viewer_correction(rig, endpoints)
             sparse = self.correction(rig, 'root')
             sparse['edits'][0]['value'] = {field: endpoints[field]}
             actual, _ = apply_rig_corrections(rig, exported, persist=False)
             expected, _ = apply_rig_corrections(rig, sparse, persist=False)
             np.testing.assert_allclose(evaluate_fk(actual.skeleton)['b1'], evaluate_fk(expected.skeleton)['b1'])
             self.assertEqual(set(exported['edits'][0]['value']) & {'head', 'tail'}, {field})
+
+    def test_viewer_translation_keeps_rounded_endpoint_and_authored_twist(self):
+        import numpy as np
+        from rig_math import axis_angle, qmul
+        from rig_skeleton import evaluate_fk, skeleton_from_heads
+
+        rig = load_rig(self.root)
+        x, d = 2. ** 29, 2. ** -23
+        for unchanged in ('head', 'tail'):
+            original = dict(head=[x+d, 0., 0.], tail=[x+d, 1., 0.])
+            original[unchanged][0] = x
+            rig.manifest['skeleton'] = skeleton_from_heads([
+                dict(id='b1', role='root', parent=None, **original)])
+            rest = rig.skeleton['bones'][0]['rest']
+            rest['rotation'] = qmul(rest['rotation'], axis_angle([0, 1, 0], .7)).tolist()
+            before = evaluate_fk(rig.skeleton)['b1']
+            # Half a spacing rounds the even coordinate back to x and the odd one up.
+            moved = {key: [p[0]+d/2, *p[1:]] for key, p in original.items()}
+            for omit in (False, True):
+                with self.subTest(unchanged=unchanged, omit=omit):
+                    fields = moved.copy()
+                    if omit:
+                        del fields[unchanged]
+                    exported = self.viewer_correction(rig, fields, translate=True)
+                    result, _ = apply_rig_corrections(rig, exported, persist=False)
+                    after = evaluate_fk(result.skeleton)['b1']
+                    np.testing.assert_allclose(after[:3, :3], before[:3, :3], atol=1e-12, rtol=0)
+                    self.assertEqual(exported['edits'][0]['value'], dict(parent=None, role='root', **moved))
 
     def test_translation_rounding_intervals(self):
         from rig_corrections import _same_translation

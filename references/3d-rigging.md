@@ -136,6 +136,8 @@ python scripts/rig.py weights --run-dir output/character --method auto
 
 Before a correction writes history or a revision, it validates every declared IK chain against the corrected skeleton using the same declaration checks as validation/export. Missing or repeated bones, disconnected hierarchy, non-unit orientation and evaluated rest segments at or below `1e-8` meters are rejected. Rejection preserves the active manifest, immutable assets, correction history and caller's rig. The operation dispatcher retains a failed-job diagnostic separately; it does not promote a correction. Valid skeleton edits can still invalidate skins and animation, and need not pass animation-readiness validation before saving.
 
+For a bend, edit one endpoint and leave **Translate bone** unchecked. The viewer omits unchanged endpoints by default. For a translation, apply the same offset to the head and tail and check **Translate bone**. The viewer exports both endpoints, using the original position for any omitted endpoint. This lets the correction preserve the authored orientation even when rounding leaves one endpoint unchanged.
+
 The viewer downloads a correction bound to the current revision. A later edit makes that correction stale. `bone-edit --bone ID --file fields.json --author NAME --reason TEXT` creates the same bound operation from CLI fields. Use `weights-inspect --mesh ID --vertex N`; JSON weight edits can assign normalized weights, smooth, copy, explicitly mirror reviewed vertex pairs, lock or unlock vertices. Mirroring never silently invents symmetry.
 
 ## Pose, IK, face and objects
