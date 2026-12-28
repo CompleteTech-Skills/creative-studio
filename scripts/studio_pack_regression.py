@@ -8,11 +8,15 @@ are nonnegative absolute differences, one per metric; equality passes. Counts
 are nonnegative integers. All other measurements are nonnegative finite
 numbers. Missing rows and an empty pack fail rather than implying coverage.
 The returned JSON-compatible object can be rendered with ``render_markdown``.
+When a floating-point difference rounds, ``difference_exact`` contains its
+exact decimal value as text; Markdown uses that value for the comparison.
 The caller is responsible for supplying measurements and provenance findings.
 """
 from __future__ import annotations
 
 import math
+import html
+import re
 from decimal import Decimal, localcontext
 
 METRICS = ('bbox_area_ratio', 'palette_distance', 'frame_diff_variance',
@@ -82,6 +86,8 @@ def compare_pack(current, baseline, tolerances):
                                     'baseline': expected['metrics'][key],
                                     'difference': delta, 'tolerance': limits[key],
                                     'exceeded': exceeded}
+                if key not in COUNTS and Decimal(str(delta)) != exact_delta:
+                    comparisons[key]['difference_exact'] = str(exact_delta)
                 if exceeded:
                     regressions.append(key)
         rubric = actual['rubric_failures'] if actual else []
@@ -103,22 +109,27 @@ def compare_pack(current, baseline, tolerances):
 
 
 def _cell(value):
-    return str(value).replace('\\', '\\\\').replace('|', r'\|').replace('\r\n', '\n').replace('\r', '\n').replace('\n', '<br>')
+    value = html.escape(str(value), quote=False)
+    value = re.sub(r'([\\`*_{}\[\]()#+\-.!|~])', r'\\\1', value)
+    return value.replace('\r\n', '\n').replace('\r', '\n').replace('\n', '<br>')
 
 
 def render_markdown(summary):
     """Render the same ordered results, including all metric and failure details."""
-    lines = ['| Identity | Status | Metric comparisons (current, baseline, difference, tolerance) | Diagnostics |',
-             '| --- | --- | --- | --- |']
+    lines = [f"Overall status: {_cell(summary['status'])}", '']
+    if not summary['rows']:
+        lines.extend(['No rows compared.', ''])
+    lines.extend(['| Identity | Status | Metric comparisons (current, baseline, difference, tolerance) | Diagnostics |',
+                  '| --- | --- | --- | --- |'])
     for row in summary['rows']:
-        metrics = '<br>'.join(_cell(f"{key}: {values['current']}, {values['baseline']}, "
-                                    f"{values['difference']}, {values['tolerance']}")
+        metrics = '<br>'.join(f"{key}: {values['current']}, {values['baseline']}, "
+                              f"{values.get('difference_exact', values['difference'])}, {values['tolerance']}"
                               for key, values in row['metrics'].items())
         diagnostics = ([f'regression: {key}' for key in row['regressions']] +
                        [f'rubric: {value}' for value in row['rubric_failures']] +
                        [f'provenance: {value}' for value in row['provenance_failures']] +
                        [f'baseline rubric: {value}' for value in row['baseline_rubric_failures']] +
                        [f'baseline provenance: {value}' for value in row['baseline_provenance_failures']])
-        lines.append(f"| {_cell(row['identity'])} | {_cell(row['status'])} | {metrics} | "
+        lines.append(f"| {_cell(row['identity'])} | {row['status']} | {metrics} | "
                      f"{'<br>'.join(_cell(item) for item in diagnostics)} |")
     return '\n'.join(lines) + '\n'

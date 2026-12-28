@@ -83,6 +83,34 @@ class PackRegressionTests(unittest.TestCase):
         self.assertIn(r'a\|b', table)
         self.assertIn(r'stale \| artifact<br>new line', table)
 
+    def test_empty_pack_reports_failure_and_no_coverage(self):
+        result = regression.compare_pack([], [], TOLERANCES)
+        self.assertEqual(json.loads(json.dumps(result)), {'status': 'fail', 'rows': []})
+        markdown = regression.render_markdown(result)
+        self.assertIn('Overall status: fail', markdown)
+        self.assertIn('No rows compared', markdown)
+
+    def test_markdown_treats_supplied_text_as_literal(self):
+        current = row('**fox**')
+        current['provenance_failures'] = ['<!-- stale source -->', '[bad](url) & `code`']
+        result = regression.compare_pack([current, row('fox')], [row('**fox**'), row('fox')], TOLERANCES)
+        markdown = regression.render_markdown(result)
+        self.assertIn(r'\*\*fox\*\*', markdown)
+        self.assertIn('| fox |', markdown)
+        self.assertIn(r'&lt;\!\-\- stale source \-\-&gt;', markdown)
+        self.assertIn(r'\[bad\]\(url\) &amp; \`code\`', markdown)
+
+    def test_exact_difference_is_reported_when_float_rounds(self):
+        current, baseline = row('a'), row('a')
+        current['metrics']['frame_diff_variance'] = 1.1
+        baseline['metrics']['frame_diff_variance'] = 0.09999999999999999
+        limits = dict(TOLERANCES, frame_diff_variance=1.0)
+        result = regression.compare_pack([current], [baseline], limits)
+        metric = json.loads(json.dumps(result))['rows'][0]['metrics']['frame_diff_variance']
+        self.assertTrue(metric['exceeded'])
+        self.assertEqual(metric['difference_exact'], '1.00000000000000001')
+        self.assertIn('1.00000000000000001, 1.0', regression.render_markdown(result))
+
 
 if __name__ == '__main__':
     unittest.main()
