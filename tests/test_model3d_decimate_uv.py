@@ -27,6 +27,11 @@ class ProtectionTests(unittest.TestCase):
         self.assertEqual(protected_edges(m, crease_angle_deg=90, lock_boundaries=False), {(0,1): ('crease',)})
         self.assertEqual(protected_edges(m, crease_angle_deg=91, lock_boundaries=False), {})
 
+    def test_exact_fold_at_180_degrees(self):
+        m = mesh([(0,0,0), (1,0,0), (0,1,-1), (0,2,-2)], [(0,1,2), (1,0,3)])
+        self.assertEqual(protected_edges(m, crease_angle_deg=180, lock_boundaries=False),
+                         {(0,1): ('crease',)})
+
     def test_split_uv_and_reversed_face_traversal(self):
         m = mesh([(0,0,0), (1,0,0), (0,1,0), (1,0,0), (0,0,0), (1,-1,0)],
                  [(0,1,2), (3,4,5)], [(0,0), (1,0), (0,1), (1,1), (0,1), (1,0)])
@@ -44,6 +49,16 @@ class ProtectionTests(unittest.TestCase):
         m = mesh([(0,0,0), (1,0,0), (0,1,0), (1,0,0), (0,0,0), (1,-1,0)],
                  [(0,1,2), (3,4,5)], [(0,0), (1,0), (0,1), (1,0), (0,0), (1,-1)])
         self.assertEqual(protected_edges(m, lock_boundaries=False), {})
+
+    def test_seam_only_in_second_uv_set(self):
+        m = mesh([(0,0,0), (1,0,0), (0,1,0), (1,0,0), (0,0,0), (1,-1,0)],
+                 [(0,1,2), (3,4,5)], [(0,0), (1,0), (0,1), (1,0), (0,0), (1,-1)])
+        m.attributes['TEXCOORD_1'] = m.attributes['TEXCOORD_0'].copy()
+        self.assertEqual(protected_edges(m, lock_boundaries=False), {})
+        m.attributes['TEXCOORD_1'][3] = (1, 1)
+        self.assertEqual(protected_edges(m, lock_boundaries=False),
+                         {(0,1): ('uv_seam',), (3,4): ('uv_seam',)})
+        self.assertEqual(protected_edges(m, lock_boundaries=False, lock_uv_seams=False), {})
 
     def test_ambiguous_nonmanifold_is_protected(self):
         m = mesh([(0,0,0), (1,0,0), (0,1,0), (0,-1,0), (0,0,1)],

@@ -22,8 +22,8 @@ def protected_edges(mesh, crease_angle_deg=35.0, lock_uv_seams=True,
     """Classify protected indexed edges without changing or welding the mesh.
 
     Boundary locking refers to indexed open edges, including split UV edges.
-    UV seam locking independently compares the endpoint UVs of exactly two
-    coincident geometric edge incidences. Three or more incidences are
+    UV seam locking compares aligned endpoints in every UV set for exactly
+    two coincident geometric edge incidences. Three or more incidences are
     nonmanifold/ambiguous and always protected. Creases are compared across
     exactly two incidences, including split vertices. A single Mesh is one
     primitive and one material; this function does not infer face materials.
@@ -43,7 +43,7 @@ def protected_edges(mesh, crease_angle_deg=35.0, lock_uv_seams=True,
             'Edge protection working set exceeds memory budget.')
 
     positions, triangles = mesh.positions, mesh.triangles
-    uv = mesh.attributes.get('TEXCOORD_0')
+    uv_sets = [uv for name, uv in mesh.attributes.items() if name.startswith('TEXCOORD_')]
     normals, _ = face_vectors(positions, triangles)
     lengths = np.linalg.norm(normals, axis=1)
     indexed = defaultdict(list)
@@ -53,7 +53,10 @@ def protected_edges(mesh, crease_angle_deg=35.0, lock_uv_seams=True,
             a, b = int(face[i]), int(face[(i + 1) % 3])
             edge = (min(a, b), max(a, b))
             pa, pb = tuple(positions[a]), tuple(positions[b])
-            key = (pa, pb) if pa <= pb else (pb, pa)
+            if pa > pb:
+                pa, pb = pb, pa
+                a, b = b, a
+            key = (pa, pb)
             indexed[edge].append(fi)
             geometric[key].append((edge, fi, a, b))
 
@@ -75,15 +78,14 @@ def protected_edges(mesh, crease_angle_deg=35.0, lock_uv_seams=True,
             continue
         (edge1, f1, a1, b1), (edge2, f2, a2, b2) = refs
         if lengths[f1] and lengths[f2]:
-            dot = float(np.dot(normals[f1], normals[f2]) / (lengths[f1] * lengths[f2]))
-            angle = math.degrees(math.acos(max(-1.0, min(1.0, dot))))
+            n1, n2 = normals[f1], normals[f2]
+            angle = math.degrees(math.atan2(np.linalg.norm(np.cross(n1, n2)), np.dot(n1, n2)))
             if angle + 1e-10 >= crease_angle_deg:
                 reasons[edge1].add('crease')
                 reasons[edge2].add('crease')
-        if lock_uv_seams and uv is not None and edge1 != edge2:
-            def endpoints(a, b):
-                return (tuple(uv[a]), tuple(uv[b])) if tuple(positions[a]) == key[0] else (tuple(uv[b]), tuple(uv[a]))
-            if endpoints(a1, b1) != endpoints(a2, b2):
+        if lock_uv_seams and edge1 != edge2:
+            if any(not np.array_equal(uv[a1], uv[a2]) or not np.array_equal(uv[b1], uv[b2])
+                   for uv in uv_sets):
                 reasons[edge1].add('uv_seam')
                 reasons[edge2].add('uv_seam')
 
