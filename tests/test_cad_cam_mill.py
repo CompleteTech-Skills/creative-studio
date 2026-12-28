@@ -90,6 +90,26 @@ class HoldingTabsTests(unittest.TestCase):
             with self.subTest(centers=centers), self.assertRaises(ValueError):
                 plan_holding_tabs(shifted, [-3], centers, width, 1)
 
+    def test_reject_equal_boundary_shifts(self):
+        shifted = [(x + 2**53, y) for x, y in SQUARE]
+        # Offsets 1 and 5 round to 0 and 4, preserving the width.
+        with self.assertRaises(ValueError):
+            plan_holding_tabs(shifted, [-3], [3], 4, 1)
+        # Around the seam, the first edge gains what the last loses.
+        both = [(x + 2**53, y + 2**53) for x, y in SQUARE]
+        with self.assertRaises(ValueError):
+            plan_holding_tabs(both, [-3], [1], 12, 1)
+        for center in (0, 38):
+            final, = plan_holding_tabs(both, [-3], [center], 8, 1)
+            self.assertEqual(horizontal_lengths(final)[-2], 8)
+
+    def test_reject_shift_from_rounded_edge_start(self):
+        n = 2**53
+        contour = [(0, 0), (0, n), (3, n), (3, n + 10), (20, n + 10), (20, 0), (0, 0)]
+        # The third edge starts at distance n + 3, which rounds to n + 4.
+        with self.assertRaises(ValueError):
+            plan_holding_tabs(contour, [-3], [n + 8], 4, 1)
+
     def test_reject_compensating_width_errors(self):
         shifted = [(x + 2**53, y) for x, y in SQUARE]
         # The two runs measure 4 and 2, preserving only the total width.
@@ -150,6 +170,9 @@ class HoldingTabsTests(unittest.TestCase):
         shallow, final = plan_holding_tabs(SQUARE, [-0.2, -1.2], [5], 2, 1)
         self.assertEqual(shallow, [(x, y, -0.2) for x, y in SQUARE])
         self.assertAlmostEqual(horizontal_lengths(final)[-1.2 + 1], 2)
+        shallow, final = plan_holding_tabs(SQUARE, [-0.8, -1.2], [5], 2, 0.4)
+        self.assertEqual(shallow, [(x, y, -0.8) for x, y in SQUARE])
+        self.assertAlmostEqual(horizontal_lengths(final)[-1.2 + 0.4], 2)
         with self.assertRaises(ValueError):
             plan_holding_tabs(SQUARE, [-0.201, -1.2], [5], 2, 1)
 

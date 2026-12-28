@@ -53,7 +53,8 @@ def plan_holding_tabs(contour, pass_depths, tab_centers_mm, tab_width_mm, tab_he
     seam. With tabs, the contour must be simple (no crossings or retracing),
     and earlier passes must not cut below the tab top. Vertical segments at
     boundaries represent the rectangular transitions. Tab widths and heights
-    must be representable to within a relative error of 1e-9.
+    must be representable to within a relative error of 1e-9. Boundary
+    positions must be accurate to within 1e-9 times the tab width.
     """
     def number(value):
         if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
@@ -91,7 +92,9 @@ def plan_holding_tabs(contour, pass_depths, tab_centers_mm, tab_width_mm, tab_he
     if centers and len(depths) > 1:
         # Addition can round the top above an equal decimal pass. Check
         # the available height directly before treating that as an overcut.
-        if depths[-2] < tab_top and depths[-2] - depths[-1] < height:
+        available = depths[-2] - depths[-1]
+        allowance = min(math.ulp(depths[-1]), height * 1e-9)
+        if height - available > allowance:
             raise ValueError('previous pass cuts below tab top')
     if centers and not _simple_contour(clean):
         raise ValueError('tabs require a simple closed contour')
@@ -125,8 +128,8 @@ def plan_holding_tabs(contour, pass_depths, tab_centers_mm, tab_width_mm, tab_he
         end = (center + width / 2) % total
         if start == end or start == total or not math.isfinite(end):
             raise ValueError('tab boundaries lost to rounding')
-        transitions[start] = tab_top
-        transitions[end] = depths[-1]
+        transitions[start] = (tab_top, center, -width / 2, -1 if center < width / 2 else 0)
+        transitions[end] = (depths[-1], center, width / 2, 1 if center + width / 2 >= total else 0)
     cuts = sorted(set(cumulative).union(transitions))
     result = []
     edge = 0
@@ -149,7 +152,7 @@ def plan_holding_tabs(contour, pass_depths, tab_centers_mm, tab_width_mm, tab_he
 
     # A midpoint can round onto a boundary. Apply the exact change of
     # depth at each cut, carrying the last depth around the seam.
-    z = transitions[max(transitions)]
+    z = transitions[max(transitions)][0]
     boundary_points = []
     # Index runs by their upward transition. A raised prefix belongs to
     # the last run, which starts before the seam and ends after it.
@@ -163,7 +166,20 @@ def plan_holding_tabs(contour, pass_depths, tab_centers_mm, tab_width_mm, tab_he
             add((x, y, z))
         if distance in transitions:
             boundary_points.append((x, y))
-            z = transitions[distance]
+            z, center, offset, wrap = transitions[distance]
+            # Measure from the original edges. Subtract the requested
+            # position in the same sum so a large prefix cannot hide a
+            # small displacement. Count wrapped starts back from the seam.
+            local = math.dist(clean[edge], (x, y))
+            terms = [-center, -offset, local]
+            if wrap < 0:
+                terms.extend(-length for length in lengths[edge:])
+            else:
+                if wrap > 0:
+                    terms.extend(lengths)
+                terms.extend(lengths[:edge])
+            if abs(math.fsum(terms)) > width * 1e-9:
+                raise ValueError('tab boundary displaced by rounding')
             if z == tab_top:
                 run += 1
         add((x, y, z))
