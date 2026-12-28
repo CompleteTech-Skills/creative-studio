@@ -14,6 +14,47 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
 import studio_doctor
 
 
+class DiscoveryTests(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.enterContext(mock.patch.dict(os.environ, {
+            'HATCH_BLENDER': '', 'HATCH_GLTF_VALIDATOR_ROOT': ''}))
+        self.enterContext(mock.patch.object(studio_doctor.shutil, 'which', return_value=None))
+        script = self.root / 'scripts' / 'rig_doctor.py'
+        self.enterContext(mock.patch.object(studio_doctor.rig_doctor, '__file__', str(script)))
+
+    def test_stale_blender_override_is_missing_and_not_probed(self):
+        os.environ['HATCH_BLENDER'] = str(self.root / 'removed-blender')
+        with mock.patch.object(studio_doctor.subprocess, 'run', side_effect=FileNotFoundError) as probe:
+            item = studio_doctor.inventory()['tools']['blender']
+        self.assertFalse(item['available'])
+        self.assertEqual(item['version_check'], 'not_run')
+        self.assertIn('HATCH_BLENDER', item['hint'])
+        probe.assert_not_called()
+
+    def test_empty_validator_override_uses_missing_default(self):
+        item = studio_doctor.inventory()['tools']['khronos_validator']
+        self.assertFalse(item['available'])
+        self.assertTrue(item['hint'])
+        package = self.root / 'tools/rig/node_modules/gltf-validator/package.json'
+        package.parent.mkdir(parents=True)
+        package.write_text('{"name": "gltf-validator"}', encoding='utf-8')
+        self.assertTrue(studio_doctor.inventory()['tools']['khronos_validator']['available'])
+
+    def test_validator_override_requires_validator_metadata(self):
+        os.environ['HATCH_GLTF_VALIDATOR_ROOT'] = str(self.root)
+        package = self.root / 'package.json'
+        for content in (None, 'invalid', '{"name": "another-package"}'):
+            with self.subTest(content=content):
+                if content is not None:
+                    package.write_text(content, encoding='utf-8')
+                item = studio_doctor.inventory()['tools']['khronos_validator']
+                self.assertFalse(item['available'])
+                self.assertTrue(item['hint'])
+        package.write_text('{"name": "gltf-validator"}', encoding='utf-8')
+        self.assertTrue(studio_doctor.inventory()['tools']['khronos_validator']['available'])
+
+
 class StudioDoctorTests(unittest.TestCase):
     def setUp(self):
         self.rig = {'packages': {'Pillow': '10.2', 'numpy': None, 'jsonschema': None,
@@ -52,31 +93,6 @@ class StudioDoctorTests(unittest.TestCase):
         self.assertEqual(report['tools']['blender']['version_check'], 'failed')
         self.assertTrue(report['core_available'])
         self.assertNotIn('/private/', json.dumps(report))
-
-    def test_stale_blender_override_is_missing_and_not_probed(self):
-        with tempfile.TemporaryDirectory() as directory:
-            self.rig['blender'] = str(Path(directory) / 'removed-blender')
-            with mock.patch.object(studio_doctor.subprocess, 'run') as probe:
-                item = studio_doctor.inventory()['tools']['blender']
-        self.assertFalse(item['available'])
-        self.assertEqual(item['version_check'], 'not_run')
-        self.assertIn('HATCH_BLENDER', item['hint'])
-        probe.assert_not_called()
-
-    def test_empty_validator_override_uses_missing_default(self):
-        self.patchers[0].stop()
-        with tempfile.TemporaryDirectory() as directory:
-            fake_script = Path(directory) / 'scripts' / 'studio_doctor.py'
-            fake_script.parent.mkdir()
-            with mock.patch.object(studio_doctor, '__file__', str(fake_script)), \
-                 mock.patch.dict(os.environ, {'HATCH_GLTF_VALIDATOR_ROOT': ''}):
-                item = studio_doctor.inventory()['tools']['khronos_validator']
-                self.assertFalse(item['available'])
-                self.assertTrue(item['hint'])
-                package = Path(directory) / 'tools/rig/node_modules/gltf-validator/package.json'
-                package.parent.mkdir(parents=True)
-                package.write_text('{}', encoding='utf-8')
-                self.assertTrue(studio_doctor.inventory()['tools']['khronos_validator']['available'])
 
     def test_video_tools_are_optional_for_2d(self):
         for ffmpeg, ffprobe in ((None, 'ffprobe'), ('ffmpeg', None), (None, None)):

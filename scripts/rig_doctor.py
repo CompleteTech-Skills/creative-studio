@@ -1,6 +1,7 @@
 """3D availability inspection without importing NumPy, Blender or a browser."""
 import importlib.util
 import importlib.metadata
+import json
 import os
 from pathlib import Path
 import shutil
@@ -15,14 +16,27 @@ def rig_capability_description():
         generation_provider='No remote 3D provider is configured. Import genuine generated meshes with their provenance.')
 
 
+def _has_gltf_validator():
+    # Match the empty-override fallback in rig_validate_gltf.cjs.
+    root = os.environ.get('HATCH_GLTF_VALIDATOR_ROOT') or (
+        Path(__file__).resolve().parents[1] / 'tools/rig/node_modules/gltf-validator')
+    manifest = Path(root) / 'package.json'
+    try:
+        if not manifest.is_file():
+            return False
+        package = json.loads(manifest.read_text(encoding='utf-8-sig'))
+    except (OSError, ValueError, RecursionError):
+        return False
+    return isinstance(package, dict) and package.get('name') == 'gltf-validator'
+
+
 def doctor():
     packages={}
     for name in ('numpy','jsonschema','Pillow','playwright','pygltflib'):
         try:packages[name]=importlib.metadata.version(name)
         except importlib.metadata.PackageNotFoundError:packages[name]=None
     blender=os.environ.get('HATCH_BLENDER') or shutil.which('blender')
-    validator=Path(os.environ.get('HATCH_GLTF_VALIDATOR_ROOT',str(Path(__file__).resolve().parents[1]/'tools/rig/node_modules/gltf-validator')))
     return dict(ok=bool(packages['numpy'] and packages['jsonschema']),packages=packages,blender=blender,
-        node=shutil.which('node'),khronos_validator=validator.is_dir(),offline_three_version='0.180.0',
+        node=shutil.which('node'),khronos_validator=_has_gltf_validator(),offline_three_version='0.180.0',
         ffmpeg=shutil.which('ffmpeg'),capabilities=rig_capability_description(),
         note='Missing optional authoring/viewer tools do not disable the existing 2D workflow.')

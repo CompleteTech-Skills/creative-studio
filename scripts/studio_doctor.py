@@ -2,7 +2,6 @@
 import argparse
 import importlib.metadata
 import json
-import os
 from pathlib import Path
 import re
 import shutil
@@ -40,23 +39,24 @@ def inventory():
             version = None
         packages[name] = _package(distribution, version)
 
-    tools = {name: _tool(name, rig[name]) for name in ('ffmpeg', 'node', 'blender')}
+    tools = {name: _tool(name, rig[name]) for name in ('ffmpeg', 'node')}
     blender_path = rig['blender']
-    if blender_path and not Path(blender_path).is_file():
-        tools['blender'] = _tool('Blender (check HATCH_BLENDER)', None)
+    try:
+        found_blender = blender_path and Path(blender_path).is_file()
+    except OSError:
+        found_blender = False
+    tools['blender'] = _tool('Blender (check HATCH_BLENDER)', found_blender)
     for name in ('ffprobe', 'openscad', 'freecadcmd', 'usdchecker'):
         tools[name] = _tool(name, shutil.which(name))
-    validator = Path(os.environ.get('HATCH_GLTF_VALIDATOR_ROOT') or
-                     Path(__file__).resolve().parents[1] / 'tools/rig/node_modules/gltf-validator')
-    tools['khronos_validator'] = _tool('Khronos glTF Validator', (validator / 'package.json').is_file())
+    tools['khronos_validator'] = _tool('Khronos glTF Validator', rig['khronos_validator'])
 
-    if tools['blender']['available']:
+    if found_blender:
         blender = tools['blender']
         version = None
         try:
-            probe = subprocess.run([rig['blender'], '--version'], capture_output=True,
+            probe = subprocess.run([blender_path, '--version'], capture_output=True,
                                    encoding='utf-8', errors='replace', timeout=5, check=False)
-            match = re.match(r'Blender\s+(\d+(?:\.\d+)+)(?=\s|$)', probe.stdout)
+            match = re.match(r'Blender\s+([0-9]+(?:\.[0-9]+)+)(?=\s|$)', probe.stdout)
             if probe.returncode == 0 and match:
                 version = match.group(1)
         except (OSError, subprocess.SubprocessError):
