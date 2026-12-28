@@ -89,7 +89,7 @@ def render_inspection_svg(*, contributors, worst_case, mean, sigma, spec_limits,
     def xpos(value):
         return 100 + 700 * ((value - lo) / span)
 
-    height = 380 + 30 * len(rows)
+    height = 420 + 30 * len(rows)
     root = ET.Element(f'{{{SVG}}}svg', {'viewBox': f'0 0 900 {height}',
                                         'role': 'img', 'aria-label': 'Stack inspection sheet'})
     def el(parent, tag, **attrs):
@@ -111,17 +111,17 @@ def render_inspection_svg(*, contributors, worst_case, mean, sigma, spec_limits,
     baseline = top + 150
     text(root, 30, top, 'Dimensional distribution and worst-case interval', font_size=15)
     el(root, 'line', x1=100, y1=baseline, x2=800, y2=baseline, stroke='#222')
-    for ident, value, color, title in (('spec-lower', spec_lo, '#b33', 'LSL'),
+    for index, (ident, value, color, title) in enumerate((('spec-lower', spec_lo, '#b33', 'LSL'),
                                        ('spec-upper', spec_hi, '#b33', 'USL'),
-                                       ('mean', mean, '#467', 'Mean')):
+                                       ('mean', mean, '#467', 'Mean'))):
         x = _fmt(xpos(value))
         el(root, 'line', id=ident, x1=x, x2=x, y1=top+20, y2=baseline,
            stroke=color, stroke_dasharray='4 3')
-        text(root, x, baseline+20, f'{title}: {_fmt(value)} {unit}',
-             font_size=11, text_anchor='middle', fill=color)
+        text(root, 100, baseline+20+18*index, f'{title}: {_fmt(value)} {unit}',
+             font_size=11, fill=color)
     el(root, 'line', id='worst-case', x1=_fmt(xpos(wc_lo)), x2=_fmt(xpos(wc_hi)),
        y1=baseline-12, y2=baseline-12, stroke='#df8b22', stroke_width=6)
-    text(root, 100, baseline+42, f'Worst case: {_fmt(wc_lo)} to {_fmt(wc_hi)} {unit}', font_size=12)
+    text(root, 100, baseline+78, f'Worst case: {_fmt(wc_lo)} to {_fmt(wc_hi)} {unit}', font_size=12)
     if sigma:
         points = []
         for i in range(81):
@@ -134,10 +134,13 @@ def render_inspection_svg(*, contributors, worst_case, mean, sigma, spec_limits,
     else:
         el(root, 'line', id='zero-spread', x1=_fmt(xpos(mean)), x2=_fmt(xpos(mean)),
            y1=baseline-100, y2=baseline, stroke='#267450', stroke_width=3)
-        text(root, 100, baseline+62, 'Zero spread (normal curve undefined)', font_size=12)
+        text(root, 100, baseline+98, 'Zero spread (normal curve undefined)', font_size=12)
     status = 'unavailable' if cpk is None else ('pass' if cpk >= threshold else 'fail')
     badge = el(root, 'g', id='capability', **{'data-status': status})
     value = 'unavailable' if cpk is None else _fmt(cpk)
-    text(badge, 30, height-20, f'Cpk: {value} | threshold: {_fmt(threshold)} | {status.upper()}',
+    threshold_text = _fmt(threshold)
+    if cpk is not None and cpk != threshold and value == threshold_text:
+        value, threshold_text = repr(cpk), repr(threshold)
+    text(badge, 30, height-20, f'Cpk: {value} | threshold: {threshold_text} | {status.upper()}',
          font_size=15, fill={'pass': '#16713c', 'fail': '#b22', 'unavailable': '#555'}[status])
     return ET.tostring(root, encoding='unicode')

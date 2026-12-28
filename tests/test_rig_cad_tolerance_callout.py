@@ -53,6 +53,32 @@ class InspectionSheetTests(unittest.TestCase):
         self.assertIn('unavailable', ''.join(badge.itertext()).lower())
         self.assertEqual(ET.fromstring(make(cpk=1.33)).find('.//*[@id="capability"]', NS).get('data-status'), 'pass')
 
+    def test_marker_labels_have_separate_legend_rows(self):
+        for mean in (9, 9.001, 11, 10.999):
+            with self.subTest(mean=mean):
+                root = ET.fromstring(make(spec_limits=(9, 11), mean=mean,
+                                          sigma=0.1, worst_case=(8, 12)))
+                labels = [node for node in root.findall('.//s:text', NS)
+                          if node.text and node.text.startswith(('LSL:', 'USL:', 'Mean:'))]
+                self.assertEqual(len(labels), 3)
+                self.assertEqual(len({node.get('y') for node in labels}), 3)
+                lower = root.find('.//*[@id="spec-lower"]', NS)
+                upper = root.find('.//*[@id="spec-upper"]', NS)
+                marker = root.find('.//*[@id="mean"]', NS)
+                self.assertAlmostEqual(float(marker.get('x1')),
+                                       275 + (mean - 9) * 175, places=3)
+                self.assertEqual(float(lower.get('x1')), 275)
+                self.assertEqual(float(upper.get('x1')), 625)
+
+    def test_badge_distinguishes_close_unequal_values(self):
+        for cpk, threshold, status in ((1.329999999, 1.33, 'FAIL'),
+                                       (1.330000001, 1.33, 'PASS')):
+            with self.subTest(cpk=cpk):
+                root = ET.fromstring(make(cpk=cpk, cpk_threshold=threshold))
+                badge = root.find('.//*[@id="capability"]', NS)
+                self.assertIn(f'Cpk: {cpk} | threshold: {threshold} | {status}',
+                              ''.join(badge.itertext()))
+
     def test_invalid_inputs(self):
         cases = [dict(mean=math.nan), dict(sigma=math.inf), dict(sigma=-1),
                  dict(cpk=math.nan), dict(cpk_threshold=-1), dict(spec_limits=(2, 2)),
