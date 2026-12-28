@@ -42,6 +42,23 @@ class PointCacheTests(unittest.TestCase):
             with self.subTest(replacement=replacement), self.assertRaises(ValueError):
                 decode_cache(data.replace(scheme, replacement), self.triangles, self.identities)
 
+    def test_integer_time_codes_must_be_exactly_representable(self):
+        points = self.samples[0][1]
+        digest = frame_hash(points)
+        for time in (2**53 + 1, -(2**53 + 1)):
+            with self.subTest(writer_time=time):
+                with self.assertRaises(ValueError):
+                    encode_cache(self.triangles, [(time, points)])
+            with self.subTest(identity_time=time):
+                data = encode_cache(self.triangles, [(float(time), points)])
+                with self.assertRaises(ValueError):
+                    decode_cache(data, self.triangles, {time: digest})
+        for time in (2**53, -(2**53), 2**53 + 2):
+            with self.subTest(exact_time=time):
+                data = encode_cache(self.triangles, [(time, points)])
+                _, samples = decode_cache(data, self.triangles, {time: digest})
+                self.assertEqual(samples[0][0], time)
+
     def test_non_lf_boundaries_rejected_before_line_parsing(self):
         with patch('physics_point_cache.MAX_BYTES', 4096), patch('physics_point_cache.MAX_FRAMES', 1):
             for separator in (b'\r', b'\v', b'\f', b'\x1c', b'\x1d', b'\x1e'):

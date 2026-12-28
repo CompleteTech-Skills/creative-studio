@@ -36,6 +36,13 @@ def _number(value):
     return value
 
 
+def _time(value):
+    result = _number(value)
+    if type(value) is int and value != result:
+        raise ValueError('Integer time code is not exactly representable')
+    return result
+
+
 def _points(points):
     if not isinstance(points, (list, tuple)) or not 1 <= len(points) <= MAX_VERTICES:
         raise ValueError('Invalid vertex count')
@@ -99,7 +106,7 @@ def encode_cache(triangles, samples):
     for sample in samples:
         if not isinstance(sample, (list, tuple)) or len(sample) != 2:
             raise ValueError('Invalid sample')
-        time = _number(sample[0])
+        time = _time(sample[0])
         if previous is not None and time <= previous:
             raise ValueError('Times must be strictly increasing')
         points = _points(sample[1])
@@ -119,7 +126,7 @@ def decode_cache(data, expected_triangles, expected_identities):
         raise ValueError('Invalid expected identities')
     identities = {}
     for time, digest in expected_identities.items():
-        time = _number(time)
+        time = _time(time)
         if time in identities or not isinstance(digest, str) or not re.fullmatch(r'[0-9a-f]{64}', digest):
             raise ValueError('Invalid expected identity')
         identities[time] = digest
