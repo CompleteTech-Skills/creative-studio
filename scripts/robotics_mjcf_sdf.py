@@ -59,8 +59,16 @@ def _values(value, size, label):
     return np.array(result)
 
 
+def _plain_string(value, error):
+    if not isinstance(value, str):
+        raise ValueError(error)
+    # ElementTree may otherwise print an enum's label instead of its value.
+    return str.__str__(value)
+
+
 def _name(value):
-    if not isinstance(value, str) or not value or len(value) > 128 or any(ord(c) < 32 or 0xd800 <= ord(c) <= 0xdfff or ord(c) in (0xfffe, 0xffff) for c in value):
+    value = _plain_string(value, 'invalid name')
+    if not value or len(value) > 128 or any(ord(c) < 32 or 0xd800 <= ord(c) <= 0xdfff or ord(c) in (0xfffe, 0xffff) for c in value):
         raise ValueError('invalid name')
     return value
 
@@ -124,7 +132,8 @@ def write_mjcf(root: Link) -> str:
             if name in joint_names:
                 raise ValueError('duplicate joint name')
             joint_names.add(name)
-            if joint.kind not in ('hinge', 'slide'):
+            kind = _plain_string(joint.kind, 'unsupported joint type')
+            if kind not in ('hinge', 'slide'):
                 raise ValueError('unsupported joint type')
             axis = _values(joint.axis, 3, 'axis')
             length = math.hypot(*axis)
@@ -134,7 +143,7 @@ def write_mjcf(root: Link) -> str:
             limits = _values(joint.limits, 2, 'limits')
             if limits[0] >= limits[1]:
                 raise ValueError('joint limits must be ordered')
-            ET.SubElement(body, 'joint', name=name, type=joint.kind, pos=_text(_BASIS @ position),
+            ET.SubElement(body, 'joint', name=name, type=kind, pos=_text(_BASIS @ position),
                           axis=_text(_BASIS @ (axis / length)), limited='true', range=_text(limits))
         if not isinstance(link.children, (tuple, list)) or len(link.children) > MAX_LINKS:
             raise ValueError('invalid children')

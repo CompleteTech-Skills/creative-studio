@@ -1,3 +1,4 @@
+from enum import Enum
 import math
 import pathlib
 import sys
@@ -44,6 +45,30 @@ class MjcfWriterTests(unittest.TestCase):
             self.assertEqual(test_rig_gate.main(), 0)
         selected = [call.kwargs['pattern'] for call in discover.call_args_list]
         self.assertNotIn(filename, selected)
+
+    def test_enum_joint_kind_uses_string_value(self):
+        class Kind(str, Enum):
+            HINGE = 'hinge'
+
+        link = self.arm()
+        link.joint.kind = Kind.HINGE
+        joint = ET.fromstring(write_mjcf(link)).find('./worldbody/body/joint')
+        self.assertEqual(joint.get('type'), 'hinge')
+
+    def test_enum_names_stay_distinct_from_printed_spelling(self):
+        class Name(str, Enum):
+            BASE = 'base'
+            ROOT = 'root'
+
+        link = self.arm()
+        link.name = Name.BASE
+        link.joint.name = Name.ROOT
+        link.children[0].name = str(Name.BASE)
+        link.children[0].joint.name = str(Name.ROOT)
+        xml = ET.fromstring(write_mjcf(link))
+        for tag, expected in [('body', ['base', 'Name.BASE']), ('joint', ['root', 'Name.ROOT'])]:
+            with self.subTest(tag=tag):
+                self.assertEqual([node.get('name') for node in xml.iter(tag)], expected)
 
     def test_names_reject_surrogates(self):
         for codepoint in (0xd800, 0xdbff, 0xdc00, 0xdfff):
