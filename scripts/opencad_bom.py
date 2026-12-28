@@ -122,7 +122,7 @@ _FIELDS = ('part_name', 'material', 'quantity', 'bbox_mm', 'instance_names')
 def to_csv(rows):
     """Render rows as CSV, encoding list-valued fields as JSON arrays."""
     output = io.StringIO(newline='')
-    writer = csv.DictWriter(output, fieldnames=_FIELDS, lineterminator='\n')
+    writer = csv.DictWriter(output, fieldnames=_FIELDS)
     writer.writeheader()
     for row in rows:
         writer.writerow({key: json.dumps(row[key], ensure_ascii=False) if isinstance(row[key], list)

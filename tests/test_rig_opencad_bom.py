@@ -90,6 +90,18 @@ class InventoryTests(unittest.TestCase):
         self.assertIn(r'bolt, "A" \|<br>line', markdown)
         self.assertIn(r'\*label\*', to_markdown(inventory([self.part('*label*')])))
 
+    def test_csv_preserves_lone_carriage_returns(self):
+        name = 'bolt\rA'
+        material = 'steel\rgrade'
+        rows = inventory([self.part(name, material=material)])
+        csv_text = to_csv(rows)
+        self.assertTrue(csv_text.endswith('\r\n'))
+        reader = csv.DictReader(io.StringIO(csv_text, newline=''))
+        self.assertEqual(list(reader), [{
+            'part_name': name, 'material': material, 'quantity': '1',
+            'bbox_mm': '[2, 3, 4]', 'instance_names': json.dumps([name]),
+        }])
+
     def test_invalid_meshes_rejected(self):
         for vertices, triangles in [([], []), (self.vertices, [(0, 1, 9)]),
                                     ([(float('nan'), 0, 0)], []),
