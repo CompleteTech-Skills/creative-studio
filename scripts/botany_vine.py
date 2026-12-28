@@ -77,9 +77,15 @@ class _Surface:
             if len(triangle) != 3 or any(len(v) != 3 or not all(math.isfinite(x) for x in v) for v in triangle):
                 raise ValueError('triangles must contain finite 3D vertices')
             a, b, c = (tuple(v) for v in triangle)
-            normal = _unit(_cross(_sub(b, a), _sub(c, a)))
-            if normal is None:
+            exact_a, exact_b, exact_c = (tuple(map(Fraction, v)) for v in (a, b, c))
+            cross = _cross(_sub(exact_b, exact_a), _sub(exact_c, exact_a))
+            scale = max(map(abs, cross))
+            if not scale:
                 continue
+            # Scaling in exact arithmetic prevents underflow or overflow when
+            # converting the cross product to a floating-point unit normal.
+            scaled = tuple(float(component / scale) for component in cross)
+            normal = _mul(scaled, 1 / math.hypot(*scaled))
             lo = [math.floor(min(v[i] for v in (a, b, c)) / cell) for i in range(3)]
             hi = [math.floor(max(v[i] for v in (a, b, c)) / cell) for i in range(3)]
             entries += math.prod(hi[i]-lo[i]+1 for i in range(3))

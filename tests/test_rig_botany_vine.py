@@ -60,6 +60,32 @@ class VineTests(unittest.TestCase):
         self.assertEqual(a[0][0][1], (0, 0, 1))
         self.assertEqual(b[0][0][1], (1, 0, 0))
 
+    def test_small_faces_and_ties(self):
+        h = 2**-20
+        origin = (0, 0, 0)
+        small = (origin, (h, 0, 0), (0, h, 0))
+        side = (origin, (0, h, 0), (0, 0, 1))
+        for faces, normal in (([small], (0, 0, 1)),
+                              ([small, side], (0, 0, 1)),
+                              ([side, small], (1, 0, 0))):
+            with self.subTest(faces=faces):
+                self.assertEqual(grow_vines(faces, [origin], steps=0),
+                                 [[(tuple(.05*x for x in normal), normal)]])
+
+    def test_face_normal_exact_before_normalization(self):
+        origin = (0, 0, 0)
+        # The floating-point cross product cancels to zero, although this
+        # triangle is nondegenerate in the exact input coordinates.
+        e = 2**-52
+        face = (origin, (1, 1 + e, 0), (1 - e, 1, 0))
+        tiny = (origin, (2**-600, 0, 0), (0, 2**-600, 0))
+        degenerate = (origin, (1, 1, 0), (2, 2, 0))
+        for triangle in (face, tiny):
+            with self.subTest(triangle=triangle):
+                paths = grow_vines([degenerate, triangle], [origin], steps=0,
+                                   search_radius_m=2)
+                self.assertEqual(paths, [[((0, 0, .05), (0, 0, 1))]])
+
     def test_distinct_equidistant_walls_follow_input_order(self):
         flat = ((3, -1, 0), (-1, -1, 0), (3, -1, 1))
         sloped = ((-1, 2, 0), (3, -1, 0), (3, -1, 1))
