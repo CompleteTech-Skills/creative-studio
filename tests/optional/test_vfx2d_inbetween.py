@@ -416,6 +416,51 @@ class InbetweenTests(unittest.TestCase):
             self.assertTrue(np.all(alpha[3:5, 3:5] > 0))
             self.assertEqual(int(alpha[3:5, 3:5].sum()), 176)
 
+    def test_faint_mark_crosses_integer_sampling_on_both_axes(self):
+        a = Image.new('RGBA', (12, 1))
+        b = Image.new('RGBA', a.size)
+        for x, alpha in ((1, 255), (6, 96)):
+            a.putpixel((x, 0), (200, 40, 10, alpha))
+        for x, alpha in ((3, 255), (4, 255), (8, 96), (9, 96)):
+            b.putpixel((x, 0), (200, 40, 10, alpha))
+        for transpose in (False, True):
+            first = a.transpose(Image.Transpose.TRANSPOSE) if transpose else a
+            second = b.transpose(Image.Transpose.TRANSPOSE) if transpose else b
+            for t in (.399, .4, .401):
+                with self.subTest(transpose=transpose, t=t):
+                    pixel = (0, 7) if transpose else (7, 0)
+                    self.assertAlmostEqual(vfx2d_inbetween.interpolate(first, second, t).getpixel(pixel)[3], 96, delta=1)
+
+    def test_faint_mark_crossing_with_fractional_motion_on_both_axes(self):
+        a = Image.new('RGBA', (12, 12))
+        b = Image.new('RGBA', a.size)
+        a.putpixel((1, 1), (200, 40, 10, 255))
+        for y in (3, 4):
+            for x in (3, 4):
+                b.putpixel((x, y), (200, 40, 10, 255))
+        a.putpixel((6, 5), (200, 40, 10, 96))
+        for y in (6, 7, 8, 9):
+            for x in (8, 9):
+                b.putpixel((x, y), (200, 40, 10, 96))
+        for t in (.399, .4, .401):
+            with self.subTest(t=t):
+                self.assertAlmostEqual(vfx2d_inbetween.interpolate(a, b, t).getpixel((7, 6))[3], 96, delta=1)
+
+    def test_stationary_threshold_crossing_keeps_common_edge_opacity(self):
+        a = Image.new('RGBA', (3, 1))
+        b = Image.new('RGBA', a.size)
+        for x, alpha in enumerate((127, 255, 127)):
+            a.putpixel((x, 0), (200, 40, 10, alpha))
+        for x, alpha in enumerate((128, 255, 128)):
+            b.putpixel((x, 0), (200, 40, 10, alpha))
+        for first, second in ((a, b), (b, a)):
+            for t in (.25, .5, .75):
+                with self.subTest(reverse=first is b, t=t):
+                    result = vfx2d_inbetween.interpolate(first, second, t)
+                    for x in (0, 2):
+                        self.assertGreaterEqual(result.getpixel((x, 0))[3], 127)
+                        self.assertLessEqual(result.getpixel((x, 0))[3], 128)
+
     def test_invalid_inputs(self):
         a = self.disc(12)
         for t in (-.1, 1.1, math.nan, math.inf):

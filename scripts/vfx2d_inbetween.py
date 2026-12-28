@@ -93,12 +93,10 @@ def _pixel_shift(value):
     return nearest if abs(value - nearest) < 1e-10 else value
 
 
-def _ink_corners(alpha, mask, dx, dy, np):
-    """Return the four contributing ink classes in bilinear sampling order."""
-    # Keep transparent, faint and core pixels distinct. At an integral
-    # coordinate floor and ceil repeat the only contributing neighbor.
-    h, w = alpha.shape
-    ink = (alpha > 0).astype(np.uint8) + mask.astype(np.uint8)
+def _corners(ink, dx, dy, np):
+    """Return the four source values in bilinear sampling order."""
+    # At an integral coordinate floor and ceil repeat the only neighbor.
+    h, w = ink.shape
     x0, x1 = math.floor(dx), math.ceil(dx)
     y0, y1 = math.floor(dy), math.ceil(dy)
     left, top = max(0, -x0), max(0, -y0)
@@ -107,7 +105,7 @@ def _ink_corners(alpha, mask, dx, dy, np):
                  for y in (top+y0, top+y1) for x in (left+x0, left+x1))
 
 
-def _corner_weights(first, second, motion, shift, np):
+def _corner_weights(first, second, motion, shifts, alphas, neighbors, np):
     """Split the filter between premultiplied ink and distance coverage."""
     tl, tr, bl, br = (a == b for a, b in zip(first, second))
     # Fractional motion gives the filters different weights along that
@@ -126,7 +124,7 @@ def _corner_weights(first, second, motion, shift, np):
     # Both filters have the same weight per group of aligned corners.
     aligned = (tl, tr, bl, br)
     shared = tuple(match & (ink != 0) for match, ink in zip(aligned, first))
-    dx, dy = (d % 1 for d in shift)
+    dx, dy = (d % 1 for d in shifts[0])
     weights = ((1-dx)*(1-dy), dx*(1-dy), (1-dx)*dy, dx*dy)
     changed = sum(w * ~match for w, match in zip(weights, aligned))
     total = changed + sum(w * ink for w, ink in zip(weights, shared))
@@ -134,7 +132,71 @@ def _corner_weights(first, second, motion, shift, np):
     fraction = np.divide(changed, total, out=np.ones_like(total, dtype=float), where=total > 0)
     extended = tuple(np.where(match & (ink == 0), fraction, ~match)
                      for match, ink in zip(aligned, first))
-    return shared, extended
+    matches = [list(shared), list(shared)]
+    changes = [list(extended), list(extended)]
+
+    # When one filter sees a uniform ink class, the other filter can
+    # contribute just the matching part of its footprint. This avoids an
+    # abrupt change when a tiny neighbor enters at an integer crossing.
+    fractional = [bool(_pixel_shift(d) % 1) for d in motion]
+    for axis in (0, 1):
+        if not fractional[axis]:
+            continue
+        groups = ((0, 1), (2, 3)) if axis == 0 else ((0, 2), (1, 3))
+        portions = [d[axis] % 1 for d in shifts]
+        for i, j in groups:
+            for uniform, mixed in ((0, 1), (1, 0)):
+                classes = (first, second)
+                u, m = classes[uniform], classes[mixed]
+                eligible = (u[i] == u[j]) & (u[i] != 0) & (m[i] != m[j])
+                if fractional[1-axis]:
+                    # Keep the perpendicular filter in one class in each
+                    # image; opposite diagonal marks are not corresponding.
+                    other_i, other_j = (i ^ 2, j ^ 2) if axis == 0 else (i ^ 1, j ^ 1)
+                    eligible &= ((u[i] == u[other_i]) & (u[j] == u[other_j]) &
+                                 (m[i] == m[other_i]) & (m[j] == m[other_j]))
+                mi, mj = m[i] == u[i], m[j] == u[i]
+                amount = (1-portions[mixed]) * mi + portions[mixed] * mj
+                for k, same in ((i, mi), (j, mj)):
+                    matches[uniform][k] = np.where(eligible, amount, matches[uniform][k])
+                    matches[mixed][k] = np.where(eligible, same, matches[mixed][k])
+                    changes[uniform][k] = np.where(eligible, 1-amount, changes[uniform][k])
+                    changes[mixed][k] = np.where(eligible, 1-same.astype(float), changes[mixed][k])
+
+    if all(fractional):
+        classes = (first, second)
+        for uniform, mixed in ((0, 1), (1, 0)):
+            u, m = classes[uniform], classes[mixed]
+            eligible = (u[0] != 0)
+            for k in range(1, 4):
+                eligible &= u[k] == u[0]
+            mx, my = (d % 1 for d in shifts[mixed])
+            weights = ((1-mx)*(1-my), mx*(1-my), (1-mx)*my, mx*my)
+            same = [corner == u[0] for corner in m]
+            amount = sum(w * match for w, match in zip(weights, same))
+            for k in range(4):
+                matches[uniform][k] = np.where(eligible, amount, matches[uniform][k])
+                matches[mixed][k] = np.where(eligible, same[k], matches[mixed][k])
+                changes[uniform][k] = np.where(eligible, 1-amount, changes[uniform][k])
+                changes[mixed][k] = np.where(eligible, 1-same[k].astype(float), changes[mixed][k])
+
+    # A faint pixel next to the core and its corresponding core pixel share
+    # their common opacity; only the excess follows the changing distance.
+    # Fractional filters must retain the same classes across each axis.
+    for k in range(4):
+        a, b = alphas[0][k].astype(float), alphas[1][k].astype(float)
+        crossing = (((first[k] == 1) & (second[k] == 2) & neighbors[0][k]) |
+                    ((first[k] == 2) & (second[k] == 1) & neighbors[1][k]))
+        for axis in (0, 1):
+            if fractional[axis]:
+                other = k ^ (1 if axis == 0 else 2)
+                crossing &= (first[k] == first[other]) & (second[k] == second[other])
+        common = np.minimum(a, b)
+        for side, alpha in enumerate((a, b)):
+            part = np.divide(common, alpha, out=np.zeros_like(common), where=alpha > 0)
+            matches[side][k] = np.where(crossing, part, matches[side][k])
+            changes[side][k] = np.where(crossing, 1-part, changes[side][k])
+    return matches, changes
 
 
 def _footprints(visible, np, links=None):
@@ -368,16 +430,28 @@ def interpolate(a, b, t, align_centroids=True):
     if not translated:
         distance = np.zeros((h, w), dtype=float)
         extended = np.zeros_like(blended)
-        first, second = (_ink_corners(data[:, :, 3], mask, dx, dy, np)
-                         for data, mask, (dx, dy) in zip((aa, bb), masks, shifts))
-        matching, changing = _corner_weights(first, second, motion, shifts[0], np)
-    for data, mask, (dx, dy), weight in zip((aa, bb), masks, shifts, (1-t, t)):
+        classes = [(data[:, :, 3] > 0).astype(np.uint8) + mask.astype(np.uint8)
+                   for data, mask in zip((aa, bb), masks)]
+        first, second = (_corners(ink, dx, dy, np)
+                         for ink, (dx, dy) in zip(classes, shifts))
+        alphas = [_corners(data[:, :, 3], dx, dy, np)
+                  for data, (dx, dy) in zip((aa, bb), shifts)]
+        neighbors = []
+        for mask, (dx, dy) in zip(masks, shifts):
+            padded = np.pad(mask, 1)
+            adjacent = np.zeros_like(mask)
+            for oy in range(3):
+                for ox in range(3):
+                    adjacent |= padded[oy:oy+h, ox:ox+w]
+            neighbors.append(_corners(adjacent, dx, dy, np))
+        matching, changing = _corner_weights(first, second, motion, shifts, alphas, neighbors, np)
+    for side, (data, mask, (dx, dy), weight) in enumerate(zip((aa, bb), masks, shifts, (1-t, t))):
         x, y = xx + dx, yy + dy
         # Sample before extending colors so unchanged, antialiased edges
         # retain their own opacity, even below the binary mask threshold.
         rgba = data.astype(float)
         rgba[:, :, :3] *= rgba[:, :, 3:]
-        blended += weight * _sample(rgba, x, y, 0, np, links, corners=matching)
+        blended += weight * _sample(rgba, x, y, 0, np, links, corners=matching[side] if matching is not None else None)
         if not translated:
             # Cover every bilinear sampling neighbor, including outside the canvas.
             left, right = max(1, math.ceil(-dx)), max(1, math.ceil(dx))
@@ -392,7 +466,7 @@ def interpolate(a, b, t, align_centroids=True):
             nx = nx[top:top+h, left:left+w] - left
             hidden = data[:, :, 3] == 0
             rgba[hidden] = rgba[ny[hidden], nx[hidden]]
-            extended += weight * _sample(rgba, x, y, 0, np, corners=changing, clamp=True)
+            extended += weight * _sample(rgba, x, y, 0, np, corners=changing[side], clamp=True)
 
     if not translated:
         coverage = np.clip(distance + .5, 0, 1)
