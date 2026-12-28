@@ -76,6 +76,24 @@ class WaypointTests(unittest.TestCase):
                                        grid_spacing=1.2e308, wire_diameter=0)
                 self.assertEqual(path, [start, end])
 
+    def test_opposite_extremes_fit_three_nodes(self):
+        low, high = (-1e308, 0, 0), (1e308, 0, 0)
+        for start, end in ((low, high), (high, low)):
+            with self.subTest(start=start):
+                path = route_waypoints(start, end, bounds=(low, high),
+                                       grid_spacing=1e308, wire_diameter=0, max_nodes=3)
+                self.assertEqual(path, [start, end])
+        with self.assertRaisesRegex(RouteError, 'node limit'):
+            route_waypoints(low, high, bounds=(low, high),
+                            grid_spacing=1e308, wire_diameter=0, max_nodes=2)
+
+    def test_large_grid_offset_does_not_snap_to_upper_bound(self):
+        start, end = (1e308, 0, 0), (1e308, 1e308, 0)
+        path = route_waypoints(start, end, grid_spacing=1e308, wire_diameter=0,
+                               bounds=((-1e308, 0, 0), (1.5e308, 1e308, 0)),
+                               max_nodes=6)
+        self.assertEqual(path, [start, end])
+
     def test_decimal_grid_positions_stay_within_bounds(self):
         low, high = (-.2, 0, 0), (.1, .4, 0)
         path = route_waypoints((.1, 0, 0), (.1, .4, 0), bounds=(low, high),

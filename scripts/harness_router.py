@@ -10,6 +10,7 @@ import itertools
 import math
 import sys
 from fractions import Fraction
+from functools import cache
 
 
 class RouteError(RuntimeError):
@@ -101,16 +102,24 @@ def route_waypoints(start, end, *, anchors=(), wire_diameter, grid_spacing,
         raise RouteError('connector or anchor outside search bounds')
     if any(any(_intersects(p, p, box) for box in boxes) for p in points):
         raise RouteError('connector or anchor intersects an inflated obstacle')
-    widths = [(high[i] - low[i]) / spacing for i in range(3)]
-    if any(not math.isfinite(w) or w >= max_nodes for w in widths):
-        raise RouteError('search volume exceeds node limit')
-    sizes = tuple(math.floor(w) + 1 for w in widths)
+    # Keep grid indices exact even when the span exceeds the float range.
+    origin = tuple(map(Fraction, low))
+    step_size = Fraction(spacing)
+
+    def grid_index(x, axis):
+        return (Fraction(x) - origin[axis]) / step_size
+
+    sizes = tuple(math.floor(grid_index(x, i)) + 1 for i, x in enumerate(high))
     if math.prod(sizes) > max_nodes:
         raise RouteError('search volume exceeds node limit')
 
+    @cache
+    def coordinate(axis, index):
+        # The offset alone may overflow. Round only the final coordinate.
+        return float(origin[axis] + index * step_size)
+
     def position(node):
-        return tuple(min(high[i], max(low[i], low[i] + node[i] * spacing))
-                     for i in range(3))
+        return tuple(coordinate(i, n) for i, n in enumerate(node))
 
     def clear(a, b):
         return not any(_intersects(a, b, box) for box in boxes)
@@ -118,14 +127,20 @@ def route_waypoints(start, end, *, anchors=(), wire_diameter, grid_spacing,
     def adjacent(point):
         choices = []
         for i in range(3):
-            v = (point[i] - low[i]) / spacing
+            v = grid_index(point[i], i)
             choices.append(sorted({n for n in (math.floor(v), math.ceil(v)) if 0 <= n < sizes[i]}))
         return [n for n in itertools.product(*choices) if clear(point, position(n))]
+
+    def scaled_difference(x, y):
+        delta = x - y
+        if math.isfinite(delta):
+            return delta / spacing
+        return float((Fraction(x) - Fraction(y)) / step_size)
 
     def distance(a, b):
         # Keep all A* costs in grid steps. Even a single connector can
         # overflow if its norm is computed before scaling.
-        return math.hypot(*((x - y) / spacing for x, y in zip(a, b)))
+        return math.hypot(*(scaled_difference(x, y) for x, y in zip(a, b)))
 
     def leg(start_point, end_point):
         if start_point == end_point:
