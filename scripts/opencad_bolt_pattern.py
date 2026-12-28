@@ -12,6 +12,8 @@ instance. Output centers and frame axes are tuples in world coordinates. This
 checks planar clearance between equal circular bores, not solid interference.
 """
 import math
+from collections.abc import Mapping, Sequence
+from itertools import product
 
 MAX_INSTANCES = 10000
 _ORTHOGONAL_TOLERANCE = 1e-9
@@ -37,7 +39,8 @@ def _count(value, name):
 
 def _vector(value, name):
     try:
-        if len(value) != 3 or any(isinstance(v, bool) for v in value):
+        if (not isinstance(value, Sequence) or isinstance(value, (str, bytes, bytearray, Mapping))
+                or len(value) != 3 or any(isinstance(v, bool) for v in value)):
             raise ValueError
         result = tuple(float(v) for v in value)
     except (TypeError, ValueError, OverflowError) as exc:
@@ -88,7 +91,9 @@ def expand_pattern(pattern, plane, *, max_instances=MAX_INSTANCES):
             if count > limit:
                 raise ValueError('pattern exceeds max_instances')
             pitch = _number(pattern['pitch_diameter'], 'pitch_diameter')
-            if count > 1 and pitch * math.sin(math.pi / count) < diameter:
+            chord = pitch * math.sin(math.pi / count)
+            if count > 1 and chord < diameter and not math.isclose(
+                    chord, diameter, rel_tol=2 * math.ulp(1.0)):
                 raise ValueError('bore clearance circles overlap or coincide')
             extent_x = extent_y = pitch / 2
         elif kind == 'rect_grid':
@@ -112,14 +117,36 @@ def expand_pattern(pattern, plane, *, max_instances=MAX_INSTANCES):
                for c, a, b in zip(center, x, y)):
         raise ValueError('pattern coordinates exceed finite range')
 
-    def placement(u, v):
-        return {'center': tuple(c + u*a + v*b for c, a, b in zip(center, x, y)),
-                'x_axis': x, 'y_axis': y, 'z_axis': z}
+    def centers():
+        if kind == 'bolt_circle':
+            offsets = ((extent_x * math.cos(2 * math.pi * i / count),
+                        extent_y * math.sin(2 * math.pi * i / count))
+                       for i in range(count))
+        else:
+            offsets = (((col - (columns - 1) / 2) * pitch_x,
+                        (row - (rows - 1) / 2) * pitch_y)
+                       for row in range(rows) for col in range(columns))
+        for u, v in offsets:
+            yield tuple(c + u*a + v*b for c, a, b in zip(center, x, y))
 
-    if kind == 'bolt_circle':
-        return [placement(extent_x * math.cos(2 * math.pi * i / count),
-                          extent_y * math.sin(2 * math.pi * i / count))
-                for i in range(count)]
-    return [placement((col - (columns - 1) / 2) * pitch_x,
-                      (row - (rows - 1) / 2) * pitch_y)
-            for row in range(rows) for col in range(columns)]
+    # Spatial buckets find all potentially overlapping rounded world centers
+    # before allocating placement dictionaries. Integer ratios avoid overflow
+    # and loss of precision when coordinates are large or the diameter is tiny.
+    dn, dd = diameter.as_integer_ratio()
+    buckets = {}
+    for point in centers():
+        key = tuple((n * dd) // (d * dn)
+                    for n, d in (coordinate.as_integer_ratio() for coordinate in point))
+        for delta in product((-1, 0, 1), repeat=3):
+            neighbor = tuple(k + step for k, step in zip(key, delta))
+            for other in buckets.get(neighbor, ()):
+                distance = math.dist(point, other)
+                # Projection and distance need a few more rounding steps than
+                # the local chord. Keep the allowance relative to bore size.
+                if distance < diameter and not math.isclose(
+                        distance, diameter, rel_tol=8 * math.ulp(1.0)):
+                    raise ValueError('world coordinates cannot preserve bore clearance')
+        buckets.setdefault(key, []).append(point)
+
+    return [{'center': point, 'x_axis': x, 'y_axis': y, 'z_axis': z}
+            for point in centers()]

@@ -69,6 +69,43 @@ class BoltPatternTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             expand_pattern(base, self.plane, max_instances=5)
 
+    def test_plane_vectors_must_be_ordered_sequences(self):
+        pattern = {'type': 'bolt_circle', 'count': 1, 'pitch_diameter': .04,
+                   'clearance_diameter': .004}
+        for field in ('center', 'normal', 'reference'):
+            for value in ('123', b'123', bytearray(b'123'),
+                          {'0': 10, '1': 20, '2': 30}, {0, 1, 2}):
+                with self.subTest(field=field, value=value), self.assertRaises(ValueError):
+                    expand_pattern(pattern, {**self.plane, field: value})
+
+    def test_circle_tangency_and_overlap(self):
+        plane = {'center': (0, 0, 0), 'normal': (0, 0, 1), 'reference': (1, 0, 0)}
+        pattern = {'type': 'bolt_circle', 'count': 6, 'pitch_diameter': .04,
+                   'clearance_diameter': .02}
+        for orientation in (plane, self.plane):
+            with self.subTest(plane=orientation):
+                self.assertEqual(len(expand_pattern(pattern, orientation)), 6)
+                with self.assertRaises(ValueError):
+                    expand_pattern({**pattern, 'clearance_diameter': .020000001}, orientation)
+        tiny = math.ulp(0.)
+        with self.assertRaises(ValueError):
+            expand_pattern({**pattern, 'count': 2, 'pitch_diameter': 2 * tiny,
+                            'clearance_diameter': 3 * tiny}, plane)
+
+    def test_world_rounding_cannot_destroy_clearance(self):
+        plane = {'center': (1e15, 0, 0), 'normal': (0, 0, 1), 'reference': (1, 0, 0)}
+        grid = {'type': 'rect_grid', 'columns': 2, 'rows': 1,
+                'pitch_x': .01, 'pitch_y': 0, 'clearance_diameter': .004}
+        circle = {'type': 'bolt_circle', 'count': 2, 'pitch_diameter': .01,
+                  'clearance_diameter': .004}
+        for pattern in (grid, circle):
+            with self.subTest(pattern=pattern), self.assertRaises(ValueError):
+                expand_pattern(pattern, plane)
+        # Rounding can shrink a gap without making the centers coincide.
+        with self.assertRaises(ValueError):
+            expand_pattern({**grid, 'pitch_x': .3, 'clearance_diameter': .29}, plane)
+        self.assertEqual(len(expand_pattern({**grid, 'pitch_x': .5}, plane)), 2)
+
 
 if __name__ == '__main__':
     unittest.main()
