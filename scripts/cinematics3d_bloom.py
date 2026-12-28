@@ -31,15 +31,22 @@ def _box_axis(values, radius, axis):
     padding = [(0, 0)] * 3
     padding[axis] = (radius, radius)
     padded = np.pad(values, padding, mode='constant')
-    # Add a leading zero so differences give the sum of each complete window.
-    prefix_padding = [(0, 0)] * 3
-    prefix_padding[axis] = (1, 0)
-    prefix = np.pad(np.cumsum(padded, axis=axis), prefix_padding, mode='constant')
-    upper = [slice(None)] * 3
-    lower = [slice(None)] * 3
-    upper[axis] = slice(2 * radius + 1, None)
-    lower[axis] = slice(None, -(2 * radius + 1))
-    return (prefix[tuple(upper)] - prefix[tuple(lower)]) / (2 * radius + 1)
+    # Each window spans at most two kernel-sized blocks. Sum its two pieces
+    # inward from the block boundaries, without subtracting distant prefixes.
+    kernel = 2 * radius + 1
+    moved = np.moveaxis(padded, axis, 0)
+    length = moved.shape[0]
+    extra = (-length) % kernel
+    blocks = np.pad(moved, ((0, extra), (0, 0), (0, 0))).reshape(
+        -1, kernel, *moved.shape[1:])
+    prefix = np.cumsum(blocks, axis=1).reshape(-1, *moved.shape[1:])
+    suffix = np.cumsum(blocks[:, ::-1], axis=1)[:, ::-1].reshape(-1, *moved.shape[1:])
+    starts = np.arange(values.shape[axis])
+    ends = starts + kernel - 1
+    sums = prefix[ends]
+    split = starts % kernel != 0
+    sums[split] += suffix[starts[split]]
+    return np.moveaxis(sums / kernel, 0, axis)
 
 
 def apply_effect(frame, effect, *, alpha):
@@ -60,15 +67,15 @@ def apply_effect(frame, effect, *, alpha):
     if not height or not width or height * width > MAX_PIXELS:
         raise ValueError('Frame exceeds pixel budget or is empty')
     params = effect['operation']['parameters']
-    radius = BLOOM_RADIUS if effect['operation']['type'] == 'bloom' else math.ceil(params['radius_pixels'])
-    if max(height * (width + 2 * radius), width * (height + 2 * radius)) > MAX_PADDED_SAMPLES:
-        raise ValueError('Filter exceeds work budget')
     if not np.isfinite(frame).all() or np.any(frame[..., 3] < 0) or np.any(frame[..., 3] > 1):
         raise ValueError('Frame must be finite with alpha in [0, 1]')
     result = frame.astype(np.float64, copy=True)
     strength = params.get('strength', 1)
     if not effect['enabled'] or strength == 0:
         return result
+    radius = BLOOM_RADIUS if effect['operation']['type'] == 'bloom' else math.ceil(params['radius_pixels'])
+    if max(height * (width + 2 * radius), width * (height + 2 * radius)) > MAX_PADDED_SAMPLES:
+        raise ValueError('Filter exceeds work budget')
     coverage = result[..., 3:4]
     straight = result[..., :3].copy()
     if alpha == 'premultiplied':

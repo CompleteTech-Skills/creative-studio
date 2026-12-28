@@ -63,8 +63,33 @@ class BloomTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 apply_effect(bad, effect('glow'), alpha='straight')
         with patch('cinematics3d_bloom.np.pad', side_effect=AssertionError('allocated filter')):
+            large = np.zeros((1000, 1000, 4))
+            disabled = effect('glow', radius_pixels=4096)
+            disabled['enabled'] = False
+            result = apply_effect(large, disabled, alpha='straight')
+            np.testing.assert_array_equal(result, large)
+            self.assertFalse(np.shares_memory(result, large))
             with self.assertRaises(ValueError):
-                apply_effect(np.zeros((1000, 1000, 4)), effect('glow', radius_pixels=4096), alpha='straight')
+                apply_effect(large, effect('glow', radius_pixels=4096), alpha='straight')
+            large[0, 0, 3] = 2
+            with self.assertRaises(ValueError):
+                apply_effect(large, disabled, alpha='straight')
+
+    def test_distant_hdr_does_not_erase_local_halo(self):
+        doc = effect('glow', threshold=0, radius_pixels=1)
+        for vertical in (False, True):
+            for reverse in (False, True):
+                image = np.zeros((1, 5, 4))
+                image[..., 3] = 1
+                image[0, :, 0] = [2**55, 0, 0, 3, 0]
+                if reverse:
+                    image = image[:, ::-1].copy()
+                if vertical:
+                    image = image.transpose(1, 0, 2).copy()
+                result = apply_effect(image, doc, alpha='straight')
+                edge = 0 if reverse else -1
+                actual = result[edge, 0, 0] if vertical else result[0, edge, 0]
+                self.assertAlmostEqual(actual, 3 / 9)
 
     def test_alpha_modes_and_hidden_colors(self):
         straight = frame(9)
