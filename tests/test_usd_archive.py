@@ -5,6 +5,8 @@ from pathlib import Path
 import struct
 import sys
 import tempfile
+import tracemalloc
+import unicodedata
 import unittest
 from unittest.mock import patch
 import zipfile
@@ -80,6 +82,24 @@ class UsdzTests(unittest.TestCase):
         with patch.object(usd_archive, 'MAX_TOTAL_BYTES', 3):
             with self.assertRaises(ValueError):
                 usd_archive.build_usdz(self.root, 'root.usda', [])
+
+    def test_unicode_folded_aliases_at_each_level(self):
+        for names in (['ΐ.png', 'Ϊ́.png'], ['ΐ/a', 'Ϊ́/b'],
+                      ['ΐ', 'Ϊ́/child'], ['ᾳ̌/a', 'αι̌/b']):
+            with self.subTest(names=names):
+                self.assertTrue(all(unicodedata.normalize('NFC', name) == name for name in names))
+                with self.assertRaises(ValueError):
+                    usd_archive._inventory('root.usda', names)
+
+    def test_deep_inventory_memory_is_linear_in_components(self):
+        names = [f'{i:04x}/' + '/'.join(['x'] * 200) for i in range(160)]
+        tracemalloc.start()
+        try:
+            usd_archive._inventory('root.usda', names)
+            _, peak = tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
+        self.assertLess(peak, 20 * 1024 * 1024)
 
     def test_reject_links(self):
         self.put('root.usda', b'root')

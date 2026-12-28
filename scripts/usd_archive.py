@@ -10,7 +10,7 @@ import struct
 import unicodedata
 import zipfile
 
-from portable_paths import existing_relative, is_windows_device_name
+from portable_paths import existing_relative, is_windows_device_name, name_keys
 from rig_errors import open_payload
 
 MAX_FILES = 4096
@@ -30,6 +30,7 @@ def _inventory(root_layer, companions):
     if not names or len(names) > MAX_FILES:
         raise ValueError('Too many archive files.')
     entries = {}
+    next_node = 1
     for name in names:
         existing_relative(name)
         encoded = name.encode('utf-8')
@@ -39,17 +40,24 @@ def _inventory(root_layer, companions):
         if any(len(part.encode('utf-8')) > 255 or is_windows_device_name(part)
                or unicodedata.normalize('NFC', part) != part for part in parts):
             raise ValueError('Nonportable archive path.')
-        parent = ()
+        parent = 0
         for index, part in enumerate(parts):
-            key = parent + (part.casefold(),)
+            # Inputs are NFC, so the direct and NFC keys are identical apart
+            # from their tags. Keep NFC and NFD, matching rig's comparisons.
+            keys = [(parent, key) for key in name_keys(part) if key[0] != 'direct']
             is_dir = index < len(parts) - 1
-            if key in entries:
-                spelling, previous_dir = entries[key]
+            entry = next((entries[key] for key in keys if key in entries), None)
+            if entry is not None:
+                spelling, previous_dir, node = entry
                 if spelling != part or not (is_dir and previous_dir):
                     raise ValueError('Duplicate, ambiguous or conflicting archive path.')
             else:
-                entries[key] = (part, is_dir)
-            parent = key
+                node = next_node
+                next_node += 1
+                entry = (part, is_dir, node)
+                for key in keys:
+                    entries[key] = entry
+            parent = node
     return [names[0], *sorted(names[1:])]
 
 
