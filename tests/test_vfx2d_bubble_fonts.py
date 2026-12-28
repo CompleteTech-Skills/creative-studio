@@ -8,6 +8,7 @@ import sys
 import tempfile
 import unittest
 from unittest import mock
+import xml.etree.ElementTree as ElementTree
 
 if __package__:
     from .test_bubble_truetype import font as make_font, pack
@@ -258,8 +259,9 @@ class FontBubbles(unittest.TestCase):
         self.assertEqual(image.getpixel((120, 150))[:3], (17, 17, 17))
         area = bubbles._BODIES['speech'](bubbles.Rect(3, 3, 237, 237), 234).text
         rings = bubbles._letter_rings(record['lines'], area, font, 40, 1.5, 0, bounds)
-        path = bubbles._path([bubbles._round(ring) for letter in rings for ring in letter])
-        self.assertIn('d="' + path + '"', svg)
+        for letter in rings:
+            path = bubbles._path([bubbles._round(ring) for ring in letter])
+            self.assertIn('d="' + path + '"', svg)
 
     def test_overhangs_fit_and_center(self):
         options = dict(frame=(180, 180), bubble_rect=(0, 0, 100, 100), speaker_xy=(150, 150))
@@ -286,6 +288,26 @@ class FontBubbles(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'drawing limit'):
                 bubbles.render_bubble('é', font=self.path, **self.options)
 
+    def test_opposite_winding_overlapping_letters(self):
+        cmap = pack('HHIII', 12, 0, 28, 0, 1) + pack('III', ord('A'), ord('B'), 1)
+        glyphs = [b'', polygon(SQUARE), polygon(SQUARE[::-1])]
+        # A ends at x=125.5. Even the narrowest overlap must cover that whole pixel
+        # when the two letters' samples are combined before downsampling.
+        options = dict(self.options, bubble_rect=(30, 20, 221, 130))
+        for bearing, last_pixel in ((-500, 124), (-250, 134), (-5, 144)):
+            metrics = pack('HhHhHh', 500, 0, 500, 0, 500, bearing)
+            self.path.write_bytes(make_font(glyphs, first_map=cmap, metrics=metrics))
+            svg, image, _ = bubbles.render_bubble('AB', font=self.path, font_size=40, **options)
+            with self.subTest(bearing=bearing, output='PNG'):
+                row = image.crop((106, 75, last_pixel + 1, 76))
+                self.assertEqual(row.getcolors(), [(row.width, (17, 17, 17, 255))])
+            with self.subTest(bearing=bearing, output='SVG'):
+                letters = ElementTree.fromstring(svg).findall('{*}path')[2:]
+                self.assertEqual(len(letters), 2)
+                for letter in letters:
+                    self.assertEqual(letter.get('fill'), '#111111')
+                    self.assertEqual(letter.get('d').count('M'), 1)
+
     def test_compound_slash_survives_hole(self):
         box = polygon(SQUARE, [(150, 150), (350, 150), (350, 350), (150, 350)])
         slash = polygon([(0, 0), (0, 120), (380, 500), (500, 500), (500, 380), (120, 0)])
@@ -295,8 +317,10 @@ class FontBubbles(unittest.TestCase):
         ref = ImageFont.truetype(io.BytesIO(data), 160, layout_engine=ImageFont.Layout.BASIC)
         expected = Image.new('L', (200, 200), 255)
         ImageDraw.Draw(expected).text((60, 140), 'Ø', fill=0, font=ref, anchor='ls')
-        _, image, _ = bubbles.render_bubble('Ø', font=self.path, font_size=160, ink='#000000',
+        svg, image, _ = bubbles.render_bubble('Ø', font=self.path, font_size=160, ink='#000000',
             frame=(300, 300), bubble_rect=(0, 0, 200, 200), speaker_xy=(250, 250))
+        letter, = ElementTree.fromstring(svg).findall('{*}path')[2:]
+        self.assertEqual(letter.get('d').count('M'), 3)
         for point in [(100, 100), (94, 106), (87, 87)]:
             self.assertEqual(image.getpixel(point)[0], expected.getpixel(point))
 

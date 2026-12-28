@@ -680,11 +680,11 @@ def _mask(size, shapes):
 
 
 def _winding_mask(size, letters):
-    """Fill all selected contours as one nonzero SVG path at PNG sample resolution."""
+    """Union the nonzero fill of each glyph at PNG sample resolution."""
     Image, ImageDraw = _pillow()[:2]
     starts = {}
     remaining = _MAX_CROSSINGS
-    for rings in letters:
+    for glyph, rings in enumerate(letters):
         for ring in rings:
             points = _points(ring)
             for (x, y), (ex, ey) in zip(points, points[1:] + points[:1]):
@@ -698,7 +698,7 @@ def _winding_mask(size, letters):
                 remaining -= stop - first
                 if remaining < 0:
                     raise ValueError('font drawing limit exceeded')
-                starts.setdefault(first, []).append((stop, x, y, (ex - x) / (ey - y), direction))
+                starts.setdefault(first, []).append((stop, glyph, x, y, (ex - x) / (ey - y), direction))
 
     mask = Image.new('L', size)
     active = []
@@ -714,14 +714,19 @@ def _winding_mask(size, letters):
             if strip is None:
                 strip = Image.new('L', (size[0] * _SCALE, rows))
                 draw = ImageDraw.Draw(strip)
-            winding = 0
-            for at, delta in sorted((math.ceil(x + (sample - y) * slope), direction)
-                                    for _, x, y, slope, direction in active):
-                if winding == 0:
-                    left = at
-                winding += delta
-                if winding == 0 and left < at:
-                    draw.line((left, row, at - 1, row), fill=255)
+            # Only contours of the same glyph can cancel one another.
+            crossings = {}
+            for _, glyph, x, y, slope, direction in active:
+                at = math.ceil(x + (sample - y) * slope)
+                crossings.setdefault(glyph, []).append((at, direction))
+            for edges in crossings.values():
+                winding = 0
+                for at, delta in sorted(edges):
+                    if winding == 0:
+                        left = at
+                    winding += delta
+                    if winding == 0 and left < at:
+                        draw.line((left, row, at - 1, row), fill=255)
         if strip is not None:
             mask.paste(strip.reduce(_SCALE), (0, top))
     return mask
@@ -795,11 +800,13 @@ def render_bubble(text, *, speaker_xy, bubble_rect, frame, style='speech', font_
     letters = [[_round(ring) for ring in rings] for rings in _letter_rings(lines, body.text, font, size, top, bottom, bounds)]
 
     bubble, words = _path(shape), ' '.join(word for words in paragraphs for word in words)
+    paths = letters if chosen else [[ring for rings in letters for ring in rings]]
+    lettering = ''.join(f'<path fill="{ink}" d="{_path(rings)}"/>\n' for rings in paths)
     svg = (f'<svg xmlns="http://www.w3.org/2000/svg" width="{frame[0]}" height="{frame[1]}" '
            f'viewBox="0 0 {frame[0]} {frame[1]}" role="img">\n<title>{escape(words)}</title>\n'
            f'<path fill="{ink}" stroke="{ink}" stroke-width="{2 * outline}" stroke-linejoin="round" d="{bubble}"/>\n'
            f'<path fill="{fill}" d="{bubble}"/>\n'
-           f'<path fill="{ink}" d="{_path([ring for rings in letters for ring in rings])}"/>\n</svg>\n')
+           f'{lettering}</svg>\n')
 
     outlines = [_points(ring) for ring in shape]
     solid = [(points, 255) for points in outlines]
