@@ -57,8 +57,8 @@ def _edt(features, np):
     return np.sqrt(squared), nearest_y[np.arange(h)[:, None], nearest_x], nearest_x
 
 
-def _sample(array, x, y, outside, np, links=None, corners=None, clamp=False):
-    """Bilinear sample with a constant outside the canvas."""
+def _sample(array, x, y, outside, np, links=None, corners=None, nearest=None):
+    """Bilinear sample, optionally filling clear corners from the padded EDT."""
     h, w = array.shape[:2]
     x0, y0 = np.floor(x).astype(np.int32), np.floor(y).astype(np.int32)
     dx, dy = x - x0, y - y0
@@ -79,8 +79,14 @@ def _sample(array, x, y, outside, np, links=None, corners=None, clamp=False):
                 links[1] |= (dy == 0) | ink
         if corners is not None:
             weight = weight * corners[i]
-        if clamp:
-            valid = np.ones_like(valid)
+        if nearest is not None:
+            # Look up each contributing clear corner at its actual position,
+            # including those beyond the canvas. The EDT uses padded coordinates.
+            ny, nx, top, left = nearest
+            clear = (weight > 0) & (~valid | (values[..., 3] == 0))
+            py, px = yy[clear] + top, xx[clear] + left
+            values[clear] = array[ny[py, px] - top, nx[py, px] - left]
+            valid |= clear
         if array.ndim == 3:
             valid, weight = valid[..., None], weight[..., None]
         result += np.where(valid, values, outside) * weight
@@ -165,26 +171,23 @@ def _corner_weights(first, second, motion, shifts, alphas, neighbors, np):
         empty = [np.maximum(1-f-c, 0) for f, c in zip(faint, core)]
         occupied = 1 - empty[0] * empty[1]
         total += weight * occupied
-        aligned = len(group) == 1
-        if aligned:
-            # Aligned pixels outside both cores fade directly, even if
-            # only one carries faint ink.
-            shared += weight * (occupied - np.abs(core[0] - core[1]))
-        else:
-            shared += weight * (shared_core + faint[0] * faint[1])
+        # Outside both cores, faint ink blends directly with faint ink or
+        # transparency. Count each pairing once, even for fractional shifts.
+        shared += weight * (shared_core + faint[0] * faint[1]
+                            + faint[0] * empty[1] + empty[0] * faint[1])
 
         for side, corners in enumerate((first, second)):
             other = 1-side
             # _sample supplies the corner's own weight, so a faint match
             # needs just the opposite filter's contribution.
-            faint_share = 1-core[other] if aligned else faint[other]
+            faint_share = 1 - core[other]
             for k in group:
                 ink = corners[k]
                 share = np.where(ink == 2, core_share[side],
                                  faint_share + neighbors[side][k] * edge_share[side])
-                # An empty corner paired with aligned faint ink contributes
+                # An empty corner paired with faint ink contributes
                 # transparent black, without extending a nearby core into it.
-                share = np.where(ink == 0, faint[other] if aligned else 0, share)
+                share = np.where(ink == 0, faint[other], share)
                 matches[side][k] = np.clip(share, 0, 1)
                 shared_empty[side][k] = (ink == 0) * empty[other]
 
@@ -459,11 +462,8 @@ def interpolate(a, b, t, align_centroids=True):
             distance += weight * _sample(inside - outside, x+left, y+top, 0, np)
             # The field supplies coverage. Extend foreground opacity and color
             # together so transparent pixels do not attenuate the shape twice.
-            ny = ny[top:top+h, left:left+w] - top
-            nx = nx[top:top+h, left:left+w] - left
-            hidden = data[:, :, 3] == 0
-            rgba[hidden] = rgba[ny[hidden], nx[hidden]]
-            extended += weight * _sample(rgba, x, y, 0, np, corners=changing[side], clamp=True)
+            extended += weight * _sample(rgba, x, y, 0, np, corners=changing[side],
+                                         nearest=(ny, nx, top, left))
 
     if not translated:
         coverage = np.clip(distance + .5, 0, 1)
