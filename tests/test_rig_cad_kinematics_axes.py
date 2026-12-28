@@ -107,6 +107,27 @@ class AxisTests(unittest.TestCase):
                         result = find_revolute_axes(Geometry([ears, pin]), max_vertices=budget)
                         self.assertEqual(len(result), expected)
 
+    def test_outer_cuts_do_not_hide_a_point_cloud_gap(self):
+        # The 8 mm gaps isolate the two inner rings as a plausible band.
+        # Only those rings survive proximity clipping for the short pin.
+        ears = mesh('ears', cylinder(.01, [-.010, -.009, -.001, .001, .009, .010]))
+        # A pin flush with both inner rings still only touches the ears.
+        for length, expected in [(.0005, 0), (.001, 0), (.011, 1)]:
+            pin = mesh('pin', cylinder(.0098, [-length, length]))
+            for parts in ([ears, pin], [pin, ears]):
+                for budget in (4096, 180):
+                    with self.subTest(length=length, first=parts[0].id, budget=budget):
+                        result = find_revolute_axes(Geometry(parts), max_vertices=budget)
+                        self.assertEqual(len(result), expected)
+
+    def test_one_outer_cut_cannot_supply_axial_support(self):
+        # Only the lower ear has a large spacing change. A pin ending
+        # flush with one ring still has no overlap with either ear.
+        center = (.42, -.17, .31)
+        ears = mesh('ears', cylinder(.01, [-.010, -.009, -.001, .001, .004], center))
+        pin = mesh('pin', cylinder(.0098, [-.001, 0], center))
+        self.assertEqual(find_revolute_axes(Geometry([ears, pin])), [])
+
     def test_gap_can_hide_a_thinner_matching_pin(self):
         # A 0.46 mm pin qualifies at 9.1 mm radius and fits inside a
         # 0.48 mm gap, below the 10 mm bore's own 0.5 mm minimum span.
@@ -229,8 +250,8 @@ class AxisTests(unittest.TestCase):
                 return []
             # The nested intervals overlap both partners. Two of the four
             # comparisons fail the radius test and must still cost work.
-            return [(np.array([.0001, 0., 0.]), .01, 0., -.001, .001, axis),
-                    (np.zeros(3), .02, 0., -.003, .003, axis)]
+            return [axes._Patch(np.array([.0001, 0., 0.]), .01, 0., -.001, .001, axis),
+                    axes._Patch(np.zeros(3), .02, 0., -.003, .003, axis)]
 
         with patch.object(axes, '_sections', sections):
             for limit, completed in [(3, 0), (4, 1), (7, 1), (8, 2), (12, 3)]:

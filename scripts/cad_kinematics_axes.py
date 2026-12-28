@@ -6,6 +6,7 @@ complex surfaces, partial arcs and sampled meshes may produce no candidate.
 """
 from __future__ import annotations
 
+from dataclasses import dataclass
 from functools import lru_cache
 import itertools
 import math
@@ -38,7 +39,26 @@ class _TopologyBudget:
         self.remaining -= work
 
 
-def _fit(points, direction):
+@dataclass
+class _Patch:
+    point: np.ndarray
+    radius: float
+    residual: float
+    lo: float
+    hi: float
+    axis: np.ndarray
+    gaps: tuple[np.ndarray, np.ndarray, float] | None = None
+
+    def gap_encloses(self, other):
+        """Check the original radius group, even across band boundaries."""
+        if self.gaps is None:
+            return False
+        low, high, tol = self.gaps
+        index = low.searchsorted(other.lo + tol, side='right') - 1
+        return index >= 0 and other.hi <= high[index] + tol
+
+
+def _fit(points, direction, gaps):
     direction = direction / np.linalg.norm(direction)
     # Construct a stable cross-section basis.
     basis = np.eye(3)[np.argmin(np.abs(direction))]
@@ -88,7 +108,7 @@ def _fit(points, direction):
         return None
     point = origin + center[0] * u + center[1] * v
     height = float(origin @ direction)
-    return point, radius, residual, lo + height, hi + height, axis
+    return _Patch(point, radius, residual, lo + height, hi + height, axis, gaps)
 
 
 def _cloud_labels(axial, selected, coordinate_scale, radius):
@@ -120,7 +140,10 @@ def _cloud_labels(axial, selected, coordinate_scale, radius):
     min_span = radius * (1 - _RADIUS_TOLERANCE) * _MIN_THICKNESS_RATIO
     ambiguous = (before == after) & (gaps[interior] >= min_span)
     cuts = interior[clear | ambiguous]
-    return np.searchsorted(heights[cuts] + gaps[cuts] / 2, selected)
+    labels = np.searchsorted(heights[cuts] + gaps[cuts] / 2, selected)
+    # A cut on either side can suppress an ambiguous split. Share all
+    # interior gap endpoints across fits for the later pairwise check.
+    return labels, (low[supported], high[supported], tolerance) if len(interior) else None
 
 
 def _sections(points, direction, vertices, triangles, indices, budget):
@@ -177,14 +200,16 @@ def _sections(points, direction, vertices, triangles, indices, budget):
             members = (full_radii >= lower) & (full_radii <= upper)
             if triangles.size:
                 labels = _surface_labels(triangles, members, indices[group])
+                cloud_gaps = None
             else:
-                labels = _cloud_labels((vertices[members] - origin) @ direction,
-                                       (points[group] - origin) @ direction,
-                                       np.max(np.abs(vertices)), min_radius)
+                # Use the same absolute axial coordinates as the fitted spans.
+                labels, cloud_gaps = _cloud_labels(vertices[members] @ direction,
+                                                  points[group] @ direction,
+                                                  np.max(np.abs(vertices)), min_radius)
             for label in np.unique(labels):
                 patch = points[group[labels == label]]
                 if len(patch) >= 12:
-                    fit = _fit(patch, direction)
+                    fit = _fit(patch, direction, cloud_gaps)
                     if fit is not None:
                         fits.append(fit)
     return fits
@@ -265,10 +290,10 @@ def _overlapping_patches(first, second):
         return
     events = []
     for side, patches in enumerate((first, second)):
-        for index, (_, _, _, lo, hi, _) in enumerate(patches):
-            if lo < hi:
-                events.append((lo, True, side, index))
-                events.append((hi, False, side, index))
+        for index, patch in enumerate(patches):
+            if patch.lo < patch.hi:
+                events.append((patch.lo, True, side, index))
+                events.append((patch.hi, False, side, index))
     # Ends sort before starts at the same height, excluding mere contact.
     active = (set(), set())
     for _, start, side, index in sorted(events):
@@ -370,17 +395,25 @@ def find_revolute_axes(geometry, *, max_pairs=4096, max_vertices=4096, proximity
                 if not comparisons_left:
                     return result
                 comparisons_left -= 1
-                pa, ra, ea, alo, ahi, axis_a = first[ia]
-                pb, rb, eb, blo, bhi, axis_b = second[ib]
-                if min(ahi, bhi) - max(alo, blo) < .05 * min(ahi - alo, bhi - blo):
+                left, right = first[ia], second[ib]
+                overlap = min(left.hi, right.hi) - max(left.lo, right.lo)
+                if overlap < .05 * min(left.hi - left.lo, right.hi - right.lo):
                     continue
-                if axis_a @ axis_b < _MIN_ALIGNMENT:
+                if left.axis @ right.axis < _MIN_ALIGNMENT:
                     continue
+                ra, rb = left.radius, right.radius
                 if abs(ra - rb) > _RADIUS_TOLERANCE * max(ra, rb):
                     continue
+                # A pin wholly between rings has no axial support, even
+                # when flush. Mutual containment means both clouds have
+                # matching interior ring pairs, as in repeated bands.
+                if left.gap_encloses(right) != right.gap_encloses(left):
+                    continue
+                pa, pb = left.point, right.point
                 offset = np.linalg.norm(np.cross(pa - pb, direction))
                 if offset > min(.001, .1 * min(ra, rb)):
                     continue
+                ea, eb = left.residual, right.residual
                 residual = math.sqrt((ea * ea + eb * eb) / 2)
                 # Preserve the original direction and patch order for tied fits.
                 rank = (residual + offset, order, ia, ib)
