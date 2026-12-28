@@ -130,7 +130,7 @@ def apply_constraints(skeleton: dict, pose: dict, constraints: list[dict], *, or
         if c['type'] not in ('copy-position', 'translation') and name in locks and name not in locked:
             bone = bones[name]
             values = result['bones'].setdefault(name, {})
-            if any(not np.allclose(values.get(key, bone['rest'][key]), bone['rest'][key], atol=1e-8)
+            if any(not np.allclose(values.get(key, bone['rest'][key]), bone['rest'][key], rtol=0, atol=1e-8)
                    for key in ('translation', 'scale')):
                 lock_changes.add(locks[name]['id'])
             for key in ('translation', 'scale'):
