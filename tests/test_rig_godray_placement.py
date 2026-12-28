@@ -9,6 +9,14 @@ sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1] / 'scripts'))
 from vfx_godrays_blender import blocker_intersects_frustum
 
 
+class SchemaMathGateTests(unittest.TestCase):
+    def test_gate_includes_gobo_and_stereo_suites_once(self):
+        from test_rig_gate import GROUPS
+        for suite in ('test_rig_godray_placement.py', 'test_rig_camera3d_vr360_acceptance.py'):
+            with self.subTest(suite=suite):
+                self.assertEqual(GROUPS['schema-math'].count(suite), 1)
+
+
 class BlockerPlacementTests(unittest.TestCase):
     def setUp(self):
         self.world = np.eye(4)

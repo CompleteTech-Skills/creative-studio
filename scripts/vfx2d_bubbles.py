@@ -5,13 +5,13 @@ The bubble fills a rectangle inside a frame, its text is wrapped to fit, and its
 points to the speaker. Coordinates are frame pixels, X right and Y down.
 
 Both files are drawn from the same rounded outlines. Letters are outlines too, taken
-from the font that ships inside Pillow, so the SVG needs no font to be installed.
+from the selected font or the one inside Pillow, so the SVG needs no font to be installed.
 Only Pillow and the standard library are needed.
 """
 from __future__ import annotations
 
 import argparse
-from collections import namedtuple
+from collections import Counter, namedtuple
 from functools import lru_cache
 import hashlib
 from html import escape
@@ -24,6 +24,7 @@ import shutil
 import struct
 import sys
 import tempfile
+import unicodedata
 
 STYLES = ('speech', 'thought', 'shout')
 MIN_FRAME, MAX_FRAME = 32, 4096
@@ -35,6 +36,11 @@ LINE_HEIGHT = 1.2                   # of the font size
 _FAR = 1_000_000                    # how far outside the frame a speaker may stand
 _SCALE, _STRIP = 8, 64              # samples per pixel along each axis; rows drawn at a time
 _CURVE = 8                          # straight pieces per curve in the PNG
+
+_MAX_DRAW_POINTS = 200_000
+_MAX_CROSSINGS = 8_000_000
+_JAPANESE_MARKS = 'ー々ゝゞヽヾ'
+
 
 # A ring is a closed outline: its start, then (x, y) for a line or (cx, cy, x, y) for a
 # quadratic curve. Rings of a body run clockwise on screen, so overlapping ones merge.
@@ -185,18 +191,173 @@ def _wrap(paragraphs, widths, limit):
     return lines
 
 
-def _fit(paragraphs, area, font, size):
+def _cjk(char):
+    code = ord(char)
+    # Ideographic zero and Hangzhou numerals also break like Han characters.
+    if code == 0x3007 or 0x3021 <= code <= 0x3029 or 0x3038 <= code <= 0x303a:
+        return True
+    return (0x3400 <= code <= 0x9fff or 0x20000 <= code <= 0x323af or
+            0x3040 <= code <= 0x30ff or 0x31f0 <= code <= 0x31ff or
+            0xf900 <= code <= 0xfaff)
+
+
+def _check_selected_text(text):
+    """Accept scripts that can be drawn one character at a time, without shaping."""
+    for char in text:
+        category = unicodedata.category(char)
+        direction = unicodedata.bidirectional(char)
+        if direction in ('R', 'AL', 'AN', 'RLE', 'RLO', 'RLI', 'LRE', 'LRO', 'LRI', 'FSI', 'PDI', 'PDF'):
+            raise ValueError(f'right-to-left or directional text is not supported (U+{ord(char):04X})')
+        if char.isspace() or char in _JAPANESE_MARKS:
+            continue
+        name = unicodedata.name(char, '')
+        # Emoji skin tone modifiers are Sk, unlike most emoji symbols (So).
+        if (category[0] in ('M', 'C') or category == 'So' or 0x1F3FB <= ord(char) <= 0x1F3FF or
+            (category[0] == 'L' and not (name.startswith(('LATIN ', 'GREEK ', 'CYRILLIC ',
+                'CJK UNIFIED IDEOGRAPH-', 'CJK COMPATIBILITY IDEOGRAPH-', 'HIRAGANA ', 'KATAKANA ',
+                'HANGUL SYLLABLE '))))):
+            raise ValueError(f'text requires unsupported shaping or symbols (U+{ord(char):04X})')
+
+
+def _has_ink(rings):
+    """Check for a boundary with nonzero winding, even if signed areas cancel."""
+    # Track where each sloping or vertical edge starts and ends. Retraced
+    # edges cancel even when one side is split into several collinear steps.
+    changes = Counter()
+    for ring in rings:
+        points = _points(ring)
+        for index, end in enumerate(points):
+            start = points[index - 1]
+            if start[1] == end[1]:
+                continue
+            slope = (end[0] - start[0]) / (end[1] - start[1])
+            changes[start, slope] += 1
+            changes[end, slope] -= 1
+    return any(changes.values())
+
+
+def _selected_bounds(font, characters):
+    """Budget repeated outlines before layout and cache conservative horizontal ink bounds."""
+    remaining = _MAX_DRAW_POINTS
+    costs, bounds = {}, {}
+    for char in characters:
+        rings = font.outlines[char]
+        key = id(rings)  # Several characters can map to the same cached glyph.
+        if key not in costs:
+            costs[key] = sum(1 + sum(_CURVE if len(step) == 4 else 1 for step in ring.steps)
+                             for ring in rings)
+        remaining -= costs[key]
+        if remaining < 0:
+            raise ValueError('font drawing limit exceeded')
+        if char not in bounds:
+            if char != ' ' and not _has_ink(rings):
+                raise ValueError(f'font has no outline for U+{ord(char):04X}')
+            left, right = 0, font.widths[char]
+            for ring in rings:
+                for step in (ring.start, *ring.steps):
+                    left = min(left, *step[::2])
+                    right = max(right, *step[::2])
+            bounds[char] = left, right
+    return bounds
+
+
+def _extend_line(state, text, widths, bounds):
+    """Track the pen and the union of advances and positioned ink in font units."""
+    pen, left, right = state
+    for char in text:
+        lo, hi = bounds[char] if bounds is not None else (0, widths[char])
+        left, right = min(left, pen + lo), max(right, pen + hi)
+        pen += widths[char]
+    return pen, left, right
+
+
+def _wrap_selected(paragraphs, widths, limit, bounds=None):
+    """Wrap at word and CJK character boundaries, preserving spaces and punctuation."""
+    lines = []
+    opening = '（［｛〈《「『【〔〖〘〚“‘('
+    cjk_closing = '、。，．！？：；）］｝〉》」』】〕〗〙〛' + _JAPANESE_MARKS
+    closing = cjk_closing + '”’)!?.,:;'
+
+    def break_after(piece, word, index, has_cjk):
+        mark = piece[-1]
+        if mark not in closing:
+            return _cjk(mark)
+        # Fullwidth numeric separators also count as CJK closing punctuation.
+        if (mark in '.,:．，：' and len(piece) > 1
+                and piece[-2].isdecimal() and word[index].isdecimal()):
+            return False
+        if mark in cjk_closing:
+            return True
+        if not has_cjk:
+            return False
+        if mark == '’' and len(piece) > 1:
+            previous, following = piece[-2], word[index]
+            if previous.isalpha() and following.isalpha() and not _cjk(previous):
+                # In ‘don’t’ only the last mark closes the quotation.
+                if '‘' not in piece:
+                    return False
+                rest, _, _ = word[index:].partition('‘')
+                return '’' not in rest
+        return True
+
+    for words in paragraphs:
+        chunks = []
+        for word in words:
+            has_cjk = any(c in cjk_closing or _cjk(c) for c in word)
+            pieces = []
+            for index, char in enumerate(word):
+                if not pieces:
+                    pieces.append(char)
+                elif char in closing or pieces[-1][-1] in opening:
+                    pieces[-1] += char
+                elif char in opening or _cjk(char) or break_after(pieces[-1], word, index, has_cjk):
+                    pieces.append(char)
+                else:
+                    pieces[-1] += char
+            for index, piece in enumerate(pieces):
+                chunks.append(((' ' if chunks and index == 0 else ''), piece))
+        line, state = '', (0, 0, 0)
+        for separator, piece in chunks:
+            addition = (separator if line else '') + piece
+            candidate = _extend_line(state, addition, widths, bounds)
+            if candidate[2] - candidate[1] > limit:
+                if not line:
+                    return None
+                lines.append(line)
+                line, addition = '', piece
+                candidate = _extend_line((0, 0, 0), piece, widths, bounds)
+                if candidate[2] - candidate[1] > limit:
+                    return None
+            line += addition
+            state = candidate
+        lines.append(line)
+    return lines
+
+
+def _line_step(top, bottom, bounds):
+    # Keep the usual leading, adding at least 0.2 em of space for tall ink.
+    return max(LINE_HEIGHT, top - bottom + 0.2) if bounds is not None else LINE_HEIGHT
+
+
+def _fit(paragraphs, area, font, size, bounds=None):
     """Largest font size that fits, or the given one, with its lines and the height above the baseline."""
-    inked = [y for words in paragraphs for word in words for letter in word for ring in font.outlines[letter]
+    def wrap(limit):
+        if bounds is not None:
+            return _wrap_selected(paragraphs, font.widths, limit, bounds)
+        return _wrap(paragraphs, font.widths, limit)
+
+    characters = bounds if bounds is not None else {c for words in paragraphs for word in words for c in word}
+    inked = [y for letter in characters for ring in font.outlines[letter]
              for step in (ring.start, *ring.steps) for y in step[1::2]]
     if not inked:
         raise ValueError('text is empty')
     top, bottom = max(inked) / font.unit, min(0, min(inked)) / font.unit
+    step = _line_step(top, bottom, bounds)
     width, height = area.right - area.left, area.bottom - area.top
     for each in range(MAX_FONT, MIN_FONT - 1, -1) if size is None else (size,):
         limit = width / each * font.unit
-        lines = _wrap(paragraphs, font.widths, limit)
-        if lines and ((len(lines) - 1) * LINE_HEIGHT + top - bottom) * each <= height:
+        lines = wrap(limit)
+        if lines and ((len(lines) - 1) * step + top - bottom) * each <= height:
             break
     else:
         raise ValueError(f'the text does not fit its bubble at font size {size or MIN_FONT}; '
@@ -205,7 +366,7 @@ def _fit(paragraphs, area, font, size):
     low, high = 0, math.floor(limit)
     while high - low > 1:
         middle = (low + high) // 2
-        tried = _wrap(paragraphs, font.widths, middle)
+        tried = wrap(middle)
         if tried and len(tried) == len(lines):
             high, lines = middle, tried
         else:
@@ -213,19 +374,21 @@ def _fit(paragraphs, area, font, size):
     return each, lines, top, bottom
 
 
-def _letter_rings(lines, area, font, size, top, bottom):
+def _letter_rings(lines, area, font, size, top, bottom, bounds=None):
     """Center lines in area. Each letter is a list of rings."""
     scale, letters = size / font.unit, []
+    step = _line_step(top, bottom, bounds)
 
     def place(step):
         return tuple(baseline - scale * value if index % 2 else x + scale * value for index, value in enumerate(step))
-    baseline = (area.top + area.bottom - ((len(lines) - 1) * LINE_HEIGHT + top - bottom) * size) / 2 + top * size
+    baseline = (area.top + area.bottom - ((len(lines) - 1) * step + top - bottom) * size) / 2 + top * size
     for line in lines:
-        x = (area.left + area.right - scale * sum(font.widths[letter] for letter in line)) / 2
+        _, left, right = _extend_line((0, 0, 0), line, font.widths, bounds)
+        x = (area.left + area.right - scale * (left + right)) / 2
         for letter in line:
             letters.append([Ring(place(ring.start), tuple(map(place, ring.steps))) for ring in font.outlines[letter]])
             x += scale * font.widths[letter]
-        baseline += LINE_HEIGHT * size
+        baseline += step * size
     return [rings for rings in letters if rings]
 
 
@@ -516,6 +679,67 @@ def _mask(size, shapes):
     return mask
 
 
+def _winding_mask(size, letters, characters=None):
+    """Union the nonzero fill of each glyph at PNG sample resolution."""
+    Image, ImageDraw = _pillow()[:2]
+    starts = {}
+    remaining = _MAX_CROSSINGS
+    for glyph, rings in enumerate(letters):
+        for ring in rings:
+            points = _points(ring)
+            for (x, y), (ex, ey) in zip(points, points[1:] + points[:1]):
+                direction = 1 if y < ey else -1
+                if direction < 0:
+                    x, y, ex, ey = ex, ey, x, y
+                # Include the lower coordinate only, counting each shared vertex once.
+                first, stop = max(0, math.ceil(y)), min(size[1] * _SCALE, math.ceil(ey))
+                if first >= stop:
+                    continue
+                remaining -= stop - first
+                if remaining < 0:
+                    raise ValueError('font drawing limit exceeded')
+                starts.setdefault(first, []).append((stop, glyph, x, y, (ex - x) / (ey - y), direction))
+
+    mask = Image.new('L', size)
+    active = []
+    filled = set()
+    for top in range(0, size[1], _STRIP):
+        rows = min(_STRIP, size[1] - top) * _SCALE
+        strip = None
+        for row in range(rows):
+            sample = top * _SCALE + row
+            active = [edge for edge in active if edge[0] > sample]
+            active.extend(starts.pop(sample, ()))
+            if not active:
+                continue
+            if strip is None:
+                strip = Image.new('L', (size[0] * _SCALE, rows))
+                draw = ImageDraw.Draw(strip)
+            # Only contours of the same glyph can cancel one another.
+            crossings = {}
+            for _, glyph, x, y, slope, direction in active:
+                at = math.ceil(x + (sample - y) * slope)
+                crossings.setdefault(glyph, []).append((at, direction))
+            for glyph, edges in crossings.items():
+                winding = 0
+                for at, delta in sorted(edges):
+                    if winding == 0:
+                        left = at
+                    winding += delta
+                    if winding == 0 and left < at:
+                        draw.line((left, row, at - 1, row), fill=255)
+                        if max(left, 0) < min(at, size[0] * _SCALE):
+                            filled.add(glyph)
+        if strip is not None:
+            mask.paste(strip.reduce(_SCALE), (0, top))
+    # Check individual glyphs before returning the union: another letter can hide a gap.
+    if characters is not None:
+        for glyph, char in enumerate(characters):
+            if not char.isspace() and glyph not in filled:
+                raise ValueError(f'font glyph has no filled samples at this size: U+{ord(char):04X}')
+    return mask
+
+
 def _letter_shapes(letters):
     """Outer outlines filled, inner ones cleared again, the largest first."""
     for rings in letters:
@@ -526,7 +750,7 @@ def _letter_shapes(letters):
 
 
 def render_bubble(text, *, speaker_xy, bubble_rect, frame, style='speech', font_size=None, outline=3,
-                  fill='#ffffff', ink='#111111'):
+                  fill='#ffffff', ink='#111111', font=None):
     """Return (SVG text, RGBA image, record).
 
     frame is the width and height of the picture, bubble_rect the left, top, right and
@@ -558,7 +782,16 @@ def render_bubble(text, *, speaker_xy, bubble_rect, frame, style='speech', font_
     fill, ink = _color(fill, 'fill'), _color(ink, 'ink')
 
     paragraphs = [line.split() for line in text.strip().splitlines()]
-    font = _font()
+    bounds = None
+    chosen = font is not None
+    if chosen:
+        from bubble_truetype import load_font
+        _check_selected_text(text)
+        characters = ''.join(' '.join(words) for words in paragraphs)
+        font = load_font(font, characters)
+        bounds = _selected_bounds(font, characters)
+    else:
+        font = _font()
     for letter in ''.join(word for words in paragraphs for word in words):
         if letter not in font.widths:
             raise ValueError(f'the built-in lettering has no character U+{ord(letter):04X}; it covers unaccented Latin letters, '
@@ -569,25 +802,28 @@ def render_bubble(text, *, speaker_xy, bubble_rect, frame, style='speech', font_
     if side < 8 * outline:
         raise ValueError('the outline is too thick for this bubble; use a thinner outline or a larger bubble_rect')
     body = _BODIES[style](inner, side)
-    size, lines, top, bottom = _fit(paragraphs, body.text, font, font_size)
+    size, lines, top, bottom = _fit(paragraphs, body.text, font, font_size, bounds)
     tail, tip = _tail(style, body, side, speaker, frame, outline)
     shape = [_round(ring) for ring in (*body.rings, *tail)]
-    letters = [[_round(ring) for ring in rings] for rings in _letter_rings(lines, body.text, font, size, top, bottom)]
+    letters = [[_round(ring) for ring in rings] for rings in _letter_rings(lines, body.text, font, size, top, bottom, bounds)]
+    characters = [char for line in lines for char in line if font.outlines[char]] if chosen else None
 
     bubble, words = _path(shape), ' '.join(word for words in paragraphs for word in words)
+    paths = letters if chosen else [[ring for rings in letters for ring in rings]]
+    lettering = ''.join(f'<path fill="{ink}" d="{_path(rings)}"/>\n' for rings in paths)
     svg = (f'<svg xmlns="http://www.w3.org/2000/svg" width="{frame[0]}" height="{frame[1]}" '
            f'viewBox="0 0 {frame[0]} {frame[1]}" role="img">\n<title>{escape(words)}</title>\n'
            f'<path fill="{ink}" stroke="{ink}" stroke-width="{2 * outline}" stroke-linejoin="round" d="{bubble}"/>\n'
            f'<path fill="{fill}" d="{bubble}"/>\n'
-           f'<path fill="{ink}" d="{_path([ring for rings in letters for ring in rings])}"/>\n</svg>\n')
+           f'{lettering}</svg>\n')
 
     outlines = [_points(ring) for ring in shape]
     solid = [(points, 255) for points in outlines]
     image = Image.new('RGBA', frame)
     for color, shapes in ((ink, [*solid, *(part for points in outlines for part in _thick(points, outline * _SCALE - .5))]),
-                          (fill, solid), (ink, _letter_shapes(letters))):
+                          (fill, solid), (ink, None if chosen else _letter_shapes(letters))):
         layer = Image.new('RGBA', frame, color)
-        layer.putalpha(_mask(frame, shapes))
+        layer.putalpha(_winding_mask(frame, letters, characters) if shapes is None else _mask(frame, shapes))
         image.alpha_composite(layer)
     return svg, image, {
         'schema_version': 1, 'kind': 'vfx2d-bubble', 'style': style, 'frame': list(frame), 'bubble_rect': list(rect),
@@ -647,6 +883,7 @@ def main(argv=None):
                         help='where the tail aims; write negative numbers as --speaker=-40,90')
     parser.add_argument('--output', required=True, help='new folder for bubble.svg, bubble.png and bubble.json')
     parser.add_argument('--style', choices=STYLES, default='speech', help='default: %(default)s')
+    parser.add_argument('--font', metavar='FILE', help='local TrueType font file for lettering')
     parser.add_argument('--font-size', type=int, metavar='PX', help='exact letter size (default: the largest that fits)')
     parser.add_argument('--outline', type=int, default=3, metavar='PX', help='line thickness (default: %(default)s)')
     parser.add_argument('--fill', default='#ffffff', metavar='COLOR', help='#rrggbb inside the bubble (default: %(default)s)')
@@ -654,7 +891,7 @@ def main(argv=None):
     args = parser.parse_args(argv)
     try:
         record = write_bubble(args.output, args.text, speaker_xy=args.speaker, bubble_rect=args.rect, frame=args.frame,
-                              style=args.style, font_size=args.font_size, outline=args.outline, fill=args.fill, ink=args.ink)
+                              style=args.style, font_size=args.font_size, outline=args.outline, fill=args.fill, ink=args.ink, font=args.font)
     except (ValueError, OSError) as exc:
         # An OSError names a local path in its text; its reason alone is enough.
         reason = f'cannot write the output: {exc.strerror or "unknown reason"}' if isinstance(exc, OSError) else str(exc)
