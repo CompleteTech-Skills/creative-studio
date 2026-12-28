@@ -23,6 +23,17 @@ def _cross_3d(points):
     return math.hypot(u[1]*v[2]-u[2]*v[1], u[2]*v[0]-u[0]*v[2], u[0]*v[1]-u[1]*v[0])
 
 
+def _cylinder_cross(a, b, c, radius):
+    # Measure chords relative to a before a distant origin can perturb the angles.
+    def chord(point):
+        dx = math.remainder(point[0] - a[0], math.tau * radius)
+        angle = dx / radius
+        return (radius * math.sin(angle), point[1] - a[1],
+                -2 * radius * math.sin(angle / 2) ** 2)
+
+    return _cross_3d([(0, 0, 0), chord(b), chord(c)])
+
+
 def _triangulate(points, boundary, target, budget):
     # Ear clipping preserves every sampled boundary edge, including collinear ones.
     ring = list(boundary)
@@ -155,11 +166,13 @@ def mesh_pattern(pattern, *, anchors=None, max_vertices=MAX_VERTICES):
                 any(not math.isfinite(v) for row in matrix for v in row) or
                 list(matrix[3]) != [0,0,0,1]):
                 raise ValueError('invalid anchor transform')
+        radius = p['placement']['cylinder_radius_m']
         wrapped = [place_point(p['placement'], point) for point in pts]
         for a, b, c in triangles:
             cross = _cross_3d([wrapped[i] for i in (a, b, c)])
-            flat_cross = abs(_cross(pts[a], pts[b], pts[c]))
-            if not math.isfinite(cross) or cross <= flat_cross * 1e-12:
+            threshold = abs(_cross(pts[a], pts[b], pts[c])) * 1e-12
+            if (not math.isfinite(cross) or cross <= threshold or
+                    (radius is not None and _cylinder_cross(pts[a], pts[b], pts[c], radius) <= threshold)):
                 raise ValueError('collapsed placed triangle; refine the mesh or change placement')
         for point, xyz in zip(pts, wrapped):
             result['positions'].append(tuple(sum(matrix[i][j]*xyz[j] for j in range(3)) + matrix[i][3] for i in range(3)))
