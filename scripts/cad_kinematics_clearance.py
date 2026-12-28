@@ -51,7 +51,7 @@ def _transform(box, matrix):
     if not isinstance(matrix, (tuple, list)) or len(matrix) != 4:
         raise ValueError('transform must be a 4x4 matrix')
     m = [_vector(row, 4, 'matrix row') for row in matrix]
-    if any(abs(a-b) > _RIGID_TOL for a, b in zip(m[3], (0, 0, 0, 1))):
+    if m[3] != (0, 0, 0, 1):
         raise ValueError('transform must be affine')
     axes = [tuple(m[i][j] for i in range(3)) for j in range(3)]
     if any(abs(_dot(axes[i], axes[j]) - (i == j)) > _RIGID_TOL

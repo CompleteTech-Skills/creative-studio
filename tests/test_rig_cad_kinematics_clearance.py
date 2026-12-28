@@ -17,6 +17,20 @@ def box(center, half):
 
 
 class ClearanceTests(unittest.TestCase):
+    def test_affine_last_row_is_exact(self):
+        links = {'a': box([-1e9, 0, 0], [1, 1, 1])}
+        for column, value in ((0, 1e-9), (1, -1e-12), (2, 1e-12), (3, 1 + 1e-10)):
+            with self.subTest(column=column):
+                transform = matrix()
+                transform[3][column] = value
+                with self.assertRaisesRegex(ValueError, 'affine'):
+                    check_clearance(links, [{'frame': 0, 'transforms': {'a': transform}}])
+
+        # A slightly rounded rotation remains valid under the separate rigid tolerance.
+        rounded = matrix()
+        rounded[0][0] += 1e-10
+        check_clearance(links, [{'frame': 0, 'transforms': {'a': rounded}}])
+
     def test_small_offsets_at_large_contact_distance(self):
         for offset, penetrations, touching in (
                 (-2e-8, 1, 0), (-1e-9, 0, 1), (1e-9, 0, 1), (2e-8, 0, 0)):
