@@ -146,7 +146,7 @@ def gravity_loads(links, joints, gravity_m_s2=(0, 0, -9.81)):
                 remaining = 3 if limit > capacity else 4
                 for _ in range(remaining):
                     limit = math.nextafter(limit, math.inf)
-                if margin < 0 and demand <= limit:
+                if capacity < load <= limit:
                     margin = 0.0
                 results[name] = dict(demand_nm=demand, margin_nm=margin,
                                      underpowered=margin < 0)

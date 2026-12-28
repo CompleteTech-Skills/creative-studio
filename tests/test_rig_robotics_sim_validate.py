@@ -33,7 +33,7 @@ class GravityTest(unittest.TestCase):
 
     def test_margin_before_rounding_capacity_or_demand(self):
         n = 2**53
-        for demand, capacity in ((n, n + 1), (n + 1, n + 2), (n + 11, n)):
+        for demand, capacity in ((n, n + 1), (n + 1, n + 2), (n + 9, n), (n + 11, n)):
             with self.subTest(demand=demand, capacity=capacity):
                 links = [link('base', 1, [0, 0, 0]), link('arm', 1, [demand, 0, 0])]
                 joint = hinge('shoulder', 'base', 'arm', capacity)
