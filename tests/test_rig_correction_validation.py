@@ -260,6 +260,64 @@ class RigDirectAuthorityTests(unittest.TestCase):
         np.testing.assert_allclose(after['b1'], bone_matrix([0, 1, 0], tail), atol=1e-12)
         np.testing.assert_allclose(after['b2'], before['b2'], atol=1e-12)
 
+    def test_scale_reset_preserves_descendants_of_slightly_sheared_sibling(self):
+        import numpy as np
+        from rig_jobs import save_rig
+        from rig_math import axis_angle
+        from rig_skeleton import evaluate_fk
+        from test_rig_math import chain_skeleton
+
+        for scale, angle in ((2., 4e-7), (4., 2e-7)):
+            with self.subTest(scale=scale):
+                rig = load_rig(self.root)
+                rig.manifest['skeleton'] = chain_skeleton(4)
+                root, sibling, child, tip = rig.skeleton['bones']
+                root['rest']['scale'] = [scale, 1., 1.]
+                sibling['rest']['rotation'] = axis_angle([0, 0, 1], angle).tolist()
+                for bone in (child, tip):
+                    bone['rest']['translation'] = [0., 4., 0.]
+                before = evaluate_fk(rig.skeleton)
+                for bone in (child, tip):
+                    head = before[bone['id']][:3, 3]
+                    bone.update(head=head.tolist(), tail=(head + [0., 1., 0.]).tolist())
+                save_rig(rig, operation='test-skeleton')
+
+                correction = self.correction(rig, 'joint-1')
+                branch = dict(role='extra', parent='b0', head=[0, 0, 0], tail=[1, 1, 0], deform=False)
+                correction['edits'] = [dict(operation='bone-add', target='branch', value=branch)]
+                apply_rig_corrections(rig, correction)
+                after = evaluate_fk(load_rig(self.root).skeleton)
+                for name in ('b2', 'b3'):
+                    np.testing.assert_allclose(after[name][:3, 3], before[name][:3, 3], rtol=0, atol=1e-12)
+
+    def test_added_bone_keeps_rolled_frame_across_rename_and_rounded_move(self):
+        import numpy as np
+        from rig_math import bone_matrix
+        from rig_skeleton import evaluate_fk
+
+        rig = load_rig(self.root)
+        d, x = 2.**-24, 2.**29
+        branch = dict(role='extra', parent='b0', head=[0., 0., 0.], tail=[d, d, 0.],
+                      roll=.4, deform=False)
+        add = dict(operation='bone-add', target='branch', value=branch)
+        rename = dict(operation='bone-update', target='branch', value={'id': 'moved'})
+        move = dict(operation='bone-update', target='moved',
+                    value=dict(head=[x, 0., 0.], tail=[x + d, d, 0.]))
+
+        def apply(source, edits):
+            correction = self.correction(source, 'joint-1')
+            correction['edits'] = edits
+            return apply_rig_corrections(source, correction, persist=False)[0]
+
+        separate = apply(apply(rig, [add, rename]), [move])
+        expected = evaluate_fk(separate.skeleton)['moved']
+        np.testing.assert_allclose(expected[:3, :3], bone_matrix(branch['head'], branch['tail'], .4)[:3, :3],
+                                   atol=1e-12)
+        # Reusing the original name must not overwrite the renamed bone's frame.
+        reuse = dict(add, value=dict(branch, tail=[0., 1., 0.]))
+        batch = apply(rig, [add, rename, reuse, move])
+        np.testing.assert_allclose(evaluate_fk(batch.skeleton)['moved'], expected, rtol=0, atol=1e-12)
+
     def test_nonuniform_inherited_scale_preserves_twist_and_existing_sibling(self):
         import numpy as np
         from rig_math import bone_matrix
@@ -571,6 +629,21 @@ class TemplateReplacementRegressionTests(unittest.TestCase):
         self.rig, _ = public_apply(self.rig, self.correction(
             dict(operation='template', target='skeleton', value=value)))
         self.rig = load_rig(self.rig.root)
+
+    def test_template_frame_survives_rounded_move_in_same_correction(self):
+        import numpy as np
+        from rig_math import bone_matrix
+        from rig_skeleton import evaluate_fk
+
+        d, x = 2.**-24, 2.**29
+        root = dict(head=[0., 0., 0.], tail=[d, d, 0.], approved=True)
+        correction = self.correction(dict(operation='template', target='skeleton',
+                                          value=dict(template='custom', landmarks={'root': root})))
+        correction['edits'].append(dict(operation='bone-update', target='root',
+                                        value=dict(head=[x, 0., 0.], tail=[x + d, d, 0.])))
+        updated, _ = apply_rig_corrections(self.rig, correction, persist=False)
+        np.testing.assert_allclose(evaluate_fk(updated.skeleton)['root'][:3, :3],
+                                   bone_matrix(root['head'], root['tail'])[:3, :3], atol=1e-12)
 
     def test_replacements_advance_active_version_and_reject_saved_stale_pose(self):
         from pathlib import Path

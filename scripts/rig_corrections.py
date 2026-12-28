@@ -72,27 +72,51 @@ def _localize_rest_frames(bones, worlds, changed):
                     # error into shear when FK reconstructs the world frame.
                     reconstructed = worlds[parent] @ transform_matrix(rest)
                     decompose(reconstructed)
-                    # Children are localized against the target. Even accepted
-                    # shear can rotate their offsets when converted to TRS.
+                    # Even accepted shear can change the requested axes.
                     require(np.allclose(reconstructed[:3, :3], worlds[name][:3, :3],
                                         rtol=1e-12, atol=1e-12),
                             'RIG_SHEAR', 'Local TRS cannot reproduce the requested world basis.')
-                    bones[name]['rest'] = rest
             except RigError as exc:
                 if exc.report['code'] != 'RIG_SHEAR':
                     raise
                 # A rotated child can be incompatible with uneven world scale.
                 # Keep the parent's position and axes, stripping only its scale.
                 # Re-express every sibling so none inherits that scale change.
-                world = worlds[parent].copy()
-                world[:3, :3] /= decompose(world)['scale']
-                worlds[parent] = world
+                frame = decompose(worlds[parent])
+                frame['scale'] = [1., 1., 1.]
+                worlds[parent] = transform_matrix(frame)
                 changed.add(parent)
-                inverse = np.linalg.inv(world)
-                for name in children[parent]:
-                    bones[name]['rest'] = decompose(inverse @ worlds[name])
-        if bones[parent]['parent'] is None and parent in changed:
-            bones[parent]['rest'] = decompose(worlds[parent])
+                changed.update(children[parent])
+
+    # A tolerated shear is lost when converted to a quaternion. Localize
+    # against the frame FK actually reconstructs, including below siblings
+    # that were only re-expressed because their parent lost its scale.
+    actual = {}
+    for name, target in worlds.items():
+        bone = bones[name]
+        parent = bone['parent']
+        if parent is None:
+            if name in changed:
+                bone['rest'] = decompose(target)
+            actual[name] = transform_matrix(bone['rest'])
+        elif name in changed or not np.array_equal(actual[parent], worlds[parent]):
+            local = np.linalg.inv(actual[parent]) @ target
+            if name in changed:
+                bone['rest'] = decompose(local)
+            else:
+                # Inverting an uneven scale can magnify the discarded shear
+                # beyond the local TRS tolerance. Keep the authored local axes
+                # when they still give a valid world frame.
+                bone['rest']['translation'] = local[:3, 3].tolist()
+                try:
+                    decompose(actual[parent] @ transform_matrix(bone['rest']))
+                except RigError as exc:
+                    if exc.report['code'] != 'RIG_SHEAR':
+                        raise
+                    bone['rest'] = decompose(local)
+            actual[name] = actual[parent] @ transform_matrix(bone['rest'])
+        else:
+            actual[name] = target
 
 
 def validate_correction_binding(rig, correction):
@@ -151,6 +175,11 @@ def _apply_rig_corrections(rig, correction, *, persist=True, resolve_template=No
                 value.update(id=target);value.setdefault('mirror',None);value.setdefault('roll',0.)
                 _validate_bone_spec(value)
                 specs.append(value)
+                # A removed or renamed bone may already own this string ID.
+                identity = object()
+                original_ids[target] = identity
+                frame = _frame_spec(value)
+                translated[identity] = (frame, frame)
             else:
                 require(target in index, 'RIG_BONE_EDIT', 'Bone does not exist: '+target)
                 if operation=='bone-remove':
@@ -294,7 +323,9 @@ def _apply_rig_corrections(rig, correction, *, persist=True, resolve_template=No
             template=value['template'] if resolve_template is None else resolve_template(value['template'])
             fitted=generate_skeleton(result.geometry,template,landmarks=value.get('landmarks'),character_id=result.manifest['character']['id'])
             corrected_elements.clear()
-            translated.clear()
+            pending_endpoints.clear()
+            original_ids = {b['id']: b['id'] for b in fitted['skeleton']['bones']}
+            translated = {b['id']: (b, None) for b in fitted['skeleton']['bones']}
             for key in ('skeleton','controllers','attachments','uncertainties'):result.manifest[key]=fitted[key]
             result.manifest['archetype']=fitted['template_id']
             specs=[{k:b[k] for k in ('id','role','parent','head','tail','deform','mirror','roll')} for b in fitted['skeleton']['bones']]
@@ -307,11 +338,11 @@ def _apply_rig_corrections(rig, correction, *, persist=True, resolve_template=No
             for bone, spec in zip(skeleton['bones'], specs):bone['role']=spec['role']
         else:
             skeleton=skeleton_from_heads(specs,identifier=result.skeleton['id'],version=version)
-            if previous_skeleton and not template_changed:
+            if result.skeleton:
                 # Keep authored world frames for unchanged bones. Re-express a local
                 # frame only when its parent frame has actually changed.
-                old_bones={b['id']:b for b in previous_skeleton['bones']}
-                old_world=evaluate_fk(previous_skeleton)
+                old_bones={b['id']:b for b in result.skeleton['bones']}
+                old_world=evaluate_fk(result.skeleton)
                 new_bones={b['id']:b for b in skeleton['bones']}
                 worlds={}
                 changed=set()
