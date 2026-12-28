@@ -1,7 +1,10 @@
 import math
+from pathlib import Path
+import sys
 import unittest
 
-from scripts.botany_vine import grow_vines
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
+from botany_vine import grow_vines
 
 
 def wall():
@@ -64,6 +67,30 @@ class VineTests(unittest.TestCase):
     def test_degenerate_and_distant_mesh_terminate(self):
         self.assertEqual(grow_vines([((0, 0, 0),)*3], roots=[(0, 0, 0)], steps=100), [])
         self.assertEqual(grow_vines(wall(), roots=[(0, 0, 20)], steps=100), [])
+
+    def test_root_offset_overflow(self):
+        face = ((1e308, 0, 0), (1e308, 1, 0), (1e308, 0, 1))
+        for steps in (0, 1):
+            with self.subTest(steps=steps), self.assertRaisesRegex(ValueError, 'finite'):
+                grow_vines([face], [face[0]], steps=steps, standoff_m=1e308,
+                           search_radius_m=1)
+
+    def test_step_target_overflow(self):
+        face = ((0, 0, 0), (0, 1e308, 0), (0, 0, 1))
+        with self.assertRaisesRegex(ValueError, 'finite'):
+            grow_vines([face], [face[1]], steps=1, step_m=1e308,
+                       standoff_m=0, search_radius_m=1e308)
+
+    def test_node_offset_overflow(self):
+        # The root offset reaches the second wall. Only its next offset overflows.
+        first = ((0, 0, 0), (0, 1, 0), (0, 0, 1))
+        second = ((1e308, 0, 0), (1e308, 1, 0), (1e308, 0, 1))
+        faces = [first, second]
+        kwargs = dict(standoff_m=1e308, search_radius_m=1)
+        self.assertEqual(grow_vines(faces, [first[0]], steps=0, **kwargs),
+                         [[(second[0], (1, 0, 0))]])
+        with self.assertRaisesRegex(ValueError, 'finite'):
+            grow_vines(faces, [first[0]], steps=1, **kwargs)
 
     def test_ties_follow_input_triangle_order(self):
         first = ((0, 0, 0), (1, 0, 0), (0, 1, 0))

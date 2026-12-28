@@ -23,6 +23,13 @@ def _mul(a, s):
     return tuple(x * s for x in a)
 
 
+def _offset(point, direction, distance):
+    result = _add(point, _mul(direction, distance))
+    if not all(math.isfinite(x) for x in result):
+        raise ValueError('vine offset produced a non-finite coordinate')
+    return result
+
+
 def _dot(a, b):
     return sum(x * y for x, y in zip(a, b))
 
@@ -136,6 +143,7 @@ def grow_vines(triangles, roots, *, standoff_m=0.05, step_m=0.15,
     Search is limited to ``search_radius_m`` (default based on step/standoff).
     Branch origins share their parent's node; other nodes obey minimum spacing,
     except consecutive nodes on the same branch. Ties use input triangle order.
+    A step or standoff that produces a non-finite coordinate raises ValueError.
     """
     if search_radius_m is None:
         search_radius_m = max(step_m * 2, standoff_m * 3, 0.25)
@@ -155,7 +163,7 @@ def grow_vines(triangles, roots, *, standoff_m=0.05, step_m=0.15,
         if hit is None:
             continue
         point, normal = hit
-        point = _add(point, _mul(normal, standoff_m))
+        point = _offset(point, normal, standoff_m)
         if any(math.dist(point, p) < min_spacing_m for p in occupied):
             continue
         if len(queue) >= max_branches:
@@ -178,11 +186,11 @@ def grow_vines(triangles, roots, *, standoff_m=0.05, step_m=0.15,
                 break
             if up is not None:
                 tangent = _unit(_add(tangent, _mul(up, upward_bias * 0.25))) or tangent
-            hit = surface.project(_add(point, _mul(tangent, step_m)))
+            hit = surface.project(_offset(point, tangent, step_m))
             if hit is None:
                 break
             projected, new_normal = hit
-            new_point = _add(projected, _mul(new_normal, standoff_m))
+            new_point = _offset(projected, new_normal, standoff_m)
             if new_point == point:
                 break
             # Ignore only the current node for the normal forward step.
