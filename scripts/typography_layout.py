@@ -44,6 +44,11 @@ def _width(text, size, tracking):
 def _lines(text, width, size, tracking):
     result = []
     for paragraph in text.split('\n'):
+        # With negative tracking, adding a space can shorten the line.
+        if width is not None:
+            for word in paragraph.split(' '):
+                if word and _width(word, size, tracking) > width + 1e-9:
+                    raise ValueError('A word exceeds the line width.')
         remaining = paragraph
         while width is not None and _width(remaining, size, tracking) > width + 1e-9:
             candidates = [i for i, ch in enumerate(remaining) if ch == ' '
@@ -74,12 +79,14 @@ def _derivative(points, t):
     return tuple(3*(u*u*(points[1][i]-points[0][i])+2*u*t*(points[2][i]-points[1][i])+t*t*(points[3][i]-points[2][i])) for i in (0,1))
 
 
-def _integral(points, end):
+def _integral(points, end, start=0.):
     # Adaptive Simpson integration handles nonuniform parameter speeds even on
     # a perfectly straight cubic, where flatness-based subdivision fails.
     def f(t): return math.hypot(*_derivative(points, t))
     def recurse(a, b, fa, fm, fb, whole, tol, depth):
         m = (a+b)/2; l = (a+m)/2; r = (m+b)/2
+        if m == a or m == b:
+            return whole
         fl, fr = f(l), f(r)
         left = (m-a)*(fa+4*fl+fm)/6
         right = (b-m)*(fm+4*fr+fb)/6
@@ -87,9 +94,17 @@ def _integral(points, end):
         if depth == 0 or abs(delta) <= 15*tol:
             return left+right+delta/15
         return recurse(a,m,fa,fl,fm,left,tol/2,depth-1)+recurse(m,b,fm,fr,fb,right,tol/2,depth-1)
-    if end == 0: return 0.0
-    a, b, c = f(0), f(end/2), f(end)
-    return recurse(0,end,a,b,c,end*(a+4*b+c)/6,1e-11,16)
+    if end == start:
+        return 0.0
+    a, b, c = f(start), f((start+end)/2), f(end)
+    whole = (end-start)*(a+4*b+c)/6
+    # Scale the error budget with the interval length so even small glyphs
+    # can touch within the separating-axis tolerance.
+    # Near a turn, derivative terms can nearly cancel. Avoid subdividing
+    # below the rounding noise in those terms.
+    step = max(math.dist(p, q) for p, q in zip(points, points[1:]))
+    tol = max(2e-15*whole, (end-start)*math.ulp(step))
+    return recurse(start, end, a, b, c, whole, tol, 44)
 
 
 class _Path:
@@ -126,12 +141,27 @@ class _Path:
             length = self.ends[index+1]-self.ends[index]
             tangent = tuple((part[1][i]-part[0][i])/length for i in (0,1))
             return tuple(part[0][i]+d*tangent[i] for i in (0,1)), tangent
-        lo, hi = 0., 1.
-        for _ in range(38):
-            mid = (lo+hi)/2
-            if _integral(part, mid) < d: lo = mid
-            else: hi = mid
-        t = (lo+hi)/2
+        # Preserve exact endpoint tangents, especially for short handles.
+        if d == 0:
+            t = 0.
+        elif distance == self.ends[index+1]:
+            t = 1.
+        else:
+            lo, hi = 0., 1.
+            # Integrate only the new half interval. Keep the residual distance
+            # relative to lo and stop when no float separates the bounds.
+            while True:
+                t = (lo+hi)/2
+                if t == lo or t == hi:
+                    break
+                length = _integral(part, t, lo)
+                if length == d:
+                    break
+                if length < d:
+                    lo = t
+                    d -= length
+                else:
+                    hi = t
         point = _bezier(part, t); deriv = _derivative(part, t); length = math.hypot(*deriv)
         return point, (deriv[0]/length, deriv[1]/length)
 

@@ -6,7 +6,7 @@ import unittest
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1] / 'scripts'))
 from typography_contracts import CONVENTIONS, LAYOUT
-from typography_layout import layout, _geometry, _triangles_overlap
+from typography_layout import layout, _Path, _geometry, _triangles_overlap
 
 
 def spec(text='A8O&B'):
@@ -52,6 +52,50 @@ class LayoutTests(unittest.TestCase):
         s['alignment'] = 'right'
         self.assertAlmostEqual(layout(s)['glyphs'][0]['origin'][0], -1.2)
 
+
+    def test_word_width_with_negative_tracking(self):
+        for text in ('A ', ' A', '  A  ', 'I\nAV '):
+            with self.subTest(text=text):
+                s = spec(text)
+                s.update(tracking_em=-.5, line_width_m=.55)
+                with self.assertRaisesRegex(ValueError, 'word exceeds'):
+                    layout(s)
+        # Both tracking and AV kerning count within the word.
+        s = spec('AV ')
+        s.update(tracking_em=-.5, line_width_m=.62)
+        self.assertEqual(len(layout(s)['glyphs']), 3)
+
+    def test_cubic_edge_contact_and_overlap(self):
+        for handles in ((1, 2), (.01, .05)):
+            with self.subTest(handles=handles):
+                s = spec('||')
+                s['curve'] = dict(type='cubic_bezier', glyph_fit='rigid',
+                                  points_m=[[0, 0], [handles[0], 0], [handles[1], 0], [3, 0]])
+                s['tracking_em'] = -.1
+                first, second = layout(s)['glyphs']
+                self.assertAlmostEqual(first['bounds'][2], second['bounds'][0], delta=1e-13)
+                s['tracking_em'] = -.1000000001
+                with self.assertRaisesRegex(ValueError, 'overlap'):
+                    layout(s)
+
+    def test_cubic_arc_length_at_small_scale(self):
+        # The parabola (t, t**2) has a closed-form arc length.
+        scale = .001
+        points = [(x*scale, y*scale) for x, y in [(0, 0), (1/3, 0), (2/3, 1/3), (1, 1)]]
+        path = _Path(dict(type='cubic_bezier', points_m=points))
+        expected = scale * (math.sqrt(5)/2 + math.asinh(2)/4)
+        self.assertAlmostEqual(path.length, expected, delta=scale*1e-13)
+
+    def test_cubic_exact_endpoints_and_join(self):
+        points = [[0, 0], [1e-8, 0], [3e-6, 1000], [6e-6, 0]]
+        s = spec('A')
+        s['curve'] = dict(type='cubic_bezier', glyph_fit='rigid',
+                          points_m=[[-.3, 0], [-.2, 0], [-.1, 0]] + points)
+        g = layout(s)['glyphs'][0]
+        self.assertEqual(g['center'], (0, 0))
+        self.assertEqual(g['origin'], (-.3, 0))
+        path = _Path(dict(type='cubic_bezier', points_m=points[::-1]))
+        self.assertEqual(path.sample(path.length), ((0, 0), (-1, 0)))
 
     def test_justify_retained_spaces_at_wrap(self):
         s = spec('A B  C'); s['line_width_m'] = 2.2; s['alignment'] = 'justify'
