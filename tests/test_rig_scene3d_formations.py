@@ -51,6 +51,30 @@ class FormationTests(unittest.TestCase):
                 self.assertLess(s['position'][axis], coordinate)
                 self.assertAlmostEqual(s['yaw'], yaw)
 
+    def test_rejects_integers_that_round_during_conversion(self):
+        anchor = dict(self.anchor, translation=[0, 0, 0])
+        actors = [{'id': 'a', 'radius': 2}]
+        rounded_down = 9007199254740993
+        rounded_up = 9007199254740995
+        cases = [
+            ('leader_radius', actors, anchor, {'leader_radius': rounded_down}),
+            ('clearance', actors, anchor, {'clearance': rounded_up}),
+            ('radius', [{'id': 'a', 'radius': rounded_down}], anchor, {}),
+            ('translation', actors, dict(anchor, translation=[-rounded_down, 0, 0]), {}),
+            ('box max', actors, anchor,
+             {'obstacles': [{'min': [0, 0, 0], 'max': [rounded_down, 1, 1]}]}),
+        ]
+        for field, group, transform, options in cases:
+            with self.subTest(field=field), self.assertRaisesRegex(ValueError, field):
+                plan_formation('circle_conversation', group, transform, **options)
+
+    def test_accepts_exact_large_integer_leader_radius(self):
+        anchor = dict(self.anchor, translation=[0, 0, 0])
+        leader = 2**53 + 2
+        slots = plan_formation('circle_conversation', [{'id': 'a', 'radius': 2}], anchor,
+                               leader_radius=leader)
+        self.assertEqual(slots[0]['position'], [0, 0, leader + 2])
+
     def test_leader_clearance_retains_small_footprints_and_gaps(self):
         anchor = dict(self.anchor, translation=[0, 0, 0])
         for kind in ('circle_conversation', 'wedge'):

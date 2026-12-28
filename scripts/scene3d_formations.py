@@ -30,14 +30,16 @@ def _number(value, name, minimum=None):
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise ValueError(f'{name} must be a finite number')
     try:
-        value = float(value)
+        number = float(value)
     except OverflowError as exc:
         raise ValueError(f'{name} must be a finite number') from exc
-    if not math.isfinite(value):
+    if not math.isfinite(number):
         raise ValueError(f'{name} must be a finite number')
-    if minimum is not None and value < minimum:
+    if number != value:
+        raise ValueError(f'{name} must be exactly representable as a float')
+    if minimum is not None and number < minimum:
         raise ValueError(f'{name} must be at least {minimum}')
-    return value
+    return number
 
 
 def _finite(*values):
@@ -56,8 +58,9 @@ def plan_formation(kind, actors, anchor, *, obstacles=(), leader_radius=0, clear
     """Return final slots, or raise FormationError after a bounded search.
 
     ``clearance`` is an additional gap between footprints and obstacles. The
-    input is read only. Invalid inputs raise ValueError. Up to eight scales and
-    sixteen circle rotations are examined in a stable order.
+    input is read only. Integers must be exactly representable as floats.
+    Invalid inputs raise ValueError. Up to eight scales and sixteen circle
+    rotations are examined in a stable order.
     """
     if kind not in ('circle_conversation', 'wedge'):
         raise ValueError('unsupported formation')
