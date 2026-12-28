@@ -9,12 +9,16 @@ from __future__ import annotations
 
 from copy import deepcopy
 from io import BytesIO
+from pathlib import Path
 
 import numpy as np
 from PIL import Image
 
 from rig_models import Geometry, TextureImage, validate_geometry
 from rig_gltf import export_geometry
+from rig_contracts import DEFAULT_LIMITS
+from rig_errors import atomic_bytes, require
+from rig_import import _decode_texture
 from uv_diagnostics import inspect_uvs
 
 
@@ -31,6 +35,9 @@ def pack_atlas(source: Geometry, size: tuple[int, int], padding_px: int = 0):
         raise ValueError('Atlas size and padding must be nonnegative integer pixels')
     validate_geometry(source)
     width, height = size
+    atlas_pixels = width * height
+    require(atlas_pixels <= 16_777_216 and atlas_pixels * 16 <= DEFAULT_LIMITS['memory_bytes'] // 2,
+            'RIG_LIMIT_TEXTURE', 'Atlas exceeds the pixel/memory budget.')
     images, samplers, canonical = [], [], None
     for mesh in source.meshes:
         material = deepcopy(source.materials[mesh.material])
@@ -59,8 +66,14 @@ def pack_atlas(source: Geometry, size: tuple[int, int], padding_px: int = 0):
         with Image.open(BytesIO(img.data)) as picture:
             if picture.format != 'PNG':
                 raise ValueError('Base-color material image must be PNG')
-            images.append(picture.convert('RGBA'))
-        report = inspect_uvs(mesh, images[-1].size)
+            if img.data[24:26] == b'\x10\x00':
+                raise ValueError('16-bit grayscale PNG is not supported')
+            dimensions = picture.size
+        pixels = dimensions[0] * dimensions[1]
+        require(0 < pixels <= 16_777_216 and (atlas_pixels + pixels) * 16 <= DEFAULT_LIMITS['memory_bytes'] // 2,
+                'RIG_LIMIT_TEXTURE', 'Atlas and texture exceed the pixel/memory budget.')
+        images.append((img, dimensions))
+        report = inspect_uvs(mesh, dimensions)
         uv = np.asarray(mesh.attributes.get('TEXCOORD_0'))
         if report['status'] != 'ok' or report['out_of_range_ratio'] or np.any((uv < 0) | (uv > 1)):
             raise ValueError('UV coordinates must be present and within [0, 1]')
@@ -73,8 +86,7 @@ def pack_atlas(source: Geometry, size: tuple[int, int], padding_px: int = 0):
 
     rects = []
     x = y = shelf = 0
-    for picture in images:
-        w, h = picture.size
+    for _, (w, h) in images:
         outer_w, outer_h = w + 2*padding_px, h + 2*padding_px
         if x + outer_w > width:
             x, y, shelf = 0, y + shelf, 0
@@ -85,12 +97,17 @@ def pack_atlas(source: Geometry, size: tuple[int, int], padding_px: int = 0):
         shelf = max(shelf, outer_h)
 
     atlas = Image.new('RGBA', size, (0, 0, 0, 0))
-    meshes = deepcopy(source.meshes)
-    for mesh, picture, (x, y, w, h) in zip(meshes, images, rects):
-        atlas.paste(picture, (x, y))
-        uv = np.asarray(mesh.attributes['TEXCOORD_0'], dtype=np.float64)
+    meshes = []
+    for original, (img, _), (x, y, w, h) in zip(source.meshes, images, rects):
+        _decode_texture(img.data, DEFAULT_LIMITS, atlas_pixels)
+        with Image.open(BytesIO(img.data)) as picture:
+            with picture.convert('RGBA') as tile:
+                atlas.paste(tile, (x, y))
+        mesh = deepcopy(original)
+        uv = np.asarray(original.attributes['TEXCOORD_0'], dtype=np.float64)
         mesh.attributes['TEXCOORD_0'] = (uv * [w, h] + [x, y]) / [width, height]
         mesh.material = 0
+        meshes.append(mesh)
     data = BytesIO()
     atlas.save(data, format='PNG')
     canonical.setdefault('pbrMetallicRoughness', {})['baseColorTexture'] = {'index': 0}
@@ -101,8 +118,12 @@ def pack_atlas(source: Geometry, size: tuple[int, int], padding_px: int = 0):
 
 def export_atlas(source: Geometry, size: tuple[int, int], padding_px: int, glb_path, png_path):
     """Write a shared-texture GLB and the identical standalone atlas PNG."""
+    glb_path, png_path = Path(glb_path), Path(png_path)
+    if glb_path.suffix.lower() != '.glb':
+        raise ValueError('Model destination must have a .glb extension')
+    if glb_path.resolve() == png_path.resolve() or (glb_path.exists() and png_path.exists() and glb_path.samefile(png_path)):
+        raise ValueError('Model and PNG destinations must be distinct')
     geometry, rects = pack_atlas(source, size, padding_px)
     export_geometry(geometry, glb_path)
-    from pathlib import Path
-    Path(png_path).write_bytes(geometry.images[0].data)
+    atomic_bytes(png_path, geometry.images[0].data)
     return rects

@@ -3,6 +3,7 @@ import io
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 from pathlib import Path
 
 import numpy as np
@@ -33,6 +34,52 @@ def fixture():
 
 
 class AtlasTests(unittest.TestCase):
+    def test_shared_attributes_are_remapped_independently(self):
+        g = fixture()
+        g.meshes = g.meshes[:2]
+        g.meshes[1].attributes = g.meshes[0].attributes
+        original = g.meshes[0].attributes['TEXCOORD_0'].copy()
+        packed, rects = pack_atlas(g, (16, 8))
+        self.assertIsNot(packed.meshes[0].attributes, packed.meshes[1].attributes)
+        for mesh, (x, y, w, h) in zip(packed.meshes, rects):
+            np.testing.assert_allclose(mesh.attributes['TEXCOORD_0'], (original * [w, h] + [x, y]) / [16, 8])
+        np.testing.assert_array_equal(g.meshes[0].attributes['TEXCOORD_0'], original)
+
+    def test_limits_and_fit_precede_raster_allocation(self):
+        fixture_prebuilt = fixture()
+        with patch('uv_pack.Image.Image.convert', side_effect=AssertionError('decoded')), \
+             patch('uv_pack.Image.new', side_effect=AssertionError('allocated')):
+            with self.assertRaisesRegex(ValueError, 'fit'):
+                pack_atlas(fixture_prebuilt, (5, 5), 2)
+            with self.assertRaisesRegex(ValueError, 'budget'):
+                pack_atlas(fixture_prebuilt, (8192, 4096))
+
+    def test_16_bit_grayscale_rejected(self):
+        g = fixture()
+        image = Image.fromarray(np.array([[16384, 49152]], dtype=np.uint16))
+        data = io.BytesIO(); image.save(data, format='PNG')
+        g.images[0] = TextureImage('gray', 'image/png', data.getvalue())
+        with self.assertRaisesRegex(ValueError, '16-bit grayscale'):
+            pack_atlas(g, (24, 24))
+
+    def test_export_rejects_aliases_and_non_glb(self):
+        with tempfile.TemporaryDirectory() as td:
+            glb = Path(td) / 'atlas.glb'
+            glb.write_bytes(b'original')
+            png = Path(td) / 'atlas.png'
+            with self.assertRaisesRegex(ValueError, 'distinct'):
+                export_atlas(fixture(), (24, 24), 0, glb, glb)
+            try:
+                png.symlink_to(glb)
+            except (OSError, NotImplementedError):
+                pass
+            else:
+                with self.assertRaisesRegex(ValueError, 'distinct'):
+                    export_atlas(fixture(), (24, 24), 0, glb, png)
+            with self.assertRaisesRegex(ValueError, 'glb'):
+                export_atlas(fixture(), (24, 24), 0, Path(td) / 'atlas.gltf', png)
+            self.assertEqual(glb.read_bytes(), b'original')
+
     def test_pack_and_readback(self):
         source = fixture(); original = copy.deepcopy(source)
         packed, rects = pack_atlas(source, (24, 24), 2)

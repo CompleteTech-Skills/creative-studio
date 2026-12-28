@@ -119,5 +119,8 @@ UVs must be present and within the unit square; the packer checks them with
 `inspect_uvs`. Materials must have compatible identical non-texture properties,
 PNG base-color textures using TEXCOORD_0, and identical clamp-to-edge samplers.
 Other texture channels, transforms, extensions and incompatible samplers are
-rejected. Transparent gutters do not replicate edge colors or guarantee freedom
+rejected. 16-bit grayscale PNGs are rejected; convert them to 8-bit before
+packing. Atlas and input images are subject to the native texture pixel and
+memory budgets. Output destinations must be distinct and the model must use
+the .glb extension. Transparent gutters do not replicate edge colors or guarantee freedom
 from filtering or mipmap bleed; review the result for the intended renderer.
