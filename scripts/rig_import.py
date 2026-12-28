@@ -627,7 +627,28 @@ def _consistent_bind_translations(translations, joint_worlds, inverses, toleranc
     return _halfspaces_intersect(constraints)
 
 
-def _consistent_bind_shapes(shapes, joint_worlds, positions, inverses=None):
+def _bind_bake_preserves_positions(shapes, positions, skin, mesh_extent):
+    """Bound rest displacement to 0.01% of the transformed mesh span."""
+    require(skin.indices.min() >= 0 and skin.indices.max() < len(shapes),
+            'RIG_SKIN_INDEX', 'Joint indices must reference the skin joint array.')
+    # Subtract before applying the matrices so a common world offset cancels.
+    # The replacement binds all give the first shape at rest. Accumulate the
+    # difference over every influence, in bounded batches as in deform_mesh.
+    differences = shapes[:, :3] - shapes[0, :3]
+    for start in range(0, len(positions), 8192):
+        batch = slice(start, start + 8192)
+        points = positions[batch]
+        drift = np.zeros_like(points)
+        for k in range(skin.indices.shape[1]):
+            delta = differences[skin.indices[batch, k]]
+            shift = np.einsum('nij,nj->ni', delta[:, :, :3], points) + delta[:, :, 3]
+            drift += shift * skin.weights[batch, k, None]
+        if not np.all(np.hypot.reduce(drift, axis=1) <= 1e-4 * mesh_extent):
+            return False
+    return True
+
+
+def _consistent_bind_shapes(shapes, joint_worlds, positions, inverses=None, skin=None):
     """Compare in source units, with no tolerance derived from the world origin.
 
     glTF inverse binds are float32. Allow 64 float32 epsilons for accumulated
@@ -640,6 +661,10 @@ def _consistent_bind_shapes(shapes, joint_worlds, positions, inverses=None):
     """
     epsilon = 64 * np.finfo(np.float32).eps
     linear = shapes[:, :3, :3]
+    # Nearly parallel columns can pass the length tolerance and still flip winding.
+    signs = np.linalg.slogdet(linear)[0]
+    if not np.all(signs == signs[0]):
+        return False
     linear_size = np.hypot.reduce(linear[0], axis=0)
     joint_span = np.ptp(np.array([world[:3, 3] for world in joint_worlds]), axis=0)
     mesh_offsets = (positions - positions[0]) @ linear[0].T
@@ -647,7 +672,8 @@ def _consistent_bind_shapes(shapes, joint_worlds, positions, inverses=None):
     extent = max(np.max(joint_span), np.max(mesh_span))
     return (np.all(np.hypot.reduce(linear - linear[0], axis=1) <= epsilon * linear_size)
             and _consistent_bind_translations(shapes[:, :3, 3], joint_worlds, inverses, epsilon * extent)
-            and np.all(np.abs(shapes[:, 3, :] - shapes[0, 3, :]) <= epsilon))
+            and np.all(np.abs(shapes[:, 3, :] - shapes[0, 3, :]) <= epsilon)
+            and (skin is None or _bind_bake_preserves_positions(shapes, positions, skin, np.max(mesh_span))))
 
 
 def _gltf_model(path, *, scale=1., limits=None, source_reader=None, _animation_targets=None) -> ImportedModel:
@@ -694,9 +720,6 @@ def _gltf_model(path, *, scale=1., limits=None, source_reader=None, _animation_t
                 matrices = matrices[:len(joints)]
                 # Inverse binds belong to the source axes, so compare them before any noise was removed.
                 source_shapes = np.array([world[j] @ m for j, m in zip(joints, matrices)])
-                require(_consistent_bind_shapes(source_shapes, [world[j] for j in joints], positions, matrices), 'RIG_BIND_SHAPE',
-                        'Inconsistent source bind shapes need explicit Blender repair; original bytes are preserved.')
-                matrix = np.diag([scale, scale, scale, 1.]) @ source_shapes[0]
                 sets = sorted(int(k.split('_')[1]) for k in attributes if k.startswith('JOINTS_'))
                 require(sets and sets == list(range(len(sets))), 'RIG_MISSING_SKIN', 'Skinned mesh needs consecutive JOINTS/WEIGHTS sets.')
                 require(len(sets)*4 <= document.limits['influences'], 'RIG_INFLUENCE_PROFILE', 'Select the explicit eight-influence profile to preserve additional weights.')
@@ -708,6 +731,9 @@ def _gltf_model(path, *, scale=1., limits=None, source_reader=None, _animation_t
                     js.append(ji);ws.append(we)
                 skin = SkinWeights(name, [ids[j] for j in joints], np.concatenate(js, axis=1), np.concatenate(ws, axis=1),
                                    np.array([np.linalg.inv(normalized[j]) for j in joints]), method='imported')
+                require(_consistent_bind_shapes(source_shapes, [world[j] for j in joints], positions, matrices, skin), 'RIG_BIND_SHAPE',
+                        'Inconsistent source bind shapes need explicit Blender repair; original bytes are preserved.')
+                matrix = np.diag([scale, scale, scale, 1.]) @ source_shapes[0]
             elif skeleton is not None:
                 skin = SkinWeights(name, [ids[node_id]], np.zeros((len(positions), 4), dtype=np.uint16),
                     np.tile([1., 0, 0, 0], (len(positions), 1)), np.array([np.linalg.inv(normalized[node_id])]), method='rigid')

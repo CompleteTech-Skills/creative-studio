@@ -196,11 +196,12 @@ class RigBindShapeScaleTests(unittest.TestCase):
         shapes[1, 0, 3] = 1e-12
         self.assertFalse(_consistent_bind_shapes(shapes, worlds, positions))
 
-    def synthetic(self, size, offset, delta=0, linear=0, *, x_scale=1, y_delta=0, child_x=None):
+    def synthetic(self, size, offset, delta=0, linear=0, *, x_scale=1, y_delta=0, child_x=None,
+                  y_columns=None, child_weight=1):
         builder = GltfBuilder()
         positions = builder.accessor([[0, 0, 0], [size, 0, 0], [0, size, 0]], 'VEC3', bounds=True)
-        joints = builder.accessor([[0, 0, 0, 0]]*2 + [[1, 0, 0, 0]], 'VEC4', 5123)
-        weights = builder.accessor([[1, 0, 0, 0]]*3, 'VEC4')
+        joints = builder.accessor([[0, 0, 0, 0]]*2 + [[0, 1, 0, 0]], 'VEC4', 5123)
+        weights = builder.accessor([[1, 0, 0, 0]]*2 + [[1-child_weight, child_weight, 0, 0]], 'VEC4')
         inverse = [np.eye(4), np.eye(4)]
         child = [0, size, 0] if child_x is None else [child_x, 0, 0]
         for matrix in inverse:
@@ -211,6 +212,9 @@ class RigBindShapeScaleTests(unittest.TestCase):
         inverse[1][1, 3] += delta
         inverse[1][1, 1] += y_delta
         inverse[1][0, 0] += linear
+        if y_columns is not None:
+            for matrix, column in zip(inverse, y_columns):
+                matrix[:3, 1] = column
         builder.json.update(meshes=[dict(primitives=[dict(attributes=dict(POSITION=positions, JOINTS_0=joints, WEIGHTS_0=weights))])],
                             nodes=[dict(translation=[offset, 0, 0], children=[1]),
                                    dict(translation=child), dict(mesh=0, skin=0)],
@@ -232,9 +236,37 @@ class RigBindShapeScaleTests(unittest.TestCase):
         for offset in (0, 1024, -1024, 1024.00005):
             with self.subTest(offset=offset):
                 source = self.synthetic(1, offset, child_x=.1)
-                self.assertIsNotNone(load_character_model(source).skeleton)
+                mesh = load_character_model(source).geometry.meshes[0]
+                root_x = offset - float(np.float32(offset))
+                child_x = offset + .1 - float(np.float32(offset + .1))
+                expected = [[root_x, 0, 0], [1 + root_x, 0, 0], [child_x, 1, 0]]
+                np.testing.assert_allclose(mesh.positions, expected, rtol=0, atol=1e-4)
                 with self.assertRaises(RigError) as caught:
                     load_character_model(self.perturb(source, .00025))
+                self.assertEqual(caught.exception.report['code'], 'RIG_BIND_SHAPE')
+
+    def test_overlapping_rounding_boxes_cannot_move_weighted_vertices(self):
+        for weight in (1, .5):
+            # Keep scaled joint coordinates within the schema limit. Powers
+            # of two preserve the one-step change and the -.75 relative shift.
+            for scale, size in ((.01, 1), (1, 1), (100, 1/128), (1000, 1/1024)):
+                source = self.synthetic(size, 10000000*size, child_x=.25*size, child_weight=weight)
+                changed = self.perturb(source, -size)
+                with self.subTest(weight=weight, scale=scale):
+                    with self.assertRaises(RigError) as caught:
+                        load_character_model(changed, scale=scale)
+                    self.assertEqual(caught.exception.report['code'], 'RIG_BIND_SHAPE')
+
+    def test_nearly_parallel_columns_cannot_reverse_weighted_triangle(self):
+        # The child controls the Y vertex. Baking the root would change
+        # the signed double area from -100 to +100.
+        positive = [10000, .01, 0]
+        negative = [10000, -.01, 0]
+        for columns in ((positive, negative), (negative, positive)):
+            with self.subTest(columns=columns):
+                source = self.synthetic(1, 0, x_scale=10000, y_columns=columns)
+                with self.assertRaises(RigError) as caught:
+                    load_character_model(source)
                 self.assertEqual(caught.exception.report['code'], 'RIG_BIND_SHAPE')
 
     def test_rotated_inverse_rounding_is_confined_to_its_axis(self):
