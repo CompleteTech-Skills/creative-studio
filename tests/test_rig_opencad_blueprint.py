@@ -57,6 +57,37 @@ class BlueprintTests(unittest.TestCase):
                            for p, hidden in lines if not hidden}
                 self.assertEqual(visible, expected)
 
+    def test_opposite_hidden_boundaries_share_one_dash_pattern(self):
+        vertices = [(1,5,0), (9,5,0), (9,5,1), (1,5,1),
+                    (0,0,2), (10,0,2), (10,10,2), (0,10,2)]
+        faces = [(0,1,2), (0,2,3), (4,5,6), (4,6,7)]
+        root, lines = segments(blueprint_svg(mesh(np.array(vertices) * .001, faces)))
+        middle = [(p, hidden) for p, hidden in lines if p[1] == p[3] == 5]
+        self.assertEqual(middle, [((1, 5, 9, 5), True)])
+        dashed = root.findall("{*}line[@stroke-dasharray]")
+        self.assertEqual(len(dashed), 1)
+        self.assertEqual(dashed[0].get('stroke-dasharray'), '2,2')
+
+    def test_subdivided_hidden_edge_has_continuous_dashes(self):
+        vertices = [(1,5,0), (4,5,0), (9,5,0), (4,7,0),
+                    (0,0,2), (10,0,2), (10,10,2), (0,10,2)]
+        faces = [(0,1,3), (1,2,3), (4,5,6), (4,6,7)]
+        _, lines = segments(blueprint_svg(mesh(np.array(vertices) * .001, faces)))
+        middle = [(p, hidden) for p, hidden in lines if p[1] == p[3] == 5]
+        self.assertEqual(middle, [((1, 5, 9, 5), True)])
+
+    def test_overlapping_diagonals_give_visible_middle_priority(self):
+        # Two overlapping rear edges under a square, with a shorter edge above it.
+        vertices = [(1,1,0), (6,6,0), (1,6,0),
+                    (9,9,1), (4,4,1), (9,4,1),
+                    (0,0,2), (10,0,2), (10,10,2), (0,10,2),
+                    (3,3,3), (5,5,3), (3,5,3)]
+        faces = [(0,1,2), (3,4,5), (6,7,8), (6,8,9), (10,11,12)]
+        _, lines = segments(blueprint_svg(mesh(np.array(vertices) * .001, faces)))
+        diagonal = [(min(a,c), max(a,c), hidden) for (a,b,c,d), hidden in lines
+                    if a + b == c + d == 10]
+        self.assertCountEqual(diagonal, [(1,3,True), (3,5,False), (5,9,True)])
+
     def test_flat_grid_within_selected_pair_budget(self):
         size = 30
         vertices = [(x, y, 0) for y in range(size + 1) for x in range(size + 1)]

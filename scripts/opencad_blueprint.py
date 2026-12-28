@@ -64,6 +64,62 @@ def _covered_interval(p, q, triangle, depth_epsilon):
     return _clip_positive(*interval, zp, zq-zp)
 
 
+def _projected_strokes(edges):
+    """Sweep collinear projections together, including reversed edges."""
+    # Group whole edges before considering their visibility cuts. There are
+    # at most three selected edges per triangle, so this stays within O(E*F).
+    groups = []
+    for p, q, pieces in edges:
+        dx, dy = _sub(q, p)
+        length = math.hypot(dx, dy)
+        if not length:
+            continue
+        for origin, direction, events in groups:
+            if all(abs(_cross(direction, _sub(v, origin))) <= length * 1e-12
+                   for v in (p, q)):
+                break
+        else:
+            origin = p
+            direction = (dx / length, dy / length)
+            events = []
+            groups.append((origin, direction, events))
+
+        # Order endpoints along the dominant axis of the first edge.
+        axis = int(abs(direction[1]) > abs(direction[0]))
+        sign = 1 if direction[axis] > 0 else -1
+        def endpoint(t):
+            x, y = q if t == 1 else (p[0] + dx*t, p[1] + dy*t)
+            return (sign * (x, y)[axis], x, y)
+
+        for lo, hi, hidden in pieces:
+            a, b = sorted((endpoint(lo), endpoint(hi)))
+            if a[0] < b[0]:
+                events.append((a, 1, hidden))
+                events.append((b, -1, hidden))
+
+    for _, _, events in groups:
+        # Keep touching visible edges distinct, but continue the dash
+        # pattern through a shared endpoint of two hidden pieces.
+        def event_order(event):
+            point, delta, hidden = event
+            return point[0], -delta if hidden else delta
+
+        visible_count = hidden_count = 0
+        start = style = None
+        for point, delta, hidden in sorted(events, key=event_order):
+            if hidden:
+                hidden_count += delta
+            else:
+                visible_count += delta
+            current = None
+            if visible_count or hidden_count:
+                current = visible_count == 0
+            if current != style:
+                if style is not None and start[0] < point[0]:
+                    yield start[1:], point[1:], style
+                start, style = point, current
+
+
 def blueprint_svg(mesh, crease_angle_deg=30.0):
     """Return a deterministic SVG string for one indexed rig_models.Mesh.
 
@@ -120,6 +176,10 @@ def blueprint_svg(mesh, crease_angle_deg=30.0):
     viewport_width = max(width, 1, label_width + 4)
     root = ET.Element('svg', xmlns='http://www.w3.org/2000/svg', viewBox=f'0 0 {fmt(viewport_width)} {fmt(max(height, 1) + 20)}', width=f'{fmt(viewport_width)}mm', height=f'{fmt(max(height, 1) + 20)}mm')
     triangles = [tuple(positions[i] for i in f) for f in faces]
+    def point(v):
+        return ((v[0]-minx)*1000, (maxy-v[1])*1000)
+
+    projected = []
     for (i, j), adjacent in edges:
         p, q = positions[i], positions[j]
         if p[:2] == q[:2]:
@@ -146,18 +206,15 @@ def blueprint_svg(mesh, crease_angle_deg=30.0):
             start = max(start, hi)
         if start < 1 - 1e-12:
             pieces.append((start, 1.0, False))
-        for lo, hi, hidden in pieces:
-            def point(t):
-                return ((p[0]-minx + (q[0]-p[0])*t)*1000,
-                        (maxy-p[1]-(q[1]-p[1])*t)*1000)
-            x1, y1 = point(lo)
-            x2, y2 = point(hi)
-            attrs = {'class': 'edge', 'x1': fmt(x1), 'y1': fmt(y1), 'x2': fmt(x2), 'y2': fmt(y2), 'stroke': 'black', 'stroke-width': '0.4'}
-            if hidden:
-                # Fit at least two dash-gap cycles along the projected piece.
-                dash = min(4.0, math.hypot(x2 - x1, y2 - y1) / 4)
-                attrs['stroke-dasharray'] = f'{dash:.12g},{dash:.12g}'
-            ET.SubElement(root, 'line', attrs)
+        projected.append((point(p), point(q), pieces))
+
+    for (x1, y1), (x2, y2), hidden in _projected_strokes(projected):
+        attrs = {'class': 'edge', 'x1': fmt(x1), 'y1': fmt(y1), 'x2': fmt(x2), 'y2': fmt(y2), 'stroke': 'black', 'stroke-width': '0.4'}
+        if hidden:
+            # Fit at least two dash-gap cycles along the projected piece.
+            dash = min(4.0, math.hypot(x2 - x1, y2 - y1) / 4)
+            attrs['stroke-dasharray'] = f'{dash:.12g},{dash:.12g}'
+        ET.SubElement(root, 'line', attrs)
     label = ET.SubElement(root, 'text', {'x': '2', 'y': fmt(max(height, 1)+10), 'font-size': '5', 'font-family': 'monospace', 'textLength': fmt(label_width), 'lengthAdjust': 'spacingAndGlyphs'})
     label.text = label_text
     return ET.tostring(root, encoding='unicode', short_empty_elements=True)
