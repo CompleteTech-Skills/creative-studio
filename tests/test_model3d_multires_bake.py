@@ -83,6 +83,26 @@ class MultiresBakeTests(unittest.TestCase):
                             reconstruct(low, frames, records[kind]), high,
                             rtol=1e-14, atol=1e85)
 
+    def test_oblique_height_exceeds_source_limit(self):
+        low = [[9e99, 0, 0]]
+        high = [[9e99, 8e99, 0]]
+        c = 1 / np.sqrt(2)
+        frames = [[[c, -c, 0], [0, 0, -1], [c, c, 0]]]
+        height = bake(low, high, frames, 'uint16')['height']
+        actual = reconstruct(low, frames, height)
+        np.testing.assert_allclose(actual, [[1.3e100, 4e99, 0]])
+        report = error_report(high, actual, frames)
+        np.testing.assert_allclose(report['tangential_rms'], 4e99 * np.sqrt(2))
+
+    def test_error_report_validates_positions(self):
+        expected = [[0, 0, 0]]
+        frames = np.eye(3)[None]
+        for actual in ([[1e150, 0, 0]], [[np.nan, 0, 0]], [[0, 0]], expected * 2):
+            with self.subTest(actual=actual), self.assertRaises(ValueError):
+                error_report(expected, actual, frames)
+        with self.assertRaises(ValueError):
+            error_report([[1.3e100, 0, 0]], expected, frames)
+
     def test_reject_invalid_inputs(self):
         low = np.zeros((2, 3))
         frames = np.repeat(np.eye(3)[None], 2, axis=0)

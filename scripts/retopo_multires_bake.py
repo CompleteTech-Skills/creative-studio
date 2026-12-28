@@ -9,9 +9,14 @@ per-channel float64 metadata; a constant channel has scale zero.
 import numpy as np
 
 MAX_SAMPLES = 1_000_000
+SOURCE_LIMIT = 1e100
+# Projection can move a position outside the source bounds. Even a supplied
+# record with three float32 maxima scaled by SOURCE_LIMIT has vector length
+# below 6e138, leaving room for bias, frame tolerance and the low position.
+RECONSTRUCTED_LIMIT = 1e139
 
 
-def _array(value, name, limit=1e100):
+def _array(value, name, limit=SOURCE_LIMIT):
     try:
         raw = np.asarray(value)
         if raw.dtype.kind not in 'iuf':
@@ -24,8 +29,8 @@ def _array(value, name, limit=1e100):
     return result
 
 
-def _points(value, name):
-    result = _array(value, name)
+def _points(value, name, *, limit=SOURCE_LIMIT):
+    result = _array(value, name, limit=limit)
     if result.ndim != 2 or result.shape[1] != 3 or not 1 <= len(result) <= MAX_SAMPLES:
         raise ValueError(f'{name} must have between 1 and {MAX_SAMPLES} three-component samples')
     return result
@@ -98,7 +103,7 @@ def error_report(expected, actual, frames):
     This is correspondence error, not a surface Hausdorff measurement.
     """
     expected = _points(expected, 'expected')
-    actual = _points(actual, 'actual')
+    actual = _points(actual, 'actual', limit=RECONSTRUCTED_LIMIT)
     if expected.shape != actual.shape:
         raise ValueError('sample counts must match')
     frames = _frames(frames, len(expected))
