@@ -8,6 +8,7 @@ outside the scanned surface; zero is reserved for an actual field value.
 This stage neither estimates normals nor produces a mesh.
 """
 from collections import Counter
+from fractions import Fraction
 from itertools import product
 import math
 import operator
@@ -79,12 +80,15 @@ def _within_radius(position, point, radius):
     return (x - px) ** 2 + (y - py) ** 2 + (z - pz) ** 2 <= r ** 2
 
 
-def _range_safe_projection(displacement, normal, scale, scaled_norm, radius):
+def _range_safe_projection(position, point, normal, scale, scaled_norm, radius):
     """Project using product exponents before dividing by the normal's norm."""
     products = []
-    for d, n in zip(displacement, normal):
-        if d and n:
-            dn, dd = float(d).as_integer_ratio()
+    for x, p, n in zip(position, point, normal):
+        if n:
+            xn, xd = float(x).as_integer_ratio()
+            pn, pd = float(p).as_integer_ratio()
+            dd = max(xd, pd)
+            dn = xn * (dd // xd) - pn * (dd // pd)
             nn, nd = float(n).as_integer_ratio()
             products.append((dn * nn, -(dd.bit_length() + nd.bit_length() - 2)))
     if not products:
@@ -219,15 +223,25 @@ def evaluate_mls_field(points, normals, bounds, shape, radius, *, max_work=MAX_W
             products = selected_displacement * unit
         fallback |= np.any((selected_displacement != 0) & (unit != 0)
                            & (np.abs(products) < tiny), axis=1)
+        # Opposing terms can hide rounding in either the subtraction or the
+        # products, even when every individual value is in the normal range.
+        fallback |= np.any(products > 0, axis=1) & np.any(products < 0, axis=1)
         products[fallback] = 0.
         signed = products.sum(axis=1)
         for i in np.flatnonzero(fallback):
             j = selected[i]
-            signed[i] = _range_safe_projection(selected_displacement[i], original_normals[j],
+            signed[i] = _range_safe_projection(position, points[j], original_normals[j],
                                                scale[j], scaled_norms[j], radius)
         magnitude = np.max(np.abs(signed))
         if magnitude == 0:
             field[index] = 0.0
+        elif np.any(signed > 0) and np.any(signed < 0):
+            # Exact products and accumulation keep small terms when large
+            # weighted distances cancel, including across the float range.
+            exact_weights = [Fraction.from_float(float(w)) for w in weights]
+            total = sum((w * Fraction.from_float(float(d))
+                         for w, d in zip(exact_weights, signed)), Fraction())
+            field[index] = float(total / sum(exact_weights, Fraction()))
         else:
             scaled = signed / magnitude
             mean = np.dot(weights / weights.sum(), scaled)

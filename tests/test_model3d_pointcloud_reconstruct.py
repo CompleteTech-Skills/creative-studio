@@ -11,6 +11,24 @@ from pointcloud_reconstruct import evaluate_mls_field, MAX_POINTS
 
 
 class FieldTests(unittest.TestCase):
+    def test_projection_cancellation_preserves_original_difference(self):
+        sample = [1e16, 1e16, 0.]
+        for sign in (1., -1.):
+            with self.subTest(sign=sign):
+                value = evaluate_mls_field([[1., 0., 0.]], [[sign, -sign, 0.]],
+                                           [sample] * 2, (1, 1, 1), 2e16).item()
+                self.assertAlmostEqual(value, -sign / np.sqrt(2), places=14)
+
+    def test_weighted_cancellation_preserves_small_distance(self):
+        sample = [1e200, 1e-200, 0.]
+        for sign in (1., -1.):
+            with self.subTest(sign=sign):
+                value = evaluate_mls_field([[0., 0., 0.]] * 3,
+                                           [[1., 0., 0.], [-1., 0., 0.],
+                                            [0., sign, 0.]],
+                                           [sample] * 2, (1, 1, 1), 2e200).item()
+                self.assertAlmostEqual(value / 1e-200, sign / 3, places=14)
+
     def test_plane_offsets_and_unsupported(self):
         points = np.array([[x, y, 0.] for x in (-.5, 0, .5) for y in (-.5, 0, .5)])
         normals = np.tile([0., 0., 4.], (len(points), 1))
