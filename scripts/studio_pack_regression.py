@@ -1,0 +1,124 @@
+"""Compare supplied pack measurements with a baseline; no measurements are collected.
+
+``compare_pack`` accepts two iterables of rows. Each row has a nonempty string
+``identity``, a ``metrics`` mapping containing the five names in METRICS, and
+lists of diagnostic strings named ``rubric_failures`` and
+``provenance_failures``. Identities are unique within each input. Tolerances
+are nonnegative absolute differences, one per metric; equality passes. Counts
+are nonnegative integers. All other measurements are nonnegative finite
+numbers. Missing rows and an empty pack fail rather than implying coverage.
+The returned JSON-compatible object can be rendered with ``render_markdown``.
+The caller is responsible for supplying measurements and provenance findings.
+"""
+from __future__ import annotations
+
+import math
+from decimal import Decimal, localcontext
+
+METRICS = ('bbox_area_ratio', 'palette_distance', 'frame_diff_variance',
+           'mesh_count', 'bone_count')
+COUNTS = frozenset(('mesh_count', 'bone_count'))
+
+
+def _number(value, name, integer=False):
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f'{name} must be a number')
+    try:
+        finite = math.isfinite(value)
+    except OverflowError:
+        finite = False
+    if not finite or value < 0 or (integer and not isinstance(value, int)):
+        raise ValueError(f'{name} must be nonnegative and finite' + (' integer' if integer else ''))
+    return value
+
+
+def _rows(rows, label):
+    result = {}
+    for row in rows:
+        if not isinstance(row, dict):
+            raise ValueError(f'{label} row must be a mapping')
+        identity = row.get('identity')
+        if not isinstance(identity, str) or not identity.strip():
+            raise ValueError(f'{label} identity must be a nonempty string')
+        if identity in result:
+            raise ValueError(f'duplicate {label} identity: {identity}')
+        metrics = row.get('metrics')
+        if not isinstance(metrics, dict) or set(metrics) != set(METRICS):
+            raise ValueError(f'{label} metrics must contain exactly the required metrics')
+        measurements = {key: _number(metrics[key], key, key in COUNTS) for key in METRICS}
+        failures = {}
+        for key in ('rubric_failures', 'provenance_failures'):
+            value = row.get(key)
+            if not isinstance(value, list) or any(not isinstance(x, str) or not x.strip() for x in value):
+                raise ValueError(f'{label} {key} must be a list of nonempty strings')
+            failures[key] = sorted(value)
+        result[identity] = {'metrics': measurements, **failures}
+    return result
+
+
+def compare_pack(current, baseline, tolerances):
+    """Return a deterministic comparison of supplied rows and absolute tolerances."""
+    if not isinstance(tolerances, dict) or set(tolerances) != set(METRICS):
+        raise ValueError('tolerances must contain exactly the required metrics')
+    limits = {key: _number(tolerances[key], key) for key in METRICS}
+    observed = _rows(current, 'current')
+    reference = _rows(baseline, 'baseline')
+    results = []
+    for identity in sorted(observed.keys() | reference.keys()):
+        actual = observed.get(identity)
+        expected = reference.get(identity)
+        comparisons = {}
+        regressions = []
+        if actual and expected:
+            for key in METRICS:
+                # Decimal conversion avoids binary float noise at threshold equality.
+                with localcontext() as context:
+                    context.prec = 800
+                    exact_delta = abs(Decimal(str(actual['metrics'][key])) -
+                                      Decimal(str(expected['metrics'][key])))
+                    exceeded = exact_delta > Decimal(str(limits[key]))
+                delta = (int(exact_delta) if key in COUNTS else float(exact_delta))
+                comparisons[key] = {'current': actual['metrics'][key],
+                                    'baseline': expected['metrics'][key],
+                                    'difference': delta, 'tolerance': limits[key],
+                                    'exceeded': exceeded}
+                if exceeded:
+                    regressions.append(key)
+        rubric = actual['rubric_failures'] if actual else []
+        provenance = actual['provenance_failures'] if actual else []
+        baseline_rubric = expected['rubric_failures'] if expected else []
+        baseline_provenance = expected['provenance_failures'] if expected else []
+        if not expected:
+            status = 'missing_baseline'
+        elif not actual:
+            status = 'missing_current'
+        else:
+            status = 'fail' if regressions or rubric or provenance or baseline_rubric or baseline_provenance else 'pass'
+        results.append({'identity': identity, 'status': status, 'metrics': comparisons,
+                        'regressions': regressions, 'rubric_failures': rubric,
+                        'provenance_failures': provenance, 'baseline_rubric_failures': baseline_rubric,
+                        'baseline_provenance_failures': baseline_provenance})
+    return {'status': 'pass' if results and all(row['status'] == 'pass' for row in results) else 'fail',
+            'rows': results}
+
+
+def _cell(value):
+    return str(value).replace('\\', '\\\\').replace('|', r'\|').replace('\r\n', '\n').replace('\r', '\n').replace('\n', '<br>')
+
+
+def render_markdown(summary):
+    """Render the same ordered results, including all metric and failure details."""
+    lines = ['| Identity | Status | Metric comparisons (current, baseline, difference, tolerance) | Diagnostics |',
+             '| --- | --- | --- | --- |']
+    for row in summary['rows']:
+        metrics = '<br>'.join(_cell(f"{key}: {values['current']}, {values['baseline']}, "
+                                    f"{values['difference']}, {values['tolerance']}")
+                              for key, values in row['metrics'].items())
+        diagnostics = ([f'regression: {key}' for key in row['regressions']] +
+                       [f'rubric: {value}' for value in row['rubric_failures']] +
+                       [f'provenance: {value}' for value in row['provenance_failures']] +
+                       [f'baseline rubric: {value}' for value in row['baseline_rubric_failures']] +
+                       [f'baseline provenance: {value}' for value in row['baseline_provenance_failures']])
+        lines.append(f"| {_cell(row['identity'])} | {_cell(row['status'])} | {metrics} | "
+                     f"{'<br>'.join(_cell(item) for item in diagnostics)} |")
+    return '\n'.join(lines) + '\n'

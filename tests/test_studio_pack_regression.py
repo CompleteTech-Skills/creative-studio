@@ -1,0 +1,88 @@
+import copy
+import json
+from pathlib import Path
+import sys
+import unittest
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
+import studio_pack_regression as regression
+
+METRICS = {'bbox_area_ratio': 1.0, 'palette_distance': 0.2,
+           'frame_diff_variance': 0.3, 'mesh_count': 12, 'bone_count': 4}
+TOLERANCES = {key: 0.1 for key in METRICS}
+
+
+def row(identity):
+    return {'identity': identity, 'metrics': dict(METRICS),
+            'rubric_failures': [], 'provenance_failures': []}
+
+
+class PackRegressionTests(unittest.TestCase):
+    def test_order_and_single_regression(self):
+        baseline = [row('b'), row('a'), row('c')]
+        current = copy.deepcopy(baseline)
+        current[0]['metrics']['palette_distance'] = 0.5
+        result = regression.compare_pack(current, baseline, TOLERANCES)
+        self.assertEqual(result, regression.compare_pack(current[::-1], baseline[::-1], TOLERANCES))
+        self.assertEqual([r['identity'] for r in result['rows']], ['a', 'b', 'c'])
+        self.assertEqual([r['status'] for r in result['rows']], ['pass', 'fail', 'pass'])
+        self.assertEqual(result['rows'][1]['regressions'], ['palette_distance'])
+        self.assertEqual(result['status'], 'fail')
+        self.assertEqual(json.loads(json.dumps(result, allow_nan=False)), result)
+        table = regression.render_markdown(result)
+        self.assertLess(table.index('| a |'), table.index('| b |'))
+        self.assertIn('palette_distance', table)
+
+    def test_equality_and_failures(self):
+        baseline = row('a'); current = row('a')
+        tolerances = {key: 0 for key in METRICS}
+        current['metrics']['mesh_count'] += 1
+        tolerances['mesh_count'] = 1
+        self.assertEqual(regression.compare_pack([current], [baseline], tolerances)['status'], 'pass')
+        baseline['metrics']['palette_distance'] = 0.3
+        current['metrics']['palette_distance'] = 0.4
+        tolerances['palette_distance'] = 0.1
+        self.assertEqual(regression.compare_pack([current], [baseline], tolerances)['status'], 'pass')
+        current['rubric_failures'] = ['bad edge']
+        current['provenance_failures'] = ['stale artifact']
+        result = regression.compare_pack([current], [baseline], tolerances)
+        self.assertEqual(result['status'], 'fail')
+        self.assertIn('stale artifact', regression.render_markdown(result))
+        self.assertIn('bad edge', regression.render_markdown(result))
+
+    def test_baseline_failures_are_visible(self):
+        baseline = row('a')
+        baseline['provenance_failures'] = ['stale baseline']
+        result = regression.compare_pack([row('a')], [baseline], TOLERANCES)
+        self.assertEqual(result['status'], 'fail')
+        self.assertIn('stale baseline', regression.render_markdown(result))
+
+    def test_missing_coverage_in_both_directions(self):
+        result = regression.compare_pack([row('new')], [row('old')], TOLERANCES)
+        self.assertEqual(result['status'], 'fail')
+        self.assertEqual([(r['identity'], r['status']) for r in result['rows']], [('new', 'missing_baseline'), ('old', 'missing_current')])
+        self.assertIn('missing_baseline', regression.render_markdown(result))
+
+    def test_reject_invalid_inputs(self):
+        for bad in (float('nan'), float('inf'), -float('inf'), True, -1):
+            for target in ('current', 'baseline', 'tolerance'):
+                current, baseline, tolerance = [row('a')], [row('a')], dict(TOLERANCES)
+                if target == 'tolerance': tolerance['bbox_area_ratio'] = bad
+                else: (current if target == 'current' else baseline)[0]['metrics']['bbox_area_ratio'] = bad
+                with self.subTest(bad=bad, target=target), self.assertRaises(ValueError):
+                    regression.compare_pack(current, baseline, tolerance)
+        for current, baseline in (([row('a'), row('a')], []), ([], [row('a'), row('a')])):
+            with self.assertRaises(ValueError): regression.compare_pack(current, baseline, TOLERANCES)
+        invalid = row('x'); invalid['metrics']['bone_count'] = 1.5
+        with self.assertRaises(ValueError): regression.compare_pack([invalid], [], TOLERANCES)
+        with self.assertRaises(ValueError): regression.compare_pack([row('a')], [row('a')], {})
+
+    def test_markdown_escapes_cells(self):
+        current = row('a|b'); current['provenance_failures'] = ['stale | artifact\nnew line']
+        table = regression.render_markdown(regression.compare_pack([current], [row('a|b')], TOLERANCES))
+        self.assertIn(r'a\|b', table)
+        self.assertIn(r'stale \| artifact<br>new line', table)
+
+
+if __name__ == '__main__':
+    unittest.main()
