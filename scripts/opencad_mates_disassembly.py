@@ -16,6 +16,7 @@ plan simultaneous motion or create animation/export data.
 
 from dataclasses import dataclass
 from fractions import Fraction
+from itertools import islice
 import math
 
 
@@ -105,7 +106,7 @@ def plan_disassembly(parts, *, max_pair_checks=_MAX_PAIR_CHECKS):
     if (isinstance(max_pair_checks, bool) or not isinstance(max_pair_checks, int)
             or not 0 <= max_pair_checks <= _MAX_PAIR_CHECKS):
         raise ValueError('invalid pair-check budget')
-    parts = list(parts)
+    parts = list(islice(parts, _MAX_PARTS + 1))
     if len(parts) > _MAX_PARTS:
         raise ValueError('too many parts')
     by_id = {}
@@ -179,8 +180,8 @@ def plan_disassembly(parts, *, max_pair_checks=_MAX_PAIR_CHECKS):
                     first_block = blocked
                 continue
             stages.append(Stage(name, (0, 0, 0), move))
-            bounds[name] = (tuple(a + v for a, v in zip(lo, move)),
-                            tuple(b + v for b, v in zip(hi, move)))
+            bounds[name] = (tuple(Fraction(a) + Fraction(v) for a, v in zip(lo, move)),
+                            tuple(Fraction(b) + Fraction(v) for b, v in zip(hi, move)))
             pending.remove(name)
             break
         else:

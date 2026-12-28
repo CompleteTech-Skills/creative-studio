@@ -38,6 +38,23 @@ class DisassemblyTests(unittest.TestCase):
         self.assertEqual(result.diagnostic.pair, ('b', 'a'))
         self.assertEqual(len(result.stages), 1)
 
+    def test_moved_bounds_keep_narrow_overlap(self):
+        first = part('bolt', 'fastener', (0, 0, 0), (1, 1, 1), (2**-54, 0, 0))
+        second = part('cover', 'cover', (2, 0, 0), (3, 1, 1), (-1, 0, 0))
+        result = plan_disassembly([first, second])
+        self.assertEqual([stage.part for stage in result.stages], ['bolt'])
+        self.assertEqual(result.diagnostic.kind, 'blocked')
+        self.assertEqual(result.diagnostic.pair, ('cover', 'bolt'))
+
+    def test_part_limit_stops_consuming_iterator(self):
+        def excessive_parts():
+            for _ in range(257):
+                yield None
+            self.fail('read past the part limit')
+
+        with self.assertRaisesRegex(ValueError, 'too many parts'):
+            plan_disassembly(excessive_parts(), max_pair_checks=0)
+
     def test_contact_and_interior_overlap(self):
         wall = part('wall', 'cover', (1, 0, 0), (2, 1, 1), (0, 2, 0))
         for move, blocked in [((-1, 0, 0), False), ((1, 0, 0), True), ((0, 1, 0), False)]:
