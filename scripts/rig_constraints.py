@@ -116,7 +116,26 @@ def apply_constraints(skeleton: dict, pose: dict, constraints: list[dict], *, or
     result = deepcopy(pose)
     bones = {b['id']: b for b in skeleton['bones']}
     changes = []
-    for c in constraints if ordered else constraint_order(skeleton, constraints):
+    batch = list(constraints) if ordered else constraint_order(skeleton, constraints)
+    locks = {}
+    for c in batch:
+        if c['type'] == 'hinge' and c.get('lock_translation_scale', False):
+            locks.setdefault(c['bone'], c)
+    locked = set()
+    lock_changes = set()
+    for c in batch:
+        # Position constraints finish first, then the hinge lock fixes the frame
+        # seen by aim/copy-rotation and all subsequent angular constraints.
+        name = c['bone']
+        if c['type'] not in ('copy-position', 'translation') and name in locks and name not in locked:
+            bone = bones[name]
+            values = result['bones'].setdefault(name, {})
+            if any(not np.allclose(values.get(key, bone['rest'][key]), bone['rest'][key], atol=1e-8)
+                   for key in ('translation', 'scale')):
+                lock_changes.add(locks[name]['id'])
+            for key in ('translation', 'scale'):
+                values[key] = list(bone['rest'][key])
+            locked.add(name)
         bone = bones[c['bone']]
         values = result['bones'].setdefault(bone['id'], {})
         before = dict(values)
@@ -126,9 +145,6 @@ def apply_constraints(skeleton: dict, pose: dict, constraints: list[dict], *, or
         axis = c.get('axis', [0, 1, 0])
         kind = c['type']
         if kind in ('hinge', 'swing-twist'):
-            if kind == 'hinge' and c.get('lock_translation_scale', False):
-                values['translation'] = list(bone['rest']['translation'])
-                values['scale'] = list(bone['rest']['scale'])
             swing, twist = swing_twist(delta, axis)
             angle = clamp_twist(signed_twist(twist, axis), c['minimum'], c['maximum'])
             if kind == 'hinge':swing = np.array(IDENTITY_Q)
@@ -184,5 +200,5 @@ def apply_constraints(skeleton: dict, pose: dict, constraints: list[dict], *, or
                 values['rotation'] = quaternion(qmul(qinverse(parent_q), desired)).tolist()
         changed = any(not np.allclose(value, before.get(key, bone['rest'][key]), atol=1e-8)
                       for key, value in values.items())
-        if changed:changes.append(dict(constraint=c['id'], bone=bone['id'], type=kind))
+        if changed or c['id'] in lock_changes:changes.append(dict(constraint=c['id'], bone=bone['id'], type=kind))
     return result, changes

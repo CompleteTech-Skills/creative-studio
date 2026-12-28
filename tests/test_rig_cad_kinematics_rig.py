@@ -8,7 +8,7 @@ import numpy as np
 
 from test_rig_cad_kinematics_contracts import assembly
 from cad_kinematics_rig import compile_revolute_constraints
-from rig_constraints import apply_constraints
+from rig_constraints import apply_constraints, constraint_order
 from rig_contracts import schemas
 from rig_errors import RigError
 from rig_math import axis_angle, qmul, transform_points
@@ -100,6 +100,25 @@ class CadRigTests(unittest.TestCase):
                 self.assertEqual(pose, original)
                 self.assertTrue(any(change['bone'] == 'arm' for change in changes))
                 np.testing.assert_allclose(evaluate_fk(self.skeleton, constrained)['arm'], rest['arm'], atol=1e-8)
+
+    def test_locked_hinge_restores_pivot_before_aim(self):
+        constraints = self.compile()
+        rest = evaluate_fk(self.skeleton)['arm']
+        target = rest[:3, 3] + 2 * rest[:3, 1]
+        constraints.append(dict(schema_version=1, id='copy-arm', type='copy-position',
+                                bone='arm', target='other'))
+        constraints.append(dict(schema_version=1, id='aim-arm', type='aim', bone='arm',
+                                axis=[0, 1, 0], point=target.tolist()))
+        pose = neutral_pose(self.skeleton)
+        pose['bones']['arm'] = {'translation': [5, -2, 7], 'scale': [2, .5, 3]}
+        for ordered in (False, True):
+            with self.subTest(ordered=ordered):
+                batch = constraint_order(self.skeleton, constraints) if ordered else constraints
+                constrained, changes = apply_constraints(self.skeleton, pose, batch, ordered=ordered)
+                world = evaluate_fk(self.skeleton, constrained)['arm']
+                np.testing.assert_allclose(world[:3, 3], rest[:3, 3], atol=1e-8)
+                np.testing.assert_allclose(world[:3, 1], rest[:3, 1], atol=1e-8)
+                self.assertTrue(any(c['bone'] == 'arm' and c['type'] == 'hinge' for c in changes))
 
     def test_ordinary_hinge_keeps_translation_and_scale(self):
         constraints = self.compile()
