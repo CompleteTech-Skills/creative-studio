@@ -732,6 +732,7 @@ def _winding_mask(size, letters, characters=None):
                             filled.add(glyph)
         if strip is not None:
             mask.paste(strip.reduce(_SCALE), (0, top))
+    # Check individual glyphs before returning the union: another letter can hide a gap.
     if characters is not None:
         for glyph, char in enumerate(characters):
             if not char.isspace() and glyph not in filled:
