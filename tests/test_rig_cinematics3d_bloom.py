@@ -91,6 +91,35 @@ class BloomTests(unittest.TestCase):
                 actual = result[edge, 0, 0] if vertical else result[0, edge, 0]
                 self.assertAlmostEqual(actual, 3 / 9)
 
+    def test_rounded_filter_budget(self):
+        doc = effect('glow', radius_pixels=2)
+        image = np.zeros((2, 3, 4))
+        # Rounded horizontal and vertical allocations need 20 and 30 samples.
+        for shape in ((2, 3), (3, 2)):
+            image = np.zeros((*shape, 4))
+            with patch('cinematics3d_bloom.MAX_PADDED_SAMPLES', 29), patch(
+                    'cinematics3d_bloom.np.pad', side_effect=AssertionError('allocated filter')):
+                with self.assertRaisesRegex(ValueError, 'work budget'):
+                    apply_effect(image, doc, alpha='straight')
+            with patch('cinematics3d_bloom.MAX_PADDED_SAMPLES', 30):
+                np.testing.assert_array_equal(apply_effect(image, doc, alpha='straight'), image)
+        with patch('cinematics3d_bloom.np.pad', side_effect=AssertionError('allocated filter')):
+            with self.assertRaisesRegex(ValueError, 'work budget'):
+                apply_effect(np.zeros((900, 900, 4)), effect('glow', radius_pixels=3900), alpha='straight')
+
+    @unittest.skipUnless(np.finfo(np.longdouble).max > np.finfo(np.float64).max,
+                         'longdouble has no wider range than float64')
+    def test_bypass_rejects_values_outside_float64_range(self):
+        disabled = effect('glow')
+        disabled['enabled'] = False
+        for doc in (disabled, effect('bloom', strength=0)):
+            for sign in (-1, 1):
+                image = np.zeros((1, 1, 4), dtype=np.longdouble)
+                image[0, 0, 0] = sign * (np.longdouble(np.finfo(np.float64).max) * 2)
+                image[0, 0, 3] = 1
+                with self.assertRaisesRegex(ValueError, 'numeric range'):
+                    apply_effect(image, doc, alpha='straight')
+
     def test_alpha_modes_and_hidden_colors(self):
         straight = frame(9)
         straight[4, 4] = [8, 4, 2, .5]

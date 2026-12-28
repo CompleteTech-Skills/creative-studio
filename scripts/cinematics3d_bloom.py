@@ -69,12 +69,18 @@ def apply_effect(frame, effect, *, alpha):
     params = effect['operation']['parameters']
     if not np.isfinite(frame).all() or np.any(frame[..., 3] < 0) or np.any(frame[..., 3] > 1):
         raise ValueError('Frame must be finite with alpha in [0, 1]')
+    limit = np.finfo(np.float64).max
+    if np.any(frame > limit) or np.any(frame < -limit):
+        raise ValueError('Frame values exceed numeric range')
     result = frame.astype(np.float64, copy=True)
     strength = params.get('strength', 1)
     if not effect['enabled'] or strength == 0:
         return result
     radius = BLOOM_RADIUS if effect['operation']['type'] == 'bloom' else math.ceil(params['radius_pixels'])
-    if max(height * (width + 2 * radius), width * (height + 2 * radius)) > MAX_PADDED_SAMPLES:
+    kernel = 2 * radius + 1
+    rounded_width = ((width + 2 * radius + kernel - 1) // kernel) * kernel
+    rounded_height = ((height + 2 * radius + kernel - 1) // kernel) * kernel
+    if max(height * rounded_width, width * rounded_height) > MAX_PADDED_SAMPLES:
         raise ValueError('Filter exceeds work budget')
     coverage = result[..., 3:4]
     straight = result[..., :3].copy()
