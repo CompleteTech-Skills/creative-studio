@@ -105,6 +105,19 @@ class GravityTest(unittest.TestCase):
         self.assertAlmostEqual(first['demand_nm'] / 9.81e-17, 1)
         self.assertTrue(first['underpowered'])
 
+    def test_capacity_tolerance_from_inexact_integer(self):
+        n = 2**53
+        # Floats are two apart here. The ratings round up and down respectively.
+        for capacity, fourth in ((n + 3, n + 10), (n + 1, n + 8)):
+            joint = hinge('shoulder', 'base', 'arm', capacity)
+            for demand, margin in ((fourth, 0), (fourth + 2, -9)):
+                with self.subTest(capacity=capacity, demand=demand):
+                    links = [link('base', 1, [0, 0, 0]), link('arm', 1, [demand, 0, 0])]
+                    result = validation.gravity_loads(links, [joint], (0, 0, -1))['shoulder']
+                    self.assertEqual(result['demand_nm'], demand)
+                    self.assertEqual(result['margin_nm'], margin)
+                    self.assertEqual(result['underpowered'], margin < 0)
+
     def test_capacity_tolerance_counts_float_steps(self):
         links = [link('base', 1, [0, 0, 0]), link('arm', 1, [1, 0, 0])]
         capacity = 1.0
