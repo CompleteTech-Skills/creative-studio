@@ -12,28 +12,42 @@ Every output retains the color image's exact alpha, including partial coverage.
 from collections.abc import Mapping
 import math
 from fractions import Fraction
-from numbers import Integral, Real
+from numbers import Integral, Rational, Real
 
 import numpy as np
 from PIL import Image
 
 
+def _depth_value(value):
+    """Avoid NumPy scalar coercion and fixed-width arithmetic during clamping."""
+    if isinstance(value, Integral):
+        return int(value)
+    if isinstance(value, Rational):
+        return Fraction(int(value.numerator), int(value.denominator))
+    if isinstance(value, np.longdouble):
+        return Fraction(*value.as_integer_ratio())
+    return float(value)
+
+
 def _difference(left, right):
-    """Subtract mixed integer and floating-point values without losing the integer."""
-    if isinstance(left, Integral) != isinstance(right, Integral):
-        def exact(value):
-            return Fraction(int(value)) if isinstance(value, Integral) else Fraction(float(value))
-        try:
-            return float(exact(left) - exact(right))
-        except OverflowError:
-            return math.inf
-    return left - right
+    """Keep mixed depths exact until the common offset has been removed."""
+    if type(left) is type(right):
+        return left - right
+    try:
+        return float(Fraction(left) - Fraction(right))
+    except OverflowError:
+        return math.inf
 
 
 def encode_passes(color, normals, depth, material_indices, palette, z_min_m, z_max_m):
     """Return ({normal, depth, matid} RGBA images, depth bounds in meters)."""
     if not isinstance(color, Image.Image) or color.mode != 'RGBA':
         raise ValueError('color must be an RGBA Pillow image')
+    # A NumPy float64 bound can round an adjacent Python integer on comparison.
+    if isinstance(z_min_m, np.float64):
+        z_min_m = float(z_min_m)
+    if isinstance(z_max_m, np.float64):
+        z_max_m = float(z_max_m)
     if any(isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v)
            for v in (z_min_m, z_max_m)) or z_min_m >= z_max_m:
         raise ValueError('depth bounds must be finite and increasing')
@@ -85,7 +99,7 @@ def encode_passes(color, normals, depth, material_indices, palette, z_min_m, z_m
     # Clamp and subtract before converting to float, so adjacent large integer
     # depths do not collapse to the same floating-point value.
     offsets = np.array([_difference(min(max(value, z_min_m), z_max_m), z_min_m)
-                        for value in d], dtype=np.float64)
+                        for value in map(_depth_value, d)], dtype=np.float64)
     encoded_depth = np.floor(offsets / span * 255 + 0.5).astype(np.uint8)
     depth_rgb[visible] = encoded_depth[:, None]
     material_rgb = np.zeros((height, width, 3), dtype=np.uint8)

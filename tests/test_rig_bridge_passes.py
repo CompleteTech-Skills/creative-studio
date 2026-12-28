@@ -1,3 +1,4 @@
+from fractions import Fraction
 import io
 from pathlib import Path
 import sys
@@ -88,6 +89,39 @@ class PassTests(unittest.TestCase):
         self.assertEqual([images['depth'].getpixel(pos)[0] for pos in
                           ((0, 0), (1, 0), (0, 1), (1, 1), (2, 1))],
                          [0, 85, 255, 0, 85])
+
+        midpoint = Fraction(2**54 + 1, 2)
+        for near in (2**53, float(2**53)):
+            with self.subTest(near=repr(near)):
+                depths[0, 0] = midpoint
+                images, _ = self.encode(depth=depths, z_min_m=near, z_max_m=2**53 + 1)
+                self.assertEqual(images['depth'].getpixel((0, 0)), (128, 128, 128, 255))
+
+    def test_numpy_depth_scalars_in_object_raster(self):
+        depths = self.depth.astype(object)
+        for dtype in (np.float16, np.float32):
+            with self.subTest(dtype=dtype):
+                depths[0, 0] = dtype(1)
+                images, _ = self.encode(depth=depths, z_min_m=0.99999999, z_max_m=1.00000001)
+                self.assertEqual(images['depth'].getpixel((0, 0)), (128, 128, 128, 255))
+
+        depths[0, 0] = np.int64(0)
+        images, _ = self.encode(depth=depths, z_min_m=-(2**63), z_max_m=2**63)
+        self.assertEqual(images['depth'].getpixel((0, 0)), (128, 128, 128, 255))
+
+    def test_extended_precision_depth_midpoint(self):
+        depths = self.depth.astype(object)
+        if np.finfo(np.longdouble).nmant > 53:
+            near = 2**53 + 1
+            depths[0, 0] = np.longdouble(near) + np.longdouble(0.5)
+            images, _ = self.encode(depth=depths, z_min_m=near, z_max_m=near + 1)
+            self.assertEqual(images['depth'].getpixel((0, 0)), (128, 128, 128, 255))
+
+    def test_numpy_float_bound_preserves_adjacent_integer(self):
+        near = 2**53
+        images, _ = self.encode(depth=[[near + 1] * 3] * 2,
+                                z_min_m=np.float64(near), z_max_m=near + 1)
+        self.assertEqual(images['depth'].getpixel((0, 0)), (255, 255, 255, 255))
 
     def test_large_adjacent_material_slots_keep_distinct_colors(self):
         for dtype in (np.int64, np.uint64, object):
