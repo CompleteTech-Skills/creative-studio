@@ -1,13 +1,20 @@
 """Offline vector review generation and pixel sampling."""
+import base64
+import io
 import json
+import os
 from pathlib import Path
 import shutil
 import subprocess
+import struct
 import sys
 import tempfile
 import unittest
+from unittest import mock
+import zlib
 
-from PIL import Image
+from PIL import Image, ImageCms
+from PIL.PngImagePlugin import PngInfo
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'scripts'))
@@ -15,6 +22,17 @@ from vector_rig2d_preview import generate_review
 from vector_nineslice import stretch
 from vector_multidpi_bake import bake_multidpi
 from test_vector_multidpi_bake import fixture
+from test_vector_nineslice import chunk
+
+
+def launch_browser(chromium):
+    from playwright.sync_api import Error
+    try:
+        return chromium.launch(headless=True)
+    except Error as exc:
+        if "Executable doesn't exist" in str(exc) and os.environ.get('HATCH_DECOMPOSITION_BROWSER_TEST') != '1':
+            raise unittest.SkipTest('Chromium is unavailable') from exc
+        raise
 
 
 class PreviewTests(unittest.TestCase):
@@ -78,18 +96,109 @@ class PreviewTests(unittest.TestCase):
             with self.subTest(margins=margins), self.assertRaises(ValueError):
                 generate_review(self.path / 'multidpi-manifest.json', self.frame, margins)
 
+    def embedded_frame(self):
+        html = self.generate().decode()
+        payload = json.loads(html.split('const data=', 1)[1].split(', images={}', 1)[0])
+        return base64.b64decode(payload['frame'])
+
+    def test_transparency_matches_nineslice_pngs(self):
+        for depth, key in ((2, 2), (4, 15)):
+            with self.subTest(depth=depth):
+                header = struct.pack('>IIBBBBB', 4, 4, depth, 0, 0, 0, 0)
+                row = bytes((0, key << (8 - depth))) + bytes(depth // 2 - 1)
+                self.frame.write_bytes(b'\x89PNG\r\n\x1a\n' + chunk(b'IHDR', header)
+                    + chunk(b'tRNS', struct.pack('>H', key))
+                    + chunk(b'IDAT', zlib.compress(row * 4)) + chunk(b'IEND', b''))
+                with Image.open(io.BytesIO(self.embedded_frame())) as image:
+                    self.assertEqual(image.getpixel((0, 0))[3], 0)
+                    self.assertEqual(image.getpixel((1, 0))[3], 255)
+        image = Image.new('P', (4, 4), 0)
+        image.putpalette([20, 40, 60, 80, 100, 120])
+        image.putpixel((0, 0), 1)
+        image.save(self.frame, transparency=bytes([0, 10]))
+        with Image.open(io.BytesIO(self.embedded_frame())) as result:
+            self.assertEqual(result.getpixel((0, 0)), (80, 100, 120, 10))
+            self.assertEqual(result.getpixel((1, 0)), (20, 40, 60, 0))
+
+    def test_embedded_png_strips_text_and_converts_icc(self):
+        profile = ImageCms.ImageCmsProfile(ImageCms.createProfile('LAB')).tobytes()
+        # Incompatible profiles must be rejected, not silently discarded.
+        Image.new('RGB', (5, 4), 'red').save(self.frame, icc_profile=profile)
+        with self.assertRaises(ValueError):
+            self.embedded_frame()
+        profile = bytearray(ImageCms.ImageCmsProfile(ImageCms.createProfile('sRGB')).tobytes())
+        count, = struct.unpack_from('>I', profile, 128)
+        for index in range(count):
+            name, offset, size = struct.unpack_from('>4sII', profile, 132 + 12 * index)
+            if name in (b'rTRC', b'gTRC', b'bTRC'):
+                profile[offset:offset + size] = (b'curv' + bytes(4) + struct.pack('>IH', 1, 256)).ljust(size, b'\0')
+        profile = bytes(profile)
+        info = PngInfo()
+        info.add_text('icc_profile', 'description')
+        Image.new('RGBA', (5, 4), (25, 50, 75, 10)).save(self.frame, icc_profile=profile, pnginfo=info)
+        data = self.embedded_frame()
+        expected = ImageCms.profileToProfile(Image.new('RGBA', (1, 1), (25, 50, 75, 10)),
+            ImageCms.ImageCmsProfile(io.BytesIO(profile)), ImageCms.createProfile('sRGB'), outputMode='RGBA')
+        with Image.open(io.BytesIO(data)) as image:
+            self.assertEqual(image.getpixel((0, 0)), expected.getpixel((0, 0)))
+            self.assertNotEqual(image.getpixel((0, 0))[:3], (25, 50, 75))
+            self.assertEqual(image.info, {})
+        kinds, offset = [], 8
+        while offset < len(data):
+            length, kind = struct.unpack_from('>I4s', data, offset)
+            kinds.append(kind)
+            offset += length + 12
+        self.assertEqual(kinds[0], b'IHDR')
+        self.assertEqual(kinds[-1], b'IEND')
+        self.assertTrue(all(kind == b'IDAT' for kind in kinds[1:-1]))
+        Image.new('RGB', (5, 4), 'red').save(self.frame, pnginfo=info)
+        data = self.frame.read_bytes()
+        self.frame.write_bytes(data[:-12] + chunk(b'tEXt', b'icc_profile\0description') + data[-12:])
+        with Image.open(io.BytesIO(self.embedded_frame())) as image:
+            self.assertEqual(image.info, {})
+
+    def test_unsupported_png_color_declaration_is_rejected(self):
+        info = PngInfo()
+        info.add(b'gAMA', struct.pack('>I', 100000))
+        Image.new('RGB', (5, 4), 'red').save(self.frame, pnginfo=info)
+        with self.assertRaisesRegex(ValueError, 'color declaration'):
+            self.embedded_frame()
+
+    def test_browser_resolution_and_missing_browser_policy(self):
+        from playwright.sync_api import Error
+        chromium = mock.Mock()
+        launch_browser(chromium)
+        chromium.launch.assert_called_once_with(headless=True)
+        chromium.launch.side_effect = Error("Executable doesn't exist at browser path")
+        with mock.patch.dict(os.environ, {'HATCH_DECOMPOSITION_BROWSER_TEST': '0'}):
+            with self.assertRaises(unittest.SkipTest):
+                launch_browser(chromium)
+        with mock.patch.dict(os.environ, {'HATCH_DECOMPOSITION_BROWSER_TEST': '1'}):
+            with self.assertRaises(Error):
+                launch_browser(chromium)
+        chromium.launch.side_effect = Error('missing system libraries')
+        with self.assertRaises(Error):
+            launch_browser(chromium)
+
+    def test_page_uses_playwright_browser_resolution(self):
+        with mock.patch('playwright.sync_api.sync_playwright') as start:
+            chromium = start.return_value.__enter__.return_value.chromium
+            chromium.launch.side_effect = RuntimeError('launch reached')
+            with self.assertRaisesRegex(RuntimeError, 'launch reached'):
+                self.test_page_in_browser()
+            chromium.launch.assert_called_once_with(headless=True)
+
     def test_page_in_browser(self):
         try:
             from playwright.sync_api import sync_playwright
         except ImportError:
+            if os.environ.get('HATCH_DECOMPOSITION_BROWSER_TEST') == '1':
+                raise
             self.skipTest('Playwright is unavailable')
-        browsers = sorted((Path.home() / '.cache' / 'ms-playwright').glob('chromium-*/chrome-linux/chrome'))
-        if not browsers:
-            self.skipTest('Chromium is unavailable')
         page_path = self.path / 'review_vector2d.html'
         page_path.write_bytes(self.generate())
         with sync_playwright() as playwright:
-            browser = playwright.chromium.launch(executable_path=str(browsers[-1]), headless=True)
+            browser = launch_browser(playwright.chromium)
             page = browser.new_page()
             requests, errors = [], []
             page.on('request', lambda request: requests.append(request.url))

@@ -15,8 +15,8 @@ import os
 from pathlib import Path
 import stat
 
-from PIL import Image, UnidentifiedImageError
-from vector_nineslice import _sides
+from PIL import Image, ImageCms, UnidentifiedImageError
+from vector_nineslice import _png_for_decode, _prepare_png_conversion, _sides
 
 MAX_BYTES = 16 * 1024 * 1024
 MAX_PIXELS = 16 * 1024 * 1024
@@ -39,15 +39,36 @@ def _read(path, limit):
 def _png(path):
     data = _read(path, MAX_BYTES)
     try:
+        data, transparency = _png_for_decode(data)
         with Image.open(io.BytesIO(data), formats=['PNG']) as image:
             width, height = image.size
             if (not 0 < width <= MAX_SIDE or not 0 < height <= MAX_SIDE
                     or width * height > MAX_PIXELS or getattr(image, 'n_frames', 1) != 1):
                 raise ValueError('PNG dimensions or frame count exceed limits.')
-            image.load()
+            _prepare_png_conversion(data, image.info, transparency)
+            profile = image.info.get('icc_profile')
+            if 'icc_profile' in image.info and not profile:
+                raise ValueError('Invalid PNG ICC profile.')
+            # Untagged pixels are treated as sRGB. Reject other PNG color
+            # declarations when no ICC transform is available.
+            if not profile and 'srgb' not in image.info:
+                gamma = image.info.get('gamma')
+                chroma = image.info.get('chromaticity')
+                srgb_chroma = (.3127, .329, .64, .33, .3, .6, .15, .06)
+                if ((gamma is not None and abs(gamma - .45455) > .01)
+                        or (chroma is not None and any(abs(a-b) > .001 for a, b in zip(chroma, srgb_chroma)))):
+                    raise ValueError('Unsupported PNG color declaration.')
+            rgba = image.convert('RGBA')
+            if profile:
+                try:
+                    rgba = ImageCms.profileToProfile(rgba, ImageCms.ImageCmsProfile(io.BytesIO(profile)),
+                                                     ImageCms.createProfile('sRGB'), outputMode='RGBA')
+                except (ImageCms.PyCMSError, OSError, TypeError, ValueError) as exc:
+                    raise ValueError('Invalid or unsupported PNG ICC profile.') from exc
             # Embed only decoded pixels, without metadata or executable content.
             output = io.BytesIO()
-            image.convert('RGBA').save(output, format='PNG')
+            rgba.info.clear()
+            rgba.save(output, format='PNG')
             return (width, height), base64.b64encode(output.getvalue()).decode('ascii')
     except (OSError, UnidentifiedImageError, Image.DecompressionBombError) as exc:
         raise ValueError('Invalid PNG.') from exc
