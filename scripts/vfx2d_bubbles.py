@@ -259,22 +259,39 @@ def _wrap_selected(paragraphs, widths, limit, bounds=None):
     cjk_closing = '、。，．！？：；）］｝〉》」』】〕〗〙〛' + _JAPANESE_MARKS
     closing = cjk_closing + '”’)!?.,:;'
 
-    def break_after(piece):
-        if piece[-1] not in closing:
-            return _cjk(piece[-1])
-        # Shared punctuation can also be internal to a decimal or contraction.
-        return any(c in cjk_closing or _cjk(c) for c in piece)
+    def break_after(piece, word, index, has_cjk):
+        mark = piece[-1]
+        if mark not in closing:
+            return _cjk(mark)
+        if mark in cjk_closing:
+            return True
+        if not has_cjk:
+            return False
+        # Keep numeric separators and apostrophes inside mixed-script words.
+        if len(piece) > 1:
+            previous, following = piece[-2], word[index]
+            if mark in '.,:' and previous.isdecimal() and following.isdecimal():
+                return False
+            if (mark == '’' and previous.isalpha() and following.isalpha()
+                    and not _cjk(previous)):
+                # In ‘don’t’ only the last mark closes the quotation.
+                if '‘' not in piece:
+                    return False
+                rest, _, _ = word[index:].partition('‘')
+                return '’' not in rest
+        return True
 
     for words in paragraphs:
         chunks = []
         for word in words:
+            has_cjk = any(c in cjk_closing or _cjk(c) for c in word)
             pieces = []
-            for char in word:
+            for index, char in enumerate(word):
                 if not pieces:
                     pieces.append(char)
                 elif char in closing or pieces[-1][-1] in opening:
                     pieces[-1] += char
-                elif char in opening or _cjk(char) or break_after(pieces[-1]):
+                elif char in opening or _cjk(char) or break_after(pieces[-1], word, index, has_cjk):
                     pieces.append(char)
                 else:
                     pieces[-1] += char

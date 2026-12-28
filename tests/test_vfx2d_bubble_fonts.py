@@ -102,6 +102,17 @@ class FontBubbles(unittest.TestCase):
         self.assertEqual(bubbles._wrap_selected([[text]], dict.fromkeys(text, 10), 40),
                          ['一一一', '日，', 'word'])
 
+    def test_wrap_shared_punctuation_in_mixed_words(self):
+        for phrase in ('(2026)', '“word”', '‘word’', '2026!'):
+            with self.subTest(phrase=phrase):
+                text = '日本' + phrase + 'word'
+                self.assertEqual(bubbles._wrap_selected([[text]], dict.fromkeys(text, 10), 60),
+                                 ['日本', phrase, 'word'])
+        for word in ('20.26', '1,200', 'don’t', '12:30', '‘don’t’'):
+            with self.subTest(word=word):
+                text = '日本' + word
+                self.assertIsNone(bubbles._wrap_selected([[text]], dict.fromkeys(text, 10), (len(word) - 1) * 10))
+
     def test_wrap_consecutive_ideographic_numerals(self):
         for numeral in '〇〡〸':
             with self.subTest(numeral=numeral):
@@ -156,7 +167,7 @@ class FontBubbles(unittest.TestCase):
         lines = bubbles._wrap_selected([['你（好）日本', 'abc']], widths, 30)
         self.assertEqual(lines, ['你', '（好）', '日本', 'abc'])
         self.assertIsNone(bubbles._wrap_selected([['abc']], widths, 20))
-        for word in ('20.26', 'don’t'):
+        for word in ('20.26', 'don’t', '‘a’bc'):
             self.assertIsNone(bubbles._wrap_selected([[word]], dict.fromkeys(word, 10), 30))
 
     def test_wrap_before_cjk_opening_punctuation(self):
