@@ -96,10 +96,18 @@ def sample_frame(spec, *, seed, frame_index, max_attempts=1000):
             if any(not math.isfinite(a) or not math.isfinite(b) or a >= b
                    for a, b in zip(minimum, maximum)):
                 continue
+            if any(minimum[i] < table_min[i] or maximum[i] > table_max[i] for i in (0, 2)):
+                continue
+            translation = []
+            for a, b in zip(minimum, maximum):
+                total = a + b
+                translation.append(total / 2 if math.isfinite(total) else a / 2 + b / 2)
+            if not all(math.isfinite(value) for value in translation):
+                continue
             box = (minimum, maximum)
             if not any(_overlap(box, other) for other in boxes):
                 boxes.append(box)
-                distractors.append({'id': item['id'], 'translation': [(a+b)/2 for a, b in zip(*box)],
+                distractors.append({'id': item['id'], 'translation': translation,
                                     'rotation': [0, 0, 0, 1], 'scale': [1, 1, 1],
                                     'bounds': {'min': minimum, 'max': maximum}})
                 break

@@ -112,6 +112,32 @@ class SamplingTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, 'could not place distractor'):
                     sampler.sample_frame(spec, seed=1, frame_index=0, max_attempts=4)
 
+    def test_large_finite_placement_center(self):
+        for surface in (1e308, -1.1e308):
+            with self.subTest(surface=surface):
+                spec = copy.deepcopy(self.spec)
+                spec['tabletop'] = {'min': [0, surface, 0], 'max': [1, surface, 1]}
+                spec['hero'] = {'min': [-2, -2, -2], 'max': [-1, -1, -1]}
+                spec['distractors'] = [{'id': 'large', 'size': [1, 1e307, 1]}]
+                obj = sampler.sample_frame(spec, seed=1, frame_index=0)['distractors'][0]
+                y = obj['translation'][1]
+                self.assertTrue(math.isfinite(y))
+                self.assertAlmostEqual(y / 1e308, (surface / 1e308) + 0.05)
+                self.assertLessEqual(obj['bounds']['min'][1], y)
+                self.assertLessEqual(y, obj['bounds']['max'][1])
+
+    def test_rounded_fit_must_stay_on_table(self):
+        for axis in (0, 2):
+            with self.subTest(axis=axis):
+                spec = copy.deepcopy(self.spec)
+                minimum, maximum, size = [0, 0, 0], [1, 0, 1], [1, 1, 1]
+                minimum[axis], maximum[axis], size[axis] = -1e16, 3, 10000000000000004
+                spec['tabletop'] = {'min': minimum, 'max': maximum}
+                spec['hero'] = {'min': [-2, -2, -2], 'max': [-1, -1, -1]}
+                spec['distractors'] = [{'id': 'wide', 'size': size}]
+                with self.assertRaisesRegex(ValueError, 'within 4 attempts'):
+                    sampler.sample_frame(spec, seed=1, frame_index=0, max_attempts=4)
+
     def test_impossible_and_invalid(self):
         spec = copy.deepcopy(self.spec)
         spec['distractors'] = [{'id': 'huge', 'size': [10, 1, 10]}]
