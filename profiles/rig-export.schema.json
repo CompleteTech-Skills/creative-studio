@@ -685,6 +685,7 @@
                   "swing-twist",
                   "translation",
                   "locked",
+                  "scale",
                   "aim",
                   "copy-rotation",
                   "copy-position"
@@ -1091,6 +1092,7 @@
                   "swing-twist",
                   "translation",
                   "locked",
+                  "scale",
                   "aim",
                   "copy-rotation",
                   "copy-position"
@@ -1271,6 +1273,7 @@
             "swing-twist",
             "translation",
             "locked",
+            "scale",
             "aim",
             "copy-rotation",
             "copy-position"
@@ -4010,6 +4013,7 @@
                       "swing-twist",
                       "translation",
                       "locked",
+                      "scale",
                       "aim",
                       "copy-rotation",
                       "copy-position"

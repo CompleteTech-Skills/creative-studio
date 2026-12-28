@@ -101,6 +101,29 @@ class CadRigTests(unittest.TestCase):
                 self.assertTrue(any(change['bone'] == 'arm' for change in changes))
                 np.testing.assert_allclose(evaluate_fk(self.skeleton, constrained)['arm'], rest['arm'], atol=1e-8)
 
+    def test_root_scale_is_locked_without_restricting_rigid_base_motion(self):
+        constraints = json.loads(json.dumps(self.compile()))
+        root = next(b for b in self.skeleton['bones'] if b['id'] == 'root')
+        arm = next(b for b in self.skeleton['bones'] if b['id'] == 'arm')
+        pose = neutral_pose(self.skeleton)
+        pose['bones']['root'] = {'translation': [4, -3, 2],
+                                 'rotation': qmul(root['rest']['rotation'], axis_angle([1, 0, 0], .5)).tolist(),
+                                 'scale': [2, 1, .5]}
+        pose['bones']['arm'] = {'rotation': qmul(arm['rest']['rotation'], axis_angle([0, 1, 0], .3)).tolist()}
+        expected = copy.deepcopy(pose)
+        expected['bones']['root']['scale'] = root['rest']['scale']
+        expected, _ = apply_constraints(self.skeleton, expected, constraints)
+        for ordered in (False, True):
+            with self.subTest(ordered=ordered):
+                held, changes = apply_constraints(self.skeleton, pose, constraints, ordered=ordered)
+                self.assertEqual(held['bones']['root']['translation'], pose['bones']['root']['translation'])
+                self.assertEqual(held['bones']['root']['rotation'], pose['bones']['root']['rotation'])
+                self.assertEqual(held['bones']['root']['scale'], root['rest']['scale'])
+                self.assertTrue(any(c['bone'] == 'root' for c in changes))
+                for name in ('root', 'arm', 'other'):
+                    np.testing.assert_allclose(evaluate_fk(self.skeleton, held)[name],
+                                               evaluate_fk(self.skeleton, expected)[name], atol=1e-8)
+
     def test_shared_overrides_preserve_sibling_pivots(self):
         constraints = self.compile()
         rest = evaluate_fk(self.skeleton)
@@ -145,7 +168,7 @@ class CadRigTests(unittest.TestCase):
 
     def test_lock_flag_rejects_other_constraint_types(self):
         constraints = self.compile()
-        constraints[0]['type'] = 'translation'
+        next(c for c in constraints if c['type'] == 'hinge')['type'] = 'translation'
         with self.assertRaises(RigError):
             apply_constraints(self.skeleton, neutral_pose(self.skeleton), constraints)
 

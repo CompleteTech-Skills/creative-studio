@@ -29,7 +29,7 @@ from rig_skinning import evaluate_deformation
 require = partial(rig_require, stage='animation3d')
 # Limits hold for a finished pose. Aim and copy constraints drive a bone toward
 # a target at playback, so a stored pose does not have to satisfy them.
-LIMIT_TYPES = ('hinge', 'ball', 'swing-twist', 'locked', 'translation')
+LIMIT_TYPES = ('hinge', 'ball', 'swing-twist', 'locked', 'translation', 'scale')
 LIMIT_TOLERANCE = 1e-6  # radians, meters and scale; imported clips hold 32-bit numbers
 QUATERNION_ROUNDOFF = 8*np.finfo(float).eps
 MAX_SAMPLES = 256
@@ -74,10 +74,10 @@ def _check_limits(rig, pose, *, allow_rest=True):
         posed = {**rest, **pose['bones'].get(name, {})}
         # Playback restores locked scale even when the joint has no motion.
         for limit in local_limits:
-            if limit.get('lock_translation_scale', False):
+            if limit['type'] == 'scale' or limit.get('lock_translation_scale', False):
                 scale_error = np.max(np.abs(np.subtract(posed['scale'], rest['scale'])))
                 require(scale_error <= LIMIT_TOLERANCE, 'ANIMATION_POSE_LIMIT',
-                        'Hinge scale must match rest scale.', asset=name, observed=[limit['id']])
+                        'Locked scale must match rest scale.', asset=name, observed=[limit['id']])
         if allow_rest and _same_place(posed, rest):
             continue
         local_skeleton = {'bones': [bones[name]]}
@@ -524,6 +524,8 @@ def _check_transition_limits(rig, source, target, locked):
     rests = {bone['id']: bone['rest'] for bone in rig.skeleton['bones']}
     for limit in constraint_order(rig.skeleton, limits):
         name, kind = limit['bone'], limit['type']
+        if kind == 'scale':
+            continue  # Endpoint checks bound linear scale interpolation.
         rest = rests[name]
         first = {**rest, **source['bones'].get(name, {})}
         last = target['bones'][name]
@@ -583,7 +585,7 @@ def pose_transition(rig: RigAsset, source: dict, target: dict, *, identifier='po
             _check_limits(rig, posed, allow_rest=False)
     # Each ordered translation clamp is monotone and 1-Lipschitz per
     # component, so endpoint checks already bound the net translation error.
-    rotations = [c for c in constraints if c['type'] in LIMIT_TYPES and c['type'] != 'translation']
+    rotations = [c for c in constraints if c['type'] in LIMIT_TYPES and c['type'] not in ('translation', 'scale')]
     if len(rotations) > 1:
         _check_combined_rotations(rig, clip, rotations)
     if samples == 2:

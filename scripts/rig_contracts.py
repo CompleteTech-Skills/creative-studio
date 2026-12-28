@@ -78,7 +78,7 @@ def definitions() -> dict:
                     rest=transform, head=vec, tail=vec, length=positive, roll=num, deform=boolean,
                     mirror=nullable_id, evidence=evidence))
     constraint = obj(dict(schema_version={'const': 1}, id=identifier, bone=identifier,
-                         type={'enum': ['hinge', 'ball', 'swing-twist', 'translation', 'locked',
+                         type={'enum': ['hinge', 'ball', 'swing-twist', 'translation', 'locked', 'scale',
                                         'aim', 'copy-rotation', 'copy-position']},
                          axis=vec, minimum=num, maximum=num, swing=positive, target=identifier,
                          point=vec, influence=dict(type='number', minimum=0, maximum=1),

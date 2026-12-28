@@ -14,10 +14,11 @@ from rig_skeleton import validate_skeleton
 
 
 def compile_revolute_constraints(assembly: dict, skeleton: dict, link_to_bone: dict) -> list[dict]:
-    """Validate matching trees and return ordered, native hinge constraints.
+    """Validate matching trees and return ordered, native motion constraints.
 
     Pivot matching uses an absolute tolerance of one micrometer. The native
-    hinges lock local translation and scale to rest as well as limiting rotation.
+    hinges lock local translation and scale to rest as well as limiting rotation;
+    the root scale is locked while its translation and rotation remain free.
     Authoring angles are passed unchanged to the native constraint validator.
     """
     validate_contract(assembly, 'cad-assembly')
@@ -36,7 +37,13 @@ def compile_revolute_constraints(assembly: dict, skeleton: dict, link_to_bone: d
     children = {joint['child'] for joint in assembly['joints']}
     root = next(iter(links - children))
     require(link_to_bone[root] == skeleton['root'], 'RIG_CAD_HIERARCHY', 'Assembly and skeleton roots must match.')
-    constraints = []
+    used_ids = {joint['id'] for joint in assembly['joints']}
+    root_id = 'cad-root-scale'
+    suffix = 1
+    while root_id in used_ids:
+        root_id = f'cad-root-scale-{suffix}'
+        suffix += 1
+    constraints = [dict(schema_version=1, id=root_id, bone=skeleton['root'], type='scale')]
     for joint in assembly['joints']:
         require(joint['type'] == 'revolute', 'RIG_CAD_JOINT', 'Only revolute joints are supported.', asset=joint['id'])
         bone = bones[link_to_bone[joint['child']]]
