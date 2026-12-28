@@ -12,6 +12,17 @@ STATUSES={'analyze':'geometry-analyzed','auto':'skeleton-generated','weights':'w
           'retarget':'animation-ready','state-map':'animation-ready','configure':'needs-correction'}
 
 
+def _report_path(rig, name):
+    # Unchanged clips can retain arbitrary legacy paths. Check file identity
+    # before saving the rig or writing any reports, including on case-folding filesystems.
+    target = safe_path(rig.root, name)
+    if target.exists():
+        for clip in rig.manifest['animations']:
+            require(not target.samefile(rig.root / clip['path']), 'RIG_CLIP_COLLISION',
+                    'Operation report would overwrite an animation clip.', asset=name)
+    return target
+
+
 def mutate(root,operation,parameters=None):
     parameters=parameters or {}
     require(operation in STATUSES,'RIG_OPERATION','Unsupported mutation operation.')
@@ -50,7 +61,11 @@ def mutate(root,operation,parameters=None):
         artifacts=[];result={}
         if operation=='analyze':
             from rig_geometry import analyze_geometry
-            result=analyze_geometry(rig.geometry,rig.manifest['limits']);atomic_json(rig.root/'validation/geometry.json',result);artifacts=['validation/geometry.json']
+            name = 'validation/geometry.json'
+            target = _report_path(rig, name)
+            result = analyze_geometry(rig.geometry, rig.manifest['limits'])
+            atomic_json(target, result)
+            artifacts = [name]
         elif operation=='auto':
             from rig_templates import generate_skeleton
             from rig_contracts import validate_contract
@@ -83,9 +98,14 @@ def mutate(root,operation,parameters=None):
             save_rig(rig,operation='generate-weights');result=dict(meshes=len(rig.weights),methods=sorted(set(w.method for w in rig.weights.values())))
         elif operation in ('validate','test-motion'):
             from rig_validation import validate_rig,test_motion_ranges
+            name = 'validation/rig.json' if operation == 'validate' else 'validation/motion-ranges.json'
+            target = _report_path(rig, name)
             result=validate_rig(rig,require_animation=parameters.get('require_animation',False)) if operation=='validate' else test_motion_ranges(rig)
-            name='validation/'+('rig' if operation=='validate' else 'motion-ranges')+'.json';atomic_json(rig.root/name,result);artifacts=[name]
-            retained='validation/reports/'+object_hash(result)+'.json';atomic_json(rig.root/retained,result)
+            retained = 'validation/reports/'+object_hash(result)+'.json'
+            archive = _report_path(rig, retained)
+            atomic_json(target, result)
+            atomic_json(archive, result)
+            artifacts = [name]
             rig.manifest['validation'].append(dict(path=retained,sha256=sha256(rig.root/retained)))
             atomic_json(rig.root/'rig.json',rig.manifest)
             ok=result['ok'] if operation=='validate' else result['report']['ok']
@@ -115,13 +135,20 @@ def mutate(root,operation,parameters=None):
         elif operation=='retarget':
             from rig_retarget import retarget_animation
             source=load_rig(parameters['source']);value=retarget_animation(source,rig,parameters['clip'],profile=parameters.get('profile'),partial=parameters.get('partial',False))
+            name = 'validation/retarget-'+value['clip']['id']+'.json'
+            target = _report_path(rig, name)
             rig.clips[value['clip']['id']]=value['clip'];save_rig(rig,operation='retarget-animation')
-            name='validation/retarget-'+value['clip']['id']+'.json';atomic_json(rig.root/name,value['report']);artifacts=[name];result=value['report']
+            result = value['report']
+            atomic_json(target, result)
+            artifacts = [name]
         elif operation=='state-map':
             from rig_states import map_states
+            name = 'animations/state-mapping.json'
+            target = _report_path(rig, name)
             result=map_states(rig,recipes=parameters.get('recipes'),selected=parameters.get('selected'),pack=parameters.get('pack'),approved_props=parameters.get('approved_props',[]))
             rig.manifest['state_mapping'].update(result['mapping']);save_rig(rig,operation='map-selected-states')
-            atomic_json(rig.root/'animations/state-mapping.json',result);artifacts=['animations/state-mapping.json']
+            atomic_json(target, result)
+            artifacts = [name]
         return dict(result=result,artifact_paths=artifacts,**({'job_status':result['job_status']} if 'job_status' in result else {}))
     return run_step(root,operation,parameters,action,status=STATUSES[operation],
                     admit=admit_templates if installed else None)

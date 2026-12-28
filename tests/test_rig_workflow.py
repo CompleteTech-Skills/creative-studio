@@ -603,6 +603,39 @@ class RigWorkflowTests(unittest.TestCase):
         self.assertEqual(apply_review(r,receipt)['status'],'pending')
         (r.root/'validation/evidence.json').write_text('{}')
         with self.assertRaises(RigError):apply_review(r,receipt)
+    def test_report_clip_collisions_leave_rig_unchanged(self):
+        from rig_operations import mutate
+
+        root = self.rig.root
+        descriptor = next(d for d in self.rig.manifest['animations'] if d['id'] == 'neutral')
+        original = (root / descriptor['path']).read_bytes()
+        cases = [
+            ('state-map', 'animations/state-mapping.json', {'selected': ['static-neutral']}),
+            ('retarget', 'validation/retarget-bend-retargeted.json', {'source': str(root), 'clip': 'bend'}),
+            ('analyze', 'validation/geometry.json', {}),
+            ('validate', 'validation/rig.json', {}),
+            ('test-motion', 'validation/motion-ranges.json', {}),
+            ('validate', 'validation/reports/' + 'a'*64 + '.json', {}),
+        ]
+        for operation, name, parameters in cases:
+            with self.subTest(report=name), patch('rig_operations.object_hash', return_value='a'*64):
+                target = root / name
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_bytes(original)
+                descriptor.update(path=name, sha256=sha256(target))
+                atomic_json(root / 'rig.json', self.rig.manifest)
+                before = (root / 'rig.json').read_bytes()
+                if name.startswith('validation/reports/'):
+                    (root / 'validation/rig.json').write_bytes(b'previous report')
+                with self.assertRaises(RigError) as caught:
+                    mutate(root, operation, parameters)
+                self.assertEqual(caught.exception.report['code'], 'RIG_CLIP_COLLISION')
+                self.assertEqual((root / 'rig.json').read_bytes(), before)
+                self.assertEqual(target.read_bytes(), original)
+                self.assertEqual(load_rig(root).clips, self.rig.clips)
+                if name.startswith('validation/reports/'):
+                    self.assertEqual((root / 'validation/rig.json').read_bytes(), b'previous report')
+
     def test_state_catalog_is_selective_and_missing_capability_is_explicit(self):
         result=map_states(self.rig,recipes={'waving':'bend','static-neutral':'bend'},selected=['waving','static-neutral','flying'])
         self.assertEqual(result['total_catalog_states'],416);self.assertFalse(result['all_416_animated'])
