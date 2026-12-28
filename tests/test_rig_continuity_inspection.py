@@ -122,6 +122,19 @@ class ContinuityInspectionTests(unittest.TestCase):
         self.assertEqual(d['hierarchy'][1]['skin'], 0)
         self.assertFalse(d['visual_approval']);self.assertEqual(d['semantic_equivalence'],'unverified')
 
+    def test_inspects_non_object_extras_with_generic_morph_name(self):
+        for extras in (None, 'notes', [], {'targetNames': 'smile'}):
+            with self.subTest(extras=extras):
+                path, builder = gltf(self.root, skinned=True)
+                builder.json['asset']['extras'] = None
+                builder.json['nodes'][2]['extras'] = ['notes']
+                builder.json['meshes'][0]['extras'] = extras
+                builder.write(path)
+                inspection = inspect_asset(self.root, pointer(self.root, path))['inspection']
+                self.assertFalse(inspection['fixture'])
+                self.assertIn(digest('morph-0'), inspection['meshes'][0]['morphs'])
+                self.assertEqual(len(inspection['skins']['mesh-1-0']['joints']), 2)
+
     def test_saved_and_restored_native_rig_inspection_is_read_only(self):
         from rig_package import package_rig, restore_rig
         from rig_test_helpers import fixture
@@ -671,6 +684,24 @@ class ContinuityInspectionTests(unittest.TestCase):
         b.json['nodes'][1]['skin']=99;b.write(self.root/'bad-skin.glb')
         with self.assertRaisesRegex(Exception,'REFERENCE|NATIVE_DOCUMENT|SKIN|skin'):
             inspect_asset(self.root,pointer(self.root,self.root/'bad-skin.glb'),dependencies=[texture])
+
+    def test_missing_or_empty_skins_reports_invalid_reference(self):
+        from rig_errors import RigError
+        from rig_import import load_character_model
+
+        for extension in ('glb', 'gltf'):
+            for missing in (True, False):
+                for index in (0, 99, -1):
+                    with self.subTest(extension=extension, missing=missing, index=index):
+                        path, builder = gltf(self.root, 'bad-skin.' + extension)
+                        builder.json['nodes'][1]['skin'] = index
+                        if not missing:
+                            builder.json['skins'] = []
+                        builder.write(path)
+                        with self.assertRaises(RigError) as caught:
+                            load_character_model(path)
+                        self.assertEqual(caught.exception.report['code'], 'RIG_GLTF_REFERENCE')
+                        self.assertIn('Invalid skin index.', str(caught.exception))
 
     def test_source_hash_path_symlink_limits_unknown_fields_and_untrusted_scripts_fail_closed(self):
         path,b=gltf(self.root);good=pointer(self.root,path)

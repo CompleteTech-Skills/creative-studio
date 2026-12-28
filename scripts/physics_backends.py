@@ -9,12 +9,12 @@ from __future__ import annotations
 
 import argparse
 from collections import deque
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from copy import deepcopy
 from dataclasses import asdict, dataclass
 from fractions import Fraction
+from physics_timing import bracket as timing_bracket, clock as timing_clock, interpolate as interpolate_state, rational
 from physics_rigid import blender_initial_overlap, initial_overlap_message
-from physics_timing import clock as timing_clock, interpolate as interpolate_state, rational
 import hashlib
 import json
 import math
@@ -38,6 +38,8 @@ from rig_errors import RigError, atomic_json, decode_json, finite_json, object_h
 from physics_backend_evidence import (EvidenceError, records as evidence_records,
     native_report as evidence_native_report, direct_report as evidence_direct_report,
     module_identity as evidence_module_identity,blend_container)
+from physics_worker_guard import (command_lock, defer_termination, drop_worker_lock, end_on_signals,
+                                  guarded_worker, hold_worker_lock)
 
 
 ADAPTER_VERSION = '1.0.0'
@@ -49,10 +51,18 @@ MAX_LOG_BYTES = 8 * 1024 * 1024
 MAX_FILES = 256
 MAX_BODIES = 32
 MAX_FRAMES = 1024
+MAX_DYNAMIC_MASS_RATIO = 20
+# Bullet tests for contact once per step. Above 1/2 of the two bodies' combined
+# thickness, a fall can tunnel or not depending on where its last step lands.
+MAX_STEP_TRAVEL = Fraction(2, 3)
+# Source geometry may differ from the analytic primitive by this much.
+MESH_RTOL = 1e-5
+MESH_ATOL = 1e-7
 LEGACY_WORKERS = {
     'blender':'bb5acec20ceb5210c48e29c1dc7f0247c82264d133c84b158ac867f68e58d7d5',
     'pybullet':'93536f325e1eac20343f8a99eca629a57b9dee8b00bc2dcbf7b8fa688f89fca0',
 }
+BLENDER_DISCOVERY_TIMEOUT = 30.0
 SUPPORTED_BLENDER = (4, 5, 3)
 SUPPORTED_BLENDER_BUILD = '67807e1800cc'
 SUPPORTED_CATEGORIES = ('rigid-body',)
@@ -246,16 +256,39 @@ def _failure_state(code):
     return 'failed-validation'
 
 
-def _new_destination(value):
+def _destination_path(value):
     path = Path(value).absolute()
     require(path.name not in ('', '.', '..'),
             'PHYSICS_PATH', 'Destination requires a portable final directory name.', category='invalid-input')
     path_name(path.name)
     require(path.parent.is_dir(), 'PHYSICS_PATH', 'Create the destination parent explicitly.', category='invalid-input')
     # Normalize ancestors while preserving the leaf: never redirect a racing link.
-    path = path.parent.resolve() / path.name
+    return path.parent.resolve() / path.name
+
+
+def _new_destination(value):
+    path = _destination_path(value)
     require(not os.path.lexists(path), 'PHYSICS_DESTINATION_EXISTS', 'Use a new destination directory.', category='invalid-input')
     return path
+
+
+def _remove_workspace(path):
+    with defer_termination():
+        if os.path.exists(path):
+            shutil.rmtree(path)
+
+
+def _workspace_in(cleanup, **options):
+    with defer_termination():
+        path = tempfile.mkdtemp(**options)
+        cleanup.callback(_remove_workspace, path)
+    return Path(path)
+
+
+@contextmanager
+def _temporary_workspace(**options):
+    with ExitStack() as cleanup:
+        yield _workspace_in(cleanup, **options)
 
 
 def _write(path, payload):
@@ -531,12 +564,9 @@ def _slot(slot_root=None):
             not getattr(info, 'st_file_attributes', 0) & getattr(stat, 'FILE_ATTRIBUTE_REPARSE_POINT', 0),
             'PHYSICS_LOCK', 'Worker slot directory is not private and owned.')
     directory = None
-    descriptor = None
     acquired = False
     try:
         require(not (root / 'slot').is_symlink(), 'PHYSICS_LOCK', 'Worker slot child cannot be a link.')
-        flags = os.O_RDWR | os.O_CREAT | os.O_APPEND | getattr(os, 'O_BINARY', 0)
-        flags |= getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_NONBLOCK', 0)
         if os.open in os.supports_dir_fd and hasattr(os, 'O_NOFOLLOW'):
             search_flag = getattr(os, 'O_PATH', getattr(os, 'O_SEARCH', None))
             access = os.O_RDONLY if search_flag is None else search_flag
@@ -551,74 +581,55 @@ def _slot(slot_root=None):
             opened = os.fstat(directory)
             require((opened.st_dev, opened.st_ino) == (info.st_dev, info.st_ino),
                     'PHYSICS_LOCK', 'Worker slot directory changed.')
-            descriptor = os.open('.slot.rig.lock', flags, 0o600, dir_fd=directory)
-            named = os.stat('.slot.rig.lock', dir_fd=directory, follow_symlinks=False)
-        else:
-            lock = root / '.slot.rig.lock'
-            if lock.is_symlink():
-                raise BackendError('PHYSICS_LOCK', 'Worker lock cannot be a link.')
-            descriptor = os.open(lock, flags, 0o600)
-            named = lock.lstat()
-            current = root.lstat()
-            require((current.st_dev, current.st_ino) == (info.st_dev, info.st_ino),
-                    'PHYSICS_LOCK', 'Worker slot directory changed.')
-        opened = os.fstat(descriptor)
-        require(stat.S_ISREG(opened.st_mode) and stat.S_ISREG(named.st_mode) and
-                (opened.st_dev, opened.st_ino) == (named.st_dev, named.st_ino) and
-                opened.st_nlink == 1 and
-                (not hasattr(os, 'getuid') or opened.st_uid == os.getuid()) and
-                not getattr(named, 'st_file_attributes', 0) & getattr(stat, 'FILE_ATTRIBUTE_REPARSE_POINT', 0),
-                'PHYSICS_LOCK', 'Worker lock file is unsafe.')
-        # Older versions create this persistent file according to the umask.
-        # Its directory is private, so secure the validated file in place.
-        if os.name == 'posix' and stat.S_IMODE(opened.st_mode) != 0o600:
-            os.fchmod(descriptor, 0o600)
-        if os.name == 'nt':
-            import msvcrt
+        # Pin both lock names to the same checked directory. The command
+        # keeps its lock while the worker's inherited copies drain.
+        options = dict(directory=directory, root_info=info)
+        with command_lock(root / '.slot.rig.lock', **options):
+            path = root / 'worker.lock'
             try:
-                msvcrt.locking(descriptor, msvcrt.LK_NBLCK, 1)
-            except OSError as exc:
-                raise BackendError('PHYSICS_BUSY', 'Another physics worker owns the process slot.') from exc
-        else:
-            import fcntl
-            try:
-                fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                lock = hold_worker_lock(path, **options)
             except BlockingIOError as exc:
-                raise BackendError('PHYSICS_BUSY', 'Another physics worker owns the process slot.') from exc
-        acquired = True
-        try:
-            yield
-        finally:
-            if os.name == 'nt':
-                msvcrt.locking(descriptor, msvcrt.LK_UNLCK, 1)
-            else:
-                fcntl.flock(descriptor, fcntl.LOCK_UN)
+                raise BackendError('PHYSICS_BUSY', 'A physics worker of an earlier command is still running.') from exc
+            acquired = True
+            try:
+                yield lock
+            finally:
+                drop_worker_lock(lock, path, **options)
     except OSError as exc:
         if acquired:
             raise
+        if isinstance(exc, BlockingIOError):
+            raise BackendError('PHYSICS_BUSY', 'Another physics worker owns the process slot.') from exc
         raise BackendError('PHYSICS_LOCK', 'Cannot safely open the worker lock: ' + str(exc)) from exc
     finally:
-        if descriptor is not None:
-            os.close(descriptor)
         if directory is not None:
             os.close(directory)
 
 
-def _run_process(command, root, *, timeout, memory_bytes, output_bytes, cancel_token=None, progress=None, label='simulation', slot_root=None):
+def _run_process(command, root, *, memory_bytes, output_bytes, timeout=None, deadline=None,
+                 cancel_token=None, progress=None, label='simulation', slot_root=None):
     stdout = root / (label + '-stdout.log')
     stderr = root / (label + '-stderr.log')
     start = time.monotonic()
+    if timeout is not None:
+        deadline = min(deadline, start + timeout) if deadline is not None else start + timeout
     peak = 0
     process = None
+
+    def check_deadline():
+        if cancel_token is not None and cancel_token.is_set():
+            raise BackendError('PHYSICS_CANCELLED', 'The user cancelled this owned worker.', category='timeout')
+        if time.monotonic() >= deadline:
+            raise BackendError('PHYSICS_TIMEOUT', 'Physics worker exceeded its wall-clock deadline.', category='timeout')
+
     try:
-        with _slot(slot_root), stdout.open('wb') as out, stderr.open('wb') as err:
-            process = subprocess.Popen(command, cwd=root, stdin=subprocess.DEVNULL, stdout=out, stderr=err,
-                                       env=_environment(root), shell=False, start_new_session=os.name == 'posix')
+        check_deadline()
+        with _slot(slot_root) as lock, stdout.open('wb') as out, stderr.open('wb') as err, \
+                guarded_worker(command, lock=lock, stop=_stop, check_launch=check_deadline,
+                               cwd=root, stdin=subprocess.DEVNULL,
+                               stdout=out, stderr=err, env=_environment(root)) as process:
             while process.poll() is None:
-                if cancel_token is not None and cancel_token.is_set():
-                    raise BackendError('PHYSICS_CANCELLED', 'The user cancelled this owned worker.', category='timeout')
-                if time.monotonic() - start > timeout:
-                    raise BackendError('PHYSICS_TIMEOUT', 'Physics worker exceeded its wall-clock deadline.', category='timeout')
+                check_deadline()
                 peak = max(peak, _rss(process.pid))
                 require(peak <= memory_bytes, 'PHYSICS_RESOURCE_LIMIT', 'Worker RSS exceeded the configured memory cap.', category='resource-exhaustion')
                 require(_tree_size(root) <= output_bytes and stdout.stat().st_size <= MAX_LOG_BYTES and stderr.stat().st_size <= MAX_LOG_BYTES,
@@ -627,6 +638,7 @@ def _run_process(command, root, *, timeout, memory_bytes, output_bytes, cancel_t
                     progress(dict(status='running', elapsed_seconds=time.monotonic()-start,
                                   completed_frames=None, progress_kind='process-liveness-only'))
                 time.sleep(.025)
+            check_deadline()
             # A worker can finish between polls, including after writing more
             # than its budget. Stop any owned descendants before checking the
             # settled inventory and before trusting or reading worker reports.
@@ -637,6 +649,8 @@ def _run_process(command, root, *, timeout, memory_bytes, output_bytes, cancel_t
                 failure=parse((root/'worker-report.json').read_bytes())
                 if isinstance(failure,dict) and failure.get('ok') is False and isinstance(failure.get('error'),dict):
                     detail=failure['error']
+                    if detail.get('code')=='PHYSICS_RESOURCE_LIMIT' and isinstance(detail.get('message'),str):
+                        raise BackendError('PHYSICS_RESOURCE_LIMIT',detail['message'][:2048],category='resource-exhaustion')
                     if detail.get('code')=='PHYSICS_INITIAL_OVERLAP':
                         raise BackendError('PHYSICS_INITIAL_OVERLAP', str(detail.get('message', 'Native initial overlap exceeds the limit.'))[:2048], category='invalid-input')
                     if detail.get('code')=='PHYSICS_NUMERICAL_INSTABILITY':
@@ -703,7 +717,304 @@ def _primitive_inertia(body):
     return [mass*(y*y+z*z)/12, mass*(x*x+z*z)/12, mass*(x*x+y*y)/12]
 
 
-def _admit_world(value, backend):
+def _thickness(body):
+    shape = body['colliders'][0]['shape']
+    return 2*Fraction(str(shape['radius'])) if shape['type'] == 'sphere' else Fraction(str(min(shape['size'])))
+
+
+def _box_axes(body):
+    rotation = body['transform']['rotation']
+    length = math.hypot(*rotation)
+    x, y, z, w = (component/length for component in rotation)
+    return ((1-2*(y*y+z*z), 2*(x*y+z*w), 2*(x*z-y*w)),
+            (2*(x*y-z*w), 1-2*(x*x+z*z), 2*(y*z+x*w)),
+            (2*(x*z+y*w), 2*(y*z-x*w), 1-2*(x*x+y*y)))
+
+
+def _mesh_error(half):
+    return MESH_ATOL + MESH_RTOL*half
+
+
+def _half_extent(body, direction, *, blender=False):
+    """Collider half extent along a world vector, scaled by that vector's length."""
+    shape = body['colliders'][0]['shape']
+    if shape['type'] == 'sphere':
+        radius = shape['radius']
+        return (radius + (_mesh_error(radius) if blender else 0)) * math.hypot(*direction)
+    half = [size/2 for size in shape['size']]
+    if blender:
+        half = [h + _mesh_error(h) for h in half]
+    return sum(abs(sum(a*d for a, d in zip(axis, direction)))*h for axis, h in zip(_box_axes(body), half))
+
+
+def _bounds_overlap(left, right):
+    left_center, left_extent = left
+    right_center, right_extent = right
+    # Keep near-touching bounds paired to allow for native coordinate rounding.
+    return all(abs(a-b) <= r+s+1e-6*max(1., abs(a), abs(b), r+s)
+               for a, b, r, s in zip(left_center, right_center, left_extent, right_extent))
+
+
+def _level_support(body, floor, up, *, blender):
+    """A centered sphere or flat box resting entirely on a static box face."""
+    shape = floor['colliders'][0]['shape']
+    if shape['type'] != 'box':
+        return False
+    box = body['colliders'][0]['shape']['type'] == 'box'
+    down = [-x for x in up]
+
+    def parallel(axis):
+        return min(math.dist(axis, up), math.dist(axis, down)) <= 1e-12
+
+    if box and not any(parallel(axis) for axis in _box_axes(body)):
+        return False
+    center = body['transform']['translation']
+    origin = floor['transform']['translation']
+    offset = [a-b for a, b in zip(center, origin)]
+    # Blender rounds both transforms and mesh bounds to single precision.
+    # Require clearance at their scale, even on a rotated support face.
+    inset = 1e-6 * max(1., math.hypot(*center), math.hypot(*origin), *shape['size']) if blender else 0.
+    supported = False
+    for axis, size in zip(_box_axes(floor), shape['size']):
+        if parallel(axis):
+            height = sum(x*y for x, y in zip(offset, up))
+            supported = abs(height - size/2 - _half_extent(body, up)) <= 1e-12
+        else:
+            # A sphere's contact point is directly below its center.
+            # The native floor may be smaller and the resting box larger.
+            width = _half_extent(body, axis, blender=blender) if box else 0.
+            if blender:
+                width += _mesh_error(size/2)
+            if abs(sum(x*y for x, y in zip(offset, axis))) + width + inset > size/2:
+                return False
+    return supported
+
+
+def _magnitude(vector):
+    # sqrt(n/d) = sqrt(n*d)/d. Keep rational roots exact, including
+    # diagonal relative velocities. Round irrational roots up with 64
+    # extra binary digits so a tiny excess cannot round down to equality.
+    squared = sum((Fraction(str(v))**2 for v in vector if v), Fraction())
+    scaled = (squared.numerator * squared.denominator) << 128
+    root = math.isqrt(scaled)
+    return Fraction(root + (root*root < scaled), squared.denominator << 64)
+
+
+def _step_travel_pairs(world):
+    """Conservative linear travel bounds; spin and collision transfer are excluded."""
+    effective = _ratio(world['solver']['fixed_step']) / world['solver']['substeps']
+    fps = _ratio(world['fps'])
+    final_frame = world['frame_range']['end']-1
+    _, steps, _ = timing_bracket(final_frame/fps, effective)
+    terminal = steps*effective
+    duration = float(terminal)
+    # Blender keys a constant effector on frames start+2 through end+1.
+    # Baked intervals use their ending frame (2 through final_frame+1).
+    # DIRECT weights each step by its exact overlap through the upper bracket.
+    force_terminal = final_frame/fps if world['solver']['backend'] == 'blender' else terminal
+    # Accumulate the momentum changes before dividing by mass. Rounding each
+    # duration or speed to binary64 can move a sum past an inclusive limit.
+    momentum = {}
+    axis_momentum = {}
+    for force in world['forces']:
+        if force['type'] not in ('force', 'impulse'):
+            continue
+        scale = Fraction(str(force['strength']))
+        if force['type'] == 'force':
+            span = force['frame_range']
+            scale *= min(span['end']/fps, force_terminal) - span['start']/fps
+        change = _magnitude(force['vector'])*scale
+        for key in force['bodies']:
+            momentum[key] = momentum.get(key, 0) + change
+            gains = axis_momentum.setdefault(key, [0., 0., 0.])
+            for i, component in enumerate(force['vector']):
+                gains[i] += abs(component)*float(scale)
+    gravity = world['gravity']
+    gravity_size = _magnitude(gravity)
+    gravity_gain = gravity_size*terminal
+    dynamic = [body for body in world['bodies'] if body['mode'] == 'dynamic']
+    fixed = [body for body in world['bodies'] if body['mode'] != 'dynamic']
+    axes = ((1, 0, 0), (0, 1, 0), (0, 0, 1))
+    blender = world['solver']['backend'] == 'blender'
+    contact_bounds = {body['id']: (body['transform']['translation'], [_half_extent(body, axis, blender=blender) for axis in axes])
+                      for body in fixed if body['mode'] == 'static'}
+    has_kinematic = len(contact_bounds) != len(fixed)
+    driven, extra, swept, radii = {}, {}, {}, {}
+    for body in dynamic:
+        identifier = body['id']
+        mass = body['mass']['kilograms']
+        extra[identifier] = momentum.get(identifier, 0)/Fraction(str(mass))
+        driven[identifier] = _magnitude(body['linear_velocity']) + extra[identifier]
+        axis_speed = [abs(v) + gain/mass for v, gain in
+                      zip(body['linear_velocity'], axis_momentum.get(identifier, (0, 0, 0)))]
+        shape = body['colliders'][0]['shape']
+        radius = math.hypot(*shape['size'])/2 if shape['type'] == 'box' else shape['radius']
+        if blender:
+            radius += (math.hypot(*(_mesh_error(size/2) for size in shape['size']))
+                       if shape['type'] == 'box' else _mesh_error(radius))
+        radii[identifier] = radius
+        # Rotation can move the collider center by twice the COM offset.
+        reach = radius + 2*math.hypot(*body['mass']['center_of_mass'])
+        swept[identifier] = (body['transform']['translation'],
+            [reach + duration*(speed + abs(acceleration)*duration)
+             for speed, acceleration in zip(axis_speed, gravity)])
+    contact_bounds.update(swept)
+    possible_contacts = {identifier: {key for key, other in contact_bounds.items()
+                                      if key != identifier and _bounds_overlap(bounds, other)}
+                         for identifier, bounds in swept.items()}
+    # A level support alone cannot redirect a stationary body. Check its
+    # actual resting bounds against every other sweep before discounting the
+    # floor contact. Retain the full bound for stacks and incoming impacts.
+    resting = {}
+    slop = world['solver'].get('stability', {}).get('contact_penetration_tolerance', 0)
+    if gravity_size and not has_kinematic and fixed and not slop:
+        up = [-x/float(gravity_size) for x in gravity]
+        forced = {key for force in world['forces'] for key in force['bodies']}
+        static = {body['id']: body for body in fixed}
+        for body in dynamic:
+            key = body['id']
+            if (key in forced or any(body['linear_velocity']) or any(body['angular_velocity'])
+                    or any(body['mass']['center_of_mass'])):
+                continue
+            bounds = (body['transform']['translation'], [_half_extent(body, axis, blender=blender) for axis in axes])
+            contacts = [other for other in possible_contacts[key] if _bounds_overlap(bounds, contact_bounds[other])]
+            if (len(contacts) == 1 and contacts[0] in static and
+                    _level_support(body, static[contacts[0]], up, blender=blender)):
+                resting[key] = static[contacts[0]]
+    # A first impact anywhere can send a body beyond its sweep and into
+    # another body, including one apparently at rest on isolated support.
+    # Every resting bound was checked against all free sweeps above.
+    # A resting body's hypothetical free fall cannot cause a first impact.
+    redirectable = {key for key, contacts in possible_contacts.items()
+                    if key not in resting and contacts.difference(resting)}
+    if not has_kinematic and not redirectable:
+        # Only isolated supports need checking, for one gravity step.
+        return effective, [(body, resting[body['id']], effective*gravity_size)
+                           for body in dynamic if body['id'] in resting]
+    pairs = []
+    for body in dynamic:
+        identifier = body['id']
+        timed = driven[identifier] + gravity_gain
+        for other in fixed:
+            offset = [b-a for a, b in zip(body['transform']['translation'], other['transform']['translation'])]
+            work = max(0., sum(a*b for a, b in zip(gravity, offset)) + _half_extent(other, gravity, blender=blender) + radii[identifier]*gravity_size)
+            # Forces and impulses may act after a fall or launch an excursion.
+            energy = Fraction(str(math.sqrt(2*work))) + driven[identifier] + effective*gravity_size
+            pairs.append((body, other, min(timed, energy)))
+    materials = {m['id']: m for m in world['materials']}
+    for index, body in enumerate(dynamic):
+        for other in dynamic[index+1:]:
+            a, b = body['id'], other['id']
+            # A fixed collider's distance cannot bound a collision elsewhere
+            # between dynamic bodies. Use the clip duration for this pair.
+            speed = driven[a] + driven[b] + gravity_gain
+            # Common gravity cancels before the pair meets only if neither body
+            # can change its activation or hit a third collider first.
+            ma = materials[body['colliders'][0]['material']]['linear_damping']
+            mb = materials[other['colliders'][0]['material']]['linear_damping']
+            can_sleep = body.get('sleep', {}).get('enabled', False) or other.get('sleep', {}).get('enabled', False)
+            if (not has_kinematic and redirectable <= {a, b} and ma == mb and not can_sleep and
+                    not (possible_contacts[a] - {b} or possible_contacts[b] - {a})):
+                relative = _magnitude(Fraction(str(x))-Fraction(str(y))
+                                      for x, y in zip(body['linear_velocity'], other['linear_velocity']))
+                speed = min(speed, relative + extra[a] + extra[b])
+            pairs.append((body, other, speed))
+    return effective, pairs
+
+
+def _solver_states_byte_bound(world, effective, steps):
+    # A finite binary64 float needs at most 24 bytes in Python's compact JSON
+    # encoding. Use that width for all seven pose components, including static
+    # poses, whose values can change representation during native conversion.
+    longest = -1.2345678901234567e-123
+    poses = [dict(id=body['id'], translation=[longest]*3, rotation=[longest]*4)
+             for body in world['bodies']]
+    sample_bytes = len(canonical(dict(step=steps, bodies=poses)))
+    header_bytes = len(canonical(dict(schema_version=1, kind='hatch-physics-solver-states',
+        world_sha256='0'*64, effective_step=rational(effective), samples=[])))
+    # The worker writes step zero, every completed step, and a comma between samples.
+    return header_bytes + (steps+1)*sample_bytes + steps
+
+
+def _native_allocation(world, backend, steps, *, source_bytes=0, mesh_vertices=0):
+    frames = world['frame_range']['end']
+    samples = steps+1 if backend == 'pybullet' else frames
+    allocation = len(world['bodies'])*samples*1024
+    memory = 512*1024**2 + source_bytes*8 + mesh_vertices*128 + allocation
+    output = 8*1024**2 + source_bytes*2 + allocation
+    budgets = world['budgets']
+    require(memory <= budgets['memory_bytes'] and
+            output <= min(budgets['cache_bytes'], budgets['temporary_bytes'], budgets['bake_file_bytes']),
+            'PHYSICS_RESOURCE_LIMIT', 'Conservative native allocation estimate exceeds resource admission.',
+            category='resource-exhaustion')
+    return memory, output
+
+
+def _admit_step_travel(world, backend):
+    # Compare decimal speeds and dimensions on the exact solver clock so
+    # rounding either product cannot turn equality into a refusal.
+    thicknesses = {body['id']: _thickness(body) for body in world['bodies']}
+
+    def exceeds_limit(step, body, other, speed):
+        combined = thicknesses[body['id']] + thicknesses[other['id']]
+        return speed*step > combined*MAX_STEP_TRAVEL
+
+    step, pairs = _step_travel_pairs(world)
+    failure = next((pair for pair in pairs if exceeds_limit(step, *pair)), None)
+    if failure is None:
+        return
+    body, other, speed = failure
+    thickness = _thickness(body)+_thickness(other)
+    # Re-evaluate all pairs at each legal setting: the speed bound itself depends
+    # on the step, and clock, impulse and resource constraints also change.
+    candidate = deepcopy(world)
+    ratio = 1/(_ratio(world['fps'])*_ratio(world['solver']['fixed_step']))
+    maximum = min(1024, math.floor(1000/ratio))
+    suggestion = None
+    overlap_error = None
+    for count in range(world['solver']['substeps']+1, maximum+1):
+        candidate['solver']['substeps'] = count
+        clock_ratio = ratio*count
+        if backend == 'blender' and clock_ratio.denominator != 1:
+            continue
+        effective = _ratio(candidate['solver']['fixed_step']) / count
+        fps = _ratio(candidate['fps'])
+        if any((Fraction(force['frame_range']['start'], 1)/fps/effective).denominator != 1
+               for force in candidate['forces'] if force['type'] in ('impulse', 'angular-impulse')):
+            continue
+        _, steps, _ = timing_bracket((candidate['frame_range']['end']-1)/fps, effective)
+        job_steps = math.ceil(Fraction(candidate['frame_range']['end'], 1)/fps /
+                              _ratio(candidate['solver']['fixed_step']))*count
+        if max(steps, job_steps) > candidate['budgets']['steps'] or sum(len(force['bodies']) for force in candidate['forces'])*steps > 5_000_000:
+            continue
+        try:
+            _native_allocation(candidate, backend, steps)
+        except BackendError:
+            continue
+        if backend == 'pybullet' and _solver_states_byte_bound(candidate, effective, steps) > MAX_DOCUMENT_BYTES:
+            continue
+        new_step, new_pairs = _step_travel_pairs(candidate)
+        if not any(exceeds_limit(new_step, *pair) for pair in new_pairs):
+            # Shorter steps only tighten the initial overlap limit. Once the
+            # first travel-safe setting fails it, no finer setting can work.
+            overlap_error = initial_overlap_message(candidate)
+            if overlap_error is None:
+                suggestion = count
+            break
+    if suggestion is not None:
+        remedy = 'Use %d substeps (subject to source resource estimates) or thicker colliders.' % suggestion
+    elif overlap_error:
+        remedy = ('There is no legal substep count for the current initial overlap. '
+                  'At %d substeps, %s' % (count, overlap_error))
+    else:
+        remedy = ('There is no legal substep count guaranteed to fit the clock and budgets. '
+                  'Use thicker colliders or reduce speeds, forces, gravity or fall distances.')
+    raise BackendError('PHYSICS_TIME_UNSUPPORTED',
+        'Solver step is too coarse: %s can travel up to %.6g m per step against %s, above 2/3 of their combined %.6g m thickness, and could pass through undetected. %s' %
+        (body['id'], speed*step, other['id'], thickness, remedy), category='capability-gap')
+
+
+def _admit_world(value, backend, *, simulation_limits=True):
     world = _world(value)
     solver, budget = world['solver'], world['budgets']
     require(solver['backend'] == backend and solver['adapter_version'] == ADAPTER_VERSION,
@@ -779,6 +1090,14 @@ def _admit_world(value, backend):
     if failure is not None:
         raise BackendError('PHYSICS_INITIAL_OVERLAP', failure, category='invalid-input')
     _admit_rigid_controls(world, backend)
+    if simulation_limits:
+        masses = [body['mass']['kilograms'] for body in world['bodies'] if body['mode'] == 'dynamic']
+        # Compare the decimal values exactly at the inclusive cutoff.
+        lightest = Fraction(str(min(masses)))
+        heaviest = Fraction(str(max(masses)))
+        require(heaviest <= lightest*MAX_DYNAMIC_MASS_RATIO, 'PHYSICS_MASS_UNSUPPORTED',
+                'The heaviest dynamic body may weigh at most 20 times the lightest; larger ratios can cause unrealistic rebounds or penetration.', category='capability-gap')
+        _admit_step_travel(world, backend)
     return world, math.ceil(steps_per_frame)
 
 
@@ -882,12 +1201,12 @@ def _source_admission(root, world, project_manifest):
                         'PHYSICS_GEOMETRY', 'Primitive source must describe a convex physical surface.', category='invalid-input')
             shape = body['colliders'][0]['shape']
             if shape['type'] == 'sphere':
-                require(np.allclose(np.linalg.norm(points, axis=1), shape['radius'], rtol=1e-5, atol=1e-7),
+                require(np.allclose(np.linalg.norm(points, axis=1), shape['radius'], rtol=MESH_RTOL, atol=MESH_ATOL),
                         'PHYSICS_GEOMETRY', 'Sphere source vertices disagree with its analytic collision proxy.', category='invalid-input')
                 expected_bounds = np.array([-np.ones(3)*shape['radius'], np.ones(3)*shape['radius']])
             else:
                 half = np.asarray(shape['size'])/2
-                require(np.allclose(np.abs(points), half, rtol=1e-5, atol=1e-7) and len(np.unique(points, axis=0)) == 8,
+                require(np.allclose(np.abs(points), half, rtol=MESH_RTOL, atol=MESH_ATOL) and len(np.unique(points, axis=0)) == 8,
                         'PHYSICS_GEOMETRY', 'Box source must contain all eight actual box corners.', category='invalid-input')
                 expected_bounds = np.array([-half, half])
             actual_bounds = np.array([points.min(axis=0), points.max(axis=0)])
@@ -946,7 +1265,7 @@ class BlenderBackend:
             self._attempted.add(prepared.token)
             return owner
 
-    def _discover(self, *, timeout=10):
+    def _discover(self, *, deadline=None, cancel_token=None):
         require(self.executable and Path(self.executable).is_file(), 'PHYSICS_BACKEND_UNAVAILABLE',
                 'Install Blender 4.5.3 and set HATCH_BLENDER to its executable.')
         path = Path(self.executable)
@@ -954,11 +1273,21 @@ class BlenderBackend:
         with path.open('rb') as stream:
             for chunk in iter(lambda: stream.read(1024*1024), b''):
                 payload_hash.update(chunk)
-        with tempfile.TemporaryDirectory(prefix='hatch-physics-version-') as name:
-            root = Path(name)
+        with _temporary_workspace(prefix='hatch-physics-version-') as root:
             # Bounded file capture and no inherited Python/add-on environment.
-            _run_process([self.executable, '--version'], root, timeout=timeout,
-                         memory_bytes=2*1024**3, output_bytes=MAX_LOG_BYTES, label='version')
+            allowance = BLENDER_DISCOVERY_TIMEOUT
+            if deadline is not None:
+                allowance = max(0.0, min(allowance, deadline - time.monotonic()))
+            try:
+                _run_process([self.executable, '--version'], root, timeout=BLENDER_DISCOVERY_TIMEOUT,
+                             deadline=deadline, cancel_token=cancel_token,
+                             memory_bytes=2*1024**3, output_bytes=MAX_LOG_BYTES, label='version')
+            except BackendError as exc:
+                if exc.report['code'] == 'PHYSICS_TIMEOUT':
+                    message = f'Blender did not report its version within the effective allowance of {allowance:.2f} seconds.'
+                    exc.args = (message,)
+                    exc.report['message'] = message
+                raise
             text = (root/'version-stdout.log').read_text('utf-8', errors='replace')
         match = re.search(r'^Blender (\d+)\.(\d+)\.(\d+)', text)
         if not match or tuple(map(int, match.groups())) != SUPPORTED_BLENDER or not re.search(r'build hash:\s*'+SUPPORTED_BLENDER_BUILD+r'\b',text):
@@ -980,21 +1309,23 @@ class BlenderBackend:
                     unsupported_categories=[c for c in ALL_CATEGORIES if c != 'rigid-body'])
 
     def estimate_resources(self, world, *, source_bytes=0, mesh_vertices=0, mesh_triangles=0):
-        world, steps = _admit_world(world, self.backend_id)
+        world, _ = _admit_world(world, self.backend_id)
         require(type(source_bytes) is int and 0 <= source_bytes <= MAX_INPUT_BYTES,
                 'PHYSICS_RESOURCE_LIMIT', 'Native source byte bound exceeded.', category='resource-exhaustion')
-        frames, bodies = world['frame_range']['end'], len(world['bodies'])
-        cache_samples = timing_clock(world)['solver_steps']+1 if self.backend_id=='pybullet' else frames
-        memory = 512*1024**2 + source_bytes*8 + mesh_vertices*128 + bodies*cache_samples*1024
-        output = 8*1024**2 + source_bytes*2 + bodies*cache_samples*1024
-        budgets = world['budgets']
-        require(memory <= budgets['memory_bytes'] and output <= min(budgets['cache_bytes'], budgets['temporary_bytes']) and
-                output <= budgets['bake_file_bytes'],
-                'PHYSICS_RESOURCE_LIMIT', 'Conservative native allocation estimate exceeds resource admission.', category='resource-exhaustion')
-        return ResourceEstimate(source_bytes, mesh_vertices, mesh_triangles, frames, timing_clock(world)['solver_steps'],
-                                memory, output, min(float(budgets['timeout_seconds']), 300.))
+        clock = timing_clock(world)
+        steps = clock['solver_steps']
+        memory, output = _native_allocation(world, self.backend_id, steps,
+                                            source_bytes=source_bytes, mesh_vertices=mesh_vertices)
+        return ResourceEstimate(source_bytes, mesh_vertices, mesh_triangles, clock['sample_count'], steps,
+                                memory, output, min(float(world['budgets']['timeout_seconds']), 300.))
 
     def prepare(self, world, source_payloads: Mapping[str, bytes], *, project_manifest='project.json'):
+        with ExitStack() as cleanup:
+            prepared = self._prepare(world, source_payloads, cleanup, project_manifest=project_manifest)
+            cleanup.pop_all()  # The library caller now owns the prepared attempt.
+            return prepared
+
+    def _prepare(self, world, source_payloads, cleanup, *, project_manifest='project.json'):
         world, _ = _admit_world(world, self.backend_id)
         require(os.name == 'posix' and hasattr(os, 'O_NOFOLLOW'), 'PHYSICS_PLATFORM_UNSUPPORTED',
                 'Trusted cache admission currently supports POSIX; Windows native execution is not advertised.')
@@ -1010,8 +1341,8 @@ class BlenderBackend:
         source_bytes = sum(map(len, source_payloads.values()))
         self.estimate_resources(world, source_bytes=source_bytes)
         identity = self._discover()
-        root = Path(tempfile.mkdtemp(prefix='hatch-physics-prepared-')).resolve()
-        try:
+        with ExitStack() as unprepared:
+            root = _workspace_in(unprepared, prefix='hatch-physics-prepared-').resolve()
             inputs = root / 'inputs'
             inputs.mkdir(mode=0o700)
             for path, payload in source_payloads.items():
@@ -1033,14 +1364,16 @@ class BlenderBackend:
             info = root.stat()
             prepared = PreparedSimulation(token, root, digest(world_bytes), self.backend_id,
                                           estimate, deepcopy(bundle['inventory']), fixture)
-            self._owned[token] = dict(root=root, inode=(info.st_dev, info.st_ino),
-                                      world=world, worker_hash=worker_hash, identity=deepcopy(identity), prepared=prepared,
-                                      inventory=deepcopy(bundle['inventory']), prepared_snapshot=deepcopy(prepared),
-                                      worker_job_sha256=digest(canonical(job)),project_manifest=project_manifest)
+            owner = dict(root=root, inode=(info.st_dev, info.st_ino),
+                         world=world, worker_hash=worker_hash, identity=deepcopy(identity), prepared=prepared,
+                         inventory=deepcopy(bundle['inventory']), prepared_snapshot=deepcopy(prepared),
+                         worker_job_sha256=digest(canonical(job)), project_manifest=project_manifest)
+            # Transfer cleanup only after the prepared handle and its inode are registered.
+            with defer_termination():
+                self._owned[token] = owner
+                cleanup.callback(self.cleanup, prepared)
+                unprepared.pop_all()
             return prepared
-        except BaseException:
-            shutil.rmtree(root)
-            raise
 
     def _owner(self, value):
         require(isinstance(value, (PreparedSimulation, SimulationResult)) and value.token in self._owned,
@@ -1079,13 +1412,13 @@ class BlenderBackend:
                 payload = reader.read(path, MAX_INPUT_BYTES)
                 require(digest(payload) == expected['sha256'] and len(payload) == expected['bytes'],
                         'PHYSICS_INPUT_CHANGED', 'Prepared source bytes changed.')
-        identity = self._discover(timeout=min(10.,_remaining(deadline)))
+        identity = self._discover(deadline=deadline, cancel_token=cancel_token)
         require(identity == owner['identity'], 'PHYSICS_BACKEND_CHANGED', 'Backend executable/version changed after preparation.')
         original_job = (root/'worker-job.json').read_bytes()
         require(digest(original_job) == owner['worker_job_sha256'] and parse(original_job)['mode'] == 'simulate' and parse(original_job)['world_sha256'] == prepared.world_sha256 and
                 digest(canonical(parse(original_job)['world'])) == prepared.world_sha256,
                 'PHYSICS_INPUT_CHANGED', 'Prepared worker request changed.')
-        usage = _run_process(self._command(root), root, timeout=_remaining(deadline),
+        usage = _run_process(self._command(root), root, deadline=deadline,
             memory_bytes=world['budgets']['memory_bytes'], output_bytes=min(world['budgets']['temporary_bytes'], MAX_CACHE_BYTES),
             cancel_token=cancel_token, progress=progress)
         require((root/'worker-report.json').is_file() and (root/'states.json').is_file() and (root/'scene.blend').is_file() and (root/'preview.png').is_file(),
@@ -1101,7 +1434,7 @@ class BlenderBackend:
         job['mode'] = 'reopen'
         atomic_json(root/'worker-job.json', job)
         (root/'worker-report.json').unlink()
-        replay_usage = _run_process(self._command(root), root, timeout=_remaining(deadline),
+        replay_usage = _run_process(self._command(root), root, deadline=deadline,
             memory_bytes=world['budgets']['memory_bytes'], output_bytes=min(world['budgets']['temporary_bytes'], MAX_CACHE_BYTES),
             cancel_token=cancel_token, progress=progress, label='reopen')
         require((root/'worker-report.json').is_file(), 'PHYSICS_OUTPUT_MISSING', 'Saved-cache verification omitted its report.', category='backend-crash')
@@ -1117,7 +1450,7 @@ class BlenderBackend:
             job['mode'] = 'consumption-control'
             atomic_json(root/'worker-job.json', job)
             (root/'worker-report.json').unlink()
-            control_usage = _run_process(self._command(root), root, timeout=_remaining(deadline),
+            control_usage = _run_process(self._command(root), root, deadline=deadline,
                 memory_bytes=world['budgets']['memory_bytes'], output_bytes=min(world['budgets']['temporary_bytes'], MAX_CACHE_BYTES),
                 cancel_token=cancel_token, progress=progress, label='consumption')
             require((root/'worker-report.json').is_file(), 'PHYSICS_OUTPUT_MISSING', 'Native consumption control omitted its report.')
@@ -1132,7 +1465,6 @@ class BlenderBackend:
         # The saved job identifies the actual original simulation request, not
         # an independent verification control with intentionally changed gravity.
         (root/'worker-job.json').write_bytes(original_job)
-        _remaining(deadline)
         elapsed = time.monotonic()-started
         measured = dict(elapsed_seconds=elapsed, peak_memory_bytes=max(usage['peak_memory_bytes'], replay_usage['peak_memory_bytes']),
                         output_bytes=0, solver_steps=prepared.estimate.solver_steps)
@@ -1148,6 +1480,7 @@ class BlenderBackend:
         files = tuple(_inventory(root))
         measured['output_bytes'] = sum(item['bytes'] for item in files)
         require(measured['output_bytes'] <= world['budgets']['cache_bytes'], 'PHYSICS_RESOURCE_LIMIT', 'Final files exceed cache budget.', category='resource-exhaustion')
+        _remaining(deadline)
         result = SimulationResult(prepared.token, root, prepared.world_sha256, identity, files, measured, replay, prepared.fixture)
         self._results[prepared.token] = deepcopy(result)
         return result
@@ -1193,8 +1526,7 @@ class BlenderBackend:
         owner = self._owner(result)
         require(self._results.get(result.token) == result, 'PHYSICS_OWNERSHIP', 'Only this attempt\'s unmodified actual simulation result may be published.')
         destination = _new_destination(destination)
-        stage = Path(tempfile.mkdtemp(prefix='.' + destination.name + '.physics-', dir=destination.parent))
-        try:
+        with _temporary_workspace(prefix='.' + destination.name + '.physics-', dir=destination.parent) as stage:
             with _Reader(result.root) as reader:
                 for file in result.files:
                     payload = reader.read(file['path'])
@@ -1220,9 +1552,6 @@ class BlenderBackend:
             return dict(status='baked-and-verified', destination=str(destination), cache_sha256=digest((destination/'cache.json').read_bytes()),
                         world_sha256=result.world_sha256, sample_count=cache['sample_count'], fixture=result.fixture,
                         review_status='unreviewed')
-        finally:
-            if stage.exists():
-                shutil.rmtree(stage)
 
     def inspect(self, cache, frame):
         return inspect_cache(cache, frame)
@@ -1237,11 +1566,12 @@ class BlenderBackend:
         return export_animation(cache, destination, format=format)
 
     def cleanup(self, value):
-        owner = self._owner(value)
-        shutil.rmtree(owner['root'])
-        self._owned.pop(value.token)
-        self._results.pop(value.token, None)
-        self._attempted.discard(value.token)
+        with defer_termination():
+            owner = self._owner(value)
+            shutil.rmtree(owner['root'])
+            self._owned.pop(value.token)
+            self._results.pop(value.token, None)
+            self._attempted.discard(value.token)
 
     def probe(self, *, smoke=False):
         require(type(smoke) is bool, 'PHYSICS_REQUEST', 'smoke must be an explicit boolean.', category='invalid-input')
@@ -1249,6 +1579,7 @@ class BlenderBackend:
                       'Central global effectors, native kinematic translation and sleep controls are implemented; basic readiness smoke does not exercise them.',
                       'Direct off-center forces, torque, impulses, initial velocity, shifted COM and custom inertia lack an admitted Blender API.',
                       'Nonzero additional contact skin is unsupported; native shape margin property is not evidence of extra separation.',
+                      'Dynamic masses may differ by at most 20:1, and one solver step may cross at most 2/3 of two colliders combined thickness; a heavy box can still rebound and fall off a lighter box within 20:1 even with zero restitution.',
                       'CPU Bullet only; GPU rendering hardware does not establish physics acceleration.',
                       'Blender does not expose its embedded Bullet version separately.',
                       'Numerical recomputation is not promised deterministic; verified cache replay is supported.',
@@ -1270,11 +1601,11 @@ class BlenderBackend:
             try:
                 from physics_backend_example import build_inputs
                 world, payloads = build_inputs(backend=self.backend_id)
-                prepared = self.prepare(world, payloads)
-                try:
+                with ExitStack() as cleanup:
+                    prepared = self._prepare(world, payloads, cleanup)
                     result = self.simulate(prepared, verify_consumption=True)
-                    with tempfile.TemporaryDirectory(prefix='hatch-physics-smoke-') as name:
-                        cache = Path(name)/'cache'
+                    with _temporary_workspace(prefix='hatch-physics-smoke-') as root:
+                        cache = root/'cache'
                         self.bake(result, cache)
                         inspection = verify_cache(cache)
                         first = inspect_cache(cache, 0)
@@ -1289,8 +1620,6 @@ class BlenderBackend:
                             actual_end_height=final, fixture=True, source='procedural native mesh engineering fixture',
                             usage=result.usage, native_replay=result.verification,
                             native_consumption_control=parse((prepared.root/'native-consumption.json').read_bytes()))
-                finally:
-                    self.cleanup(prepared)
                 evidence['additional_shape_smoke'] = _additional_shape_smoke(self)
                 categories['rigid-body'] = FeatureCapability('available', True, 'Actual sphere/box gravity/contact bake and independent native reopen passed.')
                 state = 'available'
@@ -1323,14 +1652,14 @@ class PyBulletBackend(BlenderBackend):
         self.executable=str(Path(interpreter or sys.executable).absolute())
         self._module_record=None
 
-    def _discover(self, *, timeout=10):
+    def _discover(self, *, deadline=None, cancel_token=None):
         require(self.executable and Path(self.executable).is_file(),'PHYSICS_BACKEND_UNAVAILABLE',
                 'Choose an existing Python interpreter with optional PyBullet3.2.7 installed.')
-        with tempfile.TemporaryDirectory(prefix='hatch-pybullet-discovery-') as directory:
-            root=Path(directory)
+        with _temporary_workspace(prefix='hatch-pybullet-discovery-') as root:
             _write(root/'worker.py',_worker_bytes('pybullet'))
             _run_process([self.executable,'-I',str(root/'worker.py'),'--discover'],root,
-                timeout=timeout,memory_bytes=2*1024**3,output_bytes=MAX_LOG_BYTES,label='discovery')
+                timeout=10,deadline=deadline,cancel_token=cancel_token,
+                memory_bytes=2*1024**3,output_bytes=MAX_LOG_BYTES,label='discovery')
             lines=(root/'discovery-stdout.log').read_bytes().splitlines()
             require(lines,'PHYSICS_BACKEND_UNAVAILABLE','The isolated optional module probe returned no report.')
             record=parse(lines[-1])
@@ -1350,8 +1679,8 @@ class PyBulletBackend(BlenderBackend):
             platform=platform.platform(),precision='mixed',device='cpu',executable_sha256=binary_hash.hexdigest())
         return self._identity
 
-    def prepare(self, world, source_payloads, *, project_manifest='project.json'):
-        prepared=super().prepare(world,source_payloads,project_manifest=project_manifest)
+    def _prepare(self, world, source_payloads, cleanup, *, project_manifest='project.json'):
+        prepared=super()._prepare(world,source_payloads,cleanup,project_manifest=project_manifest)
         self._owned[prepared.token]['module_record']=deepcopy(self._module_record)
         return prepared
 
@@ -1378,11 +1707,11 @@ class PyBulletBackend(BlenderBackend):
                 value=reader.read(path,MAX_INPUT_BYTES)
                 require(len(value)==expected['bytes'] and digest(value)==expected['sha256'],
                         'PHYSICS_INPUT_CHANGED','Prepared source bytes changed.')
-        identity=self._discover(timeout=min(10.,_remaining(deadline)))
+        identity=self._discover(deadline=deadline,cancel_token=cancel_token)
         require(identity==owner['identity'] and self._module_record==owner['module_record'],
                 'PHYSICS_BACKEND_CHANGED','The isolated interpreter/module changed after preparation.')
         try:
-            measured=_run_process(self._command(root),root,timeout=_remaining(deadline),
+            measured=_run_process(self._command(root),root,deadline=deadline,
                 memory_bytes=world['budgets']['memory_bytes'],output_bytes=min(world['budgets']['temporary_bytes'],MAX_CACHE_BYTES),
                 cancel_token=cancel_token,progress=progress)
         except BackendError:
@@ -1409,7 +1738,9 @@ class PyBulletBackend(BlenderBackend):
         _validate_samples(states,world,prepared.world_sha256,prepared.fixture)
         contacts=parse((root/'contacts.json').read_bytes())
         _validate_contacts(contacts,world,prepared.world_sha256)
-        _validate_solver_samples(parse((root/'solver-states.json').read_bytes()),world,prepared.world_sha256,prepared.fixture,states)
+        with (root/'solver-states.json').open('rb') as stream:
+            solver_samples = parse(stream.read(MAX_DOCUMENT_BYTES+1))
+        _validate_solver_samples(solver_samples,world,prepared.world_sha256,prepared.fixture,states)
         _write(root/'timing.json',canonical(_timing_receipt(world, identity)))
         _write(root/'simulation-report.json',canonical(report))
         _write(root/'verification.json',canonical(dict(schema_version=1,world_sha256=prepared.world_sha256,
@@ -1420,12 +1751,12 @@ class PyBulletBackend(BlenderBackend):
             sample_cache_verification=dict(status='structure-and-finite-values-verified',sample_count=len(states['samples']),
                 contact_frames=len(contacts['samples'])),
             native_continuation='unsupported-clean-restart-only',artistic_review='not-performed')))
-        _remaining(deadline)
         files=tuple(_inventory(root))
         usage=dict(elapsed_seconds=time.monotonic()-started,peak_memory_bytes=measured['peak_memory_bytes'],
                    output_bytes=sum(file['bytes'] for file in files),solver_steps=prepared.estimate.solver_steps)
         require(usage['output_bytes']<=world['budgets']['cache_bytes'],'PHYSICS_RESOURCE_LIMIT',
                 'Final DIRECT files exceed cache admission.',category='resource-exhaustion')
+        _remaining(deadline)
         result=SimulationResult(prepared.token,root,prepared.world_sha256,identity,files,usage,
                                 dict(sample_cache='structure-and-finite-values-verified',native_checkpoint='unsupported'),prepared.fixture)
         self._results[prepared.token]=deepcopy(result)
@@ -1435,6 +1766,8 @@ class PyBulletBackend(BlenderBackend):
         require(type(smoke) is bool,'PHYSICS_REQUEST','smoke must be an explicit boolean.',category='invalid-input')
         categories={name:FeatureCapability('unsupported',False,'No adapter implementation for this category.') for name in ALL_CATEGORIES}
         limitations=('Optional PyBullet3.2.7; not installed or imported by normal2D workflows.',
+                     'Dynamic masses may differ by at most 20:1, and one solver step may cross at most 2/3 of two colliders combined thickness.',
+                     'Spin, including requested angular velocity, is not counted in travel admission; PyBullet does not check for missed contacts after a run.',
                      'DIRECT CPU only; distinct numerical behavior from Blender.',
                      'Only box/sphere rigid bodies, fixed stepping and actual contacts are implemented.',
                      'Bounded native force/torque/one-step integrated impulses, initial velocities and inertial frames are implemented; basic readiness smoke does not exercise these controls.',
@@ -1450,14 +1783,14 @@ class PyBulletBackend(BlenderBackend):
         state='experimental';evidence=deepcopy(self._module_record)
         categories['rigid-body']=FeatureCapability('experimental',False,'Module discovered, no real DIRECT smoke executed.')
         if smoke:
-            prepared=None
             try:
                 from physics_backend_example import build_inputs
                 world,payloads=build_inputs(backend='pybullet')
-                prepared=self.prepare(world,payloads)
-                result=self.simulate(prepared)
-                with tempfile.TemporaryDirectory(prefix='hatch-pybullet-smoke-') as directory:
-                    cache=Path(directory)/'cache'
+                with ExitStack() as cleanup:
+                    prepared=self._prepare(world,payloads,cleanup)
+                    result=self.simulate(prepared)
+                    root=_workspace_in(cleanup,prefix='hatch-pybullet-smoke-')
+                    cache=root/'cache'
                     self.bake(result,cache)
                     initial=inspect_cache(cache,0)
                     final=inspect_cache(cache,world['frame_range']['end']-1)
@@ -1476,8 +1809,6 @@ class PyBulletBackend(BlenderBackend):
                 evidence=exc.report if hasattr(exc,'report') else dict(message=str(exc))
                 state=_failure_state(exc.report['code']) if isinstance(exc,BackendError) else 'failed-validation'
                 categories['rigid-body']=FeatureCapability(state,False,'Actual DIRECT smoke failed.')
-            finally:
-                if prepared is not None:self.cleanup(prepared)
         return CapabilityReport('pybullet',ADAPTER_VERSION,state,self.executable,identity['application_version'],
             identity['executable_sha256'],True,state=='available',categories,('box','sphere'),(),
             ('native-sampled-json',),('native-transform-json',),hardware(),limitations,evidence)
@@ -1553,22 +1884,20 @@ def _check_pybullet_report(report,world,module,*,legacy=False):
 def _additional_shape_smoke(backend):
     from physics_backend_example import build_inputs
     world,payloads=build_inputs(backend=backend.backend_id,dynamic_shape='box',floor_shape='sphere')
-    prepared=backend.prepare(world,payloads)
-    try:
+    with ExitStack() as cleanup:
+        prepared=backend._prepare(world,payloads,cleanup)
         result=backend.simulate(prepared)
         values=parse((prepared.root/'states.json').read_bytes())
         y0=values['samples'][0]['bodies'][0]['translation'][1]
         yn=values['samples'][-1]['bodies'][0]['translation'][1]
         require(y0>yn and abs(yn-.5)<.1,'PHYSICS_SMOKE_FAILED',
                 'Actual dynamic box/static sphere profile did not demonstrate expected gravity/contact response.',category='numerical-instability')
-        with tempfile.TemporaryDirectory(prefix='hatch-physics-shape-') as directory:
-            cache=Path(directory)/'cache'
-            backend.bake(result,cache)
-            report=verify_cache(cache)
+        root=_workspace_in(cleanup,prefix='hatch-physics-shape-')
+        cache=root/'cache'
+        backend.bake(result,cache)
+        report=verify_cache(cache)
         return dict(dynamic_shape='box',static_shape='sphere',actual_initial_height=y0,actual_final_height=yn,
                     verification=report,usage=result.usage,fixture=True)
-    finally:
-        backend.cleanup(prepared)
 
 
 def _validate_contacts(value,world,world_hash,*,legacy=False):
@@ -1713,7 +2042,7 @@ def _read_cache_impl(root, *, expected_world_sha256=None):
         require(manifest['backend']['id']=='pybullet' or 'solver-states.json' not in payloads,
                 'PHYSICS_CACHE_CORRUPT','Blender solver-substep cache extraction is unsupported.',category='cache-corruption')
         world = _world(parse(payloads['world.json']))
-        _admit_world(world,manifest['backend']['id'])
+        _admit_world(world,manifest['backend']['id'], simulation_limits=False)
         require(total+len(manifest_payload)<=min(world['budgets']['cache_bytes'],world['budgets']['temporary_bytes'],MAX_CACHE_BYTES) and
                 all(file['bytes']<=world['budgets']['bake_file_bytes'] for file in manifest['files']),
                 'PHYSICS_CACHE_CORRUPT','Actual retained cache files/manifest exceed bound world budgets.',category='cache-corruption')
@@ -1766,8 +2095,7 @@ def _read_cache_impl(root, *, expected_world_sha256=None):
         require(1<=len(inputs)<=MAX_FILES-32 and sum(map(len,inputs.values()))<=MAX_INPUT_BYTES,
                 'PHYSICS_CACHE_CORRUPT','Retained native source inventory exceeds admission.',category='cache-corruption')
         try:
-            with tempfile.TemporaryDirectory(prefix='hatch-physics-cache-source-') as temporary:
-                private=Path(temporary)
+            with _temporary_workspace(prefix='hatch-physics-cache-source-') as private:
                 for name,payload in inputs.items():_write(private/name,payload)
                 bundle,meshes,_,_=_source_admission(private,world,project_manifest)
                 require(set(bundle['inventory'])==set(inputs),'PHYSICS_CACHE_CORRUPT',
@@ -1866,37 +2194,57 @@ def export_animation(root, destination, *, format='native-transform-json'):
     require(format == 'native-transform-json', 'PHYSICS_EXPORT_UNSUPPORTED',
             'Only exact sampled native-transform-json export is implemented.', category='capability-gap')
     manifest, world, states, _ = _read_cache(root)
-    destination = _new_destination(destination)
-    stage = Path(tempfile.mkdtemp(prefix='.'+destination.name+'.physics-', dir=destination.parent))
-    try:
-        payload = dict(schema_version=1, kind='hatch-physics-transform-animation',
-            source_world_sha256=manifest['world_sha256'], source='hash-bound-cache-samples',
-            execution_evidence='retained unsigned solver receipt; not a cryptographic identity attestation',
-            coordinate_system=world['coordinate_system'], fps=world['fps'], frame_range=world['frame_range'],
-            interpolation='none-exact-samples-only', samples=states['samples'], fixture=manifest['fixture'],
-            review_status='unreviewed')
+    requested = Path(destination).absolute()
+    destination = _destination_path(requested)
+    payload = dict(schema_version=1, kind='hatch-physics-transform-animation',
+        source_world_sha256=manifest['world_sha256'], source='hash-bound-cache-samples',
+        execution_evidence='retained unsigned solver receipt; not a cryptographic identity attestation',
+        coordinate_system=world['coordinate_system'], fps=world['fps'], frame_range=world['frame_range'],
+        interpolation='none-exact-samples-only', samples=states['samples'], fixture=manifest['fixture'],
+        review_status='unreviewed')
+
+    def build_files():
         data = canonical(payload)
-        _write(stage/'transforms.json', data)
-        _write(stage/'export.json', canonical(dict(format=format, path='transforms.json', sha256=digest(data), bytes=len(data),
-                                                 world_sha256=manifest['world_sha256'], fixture=manifest['fixture'], review_status='unreviewed')))
-        _publish(stage, destination)
-        return dict(status='exported', destination=str(destination), sha256=digest(data), format=format,
-                    sample_count=len(states['samples']), fixture=manifest['fixture'], review_status='unreviewed')
-    finally:
-        if stage.exists():
-            shutil.rmtree(stage)
+        metadata = canonical(dict(format=format, path='transforms.json', sha256=digest(data), bytes=len(data),
+                                  world_sha256=manifest['world_sha256'], fixture=manifest['fixture'], review_status='unreviewed'))
+        return {'transforms.json': data, 'export.json': metadata}
+
+    try:
+        from physics_publication import DirectoryCleanupError, publish_checked_directory
+    except ImportError as exc:
+        raise BackendError('PHYSICS_DEPENDENCY', 'Install the reviewed shared exclusive publication primitive (#198).') from exc
+    try:
+        receipt = publish_checked_directory(destination, build_files)
+    except BackendError:
+        raise
+    except DirectoryCleanupError as exc:
+        receipt = exc.receipt
+        cleanup_diagnostic = str(exc.__cause__)
+    except FileExistsError as exc:
+        raise BackendError('PHYSICS_DESTINATION_EXISTS', 'An existing destination was preserved.', category='invalid-input') from exc
+    except (OSError, ValueError) as exc:
+        raise BackendError('PHYSICS_PUBLICATION_UNAVAILABLE', 'Exclusive output publication failed safely: '+str(exc), category='setup-error') from exc
+    else:
+        cleanup_diagnostic = None
+    try:
+        info = os.stat(requested, follow_symlinks=False)
+        current = str(requested) if (info.st_dev, info.st_ino) == receipt['identity'] else None
+    except OSError:
+        current = None
+    return dict(status='exported', destination=current, requested_destination=str(requested),
+                cleanup_diagnostic=cleanup_diagnostic, sha256=receipt['sha256']['transforms.json'], format=format,
+                sample_count=len(states['samples']), fixture=manifest['fixture'], review_status='unreviewed')
 
 
 def demonstrate(destination,backend):
     from physics_backend_example import build_inputs
     world,payloads=build_inputs(backend=backend.backend_id)
     destination=_new_destination(destination)
-    stage=Path(tempfile.mkdtemp(prefix='.'+destination.name+'.physics-',dir=destination.parent))
-    prepared=None
-    try:
+    with ExitStack() as cleanup:
+        stage=_workspace_in(cleanup,prefix='.'+destination.name+'.physics-',dir=destination.parent)
         for path,payload in payloads.items():_write(stage/'sources'/path,payload)
         _write(stage/'physics-world.json',canonical(world))
-        prepared=backend.prepare(world,payloads)
+        prepared=backend._prepare(world,payloads,cleanup)
         result=backend.simulate(prepared,verify_consumption=backend.backend_id=='blender')
         cache_report=backend.bake(result,stage/'cache')
         export_report=backend.export_animation(stage/'cache',stage/'animation')
@@ -1910,7 +2258,8 @@ def demonstrate(destination,backend):
             source_files=len(payloads),world_sha256=result.world_sha256,
             native_source='Scene3D contract/hash closure plus genuine decoded OBJ meshes',
             simulation_usage=result.usage,cache=verify_cache(stage/'cache'),cache_manifest_sha256=cache_report['cache_sha256'],
-            animation={**export_report,'destination':'animation'},
+            animation={**export_report, 'destination': 'animation' if export_report['destination'] else None,
+                       'requested_destination': 'animation'},
             numerical=dict(frames=[0,12,48],actual_heights_m=heights,continuous_freefall_error_m=freefall_error,
                            freefall_tolerance_m=.02,resting_height_error_m=resting_error,resting_tolerance_m=.03),
             native_restart='unsupported; clean restart only',visual_review='not-performed')
@@ -1920,9 +2269,6 @@ def demonstrate(destination,backend):
         _publish(stage,destination)
         return dict(status='executed-and-verified',destination=str(destination),world_sha256=result.world_sha256,
                     fixture=True,review_status='unreviewed',sample_count=world['frame_range']['end'])
-    finally:
-        if prepared is not None:backend.cleanup(prepared)
-        if stage.exists():shutil.rmtree(stage)
 
 
 def main():
@@ -1973,7 +2319,8 @@ def main():
 
 if __name__ == '__main__':
     try:
-        main()
+        with end_on_signals():
+            main()
     except (BackendError, RigError, OSError, ValueError) as exc:
         print(json.dumps(exc.report if hasattr(exc, 'report') else dict(status='failed', message=str(exc))), file=sys.stderr)
         raise SystemExit(2)

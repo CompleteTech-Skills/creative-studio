@@ -3,6 +3,7 @@
 Launched with Python -I, so a scene directory or PYTHONPATH cannot supply a
 replacement pybullet module. No scene strings, uploaded scripts or .blend load.
 """
+from contextlib import contextmanager
 import hashlib
 import importlib.metadata
 import importlib.util
@@ -13,8 +14,46 @@ import sys
 from fractions import Fraction
 
 
+MAX_DOCUMENT_BYTES = 32 * 1024 * 1024
+
+
 def canonical(value):
     return json.dumps(value,sort_keys=True,separators=(',',':'),allow_nan=False).encode()
+
+
+class SolverStatesTooLarge(ValueError):
+    pass
+
+
+@contextmanager
+def solver_states_document(root, world_hash, step):
+    header = canonical(dict(schema_version=1, kind='hatch-physics-solver-states',
+                            world_sha256=world_hash, effective_step=dict(numerator=step.numerator,
+                            denominator=step.denominator), samples=[]))
+    before, after = header.split(b'"samples":[]', 1)
+    prefix, suffix = before + b'"samples":[', b']' + after
+    size = len(prefix) + len(suffix)
+    output = root/'solver-states.json'
+    temporary = output.with_suffix('.json.tmp')
+    try:
+        with temporary.open('wb') as stream:
+            stream.write(prefix)
+
+            def write_sample(index, bodies):
+                nonlocal size
+                sample = canonical(dict(step=index, bodies=bodies))
+                size += len(sample) + bool(index)
+                if size > MAX_DOCUMENT_BYTES:
+                    raise SolverStatesTooLarge('Actual solver-states.json size exceeds the 32 MiB document limit.')
+                if index:
+                    stream.write(b',')
+                stream.write(sample)
+
+            yield write_sample
+            stream.write(suffix)
+        temporary.replace(output)
+    finally:
+        temporary.unlink(missing_ok=True)
 
 
 def discovery():
@@ -54,7 +93,7 @@ def main():
         print(json.dumps(value))
         return
     path=Path(sys.argv[-1])
-    if path.name!='worker-job.json' or path.is_symlink() or path.stat().st_size>32*1024*1024:
+    if path.name!='worker-job.json' or path.is_symlink() or path.stat().st_size>MAX_DOCUMENT_BYTES:
         raise ValueError('Invalid private PyBullet job.')
     root=path.resolve().parent
     job=json.loads(path.read_bytes())
@@ -229,32 +268,30 @@ def main():
         index=0
         observed_steps=[]
         left=right=state()
-        solved=[dict(step=0,bodies=right)]
-        for frame in range(frames):
-            target=Fraction(frame,1)/fps/step
-            upper=math.ceil(target)
-            previous=index
-            while index<upper:
-                left=right
-                apply_controls(index)
-                p.stepSimulation(physicsClientId=client)
-                index+=1
-                right=state()
-                solved.append(dict(step=index,bodies=right))
-            alpha=target-(upper-1) if target.denominator!=1 else Fraction(1)
-            bodies=right if target.denominator==1 else [interpolate(a,b,alpha) for a,b in zip(left,right)]
-            values=[]
-            for contact in p.getContactPoints(physicsClientId=client):
-                if len(values)>=4096:raise ValueError('Contact output bound exceeded.')
-                values.append(dict(body_a=reverse[contact[1]],body_b=reverse[contact[2]],
-                    position_a=list(contact[5]),position_b=list(contact[6]),normal_b=list(contact[7]),
-                    distance=contact[8],normal_force=contact[9]))
-            observed_steps.append(index-previous)
-            contacts.append(dict(frame=frame,solver_step=index,solver_time=dict(numerator=(index*step).numerator,denominator=(index*step).denominator),contacts=values))
-            samples.append(dict(frame=frame,bodies=bodies))
-        (root/'solver-states.json').write_bytes(canonical(dict(schema_version=1,
-            kind='hatch-physics-solver-states',world_sha256=job['world_sha256'],
-            effective_step=dict(numerator=step.numerator,denominator=step.denominator),samples=solved)))
+        with solver_states_document(root, job['world_sha256'], step) as write_sample:
+            write_sample(index, right)
+            for frame in range(frames):
+                target=Fraction(frame,1)/fps/step
+                upper=math.ceil(target)
+                previous=index
+                while index<upper:
+                    left=right
+                    apply_controls(index)
+                    p.stepSimulation(physicsClientId=client)
+                    index+=1
+                    right=state()
+                    write_sample(index, right)
+                alpha=target-(upper-1) if target.denominator!=1 else Fraction(1)
+                bodies=right if target.denominator==1 else [interpolate(a,b,alpha) for a,b in zip(left,right)]
+                values=[]
+                for contact in p.getContactPoints(physicsClientId=client):
+                    if len(values)>=4096:raise ValueError('Contact output bound exceeded.')
+                    values.append(dict(body_a=reverse[contact[1]],body_b=reverse[contact[2]],
+                        position_a=list(contact[5]),position_b=list(contact[6]),normal_b=list(contact[7]),
+                        distance=contact[8],normal_force=contact[9]))
+                observed_steps.append(index-previous)
+                contacts.append(dict(frame=frame,solver_step=index,solver_time=dict(numerator=(index*step).numerator,denominator=(index*step).denominator),contacts=values))
+                samples.append(dict(frame=frame,bodies=bodies))
         (root/'states.json').write_bytes(canonical(dict(schema_version=1,kind='hatch-physics-samples',
             world_sha256=job['world_sha256'],frame_range=world['frame_range'],fps=world['fps'],fixture=job['fixture'],samples=samples)))
         (root/'contacts.json').write_bytes(canonical(dict(schema_version=1,kind='hatch-pybullet-contacts',
@@ -267,6 +304,10 @@ def main():
                 forces=world['forces']),
             cache_storage='immutable native transform/contact samples',restart='clean-restart-only',
             contacts_queried=True)))
+    except SolverStatesTooLarge as exc:
+        (root/'worker-report.json').write_bytes(canonical(dict(ok=False,
+            error=dict(code='PHYSICS_RESOURCE_LIMIT', message=str(exc)))))
+        raise SystemExit(1) from exc
     finally:
         p.disconnect(physicsClientId=client)
 

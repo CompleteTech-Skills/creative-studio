@@ -66,15 +66,26 @@ def evaluate_track(track: dict, time: float) -> np.ndarray:
     if time <= times[0]:return values[0].copy()
     if time >= times[-1]:return values[-1].copy()
     right = int(np.searchsorted(times, time, side='right'));left = right-1
+    # Even at zero weight, interpolation can renormalize a rest rotation.
+    if time == times[left] or track['interpolation'] == 'STEP':
+        return values[left].copy()
     dt = times[right]-times[left];u = (time-times[left])/dt
-    if track['interpolation'] == 'STEP':return values[left].copy()
+    a, b = values[left], values[right]
+    # Renormalizing a held rotation can change which side of a half-turn
+    # a joint limit sees. Preserve the same components as at the keys.
     if track['interpolation'] == 'CUBICSPLINE':
-        a, b = values[left], values[right]
         out_tangent = np.asarray(track['out_tangents'][left]);in_tangent = np.asarray(track['in_tangents'][right])
+        if (track['path'] == 'rotation' and np.array_equal(a, b)
+                and not np.any(out_tangent) and not np.any(in_tangent)):
+            return a.copy()
         result = (2*u**3-3*u**2+1)*a+(u**3-2*u**2+u)*dt*out_tangent+(-2*u**3+3*u**2)*b+(u**3-u**2)*dt*in_tangent
         return quaternion(result) if track['path'] == 'rotation' else result
-    if track['path'] == 'rotation':return slerp(values[left], values[right], u)
-    return values[left]*(1-u)+values[right]*u
+    if track['path'] == 'rotation':
+        # SLERP takes the shortest arc, so opposite signs also hold still.
+        if np.array_equal(a, b) or np.array_equal(a, -b):
+            return a.copy()
+        return slerp(a, b, u)
+    return a*(1-u)+b*u
 
 
 def contact_is_active(contact: dict, time: float, duration: float) -> bool:
@@ -108,10 +119,12 @@ def evaluate_animation(rig: RigAsset, clip: dict | str, time: float, *, loop=Fal
     reports = []
     if contacts:
         chains = {c['id']: c for c in controller_data['ik']}
+        pole_pose = deepcopy(pose)  # Contact solves may rotate the root.
         for contact in clip['contacts']:
             if not contact_is_active(contact, local_time, duration):continue
             target = np.array(contact['target'])+cycles*root_cycle
-            result = solve_ik(rig.skeleton, pose, chains[contact['chain']], target,
+            chain = chains[contact['chain']]
+            result = solve_ik(rig.skeleton, pose, chain, target, contact_pose=pole_pose,
                               constraints=ordered, orientation=contact.get('orientation'))
             pose = result.pose
             reports.append(dict(id=contact['id'], chain=contact['chain'], target=target.tolist(),
@@ -196,7 +209,7 @@ def clip_from_poses(rig: RigAsset, identifier: str, times: list[float], poses: l
     if not tracks:
         bone = rig.skeleton['bones'][0]
         tracks = [dict(schema_version=1, target=bone['id'], path='rotation', interpolation='LINEAR',
-                       times=[times[0], times[-1]], values=[bone['rest']['rotation']]*2)]
+                       times=[times[0], times[-1]], values=[list(bone['rest']['rotation']) for _ in range(2)])]
     if provenance is None:
         from rig_errors import timestamp
         provenance=dict(schema_version=1, tool_version='1.0.0', operation='Authored pose keyframes', created_at=timestamp(), input_hashes={}, ancestry=[])

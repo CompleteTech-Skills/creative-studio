@@ -13,7 +13,7 @@ import numpy as np
 from rig_contracts import DEFAULT_LIMITS
 from rig_errors import RigError, require, slug, timestamp
 from rig_geometry import analyze_geometry, vertex_normals
-from rig_gltf import GltfDocument, _index, node_matrix, read_gltf, scene_graph
+from rig_gltf import GltfDocument, _index, extras_object, node_matrix, read_gltf, scene_graph
 from rig_math import EPS, IDENTITY_Q, decompose, qmatrix, transform_points
 from rig_models import Geometry, Mesh, SkinWeights, TextureImage, validate_geometry
 from rig_skeleton import evaluate_fk, validate_skeleton
@@ -162,7 +162,7 @@ def _decode_texture(data: bytes, limits: dict, total_pixels: int = 0) -> tuple[s
         raise RigError('RIG_LIMIT_TEXTURE', 'Texture exceeds Pillow decoding safeguards.') from exc
     except MemoryError as exc:
         raise RigError('RIG_LIMIT_TEXTURE', 'Texture working-memory allocation failed.') from exc
-    except (OSError, ValueError, SyntaxError, zlib.error) as exc:
+    except (OSError, ValueError, SyntaxError, IndexError, zlib.error) as exc:  # IndexError: cut-short iCCP chunk.
         raise RigError('RIG_TEXTURE_DECODE', 'Texture pixels or container cannot be decoded: ' + str(exc)) from exc
 
 
@@ -280,7 +280,7 @@ def _import_skeleton(document: GltfDocument, parents, world, order, scale, repai
     order = [i for i in order if i in needed]
     ids, used = {}, set()
     for i in order:
-        extra = nodes[i].get('extras', {}).get('hatchBone', {})
+        extra = extras_object(nodes[i], 'hatchBone')
         name = extra.get('id', f'node-{i}-'+slug(nodes[i].get('name', 'joint')))
         require(isinstance(name, str) and name not in used, 'RIG_DUPLICATE_BONE', 'Imported bone identity is repeated.')
         ids[i] = name;used.add(name)
@@ -295,7 +295,7 @@ def _import_skeleton(document: GltfDocument, parents, world, order, scale, repai
                           rest=decompose(np.eye(4)), head=[0., 0., 0.], tail=[0., .01, 0.], length=.01,
                           roll=0., deform=False, mirror=None, evidence=dict(source='existing-rig', reference='Common scene root', confidence=1.)))
     for i in order:
-        n = nodes[i];extra = n.get('extras', {}).get('hatchBone', {})
+        n = nodes[i];extra = extras_object(n, 'hatchBone')
         head = normalized[i][:3, 3]
         children = [c for c in n.get('children', []) if c in normalized and np.linalg.norm(normalized[c][:3, 3]-head) > 1e-7]
         if 'tail' in extra:tail = np.asarray(extra['tail'], dtype=float)*scale
@@ -338,6 +338,7 @@ def _animations(document, ids, node_meshes, geometry, parents, scale):
             interpolation = sampler.get('interpolation', 'LINEAR')
             require(interpolation in ('STEP', 'LINEAR', 'CUBICSPLINE'), 'RIG_INTERPOLATION', 'Unsupported interpolation.')
             raw = document.accessor(sampler['output']).astype(float)
+            output = document.json['accessors'][_index(sampler['output'], len(document.json['accessors']), 'accessor')]
             targets = node_meshes.get(node, []) if path == 'weights' else [ids.get(node)]
             require(bool(targets) and all(t is not None for t in targets), 'RIG_ANIMATION_REFERENCE', 'Animation references unavailable geometry or bones.')
             for destination in targets:
@@ -345,6 +346,15 @@ def _animations(document, ids, node_meshes, geometry, parents, scale):
                 require(width > 0 and raw.size == len(times)*width*(3 if interpolation == 'CUBICSPLINE' else 1),
                         'RIG_ANIMATION_VALUES', 'Animation output count does not match its target/time base.')
                 values = raw.reshape(len(times), 3, width) if interpolation == 'CUBICSPLINE' else raw.reshape(len(times), width)
+                component_max = {5120: 127, 5121: 255, 5122: 32767, 5123: 65535}.get(output.get('componentType'))
+                if path == 'rotation' and output.get('normalized', False) and component_max:
+                    keys = values[:, 1] if interpolation == 'CUBICSPLINE' else values
+                    lengths = np.linalg.norm(keys, axis=1)
+                    # Four components rounded by at most half a step give a vector
+                    # error of at most one step, hence the same bound on its norm.
+                    require(np.all(np.abs(lengths-1) <= 1/component_max + 1e-12),
+                            'RIG_QUATERNION', 'Rotation keyframes must be unit quaternions within quantization error.')
+                    keys /= lengths[:, None]
                 if path in ('translation', 'scale') and node not in parents:values = values*scale
                 item = dict(schema_version=1, target=destination, path=path, interpolation=interpolation, times=times.tolist())
                 if interpolation == 'CUBICSPLINE':
@@ -540,13 +550,14 @@ def _gltf_model(path, *, scale=1., limits=None, source_reader=None, _animation_t
             require(indices.dtype.kind in 'iu' and len(indices) % 3 == 0, 'RIG_TRIANGLES', 'Triangle indices must be unsigned scalar triplets.')
             triangles = indices.reshape(-1, 3).astype(np.int64)
             name = f'mesh-{node_id}-{primitive_index}'
-            native_id = source_mesh.get('extras', {}).get('hatchMeshId')
+            native_id = extras_object(source_mesh).get('hatchMeshId')
             if native_id and native_id not in geometry.by_id():name = native_id
-            region = source_mesh.get('extras', {}).get('hatchRegion', '')
+            region = extras_object(source_mesh).get('hatchRegion', '')
             matrix = np.diag([scale, scale, scale, 1.]) @ world[node_id]
             skin = None
             if 'skin' in node:
-                original = document.json['skins'][_index(node['skin'], len(document.json.get('skins', [])), 'skin')]
+                skins = document.json.get('skins', [])
+                original = skins[_index(node['skin'], len(skins), 'skin')]
                 joints = original['joints']
                 matrices = document.accessor(original['inverseBindMatrices']).reshape(-1, 4, 4).transpose(0, 2, 1) if 'inverseBindMatrices' in original else np.tile(np.eye(4), (len(joints), 1, 1))
                 require(len(matrices) >= len(joints), 'RIG_BIND_MATRIX', 'Imported inverse bind array is incomplete.')
@@ -592,7 +603,8 @@ def _gltf_model(path, *, scale=1., limits=None, source_reader=None, _animation_t
                     if semantic == 'TANGENT':values[:, 3] *= np.sign(np.linalg.det(matrix[:3, :3]))
                 elif semantic == 'COLOR_0' and values.shape[1] == 3:values = np.c_[values, np.ones(len(values))]
                 decoded_attributes[semantic] = values
-            morphs = {};target_names = source_mesh.get('extras', {}).get('targetNames', [])
+            morphs = {};target_names = extras_object(source_mesh).get('targetNames')
+            if not isinstance(target_names, list):target_names = []
             for i, target in enumerate(primitive.get('targets', [])):
                 morph_name = slug(target_names[i]) if i < len(target_names) else f'morph-{i}'
                 require(morph_name not in morphs, 'RIG_MORPH_NAME', 'Morph names collide after portable normalization.')
@@ -631,8 +643,8 @@ def _gltf_model(path, *, scale=1., limits=None, source_reader=None, _animation_t
     report.update(import_format=Path(path).suffix.lower(), scale_conversion=scale,
                   preserved_existing_rig=skeleton is not None, preserved_animation_clips=len(clips),
                   source_sha256=document.source_sha256, warnings=document.warnings)
-    extra = document.json.get('asset', {}).get('extras', {})
-    report['fixture'] = bool(extra.get('hatchSource', {}).get('fixture', False) or extra.get('hatchRig', {}).get('fixture', False))
+    report['fixture'] = any(bool(extras_object(document.json['asset'], key).get('fixture'))
+                            for key in ('hatchSource', 'hatchRig'))
     if _animation_targets is not None:
         _animation_targets.update(bones=ids, meshes=node_meshes)
     return ImportedModel(geometry, document.dependencies, skeleton, weights, clips, report)
@@ -652,5 +664,10 @@ def load_character_model(path: str | Path, *, scale=1., limits=None, blender=Non
         from rig_blender import import_blend
         return import_blend(path, scale=scale, limits=limits, executable=blender)
     require(suffix in ('.gltf', '.glb'), 'RIG_FORMAT', 'Supported model inputs are GLB, glTF, OBJ and Blender.')
-    return _gltf_model(path, scale=scale, limits=limits, source_reader=source_reader,
-                       _animation_targets=_animation_targets)
+    try:
+        return _gltf_model(path, scale=scale, limits=limits, source_reader=source_reader,
+                           _animation_targets=_animation_targets)
+    except RigError:
+        raise
+    except (AttributeError, TypeError, ValueError, KeyError, IndexError, OverflowError, RecursionError) as exc:
+        raise RigError('RIG_GLTF_DECODE', 'Malformed glTF data: ' + type(exc).__name__) from None

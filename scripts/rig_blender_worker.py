@@ -55,11 +55,11 @@ def inspect_scene(job):
             mesh_id=obj.data.get('hatchMeshId',obj.name)
             indices=request.get('vertices',{}).get(mesh_id)
             if indices is not None:
-                sample['meshes'][mesh_id]=[canonical(evaluated.matrix_world@mesh.vertices[i].co) for i in indices]
+                sample['meshes'][mesh_id]=[canonical(evaluated.matrix_world @ mesh.vertices[i].co) for i in indices]
             evaluated.to_mesh_clear()
         for arm in armatures:
             for name in request.get('bones',[]):
-                if name in arm.pose.bones:sample['bones'][name]=canonical(arm.matrix_world@arm.pose.bones[name].head)
+                if name in arm.pose.bones:sample['bones'][name]=canonical(arm.matrix_world @ arm.pose.bones[name].head)
         report['samples'].append(sample)
     return report
 
@@ -152,6 +152,10 @@ def main():
     job_path=Path(sys.argv[sys.argv.index('--')+1]);job=json.loads(job_path.read_text())
     if bpy.app.version[:2]!=(4,5):raise ValueError('Supported Blender version is 4.5 LTS')
     mode=job['mode']
+    if mode in ('model3d-create', 'model3d-edit', 'model3d-export'):
+        from runpy import run_path
+        worker = run_path(str(Path(__file__).with_name('model3d_blender_worker.py')))
+        return worker['run'](job, blender, export_glb)
     if mode=='create':
         bpy.ops.object.select_all(action='SELECT');bpy.ops.object.delete(use_global=False)
         bpy.context.scene.render.fps=job.get('fps',24);bpy.context.scene.frame_start=0
@@ -179,7 +183,9 @@ def main():
                     for track in owner.animation_data.nla_tracks:track.mute=False;track.is_solo=False
         export_glb(job['export'])
     report['ok']=report['armatures']>0 and report['armature_modifiers']>0 and report['vertex_groups']>0
-    if mode=='import':report['ok']=report['meshes']>0
+    if mode=='import':
+        report['ok']=report['meshes']>0
+        report['fixture']=any(obj.get('hatchFixture') is True for obj in bpy.data.objects)
     Path(job['report']).write_text(json.dumps(report,indent=2))
 
 

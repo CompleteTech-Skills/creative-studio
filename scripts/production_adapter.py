@@ -6,6 +6,9 @@ remain in the production project; edited art needs an explicit new asset version
 """
 from __future__ import annotations
 
+from contextlib import contextmanager
+import errno
+from html import escape
 import io
 import json
 import math
@@ -15,14 +18,15 @@ import shutil
 import stat
 import subprocess
 import tempfile
-import xml.etree.ElementTree as ET
 import zipfile
 
+from defusedxml import ElementTree as DefusedET
+from defusedxml.common import DefusedXmlException
 from PIL import Image, ImageChops
 
-from production_render import (MAX_FRAME_PIXELS, MAX_RENDER_FRAMES, _color,
+from production_render import (MAX_FRAME_PIXELS, MAX_RENDER_FRAMES, NonRegularFileError, _color,
     _output_record_valid, _wave_info, atomic_json, file_hash, fps_fraction,
-    safe_path, sample_at_frame, validate_render)
+    open_regular_file, path_free_errors, reader_path, resolve_existing, safe_path, sample_at_frame, validate_render)
 
 ADAPTER_VERSION = "1.0.0"
 MAX_ARCHIVE_BYTES = 1024 * 1024 * 1024
@@ -43,6 +47,10 @@ def _png_bytes(image):
     return stream.getvalue()
 
 
+def _xml_attrs(attributes):
+    return " ".join(f'{key}="{escape(str(value), quote=True)}"' for key, value in attributes.items())
+
+
 def _zip_write(archive, name, data, compression=zipfile.ZIP_DEFLATED):
     info = zipfile.ZipInfo(name, date_time=(1980, 1, 1, 0, 0, 0))
     info.compress_type = compression
@@ -50,10 +58,17 @@ def _zip_write(archive, name, data, compression=zipfile.ZIP_DEFLATED):
     archive.writestr(info, data)
 
 
+@path_free_errors("render-manifest.json cannot be read")
+def _read_render_manifest(render_dir):
+    with open_regular_file(render_dir/"render-manifest.json", "render-manifest.json") as (stream, _):
+        return json.loads(stream.read().decode("utf-8"))
+
+
+@path_free_errors("OpenRaster export cannot access a file")
 def export_openraster(render_dir, frame_index, destination):
     """Export an exact rendered frame's separated layers as OpenRaster 0.0.6."""
     render_dir = Path(render_dir).resolve()
-    manifest = json.loads((render_dir/"render-manifest.json").read_text("utf-8"))
+    manifest = _read_render_manifest(render_dir)
     if type(frame_index) is not int or not 0 <= frame_index < len(manifest["frames"]):
         raise ValueError("OpenRaster frame index is outside the completed render range")
     entry = manifest["frames"][frame_index]
@@ -69,33 +84,52 @@ def export_openraster(render_dir, frame_index, destination):
     size_bytes = sum(safe_path(render_dir, layer["path"]).stat().st_size for layer in entry["layers"])
     if size_bytes > MAX_ARCHIVE_BYTES//2:
         raise ValueError("OpenRaster layer payload exceeds adapter allocation budget")
-    image_xml = ET.Element("image", {"version": "0.0.6", "w": str(width), "h": str(height),
-                                      "name": manifest.get("scene_id", "scene")+" frame "+str(frame_index)})
-    stack = ET.SubElement(image_xml, "stack")
     destination = Path(destination)
     destination.parent.mkdir(parents=True, exist_ok=True)
     temporary = destination.with_name(destination.name+".partial")
     layer_records = []
+    layer_elements = []
     with zipfile.ZipFile(temporary, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as archive:
         _zip_write(archive, "mimetype", b"image/openraster", zipfile.ZIP_STORED)
         for index, layer in enumerate(reversed(entry["layers"])):
             relative = f"data/layer{index:04d}.png"
-            ET.SubElement(stack, "layer", {"name": layer["id"], "src": relative, "x": "0", "y": "0",
-                                           "opacity": "1.0", "visibility": "visible", "composite-op": "svg:src-over"})
-            _zip_write(archive, relative, safe_path(render_dir, layer["path"]).read_bytes())
+            layer_elements.append(
+                "<layer " + _xml_attrs({
+                    "name": layer["id"], "src": relative, "x": "0", "y": "0",
+                    "opacity": "1.0", "visibility": "visible", "composite-op": "svg:src-over",
+                }) + " />"
+            )
+            with open_regular_file(safe_path(render_dir, layer["path"]), layer["path"]) as (stream, _):
+                _zip_write(archive, relative, stream.read())
             layer_records.append({"name": layer["id"], "src": relative, "source_sha256": layer["sha256"]})
         background = _color(manifest["settings"]["background"])
         if background[3]:
             relative = "data/background.png"
-            ET.SubElement(stack, "layer", {"name": "Render background", "src": relative,
-                                           "x": "0", "y": "0", "opacity": "1.0", "visibility": "visible",
-                                           "composite-op": "svg:src-over"})
+            layer_elements.append(
+                "<layer " + _xml_attrs({
+                    "name": "Render background", "src": relative, "x": "0", "y": "0",
+                    "opacity": "1.0", "visibility": "visible", "composite-op": "svg:src-over",
+                }) + " />"
+            )
             image = Image.new("RGBA", (width, height), background)
             _zip_write(archive, relative, _png_bytes(image))
             image.close()
-        _zip_write(archive, "stack.xml", ET.tostring(image_xml, encoding="utf-8", xml_declaration=True))
-        _zip_write(archive, "mergedimage.png", safe_path(render_dir, entry["path"]).read_bytes())
-        with Image.open(safe_path(render_dir, entry["path"])) as opened:
+        image_attrs = _xml_attrs({
+            "version": "0.0.6",
+            "w": str(width),
+            "h": str(height),
+            "name": manifest.get("scene_id", "scene") + " frame " + str(frame_index),
+        })
+        stack_xml = (
+            "<?xml version='1.0' encoding='utf-8'?>\n"
+            + f"<image {image_attrs}><stack>"
+            + "".join(layer_elements)
+            + "</stack></image>"
+        ).encode("utf-8")
+        _zip_write(archive, "stack.xml", stack_xml)
+        with open_regular_file(safe_path(render_dir, entry["path"]), entry["path"]) as (stream, _):
+            _zip_write(archive, "mergedimage.png", stream.read())
+        with open_regular_file(safe_path(render_dir, entry["path"]), entry["path"]) as (stream, _), Image.open(stream) as opened:
             thumbnail = opened.convert("RGBA")
             thumbnail.thumbnail((256, 256), Image.Resampling.LANCZOS)
             _zip_write(archive, "Thumbnails/thumbnail.png", _png_bytes(thumbnail))
@@ -103,7 +137,7 @@ def export_openraster(render_dir, frame_index, destination):
     temporary.replace(destination)
     composed, restored = read_openraster(destination)
     try:
-        with Image.open(safe_path(render_dir, entry["path"])) as opened:
+        with open_regular_file(safe_path(render_dir, entry["path"]), entry["path"]) as (stream, _), Image.open(stream) as opened:
             same = composed.tobytes() == opened.convert("RGBA").tobytes()
     finally:
         composed.close()
@@ -121,27 +155,63 @@ def _member_path(value):
         raise ValueError("unsafe archive member path")
     path = PurePosixPath(value)
     if path.is_absolute() or ".." in path.parts or ":" in value or value != path.as_posix():
-        raise ValueError("unsafe archive member path: " + value)
+        raise ValueError("unsafe archive member path")
     return path
 
 
+class _ZipInput:
+    """Keep stream faults visible when ZipFile catches OSError in its end-record search."""
+
+    def __init__(self, stream, size):
+        self.stream = stream
+        self.size = size
+
+    def seek(self, offset, whence=os.SEEK_SET):
+        try:
+            return self.stream.seek(offset, whence)
+        except OSError as exc:
+            # ZIP probes before the beginning of short, malformed archives.
+            if exc.errno == errno.EINVAL and whence == os.SEEK_END and offset < -self.size:
+                raise
+            raise ValueError("OpenRaster file cannot be read") from exc
+
+    def read(self, size=-1):
+        try:
+            return self.stream.read(size)
+        except OSError as exc:
+            raise ValueError("OpenRaster file cannot be read") from exc
+
+    def tell(self):
+        try:
+            return self.stream.tell()
+        except OSError as exc:
+            raise ValueError("OpenRaster file cannot be read") from exc
+
+    def seekable(self):
+        return self.stream.seekable()
+
+
+@contextmanager
+def _open_openraster_zip(source):
+    with open_regular_file(source, "OpenRaster file") as (stream, info):
+        if info.st_size > MAX_ARCHIVE_BYTES:
+            raise ValueError("OpenRaster file exceeds 1 GiB bound")
+        try:
+            archive = zipfile.ZipFile(_ZipInput(stream, info.st_size))
+        except zipfile.BadZipFile as exc:
+            raise ValueError("invalid OpenRaster ZIP wrapper") from exc
+        with archive:
+            yield archive
+
+
+@path_free_errors("OpenRaster file cannot be read")
 def read_openraster(source):
     """Validate a bounded source-over ORA and reconstruct it without extraction.
 
     Integer offsets, visibility, opacity and isolated groups remain editable.
     Unsupported blending/effects fail instead of being silently approximated.
     """
-    from defusedxml import ElementTree as SafeET
-    from defusedxml.common import DefusedXmlException
-
-    source = Path(source)
-    if source.stat().st_size > MAX_ARCHIVE_BYTES:
-        raise ValueError("OpenRaster file exceeds 1 GiB bound")
-    try:
-        archive = zipfile.ZipFile(source)
-    except zipfile.BadZipFile as exc:
-        raise ValueError("invalid OpenRaster ZIP wrapper") from exc
-    with archive:
+    with _open_openraster_zip(source) as archive:
         infos = archive.infolist()
         names = [entry.filename for entry in infos]
         if not infos or len(infos) > MAX_ARCHIVE_MEMBERS or len(set(names)) != len(names):
@@ -150,7 +220,7 @@ def read_openraster(source):
             raise ValueError("OpenRaster decompressed content exceeds 1 GiB bound")
         for entry in infos:
             if entry.orig_filename != entry.filename:
-                raise ValueError("unsafe normalized OpenRaster member: " + entry.orig_filename)
+                raise ValueError("unsafe normalized OpenRaster member")
             _member_path(entry.filename.rstrip("/"))
             if stat.S_ISLNK(entry.external_attr >> 16) or entry.compress_type not in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED):
                 raise ValueError("OpenRaster links and nonbaseline compression are unsupported")
@@ -162,9 +232,9 @@ def read_openraster(source):
             raise ValueError("OpenRaster XML exceeds 1 MiB bound")
         xml = archive.read("stack.xml")
         try:
-            root = SafeET.fromstring(xml, forbid_dtd=True, forbid_entities=True, forbid_external=True)
+            root = DefusedET.fromstring(xml, forbid_dtd=True, forbid_entities=True, forbid_external=True)
             width, height = int(root.attrib["w"]), int(root.attrib["h"])
-        except (ET.ParseError, DefusedXmlException, KeyError, ValueError) as exc:
+        except (DefusedET.ParseError, DefusedXmlException, KeyError, ValueError) as exc:
             raise ValueError("OpenRaster stack XML or dimensions are invalid") from exc
         if root.tag != "image" or min(width, height) < 1 or width*height > MAX_FRAME_PIXELS:
             raise ValueError("OpenRaster image dimensions exceed raster budget")
@@ -272,38 +342,44 @@ def export_editor_handoff(render_dir, destination, *, selected_frames=None):
     snapshots = [export_openraster(render_dir, frame, destination/"drawings"/f"frame-{frame:06d}.ora")
                  for frame in selected_frames]
     fps = manifest["fps"]
-    instructions = f"""# Krita editing handoff
-
-This handoff contains {'synthetic test fixtures' if manifest['fixture'] else 'production raster artwork'}.
-Adapter tests are format and pixel checks. They do not confer visual approval.
-
-## Edit drawings
-
-Open a `drawings/frame-NNNNNN.ora` in Krita. Paint layers preserve draw order;
-transforms, masks and camera motion are baked into pixels. Save a working KRA.
-Export edits to transparent PNG, import as a new asset version, and review them.
-
-## Edit animation
-
-Create a {manifest['resolution'][0]} × {manifest['resolution'][1]} 8-bit sRGB document.
-Set the animation rate to {fps['numerator']}/{fps['denominator']} fps and end frame to
-{manifest['frame_count']-1}. Use File → Import Animation Frames, select every numbered
-PNG in `animation/`, ascending numerical order, start at 0, step 1.
-Load `audio.wav` from the Timeline audio menu. Keep the WAV beside the document;
-Krita stores its path. If your editor cannot represent this rational frame rate,
-preserve the PNG/WAV master and use an editor that can conform its exact timing.
-
-The numbered animation frames are flattened. OpenRaster provides drawing edits;
-neither import reconstructs the source rig or an editable transform timeline.
-
-## Official format and consumer references
-
-- OpenRaster file layout: {SOURCES['openraster_files']}
-- OpenRaster layer stack: {SOURCES['openraster_stack']}
-- Krita frame import: {SOURCES['krita_frames']}
-- Krita audio: {SOURCES['krita_audio']}
-- Krita local export command: {SOURCES['krita_cli']}
-"""
+    kind_label = "synthetic test fixtures" if manifest["fixture"] else "production raster artwork"
+    resolution_text = f"{manifest['resolution'][0]} × {manifest['resolution'][1]}"
+    rate_text = f"{fps['numerator']}/{fps['denominator']}"
+    end_frame = manifest["frame_count"] - 1
+    instructions = "\n".join([
+        "# Krita editing handoff",
+        "",
+        f"This handoff contains {kind_label}.",
+        "Adapter tests are format and pixel checks. They do not confer visual approval.",
+        "",
+        "## Edit drawings",
+        "",
+        "Open a `drawings/frame-NNNNNN.ora` in Krita. Paint layers preserve draw order;",
+        "transforms, masks and camera motion are baked into pixels. Save a working KRA.",
+        "Export edits to transparent PNG, import as a new asset version, and review them.",
+        "",
+        "## Edit animation",
+        "",
+        f"Create a {resolution_text} 8-bit sRGB document.",
+        f"Set the animation rate to {rate_text} fps and end frame to",
+        f"{end_frame}. Use File → Import Animation Frames, select every numbered",
+        "PNG in `animation/`, ascending numerical order, start at 0, step 1.",
+        "Load `audio.wav` from the Timeline audio menu. Keep the WAV beside the document;",
+        "Krita stores its path. If your editor cannot represent this rational frame rate,",
+        "preserve the PNG/WAV master and use an editor that can conform its exact timing.",
+        "",
+        "The numbered animation frames are flattened. OpenRaster provides drawing edits;",
+        "neither import reconstructs the source rig or an editable transform timeline.",
+        "",
+        "## Official format and consumer references",
+        "",
+        f"- OpenRaster file layout: {SOURCES['openraster_files']}",
+        f"- OpenRaster layer stack: {SOURCES['openraster_stack']}",
+        f"- Krita frame import: {SOURCES['krita_frames']}",
+        f"- Krita audio: {SOURCES['krita_audio']}",
+        f"- Krita local export command: {SOURCES['krita_cli']}",
+        "",
+    ])
     (destination/"EDITING.md").write_text(instructions, encoding="utf-8")
     files = {path.relative_to(destination).as_posix(): file_hash(path)
              for path in sorted(destination.rglob("*")) if path.is_file()}
@@ -323,27 +399,48 @@ neither import reconstructs the source rig or an editable transform timeline.
     return result
 
 
+@path_free_errors("handoff.json cannot be read")
+def _read_handoff_manifest(destination):
+    handoff = safe_path(destination, "handoff.json")
+    with open_regular_file(handoff, "handoff.json") as (stream, _):
+        return json.loads(stream.read().decode("utf-8"))
+
+
+@path_free_errors("editor handoff cannot be read")
 def validate_handoff(destination):
     """Verify retained source identity, actual animation timing, audio and ORA pixels."""
-    destination = Path(destination).resolve()
-    manifest = json.loads(safe_path(destination, "handoff.json").read_text("utf-8"))
+    destination = resolve_existing(reader_path(destination))
+    manifest = _read_handoff_manifest(destination)
     if manifest.get("schema_version") != 1 or manifest.get("kind") != "krita-portable-handoff":
         raise ValueError("unsupported editor handoff")
-    actual = set()
-    for path in destination.rglob("*"):
-        relative = path.relative_to(destination)
-        # Consumer evidence is auxiliary only at its designated root path.
-        # Check even excluded paths so a forged evidence symlink cannot redirect
-        # a later real consumer export outside this handoff.
-        safe_path(destination, relative.as_posix())
-        if not path.is_file():
-            if not path.is_dir():
-                raise ValueError("handoff contains an unsupported special file")
-            continue
-        if relative.as_posix() in ("handoff.json", "consumer-integration.json") or relative.parts[0] == "consumer-evidence":
-            continue
-        actual.add(relative.as_posix())
-    if actual != set(manifest["files"]):
+    actual, frames = set(), []
+    directories = [destination]
+    animation = Path("animation")
+    while directories:
+        with os.scandir(directories.pop()) as entries:
+            for entry in entries:
+                path = Path(entry.path)
+                relative = path.relative_to(destination)
+                name = relative.as_posix()
+                # Check excluded consumer evidence too, before descending into directories.
+                safe_path(destination, name)
+                if relative.parent == animation and relative.match("*.png"):
+                    frames.append(path)
+                mode = entry.stat(follow_symlinks=False).st_mode
+                if stat.S_ISDIR(mode):
+                    directories.append(path)
+                    continue
+                if not stat.S_ISREG(mode):
+                    raise NonRegularFileError("handoff contains an unsupported special file")
+                if name in ("handoff.json", "consumer-integration.json") or relative.parts[0] == "consumer-evidence":
+                    continue
+                actual.add(name)
+    expected_files = set(manifest["files"])
+    if actual != expected_files:
+        # Distinguish unreadable or missing files from unexpected inventory.
+        for name in sorted(expected_files - actual):
+            if not stat.S_ISREG(safe_path(destination, name).stat().st_mode):
+                raise NonRegularFileError("handoff member is not a regular file")
         raise ValueError("handoff file inventory differs; record edited assets as new versions")
     total = 0
     for name, digest in manifest["files"].items():
@@ -351,13 +448,14 @@ def validate_handoff(destination):
         total += path.stat().st_size
         if total > MAX_HANDOFF_BYTES:
             raise ValueError("editor handoff exceeds 2 GiB file budget")
-        if not path.is_file() or file_hash(path) != digest:
+        if file_hash(path) != digest:
             raise ValueError("editor handoff file missing or changed: " + name)
     retained = safe_path(destination, "source-render-manifest.json")
     if ("source-render-manifest.json" not in manifest["files"]
             or file_hash(retained) != manifest.get("source_render_manifest_sha256")):
         raise ValueError("handoff source render manifest hash does not match retained evidence")
-    source = json.loads(retained.read_text("utf-8"))
+    with open_regular_file(retained, "source-render-manifest.json") as (stream, _):
+        source = json.loads(stream.read().decode("utf-8"))
     if (source.get("schema_version") != 1 or source.get("kind") not in ("scene-render", "shot-render")
             or source.get("status") != "complete"):
         raise ValueError("handoff source render manifest must describe a completed supported render")
@@ -377,13 +475,13 @@ def validate_handoff(destination):
         raise ValueError("retained source settings disagree with frame timing or resolution")
     if manifest.get("animation") != {"pattern": "animation/%06d.png", "start_frame": 0, "step": 1}:
         raise ValueError("handoff animation import settings change source frame timing")
-    frames = sorted((destination/"animation").glob("*.png"))
+    frames.sort()
     if [path.name for path in frames] != [f"{index:06d}.png" for index in range(count)]:
         raise ValueError("editor frame sequence does not reconstruct exact ordering")
     for entry, path in zip(source["frames"], frames):
         if file_hash(path) != entry["sha256"]:
             raise ValueError("handoff animation differs from retained source frame: " + str(entry["index"]))
-        with Image.open(path) as image:
+        with open_regular_file(path, "handoff frame") as (stream, _), Image.open(stream) as image:
             if image.format != "PNG" or image.mode != "RGBA" or list(image.size) != size:
                 raise ValueError("handoff frame format/resolution/alpha differs from source contract")
             image.verify()
@@ -410,7 +508,8 @@ def validate_handoff(destination):
             raise ValueError("handoff drawing hashes do not match retained file and source frame")
         reconstructed, info = read_openraster(path)
         try:
-            with Image.open(destination/"animation"/f"{index:06d}.png") as frame:
+            frame_path = destination/"animation"/f"{index:06d}.png"
+            with open_regular_file(frame_path, "handoff frame") as (stream, _), Image.open(stream) as frame:
                 if (list(reconstructed.size) != size or reconstructed.tobytes() != frame.convert("RGBA").tobytes()
                         or not info["merged_image_matches"]):
                     raise ValueError("OpenRaster roundtrip disagrees with numbered PNG frame")
@@ -419,6 +518,23 @@ def validate_handoff(destination):
     return {"ok": True, "exported_assets": True, "adapter_roundtrip_tested": True,
             "frame_count": len(frames), "drawings": len(manifest["drawings"]),
             "application_integration": "not-performed", "handoff_sha256": file_hash(destination/"handoff.json")}
+
+
+class _KritaCleanupError(Exception):
+    def __init__(self, error_number):
+        self.error_number = error_number
+
+
+@contextmanager
+def _krita_temporary_directory():
+    temporary = tempfile.TemporaryDirectory(prefix="hatch-krita-")
+    try:
+        yield temporary.name
+    finally:
+        try:
+            temporary.cleanup()
+        except OSError as exc:
+            raise _KritaCleanupError(exc.errno) from None
 
 
 def exercise_krita(destination, *, executable=None, timeout=60):
@@ -445,24 +561,30 @@ def exercise_krita(destination, *, executable=None, timeout=60):
     evidence.mkdir(exist_ok=True)
     source = safe_path(destination, manifest["drawings"][0]["path"])
     commands = []
+    stage = "temporary setup"
     try:
-        with tempfile.TemporaryDirectory(prefix="hatch-krita-") as temporary:
+        with _krita_temporary_directory() as temporary:
             environment = dict(os.environ)
             environment.update({"QT_QPA_PLATFORM": "offscreen", "XDG_CONFIG_HOME": temporary+"/config",
                                 "XDG_CACHE_HOME": temporary+"/cache", "XDG_DATA_HOME": temporary+"/data"})
+            stage = "invocation"
             version = subprocess.run([str(executable), "--version"], env=environment, capture_output=True,
                                      text=True, timeout=timeout)
             report["version"] = (version.stdout+version.stderr).strip()[:1000]
             for suffix in ("png", "ora"):
                 output = output_paths[suffix]
                 command = [str(executable), str(source), "--export", "--export-filename", str(output)]
+                stage = "invocation"
                 run = subprocess.run(command, env=environment, capture_output=True, text=True, timeout=timeout)
                 commands.append({"arguments": ["krita", source.name, "--export", "--export-filename", output.name],
                                  "returncode": run.returncode, "diagnostics": (run.stdout+run.stderr)[-4000:]})
+                stage = "output verification"
                 if run.returncode or not output.is_file():
                     raise ValueError("Available Krita could not import and export the layered snapshot.")
+            stage = "output verification"
             original, original_info = read_openraster(source)
             restored, restored_info = read_openraster(evidence/"krita-roundtrip.ora")
+            stage = "PNG verification"
             with Image.open(evidence/"krita-roundtrip.png") as output:
                 exported = output.convert("RGBA")
                 same_size = exported.size == original.size and restored.size == original.size
@@ -472,11 +594,22 @@ def exercise_krita(destination, *, executable=None, timeout=60):
                 exported.close()
             original.close()
             restored.close()
+            stage = "output verification"
             layers_preserved = restored_info["layer_count"] == original_info["layer_count"]
             report.update(application_integration="verified" if same_size and maximum <= 1 and restored_delta <= 1 and layers_preserved else "failed",
                           commands=commands, maximum_png_channel_difference=maximum,
                           maximum_ora_channel_difference=restored_delta, layers_preserved=layers_preserved)
-    except (OSError, subprocess.TimeoutExpired, ValueError) as exc:
+    except _KritaCleanupError as exc:
+        reason = os.strerror(exc.error_number) if isinstance(exc.error_number, int) else "system error"
+        report.update(application_integration="failed", commands=commands, reason="Krita temporary cleanup failed: " + reason)
+    except OSError as exc:
+        reason = os.strerror(exc.errno) if isinstance(exc.errno, int) else "system error"
+        if stage == "PNG verification" and exc.errno is None:
+            reason = "unreadable PNG output"
+        report.update(application_integration="failed", commands=commands, reason="Krita " + stage + " failed: " + reason)
+    except subprocess.TimeoutExpired:
+        report.update(application_integration="failed", commands=commands, reason="Krita invocation timed out.")
+    except ValueError as exc:
         report.update(application_integration="failed", commands=commands, reason=str(exc))
     atomic_json(report_path, report)
     return report

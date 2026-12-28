@@ -58,13 +58,18 @@ def build():
     from model3d_mesh_contracts import schemas as model3d_mesh_schemas
     from director_contracts import schemas as director_schemas
     from director_graph import schemas as director_graph_schemas
+    from cloth_pattern_contracts import schemas as cloth_pattern_schemas
     from director_planner import schemas as director_planner_schemas
     from lookdev_contracts import schemas as lookdev_schemas
+    from pbr_library_contracts import schemas as pbr_library_schemas
     from scene3d_contracts import schemas as scene3d_schemas
+    from midi_contracts import schemas as midi_schemas
     from cinematics3d_contracts import schemas as cinematics3d_schemas
     from editor3d_contracts import schemas as editor3d_schemas
+    from typography_contracts import schemas as typography_schemas
     from render3d_contracts import schemas as render3d_schemas
     from animation3d_contracts import schemas as animation3d_schemas
+    from vector_rig2d_contracts import schemas as vector_rig2d_schemas
     from continuity_capabilities import schemas as continuity_capability_schemas
     return {ROOT/'profiles/profile.schema.json':profile,ROOT/'profiles/asset-inputs.schema.json':inputs,
             ROOT/'profiles/style-catalog.schema.json':catalog_schema(),
@@ -74,13 +79,18 @@ def build():
             **{ROOT / 'profiles' / name: value for name, value in model3d_mesh_schemas().items()},
             **{ROOT / 'profiles' / name: value for name, value in director_schemas().items()},
             **{ROOT / 'profiles' / name: value for name, value in director_graph_schemas().items()},
+            **{ROOT / 'profiles' / name: value for name, value in cloth_pattern_schemas().items()},
             **{ROOT / 'profiles' / name: value for name, value in director_planner_schemas().items()},
             **{ROOT / 'profiles' / name: value for name, value in lookdev_schemas().items()},
+            **{ROOT / 'profiles' / name: value for name, value in pbr_library_schemas().items()},
             **{ROOT / 'profiles' / name: value for name, value in scene3d_schemas().items()},
+            **{ROOT / 'profiles' / name: value for name, value in midi_schemas().items()},
             **{ROOT / 'profiles' / name: value for name, value in cinematics3d_schemas().items()},
             **{ROOT / 'profiles' / name: value for name, value in editor3d_schemas().items()},
+            **{ROOT / 'profiles' / name: value for name, value in typography_schemas().items()},
             **{ROOT / 'profiles' / name: value for name, value in render3d_schemas().items()},
             **{ROOT / 'profiles' / name: value for name, value in animation3d_schemas().items()},
+            **{ROOT / 'profiles' / name: value for name, value in vector_rig2d_schemas().items()},
             **{ROOT / 'profiles' / f'continuity-capability-{name}.schema.json': value
                for name, value in continuity_capability_schemas().items()}}
 

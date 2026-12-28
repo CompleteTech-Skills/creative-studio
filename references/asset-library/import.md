@@ -42,6 +42,11 @@ native world-space bone tails. Camera clipping planes, orthographic camera
 magnitudes and punctual light ranges retain their declared values. The source and
 output convention is glTF right-handed Y-up. The retained conversion and
 `import-report.json` record the requested scale and checked hashes.
+A source's `extras` can hold any JSON value within the JSON limits. A wrong
+value inside a Hatch record, such as a number as `hatchMeshId`, can still stop
+the import. Fixture marking replaces a non-object value at either
+`asset.extras` or `asset.extras.hatchSource` in `normalized.glb`. The retained
+source preserves the original bytes.
 `diagnostic.png` shows the imported base mesh vertices before applying morph weights or skinning
 and ships as technical evidence. Reviewed preview production remains in #145.
 
@@ -55,6 +60,16 @@ work before decoding. The importer checks the projected packed GLB size and
 reserves combined geometry and preview memory before assigning the remaining
 budget to the native texture reader. General Blender ingestion, arbitrary
 basis changes, batch import, and general asset generation remain open in #139.
+
+An optional `cancelled` callable is polled during probing, staging and under
+the registry writer lock immediately before publication. A true result raises
+`LIBRARY_IMPORT_CANCELLED`; a failing or unreadable callback result raises
+`ASSET_IMPORT_CANCEL_CHECK`, while a `RigError` raised by the callback is
+returned unchanged. Cancellation before publication rolls back pending writes.
+SQLite may wait for its existing busy timeout, and synchronous validator calls
+are checked between invocations. On Linux, cancellation also stops and reaps
+the Blender worker process group. If the importer itself is killed, the worker
+can continue until it finishes or reaches its CPU limit.
 
 Run the focused tests with the optional rig Python dependencies, Node.js,
 and the pinned offline `gltf-validator` package from `tools/rig/package-lock.json`.

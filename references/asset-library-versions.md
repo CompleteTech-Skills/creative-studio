@@ -179,3 +179,52 @@ The asset tests use disposable synthetic fixtures and canonical registration
 and events. They establish local persistence, replay, concurrency and immutable
 payload behavior for this slice. They do not establish cross-platform execution,
 native consumer activation, production review or complete #142 acceptance.
+
+Validation: `PYTHONPATH=scripts:tests python -m unittest discover -s tests -p
+ test_asset_library_versions.py -v` exercises real immutable payloads, concurrent
+promotion, rollback, restrictions, deterministic scope, relocated stores and
+migration. Storage publication and recovery remain covered by the storage suite.
+
+## Duplicate as a new asset
+
+`AssetVersions(library).duplicate(reference, identity=new_identity,
+version='1.0.0')` publishes an independent identity from an exact registered
+version in the same canonical library. On a legacy SQLite library, run
+`library.upgrade_storage()` first or duplication fails with `LIBRARY_DURABILITY`.
+Supply the complete new `AssetIdentity`,
+including a different ID and explicit creation time. Kind, subtype and original
+attribution must remain unchanged; licensing, allowed uses, provider/source
+receipts and fixture status are retained. This is copying, not generation.
+
+Every inventoried file is copied byte for byte through the registry's ordinary
+hash-checked registration path. Content-addressed blobs are deduplicated. Exact
+dependency, style and historical parent references retain their verified closure
+in that same library; the source exact reference is additionally retained as a
+provenance parent. This operation does not export a separate library or rewrite
+native IDs inside files. Portable cross-library packages remain the packaging
+owner's responsibility.
+
+The duplicate has no inherited selection, tags, favorites, previews or external
+integration claim. Technical payload verification does not grant artistic,
+licensing or distribution approval. Existing identities and concurrent creation
+of the requested identity fail through the ordinary identity-history guard. A source
+history change during staging also causes a conflict; reload before retrying.
+A cleanup error after publication reports the committed reference in `observed`;
+inspect it before retrying.
+An interrupted canonical commit uses normal `AssetLibrary.recover()`; inspect the
+recovered exact reference before retrying. Retrying an already recovered identity
+fails rather than publishing a second version.
+
+Copies must retain the rights, source records and fixture status required for
+the first unused patch after the source on the same major and minor line.
+For example, a restriction in 1.0.2 applies to a copy of 1.0.0 if 1.0.1 exists.
+
+For author and license, `create` checks the chosen parent. `duplicate` also
+requires `metadata.author` and `metadata.license` to match the source in every
+consecutive later patch before the first gap. A correction to either field in
+1.0.1 blocks copying 1.0.0 even when 1.0.2 is free. Copy the corrected version
+instead.
+
+If 1.0.1 is missing, restrictions and corrections in 1.0.2 do not block copying
+1.0.0. Later minor or major releases also do not block the copy. Later changes
+do not update existing copies.

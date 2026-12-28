@@ -7,7 +7,8 @@ ROOT = Path(__file__).resolve().parents[1]
 # The strictest supported harness refuses a larger entry point at small context sizes.
 MAX_ENTRY_POINT_CHARS = 15_000
 REFERENCE_GUIDES = ('3d-foundations.md', 'cast-production.md', 'lookdev-gaffer.md',
-                    'rig-workflow.md', 'state-selection.md', 'style-selection.md')
+                    'rig-workflow.md', 'state-selection.md', 'style-selection.md',
+                    'vfx2d-bubbles.md')
 LINK = re.compile(r'\]\(([^)\s]+)\)')
 
 
@@ -31,6 +32,20 @@ class SkillManifestTests(unittest.TestCase):
         self.assertLessEqual(size, MAX_ENTRY_POINT_CHARS,
                              'move detail from SKILL.md into references/')
 
+    def test_reference_map_keeps_duplicate_and_operations_guides(self):
+        reference_map = self.skill.split('## Reference map\n', 1)[1].split('\n## ', 1)[0]
+        links = LINK.findall(reference_map)
+        for guide in ('asset-library-versions.md#duplicate-as-a-new-asset',
+                      'portability-and-operations.md', 'studio-artifact-cache.md'):
+            with self.subTest(guide=guide):
+                self.assertEqual(links.count('references/' + guide), 1)
+
+    def test_duplicate_and_archive_links_fit_the_entry_point(self):
+        links = LINK.findall(self.skill)
+        self.assertEqual(links.count('references/asset-library-versions.md#duplicate-as-a-new-asset'), 1)
+        self.assertEqual(links.count('references/render3d-archives.md'), 1)
+        self.assertLess(len(self.skill), MAX_ENTRY_POINT_CHARS)
+
     def test_name_matches_the_documented_installation_and_invocation(self):
         readme = read('README.md')
         installed = re.findall(r'git clone \S+ "[^"]*/skills/([^"/]+)"', readme)
@@ -41,13 +56,62 @@ class SkillManifestTests(unittest.TestCase):
 
     def test_reference_guides_are_linked_directly_from_the_entry_point(self):
         links = local_links(self.skill)
-        for guide in REFERENCE_GUIDES:
+        for guide in (*REFERENCE_GUIDES, 'lookdev-cube-lut.md'):
             with self.subTest(guide=guide):
                 self.assertIn('references/' + guide, links)
+
+    def test_entry_point_has_no_merge_conflicts(self):
+        self.assertNotRegex(self.skill, r"(?m)^(?:<{7}|={7}|>{7})(?: |$)")
+
+    def test_reference_map_links_both_vfx2d_guides(self):
+        reference_map = self.skill.split('## Reference map\n', 1)[1].split('\n## ', 1)[0]
+        links = local_links(reference_map)
+        for guide in ('vfx2d-bubbles.md', 'vfx2d-particles.md'):
+            with self.subTest(guide=guide):
+                self.assertIn('references/' + guide, links)
+
+    def test_3d_foundations_keep_model_lighting_and_verification_guides(self):
+        foundations = self.skill.split("## 3D document foundations\n", 1)[1].split("\n## ", 1)[0]
+        self.assertNotRegex(foundations, r"(?m)^(?:<<<<<<<|=======|>>>>>>>)")
+        links = local_links(foundations)
+        for guide in (
+            "references/3d-animation-poses.md",
+            "references/model3d/ply.md",
+            "references/model3d/collider-vertex-limit-status.md",
+            "references/lookdev-gaffer.md",
+            "references/lookdev-hdri.md",
+            "references/render3d-verification.md",
+            "references/render3d-archives.md",
+            "references/model3d/blender-named-parts.md",
+        ):
+            with self.subTest(guide=guide):
+                self.assertIn(guide, links)
+
+    def test_single_models_entry_links_all_model_guides(self):
+        foundations = self.skill.split("## 3D document foundations\n", 1)[1].split("\n## ", 1)[0]
+        entries = [line for line in self.skill.splitlines() if line.startswith("- **Models:**")]
+        self.assertEqual(len(entries), 1)
+        self.assertIn(entries[0], foundations.splitlines())
+        links = local_links(entries[0])
+        for guide in ("model3d-contracts.md", "model3d/mesh-foundation.md", "model3d/ply.md",
+                      "model3d/blender-named-parts.md", "model3d/collider-vertex-limit-status.md"):
+            with self.subTest(guide=guide):
+                self.assertIn("references/" + guide, links)
 
     def test_reference_map_links_continuity_replay_guide(self):
         reference_map = self.skill.split('## Reference map\n', 1)[1].split('\n## ', 1)[0]
         self.assertIn('references/continuity-temporal.md', local_links(reference_map))
+
+    def test_foundations_link_pbr_preset_guide(self):
+        foundations = self.skill.split('## 3D document foundations\n', 1)[1].split('\n## ', 1)[0]
+        entries = [line for line in self.skill.splitlines() if line.startswith('- **Materials**')]
+        self.assertEqual(len(entries), 1)
+        self.assertIn(entries[0], foundations.splitlines())
+        self.assertIn('references/pbr-material-presets.md', local_links(entries[0]))
+
+    def test_models_link_to_ply_guide(self):
+        models = next(line for line in self.skill.splitlines() if line.startswith('- **Models:**'))
+        self.assertIn('references/model3d/ply.md', local_links(models))
 
     def test_local_links_resolve(self):
         for document in ('SKILL.md', *('references/' + guide for guide in REFERENCE_GUIDES)):
@@ -56,6 +120,14 @@ class SkillManifestTests(unittest.TestCase):
             for target in links:
                 with self.subTest(document=document, target=target):
                     self.assertTrue((ROOT / document).parent.joinpath(target).is_file())
+
+    def test_foundations_link_cloth_and_render3d_guides_once(self):
+        foundations = self.skill.partition('\n## 3D document foundations\n')[2].partition('\n## ')[0]
+        links = local_links(foundations)
+        for guide in ('references/cloth-pattern-contracts.md', 'references/render3d-archives.md',
+                      'references/render3d-verification.md'):
+            with self.subTest(guide=guide):
+                self.assertEqual(links.count(guide), 1)
 
 
 if __name__ == '__main__':

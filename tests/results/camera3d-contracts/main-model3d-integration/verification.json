@@ -19,7 +19,7 @@
   ],
   "validation": [
     {
-      "command": "TMPDIR=/home/complete/.cache/hatch-camera75-final/tmp /tmp/hatch-restore-venv/bin/python scripts/test_rig_gate.py schema-math",
+      "command": "TMPDIR=<cache-dir>/hatch-camera75-final/tmp /tmp/hatch-restore-venv/bin/python scripts/test_rig_gate.py schema-math",
       "tests": 53,
       "seconds": 11.985,
       "failures": 0,
@@ -28,7 +28,7 @@
       "exit": 0
     },
     {
-      "command": "TMPDIR=/home/complete/.cache/hatch-camera75-final/tmp PYTHONPATH=scripts:tests /tmp/hatch-restore-venv/bin/python -m unittest test_model3d_contracts -v",
+      "command": "TMPDIR=<cache-dir>/hatch-camera75-final/tmp PYTHONPATH=scripts:tests /tmp/hatch-restore-venv/bin/python -m unittest test_model3d_contracts -v",
       "tests": 54,
       "seconds": 11.28,
       "failures": 0,
@@ -66,7 +66,7 @@
   ],
   "legacy_tests_discovered_without_optional_3d": 809,
   "discovery_not_full_execution": true,
-  "scratch_root": "/home/complete/.cache/hatch-camera75-final",
+  "scratch_root": "<cache-dir>/hatch-camera75-final",
   "historical_unrerun_validation": {
     "commit": "5d8bc535fbff7d0fc7055db39b1f320750dc89bf",
     "verification": "../verification.json",

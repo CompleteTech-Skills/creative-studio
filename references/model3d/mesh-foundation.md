@@ -24,6 +24,10 @@ The primitive library provides box, plane, cylinder, cone, sphere and torus with
 
 `model3d_topology` exposes measured reports, face components, explicit cleanup, winding orientation, flat/smooth shading, linear subdivision, and explicit convex supporting-plane hole caps. Cleanup is opt-in and does not merge attribute seams or remove disconnected semantic parts. General hole filling/remeshing and robust self-intersection solving are unavailable. Operations return copies; cases whose attributes/morphs cannot be preserved fail explicitly.
 
+`split_normals_by_angle(mesh, crease_angle_deg=30.0)` recomputes unit normals for smooth face fans. Neighboring faces link across an edge when their normals differ by at most the given angle plus a 0.0001-degree tolerance. An isolated sharp edge can stay shared in a closed fan when its faces reconnect through other links. At 30 degrees, a 32-segment cylinder has flat caps and a smooth wall. The split preserves corner positions, triangle order, UVs, colors, position morphs and the material slot. Matching vertices stay shared within a smooth region, so a smooth sphere keeps its indexing and unwelded faces can become compact. Fans that meet only at one vertex keep that vertex shared when their area-weighted normals agree. Exactly two open edges at the same positions can smooth together if no other edge uses those positions. This lets a UV seam keep separate vertices with equal normals and keeps ambiguous contacts between shells separate. Zero-area faces never join two smooth regions. Vertices used by no measurable face retain separate indices and keep their supplied normal direction, or use +Y without a usable normal. Tangents and directional morphs are rejected. Separate meshes never smooth together.
+
+Splitting is off by default. `--crease-angle-deg 30` on the `primitive` and `import` commands, or `export_mesh(..., crease_angle_deg=30)`, applies it to the encoded copy only. `editable.json` and `source/` keep the unsplit source. The manifest records the angle with round-trip precision and states the comparison tolerance. Flat primitives reject the option.
+
 At revision `2438104`, the triangle-contact module and command described by #1212 and its prerequisite #353 are absent. A pair of triangles can cross while sharing an indexed corner without producing a nonmanifold edge, winding, duplicate or degenerate finding in `topology_report`; `test_crossing_at_shared_corner_is_not_a_topology_finding` records that case. The unavailable self-intersection field must not be interpreted as a clean contact report. The triangle-contact prerequisite must land before shared-corner checks, pair-limit command coverage and contact timing can be evaluated.
 
 `model3d_mesh_import.import_mesh` returns a context-managed `MeshImport` owning its private source snapshot. Geometry, weights, skeleton, morphs and clips use the existing native importer. Keep the context alive while using its source paths. The import CLI preserves exact originals under `source/` and writes `source.json` alongside the derived mesh. The export hash inventory covers both.
@@ -34,12 +38,15 @@ Every export reimports the encoded artifact before publication. Nondegenerate fa
 
 OBJ preserves semantic object/material names, UV0, normals, explicit diffuse color/opacity and raw texture bytes. Unsupported PBR, morphs, tangent/color/secondary-UV/sampler losses are rejected. Referenced materials require explicit metallic=0/roughness=.65; implicit glTF PBR defaults are not reinterpreted. Unreferenced material slots are omitted with an explicit mapping in the export manifest. Native IDs/regions/source-node indices are recorded in the manifest because OBJ cannot carry their native semantics. Geometry-only GLB/glTF exports do not imply preservation of source scene hierarchy or rig channels.
 
+Stanford PLY meshes and vertex-colored point clouds have a separate Python reader and writer; see [PLY files](ply.md).
+
 ## Requirement-to-test traceability
 
 | Foundation requirement | Evidence suite |
 |---|---|
 | Six real primitives, indexed triangulation, original polygon loops, flat/smooth normals, analytic volumes/winding and allocation boundaries | test_model3d_primitives.py |
 | Duplicate/degenerate/isolation/edge/component measurements, explicit seam-safe cleanup/orientation/subdivision/hole cap | test_model3d_topology.py |
+| Crease splitting, smooth-surface indexing, UV seams, degenerate faces and the export flag | test_model3d_crease_normals.py |
 | Basis/unit/pivot roundtrips, reflection, normal/tangent morph math and converted real three-format outputs | test_model3d_coordinates.py |
 | Genuine OBJ/MTL/GLB/glTF output, material/UV/normal/source-byte preservation, unsupported loss rejection and destination races | test_model3d_interchange.py |
 | Native immutable snapshots, invalid inputs/resources and retained real rig/skin/morph/clip identity | test_model3d_mesh_import.py |
@@ -68,3 +75,30 @@ Source snapshots canonicalize the explicitly selected root once so system path
 aliases work on macOS and Windows; descendant symlinks remain rejected. Native
 glTF source hierarchies are capped at depth 256 as well as 10,000 total nodes,
 returning a structured resource diagnostic before Python recursion limits.
+
+## UV diagnostics
+
+`python scripts/model3d.py check-uvs --file model.glb` loads the model through
+`rig_import.load_character_model` and emits a JSON report for each mesh. The
+Python API `uv_diagnostics.inspect_uvs(mesh, texture_resolution=(1024, 1024))`
+accepts the native indexed mesh and a positive integer width and height. It is
+read-only and reports missing `TEXCOORD_0` explicitly. Integer positions and UVs
+retain their full precision. Extended-precision floating coordinates that cannot
+be represented exactly as Python floats produce `UV_INVALID`. Each island comprises
+triangles connected by shared indexed edges; its bounds include their referenced
+vertices. The out-of-range ratio is the fraction of referenced vertices with a
+coordinate outside the inclusive unit square.
+
+Flipped triangles have negative signed UV area. Zero UV-area and zero 3D-area
+triangles are counted separately and omitted from stretch and density statistics.
+Area stretch is absolute UV area divided by 3D area in square meters. Texel density
+is the square root of UV area times texture width and height divided by 3D area,
+in pixels per meter; the min, median and max are per-triangle, unweighted
+statistics. Empty statistics are `null`. If a positive stretch rounds to zero or
+overflows in floating point, diagnostics fail with `UV_INVALID`.
+A bounded spatial grid counts pairs of
+triangles with positive-area UV intersections once, including coincident faces;
+shared borders do not count. The count is per mesh and does not compare separate
+meshes. Dense overlaps can still require quadratic pair comparisons. The command
+uses the default 1024 by 1024 resolution and reports diagnostics, not a UV quality
+approval or an unwrap.

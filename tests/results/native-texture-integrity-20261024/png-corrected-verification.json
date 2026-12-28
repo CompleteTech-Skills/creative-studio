@@ -123,7 +123,11 @@
     },
     "tests/results/native-texture-integrity-20261024/png-corrected-frozen-inputs.json": {
       "bytes": 71469,
-      "sha256": "c92e146e4bee9b7c204d2c28d7139adf40f978eefa35cabef094ef907da7d70d"
+      "sha256": "6e4a676e5fb59c37e696e110f19f19d977339dc01a89af27c310698bb2dd96d3",
+      "original_evidence": {
+        "commit": "2438104ee954df7c581f697d3ca8f06d05f35309",
+        "sha256": "c92e146e4bee9b7c204d2c28d7139adf40f978eefa35cabef094ef907da7d70d"
+      }
     },
     "tests/results/native-texture-integrity-20261024/png-corrected-regression.log": {
       "bytes": 7619,
@@ -153,5 +157,6 @@
     "scope": "Prior verify+load accepts complete-looking PNG missingrows/zlibfooter/endCRC through genuine GLB andOBJ."
   },
   "png_validation": "All chunk CRCs and IEND, valid PNG raster parameters, consecutive IDAT, complete one zlibstream with exact filtered row bytes including Adam7, 64KiB bounded streaming; no complete inflated raster allocation.",
-  "frozen_inputs": "png-corrected-frozen-inputs.json records identical full scripts/tests/profiles hashes before and after46case run; documentation clarification followed with no runtime changes."
+  "frozen_inputs": "png-corrected-frozen-inputs.json records identical full scripts/tests/profiles hashes before and after46case run; documentation clarification followed with no runtime changes.",
+  "sanitization_receipt": "tests/results/evidence-path-sanitization-1185.json"
 }

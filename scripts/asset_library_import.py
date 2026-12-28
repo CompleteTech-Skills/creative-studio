@@ -2,6 +2,7 @@
 from contextlib import contextmanager
 from copy import deepcopy
 from fractions import Fraction
+from functools import wraps
 import hashlib
 import json
 from pathlib import Path
@@ -16,7 +17,7 @@ from asset_library import AssetLibrary, detect_format, file_record, read_source_
 from asset_library_contracts import MAX_FILE_BYTES, seal, validate
 from rig_contracts import DEFAULT_LIMITS
 from rig_errors import RigError, decode_json, require, timestamp
-from rig_gltf import DTYPES, GltfDocument, MATERIAL_EXTENSIONS, build_static_gltf, preflight_gltf, read_gltf
+from rig_gltf import DTYPES, GltfDocument, MATERIAL_EXTENSIONS, build_static_gltf, extras_object, preflight_gltf, read_gltf
 from rig_import import load_character_model
 from rig_interop import validate_gltf
 from rig_load_limits import _JSON_FACTOR, effective_limits
@@ -29,6 +30,21 @@ VERSION = '1.0.0'
 # These extensions use retained node/material/texture indices and do not
 # introduce additional external resources or buffer offsets.
 EXTENSIONS = MATERIAL_EXTENSIONS | {'KHR_lights_punctual'}
+
+
+class _CancellationSignal(BaseException):
+    def __init__(self, error):
+        self.error = error
+
+
+def _propagate_cancellation(function):
+    @wraps(function)
+    def wrapped(*args, **kwargs):
+        try:
+            return function(*args, **kwargs)
+        except _CancellationSignal as signal:
+            raise signal.error from None
+    return wrapped
 
 
 @contextmanager
@@ -264,14 +280,16 @@ def _normalization_plan(document, images, scale, fixture, preflight):
                 scene['nodes'] = roots
         # Native bone tails are the one understood world-space extras field.
         for index, node in enumerate(document.json['nodes']):
-            extra = node.get('extras', {})
-            bone = extra.get('hatchBone', {}) if isinstance(extra, dict) else {}
-            if isinstance(bone, dict) and 'tail' in bone:
+            bone = extras_object(node, 'hatchBone')
+            if 'tail' in bone:
                 value['nodes'][index]['extras']['hatchBone']['tail'] = [
                     value * scale for value in bone['tail']
                 ]
     if fixture:
-        value['asset'].setdefault('extras', {}).setdefault('hatchSource', {})['fixture'] = True
+        # The mark needs objects to sit in. Other JSON values give way to it here;
+        # the retained source file still has them.
+        value['asset']['extras'] = {**extras_object(value['asset']),
+            'hatchSource': {**extras_object(value['asset'], 'hatchSource'), 'fixture': True}}
     container_bytes = 20 + (8 + packed_bytes if packed_bytes else 0)
     json_budget = (output_limit - container_bytes) // 4 * 4
     encoded = bytearray()
@@ -311,8 +329,11 @@ def _checked(path, limits):
 class ImportPipeline:
     """Import an explicit local native source and retain exact evidence."""
 
-    def __init__(self, library: AssetLibrary, *, limits=None):
+    def __init__(self, library: AssetLibrary, *, limits=None, cancelled=None):
         self.library = library
+        require(cancelled is None or callable(cancelled), 'ASSET_IMPORT_REQUEST',
+                'Cancellation must be a callable.')
+        self.cancelled = cancelled
         self.limits = effective_limits({**DEFAULT_LIMITS, 'influences': 8}, limits)
         require(self.limits['memory_bytes'] >= 2 * 1024**2, 'RIG_LIMIT_MEMORY',
                 'Memory budget is below the native admission reserve.')
@@ -320,6 +341,28 @@ class ImportPipeline:
         # preflight separately budgets JSON and geometry materialization.
         self.limits['dependency_bytes'] = min(
             self.limits['dependency_bytes'], self.limits['memory_bytes'] // 66)
+
+    def _check_cancelled(self):
+        if self.cancelled is None:
+            return
+        try:
+            answer = self.cancelled()
+        except RigError as exc:
+            raise _CancellationSignal(exc) from None
+        except Exception:
+            raise _CancellationSignal(RigError(
+                'ASSET_IMPORT_CANCEL_CHECK', 'The cancellation check failed.', stage='asset-import',
+                correction='Check the cancellation callback and retry.')) from None
+        try:
+            cancelled = bool(answer)
+        except Exception:
+            raise _CancellationSignal(RigError(
+                'ASSET_IMPORT_CANCEL_CHECK', 'The cancellation check failed.', stage='asset-import',
+                correction='Check the cancellation callback and retry.')) from None
+        if cancelled:
+            raise _CancellationSignal(RigError(
+                'LIBRARY_IMPORT_CANCELLED', 'Import cancelled before publication.', stage='asset-import',
+                correction='Retry when the import is no longer cancelled.'))
 
     def _snapshot(self, source, root, *, retained_bytes=0):
         total_limit = min(scene3d_import.MAX_SOURCE_BYTES, self.limits['dependency_bytes'])
@@ -331,16 +374,30 @@ class ImportPipeline:
         snapshot.pop('document')
         return snapshot
 
+    @_propagate_cancellation
     def probe(self, source):
         """Inspect exact source closure and budget the native representation."""
         with _private_diagnostics('source'):
-            with tempfile.TemporaryDirectory(prefix='asset-gltf-probe-') as temporary:
-                snapshot = self._snapshot(source, Path(temporary) / 'source')
+            self._check_cancelled()
+            temporary = tempfile.TemporaryDirectory(prefix='asset-gltf-probe-')
+            cancelled = False
+            try:
+                snapshot = self._snapshot(source, Path(temporary.name) / 'source')
                 _, _, inventory, embedded, preflight = _inspect_source(snapshot, self.limits)
+                self._check_cancelled()
                 fmt = snapshot['path'].suffix[1:]
                 return dict(format=fmt, original_filename=snapshot['original_filename'],
                             files=inventory, embedded=embedded, preflight=preflight,
                             geometry_validated=fmt == 'obj')
+            except _CancellationSignal:
+                cancelled = True
+                raise
+            finally:
+                try:
+                    temporary.cleanup()
+                except OSError:
+                    if not cancelled:
+                        raise
 
     def import_asset(self, source, *, identity, version, metadata, license_file,
                      unit_scale=1.0, fixture=False):
@@ -353,8 +410,10 @@ class ImportPipeline:
         return self._import(None, identity, version, metadata, license_file, 1.0, True,
                             blender_fixture=True)
 
+    @_propagate_cancellation
     def _import(self, source, identity, version, metadata, license_file, unit_scale, fixture,
                 *, blender_fixture):
+        self._check_cancelled()
         require(type(unit_scale) in (int, float) and 1e-3 <= unit_scale <= 1e6,
                 'ASSET_IMPORT_SCALE', 'Unit scale must be in [1e-3, 1e6].')
         require(type(fixture) is bool, 'ASSET_IMPORT_REQUEST', 'Fixture classification must be boolean.')
@@ -369,6 +428,9 @@ class ImportPipeline:
                 manifest, paths = self._stage(source, Path(temporary.name), identity, version,
                                               metadata, license_bytes, float(unit_scale), fixture,
                                               blender_fixture=blender_fixture)
+                self._check_cancelled()
+                if self.cancelled is not None:
+                    return self.library.register(manifest, paths, before_publish=self._check_cancelled)
                 return self.library.register(manifest, paths)
             finally:
                 try:
@@ -385,20 +447,20 @@ class ImportPipeline:
             from asset_import_blender import create_fixture
             fixture_limits = {**self.limits,
                 'dependency_bytes': min(scene3d_import.MAX_SOURCE_BYTES, self.limits['dependency_bytes'])}
-            original, source, blender = create_fixture(root / 'blender', fixture_limits)
+            original, source, blender = create_fixture(root / 'blender', fixture_limits,
+                                                       check_cancelled=self._check_cancelled)
         retained_bytes = blender['source_bytes'] if blender is not None else 0
         snapshot = self._snapshot(source, root / 'source', retained_bytes=retained_bytes)
+        self._check_cancelled()
         is_obj = snapshot['path'].suffix == '.obj'
         document, images, inventory, embedded, preflight = _inspect_source(snapshot, self.limits)
         declarations = {name: len(document.json.get(name, []))
                         for name in ('skins', 'animations', 'materials', 'textures')}
-        extras = document.json['asset'].get('extras', {})
-        if isinstance(extras, dict):
-            fixture = fixture or any(isinstance(extras.get(key), dict) and
-                extras[key].get('fixture') is True for key in ('hatchSource', 'hatchRig'))
+        fixture = fixture or any(extras_object(document.json['asset'], key).get('fixture') is True
+                                 for key in ('hatchSource', 'hatchRig'))
         normalized = root / 'normalized.glb'
         plan = _normalization_plan(document, images, scale, fixture, preflight)
-        del document, images, extras
+        del document, images
         _write_glb(normalized, plan)
         del plan
         output_size = normalized.stat().st_size
@@ -413,9 +475,15 @@ class ImportPipeline:
         _admit_memory(decode_reserved + 1, self.limits, 'native decode')
         decode_limits = {**self.limits, 'memory_bytes': self.limits['memory_bytes'] - decode_reserved}
         del output
-        source_validation = None if is_obj else _checked(snapshot['path'], self.limits)
+        self._check_cancelled()
+        source_validation = None
+        if not is_obj:
+            source_validation = _checked(snapshot['path'], self.limits)
+            self._check_cancelled()
         output_validation = _checked(normalized, self.limits)
+        self._check_cancelled()
         model = load_character_model(normalized, limits=decode_limits)
+        self._check_cancelled()
         if blender is not None:
             self._admit_blender_result(root, original, blender, inventory, model,
                                        source_validation, output_validation)
