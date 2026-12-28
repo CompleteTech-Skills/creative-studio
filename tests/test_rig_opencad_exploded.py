@@ -107,6 +107,51 @@ class ExplodedTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'finite'):
             explode([{'id': 'a', 'bounds': huge}, {'id': 'b', 'bounds': huge}])
 
+    def test_clearance_at_translated_origin(self):
+        box = [[1000, 0, 0], [1001, 1, 1]]
+        for axis in (None, [-1, 0, 0], [2, 1, 0]):
+            with self.subTest(axis=axis):
+                parts = [{'id': 'a', 'bounds': box}, {'id': 'b', 'bounds': box}]
+                if axis:
+                    parts[1]['axis'] = axis
+                dx, dy, dz = explode(parts)['offsets']['b']
+                gap = 1000 + dx - 1001 if dx > 0 else 1000 - (1001 + dx)
+                self.assertGreaterEqual(gap, 0.01)
+                self.assertAlmostEqual(abs(dx), 1.01, places=12)
+                self.assertEqual(dy, dx / 2 if axis == [2, 1, 0] else 0)
+                self.assertEqual(dz, 0)
+
+    def test_one_distance_step_is_enough_at_large_scale(self):
+        width = 2**45
+        box = [[0, 0, 0], [width, 1, 1]]
+        result = explode([{'id': 'a', 'bounds': box}, {'id': 'b', 'bounds': box}])
+        gap = result['offsets']['b'][0] - width
+        self.assertGreaterEqual(gap, 0.01)
+        self.assertLess(gap, 0.02)
+
+    def test_radial_move_cannot_silently_shorten_sibling_gap(self):
+        box = [[0, -5, 0], [1, 5, 1]]
+        parts = [
+            {'id': 'a', 'bounds': box},
+            {'id': 'b', 'bounds': [[2.5, 3, 0], [3.5, 5, 1]]},
+            {'id': 'c', 'bounds': box},
+        ]
+        for limit in (2, 10000):
+            with self.subTest(limit=limit), self.assertRaisesRegex(ValueError, 'clearance'):
+                explode(parts, clearance=1, max_moves=limit)
+
+    def test_child_expansion_cannot_silently_shorten_parent_gap(self):
+        box = [[0, 0, 0], [1, 1, 1]]
+        parts = [
+            {'id': 'group', 'bounds': box},
+            {'id': 'a', 'parent': 'group', 'bounds': box},
+            {'id': 'b', 'parent': 'group', 'bounds': [[0, 0, 0], [0.5, 1, 1]],
+             'axis': [1, 2, 0]},
+            {'id': 'wall', 'bounds': box},
+        ]
+        with self.assertRaisesRegex(ValueError, 'clearance'):
+            explode(parts, clearance=1, max_moves=2)
+
     def test_clearance_survives_rounded_translated_faces(self):
         for sign in (1, -1):
             with self.subTest(sign=sign):

@@ -38,7 +38,8 @@ def explode(parts, factor=1.0, *, clearance=0.01, max_moves=10000):
     Input order breaks ties. At most 512 nodes and max_moves translations are
     allowed. Sibling comparisons are also bounded; remaining leaf overlaps
     are reported if either budget is exhausted. Moves that cannot achieve the
-    requested clearance after rounding raise ValueError.
+    requested clearance after rounding raise ValueError, as do established
+    gaps left short without an overlap after later moves.
     """
     if isinstance(factor, bool) or not isinstance(factor, (int, float)) or not math.isfinite(factor) or not 0 <= factor <= 1:
         raise ValueError('factor must be finite and between zero and one')
@@ -144,14 +145,15 @@ def explode(parts, factor=1.0, *, clearance=0.01, max_moves=10000):
                     distances = []
                     for i, component in enumerate(direction):
                         if component > 0:
-                            distances.append((a[1][i] - b[0][i] + clearance) / component)
+                            distances.append(((a[1][i] - b[0][i] + clearance) / component, i))
                         elif component < 0:
-                            distances.append((b[1][i] - a[0][i] + clearance) / -component)
-                    distance = _finite(min(distances))
-                    # A rounded distance can leave a gap just short of the
-                    # request. Try a few adjacent distances, then reject cases
-                    # where coordinate precision makes this insufficient.
-                    for attempt in range(64):
+                            distances.append(((b[1][i] - a[0][i] + clearance) / -component, i))
+                    initial, axis = min(distances)
+                    distance = _finite(initial)
+                    component = direction[axis]
+                    side = 0 if component > 0 else 1
+                    outward = math.copysign(math.inf, component)
+                    for attempt in range(8):
                         proposed = {
                             descendant: [_finite(offsets[descendant][i] + distance * direction[i])
                                          for i in range(3)]
@@ -160,8 +162,16 @@ def explode(parts, factor=1.0, *, clearance=0.01, max_moves=10000):
                         moved = envelope(key, proposed)
                         if separated(a, moved):
                             break
-                        distance = _finite(math.nextafter(distance, math.inf))
-                    else:
+                        # One world-space step can span many distance ULPs.
+                        # Advance the limiting face, but reject coarse grids
+                        # requiring more than one extra clearance of travel
+                        # along this axis.
+                        face = moved[side][axis]
+                        step = (math.nextafter(face, outward) - face) / component
+                        distance = max(distance + step, math.nextafter(distance, math.inf))
+                        if (distance - initial) * abs(component) > clearance:
+                            break
+                    if not separated(a, moved):
                         raise ValueError('requested clearance cannot be achieved after rounding')
                     # A common translation can round differently at each leaf.
                     # Recheck gaps still present before this move, since earlier
@@ -189,9 +199,18 @@ def explode(parts, factor=1.0, *, clearance=0.01, max_moves=10000):
     for key in reversed(order):
         pass_level(children[key])
     pass_level(children[None])
+    # Later sibling moves or child expansion can shorten an established
+    # gap without causing another overlap. Audit once even on budget exits.
+    # There are at most n*(n-1)/2 sibling pairs across the entire tree.
+    final = {key: envelope(key) for key in order}
+    for pairs in cleared_pairs.values():
+        for left, right in pairs:
+            a, b = final[left], final[right]
+            if not overlap(a, b) and not separated(a, b):
+                raise ValueError('sibling clearance lost after later moves')
     leaf_ids = [key for key in order if not children[key]]
     unresolved = [[a, b] for i, a in enumerate(leaf_ids) for b in leaf_ids[i + 1:]
-                  if overlap(envelope(a), envelope(b))]
+                  if overlap(final[a], final[b])]
     scaled = {key: [x * factor for x in offsets[key]] for key in nodes}
     leaders = {}
     for key, node in nodes.items():
