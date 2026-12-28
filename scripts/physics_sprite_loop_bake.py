@@ -1,0 +1,77 @@
+"""Crossfade already sampled cycles; no simulation or renderer is involved.
+
+Inputs are corresponding samples in the same order and coordinate space:
+rotations have shape (frames, bones, 4), in XYZW order, and positions have
+shape (frames, vertices, 3), in the caller's distance units. The pre-roll
+cycle immediately precedes the final cycle and has the same sampling layout.
+
+The last ``blend_window_frames`` of the final cycle are crossfaded to the
+same-index pre-roll samples, with weights from zero to one inclusive. Earlier
+samples remain exact. The output contains the same number of frames; its last
+and first *stored* samples are compared, not an invented terminal sample.
+A failed measurement is returned to the caller, not treated as convergence.
+"""
+from dataclasses import dataclass
+import math
+
+import numpy as np
+
+from rig_math import EPS, qangle, slerp
+
+
+@dataclass(frozen=True)
+class LoopBlendResult:
+    rotations: np.ndarray
+    positions: np.ndarray
+    rotation_error_rad: float
+    position_error: float
+    passed: bool
+
+
+def blend_sampled_cycles(pre_rotations, pre_positions, final_rotations, final_positions,
+                         *, blend_window_frames, rotation_threshold_rad, position_threshold):
+    """Return a blended copy and maximum last-to-first errors (radians and distance).
+
+    Thresholds are separate, finite nonnegative quantities in their respective
+    units. Correspondence of bone/vertex identity and timing is the caller's
+    responsibility; matching array shapes alone cannot establish it.
+    """
+    try:
+        pr, pp, fr, fp = (np.asarray(a, dtype=np.float64) for a in
+                          (pre_rotations, pre_positions, final_rotations, final_positions))
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise ValueError('samples must be rectangular numeric arrays') from exc
+    if (fr.ndim != 3 or fp.ndim != 3 or fr.shape[-1] != 4 or fp.shape[-1] != 3
+            or pr.shape != fr.shape or pp.shape != fp.shape
+            or fr.shape[0] != fp.shape[0] or fr.shape[0] < 3
+            or fr.shape[1] + fp.shape[1] == 0):
+        raise ValueError('cycles must have matching frame and entity layouts')
+    if any(not np.isfinite(a).all() for a in (pr, pp, fr, fp)):
+        raise ValueError('samples must be finite')
+    for rotations in (pr, fr):
+        for q in rotations.reshape(-1, 4):
+            norm = math.hypot(*q)
+            if not math.isfinite(norm) or norm <= EPS or abs(norm - 1.) >= 1e-5:
+                raise ValueError('rotations must be unit quaternions')
+    if (isinstance(blend_window_frames, bool) or not isinstance(blend_window_frames, int)
+            or not 2 <= blend_window_frames < fr.shape[0]):
+        raise ValueError('blend window must be between 2 and frame count minus 1')
+    for threshold in (rotation_threshold_rad, position_threshold):
+        if isinstance(threshold, bool) or not isinstance(threshold, (int, float)) or not math.isfinite(threshold) or threshold < 0:
+            raise ValueError('thresholds must be finite and nonnegative')
+
+    rotations, positions = fr.copy(), fp.copy()
+    start = fr.shape[0] - blend_window_frames
+    for i in range(start + 1, fr.shape[0]):
+        weight = (i - start) / (blend_window_frames - 1)
+        for j in range(fr.shape[1]):
+            if not np.array_equal(fr[i, j], pr[i, j]):
+                rotations[i, j] = slerp(fr[i, j], pr[i, j], weight)
+        # Convex combination avoids overflow from subtracting opposing extremes.
+        for j in range(fp.shape[1]):
+            if not np.array_equal(fp[i, j], pp[i, j]):
+                positions[i, j] = (1. - weight) * fp[i, j] + weight * pp[i, j]
+    rotation_error = max((qangle(a, b) for a, b in zip(rotations[-1], rotations[0])), default=0.)
+    position_error = max((math.dist(a, b) for a, b in zip(positions[-1], positions[0])), default=0.)
+    return LoopBlendResult(rotations, positions, rotation_error, position_error,
+                           rotation_error <= rotation_threshold_rad and position_error <= position_threshold)
