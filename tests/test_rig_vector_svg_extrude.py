@@ -88,6 +88,20 @@ class ExtrusionTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'many|limit|budget'):
             extrude_shape(shape(path_for([ring])), IDENTITY, .001, .1)
 
+    def test_source_contact_before_rounding(self):
+        data = 'M0 0 L10 0 L10 15 Z M2 3 L1 5 L1 4 Z'
+        for matrix in (IDENTITY, (-1, 0, 0, 1, 20, 0)):
+            for rule in ('evenodd', 'nonzero'):
+                with self.subTest(matrix=matrix, rule=rule):
+                    with self.assertRaisesRegex(ValueError, 'touch|cross'):
+                        extrude_shape(shape(data, rule), matrix, .1, .2)
+
+    def test_singular_transform_before_rounding(self):
+        item = shape('M0 0 L1 0 L3 1 Z')
+        for matrix in ((1, 3, 0, 0, 0, 0), (1e200, 1e200, 1e200, 1e200, 0, 0)):
+            with self.subTest(matrix=matrix), self.assertRaisesRegex(ValueError, 'singular'):
+                extrude_shape(item, matrix, .1, .2)
+
 
 if __name__ == '__main__':
     unittest.main()

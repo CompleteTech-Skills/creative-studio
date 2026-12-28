@@ -7,12 +7,46 @@ Only closed straight segments are supported. The cap triangulator bounds the
 input to 256 corners and rejects crossing, touching or degenerate contours.
 """
 import math
+from fractions import Fraction
 
 import numpy as np
 
 from rig_models import Geometry, Mesh
 from typography_caps import MAX_POINTS, _contains, _signed_area2, triangulate_rings
 from vector_svg import Shape, _apply
+
+
+def _source_contacts(rings):
+    """Reject crossings and contacts before rounding by an affine transform."""
+    def intersects(a, b, c, d):
+        if any(max(x, y) < min(z, w) or max(z, w) < min(x, y)
+               for x, y, z, w in zip(a, b, c, d)):
+            return False
+
+        def turn(p, q, r):
+            return (q[0]-p[0])*(r[1]-p[1]) - (q[1]-p[1])*(r[0]-p[0])
+
+        def on_segment(p, q, r):
+            return all(min(x, y) <= z <= max(x, y) for x, y, z in zip(p, q, r))
+
+        abc, abd, cda, cdb = turn(a, b, c), turn(a, b, d), turn(c, d, a), turn(c, d, b)
+        return ((abc * abd < 0 and cda * cdb < 0)
+                or (abc == 0 and on_segment(a, b, c))
+                or (abd == 0 and on_segment(a, b, d))
+                or (cda == 0 and on_segment(c, d, a))
+                or (cdb == 0 and on_segment(c, d, b)))
+
+    previous = []
+    for ring in rings:
+        exact = [tuple(Fraction(v) for v in point) for point in ring]
+        edges = list(zip(exact, exact[1:] + exact[:1]))
+        for i, (a, b) in enumerate(edges):
+            for j in range(i + 2, len(edges)):
+                if (i or j != len(edges) - 1) and intersects(a, b, *edges[j]):
+                    raise ValueError('Self-intersecting outline.')
+            if any(intersects(a, b, c, d) for c, d in previous):
+                raise ValueError('Outline rings touch or cross.')
+        previous.extend(edges)
 
 
 def extrude_shape(shape, matrix, meters_per_unit, thickness_m):
@@ -31,15 +65,18 @@ def extrude_shape(shape, matrix, meters_per_unit, thickness_m):
     if (not isinstance(matrix, (tuple, list)) or len(matrix) != 6 or
             any(type(v) not in (int, float) or not math.isfinite(v) for v in matrix)):
         raise ValueError('Transform must contain six finite numbers.')
+    a, b, c, d = map(Fraction, matrix[:4])
+    if a * d == b * c:
+        raise ValueError('Transform must be nonsingular.')
     if len(shape.subpaths) > MAX_POINTS // 3:
         raise ValueError('Too many SVG contours.')
-    rings = []
+    source_rings = []
     count = 0
     for subpath in shape.subpaths:
         if not subpath.closed:
             raise ValueError('Open SVG subpath cannot be extruded.')
         count += len(subpath.segments) + 1
-        if count > MAX_POINTS + len(rings) + 1:
+        if count > MAX_POINTS + len(source_rings) + 1:
             raise ValueError('Too many outline points.')
         points = [subpath.start]
         for segment in subpath.segments:
@@ -48,6 +85,16 @@ def extrude_shape(shape, matrix, meters_per_unit, thickness_m):
             points.append(segment[0])
         if len(points) > 1 and points[-1] == points[0]:
             points.pop()
+        if sum(map(len, source_rings)) + len(points) > MAX_POINTS:
+            raise ValueError('Too many outline points.')
+        if any(not isinstance(point, (tuple, list)) or len(point) != 2 or
+               any(type(v) not in (int, float) or not math.isfinite(v) for v in point)
+               for point in points):
+            raise ValueError('Invalid outline coordinate.')
+        source_rings.append(points)
+    _source_contacts(source_rings)
+    rings = []
+    for points in source_rings:
         ring = []
         for point in points:
             x, y = _apply(matrix, point)
