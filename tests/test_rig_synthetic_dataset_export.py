@@ -1,4 +1,5 @@
 """Deterministic camera-space rasterization and visible annotation tests."""
+import json
 import sys
 from pathlib import Path
 import unittest
@@ -246,6 +247,39 @@ class RasterTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'match the projection'):
             self.render([])
 
+    def camera_projection(self, near, far):
+        examples = Path(__file__).resolve().parents[1] / 'examples/camera3d'
+        optics = json.loads((examples / 'optics.json').read_text())
+        render = json.loads((examples / 'render.json').read_text())
+        optics['projection'].update(near_clip_m=near, far_clip_m=far)
+        return camera3d_math.projection_matrix(optics, render)
+
+    def test_projection_rejects_distinguishable_far_plane_mismatch(self):
+        near, far = .001, 999_700_000
+        projection = self.camera_projection(near, far)
+        z = -999_900_000
+        tri = self.triangle([[-1, -1, z], [1, -1, z], [0, 1, z]])
+        out = rasterize([tri], self.world, projection, 9, 9, near, far)
+        self.assertFalse(out['instance'].any())
+        with self.assertRaisesRegex(ValueError, 'match the projection'):
+            rasterize([tri], self.world, projection, 9, 9, near, 1_000_000_000)
+
+    def test_projection_rejects_one_step_depth_errors(self):
+        for column in (2, 3):
+            with self.subTest(column=column):
+                projection = self.projection.copy()
+                projection[2, column] = np.nextafter(projection[2, column], 0.)
+                with self.assertRaisesRegex(ValueError, 'match the projection'):
+                    rasterize([], self.world, projection, 8, 8, self.near, self.far)
+
+    def test_projection_rejects_ignored_perspective_terms(self):
+        for row, column in ((3, 2), (2, 0), (0, 3)):
+            with self.subTest(row=row, column=column):
+                projection = self.projection.copy()
+                projection[row, column] += 1e-13
+                with self.assertRaisesRegex(ValueError, 'camera3d perspective'):
+                    rasterize([], self.world, projection, 8, 8, self.near, self.far)
+
     def test_rotated_clipping_planes(self):
         def render_at(vertices, near, far):
             self.projection[2, 2:] = [-(far + near) / (far - near),
@@ -301,7 +335,7 @@ class RasterTests(unittest.TestCase):
         self.world[:3, :3] = [[0, 0, -1], [0, 1, 0], [1, 0, 0]]
         self.world[0, 3] = 30
         self.near, self.far = .01, .1
-        self.projection[2, 2:] = [-11/9, -1/45]
+        self.projection = self.camera_projection(self.near, self.far)
 
         def at(x):
             return self.triangle([[x, -.05, -.05], [x, -.05, .05], [x, .05, 0]])

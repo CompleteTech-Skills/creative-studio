@@ -84,9 +84,11 @@ def rasterize(triangles, world_matrix, projection_matrix, width, height, near, f
     Each triangle is a mapping with three world-space vertices, a positive
     uint32 instance_id and a positive uint32 semantic_id. An instance must
     have one semantic ID. The supplied camera is a rigid camera-to-world matrix
-    and the projection is a camera3d_math perspective matrix; near must match
-    its near plane and far must match its far plane. Both planes are inclusive. Boxes omit invisible instances
-    and use integer [x, y, width, height] with inclusive mask extents.
+    and the projection is a camera3d_math perspective matrix. Supply the original
+    near and far distances. Their forward depth coefficients must match exactly,
+    since different distances can round to the same matrix. Both planes are
+    inclusive. Boxes omit invisible instances and use integer [x, y, width,
+    height] with inclusive mask extents.
     Frame pixels, input triangle count, and summed clipped bounding-box samples
     are bounded before output buffers are allocated or rasterization starts.
     """
@@ -97,19 +99,17 @@ def rasterize(triangles, world_matrix, projection_matrix, width, height, near, f
         raise ValueError('triangles must be a bounded list or tuple')
     world = camera3d_math._matrix(world_matrix, rigid=True)
     projection = camera3d_math._matrix(projection_matrix)
-    if (not np.allclose(projection[3], [0, 0, -1, 0], atol=1e-12, rtol=0)
-            or not np.allclose(projection[2, :2], 0, atol=1e-12, rtol=0)
-            or not np.allclose(projection[:2, 3], 0, atol=1e-12, rtol=0)):
+    if (not np.array_equal(projection[3], [0, 0, -1, 0])
+            or projection[2, :2].any() or projection[:2, 3].any()):
         raise ValueError('projection must be camera3d perspective')
     if any(isinstance(v, bool) or not isinstance(v, (int, float))
            or not math.isfinite(v) for v in (near, far)) or not 0 < near < far:
         raise ValueError('near and far must be finite positive ordered distances')
-    # Compare the forward projection coefficients, not a recovered far plane:
-    # the latter is ill-conditioned when far is much larger than near.
+    # Match camera3d_math.projection_matrix exactly. Even a one-ulp change
+    # can move the far plane by kilometers when far is much larger than near.
     expected_a = -(far + near) / (far - near)
     expected_b = -2 * far * near / (far - near)
-    if (not math.isclose(projection[2, 2], expected_a, rel_tol=4*np.finfo(float).eps)
-            or not math.isclose(projection[2, 3], expected_b, rel_tol=4*np.finfo(float).eps)):
+    if projection[2, 2] != expected_a or projection[2, 3] != expected_b:
         raise ValueError('near and far must match the projection')
     # Convert before subtraction and rotation. Rounding even a lateral
     # coordinate can separate coplanar faces on the same viewing ray.
