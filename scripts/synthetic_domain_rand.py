@@ -114,9 +114,11 @@ def sample_frame(spec, *, seed, frame_index, max_attempts=1000):
             if not all(math.isfinite(a) and a < c < b and math.isfinite(b)
                        for a, c, b in zip(minimum, translation, maximum)):
                 continue
-            # Allow one rounding step at the center, capped by the height's
-            # precision and one picometer. Keep the actual faces for collisions.
-            support_tol = min(math.ulp(translation[1]), math.ulp(size[1]), 1e-12)
+            # Allow coordinate-scale rounding, but not a meaningful gap or
+            # penetration relative to the height or greater than a picometer.
+            # Keep the actual faces for collision checks.
+            support_tol = min(max(math.ulp(translation[1]), math.ulp(table_min[1])),
+                              size[1] * 1e-9, 1e-12)
             if abs(minimum[1] - table_min[1]) > support_tol:
                 continue
             if any(minimum[i] < table_min[i] or maximum[i] > table_max[i] for i in (0, 2)):

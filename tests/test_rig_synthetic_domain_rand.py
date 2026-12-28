@@ -116,10 +116,9 @@ class SamplingTests(unittest.TestCase):
                     sampler.sample_frame(spec, seed=1, frame_index=0, max_attempts=4)
 
     def test_support_roundoff_preserves_reconstructed_faces(self):
-        surface = 0.1
-        self.spec['tabletop'] = {'min': [0, surface, 0], 'max': [1, surface, 1]}
-        for height in (0.5, 0.4):
-            with self.subTest(height=height):
+        for surface, height in ((0.1, 0.5), (0.1, 0.4), (0.95, 0.2)):
+            with self.subTest(surface=surface, height=height):
+                self.spec['tabletop'] = {'min': [0, surface, 0], 'max': [1, surface, 1]}
                 self.spec['hero'] = {'min': [0, -1, 0], 'max': [1, 0, 1]}
                 self.spec['distractors'] = [{'id': 'box', 'size': [1, height, 1]}]
                 result = sampler.sample_frame(self.spec, seed=1, frame_index=0, max_attempts=1)
