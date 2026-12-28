@@ -111,8 +111,12 @@ class ShapeTests(ClipCase):
 
     def test_skill_links_to_clip_validation(self):
         skill = (ROOT / 'SKILL.md').read_text(encoding='utf-8')
-        link = '](references/vector-clip2d-contracts.md)'
-        self.assertTrue(any(link in line and 'scripts/vector_clip2d.py' in line for line in skill.splitlines()))
+        reference_map = skill.split('## Reference map\n', 1)[1].split('\n## ', 1)[0]
+        for kind in ('rig', 'clip'):
+            link = f'](references/vector-{kind}2d-contracts.md)'
+            entries = [line for line in reference_map.splitlines() if link in line]
+            self.assertEqual(len(entries), 1, link)
+            self.assertIn(f'scripts/vector_{kind}2d.py validate --file', entries[0])
 
     def test_capabilities_list_clip_validation_once(self):
         guide = (ROOT / 'docs' / 'capabilities.md').read_text(encoding='utf-8')
