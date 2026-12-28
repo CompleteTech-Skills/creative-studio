@@ -32,6 +32,20 @@ class SkillManifestTests(unittest.TestCase):
         self.assertLessEqual(size, MAX_ENTRY_POINT_CHARS,
                              'move detail from SKILL.md into references/')
 
+    def test_reference_map_keeps_duplicate_and_operations_guides(self):
+        reference_map = self.skill.split('## Reference map\n', 1)[1].split('\n## ', 1)[0]
+        links = LINK.findall(reference_map)
+        for guide in ('asset-library-versions.md#duplicate-as-a-new-asset',
+                      'portability-and-operations.md', 'studio-artifact-cache.md'):
+            with self.subTest(guide=guide):
+                self.assertEqual(links.count('references/' + guide), 1)
+
+    def test_duplicate_and_archive_links_fit_the_entry_point(self):
+        links = LINK.findall(self.skill)
+        self.assertEqual(links.count('references/asset-library-versions.md#duplicate-as-a-new-asset'), 1)
+        self.assertEqual(links.count('references/render3d-archives.md'), 1)
+        self.assertLess(len(self.skill), MAX_ENTRY_POINT_CHARS)
+
     def test_name_matches_the_documented_installation_and_invocation(self):
         readme = read('README.md')
         installed = re.findall(r'git clone \S+ "[^"]*/skills/([^"/]+)"', readme)
