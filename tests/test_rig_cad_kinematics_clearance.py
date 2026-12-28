@@ -51,6 +51,20 @@ class ClearanceTests(unittest.TestCase):
         sample = [{'frame': 0, 'transforms': {k: rotation for k in links}}]
         self.assertEqual(len(check_clearance(links, sample)['penetrations']), 1)
 
+    def test_long_rotated_face_preserves_small_gap(self):
+        u, v, w = (.6, .48, -.64), (-.8, .36, -.48), (0, .8, .6)
+        rotation = [[u[i], v[i], w[i], 0] for i in range(3)] + [[0, 0, 0, 1]]
+        # Along the face normal the cube projects to a half-width of 1.72.
+        cube = matrix(x=2.72000001*u[0], y=2.72000001*u[1], z=2.72000001*u[2])
+        for slab_id, cube_id in (('a', 'b'), ('b', 'a')):
+            with self.subTest(slab=slab_id):
+                links = {slab_id: box([0, 0, 0], [1, 1e10, 1e10]),
+                         cube_id: box([0, 0, 0], [1, 1, 1])}
+                transforms = {slab_id: rotation, cube_id: cube}
+                result = check_clearance(links, [{'frame': 0, 'transforms': transforms}])
+                self.assertEqual(result['penetrations'], [])
+                self.assertEqual(result['touching'], [])
+
     def test_rotated_nearly_parallel_long_edges_separate(self):
         u, v, w = (.6, .48, -.64), (-.8, .36, -.48), (0, .8, .6)
         s = math.sin(7.071e-13) / math.sqrt(2)

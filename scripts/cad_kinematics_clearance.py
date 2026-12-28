@@ -69,7 +69,10 @@ def _classify(a, b, tolerance):
     delta = tuple(y - x for x, y in zip(a[0], b[0]))
     if any(abs(x) > _MAX_LENGTH for x in delta):
         raise ValueError('center separation exceeds numeric range')
-    axes = a[1] + b[1] + [_cross(x, y) for x in a[1] for y in b[1]]
+    # Rounded rotations can leave edges slightly nonorthogonal. Long edges
+    # amplify that error if the third edge stands in for a face normal.
+    axes = [_cross(x, y) for box in (a, b) for x, y in itertools.combinations(box[1], 2)]
+    axes.extend(_cross(x, y) for x in a[1] for y in b[1])
     edges = a[2] + b[2]
     touch = False
     for axis in axes:
