@@ -63,6 +63,26 @@ class SampledRotationTests(unittest.TestCase):
             expected = qmatrix(underlying) @ qmatrix(axis_angle([0, 1, 0], .8 * weight))
             self.assert_orientation(compose_rotation(underlying, edited, weight, 'ADD', base=base), expected)
 
+    def test_mixed_component_half_turn_and_nearby_arcs(self):
+        t = 2**-30
+        reference = np.array([t, .6, -t, .8])
+        half_turn = np.array([t, .8, t, -.6])
+        identity = np.array([0., 0., 0., 1.])
+        # Positive and negative offsets must take opposite shortest arcs;
+        # only the exact tie uses the canonical positive local axis.
+        for offset in (0., 2**-25, -2**-25):
+            edited = half_turn + offset * reference
+            edited /= np.linalg.norm(edited)
+            angle = math.atan2(1., abs(offset)) * (1 if offset >= 0 else -1)
+            midpoint = qmatrix(axis_angle([0, 1, 0], angle))
+            for r, e in product((1, -1), repeat=2):
+                with self.subTest(offset=offset, r=r, e=e, mode='ADD'):
+                    actual = compose_rotation(identity, e * edited, .5, 'ADD', base=r * reference)
+                    self.assert_orientation(actual, midpoint)
+                with self.subTest(offset=offset, r=r, e=e, mode='REPLACE'):
+                    actual = compose_rotation(r * reference, e * edited, .5, 'REPLACE')
+                    self.assert_orientation(actual, qmatrix(reference) @ midpoint)
+
     def test_invalid_inputs_rejected_even_at_endpoints(self):
         identity = [0, 0, 0, 1]
         for bad in ([0, 0, 0, 0], [0, 0, 0, 2], [float('nan'), 0, 0, 1], [float('inf'), 0, 0, 1]):

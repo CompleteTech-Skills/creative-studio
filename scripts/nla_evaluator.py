@@ -16,7 +16,7 @@ from typing import Sequence
 import numpy as np
 
 from rig_errors import require
-from rig_math import IDENTITY_Q, qinverse, qmul, quaternion, slerp
+from rig_math import IDENTITY_Q, qmul, quaternion, slerp
 
 
 def compose_rotation(underlying: Sequence[float], edited: Sequence[float],
@@ -37,7 +37,16 @@ def compose_rotation(underlying: Sequence[float], edited: Sequence[float],
     if mode == 'ADD':
         require(base is not None, 'RIG_NLA_BASE', 'Additive rotation requires a base sample.')
         reference = quaternion(base, strict=True)
-    delta = quaternion(qmul(qinverse(reference), edited))
+    # Sum each component accurately: cancellation in either the scalar or
+    # an axis component can otherwise reverse an exact half-turn's midpoint.
+    x, y, z, w = reference
+    a, b, c, d = edited
+    delta = quaternion([
+        math.fsum((w*a, -x*d, -y*c, z*b)),
+        math.fsum((w*b, x*c, -y*d, -z*a)),
+        math.fsum((w*c, -x*b, y*a, -z*d)),
+        math.fsum((w*d, x*a, y*b, z*c)),
+    ])
     if delta[3] == 0 and next(c for c in delta[:3] if c != 0) < 0:
         delta = -delta
     return quaternion(qmul(underlying, slerp(IDENTITY_Q, delta, weight)))
