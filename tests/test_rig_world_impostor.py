@@ -1,0 +1,95 @@
+import copy
+import io
+from pathlib import Path
+import sys
+import tempfile
+import unittest
+
+import numpy as np
+from PIL import Image
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
+from bridge_2d3d_turntable import frame_turntable
+from rig_gltf import read_gltf
+from world_impostor_billboard import build_card, export_card
+
+NAMES = ('N', 'NE', 'E', 'SE', 'S', 'SW', 'W', 'NW')
+
+
+class ImpostorTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        root = Path(self.tmp.name)
+        self.cells = {name: (i % 4, i // 4) for i, name in enumerate(NAMES)}
+        self.passes = {}
+        for role in ('color', 'normal', 'depth'):
+            image = Image.new('RGBA', (16, 8))
+            for i, name in enumerate(NAMES):
+                x, y = self.cells[name]
+                for dy in range(4):
+                    for dx in range(4):
+                        image.putpixel((x*4+dx, y*4+dy), (i*25, dx*50, dy*50, 255))
+            path = root / (role + '.png')
+            image.save(path)
+            self.passes[role] = {'path': path, 'cells': dict(self.cells)}
+        self.framing = frame_turntable([[(-1, 0, 0), (1, 2, 0)]], elevation_deg=0, width=4, height=4)
+
+    def test_card_and_actual_glb(self):
+        result = build_card(self.passes, self.framing, direction='SW')
+        mesh = result.geometry.meshes[0]
+        np.testing.assert_allclose(mesh.positions, [[-1, 0, 0], [1, 0, 0], [1, 2, 0], [-1, 2, 0]])
+        np.testing.assert_array_equal(mesh.triangles, [[0, 1, 2], [0, 2, 3]])
+        expected = [[.25, 1], [.5, 1], [.5, .5], [.25, .5]]
+        np.testing.assert_allclose(mesh.attributes['TEXCOORD_0'], expected)
+        self.assertEqual(result.metadata['directions']['SW']['pixel_rect'], [4, 4, 8, 8])
+        path = Path(self.tmp.name) / 'card.glb'
+        export_card(result, path)
+        gltf = read_gltf(path)
+        prim = gltf.json['meshes'][0]['primitives'][0]
+        np.testing.assert_array_equal(gltf.accessor(prim['indices']).reshape(-1, 3), mesh.triangles)
+        np.testing.assert_allclose(gltf.accessor(prim['attributes']['POSITION']), mesh.positions)
+        uv = gltf.accessor(prim['attributes']['TEXCOORD_0'])
+        np.testing.assert_allclose(uv, expected)
+        self.assertEqual(len(gltf.json['images']), 1)
+        # Sample near each UV corner in image coordinates to detect flips.
+        image_record = gltf.json['images'][0]
+        view = gltf.json['bufferViews'][image_record['bufferView']]
+        encoded = gltf.buffers[view['buffer']][view.get('byteOffset', 0):][:view['byteLength']]
+        with Image.open(io.BytesIO(encoded)) as image:
+            pixels = [image.getpixel((int((u*.9 + .05*(.25+.5))*16), int((v*.9 + .05*(.5+1))*8))) for u, v in uv]
+        self.assertEqual([p[0] for p in pixels], [125]*4)
+        self.assertLess(pixels[0][1], pixels[1][1])
+        self.assertGreater(pixels[0][2], pixels[3][2])
+
+    def test_off_center_pivot_and_all_directions(self):
+        framing = frame_turntable([[(-1, 0, 0), (1, 1, 0)]], elevation_deg=0, width=4, height=4)
+        self.assertEqual(framing['views'][0]['anchor_px'], (2, 3))
+        for index, direction in enumerate(NAMES):
+            result = build_card(self.passes, framing, direction=direction)
+            mesh = result.geometry.meshes[0]
+            np.testing.assert_allclose(mesh.positions, [[-1, -.5, 0], [1, -.5, 0], [1, 1.5, 0], [-1, 1.5, 0]])
+            uv = mesh.attributes['TEXCOORD_0']
+            x, y = self.cells[direction]
+            self.assertEqual(result.metadata['directions'][direction]['pixel_rect'], [x*4, y*4, x*4+4, y*4+4])
+            with Image.open(io.BytesIO(result.geometry.images[0].data)) as image:
+                center = uv.mean(axis=0)
+                self.assertEqual(image.getpixel((int(center[0]*16), int(center[1]*8)))[0], index*25)
+
+    def test_invalid_inputs(self):
+        cases = []
+        missing = copy.deepcopy(self.passes); del missing['depth']['cells']['N']; cases.append((missing, self.framing))
+        shifted = copy.deepcopy(self.passes); shifted['normal']['cells']['N'], shifted['normal']['cells']['E'] = shifted['normal']['cells']['E'], shifted['normal']['cells']['N']; cases.append((shifted, self.framing))
+        duplicate = copy.deepcopy(self.passes); duplicate['color']['cells']['N'] = duplicate['color']['cells']['E']; cases.append((duplicate, self.framing))
+        bad_frame = copy.deepcopy(self.framing); bad_frame['views'][1]['anchor_px'] = (0, 0); cases.append((self.passes, bad_frame))
+        bad_frame = copy.deepcopy(self.framing); bad_frame['pixels_per_unit'] = float('nan'); cases.append((self.passes, bad_frame))
+        wrong = Path(self.tmp.name)/'wrong.png'; Image.new('RGBA', (15, 8)).save(wrong)
+        mismatch = copy.deepcopy(self.passes); mismatch['depth']['path'] = wrong; cases.append((mismatch, self.framing))
+        for passes, framing in cases:
+            with self.subTest(passes=passes, framing=framing), self.assertRaises(ValueError):
+                build_card(passes, framing, direction='N')
+        with self.assertRaises(ValueError): build_card(self.passes, self.framing, direction='bad')
+
+
+if __name__ == '__main__':
+    unittest.main()
