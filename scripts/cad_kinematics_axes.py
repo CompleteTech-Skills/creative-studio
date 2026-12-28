@@ -18,6 +18,8 @@ _MIN_ALIGNMENT = math.cos(math.radians(1))
 
 # Shared by partitioning, full vertex projections and all three edge passes.
 _MAX_TOPOLOGY_WORK = 12_000_000
+# Cached fits and point clouds can require comparisons without topology work.
+_MAX_PATCH_COMPARISONS = 100_000
 
 
 class _TopologyLimit(Exception):
@@ -243,6 +245,27 @@ def _components(mesh, points, sampled_indices, budget):
     return components
 
 
+def _overlapping_patches(first, second):
+    """Yield each pair of patch indices with positive axial overlap once."""
+    if not first or not second:
+        return
+    events = []
+    for side, patches in enumerate((first, second)):
+        for index, (_, _, _, lo, hi, _) in enumerate(patches):
+            if lo < hi:
+                events.append((lo, True, side, index))
+                events.append((hi, False, side, index))
+    # Ends sort before starts at the same height, excluding mere contact.
+    active = (set(), set())
+    for _, start, side, index in sorted(events):
+        if not start:
+            active[side].remove(index)
+            continue
+        for other in active[1 - side]:
+            yield (index, other) if side == 0 else (other, index)
+        active[side].add(index)
+
+
 def find_revolute_axes(geometry, *, max_pairs=4096, max_vertices=4096, proximity_m=.001):
     """Return deterministic candidate dictionaries, capped by pairs and vertices.
 
@@ -251,8 +274,10 @@ def find_revolute_axes(geometry, *, max_pairs=4096, max_vertices=4096, proximity
     are explicit because sampling and truncation can miss real joints. Meshed
     parts over one million vertices or two million triangles are skipped.
     Topology work is capped at 12 million vertex or triangle units across
-    all meshes, including one triangle unit per edge pass. If a pair would
-    exceed the budget, only previously completed pairs are returned.
+    all meshes, including one triangle unit per edge pass. At most 100,000
+    axially overlapping patch pairs are compared across all directions and
+    meshes. If either budget runs out mid-pair, only completed mesh pairs
+    are returned.
     """
     if type(max_pairs) is not int or not 0 <= max_pairs <= 4096:
         raise ValueError('max_pairs must be an integer from 0 to 4096')
@@ -275,6 +300,7 @@ def find_revolute_axes(geometry, *, max_pairs=4096, max_vertices=4096, proximity
         prepared.append((points, points.min(axis=0), points.max(axis=0), indices))
 
     budget = _TopologyBudget()
+    comparisons_left = _MAX_PATCH_COMPARISONS
 
     @lru_cache(maxsize=256)
     def components(index):
@@ -317,16 +343,21 @@ def find_revolute_axes(geometry, *, max_pairs=4096, max_vertices=4096, proximity
                 if direction[np.argmax(np.abs(direction))] < 0:
                     direction = -direction
                 directions[tuple(direction)] = direction
-        fits = []
-        for key, direction in directions.items():
+        best = None
+        for order, (key, direction) in enumerate(directions.items()):
             try:
                 first = sections(i, amask.tobytes(), key)
                 second = sections(j, bmask.tobytes(), key)
             except _TopologyLimit:
                 return result
-            for fa, fb in itertools.product(first, second):
-                pa, ra, ea, alo, ahi, axis_a = fa
-                pb, rb, eb, blo, bhi, axis_b = fb
+            for ia, ib in _overlapping_patches(first, second):
+                if not comparisons_left:
+                    return result
+                comparisons_left -= 1
+                pa, ra, ea, alo, ahi, axis_a = first[ia]
+                pb, rb, eb, blo, bhi, axis_b = second[ib]
+                if min(ahi, bhi) - max(alo, blo) < .05 * min(ahi - alo, bhi - blo):
+                    continue
                 if axis_a @ axis_b < _MIN_ALIGNMENT:
                     continue
                 if abs(ra - rb) > .1 * max(ra, rb):
@@ -334,13 +365,14 @@ def find_revolute_axes(geometry, *, max_pairs=4096, max_vertices=4096, proximity
                 offset = np.linalg.norm(np.cross(pa - pb, direction))
                 if offset > min(.001, .1 * min(ra, rb)):
                     continue
-                if min(ahi, bhi) - max(alo, blo) < .05 * min(ahi - alo, bhi - blo):
-                    continue
                 residual = math.sqrt((ea * ea + eb * eb) / 2)
-                fits.append((residual + offset, direction, (pa + pb) / 2, residual, max(ra, rb)))
-        if not fits:
+                # Preserve the original direction and patch order for tied fits.
+                rank = (residual + offset, order, ia, ib)
+                if best is None or rank < best[0]:
+                    best = (rank, direction, (pa + pb) / 2, residual, max(ra, rb))
+        if best is None:
             continue
-        _, direction, point, residual, radius = min(fits, key=lambda fit: fit[0])
+        _, direction, point, residual, radius = best
         evidence = dict(source='geometry-fit', reference='Cylindrical vertex fit; review required',
                         confidence=float(max(0, min(.9, .8 * (1 - residual / radius)))))
         result.append(dict(type='revolute', parts=[meshes[i].id, meshes[j].id],

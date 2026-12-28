@@ -172,6 +172,54 @@ class AxisTests(unittest.TestCase):
             with self.subTest(length=length):
                 self.assertEqual(len(find_revolute_axes(Geometry([bore, pin]))), expected)
 
+    def test_repeated_bands_only_compare_overlapping_patches(self):
+        bands = 128
+        levels = [i * .005 + dz for i in range(bands) for dz in (0, .001)]
+        vertices = cylinder(.01, levels, count=16)
+        geometry = Geometry([mesh(str(i), vertices) for i in range(4)])
+        original = np.cross
+        calls = 0
+
+        def count_cross(a, b):
+            nonlocal calls
+            calls += 1
+            # Fail fast if even the first pair does a full Cartesian product.
+            self.assertLess(calls, bands * bands)
+            return original(a, b)
+
+        with patch.object(axes.np, 'cross', count_cross), \
+                patch.object(axes, '_MAX_PATCH_COMPARISONS', 6 * bands):
+            # The first three pairs already fit all four parts. Further
+            # pairs use cached sections, so only offset calls should differ.
+            self.assertEqual(len(find_revolute_axes(geometry, max_pairs=3)), 3)
+            initial = calls
+            calls = 0
+            self.assertEqual(len(find_revolute_axes(geometry)), 6)
+            self.assertEqual(calls - initial, 3 * bands)
+
+    def test_patch_budget_stops_before_incomplete_pair(self):
+        vertices = cylinder(.01, [-.003, .003], count=16)
+        geometry = Geometry([mesh(str(i), vertices) for i in range(3)])
+        axis = np.array([0., 0., 1.])
+
+        def sections(points, direction, *args):
+            if abs(direction @ axis) < .99:
+                return []
+            # The nested intervals overlap both partners. Two of the four
+            # comparisons fail the radius test and must still cost work.
+            return [(np.array([.0001, 0., 0.]), .01, 0., -.001, .001, axis),
+                    (np.zeros(3), .02, 0., -.003, .003, axis)]
+
+        with patch.object(axes, '_sections', sections):
+            for limit, completed in [(3, 0), (4, 1), (7, 1), (8, 2), (12, 3)]:
+                with self.subTest(limit=limit), patch.object(axes, '_MAX_PATCH_COMPARISONS', limit):
+                    result = find_revolute_axes(geometry)
+                    self.assertEqual([joint['parts'] for joint in result],
+                                     [['0', '1'], ['0', '2'], ['1', '2']][:completed])
+                    # The first listed patch wins ties even though it starts later.
+                    for joint in result:
+                        self.assertEqual(joint['axis_point'], [.0001, 0., 0.])
+
     def test_topology_partition_and_reuse(self):
         count = 32
         faces = []
