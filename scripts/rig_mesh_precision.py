@@ -13,15 +13,18 @@ def exact_coordinates(points):
     return [[Fraction(*x.as_integer_ratio()) for x in row] for row in points]
 
 
-def exact_cross(points):
+def exact_cross(points, offsets=None):
     p = exact_coordinates(points)
+    if offsets is not None:
+        p = [[x + dx for x, dx in zip(row, step)]
+             for row, step in zip(p, exact_coordinates(offsets))]
     a = [p[1][i] - p[0][i] for i in range(3)]
     b = [p[2][i] - p[0][i] for i in range(3)]
     return [a[i] * b[j] - a[j] * b[i] for i, j in ((1, 2), (2, 0), (0, 1))]
 
 
-def face_vectors(positions, triangles, *, with_errors=False):
-    """Return scaled crosses, log scales, and optionally their rounding error."""
+def face_vectors(positions, triangles, *, with_errors=False, offsets=None):
+    """Return scaled crosses and log scales for positions plus optional vertex offsets."""
     p = positions[triangles]
     wide = p.astype(np.longdouble)
     eps = np.finfo(wide.dtype).eps
@@ -29,6 +32,17 @@ def face_vectors(positions, triangles, *, with_errors=False):
     with np.errstate(over='ignore', invalid='ignore', divide='ignore', under='ignore'):
         a, b = wide[:, 1] - wide[:, 0], wide[:, 2] - wide[:, 0]
         sa, sb = np.max(np.abs(a), axis=1), np.max(np.abs(b), axis=1)
+        if offsets is not None:
+            # Small morphs can vanish if added to distant world positions.
+            # Form the two edge differences separately and account for
+            # cancellation when a morph shortens either edge.
+            delta = offsets[triangles].astype(np.longdouble)
+            a += delta[:, 1] - delta[:, 0]
+            b += delta[:, 2] - delta[:, 0]
+            base_a, base_b = sa, sb
+            sa, sb = np.max(np.abs(a), axis=1), np.max(np.abs(b), axis=1)
+            amplification = np.maximum(1, np.maximum(base_a / sa, base_b / sb))
+            eps = eps * amplification
         a /= np.where(sa, sa, 1)[:, None]
         b /= np.where(sb, sb, 1)[:, None]
         cross = np.cross(a, b)
@@ -44,10 +58,13 @@ def face_vectors(positions, triangles, *, with_errors=False):
                 1 + np.abs(log_a) + np.abs(log_b) + np.abs(log_cross)), dtype=np.float64)
         cross /= np.where(magnitude, magnitude, 1)[:, None]
     uncertain = ~np.isfinite(logs) | (magnitude <= eps * 64)
-    if positions.dtype.kind in 'iu':
+    if offsets is not None:
+        # Recover edges that lost more than five digits in the sum.
+        uncertain |= amplification > 1e5
+    if positions.dtype.kind in 'iu' or (offsets is not None and offsets.dtype.kind in 'iu'):
         uncertain[:] = True
     for face in np.flatnonzero(uncertain):
-        exact = exact_cross(p[face])
+        exact = exact_cross(p[face], None if offsets is None else offsets[triangles[face]])
         scale = max(map(abs, exact))
         if scale:
             ratio = Fraction(scale)

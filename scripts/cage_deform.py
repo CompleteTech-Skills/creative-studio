@@ -334,8 +334,8 @@ def bind_cage(target_mesh, cage_mesh):
                        surface_faces)
 
 
-def _deformed_normals(positions, triangles):
-    faces, log_area = face_vectors(positions, triangles)
+def _deformed_normals(positions, triangles, offsets=None):
+    faces, log_area = face_vectors(positions, triangles, offsets=offsets)
     active = np.isfinite(log_area)
     triangles, faces, log_area = triangles[active], faces[active], log_area[active]
 
@@ -507,7 +507,7 @@ def _morph_offsets(offsets, binding, deformation):
 
 
 def deform_with_cage(target_mesh, weights, deformed_cage_positions):
-    """Deform the base and each full morph target, then recompute base normals."""
+    """Deform the base and each full morph target, rebuilding normals and their deltas."""
     target = _positions(target_mesh.positions)
     t = _triangles(target_mesh.triangles, len(target))
     cage = _positions(deformed_cage_positions)
@@ -517,12 +517,16 @@ def deform_with_cage(target_mesh, weights, deformed_cage_positions):
     positions = deformation.evaluate(weights.rest_target)
     result = deepcopy(target_mesh)
     result.positions = positions
-    result.attributes['NORMAL'] = _deformed_normals(positions, t)
+    base_normals = _deformed_normals(positions, t)
+    result.attributes['NORMAL'] = base_normals
     result.attributes.pop('TANGENT', None)
     for name, morph in result.morphs.items():
-        if 'POSITION' in morph:
-            # deepcopy preserves aliases between names. Always read the source.
-            morph['POSITION'] = _morph_offsets(target_mesh.morphs[name]['POSITION'], weights, deformation)
+        # deepcopy preserves aliases between names. Always read the source.
+        source = target_mesh.morphs[name]
+        if 'POSITION' not in source:
+            raise ValueError('morph targets require position deltas')
+        offsets = _morph_offsets(source['POSITION'], weights, deformation)
+        morph['POSITION'] = offsets
+        morph['NORMAL'] = _deformed_normals(positions, t, offsets) - base_normals
         morph.pop('TANGENT', None)
-        morph.pop('NORMAL', None)
     return result

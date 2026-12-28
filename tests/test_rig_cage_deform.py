@@ -1,9 +1,11 @@
 import unittest
 from copy import deepcopy
 from itertools import permutations
+from pathlib import Path
+from tempfile import TemporaryDirectory
 import numpy as np
 import rig_test_helpers  # Adds the scripts directory to the module path.
-from rig_models import Mesh, SkinWeights
+from rig_models import Geometry, Mesh, SkinWeights
 from rig_skinning import deform_mesh
 from cage_deform import bind_cage, deform_with_cage
 
@@ -379,6 +381,8 @@ class CageTests(unittest.TestCase):
         cage.triangles[:] = 0  # Evaluation must use the bound cage topology.
         result = deform_with_cage(target, binding, moved)
         np.testing.assert_allclose(active_shape(result), [[0,0,.5], [1,0,.5], [1,1,1.5]])
+        normals = result.attributes['NORMAL'] + result.morphs['lift']['NORMAL']
+        np.testing.assert_allclose(normals, np.tile([0,-1,1], (3,1)) / np.sqrt(2))
 
     def test_distant_morph_follows_translation_and_scaling(self):
         cage = tetra()
@@ -414,6 +418,8 @@ class CageTests(unittest.TestCase):
         distant = deform_with_cage(target, binding, moved + shift)
         np.testing.assert_allclose(distant.morphs['slide']['POSITION'],
                                    [[2,0,0], [1,0,0], [1,0,0]])
+        normals = distant.attributes['NORMAL'] + distant.morphs['slide']['NORMAL']
+        np.testing.assert_allclose(normals, np.tile([16,1,1], (3,1)) / np.sqrt(258))
 
     def test_interior_morph_is_independent_of_control_numbering(self):
         unit = box()
@@ -496,13 +502,30 @@ class CageTests(unittest.TestCase):
         cage = tetra()
         target = mesh([[0,0,0], [1,0,0], [0,1,0]], [[0,1,2]])
         binding = bind_cage(target, cage)
+        target.morphs['shape'] = {'NORMAL': np.zeros((3, 3))}
+        with self.assertRaisesRegex(ValueError, 'position deltas'):
+            deform_with_cage(target, binding, cage.positions)
         for offsets in (np.zeros((1, 3)), np.full((3, 3), np.nan)):
             target.morphs['shape'] = {'POSITION': offsets}
             with self.subTest(offsets=offsets), self.assertRaises(ValueError):
                 deform_with_cage(target, binding, cage.positions)
 
-    def test_deformation_invalidates_morph_normals(self):
+    def test_morph_normals_keep_short_edges_after_large_slide(self):
+        cage = tetra()
+        far = 2.**100
+        cage.positions *= far
+        target = mesh([[1,0,0], [far,0,0], [1,1,0]], [[0,1,2]])
+        # Sliding the second vertex to X=0 leaves an edge with X=-1.
+        for name, z in (('flat', 0), ('raised', 1)):
+            target.morphs[name] = {'POSITION': np.array([[0,0,0], [-far,0,z], [0,0,0]])}
+        result = deform_with_cage(target, bind_cage(target, cage), cage.positions)
+        for name, normal in (('flat', [0,0,-1]), ('raised', [-1,0,-1])):
+            active = result.attributes['NORMAL'] + result.morphs[name]['NORMAL']
+            np.testing.assert_allclose(active, np.tile(normal, (3,1)) / np.linalg.norm(normal))
+
+    def test_active_morph_normals_survive_gltf_export(self):
         from rig_facial import create_morph_target
+        from rig_gltf import export_geometry, read_gltf
         cage = tetra()
         target = mesh([[.1,.1,.1], [.3,.1,.1], [.1,.3,.1]], [[0,1,2]])
         target.attributes['NORMAL'] = np.tile([0.,0.,1.], (3,1))
@@ -510,13 +533,29 @@ class CageTests(unittest.TestCase):
         target = create_morph_target(target, 'shape', deltas=delta)
         target.morph_defaults['shape'] = 1
         original = deepcopy(target)
-        matrix = np.array([[0,0,1], [0,1,0], [-1,0,0]])
-        result = deform_with_cage(target, bind_cage(target, cage), cage.positions @ matrix.T)
-        np.testing.assert_allclose(result.attributes['NORMAL'], np.tile([1,0,0], (3,1)), atol=1e-12)
-        self.assertNotIn('NORMAL', result.morphs['shape'])
-        np.testing.assert_allclose(active_shape(result), (target.positions + delta) @ matrix.T)
+        binding = bind_cage(target, cage)
+        rotation = np.array([[0,0,1], [0,1,0], [-1,0,0]])
+        for matrix in (np.eye(3), rotation):
+            with self.subTest(matrix=matrix), TemporaryDirectory() as directory:
+                result = deform_with_cage(target, binding, cage.positions @ matrix.T)
+                expected = (target.positions + delta) @ matrix.T
+                np.testing.assert_allclose(active_shape(result), expected)
+                path = Path(directory) / 'shape.gltf'
+                export_geometry(Geometry([result], materials=[{}]), path)
+                doc = read_gltf(path)
+                exported = doc.json['meshes'][0]
+                self.assertEqual(exported['weights'], [1])
+                primitive = exported['primitives'][0]
+                base, shape = primitive['attributes'], primitive['targets'][0]
+                points = doc.accessor(base['POSITION']) + doc.accessor(shape['POSITION'])
+                np.testing.assert_allclose(points, expected, atol=1e-7)
+                normals = doc.accessor(base['NORMAL'])
+                np.testing.assert_allclose(normals, target.attributes['NORMAL'] @ matrix.T)
+                active = normals + doc.accessor(shape['NORMAL'])
+                normal = np.cross(points[1] - points[0], points[2] - points[0])
+                np.testing.assert_allclose(active, np.tile(normal / np.linalg.norm(normal), (3,1)),
+                                           atol=1e-7)
         np.testing.assert_array_equal(target.morphs['shape']['POSITION'], delta)
-        self.assertEqual(result.morph_defaults['shape'], 1)
         np.testing.assert_array_equal(target.morphs['shape']['NORMAL'], original.morphs['shape']['NORMAL'])
         np.testing.assert_array_equal(target.attributes['NORMAL'], original.attributes['NORMAL'])
 
