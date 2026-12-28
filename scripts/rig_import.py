@@ -641,7 +641,52 @@ def _preserves_winding(triangles, baked, shifts):
     return True
 
 
-def _bind_bake_preserves_positions(shapes, positions, skin, baked, triangles, morphs):
+def _preserves_morph_winding(triangles, baked, shifts, morph_edges):
+    # Bound the change in each normal over the full independent [-2, 2]
+    # weight box. Refuse faces for which that bound cannot prove agreement.
+    for start in range(0, len(triangles), 8192):
+        a, b, c = triangles[start:start + 8192].T
+        ab, ac = baked[b] - baked[a], baked[c] - baked[a]
+        normal = np.linalg.norm(np.cross(ab, ac), axis=1)
+        sa, sc = shifts[b] - shifts[a], shifts[c] - shifts[a]
+        ea, ec = np.linalg.norm(sa, axis=1), np.linalg.norm(sc, axis=1)
+        ba, bc = np.linalg.norm(ab, axis=1), np.linalg.norm(ac, axis=1)
+        edges = []
+        for delta, error in morph_edges:
+            u, v = delta[b] - delta[a], delta[c] - delta[a]
+            ea += 2 * np.linalg.norm(error[b] - error[a], axis=1)
+            ec += 2 * np.linalg.norm(error[c] - error[a], axis=1)
+            ba += 2 * np.linalg.norm(u, axis=1)
+            bc += 2 * np.linalg.norm(v, axis=1)
+            normal -= 2 * (np.linalg.norm(np.cross(ab, v), axis=1)
+                           + np.linalg.norm(np.cross(u, ac), axis=1))
+            edges.append((u, v))
+        for u, _ in edges:
+            for _, v in edges:
+                normal -= 4 * np.linalg.norm(np.cross(u, v), axis=1)
+        error = ea * bc + ec * ba + ea * ec
+        uncertain = np.flatnonzero((error != 0) & (normal <= error))
+        if len(uncertain) and len(morph_edges) != 1:
+            return False
+        for i in uncertain:
+            delta, shift_delta = morph_edges[0]
+            u, v = delta[b[i]] - delta[a[i]], delta[c[i]] - delta[a[i]]
+            su = shift_delta[b[i]] - shift_delta[a[i]]
+            sv = shift_delta[c[i]] - shift_delta[a[i]]
+            def coefficients(x, y, dx, dy):
+                return np.array([np.cross(x, y), np.cross(dx, y) + np.cross(x, dy), np.cross(dx, dy)])
+            baked_poly = coefficients(ab[i], ac[i], u, v)
+            source_poly = coefficients(ab[i] + sa[i], ac[i] + sc[i], u + su, v + sv)
+            poly = sum(np.convolve(baked_poly[:, j], source_poly[:, j]) for j in range(3))
+            derivative = np.polynomial.polynomial.polyder(poly)
+            roots = np.polynomial.polynomial.polyroots(derivative)
+            samples = [-2., 2.] + [r.real for r in roots if abs(r.imag) < 1e-10 and -2 < r.real < 2]
+            if any(np.polynomial.polynomial.polyval(t, poly) <= 0 for t in samples):
+                return False
+    return True
+
+
+def _bind_bake_preserves_positions(shapes, positions, skin, baked, triangles, morphs, amplification=None):
     """Limit weighted bind errors to 0.01% of the transformed base mesh span."""
     require(skin.indices.min() >= 0 and skin.indices.max() < len(shapes),
             'RIG_SKIN_INDEX', 'Joint indices must reference the skin joint array.')
@@ -654,6 +699,7 @@ def _bind_bake_preserves_positions(shapes, positions, skin, baked, triangles, mo
     # Add signed weighted errors to the reference edges to recover the
     # source edges without introducing a common world translation.
     shifts = np.zeros_like(baked)
+    morph_errors = [np.zeros_like(baked) for _ in morphs]
     default_shifts = np.zeros_like(baked) if any(weight for _, weight in morphs) else None
     for start in range(0, len(positions), 8192):
         batch = slice(start, start + 8192)
@@ -669,15 +715,22 @@ def _bind_bake_preserves_positions(shapes, positions, skin, baked, triangles, mo
             # Independent joint rotations can align errors. Morph weights
             # can independently reach either end of [-2, 2], even when idle.
             bound = np.hypot.reduce(shift, axis=1)
-            for values, amount in morphs:
+            for index, (values, amount) in enumerate(morphs):
                 change = np.einsum('nij,nj->ni', delta[:, :, :3], values[batch])
+                morph_errors[index][batch] += change * weights[:, None]
                 bound += 2 * np.hypot.reduce(change, axis=1)
                 if amount:
                     default_shifts[batch] += change * (weights[:, None] * amount)
-            drift += bound * weights
+            factor = 1 if amplification is None else amplification[skin.indices[batch, k]]
+            drift += bound * weights * factor
         if not np.all(drift <= limit):
             return False
     if not _preserves_winding(triangles, baked, shifts):
+        return False
+    if morphs and not _preserves_morph_winding(
+            triangles, baked, shifts,
+            [(values @ shapes[0, :3, :3].T, error)
+             for (values, _), error in zip(morphs, morph_errors)]):
         return False
     if default_shifts is not None:
         default_shifts += shifts
@@ -688,7 +741,7 @@ def _bind_bake_preserves_positions(shapes, positions, skin, baked, triangles, mo
     return True
 
 
-def _consistent_bind_shapes(shapes, joint_worlds, positions, inverses=None, skin=None, triangles=None, morphs=()):
+def _consistent_bind_shapes(shapes, joint_worlds, positions, inverses=None, skin=None, triangles=None, morphs=(), amplification=None):
     """Compare in source units, with no tolerance derived from the world origin.
 
     glTF inverse binds are float32. Allow 64 float32 epsilons for accumulated
@@ -713,7 +766,54 @@ def _consistent_bind_shapes(shapes, joint_worlds, positions, inverses=None, skin
     return (np.all(np.hypot.reduce(linear - linear[0], axis=1) <= epsilon * linear_size)
             and _consistent_bind_translations(shapes[:, :3, 3], joint_worlds, inverses, epsilon * extent)
             and np.all(np.abs(shapes[:, 3, :] - shapes[0, 3, :]) <= epsilon)
-            and (skin is None or _bind_bake_preserves_positions(shapes, positions, skin, mesh_offsets, triangles, morphs)))
+            and (skin is None or _bind_bake_preserves_positions(shapes, positions, skin, mesh_offsets, triangles, morphs, amplification)))
+
+
+def _bind_amplification(document, joints, parents, world):
+    """Bound animated world linear maps relative to each rest world map."""
+    nodes = document.json['nodes']
+    ancestors = set()
+    for joint in joints:
+        ancestor = joint
+        while ancestor is not None:
+            ancestors.add(ancestor)
+            ancestor = parents.get(ancestor)
+    maxima = {i: np.linalg.norm(node_matrix(nodes[i])[:3, :3], ord=2) for i in ancestors}
+    for animation in document.json.get('animations', []):
+        for channel in animation.get('channels', []):
+            target = channel['target']
+            if target.get('path') != 'scale':
+                continue
+            node = target['node']
+            if node not in ancestors:
+                continue
+            sampler = animation['samplers'][channel['sampler']]
+            times = document.accessor(sampler['input']).ravel().astype(float)
+            raw = document.accessor(sampler['output']).astype(float)
+            interpolation = sampler.get('interpolation', 'LINEAR')
+            if not len(times):
+                maxima[node] = float('inf')
+                continue
+            if interpolation == 'CUBICSPLINE' and raw.size == len(times)*9:
+                values = raw.reshape(-1, 3, 3)
+                track = dict(values=values[:, 1], in_tangents=values[:, 0],
+                             out_tangents=values[:, 2], times=times, interpolation=interpolation)
+                controls = _curve_controls(track)
+            elif interpolation in ('LINEAR', 'STEP') and raw.size == len(times)*3:
+                controls = raw.reshape(-1, 3)
+            else:
+                maxima[node] = float('inf')
+                continue
+            maxima[node] = max(maxima[node], np.max(np.abs(controls)))
+    result = []
+    for joint in joints:
+        magnitude = 1.
+        ancestor = joint
+        while ancestor is not None:
+            magnitude *= maxima[ancestor]
+            ancestor = parents.get(ancestor)
+        result.append(max(1., magnitude * np.linalg.norm(np.linalg.inv(world[joint][:3, :3]), ord=2)))
+    return np.asarray(result)
 
 
 def _gltf_model(path, *, scale=1., limits=None, source_reader=None, _animation_targets=None) -> ImportedModel:
@@ -826,8 +926,9 @@ def _gltf_model(path, *, scale=1., limits=None, source_reader=None, _animation_t
                         'RIG_MORPH_RANGE', 'Default morph weights must reference targets within [-2, 2].')
                 deltas = [(fields['POSITION'], amount) for fields, amount in zip(morphs.values(), defaults)
                           if 'POSITION' in fields]
+                amplification = _bind_amplification(document, joints, parents, world)
                 require(_consistent_bind_shapes(source_shapes, [world[j] for j in joints], positions,
-                                                matrices, skin, triangles, deltas), 'RIG_BIND_SHAPE',
+                                                matrices, skin, triangles, deltas, amplification), 'RIG_BIND_SHAPE',
                         'Inconsistent source bind shapes need explicit Blender repair; original bytes are preserved.')
                 del deltas
             for fields in morphs.values():

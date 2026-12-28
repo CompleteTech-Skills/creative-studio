@@ -197,7 +197,7 @@ class RigBindShapeScaleTests(unittest.TestCase):
         self.assertFalse(_consistent_bind_shapes(shapes, worlds, positions))
 
     def synthetic(self, size, offset, delta=0, linear=0, *, x_scale=1, y_delta=0, child_x=None,
-                  y_columns=None, child_weight=1, vertices=None, x_shear=0, morphs=()):
+                  y_columns=None, child_weight=1, vertices=None, x_shear=0, morphs=(), animation=None):
         builder = GltfBuilder()
         positions = builder.accessor(vertices or [[0, 0, 0], [size, 0, 0], [0, size, 0]], 'VEC3', bounds=True)
         joints = builder.accessor([[0, 0, 0, 0]]*2 + [[0, 1, 0, 0]], 'VEC4', 5123)
@@ -226,6 +226,12 @@ class RigBindShapeScaleTests(unittest.TestCase):
             mesh['primitives'][0]['targets'] = [
                 dict(POSITION=builder.accessor(values, 'VEC3', bounds=True)) for values, _ in morphs]
             mesh['weights'] = [weight for _, weight in morphs]
+        if animation:
+            node, target, values = animation
+            times = builder.accessor([0, 1], 'SCALAR', bounds=True)
+            output = builder.accessor(values, 'SCALAR' if target == 'weights' else 'VEC3')
+            builder.json['animations'] = [dict(samplers=[dict(input=times, output=output)],
+                                               channels=[dict(sampler=0, target=dict(node=node, path=target))])]
         path = self.root/'synthetic.glb'
         builder.write(path)
         return path
@@ -237,10 +243,34 @@ class RigBindShapeScaleTests(unittest.TestCase):
                 vertices = [[0, 0, 0], [1000, 0, 0], [0, height, 0]]
                 morphs = () if height == .001 else [([[0, 0, 0]]*2 + [[0, -.999, 0]], 1)]
                 source = self.synthetic(1, 0, -.0005, vertices=vertices, morphs=morphs)
-                self.assertIsNotNone(load_character_model(source).skeleton)
+                if not morphs:
+                    self.assertIsNotNone(load_character_model(source).skeleton)
                 changed = self.synthetic(1, 0, -.002, vertices=vertices, morphs=morphs)
                 with self.assertRaises(RigError) as caught:
                     load_character_model(changed)
+                self.assertEqual(caught.exception.report['code'], 'RIG_BIND_SHAPE')
+
+    def test_animated_zero_default_morph_cannot_reverse_face(self):
+        vertices = [[0, 0, 0], [1000, 0, 0], [0, 1, 0]]
+        morphs = [([[0, 0, 0]]*2 + [[0, -.999, 0]], 0)]
+        source = self.synthetic(1, 0, -.002, vertices=vertices, morphs=morphs,
+                                animation=(2, 'weights', [0, 1]))
+        with self.assertRaises(RigError) as caught:
+            load_character_model(source)
+        self.assertEqual(caught.exception.report['code'], 'RIG_BIND_SHAPE')
+
+    def test_animated_joint_or_ancestor_scale_cannot_amplify_bind_error(self):
+        # At the final key, the source and baked vertices differ by two units.
+        source_y = 1 + 1000 * (1 - 1 - .002)
+        baked_y = 1 + 1000 * (1 - 1)
+        self.assertAlmostEqual(abs(source_y - baked_y), 2)
+        for node in (0, 1):
+            with self.subTest(scale_node=node):
+                source = self.synthetic(1, 0, -.002,
+                                        vertices=[[0, 0, 0], [1000, 0, 0], [0, 1, 0]],
+                                        animation=(node, 'scale', [[1, 1, 1], [1000, 1000, 1000]]))
+                with self.assertRaises(RigError) as caught:
+                    load_character_model(source)
                 self.assertEqual(caught.exception.report['code'], 'RIG_BIND_SHAPE')
 
     def test_morphs_expose_bind_error_on_unused_base_axis(self):
