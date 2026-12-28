@@ -3,8 +3,9 @@ r"""Compare supplied pack measurements with a baseline; no measurements are coll
 ``compare_pack`` accepts two iterables of rows. Each row has a nonempty string
 ``identity``, a ``metrics`` mapping containing the five names in METRICS, and
 lists of diagnostic strings named ``rubric_failures`` and
-``provenance_failures``. Identities are unique within each input. Tolerances
-are nonnegative absolute differences, one per metric; equality passes. Counts
+``provenance_failures``. Identities are unique within each input. Identities
+and diagnostics must contain no surrogate code points. Tolerances are
+nonnegative absolute differences, one per metric; equality passes. Counts
 are nonnegative integers. All other measurements are nonnegative finite
 numbers. Missing rows and an empty pack fail rather than implying coverage.
 The returned JSON-compatible object can be rendered with ``render_markdown``.
@@ -40,14 +41,19 @@ def _number(value, name, integer=False):
     return value
 
 
+def _valid_text(value):
+    return (isinstance(value, str) and bool(value.strip())
+            and not re.search(r'[\ud800-\udfff]', value))
+
+
 def _rows(rows, label):
     result = {}
     for row in rows:
         if not isinstance(row, dict):
             raise ValueError(f'{label} row must be a mapping')
         identity = row.get('identity')
-        if not isinstance(identity, str) or not identity.strip():
-            raise ValueError(f'{label} identity must be a nonempty string')
+        if not _valid_text(identity):
+            raise ValueError(f'{label} identity must be a nonempty string without surrogates')
         if identity in result:
             raise ValueError(f'duplicate {label} identity: {identity}')
         metrics = row.get('metrics')
@@ -57,8 +63,8 @@ def _rows(rows, label):
         failures = {}
         for key in ('rubric_failures', 'provenance_failures'):
             value = row.get(key)
-            if not isinstance(value, list) or any(not isinstance(x, str) or not x.strip() for x in value):
-                raise ValueError(f'{label} {key} must be a list of nonempty strings')
+            if not isinstance(value, list) or any(not _valid_text(x) for x in value):
+                raise ValueError(f'{label} {key} must be a list of nonempty strings without surrogates')
             failures[key] = sorted(value)
         result[identity] = {'metrics': measurements, **failures}
     return result

@@ -77,6 +77,31 @@ class PackRegressionTests(unittest.TestCase):
         with self.assertRaises(ValueError): regression.compare_pack([invalid], [], TOLERANCES)
         with self.assertRaises(ValueError): regression.compare_pack([row('a')], [row('a')], {})
 
+    def test_reject_surrogates_in_report_text(self):
+        for text in ('a\ud800b', 'a\udfffb', 'a\ud83d\ude00b'):
+            for key in ('identity', 'rubric_failures', 'provenance_failures'):
+                invalid = row('a')
+                invalid[key] = text if key == 'identity' else ['valid', text]
+                for side in ('current', 'baseline'):
+                    inputs = {'current': [row('a')], 'baseline': [row('a')]}
+                    inputs[side] = [invalid]
+                    with self.subTest(text=ascii(text), key=key, side=side):
+                        with self.assertRaisesRegex(ValueError, f'{side} {key}'):
+                            regression.compare_pack(**inputs, tolerances=TOLERANCES)
+
+    def test_reject_identities_that_collapse_in_json(self):
+        scalar, pair = '\U0001f600', '\ud83d\ude00'
+        self.assertNotEqual(scalar, pair)
+        self.assertEqual(json.loads(json.dumps([scalar, pair])), [scalar, scalar])
+        with self.assertRaisesRegex(ValueError, 'current identity'):
+            regression.compare_pack([row(scalar), row(pair)], [row(scalar)], TOLERANCES)
+
+        current = row(scalar)
+        current['rubric_failures'] = [scalar]
+        report = regression.compare_pack([current], [row(scalar)], TOLERANCES)
+        encoded = json.dumps(report, ensure_ascii=False).encode('utf-8')
+        self.assertEqual(json.loads(encoded), report)
+
     def test_markdown_escapes_cells(self):
         current = row('a|b'); current['provenance_failures'] = ['stale | artifact\nnew line']
         table = regression.render_markdown(regression.compare_pack([current], [row('a|b')], TOLERANCES))
