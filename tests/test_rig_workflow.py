@@ -464,12 +464,20 @@ class RigWorkflowTests(unittest.TestCase):
         self.assertEqual(read_json(evidence), report)
         self.assertEqual(sha256(original), report['screenshot_sha256'])
 
+    def test_retained_viewer_before_comparison_support_is_complete(self):
+        from rig_viewer import review_ui_complete
+        retained = Path(__file__).resolve().parents[1]/'examples/rig-3d/humanoid/review-ui'
+        self.assertTrue(review_ui_complete(retained))
+
     def test_demo_verification_links_only_complete_retained_viewers(self):
         import verify_rig_demos
         from rig_viewer import create_review_ui
         rig = self.rig
         retained = rig.root/'review-ui'
         create_review_ui(rig, retained)
+        # Simulate a bundle generated before the standalone analysis modules shipped.
+        (retained/'viewer-pose-deltas.js').unlink()
+        (retained/'viewer-boundaries.js').unlink()
         rig.clips.update({str(i): rig.clips['bend'] for i in range(6)})
         def build(asset, destination):
             destination.mkdir()
@@ -487,7 +495,7 @@ class RigWorkflowTests(unittest.TestCase):
              patch('rig_viewer.create_review_ui', side_effect=build), \
              patch('rig_browser.verify_browser', side_effect=compare):
             for missing in ('index.html', 'character.glb', 'review.json', 'viewer.js',
-                            'vendor/build/three.core.min.js', None):
+                            'viewer-comparison.js', 'viewer-ik.js', 'vendor/build/three.core.min.js', None):
                 with self.subTest(missing=missing):
                     if missing:
                         path = retained/missing
