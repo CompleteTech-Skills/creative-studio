@@ -47,6 +47,11 @@ class ImpostorTests(unittest.TestCase):
         export_card(result, path)
         gltf = read_gltf(path)
         prim = gltf.json['meshes'][0]['primitives'][0]
+        material = gltf.json['materials'][prim['material']]
+        texture = gltf.json['textures'][material['pbrMetallicRoughness']['baseColorTexture']['index']]
+        sampler = gltf.json['samplers'][texture['sampler']]
+        self.assertEqual(sampler['minFilter'], 9728)
+        self.assertEqual(sampler['magFilter'], 9728)
         np.testing.assert_array_equal(gltf.accessor(prim['indices']).reshape(-1, 3), mesh.triangles)
         np.testing.assert_allclose(gltf.accessor(prim['attributes']['POSITION']), mesh.positions)
         uv = gltf.accessor(prim['attributes']['TEXCOORD_0'])
@@ -61,6 +66,35 @@ class ImpostorTests(unittest.TestCase):
         self.assertEqual([p[0] for p in pixels], [125]*4)
         self.assertLess(pixels[0][1], pixels[1][1])
         self.assertGreater(pixels[0][2], pixels[3][2])
+
+    def test_turntable_edge_roundoff_and_clamping(self):
+        framing = frame_turntable([[(0, -.59, 0), (0, 0, 0)]], elevation_deg=0, width=96, height=96)
+        self.assertLess(framing['views'][0]['anchor_px'][1], 0)
+        for descriptor in self.passes.values():
+            Image.new('RGBA', (384, 192)).save(descriptor['path'])
+        result = build_card(self.passes, framing)
+        self.assertEqual(result.metadata['anchor_px'][1], 0)
+        self.assertEqual(result.geometry.meshes[0].positions[2, 1], 0)
+
+    def test_edge_tolerance_on_both_axes(self):
+        for axis in (0, 1):
+            for edge in (0, 4):
+                for distance, accepted in ((5e-8, True), (1e-5, False)):
+                    framing = copy.deepcopy(self.framing)
+                    value = edge + (-distance if edge == 0 else distance)
+                    for view in framing['views']:
+                        anchor = list(view['anchor_px'])
+                        anchor[axis] = value
+                        view['anchor_px'] = anchor
+                        matrix = [list(row) for row in view['world_to_camera']]
+                        matrix[axis][3] = (value - 2) / framing['pixels_per_unit'] * (1 if axis == 0 else -1)
+                        view['world_to_camera'] = matrix
+                    with self.subTest(axis=axis, edge=edge, distance=distance):
+                        if accepted:
+                            self.assertEqual(build_card(self.passes, framing).metadata['anchor_px'][axis], edge)
+                        else:
+                            with self.assertRaises(ValueError):
+                                build_card(self.passes, framing)
 
     def test_off_center_pivot_and_all_directions(self):
         framing = frame_turntable([[(-1, 0, 0), (1, 1, 0)]], elevation_deg=0, width=4, height=4)

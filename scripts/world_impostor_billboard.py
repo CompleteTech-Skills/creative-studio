@@ -19,6 +19,7 @@ from rig_models import Geometry, Mesh, TextureImage, validate_geometry
 
 DIRECTIONS = ('N', 'NE', 'E', 'SE', 'S', 'SW', 'W', 'NW')
 ROLES = ('color', 'normal', 'depth')
+ANCHOR_TOLERANCE_PX = 1e-7
 
 
 @dataclass
@@ -57,12 +58,13 @@ def build_card(passes, framing, *, direction='N'):
             anchor = view['anchor_px']
             matrix = view['world_to_camera']
             if (len(anchor) != 2 or not all(_number(v) for v in anchor)
-                    or not 0 <= anchor[0] <= width or not 0 <= anchor[1] <= height
+                    or not -ANCHOR_TOLERANCE_PX <= anchor[0] <= width + ANCHOR_TOLERANCE_PX
+                    or not -ANCHOR_TOLERANCE_PX <= anchor[1] <= height + ANCHOR_TOLERANCE_PX
                     or len(matrix) != 4 or any(len(row) != 4 or not all(_number(v) for v in row) for row in matrix)
                     or not math.isclose(anchor[0], width/2 + matrix[0][3]*scale, abs_tol=1e-7)
                     or not math.isclose(anchor[1], height/2 - matrix[1][3]*scale, abs_tol=1e-7)):
                 raise ValueError('invalid projected origin')
-            anchors.append(anchor)
+            anchors.append((min(width, max(0, anchor[0])), min(height, max(0, anchor[1]))))
         if any(not all(math.isclose(a, b, abs_tol=1e-7) for a, b in zip(anchors[0], anchor)) for anchor in anchors[1:]):
             raise ValueError('view anchors are not aligned')
         data, sizes, layouts = {}, {}, {}
@@ -115,7 +117,8 @@ def build_card(passes, framing, *, direction='N'):
                 attributes={'TEXCOORD_0': np.array([[u0, v1], [u1, v1], [u1, v0], [u0, v0]], dtype=np.float64)})
     geometry = Geometry([mesh])
     geometry.images.append(TextureImage('color', 'image/png', data['color']))
-    geometry.textures.append({'source': 0})
+    geometry.samplers.append({'minFilter': 9728, 'magFilter': 9728})
+    geometry.textures.append({'source': 0, 'sampler': 0})
     geometry.materials.append({'alphaMode': 'BLEND', 'pbrMetallicRoughness': {'baseColorTexture': {'index': 0}, 'metallicFactor': 0, 'roughnessFactor': 1}})
     validate_geometry(geometry)
     return ImpostorCard(geometry, {'direction': direction, 'cell_size': [width, height],
