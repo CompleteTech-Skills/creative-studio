@@ -16,22 +16,132 @@ from vfx2d_squash import squash
 
 SIZE = (128, 128)
 FACTORS = (.75, 1.0, 1.25, .9)
+RIM = {'azimuth_deg': 90, 'thickness_px': 3, 'color': '#ffffff', 'strength': 1}
+BACKGROUNDS = ((0, 0, 0, 255), (255, 255, 255, 255))
+
+
+def flatten(image, background):
+    return Image.alpha_composite(Image.new('RGBA', image.size, background), image).convert('RGB')
 
 
 def different(first, second):
-    # RGBA difference's alpha can be zero even when visible RGB changes.
-    return ImageChops.difference(first.convert('RGB'), second.convert('RGB')).getbbox() is not None
+    # Flatten onto contrasting opaque backgrounds so hidden transparent RGB cannot
+    # count as visible light, while pure-black or pure-white visible layers still differ.
+    return any(
+        ImageChops.difference(flatten(first, background), flatten(second, background)).getbbox() is not None
+        for background in BACKGROUNDS
+    )
+
+
+def compose_frame(cell, sprite, bubble):
+    return Image.alpha_composite(Image.alpha_composite(cell, sprite), bubble)
 
 
 class VfxAcceptanceTests(unittest.TestCase):
-    def test_combined_effects_saved_cells_and_seed(self):
-        start = time.monotonic()
+    def _make_inputs(self):
         source = Image.new('RGBA', SIZE)
         ImageDraw.Draw(source).ellipse((50, 65, 77, 101), fill=(30, 100, 180, 255))
-        original = source.tobytes()
         _, bubble, _ = render_bubble('Hi!', frame=SIZE, bubble_rect=(12, 8, 78, 42),
                                      speaker_xy=(87, 63), outline=2)
+        return source, bubble
+
+    def _assert_frame_layers(self, frame, *, cell, shape, lit, bubble, index,
+                             expect_particles, unsquashed_lit=None):
+        without_rim = compose_frame(cell, shape, bubble)
+        self.assertTrue(different(frame, without_rim), f'rim light in frame {index}')
+        without_bubble = Image.alpha_composite(cell, lit)
+        self.assertTrue(different(frame, without_bubble), f'bubble in frame {index}')
+        if expect_particles:
+            without_particles = Image.alpha_composite(lit, bubble)
+            self.assertTrue(different(frame, without_particles), f'particles in frame {index}')
+        without_sprite = Image.alpha_composite(cell, bubble)
+        self.assertTrue(different(frame, without_sprite), f'sprite in frame {index}')
+        if unsquashed_lit is not None:
+            without_squash = compose_frame(cell, unsquashed_lit, bubble)
+            self.assertTrue(different(frame, without_squash), f'squash in frame {index}')
+
+    def test_different_ignores_hidden_transparent_rgb_and_detects_visible_alpha(self):
+        empty = Image.new('RGBA', (16, 16), (0, 0, 0, 0))
+        hidden_rgb = Image.new('RGBA', (16, 16), (255, 255, 255, 0))
+        self.assertFalse(different(empty, hidden_rgb))
+
+        black_pixel = empty.copy()
+        black_pixel.putpixel((4, 4), (0, 0, 0, 255))
+        self.assertTrue(different(empty, black_pixel))
+
+        white_pixel = empty.copy()
+        white_pixel.putpixel((4, 4), (255, 255, 255, 255))
+        self.assertTrue(different(empty, white_pixel))
+
+    def test_layer_checks_require_visible_effects_in_finished_frame(self):
+        source, bubble = self._make_inputs()
+        particles, _ = render_strip('dust_puff', seed=7, cell=SIZE, frames=len(FACTORS))
+        shape = squash(source, FACTORS[0], pivot_xy=(64, 102))
+        lit, _ = composite(shape, rim=RIM)
+        unsquashed_lit, _ = composite(source, rim=RIM)
+        cell = particles.crop((0, 0, SIZE[0], SIZE[1]))
+
+        valid_frame = compose_frame(cell, lit, bubble)
+        self._assert_frame_layers(
+            valid_frame, cell=cell, shape=shape, lit=lit, bubble=bubble,
+            index=0, expect_particles=True, unsquashed_lit=unsquashed_lit,
+        )
+
+        unlit_frame = compose_frame(cell, shape, bubble)
+        with self.assertRaisesRegex(AssertionError, 'rim light in frame 0'):
+            self._assert_frame_layers(
+                unlit_frame, cell=cell, shape=shape, lit=lit, bubble=bubble,
+                index=0, expect_particles=True, unsquashed_lit=unsquashed_lit,
+            )
+
+        hidden_rim = unlit_frame.copy()
+        self.assertEqual(hidden_rim.getpixel((0, 0))[3], 0)
+        hidden_rim.putpixel((0, 0), (255, 255, 255, 0))
+        with self.assertRaisesRegex(AssertionError, 'rim light in frame 0'):
+            self._assert_frame_layers(
+                hidden_rim, cell=cell, shape=shape, lit=lit, bubble=bubble,
+                index=0, expect_particles=True, unsquashed_lit=unsquashed_lit,
+            )
+
+        occluding_bubble = bubble.copy()
+        ImageDraw.Draw(occluding_bubble).rectangle((40, 55, 88, 110), fill=(40, 40, 40, 255))
+        occluded_frame = compose_frame(cell, lit, occluding_bubble)
+        with self.assertRaisesRegex(AssertionError, 'rim light in frame 0'):
+            self._assert_frame_layers(
+                occluded_frame, cell=cell, shape=shape, lit=lit, bubble=occluding_bubble,
+                index=0, expect_particles=True, unsquashed_lit=unsquashed_lit,
+            )
+
+        with self.assertRaisesRegex(AssertionError, 'bubble in frame 0'):
+            self._assert_frame_layers(
+                Image.alpha_composite(cell, lit), cell=cell, shape=shape, lit=lit, bubble=bubble,
+                index=0, expect_particles=True, unsquashed_lit=unsquashed_lit,
+            )
+
+        with self.assertRaisesRegex(AssertionError, 'particles in frame 0'):
+            self._assert_frame_layers(
+                Image.alpha_composite(lit, bubble), cell=cell, shape=shape, lit=lit, bubble=bubble,
+                index=0, expect_particles=True, unsquashed_lit=unsquashed_lit,
+            )
+
+        with self.assertRaisesRegex(AssertionError, 'sprite in frame 0'):
+            self._assert_frame_layers(
+                Image.alpha_composite(cell, bubble), cell=cell, shape=shape, lit=lit, bubble=bubble,
+                index=0, expect_particles=True, unsquashed_lit=unsquashed_lit,
+            )
+
+        with self.assertRaisesRegex(AssertionError, 'squash in frame 0'):
+            self._assert_frame_layers(
+                compose_frame(cell, unsquashed_lit, bubble), cell=cell, shape=shape, lit=lit,
+                bubble=bubble, index=0, expect_particles=True, unsquashed_lit=unsquashed_lit,
+            )
+
+    def test_combined_effects_saved_cells_and_seed(self):
+        start = time.monotonic()
+        source, bubble = self._make_inputs()
+        original = source.tobytes()
         bubble_original = bubble.tobytes()
+        unsquashed_lit, _ = composite(source, rim=RIM)
 
         def render(seed, check_layers=False):
             particles, record = render_strip('dust_puff', seed=seed, cell=SIZE, frames=len(FACTORS))
@@ -43,21 +153,17 @@ class VfxAcceptanceTests(unittest.TestCase):
                 shape = squash(source, factor, pivot_xy=(64, 102))
                 shapes.append(shape.getchannel('A').getbbox())
                 shape_original = shape.tobytes()
-                lit, _ = composite(shape, rim={'azimuth_deg': 90, 'thickness_px': 3,
-                                               'color': '#ffffff', 'strength': 1})
+                lit, _ = composite(shape, rim=RIM)
                 self.assertEqual(shape.tobytes(), shape_original)
                 cell = particles.crop((index * SIZE[0], 0, (index + 1) * SIZE[0], SIZE[1]))
                 particle_cells.append(cell)
-                base = Image.alpha_composite(cell, lit)
-                frame = Image.alpha_composite(base, bubble)
+                frame = compose_frame(cell, lit, bubble)
                 if check_layers:
-                    self.assertTrue(different(lit, shape), f'rim light in frame {index}')
-                    self.assertTrue(different(frame, base), f'bubble in frame {index}')
-                    if index < len(FACTORS) - 1:  # The particle strip ends clear by contract.
-                        without_particles = Image.alpha_composite(lit, bubble)
-                        self.assertTrue(different(frame, without_particles), f'particles in frame {index}')
-                    self.assertTrue(different(frame, Image.alpha_composite(cell, bubble)),
-                                    f'sprite in frame {index}')
+                    self._assert_frame_layers(
+                        frame, cell=cell, shape=shape, lit=lit, bubble=bubble, index=index,
+                        expect_particles=index < len(FACTORS) - 1,  # The particle strip ends clear by contract.
+                        unsquashed_lit=unsquashed_lit if factor != 1.0 else None,
+                    )
                     left, top, right, bottom = frame.getchannel('A').getbbox()
                     self.assertGreaterEqual(min(left, top, SIZE[0] - right, SIZE[1] - bottom), 2)
                 frames.append(frame)
