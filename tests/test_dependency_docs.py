@@ -113,6 +113,20 @@ class DependencyDocumentTests(unittest.TestCase):
         for requirement in ("HATCH_BLENDER", "HATCH_LOOKDEV_BLENDER_PYTHONPATH", decoder):
             self.assertIn(f"`{requirement}`", setup)
 
+    def test_foreground_switch_documents_native_setup(self):
+        workflow = '.github/workflows/decomposition-foreground.yml'
+        row = next((line for line in self.gates.splitlines()
+                    if line.startswith('| `HATCH_FOREGROUND_BACKEND_TEST` |')), '')
+        self.assertIn(f']({workflow})', row)
+        setup = row.split('|')[3]
+        self.assertIn('Linux', setup)
+        self.assertIn('procfs', setup)
+        self.assertIn('`requirements-foreground.txt`', setup)
+        for name in ('HATCH_FOREGROUND_WEIGHTS', 'HATCH_FOREGROUND_PENNFUDAN',
+                     'HATCH_FOREGROUND_EVIDENCE_DIRECTORY'):
+            self.assertIn(f'`{name}`', setup)
+        self.assertIn('`-r requirements-foreground.txt`', self.matrix)
+
     def test_gate_environments_and_required_options(self):
         rows = [line.split('|') for line in self.gates.splitlines() if line.startswith('|')]
         for gate in ('compatibility', 'schema-math', 'skinning', 'animation-ik',

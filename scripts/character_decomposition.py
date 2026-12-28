@@ -28,6 +28,7 @@ from decomposition_spec import (ALGORITHM, ANNOTATION_SCHEMA, MANIFEST_SCHEMA, c
     check_slug, safe_path, validate_relations, validate_structure)
 from extraction_annotations import rectangle
 from extract_strip_frames import atomic_json
+from rig_errors import normalize_root, scoped_directory_descriptor
 
 MAX_JSON_BYTES = 64 * 1024 * 1024
 
@@ -520,7 +521,7 @@ def save_manifest(root, manifest, validate=True, transactional=True):
     Existing runs stage their manifest and sidecars together. Internal callers
     already building a staged run disable the additional copy explicitly.
     """
-    root = Path(root).resolve()
+    root = normalize_root(root)
     if transactional and (root / 'decomposition.json').exists():
         recover_decomposition(root)
         from decomposition_package import _inventory
@@ -613,6 +614,8 @@ def _validate_manifest(root, manifest, verify):
         validate_structure(annotation, ANNOTATION_SCHEMA, 'current annotation')
         if annotation['source_sha256'] != source['sha256']:
             raise ValueError('current annotation names another source')
+        from decomposition_foreground import verify_selection
+        verify_selection(root, manifest, annotation)
         from decomposition_analysis import provenance as analysis_provenance
         analysis_record = analysis_provenance(root, annotation, source['sha256'])
         expected_call = bool(analysis_record and analysis_record['evidence']['execution'] == 'local')
@@ -631,7 +634,7 @@ def _validate_manifest(root, manifest, verify):
 
 def load_decomposition(root, verify=True, *, with_digest=False):
     """Load a decomposition, optionally paired with the digest of the parsed manifest bytes."""
-    root = Path(root).resolve()
+    root = normalize_root(root)
     payload = _read_json_bytes(root / 'decomposition.json')
     manifest = _validate_manifest(root, _decode_json(payload), verify)
     return (manifest, hashlib.sha256(payload).hexdigest()) if with_digest else manifest
@@ -659,7 +662,12 @@ def _build(root, source, source_info, annotation, foreground_mask, foreground_in
     components, diagnostics = _extract(root, source, annotation, foreground_mask, previous, corrected)
     annotation['foreground_mask'] = {'runs': mask_to_runs(foreground_mask,
         MAX_TOTAL_RUNS - sum(len(c['mask']['runs']) for c in annotation['components']))}
-    atomic_json(root / 'annotations/current.json', annotation)
+    annotation_path = root / 'annotations/current.json'
+    atomic_json(annotation_path, annotation)
+    from decomposition_foreground import is_native_selection
+    if is_native_selection(annotation['extensions'].get('foreground_analysis')):
+        from decomposition_review import check_foreground_review_size
+        check_foreground_review_size(annotation_path, annotation)
     foreground_asset = _save_image(root, 'foreground.png', foreground)
     foreground_asset.update(mask=_content_image(root, 'masks', 'foreground', foreground_mask), **foreground_info)
     candidates = character_candidates(foreground)
@@ -704,7 +712,13 @@ def _build(root, source, source_info, annotation, foreground_mask, foreground_in
 def create_decomposition(source, run_dir, annotations=None, background='auto', foreground_mask=None,
                          selection=None, name=None, character_id=None, pixel_art=False,
                          origin='User supplied image', fixture=False, mode='faithful', chroma_key=None, key_threshold=0):
-    source_path, root = Path(source).expanduser().resolve(), Path(run_dir).expanduser().resolve()
+    source_path = Path(source).expanduser()
+    with scoped_directory_descriptor(source_path.parent) as source_fd:
+        if source_fd is None:
+            source_path = source_path.resolve()
+        else:
+            source_path = safe_path(source_path.parent, source_path.name)
+    root = normalize_root(Path(run_dir).expanduser())
     if root.exists():
         raise ValueError('decomposition run directory must be new; review/rebuild or resume the existing package')
     if type(pixel_art) is not bool or type(fixture) is not bool or mode not in ('faithful', 'assisted'):
@@ -852,16 +866,26 @@ def rebuild_from_annotation(root, annotation, reason='Component correction', aut
     original = _image(root, {'path': previous['source']['normalized_path'], 'sha256': previous['source']['normalized_sha256']}).convert('RGBA')
     normalized = _annotation(annotation, previous['source']['sha256'], original, base)
     normalized['author'], normalized['note'] = author, reason
+    from decomposition_foreground import is_native_selection
+    native_selection = is_native_selection(previous['extensions'].get('foreground_analysis'))
+    if native_selection:
+        normalized['extensions']['foreground_analysis'] = copy.deepcopy(previous['extensions']['foreground_analysis'])
     validate_structure(normalized, ANNOTATION_SCHEMA, 'corrected annotation')
     supplied = normalized.get('foreground_mask')
     old_mask = _image(root, previous['foreground']['mask']).convert('L')
     mask = intersect(decode_mask(supplied, original.size, base, original), binary(original.getchannel('A'))) if supplied else old_mask
     if not count(mask):
         raise ValueError('corrected foreground is empty')
+    if native_selection:
+        # A supplied mask contributes membership only. Pillow can copy its
+        # transparency and color profile into the derived ownership masks.
+        mask.info.clear()
     info = {key: copy.deepcopy(previous['foreground'][key]) for key in ('method', 'confidence', 'review_required', 'warnings')}
     if mask.tobytes() != old_mask.tobytes():
         info = {'method': 'manually-corrected-mask', 'confidence': 1.0, 'review_required': True,
                 'warnings': ['Foreground mask was manually corrected; review source membership and matte edges.']}
+    if native_selection:
+        info['selection_receipt_sha256'] = previous['extensions']['foreground_analysis']['receipt_sha256']
     stage = Path(tempfile.mkdtemp(prefix='.' + root.name + '-decomposition-edit-', dir=root.parent))
     journal = root.parent / ('.' + root.name + '.decomposition-transaction.json')
     try:

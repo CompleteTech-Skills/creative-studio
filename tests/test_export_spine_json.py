@@ -33,7 +33,7 @@ import production_contracts
 from production_contracts import file_sha, load_project
 from production_fixture import fixture_provenance, track, write_json
 from production_render import _character_layers, transform_point
-from rig_errors import RigError
+from rig_errors import RigError, directory_capability
 import spine_contracts
 
 IDENTITY = (1, 0, 0, 1, 0, 0)
@@ -969,6 +969,14 @@ class RejectionTests(SpineCase):
         project = build_project(self.home / 'reserved', self.run_dir, change=reserved)
         self.rejects('SPINE_DRAWING', '--project', project, '--character', CHARACTER)
 
+    def test_unbound_foreground_receipt_prevents_export(self):
+        from decomposition_foreground import RETAINED_RECEIPT
+        run = shutil.copytree(self.run_dir, self.home / 'run')
+        receipt = run / RETAINED_RECEIPT
+        receipt.parent.mkdir()
+        receipt.write_bytes(b'{}')
+        self.rejects('SPINE_DECOMPOSITION', source=run)
+
     def test_damaged_decompositions(self):
         def copied(name):
             target = self.home / name
@@ -1175,6 +1183,21 @@ class RejectionTests(SpineCase):
 
 
 class ContractTests(SpineCase):
+    @unittest.skipUnless(sys.platform.startswith('linux') and Path('/proc/self/fd').is_dir(),
+                         'Directory capabilities require Linux procfs')
+    def test_manifest_digest_keeps_the_scoped_root(self):
+        run = shutil.copytree(self.run_dir, self.home / 'run')
+        (self.home / 'alias').symlink_to(run, target_is_directory=True)
+        descriptor = os.open(self.home, os.O_RDONLY | os.O_DIRECTORY)
+        self.addCleanup(os.close, descriptor)
+        with directory_capability(descriptor) as root:
+            manifest, digest = load_decomposition(root.path / 'run', with_digest=True)
+            self.assertEqual(manifest, self.manifest)
+            self.assertEqual(digest, file_sha(run / 'decomposition.json'))
+            with self.assertRaises(RigError) as error:
+                load_decomposition(root.path / 'alias', with_digest=True)
+            self.assertEqual(error.exception.report['code'], 'RIG_DIRECTORY_PATH')
+
     def test_manifest_hashes_remain_bound_to_the_loaded_bytes(self):
         animate = export_spine_json.Animator.animation
         for remove in (False, True):
