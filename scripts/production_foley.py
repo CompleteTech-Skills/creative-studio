@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import argparse
 from array import array
-from contextlib import suppress
+from contextlib import ExitStack
 from fractions import Fraction
 import hashlib
 import io
@@ -20,11 +20,10 @@ from pathlib import Path
 from random import Random
 import stat
 import sys
-import tempfile
 import warnings
 import wave
 
-from atomic_publish import _rename_no_replace
+import atomic_publish
 from rig_errors import RigError, require
 
 VERSION = '1.0.0'
@@ -509,10 +508,18 @@ def _check_inventory(bundle, scene, result, files):
     scene_path = bundle['paths']['scenes'][scene['id']]
     # The import updates the project entry only. Other references must keep
     # their original hashes, for example when a scene is provenance evidence.
-    for manifest in (bundle['cast'], *bundle['clips'].values(), *bundle['scenes']):
-        _fail_unless(all(ref['path'] != scene_path for ref, _ in contracts._walk_refs(manifest)),
-                     'FOLEY_EXISTS', 'Another project source depends on the original scene hash.',
-                     correction='Preserve the referenced scene and edit a separate copy.')
+    references = {ref['path'] for manifest in (bundle['cast'], *bundle['clips'].values(), *bundle['scenes'])
+                  for ref, _ in contracts._walk_refs(manifest)}
+    root = bundle['root']
+    try:
+        scene_info = (root / scene_path).stat()
+        shared = scene_path in references or any(
+            os.path.samestat(scene_info, (root / path).stat()) for path in references)
+    except OSError:
+        shared = None
+    _fail_unless(shared is not None, 'FOLEY_PROJECT', 'The project sources could not be checked.')
+    _fail_unless(not shared, 'FOLEY_EXISTS', 'Another project source depends on the original scene hash.',
+                 correction='Preserve the referenced scene and edit a separate copy.')
     projected = sum(item['bytes'] for item in inventory.values()) - inventory[scene_path]['bytes']
     projected += scene_bytes + sum(len(files[path]) for path in new_paths)
     _fail_unless(projected <= contracts.MAX_PROJECT_BYTES, 'FOLEY_LIMIT',
@@ -570,59 +577,112 @@ def cue_sheet(bundle, *, scene_id=None, shot_id=None, seed=0, footstep='footstep
             'listened': False, 'shots': result}, files
 
 
-def _output_parent(parent, project_root):
-    """Check the existing prefix before creating any missing directories."""
-    missing = []
-    while True:
-        try:
-            parent.lstat()
-            break
-        except FileNotFoundError:
-            if parent.name == '..' or parent == parent.parent:
-                raise
-            missing.append(parent.name)
-            parent = parent.parent
-    parent = parent.resolve(strict=True)
-    if project_root is not None:
-        # samefile also catches differently cased paths on macOS.
-        if any(project_root.samefile(folder) for folder in (parent, *parent.parents)):
-            raise ValueError('Choose a destination outside the project.')
-    parent = parent.joinpath(*reversed(missing))
-    parent.mkdir(parents=True, exist_ok=True)
+def _child_directory(stack, parent, name, *, create=False):
+    if os.name == 'nt':
+        return stack.enter_context(parent.pin_child(name, create=create))
+    if create:
+        os.mkdir(name, dir_fd=parent)
+    search = getattr(os, 'O_PATH', getattr(os, 'O_SEARCH', os.O_RDONLY))
+    child = os.open(name, search | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
+    stack.callback(os.close, child)
+    return child
+
+
+def _output_parent(stack, path, project_root):
+    """Check each held ancestor before creating anything below it."""
+    project = project_root.stat() if project_root is not None else None
+    path = atomic_publish.macos_system_path(path.absolute())
+    if '..' in path.parts:
+        raise ValueError('Output paths cannot traverse parents.')
+    if os.name == 'nt':
+        from atomic_windows import pinned_directory
+        parent = stack.enter_context(pinned_directory(path.anchor))
+    else:
+        parent = stack.enter_context(atomic_publish.pinned_directory_fd(path.anchor, search_only=True))
+    for part in (None, *path.parts[1:]):
+        if part is not None:
+            try:
+                parent = _child_directory(stack, parent, part)
+            except FileNotFoundError:
+                parent = _child_directory(stack, parent, part, create=True)
+        if project is not None:
+            info = parent.path.stat() if os.name == 'nt' else os.fstat(parent)
+            if os.path.samestat(project, info):
+                raise ValueError('Choose a destination outside the project.')
     return parent
 
 
-def _publish(destination, write, *, project_root=None):
-    """Write a new file or folder completely or not at all, and never replace anything."""
+def _write_cues(stage, files):
+    def write(parent, name, data):
+        if os.name == 'nt':
+            stream = (parent.path / name).open('xb')
+        else:
+            stream = open(name, 'xb', opener=lambda path, flags: os.open(path, flags | os.O_NOFOLLOW, dir_fd=parent))
+        with stream:
+            stream.write(data)
+
+    with ExitStack() as stack:
+        audio = _child_directory(stack, stage, 'audio', create=True)
+        tracks = _child_directory(stack, audio, 'foley', create=True)
+        for path, data in files.items():
+            if path == 'cue-sheet.json':
+                write(stage, path, data)
+            else:
+                write(tracks, Path(path).name, data)
+
+
+def _publish(destination, payload, *, project_root=None):
+    """Publish a single WAV or a cue directory through the checked parent."""
     destination = Path(destination)
-    # The system call that publishes the result would cut the name off at a NUL.
     _fail_unless('\0' not in str(destination), 'FOLEY_OUTPUT', 'The destination is not a valid name.')
     _fail_unless(not os.path.lexists(destination), 'FOLEY_EXISTS', 'The destination already exists.',
                  correction='Choose a new path; existing files are never replaced.')
+    published = False
     try:
-        parent = _output_parent(destination.parent, project_root)
-        temporary = tempfile.TemporaryDirectory(prefix='.hatch-foley-', dir=parent)
-        try:
-            stage = Path(temporary.name) / 'foley'
-            write(stage)
-            _rename_no_replace(stage, parent / destination.name)
-        finally:
-            # Once published, cleanup failure cannot roll back the rename.
-            with suppress(OSError):
-                temporary.cleanup()
-        return
-    except (OSError, ValueError, RuntimeError):  # Older Python reports a link loop as RuntimeError.
+        if os.name == 'nt':
+            from atomic_windows import private_file, validate_destination
+            destination = validate_destination(destination)
+        with ExitStack() as stack:
+            parent = _output_parent(stack, destination.parent, project_root)
+            if os.name == 'nt':
+                if isinstance(payload, bytes):
+                    stage = stack.enter_context(private_file(parent.path))
+                    with open(stage.fd, 'wb', closefd=False) as stream:
+                        stream.write(payload)
+                else:
+                    stage = stack.enter_context(atomic_publish.windows_private_stage(parent.path, prefix='.hatch-foley-'))
+                    _write_cues(stage, payload)
+                stage.publish_to(parent.path / destination.name)
+            else:
+                stage = stack.enter_context(atomic_publish.private_stage_fd(parent, prefix='.hatch-foley-'))
+                if isinstance(payload, bytes):
+                    held = os.open('payload', os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+                                   0o666, dir_fd=stage)
+                    stack.callback(os.close, held)
+                    with open(held, 'wb', closefd=False) as stream:
+                        stream.write(payload)
+                else:
+                    held = _child_directory(stack, stage, 'payload', create=True)
+                    _write_cues(held, payload)
+                named = os.stat('payload', dir_fd=stage, follow_symlinks=False)
+                if not os.path.samestat(os.fstat(held), named):
+                    raise OSError('The staged output changed.')
+                atomic_publish.rename_no_replace_at(stage, 'payload', parent, destination.name)
+            published = True
+    except (OSError, ValueError, RuntimeError):
+        # Once published, cleanup failure cannot roll back the rename.
         pass
-    # Raised outside the handler, so no local path survives in the error's context.
-    raise RigError('FOLEY_OUTPUT', 'The output could not be written.', stage='foley',
-                   correction='Choose a new path in a writable location outside the project.')
+    if not published:
+        # No local path survives in the error's context.
+        raise RigError('FOLEY_OUTPUT', 'The output could not be written.', stage='foley',
+                       correction='Choose a new path in a writable location outside the project.')
 
 
 def write_sound(sound, destination, *, seed=0, sample_rate=48000, duration_s=None):
     """Write one sound into a new WAV file."""
     samples = synthesize(sound, seed=seed, sample_rate=sample_rate, duration_s=duration_s)
     payload = wav_bytes(samples, sample_rate)
-    _publish(destination, lambda stage: stage.write_bytes(payload))
+    _publish(destination, payload)
     return {'ok': True, 'version': VERSION, 'origin': ORIGIN, 'sound': sound, 'seed': seed,
             'sample_rate': sample_rate, 'sample_count': len(samples),
             'sha256': hashlib.sha256(payload).hexdigest(), 'listened': False}
@@ -643,12 +703,8 @@ def export_cues(project, destination, **options):
                  correction='Run production.py validate on the project to see what is wrong.')
     sheet, files = cue_sheet(bundle, **options)
 
-    def write(stage):
-        (stage / 'audio' / 'foley').mkdir(parents=True)
-        for name, payload in files.items():
-            (stage / name).write_bytes(payload)
-        (stage / 'cue-sheet.json').write_bytes(json.dumps(sheet, indent=2).encode() + b'\n')
-    _publish(destination, write, project_root=bundle['root'])
+    payload = {'cue-sheet.json': json.dumps(sheet, indent=2).encode() + b'\n', **files}
+    _publish(destination, payload, project_root=bundle['root'])
     return {'ok': True, **{key: sheet[key] for key in ('project_id', 'scene_id', 'fixture', 'seed', 'sample_rate')},
             'cues': {shot: len(value['cues']) for shot, value in sheet['shots'].items()},
             'files': ['cue-sheet.json', *files], 'listened': False}

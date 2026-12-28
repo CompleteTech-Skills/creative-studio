@@ -683,11 +683,28 @@ class CueTests(unittest.TestCase):
         self.assertEqual(edited, (self.root / path).read_bytes())
 
     def test_rewritten_scene_must_not_break_other_hash_references(self):
-        with self.edit('cast.json') as cast:
-            cast['characters'][0]['provenance']['references'] = [self.read('project.json')['scenes'][0]]
+        scene = self.read('project.json')['scenes'][0]
+        evidence = self.root / 'evidence' / 'original.json'
+        evidence.parent.mkdir()
+        evidence.hardlink_to(self.root / scene['path'])
         target = self.home / 'cues'
-        self.rejects('FOLEY_EXISTS', foley.export_cues, self.root, target, shot_id='exchange')
-        self.assertFalse(target.exists())
+        paths = [scene['path'], 'evidence/original.json']
+        if (self.root / scene['path'].upper()).exists():
+            paths.append(scene['path'].upper())
+        for path in paths:
+            with self.subTest(path=path):
+                with self.edit('cast.json') as cast:
+                    cast['characters'][0]['provenance']['references'] = [dict(scene, path=path)]
+                self.rejects('FOLEY_EXISTS', foley.export_cues, self.root, target, shot_id='exchange')
+                self.assertFalse(target.exists())
+
+        # A separate copy with the same digest is safe to preserve as evidence.
+        evidence.unlink()
+        evidence.write_bytes((self.root / scene['path']).read_bytes())
+        self.export(shot_id='exchange')
+        bundle = load_project(self.root)
+        evidence.unlink()
+        self.rejects('FOLEY_PROJECT', foley.cue_sheet, bundle, shot_id='exchange')
 
     def test_source_budget_includes_rewritten_scene_and_only_new_wavs(self):
         self.second_shot()
@@ -765,11 +782,24 @@ class CueTests(unittest.TestCase):
 
     def test_cleanup_failure_cannot_undo_publication(self):
         target = self.home / 'tap.wav'
-        with mock.patch.object(tempfile.TemporaryDirectory, '_rmtree', side_effect=PermissionError):
+        if os.name == 'nt':
+            import atomic_windows as publisher
+            stage = publisher.private_file
+        else:
+            import atomic_publish as publisher
+            stage = publisher.private_stage_fd
+
+        @contextlib.contextmanager
+        def cleanup_failure(*args, **kwargs):
+            with stage(*args, **kwargs) as held:
+                yield held
+            raise PermissionError
+
+        with mock.patch.object(publisher, stage.__name__, cleanup_failure):
             result = foley.write_sound('prop_handoff_tap', target)
         self.assertEqual(result['sha256'], contracts.file_sha(target))
 
-    def test_failures_name_no_local_path_and_leave_nothing_behind(self):
+    def test_failures_name_no_local_path_and_leave_no_payload_behind(self):
         target = self.home / 'new' / 'cues'
         self.rejects('FOLEY_PROJECT', foley.export_cues, self.home / 'missing', target, shot_id='exchange')
         (self.home / 'taken').write_text('mine', encoding='utf-8')
@@ -777,9 +807,14 @@ class CueTests(unittest.TestCase):
         self.rejects('FOLEY_EXISTS', foley.write_sound, 'chime_gentle', self.home / 'taken')
         self.rejects('FOLEY_OUTPUT', foley.write_sound, 'chime_gentle', self.home / 'taken' / 'below.wav')
         self.rejects('FOLEY_OUTPUT', foley.write_sound, 'chime_gentle', str(self.home / 'x\0.wav'))
-        with mock.patch.object(foley, '_rename_no_replace', side_effect=OSError(28, 'full', str(self.home))):
+        rename = 'atomic_windows._rename_handle' if os.name == 'nt' else 'atomic_publish.rename_no_replace_at'
+        with mock.patch(rename, side_effect=OSError(28, 'full', str(self.home))) as publish:
             self.rejects('FOLEY_OUTPUT', foley.export_cues, self.root, target, shot_id='exchange')
-        self.assertEqual([], list((self.home / 'new').iterdir()))
+        publish.assert_called_once()
+        # The shared publisher retains its empty wrapper to avoid deleting a replacement.
+        wrapper, = target.parent.iterdir()
+        self.assertTrue(wrapper.name.startswith('.hatch-foley-'))
+        self.assertEqual([], list(wrapper.iterdir()))
         self.assertEqual('mine', (self.home / 'taken').read_text(encoding='utf-8'))
         self.speak()
         bundle = load_project(self.root)
@@ -791,7 +826,56 @@ class CueTests(unittest.TestCase):
         with mock.patch.dict(sys.modules, {'production_contracts': None}):
             self.rejects('FOLEY_DEPENDENCY', foley.export_cues, self.root, target, shot_id='exchange')
 
+    def test_parent_swap_before_staging_cannot_redirect_publication(self):
+        before = set(self.root.iterdir())
+        check_parent = foley._output_parent
+
+        def swap(*args, **kwargs):
+            parent = check_parent(*args, **kwargs)
+            if os.name == 'nt':
+                # Windows pins deny delete sharing, so even the move must fail.
+                with self.assertRaises(OSError):
+                    work.rename(held)
+            else:
+                work.rename(held)
+                work.symlink_to(self.root, target_is_directory=True)
+            return parent
+
+        for sound in (False, True):
+            with self.subTest(sound=sound), mock.patch.object(foley, '_output_parent', swap):
+                work = self.home / ('sound' if sound else 'work')
+                held = self.home / (work.name + '-held')
+                work.mkdir()
+                output = work if os.name == 'nt' else held
+                if sound:
+                    result = foley.write_sound('prop_handoff_tap', work / 'tap.wav')
+                    self.assertEqual(before, set(self.root.iterdir()))
+                    self.assertEqual(result['sha256'], contracts.file_sha(output / 'tap.wav'))
+                else:
+                    result = foley.export_cues(self.root, work / 'cues', shot_id='exchange')
+                    self.assertEqual(before, set(self.root.iterdir()))
+                    for name in result['files']:
+                        self.assertTrue((output / 'cues' / name).is_file())
+
     if os.name == 'posix':
+        def test_missing_output_component_cannot_be_swapped_for_a_link(self):
+            new = self.home / 'new'
+            before = set(self.root.iterdir())
+            mkdir = os.mkdir
+
+            def swap(path, *args, **kwargs):
+                mkdir(path, *args, **kwargs)
+                if Path(path).name == 'new':
+                    new.rmdir()
+                    new.symlink_to(self.root, target_is_directory=True)
+
+            with mock.patch.object(os, 'mkdir', swap), mock.patch.object(
+                    os, 'supports_dir_fd', os.supports_dir_fd | {swap}):
+                self.rejects('FOLEY_OUTPUT', foley.export_cues, self.root,
+                             new / 'nested' / 'cues', shot_id='exchange')
+            self.assertTrue(new.is_symlink())
+            self.assertEqual(before, set(self.root.iterdir()))
+
         def test_output_parent_cannot_redirect_a_write(self):
             alias = self.home / 'alias'
             alias.symlink_to(self.root, target_is_directory=True)
