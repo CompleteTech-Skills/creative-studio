@@ -144,7 +144,7 @@ class _PCMReader(wave.Wave_read):
             raise ValueError('invalid WAV block alignment')
 
 
-def _wav(root, ref, rate):
+def _wav(root, ref, rate, remaining_budget):
     existing_relative(ref, profile='scene3d')
     if not ref.lower().endswith('.wav'):
         raise ValueError('wav_ref must name a WAV file')
@@ -165,6 +165,8 @@ def _wav(root, ref, rate):
                 raise ValueError('wav_ref does not identify the opened file')
             if not 0 < size <= MAX_WAV_BYTES:
                 raise ValueError('WAV file size exceeds limit')
+            if size > remaining_budget:
+                raise ValueError('aggregate WAV size exceeds limit')
             with _PCMReader(stream) as wav:
                 if wav.getframerate() != rate or wav.getnchannels() not in (1, 2) or wav.getsampwidth() not in (1, 2, 3, 4):
                     raise ValueError('WAV must be mono or stereo PCM at the scene sample rate')
@@ -219,7 +221,5 @@ def validate_scene(value, root):
             if folded in paths and paths[folded] != entry:
                 raise ValueError('portable WAV path collision')
             paths[folded] = entry
-        total += _wav(root, ref, rate)
-        if total > MAX_TOTAL_WAV_BYTES:
-            raise ValueError('aggregate WAV size exceeds limit')
+        total += _wav(root, ref, rate, MAX_TOTAL_WAV_BYTES - total)
     return {'valid': True, 'kind': value['kind'], 'output_mode': value['output_mode'], 'emitters': len(emitters)}

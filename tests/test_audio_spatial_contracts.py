@@ -68,6 +68,22 @@ class SpatialTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.validate(scene())
 
+    def test_aggregate_wav_limit_checked_before_decoding(self):
+        import audio_spatial_contracts as contracts
+
+        value = scene()
+        value['emitters'].append(dict(value['emitters'][0], id='second'))
+        size = (self.root / 'source.wav').stat().st_size
+        with patch.object(contracts, 'MAX_TOTAL_WAV_BYTES', 2 * size):
+            self.assertTrue(self.validate(value)['valid'])
+
+        for limit, expected_reads in ((size - 1, 0), (size, 1), (2 * size - 1, 1)):
+            with self.subTest(limit=limit), patch.object(contracts, 'MAX_TOTAL_WAV_BYTES', limit):
+                with patch.object(contracts, '_PCMReader', wraps=contracts._PCMReader) as reader:
+                    with self.assertRaisesRegex(ValueError, 'aggregate WAV size exceeds limit'):
+                        self.validate(value)
+                    self.assertEqual(reader.call_count, expected_reads)
+
     def test_wav_references_must_have_portable_distinct_paths(self):
         for first, second, valid in (
             ('Voice.wav', 'Voice.wav', True),
