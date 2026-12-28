@@ -180,6 +180,7 @@ def apply_effect(frame, effect, *, alpha):
     """Return a new float64 frame after one validated bloom or glow effect.
 
     Input must be a finite H x W x 4 floating NumPy array, with alpha in [0,1].
+    All samples must be exactly representable in float64, even on bypass.
     Pixel and padded sample limits are checked before any filter allocation.
     """
     validate_document(effect)
@@ -199,7 +200,12 @@ def apply_effect(frame, effect, *, alpha):
     limit = np.finfo(np.float64).max
     if np.any(frame > limit) or np.any(frame < -limit):
         raise ValueError('Frame values exceed numeric range')
-    result = frame.astype(np.float64, copy=True)
+    # Narrowing can erase coverage before it weights an HDR source, or
+    # round a bright channel down to the threshold. Compare at input precision.
+    with np.errstate(under='ignore'):
+        result = frame.astype(np.float64, copy=True)
+    if not np.can_cast(frame.dtype, np.float64, casting='safe') and not np.array_equal(frame, result):
+        raise ValueError('Frame values must be exactly representable in float64')
     strength = params.get('strength', 1)
     if not effect['enabled'] or strength == 0:
         return result

@@ -383,6 +383,37 @@ class BloomTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, 'numeric range'):
                     apply_effect(image, doc, alpha='straight')
 
+    @unittest.skipUnless(np.finfo(np.longdouble).minexp < np.finfo(np.float64).minexp,
+                         'longdouble has no wider exponent range than float64')
+    def test_rejects_coverage_lost_to_float64_underflow(self):
+        image = frame(2)[:1].astype(np.longdouble)
+        # The covered source is 2**-52, even though its alpha rounds to zero.
+        image[0, 0] = [2.0**1023, 0, 0, np.ldexp(np.longdouble(1), -1075)]
+        glow = effect('glow', threshold=0, radius_pixels=1)
+        disabled = effect('glow')
+        disabled['enabled'] = False
+        for doc, under in ((glow, 'ignore'), (disabled, 'raise'), (effect('bloom', strength=0), 'raise')):
+            with self.subTest(enabled=doc['enabled'], under=under), np.errstate(under=under):
+                with self.assertRaisesRegex(ValueError, 'float64'):
+                    apply_effect(image, doc, alpha='straight')
+
+    @unittest.skipUnless(np.finfo(np.longdouble).nmant > np.finfo(np.float64).nmant,
+                         'longdouble has no extra precision over float64')
+    def test_rejects_rgb_rounded_to_threshold(self):
+        image = frame(2)[:1].astype(np.longdouble)
+        image[0, 0, 0] = np.nextafter(np.longdouble(1), np.longdouble(2))
+        with self.assertRaisesRegex(ValueError, 'float64'):
+            apply_effect(image, effect('bloom', threshold=1), alpha='premultiplied')
+
+    def test_exact_longdouble_coverage_preserves_hdr_glow(self):
+        image = frame(2)[:1].astype(np.longdouble)
+        image[0, 0] = [2.0**1023, 0, 0, math.ulp(0.)]
+        glow = effect('glow', threshold=0, radius_pixels=1)
+        result = apply_effect(image, glow, alpha='straight')
+        self.assertEqual(result.dtype, np.float64)
+        self.assertEqual(result[0, 0, 3], math.ulp(0.))
+        self.assertEqual(result[0, 1, 0], 2.0**-51 / 9)
+
     def test_alpha_modes_and_hidden_colors(self):
         straight = frame(9)
         straight[4, 4] = [8, 4, 2, .5]
