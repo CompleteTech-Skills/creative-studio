@@ -9,6 +9,7 @@ including when the spread is zero. This is an illustration, not certification.
 """
 import math
 from numbers import Real
+import textwrap
 import xml.etree.ElementTree as ET
 
 SVG = 'http://www.w3.org/2000/svg'
@@ -89,9 +90,7 @@ def render_inspection_svg(*, contributors, worst_case, mean, sigma, spec_limits,
     def xpos(value):
         return 100 + 700 * ((value - lo) / span)
 
-    height = 420 + 30 * len(rows)
-    root = ET.Element(f'{{{SVG}}}svg', {'viewBox': f'0 0 900 {height}',
-                                        'role': 'img', 'aria-label': 'Stack inspection sheet'})
+    root = ET.Element(f'{{{SVG}}}svg', {'role': 'img', 'aria-label': 'Stack inspection sheet'})
     def el(parent, tag, **attrs):
         return ET.SubElement(parent, f'{{{SVG}}}{tag}', {k.replace('_', '-'): str(v) for k, v in attrs.items()})
     def text(parent, x, y, value, **attrs):
@@ -100,14 +99,20 @@ def render_inspection_svg(*, contributors, worst_case, mean, sigma, spec_limits,
         return node
     text(root, 30, 30, 'Stack inspection', font_size=20)
     text(root, 30, 55, 'Contribution (%)', font_size=15)
-    for i, (name, percent) in enumerate(rows):
-        y = 70 + i * 30
-        text(root, 30, y + 15, name, font_size=12)
+    y = 70
+    # Allow one em per character and a gutter before the bar at x=260.
+    for name, percent in rows:
+        lines = textwrap.wrap(name, width=18) or ['']
+        for index, line in enumerate(lines):
+            text(root, 30, y + 15 + index * 16, line, font_size=12)
         el(root, 'rect', x=260, y=y, width=_fmt(4 * percent), height=18,
            fill='#497ca8', **{'class': 'contribution', 'data-name': name,
                               'data-percent': _fmt(percent)})
         text(root, 670, y + 15, f'{_fmt(percent)}%', font_size=12)
-    top = 95 + 30 * len(rows)
+        y += 30 + (len(lines) - 1) * 16
+    top = y + 25
+    height = top + 325
+    root.set('viewBox', f'0 0 900 {height}')
     baseline = top + 150
     text(root, 30, top, 'Dimensional distribution and worst-case interval', font_size=15)
     el(root, 'line', x1=100, y1=baseline, x2=800, y2=baseline, stroke='#222')
@@ -129,7 +134,8 @@ def render_inspection_svg(*, contributors, worst_case, mean, sigma, spec_limits,
            r=6, fill='#df8b22')
     else:
         el(root, 'line', id='worst-case', x1=_fmt(xpos(wc_lo)), x2=_fmt(xpos(wc_hi)),
-           y1=baseline-12, y2=baseline-12, stroke='#df8b22', stroke_width=6)
+           y1=baseline-12, y2=baseline-12, stroke='#df8b22', stroke_width=6,
+           stroke_linecap='round')
     text(root, 100, baseline+78, f'Worst case: {labels[3]} to {labels[4]} {unit}', font_size=12)
     if sigma:
         points = []

@@ -100,6 +100,45 @@ class InspectionSheetTests(unittest.TestCase):
         self.assertEqual(point.get('fill'), '#df8b22')
         self.assertLess(list(root).index(point), list(root).index(spread))
 
+    def test_short_worst_case_remains_visible_across_zero_spread(self):
+        root = ET.fromstring(make(spec_limits=(9, 11), mean=10, sigma=0,
+                                  worst_case=(9.999, 10.001)))
+        interval = root.find('.//s:line[@id="worst-case"]', NS)
+        spread = root.find('.//*[@id="zero-spread"]', NS)
+        self.assertAlmostEqual(float(interval.get('x1')), 449.65)
+        self.assertAlmostEqual(float(interval.get('x2')), 450.35)
+        self.assertEqual(interval.get('stroke-linecap'), 'round')
+        self.assertGreater(float(interval.get('stroke-width')),
+                           float(spread.get('stroke-width')))
+
+    def test_long_contributor_names_fit_before_bars_and_above_plot(self):
+        prefix = 'Main assembly / rear bearing housing / mounting face '
+        names = [prefix + 'A', prefix + 'B', 'W' * 65]
+        root = ET.fromstring(make(contributors=[(name, 50) for name in names]))
+        bars = root.findall('s:rect', NS)
+        texts = root.findall('s:text', NS)
+        title = next(node for node in texts if node.text.startswith('Dimensional'))
+        boundaries = [int(bar.get('y')) for bar in bars] + [int(title.get('y'))]
+        for index, name in enumerate(names):
+            start, end = boundaries[index:index+2]
+            lines = [node for node in texts if node.get('x') == '30'
+                     and start <= int(node.get('y')) < end]
+            self.assertGreater(len(lines), 1)
+            self.assertEqual(''.join(node.text for node in lines).replace(' ', ''),
+                             name.replace(' ', ''))
+            previous = start
+            for line in lines:
+                size = int(line.get('font-size'))
+                self.assertLessEqual(int(line.get('x')) + size * len(line.text),
+                                     int(bars[index].get('x')))
+                self.assertGreaterEqual(int(line.get('y')) - previous, size)
+                previous = int(line.get('y'))
+            self.assertGreaterEqual(end - previous, 15)
+        height = int(root.get('viewBox').split()[-1])
+        badge = root.find('.//s:g[@id="capability"]/s:text', NS)
+        self.assertGreater(int(badge.get('y')), boundaries[-1] + 248)
+        self.assertLess(int(badge.get('y')), height)
+
     def test_invalid_inputs(self):
         cases = [dict(mean=math.nan), dict(sigma=math.inf), dict(sigma=-1),
                  dict(cpk=math.nan), dict(cpk_threshold=-1), dict(spec_limits=(2, 2)),
