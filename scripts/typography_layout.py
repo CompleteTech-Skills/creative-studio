@@ -206,62 +206,124 @@ def _relative(part, origin):
         return [tuple(float(x-a) for x, a in zip(point, origin)) for point in part]
 
 
+def _measure(parts, alignment):
+    # Keep both sides of each join in decimal through subtraction. Rounding
+    # the total first can lose the sign of a small offset from the midpoint.
+    with localcontext(Context(prec=_PRECISION)):
+        distances = [Decimal(0)]
+        uncertainty = 0.
+        for part in parts:
+            x, y = part[0]
+            dx, dy = part[-1][0]-x, part[-1][1]-y
+            if all((u-x)*dy == (v-y)*dx for u, v in part[1:-1]):
+                # Polylines and validated straight cubics follow their chord.
+                length = (dx*dx + dy*dy).sqrt()
+            else:
+                measured = _integral(_relative(part, part[0]), 1)
+                length = Decimal.from_float(measured)
+                uncertainty += math.ulp(measured)
+            distances.append(distances[-1]+length)
+        total = distances[-1]
+        anchor = {'center': total/2, 'right': total}.get(alignment, 0)
+        ends = [float(d-anchor) for d in distances]
+        # At the midpoint each measured segment contributes half its
+        # rounding error. Decimal roots and sums round at decimal precision.
+        error = 0.
+        if alignment == 'center':
+            error = uncertainty/2 + len(parts)*float(total.next_plus()-total)
+            ends = [0. if abs(d) <= error else d for d in ends]
+        return float(total), ends, error
+
+
+def _arc_rotation(curve, fraction):
+    # Reduce to the nearest quarter turn before converting to radians.
+    # Equivalent starts then share a rotation, including at +/-180 degrees.
+    with localcontext(Context(prec=_PRECISION)):
+        degrees = Decimal(str(curve['start_deg'])) + Decimal(fraction)*Decimal(str(curve['sweep_deg']))
+        quarter = round(degrees/90)
+        angle = math.radians(float(degrees-90*quarter))
+    c, s = math.cos(angle), math.sin(angle)
+    return ((c, s), (-s, c), (-c, -s), (s, -c))[quarter % 4]
+
+
 class _Path:
     def __init__(self, curve, alignment='left'):
         self.curve = curve
         self.kind = curve['type']
         self.origin = None
-        fraction = {'right': 1., 'center': .5}.get(alignment, 0.)
         if self.kind == 'arc':
+            fraction = {'right': 1., 'center': .5}.get(alignment, 0.)
             self.length = curve['radius_m'] * abs(math.radians(curve['sweep_deg']))
             self.start = -fraction*self.length
             self.end = self.start+self.length
+            # Anchor the local x axis on the radius at the alignment point.
+            self.rotation = _arc_rotation(curve, fraction)
+            self.origin = self._rotate((curve['radius_m'], 0.))
             return
         points = [tuple(Decimal(str(x)) for x in p) for p in curve['points_m']]
         cubic = self.kind == 'cubic_bezier'
         stride = 3 if cubic else 1
         self.parts = [points[i:i+stride+1] for i in range(0, len(points)-1, stride)]
-        local = [_relative(part, part[0]) for part in self.parts]
-        lengths = [_integral(part, 1) if cubic else math.dist(*part) for part in local]
-        self.length = math.fsum(lengths)
-        # Signed distances keep short suffixes precise even on long paths.
-        if alignment == 'right':
-            self.ends = [-math.fsum(lengths[i:]) for i in range(len(self.parts)+1)]
-        else:
-            self.ends = [math.fsum(lengths[:i] + [-fraction*self.length])
-                         for i in range(len(self.parts)+1)]
-        # A centered join may differ from half the integrated length by
-        # rounding alone. Avoid splitting off a numerically empty piece.
-        self.anchor_error = 8*math.ulp(self.length) if alignment == 'center' else 0.
-        self.ends = [0. if abs(d) <= self.anchor_error else d for d in self.ends]
+        self.length, self.ends, self.anchor_error = _measure(self.parts, alignment)
         self.start, self.end = self.ends[0], self.ends[-1]
         if cubic:
             self.split_intervals = {}
             index = bisect_right(self.ends, 0.)-1
             if self.ends[index] != 0:
-                part = local[index]
-                t = _parameter(part, -self.ends[index])
+                # Split from the nearer endpoint. A short distance before a
+                # corner can disappear when measured from the far endpoint.
+                controls = self.parts[index]
+                part = _relative(controls, controls[0])
+                before, after = -self.ends[index], self.ends[index+1]
+                if before <= after:
+                    t = _parameter(part, before)
+                    halves = _split(controls, t)
+                else:
+                    t = _parameter(_relative(controls[::-1], controls[-1]), after)
+                    right, left = _split(controls[::-1], t)
+                    halves = left[::-1], right[::-1]
+                    t = 1-t
                 # Both halves are sampled from the anchor. Keep their original
                 # parameter intervals because rounding the split controls near
                 # a join can distort or erase the tangent.
                 self.split_intervals[index] = (part, t, 0.)
                 self.split_intervals[index+1] = (part, t, 1.)
-                self.parts[index:index+1] = _split(self.parts[index], t)
+                self.parts[index:index+1] = halves
                 index += 1
                 self.ends.insert(index, 0.)
             self.origin = self.parts[index-1][-1] if index else points[0]
+            self.context = Context(prec=_PRECISION)
 
-    def sample(self, distance, cubic_origin=None):
+    def _rotate(self, point):
+        x, y = point
+        c, s = self.rotation
+        return x*c-y*s, x*s+y*c
+
+    def world(self, point):
         if self.kind == 'arc':
-            c = self.curve; sign = 1 if c['sweep_deg'] > 0 else -1
-            angle = math.radians(c['start_deg']) + sign*(distance-self.start)/c['radius_m']
-            return ((c['radius_m']*math.cos(angle), c['radius_m']*math.sin(angle)),
-                    (-sign*math.sin(angle), sign*math.cos(angle)))
-        # Allow a few rounding steps at a join, then choose the outgoing part.
+            x, y = self._rotate(point)
+            return self.origin[0]+x, self.origin[1]+y
+        # Add the unrounded cubic anchor back so a sampled join stays
+        # at its stated world coordinate, even when working from the right.
+        return tuple(float(self.context.add(a, Decimal(str(x)))) for x, a in zip(point, self.origin))
+
+    def sample(self, distance, *, local_frame=False):
+        if self.kind == 'arc':
+            radius = self.curve['radius_m']
+            sign = 1 if self.curve['sweep_deg'] > 0 else -1
+            angle = sign*distance/radius
+            # Keep small angular separations independent of the start angle.
+            # The half-angle identity avoids subtracting nearly equal radii.
+            center = (-2*radius*math.sin(angle/2)**2, radius*math.sin(angle))
+            tangent = (-sign*math.sin(angle), sign*math.cos(angle))
+            if local_frame:
+                return center, tangent
+            return self.world(center), self._rotate(tangent)
+        # Allow local rounding at a join, then choose the outgoing part.
         join = bisect_right(self.ends, distance)
         for j in (join-1, join):
             if 0 < j < len(self.parts):
-                error = max(self.anchor_error, 8*math.ulp(self.ends[j]))
+                error = max(self.anchor_error, math.ulp(self.ends[j]))
                 if abs(distance-self.ends[j]) <= error:
                     distance = self.ends[j]
                     break
@@ -297,7 +359,7 @@ class _Path:
                 deriv = (-deriv[0], -deriv[1])
         length = math.hypot(*deriv)
         # All pieces must share a frame for the ink intersection tests.
-        controls = _relative(part, cubic_origin or (0, 0))
+        controls = _relative(part, self.origin if local_frame else (0, 0))
         return _bezier(controls, t), (deriv[0]/length, deriv[1]/length)
 
 
@@ -312,7 +374,6 @@ def layout(record):
     alignment = record['alignment']
     path = _Path(curve, alignment) if curve['type'] != 'none' else None
     lines = _lines(record['text'], width, size, tracking)
-    cubic_origin = path.origin if path else None
     output = []
     for line_no, (text, wrapped) in enumerate(lines):
         positions = _positions(text, size, tracking, alignment, width, wrapped, path)
@@ -323,7 +384,7 @@ def layout(record):
                 if distance < path.start-tolerance or distance > path.end+tolerance:
                     raise ValueError('Glyph midpoint is outside the curve.')
                 distance = min(path.end, max(path.start, distance))
-                center, tangent = path.sample(distance, cubic_origin)
+                center, tangent = path.sample(distance, local_frame=True)
                 origin = (center[0]-tangent[0]*advance/2, center[1]-tangent[1]*advance/2)
             else:
                 tangent = (1., 0.); origin = (cursor, -line_no*record['leading_em']*size)
@@ -342,19 +403,12 @@ def layout(record):
                             raise ValueError('Glyph ink overlaps on the curve.')
             output.append(dict(character=ch, line=line_no, origin=origin, center=center,
                                advance=advance, contours=rings, triangles=faces, bounds=bounds))
-    if cubic_origin is not None:
-        # Add the same unrounded anchor back so a sampled join stays at
-        # its stated world coordinate, even when working from the right.
-        context = Context(prec=_PRECISION)
-
-        def world(p):
-            return tuple(float(context.add(a, Decimal(str(x)))) for x, a in zip(p, cubic_origin))
-
+    if path and path.origin is not None:
         for item in output:
             for key in ('origin', 'center'):
-                item[key] = world(item[key])
+                item[key] = path.world(item[key])
             for key in ('contours', 'triangles'):
-                item[key] = [[world(p) for p in ring] for ring in item[key]]
+                item[key] = [[path.world(p) for p in ring] for ring in item[key]]
             item['bounds'] = _bounds([p for ring in item['contours'] for p in ring])
     all_points = []
     commands = []

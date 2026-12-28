@@ -150,6 +150,7 @@ class LayoutTests(unittest.TestCase):
     def test_long_path_corner(self):
         path = _Path(dict(type='polyline', points_m=[[0, 0], [1000, 0], [1000, 1]]))
         self.assertEqual(path.sample(1000 - 5e-10)[1], (1, 0))
+        self.assertEqual(path.sample(1000 - 4*math.ulp(1000.))[1], (1, 0))
         self.assertEqual(path.sample(math.nextafter(1000, 0))[1], (0, 1))
         for tail in (.0002999995, .0003):
             with self.subTest(tail=tail):
@@ -164,6 +165,89 @@ class LayoutTests(unittest.TestCase):
                 else:
                     self.assertEqual(g['center'], (1000, 0))
                     self.assertAlmostEqual(g['origin'][1], -.0003)
+
+    def test_centered_corner_tangent(self):
+        # The unequal halves put the midpoint eight float steps before
+        # the corner. Only the exact join uses the outgoing tangent.
+        for kind in ('polyline', 'cubic_bezier'):
+            for tail in (767.9999999999982, 768):
+                with self.subTest(kind=kind, tail=tail):
+                    points = [[0, 0], [768, 0], [768, tail]]
+                    if kind == 'cubic_bezier':
+                        points[1:1] = [[256, 0], [512, 0]]
+                        points[-1:-1] = [[768, 256], [768, 512]]
+                    s = spec('A')
+                    s.update(alignment='center', curve=dict(
+                        type=kind, glyph_fit='rigid', points_m=points))
+                    g = layout(s)['glyphs'][0]
+                    self.assertEqual(g['center'], ((768+tail)/2, 0))
+                    if tail < 768:
+                        self.assertEqual(g['origin'][1], 0)
+                    else:
+                        self.assertEqual(g['origin'], (768, -.3))
+
+    def test_centered_corner_away_from_midpoint(self):
+        # The second A sits .3 m beyond the midpoint. Keep the decimal
+        # difference between the halves even when both are hundreds of metres.
+        for tail in (767.3999999999982, 767.4):
+            with self.subTest(tail=tail):
+                s = spec('AA')
+                s.update(alignment='center', curve=dict(
+                    type='polyline', glyph_fit='rigid',
+                    points_m=[[0, 0], [256, 0], [768, 0], [768, tail]]))
+                g = layout(s)['glyphs'][1]
+                if tail < 767.4:
+                    self.assertLess(g['center'][0], 768)
+                    self.assertEqual(g['origin'][1], 0)
+                else:
+                    self.assertEqual(g['center'], (768, 0))
+                    self.assertEqual(g['origin'], (768, -.3))
+
+    def test_arc_overlap_is_independent_of_rotation(self):
+        for alignment in ('left', 'center', 'right'):
+            for start in (0, 135, 270, 360):
+                with self.subTest(alignment=alignment, start=start):
+                    s = spec('||')
+                    s.update(size_m=.001, tracking_em=-.1, alignment=alignment,
+                             curve=dict(type='arc', radius_m=1000, start_deg=start,
+                                        sweep_deg=-90, glyph_fit='rigid'))
+                    # The bars are separated by 1e-7 radians, just above
+                    # the angle at which their inner edges would touch.
+                    result = layout(s)
+                    s['curve']['start_deg'] -= 360
+                    self.assertEqual(layout(s), result)
+                    s['tracking_em'] = -.10000000001
+                    with self.assertRaisesRegex(ValueError, 'overlap'):
+                        layout(s)
+
+    def test_arc_world_geometry(self):
+        for sweep in (-90, 90):
+            with self.subTest(sweep=sweep):
+                s = spec('A')
+                s.update(alignment='center', curve=dict(
+                    type='arc', radius_m=2, start_deg=45-sweep/2,
+                    sweep_deg=sweep, glyph_fit='rigid'))
+                result = layout(s)
+                g, = result['glyphs']
+                root = math.sqrt(2)
+                offset = math.copysign(.3/root, sweep)
+                for actual, expected in zip((g['center'], g['origin']),
+                                            ((root, root), (root+offset, root-offset))):
+                    self.assertAlmostEqual(actual[0], expected[0])
+                    self.assertAlmostEqual(actual[1], expected[1])
+                # Rotating the whole arc by a quarter turn moves all ink.
+                s['curve']['start_deg'] += 90
+                rotated = layout(s)
+                other, = rotated['glyphs']
+                for key in ('contours', 'triangles'):
+                    for ring, turned in zip(g[key], other[key]):
+                        for (x, y), (u, v) in zip(ring, turned):
+                            self.assertAlmostEqual(u, -y)
+                            self.assertAlmostEqual(v, x)
+                x0, y0, x1, y1 = result['bounds']
+                self.assertEqual(other['bounds'], rotated['bounds'])
+                for actual, expected in zip(rotated['bounds'], (-y1, x0, -y0, x1)):
+                    self.assertAlmostEqual(actual, expected)
 
     def test_small_bars_on_long_cubic(self):
         for alignment, controls in (
