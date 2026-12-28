@@ -37,7 +37,8 @@ def explode(parts, factor=1.0, *, clearance=0.01, max_moves=10000):
     A fresh full explosion is calculated on every call, then scaled by factor.
     Input order breaks ties. At most 512 nodes and max_moves translations are
     allowed. Sibling comparisons are also bounded; remaining leaf overlaps
-    are reported if either budget is exhausted. Positive clearance gives a gap.
+    are reported if either budget is exhausted. Moves that cannot achieve the
+    requested clearance after rounding raise ValueError.
     """
     if isinstance(factor, bool) or not isinstance(factor, (int, float)) or not math.isfinite(factor) or not 0 <= factor <= 1:
         raise ValueError('factor must be finite and between zero and one')
@@ -141,10 +142,30 @@ def explode(parts, factor=1.0, *, clearance=0.01, max_moves=10000):
                         elif component < 0:
                             distances.append((b[1][i] - a[0][i] + clearance) / -component)
                     distance = _finite(min(distances))
-                    for descendant in subtrees[key]:
-                        for i in range(3):
-                            offsets[descendant][i] = _finite(offsets[descendant][i] + distance * direction[i])
-                    boxes[key] = envelope(key)
+                    # A rounded distance can leave a gap just short of the
+                    # request. Try a few adjacent distances, then reject cases
+                    # where coordinate precision makes this insufficient.
+                    for attempt in range(64):
+                        proposed = {
+                            descendant: [_finite(offsets[descendant][i] + distance * direction[i])
+                                         for i in range(3)]
+                            for descendant in subtrees[key]
+                        }
+                        members = leaves[key]
+                        moved = (
+                            [min(_finite(nodes[k]['lo'][i] + proposed[k][i]) for k in members)
+                             for i in range(3)],
+                            [max(_finite(nodes[k]['hi'][i] + proposed[k][i]) for k in members)
+                             for i in range(3)],
+                        )
+                        if any(moved[0][i] - a[1][i] >= clearance or
+                               a[0][i] - moved[1][i] >= clearance for i in range(3)):
+                            break
+                        distance = _finite(math.nextafter(distance, math.inf))
+                    else:
+                        raise ValueError('requested clearance cannot be achieved after rounding')
+                    offsets.update(proposed)
+                    boxes[key] = moved
                     moves += 1
             if moves == before:
                 break

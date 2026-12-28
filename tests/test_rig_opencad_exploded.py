@@ -98,13 +98,29 @@ class ExplodedTests(unittest.TestCase):
         box = [[1e308, 0, 0], [1.1e308, 1, 1]]
         one = explode([{'id': 'a', 'bounds': box}], factor=0)
         self.assertEqual(one['leaders']['a']['start'][0], 1.05e308)
-        result = explode([{'id': 'a', 'bounds': box}, {'id': 'b', 'bounds': box}])
+        result = explode([{'id': 'a', 'bounds': box}, {'id': 'b', 'bounds': box}],
+                         clearance=1e294)
         self.assertEqual(result['unresolved'], [])
         self.assertTrue(all(math.isfinite(x) for leader in result['leaders'].values()
                             for point in leader.values() for x in point))
         huge = [[-1.7e308, 0, 0], [1.7e308, 1, 1]]
         with self.assertRaisesRegex(ValueError, 'finite'):
             explode([{'id': 'a', 'bounds': huge}, {'id': 'b', 'bounds': huge}])
+
+    def test_clearance_survives_rounded_translated_faces(self):
+        for sign in (1, -1):
+            with self.subTest(sign=sign):
+                box = [[1e16, 0, 0], [1e16 + 4, 1, 1]]
+                parts = [{'id': 'a', 'bounds': box},
+                         {'id': 'b', 'bounds': box, 'axis': [sign, 0, 0]}]
+                with self.assertRaisesRegex(ValueError, 'clearance'):
+                    explode(parts)
+                result = explode(parts, clearance=4)
+                offset = result['offsets']['b'][0]
+                gap = ((box[0][0] + offset) - box[1][0] if sign > 0 else
+                       box[0][0] - (box[1][0] + offset))
+                self.assertGreaterEqual(gap, 4)
+                self.assertEqual(result['unresolved'], [])
 
     def test_invalid_inputs(self):
         for axis in ([0, 0, 0], [math.nan, 0, 1], [1, 2]):
