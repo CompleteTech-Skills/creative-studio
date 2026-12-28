@@ -100,6 +100,20 @@ class PackRegressionTests(unittest.TestCase):
             self.assertEqual(cells[encoded], 'pass')
         self.assertEqual(len(cells), len(names))
 
+    def test_markdown_distinguishes_invisible_characters_in_identities(self):
+        names = ['fox', 'fox\u200b', r'fox\u200b', 'fox\x00', 'fox\U000e0061']
+        baseline = [row(name) for name in names]
+        current = copy.deepcopy(baseline)
+        current[1]['metrics']['mesh_count'] += 1
+        result = regression.compare_pack(current, baseline, TOLERANCES)
+        self.assertEqual([item['identity'] for item in result['rows']], sorted(names))
+        table = regression.render_markdown(result)
+        self.assertIn('| fox | pass |', table)
+        self.assertIn(r'| fox\\u200b | fail |', table)
+        self.assertIn(r'| fox\\\\u200b | pass |', table)
+        self.assertIn(r'| fox\\u0000 | pass |', table)
+        self.assertIn(r'| fox\\U000e0061 | pass |', table)
+
     def test_empty_pack_reports_failure_and_no_coverage(self):
         result = regression.compare_pack([], [], TOLERANCES)
         self.assertEqual(json.loads(json.dumps(result)), {'status': 'fail', 'rows': []})

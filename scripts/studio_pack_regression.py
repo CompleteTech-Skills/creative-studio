@@ -8,7 +8,8 @@ are nonnegative absolute differences, one per metric; equality passes. Counts
 are nonnegative integers. All other measurements are nonnegative finite
 numbers. Missing rows and an empty pack fail rather than implying coverage.
 The returned JSON-compatible object can be rendered with ``render_markdown``.
-In Markdown identities, whitespace is shown as Unicode escapes (``\u`` or
+In Markdown identities, spaces and nonprintable characters (including controls
+and format characters) are shown as Unicode escapes (``\u`` or
 ``\U`` followed by hexadecimal digits) and literal backslashes are doubled.
 When a floating-point difference rounds, ``difference_exact`` contains its
 exact decimal value as text; Markdown uses that value for the comparison.
@@ -118,11 +119,16 @@ def _cell(value):
 
 def _identity_cell(identity):
     # Escape backslashes too, so literal escape-like names remain distinct.
-    visible = ''.join('\\\\' if char == '\\' else
-                      (f'\\u{ord(char):04x}' if ord(char) <= 0xffff else
-                       f'\\U{ord(char):08x}') if char.isspace() else char
-                      for char in identity)
-    return _cell(visible)
+    visible = []
+    for char in identity:
+        if char == '\\':
+            visible.append('\\\\')
+        elif char == ' ' or not char.isprintable():
+            code = ord(char)
+            visible.append(f'\\u{code:04x}' if code <= 0xffff else f'\\U{code:08x}')
+        else:
+            visible.append(char)
+    return _cell(''.join(visible))
 
 
 def render_markdown(summary):
