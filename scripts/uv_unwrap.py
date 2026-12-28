@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from dataclasses import replace
+from fractions import Fraction
 import math
 from numbers import Integral
 
@@ -9,6 +10,19 @@ import numpy as np
 
 from rig_errors import RigError, require
 from uv_diagnostics import inspect_uvs
+
+
+def _signed_axis(face):
+    # Float64 cross products and even edge subtraction can lose the dominant
+    # component. Treat the accepted float64 coordinates as exact rationals.
+    points = [[Fraction.from_float(float(value)) for value in point] for point in face]
+    u = [points[1][i] - points[0][i] for i in range(3)]
+    v = [points[2][i] - points[0][i] for i in range(3)]
+    normal = [u[1]*v[2] - u[2]*v[1], u[2]*v[0] - u[0]*v[2],
+              u[0]*v[1] - u[1]*v[0]]
+    axis = max(range(3), key=lambda i: abs(normal[i]))
+    require(normal[axis] != 0, 'UV_GEOMETRY', 'Mesh contains degenerate triangles.')
+    return axis * 2 + int(normal[axis] < 0)
 
 
 def box_project(mesh, margin=0.01):
@@ -49,12 +63,7 @@ def box_project(mesh, margin=0.01):
         require(np.asarray(values).ndim > 0 and len(values) == len(positions),
                 'UV_GEOMETRY', f'Vertex array {name} must match the position count.')
 
-    faces = p[triangles]
-    normals = np.cross(faces[:, 1] - faces[:, 0], faces[:, 2] - faces[:, 0])
-    require(np.all(np.isfinite(normals)) and np.all(np.any(normals != 0, axis=1)),
-            'UV_GEOMETRY', 'Mesh contains degenerate or numerically unsupported triangles.')
-    axes = np.argmax(np.abs(normals), axis=1)
-    groups = axes * 2 + (normals[np.arange(len(axes)), axes] < 0).astype(int)
+    groups = np.array([_signed_axis(face) for face in p[triangles]], dtype=int)
     charts = {}
     for group in sorted(set(groups.tolist())):
         axis = group // 2

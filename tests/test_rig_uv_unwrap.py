@@ -31,6 +31,27 @@ def cylinder(n=16):
 
 
 class BoxProjectionTests(unittest.TestCase):
+    def test_cancellation_preserves_signed_chart_for_all_corner_orders(self):
+        n = 2**30
+        positions = np.array([[0, 0, 0], [n, n-2, 1], [n+2, n, 1]], dtype=np.float64)
+        for reverse in (False, True):
+            expected = None
+            for shift in range(3):
+                order = [0, 2, 1] if reverse else [0, 1, 2]
+                order = order[shift:] + order[:shift]
+                with self.subTest(reverse=reverse, order=order):
+                    out = box_project(Mesh('cancellation', positions, np.array([order])))
+                    uv = out.attributes['TEXCOORD_0']
+                    # +Z and -Z occupy the middle and right tiles of row two.
+                    self.assertTrue(np.all(uv[:, 0] >= (2 if reverse else 1)/3))
+                    self.assertTrue(np.all(uv[:, 0] < (3 if reverse else 2)/3))
+                    self.assertTrue(np.all(uv[:, 1] >= .5))
+                    by_vertex = uv[np.argsort(order)]
+                    if expected is None:
+                        expected = by_vertex
+                    else:
+                        np.testing.assert_array_equal(by_vertex, expected)
+
     def test_rejects_old_tangent_basis_and_morph_tangents(self):
         # Old (y, x) UVs make +Y the tangent with negative handedness;
         # the +Z projection instead maps U to +X.
