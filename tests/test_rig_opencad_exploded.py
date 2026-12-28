@@ -108,6 +108,29 @@ class ExplodedTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'finite'):
             explode([{'id': 'a', 'bounds': huge}, {'id': 'b', 'bounds': huge}])
 
+    def test_diagonal_travel_beyond_float_length(self):
+        c = 2**1020
+        box = [[-12 * c, -12 * c, 0], [0, 0, 1]]
+        parts = [{"id": "fixed", "bounds": box},
+                 {"id": "moving", "bounds": box, "axis": [1, 1, 0]}]
+        result = explode(parts, clearance=c)
+        self.assertEqual(result["offsets"]["moving"], [13 * c, 13 * c, 0])
+        self.assertEqual(result["leaders"]["moving"]["end"], [7 * c, 7 * c, 0.5])
+        self.assertEqual(result["unresolved"], [])
+
+    def test_radial_retry_beyond_float_length(self):
+        c = 2**1020
+        parts = [
+            {"id": "fixed", "bounds": [[0, 0, 0], [14 * c, 14 * c, 1]]},
+            {"id": "moving", "bounds": [[0, 0, 0], [12 * c, 12 * c, 1]]},
+        ]
+        # The first diagonal move rounds down to one step of clearance.
+        step = math.ulp(12 * c)
+        result = explode(parts, clearance=1.25 * step)
+        travel = 12 * c + 2 * step
+        self.assertEqual(result["offsets"]["moving"], [-travel, -travel, 0])
+        self.assertEqual(result["unresolved"], [])
+
     def test_leader_midpoint_spanning_zero(self):
         x = 2**54
         box = [[-x, 0, 0], [x + 2, 1, 1]]

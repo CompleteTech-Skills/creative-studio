@@ -54,14 +54,13 @@ def _leader(node, offset):
     return {'start': [float(c) for c in center], 'end': end}
 
 
-def _unit_direction(vector):
-    # Scale before float conversion so the norm stays between 1 and sqrt(3).
+def _scaled_direction(vector):
+    # Measure travel and retries by the largest component. The Euclidean
+    # length of a diagonal move can overflow even when every offset fits.
     scale = max(map(abs, vector))
     if not scale:
         return None
-    scaled = [float(x / scale) for x in vector]
-    length = math.hypot(*scaled)
-    return tuple(x / length for x in scaled)
+    return tuple(float(x / scale) for x in vector)
 
 
 def _radial_direction(a, b):
@@ -69,7 +68,7 @@ def _radial_direction(a, b):
     # round to the same float.
     delta = [(b_lo.exact + b_hi.exact) - (a_lo.exact + a_hi.exact)
              for a_lo, a_hi, b_lo, b_hi in zip(*a, *b)]
-    return _unit_direction(delta) or (1.0, 0.0, 0.0)
+    return _scaled_direction(delta) or (1.0, 0.0, 0.0)
 
 
 def _retry_limit(initial, component, clearance):
@@ -126,7 +125,7 @@ def explode(parts, factor=1.0, *, clearance=0.01, max_moves=10000):
         _check_extents(*bounds, lo, hi)
         axis = None
         if 'axis' in part:
-            axis = _unit_direction(_vector(part['axis'], 'axis'))
+            axis = _scaled_direction(_vector(part['axis'], 'axis'))
             if axis is None:
                 raise ValueError('axis must be finite and nonzero')
         nodes[key] = {'lo': bounds[0], 'hi': bounds[1], 'axis': axis, 'parent': part.get('parent')}
