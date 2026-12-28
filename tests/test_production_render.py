@@ -505,7 +505,7 @@ class ProductionRenderTests(unittest.TestCase):
         probe = {"streams": [
             {"codec_type": "video", "nb_read_frames": "6", "avg_frame_rate": "30000/1001",
              "color_range": "tv", "color_space": "smpte170m",
-             "color_transfer": "bt709", "color_primaries": "bt709"},
+             "color_transfer": "iec61966-2-1", "color_primaries": "bt709"},
             {"codec_type": "audio", "duration": "0.01"},
         ]}
         results = [SimpleNamespace(returncode=0, stderr=""),
@@ -519,6 +519,7 @@ class ProductionRenderTests(unittest.TestCase):
         bound = Fraction(command[command.index("-t")+1])
         self.assertLessEqual(abs(bound - Fraction(6*1001, 30000)), Fraction(1, 2000000))
         self.assertEqual(command[command.index("-framerate")+1], "30000/1001")
+        self.assertEqual(command[command.index("-color_trc")+1], "iec61966-2-1")
         self.assertEqual([command[i+1] for i, value in enumerate(command) if value == "-map"],
                          ["0:v:0", "1:a:0"])
         self.assertEqual(target.read_bytes(), b"existing movie")
@@ -530,9 +531,9 @@ class ProductionRenderTests(unittest.TestCase):
         target = destination/"review.mp4"
         target.write_bytes(b"existing movie")
         tags = {"color_range": "tv", "color_space": "smpte170m",
-                "color_transfer": "bt709", "color_primaries": "bt709"}
+                "color_transfer": "iec61966-2-1", "color_primaries": "bt709"}
         for key in tags:
-            for wrong in (None, "wrong"):
+            for wrong in (None, "bt709" if key == "color_transfer" else "wrong"):
                 with self.subTest(key=key, wrong=wrong):
                     actual = dict(tags)
                     if wrong is None:
@@ -581,7 +582,7 @@ class ProductionRenderTests(unittest.TestCase):
                 self.assertEqual((video["width"], video["height"]), (width+(width%2), height+(height%2)))
                 self.assertEqual(video["color_space"], "bt709" if height >= 720 else "smpte170m")
                 self.assertEqual(video["color_range"], "tv")
-                self.assertEqual(video["color_transfer"], "bt709")
+                self.assertEqual(video["color_transfer"], "iec61966-2-1")
                 self.assertEqual(video["color_primaries"], "bt709")
                 self.assertEqual(Fraction(video["avg_frame_rate"]), Fraction(30000, 1001))
                 self.assertEqual(sum(s["codec_type"] == "audio" for s in info["streams"]), 1)
@@ -600,6 +601,14 @@ class ProductionRenderTests(unittest.TestCase):
                     tolerance = 2 if color == colors[0] and height < 720 else 3
                     self.assertTrue(all(abs(a-b) <= tolerance for a, b in zip(pixel, color)),
                                     (width, height, color, tuple(pixel)))
+                # Interpret the decoded gray using the transfer reported by ffprobe.
+                gray = decoded[5*stride+center]/255
+                if video["color_transfer"] == "iec61966-2-1":
+                    linear_gray = gray/12.92 if gray <= 0.04045 else ((gray+0.055)/1.055)**2.4
+                else:
+                    self.fail(f"unexpected transfer: {video['color_transfer']}")
+                expected_gray = ((128/255+0.055)/1.055)**2.4
+                self.assertAlmostEqual(linear_gray, expected_gray, delta=0.012)
 
     @unittest.skipUnless(shutil.which("ffmpeg") and shutil.which("ffprobe"), "optional ffmpeg/ffprobe unavailable")
     def test_actual_offline_movie_codec_frame_rate_and_audio_duration(self):

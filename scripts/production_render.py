@@ -1032,7 +1032,7 @@ def mux_video(output_dir, *, filename="review.mp4", ffmpeg=None, ffprobe=None):
     height = manifest["resolution"][1]
     matrix = "bt709" if height + height % 2 >= 720 else "smpte170m"
     expected_color = {"color_range": "tv", "color_space": matrix,
-                      "color_transfer": "bt709", "color_primaries": "bt709"}
+                      "color_transfer": "iec61966-2-1", "color_primaries": "bt709"}
     # Bound the image input at the end of the requested frame sequence.
     # An output frame limit can stop audio consumption early on older FFmpeg.
     input_us = round(Fraction(manifest["frame_count"], 1)/fps*1000000)
@@ -1046,7 +1046,7 @@ def mux_video(output_dir, *, filename="review.mp4", ffmpeg=None, ffprobe=None):
                "-vf", ("pad=ceil(iw/2)*2:ceil(ih/2)*2,"
                        f"scale=in_range=pc:out_range=tv:out_color_matrix={matrix},format=yuv420p"),
                "-color_range", "tv", "-colorspace", matrix,
-               "-color_primaries", "bt709", "-color_trc", "bt709",
+               "-color_primaries", "bt709", "-color_trc", "iec61966-2-1",
                "-c:a", "aac", "-b:a", "160k",
                "-threads", "1", "-map_metadata", "-1", "-fflags", "+bitexact", "-flags:v", "+bitexact",
                "-movflags", "+faststart", str(temporary)]
