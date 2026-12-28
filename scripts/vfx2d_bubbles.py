@@ -263,17 +263,17 @@ def _wrap_selected(paragraphs, widths, limit, bounds=None):
         mark = piece[-1]
         if mark not in closing:
             return _cjk(mark)
+        # Fullwidth numeric separators also count as CJK closing punctuation.
+        if (mark in '.,:．，：' and len(piece) > 1
+                and piece[-2].isdecimal() and word[index].isdecimal()):
+            return False
         if mark in cjk_closing:
             return True
         if not has_cjk:
             return False
-        # Keep numeric separators and apostrophes inside mixed-script words.
-        if len(piece) > 1:
+        if mark == '’' and len(piece) > 1:
             previous, following = piece[-2], word[index]
-            if mark in '.,:' and previous.isdecimal() and following.isdecimal():
-                return False
-            if (mark == '’' and previous.isalpha() and following.isalpha()
-                    and not _cjk(previous)):
+            if previous.isalpha() and following.isalpha() and not _cjk(previous):
                 # In ‘don’t’ only the last mark closes the quotation.
                 if '‘' not in piece:
                     return False

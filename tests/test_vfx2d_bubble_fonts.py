@@ -113,6 +113,20 @@ class FontBubbles(unittest.TestCase):
                 text = '日本' + word
                 self.assertIsNone(bubbles._wrap_selected([[text]], dict.fromkeys(text, 10), (len(word) - 1) * 10))
 
+    def test_wrap_fullwidth_numeric_separators(self):
+        for number in ('１２．３４', '１，２００', '１２：３０', '12．３４', '１２:30'):
+            with self.subTest(number=number):
+                text = '日本' + number
+                widths = dict.fromkeys(text, 10)
+                self.assertIsNone(bubbles._wrap_selected([[text]], widths, 30))
+                self.assertEqual(bubbles._wrap_selected([[text]], widths, 50), ['日本', number])
+
+        for prefix, suffix in (('日本１，', 'word'), ('日本語：', '１２３４')):
+            with self.subTest(prefix=prefix, suffix=suffix):
+                text = prefix + suffix
+                self.assertEqual(bubbles._wrap_selected([[text]], dict.fromkeys(text, 10), 40),
+                                 [prefix, suffix])
+
     def test_wrap_consecutive_ideographic_numerals(self):
         for numeral in '〇〡〸':
             with self.subTest(numeral=numeral):
