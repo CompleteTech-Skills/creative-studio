@@ -11,7 +11,7 @@ import numpy as np
 MAX_SAMPLES = 1_000_000
 
 
-def _array(value, name):
+def _array(value, name, limit=1e100):
     try:
         raw = np.asarray(value)
         if raw.dtype.kind not in 'iuf':
@@ -19,7 +19,7 @@ def _array(value, name):
         result = np.asarray(raw, dtype=np.float64)
     except (TypeError, ValueError, OverflowError) as exc:
         raise ValueError(f'{name} must contain real numbers') from exc
-    if not np.all(np.isfinite(result)) or np.any(np.abs(result) > 1e100):
+    if not np.all(np.isfinite(result)) or np.any(np.abs(result) > limit):
         raise ValueError(f'{name} contains nonfinite or excessive values')
     return result
 
@@ -81,7 +81,9 @@ def reconstruct(low, frames, encoded):
     if values.ndim != 2 or values.shape[0] != len(low) or values.shape[1] not in (1, 3) or values.dtype != expected:
         raise ValueError('encoded values have an invalid shape or dtype')
     scale = _array(encoded.get('scale'), 'scale')
-    bias = _array(encoded.get('bias'), 'bias')
+    # A projected difference of bounded 3D coordinates can approach
+    # 2 * sqrt(3) times the coordinate limit (plus frame tolerance).
+    bias = _array(encoded.get('bias'), 'bias', limit=4e100)
     if scale.shape != (values.shape[1],) or bias.shape != scale.shape or np.any(scale < 0):
         raise ValueError('invalid scale or bias')
     values = _array(values, 'values') * scale + bias

@@ -65,6 +65,24 @@ class MultiresBakeTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     reconstruct(low, frames, {**record, **changes})
 
+    def test_large_projected_bias_round_trips(self):
+        diagonal = np.ones(3) / np.sqrt(3)
+        tangent = np.array([1., -1., 0.]) / np.sqrt(2)
+        rotated = np.stack((tangent, np.cross(diagonal, tangent), diagonal))
+        for frame, low, high in (
+                (np.eye(3), [0, 0, -7e99], [0, 0, 7e99]),
+                (rotated, [-1e100]*3, [1e100]*3),
+                (rotated, [1e100]*3, [-1e100]*3)):
+            with self.subTest(low=low, high=high):
+                low, high = np.array([low]), np.array([high])
+                frames = frame[None]
+                records = bake(low, high, frames, 'uint16')
+                for kind in ('height', 'vector'):
+                    with self.subTest(kind=kind):
+                        np.testing.assert_allclose(
+                            reconstruct(low, frames, records[kind]), high,
+                            rtol=1e-14, atol=1e85)
+
     def test_reject_invalid_inputs(self):
         low = np.zeros((2, 3))
         frames = np.repeat(np.eye(3)[None], 2, axis=0)
