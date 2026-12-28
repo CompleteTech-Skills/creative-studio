@@ -67,12 +67,18 @@ class SkillManifestTests(unittest.TestCase):
     def test_entry_point_has_no_merge_conflicts(self):
         self.assertNotRegex(self.skill, r"(?m)^(?:<{7}|={7}|>{7})(?: |$)")
 
-    def test_reference_map_links_both_vfx2d_guides(self):
+    def test_reference_map_and_capabilities_link_all_vfx2d_guides(self):
         reference_map = self.skill.split('## Reference map\n', 1)[1].split('\n## ', 1)[0]
         links = local_links(reference_map)
-        for guide in ('vfx2d-bubbles.md', 'vfx2d-particles.md'):
+        self.assertIn('docs/capabilities.md', local_links(read('README.md')))
+        capabilities = read('docs/capabilities.md').splitlines()
+        for effect in ('bubbles', 'compositor', 'particles', 'squash'):
+            guide = f'references/vfx2d-{effect}.md'
             with self.subTest(guide=guide):
-                self.assertIn('references/' + guide, links)
+                self.assertEqual(links.count(guide), 1)
+                rows = [row for row in capabilities if f'`vfx2d_{effect}.py`' in row]
+                self.assertEqual(len(rows), 1)
+                self.assertIn('../' + guide, local_links(rows[0]))
 
     def test_3d_foundations_keep_model_lighting_and_verification_guides(self):
         foundations = self.skill.split("## 3D document foundations\n", 1)[1].split("\n## ", 1)[0]
@@ -109,9 +115,10 @@ class SkillManifestTests(unittest.TestCase):
     def test_reference_map_links_foreground_compositor_and_vector_guides(self):
         reference_map = self.skill.split('## Reference map\n', 1)[1].split('\n## ', 1)[0]
         links = local_links(reference_map)
-        for guide in ('decomposition-foreground.md', 'vfx2d-compositor.md', 'vector-rig2d-contracts.md'):
+        for guide in ('character-decomposition.md', 'decomposition-foreground.md',
+                      'vfx2d-compositor.md', 'vector-rig2d-contracts.md'):
             with self.subTest(guide=guide):
-                self.assertIn('references/' + guide, links)
+                self.assertEqual(links.count('references/' + guide), 1)
 
     def test_foreground_and_gaffer_guides_are_in_their_workflow_sections(self):
         for heading, guide in (('Reference map', 'decomposition-foreground.md'),
