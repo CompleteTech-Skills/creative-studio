@@ -1,5 +1,6 @@
 """Offline integration of snap-fit geometry and support-site analysis."""
 import sys
+import subprocess
 import unittest
 from fractions import Fraction
 from pathlib import Path
@@ -12,7 +13,31 @@ from cad_print_support import select_support_sites
 from model3d_topology import topology_report
 
 
+ROOT = Path(__file__).resolve().parents[1]
+
+
 class CadCamAcceptanceTests(unittest.TestCase):
+    def test_snap_fit_acceptance_is_only_in_model3d_discovery(self):
+        sys.path.insert(0, str(ROOT / 'scripts'))
+        from verify_public_delivery import regression_modules
+        filename = 'test_model3d_cad_cam_acceptance.py'
+        old_filename = 'test_cad_cam_acceptance.py'
+        self.assertIn(ROOT / 'tests' / filename, (ROOT / 'tests').glob('test_model3d_*.py'))
+        self.assertNotIn(filename, regression_modules('2d'))
+        self.assertNotIn(old_filename, regression_modules('2d'))
+        code = '''import runpy, sys, unittest
+from unittest.mock import patch
+sys.argv = ['test_rig_gate.py', 'compatibility']
+patterns = []
+with patch.object(unittest.defaultTestLoader, 'discover', side_effect=lambda *a, **kw: patterns.append(kw['pattern']) or unittest.TestSuite()), patch.object(unittest.TextTestRunner, 'run', return_value=unittest.TestResult()):
+ try: runpy.run_path('scripts/test_rig_gate.py', run_name='__main__')
+ except SystemExit as exc: assert exc.code == 0
+assert 'test_model3d_cad_cam_acceptance.py' not in patterns
+assert 'test_cad_cam_acceptance.py' not in patterns
+'''
+        process = subprocess.run([sys.executable, '-c', code], cwd=ROOT, capture_output=True, text=True)
+        self.assertEqual(process.returncode, 0, process.stdout + process.stderr)
+
     def test_snap_fit_support_sites_above_and_on_plate(self):
         # All dimensions, plate heights, gap and radius are in meters.
         mesh, _ = cantilever_snap_fit(
