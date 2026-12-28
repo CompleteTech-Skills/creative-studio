@@ -2,6 +2,7 @@ import math
 import sys
 import unittest
 import xml.etree.ElementTree as ET
+from fractions import Fraction
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
@@ -78,6 +79,31 @@ class InspectionSheetTests(unittest.TestCase):
                 badge = root.find('.//*[@id="capability"]', NS)
                 self.assertIn(f'Cpk: {cpk} | threshold: {threshold} | {status}',
                               ''.join(badge.itertext()))
+
+    def test_rejects_capability_values_that_round_to_the_same_float(self):
+        below = Fraction(10**17 - 1, 10**17)
+        for cpk, threshold in ((below, 1), (1, below), (2**53, 2**53 + 1)):
+            with self.subTest(cpk=cpk), self.assertRaises(ValueError):
+                make(cpk=cpk, cpk_threshold=threshold)
+
+    def test_exact_bounds_and_spread_survive_rounding(self):
+        tiny = Fraction(1, 10**400)
+        above = Fraction(10**19 + 1, 10**17)
+        for case in (dict(contributors=[('x', above)]),
+                     dict(contributors=[('x', -tiny)]),
+                     dict(sigma=-tiny), dict(sigma=tiny), dict(cpk_threshold=-tiny),
+                     dict(worst_case=(above, 100)), dict(worst_case=(100, above)),
+                     dict(mean=above, spec_limits=(0, 100))):
+            with self.subTest(case=case), self.assertRaises(ValueError):
+                make(**case)
+
+    def test_fractional_contributors_rank_before_rounding(self):
+        higher = 50 + Fraction(1, 10**17)
+        root = ET.fromstring(make(contributors=[('A', 50), ('B', higher)],
+                                  cpk=Fraction(1, 3), cpk_threshold=Fraction(1, 3)))
+        self.assertEqual([bar.get('data-name') for bar in root.findall('s:rect', NS)],
+                         ['B', 'A'])
+        self.assertEqual(root.find('.//*[@id="capability"]').get('data-status'), 'pass')
 
     def test_narrow_dimensions_have_distinct_visible_labels(self):
         root = ET.fromstring(make(spec_limits=(1000, 1000.00004),

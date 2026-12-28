@@ -3,7 +3,9 @@
 ``render_inspection_svg`` accepts named (label, percentage) pairs, a worst-case
 (lower, upper) interval, mean and standard deviation, specification limits,
 optional Cpk, an explicit Cpk threshold, and a common dimensional unit. Values
-must be finite; percentages are individually in [0, 100]. The input percentages
+must be finite and representable without underflow. Distinct dimensions or
+Cpk and threshold values that coincide as floats are rejected. Percentages
+are individually in [0, 100]. The input percentages
 need not sum to 100. Ties are ordered by label. A missing Cpk is unavailable,
 including when the spread is zero. This is an illustration, not certification.
 """
@@ -20,12 +22,24 @@ def _number(value, name):
     if isinstance(value, bool) or not isinstance(value, Real):
         raise ValueError(f'{name} must be a finite number')
     try:
-        value = float(value)
+        plotted = float(value)
     except (OverflowError, ValueError):
         raise ValueError(f'{name} must be a finite number') from None
-    if not math.isfinite(value):
+    if not math.isfinite(plotted):
         raise ValueError(f'{name} must be a finite number')
+    if plotted == 0 and value != 0:
+        raise ValueError(f'{name} is too small to plot')
     return value
+
+
+def _plot_values(*values):
+    # Round-trip labels can only distinguish values that remain distinct as floats.
+    plotted = tuple(map(float, values))
+    for i, value in enumerate(values):
+        for j in range(i):
+            if value != values[j] and plotted[i] == plotted[j]:
+                raise ValueError('distinct values coincide at plotting precision')
+    return plotted
 
 
 def _label(value, name):
@@ -68,8 +82,15 @@ def render_inspection_svg(*, contributors, worst_case, mean, sigma, spec_limits,
         raise ValueError('sigma and cpk_threshold must be nonnegative')
     if cpk is not None:
         cpk = _number(cpk, 'cpk')
+        status = 'pass' if cpk >= threshold else 'fail'
+        cpk, threshold = _plot_values(cpk, threshold)
+    else:
+        status = 'unavailable'
+        threshold = float(threshold)
     wc_lo, wc_hi = _pair(worst_case, 'worst_case')
     spec_lo, spec_hi = _pair(spec_limits, 'spec_limits', strict=True)
+    spec_lo, spec_hi, mean, wc_lo, wc_hi = _plot_values(spec_lo, spec_hi, mean, wc_lo, wc_hi)
+    sigma = float(sigma)
     rows = []
     try:
         for name, percent in contributors:
@@ -102,6 +123,7 @@ def render_inspection_svg(*, contributors, worst_case, mean, sigma, spec_limits,
     y = 70
     # Allow one em per character and a gutter before the bar at x=260.
     for name, percent in rows:
+        percent = float(percent)
         lines = textwrap.wrap(name, width=18) or ['']
         for index, line in enumerate(lines):
             text(root, 30, y + 15 + index * 16, line, font_size=12)
@@ -150,7 +172,6 @@ def render_inspection_svg(*, contributors, worst_case, mean, sigma, spec_limits,
         el(root, 'line', id='zero-spread', x1=_fmt(xpos(mean)), x2=_fmt(xpos(mean)),
            y1=baseline-100, y2=baseline, stroke='#267450', stroke_width=3)
         text(root, 100, baseline+98, 'Zero spread (normal curve undefined)', font_size=12)
-    status = 'unavailable' if cpk is None else ('pass' if cpk >= threshold else 'fail')
     badge = el(root, 'g', id='capability', **{'data-status': status})
     value = 'unavailable' if cpk is None else _fmt(cpk)
     threshold_text = _fmt(threshold)
