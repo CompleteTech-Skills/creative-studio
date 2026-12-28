@@ -319,6 +319,20 @@ if verify(ledger, ledger.parent)['status'] != 'INVALID_RECORD':
             record(self.ledger, self.root, **self.args)
         self.assertFalse(self.ledger.exists())
 
+    def test_unavailable_symlinks_do_not_skip_tampering_check(self):
+        for error in (OSError('permission denied'), NotImplementedError()):
+            with self.subTest(error=type(error).__name__):
+                case = LedgerTests('test_tampering_and_symlink')
+                result = unittest.TestResult()
+                with patch.object(Path, 'symlink_to', side_effect=error), \
+                     patch(__name__ + '.verify', wraps=verify) as checked_verify:
+                    case.run(result)
+                self.assertEqual(result.testsRun, 1)
+                self.assertEqual(result.skipped, [])
+                self.assertEqual(result.errors, [])
+                self.assertEqual(result.failures, [])
+                checked_verify.assert_called_once()
+
     def test_tampering_and_symlink(self):
         record(self.ledger, self.root, **self.args)
         item = json.loads(self.ledger.read_text())
@@ -330,6 +344,6 @@ if verify(ledger, ledger.parent)['status'] != 'INVALID_RECORD':
         try:
             (self.root / 'reference.png').symlink_to('missing.png')
         except (OSError, NotImplementedError):
-            self.skipTest('symlinks unavailable')
+            return
         with self.assertRaises(ValueError):
             record(self.ledger, self.root, **self.args)
