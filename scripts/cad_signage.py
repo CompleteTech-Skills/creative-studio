@@ -2,12 +2,13 @@
 
 ``build_plate`` returns vertices in meters, outward-wound indexed triangles,
  and the plate material slot. Bores use 32 straight segments; their polygonal
- area is about 0.64% smaller than the specified circular clearance area.
+ area is about 0.32% larger than the specified circular clearance area.
+ Layouts whose polygonal bores violate the minimum wall are rejected.
  The front is at z=0 and the back at z=-thickness. No lettering is made.
 """
 import math
 
-from typography_contracts import SIGNAGE, SCREW_HOLES_M, validate_contract
+from typography_contracts import SIGNAGE, SCREW_HOLES_M, TOLERANCE_M, validate_contract
 from typography_caps import _bridge_holes, _clip_ears, _usable_cap_triangle
 
 BORE_SEGMENTS = 32
@@ -31,10 +32,32 @@ def build_plate(spec):
     rings = [rectangle(chamfer)]
     for hole in spec['mounting_holes']:
         x, y = hole['position_m']
-        radius = SCREW_HOLES_M[hole['screw']]/2
+        radius = SCREW_HOLES_M[hole['screw']]/(2*math.cos(math.pi/BORE_SEGMENTS))
         # Clockwise: the solid is on the left of every boundary.
         rings.append([(x + radius*math.cos(-2*math.pi*i/BORE_SEGMENTS),
                        y + radius*math.sin(-2*math.pi*i/BORE_SEGMENTS)) for i in range(BORE_SEGMENTS)])
+
+    # The contract validates circular bores. The circumscribed polygons can
+    # extend beyond those circles, so check their actual remaining material.
+    wall = spec['min_residual_wall_thickness_m'] - TOLERANCE_M
+    for i, ring in enumerate(rings[1:]):
+        if any(min(w/2-chamfer-abs(x), h/2-chamfer-abs(y)) < wall for x, y in ring):
+            raise ValueError('Bore polygon leaves less than the minimum wall at the edge.')
+        x, y = spec['mounting_holes'][i]['position_m']
+        r = SCREW_HOLES_M[spec['mounting_holes'][i]['screw']]/(2*math.cos(math.pi/BORE_SEGMENTS))
+        for j, other in enumerate(rings[1:i+1]):
+            ox, oy = spec['mounting_holes'][j]['position_m']
+            other_r = SCREW_HOLES_M[spec['mounting_holes'][j]['screw']]/(2*math.cos(math.pi/BORE_SEGMENTS))
+            if math.hypot(x-ox, y-oy) >= r + other_r + wall:
+                continue
+            def point_edge_distance(p, a, b):
+                dx, dy = b[0]-a[0], b[1]-a[1]
+                u = max(0, min(1, ((p[0]-a[0])*dx + (p[1]-a[1])*dy)/(dx*dx + dy*dy)))
+                return math.hypot(p[0]-a[0]-u*dx, p[1]-a[1]-u*dy)
+            if any(point_edge_distance(p, a, b) < wall
+                   for first, second in ((ring, other), (other, ring))
+                   for p in first for a, b in zip(second, second[1:]+second[:1])):
+                raise ValueError('Bore polygons leave less than the minimum wall between holes.')
 
     points = [p for ring in rings for p in ring]
     boundaries = []

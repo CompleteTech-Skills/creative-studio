@@ -48,7 +48,7 @@ class PlateTests(unittest.TestCase):
         self.assertAlmostEqual(volume, expected-holes_volume, delta=holes_volume*.007 + 1e-13)
         # Every sampled bore edge has a vertical wall spanning the thickness.
         for hole in value['mounting_holes']:
-            x, y = hole['position_m']; radius = SCREW_HOLES_M[hole['screw']]/2
+            x, y = hole['position_m']; radius = SCREW_HOLES_M[hole['screw']]/(2*math.cos(math.pi/32))
             # No cap triangle may cover the center of a bore.
             for face in faces:
                 triangle = [vertices[i] for i in face]
@@ -68,6 +68,28 @@ class PlateTests(unittest.TestCase):
                 if shape == 'rect':
                     value['plate'].pop('chamfer_m'); value['plate']['shape'] = shape
                 with self.subTest(shape=shape, holes=holes): self.check_mesh(value)
+
+    def test_bore_clearance_across_every_flat(self):
+        value = record()
+        value['mounting_holes'] = [dict(screw='M3', position_m=[-.03, 0]),
+                                   dict(screw='M4', position_m=[.03, 0])]
+        mesh = build_plate(value)
+        for index, hole in enumerate(value['mounting_holes']):
+            x, y = hole['position_m']
+            ring = mesh['vertices'][4 + index*32:4 + (index+1)*32]
+            for a, b in zip(ring, ring[1:] + ring[:1]):
+                distance = abs((b[0]-a[0])*(y-a[1]) - (b[1]-a[1])*(x-a[0])) / math.hypot(b[0]-a[0], b[1]-a[1])
+                self.assertGreaterEqual(distance + 1e-15, SCREW_HOLES_M[hole['screw']]/2)
+
+    def test_polygon_must_preserve_minimum_wall(self):
+        value = record()
+        value['mounting_holes'] = [dict(screw='M3', position_m=[.0553, 0])]
+        with self.assertRaisesRegex(ValueError, 'wall'):
+            build_plate(value)
+        value['mounting_holes'] = [dict(screw='M3', position_m=[-.0027, 0]),
+                                   dict(screw='M3', position_m=[.0027, 0])]
+        with self.assertRaisesRegex(ValueError, 'wall'):
+            build_plate(value)
 
     def test_contract_and_shape_rejection(self):
         value = record(); value['mounting_holes'][0]['position_m'] = [0.06, 0]
