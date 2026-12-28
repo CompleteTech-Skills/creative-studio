@@ -120,7 +120,7 @@ def regular_input(path):
 
 class _PCMReader(wave.Wave_read):
     def _read_fmt_chunk(self, chunk):
-        # wave discards the block alignment and extensible PCM valid bits.
+        # wave discards the block alignment and extensible PCM size and valid bits.
         header = chunk.read(16)
         if len(header) != 16:
             raise EOFError
@@ -129,7 +129,10 @@ class _PCMReader(wave.Wave_read):
             extension = chunk.read(4)
             if len(extension) != 4:
                 raise EOFError
-            valid_bits = int.from_bytes(extension[2:4], 'little')
+            cb_size, valid_bits = struct.unpack('<HH', extension)
+            # cbSize counts bytes after the 18-byte WAVEFORMATEX header.
+            if not 22 <= cb_size <= chunk.chunksize - 18:
+                raise ValueError('invalid WAV extension size')
             if valid_bits > bits:
                 raise ValueError('WAV valid bits exceed container width')
         chunk.seek(0)

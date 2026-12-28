@@ -230,17 +230,31 @@ class SpatialTests(unittest.TestCase):
         with patch.object(Path, 'resolve', resolve), self.assertRaises(ValueError):
             self.validate(scene())
 
+    def write_extensible_pcm(self, bits, valid_bits, cb_size=22, extra=b''):
+        width = bits // 8
+        fmt = struct.pack('<HHIIHHHHI16s', wave.WAVE_FORMAT_EXTENSIBLE, 1,
+                          48000, 48000 * width, width, bits, cb_size, valid_bits,
+                          4, wave.KSDATAFORMAT_SUBTYPE_PCM) + extra
+        body = b'WAVEfmt ' + struct.pack('<I', len(fmt)) + fmt
+        body += b'data' + struct.pack('<I', width) + bytes(width)
+        (self.root / 'source.wav').write_bytes(
+            b'RIFF' + struct.pack('<I', len(body)) + body)
+
+    def test_extensible_pcm_extension_size(self):
+        for cb_size in (0, 21, 23, 65535):
+            with self.subTest(cb_size=cb_size):
+                self.write_extensible_pcm(16, 16, cb_size)
+                with self.assertRaisesRegex(ValueError, 'extension size'):
+                    self.validate(scene())
+        for cb_size, extra in ((22, b''), (22, bytes(2)), (24, bytes(2))):
+            with self.subTest(cb_size=cb_size, extra=extra):
+                self.write_extensible_pcm(16, 16, cb_size, extra)
+                self.assertTrue(self.validate(scene())['valid'])
+
     def test_extensible_pcm_valid_bits_fit_container(self):
         for bits, valid_bits in ((16, 24), (32, 24), (16, 16), (32, 33)):
             with self.subTest(bits=bits, valid_bits=valid_bits):
-                width = bits // 8
-                fmt = struct.pack('<HHIIHHHHI16s', wave.WAVE_FORMAT_EXTENSIBLE, 1,
-                                  48000, 48000 * width, width, bits, 22, valid_bits,
-                                  4, wave.KSDATAFORMAT_SUBTYPE_PCM)
-                body = b'WAVEfmt ' + struct.pack('<I', len(fmt)) + fmt
-                body += b'data' + struct.pack('<I', width) + bytes(width)
-                (self.root / 'source.wav').write_bytes(
-                    b'RIFF' + struct.pack('<I', len(body)) + body)
+                self.write_extensible_pcm(bits, valid_bits)
                 if valid_bits > bits:
                     with self.assertRaisesRegex(ValueError, 'valid bits'):
                         self.validate(scene())
