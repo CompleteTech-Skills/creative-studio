@@ -10,6 +10,7 @@ import re
 
 MAX_TEXT = 2 * 1024 * 1024
 MAX_ITEMS = 100000
+MAX_FLOAT32 = float.fromhex('0x1.fffffep+127')
 
 
 @dataclass
@@ -45,8 +46,8 @@ def _validate(cage):
     if not cage.points or not cage.face_counts:
         raise ValueError('cage needs points and faces')
     if any(not isinstance(p, (tuple, list)) or len(p) != 3 or
-           any(not _number(v) for v in p) for p in cage.points):
-        raise ValueError('points must have three finite coordinates')
+           any(not _number(v) or abs(v) > MAX_FLOAT32 for v in p) for p in cage.points):
+        raise ValueError('points must have three finite float32 coordinates')
     if any(type(n) is not int or n < 3 for n in cage.face_counts) or sum(cage.face_counts) != len(cage.face_indices):
         raise ValueError('face counts do not match indices')
     if any(type(i) is not int or i < 0 or i >= len(cage.points) for i in cage.face_indices):
@@ -56,14 +57,14 @@ def _validate(cage):
     for count in cage.face_counts:
         face = cage.face_indices[pos:pos + count]
         pos += count
+        if len(set(face)) != len(face):
+            raise ValueError('face must have distinct vertices')
         for a, b in zip(face, face[1:] + face[:1]):
-            if a == b:
-                raise ValueError('face has a zero length edge')
             edges.add(tuple(sorted((a, b))))
     if len(cage.crease_chains) != len(cage.sharpnesses):
         raise ValueError('crease chains and sharpness counts differ')
-    if any(not _number(s) or s < 0 for s in cage.sharpnesses):
-        raise ValueError('crease sharpness must be finite and nonnegative')
+    if any(not _number(s) or s < 0 or s > MAX_FLOAT32 for s in cage.sharpnesses):
+        raise ValueError('crease sharpness must be finite, nonnegative and float32')
     total = 0
     for chain in cage.crease_chains:
         if not isinstance(chain, (list, tuple)) or len(chain) < 2:
@@ -119,8 +120,7 @@ def read_usda(text):
         if not value.isspace() and not value.startswith('#'):
             tokens.append(value)
         at = match.end()
-    if len(tokens) > MAX_ITEMS * 10:
-        raise ValueError('USDA token limit exceeded')
+    # MAX_TEXT bounds the token count as every token consumes at least one byte.
     pos = 0
 
     def take(expected=None):

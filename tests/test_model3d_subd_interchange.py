@@ -3,7 +3,7 @@ import unittest
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
-from subd_interchange import Cage, read_usda, write_usda
+from subd_interchange import Cage, MAX_FLOAT32, read_usda, write_usda
 
 
 class SubdInterchangeTest(unittest.TestCase):
@@ -24,6 +24,43 @@ class SubdInterchangeTest(unittest.TestCase):
     def test_uncreased(self):
         self.cage.crease_chains = []
         self.cage.sharpnesses = []
+        self.assertEqual(read_usda(write_usda(self.cage)), self.cage)
+
+    def test_near_limit_roundtrip(self):
+        count = 24999
+        cage = Cage(points=[p for _ in range(count) for p in
+                            [(0, 0, 0), (1, 0, 0), (1, 1, 0), (0, 1, 0)]],
+                    face_counts=[4] * count, face_indices=list(range(count * 4)),
+                    crease_chains=[], sharpnesses=[])
+        self.assertEqual(read_usda(write_usda(cage)), cage)
+
+    def test_repeated_face_vertex_rejected_on_both_paths(self):
+        text = write_usda(self.cage)
+        self.cage.face_indices[:4] = [0, 1, 4, 1]
+        with self.assertRaisesRegex(ValueError, 'distinct'):
+            write_usda(self.cage)
+        with self.assertRaisesRegex(ValueError, 'distinct'):
+            read_usda(text.replace('0, 1, 4, 3, 1, 2, 5, 4',
+                                   '0, 1, 4, 1, 1, 2, 5, 4'))
+
+    def test_float32_range_on_both_paths(self):
+        for field, old, new in [('points', '(0, 0, 0)', '(1e40, 0, 0)'),
+                                ('sharpnesses', '[2.5, 7.0]', '[1e40, 7.0]')]:
+            with self.subTest(field=field):
+                self.setUp()
+                text = write_usda(self.cage)
+                if field == 'points':
+                    self.cage.points[0] = (1e40, 0, 0)
+                else:
+                    self.cage.sharpnesses[0] = 1e40
+                with self.assertRaisesRegex(ValueError, 'float32'):
+                    write_usda(self.cage)
+                with self.assertRaisesRegex(ValueError, 'float32'):
+                    read_usda(text.replace(old, new, 1))
+        self.setUp()
+        self.cage.points[0] = (-MAX_FLOAT32, 0, 0)
+        self.cage.sharpnesses[0] = MAX_FLOAT32
+        self.cage.meters_per_unit = 1e40
         self.assertEqual(read_usda(write_usda(self.cage)), self.cage)
 
     def test_independent_usda(self):
