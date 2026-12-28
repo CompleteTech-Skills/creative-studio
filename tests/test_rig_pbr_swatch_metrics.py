@@ -52,3 +52,26 @@ class SwatchMetricsTests(unittest.TestCase):
                              ([[(0., 0., 0.)], []], [[True], []])]:
             with self.subTest(pixels=pixels, mask=mask), self.assertRaises(ValueError):
                 swatch_metrics(pixels, mask)
+
+    def test_unordered_and_mapping_containers_are_rejected(self):
+        pixel = (0., .5, 1.)
+        cases = [
+            ({(pixel,): True}, [[True]]),
+            ({(pixel,)}, [[True]]),
+            ([[pixel]], {(True,): True}),
+            ([[pixel]], {(True,)}),
+            ([{pixel: True}], [[True]]),
+            ([{pixel}], [[True]]),
+            ([[pixel]], [{False: True}]),
+            ([[pixel]], [{True}]),
+            ([[{0.: 9, .5: 9, 1.: 9}]], [[True]]),
+            ([[{0., .5, 1.}]], [[True]]),
+        ]
+        for pixels, mask in cases:
+            with self.subTest(pixels=pixels, mask=mask), self.assertRaises(ValueError):
+                swatch_metrics(pixels, mask)
+
+    def test_ordered_tuple_inputs(self):
+        result = swatch_metrics((((0., .5, 1.),),), ((True,),))
+        self.assertEqual(result['clipped_channels'], [0, 0, 1])
+        self.assertEqual([h[i] for h, i in zip(result['histograms'], (0, 128, 255))], [1, 1, 1])

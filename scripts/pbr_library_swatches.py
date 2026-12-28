@@ -3,12 +3,21 @@
 These measurements do not render, apply a view transform, or judge appearance.
 """
 import math
+from collections.abc import Mapping, Set
 from numbers import Real
+
+
+def _ordered_length(value):
+    """Require a sized, indexable container with meaningful positional order."""
+    if isinstance(value, (Mapping, Set)) or not hasattr(value, '__getitem__'):
+        raise ValueError('samples and masks must be ordered containers')
+    return len(value)
 
 
 def swatch_metrics(pixels, foreground):
     """Measure rectangular H x W RGB samples and an H x W boolean mask.
 
+    Images, rows and RGB samples must be ordered, indexable containers.
     RGB channels are finite normalized display values in [0, 1]. All samples,
     including those outside the foreground, are validated. Each channel has 256
     bins: [i/256, (i+1)/256), with 1 included in the last bin. A channel is
@@ -18,34 +27,37 @@ def swatch_metrics(pixels, foreground):
     Results are plain Python values, ordered red, green, blue.
     """
     try:
-        height = len(pixels)
-        if not height or len(foreground) != height:
+        height = _ordered_length(pixels)
+        if not height or _ordered_length(foreground) != height:
             raise ValueError('pixels and foreground must have matching nonempty shapes')
-        width = len(pixels[0])
+        width = _ordered_length(pixels[0])
         if not width:
             raise ValueError('image width must be positive')
         histograms = [[0] * 256 for _ in range(3)]
         clipped_channels = [0, 0, 0]
         selected = clipped_pixels = 0
-        for row, mask_row in zip(pixels, foreground):
-            if len(row) != width or len(mask_row) != width:
+        for y in range(height):
+            row, mask_row = pixels[y], foreground[y]
+            if _ordered_length(row) != width or _ordered_length(mask_row) != width:
                 raise ValueError('pixels and foreground must be rectangular and match')
-            for pixel, include in zip(row, mask_row):
-                if type(include) is not bool or len(pixel) != 3:
+            for x in range(width):
+                pixel, include = row[x], mask_row[x]
+                if type(include) is not bool or _ordered_length(pixel) != 3:
                     raise ValueError('mask must be boolean and pixels must be RGB')
+                values = [pixel[channel] for channel in range(3)]
                 if any(isinstance(v, bool) or not isinstance(v, Real) or
-                       not math.isfinite(v) or v < 0 or v > 1 for v in pixel):
+                       not math.isfinite(v) or v < 0 or v > 1 for v in values):
                     raise ValueError('RGB values must be finite numbers in [0, 1]')
                 if include:
                     selected += 1
                     clipped = False
-                    for channel, value in enumerate(pixel):
+                    for channel, value in enumerate(values):
                         histograms[channel][min(int(value * 256), 255)] += 1
                         if value == 1:
                             clipped_channels[channel] += 1
                             clipped = True
                     clipped_pixels += clipped
-    except (TypeError, OverflowError) as exc:
+    except (TypeError, OverflowError, IndexError, KeyError) as exc:
         raise ValueError('invalid pixel or foreground shape or value') from exc
     return {
         'foreground_pixels': selected,
