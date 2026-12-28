@@ -123,6 +123,24 @@ def _prepare_png_conversion(data, info, transparency):
             info['transparency'] *= 255 // maximum
 
 
+def _png_icc_profile(data, info):
+    """Return a parsed RGB profile compatible with the original PNG pixels."""
+    if 'icc_profile' not in info:
+        return None
+    profile = info['icc_profile']
+    if not profile:  # Pillow returns None for a broken iCCP stream.
+        raise ValueError('Cannot read the PNG ICC profile.')
+    try:
+        parsed = ImageCms.ImageCmsProfile(io.BytesIO(profile))
+    except (ImageCms.PyCMSError, OSError, TypeError, ValueError) as exc:
+        raise ValueError('Cannot read the PNG ICC profile.') from exc
+    # Pillow expands 16-bit gray+alpha to RGBA. Check IHDR before conversion.
+    color_type = data[25]
+    if data[12:16] != b'IHDR' or color_type not in (2, 3, 6) or parsed.profile.xcolor_space.strip() != 'RGB':
+        raise ValueError('PNG ICC profile must match RGB or palette pixels.')
+    return parsed
+
+
 def _load(source):
     try:
         if not stat.S_ISREG(os.lstat(source).st_mode):
@@ -148,18 +166,7 @@ def _load(source):
                 _size(png.size)
                 if getattr(png, 'n_frames', 1) != 1:
                     raise ValueError('Animated PNG is not supported.')
-                if 'icc_profile' in png.info:
-                    profile = png.info['icc_profile']
-                    if not profile:  # Pillow returns None for a broken iCCP stream.
-                        raise ValueError('Cannot read the PNG ICC profile.')
-                    try:
-                        colorspace = ImageCms.ImageCmsProfile(io.BytesIO(profile)).profile.xcolor_space.strip()
-                    except (ImageCms.PyCMSError, OSError, TypeError, ValueError) as exc:
-                        raise ValueError('Cannot read the PNG ICC profile.') from exc
-                    # Pillow expands 16-bit gray+alpha to RGBA. Check IHDR before conversion.
-                    color_type = data[25]
-                    if data[12:16] != b'IHDR' or color_type not in (2, 3, 6) or colorspace != 'RGB':
-                        raise ValueError('PNG ICC profile must match RGB or palette pixels.')
+                _png_icc_profile(data, png.info)
                 _prepare_png_conversion(data, png.info, transparency)
                 image = png.convert('RGBA')
         except (OSError, UnidentifiedImageError) as exc:

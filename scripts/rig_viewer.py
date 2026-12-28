@@ -7,17 +7,25 @@ from rig_models import rig_signature
 
 
 _VIEWER_ASSETS = Path(__file__).resolve().parents[1]/'assets/rig-viewer'
-# Standalone helpers are not loaded by the generated viewer. Older retained
-# bundles remain usable without them.
-_OPTIONAL_ASSETS = {Path('viewer-picking.js'), Path('viewer-boundaries.js')}
 
 
 def review_ui_complete(destination: Path) -> bool:
-    """Check that generated files and required viewer assets are present."""
-    return (all((destination/name).is_file() for name in ('character.glb', 'review.json'))
-            and all((destination/asset.relative_to(_VIEWER_ASSETS)).is_file()
-                    for asset in _VIEWER_ASSETS.rglob('*')
-                    if asset.is_file() and asset.relative_to(_VIEWER_ASSETS) not in _OPTIONAL_ASSETS))
+    """Check generated files, shared assets and the retained viewer's own modules."""
+    if not all((destination/name).is_file() for name in ('character.glb', 'review.json', 'viewer.js')):
+        return False
+    # Top-level helper modules are imported directly by viewer.js. Standalone
+    # tools and modules introduced in later viewers need not be present.
+    try:
+        entry = (destination/'viewer.js').read_bytes()
+    except OSError:
+        return False
+    for asset in _VIEWER_ASSETS.rglob('*'):
+        if asset.parent == _VIEWER_ASSETS and asset.name.startswith('viewer-') and asset.suffix == '.js':
+            if asset.name.encode('utf-8') not in entry:
+                continue
+        if asset.is_file() and not (destination/asset.relative_to(_VIEWER_ASSETS)).is_file():
+            return False
+    return True
 
 
 def create_review_ui(rig,destination,*,clip_aliases=None,reduced_motion_clip=None):
