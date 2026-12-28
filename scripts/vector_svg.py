@@ -1870,21 +1870,14 @@ class _Canvas:
             _fail('SVG_TRANSFORM', 'The combined transforms are too large.')
         return matrix
 
-    def draw(self, image, node, matrix, opacity=1):
+    def draw_unclipped(self, image, node, matrix, opacity=1):
         matrix = self.node_matrix(matrix, node)
         opacity = _opacity(node, opacity)
         if opacity <= 0:
             return
-        if node.clip:
-            self.paint_clipped(image, node, matrix, opacity)
-            return
         shape = isinstance(node, Shape)
         parts = [part for part in (node.fill, node.stroke) if part] if shape else node.children
         if opacity < 1 and len(parts) > 1:
-            # A byte buffer would round clipped coverage before the group fade.
-            if not shape and _has_clip(node.children):
-                self.paint_clipped(image, node, matrix, opacity)
-                return
             # Overlapping parts fade together, not one by one.
             target = self.new()
             self.parts(target, node, matrix, 1)
@@ -1897,7 +1890,7 @@ class _Canvas:
     def parts(self, image, node, matrix, opacity):
         if isinstance(node, Group):
             for child in node.children:
-                self.draw(image, child, matrix, opacity)
+                self.draw_unclipped(image, child, matrix, opacity)
             return
         for edges, rule, paint in self.shape_paints(node, matrix):
             self.paint(image, edges, rule, paint.color, _opacity(paint, opacity))
@@ -1998,13 +1991,14 @@ def _rasterize(document, layers, missing, width, height, dpi, allow_unsupported)
     image = canvas.new()
     nodes = tuple(layer.node for layer in layers if layer.node)
     opacity = _opacity(document)
-    if opacity < 1 and _has_clip(nodes):
-        # Root opacity also fades the selected layers as one group.
+    if _has_clip(nodes):
+        # Even at full opacity, rounding siblings separately can erase their
+        # combined coverage. Keep the whole selection on shared scanlines.
         root = Group(None, None, IDENTITY, None, document.opacity, nodes)
         canvas.paint_clipped(image, root, matrix, opacity)
     else:
         for node in nodes:
-            canvas.draw(image, node, matrix)
+            canvas.draw_unclipped(image, node, matrix)
         if opacity < 1:
             canvas.fade(image, opacity)
     # Fading can leave color under pixels that are now fully transparent.

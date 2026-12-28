@@ -138,10 +138,13 @@ class ClipTests(unittest.TestCase):
         group = document(f'<g opacity="40%">{body}</g>')
         root = parse_svg(('<svg xmlns="http://www.w3.org/2000/svg" width="1" height="1" opacity="40%">'
                           f'{body}</svg>').encode())
-        # The clipped blue paint covers every red sample. Fade the combined half pixel once.
-        for name, doc, selection in (('group', group, None), ('root', root, None), ('layer', root, 'front')):
+        # Blue covers every red sample, even when the parent has no fade.
+        for name, doc, selection, alpha in (
+                ('group', group, None, 51), ('root', root, None, 51), ('layer', root, 'front', 51),
+                ('opaque group', document(f'<g>{body}</g>'), None, 128),
+                ('opaque root', document(body), None, 128)):
             with self.subTest(name=name):
-                self.assertEqual(rasterize(doc, selection).getpixel((0, 0)), (0, 0, 255, 51))
+                self.assertEqual(rasterize(doc, selection).getpixel((0, 0)), (0, 0, 255, alpha))
 
     def test_root_fade_preserves_fractional_clipped_alpha(self):
         doc = parse_svg(b'<svg xmlns="http://www.w3.org/2000/svg" width="1" height="1" opacity="40%">'

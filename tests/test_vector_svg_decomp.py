@@ -95,6 +95,23 @@ class SvgDecompositionTests(unittest.TestCase):
                 with Image.open(target / result['components'][0]['mask']['path']) as mask:
                     self.assertEqual(mask.getpixel((0, 0)), 255)
 
+    def test_faint_clipped_siblings_keep_layer_mask_at_full_root_opacity(self):
+        source = self.root / 'pixel.svg'
+        for opacity in ('.9', '1'):
+            with self.subTest(opacity=opacity):
+                source.write_text(f'<svg xmlns="http://www.w3.org/2000/svg" width="1" height="1" opacity="{opacity}">'
+                                  '<defs><clipPath id="c"><rect width="1" height="1"/></clipPath></defs>'
+                                  '<g fill="#ff000001">'
+                                  '<rect width=".375" height="1" clip-path="url(#c)"/>'
+                                  '<rect x=".375" width=".375" height="1" clip-path="url(#c)"/>'
+                                  '</g></svg>')
+                # Each span alone rounds to zero. Together they cover .75 of one alpha unit.
+                self.assertEqual(rasterize(load_svg(source)).getpixel((0, 0)), (255, 0, 0, 1))
+                target = self.root / f'opacity-{opacity}'
+                result = convert_svg(source, target)
+                with Image.open(target / result['components'][0]['mask']['path']) as mask:
+                    self.assertEqual(mask.getpixel((0, 0)), 255)
+
     def test_clipped_layers_keep_explicit_origin_and_use_clipped_bounds_for_default(self):
         source = self.write_svg('<defs><clipPath id="window"><rect x="2" y="1" width="4" height="4"/>'
                                 '</clipPath></defs>'

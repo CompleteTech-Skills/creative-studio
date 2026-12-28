@@ -32,6 +32,8 @@ Every render covers the whole document canvas, so separately drawn layers stack 
 Repeat `--layer` to combine layers in document order. The top-level `opacity` field from `inspect`
 gives the root opacity. It fades the result after the requested layers are combined. When root
 opacity is below 1, stacking separately rendered PNGs can give different opacity where layers overlap.
+When a selection includes clipped artwork, the renderer combines the layers on shared scanlines
+before rounding each pixel. Stacking separate PNGs can then change edge pixels even at full opacity.
 
 ## Size
 
