@@ -11,7 +11,7 @@ Only Pillow and the standard library are needed.
 from __future__ import annotations
 
 import argparse
-from collections import namedtuple
+from collections import Counter, namedtuple
 from functools import lru_cache
 import hashlib
 from html import escape
@@ -219,14 +219,29 @@ def _check_selected_text(text):
             raise ValueError(f'text requires unsupported shaping or symbols (U+{ord(char):04X})')
 
 
+def _has_ink(rings):
+    """Check for a boundary with nonzero winding, even if signed areas cancel."""
+    # Track where each sloping or vertical edge starts and ends. Retraced
+    # edges cancel even when one side is split into several collinear steps.
+    changes = Counter()
+    for ring in rings:
+        points = _points(ring)
+        for index, end in enumerate(points):
+            start = points[index - 1]
+            if start[1] == end[1]:
+                continue
+            slope = (end[0] - start[0]) / (end[1] - start[1])
+            changes[start, slope] += 1
+            changes[end, slope] -= 1
+    return any(changes.values())
+
+
 def _selected_bounds(font, characters):
     """Budget repeated outlines before layout and cache conservative horizontal ink bounds."""
     remaining = _MAX_DRAW_POINTS
     costs, bounds = {}, {}
     for char in characters:
         rings = font.outlines[char]
-        if not rings and char != ' ':
-            raise ValueError(f'font has no outline for U+{ord(char):04X}')
         key = id(rings)  # Several characters can map to the same cached glyph.
         if key not in costs:
             costs[key] = sum(1 + sum(_CURVE if len(step) == 4 else 1 for step in ring.steps)
@@ -235,6 +250,8 @@ def _selected_bounds(font, characters):
         if remaining < 0:
             raise ValueError('font drawing limit exceeded')
         if char not in bounds:
+            if char != ' ' and not _has_ink(rings):
+                raise ValueError(f'font has no outline for U+{ord(char):04X}')
             left, right = 0, font.widths[char]
             for ring in rings:
                 for step in (ring.start, *ring.steps):

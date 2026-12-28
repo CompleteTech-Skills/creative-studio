@@ -149,6 +149,30 @@ class FontBubbles(unittest.TestCase):
             with self.subTest(text=text), self.assertRaisesRegex(ValueError, r'outline.*U\+7A7A'):
                 bubbles.render_bubble(text, font=self.path, **self.options)
 
+    def test_refuses_degenerate_outlines(self):
+        # Map A to the square and B to a glyph with the same positive advance but no ink.
+        cmap = pack('HHIII', 12, 0, 28, 0, 1) + pack('III', ord('A'), ord('B'), 1)
+        for contours in (
+            ([(0, 0)],),
+            ([(0, 0), (250, 250), (500, 500)],),
+            ([(0, 0), (500, 0)], [(500, 0), (500, 500)]),
+            ([(0, 0), (500, 0), (500, 500), (500, 0)],),
+            (SQUARE, SQUARE[::-1]),
+        ):
+            self.path.write_bytes(make_font([b'', polygon(SQUARE), polygon(*contours)], first_map=cmap))
+            for text in ('B', 'ABA'):
+                with self.subTest(contours=contours, text=text), self.assertRaisesRegex(ValueError, r'outline.*U\+0042'):
+                    bubbles.render_bubble(text, font=self.path, **self.options)
+
+    def test_point_contour_alongside_visible_ink(self):
+        # The two lobes of this crossing contour have opposite signed areas.
+        crossing = [(0, 0), (500, 500), (0, 500), (500, 0)]
+        for outline in (SQUARE, crossing):
+            with self.subTest(outline=outline):
+                self.path.write_bytes(make_font([b'', polygon([(250, 250)], outline)]))
+                _, image, _ = bubbles.render_bubble('A', font=self.path, font_size=40, **self.options)
+                self.assertEqual(image.getpixel((125, 70))[:3], (17, 17, 17))
+
     def test_refuses_mapped_emoji_modifiers_before_font_lookup(self):
         for code in range(0x1F3FB, 0x1F400):
             with self.subTest(code=hex(code)):
