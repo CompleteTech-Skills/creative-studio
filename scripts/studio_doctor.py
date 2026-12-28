@@ -42,7 +42,8 @@ def inventory():
     tools = {name: _tool(name, rig[name]) for name in ('ffmpeg', 'node')}
     blender_path = rig['blender']
     try:
-        found_blender = blender_path and Path(blender_path).is_file()
+        blender_path = Path(blender_path).absolute() if blender_path else None
+        found_blender = blender_path is not None and blender_path.is_file()
     except OSError:
         found_blender = False
     tools['blender'] = _tool('Blender (check HATCH_BLENDER)', found_blender)
@@ -54,7 +55,7 @@ def inventory():
         blender = tools['blender']
         version = None
         try:
-            probe = subprocess.run([blender_path, '--version'], capture_output=True,
+            probe = subprocess.run([str(blender_path), '--version'], capture_output=True,
                                    encoding='utf-8', errors='replace', timeout=5, check=False)
             match = re.match(r'Blender\s+([0-9]+(?:\.[0-9]+)+)(?=\s|$)', probe.stdout)
             if probe.returncode == 0 and match:

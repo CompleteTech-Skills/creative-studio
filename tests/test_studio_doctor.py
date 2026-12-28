@@ -23,6 +23,17 @@ class DiscoveryTests(unittest.TestCase):
         script = self.root / 'scripts' / 'rig_doctor.py'
         self.enterContext(mock.patch.object(studio_doctor.rig_doctor, '__file__', str(script)))
 
+    def test_bare_blender_override_probes_local_file(self):
+        os.environ['HATCH_BLENDER'] = 'blender'
+        with contextlib.chdir(self.root):
+            local = Path.cwd() / 'blender'
+            local.touch()
+            result = subprocess.CompletedProcess([], 0, 'Blender 4.5.3\n', '')
+            with mock.patch.object(studio_doctor.subprocess, 'run', return_value=result) as probe:
+                studio_doctor.inventory()
+        probe.assert_called_once()
+        self.assertEqual(probe.call_args.args[0], [str(local), '--version'])
+
     def test_stale_blender_override_is_missing_and_not_probed(self):
         os.environ['HATCH_BLENDER'] = str(self.root / 'removed-blender')
         with mock.patch.object(studio_doctor.subprocess, 'run', side_effect=FileNotFoundError) as probe:
