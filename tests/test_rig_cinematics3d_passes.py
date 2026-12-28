@@ -19,7 +19,7 @@ def fixture():
               'motion': ('vector', ('X', 'Y'))}
     values = {'beauty': (channel(4, 0), channel(0, 0), channel(0, 0), channel(1, 0)),
               'mask': (channel(1, 0),), 'depth': (channel(2, 0),),
-              'normal': (channel(0, 0), channel(1, 0), channel(0, 0)),
+              'normal': (channel(0, 0), channel(1, 1), channel(0, 0)),
               'motion': (channel(-3, 0), channel(2, 0))}
     buffers = {name: {'kind': kind, 'channels': dict(zip(names, values[name])),
                       'width': 2, 'height': 1, 'camera': 'camera', 'frame': 4,
@@ -30,6 +30,7 @@ def fixture():
 class PassTests(unittest.TestCase):
     def test_aligned_hdr_signed_and_background(self):
         layout, buffers = fixture()
+        buffers['normal']['channels']['Y'][1] = 0
         result = validate_passes(layout, buffers, visibility='mask')
         self.assertEqual(result['motion']['X'][0], -3)
         self.assertEqual(result['beauty']['R'][0], 4)
@@ -37,27 +38,33 @@ class PassTests(unittest.TestCase):
 
     def test_missing_and_swapped_channels(self):
         layout, buffers = fixture()
+        validate_passes(layout, buffers)
         del buffers['mask']
-        with self.assertRaises(ValueError): validate_passes(layout, buffers)
+        with self.assertRaisesRegex(ValueError, 'Requested pass names'): validate_passes(layout, buffers)
         layout, buffers = fixture()
+        validate_passes(layout, buffers)
         channels = buffers['motion']['channels']
         buffers['motion']['channels'] = {'Y': channels['Y'], 'X': channels['X']}
-        with self.assertRaises(ValueError): validate_passes(layout, buffers)
+        with self.assertRaisesRegex(ValueError, 'Channel names or order'): validate_passes(layout, buffers)
         layout, buffers = fixture()
+        validate_passes(layout, buffers)
         del buffers['motion']['channels']['Y']
-        with self.assertRaises(ValueError): validate_passes(layout, buffers)
+        with self.assertRaisesRegex(ValueError, 'Channel names or order'): validate_passes(layout, buffers)
 
     def test_identity_dimensions_and_bytes(self):
         for field, value in [('frame', 5), ('camera', 'other'), ('view_layer', 'other'), ('width', 1)]:
             layout, buffers = fixture()
+            validate_passes(layout, buffers)
             buffers['motion'][field] = value
-            with self.subTest(field=field), self.assertRaises(ValueError): validate_passes(layout, buffers)
+            with self.subTest(field=field), self.assertRaisesRegex(ValueError, 'Pass dimensions or frame identity differ'): validate_passes(layout, buffers)
         layout, buffers = fixture()
+        validate_passes(layout, buffers)
         buffers['depth']['channels']['Z'] = bytes(8)
-        with self.assertRaises(ValueError): validate_passes(layout, buffers)
+        with self.assertRaisesRegex(ValueError, 'Channel must be contiguous'): validate_passes(layout, buffers)
         layout, buffers = fixture()
+        validate_passes(layout, buffers)
         buffers['depth']['channels']['Z'] = array.array('d', [1, 0])
-        with self.assertRaises(ValueError): validate_passes(layout, buffers)
+        with self.assertRaisesRegex(ValueError, 'Channel must be contiguous'): validate_passes(layout, buffers)
 
     def test_invalid_values(self):
         for name, ch, value in [('normal', 'Y', .5), ('depth', 'Z', float('nan')),
