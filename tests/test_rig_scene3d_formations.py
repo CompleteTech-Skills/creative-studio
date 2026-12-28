@@ -51,6 +51,36 @@ class FormationTests(unittest.TestCase):
                 self.assertLess(s['position'][axis], coordinate)
                 self.assertAlmostEqual(s['yaw'], yaw)
 
+    def test_leader_clearance_retains_small_footprints_and_gaps(self):
+        anchor = dict(self.anchor, translation=[0, 0, 0])
+        for kind in ('circle_conversation', 'wedge'):
+            for radius, leader, gap in ((.5, 1e16, 0), (1e16, .5, 0), (1e16, 1e16, .5)):
+                with self.subTest(kind=kind, radius=radius, leader=leader, gap=gap):
+                    slots = plan_formation(kind, [{'id': 'a', 'radius': radius}], anchor,
+                                           leader_radius=leader, clearance=gap)
+                    x, _, z = slots[0]['position']
+                    remaining = math.hypot(x, z) - max(radius, leader)
+                    self.assertGreaterEqual(remaining - min(radius, leader), gap)
+
+    def test_wedge_pair_retains_clearance_at_different_scales(self):
+        anchor = dict(self.anchor, translation=[0, 0, 0])
+        for radius, gap in ((1e16, .5), (.5, 1e16)):
+            with self.subTest(radius=radius, gap=gap):
+                actors = [{'id': name, 'radius': radius} for name in ('a', 'b')]
+                slots = plan_formation('wedge', actors, anchor, clearance=gap)
+                left, right = (s['position'][0] for s in slots)
+                self.assertGreaterEqual(right - left - max(2 * radius, gap), min(2 * radius, gap))
+
+    def test_wedge_obstacle_retains_small_clearance_and_box_offset(self):
+        anchor = dict(self.anchor, translation=[0, 0, 0])
+        for edge, gap in ((0, .5), (-.5, 0)):
+            with self.subTest(edge=edge, gap=gap):
+                box = {'min': [edge, 0, -1e18], 'max': [1, 1, 0]}
+                slots = plan_formation('wedge', [{'id': 'a', 'radius': 1e16}], anchor,
+                                       obstacles=[box], clearance=gap)
+                x = slots[0]['position'][0]
+                self.assertLessEqual(x + 1e16, edge - gap)
+
     def test_translated_equal_radius_wedge(self):
         actors = [{'id': 'a', 'radius': .3}, {'id': 'b', 'radius': .3}]
         slots = plan_formation('wedge', actors, self.anchor)

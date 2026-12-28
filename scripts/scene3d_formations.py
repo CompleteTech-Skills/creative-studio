@@ -19,6 +19,7 @@ This module neither moves actors nor plans paths.
 
 import math
 from collections.abc import Mapping
+from fractions import Fraction
 
 
 class FormationError(ValueError):
@@ -117,36 +118,52 @@ def plan_formation(kind, actors, anchor, *, obstacles=(), leader_radius=0, clear
     def wedge_side(i):
         return -1 if i % 2 == 0 else 1
 
+    def separated(x, z, radius, other_x, other_z, other_radius=0):
+        distance = _finite(math.hypot(x - other_x, z - other_z))
+        required = _finite(radius + other_radius + clearance)
+        # Allow for rounding in the coordinate differences, hypot and two
+        # additions. Only near contact do we need exact arithmetic.
+        if abs(distance - required) > 4 * math.ulp(required):
+            return distance > required
+
+        # Keep even the smallest radius or gap in the comparison. Check the
+        # coordinates too, since subtraction or hypot can round distance up.
+        exact_required = Fraction(radius) + Fraction(other_radius) + Fraction(clearance)
+        if distance < exact_required:
+            return False
+        dx = Fraction(x) - Fraction(other_x)
+        dz = Fraction(z) - Fraction(other_z)
+        return dx * dx + dz * dz >= exact_required * exact_required
+
     def clear(points):
         wing_widths = [0.0, 0.0]
         for i, (x, z) in enumerate(points):
             _finite(x, z)
             radius = parsed[i][1]
-            dx, dz = _finite(x - origin[0], z - origin[2])
             # Check both axes after world-space rounding.
             if kind == 'wedge':
+                dx, dz = _finite(x - origin[0], z - origin[2])
                 if _finite(dx * fx + dz * fz) >= 0:
                     return False
                 outward = wedge_side(i) * _finite(dx * fz - dz * fx)
                 if outward <= wing_widths[i % 2]:
                     return False
                 wing_widths[i % 2] = outward
-            if _finite(math.hypot(dx, dz)) < _finite(radius + leader_radius + clearance):
+            if not separated(x, z, radius, origin[0], origin[2], leader_radius):
                 return False
             for j, (other_x, other_z) in enumerate(points[:i]):
-                dx, dz = _finite(x - other_x, z - other_z)
                 # Every member of a later row must be behind the whole
                 # preceding row, even after world-coordinate rounding.
                 if kind == 'wedge' and j // 2 == i // 2 - 1:
+                    dx, dz = _finite(x - other_x, z - other_z)
                     if _finite(dx * fx + dz * fz) >= 0:
                         return False
-                if _finite(math.hypot(dx, dz)) < _finite(radius + parsed[j][1] + clearance):
+                if not separated(x, z, radius, other_x, other_z, parsed[j][1]):
                     return False
             for lo, hi in boxes:
-                left, right, near, far = _finite(lo[0] - x, x - hi[0], lo[2] - z, z - hi[2])
-                dx = max(left, 0, right)
-                dz = max(near, 0, far)
-                if _finite(math.hypot(dx, dz)) < _finite(radius + clearance):
+                closest_x = min(max(x, lo[0]), hi[0])
+                closest_z = min(max(z, lo[2]), hi[2])
+                if not separated(x, z, radius, closest_x, closest_z):
                     return False
         return True
 
