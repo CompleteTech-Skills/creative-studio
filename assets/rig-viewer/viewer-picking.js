@@ -1,7 +1,8 @@
 import * as THREE from './vendor/build/three.module.min.js';
 
 /** Inspect a Three.js raycast intersection. Update scene and skeleton world matrices before raycasting.
- * Coordinates are world-space meters; UVs and joint weights are evaluated at the snapped point.
+ * Coordinates are world-space meters; UVs and all joint weights are evaluated at the snapped point.
+ * Joints are sorted by descending weight, then by index. Both weight sums cover the full list.
  * Degenerate posed triangles and instances with per-instance morphs are rejected.
  * Three.js raycasting does not account for per-instance morph weights.
  */
@@ -51,7 +52,7 @@ export function inspectIntersection(intersection, snap = 'point') {
   }
   const allJoints = [...contributions].map(([index, weight]) => ({index, name: object.skeleton.bones[index]?.name ?? '', weight}))
     .sort((a, b) => b.weight - a.weight || a.index - b.index);
-  const joints = allJoints.slice(0, 4);
+  const joints = allJoints;
   const sum = items => items.reduce((total, joint) => total + joint.weight, 0);
   const materialIndex = face.materialIndex ?? 0;
   const material = Array.isArray(object.material) ? object.material[materialIndex] : object.material;

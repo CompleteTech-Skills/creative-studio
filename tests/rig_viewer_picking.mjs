@@ -25,7 +25,7 @@ const ruler = measureRuler(pick.point, new THREE.Vector3(4.2, 2.6, 9));
 vector(ruler.deltaMeters, [1, -2, 2]); vector(ruler.deltaMillimeters, [1000, -2000, 2000]);
 near(ruler.distanceMeters, 3); near(ruler.distanceMillimeters, 3000);
 
-// Morph and skeleton both alter the picked triangle; six joints test aggregation and truncation.
+// Morph and skeleton both alter the picked triangle; six joints test complete aggregation.
 const geo = new THREE.BufferGeometry();
 geo.setAttribute('position', new THREE.Float32BufferAttribute([0,0,0, 2,0,0, 0,2,0], 3));
 geo.setAttribute('uv', new THREE.Float32BufferAttribute([0,0, 1,0, 0,1], 2));
@@ -41,9 +41,11 @@ skin.position.set(1, 2, 0); skin.updateMatrixWorld(true);
 const skinHit = new THREE.Raycaster(new THREE.Vector3(1.5, 2.5, 10), new THREE.Vector3(0,0,-1)).intersectObject(skin)[0];
 const posed = inspectIntersection(skinHit);
 vector(posed.point, [1.5, 2.5, 3]); near(posed.uv.x, .25); near(posed.uv.y, .25);
-assert.equal(posed.materialName, 'skin'); assert.equal(posed.joints.length, 4);
-assert.deepEqual(posed.joints.map(j => j.name), ['joint0', 'joint1', 'joint2', 'joint4']);
-near(posed.fullWeightSum, 1); near(posed.retainedWeightSum, .9);
+assert.equal(posed.materialName, 'skin'); assert.equal(posed.joints.length, 6);
+assert.deepEqual(posed.joints.map(j => j.index), [0, 1, 2, 4, 3, 5]);
+assert.deepEqual(posed.joints.map(j => j.name), ['joint0', 'joint1', 'joint2', 'joint4', 'joint3', 'joint5']);
+[.4, .225, .175, .1, .05, .05].forEach((weight, i) => near(posed.joints[i].weight, weight));
+near(posed.fullWeightSum, 1); near(posed.retainedWeightSum, 1);
 const snapped = inspectIntersection(skinHit, 'vertex');
 vector(snapped.point, [1, 2, 3]); near(snapped.uv.x, 0); near(snapped.uv.y, 0);
 // Half-float attributes must be decoded just as they are during skinning.
