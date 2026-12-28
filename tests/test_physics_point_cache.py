@@ -24,6 +24,7 @@ class PointCacheTests(unittest.TestCase):
         text = data.decode('ascii')
         self.assertEqual(re.findall(r'^        ([0-9.]+): \[', text, re.M),
                          [str(float(t)) for t, _ in self.samples])
+        self.assertIn('    uniform token subdivisionScheme = "none"', text.splitlines())
         self.assertIn('int[] faceVertexCounts = [3, 3]', text)
         self.assertIn('int[] faceVertexIndices = [0, 1, 2, 1, 3, 2]', text)
         triangles, samples = decode_cache(data, self.triangles, self.identities)
@@ -33,6 +34,19 @@ class PointCacheTests(unittest.TestCase):
             for point, result in zip(points, actual):
                 for expected, got in zip(point, result):
                     self.assertLessEqual(abs(expected - got), 1e-5)
+
+    def test_requires_polygonal_mesh(self):
+        data = encode_cache(self.triangles, self.samples)
+        scheme = b'    uniform token subdivisionScheme = "none"\n'
+        for replacement in (b'', scheme.replace(b'none', b'catmullClark')):
+            with self.subTest(replacement=replacement), self.assertRaises(ValueError):
+                decode_cache(data.replace(scheme, replacement), self.triangles, self.identities)
+
+    def test_non_lf_boundaries_rejected_before_line_parsing(self):
+        with patch('physics_point_cache.MAX_BYTES', 4096), patch('physics_point_cache.MAX_FRAMES', 1):
+            for separator in (b'\r', b'\v', b'\f', b'\x1c', b'\x1d', b'\x1e'):
+                with self.subTest(separator=separator), self.assertRaisesRegex(ValueError, 'line separator'):
+                    decode_cache(separator * 4096, self.triangles, {0: self.identities[0]})
 
     def test_tampering_and_missing_duplicate_samples(self):
         data = encode_cache(self.triangles, self.samples)

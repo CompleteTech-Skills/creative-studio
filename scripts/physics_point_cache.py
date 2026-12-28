@@ -18,6 +18,7 @@ MAX_BYTES = LIMITS['file_bytes']
 MAX_VERTICES = LIMITS['vertices']
 MAX_TRIANGLES = LIMITS['triangles']
 MAX_FRAMES = 1024
+SUBDIVISION = '    uniform token subdivisionScheme = "none"\n'
 # Bound Python object overhead as well as the serialized file.
 MAX_TOTAL_POINTS = min(MAX_BYTES // 64, LIMITS['memory_bytes'] // 256)
 MAX_FLOAT32 = 3.4028234663852886e38
@@ -92,6 +93,7 @@ def encode_cache(triangles, samples):
     append('#usda 1.0\n(\n    upAxis = "Y"\n    metersPerUnit = 1\n)\n\ndef Mesh "Cache"\n{\n')
     append('    int[] faceVertexCounts = [' + ', '.join('3' for _ in topology) + ']\n')
     append('    int[] faceVertexIndices = [' + ', '.join(str(i) for tri in topology for i in tri) + ']\n')
+    append(SUBDIVISION)
     append('    point3f[] points.timeSamples = {\n')
     previous = None
     for sample in samples:
@@ -121,24 +123,27 @@ def decode_cache(data, expected_triangles, expected_identities):
         if time in identities or not isinstance(digest, str) or not re.fullmatch(r'[0-9a-f]{64}', digest):
             raise ValueError('Invalid expected identity')
         identities[time] = digest
+    # Exclude every other ASCII boundary recognized by str.splitlines before allocating lines.
+    if re.search(rb'[\v\f\r\x1c-\x1e]', data):
+        raise ValueError('Unsupported line separator')
+    if data.count(b'\n') != len(identities) + 14:
+        raise ValueError('Frame count mismatch')
     try:
-        text = data.decode('ascii')
+        lines = data.decode('ascii').splitlines(keepends=True)
     except UnicodeDecodeError:
         raise ValueError('Cache must be ASCII') from None
-    lines = text.splitlines(keepends=True) if text.count('\n') <= MAX_FRAMES + 13 else []
     prefix = ['#usda 1.0\n', '(\n', '    upAxis = "Y"\n', '    metersPerUnit = 1\n', ')\n', '\n',
               'def Mesh "Cache"\n', '{\n']
-    if len(lines) < 14 or lines[:8] != prefix or lines[-2:] != ['    }\n', '}\n'] or lines[10] != '    point3f[] points.timeSamples = {\n':
+    if (lines[:8] != prefix or lines[-2:] != ['    }\n', '}\n'] or
+            lines[10:12] != [SUBDIVISION, '    point3f[] points.timeSamples = {\n']):
         raise ValueError('Unsupported USDA profile')
-    if len(lines) - 13 > MAX_FRAMES or len(lines) - 13 != len(identities):
-        raise ValueError('Frame count mismatch')
     # First parse samples with the closed grammar, counting before retaining values.
     number = r'-?(?:0|[1-9]\d*)(?:\.\d+)?(?:e[+-]?\d+)?'
     point = re.compile(r'\((' + number + r'), (' + number + r'), (' + number + r')\)')
     sample_header = re.compile(r'        (' + number + r'): \[')
     samples = []
     previous = None
-    for line in lines[11:-2]:
+    for line in lines[12:-2]:
         match = sample_header.match(line)
         if not match or not line.endswith('],\n'):
             raise ValueError('Invalid sample syntax')
