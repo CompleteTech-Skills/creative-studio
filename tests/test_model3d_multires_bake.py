@@ -103,6 +103,20 @@ class MultiresBakeTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             error_report([[1.3e100, 0, 0]], expected, frames)
 
+    def test_tiny_errors_are_reported(self):
+        low = np.zeros((2, 3))
+        high = np.array([[0, 0, 1e-200], [3e-200, 4e-200, 0]])
+        frames = np.repeat(np.eye(3)[None], 2, axis=0)
+        height = bake(low, high, frames, 'float32')['height']
+        report = error_report(high, reconstruct(low, frames, height), frames)
+        self.assertAlmostEqual(report['maximum'] / 1e-200, 5)
+        self.assertAlmostEqual(report['rms'] / 1e-200, np.sqrt(13))
+        self.assertAlmostEqual(report['normal_maximum'] / 1e-200, 1)
+        self.assertAlmostEqual(report['normal_rms'] / 1e-200, 1 / np.sqrt(2))
+        self.assertAlmostEqual(report['tangential_maximum'] / 1e-200, 5)
+        self.assertAlmostEqual(report['tangential_rms'] / 1e-200, 5 / np.sqrt(2))
+        self.assertTrue(all(value == 0 for value in error_report(low, low, frames).values()))
+
     def test_reject_invalid_inputs(self):
         low = np.zeros((2, 3))
         frames = np.repeat(np.eye(3)[None], 2, axis=0)

@@ -109,11 +109,15 @@ def error_report(expected, actual, frames):
     frames = _frames(frames, len(expected))
     delta = actual - expected
     local = np.einsum('nij,nj->ni', frames, delta)
-    lengths = np.linalg.norm(local, axis=1)
-    tangential = np.linalg.norm(local[:, :2], axis=1)
+    lengths = np.hypot.reduce(local, axis=1)
+    tangential = np.hypot.reduce(local[:, :2], axis=1)
     normal = np.abs(local[:, 2])
+
     def rms(values):
-        return float(np.sqrt(np.mean(values ** 2)))
+        scale = np.max(values)
+        if scale == 0:
+            return 0.0
+        return float(scale * np.sqrt(np.mean((values / scale) ** 2)))
     return {'rms': rms(lengths), 'maximum': float(np.max(lengths)),
             'normal_rms': rms(normal), 'normal_maximum': float(np.max(normal)),
             'tangential_rms': rms(tangential), 'tangential_maximum': float(np.max(tangential))}
