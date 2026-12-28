@@ -15,19 +15,28 @@ from fractions import Fraction
 _EPS = 1e-9
 
 
-def _cross(a, b, c):
+def _determinant(a, b, c):
     return (b[0]-a[0])*(c[1]-a[1]) - (b[1]-a[1])*(c[0]-a[0])
 
 
-def _orientation_tolerance(a, b):
-    return _EPS * math.hypot(b[0]-a[0], b[1]-a[1])
+def _orientation(a, b, p):
+    """Return a determinant with a reliable sign for the input floats."""
+    if p == a or p == b:
+        return 0
+    u = (b[0]-a[0]) * (p[1]-a[1])
+    v = (b[1]-a[1]) * (p[0]-a[0])
+    if abs(u-v) > 8 * math.ulp(max(abs(u), abs(v))):
+        return u-v
+    return _determinant(*(tuple(map(Fraction, point)) for point in (a, b, p)))
 
 
 def _area(poly):
-    origin = poly[0]
-    # Halve each determinant before summing so twice the area need not fit.
+    # Even determinants with reliable signs can cancel in a concave ring.
+    # Sum exactly and round only once, after halving.
+    points = [tuple(map(Fraction, point)) for point in poly]
+    twice = sum(_determinant(points[0], a, b) for a, b in zip(points[1:], points[2:]))
     try:
-        return math.fsum(_cross(origin, a, b) / 2 for a, b in zip(poly, poly[1:]+poly[:1]))
+        return float(twice / 2)
     except OverflowError as exc:
         raise ValueError('polygon area is too large') from exc
 
@@ -37,21 +46,19 @@ def _bounds(poly):
             max(p[0] for p in poly), max(p[1] for p in poly))
 
 
-def _on_segment(a, b, p):
-    return (abs(_cross(a, b, p)) <= _orientation_tolerance(a, b) and
-            min(a[0], b[0])-_EPS <= p[0] <= max(a[0], b[0])+_EPS and
-            min(a[1], b[1])-_EPS <= p[1] <= max(a[1], b[1])+_EPS)
+def _between(a, b, p):
+    return (min(a[0], b[0]) <= p[0] <= max(a[0], b[0]) and
+            min(a[1], b[1]) <= p[1] <= max(a[1], b[1]))
 
 
 def _segments_intersect(a, b, c, d):
-    ab_c, ab_d = _cross(a, b, c), _cross(a, b, d)
-    cd_a, cd_b = _cross(c, d, a), _cross(c, d, b)
-    ab_tol, cd_tol = _orientation_tolerance(a, b), _orientation_tolerance(c, d)
-    if ((ab_c > ab_tol and ab_d < -ab_tol or ab_c < -ab_tol and ab_d > ab_tol) and
-            (cd_a > cd_tol and cd_b < -cd_tol or cd_a < -cd_tol and cd_b > cd_tol)):
+    ab_c, ab_d = _orientation(a, b, c), _orientation(a, b, d)
+    cd_a, cd_b = _orientation(c, d, a), _orientation(c, d, b)
+    if ((ab_c > 0 > ab_d or ab_d > 0 > ab_c) and
+            (cd_a > 0 > cd_b or cd_b > 0 > cd_a)):
         return True
-    return any((_on_segment(a,b,c), _on_segment(a,b,d),
-                _on_segment(c,d,a), _on_segment(c,d,b)))
+    return ((ab_c == 0 and _between(a, b, c)) or (ab_d == 0 and _between(a, b, d)) or
+            (cd_a == 0 and _between(c, d, a)) or (cd_b == 0 and _between(c, d, b)))
 
 
 def _prepare(points):
@@ -77,7 +84,8 @@ def _prepare(points):
     while changed and len(poly) > 3:
         changed = False
         for i in range(len(poly)):
-            if _on_segment(poly[i-1], poly[(i+1)%len(poly)], poly[i]):
+            a, b, c = poly[i-1], poly[i], poly[(i+1)%len(poly)]
+            if _between(a, c, b) and _orientation(a, c, b) == 0:
                 del poly[i]
                 changed = True
                 break
@@ -96,11 +104,11 @@ def _triangles(poly):
     while len(vertices) > 3:
         for i, b in enumerate(vertices):
             a, c = vertices[i-1], vertices[(i+1) % len(vertices)]
-            if _cross(a, b, c) <= _orientation_tolerance(a, b):
+            if _orientation(a, b, c) <= 0:
                 continue
-            if any(_cross(a,b,p) >= -_orientation_tolerance(a,b) and
-                   _cross(b,c,p) >= -_orientation_tolerance(b,c) and
-                   _cross(c,a,p) >= -_orientation_tolerance(c,a) for j, p in enumerate(vertices)
+            if any(_orientation(a, b, p) >= 0 and
+                   _orientation(b, c, p) >= 0 and
+                   _orientation(c, a, p) >= 0 for j, p in enumerate(vertices)
                    if j not in (i-1 if i else len(vertices)-1, i, (i+1)%len(vertices))):
                 continue
             result.append((a, b, c))
@@ -125,7 +133,7 @@ def _valid_placement(placed, triangles, area, expected_edges):
             return False
     # Rounding can merge vertices, fold a diagonal or change the part's area.
     # Require the original triangulation to still tile a simple CCW outline.
-    if any(_cross(*tri) <= 0 for tri in triangles):
+    if any(_orientation(*tri) <= 0 for tri in triangles):
         return False
     try:
         return (math.isclose(_area(placed), area, rel_tol=_EPS) and
@@ -134,23 +142,12 @@ def _valid_placement(placed, triangles, area, expected_edges):
         return False
 
 
-def _left(a, b, p):
-    """Strict orientation, resolving cancellation near a supporting line exactly."""
-    if p == a or p == b:
-        return False
-    u = (b[0]-a[0]) * (p[1]-a[1])
-    v = (b[1]-a[1]) * (p[0]-a[0])
-    if abs(u-v) > 8 * math.ulp(max(abs(u), abs(v))):
-        return u > v
-    return _cross(*(tuple(map(Fraction, point)) for point in (a, b, p))) > 0
-
-
 def _triangles_overlap(a, b):
     # For CCW triangles a separating edge has no opposing vertex strictly
     # to its left. A distance allowance here would open gaps at internal edges.
     for tri, other in ((a, b), (b, a)):
         for p, q in zip(tri, tri[1:]+tri[:1]):
-            if not any(_left(p, q, v) for v in other):
+            if not any(_orientation(p, q, v) > 0 for v in other):
                 return False
     return True
 
@@ -201,6 +198,9 @@ def nest(parts, sheet_width, sheet_height, rotations=(0,), margin=0):
         raise ValueError('provide 1 to 32 finite rotations')
     if len(parts) > 256:
         raise ValueError('at most 256 parts are supported')
+    # Allow one rounding step at the scale of the usable span, excluding margins.
+    max_width = math.nextafter(width-2*margin, math.inf)
+    max_height = math.nextafter(height-2*margin, math.inf)
     ids, sheets, placements = set(), [], []
     # Keep sums and sheet products representable even beyond float range.
     total_area = Fraction()
@@ -231,7 +231,7 @@ def nest(parts, sheet_width, sheet_height, rotations=(0,), margin=0):
                 c, s = math.cos(rad), math.sin(rad)
             rotated = [(x*c-y*s, x*s+y*c) for x,y in poly]
             bounds = _bounds(rotated)
-            if bounds[2]-bounds[0] <= width-2*margin+_EPS and bounds[3]-bounds[1] <= height-2*margin+_EPS:
+            if bounds[2]-bounds[0] <= max_width and bounds[3]-bounds[1] <= max_height:
                 edges = [(x*c-y*s, x*s+y*c) for x, y in _edges(poly)]
                 variants.append((angle, rotated, bounds, edges))
         if not variants:
@@ -242,9 +242,9 @@ def nest(parts, sheet_width, sheet_height, rotations=(0,), margin=0):
             streams = []
             for order, (angle, rotated, bounds, _) in enumerate(variants):
                 dx, dy = margin-bounds[0], margin-bounds[1]
-                if dx+bounds[0] < margin-_EPS:
+                if dx+bounds[0] < margin:
                     dx = math.nextafter(dx, math.inf)
-                if dy+bounds[1] < margin-_EPS:
+                if dy+bounds[1] < margin:
                     dy = math.nextafter(dy, math.inf)
                 xs, ys = {dx}, {dy}
                 for existing, _ in occupied:
@@ -252,10 +252,10 @@ def nest(parts, sheet_width, sheet_height, rotations=(0,), margin=0):
                         for qx, qy in rotated:
                             xs.add(px-qx)
                             ys.add(py-qy)
-                xs = sorted(dx for dx in xs if margin-_EPS <= dx+bounds[0]
-                            and dx+bounds[2] <= width-margin+_EPS)
-                ys = sorted(dy for dy in ys if margin-_EPS <= dy+bounds[1]
-                            and dy+bounds[3] <= height-margin+_EPS)
+                xs = sorted(dx for dx in xs if margin <= dx+bounds[0]
+                            and dx+bounds[2]-margin <= max_width)
+                ys = sorted(dy for dy in ys if margin <= dy+bounds[1]
+                            and dy+bounds[3]-margin <= max_height)
                 streams.append(_candidate_stream(xs, ys, bounds, order))
             candidates = heapq.merge(*streams)
             if occupied:

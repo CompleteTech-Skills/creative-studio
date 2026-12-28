@@ -81,6 +81,44 @@ class NestTests(unittest.TestCase):
         b = [(n-1, n), (n-1, 0), (2*n, 0)]
         self.assertTrue(polygons_overlap(a, b))
 
+    def test_shallow_corner_overlap_and_replay(self):
+        bump = [(0, 0), (2, 0), (2, 1), (1, 1.0000000005), (0, 1)]
+        above = [(x, y+1) for x, y in rect(2, 1)]
+        with self.subTest('overlap'):
+            self.assertTrue(polygons_overlap(bump, above))
+        parts = [{'id': 'bump', 'polygon': bump}, {'id': 'bar', 'polygon': rect(2, 1)}]
+        result = nest(parts, 2, 2)
+        for part, placement in zip(parts, result['placements']):
+            dx, dy = placement['translation']
+            self.assertEqual(placement['polygon'],
+                             [(x+dx, y+dy) for x, y in part['polygon']])
+        self.assertEqual(result['sheets_used'], 2)
+
+    def test_small_sheet_bounds(self):
+        square = rect(2e-9, 2e-9)
+        parts = [{'id': name, 'polygon': square} for name in ('a', 'b')]
+        with self.subTest('oversized'), self.assertRaisesRegex(ValueError, 'does not fit'):
+            nest(parts[:1], 1.25e-9, 1.25e-9)
+        with self.subTest('occupied'):
+            self.assertEqual(nest(parts, 3.5e-9, 2e-9)['sheets_used'], 2)
+        with self.subTest('margin'):
+            result = nest(parts, 4.5e-9, 3e-9, margin=5e-10)
+            self.assertEqual(result['sheets_used'], 2)
+
+    def test_bounds_at_large_margin(self):
+        margin = 2**53
+        side = 2*margin + 4
+        parts = [{'id': 'full', 'polygon': rect(4, 4)},
+                 {'id': 'extra', 'polygon': rect(2, 2)}]
+        self.assertEqual(nest(parts, side, side, margin=margin)['sheets_used'], 2)
+
+    def test_thin_triangle_determinant(self):
+        n = 2**30
+        triangle = [(0, 0), (n, n+1), (n-10, n-9)]
+        result = nest([{'id': 'thin', 'polygon': triangle}], n+1, n+1)
+        self.assertEqual(result['placements'][0]['polygon'], triangle)
+        self.assertEqual(result['material_utilization_pct'], 500 / (n+1)**2)
+
     def test_area_preserving_shear(self):
         margin = 2**53
         side = 2*margin + 8
