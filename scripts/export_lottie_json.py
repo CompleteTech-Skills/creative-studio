@@ -46,10 +46,25 @@ def _reconstruct(anchor, position, scale, rotation):
     return linear + [Fraction(p) - v for p, v in zip(position, offset)]
 
 
-def _check_precision(dx, dy, what):
+def _check_precision(error_sq, what, stroke_sq=0):
     # One thousandth of a composition pixel.
-    if dx*dx + dy*dy > Fraction(1, 1_000_000):
+    # Compare sqrt(error_sq) + sqrt(stroke_sq) to the tolerance exactly.
+    remaining = Fraction(1, 1_000_000) - error_sq - stroke_sq
+    if remaining < 0 or remaining**2 < 4 * error_sq * stroke_sq:
         raise ValueError(f'{what} loses precision at composition scale')
+
+
+def _stroke_error_sq(stroke, contour, source, emitted):
+    if not stroke:
+        return 0
+    # Bound the local offset from the centerline in units of half-width.
+    # Square cap corners reach sqrt(2), and only joins can reach the miter limit.
+    reach_sq = 2 if not contour['closed'] and stroke['cap'] == 'square' else 1
+    if stroke['join'] == 'miter' and (contour['closed'] or len(contour['vertices']) > 2):
+        reach_sq = max(reach_sq, Fraction(stroke['miter_limit'])**2)
+    # The Frobenius norm bounds the displacement of any unit direction.
+    linear_sq = sum((e - s)**2 for e, s in zip(emitted[:4], source[:4]))
+    return linear_sq * reach_sq * (Fraction(stroke['width']) / 2)**2
 
 
 def _check_artwork(paths, bones, transforms):
@@ -72,6 +87,8 @@ def _check_artwork(paths, bones, transforms):
             current = key
         source, emitted = worlds[path['bone']]
         for contour in path['outline']:
+            # A Bezier curve's error is bounded by its largest control point error.
+            error_sq = 0
             for vertex in contour['vertices']:
                 point = vertex['point']
                 for key in ('point', 'handle_in', 'handle_out'):
@@ -82,7 +99,9 @@ def _check_artwork(paths, bones, transforms):
                         Fraction(p) + Fraction(h - p) for p, h in zip(point, target)]
                     x, y = _apply(source, original)
                     u, v = _apply(emitted, recovered)
-                    _check_precision(u - x, v - y, 'Path geometry')
+                    error_sq = max(error_sq, (u - x)**2 + (v - y)**2)
+            stroke_sq = _stroke_error_sq(path['stroke'], contour, source, emitted)
+            _check_precision(error_sq, 'Path geometry', stroke_sq)
 
 
 def _similar(matrix):
@@ -213,7 +232,7 @@ def export_lottie(rig, profile):
                 raise ValueError('Non-finite parent transform')
             u, v, w, z = map(Fraction, parent)
             dx, dy = u*dx + w*dy, v*dx + z*dy
-        _check_precision(dx, dy, 'Bone translation')
+        _check_precision(dx*dx + dy*dy, 'Bone translation')
         layer = {'ty': 4, 'ind': indices[bone['id']], 'nm': names[bone['id']],
                  'ks': _transform(bone['pivot'][:], position, scale, rotation),
                  'ip': 0, 'op': 1, 'st': 0, 'sr': 1,

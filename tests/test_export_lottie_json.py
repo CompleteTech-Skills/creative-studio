@@ -225,6 +225,38 @@ class LottieTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'precision'):
             export_lottie(rig, profile)
 
+    def test_stroke_world_precision(self):
+        rig, profile = fixtures()
+        body, head = rig['bones']
+        body.update(pivot=[0, 0], matrix=[2**19, 0, 0, 1, 0, 0])
+        zoom = dict(body, id='zoom', parent='body', svg_id=None)
+        joint = dict(zoom, id='joint', parent='zoom')
+        head.update(parent='joint', pivot=[0, 0], matrix=[2**-57, 1, -1, 2**-57, 0, 0])
+        rig['bones'] = [body, zoom, joint, head]
+        path = rig['paths'][2]
+        rig['paths'] = [path]
+        stroke = path['stroke']
+        stroke.update(width_mode='transform', miter_limit=4)
+
+        # The centerline is accurate, but rounding to 90 degrees moves a
+        # unit normal by 7.82 pixels after the ancestors scale X by 2**57.
+        h = 2**-50
+        for cap, join, width, points in (
+            ('butt', 'round', 2, [[0, 0], [0, h]]),
+            ('square', 'round', .0002, [[0, 0], [h, h]]),
+            ('butt', 'miter', .0002, [[2*h, -h], [0, 0], [2*h, h]]),
+            ('butt', 'round', .00016, [[.00008, 0], [.00008, h]]),
+        ):
+            with self.subTest(cap=cap, join=join, width=width):
+                vertices = [dict(point=p, handle_in=p, handle_out=p, mode='corner') for p in points]
+                path['outline'] = [dict(closed=False, vertices=vertices)]
+                stroke.update(cap=cap, join=join, width=width)
+                validate_contract(rig)
+                with self.assertRaisesRegex(ValueError, 'precision'):
+                    export_lottie(rig, profile)
+                stroke['width'] = .00004
+                export_lottie(rig, profile)
+
     def test_small_shear_amplified_by_parent(self):
         rig, profile = fixtures()
         rig['paths'] = [rig['paths'][1]]
