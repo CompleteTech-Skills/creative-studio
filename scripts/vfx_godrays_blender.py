@@ -16,6 +16,20 @@ def _exact_vector(values):
     return np.array([Fraction(float(value)) for value in values])
 
 
+def _expand_side_plane(plane, error_weights, translation_error):
+    # A Camera3D side distance is D = a*x + b*depth + c (or use y),
+    # with depth = -z >= 0 in the finite frustum. The lateral error is
+    # e*|a*x|. Bound it at the cut, not at potentially very long endpoints:
+    # |a*x| <= |D| + |b|*depth + |c|. For D < 0, moving e*|D| to
+    # the other side leaves (1-e)*D plus a linear allowance in depth.
+    e = Fraction(float(10 * np.finfo(float).eps))  # 8 for position, 2 for projection
+    depth_error, offset_error = _exact_vector(error_weights[2:])
+    expanded = (1 - e) * plane
+    expanded[2] -= depth_error + e * abs(plane[2])
+    expanded[3] += offset_error + e * abs(plane[3]) + Fraction(float(translation_error))
+    return expanded
+
+
 def _validate_clips(distances, projection):
     try:
         near, far = distances
@@ -138,8 +152,15 @@ def blocker_intersects_frustum(center, half_u, half_v, world_matrix, projection_
                         and abs(exact_plane @ best) <= translation_error + error_weights @ magnitude):
                     raise ValueError('ambiguous depth; supply original clip_distances')
 
+            # Use the same outward bound for classification and interpolation
+            # so a crossing retains its allowance at the next plane.
+            if axis != 2:
+                exact_plane = _expand_side_plane(exact_plane, error_weights, translation_error)
+
             def plane_distance(point):
                 distance = exact_plane @ point
+                if axis != 2:
+                    return distance
                 tolerance = translation_error + error_weights @ np.abs(point.astype(float))
                 return 0 if abs(distance) <= tolerance else distance
 

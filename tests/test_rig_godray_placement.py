@@ -33,18 +33,20 @@ class BlockerPlacementTests(unittest.TestCase):
         self.assertTrue(self.intersects([0, 0, -2], [4, 0, 0], [0, 4, 0]))
 
     def test_clipped_corner_contact_and_gap(self):
-        # The inner edge lies on 64x + y = 130 and meets the frustum only
-        # at (2, 2, -2). Moving it up separates it from the top plane.
-        projection = self.projection
-        for scale in (1., 1e-12, 1e12):
-            self.projection = projection * scale
-            for length in (133., 2.0 ** 40):
-                u = [-length / 64, length, 0]
-                v = [1, 1/64, 0]
-                for gap in (0., 1e-9):
-                    with self.subTest(scale=scale, length=length, gap=gap):
-                        center = [3.03125, 1/64 + gap, -2]
-                        self.assertEqual(self.intersects(center, u, v), gap == 0)
+        # The inner edge 64x + y = 128 * aspect + 2 touches only the
+        # top right corner. At aspect 5 the stored x coefficient rounds up.
+        for aspect in (1, 5):
+            projection = self.projection.copy()
+            projection[0, 0] = 1 / aspect
+            for scale in (1., 1e-12, 1e12):
+                for length in (133., 2.0 ** 40):
+                    u = [-length / 64, length, 0]
+                    v = [1, 1/64, 0]
+                    for gap in (0., 1e-9):
+                        with self.subTest(aspect=aspect, scale=scale, length=length, gap=gap):
+                            center = [2 * aspect + 1.03125, 1/64 + gap, -2]
+                            self.assertEqual(blocker_intersects_frustum(
+                                center, u, v, self.world, projection * scale), gap == 0)
 
     def test_near_plane_crossing_and_far_rejection(self):
         self.assertTrue(self.intersects([0, 0, -1], [0.2, 0, 0], [0, 0.2, 0.5]))
