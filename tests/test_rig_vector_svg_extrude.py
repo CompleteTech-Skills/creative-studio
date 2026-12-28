@@ -72,6 +72,25 @@ class ExtrusionTests(unittest.TestCase):
         self.assertIn((.15, -.13, .2), vertices)
         self.verify_mesh(geometry, 9 * 6 * .01**2 * .2)
 
+    def test_affine_cancellation_preserves_width_and_volume(self):
+        item = shape('M500000 500000 L500000.00000000006 500000 L500001 500001 Z')
+        # The parsed second vertex has x - y = 2**-34.
+        width = 6e11 * 2**-34
+        for axis, matrix in enumerate(((6e11, 0, -6e11, 1, 0, -500000),
+                                       (0, 6e11, 1, -6e11, -500000, 0))):
+            with self.subTest(axis=axis):
+                geometry = extrude_shape(item, matrix, 1, 1)
+                self.assertEqual(np.ptp(geometry.meshes[0].positions[:, axis]), width)
+                self.verify_mesh(geometry, width / 2)
+
+    def test_round_only_after_meter_conversion(self):
+        item = shape('M0 0 L2 0 L0 2 Z')
+        factor = 2.0**1023
+        matrix = (factor, 0, 0, factor, 0, 0)
+        self.verify_mesh(extrude_shape(item, matrix, 1 / factor, 1), 2)
+        with self.assertRaises(ValueError):
+            extrude_shape(item, matrix, 1, 1)
+
     def test_diagnostics(self):
         for data, message in [('M0 0 L2 0 L0 2', '(?i)open'),
                               ('M0 0 C1 0 1 1 0 1 Z', '(?i)curv'),

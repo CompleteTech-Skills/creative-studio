@@ -16,7 +16,7 @@ from typography_caps import MAX_POINTS, _containers, _validate_rings, triangulat
 from vector_svg import Shape, _apply
 
 
-def _source_topology(rings):
+def _source_topology(exact_rings):
     """Validate source contours and return exact winding signs and nesting before rounding."""
     def intersects(a, b, c, d):
         if any(max(x, y) < min(z, w) or max(z, w) < min(x, y)
@@ -37,8 +37,6 @@ def _source_topology(rings):
                 or (cdb == 0 and on_segment(c, d, b)))
 
     previous = []
-    exact_rings = [[tuple(Fraction(v) for v in point) for point in ring]
-                   for ring in rings]
     for exact in exact_rings:
         edges = list(zip(exact, exact[1:] + exact[:1]))
         for i, (a, b) in enumerate(edges):
@@ -74,7 +72,9 @@ def extrude_shape(shape, matrix, meters_per_unit, thickness_m):
     if (not isinstance(matrix, (tuple, list)) or len(matrix) != 6 or
             any(type(v) not in (int, float) or not math.isfinite(v) for v in matrix)):
         raise ValueError('Transform must contain six finite numbers.')
-    a, b, c, d = map(Fraction, matrix[:4])
+    exact_matrix = tuple(map(Fraction, matrix))
+    scale = Fraction(meters_per_unit)
+    a, b, c, d = exact_matrix[:4]
     determinant = a * d - b * c
     if determinant == 0:
         raise ValueError('Transform must be nonsingular.')
@@ -101,14 +101,18 @@ def extrude_shape(shape, matrix, meters_per_unit, thickness_m):
                any(type(v) not in (int, float) or not math.isfinite(v) for v in point)
                for point in points):
             raise ValueError('Invalid outline coordinate.')
-        source_rings.append(points)
+        source_rings.append([tuple(map(Fraction, point)) for point in points])
     signs, containers = _source_topology(source_rings)
     rings = []
     for points in source_rings:
         ring = []
         for point in points:
-            x, y = _apply(matrix, point)
-            ring.append((x * meters_per_unit, -y * meters_per_unit))
+            # Round only once, after cancellation, translation and conversion to meters.
+            x, y = _apply(exact_matrix, point)
+            try:
+                ring.append((float(x * scale), float(-y * scale)))
+            except OverflowError as exc:
+                raise ValueError('Invalid outline coordinate.') from exc
         rings.append(ring)
     # Validate every boundary before nonzero fill can discard any of them.
     rings, areas, transformed_containers = _validate_rings(rings)
