@@ -10,13 +10,31 @@ component is positive.
 """
 from __future__ import annotations
 
+from fractions import Fraction
 import math
 from typing import Sequence
 
 import numpy as np
 
 from rig_errors import require
-from rig_math import IDENTITY_Q, qmul, quaternion, slerp
+from rig_math import IDENTITY_Q, qmul, quaternion, slerp, vector
+
+
+def _local_delta(reference: np.ndarray, edited: np.ndarray) -> np.ndarray:
+    # Positive normalization factors cancel when we normalize the product.
+    # Keep the original components until the arc and axis are decided.
+    conjugate = reference * [-1, -1, -1, 1]
+    delta = qmul(conjugate, edited)
+    # For near-unit inputs the sum of absolute dot terms is at most
+    # 1.00001 squared. Eight ulps safely cover product and addition errors.
+    if abs(delta[3]) <= 8 * math.ulp(1.0):
+        exact = qmul([Fraction(v) for v in conjugate.tolist()],
+                     [Fraction(v) for v in edited.tolist()])
+        # Decide before conversion, even if a product underflows in float64.
+        if next(exact[i] for i in (3, 0, 1, 2) if exact[i]) < 0:
+            exact = -exact
+        delta = exact.astype(float)
+    return quaternion(delta)
 
 
 def compose_rotation(underlying: Sequence[float], edited: Sequence[float],
@@ -31,22 +49,13 @@ def compose_rotation(underlying: Sequence[float], edited: Sequence[float],
     require(isinstance(weight, (int, float, np.integer, np.floating))
             and math.isfinite(weight) and 0 <= weight <= 1,
             'RIG_NLA_WEIGHT', 'Blend weight must be finite and in [0, 1].')
-    underlying = quaternion(underlying, strict=True)
-    edited = quaternion(edited, strict=True)
-    reference = underlying
+    reference = vector(underlying, 4)
+    underlying = quaternion(reference, strict=True)
+    edited = vector(edited, 4)
+    quaternion(edited, strict=True)
     if mode == 'ADD':
         require(base is not None, 'RIG_NLA_BASE', 'Additive rotation requires a base sample.')
-        reference = quaternion(base, strict=True)
-    # Sum each component accurately: cancellation in either the scalar or
-    # an axis component can otherwise reverse an exact half-turn's midpoint.
-    x, y, z, w = reference
-    a, b, c, d = edited
-    delta = quaternion([
-        math.fsum((w*a, -x*d, -y*c, z*b)),
-        math.fsum((w*b, x*c, -y*d, -z*a)),
-        math.fsum((w*c, -x*b, y*a, -z*d)),
-        math.fsum((w*d, x*a, y*b, z*c)),
-    ])
-    if delta[3] == 0 and next(c for c in delta[:3] if c != 0) < 0:
-        delta = -delta
+        reference = vector(base, 4)
+        quaternion(reference, strict=True)
+    delta = _local_delta(reference, edited)
     return quaternion(qmul(underlying, slerp(IDENTITY_Q, delta, weight)))

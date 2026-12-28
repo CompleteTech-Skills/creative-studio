@@ -83,6 +83,34 @@ class SampledRotationTests(unittest.TestCase):
                     actual = compose_rotation(r * reference, e * edited, .5, 'REPLACE')
                     self.assert_orientation(actual, qmatrix(reference) @ midpoint)
 
+    def check_midpoint(self, reference, edited, axis):
+        midpoint = qmatrix(axis_angle(axis, math.pi / 2))
+        for r, e in product((1, -1), repeat=2):
+            with self.subTest(r=r, e=e, mode='ADD'):
+                actual = compose_rotation([0, 0, 0, 1], e * edited, .5, 'ADD', base=r * reference)
+                self.assert_orientation(actual, midpoint)
+            with self.subTest(r=r, e=e, mode='REPLACE'):
+                actual = compose_rotation(r * reference, e * edited, .5, 'REPLACE')
+                self.assert_orientation(actual, qmatrix(reference) @ midpoint)
+
+    def test_half_turn_before_normalization_and_adjacent_dots(self):
+        reference = np.full(4, .5)
+        scale = 2877269 / 16777216
+        for direction in (0, -1, 1):
+            with self.subTest(direction=direction):
+                edited = np.array([1, 2, 2, -5]) * scale
+                if direction:
+                    edited[0] = math.nextafter(scale, direction)
+                axis = np.array([3, 4, 3])
+                self.check_midpoint(reference, edited, -axis if direction < 0 else axis)
+
+    def test_half_turn_axis_and_dot_survive_product_underflow(self):
+        t = 2.0**-600
+        # The dot is zero and local X is positive t squared, so keep negative Y.
+        self.check_midpoint(np.array([0, t, 0, 1]), np.array([0, -1, -t, t]), [0, -1, 0])
+        # A negative dot of -t squared takes precedence over positive local X.
+        self.check_midpoint(np.array([-t, 0, 0, 1]), np.array([t, 1, 0, 0]), [0, -1, 0])
+
     def test_invalid_inputs_rejected_even_at_endpoints(self):
         identity = [0, 0, 0, 1]
         for bad in ([0, 0, 0, 0], [0, 0, 0, 2], [float('nan'), 0, 0, 1], [float('inf'), 0, 0, 1]):
