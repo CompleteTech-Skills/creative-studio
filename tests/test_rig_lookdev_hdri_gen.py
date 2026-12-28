@@ -627,6 +627,20 @@ class CommandTests(unittest.TestCase):
         self.assertEqual(listing['presets'][SKY]['parameters']['turbidity']['default'], 2.5)
         self.assertEqual(listing['width'], [128, 2048])
 
+    def test_module_generates_from_repository_root(self):
+        result = subprocess.run(
+            [sys.executable, '-E', '-S', '-m', 'scripts.lookdev_hdri_gen', 'generate',
+             '--preset', CHECKER, '--width', '128', '--name', 'dome', '--output', str(self.output)],
+            cwd=ROOT, capture_output=True, text=True, timeout=120)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        report = json.loads((self.output / 'report.json').read_bytes())
+        self.assertEqual(report, json.loads(result.stdout))
+        for key, digest in zip(('hdr', 'exr'), DIGESTS[CHECKER][:2]):
+            data = (self.output / report['files'][key]['file']).read_bytes()
+            self.assertEqual(hashlib.sha256(data).hexdigest(), digest)
+            record = json.loads((self.output / report['files'][key]['record']).read_bytes())
+            verify_texture_document(record, data)
+
     def test_an_existing_output_is_kept(self):
         self.output.mkdir()
         self.rejects('HDRI_EXISTS')
@@ -801,9 +815,21 @@ class StudioHDRTests(unittest.TestCase):
             hdri.recipe('studio_softbox_3point', width=2064)
 
     def test_studio_import_from_repository_root(self):
-        subprocess.run([sys.executable, '-S', '-E', '-c',
-                        'from scripts.lookdev_hdri_gen import studio_softbox_3point, encode_rgbe; '
-                        'encode_rgbe(studio_softbox_3point(8, 4))'], cwd=ROOT, check=True)
+        program = """
+import sys
+from scripts.lookdev_hdri_gen import studio_softbox_3point, encode_rgbe
+from scripts.lookdev_hdri_gen import synthesize, texture_records, write_set
+
+encode_rgbe(studio_softbox_3point(8, 4))
+spec, files = synthesize('studio_softbox_3point', width=128)
+write_set(sys.argv[1], spec, files, texture_records(spec, files, 'studio'))
+"""
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory).resolve() / 'studio'
+            subprocess.run([sys.executable, '-S', '-E', '-c', program, str(output)],
+                           cwd=ROOT, check=True, timeout=120)
+            report = json.loads((output / 'report.json').read_bytes())
+            self.assertEqual(report['recipe'], hdri.recipe(STUDIO, width=128))
 
     def test_placement_dynamic_range_orientation_and_seam(self):
         width, height = 360, 180

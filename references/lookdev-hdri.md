@@ -99,9 +99,14 @@ given. The license is `NOASSERTION` unless `--license` is given.
 
 ## Python
 
-```python
-from lookdev_hdri_gen import synthesize, texture_records, write_set
+Run these examples from the repository root. The first creates a new set in
+`textures/noon`, so that folder must be absent.
 
+```python
+from pathlib import Path
+from scripts.lookdev_hdri_gen import synthesize, texture_records, write_set
+
+Path('textures').mkdir(exist_ok=True)
 spec, files = synthesize('physical_sky_day', width=512, parameters={'turbidity': 4})
 records = texture_records(spec, files, 'noon', folder='textures/noon')
 write_set('textures/noon', spec, files, records)
@@ -116,7 +121,7 @@ separately from the pixel recipe. The recipe hash covers only the recipe.
 ```python
 import json
 from pathlib import Path
-from lookdev_hdri_gen import synthesize
+from scripts.lookdev_hdri_gen import synthesize
 
 report = json.loads(Path('textures/noon/report.json').read_bytes())
 recipe = report['recipe']
