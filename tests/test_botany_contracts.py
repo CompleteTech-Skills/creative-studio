@@ -585,6 +585,45 @@ class CommandTests(unittest.TestCase):
         sample = json.dumps(wind(gusts=[gust(), gust(2, .1)])).replace('"share": 0.1', '"share": 1e-400')
         self.fails(self.write(sample.encode()), ['BOTANY_SCHEMA'], '/gusts/1/share')
 
+    def test_cli_exact_root_spacing(self):
+        sample = vine(target=None, extensions=[], roots_m=[[0, 0, 0], ['gap', 0, 0]], stem_spacing_m='spacing')
+        for gap, spacing, valid in (
+                ('0.029999999999999999', '0.03', False),
+                ('0.030000000000000000', '0.03', True),
+                ('0.03', '0.0300000000000000001', False),
+                ('3.00000000000000001e-2', '0.0300000000000000001', True)):
+            with self.subTest(gap=gap, spacing=spacing):
+                source = json.dumps(sample).replace('"gap"', gap).replace('"spacing"', spacing)
+                path = self.write(source.encode())
+                if valid:
+                    self.assertTrue(self.run_cli('validate', '--file', path)['ok'])
+                else:
+                    self.fails(path, ['BOTANY_SPACING'], '/roots_m/1')
+
+    def test_cli_bounded_distance_precision(self):
+        sample = json.dumps(vine(target=None, extensions=[], roots_m=[['x', 0, 0], [0.03, 0, 0]]))
+        for token in ('1e-513', '1e-999999999999999999999', '0.01' + '0' * 510 + '1'):
+            with self.subTest(token=token):
+                self.fails(self.write(sample.replace('"x"', token).encode()), ['BOTANY_LIMIT'], '/roots_m/0/0')
+        path = self.write(sample.replace('"x"', '1e-512').encode())
+        self.fails(path, ['BOTANY_SPACING'], '/roots_m/1')
+
+    def test_cli_exact_stem_dimensions(self):
+        sample = json.dumps(tree(trunk_radius_m='radius', min_twig_radius_m=.3))
+        path = self.write(sample.replace('"radius"', '0.30000000000000001').encode())
+        self.assertTrue(self.run_cli('validate', '--file', path)['ok'])
+        self.write(PAYLOAD, 'wall.obj')
+        for sample, field, token, code, asset in (
+                (vine(standoff_m=.004), 'standoff_m', '0.0039999999999999999', 'BOTANY_RADIUS', '/standoff_m'),
+                (vine(stem_spacing_m=.008), 'stem_radius_m', '0.0040000000000000001',
+                 'BOTANY_SPACING', '/stem_spacing_m'),
+                (tree(height_m=100), 'min_twig_radius_m', '0.00099999999999999999',
+                 'BOTANY_RADIUS', '/min_twig_radius_m')):
+            with self.subTest(field=field):
+                sample[field] = 'dimension'
+                source = json.dumps(sample).replace('"dimension"', token)
+                self.fails(self.write(source.encode()), [code], asset)
+
     def test_examples(self):
         answers = {}
         for path in sorted(EXAMPLES.glob('*.json')):
@@ -709,9 +748,10 @@ class CommandTests(unittest.TestCase):
                                 capture_output=True, text=True, timeout=60)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(json.loads(result.stderr)['error']['code'], 'BOTANY_DEPENDENCY')
-        # The later solvers rely on every one of these.
-        self.assertEqual(json.loads(result.stdout), dict(
-            schema_version=1, implementation_version='1.0.0',
+        result = json.loads(result.stdout)
+        self.assertEqual(result['tolerances'], dict(unit=1e-6))
+        self.assertEqual(result['plant'], dict(
+            implementation_version='1.0.0',
             contracts=['botany-tree-spec', 'botany-leaf-spec', 'botany-vine-spec', 'botany-wind-spec'],
             axes=dict(up='+Y', forward='+Z', gravity='-Y', stem_origin='ground-center', leaf_length='+Y',
                       leaf_width='X', leaf_upper_side='+Z', wind_direction='X-Z-toward-which-it-blows'),
@@ -723,16 +763,12 @@ class CommandTests(unittest.TestCase):
             texture_sizes_px=[64, 128, 256, 512, 1024, 2048, 4096],
             limits=dict(recursion_depth=12, segments=25000, vine_nodes=25000, stem_vertices=500000,
                         leaf_triangles=250000, vine_roots=64, harmonics=16, harmonic=64, keys_per_loop=7200, loop_s=120,
-                        height_m=150, length_m=1000, extensions=32, file_bytes=256 * 1024**2, total_bytes=1024**3,
-                        record_bytes=1024**2),
+                        height_m=150, length_m=1000, distance_decimal_places=512, extensions=32,
+                        file_bytes=256 * 1024**2, total_bytes=1024**3, record_bytes=1024**2),
             tolerances=dict(unit=1e-5, thinnest_twig_per_height=1e-5, keys_per_cycle=8),
-            standalone=dict(contracts=['botany-tree-spec', 'botany-wind-spec'],
-                            limits=dict(depth=12, max_segments=25000, harmonics=64, record_bytes=1024**2),
-                            wind_direction='unit vector [X, Z]', phase_units='radians', tolerances=dict(unit=1e-6)),
             implemented=['strict-contract-validation', 'hash-bound-payload-verification'],
             not_implemented=['tree-growth', 'bark-meshes', 'leaf-textures', 'crowns', 'vine-growth', 'wind-animation',
-                             'blender-scatter'],
-            network_calls=False))
+                             'blender-scatter']))
 
     def test_validation_needs_neither_numpy_nor_pillow(self):
         code = ("import sys\nfor name in ('numpy', 'PIL', 'bpy'): sys.modules[name] = None\nimport botany\n"
@@ -857,8 +893,17 @@ class StandaloneContractTests(unittest.TestCase):
             result = run('capabilities')
             self.assertEqual(result.returncode, 0, result.stderr)
             capabilities = json.loads(result.stdout)
-            self.assertEqual(set(capabilities['contracts']), {TREE, WIND, LEAF, VINE})
-            self.assertEqual(set(capabilities['standalone']['contracts']), {TREE, WIND})
+            self.assertEqual(capabilities['schema_version'], 1)
+            self.assertEqual(capabilities['contracts'], [TREE, WIND])
+            self.assertEqual(capabilities['presets'], ['pine_conifer', 'broadleaf_oak', 'bonsai', 'palm', 'desert_shrub'])
+            self.assertEqual(capabilities['phyllotaxis'], ['alternate', 'opposite', 'whorled', 'fibonacci'])
+            self.assertEqual(capabilities['limits'], dict(depth=12, max_segments=25000, harmonics=64,
+                                                         record_bytes=1024**2))
+            self.assertEqual(capabilities['wind_direction'], 'unit vector [X, Z]')
+            self.assertEqual(capabilities['phase_units'], 'radians')
+            self.assertEqual(capabilities['implemented'], ['contract-validation'])
+            self.assertEqual(capabilities['not_implemented'], ['geometry', 'animation', 'leaf', 'vine'])
+            self.assertIs(capabilities['network_calls'], False)
             for value in (standalone_tree(), standalone_wind()):
                 path.write_text(json.dumps(value))
                 result = run('validate', '--file', str(path))

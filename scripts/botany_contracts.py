@@ -35,7 +35,7 @@ TEXTURE_SIZES = (64, 128, 256, 512, 1024, 2048, 4096)
 # Before export the solver must budget stems, caps and all crown LODs together against Model3D limits.
 LIMITS = dict(recursion_depth=12, segments=25_000, vine_nodes=25_000, stem_vertices=500_000,
               leaf_triangles=250_000, vine_roots=64, harmonics=16, harmonic=64, keys_per_loop=7200, loop_s=120,
-              height_m=150, length_m=1000, extensions=32,
+              height_m=150, length_m=1000, distance_decimal_places=512, extensions=32,
               **{name: MODEL3D_LIMITS[name] for name in ('file_bytes', 'total_bytes')})
 # Floors instead of "above zero", so that dividing by a size cannot overflow.
 SMALLEST_M = 1e-5
@@ -310,17 +310,31 @@ def _stem_budget(pieces, sides, where):
            expected=LIMITS['stem_vertices'], observed=vertices)
 
 
+def _distance(value, where):
+    """Convert the original decimal to an exact fraction after schema range checks."""
+    number = _decimal(value)
+    if number.is_zero():
+        return Fraction(0)
+    # The schema bounds the magnitude, but a tiny coordinate can have an enormous denominator.
+    _check(number.as_tuple().exponent >= -LIMITS['distance_decimal_places'], 'LIMIT',
+           'Too many decimal places for a distance.', where, expected=LIMITS['distance_decimal_places'])
+    return Fraction(number)
+
+
 def _tree(value):
     _unit(value['light_direction'], '/light_direction')
     _check(value['max_segments'] >= value['recursion_depth'], 'BUDGET',
            'Every round of growth needs at least one segment.', '/max_segments', expected=value['recursion_depth'],
            observed=value['max_segments'])
-    thinnest = value['min_twig_radius_m']
-    _check(thinnest < value['trunk_radius_m'], 'RADIUS', 'The trunk must be thicker than the thinnest twig.',
+    thinnest = _distance(value['min_twig_radius_m'], '/min_twig_radius_m')
+    trunk = _distance(value['trunk_radius_m'], '/trunk_radius_m')
+    height = _distance(value['height_m'], '/height_m')
+    _check(thinnest < trunk, 'RADIUS', 'The trunk must be thicker than the thinnest twig.',
            '/min_twig_radius_m')
-    _check(thinnest >= value['height_m'] * THINNEST_PER_HEIGHT * (1 - 1e-9), 'RADIUS',
+    minimum = height * Fraction(_decimal(THINNEST_PER_HEIGHT))
+    _check(thinnest >= minimum, 'RADIUS',
            'Twigs this thin lose their shape in the 32-bit coordinates of a tree this high.', '/min_twig_radius_m',
-           expected=value['height_m'] * THINNEST_PER_HEIGHT, observed=thinnest)
+           expected=float(minimum), observed=value['min_twig_radius_m'])
     phyllotaxis = value['phyllotaxis']
     _check((phyllotaxis['mode'] == 'whorled') == (phyllotaxis['whorl_size'] is not None), 'PHYLLOTAXIS',
            'A whorled plant, and no other, states its whorl size.', '/phyllotaxis/whorl_size')
@@ -351,21 +365,25 @@ def _vine(value):
     target = value['target']
     _check(target is None or (target['type'] == 'collider') == (target['collider_id'] is not None), 'TARGET',
            'A collider, and no mesh, states its ID in the physics world.', '/target/collider_id')
-    radius, spacing = value['stem_radius_m'], value['stem_spacing_m']
-    _check(radius <= value['standoff_m'], 'RADIUS', 'A stem thicker than its standoff would cut into the surface.',
-           '/standoff_m', expected=radius, observed=value['standoff_m'])
+    radius = _distance(value['stem_radius_m'], '/stem_radius_m')
+    spacing = _distance(value['stem_spacing_m'], '/stem_spacing_m')
+    standoff = _distance(value['standoff_m'], '/standoff_m')
+    _check(radius <= standoff, 'RADIUS', 'A stem thicker than its standoff would cut into the surface.',
+           '/standoff_m', expected=value['stem_radius_m'], observed=value['standoff_m'])
     _check(2 * radius <= spacing, 'SPACING', 'Stems this close would cut into each other.', '/stem_spacing_m',
-           expected=2 * radius, observed=spacing)
+           expected=2 * value['stem_radius_m'], observed=value['stem_spacing_m'])
     roots = value['roots_m']
     _check(len(roots) <= value['max_nodes'] // 2, 'BUDGET', 'Every root needs at least two points.', '/max_nodes',
            expected=2 * len(roots), observed=value['max_nodes'])
     # Compare decimal distances exactly. A small gap can lose significant digits far from the origin.
-    roots = [[Fraction(str(component)) for component in root] for root in roots]
-    minimum_squared = Fraction(str(spacing)) ** 2
+    roots = [[_distance(component, f'/roots_m/{index}/{axis}') for axis, component in enumerate(root)]
+             for index, root in enumerate(roots)]
+    minimum_squared = spacing ** 2
     for index, root in enumerate(roots):
         for other in roots[:index]:
             _check(sum((a - b)**2 for a, b in zip(root, other)) >= minimum_squared, 'SPACING',
-                   'Two roots are closer together than stem_spacing_m.', f'/roots_m/{index}', expected=spacing)
+                   'Two roots are closer together than stem_spacing_m.', f'/roots_m/{index}',
+                   expected=value['stem_spacing_m'])
     _stem_budget(value['max_nodes'], value['stem_sides'], '/stem_sides')
 
 

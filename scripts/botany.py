@@ -18,18 +18,20 @@ from rig_errors import RigError, decode_json, open_payload, require
 
 def capabilities():
     """Report the contracts and what is not built yet; the answer is the same on every computer."""
-    return dict(schema_version=1, implementation_version=VERSION, contracts=list(KINDS), axes=AXES,
-                presets=list(PRESETS), silhouettes=list(SILHOUETTES), phyllotaxis=PHYLLOTAXIS,
-                texture_sizes_px=list(TEXTURE_SIZES), limits=dict(LIMITS, record_bytes=MAX_RECORD_BYTES),
-                tolerances=dict(unit=UNIT_TOLERANCE, thinnest_twig_per_height=THINNEST_PER_HEIGHT,
-                                keys_per_cycle=KEYS_PER_CYCLE),
-                standalone=dict(contracts=[TREE, WIND], limits=STANDALONE_LIMITS,
-                                wind_direction='unit vector [X, Z]', phase_units='radians',
-                                tolerances=dict(unit=STANDALONE_UNIT_TOLERANCE)),
-                implemented=['strict-contract-validation', 'hash-bound-payload-verification'],
-                not_implemented=['tree-growth', 'bark-meshes', 'leaf-textures', 'crowns', 'vine-growth',
-                                 'wind-animation', 'blender-scatter'],
-                network_calls=False)
+    plant = dict(implementation_version=VERSION, contracts=list(KINDS), axes=AXES,
+                 presets=list(PRESETS), silhouettes=list(SILHOUETTES), phyllotaxis=PHYLLOTAXIS,
+                 texture_sizes_px=list(TEXTURE_SIZES), limits=dict(LIMITS, record_bytes=MAX_RECORD_BYTES),
+                 tolerances=dict(unit=UNIT_TOLERANCE, thinnest_twig_per_height=THINNEST_PER_HEIGHT,
+                                 keys_per_cycle=KEYS_PER_CYCLE),
+                 implemented=['strict-contract-validation', 'hash-bound-payload-verification'],
+                 not_implemented=['tree-growth', 'bark-meshes', 'leaf-textures', 'crowns', 'vine-growth',
+                                  'wind-animation', 'blender-scatter'])
+    # The original v1 fields describe standalone records, including phases in radians.
+    return dict(schema_version=1, contracts=[TREE, WIND], presets=list(PRESETS), phyllotaxis=list(PHYLLOTAXIS),
+                limits=STANDALONE_LIMITS, wind_direction='unit vector [X, Z]', phase_units='radians',
+                tolerances=dict(unit=STANDALONE_UNIT_TOLERANCE),
+                implemented=['contract-validation'], not_implemented=['geometry', 'animation', 'leaf', 'vine'],
+                network_calls=False, plant=plant)
 
 
 @contextmanager

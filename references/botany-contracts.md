@@ -38,14 +38,21 @@ wind kinds. The presence of `units` selects this format. Both schemas reject mix
 
 Standalone inputs accept integral decimals such as `12.0` for counts. They have no `id`,
 `version` or `extensions`. Successful validation returns `ok`, `schema_version` and `kind`.
-See `standalone` in the capabilities output for their limits.
+The top level of `capabilities` describes these standalone records. For example,
+`limits.harmonics` is 64 and `phyllotaxis` lists the mode names.
 
 ### Plant documents
 
 The examples and the rest of this guide describe the format with `id` and `version`.
+See `plant` in the capabilities output for all four kinds, their limits and the angles for
+each mode. In particular, `plant.limits.harmonics` allows 16 gusts per wind record.
 Every field is required except `extensions`, and a part that does not apply is null. Write integer
 fields without a decimal point or exponent. Field suffixes give units in meters (`_m`), degrees
 (`_deg`) or seconds (`_s`). Directions must have length 1 within 0.00001, so write six decimals.
+
+For comparisons between tree and vine dimensions, the validator uses the decimal values
+as written. Use at most 512 decimal places after applying any exponent to nonzero heights,
+radii, root coordinates, standoff and spacing.
 
 Version 1 can grow only by optional fields, whose absence means "not stated". A field that needs
 another axis or reference says so itself.
