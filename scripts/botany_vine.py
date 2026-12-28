@@ -36,19 +36,8 @@ def _unit(a):
 
 
 def _closest_edge(p, a, b):
-    # Shared edges must produce identical points regardless of face winding.
-    if b < a:
-        a, b = b, a
     edge = _sub(b, a)
     return _add(a, _mul(edge, _dot(_sub(p, a), edge) / _dot(edge, edge)))
-
-
-def _edge_roundoff(*dots):
-    if isinstance(dots[0], Fraction):
-        return 0
-    # The edge predicates subtract products of dot products. Allow for
-    # rounding in both the dot products and their subsequent multiplication.
-    return 16 * math.ulp(1.0) * max(map(abs, dots)) ** 2
 
 
 def _closest(p, a, b, c):
@@ -62,28 +51,20 @@ def _closest(p, a, b, c):
     if d3 >= 0 and d4 <= d3:
         return b
     vc = d1*d4 - d3*d2
-    if vc <= _edge_roundoff(d1, d2, d3, d4) and d1 >= 0 and d3 <= 0:
+    if vc <= 0 and d1 >= 0 and d3 <= 0:
         return _closest_edge(p, a, b)
     cp = _sub(p, c)
     d5, d6 = _dot(ab, cp), _dot(ac, cp)
     if d6 >= 0 and d5 <= d6:
         return c
     vb = d5*d2 - d1*d6
-    if vb <= _edge_roundoff(d1, d2, d5, d6) and d2 >= 0 and d6 <= 0:
+    if vb <= 0 and d2 >= 0 and d6 <= 0:
         return _closest_edge(p, a, c)
     va = d3*d6 - d5*d4
-    if va <= _edge_roundoff(d3, d4, d5, d6) and d4-d3 >= 0 and d5-d6 >= 0:
+    if va <= 0 and d4-d3 >= 0 and d5-d6 >= 0:
         return _closest_edge(p, b, c)
     denom = 1 / (va + vb + vc)
     return _add(a, _add(_mul(ab, vb*denom), _mul(ac, vc*denom)))
-
-
-def _exact_distance2(point, face):
-    # Reproject from the original coordinates. Converting a rounded nearest
-    # point to fractions would preserve the very error we need to resolve.
-    p, a, b, c = (tuple(map(Fraction, v)) for v in (point, *face[:3]))
-    delta = _sub(p, _closest(p, a, b, c))
-    return _dot(delta, delta)
 
 
 class _Surface:
@@ -118,36 +99,25 @@ class _Surface:
             for y in range(center[1]-1, center[1]+2):
                 for z in range(center[2]-1, center[2]+2):
                     candidates.update(self.cells.get((x, y, z), ()))
+        # Thin faces can lose most of the significant digits in the
+        # barycentric products, even for interior hits. Keep the projection
+        # and distance exact until the winning point is known.
+        p = tuple(map(Fraction, point))
+        limit = Fraction(self.cell)**2
         result = None
-        best = None
-        limit = self.cell**2
-        limit_exact = None
-        best_scale = self.cell
         for index in sorted(candidates):
             a, b, c, normal = self.faces[index]
-            nearest = _closest(point, a, b, c)
-            delta = _sub(point, nearest)
+            nearest = _closest(p, *(tuple(map(Fraction, v)) for v in (a, b, c)))
+            delta = _sub(p, nearest)
             distance = _dot(delta, delta)
-            # Projection can lose precision even near zero on large faces.
-            # Use the coordinate scale to trigger exact comparison, never
-            # to declare a tie. The initial radius limit is inclusive.
-            scale = max(abs(x) for v in (point, a, b, c) for x in v)
-            error = 64 * math.ulp(max(scale, best_scale))
-            exact = None
-            if math.isclose(distance, limit, abs_tol=error * (math.sqrt(limit) + error)):
-                if limit_exact is None:
-                    limit_exact = (Fraction(self.cell)**2 if best is None else
-                                   _exact_distance2(point, self.faces[best]))
-                exact = _exact_distance2(point, self.faces[index])
-                if exact > limit_exact or (exact == limit_exact and best is not None):
-                    continue
-            elif distance > limit:
-                continue
-            best = index
-            best_scale = scale
-            limit, limit_exact = distance, exact
-            result = nearest, normal
-        return result
+            # Include the radius boundary and retain the first face on ties.
+            if distance < limit or (distance == limit and result is None):
+                limit = distance
+                result = nearest, normal
+        if result is not None:
+            nearest, normal = result
+            return tuple(map(float, nearest)), normal
+        return None
 
 
 def grow_vines(triangles, roots, *, standoff_m=0.05, step_m=0.15,

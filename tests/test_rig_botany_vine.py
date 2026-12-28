@@ -81,6 +81,34 @@ class VineTests(unittest.TestCase):
                 paths = grow_vines([wall_face], [(x, 0, 0)], steps=0, search_radius_m=1)
                 self.assertEqual(len(paths), count)
 
+    def test_thin_face_search_radius(self):
+        radius = 0.001
+        for height in (1e-6, 1e-8):
+            face = ((0, 0, 0), (1, 0, 0), (1, height, 0))
+            expected = (0.75, height / 4, 0)
+            for i in range(3):
+                with self.subTest(height=height, rotation=i):
+                    faces = [face[i:] + face[:i]]
+                    for z in (radius, 0.0):
+                        paths = grow_vines(faces, [(*expected[:2], z)], steps=0,
+                                           standoff_m=0, search_radius_m=radius)
+                        self.assertEqual(len(paths), 1)
+                        self.assertEqual(paths[0][0][0], expected)
+                    outside = (*expected[:2], math.nextafter(radius, math.inf))
+                    self.assertEqual(grow_vines(faces, [outside], steps=0,
+                                                search_radius_m=radius), [])
+
+    def test_thin_face_ties_follow_input_order(self):
+        thin = ((0, 0, 0), (1, 0, 0), (1, 1e-6, 0))
+        broad = ((0, 0, .002), (1, 0, .002), (1, .01, .002))
+        for faces in ([thin, broad], [broad, thin]):
+            for z, expected in ((.001, faces[0]), (math.nextafter(.001, 0), thin),
+                                (math.nextafter(.001, math.inf), broad)):
+                with self.subTest(first=faces[0], z=z):
+                    paths = grow_vines(faces, [(.75, 2.5e-7, z)], steps=0,
+                                       standoff_m=0, search_radius_m=.002)
+                    self.assertEqual(paths[0][0][0][2], expected[0][2])
+
     def test_shared_edge_ties_follow_input_order(self):
         first = ((1, 0, 0), (0, 0, 0), (1, 1, 0))
         second = ((0, 0, 0), (1, 0, 0), (0, 0, 1))
