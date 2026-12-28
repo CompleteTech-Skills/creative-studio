@@ -23,6 +23,17 @@ class WorkflowTests(unittest.TestCase):
                 for runner in re.findall(r'(?m)^    runs-on: (.+)$', text):
                     self.assertRegex(runner, r'self-hosted|^macos-')
 
+    def test_foreground_runs_on_self_hosted_linux_with_native_checks(self):
+        text = WORKFLOWS['decomposition-foreground.yml']
+        for event in ('pull_request', 'workflow_dispatch'):
+            self.assertRegex(text, rf'(?m)^  {event}:$')
+        self.assertIn('group: ${{ github.workflow }}-${{ github.ref }}', text)
+        self.assertIn('cancel-in-progress: true', text)
+        self.assertIn('runs-on: [self-hosted, linux, x64, cs-linux]', text)
+        self.assertIn('-s tests -p test_decomposition_foreground.py ', text)
+        self.assertIn('-s tests/optional -p test_decomposition_foreground_backend.py ', text)
+        self.assertIn("HATCH_FOREGROUND_BACKEND_TEST: '1'", text)
+
     def test_every_job_has_a_time_limit(self):
         for name, text in WORKFLOWS.items():
             with self.subTest(name=name):

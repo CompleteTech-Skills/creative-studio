@@ -1,10 +1,17 @@
 name: Optional foreground instance segmentation
-on: [push, pull_request, workflow_dispatch]
+on:
+  pull_request:
+  schedule:
+    - cron: '17 6 * * 1,4'
+  workflow_dispatch:
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
 permissions:
   contents: read
 jobs:
   foreground:
-    runs-on: ubuntu-24.04
+    runs-on: [self-hosted, linux, x64, cs-linux]
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
