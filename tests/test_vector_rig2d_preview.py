@@ -18,6 +18,7 @@ from PIL.PngImagePlugin import PngInfo
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'scripts'))
+import rig_errors
 from vector_rig2d_preview import generate_review
 from vector_nineslice import stretch
 from vector_multidpi_bake import bake_multidpi
@@ -90,6 +91,38 @@ class PreviewTests(unittest.TestCase):
                     self.generate()
                 self.manifest = original
                 Image.new('RGBA', (10, 8)).save(self.path / 'sheet@2x.png')
+
+    def test_rejects_sheet_replaced_after_path_check(self):
+        sheet = self.path / 'sheet@2x.png'
+        replacement = self.path / 'replacement.png'
+        Image.new('RGBA', (10, 8), 'red').save(replacement)
+        link = self.path / 'link.png'
+        try:
+            link.symlink_to(replacement.name)
+        except OSError as exc:
+            self.skipTest(f'Symlinks unavailable ({exc.errno})')
+
+        safe_path = rig_errors.safe_path
+
+        def replace_after_check(root, name, **kwargs):
+            target = safe_path(root, name, **kwargs)
+            if name == sheet.name and link.is_symlink():
+                link.replace(sheet)
+            return target
+
+        with mock.patch.object(rig_errors, 'safe_path', replace_after_check):
+            with self.assertRaises(ValueError):
+                self.generate()
+        self.assertTrue(sheet.is_symlink())
+
+    def test_rejects_rgb_profile_on_grayscale_png(self):
+        profile = ImageCms.ImageCmsProfile(ImageCms.createProfile('sRGB')).tobytes()
+        for mode, path in [('L', self.frame), ('LA', self.path / 'sheet@1x.png')]:
+            with self.subTest(mode=mode):
+                Image.new(mode, (5, 4)).save(path, icc_profile=profile)
+                with self.assertRaisesRegex(ValueError, 'ICC profile must match'):
+                    self.generate()
+                Image.new('RGBA', (5, 4)).save(path)
 
     def test_margins(self):
         for margins in ((3, 1, 2, 1), (-1, 1, 1, 1), (1.5, 1, 1, 1)):

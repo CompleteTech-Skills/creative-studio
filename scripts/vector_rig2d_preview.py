@@ -11,12 +11,11 @@ import argparse
 import base64
 import io
 import json
-import os
 from pathlib import Path
-import stat
 
 from PIL import Image, ImageCms, UnidentifiedImageError
-from vector_nineslice import _png_for_decode, _prepare_png_conversion, _sides
+from rig_errors import open_payload
+from vector_nineslice import _png_for_decode, _png_icc_profile, _prepare_png_conversion, _sides
 
 MAX_BYTES = 16 * 1024 * 1024
 MAX_PIXELS = 16 * 1024 * 1024
@@ -24,13 +23,9 @@ MAX_SIDE = 4096
 
 
 def _read(path, limit):
-    try:
-        if not stat.S_ISREG(os.lstat(path).st_mode):
-            raise ValueError('Input must be a regular file.')
-        with open(path, 'rb') as stream:
-            data = stream.read(limit + 1)
-    except OSError as exc:
-        raise ValueError('Cannot read input.') from exc
+    path = Path(path)
+    with open_payload(path.parent, path.name) as (stream, _):
+        data = stream.read(limit + 1)
     if len(data) > limit:
         raise ValueError('Input exceeds byte limit.')
     return data
@@ -45,10 +40,8 @@ def _png(path):
             if (not 0 < width <= MAX_SIDE or not 0 < height <= MAX_SIDE
                     or width * height > MAX_PIXELS or getattr(image, 'n_frames', 1) != 1):
                 raise ValueError('PNG dimensions or frame count exceed limits.')
+            profile = _png_icc_profile(data, image.info)
             _prepare_png_conversion(data, image.info, transparency)
-            profile = image.info.get('icc_profile')
-            if 'icc_profile' in image.info and not profile:
-                raise ValueError('Invalid PNG ICC profile.')
             # Untagged pixels are treated as sRGB. Reject other PNG color
             # declarations when no ICC transform is available.
             if not profile and 'srgb' not in image.info:
@@ -61,7 +54,7 @@ def _png(path):
             rgba = image.convert('RGBA')
             if profile:
                 try:
-                    rgba = ImageCms.profileToProfile(rgba, ImageCms.ImageCmsProfile(io.BytesIO(profile)),
+                    rgba = ImageCms.profileToProfile(rgba, profile,
                                                      ImageCms.createProfile('sRGB'), outputMode='RGBA')
                 except (ImageCms.PyCMSError, OSError, TypeError, ValueError) as exc:
                     raise ValueError('Invalid or unsupported PNG ICC profile.') from exc
