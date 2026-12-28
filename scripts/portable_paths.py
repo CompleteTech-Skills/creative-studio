@@ -12,6 +12,15 @@ _RESERVED = {'con', 'prn', 'aux', 'nul', 'conin$', 'conout$',
 _WINDOWS_DEVICE = re.compile(r'CON|CONIN[$]|CONOUT[$]|PRN|AUX|NUL|COM[0-9¹²³]|LPT[0-9¹²³]', re.I)
 
 
+def name_keys(name):
+    """Keys for case and Unicode composition aliases of one component."""
+    # Composition can change which side of a combining mark a folded iota lands on.
+    # Folding can introduce combining marks, so compare every result in NFD.
+    yield 'direct', unicodedata.normalize('NFD', name.casefold())
+    for form in ('NFC', 'NFD'):
+        yield form, unicodedata.normalize('NFD', unicodedata.normalize(form, name).casefold())
+
+
 def _windows_stem(component):
     # Win32 ignores spaces immediately before the first extension separator.
     return component.split('.', 1)[0].rstrip(' ')
