@@ -1,0 +1,68 @@
+"""Sampled NLA rotation composition, checked on all three basis vectors."""
+import math
+from pathlib import Path
+import sys
+import unittest
+
+import numpy as np
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
+from nla_evaluator import compose_rotation
+from rig_errors import RigError
+from rig_math import axis_angle, qmatrix, qmul
+
+
+class SampledRotationTests(unittest.TestCase):
+    def assert_orientation(self, actual, expected):
+        np.testing.assert_allclose(qmatrix(actual) @ np.eye(3), expected @ np.eye(3), atol=1e-12)
+
+    def test_add_uses_local_delta_in_noncommuting_order(self):
+        base = axis_angle([1, 0, 0], .7)
+        delta = axis_angle([0, 1, 0], 1.1)
+        edited = qmul(base, delta)
+        underlying = axis_angle([0, 0, 1], -.8)
+        for weight in (0, .5, 1):
+            with self.subTest(weight=weight):
+                expected = qmatrix(underlying) @ qmatrix(axis_angle([0, 1, 0], 1.1 * weight))
+                self.assert_orientation(compose_rotation(underlying, edited, weight, 'ADD', base=base), expected)
+
+    def test_antipodal_and_replace_shortest_arc(self):
+        base = axis_angle([1, 0, 0], .6)
+        underlying = axis_angle([0, 0, 1], -.4)
+        for weight in (0, .3, 1):
+            self.assert_orientation(compose_rotation(underlying, -base, weight, 'ADD', base=base), qmatrix(underlying))
+        a = axis_angle([0, 0, 1], math.radians(-10))
+        b = -axis_angle([0, 0, 1], math.radians(12))
+        for weight in (0, .5, 1):
+            expected = qmatrix(axis_angle([0, 0, 1], math.radians(-10 + 22 * weight)))
+            self.assert_orientation(compose_rotation(a, b, weight, 'REPLACE'), expected)
+
+    def test_smoothstep_sampled_transition(self):
+        underlying = axis_angle([1, 0, 0], .4)
+        base = axis_angle([0, 0, 1], .3)
+        edited = qmul(base, axis_angle([0, 1, 0], .8))
+        for i in range(9):
+            t = i / 8
+            weight = t * t * (3 - 2 * t)
+            expected = qmatrix(underlying) @ qmatrix(axis_angle([0, 1, 0], .8 * weight))
+            self.assert_orientation(compose_rotation(underlying, edited, weight, 'ADD', base=base), expected)
+
+    def test_invalid_inputs_rejected_even_at_endpoints(self):
+        identity = [0, 0, 0, 1]
+        for bad in ([0, 0, 0, 0], [0, 0, 0, 2], [float('nan'), 0, 0, 1], [float('inf'), 0, 0, 1]):
+            for position in ('underlying', 'edited', 'base'):
+                args = dict(underlying=identity, edited=identity, base=identity, weight=0, mode='ADD')
+                args[position] = bad
+                with self.subTest(bad=bad, position=position), self.assertRaises(RigError):
+                    compose_rotation(**args)
+        for weight in (-.01, 1.01, float('nan'), float('inf')):
+            with self.subTest(weight=weight), self.assertRaises(RigError):
+                compose_rotation(identity, identity, weight, 'REPLACE')
+        with self.assertRaises(RigError):
+            compose_rotation(identity, identity, .5, 'ADD')
+        with self.assertRaises(RigError):
+            compose_rotation(identity, identity, .5, 'MULTIPLY')
+
+
+if __name__ == '__main__':
+    unittest.main()
