@@ -26,8 +26,9 @@ from rig_models import Geometry, validate_geometry
 def _name(value, fallback):
     value = value or fallback
     require(isinstance(value, str) and 0 < len(value) <= 4096
-            and value == value.strip() and all(ord(c) >= 32 and ord(c) != 127 for c in value),
-            'MODEL3D_EXPORT_NAME', 'Names must be bounded single-line strings without surrounding whitespace.')
+            and value == value.strip()
+            and all(ord(c) >= 32 and ord(c) != 127 and not '\ud800' <= c <= '\udfff' for c in value),
+            'MODEL3D_EXPORT_NAME', 'Names must be bounded single-line Unicode text without surrounding whitespace.')
     return value
 
 

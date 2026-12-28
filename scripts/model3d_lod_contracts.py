@@ -122,6 +122,12 @@ def validate_lods(value):
                   'target_met must follow from the triangle counts.')
             check(part['max_error_m'] <= part['error_bound_m'], 'A measured error cannot exceed its bound.')
             check(part['watertight'] == (part['boundary_edges'] == 0), 'Watertight means exactly zero boundary edges.')
+            if part['open_boundary_preserved']:
+                check(part['boundary_edges'] == source['boundary_edges'],
+                      'A preserved boundary must have the same edge count as the source.')
+            else:
+                check(item['level'] != 0, 'LOD0 must preserve its own boundary.')
+                check(not (part['watertight'] and source['watertight']), 'Two empty boundaries always match.')
             check(part['two_manifold'] == (part['nonmanifold_edges'] == part['pinch_vertices'] == 0),
                   'Two-manifold means no nonmanifold edge and no pinch vertex.')
         previous = item

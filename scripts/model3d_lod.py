@@ -1140,8 +1140,8 @@ def main(argv=None):
     except ImportError:
         report = RigError('MODEL3D_DEPENDENCY', 'Install requirements-rig.txt, and Pillow for textured models.',
                           stage='lod').report
-    except (OSError, RuntimeError):
-        # Path loops raise either type. The system message can hold local paths, so leave it out.
+    except (OSError, RuntimeError, UnicodeError):
+        # Filesystem and encoding errors can include local paths or source text.
         report = RigError('MODEL3D_IO', 'Cannot read the model or write the destination.', stage='lod').report
     print(json.dumps(dict(ok=False, error=report), indent=2), file=sys.stderr)
     return 2

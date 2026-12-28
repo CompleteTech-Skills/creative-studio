@@ -936,7 +936,7 @@ class PublishTests(LodCase):
                 self.refuses('MODEL3D_EXPORT_ROUNDTRIP',
                              lambda: export_lods(chain, self.root / channel, name='square', format='gltf'))
 
-    def test_numeric_mesh_id_returns_private_json(self):
+    def triangle_gltf(self):
         points = np.array([[0., 0, 0], [1, 0, 0], [0, 1, 0]])
         mesh = Mesh('triangle', points, np.array([[0, 1, 2]]))
         lod.export_mesh(Geometry([mesh], [MATERIAL]), self.root / 'input', format='gltf')
@@ -945,20 +945,45 @@ class PublishTests(LodCase):
         part = document['meshes'][0]
         attributes = part['primitives'][0]['attributes']
         part['primitives'][0]['attributes'] = {'POSITION': attributes['POSITION']}
-        part['extras']['hatchMeshId'] = 7
-        source.write_text(json.dumps(document), encoding='utf-8')
+        return source, document
+
+    def assert_private_failure(self, source, code, *options):
         destination = self.root / 'out'
         result = subprocess.run([sys.executable, str(ROOT / 'scripts/model3d_lod.py'),
-                                 '--file', str(source), '--destination', str(destination)],
+                                 '--file', str(source), '--destination', str(destination), *options],
                                 capture_output=True, text=True)
         self.assertEqual(result.returncode, 2, result.stderr)
         self.assertEqual(result.stdout, '')
         report = json.loads(result.stderr)
         self.assertFalse(report['ok'])
-        self.assertEqual(report['error']['code'], 'MODEL3D_LOD_INPUT')
+        self.assertEqual(report['error']['code'], code)
         self.assertIsNone(report['error']['asset'])
         self.assertNotIn(self.root.name, result.stderr)
         self.assertFalse(destination.exists())
+        return result.stderr
+
+    def test_numeric_mesh_id_returns_private_json(self):
+        source, document = self.triangle_gltf()
+        document['meshes'][0]['extras']['hatchMeshId'] = 7
+        source.write_text(json.dumps(document), encoding='utf-8')
+        self.assert_private_failure(source, 'MODEL3D_LOD_INPUT')
+
+    def test_surrogate_obj_names_return_private_json(self):
+        source, document = self.triangle_gltf()
+        for key, surrogate in (('meshes', '\ud800'), ('materials', '\udfff')):
+            with self.subTest(key=key):
+                modified = copy.deepcopy(document)
+                modified[key][0]['name'] = 'private-name' + surrogate
+                source.write_text(json.dumps(modified), encoding='utf-8')
+                error = self.assert_private_failure(source, 'MODEL3D_EXPORT_NAME', '--format', 'obj')
+                self.assertNotIn('private-name', error)
+
+    def test_unicode_export_error_returns_private_json(self):
+        source, _ = self.triangle_gltf()
+        error = UnicodeEncodeError('utf-8', '\ud800', 0, 1, str(self.root))
+        with mock.patch.object(lod, 'export_lods', side_effect=error):
+            self.fails('MODEL3D_IO', '--file', source, '--destination', self.root / 'out')
+        self.assertFalse((self.root / 'out').exists())
 
     def test_oversized_uv_returns_private_json(self):
         source = self.root / 'large.obj'
@@ -1200,6 +1225,23 @@ bpy.ops.wm.save_as_mainfile(filepath=sys.argv[-1])
         # Binary multiplication alone would round this exact share up to eight.
         self.assertEqual(triangle_target(100, .07), 7)
 
+    def test_record_checks_boundary_preservation_against_source(self):
+        chain = generate_lods(Geometry([grid(4), grid(4, mesh_id='second', offset=5.)], [MATERIAL]))
+        record = export_lods(chain, self.root / 'sheets', name='sheets')
+        source, fine, coarse = (level['meshes'][1] for level in record['levels'])
+        with self.subTest(case='source compares with itself'):
+            source['open_boundary_preserved'] = False
+            self.refuses('MODEL3D_LOD_RECORD', lambda: validate_lods(record))
+        source['open_boundary_preserved'] = True
+        # Even equal counts can describe different outlines.
+        fine['open_boundary_preserved'] = False
+        validate_lods(record)
+        fine['boundary_edges'] = coarse['boundary_edges'] = source['boundary_edges'] - 2
+        with self.subTest(case='preserved must match the source, not the preceding level'):
+            self.refuses('MODEL3D_LOD_RECORD', lambda: validate_lods(record))
+        coarse['open_boundary_preserved'] = False
+        validate_lods(record)
+
     def test_record_rejects_inconsistent_claims(self):
         valid = export_lods(self.chain, self.root / 'out', name='ball')
         self.assertIsNone(valid['source'])
@@ -1228,6 +1270,10 @@ bpy.ops.wm.save_as_mainfile(filepath=sys.argv[-1])
             with self.assertRaises(RigError) as caught:
                 validate_lods(record)
             self.assertIn(caught.exception.report['code'], ('MODEL3D_LOD_RECORD', 'MODEL3D_LOD_SCHEMA'))
+        with self.subTest(case='closed source gains a boundary'):
+            broken('MODEL3D_LOD_RECORD', part(boundary_edges=3, watertight=False))
+        with self.subTest(case='both boundaries are empty'):
+            broken('MODEL3D_LOD_RECORD', part(open_boundary_preserved=False))
         broken('RIG_NONFINITE', part(max_error_m=float('nan')))
         report = broken('MODEL3D_LOD_SCHEMA', lambda record: record.update({'private-key': 1}))
         self.assertNotIn('private-key', json.dumps(report))
