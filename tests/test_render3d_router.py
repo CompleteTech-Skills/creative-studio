@@ -33,7 +33,8 @@ class RouterTests(unittest.TestCase):
         workers = [self.cpu, Worker('gpu-a', 'gpu')]
         self.assertEqual(select_worker(workers, 1024, 1024, 128, True,
                                        force_cpu=True, allow_cross_device=True).worker, self.cpu)
-        result = select_worker([self.cpu], 512, 512, 16, False, gpu_required=True)
+        result = select_worker([self.cpu], 512, 512, 16, False, gpu_required=True,
+                               allow_cross_device=True)
         self.assertIsNone(result.worker)
         self.assertIn('GPU', result.reason)
         with self.assertRaises(ValueError):
@@ -62,6 +63,17 @@ class RouterTests(unittest.TestCase):
                                         preferred_device='gpu').worker)
         self.assertEqual(select_worker([self.cpu], 512, 512, 16, False,
                                        preferred_device='gpu', allow_cross_device=True).worker, self.cpu)
+
+    def test_gpu_requirement_respects_device_authorization(self):
+        workers = [self.cpu, self.gpu]
+        result = select_worker(workers, 512, 512, 16, False, gpu_required=True)
+        self.assertIsNone(result.worker)
+        self.assertIn('conflict', result.reason.lower())
+        self.assertIn('cross-device', result.reason.lower())
+        self.assertEqual(select_worker(workers, 512, 512, 16, False,
+                                       gpu_required=True, allow_cross_device=True).worker, self.gpu)
+        self.assertEqual(select_worker(workers, 512, 512, 16, False,
+                                       gpu_required=True, preferred_device='gpu').worker, self.gpu)
 
     def test_duplicate_ids_rejected(self):
         with self.assertRaises(ValueError):

@@ -71,7 +71,11 @@ def select_worker(workers, width, height, samples, has_transmission_or_gi, *,
         raise ValueError('worker IDs must be unique')
 
     strict = 'cpu' if force_cpu else 'gpu' if gpu_required else None
-    allowed = {strict} if strict else ({'cpu', 'gpu'} if allow_cross_device else {preferred_device})
+    allowed = {'cpu', 'gpu'} if allow_cross_device else {preferred_device}
+    if strict:
+        allowed &= {strict}
+        if not allowed:
+            return Selection(None, f'{strict.upper()} requirement conflicts with authorized {preferred_device.upper()} device; explicitly permit cross-device routing.')
     candidates = [worker for worker in workers if worker.available and worker.device in allowed]
     if not candidates:
         if strict:
