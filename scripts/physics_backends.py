@@ -16,6 +16,7 @@ from fractions import Fraction
 from physics_timing import bracket as timing_bracket, clock as timing_clock, interpolate as interpolate_state, rational
 from physics_rigid import blender_initial_overlap, initial_overlap_message
 import hashlib
+from itertools import chain
 import json
 import math
 import os
@@ -440,10 +441,11 @@ def _rss(pid):
     return 0
 
 
-def _tree_size(root):
+def _tree_size(*roots):
     total = 0
     count = 0
-    for directory, names, files in os.walk(root, followlinks=False):
+    walks = (os.walk(root, followlinks=False) for root in roots)
+    for directory, names, files in chain.from_iterable(walks):
         require(not any((Path(directory) / name).is_symlink() for name in names),
                 'PHYSICS_WORKER_OUTPUT', 'Worker produced an unexpected linked directory.')
         for name in files:
@@ -617,7 +619,9 @@ def _run_process(command, root, *, memory_bytes, output_bytes, timeout=None, dea
     process = None
 
     def output_size():
-        return _tree_size(root) + (_tree_size(environment_root) if environment_root is not None and environment_root != root else 0)
+        if environment_root is None or environment_root == root:
+            return _tree_size(root)
+        return _tree_size(root, environment_root)
 
     def check_deadline():
         if cancel_token is not None and cancel_token.is_set():

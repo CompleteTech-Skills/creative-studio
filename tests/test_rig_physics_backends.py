@@ -950,6 +950,30 @@ class PhysicsBackendAdmissionTests(unittest.TestCase):
                 [sys.executable, '-I', '-c', code], self.root, timeout=5, memory_bytes=1024**3,
                 output_bytes=65536, environment_root=Path(runtime)))
 
+    def test_separate_worker_home_shares_file_limit(self):
+        with tempfile.TemporaryDirectory() as runtime:
+            home = Path(runtime)
+            # The two process logs bring the workspace to 32 files.
+            for index in range(30):
+                (self.root / str(index)).touch()
+            for index in range(physics.MAX_FILES):
+                (home / str(index)).touch()
+
+            def run():
+                physics._run_process([sys.executable, "-I", "-c", "pass"], self.root,
+                    timeout=5, memory_bytes=1024**3, output_bytes=65536, environment_root=home)
+
+            run()  # Exactly MAX_FILES + 32 is allowed.
+            (home / "extra").touch()
+            for status in (None, 0):
+                with self.subTest(first_poll=status), patch.object(physics, "guarded_worker") as worker, \
+                        patch.object(physics, "_stop"), patch.object(physics, "_rss", return_value=0):
+                    process = worker.return_value.__enter__.return_value
+                    process.poll.side_effect = [status, 0]
+                    process.returncode = 0
+                    error_code(self, "PHYSICS_RESOURCE_LIMIT", run)
+                    process.poll.assert_called_once_with()
+
     def test_default_slot_stays_shared_and_isolation_is_opt_in(self):
         with patch.object(physics.tempfile,'gettempdir',return_value=str(self.root)):
             with patch.dict(os.environ):
