@@ -281,28 +281,33 @@ class RigDirectAuthorityTests(unittest.TestCase):
         rig.manifest['skeleton'] = skeleton_from_heads([
             dict(id='b1', role='root', parent=None, head=[0., 0., 0.], tail=[0., 1., 0.])])
         d, x = 2. ** -24, 2. ** 29
-        bent = dict(head=[0., 0., 0.], tail=[d, d, 0.])
-        moved = dict(head=[x, 0., 0.], tail=[x, d, 0.])
+        tail_bend = dict(head=[0., 0., 0.], tail=[d, d, 0.])
+        head_bend = dict(head=[d, 1.-d, 0.], tail=[0., 1., 0.])
 
         def apply(source, edits):
             correction = self.correction(source, 'root')
             correction['edits'] = edits
             return apply_rig_corrections(source, correction, persist=False)[0]
 
-        bend = dict(operation='bone-update', target='b1', value=bent)
-        move = dict(operation='bone-update', target='b1', value=moved)
-        separate = apply(apply(rig, [bend]), [move])
-        expected = evaluate_fk(separate.skeleton)['b1']
-        np.testing.assert_allclose(expected[:3, :3], bone_matrix(**bent)[:3, :3], atol=1e-12)
-        for split in (False, True):
-            with self.subTest(split=split):
-                edits = [bend, move] if not split else [
-                    bend, dict(operation='bone-update', target='b1', value={'head': moved['head']}),
-                    dict(operation='bone-update', target='b1', value={'id': 'renamed'}),
-                    dict(operation='bone-update', target='renamed', value={'tail': moved['tail']})]
-                actual = apply(rig, edits)
-                name = 'renamed' if split else 'b1'
-                np.testing.assert_allclose(evaluate_fk(actual.skeleton)[name], expected, atol=1e-12)
+        for field, bent in (('both', tail_bend), ('tail', tail_bend), ('head', head_bend)):
+            # The translation rounds away the bend's horizontal component.
+            moved = {key: [px+x, y, z] for key, (px, y, z) in bent.items()}
+            value = bent if field == 'both' else {field: bent[field]}
+            bend = dict(operation='bone-update', target='b1', value=value)
+            move = dict(operation='bone-update', target='b1', value=moved)
+            separate = apply(apply(rig, [bend]), [move])
+            expected = evaluate_fk(separate.skeleton)['b1']
+            np.testing.assert_allclose(expected[:3, :3], bone_matrix(**bent)[:3, :3], atol=1e-12)
+            first, second = ('tail', 'head') if field == 'tail' else ('head', 'tail')
+            for split in (False, True):
+                with self.subTest(field=field, split=split):
+                    edits = [bend, move] if not split else [
+                        bend, dict(operation='bone-update', target='b1', value={first: moved[first]}),
+                        dict(operation='bone-update', target='b1', value={'id': 'renamed'}),
+                        dict(operation='bone-update', target='renamed', value={second: moved[second]})]
+                    actual = apply(rig, edits)
+                    name = 'renamed' if split else 'b1'
+                    np.testing.assert_allclose(evaluate_fk(actual.skeleton)[name], expected, atol=1e-12)
 
     def test_viewer_single_endpoint_export_matches_sparse_bend(self):
         import json

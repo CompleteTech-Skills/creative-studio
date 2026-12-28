@@ -24,6 +24,10 @@ def _validate_bone_spec(spec):
     validate_contract(bone, 'Bone')
 
 
+def _frame_spec(bone):
+    return {key: deepcopy(bone[key]) for key in ('head', 'tail', 'roll')}
+
+
 def _translation_bounds(original, target):
     # Only the result of adding the displacement is rounded. The spacing
     # above and below a power of two differs, so use both neighbours.
@@ -128,21 +132,28 @@ def _apply_rig_corrections(rig, correction, *, persist=True, resolve_template=No
                     structural_edit=any(field != 'role' and value[field]!=index[target].get(field) for field in value)
                     if structural_edit:rebuild=True
                     require(renamed==target or renamed not in index, 'RIG_BONE_EDIT', 'Renamed bone ID already exists.')
-                    index[target].update(value)
-                    # Compare each completed pair to its own starting position.
-                    # Split edits may straddle renames or edits to other bones.
                     original = original_ids.get(target)
                     fields = {'head', 'tail'}.intersection(value)
+                    current = index[target]
                     if fields and original in translated:
                         pending = pending_endpoints.setdefault(original, set())
+                        prior, frame = translated[original]
+                        # Writing the same endpoint again starts a new move.
+                        # Capture the preceding bend before overwriting it.
+                        if pending & fields:
+                            bent = _frame_spec(current)
+                            if any(bent[k] != prior[k] for k in bent):
+                                prior = frame = bent
+                                translated[original] = (prior, frame)
+                            pending.clear()
                         pending.update(fields)
                         if len(pending) == 2:
-                            current = index[target]
-                            prior, frame = translated[original]
-                            if current['roll'] != prior['roll'] or not _same_translation(prior, current):
-                                frame = {k: deepcopy(current[k]) for k in ('head', 'tail', 'roll')}
-                            translated[original] = ({k: deepcopy(current[k]) for k in ('head', 'tail', 'roll')}, frame)
+                            pair = _frame_spec({**current, **value})
+                            if pair['roll'] != prior['roll'] or not _same_translation(prior, pair):
+                                frame = pair
+                            translated[original] = (pair, frame)
                             pending.clear()
+                    current.update(value)
                     if renamed!=target:
                         if target in original_ids:original_ids[renamed]=original_ids.pop(target)
                         for uncertainty in result.manifest['uncertainties']:
