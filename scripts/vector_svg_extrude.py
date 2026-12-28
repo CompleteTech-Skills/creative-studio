@@ -16,8 +16,8 @@ from typography_caps import MAX_POINTS, _contains, _signed_area2, triangulate_ri
 from vector_svg import Shape, _apply
 
 
-def _source_contacts(rings):
-    """Reject contacts and zero-area rings before affine rounding."""
+def _source_windings(rings):
+    """Validate source contours and return exact winding signs before rounding."""
     def intersects(a, b, c, d):
         if any(max(x, y) < min(z, w) or max(z, w) < min(x, y)
                for x, y, z, w in zip(a, b, c, d)):
@@ -48,10 +48,14 @@ def _source_contacts(rings):
             if any(intersects(a, b, c, d) for c, d in previous):
                 raise ValueError('Outline rings touch or cross.')
         previous.extend(edges)
+    signs = []
     for ring in exact_rings:
-        if sum(a[0] * b[1] - a[1] * b[0]
-               for a, b in zip(ring, ring[1:] + ring[:1])) == 0:
+        area2 = sum(a[0] * b[1] - a[1] * b[0]
+                    for a, b in zip(ring, ring[1:] + ring[:1]))
+        if area2 == 0:
             raise ValueError('Outline has no area.')
+        signs.append(1 if area2 > 0 else -1)
+    return signs
 
 
 def extrude_shape(shape, matrix, meters_per_unit, thickness_m):
@@ -71,7 +75,8 @@ def extrude_shape(shape, matrix, meters_per_unit, thickness_m):
             any(type(v) not in (int, float) or not math.isfinite(v) for v in matrix)):
         raise ValueError('Transform must contain six finite numbers.')
     a, b, c, d = map(Fraction, matrix[:4])
-    if a * d == b * c:
+    determinant = a * d - b * c
+    if determinant == 0:
         raise ValueError('Transform must be nonsingular.')
     if len(shape.subpaths) > MAX_POINTS // 3:
         raise ValueError('Too many SVG contours.')
@@ -97,7 +102,7 @@ def extrude_shape(shape, matrix, meters_per_unit, thickness_m):
                for point in points):
             raise ValueError('Invalid outline coordinate.')
         source_rings.append(points)
-    _source_contacts(source_rings)
+    signs = _source_windings(source_rings)
     rings = []
     for points in source_rings:
         ring = []
@@ -108,8 +113,13 @@ def extrude_shape(shape, matrix, meters_per_unit, thickness_m):
     # Validate all contours before dropping nonzero boundaries that do not
     # change the filled region, so ignored rings cannot hide invalid geometry.
     triangulate_rings(rings)
+    # Positive scale preserves winding. Flipping Y reverses the matrix orientation.
+    orientation = -1 if determinant > 0 else 1
+    for ring, sign in zip(rings, signs):
+        if _signed_area2(ring) * orientation * sign <= 0:
+            raise ValueError("Transform rounding changed outline winding.")
     if shape.fill_rule == 'nonzero':
-        signs = [1 if _signed_area2(r) > 0 else -1 for r in rings]
+        # A common sign change leaves zero winding sums unchanged.
         active = []
         for i, ring in enumerate(rings):
             outside = sum(signs[j] for j, other in enumerate(rings)

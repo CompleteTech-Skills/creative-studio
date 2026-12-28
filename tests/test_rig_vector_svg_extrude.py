@@ -104,6 +104,21 @@ class ExtrusionTests(unittest.TestCase):
                     with self.assertRaisesRegex(ValueError, 'area'):
                         extrude_shape(shape(path_for([points]), rule), IDENTITY, .1, .2)
 
+    def test_winding_reversal_from_translation(self):
+        data = "M-1 -1 L4 -1 L4 1 L-1 1 Z M0 0 L3 1.9e-13 L1 6e-14 Z"
+        for rule in ("nonzero", "evenodd"):
+            item = shape(data, rule)
+            for a, b, c, d, tx, ty in (
+                (1, 0, 0, 1, 0, 1000),
+                (0, 1, 1, 0, 1000, 0),
+            ):
+                matrix = (a, b, c, d, tx, ty)
+                with self.subTest(rule=rule, matrix=matrix):
+                    control = extrude_shape(item, (a, b, c, d, 0, 0), 1, 1)
+                    self.assertEqual(control.triangle_count, 28)
+                    with self.assertRaisesRegex(ValueError, "winding"):
+                        extrude_shape(item, matrix, 1, 1)
+
     def test_singular_transform_before_rounding(self):
         item = shape('M0 0 L1 0 L3 1 Z')
         for matrix in ((1, 3, 0, 0, 0, 0), (1e200, 1e200, 1e200, 1e200, 0, 0)):
