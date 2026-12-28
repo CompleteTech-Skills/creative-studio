@@ -6,7 +6,7 @@ import unittest
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1] / 'scripts'))
 from typography_contracts import CONVENTIONS, LAYOUT
-from typography_layout import layout
+from typography_layout import layout, _geometry, _triangles_overlap
 
 
 def spec(text='A8O&B'):
@@ -52,13 +52,72 @@ class LayoutTests(unittest.TestCase):
         s['alignment'] = 'right'
         self.assertAlmostEqual(layout(s)['glyphs'][0]['origin'][0], -1.2)
 
+
+    def test_join_uses_outgoing_tangent(self):
+        curves = [
+            dict(type='polyline', points_m=[[0, 0], [.9, 0], [.9, 2]], glyph_fit='rigid'),
+            dict(type='cubic_bezier', points_m=[[0, 0], [.3, 0], [.6, 0], [.9, 0],
+                                                [.9, -.5], [.9, -1], [.9, -2]], glyph_fit='rigid'),
+        ]
+        for curve in curves:
+            with self.subTest(curve=curve['type']):
+                s = spec('AA'); s['curve'] = curve
+                g = layout(s)['glyphs'][1]
+                self.assertAlmostEqual(g['center'][0], .9, places=9)
+                self.assertAlmostEqual(g['center'][1], 0, places=9)
+                self.assertAlmostEqual(g['origin'][0], .9, places=9)
+                self.assertAlmostEqual(g['origin'][1], -.3 if curve['type'] == 'polyline' else .3, places=9)
+
+    def test_wrap_leading_and_repeated_spaces(self):
+        for text, expected in [('A  B', [0, 2]), (' B', [1]), ('  B', [0, 1])]:
+            with self.subTest(text=text):
+                s = spec(text); s['line_width_m'] = .6
+                self.assertEqual([g['line'] for g in layout(s)['glyphs']], expected)
+
+    def test_curved_ink_overlap_and_holes(self):
+        s = spec('HH')
+        s['curve'] = dict(type='arc', radius_m=1.01, start_deg=0, sweep_deg=90, glyph_fit='rigid')
+        with self.assertRaisesRegex(ValueError, 'overlap'):
+            layout(s)
+        s['curve'] = dict(type='cubic_bezier', points_m=[[0, 0], [.3, 0], [.6, 0], [.9, 0],
+                                                          [.9, .3], [.9, .6], [.9, 2]], glyph_fit='rigid')
+        with self.assertRaisesRegex(ValueError, 'overlap'):
+            layout(s)
+        # A triangle inside O's counter does not intersect its filled triangles.
+        _, _, faces = _geometry('O')
+        hole = ((.25, .3), (.3, .3), (.275, .35))
+        self.assertFalse(any(_triangles_overlap(hole, face) for face in faces))
+        self.assertFalse(_triangles_overlap(((0, 0), (1, 0), (0, 1)),
+                                            ((1, 0), (1, 1), (0, 1))))
+
+    def test_svg_nonzero_winding_for_overlaps_and_counter(self):
+        def winding(rings, x, y):
+            count = 0
+            for ring in rings:
+                for (x1, y1), (x2, y2) in zip(ring, ring[1:] + ring[:1]):
+                    cross = (x2-x1)*(y-y1) - (x-x1)*(y2-y1)
+                    if y1 <= y < y2 and cross > 0: count += 1
+                    if y2 <= y < y1 and cross < 0: count -= 1
+            return count
+        s = spec('ii'); s['tracking_em'] = -.2
+        glyphs = layout(s)['glyphs']
+        rings = [ring for g in glyphs for ring in g['contours']]
+        ink_point = glyphs[0]['triangles'][0]
+        x, y = (sum(p[i] for p in ink_point)/3 for i in (0, 1))
+        self.assertEqual(abs(winding(rings, x, y)), 2)
+        rings = layout(spec('O'))['glyphs'][0]['contours']
+        self.assertEqual(winding(rings, .3, .35), 0)
+        guide = (pathlib.Path(__file__).resolve().parents[1] / 'references/typography-contracts.md').read_text()
+        self.assertIn('use the nonzero fill rule', guide)
+
     def test_curves_and_errors(self):
-        s = spec('AA'); s['curve'] = dict(type='arc', radius_m=2, start_deg=0, sweep_deg=90, glyph_fit='rigid')
+        s = spec('AA'); s['tracking_em'] = .2; s['curve'] = dict(type='arc', radius_m=2, start_deg=0, sweep_deg=90, glyph_fit='rigid')
         r = layout(s)
         for i, g in enumerate(r['glyphs']):
-            theta = (.3 + .6*i)/2
+            theta = (.3 + .8*i)/2
             self.assertAlmostEqual(g['center'][0], 2*math.cos(theta))
             self.assertAlmostEqual(g['center'][1], 2*math.sin(theta))
+        s['tracking_em'] = 0
         s['curve'] = dict(type='cubic_bezier', points_m=[[0,0],[.1,0],[.2,0],[4,0]], glyph_fit='rigid')
         r = layout(s)
         self.assertAlmostEqual(r['glyphs'][1]['center'][0] - r['glyphs'][0]['center'][0], .6, places=5)

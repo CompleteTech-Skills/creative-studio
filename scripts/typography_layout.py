@@ -46,7 +46,7 @@ def _lines(text, width, size, tracking):
     for paragraph in text.split('\n'):
         remaining = paragraph
         while width is not None and _width(remaining, size, tracking) > width + 1e-9:
-            candidates = [i for i, ch in enumerate(remaining) if ch == ' ' and i > 0
+            candidates = [i for i, ch in enumerate(remaining) if ch == ' '
                           and _width(remaining[:i], size, tracking) <= width + 1e-9]
             if not candidates:
                 raise ValueError('A word exceeds the line width.')
@@ -114,6 +114,12 @@ class _Path:
             angle = math.radians(c['start_deg']) + sign*distance/c['radius_m']
             return ((c['radius_m']*math.cos(angle), c['radius_m']*math.sin(angle)),
                     (-sign*math.sin(angle), sign*math.cos(angle)))
+        # Integration and advance arithmetic can round the same join differently.
+        join = bisect_right(self.ends, distance)
+        for j in (join-1, join):
+            if 0 < j < len(self.ends)-1 and math.isclose(distance, self.ends[j], rel_tol=1e-12, abs_tol=1e-12):
+                distance = self.ends[j]
+                break
         index = min(bisect_right(self.ends, distance)-1, len(self.parts)-1)
         part = self.parts[index]; d = distance-self.ends[index]
         if self.kind == 'polyline':
@@ -174,6 +180,11 @@ def layout(record):
             faces = [[transform(p) for p in face] for face in triangles]
             points = [p for ring in rings for p in ring]; all_points.extend(points)
             bounds = _bounds(points)
+            if path and path.kind in ('arc', 'cubic_bezier') and bounds:
+                for previous in output:
+                    if previous['bounds'] and _boxes_overlap(bounds, previous['bounds']):
+                        if any(_triangles_overlap(a, b) for a in faces for b in previous['triangles']):
+                            raise ValueError('Glyph ink overlaps on the curve.')
             output.append(dict(character=ch, line=line_no, origin=origin, center=center,
                                advance=advance, contours=rings, triangles=faces, bounds=bounds))
             cursor += advance
@@ -190,3 +201,22 @@ def layout(record):
 def _bounds(points):
     return (min(x for x,y in points), min(y for x,y in points),
             max(x for x,y in points), max(y for x,y in points)) if points else None
+
+
+def _boxes_overlap(a, b):
+    return a[0] < b[2] and b[0] < a[2] and a[1] < b[3] and b[1] < a[3]
+
+
+def _triangles_overlap(a, b):
+    """Separating-axis test for positive-area intersection; touching is allowed."""
+    for triangle in (a, b):
+        for i, p in enumerate(triangle):
+            q = triangle[(i+1) % 3]
+            axis = (p[1]-q[1], q[0]-p[0])
+            # Translate first to avoid cancellation for curves far from the origin.
+            pa = [(v[0]-p[0])*axis[0] + (v[1]-p[1])*axis[1] for v in a]
+            pb = [(v[0]-p[0])*axis[0] + (v[1]-p[1])*axis[1] for v in b]
+            tolerance = 1e-12 * max(max(pa)-min(pa), max(pb)-min(pb))
+            if min(max(pa), max(pb)) - max(min(pa), min(pb)) <= tolerance:
+                return False
+    return True

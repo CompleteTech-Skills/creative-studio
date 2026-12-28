@@ -251,7 +251,7 @@ font and returns `glyphs`, ink `bounds`, and `svg_path`. Each glyph has its
 character, line index, baseline origin and advance midpoint in metres, advance,
 contours, CCW triangles and ink bounds. Bounds are `(min_x, min_y, max_x,
 max_y)` or null for no ink. The SVG path contains only numeric coordinates and
-path commands, so text cannot introduce markup; use an even-odd fill rule.
+path commands, so text cannot introduce markup; use the nonzero fill rule to preserve overlapping ink and counters.
 No text or attributes are embedded in it.
 
 The built-in face has a small, fixed pair-kerning table in the layout module;
@@ -259,7 +259,7 @@ other pairs have zero kerning. Wrapping, justification, tracking and leading
 follow the line rules above. Arc lengths are analytic; cubic lengths use
 adaptive numerical integration and inversion, and polyline joins use the
 outgoing direction. Rigid placements rotate at each advance midpoint. The
-helper rejects text that cannot fit the curve and does not open font files or
-support bent glyphs. It does not check glyph overlap or folds on tight curves;
-a downstream consumer must check these before using the geometry. SVG preview
+helper rejects text that cannot fit the curve and overlapping filled glyphs on
+arcs and cubic curves. Rigid glyphs cannot fold individually; polyline overlap
+is not checked. It does not open font files or support bent glyphs. SVG preview
 has not been visually reviewed, and this helper does not produce 3D meshes.
