@@ -115,8 +115,28 @@ class SamplingTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, 'could not place distractor'):
                     sampler.sample_frame(spec, seed=1, frame_index=0, max_attempts=4)
 
+    def test_support_roundoff_preserves_reconstructed_faces(self):
+        surface = 0.1
+        self.spec['tabletop'] = {'min': [0, surface, 0], 'max': [1, surface, 1]}
+        for height in (0.5, 0.4):
+            with self.subTest(height=height):
+                self.spec['hero'] = {'min': [0, -1, 0], 'max': [1, 0, 1]}
+                self.spec['distractors'] = [{'id': 'box', 'size': [1, height, 1]}]
+                result = sampler.sample_frame(self.spec, seed=1, frame_index=0, max_attempts=1)
+                obj = result['distractors'][0]
+                center = obj['translation'][1]
+                bottom = obj['bounds']['min'][1]
+                self.assertEqual(bottom, center - height / 2)
+                self.assertAlmostEqual(bottom, surface, delta=math.ulp(center))
+                self.assertEqual(obj['bounds']['max'][1], center + height / 2)
+
+                # Even a one-float intrusion into the reconstructed box blocks placement.
+                self.spec['hero']['max'][1] = math.nextafter(bottom, math.inf)
+                with self.assertRaisesRegex(ValueError, 'within 1 attempts'):
+                    sampler.sample_frame(self.spec, seed=1, frame_index=0, max_attempts=1)
+
     def test_center_must_be_inside_and_supported(self):
-        for surface, height in ((1e9, 1.6e-7), (0.1, 0.5), (0.1, 0.4)):
+        for surface, height in ((1e9, 1.6e-7), (0.1, 1e16)):
             with self.subTest(surface=surface, height=height):
                 self.spec['tabletop'] = {'min': [0, surface, 0], 'max': [1, surface, 1]}
                 self.spec['hero'] = {'min': [-2, -2, -2], 'max': [-1, -1, -1]}
