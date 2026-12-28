@@ -1,0 +1,54 @@
+"""Offline display-referred swatch histogram and clipping contracts."""
+from pathlib import Path
+import sys
+import unittest
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
+from pbr_library_swatches import swatch_metrics
+
+
+class SwatchMetricsTests(unittest.TestCase):
+    def test_boundary_and_foreground(self):
+        pixels = [[(1., 0., 0.)] + [(0.5, 0.5, 0.5)] * 4 + [(1., 1., 1.)] * 10]
+        mask = [[True] * 5 + [False] * 10]
+        result = swatch_metrics(pixels, mask)
+        self.assertEqual(result['foreground_pixels'], 5)
+        self.assertEqual(result['clipped_pixels'], 1)
+        self.assertEqual(result['clipped_channels'], [1, 0, 0])
+        self.assertEqual(result['clipped_fraction'], .2)
+        self.assertFalse(result['blown_out'])
+        self.assertEqual([sum(h) for h in result['histograms']], [5, 5, 5])
+        self.assertEqual(result['histograms'][0][255], 1)
+        pixels[0][1] = (0., 1., 1.)
+        result = swatch_metrics(pixels, mask)
+        self.assertEqual(result['clipped_pixels'], 2)
+        self.assertEqual(result['clipped_channels'], [1, 1, 1])
+        self.assertTrue(result['blown_out'])
+
+    def test_histograms_distinguish_equal_means_and_repeat(self):
+        mask = [[True, True]]
+        a = [[(0., 0., 0.), (1., 1., 1.)]]
+        b = [[(.5, .5, .5), (.5, .5, .5)]]
+        self.assertEqual(sum(p[0] for p in a[0]), sum(p[0] for p in b[0]))
+        self.assertNotEqual(swatch_metrics(a, mask)['histograms'], swatch_metrics(b, mask)['histograms'])
+        self.assertEqual(swatch_metrics(a, mask), swatch_metrics(a, mask))
+
+    def test_empty_selection(self):
+        result = swatch_metrics([[(1., 1., 1.)]], [[False]])
+        self.assertEqual(result['foreground_pixels'], 0)
+        self.assertIsNone(result['clipped_fraction'])
+        self.assertIsNone(result['blown_out'])
+        self.assertEqual([sum(h) for h in result['histograms']], [0, 0, 0])
+
+    def test_invalid_inputs(self):
+        for pixels, mask in [([], []), ([[(0., 0., 0.)]], [[]]),
+                             ([[(0., 0., 0.)]], [[1]]),
+                             ([[(0., 0.)]], [[True]]),
+                             ([[(float('nan'), 0., 0.)]], [[False]]),
+                             ([[(float('inf'), 0., 0.)]], [[True]]),
+                             ([[(1.01, 0., 0.)]], [[True]]),
+                             ([[(-.01, 0., 0.)]], [[True]]),
+                             ([[(True, 0., 0.)]], [[True]]),
+                             ([[(0., 0., 0.)], []], [[True], []])]:
+            with self.subTest(pixels=pixels, mask=mask), self.assertRaises(ValueError):
+                swatch_metrics(pixels, mask)
