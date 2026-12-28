@@ -53,6 +53,18 @@ class LayoutTests(unittest.TestCase):
         self.assertAlmostEqual(layout(s)['glyphs'][0]['origin'][0], -1.2)
 
 
+    def test_justify_retained_spaces_at_wrap(self):
+        s = spec('A B  C'); s['line_width_m'] = 2.2; s['alignment'] = 'justify'
+        glyphs = layout(s)['glyphs']
+        first = [g for g in glyphs if g['line'] == 0]
+        self.assertEqual(''.join(g['character'] for g in first), 'A B ')
+        for space in (first[1], first[3]):
+            self.assertAlmostEqual(space['advance'], .5)
+            self.assertAlmostEqual(space['center'][0], space['origin'][0] + .25)
+        self.assertAlmostEqual(first[-1]['origin'][0] + first[-1]['advance'], 2.2)
+        self.assertEqual(glyphs[-1]['character'], 'C')
+        self.assertEqual(glyphs[-1]['line'], 1)
+
     def test_join_uses_outgoing_tangent(self):
         curves = [
             dict(type='polyline', points_m=[[0, 0], [.9, 0], [.9, 2]], glyph_fit='rigid'),

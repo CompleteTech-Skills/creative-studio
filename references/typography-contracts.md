@@ -252,7 +252,8 @@ character, line index, baseline origin and advance midpoint in metres, advance,
 contours, CCW triangles and ink bounds. Bounds are `(min_x, min_y, max_x,
 max_y)` or null for no ink. The SVG path contains only numeric coordinates and
 path commands, so text cannot introduce markup; use the nonzero fill rule to preserve overlapping ink and counters.
-No text or attributes are embedded in it.
+No text or attributes are embedded in it. On justified straight lines, a space's
+advance and midpoint include its share of the added width, including at line end.
 
 The built-in face has a small, fixed pair-kerning table in the layout module;
 other pairs have zero kerning. Wrapping, justification, tracking and leading

@@ -164,6 +164,8 @@ def layout(record):
         for i, ch in enumerate(text):
             advance, contours, triangles = _geometry(ch)
             advance *= size
+            if not path and ch == ' ':
+                advance += extra
             if path:
                 distance = cursor+advance/2
                 if distance < 0 or distance > path.length:
@@ -190,7 +192,7 @@ def layout(record):
             cursor += advance
             if i+1 < len(text):
                 cursor += size*(tracking+KERNING.get((ch,text[i+1]), 0))
-                if path or (alignment == 'justify' and ch == ' '): cursor += extra
+                if path: cursor += extra
     commands = []
     for item in output:
         for ring in item['contours']:
