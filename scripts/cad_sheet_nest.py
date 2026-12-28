@@ -79,6 +79,17 @@ def _prepare(points):
                 continue
             if _segments_intersect(poly[i], poly[(i+1)%n], poly[j], poly[(j+1)%n]):
                 raise ValueError('polygon must be simple')
+    area = _area(poly)
+    x1, y1, x2, y2 = _bounds(poly)
+    if abs(area) <= _EPS * max(x2-x1, y2-y1):
+        raise ValueError('polygon has zero area')
+    if area < 0:
+        poly.reverse()
+    return poly
+
+
+def _simplify(points):
+    poly = list(points)
     # Remove redundant collinear vertices before ear clipping.
     changed = True
     while changed and len(poly) > 3:
@@ -89,12 +100,6 @@ def _prepare(points):
                 del poly[i]
                 changed = True
                 break
-    area = _area(poly)
-    x1, y1, x2, y2 = _bounds(poly)
-    if abs(area) <= _EPS * max(x2-x1, y2-y1):
-        raise ValueError('polygon has zero area')
-    if area < 0:
-        poly.reverse()
     return poly
 
 
@@ -125,9 +130,9 @@ def _edges(poly):
         yield u-x, v-y
 
 
-def _valid_placement(placed, triangles, area, expected_edges):
+def _valid_placement(placed, outline, triangles, area, expected_edges):
     # Translation can shear the part even when its area is unchanged.
-    for actual, expected in zip(_edges(placed), expected_edges):
+    for actual, expected in zip(_edges(outline), expected_edges):
         if not all(math.isclose(a, e, rel_tol=_EPS, abs_tol=_EPS)
                    for a, e in zip(actual, expected)):
             return False
@@ -137,7 +142,9 @@ def _valid_placement(placed, triangles, area, expected_edges):
         return False
     try:
         return (math.isclose(_area(placed), area, rel_tol=_EPS) and
-                _prepare(placed) == placed)
+                _prepare(outline) == outline and
+                # Every omitted vertex must still lie on its placed edge.
+                _simplify(outline) == placed)
     except (ValueError, OverflowError):
         return False
 
@@ -162,7 +169,7 @@ def _overlap(a, b, ta, tb):
 
 def polygons_overlap(a, b):
     """Return whether two simple polygons have positive-area intersection."""
-    a, b = _prepare(a), _prepare(b)
+    a, b = _simplify(_prepare(a)), _simplify(_prepare(b))
     return _overlap(a, b, _triangles(a), _triangles(b))
 
 
@@ -171,6 +178,14 @@ def _candidate_stream(xs, ys, bounds, order):
     for dy in ys:
         for dx in xs:
             yield (dy+bounds[1], dx+bounds[0], order, dx, dy)
+
+
+def _upper_bound(size, margin):
+    # Round inward if subtraction would give away part of the far margin.
+    limit = size - margin
+    if Fraction(limit) + Fraction(margin) > size:
+        return math.nextafter(limit, -math.inf)
+    return limit
 
 
 def nest(parts, sheet_width, sheet_height, rotations=(0,), margin=0):
@@ -198,9 +213,9 @@ def nest(parts, sheet_width, sheet_height, rotations=(0,), margin=0):
         raise ValueError('provide 1 to 32 finite rotations')
     if len(parts) > 256:
         raise ValueError('at most 256 parts are supported')
-    # Allow one rounding step at the scale of the usable span, excluding margins.
-    max_width = math.nextafter(width-2*margin, math.inf)
-    max_height = math.nextafter(height-2*margin, math.inf)
+    max_x, max_y = _upper_bound(width, margin), _upper_bound(height, margin)
+    max_width = Fraction(width) - 2*Fraction(margin)
+    max_height = Fraction(height) - 2*Fraction(margin)
     ids, sheets, placements = set(), [], []
     # Keep sums and sheet products representable even beyond float range.
     total_area = Fraction()
@@ -209,16 +224,18 @@ def nest(parts, sheet_width, sheet_height, rotations=(0,), margin=0):
             ident = part['id']
             if not isinstance(ident, str) or not ident or ident in ids:
                 raise ValueError('part IDs must be unique nonempty strings')
-            poly = _prepare(part['polygon'])
+            outline = _prepare(part['polygon'])
         except (KeyError, TypeError) as exc:
             raise ValueError('part must contain id and polygon') from exc
         ids.add(ident)
+        poly = _simplify(outline)
+        indices = {point: i for i, point in enumerate(outline)}
+        corners = [indices[p] for p in poly]
         area = _area(poly)
         if not math.isfinite(area):
             raise ValueError('no representable placement for part: ' + ident)
         total_area += Fraction(area)
         # Rigid transforms preserve triangle connectivity across all candidates.
-        indices = {point: i for i, point in enumerate(poly)}
         faces = [(indices[a], indices[b], indices[c]) for a, b, c in _triangles(poly)]
         variants = []
         for angle in angles:
@@ -229,10 +246,12 @@ def nest(parts, sheet_width, sheet_height, rotations=(0,), margin=0):
             else:
                 rad = math.radians(normalized)
                 c, s = math.cos(rad), math.sin(rad)
-            rotated = [(x*c-y*s, x*s+y*c) for x,y in poly]
+            rotated = [(x*c-y*s, x*s+y*c) for x,y in outline]
             bounds = _bounds(rotated)
-            if bounds[2]-bounds[0] <= max_width and bounds[3]-bounds[1] <= max_height:
-                edges = [(x*c-y*s, x*s+y*c) for x, y in _edges(poly)]
+            if (all(math.isfinite(v) for v in bounds) and
+                    Fraction(bounds[2])-Fraction(bounds[0]) <= max_width and
+                    Fraction(bounds[3])-Fraction(bounds[1]) <= max_height):
+                edges = [(x*c-y*s, x*s+y*c) for x, y in _edges(outline)]
                 variants.append((angle, rotated, bounds, edges))
         if not variants:
             raise ValueError('part does not fit on a sheet: ' + ident)
@@ -253,9 +272,9 @@ def nest(parts, sheet_width, sheet_height, rotations=(0,), margin=0):
                             xs.add(px-qx)
                             ys.add(py-qy)
                 xs = sorted(dx for dx in xs if margin <= dx+bounds[0]
-                            and dx+bounds[2]-margin <= max_width)
+                            and dx+bounds[2] <= max_x)
                 ys = sorted(dy for dy in ys if margin <= dy+bounds[1]
-                            and dy+bounds[3]-margin <= max_height)
+                            and dy+bounds[3] <= max_y)
                 streams.append(_candidate_stream(xs, ys, bounds, order))
             candidates = heapq.merge(*streams)
             if occupied:
@@ -264,11 +283,12 @@ def nest(parts, sheet_width, sheet_height, rotations=(0,), margin=0):
                 candidates = itertools.islice(candidates, limit)
             for _, _, order, dx, dy in candidates:
                 angle, rotated, _, edges = variants[order]
-                placed = [(x+dx, y+dy) for x,y in rotated]
-                triangles = [(placed[a], placed[b], placed[c]) for a, b, c in faces]
+                replay = [(x+dx, y+dy) for x,y in rotated]
+                placed = [replay[i] for i in corners]
+                triangles = [(replay[a], replay[b], replay[c]) for a, b, c in faces]
                 if not any(_overlap(placed, other, triangles, other_triangles)
                            for other, other_triangles in occupied):
-                    if not _valid_placement(placed, triangles, area, edges):
+                    if not _valid_placement(placed, replay, triangles, area, edges):
                         continue
                     chosen = (sheet_index, angle, dx, dy, placed, triangles)
                     break

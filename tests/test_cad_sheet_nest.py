@@ -102,8 +102,48 @@ class NestTests(unittest.TestCase):
         with self.subTest('occupied'):
             self.assertEqual(nest(parts, 3.5e-9, 2e-9)['sheets_used'], 2)
         with self.subTest('margin'):
-            result = nest(parts, 4.5e-9, 3e-9, margin=5e-10)
+            # The rounded top coordinate plus the exact margin exceeds 3e-9.
+            with self.assertRaises(ValueError):
+                nest(parts, 4.5e-9, 3e-9, margin=5e-10)
+            result = nest(parts, 4.5e-9, math.nextafter(3e-9, math.inf), margin=5e-10)
             self.assertEqual(result['sheets_used'], 2)
+
+    def test_collinear_midpoint_replay(self):
+        margin = 2**53
+        side = 2*margin + 8
+        lower = [(0, 0), (6, 0), (6, 2)]
+        upper = [(0, 0), (3, 1), (6, 2), (0, 4)]
+        parts = [{'id': 'lower', 'polygon': lower},
+                 {'id': 'upper', 'polygon': [upper[0], *upper[2:]]}]
+        result = nest(parts, side, side, margin=margin)
+        self.assertEqual(result['sheets_used'], 1)
+        replay = []
+        for ring, placement in zip((lower, upper), result['placements']):
+            dx, dy = placement['translation']
+            replay.append([(x+dx, y+dy) for x, y in ring])
+        self.assertTrue(polygons_overlap(*replay))
+        parts[1]['polygon'] = upper
+        with self.assertRaisesRegex(ValueError, 'representable'):
+            nest(parts, side, side, margin=margin)
+        # A midpoint that stays on the diagonal still permits contact.
+        self.assertEqual(nest(parts, 8, 8)['sheets_used'], 1)
+
+    def test_midpoint_drift_below_edge_tolerance(self):
+        margin = 2**20
+        side = 2*margin + 8
+        # The endpoint survives translation, but the midpoint loses half an ulp.
+        rise = 1 + math.ulp(margin)
+        ring = [(0, 0), (1.5, rise/2), (3, rise), (0, 4)]
+        with self.assertRaisesRegex(ValueError, 'representable'):
+            nest([{'id': 'upper', 'polygon': ring}], side, side, margin=margin)
+
+    def test_no_extra_material_at_large_sheet_edges(self):
+        for width, height in ((2**53, 2), (2, 2**53)):
+            with self.subTest(width=width):
+                parts = [{'id': 'full', 'polygon': rect(width, height)},
+                         {'id': 'extra', 'polygon': rect(2, 2)}]
+                result = nest(parts, width, height)
+                self.assertEqual(result['sheets_used'], 2)
 
     def test_bounds_at_large_margin(self):
         margin = 2**53
