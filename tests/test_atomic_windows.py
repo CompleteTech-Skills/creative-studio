@@ -8,11 +8,35 @@ import types
 import unittest
 from unittest import mock
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / 'scripts'))
 import atomic_windows as windows
 
 
 class WindowsPublicationContracts(unittest.TestCase):
+    def test_package_uses_its_own_windows_stage(self):
+        with mock.patch.object(sys, 'path', [str(ROOT), *sys.path]):
+            from scripts import atomic_publish, atomic_windows
+
+        with mock.patch.object(atomic_windows, 'private_stage') as stage:
+            result = atomic_publish.windows_private_stage('parent', prefix='.hdri-')
+            stage.assert_called_once_with('parent', prefix='.hdri-')
+            self.assertIs(result, stage.return_value)
+
+    def test_package_preserves_windows_rename_diagnostic(self):
+        with mock.patch.object(sys, 'path', [str(ROOT), *sys.path]):
+            from scripts import atomic_windows
+
+        error = OSError('unsupported')
+        error.winerror = 50
+        with mock.patch.dict(sys.modules, {'atomic_publish': None}), \
+             mock.patch.object(atomic_windows, '_api') as api, \
+             mock.patch.object(atomic_windows, '_error', return_value=error):
+            api.return_value.SetFileInformationByHandle.return_value = False
+            with self.assertRaises(OSError) as caught:
+                atomic_windows._rename_handle(123, 'destination')
+            self.assertEqual(caught.exception.errno, errno.ENOTSUP)
+
     def test_unsupported_stage_fails_before_touching_existing_paths(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory); (root / 'original').write_bytes(b'user bytes')
