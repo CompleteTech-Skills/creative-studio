@@ -1,6 +1,7 @@
 """Hash-bound manual corrections; geometry and original sources remain immutable."""
 from __future__ import annotations
 from copy import deepcopy
+import math
 import numpy as np
 from rig_contracts import validate_contract
 from rig_errors import atomic_json, job_lock, object_hash, require, safe_path, sha256
@@ -10,6 +11,27 @@ from rig_skeleton import evaluate_fk, hierarchy_order, skeleton_from_heads, vali
 from rig_math import bone_matrix, decompose
 from rig_ik import validate_controllers
 from rig_skinning import edit_weights, copy_weights, smooth_weights, validate_skin
+
+
+def _validate_bone_spec(spec):
+    # Use the same field constraints as the resulting bone before equality can
+    # hide values such as 1 for True or False for a numeric coordinate.
+    bone=dict(schema_version=1, rest=dict(translation=[0., 0., 0.],
+              rotation=[0., 0., 0., 1.], scale=[1., 1., 1.]), length=1.,
+              evidence=dict(source='human-landmark', reference='Correction', confidence=1.))
+    bone.update(spec)
+    validate_contract(bone, 'Bone')
+
+
+def _same_translation(old, bone):
+    # Bound rounding in the four endpoint values and the two subtractions on
+    # each axis independently. This does not scale tolerance across axes.
+    for oh, ot, nh, nt in zip(old['head'], old['tail'], bone['head'], bone['tail']):
+        dh, dt = nh-oh, nt-ot
+        tolerance = sum(math.ulp(float(x)) for x in (oh, ot, nh, nt, dh, dt)) / 2
+        if abs(dh-dt) > tolerance:
+            return False
+    return True
 
 
 def validate_correction_binding(rig, correction):
@@ -61,6 +83,7 @@ def _apply_rig_corrections(rig, correction, *, persist=True, resolve_template=No
                 require(set(value) <= {'id','role','parent','head','tail','deform','mirror','roll'} and
                         {'role','parent','head','tail','deform'} <= set(value), 'RIG_BONE_EDIT', 'Provide bone role, parent, head, tail and deform flag.')
                 value.update(id=target);value.setdefault('mirror',None);value.setdefault('roll',0.)
+                _validate_bone_spec(value)
                 specs.append(value)
             else:
                 require(target in index, 'RIG_BONE_EDIT', 'Bone does not exist: '+target)
@@ -81,6 +104,7 @@ def _apply_rig_corrections(rig, correction, *, persist=True, resolve_template=No
                 else:
                     require(isinstance(value,dict) and set(value) <= {'id','role','parent','head','tail','deform','mirror','roll'},
                             'RIG_BONE_EDIT', 'Unsupported bone correction field.')
+                    _validate_bone_spec({**index[target], **value})
                     renamed=value.get('id',target)
                     structural_edit=any(field != 'role' and value[field]!=index[target].get(field) for field in value)
                     if structural_edit:rebuild=True
@@ -209,8 +233,7 @@ def _apply_rig_corrections(rig, correction, *, persist=True, resolve_template=No
                         bone['rest']=deepcopy(old['rest']);worlds[name]=old_world[old['id']]
                     else:
                         translated=(old is not None and bone['roll']==old['roll'] and
-                            np.allclose(np.subtract(bone['head'],old['head']),
-                                        np.subtract(bone['tail'],old['tail']), rtol=0, atol=1e-12))
+                            _same_translation(old, bone))
                         if unchanged or translated:
                             world=old_world[old['id']].copy();world[:3,3]=bone['head']
                         else:

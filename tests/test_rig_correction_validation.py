@@ -349,6 +349,48 @@ class ImportedRestCorrectionTests(unittest.TestCase):
         return {p: p.read_bytes() for p in self.rig.root.rglob('*')
                 if p.is_file() and ('revisions' in p.parts or 'source' in p.parts or 'validation' in p.parts)}
 
+    def test_invalid_equal_bone_values_are_rejected_without_writes(self):
+        files = {p: p.read_bytes() for p in self.rig.root.rglob('*')
+                 if p.is_file() and p.name != '.rig.lock'}
+        bone = next(b for b in self.rig.skeleton['bones'] if b['deform'])
+        for value in ({'deform': 1}, {'head': [False if x == 0 else x for x in bone['head']]},
+                      {'roll': False}):
+            # Only use an equal invalid value so equality alone cannot find it.
+            if any(value[k] != bone[k] for k in value):
+                continue
+            with self.subTest(value=value), self.assertRaises(RigError):
+                apply_rig_corrections(self.rig, self.correction([
+                    dict(operation='bone-update', target=bone['id'], value={'role': 'new-role', **value})]))
+            self.assertEqual(files, {p: p.read_bytes() for p in self.rig.root.rglob('*')
+                                     if p.is_file() and p.name != '.rig.lock'})
+            self.assertEqual(load_rig(self.rig.root).manifest['revision'], self.rig.manifest['revision'])
+
+    def test_large_translation_preserves_authored_frame_but_bending_rebuilds(self):
+        import numpy as np
+        from rig_math import decompose
+        from rig_skeleton import evaluate_fk
+        bone = self.rig.skeleton['bones'][-1]
+        world = evaluate_fk(self.rig.skeleton)
+        authored = world[bone['id']].copy()
+        authored[:3, 3] = [0., 0., 0.]
+        bone['rest'] = decompose(np.linalg.inv(world[bone['parent']]) @ authored)
+        bone['head'] = [0., 0., 0.]
+        bone['tail'] = [0., 1.00000000001, 0.]
+        bone['length'] = 1.00000000001
+        self.assertFalse(np.allclose(authored[:3, :3], np.eye(3)))
+        offset = np.array([0., 65535.5, 0.])
+        head = (np.array(bone['head']) + offset).tolist()
+        tail = (np.array(bone['tail']) + offset).tolist()
+        def corrected(tail):
+            return apply_rig_corrections(self.rig, self.correction([
+                dict(operation='bone-update', target=bone['id'], value={'head': head, 'tail': tail})]),
+                persist=False)[0]
+        moved = corrected(tail)
+        np.testing.assert_allclose(evaluate_fk(moved.skeleton)[bone['id']][:3, :3], authored[:3, :3], atol=1e-7)
+        tail[0] += 1e-6
+        bent = corrected(tail)
+        self.assertFalse(np.allclose(evaluate_fk(bent.skeleton)[bone['id']][:3, :3], authored[:3, :3]))
+
     def test_new_root_preserves_existing_world_frames(self):
         import numpy as np
         from rig_skeleton import evaluate_fk
