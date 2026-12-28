@@ -41,12 +41,45 @@ class BloomTests(unittest.TestCase):
             self.assertLess(first[..., 0].flat[1], 0)
             self.assertEqual(first[..., 0].flat[1], second[..., 0].flat[1])
 
-        # The same residual also matters when every channel is nonnegative.
-        image = frame(2)[:1].copy()
-        image[0, 0] = [.09, 0, 0, .3]
-        expected = float((Fraction(.09) - Fraction(.3) * Fraction(.3)) / 9)
-        result = apply_effect(image, doc, alpha='premultiplied')
-        self.assertEqual(result[0, 1, 0], expected)
+        # A distant negative channel selects exact summation. Both paths must
+        # preserve the same excess, including in channels below the peak.
+        for operation, area in ((doc, 9), (effect('bloom', threshold=.3, strength=1), 81)):
+            for peak in (.09, .09000000000000002, .09 + 1024 * math.ulp(.09)):
+                excess = Fraction(peak) - Fraction(.3) ** 2
+                expected = [float(excess / area), float(excess / (2 * area))]
+                image = frame(7)[:1].copy()
+                image[0, 0] = [peak, peak / 2, 0, .3]
+                for distant in (0, -1):
+                    image[0, -1, :2] = distant
+                    for source in (image, image.transpose(1, 0, 2)):
+                        with self.subTest(area=area, peak=peak, distant=distant, shape=source.shape):
+                            result = apply_effect(source, operation, alpha='premultiplied')
+                            np.testing.assert_array_equal(result.reshape(-1, 4)[1, :2], expected)
+
+    def test_premultiplied_cutoff_rounding_to_zero(self):
+        tiny = math.ulp(0.)
+        doc = effect('glow', threshold=tiny, radius_pixels=1)
+        image = frame(5)[:1]
+        image[0, 0] = [5 * tiny, 0, 0, .5]
+        expected = float((Fraction(5 * tiny) - Fraction(tiny) / 2) / 9)
+        for distant in (0, -1):
+            with self.subTest(distant=distant):
+                image[0, -1, 0] = distant
+                result = apply_effect(image, doc, alpha='premultiplied')
+                self.assertEqual(result[0, 1, 0], expected)
+
+    def test_subnormal_excess_survives_bloom_gain(self):
+        cutoff = 2.0**-1019
+        image = frame(2)[:1]
+        for alpha, threshold, coverage in (('straight', cutoff, 1), ('premultiplied', 1, cutoff)):
+            doc = effect('bloom', threshold=threshold, strength=10)
+            for steps in (1, 2):
+                with self.subTest(alpha=alpha, steps=steps):
+                    peak = cutoff + steps * math.ulp(cutoff)
+                    image[0, 0] = [peak, 0, 0, coverage]
+                    expected = float((Fraction(peak) - Fraction(cutoff)) * 10 / 81)
+                    result = apply_effect(image, doc, alpha=alpha)
+                    self.assertEqual(result[0, 1, 0], expected)
 
     def test_signed_halo_combines_with_destination_before_rounding(self):
         doc = effect('glow', threshold=0, radius_pixels=1)

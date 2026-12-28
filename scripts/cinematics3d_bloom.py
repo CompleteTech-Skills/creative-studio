@@ -133,17 +133,23 @@ def _blur(rgb, coverage, threshold, premultiplied, radius, target, strength):
     # Compare in covered units so small alpha cannot overflow straight RGB.
     cutoff = threshold * coverage if premultiplied else threshold
     peak = np.maximum(np.max(rgb, axis=2, keepdims=True), 0)
-    fraction = np.zeros_like(peak)
-    np.divide(np.maximum(peak - cutoff, 0), peak, out=fraction, where=peak > 0)
+    excess = peak - cutoff
+    exact = rgb.min(axis=(0, 1)) < 0
+    # A subnormal excess can round away during averaging before bloom gain.
+    near = (excess > 0) & (excess < np.finfo(np.float64).tiny)
+    if premultiplied and threshold not in (0, 1):
+        # When the excess is no larger than the cutoff, subtraction can
+        # amplify rounding in threshold * coverage. Use the integer product
+        # over this whole range, including a rounded tie. Full coverage is exact.
+        near |= (coverage < 1) & (peak > 0) & (excess >= 0) & (excess <= cutoff)
+    if near.any():
+        exact |= np.any((rgb != 0) & near, axis=(0, 1))
+
+    fraction = np.maximum(excess, 0)
+    np.divide(fraction, peak, out=fraction, where=peak > 0)
     light = rgb * fraction
     if not premultiplied:
         light *= coverage
-    exact = rgb.min(axis=(0, 1)) < 0
-    if premultiplied and threshold:
-        near = (coverage > 0) & (peak > 0) & (peak >= np.nextafter(cutoff, -np.inf)) & (
-            peak <= np.nextafter(cutoff, np.inf))
-        if near.any():
-            exact |= np.any((rgb != 0) & near, axis=(0, 1))
     precise = {}
     for channel in range(3):
         plane = light[..., channel:channel + 1]
