@@ -129,6 +129,44 @@ class FontBubbles(unittest.TestCase):
         self.assertEqual(lines, ['你', '（好）', '日本', 'abc'])
         self.assertIsNone(bubbles._wrap_selected([['abc']], widths, 20))
 
+    def test_adjacent_cjk_quotes_wrap_between_phrases(self):
+        for text in ('「日」「本」', '（日）（本）', '『日』『本』', '(日)(本)'):
+            with self.subTest(text=text):
+                self.assertEqual(bubbles._wrap_selected([[text]], dict.fromkeys(text, 10), 30),
+                                 [text[:3], text[3:]])
+
+    def test_tall_glyph_lines_fit_and_remain_separate(self):
+        tall = [(0, 0), (0, 1500), (500, 1500), (500, 0)]
+        self.path.write_bytes(make_font([b'', polygon(tall)]))
+        font = bubble_truetype.load_font(self.path, 'A')
+        bounds = bubbles._selected_bounds(font, 'AA')
+        paragraphs = [['A'], ['A']]
+        area = bubbles.Rect(0, 0, 100, 150)
+        size, lines, top, bottom = bubbles._fit(paragraphs, area, font, 40, bounds)
+        rings = bubbles._letter_rings(lines, area, font, size, top, bottom, bounds)
+        ys = [[y for ring in letter for step in (ring.start, *ring.steps) for y in step[1::2]]
+              for letter in rings]
+        self.assertGreater(min(ys[1]), max(ys[0]))
+        self.assertAlmostEqual((min(ys[0]) + max(ys[1])) / 2, 75)
+        with self.assertRaisesRegex(ValueError, 'does not fit'):
+            bubbles._fit(paragraphs, bubbles.Rect(0, 0, 100, 120), font, 40, bounds)
+        size, lines, top, bottom = bubbles._fit(paragraphs, bubbles.Rect(0, 0, 100, 120), font, None, bounds)
+        self.assertLess(size, 40)
+        rings = bubbles._letter_rings(lines, bubbles.Rect(0, 0, 100, 120), font, size, top, bottom, bounds)
+        self.assertGreater(min(y for ring in rings[1] for step in (ring.start, *ring.steps) for y in step[1::2]),
+                           max(y for ring in rings[0] for step in (ring.start, *ring.steps) for y in step[1::2]))
+
+        svg, image, record = bubbles.render_bubble('A\nA', font=self.path, font_size=40,
+            frame=(300, 300), bubble_rect=(0, 0, 240, 240), speaker_xy=(280, 280))
+        self.assertEqual(record['lines'], ['A', 'A'])
+        self.assertEqual(image.getpixel((120, 120))[:3], (255, 255, 255))
+        self.assertEqual(image.getpixel((120, 90))[:3], (17, 17, 17))
+        self.assertEqual(image.getpixel((120, 150))[:3], (17, 17, 17))
+        area = bubbles._BODIES['speech'](bubbles.Rect(3, 3, 237, 237), 234).text
+        rings = bubbles._letter_rings(record['lines'], area, font, 40, 1.5, 0, bounds)
+        path = bubbles._path([bubbles._round(ring) for letter in rings for ring in letter])
+        self.assertIn('d="' + path + '"', svg)
+
     def test_overhangs_fit_and_center(self):
         options = dict(frame=(180, 180), bubble_rect=(0, 0, 100, 100), speaker_xy=(150, 150))
         for bearing in (-300, 300):

@@ -252,7 +252,7 @@ def _wrap_selected(paragraphs, widths, limit, bounds=None):
     """Wrap at word and CJK character boundaries, preserving spaces and punctuation."""
     lines = []
     opening = '（［｛〈《「『【〔〖〘〚“‘('
-    closing = '、。，．！？：；）］｝〉》」』】〕〗〙〛”’!?.,:;' + _JAPANESE_MARKS
+    closing = '、。，．！？：；）］｝〉》」』】〕〗〙〛”’)!?.,:;' + _JAPANESE_MARKS
     for words in paragraphs:
         chunks = []
         for word in words:
@@ -262,7 +262,8 @@ def _wrap_selected(paragraphs, widths, limit, bounds=None):
                     pieces.append(char)
                 elif char in closing or pieces[-1][-1] in opening:
                     pieces[-1] += char
-                elif _cjk(char) or _cjk(pieces[-1][-1]):
+                elif (_cjk(char) or _cjk(pieces[-1][-1]) or
+                      (char in opening and pieces[-1][-1] in closing)):
                     pieces.append(char)
                 else:
                     pieces[-1] += char
@@ -286,6 +287,11 @@ def _wrap_selected(paragraphs, widths, limit, bounds=None):
     return lines
 
 
+def _line_step(top, bottom, bounds):
+    # Keep the usual leading, adding at least 0.2 em of space for tall ink.
+    return max(LINE_HEIGHT, top - bottom + 0.2) if bounds is not None else LINE_HEIGHT
+
+
 def _fit(paragraphs, area, font, size, bounds=None):
     """Largest font size that fits, or the given one, with its lines and the height above the baseline."""
     def wrap(limit):
@@ -299,11 +305,12 @@ def _fit(paragraphs, area, font, size, bounds=None):
     if not inked:
         raise ValueError('text is empty')
     top, bottom = max(inked) / font.unit, min(0, min(inked)) / font.unit
+    step = _line_step(top, bottom, bounds)
     width, height = area.right - area.left, area.bottom - area.top
     for each in range(MAX_FONT, MIN_FONT - 1, -1) if size is None else (size,):
         limit = width / each * font.unit
         lines = wrap(limit)
-        if lines and ((len(lines) - 1) * LINE_HEIGHT + top - bottom) * each <= height:
+        if lines and ((len(lines) - 1) * step + top - bottom) * each <= height:
             break
     else:
         raise ValueError(f'the text does not fit its bubble at font size {size or MIN_FONT}; '
@@ -323,17 +330,18 @@ def _fit(paragraphs, area, font, size, bounds=None):
 def _letter_rings(lines, area, font, size, top, bottom, bounds=None):
     """Center lines in area. Each letter is a list of rings."""
     scale, letters = size / font.unit, []
+    step = _line_step(top, bottom, bounds)
 
     def place(step):
         return tuple(baseline - scale * value if index % 2 else x + scale * value for index, value in enumerate(step))
-    baseline = (area.top + area.bottom - ((len(lines) - 1) * LINE_HEIGHT + top - bottom) * size) / 2 + top * size
+    baseline = (area.top + area.bottom - ((len(lines) - 1) * step + top - bottom) * size) / 2 + top * size
     for line in lines:
         _, left, right = _extend_line((0, 0, 0), line, font.widths, bounds)
         x = (area.left + area.right - scale * (left + right)) / 2
         for letter in line:
             letters.append([Ring(place(ring.start), tuple(map(place, ring.steps))) for ring in font.outlines[letter]])
             x += scale * font.widths[letter]
-        baseline += LINE_HEIGHT * size
+        baseline += step * size
     return [rings for rings in letters if rings]
 
 
