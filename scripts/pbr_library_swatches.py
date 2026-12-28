@@ -4,7 +4,7 @@ These measurements do not render, apply a view transform, or judge appearance.
 """
 import math
 from collections.abc import Mapping, Set
-from numbers import Real
+from numbers import Integral, Real
 
 
 def _ordered_length(value):
@@ -52,6 +52,8 @@ def swatch_metrics(pixels, foreground):
                     selected += 1
                     clipped = False
                     for channel, value in enumerate(values):
+                        if isinstance(value, Integral):
+                            value = int(value)
                         histograms[channel][min(int(value * 256), 255)] += 1
                         if value == 1:
                             clipped_channels[channel] += 1

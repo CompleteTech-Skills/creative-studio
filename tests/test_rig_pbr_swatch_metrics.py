@@ -3,11 +3,23 @@ from pathlib import Path
 import sys
 import unittest
 
+import numpy as np
+
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
 from pbr_library_swatches import swatch_metrics
 
 
 class SwatchMetricsTests(unittest.TestCase):
+    def test_numpy_integer_channels(self):
+        for dtype in (np.uint8, np.int8, np.uint16, np.int16):
+            with self.subTest(dtype=dtype):
+                pixels = np.array([[[1, 0, 0]]], dtype=dtype)
+                result = swatch_metrics(pixels, [[True]])
+                self.assertEqual(result['clipped_channels'], [1, 0, 0])
+                self.assertEqual(result['clipped_pixels'], 1)
+                self.assertTrue(result['blown_out'])
+                self.assertEqual([h[i] for h, i in zip(result['histograms'], (255, 0, 0))], [1, 1, 1])
+
     def test_boundary_and_foreground(self):
         pixels = [[(1., 0., 0.)] + [(0.5, 0.5, 0.5)] * 4 + [(1., 1., 1.)] * 10]
         mask = [[True] * 5 + [False] * 10]
