@@ -62,6 +62,33 @@ class RasterTests(unittest.TestCase):
             self.assertTrue((out['instance'][1:7, 1:7] != 0).all())
             np.testing.assert_array_equal(out['instance'][range(1, 7), range(1, 7)], 3)
 
+    def test_rounded_shared_edge_and_adjacent_rays(self):
+        for end_z, size in [(-5, 9), (-7, 9), (-7, 363)]:
+            mid = size // 2
+            for shift, expected in [(0, 3), (-2**-52, 7), (2**-52, 3)]:
+                a, b = [-1 + shift, -2, -5], [1 + shift, 2, end_z]
+                faces = [self.triangle([a, b, [-2, 0, -5]], 3, 4),
+                         self.triangle([b, a, [2, 0, -5]], 7, 8)]
+                for scene in (faces, faces[::-1]):
+                    with self.subTest(size=size, end_z=end_z, shift=shift, first=scene[0]['instance_id']):
+                        out = rasterize(scene, self.world, self.projection, size, size, 1, 20)
+                        self.assertEqual(out['instance'][mid, mid], expected)
+                        self.assertEqual(out['semantic'][mid, mid], expected + 1)
+                        if shift == 0:
+                            self.assertEqual(out['depth'][mid, mid], (5 - end_z) / 2)
+
+    def test_overlapping_sloping_planes(self):
+        small = self.triangle([[-1, -1, -2], [-1, 1, -2], [1, 0, -4]], 3)
+        # Moving just the tip one float closer changes the surface even
+        # when the rounded output depth at the sample is unchanged.
+        for tip, expected in [(-4, 3), (np.nextafter(-4., 0.), 7)]:
+            large = self.triangle([[-1, -3, -2], [-1, 3, -2], [1, 0, tip]], 7)
+            for scene in ([small, large], [large, small]):
+                with self.subTest(tip=tip, first=scene[0]['instance_id']):
+                    out = self.render(scene)
+                    self.assertEqual(out['instance'][4, 3], expected)
+                    self.assertEqual(out['depth'][4, 3], 8/3)
+
     def test_shared_edge_depth_ignores_third_vertex(self):
         a = [-1.5, 1.5, -3]
         for b in ([1.5, -1.5, -3], [2, -2, -4]):
@@ -171,16 +198,34 @@ class RasterTests(unittest.TestCase):
             self.render([])
 
     def test_translated_near_plane_rounding(self):
-        self.world[2, 3] = 1
         self.near, self.far = .1, 20
         self.projection[2, 2] = -(self.far + self.near) / (self.far - self.near)
         self.projection[2, 3] = -2 * self.far * self.near / (self.far - self.near)
         def at(z):
             return self.triangle([[-.05, -.05, z], [.05, -.05, z], [0, .05, z]])
-        on = self.render([at(.9)])
-        self.assertTrue(on['instance'].any())
-        self.assertTrue((on['depth'][on['instance'] != 0] == self.near).all())
-        self.assertFalse(self.render([at(.901)])['instance'].any())
+        for origin in (1, 10):
+            with self.subTest(origin=origin):
+                self.world[2, 3] = origin
+                z = origin - self.near
+                on = self.render([at(z)])
+                self.assertTrue(on['instance'].any())
+                np.testing.assert_array_equal(on['depth'][on['instance'] != 0], self.near)
+                self.assertFalse(self.render([at(np.nextafter(z, origin))])['instance'].any())
+
+    def test_translated_far_plane_along_positive_x(self):
+        self.world[:3, :3] = [[0, 0, -1], [0, 1, 0], [1, 0, 0]]
+        self.world[0, 3] = 30
+        self.near, self.far = .01, .1
+        self.projection[2, 2:] = [-11/9, -1/45]
+
+        def at(x):
+            return self.triangle([[x, -.05, -.05], [x, -.05, .05], [x, .05, 0]])
+
+        on = self.render([at(30.1)])
+        mask = on['instance'] != 0
+        self.assertTrue(mask.any())
+        np.testing.assert_array_equal(on['depth'][mask], self.far)
+        self.assertFalse(self.render([at(np.nextafter(30.1, np.inf))])['instance'].any())
 
     def test_limits_and_validation(self):
         tri = self.triangle([[0, 0, -2], [1, 0, -2], [0, 1, -2]])

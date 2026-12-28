@@ -9,6 +9,7 @@ This module does not shade, publish files, or compute unoccluded visibility.
 """
 from __future__ import annotations
 
+from fractions import Fraction
 import math
 
 import numpy as np
@@ -39,27 +40,41 @@ def _clip(poly, plane, keep_above):
     return result
 
 
-def _edge_depths(candidate, covered, weights, screen, z, x, y):
-    """Interpolate boundary samples using only the two shared endpoints."""
-    for k, weight in enumerate(weights):
-        edge = covered & (weight == 0)
-        if not edge.any():
-            continue
-        i, j = (k + 1) % 3, (k + 2) % 3
-        if z[i] == z[j]:
-            candidate[edge] = z[i]
-            continue
-        # Parameterize along the longer screen axis in increasing order.
-        axis = np.argmax(np.abs(screen[j] - screen[i]))
-        if screen[i, axis] > screen[j, axis]:
-            i, j = j, i
-        lo, hi = screen[i, axis], screen[j, axis]
-        sample = (x, y)[axis][edge]
-        t = (sample - lo) / (hi - lo)
-        depth = 1 / ((1 - t) / z[i] + t / z[j])
-        depth[sample == lo] = z[i]
-        depth[sample == hi] = z[j]
-        candidate[edge] = depth
+def _project(point, projection, width, height):
+    """Project in pixel-index coordinates so sample centers are integers."""
+    u, v = projection @ point
+    depth = -point[2]
+    return ((u / depth + 1) * width - 1) / 2, ((1 - v / depth) * height - 1) / 2
+
+
+def _integer_form(coefficients):
+    """Clear denominators with a positive scale, preserving exact signs."""
+    scale = math.lcm(*(c.denominator for c in coefficients))
+    return tuple(int(c * scale) for c in coefficients), scale
+
+
+def _forms(screen, points):
+    """Build linear forms for barycentric weights and reciprocal depth."""
+    edges = []
+    for i in range(3):
+        x, y = screen[i]
+        a, b = screen[i-2]
+        c, d = screen[i-1]
+        edge = (b-d, c-a, a*d-b*c)
+        area = edge[0]*x + edge[1]*y + edge[2]
+        if not area:
+            return None
+        edges.append(tuple(value / area for value in edge))
+    # The reciprocal depth at a sample is sum(weight_i / depth_i).
+    # A zero edge therefore removes the opposite vertex exactly.
+    inverse = [sum(value / -point[2] for value, point in zip(column, points))
+               for column in zip(*edges)]
+    return [_integer_form(edge)[0] for edge in edges], _integer_form(inverse)
+
+
+def _evaluate(form, x, y):
+    a, b, c = form
+    return a*x + b*y + c
 
 
 def rasterize(triangles, world_matrix, projection_matrix, width, height, near, far):
@@ -96,6 +111,12 @@ def rasterize(triangles, world_matrix, projection_matrix, width, height, near, f
             or not math.isclose(projection[2, 3], expected_b, rel_tol=4*np.finfo(float).eps)):
         raise ValueError('near and far must match the projection')
     rotation = world[:3, :3]
+    axis = int(np.argmax(np.abs(rotation[:, 2])))
+    aligned = abs(rotation[axis, 2]) == 1 and np.count_nonzero(rotation[:, 2]) == 1
+    # Exact arithmetic starts at the camera-space floats. Keep projection,
+    # clipping and sample bounds consistent even on a pixel-center boundary.
+    optics = np.array([[Fraction(float(v)) for v in row] for row in projection[:2, :3]])
+    near, far = float(near), float(far)
     prepared = []
     semantics = {}
     work = 0
@@ -119,61 +140,73 @@ def rasterize(triangles, world_matrix, projection_matrix, width, height, near, f
         camera = relative @ rotation
         if not np.isfinite(camera).all():
             raise ValueError('camera-space coordinates must be finite')
-        # Limit dot-product uncertainty to a few ulps of the plane itself,
-        # even when large opposing terms cancel in the axial component.
-        eps = np.finfo(float).eps
-        error = 4 * eps * (np.abs(relative) @ np.abs(rotation[:, 2]))
-        for plane in (near, far):
-            snap = np.abs(-camera[:, 2] - plane) <= np.minimum(error, 4 * eps * plane)
-            camera[snap, 2] = -plane
-        poly = _clip(list(camera), near, True)
-        if not poly:
-            continue
-        poly = _clip(poly, far, False)
+        if aligned:
+            # Subtracting the origin can lose many ulps of the distance.
+            # Match the representable world boundary without widening it.
+            for plane in (near, far):
+                boundary = world[axis, 3] - rotation[axis, 2] * plane
+                if boundary != world[axis, 3]:
+                    camera[vertices[:, axis] == boundary, 2] = -plane
+        else:
+            # Bound dot-product rounding even when opposing terms cancel.
+            eps = np.finfo(float).eps
+            error = 4 * eps * (np.abs(relative) @ np.abs(rotation[:, 2]))
+            for plane in (near, far):
+                snap = np.abs(-camera[:, 2] - plane) <= np.minimum(error, 4 * eps * plane)
+                camera[snap, 2] = -plane
+        poly = [np.array([Fraction(float(v)) for v in row]) for row in camera]
+        poly = _clip(poly, Fraction(near), True)
+        poly = _clip(poly, Fraction(far), False)
+        projected = [_project(point, optics, width, height) for point in poly]
         for i in range(1, len(poly)-1):
-            points = np.array([poly[0], poly[i], poly[i+1]])
-            clip = (projection @ np.column_stack((points, np.ones(3))).T).T
-            screen = np.column_stack(((clip[:, 0]/clip[:, 3]+1)*width/2,
-                                      (1-clip[:, 1]/clip[:, 3])*height/2))
-            if not np.isfinite(screen).all():
-                raise ValueError('projected coordinates must be finite')
-            # Clamp before integer conversion to avoid enormous offscreen bounds.
-            low = np.maximum(np.ceil(screen.min(axis=0)-.5), [0, 0])
-            high = np.minimum(np.floor(screen.max(axis=0)-.5), [width-1, height-1])
-            if np.any(low > high):
+            screen = projected[0], projected[i], projected[i+1]
+            xs, ys = zip(*screen)
+            x0, y0 = max(0, math.ceil(min(xs))), max(0, math.ceil(min(ys)))
+            x1, y1 = min(width-1, math.floor(max(xs))), min(height-1, math.floor(max(ys)))
+            if x0 > x1 or y0 > y1:
                 continue
-            x0, y0 = map(int, low)
-            x1, y1 = map(int, high)
             work += (x1-x0+1)*(y1-y0+1)
             if work > MAX_PIXEL_WORK:
                 raise ValueError('triangle pixel work exceeds limit')
-            prepared.append((screen, -points[:, 2], instance, semantic, x0, y0, x1, y1))
+            forms = _forms(screen, (poly[0], poly[i], poly[i+1]))
+            if forms:
+                prepared.append((forms, instance, semantic, x0, y0, x1, y1))
 
     depth = np.zeros((height, width), dtype=np.float64)
     instances = np.zeros((height, width), dtype=np.uint32)
     semantic_ids = np.zeros((height, width), dtype=np.uint32)
-    for screen, z, instance, semantic, x0, y0, x1, y1 in prepared:
-        (ax, ay), (bx, by), (cx, cy) = screen
-        area = (bx-ax)*(cy-ay)-(by-ay)*(cx-ax)
-        if not math.isfinite(area) or area == 0:
-            continue
-        x, y = np.meshgrid(np.arange(x0, x1+1)+.5, np.arange(y0, y1+1)+.5)
-        w0 = ((bx-x)*(cy-y)-(by-y)*(cx-x))/area
-        w1 = ((cx-x)*(ay-y)-(cy-y)*(ax-x))/area
-        w2 = ((ax-x)*(by-y)-(ay-y)*(bx-x))/area
-        covered = (w0 >= 0) & (w1 >= 0) & (w2 >= 0)
-        if z[0] == z[1] == z[2]:
-            candidate = np.full_like(w0, z[0])
-        else:
-            with np.errstate(divide='ignore', invalid='ignore'):
-                candidate = 1/(w0/z[0]+w1/z[1]+w2/z[2])
-            _edge_depths(candidate, covered, (w0, w1, w2), screen, z, x, y)
-        target = depth[y0:y1+1, x0:x1+1]
-        ids = instances[y0:y1+1, x0:x1+1]
-        update = covered & ((ids == 0) | (candidate < target) | ((candidate == target) & (instance < ids)))
-        target[update] = candidate[update]
-        ids[update] = instance
-        semantic_ids[y0:y1+1, x0:x1+1][update] = semantic
+    # Python integers keep edge signs and depth cross-products exact on
+    # all platforms. Retain these larger values for just one strip at a time.
+    rows = max(1, 65536 // width)
+    for top in range(0, height, rows):
+        bottom = min(top + rows, height)
+        numerators = np.zeros((bottom-top, width), dtype=object)
+        denominators = np.ones((bottom-top, width), dtype=object)
+        for (edges, (inverse, scale)), instance, semantic, x0, y0, x1, y1 in prepared:
+            start, stop = max(top, y0), min(bottom, y1+1)
+            if start >= stop:
+                continue
+            x = np.arange(x0, x1+1, dtype=object)
+            y = np.arange(start, stop, dtype=object)[:, None]
+            covered = np.ones((len(y), len(x)), dtype=bool)
+            for edge in edges:
+                covered &= _evaluate(edge, x, y) >= 0
+            if not covered.any():
+                continue
+            candidate = _evaluate(inverse, x, y)
+            local = np.s_[start-top:stop-top, x0:x1+1]
+            num, den = numerators[local], denominators[local]
+            ids = instances[start:stop, x0:x1+1]
+            # A larger reciprocal depth is closer. Round only after all
+            # triangles have competed, including sub-ulp separations.
+            difference = candidate * den - num * scale
+            update = covered & ((difference > 0) | ((difference == 0) & (instance < ids)))
+            num[update] = candidate[update]
+            den[update] = scale
+            ids[update] = instance
+            semantic_ids[start:stop, x0:x1+1][update] = semantic
+        visible = instances[top:bottom] != 0
+        depth[top:bottom][visible] = denominators[visible] / numerators[visible]
     y, x = np.nonzero(instances)
     labels, inverse = np.unique(instances[y, x], return_inverse=True)
     xmin = np.full(len(labels), width); xmax = np.zeros(len(labels), dtype=int)
