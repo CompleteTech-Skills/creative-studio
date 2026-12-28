@@ -121,6 +121,42 @@ class ExplodedTests(unittest.TestCase):
                 self.assertEqual(dy, dx / 2 if axis == [2, 1, 0] else 0)
                 self.assertEqual(dz, 0)
 
+    def test_rounded_faces_after_group_translation(self):
+        parts = [
+            {"id": "wall", "bounds": [[0, 0, 0], [1e8, 1, 1]]},
+            {"id": "group", "bounds": [[0, 0, 0], [2, 1, 1]], "axis": [1, 0, 0]},
+            {"id": "a", "parent": "group", "bounds": [[0, 0, 0], [1.000000001, 1, 1]]},
+            {"id": "b", "parent": "group", "bounds": [[1, 0, 0], [2, 1, 1]]},
+        ]
+        with self.subTest(budget="one move"):
+            limited = explode(parts, max_moves=1)
+            self.assertEqual(limited["offsets"]["a"], limited["offsets"]["b"])
+            self.assertEqual(limited["unresolved"], [["a", "b"]])
+        # The larger overlap also consumes the rounding margin on the first move.
+        for end in (1.000000001, 1.000000007):
+            with self.subTest(budget="default", end=end):
+                parts[2]["bounds"][1][0] = end
+                full = explode(parts)
+                self.assertEqual(full["unresolved"], [])
+                travel = full["offsets"]["b"][0] - full["offsets"]["a"][0]
+                self.assertGreaterEqual(travel - (end - 1), 0.01)
+        # True contact and a tiny gap also round to the same world coordinate.
+        for end in (1, 0.999999999):
+            parts[2]["bounds"][1][0] = end
+            result = explode(parts)
+            self.assertEqual(result["offsets"]["a"], result["offsets"]["b"])
+            self.assertEqual(result["unresolved"], [])
+
+    def test_rounded_integer_faces(self):
+        x = 2**54
+        parts = [
+            {"id": "a", "bounds": [[x - 4, 0, 0], [x + 1, 1, 1]]},
+            {"id": "b", "bounds": [[x, 0, 0], [x + 4, 1, 1]]},
+        ]
+        self.assertEqual(explode(parts, max_moves=0)["unresolved"], [["a", "b"]])
+        with self.assertRaisesRegex(ValueError, "minimum"):
+            explode([{"id": "reversed", "bounds": [[x + 1, 0, 0], [x, 1, 1]]}])
+
     def test_inherited_translation_cannot_collapse_coincident_leaves(self):
         cube = [[0, 0, 0], [1, 1, 1]]
         parts = [

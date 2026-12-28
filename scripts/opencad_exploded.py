@@ -7,6 +7,8 @@ Unresolved leaf pairs refer to the full explosion, regardless of factor.
 This calculation makes no claim about collision-free movement between states.
 """
 import math
+from collections import namedtuple
+from fractions import Fraction
 
 
 # Bound pair comparisons independently of the translation limit.
@@ -23,6 +25,21 @@ def _check_extents(original_lo, original_hi, lo, hi):
     for a, b, left, right in zip(original_lo, original_hi, lo, hi):
         if a < b and left == right:
             raise ValueError("positive bounds extent collapsed after rounding")
+
+
+# Tuple ordering breaks ties between rounded faces using the exact sum.
+# This also selects the true extreme leaf when forming a group envelope.
+_Face = namedtuple("_Face", "rounded exact")
+
+
+def _face(bound, offset):
+    if not offset:
+        return _Face(float(bound), Fraction(bound))
+    exact = Fraction(bound) + Fraction(offset)
+    try:
+        return _Face(_finite(float(exact)), exact)
+    except OverflowError as exc:
+        raise ValueError("derived geometry must be finite") from exc
 
 
 def _midpoint(a, b):
@@ -68,7 +85,7 @@ def explode(parts, factor=1.0, *, clearance=0.01, max_moves=10000):
         if not isinstance(bounds, (list, tuple)) or len(bounds) != 2:
             raise ValueError('bounds must contain minimum and maximum vectors')
         lo, hi = (_vector(v, 'bounds') for v in bounds)
-        if any(a > b for a, b in zip(lo, hi)):
+        if any(a > b for a, b in zip(*bounds)):
             raise ValueError('bounds minimum exceeds maximum')
         _check_extents(*bounds, lo, hi)
         axis = None
@@ -78,7 +95,7 @@ def explode(parts, factor=1.0, *, clearance=0.01, max_moves=10000):
             if not math.isfinite(length) or length == 0:
                 raise ValueError('axis must be finite and nonzero')
             axis = tuple(x / length for x in axis)
-        nodes[key] = {'lo': lo, 'hi': hi, 'axis': axis, 'parent': part.get('parent')}
+        nodes[key] = {'lo': bounds[0], 'hi': bounds[1], 'axis': axis, 'parent': part.get('parent')}
         children[key] = []
     for key, node in nodes.items():
         parent = node['parent']
@@ -103,10 +120,11 @@ def explode(parts, factor=1.0, *, clearance=0.01, max_moves=10000):
     def translated_bounds(key, positions):
         node = nodes[key]
         offset = positions[key]
-        lo = [_finite(a + x) for a, x in zip(node["lo"], offset)]
-        hi = [_finite(b + x) for b, x in zip(node["hi"], offset)]
+        lo = [_face(a, x) for a, x in zip(node["lo"], offset)]
+        hi = [_face(b, x) for b, x in zip(node["hi"], offset)]
         # A wider sibling can hide a collapsed leaf in the group envelope.
-        _check_extents(node["lo"], node["hi"], lo, hi)
+        _check_extents(node["lo"], node["hi"],
+                       [f.rounded for f in lo], [f.rounded for f in hi])
         return lo, hi
 
     def envelope(key, positions=offsets):
@@ -119,9 +137,13 @@ def explode(parts, factor=1.0, *, clearance=0.01, max_moves=10000):
     def overlap(a, b):
         return all(a[0][i] < b[1][i] and b[0][i] < a[1][i] for i in range(3))
 
+    def has_clearance(left, right):
+        return (right.rounded - left.rounded >= clearance and
+                right.exact - left.exact >= clearance)
+
     def separated(a, b):
-        return any(b[0][i] - a[1][i] >= clearance or
-                   a[0][i] - b[1][i] >= clearance for i in range(3))
+        return any(has_clearance(a[1][i], b[0][i]) or
+                   has_clearance(b[1][i], a[0][i]) for i in range(3))
 
     # Only moves establish clearance. Originally touching siblings may stay so.
     cleared_pairs = {key: {} for key in children}
@@ -152,8 +174,8 @@ def explode(parts, factor=1.0, *, clearance=0.01, max_moves=10000):
                     if direction is None:
                         # Halve before subtracting to avoid overflow for opposite
                         # large centers; normalization is unchanged by scaling.
-                        delta = [_midpoint(b[0][i], b[1][i]) / 2 -
-                                 _midpoint(a[0][i], a[1][i]) / 2 for i in range(3)]
+                        delta = [_midpoint(b[0][i].rounded, b[1][i].rounded) / 2 -
+                                 _midpoint(a[0][i].rounded, a[1][i].rounded) / 2 for i in range(3)]
                         scale = max(map(abs, delta))
                         if scale:
                             unit = [x / scale for x in delta]
@@ -164,9 +186,9 @@ def explode(parts, factor=1.0, *, clearance=0.01, max_moves=10000):
                     distances = []
                     for i, component in enumerate(direction):
                         if component > 0:
-                            distances.append(((a[1][i] - b[0][i] + clearance) / component, i))
+                            distances.append(((a[1][i].rounded - b[0][i].rounded + clearance) / component, i))
                         elif component < 0:
-                            distances.append(((b[1][i] - a[0][i] + clearance) / -component, i))
+                            distances.append(((b[1][i].rounded - a[0][i].rounded + clearance) / -component, i))
                     initial, axis = min(distances)
                     distance = _finite(initial)
                     component = direction[axis]
@@ -185,7 +207,7 @@ def explode(parts, factor=1.0, *, clearance=0.01, max_moves=10000):
                         # Advance the limiting face, but reject coarse grids
                         # requiring more than one extra clearance of travel
                         # along this axis.
-                        face = moved[side][axis]
+                        face = moved[side][axis].rounded
                         step = (math.nextafter(face, outward) - face) / component
                         distance = max(distance + step, math.nextafter(distance, math.inf))
                         # A large inherited offset can absorb both steps.
@@ -194,7 +216,7 @@ def explode(parts, factor=1.0, *, clearance=0.01, max_moves=10000):
                         bound = "lo" if side == 0 else "hi"
                         for leaf in leaves[key]:
                             total = proposed[leaf][axis]
-                            if nodes[leaf][bound][axis] + total == face:
+                            if _face(nodes[leaf][bound][axis], total).rounded == face:
                                 target = math.nextafter(total, outward)
                                 travel = (target - offsets[leaf][axis]) / component
                                 distance = max(distance, travel)
