@@ -32,6 +32,7 @@ def fixture():
     mapping = {' ': glyphs[32], 'é': glyphs[101], 'Ω': glyphs[65], 'Ж': glyphs[65],
                '你': glyphs[65], '好': glyphs[101], '日': glyphs[65], '本': glyphs[101]}
     mapping.update(dict.fromkeys('スーパー時々一〇年〡〸，！？「」!026word', glyphs[65]))
+    mapping['空'] = glyphs[32]  # A mapped character with the same empty outline as space.
     groups = b''.join(struct.pack('>III', ord(c), ord(c), g) for c, g in sorted(mapping.items()))
     sub = struct.pack('>HHIII', 12, 0, 16 + len(groups), 0, len(mapping)) + groups
     tables[b'cmap'] = (0, struct.pack('>HHHHI', 0, 1, 3, 10, 12) + sub)
@@ -139,6 +140,13 @@ class FontBubbles(unittest.TestCase):
         for text, error in [('Z', r'U\+005A'), ('مرحبا', 'right-to-left|shaping'),
                             ('e\u0301', 'shaping'), ('क', 'shaping')]:
             with self.subTest(text=text), self.assertRaisesRegex(ValueError, error):
+                bubbles.render_bubble(text, font=self.path, **self.options)
+
+    def test_refuses_empty_outline_except_for_space(self):
+        _, _, record = bubbles.render_bubble('你 好', font=self.path, font_size=28, **self.options)
+        self.assertEqual(record['lines'], ['你 好'])
+        for text in ('你空', '你 空', '空'):
+            with self.subTest(text=text), self.assertRaisesRegex(ValueError, r'outline.*U\+7A7A'):
                 bubbles.render_bubble(text, font=self.path, **self.options)
 
     def test_refuses_mapped_emoji_modifiers_before_font_lookup(self):

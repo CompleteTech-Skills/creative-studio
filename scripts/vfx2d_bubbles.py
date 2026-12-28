@@ -225,6 +225,8 @@ def _selected_bounds(font, characters):
     costs, bounds = {}, {}
     for char in characters:
         rings = font.outlines[char]
+        if not rings and char != ' ':
+            raise ValueError(f'font has no outline for U+{ord(char):04X}')
         key = id(rings)  # Several characters can map to the same cached glyph.
         if key not in costs:
             costs[key] = sum(1 + sum(_CURVE if len(step) == 4 else 1 for step in ring.steps)
