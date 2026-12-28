@@ -53,21 +53,28 @@ def _transform(box, matrix):
            for i in range(3) for j in range(3)) or abs(_dot(_cross(axes[0], axes[1]), axes[2]) - 1) > _RIGID_TOL:
         raise ValueError('transform must be a proper rigid matrix')
     local, extents = box
-    center = tuple(sum(m[i][j] * local[j] for j in range(3)) + m[i][3] for i in range(3))
-    if not all(math.isfinite(x) for x in center):
+    offsets = tuple(tuple(m[i][j] * local[j] for j in range(3)) for i in range(3))
+    translation = tuple(m[i][3] for i in range(3))
+    if (not all(math.isfinite(x) for row in offsets for x in row) or
+            not all(math.isfinite(sum(offsets[i]) + translation[i]) for i in range(3))):
         raise ValueError('transformed center exceeds numeric range')
-    return center, axes, extents
+    return (translation, offsets), axes, extents
 
 
 def _classify(a, b, tolerance):
-    delta = tuple(y-x for x, y in zip(a[0], b[0]))
+    try:
+        delta = tuple(math.fsum((b[0][0][i], -a[0][0][i],
+                                 *b[0][1][i], *(-x for x in a[0][1][i])))
+                      for i in range(3))
+    except OverflowError as exc:
+        raise ValueError('center separation exceeds numeric range') from exc
     if not all(math.isfinite(x) for x in delta):
         raise ValueError('center separation exceeds numeric range')
     axes = a[1] + b[1] + [_cross(x, y) for x in a[1] for y in b[1]]
     touch = False
     for axis in axes:
         length = math.hypot(*axis)
-        if length < 1e-12:
+        if length == 0:
             continue
         axis = tuple(x / length for x in axis)
         distance = abs(_dot(delta, axis))

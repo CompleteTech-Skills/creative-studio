@@ -17,6 +17,27 @@ def box(center, half):
 
 
 class ClearanceTests(unittest.TestCase):
+    def test_common_translation_preserves_small_penetration(self):
+        links = {'a': box([0, 0, 0], [.10000001, 1, 1]),
+                 'b': box([.2, 0, 0], [.10000001, 1, 1])}
+        for translation in (0, 1e9, -1e9):
+            with self.subTest(translation=translation):
+                sample = [{'frame': 0, 'transforms':
+                           {k: matrix(x=translation) for k in links}}]
+                self.assertEqual(len(check_clearance(links, sample)['penetrations']), 1)
+
+    def test_nearly_parallel_long_edges_separate(self):
+        angle = 7.071e-13
+        s = math.sin(angle) / math.sqrt(2)
+        c = math.cos(angle)
+        tilted = [[c, -s, s, 0], [s, (1+c)/2, (1-c)/2, 2.0000002],
+                  [-s, (1-c)/2, (1+c)/2, 2.0000002], [0, 0, 0, 1]]
+        links = {k: box([0, 0, 0], [1e6, 1, 1]) for k in ('a', 'b')}
+        sample = [{'frame': 0, 'transforms': {'a': matrix(), 'b': tilted}}]
+        result = check_clearance(links, sample)
+        self.assertEqual(result['penetrations'], [])
+        self.assertEqual(result['touching'], [])
+
     def test_rotating_arm_and_cleared_obstacle(self):
         links = {'arm': box([1, 0, 0], [1, .1, .1]),
                  'obstacle': box([0, 1.5, 0], [.2, .2, .2])}
