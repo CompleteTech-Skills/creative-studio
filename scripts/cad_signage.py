@@ -61,7 +61,7 @@ def build_plate(spec):
     vertices.extend((x, y, -t) for x, y in back)
     triangles = [tuple(face) for face in caps]
     back_caps = triangulate(back) if chamfer else caps
-    triangles.extend((c+n, b+n, a+n) for a, b, c in back_caps)
+    triangles.extend((a+n, c+n, b+n) for a, b, c in back_caps)
 
     def wall(top, bottom):
         for i, a in enumerate(top):

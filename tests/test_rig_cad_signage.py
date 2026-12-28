@@ -75,6 +75,12 @@ class PlateTests(unittest.TestCase):
         value = record(); value['plate'] = dict(shape='stadium', width_m=.12, height_m=.06, thickness_m=.004)
         with self.assertRaisesRegex(ValueError, 'shape'): build_plate(value)
 
+    def test_back_cap_preserves_nonzero_normal_near_diagonal(self):
+        value = record()
+        value['plate'] = dict(shape='rect', width_m=.032, height_m=.032, thickness_m=.004)
+        value['mounting_holes'] = [dict(screw='M3', position_m=[.0032, -.0007958369439657378])]
+        self.check_mesh(value)
+
     def test_many_holes(self):
         value = record(); value['plate'] = dict(shape='rect', width_m=.3, height_m=.3, thickness_m=.004)
         value['mounting_holes'] = [dict(screw='M3', position_m=[-.105+x*.03, -.105+y*.03]) for x in range(8) for y in range(8)]
