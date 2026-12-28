@@ -65,6 +65,18 @@ class ExportExtensionsTests(unittest.TestCase):
         self.assertEqual(builder.json['extensionsUsed'], ['VENDOR_nested', 'VENDOR_sampler', 'VENDOR_texture'])
         self.assertEqual(builder.json['extensionsRequired'], ['VENDOR_required'])
 
+    def test_tuple_payload_extensions_survive_both_exports(self):
+        self.geometry.textures[0]['extensions'] = {
+            'VENDOR_texture': {'nested': ({'extensions': {'VENDOR_nested': {}}},)}}
+        for export, model in ((export_geometry, self.geometry), (export_gltf, self.rig)):
+            with self.subTest(export=export.__name__):
+                path = Path(self.temp.name) / (export.__name__ + '-tuple.glb')
+                export(model, path)
+                doc = read_gltf(path).json
+                self.assertIn('VENDOR_nested', doc['textures'][0]['extensions']
+                              ['VENDOR_texture']['nested'][0]['extensions'])
+                self.assertIn('VENDOR_nested', doc['extensionsUsed'])
+
     def test_extras_survive_export_without_declaring_metadata_as_extensions(self):
         metadata = {'extensions': {'editorSettings': {}},
                     'history': [{'extensions': {'previousSettings': {}}}]}
