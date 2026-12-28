@@ -1,8 +1,14 @@
 import itertools
 import math
 import unittest
+import sys
+import subprocess
+from unittest import mock
+from pathlib import Path
 
-from scripts.opencad_exploded import explode
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+import opencad_exploded
+from opencad_exploded import explode
 
 
 class ExplodedTests(unittest.TestCase):
@@ -60,6 +66,45 @@ class ExplodedTests(unittest.TestCase):
         limited = explode(parts, max_moves=0)
         self.assertTrue(limited['unresolved'])
         self.assertTrue(all(len(pair) == 2 for pair in limited['unresolved']))
+
+    def test_discovery_without_checkout_root_on_path(self):
+        test_file = Path(__file__).resolve()
+        code = ("import importlib.util, sys; "
+                "sys.path[:] = [p for p in sys.path if p and p != sys.argv[2]]; "
+                "sys.path[:0] = [sys.argv[2] + '/scripts', sys.argv[2] + '/tests']; "
+                "spec = importlib.util.spec_from_file_location('exploded_test', sys.argv[1]); "
+                "spec.loader.exec_module(importlib.util.module_from_spec(spec))")
+        subprocess.run([sys.executable, '-I', '-c', code, str(test_file),
+                        str(test_file.parents[1])], check=True)
+
+    def test_bounded_bouncing_siblings(self):
+        parts = [
+            {'id': str(i), 'bounds': [[x, 0, 0], [x + 2, 1, 1]]}
+            for i, x in enumerate([0, 2.5, 1] + [10 + 3 * i for i in range(509)])
+        ]
+        result = explode(parts)
+        self.assertTrue(result['unresolved'])
+        self.assertEqual(result, explode(parts))
+
+    def test_pair_budget_reports_remaining_overlaps(self):
+        parts = [{'id': str(i), 'bounds': [[0, 0, 0], [1, 1, 1]]}
+                 for i in range(3)]
+        with mock.patch.object(opencad_exploded, '_MAX_PAIR_CHECKS', 1, create=True):
+            result = explode(parts)
+        self.assertTrue(result['unresolved'])
+        self.assertEqual(result['offsets']['2'], [0, 0, 0])
+
+    def test_large_finite_geometry(self):
+        box = [[1e308, 0, 0], [1.1e308, 1, 1]]
+        one = explode([{'id': 'a', 'bounds': box}], factor=0)
+        self.assertEqual(one['leaders']['a']['start'][0], 1.05e308)
+        result = explode([{'id': 'a', 'bounds': box}, {'id': 'b', 'bounds': box}])
+        self.assertEqual(result['unresolved'], [])
+        self.assertTrue(all(math.isfinite(x) for leader in result['leaders'].values()
+                            for point in leader.values() for x in point))
+        huge = [[-1.7e308, 0, 0], [1.7e308, 1, 1]]
+        with self.assertRaisesRegex(ValueError, 'finite'):
+            explode([{'id': 'a', 'bounds': huge}, {'id': 'b', 'bounds': huge}])
 
     def test_invalid_inputs(self):
         for axis in ([0, 0, 0], [math.nan, 0, 1], [1, 2]):

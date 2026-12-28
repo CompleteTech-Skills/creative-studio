@@ -9,6 +9,20 @@ This calculation makes no claim about collision-free movement between states.
 import math
 
 
+# Bound pair comparisons independently of the translation limit.
+_MAX_PAIR_CHECKS = 250_000
+
+
+def _finite(value):
+    if not math.isfinite(value):
+        raise ValueError("derived geometry must be finite")
+    return value
+
+
+def _midpoint(a, b):
+    return a / 2 + b / 2
+
+
 def _vector(value, label):
     if (not isinstance(value, (list, tuple)) or len(value) != 3 or
             any(isinstance(x, bool) or not isinstance(x, (int, float)) or
@@ -22,7 +36,8 @@ def explode(parts, factor=1.0, *, clearance=0.01, max_moves=10000):
 
     A fresh full explosion is calculated on every call, then scaled by factor.
     Input order breaks ties. At most 512 nodes and max_moves translations are
-    allowed. Positive clearance gives separated siblings a gap.
+    allowed. Sibling comparisons are also bounded; remaining leaf overlaps
+    are reported if either budget is exhausted. Positive clearance gives a gap.
     """
     if isinstance(factor, bool) or not isinstance(factor, (int, float)) or not math.isfinite(factor) or not 0 <= factor <= 1:
         raise ValueError('factor must be finite and between zero and one')
@@ -77,38 +92,59 @@ def explode(parts, factor=1.0, *, clearance=0.01, max_moves=10000):
 
     def envelope(key):
         members = leaves[key]
-        return ([min(nodes[k]['lo'][i] + offsets[k][i] for k in members) for i in range(3)],
-                [max(nodes[k]['hi'][i] + offsets[k][i] for k in members) for i in range(3)])
+        return ([min(_finite(nodes[k]['lo'][i] + offsets[k][i]) for k in members) for i in range(3)],
+                [max(_finite(nodes[k]['hi'][i] + offsets[k][i]) for k in members) for i in range(3)])
 
     def overlap(a, b):
         return all(a[0][i] < b[1][i] and b[0][i] < a[1][i] for i in range(3))
 
     moves = 0
+    pair_checks = 0
 
     def pass_level(siblings):
-        nonlocal moves
-        while moves < max_moves:
+        nonlocal moves, pair_checks
+        if len(siblings) < 2:
+            return
+        boxes = {key: envelope(key) for key in siblings}
+        seen = set()
+        while moves < max_moves and pair_checks < _MAX_PAIR_CHECKS:
+            placement = tuple(tuple(offsets[key]) for key in siblings)
+            if placement in seen:
+                break
+            seen.add(placement)
             before = moves
             for index, key in enumerate(siblings):
                 for other in siblings[:index]:
-                    a, b = envelope(other), envelope(key)
-                    if not overlap(a, b) or moves >= max_moves:
+                    if moves >= max_moves or pair_checks >= _MAX_PAIR_CHECKS:
+                        return
+                    pair_checks += 1
+                    a, b = boxes[other], boxes[key]
+                    if not overlap(a, b):
                         continue
                     direction = nodes[key]['axis']
                     if direction is None:
-                        delta = [(b[0][i] + b[1][i] - a[0][i] - a[1][i]) / 2 for i in range(3)]
-                        length = math.hypot(*delta)
-                        direction = tuple(x / length for x in delta) if length else (1.0, 0.0, 0.0)
+                        # Halve before subtracting to avoid overflow for opposite
+                        # large centers; normalization is unchanged by scaling.
+                        delta = [_midpoint(b[0][i], b[1][i]) / 2 -
+                                 _midpoint(a[0][i], a[1][i]) / 2 for i in range(3)]
+                        scale = max(map(abs, delta))
+                        if scale:
+                            unit = [x / scale for x in delta]
+                            length = math.hypot(*unit)
+                            direction = tuple(x / length for x in unit)
+                        else:
+                            direction = (1.0, 0.0, 0.0)
                     distances = []
                     for i, component in enumerate(direction):
                         if component > 0:
                             distances.append((a[1][i] - b[0][i] + clearance) / component)
                         elif component < 0:
                             distances.append((b[1][i] - a[0][i] + clearance) / -component)
-                    distance = min(distances)
+                    distance = _finite(min(distances))
                     for descendant in subtrees[key]:
                         for i in range(3):
-                            offsets[descendant][i] += distance * direction[i]
+                            offsets[descendant][i] = _finite(offsets[descendant][i] + distance * direction[i])
+                    boxes[key] = envelope(key)
                     moves += 1
             if moves == before:
                 break
@@ -127,6 +163,6 @@ def explode(parts, factor=1.0, *, clearance=0.01, max_moves=10000):
     scaled = {key: [x * factor for x in offsets[key]] for key in nodes}
     leaders = {}
     for key, node in nodes.items():
-        center = [(a + b) / 2 for a, b in zip(node['lo'], node['hi'])]
-        leaders[key] = {'start': center, 'end': [a + b for a, b in zip(center, scaled[key])]}
+        center = [_midpoint(a, b) for a, b in zip(node['lo'], node['hi'])]
+        leaders[key] = {'start': center, 'end': [_finite(a + b) for a, b in zip(center, scaled[key])]}
     return {'offsets': scaled, 'leaders': leaders, 'unresolved': unresolved}
