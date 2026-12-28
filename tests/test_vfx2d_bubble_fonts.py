@@ -7,6 +7,12 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
+
+if __package__:
+    from .test_bubble_truetype import font as make_font, pack
+else:
+    from test_bubble_truetype import font as make_font, pack
 
 from PIL import Image, ImageChops, ImageDraw, ImageFont
 
@@ -25,6 +31,7 @@ def fixture():
     glyphs = bubble_truetype._mapping(tables[b'cmap'][1], set(map(ord, ' Ae')))
     mapping = {' ': glyphs[32], 'é': glyphs[101], 'Ω': glyphs[65], 'Ж': glyphs[65],
                '你': glyphs[65], '好': glyphs[101], '日': glyphs[65], '本': glyphs[101]}
+    mapping.update(dict.fromkeys('スーパー時々', glyphs[65]))
     groups = b''.join(struct.pack('>III', ord(c), ord(c), g) for c, g in sorted(mapping.items()))
     sub = struct.pack('>HHIII', 12, 0, 16 + len(groups), 0, len(mapping)) + groups
     tables[b'cmap'] = (0, struct.pack('>HHHHI', 0, 1, 3, 10, 12) + sub)
@@ -36,6 +43,22 @@ def fixture():
         body += value + bytes(padding)
         offset += len(value) + padding
     return data[:4] + struct.pack('>HHHH', len(tables), 0, 0, 0) + directory + body
+
+
+def polygon(*contours):
+    points = [point for contour in contours for point in contour]
+    ends, count = [], 0
+    for contour in contours:
+        count += len(contour)
+        ends.append(count - 1)
+    data = pack('hhhhh', len(contours), 0, 0, 500, 500)
+    data += pack('H' * len(ends), *ends) + pack('H', 0) + bytes([1]) * count
+    for axis in zip(*points):
+        data += pack('h' * count, *(b - a for a, b in zip((0,) + axis, axis)))
+    return data
+
+
+SQUARE = [(0, 0), (0, 500), (500, 500), (500, 0)]
 
 
 class FontBubbles(unittest.TestCase):
@@ -80,7 +103,7 @@ class FontBubbles(unittest.TestCase):
         for char in 'éΩЖ你好日本':
             with self.subTest(char=char):
                 rings = bubbles._letter_rings([char], bubbles.Rect(0, 0, 400, 400), loaded, 200, 0, 0)
-                actual = bubbles._mask((400, 400), bubbles._letter_shapes(rings))
+                actual = bubbles._winding_mask((400, 400), rings)
                 expected = Image.new('L', (400, 400))
                 ImageDraw.Draw(expected).text((100, 300), char, fill=255, font=ref, anchor='ls')
                 self.assertAlmostEqual(loaded.widths[char] * 200 / loaded.unit, ref.getlength(char), delta=2)
@@ -105,6 +128,60 @@ class FontBubbles(unittest.TestCase):
         lines = bubbles._wrap_selected([['你（好）日本', 'abc']], widths, 30)
         self.assertEqual(lines, ['你', '（好）', '日本', 'abc'])
         self.assertIsNone(bubbles._wrap_selected([['abc']], widths, 20))
+
+    def test_overhangs_fit_and_center(self):
+        options = dict(frame=(180, 180), bubble_rect=(0, 0, 100, 100), speaker_xy=(150, 150))
+        for bearing in (-300, 300):
+            with self.subTest(bearing=bearing):
+                self.path.write_bytes(make_font([b'', polygon(SQUARE)], metrics=pack('HhHh', 500, 0, 500, bearing)))
+                with self.assertRaisesRegex(ValueError, 'does not fit'):
+                    bubbles.render_bubble('A', font=self.path, font_size=100, **options)
+                for size in (70, None):
+                    _, image, record = bubbles.render_bubble('A', font=self.path, font_size=size, **options)
+                    actual = record['font_size']
+                    self.assertLessEqual(actual * .8, 64)
+                    xs = [x for x in range(6, 94) if image.getpixel((x, 50))[0] < 128]
+                    self.assertAlmostEqual((min(xs) + max(xs) + 1) / 2, 50 + bearing * actual / 2000, delta=1)
+
+    def test_positioned_overhang_forces_line_break(self):
+        widths = dict.fromkeys('日本', 500)
+        for bounds in ({'日': (-300, 500), '本': (0, 500)},
+                       {'日': (0, 500), '本': (0, 800)}):
+            self.assertEqual(bubbles._wrap_selected([['日本']], widths, 1000, bounds), ['日', '本'])
+
+    def test_scanline_work_limit(self):
+        with mock.patch.object(bubbles, '_MAX_CROSSINGS', 1, create=True):
+            with self.assertRaisesRegex(ValueError, 'drawing limit'):
+                bubbles.render_bubble('é', font=self.path, **self.options)
+
+    def test_compound_slash_survives_hole(self):
+        box = polygon(SQUARE, [(150, 150), (350, 150), (350, 350), (150, 350)])
+        slash = polygon([(0, 0), (0, 120), (380, 500), (500, 500), (500, 380), (120, 0)])
+        compound = pack('hhhhh', -1, 0, 0, 500, 500) + pack('HHhhHHhh', 35, 1, 0, 0, 3, 2, 0, 0)
+        data = make_font([b'', box, slash, compound], code=ord('Ø'))
+        self.path.write_bytes(data)
+        ref = ImageFont.truetype(io.BytesIO(data), 160, layout_engine=ImageFont.Layout.BASIC)
+        expected = Image.new('L', (200, 200), 255)
+        ImageDraw.Draw(expected).text((60, 140), 'Ø', fill=0, font=ref, anchor='ls')
+        _, image, _ = bubbles.render_bubble('Ø', font=self.path, font_size=160, ink='#000000',
+            frame=(300, 300), bubble_rect=(0, 0, 200, 200), speaker_xy=(250, 250))
+        for point in [(100, 100), (94, 106), (87, 87)]:
+            self.assertEqual(image.getpixel(point)[0], expected.getpixel(point))
+
+    def test_japanese_spacing_marks(self):
+        text = 'スーパー時々'
+        bubbles.render_bubble(text, font=self.path, **self.options)
+        self.assertEqual(bubbles._wrap_selected([[text]], dict.fromkeys(text, 10), 30),
+                         ['スー', 'パー', '時々'])
+
+    def test_repeated_curves_exceed_budget_before_fit(self):
+        rings = bubble_truetype.load_font(self.path, 'é').outlines['é']
+        cost = sum(1 + sum(bubbles._CURVE if len(step) == 4 else 1 for step in ring.steps)
+                   for ring in rings)
+        with mock.patch.object(bubbles, '_MAX_DRAW_POINTS', cost, create=True):
+            bubbles.render_bubble('é', font=self.path, **self.options)
+            with mock.patch.object(bubbles, '_fit', side_effect=AssertionError), self.assertRaisesRegex(ValueError, 'drawing limit'):
+                bubbles.render_bubble('éé', font=self.path, **self.options)
 
     def test_damaged_file_refused(self):
         self.path.write_bytes(self.data[:100])

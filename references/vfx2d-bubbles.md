@@ -40,13 +40,13 @@ Give a speaker point just beside the mouth or head to keep the tail clear of the
 ## What the result guarantees
 
 - **Inside the frame:** bubble, outline and tail never cross the frame edge.
-- **Text inside the bubble:** if the text cannot fit, or not at the size you ask for, the command stops. It never cuts text or splits a word.
+- **Text inside the bubble:** if the text cannot fit, or not at the size you ask for, the command stops. It never cuts text. With a selected font, Chinese and Japanese text can wrap between characters without spaces.
 - **No font needed:** the letters in the SVG are outlines, so it looks the same everywhere and loads nothing. The words are kept in its `<title>`.
 - **Repeatable:** the same settings give the same files with the same Pillow build. Another build can compress the PNG differently.
 
 ## What it cannot do
 
-- **Lettering limits.** Without `--font`, the font inside Pillow supports unaccented Latin letters, digits and common ASCII punctuation. With a chosen TrueType font, supported characters include precomposed accented Latin, Greek, Cyrillic, Chinese and Japanese. Missing characters are reported by code. Collections, CFF fonts, combining marks, right-to-left text, emoji and scripts needing shaping are refused. There is no kerning, ligature shaping or system font lookup. Python whitespace and line separators are treated as spacing.
+- **Lettering limits.** Without `--font`, the font inside Pillow supports unaccented Latin letters, digits and common ASCII punctuation. With a chosen TrueType font, supported characters include precomposed accented Latin, Greek, Cyrillic, Chinese and Japanese. Missing characters are reported by code. Collections, CFF fonts, combining marks, right-to-left text, emoji and scripts needing shaping are refused. There is no kerning, ligature shaping or system font lookup. Python whitespace and line separators are treated as spacing. Selected lettering is limited to 200,000 outline points including repeated letters and curve subdivisions, and 8 million scanline crossings in the PNG.
 - **Finding the head.** You choose both the bubble and the speaker point. It does not look at the picture or avoid covering something.
 - **Joined or curved tails, or captions without a tail.** Every bubble has one tail.
 - **Movement.** It draws one still bubble. For a moving speaker, draw one per frame with the same `--rect` and `--font-size`.
