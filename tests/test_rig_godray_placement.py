@@ -16,6 +16,14 @@ class SchemaMathGateTests(unittest.TestCase):
             with self.subTest(suite=suite):
                 self.assertEqual(GROUPS['schema-math'].count(suite), 1)
 
+    def test_merge_keeps_gobo_and_jpeg_work_in_their_gates(self):
+        from test_rig_gate import GROUPS
+        for group, suite in (('schema-math', 'test_rig_godray_placement.py'),
+                             ('skinning', 'test_rig_jpeg_work.py')):
+            with self.subTest(suite=suite):
+                self.assertEqual(GROUPS[group].count(suite), 1)
+                self.assertEqual(sum(files.count(suite) for files in GROUPS.values()), 1)
+
 
 class BlockerPlacementTests(unittest.TestCase):
     def setUp(self):
