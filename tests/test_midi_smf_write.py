@@ -32,9 +32,23 @@ def fixture():
 class WriterTests(unittest.TestCase):
     def read(self, data):
         with tempfile.TemporaryDirectory() as directory:
-            path = Path(directory) / 'test.mid'
+            path = Path(directory).resolve() / 'test.mid'
             path.write_bytes(data)
             return midi_smf.read_smf(path)[0]
+
+    def test_read_with_symlinked_temporary_root(self):
+        data = midi_smf.write_smf(fixture())
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            link = root / 'link'
+            try:
+                link.symlink_to(root, target_is_directory=True)
+            except (OSError, NotImplementedError):
+                self.skipTest('directory symlinks unavailable')
+            with tempfile.TemporaryDirectory(dir=link) as nested:
+                with patch('tempfile.TemporaryDirectory') as temporary:
+                    temporary.return_value.__enter__.return_value = nested
+                    self.assertEqual(self.read(data)['ppqn'], 50)
 
     def test_type_one_roundtrip_and_stable(self):
         seq = fixture()
@@ -75,6 +89,20 @@ class WriterTests(unittest.TestCase):
         self.assertEqual(seq, before)
         swung = midi_smf.quantize_starts(fixture(), 8, swing=0.5)
         self.assertEqual(swung['tracks'][1]['notes'][0]['tick'], 0)
+
+    def test_grid_shared_note_occurrences_are_independent(self):
+        seq = fixture()
+        def note(tick):
+            return dict(tick=tick, duration_ticks=1, channel=0, pitch=60, velocity=70)
+        shared = note(10)
+        seq['tracks'][0]['notes'] = [shared, note(11)]
+        seq['tracks'][1]['notes'] = [note(1), shared]
+        before = copy.deepcopy(seq)
+        result = midi_smf.quantize_starts(seq, 4)
+        self.assertEqual([[n['tick'] for n in t['notes']] for t in result['tracks']],
+                         [[0, 1], [0, 1]])
+        midi_smf.write_smf(result)
+        self.assertEqual(seq, before)
 
 
     def test_grid_ties_swing_and_exhaustion(self):

@@ -516,6 +516,9 @@ def quantize_starts(sequence, division, swing=0):
     step = Fraction(4 * sequence['ppqn'], division)
     delay = step * Fraction(str(swing)) / 2
     result = deepcopy(sequence)
+    # Each occurrence must be independent, even when the input shares objects.
+    result['tracks'] = [dict(track, notes=[deepcopy(note) for note in track['notes']])
+                        for track in result['tracks']]
     length = result['length_ticks']
     for track in result['tracks']:
         last = {}
