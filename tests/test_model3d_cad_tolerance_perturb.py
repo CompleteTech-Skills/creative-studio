@@ -24,6 +24,30 @@ class DeviationTests(unittest.TestCase):
         self.perturbed.meshes[0].positions[:, 2] = [0, .5, -.5, 2, -2]
         self.normals = np.tile([0., 0., 1.], (5, 1))
 
+    def test_dark_source_material_does_not_hide_exported_colors(self):
+        source = {'pbrMetallicRoughness': {'baseColorFactor': [0, 0, 0, 0],
+                                          'metallicFactor': 1},
+                  'alphaMode': 'BLEND', 'emissiveFactor': [1, 1, 1]}
+        self.perturbed.materials[0] = deepcopy(source)
+        colored, _ = visualize_deviation(self.nominal, self.perturbed, self.normals, scale_m=1)
+        material = colored.materials[colored.meshes[0].material]
+        self.assertEqual(material['pbrMetallicRoughness']['baseColorFactor'], [1, 1, 1, 1])
+        self.assertNotIn('baseColorTexture', material['pbrMetallicRoughness'])
+        self.assertIn('KHR_materials_unlit', material['extensions'])
+        self.assertNotIn('alphaMode', material)
+        self.assertNotIn('emissiveFactor', material)
+        self.assertEqual(self.perturbed.materials[0], source)
+        with tempfile.TemporaryDirectory() as tmp:
+            export_deviation(self.nominal, self.perturbed, self.normals, Path(tmp) / 'export', scale_m=1)
+            gltf = GLTF2().load(str(Path(tmp) / 'export' / 'model.glb'))
+            primitive = gltf.meshes[0].primitives[0]
+            exported = gltf.materials[primitive.material]
+            self.assertEqual(exported.pbrMetallicRoughness.baseColorFactor, [1, 1, 1, 1])
+            self.assertIsNone(exported.pbrMetallicRoughness.baseColorTexture)
+            self.assertIn('KHR_materials_unlit', exported.extensions)
+            self.assertIn('KHR_materials_unlit', gltf.extensionsUsed)
+            self.assertEqual(exported.alphaMode, 'OPAQUE')
+
     def test_colors_extrema_export_and_originals(self):
         original = deepcopy(self.perturbed)
         colored, report = visualize_deviation(self.nominal, self.perturbed, self.normals, scale_m=1.)

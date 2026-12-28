@@ -5,7 +5,8 @@ indices and identical ordered triangles. Reference normals are caller-supplied
 unit vectors in the same frame. Colors interpolate in linear RGBA from blue
 at -scale through explicit white at zero to red at +scale. Values outside the
 fixed scale are clipped; reported saturation counts include only values beyond
-it. Materials and lighting can alter their displayed appearance. No sampling,
+it. A neutral unlit material displays the colors independently of the source
+material; viewer support and color management can alter appearance. No sampling,
 contact test, datum splitting, or CAD generation is performed.
 """
 from copy import deepcopy
@@ -79,6 +80,13 @@ def visualize_deviation(nominal, perturbed, reference_normals, *, scale_m):
     colors[:, 1] = 1 - np.abs(t)
     colors[:, 2] = 1 - np.maximum(t, 0)
     result = deepcopy(perturbed)
+    result.meshes[0].material = len(result.materials)
+    result.materials.append({
+        'pbrMetallicRoughness': {'baseColorFactor': [1, 1, 1, 1],
+                                 'metallicFactor': 0, 'roughnessFactor': 1},
+        'extensions': {'KHR_materials_unlit': {}},
+        'doubleSided': True,
+    })
     result.meshes[0].attributes['COLOR_0'] = colors
     validate_geometry(result)
     return result, dict(minimum_m=float(np.min(signed)), maximum_m=float(np.max(signed)),
