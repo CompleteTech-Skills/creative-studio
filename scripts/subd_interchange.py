@@ -35,11 +35,15 @@ def _number(value):
 
 
 def _validate(cage):
+    """Validate the cage and return the matching USDA axis literal."""
     if not isinstance(cage, Cage):
         raise ValueError('expected a Cage')
     if not _number(cage.meters_per_unit) or cage.meters_per_unit <= 0:
         raise ValueError('metersPerUnit must be finite and positive')
-    if cage.up_axis not in ('Y', 'Z'):
+    for axis in ('Y', 'Z'):
+        if axis == cage.up_axis:
+            break
+    else:
         raise ValueError('upAxis must be Y or Z')
     arrays = (cage.points, cage.face_counts, cage.face_indices, cage.crease_chains, cage.sharpnesses)
     if any(not isinstance(x, (list, tuple)) or len(x) > MAX_ITEMS for x in arrays):
@@ -115,17 +119,18 @@ def _validate(cage):
             if edge in crease_edges:
                 raise ValueError('duplicate crease edge')
             crease_edges.add(edge)
+    return axis
 
 
 def write_usda(cage):
     """Return deterministic USDA text after validating topology and creases."""
-    _validate(cage)
+    axis = _validate(cage)
     def nums(values):
         return ', '.join(str(v) for v in values)
     points = ', '.join('(' + nums(p) + ')' for p in cage.points)
     indices = [i for chain in cage.crease_chains for i in chain]
     text = (f'#usda 1.0\n(\n    metersPerUnit = {cage.meters_per_unit}\n'
-            f'    upAxis = "{cage.up_axis}"\n)\n\ndef Mesh "Cage"\n{{\n'
+            f'    upAxis = "{axis}"\n)\n\ndef Mesh "Cage"\n{{\n'
             f'    point3f[] points = [{points}]\n'
             f'    int[] faceVertexCounts = [{nums(cage.face_counts)}]\n'
             f'    int[] faceVertexIndices = [{nums(cage.face_indices)}]\n'

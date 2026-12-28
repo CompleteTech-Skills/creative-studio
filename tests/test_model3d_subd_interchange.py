@@ -1,5 +1,6 @@
 import sys
 import unittest
+from enum import Enum
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
@@ -20,6 +21,18 @@ class SubdInterchangeTest(unittest.TestCase):
         self.assertEqual(read_usda(text), self.cage)
         self.assertIn('uniform token subdivisionScheme = "catmullClark"', text)
         self.assertIn('int[] creaseLengths = [3, 2]', text)
+
+    def test_string_enum_up_axis_roundtrip(self):
+        class Axis(str, Enum):
+            Y = 'Y'
+            Z = 'Z'
+
+        for axis in Axis:
+            with self.subTest(axis=axis):
+                self.cage.up_axis = axis
+                text = write_usda(self.cage)
+                self.assertIn(f'upAxis = "{axis.value}"', text)
+                self.assertEqual(read_usda(text), self.cage)
 
     def test_uncreased(self):
         self.cage.crease_chains = []
