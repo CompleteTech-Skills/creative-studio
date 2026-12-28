@@ -169,6 +169,16 @@ def explode(parts, factor=1.0, *, clearance=0.01, max_moves=10000):
                         face = moved[side][axis]
                         step = (math.nextafter(face, outward) - face) / component
                         distance = max(distance + step, math.nextafter(distance, math.inf))
+                        # A large inherited offset can absorb both steps.
+                        # Convert each limiting leaf's next total offset back
+                        # to a distance along the common direction.
+                        bound = "lo" if side == 0 else "hi"
+                        for leaf in leaves[key]:
+                            total = proposed[leaf][axis]
+                            if nodes[leaf][bound][axis] + total == face:
+                                target = math.nextafter(total, outward)
+                                travel = (target - offsets[leaf][axis]) / component
+                                distance = max(distance, travel)
                         if (distance - initial) * abs(component) > clearance:
                             break
                     if not separated(a, moved):

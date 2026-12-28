@@ -121,6 +121,29 @@ class ExplodedTests(unittest.TestCase):
                 self.assertEqual(dy, dx / 2 if axis == [2, 1, 0] else 0)
                 self.assertEqual(dz, 0)
 
+    def test_nested_retry_advances_inherited_offset(self):
+        for sign, slope in ((1, 0), (-1, 0), (1, 0.5)):
+            with self.subTest(sign=sign, slope=slope):
+                def bounds(lo, hi):
+                    left, right = sorted((sign * lo, sign * hi))
+                    return [[left, 0, 0], [right, 1, 1]]
+
+                box = bounds(-1001, -1000)
+                parts = [
+                    {"id": "wall", "bounds": bounds(-1002, -0.01)},
+                    {"id": "group", "bounds": box, "axis": [sign, 0, 0]},
+                    {"id": "a", "parent": "group", "bounds": box},
+                    {"id": "b", "parent": "group", "bounds": box,
+                     "axis": [sign, slope, 0]},
+                ]
+                result = explode(parts)
+                self.assertEqual(result["unresolved"], [])
+                self.assertEqual(result["offsets"]["a"][0], sign * 1001)
+                dx, dy, _ = result["offsets"]["b"]
+                self.assertEqual(sign * dx, math.nextafter(1002.01, math.inf))
+                self.assertGreaterEqual(sign * dx - 1002, 0.01)
+                self.assertAlmostEqual(dy, slope * (sign * dx - 1001))
+
     def test_one_distance_step_is_enough_at_large_scale(self):
         width = 2**45
         box = [[0, 0, 0], [width, 1, 1]]
