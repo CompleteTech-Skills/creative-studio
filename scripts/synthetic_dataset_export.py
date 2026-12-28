@@ -27,13 +27,39 @@ def _clip(poly, plane, keep_above):
         a, b = -start[2], -end[2]
         inside_a = a >= plane if keep_above else a <= plane
         inside_b = b >= plane if keep_above else b <= plane
-        if inside_a != inside_b:
-            intersection = start + (end - start) * ((plane - a) / (b - a))
+        if inside_a != inside_b and a != plane and b != plane:
+            # Traverse shared crossings from the same endpoint in both faces.
+            first, last = (start, end) if a < b else (end, start)
+            t = (plane + first[2]) / (first[2] - last[2])
+            intersection = first + (last - first) * t
             intersection[2] = -plane
             result.append(intersection)
         if inside_b:
             result.append(end)
     return result
+
+
+def _edge_depths(candidate, covered, weights, screen, z, x, y):
+    """Interpolate boundary samples using only the two shared endpoints."""
+    for k, weight in enumerate(weights):
+        edge = covered & (weight == 0)
+        if not edge.any():
+            continue
+        i, j = (k + 1) % 3, (k + 2) % 3
+        if z[i] == z[j]:
+            candidate[edge] = z[i]
+            continue
+        # Parameterize along the longer screen axis in increasing order.
+        axis = np.argmax(np.abs(screen[j] - screen[i]))
+        if screen[i, axis] > screen[j, axis]:
+            i, j = j, i
+        lo, hi = screen[i, axis], screen[j, axis]
+        sample = (x, y)[axis][edge]
+        t = (sample - lo) / (hi - lo)
+        depth = 1 / ((1 - t) / z[i] + t / z[j])
+        depth[sample == lo] = z[i]
+        depth[sample == hi] = z[j]
+        candidate[edge] = depth
 
 
 def rasterize(triangles, world_matrix, projection_matrix, width, height, near, far):
@@ -69,7 +95,7 @@ def rasterize(triangles, world_matrix, projection_matrix, width, height, near, f
     if (not math.isclose(projection[2, 2], expected_a, rel_tol=4*np.finfo(float).eps)
             or not math.isclose(projection[2, 3], expected_b, rel_tol=4*np.finfo(float).eps)):
         raise ValueError('near and far must match the projection')
-    view = np.linalg.inv(world)
+    rotation = world[:3, :3]
     prepared = []
     semantics = {}
     work = 0
@@ -87,15 +113,18 @@ def rasterize(triangles, world_matrix, projection_matrix, width, height, near, f
         # A canonical order makes clipping and interpolation independent of
         # the input permutation, including winding reversals.
         vertices = vertices[np.lexsort((vertices[:, 2], vertices[:, 1], vertices[:, 0]))]
-        homogeneous = np.column_stack((vertices, np.ones(3)))
-        camera = (view @ homogeneous.T).T[:, :3]
+        # For row vectors the rigid inverse rotation is right multiplication
+        # by the camera basis. Subtract the origin before the dot products.
+        relative = vertices - world[:3, 3]
+        camera = relative @ rotation
         if not np.isfinite(camera).all():
             raise ValueError('camera-space coordinates must be finite')
-        # Bound rounding in the view-transform dot product; snap only values
-        # indistinguishable from a plane at that precision.
-        error = 4 * np.finfo(float).eps * (np.abs(homogeneous) @ np.abs(view[2]))
+        # Limit dot-product uncertainty to a few ulps of the plane itself,
+        # even when large opposing terms cancel in the axial component.
+        eps = np.finfo(float).eps
+        error = 4 * eps * (np.abs(relative) @ np.abs(rotation[:, 2]))
         for plane in (near, far):
-            snap = np.abs(-camera[:, 2] - plane) <= error
+            snap = np.abs(-camera[:, 2] - plane) <= np.minimum(error, 4 * eps * plane)
             camera[snap, 2] = -plane
         poly = _clip(list(camera), near, True)
         if not poly:
@@ -138,6 +167,7 @@ def rasterize(triangles, world_matrix, projection_matrix, width, height, near, f
         else:
             with np.errstate(divide='ignore', invalid='ignore'):
                 candidate = 1/(w0/z[0]+w1/z[1]+w2/z[2])
+            _edge_depths(candidate, covered, (w0, w1, w2), screen, z, x, y)
         target = depth[y0:y1+1, x0:x1+1]
         ids = instances[y0:y1+1, x0:x1+1]
         update = covered & ((ids == 0) | (candidate < target) | ((candidate == target) & (instance < ids)))

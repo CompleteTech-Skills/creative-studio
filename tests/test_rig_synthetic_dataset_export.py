@@ -62,6 +62,53 @@ class RasterTests(unittest.TestCase):
             self.assertTrue((out['instance'][1:7, 1:7] != 0).all())
             np.testing.assert_array_equal(out['instance'][range(1, 7), range(1, 7)], 3)
 
+    def test_shared_edge_depth_ignores_third_vertex(self):
+        a = [-1.5, 1.5, -3]
+        for b in ([1.5, -1.5, -3], [2, -2, -4]):
+            with self.subTest(endpoint=b):
+                lower = self.triangle([a, b, [-1.5, -1.5, -3]], 3, 4)
+                third = [2, 2, -4] if b[2] == -3 else [1.3, 2, -4]
+                upper = self.triangle([b, a, third], 7, 8)
+
+                depths = self.render([lower])['depth'].diagonal()[2:6]
+                np.testing.assert_array_equal(self.render([upper])['depth'].diagonal()[2:6], depths)
+                if b[2] == -3:
+                    np.testing.assert_array_equal(depths, 3)
+                else:
+                    t = (np.arange(4) + .5) / 4
+                    np.testing.assert_allclose(depths, 1 / ((1-t)/3 + t/4))
+                for scene in ([lower, upper], [upper, lower]):
+                    out = self.render(scene)
+                    np.testing.assert_array_equal(out['instance'].diagonal()[2:6], 3)
+                    np.testing.assert_array_equal(out['semantic'].diagonal()[2:6], 4)
+
+    def test_clipped_edge_is_independent_of_direction(self):
+        # The same edge can be traversed in either direction after vertex sorting.
+        a, b = [-2.2, 2.2, -.3], [1.5, -1.5, -3]
+        lower = self.triangle([a, b, [0, -2, -3]], 3)
+        upper = self.triangle([a, b, [2, 2, -3]], 7)
+        np.testing.assert_array_equal(self.render([lower])['depth'].diagonal()[2:6],
+                                      self.render([upper])['depth'].diagonal()[2:6])
+        for scene in ([lower], [upper], [lower, upper], [upper, lower]):
+            out = self.render(scene)
+            np.testing.assert_array_equal(out['instance'].diagonal()[2:6],
+                                          min(t['instance_id'] for t in scene))
+
+    def test_large_translation_preserves_clipping_range(self):
+        self.world[2, 3] = 1e15
+        for depth in (-.5, .5, 1, 2, 20, 20.5):
+            with self.subTest(depth=depth):
+                z = self.world[2, 3] - depth
+                size = max(1, depth) / 2
+                tri = self.triangle([[-size, -size, z], [size, -size, z], [0, size, z]])
+                out = self.render([tri])
+                mask = out['instance'] != 0
+                if self.near <= depth <= self.far:
+                    self.assertTrue(mask.any())
+                    np.testing.assert_array_equal(out['depth'][mask], depth)
+                else:
+                    self.assertFalse(mask.any())
+
     def test_far_plane_inclusive_clipping(self):
         self.projection[2, 2], self.projection[2, 3] = -5/3, -8/3
         self.far = 4
