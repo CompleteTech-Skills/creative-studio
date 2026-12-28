@@ -19,6 +19,12 @@ def _finite(value):
     return value
 
 
+def _check_extents(original_lo, original_hi, lo, hi):
+    for a, b, left, right in zip(original_lo, original_hi, lo, hi):
+        if a < b and left == right:
+            raise ValueError("positive bounds extent collapsed after rounding")
+
+
 def _midpoint(a, b):
     return a / 2 + b / 2
 
@@ -39,7 +45,8 @@ def explode(parts, factor=1.0, *, clearance=0.01, max_moves=10000):
     allowed. Sibling comparisons are also bounded; remaining leaf overlaps
     are reported if either budget is exhausted. Moves that cannot achieve the
     requested clearance after rounding raise ValueError, as do established
-    gaps left short without an overlap after later moves.
+    gaps left short without an overlap after later moves. Rounding that
+    collapses a positive leaf extent also raises ValueError.
     """
     if isinstance(factor, bool) or not isinstance(factor, (int, float)) or not math.isfinite(factor) or not 0 <= factor <= 1:
         raise ValueError('factor must be finite and between zero and one')
@@ -63,6 +70,7 @@ def explode(parts, factor=1.0, *, clearance=0.01, max_moves=10000):
         lo, hi = (_vector(v, 'bounds') for v in bounds)
         if any(a > b for a, b in zip(lo, hi)):
             raise ValueError('bounds minimum exceeds maximum')
+        _check_extents(*bounds, lo, hi)
         axis = None
         if 'axis' in part:
             axis = _vector(part['axis'], 'axis')
@@ -92,10 +100,21 @@ def explode(parts, factor=1.0, *, clearance=0.01, max_moves=10000):
                        [item for child in children[key] for item in leaves[child]])
     offsets = {key: [0.0, 0.0, 0.0] for key in nodes}
 
+    def translated_bounds(key, positions):
+        node = nodes[key]
+        offset = positions[key]
+        lo = [_finite(a + x) for a, x in zip(node["lo"], offset)]
+        hi = [_finite(b + x) for b, x in zip(node["hi"], offset)]
+        # A wider sibling can hide a collapsed leaf in the group envelope.
+        _check_extents(node["lo"], node["hi"], lo, hi)
+        return lo, hi
+
     def envelope(key, positions=offsets):
-        members = leaves[key]
-        return ([min(_finite(nodes[k]['lo'][i] + positions[k][i]) for k in members) for i in range(3)],
-                [max(_finite(nodes[k]['hi'][i] + positions[k][i]) for k in members) for i in range(3)])
+        boxes = [translated_bounds(k, positions) for k in leaves[key]]
+        if len(boxes) == 1:
+            return boxes[0]
+        lows, highs = zip(*boxes)
+        return list(map(min, zip(*lows))), list(map(max, zip(*highs)))
 
     def overlap(a, b):
         return all(a[0][i] < b[1][i] and b[0][i] < a[1][i] for i in range(3))
@@ -222,6 +241,9 @@ def explode(parts, factor=1.0, *, clearance=0.01, max_moves=10000):
     unresolved = [[a, b] for i, a in enumerate(leaf_ids) for b in leaf_ids[i + 1:]
                   if overlap(final[a], final[b])]
     scaled = {key: [x * factor for x in offsets[key]] for key in nodes}
+    if 0 < factor < 1:
+        for key in leaf_ids:
+            translated_bounds(key, scaled)
     leaders = {}
     for key, node in nodes.items():
         center = [_midpoint(a, b) for a, b in zip(node['lo'], node['hi'])]

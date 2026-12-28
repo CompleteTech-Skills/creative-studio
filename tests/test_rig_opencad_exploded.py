@@ -121,6 +121,33 @@ class ExplodedTests(unittest.TestCase):
                 self.assertEqual(dy, dx / 2 if axis == [2, 1, 0] else 0)
                 self.assertEqual(dz, 0)
 
+    def test_inherited_translation_cannot_collapse_coincident_leaves(self):
+        cube = [[0, 0, 0], [1, 1, 1]]
+        parts = [
+            {"id": "wall", "bounds": [[0, 0, 0], [1e16, 1, 1]]},
+            {"id": "group", "bounds": cube, "axis": [1, 0, 0]},
+            {"id": "a", "parent": "group", "bounds": cube},
+            {"id": "b", "parent": "group", "bounds": cube},
+        ]
+        for limit in (1, 10000):
+            with self.subTest(limit=limit), self.assertRaisesRegex(ValueError, "collapse"):
+                explode(parts, clearance=4, max_moves=limit)
+
+    def test_float_conversion_cannot_collapse_leaf(self):
+        box = [[0, 0, 2**54], [1, 1, 2**54 + 1]]
+        with self.assertRaisesRegex(ValueError, "collapse"):
+            explode([{"id": "part", "bounds": box}])
+
+    def test_scaled_translation_cannot_collapse_leaf(self):
+        parts = [
+            {"id": "wall", "bounds": [[0, 0, 0], [1, 1e16, 1]]},
+            {"id": "part", "bounds": [[0, 0, 0], [1, 1, 1]], "axis": [0, 1, 0]},
+        ]
+        # At full travel the upper face rounds up. One step back it rounds down.
+        travel = explode(parts, clearance=6)["offsets"]["part"][1]
+        with self.assertRaisesRegex(ValueError, "collapse"):
+            explode(parts, clearance=6, factor=(1e16 + 4) / travel)
+
     def test_nested_retry_advances_inherited_offset(self):
         for sign, slope in ((1, 0), (-1, 0), (1, 0.5)):
             with self.subTest(sign=sign, slope=slope):
