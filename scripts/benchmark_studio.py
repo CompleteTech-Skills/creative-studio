@@ -24,7 +24,7 @@ from PIL import Image, ImageDraw
 
 from compose_atlas import compose_from_source_atlas
 from model3d_topology import topology_report
-from profile_spec import load_profile, row_specs
+from profile_spec import DEFAULT_PROFILE, load_profile, row_specs
 from rig_models import Mesh
 import validate_atlas
 
@@ -58,7 +58,7 @@ def validate(path):
     # and elapsed time include the actual validation, not a child process.
     previous = sys.argv
     try:
-        sys.argv = ['validate_atlas', str(path)]
+        sys.argv = ['validate_atlas', str(path), '--profile', str(DEFAULT_PROFILE)]
         with contextlib.redirect_stdout(io.StringIO()):
             try:
                 validate_atlas.main()
@@ -83,6 +83,9 @@ def summarize(elapsed, peaks):
 def measure(operation, repeats):
     elapsed, peaks = [], []
     for _ in range(repeats):
+        # Discard any tracing started before fixture setup, including via
+        # PYTHONTRACEMALLOC, so each sample has a fresh allocation baseline.
+        tracemalloc.stop()
         tracemalloc.start()
         try:
             start = time.perf_counter()

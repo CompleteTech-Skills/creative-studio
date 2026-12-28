@@ -2,6 +2,7 @@ import json
 import subprocess
 import sys
 import tempfile
+import tracemalloc
 import unittest
 from pathlib import Path
 
@@ -10,6 +11,35 @@ sys.path.insert(0, str(ROOT / 'scripts'))
 
 
 class BenchmarkTests(unittest.TestCase):
+    def test_validation_ignores_parent_profile(self):
+        from benchmark_studio import atlas_fixture, validate
+        from compose_atlas import compose_from_source_atlas
+        from profile_spec import DEFAULT_PROFILE
+        with tempfile.TemporaryDirectory() as tmp:
+            parent = Path(tmp)
+            conflicting = json.loads(DEFAULT_PROFILE.read_text(encoding='utf-8'))
+            conflicting['states'][0]['validation']['min_used_pixels'] = 39936
+            (parent / 'profile.json').write_text(json.dumps(conflicting), encoding='utf-8')
+            run_dir = parent / 'run'
+            run_dir.mkdir()
+            source, composed = run_dir / 'source.png', run_dir / 'composed.png'
+            atlas_fixture(source)
+            compose_from_source_atlas(source, False).save(composed)
+            validate(composed)
+
+    def test_measure_discards_existing_trace_peak(self):
+        from benchmark_studio import measure
+        tracemalloc.stop()
+        tracemalloc.start()
+        try:
+            setup = bytearray(20_000_000)
+            del setup
+            self.assertGreaterEqual(tracemalloc.get_traced_memory()[1], 20_000_000)
+            result = measure(lambda: bytearray(1024), 1)
+            self.assertLess(result['peak_bytes'], 1_000_000)
+        finally:
+            tracemalloc.stop()
+
     def test_statistics(self):
         from benchmark_studio import summarize
         result = summarize([4.0, 1.0, 3.0, 2.0], [10, 50, 20, 30])
