@@ -387,12 +387,42 @@ class RigBindShapeScaleTests(unittest.TestCase):
 
     def test_fixed_thin_face_can_gain_height_from_bind_rounding(self):
         # The inverse rounds toward zero, adding 1.526e-6 to a 1e-6 height.
-        for motion in (None, (0, 'translation', [[0, 0, 0], [1, 0, 0]])):
+        for motion in (None, (0, 'translation', [[0, 0, 0], [1, 0, 0]]),
+                       (0, 'rotation', [[0, 0, 0, 1], [0, 0, 1, 0]])):
             with self.subTest(motion=motion):
                 path = self.synthetic(1, 0, child_y=100.1,
                                       vertices=[[0, 0, 0], [1, 0, 0], [0, 1e-6, 0]],
                                       animation=motion)
                 self.assertEqual(bool(load_character_model(path).clips), motion is not None)
+
+    def test_root_turn_with_rounded_weights_can_reverse_thin_face(self):
+        # At a quarter turn the offset lowers the tip in the rotated frame
+        # because its stored weights sum to slightly less than one.
+        path = self.synthetic(1, -32, child_x=0, child_y=100.1, child_weight=.9,
+                              vertices=[[0, 0, 0], [1, 0, 0], [0, 5e-7, 0]],
+                              animation=(0, 'rotation', [[0, 0, 0, 1], [0, 0, 1, 0]]))
+        with self.assertRaises(RigError) as caught:
+            load_character_model(path)
+        self.assertEqual(caught.exception.report['code'], 'RIG_BIND_SHAPE')
+
+    def test_parallel_tip_morphs_preserve_thin_face_height(self):
+        morphs = [([[0, 0, 0]]*2 + [[x, 0, 0]], 0) for x in (1, -1)]
+        for height, motion in ((1e-6, None), (2e-6, (1, 'translation', [[0, 100.1, 0]]*2))):
+            with self.subTest(motion=motion):
+                path = self.synthetic(1, 0, child_y=100.1, morphs=morphs, animation=motion,
+                                      vertices=[[0, 0, 0], [1, 0, 0], [0, height, 0]])
+                self.assertIsNotNone(load_character_model(path).skeleton)
+
+    def test_two_morphs_with_only_mixed_normal_change(self):
+        # Each shear alone preserves height. Together at unit weights they
+        # subtract 1.5e-6 from both signed areas, reversing only the baked face.
+        base = [[0, 0, 0], [0, 1.5e-6, 0], [0, 0, 0]]
+        tip = [[0, 0, 0], [0, 0, 0], [1, 0, 0]]
+        path = self.synthetic(1, 0, child_y=100.1, morphs=[(base, 0), (tip, 0)],
+                              vertices=[[0, 0, 0], [1, 0, 0], [0, 1e-6, 0]])
+        with self.assertRaises(RigError) as caught:
+            load_character_model(path)
+        self.assertEqual(caught.exception.report['code'], 'RIG_BIND_SHAPE')
 
     def test_fixed_child_pose_checks_signed_thin_face_normals(self):
         # Rounding the translation key lowers only the baked tip by 1.526e-6.

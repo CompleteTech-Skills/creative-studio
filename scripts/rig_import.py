@@ -728,7 +728,7 @@ def _preserves_morph_winding(triangles, baked, shifts, morph_edges, memory_bytes
             movement = np.stack([pairs(ab, ac)] + [pairs(u, v) for u, v in edges])
             errors = np.stack([pairs(sa, sc)] + [differences(d) for _, d in morph_edges])
             zeros = np.zeros(movement.shape[:-1])
-            if not _edge_agreement(movement, errors, zeros, zeros):
+            if not _edge_agreement(movement, errors, zeros, zeros, fixed_linear=np.eye(3)):
                 return False
             continue
         for i in uncertain:
@@ -1049,9 +1049,40 @@ def _local_motion(node, tracks, lo, hi):
     return qmatrix(rotation)*scale, translation, deviation, dt, slide, np.max(np.abs(scales))
 
 
-def _edge_agreement(edges, errors, radii, uncertainty, condition=1., depth=0, slide=None):
+def _constant_normals(edges):
+    """Check all nonconstant coefficients of the cross product of two affine edges."""
+    fixed = np.ones(edges.shape[2], dtype=bool)
+    for i in range(1, len(edges)):
+        u, v = edges[i]
+        fixed &= ~np.any(np.cross(u, v), axis=1)
+        for x, y in edges[:i]:
+            # Includes the linear term (index zero) and mixed morph terms.
+            fixed &= ~np.any(np.cross(x, v) + np.cross(u, y), axis=1)
+        if not np.any(fixed):
+            break
+    return fixed
+
+
+def _edge_agreement(edges, errors, radii, uncertainty, condition=1., depth=0, slide=None,
+                    fixed_linear=None):
     """Certify morph boxes without retaining arrays for every split level."""
     faces = np.arange(edges.shape[2])
+    if fixed_linear is not None:
+        fixed = ~(np.any(radii, axis=(0, 1)) | np.any(uncertainty, axis=(0, 1)))
+        if slide is not None:
+            fixed &= ~np.any(slide, axis=(0, 2))
+        if len(edges) > 1 and np.any(fixed):
+            fixed &= _constant_normals(edges) & _constant_normals(edges + errors)
+        if np.any(fixed):
+            # Compare in world space because a nonuniform common scale
+            # can change the angle between the two normals.
+            a, b = edges[0][:, fixed] @ fixed_linear.T
+            da, db = errors[0][:, fixed] @ fixed_linear.T
+            if not _fixed_edges_agree(a, b, da, db):
+                return False
+            faces = faces[~fixed]
+            if not len(faces):
+                return True
     stack = [(faces, ())]
     while stack:
         selected, path = stack.pop()
@@ -1151,9 +1182,12 @@ def _animated_winding(triangles, positions, morphs, skin, shapes, joints, nodes,
     # Shared transforms act on the combined normal. Avoid subdividing a
     # rigid rotation just because the individual vertices travel far.
     common = set.intersection(*(set(path) for path in paths.values()))
-    if relevant <= common and all(tracks[i].keys() == {'translation'} for i in relevant):
-        # Equal total weights cancel every shared translation on each
-        # edge. Rest winding (including the morph range) already passed.
+    if relevant <= common and all(
+            tracks[i].keys() <= ({'translation', 'rotation'} if i not in parents else {'translation'})
+            for i in relevant):
+        # Equal total weights cancel shared translations. A root rotation
+        # rotates both rest normals together, even with static scale below it.
+        # A nested rotation could instead precede a nonuniform parent scale.
         totals = skin.weights.sum(axis=1, dtype=float)
         if np.all(totals == totals[0]):
             return True
@@ -1256,25 +1290,9 @@ def _animated_winding(triangles, positions, morphs, skin, shapes, joints, nodes,
             edge = edge + mass[..., None]*center
             slide = slide + mass[0, ..., None]*velocity
             radius = radius + spread*np.abs(mass)
-            if fixed_linear is not None:
-                # Compare fixed faces in world space: a nonuniform common
-                # scale can change the angle between the two normals.
-                fixed = ~(np.any(radius, axis=(0, 1)) | np.any(uncertainty, axis=(0, 1))
-                          | np.any(slide, axis=(0, 2)) | np.any(edge[1:], axis=(0, 1, 3))
-                          | np.any(error[1:], axis=(0, 1, 3)))
-                if np.any(fixed):
-                    a, b = edge[0][:, fixed] @ fixed_linear.T
-                    da, db = error[0][:, fixed] @ fixed_linear.T
-                    if not _fixed_edges_agree(a, b, da, db):
-                        return False
-                    if np.all(fixed):
-                        return True
-                    edge, error, radius, uncertainty = (
-                        data[:, :, ~fixed] for data in (edge, error, radius, uncertainty))
-                    slide = slide[:, ~fixed]
             moving = np.any(slide)
             if _edge_agreement(edge, error, radius, uncertainty,
-                               condition, slide=slide if moving else None):
+                               condition, slide=slide if moving else None, fixed_linear=fixed_linear):
                 return True
             if depth >= 32 or lo == hi or not (moving or np.any(radius) or np.any(uncertainty)):
                 return False
