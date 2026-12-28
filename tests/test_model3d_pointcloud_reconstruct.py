@@ -57,6 +57,20 @@ class FieldTests(unittest.TestCase):
                                            [origin] * 2, (1, 1, 1), 1.).item()
                 self.assertEqual(value, 0.)
 
+    def test_common_midpoint_at_different_distances_rounds_to_even(self):
+        tiny = np.nextafter(0., 1.)
+        origin = [0., 0., 0.]
+        points = [[-3 * tiny, 0., 0.]] * 2 + [[-3 * tiny, 0., .5]] * 2
+        # Each pair averages 1.5 units of tiny in magnitude, regardless of
+        # its Gaussian weight. The zero projection can have any normal length.
+        for sign in (1., -1.):
+            for tangent in ([0., 1., 0.], [0., 1., 1.]):
+                with self.subTest(sign=sign, tangent=tangent):
+                    normals = [[sign, 0., 0.], tangent, [sign, 0., 0.], [0., 1., 0.]]
+                    value = evaluate_mls_field(points, normals, [origin] * 2,
+                                               (1, 1, 1), 1.).item()
+                    self.assertEqual(value, sign * 2 * tiny)
+
     def test_grid_span_overflows_before_radius_scaling(self):
         bounds = ((-1e308, 0., 0.), (1e308, 0., 0.))
         with np.errstate(over='raise', invalid='raise'):

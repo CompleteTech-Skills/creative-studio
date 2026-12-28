@@ -125,6 +125,25 @@ def _projection_parts(scale, offset, normal):
     return dot, scale**2 * (nx**2 + ny**2 + nz**2)
 
 
+def _common_rational_mean(groups):
+    """Return the exact mean if every distance has the same rational mean."""
+    by_distance = {}
+    for (distance2, r, divisor2), (dot, count) in groups.items():
+        # A zero subtotal is rational even for an irrational normal length.
+        root = math.isqrt(divisor2)
+        if dot and root**2 != divisor2:
+            return None
+        # Each offset can use a different integer scale. Dividing by r²
+        # cancels that scale without rounding distinct distances together.
+        key = Fraction(distance2, r**2)
+        total, size = by_distance.get(key, (Fraction(), 0))
+        by_distance[key] = (total + Fraction(dot, root), size + count)
+
+    means = (total / size for total, size in by_distance.values())
+    common = next(means)
+    return common if all(mean == common for mean in means) else None
+
+
 def _precise_mean(position, points, normals, selected, radius):
     """Recompute the weighted mean before rounding any contribution to float."""
     # Combine equal factors in integers. Symmetric pairs cancel exactly, but
@@ -138,16 +157,11 @@ def _precise_mean(position, points, normals, selected, radius):
         subtotal, count = groups.get(key, (0, 0))
         groups[key] = (subtotal + dot, count + 1)
 
-    # Equal weights and rational projections can land exactly on a midpoint.
-    # Resolve those ties with integer arithmetic instead of refining forever.
-    keys = list(groups)
-    d0, r0, _ = keys[0]
-    roots = [math.isqrt(key[2]) for key in keys]
-    if (all(d * r0**2 == d0 * r**2 for d, r, _ in keys)
-            and all(root**2 == key[2] for root, key in zip(roots, keys))):
-        total = sum((Fraction(groups[key][0], root)
-                     for key, root in zip(keys, roots)), Fraction())
-        return float(total / sum(count for _, count in groups.values()))
+    # Gaussian weights cancel when all distance groups have the same mean.
+    # Round it once, since an interval cannot resolve an exact midpoint.
+    common = _common_rational_mean(groups)
+    if common is not None:
+        return float(common)
 
     # Bound every operation outward. Decimal exp and sqrt round to nearest,
     # so their neighboring representable values enclose the exact result.
