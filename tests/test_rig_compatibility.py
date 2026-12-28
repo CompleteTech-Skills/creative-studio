@@ -43,6 +43,11 @@ assert 'test_rig_lookdev_scopes.py' not in patterns
         ):
             self.assertEqual(groups['schema-math'].count(filename), 1, filename)
 
+    def test_schema_math_preserves_vrm_and_volume_coverage(self):
+        groups = runpy.run_path(str(ROOT / 'scripts/test_rig_gate.py'))['GROUPS']
+        for filename in ('test_rig_vrm_humanoid.py', 'test_rig_vfx_volume_fields.py'):
+            self.assertEqual(groups['schema-math'].count(filename), 1, filename)
+
     def test_volume_density_runs_only_with_numpy(self):
         from unittest.mock import patch
 
