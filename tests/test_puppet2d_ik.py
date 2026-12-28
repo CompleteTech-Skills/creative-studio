@@ -107,6 +107,36 @@ class PlanarIKTests(unittest.TestCase):
                 self.assertEqual(result.joints, (chain[0], chain[1], (side*short, 0)))
                 self.assertEqual(result.residual, 1-short)
 
+    def test_two_link_flips_nearly_straight_pin(self):
+        for root, elbow, target in (
+                ((0, 0), (100, -1e-7), (200, 0)),
+                ((10, 20), (60 + 2**-25, 70), (210, 220)),
+                ((0, 0), (200, -1e-7), (100, 0))):
+            pose = (root, elbow, target)
+            lengths = [math.dist(a, b) for a, b in zip(pose, pose[1:])]
+            for sign in (1, -1):
+                with self.subTest(target=target, sign=sign):
+                    result = solve_two_link(pose, target, bend_sign=sign)
+                    self.assert_pose(result, lengths, target, 0)
+                    pose = result.joints
+                    self.assertEqual((pose[0], pose[-1]), (root, target))
+                    x, y = pose[1]
+                    cross = ((target[0]-root[0])*(y-root[1])
+                             - (target[1]-root[1])*(x-root[0]))
+                    self.assertGreater(sign * cross, 0)
+            self.assertEqual(pose[1], elbow)
+
+    def test_two_link_rejects_unrepresentable_reflection(self):
+        # Both reflected coordinates round back to the original elbow.
+        chain = [(0, 0), (1, 1.1), (10, 11)]
+        with self.assertRaisesRegex(ValueError, 'precision.*bend'):
+            solve_two_link(chain, chain[-1], bend_sign=-1)
+
+        # Reflection across this vertical line exceeds the float range.
+        chain = [(1.6e308, 0), (1.3e308, 1), (1.6e308, 2)]
+        with self.assertRaisesRegex(ValueError, 'precision'):
+            solve_two_link(chain, chain[-1], bend_sign=-1)
+
     def test_two_link_pin_respects_new_bend_and_root(self):
         chain = [(0, 0), (2, 0), (2, 2)]
         mirrored = solve_two_link(chain, chain[-1], bend_sign=1)

@@ -7,8 +7,9 @@ FABRIK limits are signed turns from one segment to the next, in radians, in
 [-pi, pi]; there is no absolute root orientation limit. A previous result
 can be passed as joints with a new root to seed a moving-root world pin.
 Both solvers raise ValueError if world-coordinate precision cannot preserve
-a segment length to within 1e-8 relative error. FABRIK also raises ValueError
-if a returned turn would miss its limits by more than 1e-12 radians.
+a segment length to within 1e-8 relative error. The two-link solver also
+raises ValueError if rounding loses a reflected pin's bend. FABRIK raises
+ValueError if a returned turn would miss its limits by more than 1e-12 radians.
 Constrained FABRIK is iterative and may stop at a local minimum; its residual
 is authoritative even when the iteration budget is exhausted.
 """
@@ -97,8 +98,22 @@ def solve_two_link(joints, target, *, bend_sign=1, root=None):
         # Test the supplied bend exactly so a nearly straight pin cannot
         # round to the wrong side. A collinear pin admits either sign.
         (rx, ry), (ex, ey), (tx, ty) = (map(Fraction, p) for p in points)
-        if bend_sign * ((tx-rx)*(ey-ry) - (ty-ry)*(ex-rx)) >= 0:
+        dx, dy = tx-rx, ty-ry
+        cross = dx*(ey-ry) - dy*(ex-rx)
+        if bend_sign * cross >= 0:
             return _result(points, target, 1, lengths)
+
+        # Rounded lengths can describe a straight chain. Reflect the elbow
+        # by subtracting twice its exact projection onto the normal (-dy, dx).
+        scale = 2*cross / (dx*dx + dy*dy)
+        try:
+            elbow = (float(ex + scale*dy), float(ey - scale*dx))
+        except OverflowError as exc:
+            raise ValueError("insufficient world-coordinate precision to reflect elbow") from exc
+        x, y = map(Fraction, elbow)
+        if bend_sign * (dx*(y-ry) - dy*(x-rx)) <= 0:
+            raise ValueError("insufficient world-coordinate precision to preserve bend")
+        return _result((root, elbow, target), target, 1, lengths)
 
     a, b = lengths
     dx, dy = target[0] - root[0], target[1] - root[1]
