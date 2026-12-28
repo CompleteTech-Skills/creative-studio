@@ -38,6 +38,16 @@ class SampledRotationTests(unittest.TestCase):
             expected = qmatrix(axis_angle([0, 0, 1], math.radians(-10 + 22 * weight)))
             self.assert_orientation(compose_rotation(a, b, weight, 'REPLACE'), expected)
 
+    def test_numpy_weights_match_python_floats(self):
+        identity = [0, 0, 0, 1]
+        edited = [1, 0, 0, 0]
+        for mode, dtype, value in product(('ADD', 'REPLACE'), (np.float16, np.float32), (0, .3, 1)):
+            with self.subTest(mode=mode, dtype=dtype, value=value):
+                weight = dtype(value)
+                expected = compose_rotation(identity, edited, float(weight), mode, base=identity)
+                actual = compose_rotation(identity, edited, weight, mode, base=identity)
+                np.testing.assert_allclose(actual, expected, rtol=0, atol=1e-15)
+
     def test_half_turn_midpoint_is_independent_of_input_signs(self):
         identity = np.array([0, 0, 0, 1])
         x_turn = np.array([1, 0, 0, 0])

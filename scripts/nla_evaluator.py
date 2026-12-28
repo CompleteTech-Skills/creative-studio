@@ -63,6 +63,7 @@ def compose_rotation(underlying: Sequence[float], edited: Sequence[float],
     require(isinstance(weight, (int, float, np.integer, np.floating))
             and math.isfinite(weight) and 0 <= weight <= 1,
             'RIG_NLA_WEIGHT', 'Blend weight must be finite and in [0, 1].')
+    weight = float(weight)  # Keep NumPy scalars from rounding the angle to float16 or float32.
     reference = vector(underlying, 4)
     underlying = quaternion(reference, strict=True)
     edited = vector(edited, 4)
