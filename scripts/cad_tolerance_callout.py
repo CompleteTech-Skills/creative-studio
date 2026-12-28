@@ -150,8 +150,6 @@ def render_inspection_svg(*, contributors, worst_case, mean, sigma, spec_limits,
         text(root, 670, y + 15, f'{_fmt(percent)}%', font_size=12)
         y += 30 + (len(lines) - 1) * 16
     top = y + 25
-    height = top + 325
-    root.set('viewBox', f'0 0 900 {height}')
     baseline = top + 150
     text(root, 30, top, 'Dimensional distribution and worst-case interval', font_size=15)
     el(root, 'line', x1=100, y1=baseline, x2=800, y2=baseline, stroke='#222')
@@ -162,14 +160,22 @@ def render_inspection_svg(*, contributors, worst_case, mean, sigma, spec_limits,
     for i, value in enumerate(dimensions):
         if value != plotted[i]:
             labels[i] = str(value)
+    def legend_row(y, label, size, **attrs):
+        # Reserve one em per character between the axis endpoints.
+        for line in textwrap.wrap(label, width=700 // size, drop_whitespace=False,
+                                  break_on_hyphens=False, expand_tabs=False):
+            text(root, 100, y, line, font_size=size, **attrs)
+            y += 18
+        return y
+
+    legend_y = baseline + 20
     for index, (ident, value, color, title) in enumerate((('spec-lower', spec_lo, '#b33', 'LSL'),
                                        ('spec-upper', spec_hi, '#b33', 'USL'),
                                        ('mean', mean, '#467', 'Mean'))):
         x = _fmt(xpos(value))
         el(root, 'line', id=ident, x1=x, x2=x, y1=top+20, y2=baseline,
            stroke=color, stroke_dasharray='4 3')
-        text(root, 100, baseline+20+18*index, f'{title}: {labels[index]} {unit}',
-             font_size=11, fill=color)
+        legend_y = legend_row(legend_y, f'{title}: {labels[index]} {unit}', 11, fill=color)
     if wc_lo == wc_hi:
         el(root, 'circle', id='worst-case', cx=_fmt(xpos(wc_lo)), cy=baseline-12,
            r=6, fill='#df8b22')
@@ -177,7 +183,7 @@ def render_inspection_svg(*, contributors, worst_case, mean, sigma, spec_limits,
         el(root, 'line', id='worst-case', x1=_fmt(xpos(wc_lo)), x2=_fmt(xpos(wc_hi)),
            y1=baseline-12, y2=baseline-12, stroke='#df8b22', stroke_width=6,
            stroke_linecap='round')
-    text(root, 100, baseline+78, f'Worst case: {labels[3]} to {labels[4]} {unit}', font_size=12)
+    legend_y = legend_row(legend_y + 4, f'Worst case: {labels[3]} to {labels[4]} {unit}', 12)
     if sigma:
         points = []
         for i in range(81):
@@ -190,7 +196,9 @@ def render_inspection_svg(*, contributors, worst_case, mean, sigma, spec_limits,
     else:
         el(root, 'line', id='zero-spread', x1=_fmt(xpos(mean)), x2=_fmt(xpos(mean)),
            y1=baseline-100, y2=baseline, stroke='#267450', stroke_width=3)
-        text(root, 100, baseline+98, 'Zero spread (normal curve undefined)', font_size=12)
+        text(root, 100, legend_y + 2, 'Zero spread (normal curve undefined)', font_size=12)
+    height = legend_y + 79
+    root.set('viewBox', f'0 0 900 {height}')
     badge = el(root, 'g', id='capability', **{'data-status': status})
     value = 'unavailable' if cpk is None else _fmt(cpk)
     threshold_text = _fmt(threshold)

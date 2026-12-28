@@ -216,6 +216,37 @@ class InspectionSheetTests(unittest.TestCase):
         self.assertGreater(int(badge.get('y')), boundaries[-1] + 248)
         self.assertLess(int(badge.get('y')), height)
 
+    def test_long_dimensional_labels_fit_and_move_following_rows(self):
+        tiny = Fraction(1, 10**100)
+        baseline_height = int(ET.fromstring(make()).get('viewBox').split()[-1])
+        for limits, mean, sigma, unit in (
+            ((0, 1), 0.5, 0.1, 'mm'),
+            ((-tiny, 4 * tiny), 3 * tiny, 0, 'W' * 90 + ' & mm'),
+        ):
+            with self.subTest(sigma=sigma):
+                root = ET.fromstring(make(spec_limits=limits, mean=mean, sigma=sigma,
+                                          worst_case=(tiny, 2 * tiny), unit=unit))
+                _, _, width, height = map(int, root.get('viewBox').split())
+                previous = int(root.find('.//*[@id="mean"]').get('y2'))
+                lines = []
+                for node in root.findall('.//s:text', NS):
+                    y = int(node.get('y'))
+                    if node.get('x') != '100' and not node.text.startswith('Cpk:'):
+                        continue
+                    size = int(node.get('font-size'))
+                    self.assertLessEqual(int(node.get('x')) + size * len(node.text), width)
+                    self.assertGreaterEqual(y - previous, size)
+                    previous = y
+                    lines.append(node.text)
+                self.assertTrue(lines.pop().startswith('Cpk:'))
+                if not sigma:
+                    self.assertEqual(lines.pop(), 'Zero spread (normal curve undefined)')
+                expected = (f'LSL: {limits[0]} {unit}USL: {limits[1]} {unit}'
+                            f'Mean: {mean} {unit}Worst case: {tiny} to {2 * tiny} {unit}')
+                self.assertEqual(''.join(lines), expected)
+                self.assertGreater(height, baseline_height)
+                self.assertLess(previous, height)
+
     def test_invalid_inputs(self):
         cases = [dict(mean=math.nan), dict(sigma=math.inf), dict(sigma=-1),
                  dict(cpk=math.nan), dict(cpk_threshold=-1), dict(spec_limits=(2, 2)),
