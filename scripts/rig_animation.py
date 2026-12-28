@@ -189,6 +189,8 @@ def signed_cubic_rotation(track: dict) -> dict:
 def evaluate_track(track: dict, time: float) -> np.ndarray:
     times = track['times'];values = np.asarray(track['values'], dtype=float)
     require(math.isfinite(time), 'RIG_NONFINITE', 'Animation time must be finite.')
+    # NumPy scalar times can otherwise round both Hermite fractions to float32.
+    time = float(time)
     if time <= times[0]:return values[0].copy()
     if time >= times[-1]:return values[-1].copy()
     right = int(np.searchsorted(times, time, side='right'));left = right-1
@@ -220,6 +222,7 @@ def evaluate_animation(rig: RigAsset, clip: dict | str, time: float, *, loop=Fal
     clip = rig.clips[clip] if isinstance(clip, str) else clip
     if not _validated:validate_animation(rig, clip)
     require(math.isfinite(time) and time >= 0, 'RIG_ANIMATION_TIME', 'Evaluation time must be finite and nonnegative.')
+    time = float(time)  # Wrap loops at the same precision as track sampling.
     duration = clip['duration'];cycles = int(time//duration) if loop and clip['loop'] else 0
     local_time = time % duration if loop and clip['loop'] else min(duration, time)
     pose = neutral_pose(rig.skeleton, clip['id']+'-pose')

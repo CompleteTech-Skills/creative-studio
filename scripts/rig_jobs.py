@@ -64,7 +64,7 @@ def save_rig(rig: RigAsset, *, bump=True, operation='save') -> dict:
     with tempfile.TemporaryDirectory(prefix='.rig-candidate-', dir=root) as temporary:
         candidate = Path(temporary) / 'rig.json'
         atomic_json(candidate, manifest)
-        load_rig(root, _manifest_path=candidate.relative_to(root).as_posix())
+        load_rig(root, _manifest_path=f'{candidate.parent.name}/{candidate.name}')
     if old:
         snapshot = f'rig/revisions/{old["revision"]:06d}-{rig_signature(old)}.json'
         target = safe_path(root, snapshot)

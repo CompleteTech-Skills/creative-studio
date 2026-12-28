@@ -252,6 +252,20 @@ class RigInterchangeTests(unittest.TestCase):
         clip.update(tracks=[track], duration=times[-1], contacts=[])
         return track
 
+    def test_cubic_float32_sample_time_matches_signed_export(self):
+        from rig_animation import evaluate_track
+        track = self._antipodal_track([0., 5.], [2e6, 0., 0., 0.])
+        track['in_tangents'][1] = [-3e6, 0., 0., 0.]
+        output = Path(self.temp.name) / 'signed-cancellation.glb'
+        export_gltf(self.rig, output, bake=False)
+        imported = next(iter(load_character_model(output).clips.values()))['tracks'][0]
+        # After signing, the tangent contributions cancel exactly at two seconds.
+        expected = evaluate_track(imported, 2.)
+        np.testing.assert_allclose(expected, [0., 0., 0., 1.], atol=1e-8)
+        for time in (2., np.float32(2.)):
+            with self.subTest(sample_type=type(time)):
+                np.testing.assert_allclose(evaluate_track(track, time), expected, atol=1e-8)
+
     def test_large_cubic_tangents_sample_and_round_trip(self):
         from rig_animation import evaluate_track
         track = self._antipodal_track([0., 10.], [1e9, 0, 0, 0])

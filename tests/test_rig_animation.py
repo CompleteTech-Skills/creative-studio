@@ -28,6 +28,20 @@ class RigAnimationTests(unittest.TestCase):
         np.testing.assert_allclose(evaluate_track(track,1),[1.5,0,0])
         track.update(path='rotation',values=[[0,0,0,1],[0,0,1,0]],in_tangents=[[0]*4]*2,out_tangents=[[0]*4]*2)
         self.assertAlmostEqual(np.linalg.norm(evaluate_track(track,1)),1)
+    def test_cubic_rotation_float32_time_wraps_at_full_precision(self):
+        clip = self.rig.clips['bend']
+        clip['duration'] = 5.00000001
+        clip['tracks'] = [dict(schema_version=1, target='b1', path='rotation',
+                               interpolation='CUBICSPLINE', times=[0., 5.],
+                               values=[[0, 0, 0, 1], [0, 0, 0, -1]],
+                               out_tangents=[[2e6, 0, 0, 0], [0]*4],
+                               in_tangents=[[0]*4, [-3e6, 0, 0, 0]])]
+        # Rounding the duration to float32 before wrapping loses the offset
+        # from the instant at which the two large tangents cancel.
+        expected = evaluate_track(clip['tracks'][0], 7. - clip['duration'])
+        pose = evaluate_animation(self.rig, clip, np.float32(7.), loop=True)['pose']
+        np.testing.assert_allclose(pose['bones']['b1']['rotation'], expected, atol=1e-8)
+
     def test_cubic_rotation_exact_dot_sign(self):
         from rig_animation import signed_cubic_rotation
         # The first four products cancel in pairs. Moving one component

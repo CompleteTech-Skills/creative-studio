@@ -1,7 +1,7 @@
 """Real native-rig admission, aggregate budgets and immutable-source regressions."""
 from concurrent.futures import ThreadPoolExecutor, wait
 from copy import deepcopy
-from contextlib import nullcontext
+from contextlib import chdir, nullcontext
 import io
 import json
 import os
@@ -40,6 +40,17 @@ class NativeLoadLimitTests(unittest.TestCase):
 
     def hashes(self):
         return {str(path.relative_to(self.root)): sha256(path) for path in self.root.rglob('*') if path.is_file()}
+
+    def test_save_and_reopen_relative_root(self):
+        rig = load_rig(self.root)
+        revision = rig.manifest['revision']
+        with chdir(self.root.parent):
+            rig.root = Path(self.root.name)
+            save_rig(rig)
+            reopened = load_rig(Path(self.root.name))
+        self.assertEqual(reopened.manifest['revision'], revision + 1)
+        self.assertEqual(reopened.manifest, rig.manifest)
+        self.assertEqual(reopened.clips, rig.clips)
 
     def test_save_reuses_legacy_clip_and_rejects_over_budget_before_promotion(self):
         rig = load_rig(self.root)
