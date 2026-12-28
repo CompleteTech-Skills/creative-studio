@@ -99,24 +99,23 @@ class PreviewTests(unittest.TestCase):
         sheet = self.path / 'sheet@2x.png'
         replacement = self.path / 'replacement.png'
         Image.new('RGBA', (10, 8), 'red').save(replacement)
-        link = self.path / 'link.png'
-        try:
-            link.symlink_to(replacement.name)
-        except OSError as exc:
-            self.skipTest(f'Symlinks unavailable ({exc.errno})')
-
         safe_path = rig_errors.safe_path
+        sheet_checks = 0
 
-        def replace_after_check(root, name, **kwargs):
+        def replace_after_open(root, name, **kwargs):
+            nonlocal sheet_checks
             target = safe_path(root, name, **kwargs)
-            if name == sheet.name and link.is_symlink():
-                link.replace(sheet)
+            if name == sheet.name:
+                sheet_checks += 1
+                if sheet_checks == 2:
+                    # Simulate the path now naming a different file after open.
+                    return replacement
             return target
 
-        with mock.patch.object(rig_errors, 'safe_path', replace_after_check):
-            with self.assertRaises(ValueError):
+        with mock.patch.object(rig_errors, 'safe_path', replace_after_open):
+            with self.assertRaisesRegex(ValueError, 'Payload changed while opening'):
                 self.generate()
-        self.assertTrue(sheet.is_symlink())
+        self.assertEqual(sheet_checks, 2)
 
     def test_rejects_rgb_profile_on_grayscale_png(self):
         profile = ImageCms.ImageCmsProfile(ImageCms.createProfile('sRGB')).tobytes()
