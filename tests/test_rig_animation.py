@@ -23,6 +23,59 @@ class RigAnimationTests(unittest.TestCase):
         track=dict(times=[0.,1.],values=[[0,0,0],[2,4,6]],path='translation',interpolation='STEP')
         np.testing.assert_allclose(evaluate_track(track,.999),[0,0,0]);np.testing.assert_allclose(evaluate_track(track,1),[2,4,6])
         track['interpolation']='LINEAR';np.testing.assert_allclose(evaluate_track(track,.25),[.5,1,1.5])
+
+    def test_exact_interior_rotation_key_preserves_stored_components(self):
+        # Within the unit-length tolerance, but another normalization changes it.
+        key = [0., 0., .6, .800001]
+        values = np.array([[0., 0., 0., 1.], key, [0., 0., 1., 0.]])
+        for interpolation in ('LINEAR', 'CUBICSPLINE'):
+            with self.subTest(interpolation=interpolation):
+                track = dict(times=[0., 1., 2.], values=values, path='rotation', interpolation=interpolation)
+                if interpolation == 'CUBICSPLINE':
+                    track.update(in_tangents=np.zeros_like(values), out_tangents=np.zeros_like(values))
+                sample = evaluate_track(track, 1.)
+                np.testing.assert_array_equal(sample, key)
+                self.assertFalse(np.shares_memory(sample, values))
+                nearby = evaluate_track(track, math.nextafter(1., 2.))
+                self.assertAlmostEqual(np.linalg.norm(nearby), 1.)
+
+    def test_held_rotation_preserves_components_only_on_constant_spans(self):
+        key = np.array([0., 0., .6, .800001])
+        values = np.array([key, key, -key])
+        track = dict(times=[0., 1., 2.], values=values, path='rotation', interpolation='LINEAR')
+        for time in (.25, 1.75):
+            np.testing.assert_array_equal(evaluate_track(track, time), key)
+
+        values[2] = key
+        track.update(interpolation='CUBICSPLINE', in_tangents=np.zeros_like(values),
+                     out_tangents=np.zeros_like(values))
+        track['in_tangents'][1, 0] = 1.
+        track['out_tangents'][1, 0] = 1.
+        self.assertLess(evaluate_track(track, .5)[0], 0.)
+        self.assertGreater(evaluate_track(track, 1.5)[0], 0.)
+        track['in_tangents'][1, 0] = 0.
+        np.testing.assert_array_equal(evaluate_track(track, .25), key)
+
+    def test_cubic_hold_uses_effective_rotation_signs(self):
+        # Within tolerance, but normalizing would move the held components.
+        key = np.array([0., 0., .6, .800001])
+        values = np.array([key, -key, -key])
+        track = dict(times=[0., 1., 2.], values=values, path='rotation',
+                     interpolation='CUBICSPLINE', in_tangents=np.zeros_like(values),
+                     out_tangents=np.zeros_like(values))
+        for policy in (None, 'aligned', 'authored'):
+            with self.subTest(policy=policy):
+                if policy:
+                    track['rotation_signs'] = policy
+                sample = evaluate_track(track, .75)
+                if policy == 'authored':
+                    np.testing.assert_allclose(sample, -key / np.linalg.norm(key))
+                else:
+                    np.testing.assert_array_equal(sample, key)
+                self.assertFalse(np.shares_memory(sample, values))
+                np.testing.assert_array_equal(evaluate_track(track, 1.), -key)
+                np.testing.assert_array_equal(evaluate_track(track, 1.5), -key)
+
     def test_cubic_hermite_uses_tangents_and_quaternion_normalization(self):
         track=dict(times=[0.,2.],values=[[0,0,0],[2,0,0]],in_tangents=[[0,0,0],[0,0,0]],out_tangents=[[2,0,0],[0,0,0]],path='translation',interpolation='CUBICSPLINE')
         np.testing.assert_allclose(evaluate_track(track,1),[1.5,0,0])
