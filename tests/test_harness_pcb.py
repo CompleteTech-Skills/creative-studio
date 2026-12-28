@@ -111,6 +111,22 @@ class ClearanceTests(unittest.TestCase):
         b['center'] = (math.nextafter(.4, math.inf), 0)
         self.assertEqual(check_clearances([a, b], []), [])
 
+    def test_independently_rounded_dimensions(self):
+        # The last contact needs the rounding allowance of the larger radius.
+        for width, other, distance in ((.036, .006, .021), (.006, .036, .021),
+                                       (.018, .052, .035)):
+            a = component('a', size=(width, width))
+            for contact in (distance, -distance):
+                beyond = math.nextafter(contact, math.copysign(math.inf, contact))
+                for position in (contact, beyond):
+                    for center in ((position, 0), (0, position)):
+                        b = component('b', center, size=(other, other))
+                        h = hole('h', center, other / 2)
+                        with self.subTest(width=width, center=center, kind='rectangle'):
+                            self.assertEqual(bool(check_clearances([a, b], [])), position == contact)
+                        with self.subTest(width=width, center=center, kind='hole'):
+                            self.assertEqual(bool(check_clearances([a], [h])), position == contact)
+
     def test_independently_rounded_centers(self):
         for axis in (0, 1):
             def point(value):

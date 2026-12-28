@@ -7,8 +7,8 @@ they extend through all heights. Touching counts as a conflict. The returned
 list is sorted by conflict type and name, independent of input order.
 
 Whole-metre XY coordinates serve as exact translation anchors. Other
-coordinates allow independent rounding to the nearest float. Rotations and
-corner distances allow a few additional local arithmetic rounding steps.
+coordinates, sizes and radii allow independent rounding to the nearest float.
+Rotations and corner distances allow a few additional local arithmetic rounding steps.
 Z endpoints one float step apart count as contact for computed heights.
 
 This module does not load board schemas or build solids. Numbers are bounded
@@ -106,9 +106,11 @@ def _projection_gap(first, second, bounds, axis, extents, rotated):
         allowance += 4 * math.ulp(max(abs(x), abs(y), extent))
     if axis in _WORLD:
         i = _WORLD.index(axis)
-        # Preserve small gaps through both the center and extent subtraction.
+        # Each unrotated half-size or radius can round down by half a step.
+        # Keep those terms separate so adding them cannot erase a small gap.
+        rounding = () if rotated else tuple(math.ulp(e) / 2 for e in extents)
         return math.fsum((sign * second[i], -sign * first[i], -allowance,
-                          *(-e for e in extents)))
+                          *(-e for e in extents), *(-r for r in rounding)))
     return abs(x + y) - extent - allowance
 
 
@@ -139,7 +141,10 @@ def _hole_overlap(part, hole):
         gaps = [_projection_gap(part[1], hole[1], bounds, axis, (size,), False)
                 for axis, size in zip(_WORLD, part[2])]
         if min(gaps) <= 0:
-            return max(gaps) <= radius
+            # Include the radius before rounding the final face gap.
+            i = 0 if gaps[0] >= gaps[1] else 1
+            return _projection_gap(part[1], hole[1], bounds, _WORLD[i],
+                                   (part[2][i], radius), False) <= 0
         return math.hypot(*gaps) <= radius + 2 * math.ulp(radius)
 
     for axis in dict.fromkeys(part[4] + _WORLD):
