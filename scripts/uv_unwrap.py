@@ -74,18 +74,21 @@ def box_project(mesh, margin=0.01):
         extent = high - low
         scale = min((1/3 - 2*margin) / extent[0], (1/2 - 2*margin) / extent[1])
         require(math.isfinite(scale) and scale > 0, 'UV_GEOMETRY', 'Projection cannot be represented at this scale.')
-        charts[group] = (dimensions, low, scale, np.array([(group % 3)/3 + margin, (group // 3)/2 + margin]))
+        origin = np.array([(group % 3)/3 + margin, (group // 3)/2 + margin])
+        upper = np.array([((group % 3) + 1)/3 - margin, ((group // 3) + 1)/2 - margin])
+        charts[group] = (dimensions, low, scale, origin, upper)
 
     remap, source, uv, result_triangles = {}, [], [], []
     for face, group in zip(triangles, groups):
         result_face = []
-        dims, low, scale, origin = charts[group]
+        dims, low, scale, origin, upper = charts[group]
         for vertex in face:
             key = (int(vertex), int(group))
             if key not in remap:
                 remap[key] = len(source)
                 source.append(int(vertex))
-                uv.append(origin + (p[vertex, list(dims)] - low) * scale)
+                # Rounding in the scale and offset can cross a shared tile edge.
+                uv.append(np.clip(origin + (p[vertex, list(dims)] - low) * scale, origin, upper))
             result_face.append(remap[key])
         result_triangles.append(result_face)
     source = np.array(source, dtype=np.int64)

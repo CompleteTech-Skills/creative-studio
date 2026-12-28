@@ -31,6 +31,24 @@ def cylinder(n=16):
 
 
 class BoxProjectionTests(unittest.TestCase):
+    def test_rectangular_boxes_stay_inside_chart_edges(self):
+        for long_axis in range(3):
+            for margin in (0, .01):
+                with self.subTest(long_axis=long_axis, margin=margin):
+                    mesh = cube()
+                    mesh.positions[:, long_axis] *= 169
+                    out = box_project(mesh, margin=margin)
+                    report = inspect_uvs(out)
+                    self.assertEqual(report['overlapping_triangle_pairs'], 0)
+                    self.assertEqual(report['out_of_range_ratio'], 0)
+                    # The fixture's face pairs use -Z, +Z, -Y, +Y, -X, +X.
+                    for face_index, group in enumerate((5, 5, 4, 4, 3, 3, 2, 2, 1, 1, 0, 0)):
+                        uv = out.attributes['TEXCOORD_0'][out.triangles[face_index]]
+                        low = np.array([(group % 3)/3 + margin, (group // 3)/2 + margin])
+                        high = np.array([((group % 3) + 1)/3 - margin, ((group // 3) + 1)/2 - margin])
+                        self.assertTrue(np.all(uv >= low))
+                        self.assertTrue(np.all(uv <= high))
+
     def test_cancellation_preserves_signed_chart_for_all_corner_orders(self):
         n = 2**30
         positions = np.array([[0, 0, 0], [n, n-2, 1], [n+2, n, 1]], dtype=np.float64)
