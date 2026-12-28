@@ -1,0 +1,85 @@
+"""Signed vertex displacement visualization and encoded GLB regression tests."""
+from copy import deepcopy
+from pathlib import Path
+import sys
+import tempfile
+import unittest
+
+import numpy as np
+from pygltflib import GLTF2
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
+from rig_models import Geometry, Mesh
+from rig_errors import RigError
+from cad_tolerance_perturb import visualize_deviation, export_deviation
+
+
+class DeviationTests(unittest.TestCase):
+    def setUp(self):
+        positions = np.array([[0, 0, 0], [1, 0, 0], [0, 1, 0],
+                              [1, 1, 0], [2, 0, 0]], dtype=float)
+        triangles = np.array([[0, 1, 2], [1, 3, 2], [1, 4, 3]])
+        self.nominal = Geometry([Mesh('part', positions, triangles)], materials=[{}])
+        self.perturbed = deepcopy(self.nominal)
+        self.perturbed.meshes[0].positions[:, 2] = [0, .5, -.5, 2, -2]
+        self.normals = np.tile([0., 0., 1.], (5, 1))
+
+    def test_colors_extrema_export_and_originals(self):
+        original = deepcopy(self.perturbed)
+        colored, report = visualize_deviation(self.nominal, self.perturbed, self.normals, scale_m=1.)
+        expected = np.array([[1, 1, 1, 1], [1, .5, .5, 1], [.5, .5, 1, 1],
+                             [1, 0, 0, 1], [0, 0, 1, 1]])
+        np.testing.assert_allclose(colored.meshes[0].attributes['COLOR_0'], expected)
+        self.assertEqual(report['minimum_m'], -2.)
+        self.assertEqual(report['maximum_m'], 2.)
+        self.assertEqual(report['negative_saturated'], 1)
+        self.assertEqual(report['positive_saturated'], 1)
+        np.testing.assert_array_equal(self.perturbed.meshes[0].positions, original.meshes[0].positions)
+        self.assertNotIn('COLOR_0', self.perturbed.meshes[0].attributes)
+        self.assertNotIn('COLOR_0', self.nominal.meshes[0].attributes)
+        colored.meshes[0].positions[0, 0] = 20
+        self.assertEqual(self.perturbed.meshes[0].positions[0, 0], 0)
+        with tempfile.TemporaryDirectory() as tmp:
+            report2 = export_deviation(self.nominal, self.perturbed, self.normals,
+                                       Path(tmp) / 'export', scale_m=1.)
+            self.assertEqual(report, report2)
+            gltf = GLTF2().load(str(Path(tmp) / 'export' / 'model.glb'))
+            accessor = gltf.accessors[gltf.meshes[0].primitives[0].attributes.COLOR_0]
+            view = gltf.bufferViews[accessor.bufferView]
+            self.assertEqual((accessor.type, accessor.componentType, accessor.count), ('VEC4', 5126, 5))
+            values = np.frombuffer(gltf.binary_blob(), dtype='<f4', count=20,
+                                   offset=(view.byteOffset or 0) + (accessor.byteOffset or 0)).reshape(-1, 4)
+            np.testing.assert_allclose(values, expected)
+
+    def test_projection_fixed_scale_and_exact_endpoints(self):
+        changed = deepcopy(self.perturbed)
+        changed.meshes[0].positions[:, 2] = [0, 1, -1, .25, -.25]
+        # Tangential motion is not part of the signed normal displacement.
+        changed.meshes[0].positions[:, 0] += 10
+        colored, report = visualize_deviation(self.nominal, changed, self.normals, scale_m=1)
+        np.testing.assert_allclose(colored.meshes[0].attributes['COLOR_0'],
+            [[1, 1, 1, 1], [1, 0, 0, 1], [0, 0, 1, 1],
+             [1, .75, .75, 1], [.75, .75, 1, 1]])
+        self.assertEqual((report['negative_saturated'], report['positive_saturated']), (0, 0))
+        self.assertEqual((report['minimum_m'], report['maximum_m']), (-1, 1))
+        self.assertEqual(report['scale_m'], 1)
+
+    def test_invalid_inputs(self):
+        for normals in [np.zeros((5, 3)), np.ones((5, 3)), np.full((5, 3), np.nan), np.ones((4, 3))]:
+            with self.subTest(normals=normals), self.assertRaises((ValueError, RigError)):
+                visualize_deviation(self.nominal, self.perturbed, normals, scale_m=1)
+        for scale in [0, -1, float('nan'), float('inf'), True]:
+            with self.subTest(scale=scale), self.assertRaises((ValueError, RigError)):
+                visualize_deviation(self.nominal, self.perturbed, self.normals, scale_m=scale)
+        changed = deepcopy(self.perturbed)
+        changed.meshes[0].triangles[0] = [0, 2, 1]
+        with self.assertRaises((ValueError, RigError)):
+            visualize_deviation(self.nominal, changed, self.normals, scale_m=1)
+        changed = deepcopy(self.perturbed)
+        changed.meshes[0].positions[0, 0] = np.nan
+        with self.assertRaises((ValueError, RigError)):
+            visualize_deviation(self.nominal, changed, self.normals, scale_m=1)
+
+
+if __name__ == '__main__':
+    unittest.main()

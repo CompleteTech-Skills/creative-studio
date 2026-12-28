@@ -1,0 +1,72 @@
+"""Visualize paired native mesh displacement, not clearance or collision.
+
+Inputs are single-mesh Geometry objects in meters with corresponding vertex
+indices and identical ordered triangles. Reference normals are caller-supplied
+unit vectors in the same frame. Colors interpolate in linear RGBA from blue
+at -scale through explicit white at zero to red at +scale. Values outside the
+fixed scale are clipped; reported saturation counts include only values beyond
+it. Materials and lighting can alter their displayed appearance. No sampling,
+contact test, datum splitting, or CAD generation is performed.
+"""
+from copy import deepcopy
+import math
+
+import numpy as np
+
+from rig_models import validate_geometry
+from model3d_interchange import export_mesh
+
+
+def visualize_deviation(nominal, perturbed, reference_normals, *, scale_m):
+    """Return (independent colored Geometry, displacement report).
+
+    The signed value is dot(perturbed - nominal, reference normal), in meters.
+    Unit normals are accepted within an absolute length tolerance of 1e-6.
+    The caller is responsible for correspondence and the choice of normals.
+    """
+    if isinstance(scale_m, (bool, np.bool_)) or not isinstance(scale_m, (int, float, np.integer, np.floating)):
+        raise ValueError('scale_m must be a finite positive number')
+    scale = float(scale_m)
+    if not math.isfinite(scale) or scale <= 0:
+        raise ValueError('scale_m must be a finite positive number')
+    validate_geometry(nominal)
+    validate_geometry(perturbed)
+    if len(nominal.meshes) != 1 or len(perturbed.meshes) != 1:
+        raise ValueError('exactly one mesh per geometry is required')
+    a, b = nominal.meshes[0], perturbed.meshes[0]
+    if a.positions.shape != b.positions.shape or not np.array_equal(a.triangles, b.triangles):
+        raise ValueError('vertex counts and ordered triangle connectivity must match')
+    try:
+        normals = np.asarray(reference_normals, dtype=np.float64)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise ValueError('reference normals must be finite unit vectors') from exc
+    if normals.shape != a.positions.shape or not np.isfinite(normals).all():
+        raise ValueError('reference normals must match vertices and be finite')
+    with np.errstate(over='ignore', invalid='ignore'):
+        lengths = np.linalg.norm(normals, axis=1)
+    if not np.all(np.isfinite(lengths) & (np.abs(lengths - 1) <= 1e-6)):
+        raise ValueError('reference normals must be unit vectors')
+    with np.errstate(over='ignore', invalid='ignore'):
+        delta = np.asarray(b.positions, dtype=np.float64) - np.asarray(a.positions, dtype=np.float64)
+        signed = np.einsum('ij,ij->i', delta, normals)
+    if not np.isfinite(signed).all():
+        raise ValueError('displacements must be finite')
+    # Clip before dividing to avoid overflow for a very small scale.
+    t = np.clip(signed, -scale, scale) / scale
+    colors = np.ones((len(t), 4), dtype=np.float64)
+    colors[:, 0] = 1 + np.minimum(t, 0)
+    colors[:, 1] = 1 - np.abs(t)
+    colors[:, 2] = 1 - np.maximum(t, 0)
+    result = deepcopy(perturbed)
+    result.meshes[0].attributes['COLOR_0'] = colors
+    validate_geometry(result)
+    return result, dict(minimum_m=float(np.min(signed)), maximum_m=float(np.max(signed)),
+                        negative_saturated=int(np.count_nonzero(signed < -scale)),
+                        positive_saturated=int(np.count_nonzero(signed > scale)), scale_m=scale)
+
+
+def export_deviation(nominal, perturbed, reference_normals, destination, *, scale_m):
+    """Publish a validated colored GLB in a new directory and return the report."""
+    geometry, report = visualize_deviation(nominal, perturbed, reference_normals, scale_m=scale_m)
+    export_mesh(geometry, destination, format='glb')
+    return report
