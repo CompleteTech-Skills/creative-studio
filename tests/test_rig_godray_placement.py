@@ -89,6 +89,43 @@ class BlockerPlacementTests(unittest.TestCase):
                         else:
                             self.assertEqual(blocker_intersects_frustum(*args), expected)
 
+    def test_translated_side_miss_rules_out_ambiguous_depth(self):
+        near, far = .01, 1000.
+        self.projection[2] = [0, 0, -(far + near)/(far - near), -2*far*near/(far - near)]
+        self.world[1, 3] = .1
+        u, v = [1, 0, 0], [0, 1, 0]
+        # Only Y changes in decimal. The wider retry reaches the uncertain
+        # far plane, but both representations miss the right plane by 1 nm.
+        self.assertFalse(self.intersects([1001.000000001, 0, -far], u, v))
+        with self.assertRaisesRegex(ValueError, 'ambiguous depth'):
+            self.intersects([1001, 0, -far], u, v)
+
+        # Conversely, the decimal edge is on the right plane. Only the
+        # smaller stored gap is close enough for depth to matter.
+        self.world[:3, 3] = [1e9, 0, 0]
+        self.assertFalse(self.intersects([1e9 + 1001.1, 0, -far], [1.1, 0, 0], v))
+        self.world[0, 3] = 1e5
+        with self.assertRaisesRegex(ValueError, 'ambiguous depth'):
+            self.intersects([1e5 + 1001.1, 0, -far], [1.1, 0, 0], v)
+
+    def test_decimal_overlap_resolves_ambiguous_near_contact(self):
+        self.world[2, 3] = 10000
+        near, far = 10000 - 9999.95, 1000.
+        self.projection = np.eye(4)
+        self.projection[2] = [0, 0, -2/(far-near), -(far+near)/(far-near)]
+        u, v = [.125, 0, -.125], [0, .5, 0]
+        # The right plane cuts the tilted rectangle at the stored near
+        # depth. The decimal depth of .05 is about 7e-13 m farther in,
+        # and widening the stored side cut also gives definite overlap.
+        self.assertTrue(self.intersects([1, 0, 9999.95], u, v))
+
+    def test_translated_orthographic_miss_rules_out_ambiguous_depth(self):
+        near, far = .01, 1000.
+        self.projection = np.eye(4)
+        self.projection[2] = [0, 0, -2/(far-near), -(far+near)/(far-near)]
+        self.world[0, 3] = .1
+        self.assertFalse(self.intersects([0, -2 - 1e-12, -near], [1, 0, 0], [0, 1, 0]))
+
     def test_rounded_far_plane_is_independent_of_edge_direction(self):
         near, far = 1e-8, 1e9
         self.projection[2] = [0, 0, -(far + near)/(far - near), -2*far*near/(far - near)]

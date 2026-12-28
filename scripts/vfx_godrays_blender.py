@@ -132,22 +132,31 @@ def blocker_intersects_frustum(center, half_u, half_v, world_matrix, projection_
     if not np.isfinite(projected).all():
         raise ValueError('blocker projection must be finite')
 
-    if _intersects(polygon, projection, clips, _POSITION_RTOL):
+    result = _intersects(polygon, projection, clips, _POSITION_RTOL)
+    if result is True:
         return True
 
     # A decimal contact such as 57 - 56.99 = .01 can fall just outside
     # after conversion to binary. Require both a decimal contact and
     # a locally small gap. A world-coordinate ULP can span the frustum.
-    if not translation.any():
-        return False
-    shift = inverse_rotation @ _decimal_offset(center, translation) - camera_center
-    if not shift.any() or not _intersects(polygon, projection, clips, 1e-12):
-        return False
-    decimal_polygon = [np.r_[corner + shift, 1] for corner in corners]
-    return _intersects(decimal_polygon, projection, clips, _POSITION_RTOL)
+    if translation.any():
+        shift = inverse_rotation @ _decimal_offset(center, translation) - camera_center
+        if shift.any():
+            decimal_polygon = [np.r_[corner + shift, 1] for corner in corners]
+            close = _intersects(polygon, projection, clips, 1e-12)
+            decimal_contact = _intersects(decimal_polygon, projection, clips, _POSITION_RTOL)
+            # Either miss rules out the fallback, leaving the original
+            # result intact. Two hits can resolve an uncertain first pass.
+            if close is not False and decimal_contact is not False:
+                result = None if close is None or decimal_contact is None else True
+
+    if result is None:
+        raise ValueError('ambiguous depth; supply original clip_distances')
+    return result
 
 
 def _intersects(polygon, projection, clip_distances, position_rtol):
+    """Return True for contact, False for a miss, or None for uncertain depth."""
     # Sutherland-Hodgman clipping works in homogeneous coordinates because each
     # of x+w, w-x, y+w, w-y, z+w and w-z is linear along an edge.
     for axis in range(3):
@@ -192,7 +201,7 @@ def _intersects(polygon, projection, clip_distances, position_rtol):
                     if distances[i] >= 0:
                         definite_overlap = True
                 if ambiguous and not definite_overlap:
-                    raise ValueError('ambiguous depth; supply original clip_distances')
+                    return None
 
             clipped = []
             previous = polygon[-1]
