@@ -1,0 +1,75 @@
+"""Tests for measured-cylinder position and material condition."""
+import math
+import unittest
+
+from scripts.cad_tolerance_gdt import evaluate_true_position
+
+
+class TruePositionTests(unittest.TestCase):
+    def evaluate(self, **kwargs):
+        args = dict(largest_inscribed_m=0.0046, smallest_circumscribed_m=0.0046,
+                    minimum_m=0.0045, maximum_m=0.0047, surface="hole",
+                    modifier="MMC", dx_m=0.00006, dy_m=0.0,
+                    nominal_tolerance_m=0.00008)
+        args.update(kwargs)
+        return evaluate_true_position(**args)
+
+    def test_hole_mmc_and_rfs(self):
+        mmc = self.evaluate()
+        rfs = self.evaluate(modifier="RFS")
+        self.assertAlmostEqual(mmc.deviation_m, 0.00012)
+        self.assertAlmostEqual(mmc.bonus_m, 0.0001)
+        self.assertAlmostEqual(mmc.allowed_tolerance_m, 0.00018)
+        self.assertTrue(mmc.passed)
+        self.assertEqual(rfs.bonus_m, 0)
+        self.assertFalse(rfs.passed)
+
+    def test_shaft_mmc_example(self):
+        result = self.evaluate(surface="shaft", minimum_m=0.0079, maximum_m=0.008,
+                               largest_inscribed_m=0.00794, smallest_circumscribed_m=0.00796)
+        self.assertAlmostEqual(result.bonus_m, 0.00004)
+
+    def test_lmc_uses_other_measured_cylinder_and_reversed_sign(self):
+        hole = self.evaluate(modifier="LMC", largest_inscribed_m=0.00452,
+                             smallest_circumscribed_m=0.00465)
+        shaft = self.evaluate(surface="shaft", modifier="LMC", minimum_m=0.0079,
+                              maximum_m=0.008, largest_inscribed_m=0.00793,
+                              smallest_circumscribed_m=0.00799)
+        self.assertAlmostEqual(hole.bonus_m, 0.00005)
+        self.assertAlmostEqual(shaft.bonus_m, 0.00003)
+
+    def test_boundaries_and_size_failures(self):
+        for surface, modifier, size, expected in [
+            ("hole", "MMC", 0.0045, 0), ("hole", "MMC", 0.0047, 0.0002),
+            ("shaft", "MMC", 0.0047, 0), ("shaft", "MMC", 0.0045, 0.0002),
+            ("hole", "LMC", 0.0047, 0), ("shaft", "LMC", 0.0045, 0),
+        ]:
+            with self.subTest(surface=surface, modifier=modifier, size=size):
+                result = self.evaluate(surface=surface, modifier=modifier,
+                    largest_inscribed_m=size, smallest_circumscribed_m=size,
+                    dx_m=0, dy_m=0)
+                self.assertAlmostEqual(result.bonus_m, expected)
+                self.assertTrue(result.passed)
+        for size in (0.00449, 0.00471):
+            for modifier in ("MMC", "LMC", "RFS"):
+                result = self.evaluate(modifier=modifier, largest_inscribed_m=size,
+                                       smallest_circumscribed_m=size, dx_m=0)
+                self.assertFalse(result.passed)
+                self.assertEqual(result.bonus_m, 0)
+        self.assertTrue(self.evaluate(modifier="RFS", dx_m=0.00004).passed)
+        self.assertFalse(self.evaluate(modifier="RFS", dx_m=0.00004001).passed)
+
+    def test_two_axis_deviation(self):
+        self.assertAlmostEqual(self.evaluate(dx_m=0.00003, dy_m=0.00004).deviation_m, 0.0001)
+
+    def test_invalid_inputs(self):
+        for kwargs in (dict(surface="other"), dict(modifier="other"),
+                       dict(minimum_m=0.005), dict(nominal_tolerance_m=-1),
+                       dict(dx_m=math.nan), dict(maximum_m=math.inf),
+                       dict(largest_inscribed_m=-1)):
+            with self.subTest(kwargs=kwargs), self.assertRaises(ValueError):
+                self.evaluate(**kwargs)
+
+
+if __name__ == "__main__":
+    unittest.main()
