@@ -628,22 +628,22 @@ def _consistent_bind_translations(translations, joint_worlds, inverses, toleranc
 
 
 def _bind_bake_preserves_positions(shapes, positions, skin, mesh_extent):
-    """Bound rest displacement to 0.01% of the transformed mesh span."""
+    """Limit the sum of weighted bind errors to 0.01% of the transformed mesh span."""
     require(skin.indices.min() >= 0 and skin.indices.max() < len(shapes),
             'RIG_SKIN_INDEX', 'Joint indices must reference the skin joint array.')
     # Subtract before applying the matrices so a common world offset cancels.
-    # The replacement binds all give the first shape at rest. Accumulate the
-    # difference over every influence, in bounded batches as in deform_mesh.
+    # The replacement binds all give the first shape at rest. Independent
+    # joint rotations can align shifts that cancel at rest, so sum lengths.
     differences = shapes[:, :3] - shapes[0, :3]
     for start in range(0, len(positions), 8192):
         batch = slice(start, start + 8192)
         points = positions[batch]
-        drift = np.zeros_like(points)
+        drift = np.zeros(len(points))
         for k in range(skin.indices.shape[1]):
             delta = differences[skin.indices[batch, k]]
             shift = np.einsum('nij,nj->ni', delta[:, :, :3], points) + delta[:, :, 3]
-            drift += shift * skin.weights[batch, k, None]
-        if not np.all(np.hypot.reduce(drift, axis=1) <= 1e-4 * mesh_extent):
+            drift += np.hypot.reduce(shift, axis=1) * skin.weights[batch, k]
+        if not np.all(drift <= 1e-4 * mesh_extent):
             return False
     return True
 

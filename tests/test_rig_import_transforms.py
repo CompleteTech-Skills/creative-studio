@@ -257,6 +257,38 @@ class RigBindShapeScaleTests(unittest.TestCase):
                         load_character_model(changed, scale=scale)
                     self.assertEqual(caught.exception.report['code'], 'RIG_BIND_SHAPE')
 
+    def test_opposing_bind_errors_cannot_cancel_when_one_joint_rotates(self):
+        # Both children sit halfway between float32 translations. Their
+        # opposite half-unit errors cancel at rest but add after a half turn.
+        offset = 10000000
+        for weight in (.00008, .00015, .5):
+            with self.subTest(weight=weight):
+                builder = GltfBuilder()
+                attrs = dict(POSITION=builder.accessor([[0, 0, 0], [1, 0, 0], [0, 1, 0]], 'VEC3', bounds=True),
+                             JOINTS_0=builder.accessor([[0, 1, 2, 0]]*3, 'VEC4', 5123),
+                             WEIGHTS_0=builder.accessor([[1-2*weight, weight, weight, 0]]*3, 'VEC4'))
+                inverse = np.stack([np.eye(4)]*3)
+                inverse[:, 0, 3] = [-offset, -offset, -offset-1]
+                sampler = dict(input=builder.accessor([0, 1], 'SCALAR', bounds=True),
+                               output=builder.accessor([[0, 0, 0, 1], [0, 0, 1, 0]], 'VEC4'))
+                channel = dict(sampler=0, target=dict(node=1, path='rotation'))
+                builder.json.update(
+                    meshes=[dict(primitives=[dict(attributes=attrs)])],
+                    nodes=[dict(translation=[offset, 0, 0], children=[1, 2]),
+                           dict(translation=[.5, 0, 0]), dict(translation=[.5, 0, 0]), dict(mesh=0, skin=0)],
+                    skins=[dict(joints=[0, 1, 2], inverseBindMatrices=builder.accessor(inverse, 'MAT4'))],
+                    animations=[dict(samplers=[sampler], channels=[channel])],
+                    scenes=[dict(nodes=[0, 3])])
+                path = self.root/'opposing.glb'
+                builder.write(path)
+                # The combined displacement at the last key equals weight.
+                if weight <= 1e-4:
+                    self.assertTrue(load_character_model(path).clips)
+                else:
+                    with self.assertRaises(RigError) as caught:
+                        load_character_model(path)
+                    self.assertEqual(caught.exception.report['code'], 'RIG_BIND_SHAPE')
+
     def test_nearly_parallel_columns_cannot_reverse_weighted_triangle(self):
         # The child controls the Y vertex. Baking the root would change
         # the signed double area from -100 to +100.
