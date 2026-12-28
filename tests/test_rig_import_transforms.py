@@ -546,3 +546,86 @@ class RigMalformedGltfTests(unittest.TestCase):
                     load_character_model(self.write_changed(change))
                 except RigError:
                     pass
+
+
+class QuantizedRotationTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+
+    def source(self, component, interpolation, keys, *, path='rotation', normalized=True):
+        builder = GltfBuilder()
+        position = builder.accessor([[0, 0, 0], [1, 0, 0], [0, 1, 0]], 'VEC3', bounds=True)
+        times = builder.accessor([0, 1], 'SCALAR', bounds=True)
+        output = builder.accessor(keys, 'VEC4' if path == 'rotation' else 'VEC3', component)
+        if normalized:
+            builder.json['accessors'][output]['normalized'] = True
+        builder.json.update(meshes=[dict(primitives=[dict(attributes=dict(POSITION=position))])],
+                            nodes=[dict(mesh=0)], scenes=[dict(nodes=[0])],
+                            animations=[dict(samplers=[dict(input=times, output=output, interpolation=interpolation)],
+                                             channels=[dict(sampler=0, target=dict(node=0, path=path))])])
+        source = self.root/'source.glb'
+        builder.write(source)
+        return source
+
+    def test_normalized_rotations_roundtrip_and_cubic_tangents(self):
+        from rig_animation import evaluate_animation, validate_animation
+        from rig_gltf import export_gltf
+        for component, maximum, signed in ((5120, 127, True), (5121, 255, False),
+                                           (5122, 32767, True), (5123, 65535, False)):
+            for interpolation in ('LINEAR', 'STEP', 'CUBICSPLINE'):
+                with self.subTest(component=component, interpolation=interpolation):
+                    original = np.array([(-1 if signed else 1), 1, 1, 2])/np.sqrt(7)
+                    encoded = np.rint(original*maximum).astype(int)
+                    values = np.array([[0, 0, 0, maximum], encoded])
+                    tangents = np.array([[0, 1, 2, 3], [4, 5, 6, 7],
+                                         [8, 9, 10, 11], [12, 13, 14, 15]])
+                    if signed:
+                        tangents[0, 0] = -3
+                    rows = np.array([tangents[0], values[0], tangents[1],
+                                     tangents[2], values[1], tangents[3]]) if interpolation == 'CUBICSPLINE' else values
+                    source = self.source(component, interpolation, rows)
+                    rig = create_run(source, self.root/f'run-{component}-{interpolation}')
+                    clip = next(iter(rig.clips.values()))
+                    track = clip['tracks'][0]
+                    validate_animation(rig, clip)
+                    decoded = encoded/maximum
+                    expected = decoded/np.linalg.norm(decoded)
+                    np.testing.assert_allclose(track['values'][1], expected, atol=1e-12)
+                    pose = evaluate_animation(rig, clip, 1)['pose']
+                    np.testing.assert_allclose(pose['bones'][track['target']]['rotation'], expected, atol=1e-12)
+                    if interpolation == 'CUBICSPLINE':
+                        np.testing.assert_array_equal(track['in_tangents'], tangents[[0, 2]]/maximum)
+                        np.testing.assert_array_equal(track['out_tangents'], tangents[[1, 3]]/maximum)
+                    out = self.root/f'export-{component}-{interpolation}.glb'
+                    export_gltf(rig, out, bake=False)
+                    imported = load_character_model(out)
+                    exported_track = next(iter(imported.clips.values()))['tracks'][0]
+                    np.testing.assert_allclose(exported_track['values'][1], expected, atol=1e-7)
+
+    def test_invalid_rotation_keys_and_nonrotation_control(self):
+        from rig_animation import evaluate_animation
+        for component, maximum in ((5120, 127), (5121, 255), (5122, 32767), (5123, 65535)):
+            for bad in ([0, 0, 0, 0], [0, 0, 0, maximum//2], [0, 0, 0, maximum-2]):
+                with self.subTest(component=component, bad=bad):
+                    source = self.source(component, 'LINEAR', [[0, 0, 0, maximum], bad])
+                    with self.assertRaises(RigError) as caught:
+                        rig = create_run(source, self.root/f'bad-{component}-{bad[-1]}')
+                        evaluate_animation(rig, next(iter(rig.clips.values())), .5)
+                    self.assertEqual(caught.exception.report['code'], 'RIG_QUATERNION')
+        source = self.source(5126, 'LINEAR', [[0, 0, 0, 1], [0, 0, 0, .99]], normalized=False)
+        with self.assertRaises(RigError) as caught:
+            rig = create_run(source, self.root/'bad-float')
+            evaluate_animation(rig, next(iter(rig.clips.values())), .5)
+        self.assertEqual(caught.exception.report['code'], 'RIG_QUATERNION')
+        key = np.array([1, 1, 1, 2])/np.sqrt(7)
+        source = self.source(5126, 'LINEAR', [[0, 0, 0, 1], key], normalized=False)
+        rig = create_run(source, self.root/'valid-float')
+        clip = next(iter(rig.clips.values()))
+        evaluate_animation(rig, clip, .5)
+        np.testing.assert_array_equal(clip['tracks'][0]['values'][1], key.astype(np.float32).astype(float))
+        source = self.source(5121, 'LINEAR', [[0, 0, 0], [10, 20, 30]], path='translation')
+        rig = create_run(source, self.root/'translation')
+        track = next(iter(rig.clips.values()))['tracks'][0]
+        np.testing.assert_allclose(track['values'], np.array([[0, 0, 0], [10, 20, 30]])/255)

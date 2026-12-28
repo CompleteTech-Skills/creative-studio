@@ -35,6 +35,7 @@ class NativeLoadLimitTests(unittest.TestCase):
     def test_rig_gate_preserves_admission_and_motion_suites(self):
         from test_rig_gate import GROUPS
         for gate, suite in (("skinning", "test_rig_jpeg_work.py"),
+                            ("schema-math", "test_rig_vrm_humanoid.py"),
                             ("schema-math", "test_rig_audio_spatial_3d.py"),
                             ("schema-math", "test_rig_scene3d_track_conversion.py"),
                             ("schema-math", "test_animation3d_poses.py"),
@@ -43,6 +44,7 @@ class NativeLoadLimitTests(unittest.TestCase):
                             ("animation-ik", "test_rig_ik_scale.py"),
                             ("animation-ik", "test_rig_tiny_chain_matching.py"),
                             ("animation-ik", "test_rig_nested_fold.py"),
+                            ("animation-ik", "test_rig_facial_idle.py"),
                             ("animation-ik", "test_rig_psd.py"),
                             ("operations-archive", "test_rig_package_portability.py"),
                             ("operations-archive", "test_rig_restore_errors.py"),

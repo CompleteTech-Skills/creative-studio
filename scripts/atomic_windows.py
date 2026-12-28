@@ -380,7 +380,10 @@ def _rename_handle(handle, destination):
     ctypes.memmove(ctypes.addressof(buffer) + offset, encoded, len(encoded))
     if not _api().SetFileInformationByHandle(handle, 3, buffer, size):
         error = _error(destination)
-        from atomic_publish import _windows_rename_error
+        if __package__:
+            from .atomic_publish import _windows_rename_error
+        else:
+            from atomic_publish import _windows_rename_error
         raise _windows_rename_error(error, destination)
 
 
