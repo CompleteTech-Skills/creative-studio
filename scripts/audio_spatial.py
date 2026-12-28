@@ -26,7 +26,7 @@ def main():
                 data = stream.read(MAX_RECORD_BYTES + 1)
             if len(data) > MAX_RECORD_BYTES:
                 raise ValueError('scene file exceeds size limit')
-            scene = decode_json(data, max_bytes=MAX_RECORD_BYTES)
+            scene = decode_json(data, max_bytes=MAX_RECORD_BYTES, mark_rounded_integers=True)
             result = validate_scene(scene, args.file.resolve().parent)
         print(json.dumps(result, allow_nan=False))
         return 0

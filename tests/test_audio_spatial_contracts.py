@@ -331,6 +331,35 @@ class SpatialTests(unittest.TestCase):
                 self.assertIn(f'Duplicate JSON key: {key}', result.stderr)
                 self.assertNotIn('Traceback', result.stderr)
 
+    def test_cli_rejects_numbers_rounded_onto_bounds(self):
+        spec = self.root / 'scene.json'
+        command = [sys.executable, '-S', str(ROOT / 'scripts/audio_spatial.py'),
+                   'validate', '--file', str(spec)]
+        value = scene()
+        value['emitters'][0]['rolloff'] = 0.0
+        value['emitters'][0]['trajectory'][-1]['time_s'] = 86400.0
+        raw = json.dumps(value)
+        spec.write_text(raw, encoding='utf-8')
+        result = subprocess.run(command, capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+        # Insert the original decimal tokens without rounding them in the test.
+        for field, boundary, outside in (
+            ('rolloff', '0.0', '-1e-400'),
+            ('air_absorption', '0', '-1e-400'),
+            ('doppler_scale', '1', '-1e-400'),
+            ('time_s', '0', '-1e-400'),
+            ('time_s', '86400.0', '86400.000000000001'),
+        ):
+            with self.subTest(field=field, outside=outside):
+                payload = raw.replace(f'"{field}": {boundary}', f'"{field}": {outside}', 1)
+                spec.write_text(payload, encoding='utf-8')
+                result = subprocess.run(command, capture_output=True, text=True)
+                self.assertEqual(result.returncode, 1, result.stdout)
+                self.assertEqual(result.stdout, '')
+                self.assertIn(f'validation failed: {field}', result.stderr)
+                self.assertNotIn('Traceback', result.stderr)
+
     def test_cli_without_site_packages(self):
         spec = self.root / 'scene.json'; spec.write_text(json.dumps(scene()))
         command = [sys.executable, '-S', str(ROOT / 'scripts/audio_spatial.py')]
