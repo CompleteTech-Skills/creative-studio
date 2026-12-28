@@ -73,7 +73,7 @@ def export_expressions(controls: dict, gltf: dict, mesh_indices: dict) -> dict:
                     option != 'isBinary' and value not in ('none', 'block', 'blend')):
                     raise ValueError(f'Invalid {option} for {name!r}')
                 expression[option] = value
-        binds, used = [], set()
+        weights = {}
         for target, weight in morphs.items():
             if not isinstance(target, str) or not target:
                 raise ValueError('Invalid morph name')
@@ -95,11 +95,11 @@ def export_expressions(controls: dict, gltf: dict, mesh_indices: dict) -> dict:
                     for p in primitives
                 ):
                     raise ValueError(f'Morph target {target!r} missing on a primitive of {mesh_id!r}')
-                if (node, index) in used:
-                    raise ValueError(f'Duplicate morph binding for {target!r}')
-                used.add((node, index))
-                binds.append({'node': node, 'index': index, 'weight': max(0., min(1., weight))})
-        if binds:
-            expression['morphTargetBinds'] = binds
+                key = (node, index)
+                weights[key] = weights.get(key, 0.) + weight
+        if weights:
+            expression['morphTargetBinds'] = [
+                {'node': node, 'index': index, 'weight': max(0., min(1., weight))}
+                for (node, index), weight in weights.items()]
         result[group][translated] = expression
     return result

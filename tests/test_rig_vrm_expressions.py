@@ -51,6 +51,22 @@ class VrmExpressionsTests(unittest.TestCase):
         self.assertEqual(set(result['preset']), {'aa', 'ih', 'ou', 'ee', 'oh', 'neutral'})
         self.assertEqual(result['preset']['neutral'], {})
 
+    def test_overlapping_morphs_sum_before_clamping_in_either_order(self):
+        for shared, qualified, face_weight, teeth_weight in (
+                (.3, .2, .5, .3), (.8, .5, 1., .8),
+                (.8, -.5, .3, .8), (-.8, .5, 0., 0.)):
+            pairs = [('mouth', shared), ('face::mouth', qualified)]
+            for entries in (pairs, list(reversed(pairs))):
+                with self.subTest(entries=entries):
+                    result = export_expressions({'happy': control(dict(entries))},
+                                                self.gltf, self.owners)
+                    binds = result['preset']['happy']['morphTargetBinds']
+                    self.assertEqual(len(binds), 2)
+                    weights = {(b['node'], b['index']): b['weight'] for b in binds}
+                    self.assertEqual(set(weights), {(0, 1), (1, 0)})
+                    self.assertAlmostEqual(weights[(0, 1)], face_weight)
+                    self.assertAlmostEqual(weights[(1, 0)], teeth_weight)
+
     def test_missing_or_ambiguous_targets(self):
         for target in ('unknown', 'face::unknown', 'missing::blink'):
             with self.subTest(target=target), self.assertRaises(ValueError):
