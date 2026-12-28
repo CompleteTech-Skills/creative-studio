@@ -104,10 +104,17 @@ def write_inventory(payload, files):
     return expected
 
 
+class _StageCleanup(ExitStack):
+    def __exit__(self, *exc_info):
+        # Finish clearing the pinned directory before its descriptors close.
+        with defer_termination():
+            return super().__exit__(*exc_info)
+
+
 @contextmanager
 def _publication_stage(parent, *, prefix):
     # A signal can arrive after mkdir but before the stage descriptor is owned.
-    with ExitStack() as cleanup:
+    with _StageCleanup() as cleanup:
         with defer_termination():
             stage = cleanup.enter_context(private_stage_fd(parent, prefix=prefix))
         yield stage

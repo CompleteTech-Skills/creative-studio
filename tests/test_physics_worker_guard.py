@@ -257,7 +257,7 @@ class PosixWorkerTests(WorkerGuardCase):
                 self.assertFalse(self.lives('worker') or self.lives('child'))
                 self.assertEqual(self.run_worker()['exit_code'], 0)
 
-    def test_demo_cleans_up_when_terminated_during_workspace_setup(self):
+    def test_demo_cleans_up_when_terminated_during_workspace_lifecycle(self):
         code = '''
 import os, signal, sys, tempfile
 from pathlib import Path
@@ -317,7 +317,26 @@ sys.argv = [physics.__file__, 'demo', str(destination)]
 with guard.end_on_signals():
     if phase == 'workspace handed off':
         sys.setprofile(on_return)
-    if phase == 'export stage created':
+    if phase in ('stage populated', 'stage cleanup'):
+        import atomic_publish
+        from physics_publication import publish_checked_directory, write_inventory
+
+        def build(scratch):
+            write_inventory(scratch, {'sources/input': b'source', 'cache/state': b'output'})
+            if phase == 'stage populated':
+                terminate()
+                (destination.parent / 'continued').touch()
+            return {'file': b'data'}
+
+        clear = atomic_publish._clear_private_directory_fd
+        def clear_stage(fd):
+            if phase == 'stage cleanup' and 'sources' in os.listdir(fd):
+                terminate()
+            clear(fd)
+
+        atomic_publish._clear_private_directory_fd = clear_stage
+        publish_checked_directory(destination, build, workspace=True)
+    elif phase == 'export stage created':
         from physics_publication import publish_checked_directory
         publish_checked_directory(destination, lambda: {'file': b'data'})
     else:
@@ -325,7 +344,7 @@ with guard.end_on_signals():
 '''
         for number in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
             for phase in ('stage created', 'workspace created', 'workspace resolved',
-                          'workspace handed off', 'export stage created'):
+                          'workspace handed off', 'stage populated', 'stage cleanup', 'export stage created'):
                 with self.subTest(signal=number.name, phase=phase):
                     case = self.work / f'{number.name}-{phase}'
                     case.mkdir()
@@ -333,6 +352,7 @@ with guard.end_on_signals():
                                          preexec_fn=reset_termination_signals)
                     self.assertEqual(command.wait(timeout=20), -number)
                     self.assertTrue((case / 'signal-sent').exists())
+                    self.assertFalse((case / 'continued').exists())
                     self.assertEqual(self.workspaces(), [])
                     # Only the empty outer wrapper is retained by descriptor publication.
                     stages = list(case.glob('.physics-*-*'))
