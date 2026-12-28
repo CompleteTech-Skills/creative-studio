@@ -61,15 +61,18 @@ def _box_axis(values, radius, axis):
     return np.moveaxis(sums, 0, axis)
 
 
-def _signed_box(values, peak, coverage, threshold, premultiplied, radius):
+def _signed_box(values, peak, coverage, threshold, premultiplied, radius,
+                target, strength):
     # A horizontal subtotal can lose a small term that survives cancellation
     # only in the vertical pass. Keep both rolling sums in fixed-point units
     # with guard bits below the smallest float64 subnormal.
     if values.shape[1] > values.shape[0]:
-        return _signed_box(values.T, peak.T, coverage.T, threshold, premultiplied, radius).T
+        return _signed_box(values.T, peak.T, coverage.T, threshold, premultiplied,
+                           radius, target.T, strength).T
 
     unit_denominator = 1 << (1074 + 64)
     t_num, t_den = float(threshold).as_integer_ratio()
+    s_num, s_den = float(strength).as_integer_ratio()
 
     def units(y, x):
         value = values[y, x]
@@ -112,11 +115,21 @@ def _signed_box(values, peak, coverage, threshold, premultiplied, radius):
                 total += columns[x + radius]
             if x > radius:
                 total -= columns[x - radius - 1]
-            result[row, x] = total / divisor
+            d_num, d_den = float(target[row, x]).as_integer_ratio()
+            if premultiplied:
+                a_num, a_den = float(coverage[row, x]).as_integer_ratio()
+            else:
+                a_num, a_den = (1, 1) if coverage[row, x] > 0 else (0, 1)
+            numerator = d_num * divisor * s_den * a_den + total * s_num * a_num * d_den
+            denominator = d_den * divisor * s_den * a_den
+            try:
+                result[row, x] = numerator / denominator
+            except OverflowError:
+                raise ValueError('Frame values exceed numeric range') from None
     return result
 
 
-def _blur(rgb, coverage, threshold, premultiplied, radius):
+def _blur(rgb, coverage, threshold, premultiplied, radius, target, strength):
     # Compare in covered units so small alpha cannot overflow straight RGB.
     cutoff = threshold * coverage if premultiplied else threshold
     peak = np.maximum(np.max(rgb, axis=2, keepdims=True), 0)
@@ -125,19 +138,23 @@ def _blur(rgb, coverage, threshold, premultiplied, radius):
     light = rgb * fraction
     if not premultiplied:
         light *= coverage
-    if radius == 0:
-        return light
-    mixed = (rgb.min(axis=(0, 1)) < 0) & (rgb.max(axis=(0, 1)) > 0)
-    if not mixed.any():
-        return _box_axis(_box_axis(light, radius, 1), radius, 0)
+    exact = rgb.min(axis=(0, 1)) < 0
+    if premultiplied and threshold:
+        near = (coverage > 0) & (peak > 0) & (peak >= np.nextafter(cutoff, -np.inf)) & (
+            peak <= np.nextafter(cutoff, np.inf))
+        if near.any():
+            exact |= np.any((rgb != 0) & near, axis=(0, 1))
+    precise = {}
     for channel in range(3):
         plane = light[..., channel:channel + 1]
-        if mixed[channel]:
-            plane[..., 0] = _signed_box(
-                rgb[..., channel], peak[..., 0], coverage[..., 0], threshold, premultiplied, radius)
-        else:
+        if exact[channel]:
+            precise[channel] = _signed_box(
+                rgb[..., channel], peak[..., 0], coverage[..., 0], threshold,
+                premultiplied, radius, target[..., channel], strength)
+            plane[:] = 0
+        elif radius:
             plane[:] = _box_axis(_box_axis(plane, radius, 1), radius, 0)
-    return light
+    return light, precise
 
 
 def apply_effect(frame, effect, *, alpha):
@@ -175,7 +192,8 @@ def apply_effect(frame, effect, *, alpha):
         raise ValueError('Filter exceeds work budget')
     coverage = result[..., 3:4]
     rgb = np.where(coverage > 0, result[..., :3], 0)
-    light = _blur(rgb, coverage, params['threshold'], alpha == 'premultiplied', radius)
+    light, precise = _blur(rgb, coverage, params['threshold'], alpha == 'premultiplied',
+                           radius, result[..., :3], strength)
     destination = coverage if alpha == 'premultiplied' else (coverage > 0)
     # Two tiny factors can underflow together even for a bright halo.
     # For amplification, combine with coverage first to avoid overflow.
@@ -195,6 +213,8 @@ def apply_effect(frame, effect, *, alpha):
     with np.errstate(over='ignore'):
         target += light * gain
         target[rescale] *= scale
+    for channel, values in precise.items():
+        target[..., channel] = values
     if not np.isfinite(result).all():
         raise ValueError('Frame values exceed numeric range')
     return result

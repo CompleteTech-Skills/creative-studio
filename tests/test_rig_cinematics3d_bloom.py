@@ -2,6 +2,7 @@
 import math
 import sys
 import unittest
+from fractions import Fraction
 from unittest.mock import patch
 from pathlib import Path
 
@@ -26,6 +27,37 @@ def frame(size=15):
 
 
 class BloomTests(unittest.TestCase):
+    def test_premultiplied_cutoff_independent_of_distant_sign(self):
+        doc = effect('glow', threshold=.3, radius_pixels=1)
+        for vertical in (False, True):
+            image = frame(5)[:1].copy()
+            image[0, 0] = [-2**55, .09, 0, .3]
+            if vertical:
+                image = image.transpose(1, 0, 2).copy()
+            distant = image.copy()
+            distant[..., 0].flat[-1] = 1
+            first = apply_effect(image, doc, alpha='premultiplied')
+            second = apply_effect(distant, doc, alpha='premultiplied')
+            self.assertLess(first[..., 0].flat[1], 0)
+            self.assertEqual(first[..., 0].flat[1], second[..., 0].flat[1])
+
+        # The same residual also matters when every channel is nonnegative.
+        image = frame(2)[:1].copy()
+        image[0, 0] = [.09, 0, 0, .3]
+        expected = float((Fraction(.09) - Fraction(.3) * Fraction(.3)) / 9)
+        result = apply_effect(image, doc, alpha='premultiplied')
+        self.assertEqual(result[0, 1, 0], expected)
+
+    def test_signed_halo_combines_with_destination_before_rounding(self):
+        doc = effect('glow', threshold=0, radius_pixels=1)
+        image = frame(3)[:1].copy()
+        image[0, :, 0] = [9 * 2**55, -2**55, 9]
+        for source in (image, image.transpose(1, 0, 2)):
+            for alpha in ('straight', 'premultiplied'):
+                with self.subTest(shape=source.shape, alpha=alpha):
+                    result = apply_effect(source, doc, alpha=alpha)
+                    self.assertEqual(result[..., 0].flat[1], 1)
+
     def test_impulse_bloom_symmetric_hdr_and_alpha(self):
         image = frame()
         image[7, 7, :3] = 10
