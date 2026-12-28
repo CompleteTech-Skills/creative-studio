@@ -2,10 +2,25 @@ import csv
 import io
 import json
 import math
+from pathlib import Path
+import subprocess
+import sys
 import unittest
 from unittest.mock import patch
 
-from scripts.opencad_bom import geometry_signature, inventory, to_csv, to_markdown
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
+from opencad_bom import geometry_signature, inventory, to_csv, to_markdown
+
+
+class DiscoveryTests(unittest.TestCase):
+    def test_bom_runs_without_repository_on_import_path(self):
+        # Exercise both the module import and the mock lookup in a fresh interpreter.
+        result = subprocess.run(
+            [sys.executable, "-I", str(Path(__file__).resolve()),
+             "InventoryTests.test_ambiguous_search_is_bounded_before_permutations"],
+            capture_output=True, text=True, timeout=30,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
 
 
 class InventoryTests(unittest.TestCase):
@@ -69,7 +84,7 @@ class InventoryTests(unittest.TestCase):
         self.assertEqual(rows[0]['quantity'], 2)
 
     def test_ambiguous_search_is_bounded_before_permutations(self):
-        with patch('scripts.opencad_bom.itertools.permutations') as permutations:
+        with patch('opencad_bom.itertools.permutations') as permutations:
             with self.assertRaisesRegex(ValueError, 'canonicalization exceeds.*limit'):
                 geometry_signature([(0, 0, 0)] * 9, [])
             permutations.assert_not_called()
