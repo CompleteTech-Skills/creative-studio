@@ -43,6 +43,7 @@ def _apply_rig_corrections(rig, correction, *, persist=True, resolve_template=No
     """Shared implementation; persisted callers must already hold the job lock."""
     validate_correction_binding(rig, correction)
     result=deepcopy(rig);skeleton_changed=False;invalidated=[]
+    previous_skeleton=rig.manifest['skeleton']
     specs=[];evidence={}
     if result.manifest['skeleton']:
         for bone in result.skeleton['bones']:
@@ -167,10 +168,11 @@ def _apply_rig_corrections(rig, correction, *, persist=True, resolve_template=No
             template=value['template'] if resolve_template is None else resolve_template(value['template'])
             fitted=generate_skeleton(result.geometry,template,landmarks=value.get('landmarks'),character_id=result.manifest['character']['id'])
             for key in ('skeleton','controllers','attachments','uncertainties'):result.manifest[key]=fitted[key]
+            result.manifest['archetype']=fitted['template_id']
             specs=[{k:b[k] for k in ('id','role','parent','head','tail','deform','mirror','roll')} for b in fitted['skeleton']['bones']]
             evidence={b['id']:b['evidence'] for b in fitted['skeleton']['bones']};skeleton_changed=True
     if skeleton_changed:
-        skeleton=skeleton_from_heads(specs,identifier=result.skeleton['id'],version=next_version(result.skeleton['version']))
+        skeleton=skeleton_from_heads(specs,identifier=result.skeleton['id'],version=next_version((previous_skeleton or result.skeleton)['version']))
         for b in skeleton['bones']:b['evidence']=evidence[b['id']]
         result.manifest['skeleton']=skeleton
         invalidated=['skins','animations','state_mapping','review','validation'];result.weights={};result.clips={};result.manifest['state_mapping']={}
