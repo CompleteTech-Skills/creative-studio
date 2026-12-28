@@ -603,6 +603,54 @@ class RigWorkflowTests(unittest.TestCase):
         self.assertEqual(apply_review(r,receipt)['status'],'pending')
         (r.root/'validation/evidence.json').write_text('{}')
         with self.assertRaises(RigError):apply_review(r,receipt)
+    def test_cubic_rotation_between_samples_blocks_approval(self):
+        # The neutral track collapses midway between two rig samples. The
+        # separate bend clip still supplies the motion needed for approval.
+        self.rig.clips['neutral']['tracks'] = [dict(
+            schema_version=1, target='b1', path='rotation', interpolation='CUBICSPLINE',
+            rotation_signs='aligned', times=[.25, .3125], values=[[0, 0, 0, 1]]*2,
+            out_tangents=[[0, 0, 0, -64], [0]*4], in_tangents=[[0]*4, [0, 0, 0, 64]])]
+        rig_jobs.save_rig(self.rig)
+        rig = load_rig(self.rig.root)
+        report = validate_rig(rig, require_animation=True)
+        with self.subTest(stage='validation'):
+            failed = [c['name'] for c in report['checks'] if c['status'] == 'failed']
+            self.assertEqual(failed, ['clip:neutral'])
+            self.assertFalse(report['ok'])
+
+        evidence = next(d for d in rig.manifest['animations'] if d['id'] == 'neutral')
+        receipt = dict(schema_version=1, kind='hatch-3d-rig-review', rig_id=rig.manifest['id'],
+            rig_version=rig.manifest['version'], expected_sha256=rig_signature(rig.manifest),
+            author='test fixture', reviewer_kind='human', created_at=timestamp(), fixture=True,
+            evidence=[dict(path=evidence['path'], sha256=evidence['sha256'])],
+            dimensions={k:dict(verdict='approved', note='Synthetic gate test only') for k in REVIEW_DIMENSIONS})
+        with self.assertRaises(RigError) as error:
+            apply_review(rig, receipt)
+        self.assertEqual(error.exception.report['code'], 'RIG_REVIEW_VALIDATION')
+        self.assertEqual(load_rig(rig.root).manifest['review'], dict(status='pending', receipts=[]))
+
+    def test_animate_resolves_authored_signs_before_cubic_validation(self):
+        from rig_operations import mutate
+
+        clip = self.rig.clips['neutral']
+        # The large X tangents cancel at the midpoint, leaving a nonzero Z
+        # below the aligned curve's rounding margin.
+        clip['tracks'] = [dict(
+            schema_version=1, target='b1', path='rotation', interpolation='CUBICSPLINE',
+            rotation_signs='authored', times=[0., 1.], values=[[0, 0, 0, 1]]*2,
+            out_tangents=[[1e8, 0, 8e-8, -4], [0]*4], in_tangents=[[0]*4, [1e8, 0, 0, 4]])]
+        rig_jobs.save_rig(self.rig)
+        unmarked = deepcopy(clip)
+        del unmarked['tracks'][0]['rotation_signs']
+        mutate(self.rig.root, 'animate', dict(clip=unmarked))
+        self.assertEqual(load_rig(self.rig.root).clips['neutral'], clip)
+
+        # An edit is a new native clip, even when the identifier matches.
+        unmarked['fps'] += 1
+        with self.assertRaises(RigError) as error:
+            mutate(self.rig.root, 'animate', dict(clip=unmarked))
+        self.assertEqual(error.exception.report['code'], 'RIG_QUATERNION')
+
     def test_report_clip_collisions_leave_rig_unchanged(self):
         from rig_operations import mutate
 

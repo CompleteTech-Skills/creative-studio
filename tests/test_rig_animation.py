@@ -127,6 +127,23 @@ class RigAnimationTests(unittest.TestCase):
         np.testing.assert_array_equal(evaluate_track(track, .25), track['values'][0])
         self.assertEqual(signed_cubic_rotation(track), track)
 
+    def test_cubic_rotation_validates_every_segment_after_key_budget(self):
+        clip = self.rig.clips['neutral']
+        # Only the second segment collapses, with either sign of its last key.
+        track = dict(schema_version=1, target='b1', path='rotation', interpolation='CUBICSPLINE',
+                     times=[0., .25, .3125], values=[[0, 0, 0, 1], [0, 0, 0, 1], [0, 0, 0, -1]],
+                     in_tangents=[[0]*4, [0]*4, [0, 0, 0, -64]],
+                     out_tangents=[[0]*4, [0, 0, 0, -64], [0]*4])
+        clip['tracks'].append(track)
+        self.rig.manifest['limits']['keyframes'] = 4
+        with self.assertRaises(RigError) as error:
+            validate_animation(self.rig, clip)
+        self.assertEqual(error.exception.report['code'], 'RIG_LIMIT_KEYFRAMES')
+        self.rig.manifest['limits']['keyframes'] = 5
+        with self.assertRaises(RigError) as error:
+            validate_animation(self.rig, clip)
+        self.assertEqual(error.exception.report['code'], 'RIG_QUATERNION')
+
     def test_cubic_rotation_rejects_unsafe_orthogonal_arc_without_flipping(self):
         # Flipping the right key would avoid the zero at .5 but change the arc.
         track = dict(times=[0., 1.], path='rotation', interpolation='CUBICSPLINE',

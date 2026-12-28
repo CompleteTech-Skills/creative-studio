@@ -2,6 +2,7 @@
 from copy import deepcopy
 from pathlib import Path
 import numpy as np
+from rig_contracts import validate_contract
 from rig_errors import atomic_json, object_hash, read_json, require, safe_path, sha256
 from rig_jobs import run_step, save_rig, configure_limits, next_version
 from rig_models import load_rig, rig_signature, with_rotation_signs
@@ -68,7 +69,6 @@ def mutate(root,operation,parameters=None):
             artifacts = [name]
         elif operation=='auto':
             from rig_templates import generate_skeleton
-            from rig_contracts import validate_contract
             if rig.manifest['skeleton'] and not parameters.get('replace',False):
                 return dict(preserved_existing_rig=True,bones=len(rig.skeleton['bones']))
             landmarks=parameters.get('landmarks')
@@ -119,17 +119,18 @@ def mutate(root,operation,parameters=None):
         elif operation=='configure':configure_limits(rig,parameters['limits']);result=dict(limits=rig.manifest['limits'])
         elif operation=='animate':
             from rig_animation import clip_from_poses,validate_animation,reduce_keys
-            if 'clip' in parameters:clip=deepcopy(parameters['clip'])
+            if 'clip' in parameters:
+                clip = validate_contract(deepcopy(parameters['clip']), 'AnimationClip')
+                # Restore missing signs before testing segment safety. Only a
+                # full match can inherit the stored policy from a pre-policy file.
+                stored = rig.clips.get(clip['id'])
+                if (stored is not None and
+                        object_hash(with_rotation_signs(clip, 'authored')) == object_hash(stored)):
+                    clip = stored
+                validate_animation(rig, clip)
             else:
                 authored=parameters['keyframes'];clip=clip_from_poses(rig,parameters['id'],[k['time'] for k in authored],[k['pose'] for k in authored],
                     fps=parameters.get('fps',24),loop=parameters.get('loop',False),contacts=parameters.get('contacts'),events=parameters.get('events'))
-            validate_animation(rig,clip)
-            # A pre-policy file lacks the markers restored by load_rig. Compare
-            # the whole document so a new edit can reuse the same identifier.
-            stored = rig.clips.get(clip['id'])
-            if (stored is not None and
-                    object_hash(with_rotation_signs(clip, 'authored')) == object_hash(stored)):
-                clip = stored
             if parameters.get('reduce'):clip=reduce_keys(clip,tolerance=parameters['reduce'])
             rig.clips[clip['id']]=clip;save_rig(rig,operation='author-animation');result=dict(clip=clip['id'],tracks=len(clip['tracks']))
         elif operation=='retarget':

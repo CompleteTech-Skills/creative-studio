@@ -48,6 +48,12 @@ def validate_animation(rig: RigAsset, clip: dict) -> dict:
         else:
             require('in_tangents' not in track and 'out_tangents' not in track, 'RIG_CUBIC_TANGENTS', 'Non-cubic tracks cannot declare unused tangents.')
     require(keys <= limits['keyframes'], 'RIG_LIMIT_KEYFRAMES', 'Clip key budget exceeded.')
+    # Rig validation samples can miss entire segments between held keys.
+    for track in clip['tracks']:
+        if (track['path'] == 'rotation' and track['interpolation'] == 'CUBICSPLINE'
+                and track.get('rotation_signs', 'aligned') == 'aligned'):
+            for left in range(len(track['times']) - 1):
+                _cubic_rotation_flip(track, left)
     chains = {c['id']: c for c in rig.manifest.get('controllers', {}).get('ik', [])}
     intervals = {}
     for contact in clip['contacts']:
