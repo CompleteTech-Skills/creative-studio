@@ -252,27 +252,34 @@ finally:
     backend.cleanup(prepared)
 ```
 
-Animation export writes and verifies its exact file inventory through pinned
-POSIX directory descriptors immediately before exclusive publication. It refuses
-where descriptor staging is unavailable, including Windows. If the destination
-parent is moved during export, publication remains in the pinned parent. The
-success report gives the requested destination separately; its destination is null
-if that path no longer identifies the published directory. A cleanup diagnostic
-on a success report means publication committed but cleanup failed; do not retry
-the export as though it had failed. The private stage does not isolate hostile
-processes running as the same user. Animation export retains an empty
-`.physics-export-*` wrapper after success or failure when cleanup succeeds; it
-may retain contents if cleanup fails. The outer name is never removed because it
-could have been replaced. A demo can include this wrapper beside its animation.
-The other physics publishers retain their existing path-based publication behavior.
+Animation export and DIRECT replay write and verify their exact file inventories
+through pinned POSIX directory descriptors immediately before exclusive publication.
+Both refuse publication where descriptor staging is unavailable, including Windows.
+If the destination parent moves during staging, publication stays in the pinned
+parent. The private stage does not isolate hostile processes running as the same
+user. Once created, the `.physics-export-*` wrapper remains because another
+process could have replaced its name. Successful cleanup leaves the wrapper
+empty after either success or failure. For example, a DIRECT replay timeout
+after staged verification leaves an empty wrapper and no replay destination.
+If cleanup fails, the wrapper may still contain files. A demo can include this
+wrapper beside its animation.
+
+Only animation export reports `requested_destination`, `destination` and
+`cleanup_diagnostic`. On success, `destination` is null if the requested path
+no longer identifies the published directory. A cleanup diagnostic means
+publication committed but cleanup failed. Do not retry the export as though
+it had failed.
+
+The remaining physics publishers use path-based publication and remove only
+their own stage.
 
 The destination parent must exist, and each destination must be new. Complete
 staging precedes the reviewed exclusive native rename. A destination or dangling
-link created by another writer survives unchanged. Other publishers remove only
-their own stage. Prepared attempts execute once. Cancellation, timeout or failed
-output requires a fresh preparation; partial output is never presented as a
-checkpoint. Failed process diagnostics include bounded stdout/stderr tails and
-the owned workspace for inspection until explicit cleanup.
+link created by another writer survives unchanged. Prepared attempts execute
+once. Cancellation, timeout or failed output requires a fresh preparation.
+Partial output is never presented as a checkpoint. Failed process diagnostics
+include bounded stdout/stderr tails and the owned workspace for inspection
+until explicit cleanup.
 
 ## Native Blender bake versus continuation
 

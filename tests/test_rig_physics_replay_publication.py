@@ -19,6 +19,17 @@ from PIL import Image
 CACHE = Path(__file__).resolve().parent / 'results/physics-backends-20261024/pybullet-demo/cache'
 
 
+class ReplayPublicationGuideTests(unittest.TestCase):
+    def test_descriptor_staging_and_timeout_are_documented(self):
+        guide = (Path(__file__).resolve().parents[1] / 'references/physics-backends.md').read_text(encoding='utf-8')
+        paragraph = next(' '.join(part.split()) for part in guide.split('\n\n')
+                         if '.physics-export-*' in part)
+        for term in ('Animation export', 'DIRECT replay', 'pinned POSIX directory descriptors',
+                     'empty', 'timeout'):
+            with self.subTest(term=term):
+                self.assertIn(term, paragraph)
+
+
 @unittest.skipUnless(atomic_publish.private_stage_fd_supported(), 'descriptor staging unavailable')
 class ReplayPublicationTests(unittest.TestCase):
     def setUp(self):
@@ -135,6 +146,9 @@ class ReplayPublicationTests(unittest.TestCase):
         self.assertEqual(elapsed, 301)
         self.assertEqual(caught.exception.report['code'], 'PHYSICS_TIMEOUT')
         self.assertFalse(self.out.exists())
+        wrappers = list(self.root.glob('.physics-export-*'))
+        self.assertEqual(len(wrappers), 1)
+        self.assertEqual(list(wrappers[0].iterdir()), [])
 
     def test_staged_changes_rejected_and_existing_destination_preserved(self):
         verify = publication._verify_payload
