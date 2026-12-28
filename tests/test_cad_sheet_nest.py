@@ -8,6 +8,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+import cad_sheet_nest
 from cad_sheet_nest import nest, polygons_overlap
 
 
@@ -114,6 +115,46 @@ class NestTests(unittest.TestCase):
                 dx, dy = placement['translation']
                 replay = [(x*c-y*s+dx, x*s+y*c+dy) for x, y in square]
                 self.assertEqual(placement['polygon'], replay)
+
+    def test_unrepresentable_translation(self):
+        margin = 2**28
+        side = 2*margin + 2
+        for leg in (2**-26, 3*2**-26):
+            triangle = [(0, 0), (leg, 0), (0, leg)]
+            with self.subTest(leg=leg), self.assertRaisesRegex(ValueError, 'representable'):
+                nest([{'id': name, 'polygon': triangle} for name in ('a', 'b')],
+                     side, side, margin=margin)
+
+    def test_skip_collapsed_candidate(self):
+        leg = 2**-26
+        parts = [{'id': 'bar', 'polygon': rect(2**28, 1)},
+                 {'id': 'tiny', 'polygon': [(0, 0), (leg, 0), (0, leg)]}]
+        result = nest(parts, 2**28 + 1, 2)
+        self.assertEqual(result['sheets_used'], 1)
+        self.assertEqual(result['placements'][1]['translation'], (0, 1))
+
+    def test_crowded_sheet_search_is_bounded(self):
+        def curved(size, radius, start):
+            return ([(0, 0), (size, 0)] +
+                    [(size-radius*t*t, start+radius*t) for t in (i/128 for i in range(129))] +
+                    [(0, size)])
+
+        parts = [{'id': 'large', 'polygon': curved(80, 10, 70)},
+                 {'id': 'small', 'polygon': curved(20, 9, 10)}]
+        attempts = 0
+
+        def bounded_overlap(*args):
+            nonlocal attempts
+            attempts += 1
+            self.assertLessEqual(attempts, 128)
+            return original_overlap(*args)
+
+        original_overlap = cad_sheet_nest._overlap
+        with patch('cad_sheet_nest._overlap', bounded_overlap), patch(
+                'cad_sheet_nest._triangles', wraps=cad_sheet_nest._triangles) as clip:
+            result = nest(parts, 90, 90)
+        self.assertEqual(result['sheets_used'], 2)
+        self.assertLessEqual(clip.call_count, 2)
 
     def test_candidates_use_bounded_memory(self):
         large = [(100*i, 10000*i*i) for i in range(24)]

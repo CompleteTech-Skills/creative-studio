@@ -8,6 +8,7 @@ are zero based. Touching boundaries are allowed. This finite candidate heuristic
 is deterministic, but does not promise globally optimal packing.
 """
 import heapq
+import itertools
 import math
 
 _EPS = 1e-9
@@ -106,6 +107,18 @@ def _triangles(poly):
     return result
 
 
+def _valid_placement(placed, triangles, area):
+    # Rounding can merge vertices, fold a diagonal or change the part's area.
+    # Require the original triangulation to still tile a simple CCW outline.
+    if any(_cross(*tri) <= 0 for tri in triangles):
+        return False
+    try:
+        return (math.isclose(_area(placed), area, rel_tol=_EPS) and
+                _prepare(placed) == placed)
+    except (ValueError, OverflowError):
+        return False
+
+
 def _triangles_overlap(a, b):
     # The separating-axis theorem treats a shared edge or point as non-overlap.
     for tri in (a, b):
@@ -145,6 +158,9 @@ def nest(parts, sheet_width, sheet_height, rotations=(0,), margin=0):
 
     Candidate translations align coordinates of vertices and bounding edges;
     candidates are considered by sheet, then bottom, left and rotation order.
+    On occupied sheets the search tries at most 4096 candidates, reduced
+    for complex shapes to limit triangle comparisons. This may open an
+    extra sheet even when a later candidate would fit.
     An oversized part raises ValueError instead of returning a partial result.
     Utilization is polygon area divided by the full area of sheets used.
     """
@@ -173,7 +189,13 @@ def nest(parts, sheet_width, sheet_height, rotations=(0,), margin=0):
         except (KeyError, TypeError) as exc:
             raise ValueError('part must contain id and polygon') from exc
         ids.add(ident)
-        total_area += _area(poly)
+        area = _area(poly)
+        if not math.isfinite(area):
+            raise ValueError('no representable placement for part: ' + ident)
+        total_area += area
+        # Rigid transforms preserve triangle connectivity across all candidates.
+        indices = {point: i for i, point in enumerate(poly)}
+        faces = [(indices[a], indices[b], indices[c]) for a, b, c in _triangles(poly)]
         variants = []
         for angle in angles:
             normalized = angle % 360
@@ -210,12 +232,19 @@ def nest(parts, sheet_width, sheet_height, rotations=(0,), margin=0):
                 ys = sorted(dy for dy in ys if margin-_EPS <= dy+bounds[1]
                             and dy+bounds[3] <= height-margin+_EPS)
                 streams.append(_candidate_stream(xs, ys, bounds, order))
-            for _, _, order, dx, dy in heapq.merge(*streams):
+            candidates = heapq.merge(*streams)
+            if occupied:
+                pairs = len(faces) * sum(len(tris) for _, tris in occupied)
+                limit = max(1, min(4096, 1_000_000 // pairs))
+                candidates = itertools.islice(candidates, limit)
+            for _, _, order, dx, dy in candidates:
                 angle, rotated, _ = variants[order]
                 placed = [(x+dx, y+dy) for x,y in rotated]
-                triangles = _triangles(placed)
+                triangles = [(placed[a], placed[b], placed[c]) for a, b, c in faces]
                 if not any(_overlap(placed, other, triangles, other_triangles)
                            for other, other_triangles in occupied):
+                    if not _valid_placement(placed, triangles, area):
+                        continue
                     chosen = (sheet_index, angle, dx, dy, placed, triangles)
                     break
             if chosen:
