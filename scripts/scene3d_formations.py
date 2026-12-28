@@ -9,7 +9,8 @@ meters. Obstacles are projected onto XZ. Slots retain actor order and contain
 The circle faces the anchor and preserves each intended ground-plane offset to
 within 1e-7 of the circle radius. Wedge rows advance strictly behind one
 another along the anchor's projected forward and face the same direction.
-Slots alternate strictly left and right of the leader's centerline. The
+Slots alternate left and right, each strictly farther from the leader's
+centerline than the previous slot on its wing. The
 optional leader_radius reserves a circular footprint at the anchor, including
 for a conversation focus. The bounded search
 tries whole arrangements, so failure does not prove that no layout exists.
@@ -116,6 +117,7 @@ def plan_formation(kind, actors, anchor, *, obstacles=(), leader_radius=0, clear
         return -1 if i % 2 == 0 else 1
 
     def clear(points):
+        wing_widths = [0.0, 0.0]
         for i, (x, z) in enumerate(points):
             _finite(x, z)
             radius = parsed[i][1]
@@ -124,9 +126,10 @@ def plan_formation(kind, actors, anchor, *, obstacles=(), leader_radius=0, clear
             if kind == 'wedge':
                 if _finite(dx * fx + dz * fz) >= 0:
                     return False
-                lateral = _finite(dx * fz - dz * fx)
-                if wedge_side(i) * lateral <= 0:
+                outward = wedge_side(i) * _finite(dx * fz - dz * fx)
+                if outward <= wing_widths[i % 2]:
                     return False
+                wing_widths[i % 2] = outward
             if _finite(math.hypot(dx, dz)) < _finite(radius + leader_radius + clearance):
                 return False
             for j, (other_x, other_z) in enumerate(points[:i]):

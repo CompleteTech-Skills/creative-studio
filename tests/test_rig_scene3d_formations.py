@@ -84,6 +84,14 @@ class FormationTests(unittest.TestCase):
         with self.assertRaises(FormationError):
             plan_formation('wedge', actors, anchor)
 
+    def test_wedge_retries_when_rounding_erases_widening(self):
+        actors = [{'id': str(i), 'radius': .375} for i in range(4)]
+        anchor = dict(self.anchor, translation=[1e16, 0, 0])
+        slots = plan_formation('wedge', actors, anchor)
+        left, right, rear_left, rear_right = (s['position'][0] for s in slots)
+        self.assertLess(rear_left, left)
+        self.assertGreater(rear_right, right)
+
     def test_wedge_rows_remain_ordered_after_translation(self):
         for depth, radius in ((1e16, .5), (805306368, 2**-25)):
             actors = [{'id': str(i), 'radius': radius} for i in range(4)]
