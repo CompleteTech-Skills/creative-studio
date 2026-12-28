@@ -79,6 +79,27 @@ def _within_radius(position, point, radius):
     return (x - px) ** 2 + (y - py) ** 2 + (z - pz) ** 2 <= r ** 2
 
 
+def _range_safe_projection(displacement, normal, scale, scaled_norm):
+    """Project using product exponents before dividing by the normal's norm."""
+    products = []
+    for d, n in zip(displacement, normal):
+        if d and n:
+            dn, dd = float(d).as_integer_ratio()
+            nn, nd = float(n).as_integer_ratio()
+            products.append((dn * nn, -(dd.bit_length() + nd.bit_length() - 2)))
+    if not products:
+        return 0.0
+    exponent = min(e for _, e in products)
+    total = sum(m << (e - exponent) for m, e in products)
+    if total == 0:
+        return 0.0
+    bits = abs(total).bit_length()
+    mantissa = total / (1 << bits)
+    sm, se = math.frexp(scale)
+    return math.ldexp(mantissa / (sm * scaled_norm), exponent + bits - se)
+
+
+
 def evaluate_mls_field(points, normals, bounds, shape, radius, *, max_work=MAX_WORK):
     """Return float64 values indexed [x, y, z]; unsupported values are NaN.
 
@@ -125,8 +146,11 @@ def evaluate_mls_field(points, normals, bounds, shape, radius, *, max_work=MAX_W
     scale = np.max(np.abs(normals), axis=1)
     if np.any(scale == 0):
         raise ValueError('normals must be nonzero')
+    original_normals = normals
     normals = normals / scale[:, None]
-    normals /= np.linalg.norm(normals, axis=1)[:, None]
+    scaled_norms = np.linalg.norm(normals, axis=1)
+    normals /= scaled_norms[:, None]
+    lost_components = np.any((original_normals != 0) & (normals == 0), axis=1)
 
     # Binning relative to the lower grid corner avoids huge absolute keys.
     # Reject unrepresentable coordinate/radius ratios before integer conversion.
@@ -175,6 +199,18 @@ def evaluate_mls_field(points, normals, bounds, shape, radius, *, max_work=MAX_W
         if not np.any(inside):
             continue
         weights = np.exp(-4.0 * distance2[inside])
-        signed = np.einsum('ij,ij->i', displacement[inside], normals[np.asarray(candidates)[inside]])
-        field[index] = np.dot(weights / weights.sum(), signed)
+        selected = np.asarray(candidates)[inside]
+        selected_displacement = displacement[inside]
+        signed = np.einsum('ij,ij->i', selected_displacement, normals[selected])
+        for i in np.flatnonzero(lost_components[selected]):
+            j = selected[i]
+            signed[i] = _range_safe_projection(selected_displacement[i], original_normals[j],
+                                               scale[j], scaled_norms[j])
+        magnitude = np.max(np.abs(signed))
+        if magnitude == 0:
+            field[index] = 0.0
+        else:
+            scaled = signed / magnitude
+            mean = np.dot(weights / weights.sum(), scaled)
+            field[index] = np.clip(mean, scaled.min(), scaled.max()) * magnitude
     return field

@@ -95,6 +95,32 @@ class FieldTests(unittest.TestCase):
                                    (1, 1, 1), 1e300)
         self.assertEqual(field[0, 0, 0], 1e-30)
 
+    def test_normal_component_survives_normalization_underflow(self):
+        sample = [1e300, 0., 0.]
+        for sign in (1., -1.):
+            with self.subTest(sign=sign):
+                value = evaluate_mls_field([[0., 0., 0.]] * 2,
+                                           [[sign * 1e-100, 1e300, 0.]] * 2,
+                                           [sample] * 2, (1, 1, 1), 1e300).item()
+                self.assertAlmostEqual(value / 1e-100, sign, places=14)
+
+    def test_normal_underflow_with_cancelling_large_products(self):
+        sample = [5e299, 5e299, 1e299]
+        value = evaluate_mls_field([[0., 0., 0.]], [[1e300, -1e300, 1e-100]],
+                                   [sample] * 2, (1, 1, 1), 1e300).item()
+        self.assertAlmostEqual(value / 1e-101, 1 / np.sqrt(2), places=14)
+
+    def test_weighted_mean_preserves_extreme_equal_distances(self):
+        for distance, radius, count in ((np.finfo(float).max, np.finfo(float).max, 9),
+                                         (np.nextafter(0., 1.), 1e300, 2)):
+            for sign in (1., -1.):
+                with self.subTest(distance=distance, sign=sign):
+                    sample = [distance, 0., 0.]
+                    value = evaluate_mls_field([[0., 0., 0.]] * count,
+                                               [[sign, 0., 0.]] * count,
+                                               [sample] * 2, (1, 1, 1), radius).item()
+                    self.assertEqual(value, sign * distance)
+
     def test_radius_cutoff_and_budget_counts_candidates(self):
         p = np.array([[0., 0., 0.], [.9, .9, .9]])
         n = np.array([[0., 0., 1.], [0., 0., -1.]])
