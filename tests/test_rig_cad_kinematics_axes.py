@@ -94,6 +94,28 @@ class AxisTests(unittest.TestCase):
                     result = find_revolute_axes(Geometry([ears, pin]), max_vertices=budget)
                     self.assertEqual(len(result), expected)
 
+    def test_ambiguous_point_cloud_gaps_do_not_support_a_pin(self):
+        # Each ear is 3 mm thick. Even a gap narrower than an ear can
+        # contain the entire short pin without either end touching.
+        for half_gap in (.0025, .0015, .001):
+            edge = half_gap + .003
+            ears = mesh('ears', cylinder(.01, [-edge, -half_gap, half_gap, edge]))
+            for length, expected in [(half_gap - .0005, 0), (edge + .0005, 1)]:
+                pin = mesh('pin', cylinder(.0098, [-length, length]))
+                for budget in (4096, 180):
+                    with self.subTest(half_gap=half_gap, length=length, budget=budget):
+                        result = find_revolute_axes(Geometry([ears, pin]), max_vertices=budget)
+                        self.assertEqual(len(result), expected)
+
+    def test_gap_can_hide_a_thinner_matching_pin(self):
+        # A 0.46 mm pin qualifies at 9.1 mm radius and fits inside a
+        # 0.48 mm gap, below the 10 mm bore's own 0.5 mm minimum span.
+        ears = mesh('ears', cylinder(.01, [-.00324, -.00024, .00024, .00324]))
+        for length, expected in [(.00023, 0), (.0035, 1)]:
+            pin = mesh('pin', cylinder(.0091, [-length, length]))
+            with self.subTest(length=length):
+                self.assertEqual(len(find_revolute_axes(Geometry([pin, ears]))), expected)
+
     def test_pin_between_thin_ears(self):
         pin = mesh('pin', cylinder(.0098, [-.0015, .0015]))
         for thickness in (.00008, .00001):

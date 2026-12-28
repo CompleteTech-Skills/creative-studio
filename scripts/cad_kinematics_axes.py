@@ -14,6 +14,8 @@ import numpy as np
 
 
 _MIN_ALIGNMENT = math.cos(math.radians(1))
+_MIN_THICKNESS_RATIO = .05
+_RADIUS_TOLERANCE = .1
 
 
 # Shared by partitioning, full vertex projections and all three edge passes.
@@ -65,11 +67,11 @@ def _fit(points, direction):
         return None
     # A tilted planar ring must not acquire thickness from a borrowed axis.
     _, plane_axes = np.linalg.eigh(relative.T @ relative)
-    if np.ptp(relative @ plane_axes[:, 0]) < radius * .05:
+    if np.ptp(relative @ plane_axes[:, 0]) < radius * _MIN_THICKNESS_RATIO:
         return None
     axial = relative @ direction
     lo, hi = float(axial.min()), float(axial.max())
-    if hi - lo < radius * .05:
+    if hi - lo < radius * _MIN_THICKNESS_RATIO:
         return None
     # Estimate each patch's own axis from the drift of its circle center
     # with height. Linearizing squared radius for center c + slope * z
@@ -89,7 +91,7 @@ def _fit(points, direction):
     return point, radius, residual, lo + height, hi + height, axis
 
 
-def _cloud_labels(axial, selected, coordinate_scale):
+def _cloud_labels(axial, selected, coordinate_scale, radius):
     """Find gaps between axial bands using the sample before proximity clipping."""
     # Compare each gap with the distance to the next distinct height on
     # either side. Use the same 0.1 micron noise floor as radial splitting
@@ -106,7 +108,18 @@ def _cloud_labels(axial, selected, coordinate_scale):
     spacing = np.maximum(low[supported] - heights[left[supported]],
                          heights[right[supported]] - high[supported])
     interior = steps[supported]
-    cuts = interior[gaps[interior] > 2 * spacing]
+    clear = gaps[interior] > 2 * spacing
+
+    # Within each separated band, two rings on each side can be distinct
+    # ears even when the gap is smaller than either ear. Split gaps that
+    # could hide a whole matching cylinder. Finer spacing can stay together
+    # so dense samples still establish the thickness needed by _fit.
+    boundaries = interior[clear]
+    before = np.searchsorted(boundaries, left[supported])
+    after = np.searchsorted(boundaries, right[supported])
+    min_span = radius * (1 - _RADIUS_TOLERANCE) * _MIN_THICKNESS_RATIO
+    ambiguous = (before == after) & (gaps[interior] >= min_span)
+    cuts = interior[clear | ambiguous]
     return np.searchsorted(heights[cuts] + gaps[cuts] / 2, selected)
 
 
@@ -152,7 +165,8 @@ def _sections(points, direction, vertices, triangles, indices, budget):
         if len(group) >= max(12, len(points) // 20):
             # Use the full topology or the entire bounded cloud sample.
             # Other radii cannot supply support between bearing surfaces.
-            lower = radii[group].min() - band_margin
+            min_radius = radii[group].min()
+            lower = min_radius - band_margin
             upper = radii[group].max() + band_margin
             if number:
                 lower = max(lower, boundaries[number - 1])
@@ -166,7 +180,7 @@ def _sections(points, direction, vertices, triangles, indices, budget):
             else:
                 labels = _cloud_labels((vertices[members] - origin) @ direction,
                                        (points[group] - origin) @ direction,
-                                       np.max(np.abs(vertices)))
+                                       np.max(np.abs(vertices)), min_radius)
             for label in np.unique(labels):
                 patch = points[group[labels == label]]
                 if len(patch) >= 12:
@@ -273,6 +287,8 @@ def find_revolute_axes(geometry, *, max_pairs=4096, max_vertices=4096, proximity
     meshes are sampled uniformly by index to ``max_vertices`` per part. Limits
     are explicit because sampling and truncation can miss real joints. Meshed
     parts over one million vertices or two million triangles are skipped.
+    Without triangles, ambiguous gaps between ring pairs can split even
+    a continuous cylinder if the sampling leaves room for a matching pin.
     Topology work is capped at 12 million vertex or triangle units across
     all meshes, including one triangle unit per edge pass. At most 100,000
     axially overlapping patch pairs are compared across all directions and
@@ -360,7 +376,7 @@ def find_revolute_axes(geometry, *, max_pairs=4096, max_vertices=4096, proximity
                     continue
                 if axis_a @ axis_b < _MIN_ALIGNMENT:
                     continue
-                if abs(ra - rb) > .1 * max(ra, rb):
+                if abs(ra - rb) > _RADIUS_TOLERANCE * max(ra, rb):
                     continue
                 offset = np.linalg.norm(np.cross(pa - pb, direction))
                 if offset > min(.001, .1 * min(ra, rb)):
