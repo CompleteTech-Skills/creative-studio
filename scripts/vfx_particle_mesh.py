@@ -20,6 +20,7 @@ MAX_INPUT_FACES = 4096
 MAX_INTERMEDIATE_FACES = 8192
 MAX_INPUT_VERTICES = 4096
 CLIP_TOL = 1e-12
+CELL_VOLUME_RTOL = 1e-9
 
 
 @dataclass(frozen=True)
@@ -28,19 +29,18 @@ class DebrisPiece:
     velocity: np.ndarray
 
 
-def _impulse_directions(vertices, seeds):
-    # Sum seed-minus-vertex offsets exactly as n * seed - sum(vertices).
-    # Even one rounding error at the centroid can become a full-speed impulse.
-    totals = [sum(map(Fraction, axis)) for axis in vertices.T]
+def _impulse_velocities(centroid, seeds, speed):
     for seed in seeds:
-        offsets = [len(vertices) * Fraction(x) - total for x, total in zip(seed, totals)]
+        offsets = [Fraction(x) - center for x, center in zip(seed, centroid)]
         scale = max(map(abs, offsets))
         if not scale:
             yield np.zeros(3)
             continue
-        # Scale before conversion to keep extreme offsets in float range.
-        direction = np.array([float(x / scale) for x in offsets])
-        yield direction / math.hypot(*direction)
+        # Only the norm needs float ratios. A ratio too small for a float
+        # can still give a representable component after applying speed.
+        ratios = [x / scale for x in offsets]
+        factor = Fraction(speed) / Fraction(math.hypot(*ratios))
+        yield np.array([float(x * factor) for x in ratios])
 
 
 def _check_triples(values, minimum, maximum, *, indices=False):
@@ -170,11 +170,6 @@ def _validated(mesh, seeds, impulse):
     span = float(np.max(np.ptp(p, axis=0)))
     if not math.isfinite(span) or span <= 0:
         raise ValueError('Mesh has no finite extent.')
-    # Work relative to a nearby origin to keep plane tests stable after translation.
-    try:
-        origin = np.array([math.fsum(axis) / len(p) for axis in p.T])
-    except OverflowError as exc:
-        raise ValueError('Centroid sum exceeds numerical range.') from exc
     if len(np.unique(p, axis=0)) != len(p):
         raise ValueError('Mesh must use welded vertices.')
     if len(np.unique(raw)) != len(p):
@@ -193,7 +188,7 @@ def _validated(mesh, seeds, impulse):
                 pending.append(neighbor)
     if len(seen) != len(raw):
         raise ValueError('Mesh must be a single connected shell.')
-    return p, raw, s, speed, origin, span
+    return p, raw, s, speed, span
 
 
 def _bisectors(sites, scale, span):
@@ -301,15 +296,36 @@ def _check_plane(points, restored, point, normal, extent, boundary):
         raise ValueError(f'Shard cannot be represented on its {boundary} boundary.')
 
 
-def _check_volume(positions, indices):
+def _check_volume(positions, indices, numerators, denominators):
     # Check the rounded output itself. Dividing every axis by the longest
     # span can underflow both the area and the volume of a slender shard.
-    points, _ = _integer_grid(positions)
+    points, grid = _integer_grid(positions)
     a, b, c = points[indices].transpose(1, 0, 2)
     cross = np.cross(b - a, c - a)
     volume6 = ((a - points[0]) * cross).sum()
     if np.any(np.all(cross == 0, axis=1)) or volume6 <= 0:
         raise ValueError('Shard cannot be represented without collapsed faces or volume.')
+
+    # Move the exact vertices to the rounded grid in the same index order
+    # on every face. Each move sweeps a tetrahedron from the current triangle
+    # to the new vertex. Sum absolute volumes so opposite caps cannot cancel.
+    order = np.sort(indices, axis=1)
+    coords = numerators[order] * grid
+    weights = denominators[order]
+    swept = 0.0
+    for i in range(3):
+        target = points[order[:, i]]
+        offsets = coords - target[:, None, :] * weights[:, :, None]
+        a, b, c = offsets.transpose(1, 0, 2)
+        changes = abs((a * np.cross(b, c)).sum(axis=1))
+        totals = volume6 * weights.prod(axis=1)
+        # Cap each ratio at one before float conversion to avoid overflow.
+        # A single change that large already exceeds the tolerance.
+        swept += math.fsum(np.minimum(changes, totals) / totals)
+        if swept > CELL_VOLUME_RTOL:
+            raise ValueError('Rounding would distort the Voronoi cell volume.')
+        coords[:, i] = target
+        weights[:, i] = 1
 
 
 def fracture_convex(mesh, seeds, *, impulse=1.0):
@@ -320,20 +336,25 @@ def fracture_convex(mesh, seeds, *, impulse=1.0):
     numbers exactly representable as floats.
     Seed count, input size and intermediate polygon growth are bounded. Velocity
     points from the input vertex centroid toward the seed, scaled by impulse;
-    a seed at that centroid receives zero velocity. Invalid input or shards that
-    cannot be represented inside their cells without collapsed faces raise ValueError.
+    a seed at that centroid receives zero velocity. Invalid input, collapsed
+    faces and shards outside their cells raise ValueError. Rounding may sweep
+    out at most CELL_VOLUME_RTOL times the volume of each returned shard.
     """
-    source, triangles, seeds, speed, origin, span = _validated(mesh, seeds, impulse)
+    source, triangles, seeds, speed, span = _validated(mesh, seeds, impulse)
+    # Divide before rounding so even a sum outside float range is safe.
+    # Keep the exact centroid for impulses near the clipping origin.
+    centroid = [sum(map(Fraction, axis)) / len(source) for axis in source.T]
+    origin = np.asarray(centroid, dtype=float)
     points, sites, normals, offset, scale = _exact_geometry(source, triangles, seeds, origin)
     p = (source - origin) / span
     for point, normal in zip(p[triangles[:, 0]], normals):
         if np.max((p - point) @ normal) > 1e-9:
             raise ValueError('Mesh must be outward and convex.')
     planes = _bisectors(sites, scale, span)
-    directions = _impulse_directions(source, seeds)
+    velocities = _impulse_velocities(centroid, seeds, speed)
     extent = np.ptp(p, axis=0)
     pieces = []
-    for i, direction in enumerate(directions):
+    for i, velocity in enumerate(velocities):
         vertices = [(*v, 1) for v in points]
         faces = [list(tri) for tri in triangles]
         for plane, _, _ in planes[i]:
@@ -342,17 +363,14 @@ def fracture_convex(mesh, seeds, *, impulse=1.0):
         remap = {old: new for new, old in enumerate(used)}
         # Convert directly from the grid in both frames. Restoring world
         # positions from rounded local coordinates can erase a narrow cut.
-        result = np.empty((len(used), 3))
-        positions = np.empty_like(result)
-        for row, k in enumerate(used):
-            x, y, z, w = vertices[k]
-            for axis, v in enumerate((x, y, z)):
-                result[row, axis] = v / (w * scale) / span
-                positions[row, axis] = (v + w * offset[axis]) / (w * scale)
+        clipped = np.array([vertices[k] for k in used], dtype=object)
+        denominators = clipped[:, 3] * scale
+        numerators = clipped[:, :3] + clipped[:, 3:] * offset
+        result = np.asarray(clipped[:, :3] / denominators[:, None], dtype=float) / span
+        positions = np.asarray(numerators / denominators[:, None], dtype=float)
         tris = []
         for face in faces:
             tris.extend(_triangulate([remap[k] for k in face], positions))
-        velocity = direction * speed
         indices = np.asarray(tris, dtype=int)
         # Check the actual float coordinates, not just the pre-restoration mesh.
         # A large world-space origin can move a cap into a neighboring cell.
@@ -361,7 +379,7 @@ def fracture_convex(mesh, seeds, *, impulse=1.0):
             _check_plane(result, restored, midpoint, normal, extent, 'Voronoi cell')
         for point, normal in zip(p[triangles[:, 0]], normals):
             _check_plane(result, restored, point, normal, extent, 'source mesh')
-        _check_volume(positions, indices)
+        _check_volume(positions, indices, numerators, denominators)
         shard = Mesh(f'debris-{i}', positions, indices)
         pieces.append(DebrisPiece(shard, velocity))
     return pieces

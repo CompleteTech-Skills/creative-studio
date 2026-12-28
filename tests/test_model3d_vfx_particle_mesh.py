@@ -65,6 +65,40 @@ class FractureTests(unittest.TestCase):
                 self.assertEqual(middle.positions[:, 0].max(), step / 2)
                 self.assertAlmostEqual(volume(middle) / (4 * step), 1.0)
 
+    def test_parallel_cuts_at_float_resolution(self):
+        center, step = .75, 2**-53
+        mesh = box(2, 2, 2)
+        # Half-step cuts can widen, narrow or translate the middle cell.
+        for left, right in ((3, 3), (5, 5), (3, 5)):
+            for xs in permutations((center - left * step, center, center + right * step)):
+                with self.subTest(xs=xs), self.assertRaisesRegex(ValueError, 'Voronoi cell'):
+                    fracture_convex(mesh, [[x, 0, 0] for x in xs])
+        for xs in permutations((center - 4 * step, center, center + 4 * step)):
+            with self.subTest(xs=xs):
+                pieces = fracture_convex(mesh, [[x, 0, 0] for x in xs])
+                middle = pieces[xs.index(center)].mesh
+                self.assertEqual(middle.positions[:, 0].min(), center - 2 * step)
+                self.assertEqual(middle.positions[:, 0].max(), center + 2 * step)
+                self.assertAlmostEqual(volume(middle) / (16 * step), 1.0)
+
+    def test_half_step_cut_next_to_source_face(self):
+        step = 2**-53
+        for xs in permutations((1 - step, 1 - 4 * step)):
+            with self.subTest(xs=xs), self.assertRaisesRegex(ValueError, 'Voronoi cell'):
+                fracture_convex(box(2, 2, 2), [[0, x, 0] for x in xs])
+
+    def test_rounding_along_cap_edges_preserves_shape(self):
+        cube = box(8, 8, 8)
+        center = 2.0**52 + 8
+        mesh = Mesh('translated', cube.positions + [0, center, 0], cube.triangles)
+        # At x=.25 the intersections with face diagonals round along the
+        # cap edges in Y. All corners and both cell volumes remain exact.
+        left, right = fracture_convex(mesh, [[-1, center, 0], [1.5, center, 0]])
+        self.assertEqual(left.mesh.positions[:, 0].max(), .25)
+        self.assertEqual(right.mesh.positions[:, 0].min(), .25)
+        self.assertEqual(volume(left.mesh), 4.25 * 64)
+        self.assertEqual(volume(right.mesh), 3.75 * 64)
+
     def test_exact_coordinates_must_survive_float_conversion(self):
         center = 2**53
         cube = box(32, 32, 32)
@@ -201,6 +235,16 @@ class FractureTests(unittest.TestCase):
         piece, = fracture_convex(box(3, 1, 1), [[0, 0, 0]])
         np.testing.assert_array_equal(piece.velocity, [0, 0, 0])
 
+    def test_centroid_with_overflowing_coordinate_sum(self):
+        cube = box(2, 2, 2)
+        center = 2.0**1022
+        positions = cube.positions * [2.0**970, 2.0**-485, 2.0**-485] + [center, 0, 0]
+        mesh = Mesh('translated', positions, cube.triangles)
+        piece, = fracture_convex(mesh, [[center, 0, 0]])
+        np.testing.assert_array_equal(piece.mesh.positions, positions)
+        np.testing.assert_array_equal(piece.velocity, [0, 0, 0])
+        self.assertEqual(volume(piece.mesh), 8)
+
     def test_close_oblique_bisector(self):
         d = 2**-27
         for seeds in permutations(((1, 0, 0), (1 + d, d, 0))):
@@ -264,6 +308,13 @@ class FractureTests(unittest.TestCase):
     def test_large_finite_impulse(self):
         piece, = fracture_convex(box(2, 2, 2), [[.5, 0, 0]], impulse=1e308)
         np.testing.assert_array_equal(piece.velocity, [1e308, 0, 0])
+
+    def test_impulse_preserves_tiny_direction_components(self):
+        cube = box(1, 1, 1)
+        mesh = Mesh('large', cube.positions * 2.0**600, cube.triangles)
+        speed = 2.0**1023
+        piece, = fracture_convex(mesh, [[2.0**598, 2.0**-502, -2.0**-502]], impulse=speed)
+        np.testing.assert_array_equal(piece.velocity, [speed, 2.0**-77, -2.0**-77])
 
     def check_pieces(self, mesh, seeds):
         pieces = fracture_convex(mesh, seeds, impulse=2.0)
