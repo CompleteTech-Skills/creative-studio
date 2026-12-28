@@ -72,6 +72,55 @@ class CageTests(unittest.TestCase):
         np.testing.assert_allclose(deform_with_cage(target, binding, moved).positions,
                                    expected, rtol=0, atol=1e-13)
 
+    def test_large_surface_ignores_unrelated_control(self):
+        cage = box()
+        h = 2**56
+        cage.positions *= h
+        # On edge 3-2 and inside face 0-3-2, control 1 has zero influence.
+        target = mesh([[1,h,0], [1,h/2,0]], [])
+        binding = bind_cage(target, cage)
+        moved = cage.positions.copy()
+        moved[1, 0] *= 2
+        result = deform_with_cage(target, binding, moved)
+        np.testing.assert_array_equal(result.positions, target.positions)
+
+    def test_large_surface_morph_follows_local_stretch(self):
+        cage = box()
+        h = 2**56
+        cage.positions *= h
+        target = mesh([[h/2,h,0], [h/4,3*h/4,0]], [])
+        target.morphs['slide'] = {'POSITION': np.tile([1.,0.,0.], (2,1))}
+        binding = bind_cage(target, cage)
+        moved = cage.positions.copy()
+        moved[3, 0] = -h  # On face 0-3-2, x becomes 2*x - y.
+        result = deform_with_cage(target, binding, moved)
+        np.testing.assert_array_equal(result.morphs['slide']['POSITION'], [[2,0,0], [2,0,0]])
+
+    def test_large_surface_morph_keeps_small_component_after_cancellation(self):
+        cage = box()
+        h = 2**56
+        cage.positions *= h
+        target = mesh([[h/4,h/2,0]], [])
+        target.morphs['slide'] = {'POSITION': np.array([[h/8,1,0]])}
+        binding = bind_cage(target, cage)
+        moved = cage.positions.copy()
+        moved[3, 0] = h  # On face 0-3-2, x becomes y.
+        result = deform_with_cage(target, binding, moved)
+        np.testing.assert_array_equal(result.morphs['slide']['POSITION'], [[1,1,0]])
+
+    def test_large_surface_keeps_motion_below_float_weight_range(self):
+        cage = box()
+        h, step = 2.**600, 2.**-600
+        cage.positions *= h
+        target = mesh([[step,h,0]], [])
+        target.morphs['slide'] = {'POSITION': np.array([[step,0,0]])}
+        binding = bind_cage(target, cage)
+        moved = cage.positions.copy()
+        moved[2, 0] *= 2
+        result = deform_with_cage(target, binding, moved)
+        np.testing.assert_array_equal(result.positions, [[2*step,h,0]])
+        np.testing.assert_array_equal(result.morphs['slide']['POSITION'], [[2*step,0,0]])
+
     def test_extreme_affine_scale_preserves_finite_points_and_morphs(self):
         cage = tetra()
         unit = cage.positions.copy()
