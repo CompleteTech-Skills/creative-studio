@@ -111,6 +111,57 @@ class ClearanceTests(unittest.TestCase):
         b['center'] = (math.nextafter(.4, math.inf), 0)
         self.assertEqual(check_clearances([a, b], []), [])
 
+    def test_independently_rounded_centers(self):
+        for axis in (0, 1):
+            def point(value):
+                return (value, 0) if axis == 0 else (0, value)
+
+            a = component('a', point(.018), size=(.003, .003))
+            for position in (.021, math.nextafter(.021, math.inf)):
+                b = component('b', point(position), size=a['size'])
+                h = hole('h', point(position), .0015)
+                with self.subTest(axis=axis, position=position, kind='rectangle'):
+                    self.assertEqual(bool(check_clearances([a, b], [])), position == .021)
+                with self.subTest(axis=axis, position=position, kind='hole'):
+                    self.assertEqual(bool(check_clearances([a], [h])), position == .021)
+
+    def test_rotated_corner_translation(self):
+        for origin in (0, 32768, -32768, 32768.25):
+            part = component('a', (origin, 0), (.002, .002), math.pi / 4)
+            for gap in (0, 1e-12):
+                center = (math.nextafter(origin, math.inf), .0024142135623730953 + gap)
+                with self.subTest(origin=origin, gap=gap, kind='hole'):
+                    h = hole('h', center, .001)
+                    self.assertEqual(bool(check_clearances([part], [h])), gap == 0)
+                with self.subTest(origin=origin, gap=gap, kind='rectangle'):
+                    b = component('b', (origin, .0015 * math.sqrt(2) + gap),
+                                  (.001, .001), math.pi / 4)
+                    self.assertEqual(bool(check_clearances([part, b], [])), gap == 0)
+
+    def test_oblique_hole_near_rotated_corner(self):
+        # Neither world axis separates these shapes. Only a tenth of the
+        # X rounding error projects onto the direction of separation.
+        for origin in (0, 32768):
+            part = component('a', (origin, 0), (.002, .002), math.pi / 4)
+            for gap in (0, 1e-12):
+                center = (origin + .0001, .001 * (math.sqrt(2) + math.sqrt(.99)) + gap)
+                with self.subTest(origin=origin, gap=gap):
+                    h = hole('h', center, .001)
+                    self.assertEqual(bool(check_clearances([part], [h])), gap == 0)
+
+    def test_translated_rotated_rectangle_tips(self):
+        origin = 32768
+        # Offset the top vertex by one X step to align it with the lower
+        # vertex of the square. No horizontal motion can close a Y gap.
+        width = .002 + math.sqrt(8) * math.ulp(origin)
+        a = component('a', (origin, 0), (width, .002), math.pi / 4)
+        contact = (width + .006) / math.sqrt(8)
+        for gap in (0, 1e-12):
+            center = (math.nextafter(origin, math.inf), contact + gap)
+            b = component('b', center, (.002, .002), math.pi / 4)
+            with self.subTest(gap=gap):
+                self.assertEqual(bool(check_clearances([a, b], [])), gap == 0)
+
     def test_small_gaps_at_large_dimensions(self):
         a = component('a', size=(2000, 2000))
         b = component('b', (2000 + 1e-10, 0), size=a['size'])

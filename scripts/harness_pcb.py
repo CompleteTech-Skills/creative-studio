@@ -6,8 +6,8 @@ limits. Holes have a unique ``name``, XY ``center``, and positive ``radius``;
 they extend through all heights. Touching counts as a conflict. The returned
 list is sorted by conflict type and name, independent of input order.
 
-XY contact includes rounding a translated center to the nearest float
-(half a step per coordinate, projected onto the test axis). Rotations and
+Whole-metre XY coordinates serve as exact translation anchors. Other
+coordinates allow independent rounding to the nearest float. Rotations and
 corner distances allow a few additional local arithmetic rounding steps.
 Z endpoints one float step apart count as contact for computed heights.
 
@@ -78,46 +78,94 @@ def _dot(a, b):
     return a[0]*b[0] + a[1]*b[1]
 
 
-def _half_step(x, y):
-    # Use the spacing towards contact, which can halve at a power of two.
-    return max(abs(math.nextafter(x, y) - x), abs(math.nextafter(y, x) - y)) / 2
+_WORLD = ((1, 0), (0, 1))
 
 
-def _projection_gap(first, second, axis, extents):
-    if axis == (1, 0) or axis == (0, 1):
-        i = 0 if axis == (1, 0) else 1
-        low, high = sorted((first[i], second[i]))
-        # Keep the center subtraction and widths in one sum. Rounding
-        # the difference first can move a decimal contact past half a step.
-        return math.fsum((high, -low, -_half_step(low, high), *(-e for e in extents)))
+def _half_step(value, direction):
+    if value.is_integer():
+        return 0.0
+    return abs(math.nextafter(value, direction) - value) / 2
+
+
+def _uncertainty(first, second):
+    # The relative center can move within a board-aligned rectangle.
+    # Spacing can differ on opposite sides of a power of two.
+    return tuple((_half_step(a, math.inf) + _half_step(b, -math.inf),
+                  _half_step(a, -math.inf) + _half_step(b, math.inf))
+                 for a, b in zip(first, second))
+
+
+def _projection_gap(first, second, bounds, axis, extents, rotated):
     x = (second[0] - first[0]) * axis[0]
     y = (second[1] - first[1]) * axis[1]
+    sign = 1 if x + y >= 0 else -1
+    allowance = sum((minus if sign * weight >= 0 else plus) * abs(weight)
+                    for (minus, plus), weight in zip(bounds, axis))
     extent = math.fsum(extents)
-    allowance = sum(_half_step(a, b) * abs(weight)
-                    for a, b, weight in zip(first, second, axis))
-    # Include product and sum rounding even when the products cancel.
-    allowance += 4 * math.ulp(max(abs(x), abs(y), extent))
+    if rotated:
+        allowance += 4 * math.ulp(max(abs(x), abs(y), extent))
+    if axis in _WORLD:
+        i = _WORLD.index(axis)
+        # Preserve small gaps through both the center and extent subtraction.
+        return math.fsum((sign * second[i], -sign * first[i], -allowance,
+                          *(-e for e in extents)))
     return abs(x + y) - extent - allowance
+
+
+def _extents(part, axis):
+    return tuple(size * abs(_dot(direction, axis))
+                 for size, direction in zip(part[2], part[4]))
 
 
 def _overlap(a, b):
     if (a[3][0] > math.nextafter(b[3][1], math.inf) or
             b[3][0] > math.nextafter(a[3][1], math.inf)):
         return False
-    for axis in a[4] + b[4]:
-        extents = (part[2][i] * abs(_dot(part[4][i], axis))
-                   for part in (a, b) for i in (0, 1))
-        if _projection_gap(a[1], b[1], axis, extents) > 0:
+    bounds = _uncertainty(a[1], b[1])
+    # Include the normals of the uncertainty rectangle in the separating axes.
+    rotated = a[4] != _WORLD or b[4] != _WORLD
+    for axis in dict.fromkeys(a[4] + b[4] + _WORLD):
+        extents = _extents(a, axis) + _extents(b, axis)
+        if _projection_gap(a[1], b[1], bounds, axis, extents, rotated) > 0:
             return False
     return True
 
 
 def _hole_overlap(part, hole):
-    dx, dy = (max(_projection_gap(part[1], hole[1], axis, (part[2][i],)), 0.0)
-              for i, axis in enumerate(part[4]))
-    if not dx or not dy:
-        return max(dx, dy) <= hole[2]
-    return math.hypot(dx, dy) <= hole[2] + 2 * math.ulp(hole[2])
+    bounds = _uncertainty(part[1], hole[1])
+    radius = hole[2]
+    if part[4] == _WORLD:
+        # The closest X and Y displacements are independent in this case.
+        gaps = [_projection_gap(part[1], hole[1], bounds, axis, (size,), False)
+                for axis, size in zip(_WORLD, part[2])]
+        if min(gaps) <= 0:
+            return max(gaps) <= radius
+        return math.hypot(*gaps) <= radius + 2 * math.ulp(radius)
+
+    for axis in dict.fromkeys(part[4] + _WORLD):
+        extents = _extents(part, axis) + (radius,)
+        if _projection_gap(part[1], hole[1], bounds, axis, extents, True) > 0:
+            return False
+
+    # Face normals cover edge contacts. For a rounded corner the remaining
+    # possible separating normal runs from a vertex to the closest point
+    # of the center uncertainty rectangle. Clamp in board coordinates so
+    # both local projections use the same displacement.
+    u, v = part[4]
+    for width in (-part[2][0], part[2][0]):
+        for height in (-part[2][1], part[2][1]):
+            normal = []
+            for i, (minus, plus) in enumerate(bounds):
+                delta = math.fsum((hole[1][i], -part[1][i], -width*u[i], -height*v[i]))
+                normal.append(max(delta - minus, 0) + min(delta + plus, 0))
+            distance = math.hypot(*normal)
+            if distance <= radius:
+                return True
+            axis = tuple(value / distance for value in normal)
+            extents = _extents(part, axis) + (radius,)
+            if _projection_gap(part[1], hole[1], bounds, axis, extents, True) > 0:
+                return False
+    return True
 
 
 def check_clearances(components, holes):
