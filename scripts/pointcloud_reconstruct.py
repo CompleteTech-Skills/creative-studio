@@ -8,7 +8,8 @@ outside the scanned surface; zero is reserved for an actual field value.
 This stage neither estimates normals nor produces a mesh.
 """
 from collections import Counter
-from decimal import Context, Decimal, localcontext
+from decimal import Context, Decimal, ROUND_CEILING, ROUND_FLOOR, localcontext
+from fractions import Fraction
 from itertools import product
 import math
 import operator
@@ -137,23 +138,65 @@ def _precise_mean(position, points, normals, selected, radius):
         subtotal, count = groups.get(key, (0, 0))
         groups[key] = (subtotal + dot, count + 1)
 
-    # Cancellation can expose errors in the Gaussian and normal length too.
-    # Increase precision only if fewer than 26 digits survive cancellation
-    # (17 for float64, six for the point count, plus guard digits). The last
-    # pass spans the entire float64 range, from 1e308 down to 5e-324.
-    for precision in (48, 96, 192, 384, 672):
-        with localcontext(Context(prec=precision)):
-            total = weight_sum = magnitude = Decimal(0)
+    # Equal weights and rational projections can land exactly on a midpoint.
+    # Resolve those ties with integer arithmetic instead of refining forever.
+    keys = list(groups)
+    d0, r0, _ = keys[0]
+    roots = [math.isqrt(key[2]) for key in keys]
+    if (all(d * r0**2 == d0 * r**2 for d, r, _ in keys)
+            and all(root**2 == key[2] for root, key in zip(roots, keys))):
+        total = sum((Fraction(groups[key][0], root)
+                     for key, root in zip(keys, roots)), Fraction())
+        return float(total / sum(count for _, count in groups.values()))
+
+    # Bound every operation outward. Decimal exp and sqrt round to nearest,
+    # so their neighboring representable values enclose the exact result.
+    # Only stop when both ends of the interval round to the same float.
+    for precision in (48, 96, 192, 384, 672, 1344, 2688):
+        floor = Context(prec=precision, rounding=ROUND_FLOOR)
+        ceil = Context(prec=precision, rounding=ROUND_CEILING)
+        with localcontext(floor):
+            lo = den_lo = Decimal(0)
             for (distance2, r, divisor2), (dot, count) in groups.items():
-                weight = (Decimal(-4 * distance2) / r**2).exp()
-                term = weight * dot / Decimal(divisor2).sqrt()
-                total += term
-                magnitude += abs(term)
-                weight_sum += weight * count
-            mean = total / weight_sum
-            if abs(total) >= magnitude.scaleb(26 - precision):
-                break
-    return float(mean)
+                exponent_lo = Decimal(-4 * distance2) / Decimal(r**2)
+                weight_lo = exponent_lo.exp().next_minus()
+                root_hi = Decimal(divisor2).sqrt().next_plus()
+                with localcontext(ceil):
+                    exponent_hi = Decimal(-4 * distance2) / Decimal(r**2)
+                    weight_hi = exponent_hi.exp().next_plus()
+                    root_lo = Decimal(divisor2).sqrt().next_minus()
+                if dot >= 0:
+                    term_lo = weight_lo * dot / root_hi
+                else:
+                    term_lo = weight_hi * dot / root_lo
+                lo += term_lo
+                den_lo += weight_lo * count
+        with localcontext(ceil):
+            hi = den_hi = Decimal(0)
+            for (distance2, r, divisor2), (dot, count) in groups.items():
+                exponent_hi = Decimal(-4 * distance2) / Decimal(r**2)
+                weight_hi = exponent_hi.exp().next_plus()
+                root_lo = Decimal(divisor2).sqrt().next_minus()
+                with localcontext(floor):
+                    exponent_lo = Decimal(-4 * distance2) / Decimal(r**2)
+                    weight_lo = exponent_lo.exp().next_minus()
+                    root_hi = Decimal(divisor2).sqrt().next_plus()
+                if dot >= 0:
+                    term_hi = weight_hi * dot / root_lo
+                else:
+                    term_hi = weight_lo * dot / root_hi
+                hi += term_hi
+                den_hi += weight_hi * count
+        with localcontext(floor):
+            lower = lo / (den_hi if lo >= 0 else den_lo)
+        with localcontext(ceil):
+            upper = hi / (den_lo if hi >= 0 else den_hi)
+        if float(lower) == float(upper):
+            return float(lower)
+    # Inputs can produce exact midpoint ties outside the rational case above.
+    # At the precision limit use the center of the enclosing interval.
+    with localcontext(Context(prec=2688)):
+        return float((lower + upper) / 2)
 
 
 def evaluate_mls_field(points, normals, bounds, shape, radius, *, max_work=MAX_WORK):

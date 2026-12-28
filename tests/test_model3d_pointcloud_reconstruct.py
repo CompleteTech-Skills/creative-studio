@@ -11,6 +11,28 @@ from pointcloud_reconstruct import evaluate_mls_field, MAX_POINTS
 
 
 class FieldTests(unittest.TestCase):
+    def test_unequal_weights_round_below_subnormal_midpoint(self):
+        tiny = np.nextafter(0., 1.)
+        origin = [0., 0., 0.]
+        points = [[-tiny, 0., 0.], origin]
+        # The nonzero projection has strictly less weight than the zero one.
+        for sign in (1., -1.):
+            for radius in (1., 1e300):
+                with self.subTest(sign=sign, radius=radius):
+                    value = evaluate_mls_field(points, [[sign, 0., 0.]] * 2,
+                                               [origin] * 2, (1, 1, 1), radius).item()
+                    self.assertEqual(value, 0.)
+
+    def test_equal_weights_round_subnormal_midpoint_to_even(self):
+        tiny = np.nextafter(0., 1.)
+        origin = [0., 0., 0.]
+        for sign in (1., -1.):
+            with self.subTest(sign=sign):
+                value = evaluate_mls_field([[-tiny, 0., 0.], [tiny, 0., 0.]],
+                                           [[sign, 0., 0.], [0., 1., 0.]],
+                                           [origin] * 2, (1, 1, 1), 1.).item()
+                self.assertEqual(value, 0.)
+
     def test_grid_span_overflows_before_radius_scaling(self):
         bounds = ((-1e308, 0., 0.), (1e308, 0., 0.))
         with np.errstate(over='raise', invalid='raise'):
