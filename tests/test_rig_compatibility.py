@@ -79,6 +79,18 @@ assert 'test_rig_lookdev_scopes.py' not in patterns
         for filename in ('test_rig_vrm_humanoid.py', 'test_rig_vfx_volume_fields.py'):
             self.assertEqual(groups['schema-math'].count(filename), 1, filename)
 
+    def test_gate_keeps_jpeg_stereo_and_nla_suites(self):
+        groups = runpy.run_path(str(ROOT / 'scripts/test_rig_gate.py'))['GROUPS']
+        for gate, filename in (('skinning', 'test_rig_jpeg_work.py'),
+                               ('schema-math', 'test_rig_camera3d_vr360_acceptance.py'),
+                               ('animation-ik', 'test_rig_nla_evaluator.py')):
+            self.assertEqual(groups[gate].count(filename), 1, filename)
+
+    def test_skinning_runs_load_limits_and_jpeg_work_once(self):
+        groups = runpy.run_path(str(ROOT / 'scripts/test_rig_gate.py'))['GROUPS']
+        for filename in ('test_rig_load_limits.py', 'test_rig_jpeg_work.py'):
+            self.assertEqual(groups['skinning'].count(filename), 1, filename)
+
     def test_volume_density_runs_only_with_numpy(self):
         from unittest.mock import patch
 
