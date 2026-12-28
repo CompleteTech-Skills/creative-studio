@@ -52,6 +52,7 @@ def _simple_contour(points):
 def plan_holding_tabs(contour, pass_depths, tab_centers_mm, tab_width_mm, tab_height_mm):
     """Return XYZ preview polylines, one per pass, in millimeters.
 
+    Integer inputs must be exactly representable as floats.
     The contour is explicitly closed and is traversed in its supplied direction.
     Centers are distances from its first point along that traversal, in [0, length).
     Z=0 is the stock surface; passes are negative, ordered shallow to deepest,
@@ -65,7 +66,10 @@ def plan_holding_tabs(contour, pass_depths, tab_centers_mm, tab_width_mm, tab_he
     def number(value):
         if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
             raise ValueError('expected finite numbers')
-        return float(value)
+        converted = float(value)
+        if converted != value:
+            raise ValueError('integer input lost precision during conversion')
+        return converted
 
     try:
         points = [tuple(number(v) for v in point) for point in contour]

@@ -58,6 +58,25 @@ class HoldingTabsTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     plan_holding_tabs(contour, depths, centers, width, height)
 
+    def test_reject_inexact_integer_inputs(self):
+        n = 2**53
+        rectangle = [(0, 0), (2 * n, 0), (2 * n, 16), (0, 16), (0, 0)]
+        shifted = [(x + n + 1, y) for x, y in SQUARE]
+        for field, args in [
+            # Rounding the center to n shifts both boundaries by 1 mm
+            # while preserving the requested 4 mm width.
+            ('center', (rectangle, [-3], [n + 1], 4, 1)),
+            ('coordinate', (shifted, [-3], [4], 4, 1)),
+            ('depth', (SQUARE, [-(n + 1)], [4], 4, 1)),
+            ('width', (rectangle, [-3], [n], n + 1, 1)),
+            ('height', (SQUARE, [-2 * n], [4], 4, n + 1)),
+        ]:
+            with self.subTest(field=field), self.assertRaises(ValueError):
+                plan_holding_tabs(*args)
+
+        final, = plan_holding_tabs(rectangle, [-3], [n + 4], 4, 1)
+        self.assertEqual([x for x, y, z in final if z == -2], [n + 2, n + 6])
+
     def test_single_tab_requires_full_depth_gap(self):
         rectangle = [(0, 0), (1.1, 0), (1.1, 2.2), (0, 2.2), (0, 0)]
         with self.assertRaises(ValueError):
