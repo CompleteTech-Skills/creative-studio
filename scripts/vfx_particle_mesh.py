@@ -48,7 +48,10 @@ def _validated(mesh, seeds, impulse):
     if not math.isfinite(span) or span <= 0:
         raise ValueError('Mesh has no finite extent.')
     # Work relative to a nearby origin to keep plane tests stable after translation.
-    origin = p.mean(axis=0)
+    try:
+        origin = np.array([math.fsum(axis) / len(p) for axis in p.T])
+    except OverflowError as exc:
+        raise ValueError('Centroid sum exceeds numerical range.') from exc
     p = (p - origin) / span
     world_seeds = s
     s = (world_seeds - origin) / span
@@ -59,9 +62,20 @@ def _validated(mesh, seeds, impulse):
         raise ValueError('Mesh must use welded vertices.')
     if len(np.unique(raw)) != len(p):
         raise ValueError('Mesh contains unused vertices.')
-    edges = Counter((int(a), int(b)) for tri in raw for a, b in zip(tri, np.roll(tri, -1)))
-    if any(count != 1 or edges[(b, a)] != 1 for (a, b), count in edges.items()):
+    owners = {(a, b): i for i, tri in enumerate(raw) for a, b in zip(tri, np.roll(tri, -1))}
+    if len(owners) != 3 * len(raw) or any((b, a) not in owners for a, b in owners):
         raise ValueError('Mesh must be closed and consistently oriented.')
+    seen = {0}
+    pending = [0]
+    while pending:
+        tri = raw[pending.pop()]
+        for a, b in zip(tri, np.roll(tri, -1)):
+            neighbor = owners[b, a]
+            if neighbor not in seen:
+                seen.add(neighbor)
+                pending.append(neighbor)
+    if len(seen) != len(raw):
+        raise ValueError('Mesh must be a single connected shell.')
     faces = p[raw]
     normals = np.cross(faces[:, 1] - faces[:, 0], faces[:, 2] - faces[:, 0])
     lengths = np.linalg.norm(normals, axis=1)
@@ -149,6 +163,31 @@ def _clip(vertices, faces, normal, midpoint):
     return vertices, out
 
 
+def _triangulate(face, points):
+    # A fixed fan can collapse along a subdivided cap edge. Clip convex
+    # ears, favoring cuts with substantial area on both sides of the chord
+    # so the remaining polygon cannot be just a chain of collinear points.
+    while len(face) > 3:
+        polygon = points[face]
+        edges = np.roll(polygon, -1, axis=0) - polygon
+        turns = np.cross(np.roll(edges, 1, axis=0), edges)
+        normal = np.cross(polygon - polygon[0], edges).sum(axis=0)
+        areas = turns @ normal
+        i = int(np.argmax(np.minimum(areas, normal @ normal - areas)))
+        yield [face[i-1], face[i], face[(i+1) % len(face)]]
+        face.pop(i)
+    yield face
+
+
+def _check_plane(points, restored, point, normal, boundary):
+    # A vertex on the boundary must stay there. A one-sided containment
+    # check alone would allow rounding to dent the shard inward.
+    distance = (restored - point) @ normal
+    on_plane = np.abs((points - point) @ normal) <= CLIP_TOL
+    if np.any(distance > CLIP_TOL) or np.any(distance[on_plane] < -CLIP_TOL):
+        raise ValueError(f'Shard cannot be represented on its {boundary} boundary.')
+
+
 def fracture_convex(mesh, seeds, *, impulse=1.0):
     """Return one deterministic DebrisPiece per distinct strictly interior seed.
 
@@ -165,34 +204,24 @@ def fracture_convex(mesh, seeds, *, impulse=1.0):
         faces = [list(tri) for tri in triangles]
         for normal, midpoint in planes[i]:
             vertices, faces = _clip(vertices, faces, normal, midpoint)
-        # Compact to referenced vertices. Face-center fans preserve every boundary
-        # edge, including collinear vertices introduced by neighboring cuts.
         used = sorted({v for face in faces for v in face})
         remap = {old: new for new, old in enumerate(used)}
-        result = [vertices[k] for k in used]
+        result = np.asarray([vertices[k] for k in used])
         tris = []
         for face in faces:
-            f = [remap[k] for k in face]
-            if len(f) == 3:
-                tris.append(f)
-            else:
-                c = len(result)
-                result.append(np.mean([result[k] for k in f], axis=0))
-                tris.extend([[a, b, c] for a, b in zip(f, f[1:] + f[:1])])
+            tris.extend(_triangulate([remap[k] for k in face], result))
         # The normalized seed is already relative to the vertex centroid.
         length = math.hypot(*seed)
         velocity = (seed / length) * speed if length > 0 else np.zeros(3)
-        positions = np.asarray(result) * span + origin
+        positions = result * span + origin
         indices = np.asarray(tris, dtype=int)
         # Check the actual float coordinates, not just the pre-restoration mesh.
         # A large world-space origin can move a cap into a neighboring cell.
         restored = (positions - origin) / span
         for normal, midpoint in planes[i]:
-            if np.any((restored - midpoint) @ normal > CLIP_TOL):
-                raise ValueError('Shard cannot be represented inside its Voronoi cell.')
+            _check_plane(result, restored, midpoint, normal, 'Voronoi cell')
         for point, normal in zip(p[triangles[:, 0]], normals):
-            if np.any((restored - point) @ normal > CLIP_TOL):
-                raise ValueError('Shard cannot be represented inside the source mesh.')
+            _check_plane(result, restored, point, normal, 'source mesh')
         # Test the actual returned coordinates in a local, scaled frame. Large
         # translations can round distinct vertices to the same float.
         local = (positions - positions[0]) / span

@@ -13,7 +13,7 @@ from vfx_particle_mesh import fracture_convex
 
 
 def volume(mesh):
-    p = mesh.positions[mesh.triangles]
+    p = (mesh.positions - mesh.positions[0])[mesh.triangles]
     return np.einsum('ij,ij->i', p[:, 0], np.cross(p[:, 1], p[:, 2])).sum() / 6
 
 
@@ -76,6 +76,29 @@ class FractureTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'source mesh'):
             fracture_convex(translated, seeds + offset)
 
+    def test_translated_cut_preserves_sloping_face(self):
+        triangles = np.array([[0, 2, 1], [0, 1, 3], [0, 3, 2], [1, 2, 3]])
+        offset = [2**52 + 8, 0, 0]
+        vertices = np.array([[0., 0, 0], [8, 0, 0], [0, 8, 0], [0, 0, 8]])
+        mesh = Mesh('translated', vertices + offset, triangles)
+        # At y=3 all corners are exact, but the face center would round inward.
+        pieces = self.check_pieces(mesh, np.array([[1, 2, 1], [1, 4, 1]]) + offset)
+        self.assertAlmostEqual(sum(volume(piece.mesh) for piece in pieces), 8**3 / 6)
+        # At y=2.75 even the corner rounds inward from local x=5.25 to 5.
+        with self.assertRaisesRegex(ValueError, 'source mesh'):
+            fracture_convex(mesh, np.array([[1, 2, 1], [1, 3.5, 1]]) + offset)
+
+    def test_decimal_box_center_has_zero_impulse(self):
+        piece, = fracture_convex(box(2, 2, .2), [[0, 0, 0]])
+        np.testing.assert_array_equal(piece.velocity, [0, 0, 0])
+
+    def test_nested_shells_are_rejected(self):
+        mesh = box(2, 2, 2)
+        positions = np.vstack((mesh.positions, mesh.positions * (1 - 2**-42)))
+        triangles = np.vstack((mesh.triangles, mesh.triangles + len(mesh.positions)))
+        with self.assertRaises(ValueError):
+            fracture_convex(Mesh('nested', positions, triangles), [[0, 0, 0]])
+
     def test_small_off_center_impulse(self):
         piece, = fracture_convex(box(2, 2, 2), [[1e-9, 0, 0]])
         np.testing.assert_array_equal(piece.velocity, [1, 0, 0])
@@ -111,6 +134,9 @@ class FractureTests(unittest.TestCase):
     def test_bisected_box(self):
         pieces = self.check_pieces(box(2, 2, 2), [[-.5, 0, 0], [.5, 0, 0]])
         for piece in pieces:
+            # Four retained corners and eight intersections, including
+            # the four collinear points on the source face diagonals.
+            self.assertEqual(len(piece.mesh.positions), 12)
             self.assertAlmostEqual(volume(piece.mesh), 4.0)
         self.assertAlmostEqual(pieces[0].mesh.positions[:, 0].max(), 0.0)
         self.assertAlmostEqual(pieces[1].mesh.positions[:, 0].min(), 0.0)
