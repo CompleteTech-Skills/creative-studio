@@ -53,7 +53,10 @@ class SamplingTests(unittest.TestCase):
                 box = obj['bounds']
                 self.assertEqual(box['min'][1], 0)
                 self.assertTrue(all(-2 <= box[edge][axis] <= 2 for edge in ('min', 'max') for axis in (0, 2)))
-                self.assertEqual(obj['translation'], [(a+b)/2 for a,b in zip(box['min'], box['max'])])
+                size = self.spec['distractors'][int(obj['id'])]['size']
+                for i, center in enumerate(obj['translation']):
+                    self.assertEqual(box['min'][i], center - size[i] / 2)
+                    self.assertEqual(box['max'][i], center + size[i] / 2)
                 for other in boxes:
                     self.assertTrue(any(box['max'][i] <= other['min'][i] or other['max'][i] <= box['min'][i] for i in range(3)))
                 boxes.append(box)
@@ -111,6 +114,50 @@ class SamplingTests(unittest.TestCase):
                 spec['distractors'] = [{'id': str(i), 'size': size} for i in range(count)]
                 with self.assertRaisesRegex(ValueError, 'could not place distractor'):
                     sampler.sample_frame(spec, seed=1, frame_index=0, max_attempts=4)
+
+    def test_center_must_be_inside_and_supported(self):
+        for surface, height in ((1e9, 1.6e-7), (0.1, 0.5), (0.1, 0.4)):
+            with self.subTest(surface=surface, height=height):
+                self.spec['tabletop'] = {'min': [0, surface, 0], 'max': [1, surface, 1]}
+                self.spec['hero'] = {'min': [-2, -2, -2], 'max': [-1, -1, -1]}
+                self.spec['distractors'] = [{'id': 'box', 'size': [1, height, 1]}]
+                with self.assertRaisesRegex(ValueError, 'within 4 attempts'):
+                    sampler.sample_frame(self.spec, seed=1, frame_index=0, max_attempts=4)
+
+    def test_reconstructed_faces_block_overlap_and_overhang(self):
+        # The reconstructed far face is one float beyond surface + width.
+        surface, width = 1e9, 3 * math.ulp(1e9)
+        for axis in range(3):
+            with self.subTest(axis=axis):
+                minimum, maximum, size = [0, 0, 0], [1, 0, 1], [1, 1, 1]
+                minimum[axis] = surface
+                maximum[axis] = surface if axis == 1 else surface + width
+                size[axis] = width
+                self.spec['tabletop'] = {'min': minimum, 'max': maximum}
+                self.spec['hero'] = {'min': [0, surface + width, 0], 'max': [1, surface + 1, 1]}
+                self.spec['distractors'] = [{'id': 'box', 'size': size}]
+                with self.assertRaisesRegex(ValueError, 'within 4 attempts'):
+                    sampler.sample_frame(self.spec, seed=1, frame_index=0, max_attempts=4)
+
+    def test_finite_camera_across_overflowing_height_span(self):
+        self.spec['camera'].update(target=[0, 0, 0], radius=[1, 1], height=[-1e308, 1e308])
+        for frame in range(4):
+            camera = self.sample(frame)['camera']
+            self.assertTrue(-1e308 <= camera['translation'][1] <= 1e308)
+            self.assertTrue(all(map(math.isfinite, camera['rotation'])))
+
+    def test_camera_aim_across_overflowing_vertical_offset(self):
+        self.spec['camera'].update(target=[0, -1e308, 0], radius=[1, 1], height=[1e308, 1e308])
+        camera = self.sample(0)['camera']
+        axes = camera3d_math.world_transform(camera)[:3, :3]
+        self.assertAlmostEqual(-axes[1, 2], -1)
+
+    def test_finite_placement_across_overflowing_table_span(self):
+        self.spec['tabletop'] = {'min': [-1e308, 0, -1e308], 'max': [1e308, 0, 1e308]}
+        self.spec['distractors'] = [{'id': 'box', 'size': [1e307, 1, 1e307]}]
+        obj = self.sample(0)['distractors'][0]
+        for axis in (0, 2):
+            self.assertTrue(-1e308 <= obj['bounds']['min'][axis] < obj['bounds']['max'][axis] <= 1e308)
 
     def test_large_finite_placement_center(self):
         for surface in (1e308, -1.1e308):

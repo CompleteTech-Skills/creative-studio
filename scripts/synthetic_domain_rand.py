@@ -40,6 +40,14 @@ def _range(value, name, low=None, high=None):
     return a, b
 
 
+def _uniform(rng, low, high):
+    if math.isfinite(high - low):
+        return rng.uniform(low, high)
+    # Opposite finite endpoints can have an unrepresentable span.
+    t = rng.random()
+    return (1 - t) * low + t * high
+
+
 def _box(value, name):
     minimum = _vector(value['min'], name)
     maximum = _vector(value['max'], name)
@@ -54,6 +62,9 @@ def _overlap(a, b):
 
 def _orbit_rotation(position, target, azimuth):
     offset = [p - t for p, t in zip(position, target)]
+    if not all(map(math.isfinite, offset)):
+        # A finite height and target can also be more than one float span apart.
+        offset = [p / 2 - t / 2 for p, t in zip(position, target)]
     scale = max(map(abs, offset))
     if scale == 0:
         raise ValueError('sampled camera position coincides with target')
@@ -88,21 +99,24 @@ def sample_frame(spec, *, seed, frame_index, max_attempts=1000):
             raise ValueError('distractor size must be positive')
         if any(size[i] > table_max[i] - table_min[i] for i in (0, 2)):
             raise ValueError('distractor cannot fit on tabletop')
+        half = [extent / 2 for extent in size]
         for _ in range(max_attempts):
-            x = rng.uniform(table_min[0], table_max[0] - size[0])
-            z = rng.uniform(table_min[2], table_max[2] - size[2])
-            minimum = [x, table_min[1], z]
-            maximum = [x + size[0], table_min[1] + size[1], z + size[2]]
-            if any(not math.isfinite(a) or not math.isfinite(b) or a >= b
-                   for a, b in zip(minimum, maximum)):
+            x = _uniform(rng, table_min[0], table_max[0] - size[0])
+            z = _uniform(rng, table_min[2], table_max[2] - size[2])
+            origin = [x, table_min[1], z]
+            translation = [a + h for a, h in zip(origin, half)]
+            if not all(a < c < a + extent and math.isfinite(a + extent)
+                       for a, c, extent in zip(origin, translation, size)):
+                continue
+            # Rounding the center can move either face. Check the actual transform.
+            minimum = [c - h for c, h in zip(translation, half)]
+            maximum = [c + h for c, h in zip(translation, half)]
+            if not all(math.isfinite(a) and a < c < b and math.isfinite(b)
+                       for a, c, b in zip(minimum, translation, maximum)):
+                continue
+            if minimum[1] != table_min[1]:
                 continue
             if any(minimum[i] < table_min[i] or maximum[i] > table_max[i] for i in (0, 2)):
-                continue
-            translation = []
-            for a, b in zip(minimum, maximum):
-                total = a + b
-                translation.append(total / 2 if math.isfinite(total) else a / 2 + b / 2)
-            if not all(math.isfinite(value) for value in translation):
                 continue
             box = (minimum, maximum)
             if not any(_overlap(box, other) for other in boxes):
@@ -130,7 +144,7 @@ def sample_frame(spec, *, seed, frame_index, max_attempts=1000):
         raise ValueError('camera radius must be positive')
     angle = rng.uniform(0, 2 * math.pi)
     distance = rng.uniform(*radius)
-    position = [target[0] + distance * math.cos(angle), rng.uniform(*height),
+    position = [target[0] + distance * math.cos(angle), _uniform(rng, *height),
                 target[2] + distance * math.sin(angle)]
     rotation = _orbit_rotation(position, target, angle)
     return {'seed': seed, 'frame_index': frame_index, 'distractors': distractors,
