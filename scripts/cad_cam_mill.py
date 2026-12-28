@@ -84,8 +84,10 @@ def plan_holding_tabs(contour, pass_depths, tab_centers_mm, tab_width_mm, tab_he
         raise ValueError('invalid contour length or tab width')
     if any(c < 0 or c >= total for c in centers):
         raise ValueError('tab center outside contour')
+    tab_top = depths[-1] + height
+    if centers and tab_top == depths[-1]:
+        raise ValueError('tab height lost to rounding')
     if centers and len(depths) > 1:
-        tab_top = depths[-1] + height
         # Addition can round the top above an otherwise equal earlier pass.
         tolerance = math.ulp(max(abs(depths[-1]), height))
         if tab_top - depths[-2] > tolerance:
@@ -94,6 +96,8 @@ def plan_holding_tabs(contour, pass_depths, tab_centers_mm, tab_width_mm, tab_he
         raise ValueError('tabs require a simple closed contour')
     centers.sort()
     tolerance = 8 * math.ulp(total)
+    if len(centers) == 1 and total - width <= tolerance:
+        raise ValueError('tab leaves no full-depth gap')
     if len(centers) > 1 and any(
         (centers[(i + 1) % len(centers)] + (total if i == len(centers) - 1 else 0)
          - width / 2) - (c + width / 2) <= tolerance
@@ -108,8 +112,18 @@ def plan_holding_tabs(contour, pass_depths, tab_centers_mm, tab_width_mm, tab_he
     cumulative = [0.0]
     for length in lengths:
         cumulative.append(cumulative[-1] + length)
-    boundaries = {(c + sign * width / 2) % total for c in centers for sign in (-1, 1)}
-    cuts = sorted(set(cumulative) | boundaries)
+    # Use the same perimeter for wrapping and the closing vertex even when
+    # sum() is more accurate than the running additions above.
+    cumulative[-1] = total
+    transitions = {}
+    for center in centers:
+        start = (center - width / 2) % total
+        end = (center + width / 2) % total
+        if start == end or start == total or not math.isfinite(end):
+            raise ValueError('tab boundaries lost to rounding')
+        transitions[start] = tab_top
+        transitions[end] = depths[-1]
+    cuts = sorted(set(cumulative).union(transitions))
     result = []
     edge = 0
 
@@ -129,13 +143,19 @@ def plan_holding_tabs(contour, pass_depths, tab_centers_mm, tab_width_mm, tab_he
         if not result or point != result[-1]:
             result.append(point)
 
-    for start, end in zip(cuts, cuts[1:]):
-        mid = (start + end) / 2
-        on_tab = any(min((mid - c) % total, (c - mid) % total) < width / 2 for c in centers)
-        z = depths[-1] + height if on_tab else depths[-1]
-        x, y = position(start)
+    # A midpoint can round onto a boundary. Apply the exact change of
+    # depth at each cut, carrying the last depth around the seam.
+    z = transitions[max(transitions)]
+    boundary_points = []
+    for distance in cuts:
+        x, y = position(distance)
+        if result:
+            add((x, y, z))
+        if distance in transitions:
+            boundary_points.append((x, y))
+            z = transitions[distance]
         add((x, y, z))
-        x, y = position(end)
-        add((x, y, z))
+    if any(point == boundary_points[i - 1] for i, point in enumerate(boundary_points)):
+        raise ValueError('tab or gap lost to coordinate rounding')
     add(result[0])
     return shallow + [result]

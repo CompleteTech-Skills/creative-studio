@@ -58,6 +58,37 @@ class HoldingTabsTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     plan_holding_tabs(contour, depths, centers, width, height)
 
+    def test_single_tab_requires_full_depth_gap(self):
+        rectangle = [(0, 0), (1.1, 0), (1.1, 2.2), (0, 2.2), (0, 0)]
+        with self.assertRaises(ValueError):
+            plan_holding_tabs(rectangle, [-3], [3.3], 6.6, 1)
+        with self.assertRaises(ValueError):
+            plan_holding_tabs(SQUARE, [-3], [0], 40 - 8 * math.ulp(40), 1)
+
+    def test_reject_dimensions_lost_to_rounding(self):
+        for centers, width, height in [
+            ([5], 1e-16, 1),
+            ([0], 1e-16, 1),
+            ([1, 35], 1e-15, 1),
+            ([5], 2, 1e-16),
+        ]:
+            with self.subTest(centers=centers, height=height), self.assertRaises(ValueError):
+                plan_holding_tabs(SQUARE, [-3], centers, width, height)
+
+    def test_narrow_tab_at_vertex_keeps_both_halves(self):
+        corner = math.nextafter(10, math.inf)
+        contour = [(0, 0), (corner, 0), (corner, 10), (0, 10), (0, 0)]
+        width = 2 * math.ulp(corner)
+        final, = plan_holding_tabs(contour, [-3], [corner], width, 1)
+        self.assertEqual(horizontal_lengths(final)[-2], width)
+
+    def test_reject_collapsed_xy_transitions(self):
+        shifted = [(x + 2**53, y) for x, y in SQUARE]
+        # Distinct arc distances can still map to the same output coordinate.
+        for centers, width in [([4], 1), ([2, 6], 3)]:
+            with self.subTest(centers=centers), self.assertRaises(ValueError):
+                plan_holding_tabs(shifted, [-3], centers, width, 1)
+
     def test_touching_intervals_rejected(self):
         for centers, width in [([4, 8], 4), ([3.4, 5.4], 2), ([0.4, 38.4], 2)]:
             with self.subTest(centers=centers), self.assertRaises(ValueError):
