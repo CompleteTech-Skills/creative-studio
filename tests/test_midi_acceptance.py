@@ -4,6 +4,7 @@ from io import BytesIO
 from pathlib import Path
 import sys
 import unittest
+from unittest.mock import patch
 import xml.etree.ElementTree as ET
 
 from PIL import Image
@@ -95,12 +96,54 @@ class ScorePianoRollAcceptanceTest(unittest.TestCase):
                     self.assertEqual(tuple(int(rect.get(k)) for k in ('x', 'y', 'width', 'height')),
                                      (start, y, max(1, end - start), 12))
                     color = tuple(bytes.fromhex(rect.get('fill')[1:]))
-                    # Touching attacks may mark the first column; the remaining
-                    # full rectangle must have the same color in the decoded PNG.
                     self.assertGreater(end - start, 1)
                     body = image.crop((start + 1, y, end, y + 12))
                     self.assertEqual(body.getextrema(), tuple((c, c) for c in color))
+                    row = intervals[note['pitch']]
+                    touching = any(other_end == start for _, other_end, _, _ in row)
+                    for offset in range(12):
+                        marked = touching and (offset // 6 == start % 2)
+                        self.assertEqual(image.getpixel((start, y + offset)),
+                                         (0, 0, 0) if marked else color)
+
+                    # Check the pixels just outside the note, allowing for a
+                    # neighboring note, its attack mark, or a vertical bar line.
+                    for column in (start - 1, end):
+                        offset = 6 if column % 2 == 0 else 0
+                        neighbors = [(a, b, tid, n) for a, b, tid, n in row
+                                     if a <= column < b]
+                        if neighbors:
+                            a, _, tid, neighbor = neighbors[0]
+                            neighbor_index = records.index((tid, neighbor))
+                            expected = tuple(bytes.fromhex(rects[neighbor_index].get('fill')[1:]))
+                        elif column in {x(tick) for tick in range(0, length, bar_ticks)}:
+                            expected = (119, 119, 119)
+                        else:
+                            expected = (255, 255, 255)
+                        self.assertEqual(image.getpixel((column, y + offset)), expected)
         self.assertEqual(score, original)
+
+    def test_png_extent_assertions_reject_one_pixel_errors(self):
+        from PIL import ImageDraw
+
+        original_rectangle = ImageDraw.ImageDraw.rectangle
+        for left_delta, right_delta in ((-1, 0), (1, 0), (0, -1), (0, 1), (-1, -1), (1, 1)):
+            with self.subTest(left_delta=left_delta, right_delta=right_delta):
+                def displaced(draw, xy, *args, **kwargs):
+                    x1, y1, x2, y2 = xy
+                    if y2 - y1 == 11:
+                        xy = (x1 + left_delta, y1, x2 + right_delta, y2)
+                    return original_rectangle(draw, xy, *args, **kwargs)
+
+                result = unittest.TestResult()
+                case = ScorePianoRollAcceptanceTest('test_seeded_dorian_score_to_piano_roll')
+                with patch.object(ImageDraw.ImageDraw, 'rectangle', displaced):
+                    case.run(result)
+                self.assertFalse(result.errors)
+                self.assertEqual(len(result.failures), 2, result.failures)
+                for width in (800, 1200):
+                    self.assertTrue(any(f'width={width}' in str(test)
+                                        for test, _ in result.failures))
 
 
 if __name__ == '__main__':
