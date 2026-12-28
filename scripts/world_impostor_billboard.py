@@ -1,6 +1,6 @@
 """Build a canonical +Z-facing card from aligned, supplied turntable atlases.
 
-Each pass supplies a PNG ``path`` and a ``cells`` mapping of direction to
+Each pass supplies a static PNG ``path`` and a ``cells`` mapping of direction to
 (column, row), measured from the atlas's top left. All three mappings must
 match. Pixel-edge anchors come from bridge_2d3d_turntable; the card origin is
 the projected world origin, in meters. This does not render or encode passes.
@@ -14,7 +14,9 @@ from pathlib import Path
 import numpy as np
 from PIL import Image
 
+from rig_contracts import DEFAULT_LIMITS
 from rig_gltf import export_geometry, read_gltf
+from rig_import import _decode_texture
 from rig_models import Geometry, Mesh, TextureImage, validate_geometry
 
 DIRECTIONS = ('N', 'NE', 'E', 'SE', 'S', 'SW', 'W', 'NW')
@@ -85,10 +87,10 @@ def build_card(passes, framing, *, direction='N'):
             if path.stat().st_size > 64 * 1024 * 1024:
                 raise ValueError('atlas exceeds byte limit')
             raw = path.read_bytes()
+            mime, _ = _decode_texture(raw, DEFAULT_LIMITS)
+            if mime != 'image/png':
+                raise ValueError('atlas must be a PNG')
             with Image.open(io.BytesIO(raw)) as image:
-                if image.format != 'PNG' or image.width * image.height > 64_000_000:
-                    raise ValueError('atlas must be a bounded PNG')
-                image.load()
                 sizes[role] = image.size
             data[role] = raw
             layouts[role] = layout
@@ -114,7 +116,8 @@ def build_card(passes, framing, *, direction='N'):
     u0, v0, u1, v1 = records[direction]['uv_rect']
     mesh = Mesh('impostor', np.array([[left, bottom, 0], [right, bottom, 0], [right, top, 0], [left, top, 0]], dtype=np.float64),
                 np.array([[0, 1, 2], [0, 2, 3]], dtype=np.uint32), material=0,
-                attributes={'TEXCOORD_0': np.array([[u0, v1], [u1, v1], [u1, v0], [u0, v0]], dtype=np.float64)})
+                attributes={'NORMAL': np.tile([0., 0., 1.], (4, 1)),
+                            'TEXCOORD_0': np.array([[u0, v1], [u1, v1], [u1, v0], [u0, v0]], dtype=np.float64)})
     geometry = Geometry([mesh])
     geometry.images.append(TextureImage('color', 'image/png', data['color']))
     geometry.samplers.append({'minFilter': 9728, 'magFilter': 9728})
@@ -135,11 +138,13 @@ def export_card(card, destination):
     doc = read_gltf(path)
     primitive = doc.json['meshes'][0]['primitives'][0]
     positions = doc.accessor(primitive['attributes']['POSITION'])
+    normals = doc.accessor(primitive['attributes']['NORMAL'])
     uv = doc.accessor(primitive['attributes']['TEXCOORD_0'])
     indices = doc.accessor(primitive['indices']).reshape(-1, 3)
     mesh = card.geometry.meshes[0]
     if (indices.shape != (2, 3) or not np.array_equal(indices, mesh.triangles)
             or not np.allclose(positions, mesh.positions, rtol=1e-6, atol=1e-7)
+            or not np.array_equal(normals, mesh.attributes['NORMAL'])
             or not np.allclose(uv, mesh.attributes['TEXCOORD_0'], rtol=1e-6, atol=1e-7)
             or np.any(uv < 0) or np.any(uv > 1)):
         raise ValueError('exported card did not round trip')

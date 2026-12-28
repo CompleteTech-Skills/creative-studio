@@ -11,6 +11,7 @@ from PIL import Image
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
 from bridge_2d3d_turntable import frame_turntable
 from rig_gltf import read_gltf
+from rig_import import load_character_model
 from world_impostor_billboard import build_card, export_card
 
 NAMES = ('N', 'NE', 'E', 'SE', 'S', 'SW', 'W', 'NW')
@@ -45,6 +46,8 @@ class ImpostorTests(unittest.TestCase):
         self.assertEqual(result.metadata['directions']['SW']['pixel_rect'], [4, 4, 8, 8])
         path = Path(self.tmp.name) / 'card.glb'
         export_card(result, path)
+        imported = load_character_model(path)
+        self.assertEqual(imported.geometry.images[0].data, self.passes['color']['path'].read_bytes())
         gltf = read_gltf(path)
         prim = gltf.json['meshes'][0]['primitives'][0]
         material = gltf.json['materials'][prim['material']]
@@ -66,6 +69,42 @@ class ImpostorTests(unittest.TestCase):
         self.assertEqual([p[0] for p in pixels], [125]*4)
         self.assertLess(pixels[0][1], pixels[1][1])
         self.assertGreater(pixels[0][2], pixels[3][2])
+
+    def test_oversized_atlas(self):
+        framing = frame_turntable([[(-1, 0, 0), (1, 2, 0)]], elevation_deg=0, width=2048, height=2048)
+        path = self.passes['color']['path']
+        Image.new('1', (8192, 4096)).save(path)
+        for descriptor in self.passes.values():
+            descriptor['path'] = path
+        with self.assertRaises(ValueError):
+            build_card(self.passes, framing)
+
+    def test_animated_atlas(self):
+        path = Path(self.tmp.name) / 'animated.png'
+        Image.new('RGBA', (16, 8), 'red').save(
+            path, save_all=True, append_images=[Image.new('RGBA', (16, 8), 'blue')])
+        for role in self.passes:
+            passes = copy.deepcopy(self.passes)
+            passes[role]['path'] = path
+            with self.subTest(role=role), self.assertRaises(ValueError):
+                build_card(passes, self.framing)
+
+    def test_corrupt_png_end_crc(self):
+        path = self.passes['color']['path']
+        data = bytearray(path.read_bytes())
+        data[-1] ^= 1
+        path.write_bytes(data)
+        with self.assertRaises(ValueError):
+            build_card(self.passes, self.framing)
+
+    def test_small_card_normals(self):
+        framing = frame_turntable([[(-2.5e-7, 0, 0), (2.5e-7, 5e-7, 0)]],
+                                  elevation_deg=0, width=4, height=4)
+        path = Path(self.tmp.name) / 'small.glb'
+        export_card(build_card(self.passes, framing), path)
+        gltf = read_gltf(path)
+        attributes = gltf.json['meshes'][0]['primitives'][0]['attributes']
+        np.testing.assert_array_equal(gltf.accessor(attributes['NORMAL']), [[0, 0, 1]] * 4)
 
     def test_turntable_edge_roundoff_and_clamping(self):
         framing = frame_turntable([[(0, -.59, 0), (0, 0, 0)]], elevation_deg=0, width=96, height=96)
