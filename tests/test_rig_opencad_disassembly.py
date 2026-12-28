@@ -1,6 +1,11 @@
+import subprocess
+import sys
 import unittest
+from pathlib import Path
 
-from scripts.opencad_mates_disassembly import Part, plan_disassembly
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+
+from opencad_mates_disassembly import Part, plan_disassembly
 
 
 def part(name, category, lo, hi, move, after=()):
@@ -8,6 +13,22 @@ def part(name, category, lo, hi, move, after=()):
 
 
 class DisassemblyTests(unittest.TestCase):
+    def test_discovery_without_checkout_on_sys_path(self):
+        # Mirror delivery discovery without inheriting PYTHONPATH or running
+        # the discovered suite recursively.
+        result = subprocess.run(
+            [sys.executable, '-I', '-S', '-c',
+             'import sys, unittest\n'
+             'sys.path.insert(0, "scripts")\n'
+             'loader = unittest.TestLoader()\n'
+             'suite = loader.discover("tests", pattern=sys.argv[1])\n'
+             'if loader.errors: sys.exit(loader.errors[0])\n'
+             'if not suite.countTestCases(): sys.exit("No tests discovered")',
+             Path(__file__).name],
+            cwd=Path(__file__).resolve().parents[1], capture_output=True, text=True,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+
     def fixture(self):
         return [
             part('bolt-b', 'fastener', (3, 0, 1), (4, 1, 2), (0, 0, 4)),
