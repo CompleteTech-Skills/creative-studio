@@ -62,6 +62,7 @@ LEGACY_WORKERS = {
     'blender':'bb5acec20ceb5210c48e29c1dc7f0247c82264d133c84b158ac867f68e58d7d5',
     'pybullet':'93536f325e1eac20343f8a99eca629a57b9dee8b00bc2dcbf7b8fa688f89fca0',
 }
+BLENDER_DISCOVERY_TIMEOUT = 30.0
 SUPPORTED_BLENDER = (4, 5, 3)
 SUPPORTED_BLENDER_BUILD = '67807e1800cc'
 SUPPORTED_CATEGORIES = ('rigid-body',)
@@ -255,14 +256,18 @@ def _failure_state(code):
     return 'failed-validation'
 
 
-def _new_destination(value):
+def _destination_path(value):
     path = Path(value).absolute()
     require(path.name not in ('', '.', '..'),
             'PHYSICS_PATH', 'Destination requires a portable final directory name.', category='invalid-input')
     path_name(path.name)
     require(path.parent.is_dir(), 'PHYSICS_PATH', 'Create the destination parent explicitly.', category='invalid-input')
     # Normalize ancestors while preserving the leaf: never redirect a racing link.
-    path = path.parent.resolve() / path.name
+    return path.parent.resolve() / path.name
+
+
+def _new_destination(value):
+    path = _destination_path(value)
     require(not os.path.lexists(path), 'PHYSICS_DESTINATION_EXISTS', 'Use a new destination directory.', category='invalid-input')
     return path
 
@@ -1270,8 +1275,19 @@ class BlenderBackend:
                 payload_hash.update(chunk)
         with _temporary_workspace(prefix='hatch-physics-version-') as root:
             # Bounded file capture and no inherited Python/add-on environment.
-            _run_process([self.executable, '--version'], root, timeout=10, deadline=deadline, cancel_token=cancel_token,
-                         memory_bytes=2*1024**3, output_bytes=MAX_LOG_BYTES, label='version')
+            allowance = BLENDER_DISCOVERY_TIMEOUT
+            if deadline is not None:
+                allowance = max(0.0, min(allowance, deadline - time.monotonic()))
+            try:
+                _run_process([self.executable, '--version'], root, timeout=BLENDER_DISCOVERY_TIMEOUT,
+                             deadline=deadline, cancel_token=cancel_token,
+                             memory_bytes=2*1024**3, output_bytes=MAX_LOG_BYTES, label='version')
+            except BackendError as exc:
+                if exc.report['code'] == 'PHYSICS_TIMEOUT':
+                    message = f'Blender did not report its version within the effective allowance of {allowance:.2f} seconds.'
+                    exc.args = (message,)
+                    exc.report['message'] = message
+                raise
             text = (root/'version-stdout.log').read_text('utf-8', errors='replace')
         match = re.search(r'^Blender (\d+)\.(\d+)\.(\d+)', text)
         if not match or tuple(map(int, match.groups())) != SUPPORTED_BLENDER or not re.search(r'build hash:\s*'+SUPPORTED_BLENDER_BUILD+r'\b',text):
@@ -2178,21 +2194,46 @@ def export_animation(root, destination, *, format='native-transform-json'):
     require(format == 'native-transform-json', 'PHYSICS_EXPORT_UNSUPPORTED',
             'Only exact sampled native-transform-json export is implemented.', category='capability-gap')
     manifest, world, states, _ = _read_cache(root)
-    destination = _new_destination(destination)
-    with _temporary_workspace(prefix='.'+destination.name+'.physics-', dir=destination.parent) as stage:
-        payload = dict(schema_version=1, kind='hatch-physics-transform-animation',
-            source_world_sha256=manifest['world_sha256'], source='hash-bound-cache-samples',
-            execution_evidence='retained unsigned solver receipt; not a cryptographic identity attestation',
-            coordinate_system=world['coordinate_system'], fps=world['fps'], frame_range=world['frame_range'],
-            interpolation='none-exact-samples-only', samples=states['samples'], fixture=manifest['fixture'],
-            review_status='unreviewed')
+    requested = Path(destination).absolute()
+    destination = _destination_path(requested)
+    payload = dict(schema_version=1, kind='hatch-physics-transform-animation',
+        source_world_sha256=manifest['world_sha256'], source='hash-bound-cache-samples',
+        execution_evidence='retained unsigned solver receipt; not a cryptographic identity attestation',
+        coordinate_system=world['coordinate_system'], fps=world['fps'], frame_range=world['frame_range'],
+        interpolation='none-exact-samples-only', samples=states['samples'], fixture=manifest['fixture'],
+        review_status='unreviewed')
+
+    def build_files():
         data = canonical(payload)
-        _write(stage/'transforms.json', data)
-        _write(stage/'export.json', canonical(dict(format=format, path='transforms.json', sha256=digest(data), bytes=len(data),
-                                                 world_sha256=manifest['world_sha256'], fixture=manifest['fixture'], review_status='unreviewed')))
-        _publish(stage, destination)
-        return dict(status='exported', destination=str(destination), sha256=digest(data), format=format,
-                    sample_count=len(states['samples']), fixture=manifest['fixture'], review_status='unreviewed')
+        metadata = canonical(dict(format=format, path='transforms.json', sha256=digest(data), bytes=len(data),
+                                  world_sha256=manifest['world_sha256'], fixture=manifest['fixture'], review_status='unreviewed'))
+        return {'transforms.json': data, 'export.json': metadata}
+
+    try:
+        from physics_publication import DirectoryCleanupError, publish_checked_directory
+    except ImportError as exc:
+        raise BackendError('PHYSICS_DEPENDENCY', 'Install the reviewed shared exclusive publication primitive (#198).') from exc
+    try:
+        receipt = publish_checked_directory(destination, build_files)
+    except BackendError:
+        raise
+    except DirectoryCleanupError as exc:
+        receipt = exc.receipt
+        cleanup_diagnostic = str(exc.__cause__)
+    except FileExistsError as exc:
+        raise BackendError('PHYSICS_DESTINATION_EXISTS', 'An existing destination was preserved.', category='invalid-input') from exc
+    except (OSError, ValueError) as exc:
+        raise BackendError('PHYSICS_PUBLICATION_UNAVAILABLE', 'Exclusive output publication failed safely: '+str(exc), category='setup-error') from exc
+    else:
+        cleanup_diagnostic = None
+    try:
+        info = os.stat(requested, follow_symlinks=False)
+        current = str(requested) if (info.st_dev, info.st_ino) == receipt['identity'] else None
+    except OSError:
+        current = None
+    return dict(status='exported', destination=current, requested_destination=str(requested),
+                cleanup_diagnostic=cleanup_diagnostic, sha256=receipt['sha256']['transforms.json'], format=format,
+                sample_count=len(states['samples']), fixture=manifest['fixture'], review_status='unreviewed')
 
 
 def demonstrate(destination,backend):
@@ -2217,7 +2258,8 @@ def demonstrate(destination,backend):
             source_files=len(payloads),world_sha256=result.world_sha256,
             native_source='Scene3D contract/hash closure plus genuine decoded OBJ meshes',
             simulation_usage=result.usage,cache=verify_cache(stage/'cache'),cache_manifest_sha256=cache_report['cache_sha256'],
-            animation={**export_report,'destination':'animation'},
+            animation={**export_report, 'destination': 'animation' if export_report['destination'] else None,
+                       'requested_destination': 'animation'},
             numerical=dict(frames=[0,12,48],actual_heights_m=heights,continuous_freefall_error_m=freefall_error,
                            freefall_tolerance_m=.02,resting_height_error_m=resting_error,resting_tolerance_m=.03),
             native_restart='unsupported; clean restart only',visual_review='not-performed')

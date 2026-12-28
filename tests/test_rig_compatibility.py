@@ -14,6 +14,26 @@ FROZEN={
 
 
 class RigCompatibilityTests(unittest.TestCase):
+    def test_numpy_scope_tests_are_only_in_lookdev_discovery(self):
+        sys.path.insert(0, str(ROOT / 'scripts'))
+        from verify_public_delivery import regression_modules
+        name = 'test_rig_lookdev_scopes.py'
+        self.assertIn(ROOT / 'tests' / name, list((ROOT / 'tests').glob('*lookdev*py')))
+        self.assertNotIn(name, regression_modules('2d'))
+        self.assertNotIn('test_lookdev_scopes.py', regression_modules('2d'))
+        code = '''import runpy, sys, unittest
+from unittest.mock import patch
+sys.argv = ['test_rig_gate.py', 'compatibility']
+patterns = []
+with patch.object(unittest.defaultTestLoader, 'discover', side_effect=lambda *a, **kw: patterns.append(kw['pattern']) or unittest.TestSuite()), patch.object(unittest.TextTestRunner, 'run', return_value=unittest.TestResult()):
+ try: runpy.run_path('scripts/test_rig_gate.py', run_name='__main__')
+ except SystemExit as exc: assert exc.code == 0
+assert 'test_lookdev_scopes.py' not in patterns
+assert 'test_rig_lookdev_scopes.py' not in patterns
+'''
+        process = subprocess.run([sys.executable, '-c', code], cwd=ROOT, capture_output=True, text=True)
+        self.assertEqual(process.returncode, 0, process.stdout + process.stderr)
+
     def test_schema_math_includes_material_and_track_contracts_once(self):
         groups = runpy.run_path(str(ROOT / 'scripts/test_rig_gate.py'))['GROUPS']
         for filename in (
@@ -23,9 +43,24 @@ class RigCompatibilityTests(unittest.TestCase):
         ):
             self.assertEqual(groups['schema-math'].count(filename), 1, filename)
 
+    def test_spatial_audio_is_registered_only_for_3d(self):
+        groups = runpy.run_path(str(ROOT / 'scripts/test_rig_gate.py'))['GROUPS']
+        sys.path.insert(0, str(ROOT / 'scripts'))
+        try:
+            delivery = runpy.run_path(str(ROOT / 'scripts/verify_public_delivery.py'))
+        finally:
+            sys.path.pop(0)
+        filename = 'test_rig_audio_spatial_3d.py'
+        self.assertTrue((ROOT / 'tests' / filename).is_file())
+        self.assertEqual(groups['schema-math'].count(filename), 1)
+        self.assertNotIn(filename, delivery['regression_modules']('2d'))
+        self.assertNotIn('test_audio_spatial_3d.py', delivery['regression_modules']('2d'))
+
     def test_rig_test_requirements_include_xml_parser_for_2d_discovery(self):
-        requirements=(ROOT/'requirements-rig-test.txt').read_text(encoding='utf-8').splitlines()
-        self.assertIn('defusedxml==0.7.1', requirements)
+        test_requirements = (ROOT / 'requirements-rig-test.txt').read_text(encoding='utf-8').splitlines()
+        runtime_requirements = (ROOT / 'requirements-rig.txt').read_text(encoding='utf-8').splitlines()
+        self.assertIn('-r requirements-rig.txt', test_requirements)
+        self.assertIn('defusedxml==0.7.1', runtime_requirements)
 
     def test_existing_contract_bytes_are_unchanged(self):
         for name,digest in FROZEN.items():self.assertEqual(hashlib.sha256((ROOT/name).read_bytes()).hexdigest(),digest,name)

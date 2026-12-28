@@ -45,7 +45,13 @@ def constraint_order(skeleton: dict, constraints: list[dict]) -> list[dict]:
         active.remove(name);done.add(name);order.append(name)
     for name in hierarchy_order(skeleton):visit(name)
     priority = {name: i for i, name in enumerate(order)}
-    return sorted(constraints, key=lambda c: (priority[c['bone']], c['type'] in ('hinge', 'ball', 'swing-twist', 'locked'), c['id']))
+    # Finish positions before world-space rotations, and keep angular limits last.
+    def phase(c):
+        if c['type'] == 'copy-position':return 0
+        if c['type'] == 'translation':return 1
+        if c['type'] in ('hinge', 'ball', 'swing-twist', 'locked'):return 3
+        return 2
+    return sorted(constraints, key=lambda c: (priority[c['bone']], phase(c), c['id']))
 
 
 def clamp_twist(angle: float, minimum: float, maximum: float) -> float:
