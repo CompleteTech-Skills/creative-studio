@@ -216,17 +216,18 @@ class NestTests(unittest.TestCase):
         self.assertEqual(result['material_utilization_pct'], 500 / (n+1)**2)
 
     def test_area_preserving_shear(self):
-        margin = 2**53
-        side = 2*margin + 8
-        triangle = [(0, 0), (4, 0), (1, 4)]
-        with self.assertRaisesRegex(ValueError, 'representable'):
-            nest([{'id': 'triangle', 'polygon': triangle}], side, side, margin=margin)
+        for margin, leg in ((2**53, 4), (2**20, 4 * 2**-32)):
+            side = 2*margin + 8
+            # Half an ulp rounds away at the margin without changing the area.
+            triangle = [(0, 0), (leg, 0), (math.ulp(margin)/2, leg)]
+            with self.subTest(margin=margin), self.assertRaisesRegex(ValueError, 'representable'):
+                nest([{'id': 'triangle', 'polygon': triangle}], side, side, margin=margin)
 
     def test_large_utilization(self):
         w, h = 2**512, 2**511
         result = nest([{"id": "full", "polygon": rect(w, h)}], w, h)
         self.assertEqual(result["material_utilization_pct"], 100)
-        for exponent, count, width_factor in [(509, 1, 1), (511, 4, 1), (511, 1, 4)]:
+        for exponent, count, width_factor in [(509, 1, 1), (511, 4, 1), (511, 1, 4), (512, 1, 1)]:
             with self.subTest(exponent=exponent, count=count, width_factor=width_factor):
                 side = 2**exponent
                 parts = [{'id': str(i), 'polygon': rect(side, side)} for i in range(count)]

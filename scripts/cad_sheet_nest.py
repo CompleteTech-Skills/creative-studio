@@ -129,12 +129,14 @@ def _edges(poly):
 def _valid_placement(outline, area, expected_edges):
     # Translation can shear the part even when its area is unchanged.
     for actual, expected in zip(_edges(outline), expected_edges):
-        if not all(math.isclose(a, e, rel_tol=_EPS, abs_tol=_EPS)
+        # Scale both components together, even when one is close to zero.
+        tolerance = _EPS * max(map(abs, expected))
+        if not all(math.isclose(a, e, rel_tol=0, abs_tol=tolerance)
                    for a, e in zip(actual, expected)):
             return False
     # Rounding can merge vertices, cross edges or change the part's area.
     try:
-        return (abs(_area(outline) - area) <= _EPS * abs(area) and
+        return (abs(_area(outline) - area) <= Fraction(_EPS) * abs(area) and
                 _prepare(outline) == outline)
     except (ValueError, OverflowError):
         return False
