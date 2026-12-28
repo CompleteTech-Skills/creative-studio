@@ -2305,6 +2305,13 @@ def demonstrate(destination,backend):
                     'PHYSICS_DEMO_NUMERICS','Actual demonstration failed its independent gravity/resting-height tolerances.',category='numerical-instability')
             checked_files = _snapshot_workspace(stage)
             cache_verification = verify_cache(stage/'cache')
+            required_receipts = {'cache/cache.json': cache_report['cache_sha256'],
+                                 'animation/export.json': export_report['metadata_sha256'],
+                                 'animation/transforms.json': export_report['sha256']}
+            require(all(name in checked_files and digest(checked_files[name]) == expected
+                        for name, expected in required_receipts.items()),
+                    'PHYSICS_CACHE_CORRUPT', 'Demonstration outputs differ from their verified receipts.',
+                    category='cache-corruption')
             animation_metadata = parse(checked_files['animation/export.json'])
             cache_manifest = parse(checked_files['cache/cache.json'])
             expected_names = ({'physics-world.json', 'cache/cache.json',

@@ -76,6 +76,38 @@ class BakePublicationTests(unittest.TestCase):
                 self.assertEqual(error.exception.report['code'], 'PHYSICS_CACHE_CORRUPT')
                 self.assertFalse(self.dest.exists())
 
+    def test_demo_rejects_missing_or_corrupt_receipt_files_before_parsing(self):
+        snapshot = physics._snapshot_workspace
+        for name in ('animation/export.json', 'animation/transforms.json', 'cache/cache.json'):
+            for damage in ('missing', 'invalid'):
+                with self.subTest(name=name, damage=damage):
+                    self.dest = self.root / (name.replace('/', '-') + '-' + damage)
+                    def tamper(root):
+                        files = snapshot(root)
+                        if name in files and 'animation/export.json' in files:
+                            if damage == 'missing':
+                                del files[name]
+                            else:
+                                files[name] = b'not json'
+                        return files
+                    with patch.object(physics, '_snapshot_workspace', side_effect=tamper):
+                        with self.assertRaises(physics.BackendError) as error:
+                            self.publish('demo')
+                    self.assertEqual(error.exception.report['code'], 'PHYSICS_CACHE_CORRUPT')
+                    self.assertFalse(self.dest.exists())
+
+    def test_demo_rejects_export_removed_after_nested_publication(self):
+        export = self.backend.export_animation
+        def remove_export(*args, **kwargs):
+            report = export(*args, **kwargs)
+            (Path(args[1]) / 'export.json').unlink()
+            return report
+        with patch.object(self.backend, 'export_animation', side_effect=remove_export):
+            with self.assertRaises(physics.BackendError) as error:
+                self.publish('demo')
+        self.assertEqual(error.exception.report['code'], 'PHYSICS_CACHE_CORRUPT')
+        self.assertFalse(self.dest.exists())
+
     def test_demo_reports_only_nested_cache_cleanup_failure(self):
         clear = atomic_publish._clear_private_directory_fd
         calls = []
