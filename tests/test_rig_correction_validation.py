@@ -349,6 +349,26 @@ class ImportedRestCorrectionTests(unittest.TestCase):
         return {p: p.read_bytes() for p in self.rig.root.rglob('*')
                 if p.is_file() and ('revisions' in p.parts or 'source' in p.parts or 'validation' in p.parts)}
 
+    def test_new_root_preserves_existing_world_frames(self):
+        import numpy as np
+        from rig_skeleton import evaluate_fk
+        before = deepcopy(self.rig.skeleton)
+        old_world = evaluate_fk(before)
+        root = next(b for b in before['bones'] if b['parent'] is None)
+        updated, report = apply_rig_corrections(self.rig, self.correction([
+            dict(operation='bone-add', target='new-root', value=dict(
+                role='extra', parent=None, head=[1, 0, 0], tail=[1, 1, 0], deform=False)),
+            dict(operation='bone-update', target=root['id'], value={'parent': 'new-root'}),
+        ]))
+        after = load_rig(updated.root).skeleton
+        bones = {bone['id']: bone for bone in after['bones']}
+        self.assertIsNone(bones['new-root']['parent'])
+        self.assertEqual(bones[root['id']]['parent'], 'new-root')
+        self.assertIn('skins', report['invalidated'])
+        new_world = evaluate_fk(after)
+        for name, world in old_world.items():
+            np.testing.assert_allclose(new_world[name], world, atol=1e-7)
+
     def test_role_preserves_imported_rest_skin_and_evidence_after_reload(self):
         import numpy as np
         from rig_jobs import next_version

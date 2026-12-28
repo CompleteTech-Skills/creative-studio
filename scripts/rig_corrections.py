@@ -201,7 +201,9 @@ def _apply_rig_corrections(rig, correction, *, persist=True, resolve_template=No
                     bone=new_bones[name];old=old_bones.get(original_ids.get(name))
                     parent=bone['parent'];parent_world=worlds.get(parent)
                     unchanged=old is not None and all(bone[k]==old[k] for k in ('head','tail','roll'))
-                    same_parent=old is not None and original_ids.get(parent)==old['parent']
+                    same_parent=(old is not None and
+                        (parent is None and old['parent'] is None or
+                         parent is not None and parent in original_ids and original_ids[parent]==old['parent']))
                     parent_unchanged=(parent is None or (same_parent and np.array_equal(parent_world,old_world[old['parent']])))
                     if unchanged and same_parent and parent_unchanged:
                         bone['rest']=deepcopy(old['rest']);worlds[name]=old_world[old['id']]
