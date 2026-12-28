@@ -130,7 +130,7 @@ def _edges(poly):
         yield u-x, v-y
 
 
-def _valid_placement(placed, outline, triangles, area, expected_edges):
+def _valid_placement(outline, triangles, area, expected_edges):
     # Translation can shear the part even when its area is unchanged.
     for actual, expected in zip(_edges(outline), expected_edges):
         if not all(math.isclose(a, e, rel_tol=_EPS, abs_tol=_EPS)
@@ -141,10 +141,8 @@ def _valid_placement(placed, outline, triangles, area, expected_edges):
     if any(_orientation(*tri) <= 0 for tri in triangles):
         return False
     try:
-        return (math.isclose(_area(placed), area, rel_tol=_EPS) and
-                _prepare(outline) == outline and
-                # Every omitted vertex must still lie on its placed edge.
-                _simplify(outline) == placed)
+        return (math.isclose(_area(outline), area, rel_tol=_EPS) and
+                _prepare(outline) == outline)
     except (ValueError, OverflowError):
         return False
 
@@ -269,15 +267,14 @@ def nest(parts, sheet_width, sheet_height, rotations=(0,), margin=0):
         except (KeyError, TypeError) as exc:
             raise ValueError('part must contain id and polygon') from exc
         ids.add(ident)
-        poly = _simplify(outline)
-        indices = {point: i for i, point in enumerate(outline)}
-        corners = [indices[p] for p in poly]
-        area = _area(poly)
+        area = _area(outline)
         if not math.isfinite(area):
             raise ValueError('no representable placement for part: ' + ident)
         total_area += Fraction(area)
-        # Rigid transforms preserve triangle connectivity across all candidates.
-        faces = [(indices[a], indices[b], indices[c]) for a, b, c in _triangles(poly)]
+        # A collinear vertex can move off its edge during rotation or translation.
+        # Include it in the shared triangulation so every candidate tracks that edge.
+        indices = {point: i for i, point in enumerate(outline)}
+        faces = [(indices[a], indices[b], indices[c]) for a, b, c in _triangles(outline)]
         variants = []
         for angle in angles:
             c, s = _rotation(angle)
@@ -307,14 +304,13 @@ def nest(parts, sheet_width, sheet_height, rotations=(0,), margin=0):
             candidates = itertools.islice(heapq.merge(*streams), limit)
             for _, _, order, dx, dy in candidates:
                 angle, rotated, _, edges = variants[order]
-                replay = [(x+dx, y+dy) for x,y in rotated]
-                placed = [replay[i] for i in corners]
-                triangles = [(replay[a], replay[b], replay[c]) for a, b, c in faces]
+                placed = [(x+dx, y+dy) for x,y in rotated]
+                triangles = [(placed[a], placed[b], placed[c]) for a, b, c in faces]
                 if not any(_overlap(placed, other, triangles, other_triangles)
                            for other, other_triangles in occupied):
-                    if not _valid_placement(placed, replay, triangles, area, edges):
+                    if not _valid_placement(placed, triangles, area, edges):
                         continue
-                    chosen = (sheet_index, angle, dx, dy, placed, triangles)
+                    chosen = (sheet_index, angle, dx, dy, _simplify(placed), triangles)
                     break
             if chosen:
                 break

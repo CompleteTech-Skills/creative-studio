@@ -128,12 +128,39 @@ class NestTests(unittest.TestCase):
         # A midpoint that stays on the diagonal still permits contact.
         self.assertEqual(nest(parts, 8, 8)['sheets_used'], 1)
 
+    def test_rotated_rectangle_with_midpoint(self):
+        ring = [(0, 0), (1, 0), (2, 0), (2, 1), (0, 1)]
+        result = nest([{'id': 'bar', 'polygon': ring}], 10, 10, rotations=[45])
+        placement = result['placements'][0]
+        self.assertEqual(placement['rotation'], 45)
+        self.assertEqual(result['material_utilization_pct'], 2)
+        c, s = math.cos(math.pi/4), math.sin(math.pi/4)
+        dx, dy = placement['translation']
+        self.assertEqual(placement['polygon'],
+                         [(x*c-y*s+dx, x*s+y*c+dy) for x, y in ring])
+
     def test_midpoint_drift_below_edge_tolerance(self):
         margin = 2**20
-        side = 2*margin + 8
         # The endpoint survives translation, but the midpoint loses half an ulp.
         rise = 1 + math.ulp(margin)
         ring = [(0, 0), (1.5, rise/2), (3, rise), (0, 4)]
+        upper = {'id': 'upper', 'polygon': ring}
+        lower = {'id': 'lower', 'polygon': [(0, 0), (3, 0), (3, rise)]}
+        self.assertFalse(polygons_overlap(ring, lower['polygon']))
+        for parts in ([upper, lower], [lower, upper]):
+            with self.subTest(first=parts[0]['id']):
+                result = nest(parts, 2*margin + 3, 2*margin + 4, margin=margin)
+                self.assertEqual(result['sheets_used'], 2)
+                placed = {p['id']: p['polygon'] for p in result['placements']}
+                self.assertEqual(placed['upper'], [(x+margin, y+margin) for x, y in ring])
+                self.assertTrue(polygons_overlap(placed['upper'], placed['lower']))
+
+    def test_midpoint_drift_changes_area(self):
+        margin = 2**20
+        side = 2*margin + 8
+        rise = 0.125 + math.ulp(margin)
+        # The same displacement is too large relative to this thin triangle's area.
+        ring = [(0, 0), (1.5, rise/2), (3, rise), (0, 0.0625)]
         with self.assertRaisesRegex(ValueError, 'representable'):
             nest([{'id': 'upper', 'polygon': ring}], side, side, margin=margin)
 
