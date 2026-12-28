@@ -85,17 +85,19 @@ def _lines(text, width, size, tracking):
 def _positions(text, size, tracking, alignment, width, wrapped, path):
     # Keep the midpoint in decimal until sampling. Negative tracking can
     # cancel the advance, and a long path can dwarf the final segment.
-    with localcontext(Context(prec=_PRECISION)):
+    with localcontext(Context(prec=_PRECISION)) as context:
         advances, gaps = _metrics(text, size, tracking)
         length = sum(advances) + sum(gaps)
         if path and float(length) > path.length + 1e-9:
             raise ValueError('Text exceeds the curve length.')
-        gap_extra = 0
+        adjustment = None
         if alignment == 'justify':
             if path and gaps:
-                # Apply each cumulative share once. Repeatedly adding a
-                # rounded fraction can put an exact midpoint past a join.
-                gap_extra = (path.decimal_length-length)/len(gaps)
+                # Negative tracking can make the adjustment hundreds of
+                # times the path length. Keep three guard digits for that
+                # difference and three for multiplying by up to 255 gaps.
+                context.prec += 6
+                adjustment = path.decimal_length-length
             elif not path and wrapped and ' ' in text:
                 extra = (Decimal(str(width))-length)/text.count(' ')
                 advances = [a+extra if ch == ' ' else a for a, ch in zip(advances, text)]
@@ -106,8 +108,12 @@ def _positions(text, size, tracking, alignment, width, wrapped, path):
             cursor = -length/2
         positions = []
         for i, (advance, gap) in enumerate(zip(advances, gaps + [0])):
-            position = cursor + i*gap_extra
-            share = Decimal(i)/len(gaps) if path and alignment == 'justify' and gaps else 0
+            position, share = cursor, 0
+            if adjustment is not None:
+                # Divide only after scaling. Multiplying a rounded gap
+                # can put an exact midpoint just before a corner.
+                position += adjustment*i/len(gaps)
+                share = Decimal(i)/len(gaps)
             positions.append((float(advance), float(position), position+advance/2, share))
             cursor += advance + gap
         return positions

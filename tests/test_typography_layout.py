@@ -483,6 +483,37 @@ class LayoutTests(unittest.TestCase):
                 self.assertLess(last['center'][0], corner)
                 self.assertEqual(last['origin'][1], 0)
 
+    def test_justified_gap_rounding_at_corner(self):
+        # The first 23 gaps add 2.5 m in both lines. The i lands at
+        # -.1 * 23 + 2.5 + .1 = .3 m, either last or halfway through.
+        for kind in ('polyline', 'cubic_bezier'):
+            for trailing, height in ((0, .1), (23, .3)):
+                for tail in (height, math.nextafter(height, 0)):
+                    with self.subTest(kind=kind, trailing=trailing, tail=tail):
+                        s = spec(' '*23 + 'i' + ' '*trailing)
+                        corners = [[0, 0], [.3, 0], [.3, tail]]
+                        s.update(alignment='justify', tracking_em=-.5,
+                                 curve=straight_segments(kind, corners))
+                        letter = layout(validate_contract(s))['glyphs'][23]
+                        if tail == height:
+                            self.assertEqual(letter['center'], (.3, 0))
+                            self.assertEqual(letter['origin'], (.3, -.1))
+                        else:
+                            self.assertEqual(letter['origin'][1], 0)
+                            self.assertAlmostEqual(letter['origin'][0], .2)
+
+    def test_justified_diagonal_join(self):
+        # The diagonal uses the full precision of the measured path.
+        # Negative tracking makes the adjustment over 20 m on a short path.
+        for kind in ('polyline', 'cubic_bezier'):
+            with self.subTest(kind=kind):
+                s = spec(' '*211 + 'i')
+                corners = [[0, 0], [.3, .3], [.3, .2]]
+                s.update(alignment='justify', tracking_em=-.5,
+                         curve=straight_segments(kind, corners))
+                last = layout(validate_contract(s))['glyphs'][-1]
+                self.assertEqual(last['origin'], (.3, .4))
+
     def test_justified_tracking_at_corner(self):
         # With advances .2, .2, .6 the second midpoint is (length - .4)/2.
         # Both totals round to .4002, hiding the difference between an
