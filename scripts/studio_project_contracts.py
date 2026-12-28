@@ -101,6 +101,9 @@ def validate_project(project):
         for field in ('inputs', 'outputs'):
             for path in target[field]:
                 existing_relative(path, profile='scene3d')
+                # macOS PATH_MAX includes the terminating null byte.
+                if len(path.encode('utf-8')) > 1023:
+                    raise ValueError('STUDIO_PROJECT_SCHEMA: relative path exceeds 1023 UTF-8 bytes')
                 for part in path.split('/'):
                     if not _HFS_IGNORABLE.isdisjoint(part):
                         raise ValueError('STUDIO_PROJECT_SCHEMA: HFS+ ignorable character in path')

@@ -69,6 +69,18 @@ class StudioProjectTests(unittest.TestCase):
             value = project(); del value['targets'][0][field]
             self.reject(value, structural=True)
 
+    def test_relative_path_utf8_byte_limit(self):
+        path = '/'.join(['é' * 100] * 5) + 'a' * 19
+        self.assertEqual(len(path.encode('utf-8')), 1023)
+        for field in ('inputs', 'outputs'):
+            with self.subTest(field=field):
+                value = project()
+                value['targets'][0][field] = [path]
+                validate_project(value)
+                value['targets'][0][field] = [path + 'a']
+                with self.assertRaisesRegex(ValueError, '1023 UTF-8 bytes'):
+                    validate_project(value)
+
     def test_path_component_utf8_byte_limit(self):
         for field in ('inputs', 'outputs'):
             for pattern in ('dir/{}', '{}/file'):
