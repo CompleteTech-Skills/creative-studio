@@ -109,7 +109,10 @@ class RootMotionTests(unittest.TestCase):
         self.clip.update(loop=True, tracks=[self.track, child], events=[marker])
         self.track['values'] = [[0, 0, 0], [1, 0, 0]]
         for duration, cycles, time in ((Fraction(1, 10), 10, 1), (Fraction(1, 3), 3, 1),
+                                       # Three times float(3/11) lands one float below 9/11.
+                                       (Fraction(3, 11), 3, 9 / 11),
                                        (np.float32(.3), 2, 2 * float(np.float32(.3))),
+                                       (Fraction.from_float(1.0000005), 2, 2.000001),
                                        (1.0000005, 2, 2.000001), (1.0000015, 4, 4.000006)):
             self.clip['duration'] = duration
             self.track['times'] = [0, duration]
@@ -123,8 +126,11 @@ class RootMotionTests(unittest.TestCase):
                     self.assertEqual(frame['pose']['bones']['b1']['translation'], child['values'][0])
                     self.assertEqual(frame['events'], [marker])
                     self.assertEqual(frame['root_motion'][0], 0 if name == 'stationary' else cycles)
-                    before = evaluate_animation(self.rig, clip, np.nextafter(float(time), 0.), loop=True)
-                    self.assertEqual(before['cycle'], cycles - 1)
+                    previous = float(np.nextafter(float(time), 0.))
+                    before = evaluate_animation(self.rig, clip, previous, loop=True)
+                    period = duration if isinstance(duration, Fraction) else Fraction(float(duration))
+                    local = Fraction(previous) - (cycles - 1) * period
+                    self.assertEqual((before['cycle'], before['time']), (cycles - 1, float(local)))
                     self.assertEqual(before['pose']['bones']['b1']['translation'], child['values'][1])
                     self.assertEqual(before['events'], [])
 

@@ -112,13 +112,14 @@ def loop_seconds(value) -> Fraction:
 
 
 def _loop_divmod(time, duration):
-    # Recovering a simple fraction for only one float can move an exact
-    # boundary. Check the binary values first, without rounding exact inputs.
-    if isinstance(time, (float, np.floating)) and isinstance(duration, (float, np.floating)):
-        cycles, remainder = divmod(Fraction(float(time)), Fraction(float(duration)))
+    # Use the same period before and after JSON conversion. Preserve an exact
+    # multiple of that period before fraction recovery can shift the sample.
+    period = loop_seconds(duration)
+    if isinstance(time, (float, np.floating)):
+        cycles, remainder = divmod(Fraction(float(time)), period)
         if not remainder:
             return cycles, remainder
-    return divmod(loop_seconds(time), loop_seconds(duration))
+    return divmod(loop_seconds(time), period)
 
 
 def evaluate_animation(rig: RigAsset, clip: dict | str, time: float, *, loop=False,
