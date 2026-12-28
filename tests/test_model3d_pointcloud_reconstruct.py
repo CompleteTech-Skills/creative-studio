@@ -49,6 +49,21 @@ class FieldTests(unittest.TestCase):
             with self.subTest(kwargs=kwargs), self.assertRaises(ValueError):
                 call(**kwargs)
 
+    def test_sparse_grid_rejected_before_bin_search(self):
+        with patch('pointcloud_reconstruct.product', side_effect=AssertionError('started traversal')):
+            with self.assertRaisesRegex(ValueError, 'work budget'):
+                evaluate_mls_field([[1000]*3], [[1, 0, 0]], ((0,)*3, (127,)*3),
+                                   (128,)*3, 1., max_work=1)
+
+    def test_shared_bin_work_budget(self):
+        # One preflight visit, two evaluation visits and two candidate checks.
+        args = ([[0, 0, 0]], [[1, 0, 0]], ((0, 0, 0), (.5, 0, 0)), (2, 1, 1), 1.)
+        budget = 3 * (1 + 125) + 2
+        with self.assertRaisesRegex(ValueError, 'work budget'):
+            evaluate_mls_field(*args, max_work=budget - 1)
+        field = evaluate_mls_field(*args, max_work=budget)
+        np.testing.assert_allclose(field[:, 0, 0], [0., .5])
+
     def test_rounded_bin_boundary_and_budget(self):
         p = [[-.3, 0., 0.]]
         n = [[1., 0., 0.]]
@@ -57,7 +72,7 @@ class FieldTests(unittest.TestCase):
         self.assertAlmostEqual(field[1, 0, 0], .1)
         # The endpoint's two-bin-away candidate must also count in preflight.
         with self.assertRaises(ValueError):
-            evaluate_mls_field(p * 2, n * 2, bounds, (2, 1, 1), .1, max_work=1)
+            evaluate_mls_field(p * 2, n * 2, bounds, (2, 1, 1), .1, max_work=4 * 126 + 1)
 
     def test_oversized_inputs_rejected_before_conversion(self):
         huge = np.broadcast_to(np.float32(0), (100_000_000, 3))
@@ -86,7 +101,7 @@ class FieldTests(unittest.TestCase):
         field = evaluate_mls_field(p, n, ((0, 0, 0), (0, 0, 0)), (1, 1, 1), 1.)
         self.assertEqual(field[0, 0, 0], 0.)
         with self.assertRaises(ValueError):
-            evaluate_mls_field(p, n, ((0, 0, 0), (0, 0, 0)), (1, 1, 1), 1., max_work=1)
+            evaluate_mls_field(p, n, ((0, 0, 0), (0, 0, 0)), (1, 1, 1), 1., max_work=2 * 126 + 1)
 
     def test_radius_cutoff_rounding(self):
         for y, expected in ((480., 31.), (np.nextafter(480., np.inf), np.nan)):

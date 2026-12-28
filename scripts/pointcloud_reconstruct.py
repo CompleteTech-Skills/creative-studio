@@ -54,9 +54,10 @@ def evaluate_mls_field(points, normals, bounds, shape, radius, *, max_work=MAX_W
 
     ``bounds`` is (minimum, maximum), each a 3-vector; ``shape`` contains
     three counts, each 1..128. A singleton axis samples its minimum. Radius is
-    positive, in the same units as points. The preflight work limit counts
-    every candidate point in the 125 neighboring bins, including candidates
-    outside the spherical cutoff. It cannot be raised above MAX_WORK.
+    positive, in the same units as points. The work limit charges one visit
+    and 125 bin lookups per distinct grid bin in preflight and per sample
+    in evaluation. Each candidate per sample costs one additional unit,
+    even outside the spherical cutoff. The limit cannot exceed MAX_WORK.
     """
     try:
         x, y, z = shape
@@ -106,7 +107,11 @@ def evaluate_mls_field(points, normals, bounds, shape, radius, *, max_work=MAX_W
     axis_bins = [np.floor((axis - bounds[0, i]) / radius).astype(np.int64)
                  for i, axis in enumerate(axes)]
     axis_counts = [Counter(axis) for axis in axis_bins]
-    work = 0
+    # Reserve both traversals before searching even the first neighborhood.
+    distinct_bins = math.prod(len(counts) for counts in axis_counts)
+    work = (distinct_bins + math.prod(shape)) * (1 + len(_OFFSETS))
+    if work > max_work:
+        raise ValueError('field evaluation exceeds work budget')
     for (x, nx), (y, ny), (z, nz) in product(*(c.items() for c in axis_counts)):
         candidates = sum(len(bins.get((x+dx, y+dy, z+dz), ())) for dx, dy, dz in _OFFSETS)
         work += nx * ny * nz * candidates
