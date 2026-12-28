@@ -108,7 +108,18 @@ def apply_effect(frame, effect, *, alpha):
         light *= coverage
     light = _box_axis(_box_axis(light, radius, 1), radius, 0)
     destination = coverage if alpha == 'premultiplied' else (coverage > 0)
-    result[..., :3] += light * (strength * destination)
+    gain = strength * destination
+    target = result[..., :3]
+    # Bloom gain is at most 10. Leave room for both terms until a signed
+    # destination can cancel an otherwise unrepresentable halo.
+    scale = 16
+    rescale = (gain > 1) & (np.abs(light) > limit / scale)
+    light[rescale] /= scale
+    target[rescale] /= scale
+    # Report true output overflow through the range check below.
+    with np.errstate(over='ignore'):
+        target += light * gain
+        target[rescale] *= scale
     if not np.isfinite(result).all():
         raise ValueError('Frame values exceed numeric range')
     return result

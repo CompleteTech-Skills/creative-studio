@@ -116,6 +116,28 @@ class BloomTests(unittest.TestCase):
             result = apply_effect(image, doc, alpha='premultiplied')
         np.testing.assert_allclose(result[4, 4], [1.1e308, 0, 0, .01], rtol=1e-14)
 
+    def test_hdr_bloom_cancels_before_overflow(self):
+        image = frame(9)
+        image[[0, -1], :, 0] = 5e307
+        image[:, [0, -1], 0] = 5e307
+        image[4, 4, 0] = -1e308
+        doc = effect('bloom', threshold=0, strength=10)
+        # Only the center sees all 32 perimeter samples. Compute in units of 1e308.
+        for alpha, coverage in (('straight', 1), ('premultiplied', .95)):
+            with self.subTest(alpha=alpha), np.errstate(over='raise'):
+                image[4, 4, 3] = coverage
+                result = apply_effect(image, doc, alpha=alpha)
+                expected = (32 * .5 / 81 * 10 * coverage - 1) * 1e308
+                np.testing.assert_allclose(result[4, 4], [expected, 0, 0, coverage], rtol=1e-14)
+                self.assertTrue(np.isfinite(result).all())
+
+    def test_hdr_bloom_rejects_unrepresentable_sum(self):
+        image = frame(9)
+        image[..., 0] = 5e307
+        doc = effect('bloom', threshold=0, strength=10)
+        with np.errstate(over='raise'), self.assertRaisesRegex(ValueError, 'numeric range'):
+            apply_effect(image, doc, alpha='straight')
+
     def test_rounded_filter_budget(self):
         doc = effect('glow', radius_pixels=2)
         image = np.zeros((2, 3, 4))
