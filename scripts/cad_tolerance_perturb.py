@@ -17,10 +17,25 @@ from rig_models import validate_geometry
 from model3d_interchange import export_mesh
 
 
+def _positions_float64(positions):
+    kind = positions.dtype.kind
+    if kind not in 'iuf':
+        raise ValueError('positions must contain real numeric coordinates')
+    if kind in 'iu' and (np.any(positions > 2**53) or
+                         (kind == 'i' and np.any(positions < -(2**53)))):
+        raise ValueError('integer coordinates exceed exact float64 precision')
+    converted = np.asarray(positions, dtype=np.float64)
+    if kind == 'f' and positions.itemsize > converted.itemsize:
+        if not np.array_equal(positions, converted.astype(positions.dtype)):
+            raise ValueError('floating coordinates lose precision in float64')
+    return converted
+
+
 def visualize_deviation(nominal, perturbed, reference_normals, *, scale_m):
     """Return (independent colored Geometry, displacement report).
 
     The signed value is dot(perturbed - nominal, reference normal), in meters.
+    Positions must be real and convertible to float64 without rounding.
     Unit normals are accepted within an absolute length tolerance of 1e-6.
     The caller is responsible for correspondence and the choice of normals.
     """
@@ -49,13 +64,8 @@ def visualize_deviation(nominal, perturbed, reference_normals, *, scale_m):
         lengths = np.linalg.norm(normals, axis=1)
     if not np.all(np.isfinite(lengths) & (np.abs(lengths - 1) <= 1e-6)):
         raise ValueError('reference normals must be unit vectors')
-    for positions in (a.positions, b.positions):
-        if positions.dtype.kind in 'iu' and (
-                np.any(positions > 2**53) or
-                (positions.dtype.kind == 'i' and np.any(positions < -(2**53)))):
-            raise ValueError('integer coordinates exceed exact float64 precision')
     with np.errstate(over='ignore', invalid='ignore'):
-        delta = np.asarray(b.positions, dtype=np.float64) - np.asarray(a.positions, dtype=np.float64)
+        delta = _positions_float64(b.positions) - _positions_float64(a.positions)
         signed = np.einsum('ij,ij->i', delta, normals)
     if not np.isfinite(signed).all():
         raise ValueError('displacements must be finite')

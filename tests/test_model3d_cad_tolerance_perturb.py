@@ -85,6 +85,36 @@ class DeviationTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             visualize_deviation(self.nominal, self.perturbed, normals, scale_m=1)
 
+    def test_complex_positions_are_rejected_on_either_mesh(self):
+        for index in (0, 1):
+            with self.subTest(mesh=index):
+                pair = [deepcopy(self.nominal), deepcopy(self.perturbed)]
+                mesh = pair[index].meshes[0]
+                mesh.positions = mesh.positions.astype(complex) + 1j
+                with self.assertRaisesRegex(ValueError, 'real'):
+                    visualize_deviation(*pair, self.normals, scale_m=1)
+
+    @unittest.skipUnless(np.finfo(np.longdouble).nmant > np.finfo(np.float64).nmant,
+                         'longdouble has no additional precision')
+    def test_lossy_longdouble_positions_are_rejected_on_either_mesh(self):
+        self.nominal.meshes[0].positions = self.nominal.meshes[0].positions.astype(np.longdouble)
+        self.nominal.meshes[0].positions[:, 2] = 1
+        shifted = deepcopy(self.nominal)
+        shifted.meshes[0].positions[:, 2] += np.longdouble(2)**-60
+        for index in (0, 1):
+            with self.subTest(mesh=index):
+                pair = [self.nominal, self.nominal]
+                pair[index] = shifted
+                with self.assertRaisesRegex(ValueError, 'float64'):
+                    visualize_deviation(*pair, self.normals, scale_m=2**-61)
+
+    def test_exact_longdouble_positions_are_accepted(self):
+        for geometry in (self.nominal, self.perturbed):
+            mesh = geometry.meshes[0]
+            mesh.positions = mesh.positions.astype(np.longdouble)
+        _, report = visualize_deviation(self.nominal, self.perturbed, self.normals, scale_m=1)
+        self.assertEqual((report['minimum_m'], report['maximum_m']), (-2, 2))
+
     def test_integer_coordinates_outside_float64_exact_range_are_rejected(self):
         for dtype, coordinate in [(np.int64, 2**53 + 1),
                                   (np.int64, -(2**53 + 1)),
