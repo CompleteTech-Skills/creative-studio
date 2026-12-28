@@ -14,6 +14,7 @@ from scene3d_terrain import Heightfield, scatter
 
 MAX_INSTANCES = 10000
 MAX_ATTEMPTS = 200000
+SLOPE_TOLERANCE_DEGREES = 1e-9
 
 
 def _range(value, name, low=None, high=None, strictly_positive=False):
@@ -41,7 +42,8 @@ def poisson_scatter(terrain, *, total=1, spacing=1, seed=0, max_instances=10000,
                     spin_range=(0, 0)):
     """Return exactly total placements, or raise on exhaustion or invalid input.
 
-    Mask boundaries are inclusive. Spacing is measured horizontally in the
+    Mask boundaries are inclusive. Both slope limits allow 1e-9 degrees for
+    rounding when converting normals to angles. Spacing is horizontal in the
     canonical X/Z plane. Each attempt obtains one candidate from the existing
     Scene3D scatter sampler; a spatial grid enforces spacing across attempts.
     Candidate attempts and the output budget have independent hard limits.
@@ -56,6 +58,8 @@ def poisson_scatter(terrain, *, total=1, spacing=1, seed=0, max_instances=10000,
     require(spacing >= 1e-9, 'spacing must be at least 1e-9.')
     require(type(seed) is int and 0 <= seed < 2**32, 'Invalid placement seed.')
     slope_min, slope_max = _range(slope_range, 'slope range', 0, 90)
+    slope_min -= SLOPE_TOLERANCE_DEGREES
+    slope_max += SLOPE_TOLERANCE_DEGREES
     altitude_min, altitude_max = _range(altitude_range, 'altitude range')
     scale_min, scale_max = _range(scale_range, 'scale range', strictly_positive=True)
     spin_min, spin_max = _range(spin_range, 'spin range')

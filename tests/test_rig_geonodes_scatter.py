@@ -37,10 +37,19 @@ class ScatterTests(unittest.TestCase):
             for other in result[:i]:
                 self.assertGreaterEqual(math.hypot(x-other['position'][0], z-other['position'][2]), .4-1e-12)
 
+    def test_slope_rounding_on_unit_ramp(self):
+        ramp = Heightfield(width=1, depth=1, resolution=2, elevation=1,
+                           heights=[[0, 1], [0, 1]])
+        for bounds in [(0, 45), (45, 45), (45 + 5e-10, 90)]:
+            with self.subTest(bounds=bounds):
+                self.assertEqual(len(poisson_scatter(ramp, slope_range=bounds, max_attempts=1)), 1)
+        for bounds in [(0, 45 - 2e-9), (45 + 2e-9, 90)]:
+            with self.subTest(bounds=bounds), self.assertRaisesRegex(ValueError, 'found 0 of 1'):
+                poisson_scatter(ramp, slope_range=bounds, max_attempts=1)
+
     def test_inclusive_slope_and_altitude_boundaries(self):
-        slope = self.terrain.sample(2, 0)['slope']
         opts = dict(total=1, spacing=.1, seed=7, max_attempts=1000)
-        self.assertEqual(len(poisson_scatter(self.terrain, slope_range=(slope, slope), **opts)), 1)
+        self.assertEqual(len(poisson_scatter(self.terrain, slope_range=(45, 45), **opts)), 1)
         flat = Heightfield(width=4, depth=4, resolution=2, elevation=1, heights=[[1, 1], [1, 1]])
         self.assertEqual(len(poisson_scatter(flat, altitude_range=(1, 1), slope_range=(0, 0), **opts)), 1)
         for slope_range, altitude_range in [((46, 90), (-5, 5)), ((0, 44), (1, 5)),
