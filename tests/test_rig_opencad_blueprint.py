@@ -148,6 +148,31 @@ class BlueprintTests(unittest.TestCase):
         translated = [(x, y, z + 2 ** 30) for x, y, z in vertices]
         self.assertEqual(segments(blueprint_svg(mesh(translated, faces)))[1], lines)
 
+        distant = [(2, 0, -8192), (3, 0, -8192), (2, 1, -8192)]
+        _, extended = segments(blueprint_svg(mesh(vertices + distant, faces + [(6, 7, 8)])))
+        self.assertIn(((1000, 1000, 1001.95312, 1000), True), extended)
+
+    def test_depth_sign_under_cancellation(self):
+        # At x=0 the tilted panel has depth zero. Its opposite depths
+        # swamp the small edge offset in floating-point interpolation.
+        slope = 2 ** 54
+        panel = [(-1, 0, -slope), (0, 1, 0), (1, 0, slope)]
+        gap = 2 ** -30
+        for z, hidden in ((-gap, True), (0, False), (gap, False)):
+            edge = [(0, .25, z), (0, .5, z), (.125, .25, z)]
+            for face in ((3, 4, 5), (5, 4, 3)):
+                with self.subTest(z=z, face=face):
+                    _, lines = segments(blueprint_svg(mesh(edge + panel, [(0, 1, 2), face])))
+                    self.assertIn(((1000, 750, 1000, 500), hidden), lines)
+
+    def test_small_depth_crossing_splits_at_panel(self):
+        gap = 2 ** -30
+        vertices = [(1, 1, -gap), (3, 1, gap), (2, 2, gap),
+                    (0, 0, 0), (5, 0, 0), (0, 5, 0)]
+        _, lines = segments(blueprint_svg(mesh(vertices, [(0, 1, 2), (3, 4, 5)])))
+        self.assertIn(((1000, 4000, 2000, 4000), True), lines)
+        self.assertIn(((2000, 4000, 3000, 4000), False), lines)
+
     def test_split_position_survives_large_horizontal_translation(self):
         vertices = [(-1, 0, 0), (1, 0, 0), (0, -1, 0),
                     (0, -1, 1), (1, 2, 1), (0, 2, 1)]

@@ -30,38 +30,57 @@ def _normal(a, b, c):
     return tuple(x / length for x in n)
 
 
+def _integer_positions(points):
+    """Scale each axis exactly so visibility predicates use integer arithmetic."""
+    # Float denominators are powers of two, so the largest is a common
+    # multiple. Each axis scale cancels in the clipping ratios.
+    axes = []
+    for axis in range(3):
+        ratios = [p[axis].as_integer_ratio() for p in points]
+        scale = max(d for _, d in ratios)
+        axes.append([n * (scale // d) for n, d in ratios])
+    return list(zip(*axes))
+
+
 def _clip_positive(lo, hi, a, b):
-    """Restrict [lo, hi] to a + b*t >= 0."""
-    if b == 0:
-        return (lo, hi) if a >= 0 else None
-    t = -a / b
-    if b > 0:
+    """Restrict [lo, hi] to (1-t)*a + t*b >= 0."""
+    if a >= 0 and b >= 0:
+        return lo, hi
+    if a < 0 and b < 0:
+        return None
+    # Only divide for a crossing within the edge.
+    t = a / (a - b)
+    if a < 0:
         lo = max(lo, t)
     else:
         hi = min(hi, t)
     return (lo, hi) if lo < hi else None
 
 
-def _covered_interval(p, q, triangle, depth_epsilon):
+def _covered_interval(p, q, triangle):
     a, b, c = triangle
     area = _cross(_sub(b, a), _sub(c, a))
     if area == 0:
         return None
-    # Barycentric coordinates and triangle depth are affine along the edge.
+    # Keep barycentric weights multiplied by |area|. The same positive
+    # factor at both endpoints preserves signs and crossing locations.
+    sign = 1 if area > 0 else -1
     def weights(point):
-        return (_cross(_sub(b, point), _sub(c, point)) / area,
-                _cross(_sub(c, point), _sub(a, point)) / area,
-                _cross(_sub(a, point), _sub(b, point)) / area)
+        u, v, w = _sub(a, point), _sub(b, point), _sub(c, point)
+        return sign * _cross(v, w), sign * _cross(w, u), sign * _cross(u, v)
+
     wp, wq = weights(p), weights(q)
     interval = (0.0, 1.0)
     for x, y in zip(wp, wq):
-        interval = _clip_positive(*interval, x, y-x)
+        interval = _clip_positive(*interval, x, y)
         if interval is None:
             return None
-    # Subtract the common depth before large extrapolation weights amplify it.
-    zp = sum(w * (v[2] - p[2]) for w, v in zip(wp, triangle)) - depth_epsilon
-    zq = sum(w * (v[2] - q[2]) for w, v in zip(wq, triangle)) - depth_epsilon
-    return _clip_positive(*interval, zp, zq-zp)
+    # Only a strictly nearer triangle hides the edge.
+    zp = sum(w * (v[2] - p[2]) for w, v in zip(wp, triangle))
+    zq = sum(w * (v[2] - q[2]) for w, v in zip(wq, triangle))
+    if zp == zq == 0:
+        return None
+    return _clip_positive(*interval, zp, zq)
 
 
 def _projected_strokes(edges):
@@ -163,7 +182,6 @@ def blueprint_svg(mesh, crease_angle_deg=30.0):
     minx, maxx = min(p[0] for p in used), max(p[0] for p in used)
     miny, maxy = min(p[1] for p in used), max(p[1] for p in used)
     span = max(maxx-minx, maxy-miny, max(p[2] for p in used)-min(p[2] for p in used))
-    epsilon = span * 1e-9
     width, height = (maxx-minx)*1000, (maxy-miny)*1000
     if not all(math.isfinite(x) for x in (span, width, height)):
         raise ValueError('mesh dimensions are too large')
@@ -175,7 +193,8 @@ def blueprint_svg(mesh, crease_angle_deg=30.0):
     label_width = len(label_text) * 5
     viewport_width = max(width, 1, label_width + 4)
     root = ET.Element('svg', xmlns='http://www.w3.org/2000/svg', viewBox=f'0 0 {fmt(viewport_width)} {fmt(max(height, 1) + 20)}', width=f'{fmt(viewport_width)}mm', height=f'{fmt(max(height, 1) + 20)}mm')
-    triangles = [tuple(positions[i] for i in f) for f in faces]
+    exact = _integer_positions(positions)
+    triangles = [tuple(exact[i] for i in f) for f in faces]
     def point(v):
         return ((v[0]-minx)*1000, (maxy-v[1])*1000)
 
@@ -187,7 +206,7 @@ def blueprint_svg(mesh, crease_angle_deg=30.0):
         intervals = []
         for k, tri in enumerate(triangles):
             if k not in adjacent:
-                interval = _covered_interval(p, q, tri, epsilon)
+                interval = _covered_interval(exact[i], exact[j], tri)
                 if interval is not None:
                     intervals.append(interval)
         merged = []
