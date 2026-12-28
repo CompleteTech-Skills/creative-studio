@@ -1,4 +1,5 @@
 import copy
+from decimal import Decimal
 import math
 import pathlib
 import sys
@@ -127,6 +128,43 @@ class LayoutTests(unittest.TestCase):
                 s['curve'] = curve(600.0007499999999)
                 with self.assertRaisesRegex(ValueError, 'overlap'):
                     layout(validate_contract(s))
+
+    def test_curved_returning_path_overlap_and_clearance(self):
+        # The first bar's right edge is within 1e-14 m of x = 576.
+        # The bend moves it by less than 1e-19 m. Both reverse distances
+        # round to 192, even though the bars overlap in only one case.
+        for size, height, overlap in ((.002499999999975, .0001000000000125, True),
+                                      (.002500000000025, .0000999999999875, False)):
+            with self.subTest(overlap=overlap):
+                corners = [[0, 0], [768, 0], [480.0006, 0], [480.0006, height],
+                           [480.0006, 0], [576.0005, 0]]
+                curve = straight_segments('cubic_bezier', corners)
+                curve['points_m'][1][1] = 1e-15
+                s = spec(' ||')
+                s.update(size_m=size, alignment='justify', curve=curve)
+                record = validate_contract(s)
+                if overlap:
+                    with self.assertRaisesRegex(ValueError, 'overlap'):
+                        layout(record)
+                else:
+                    _, first, second = layout(record)['glyphs']
+                    self.assertEqual(first['bounds'][2], 576)
+                    self.assertEqual(second['bounds'][0], 576)
+
+    def test_centered_cubic_inversion(self):
+        # The bend has speed 900.3*(1+t**2). At t=.3 its length is
+        # 278.1927 out of 1200.4 m. The straight leg puts that point
+        # at the path midpoint, translated to (0, 0) to expose rounding.
+        points = [[-906.0019, -81.027], [-700, -81.027], [-500, -81.027],
+                  [-261.9873, -81.027], [38.1127, -81.027],
+                  [338.2127, 219.073], [338.2127, 819.273]]
+        for controls in (points, points[::-1]):
+            with self.subTest(start=controls[0]):
+                s = spec('A')
+                s.update(alignment='center', curve=dict(
+                    type='cubic_bezier', glyph_fit='rigid', points_m=controls))
+                g, = layout(validate_contract(s))['glyphs']
+                self.assertLess(math.hypot(*g['center']), 1e-18)
 
     def test_justified_returning_path_corner(self):
         # At a long path distance, distinguish a midpoint 1e-14 m before
@@ -342,6 +380,15 @@ class LayoutTests(unittest.TestCase):
         path = _Path(dict(type='cubic_bezier', points_m=points))
         expected = scale * (math.sqrt(5)/2 + math.asinh(2)/4)
         self.assertAlmostEqual(path.length, expected, delta=scale*1e-13)
+
+    def test_cubic_parabola_inversion(self):
+        # Translate 900*(t, t**2) so that t=2/3 is at the origin.
+        # Integrating 900*sqrt(1+4*t**2) to that point gives 500+225*ln(3).
+        points = [[-600, -400], [-300, -400], [0, -100], [300, 500]]
+        path = _Path(dict(type='cubic_bezier', points_m=points))
+        center, tangent = path.sample(500 + 225*Decimal(3).ln())
+        self.assertLess(math.hypot(*center), 1e-18)
+        self.assertEqual(tangent, (.6, .8))
 
     def test_centered_cubic_just_before_join(self):
         # The midpoint precedes the corner by less than half an ulp at x=768.

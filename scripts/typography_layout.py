@@ -129,98 +129,87 @@ def _derivative(points, t):
     return tuple(3*(u*u*(points[1][i]-points[0][i])+2*u*t*(points[2][i]-points[1][i])+t*t*(points[3][i]-points[2][i])) for i in (0,1))
 
 
-def _integral(points, end, start=0.):
-    """Return the measured length and its estimated absolute error."""
-    # Adaptive Simpson integration handles nonuniform parameter speeds even on
-    # a perfectly straight cubic, where flatness-based subdivision fails.
-    def f(t):
-        dx, dy = _derivative(points, t)
-        return dx, dy, math.hypot(dx, dy)
-
-    def bounds(a, b, fa, fm, fb):
-        # The derivative is quadratic. Recover its middle Bezier control
-        # vector from the midpoint. Scaled by (b-a)/3, the three vectors
-        # are the subcurve's control edges, whose sum is its chord.
-        middle = tuple(2*fm[i] - (fa[i]+fb[i])/2 for i in (0, 1))
-        chord = math.hypot(*(fa[i]+middle[i]+fb[i] for i in (0, 1)))
-        polygon = fa[2]+math.hypot(*middle)+fb[2]
-        return chord*(b-a)/3, polygon*(b-a)/3
-
-    error = 0.
-
-    def recurse(a, b, fa, fm, fb, whole, tol, depth):
-        nonlocal error
-        m = (a+b)/2; l = (a+m)/2; r = (m+b)/2
-        if m == a or m == b:
-            error += math.ulp(whole)
-            return whole
-        fl, fr = f(l), f(r)
-        left = (m-a)*(fa[2]+4*fl[2]+fm[2])/6
-        right = (b-m)*(fm[2]+4*fr[2]+fb[2])/6
-        delta = left+right-whole
-        # Coarse Simpson estimates can coincide even on a curved segment.
-        # Require two subdivisions before trusting the error estimate.
-        if depth == 44 or (depth >= 2 and abs(delta) <= 15*tol):
-            estimate = left+right+delta/15
-            lower, upper = bounds(a, b, fa, fm, fb)
-            if lower-tol <= estimate <= upper+tol or depth == 44:
-                value = min(upper, max(lower, estimate))
-                # Count the observed correction, not the entire budget.
-                # Simpson can integrate a curved piece's speed exactly.
-                error += abs(delta)/15 + abs(value-estimate)
-                return value
-        return recurse(a,m,fa,fl,fm,left,tol/2,depth+1)+recurse(m,b,fm,fr,fb,right,tol/2,depth+1)
-    if end == start:
-        return 0.0, 0.0
-    a, b, c = f(start), f((start+end)/2), f(end)
-    whole = (end-start)*(a[2]+4*b[2]+c[2])/6
-    # Scale the error budget with the interval length so even small glyphs
-    # can touch within the separating-axis tolerance.
-    # Near a turn, derivative terms can nearly cancel. Avoid subdividing
-    # below the rounding noise in those terms.
-    step = max(math.dist(p, q) for p, q in zip(points, points[1:]))
-    tol = max(2e-15*whole, (end-start)*math.ulp(step))
-    length = recurse(start, end, a, b, c, whole, tol, 0)
-    return length, error + math.ulp(length)
+# Seven-point Gauss-Lobatto quadrature on [-1, 1]. Include the endpoints
+# so that a sharp turn near a handle is visible to the subdivision test.
+with localcontext(Context(prec=_PRECISION)):
+    _ROOT15 = Decimal(15).sqrt()
+    _LOBATTO = tuple(
+        (((15 + sign*2*_ROOT15)/33).sqrt(), (124 - sign*7*_ROOT15)/350)
+        for sign in (-1, 1)
+    )
 
 
-def _parameter(part, d):
-    lo, hi = 0., 1.
-    # Integrate only the new half interval. Keep the residual distance
-    # relative to lo and stop when no float separates the bounds.
-    while True:
-        t = (lo+hi)/2
-        if t == lo or t == hi:
-            break
-        length, _ = _integral(part, t, lo)
-        if length == d:
-            break
-        if length < d:
-            lo = t
-            d -= length
-        else:
-            hi = t
-    return t
+class _CubicLength:
+    """Measure a curved piece once and invert within its measured intervals."""
 
+    def __init__(self, part):
+        self.part = part
+        self.parameters = [Decimal(0)]
+        self.distances = [Decimal(0)]
+        self.error = Decimal(0)
+        start, end = Decimal(0), Decimal(1)
+        whole = self._integral(start, end)
+        # Even a kilometre-long piece can carry millimetre glyphs. Keep
+        # integration error well below the relative ink contact tolerance.
+        self._subdivide(start, end, whole, whole*Decimal('1e-25'), 0)
+        self.length = self.distances[-1]
 
-def _split(part, t):
-    """Split at the alignment anchor so both halves can be sampled from it."""
-    def step(points):
-        return [tuple((1-t)*a + t*b for a, b in zip(p, q))
-                for p, q in zip(points, points[1:])]
+    def _speed(self, t):
+        dx, dy = _derivative(self.part, t)
+        return (dx*dx + dy*dy).sqrt()
 
-    # Keep the split point and handles precise until the anchor is subtracted.
-    with localcontext(Context(prec=_PRECISION)):
-        t = Decimal.from_float(t)
-        a, b, c = step(part)
-        d, e = step([a, b, c])
-        center, = step([d, e])
-    return [part[0], a, d, center], [center, e, c, part[-1]]
+    def _integral(self, a, b):
+        mid, half = (a+b)/2, (b-a)/2
+        value = (self._speed(a) + self._speed(b))/21 + self._speed(mid)*256/525
+        for node, weight in _LOBATTO:
+            offset = half*node
+            value += weight*(self._speed(mid-offset) + self._speed(mid+offset))
+        return half*value
+
+    def _subdivide(self, a, b, whole, tolerance, depth):
+        mid = (a+b)/2
+        left, right = self._integral(a, mid), self._integral(mid, b)
+        error = abs(left+right-whole)
+        # Coarse estimates can agree by coincidence. At the depth limit
+        # even a sharp reversal is confined to 2**-56 of the parameter range.
+        if depth < 2 or (error > tolerance and depth < 56):
+            self._subdivide(a, mid, left, tolerance/2, depth+1)
+            self._subdivide(mid, b, right, tolerance/2, depth+1)
+            return
+        self.error += error
+        self.parameters.extend((mid, b))
+        self.distances.append(self.distances[-1]+left)
+        self.distances.append(self.distances[-1]+right)
+
+    def parameter(self, distance):
+        # Locate a short interval, then solve for its residual in decimal.
+        # A float parameter can move a distant edge past another glyph.
+        i = bisect_right(self.distances, distance)-1
+        start = self.parameters[i]
+        residual = distance-self.distances[i]
+        if not residual or i == len(self.parameters)-1:
+            return start
+        lo, hi = start, self.parameters[i+1]
+        t = lo + (hi-lo)*residual/(self.distances[i+1]-self.distances[i])
+        tolerance = self.length*Decimal('1e-32')
+        while True:
+            delta = self._integral(start, t)-residual
+            if abs(delta) <= tolerance:
+                return t
+            if delta < 0:
+                lo = t
+            else:
+                hi = t
+            # Fall back to bisection if Newton steps outside the bracket.
+            candidate = t-delta/self._speed(t)
+            t = candidate if lo < candidate < hi else (lo+hi)/2
+            if t == lo or t == hi:
+                return t
 
 
 def _relative(part, origin):
-    # Subtract the round-trip decimal coordinates before converting offsets
-    # to floats. Otherwise 10.3 - 10 can move a join many ulps past .3.
+    # Subtract in decimal so nearby glyph edges retain their separation
+    # when the triangle test converts the offsets to floats.
     with localcontext(Context(prec=_PRECISION)):
         return [tuple(float(x-a) for x, a in zip(point, origin)) for point in part]
 
@@ -240,13 +229,13 @@ def _measure(parts, alignment):
     with localcontext(Context(prec=_PRECISION)):
         distances = [Decimal(0)]
         errors = [Decimal(0)]
-        for part in parts:
+        measures = {}
+        for index, part in enumerate(parts):
             error = 0
             length = _straight_length(part)
             if length is None:
-                measured, uncertainty = _integral(_relative(part, part[0]), 1)
-                length = Decimal.from_float(measured)
-                error = Decimal.from_float(uncertainty)
+                measure = measures[index] = _CubicLength(part)
+                length, error = measure.length, measure.error
             distances.append(distances[-1]+length)
             errors.append(errors[-1]+error)
         total = distances[-1]
@@ -261,7 +250,7 @@ def _measure(parts, alignment):
             half = errors[-1]/2
             errors = [half]*len(ends)
             ends = [Decimal(0) if abs(d) <= half+rounding else d for d in ends]
-        return total, ends, errors, rounding
+        return total, ends, errors, rounding, measures
 
 
 def _arc_rotation(curve, fraction):
@@ -294,37 +283,10 @@ class _Path:
         cubic = self.kind == 'cubic_bezier'
         stride = 3 if cubic else 1
         self.parts = [points[i:i+stride+1] for i in range(0, len(points)-1, stride)]
-        self.decimal_length, self.ends, self.errors, self.rounding = _measure(self.parts, alignment)
+        self.decimal_length, self.ends, self.errors, self.rounding, self.measures = _measure(
+            self.parts, alignment)
         self.length = float(self.decimal_length)
         self.start, self.end = self.ends[0], self.ends[-1]
-        if cubic:
-            self.split_intervals = {}
-            index = bisect_right(self.ends, 0)-1
-            if self.ends[index] != 0:
-                # Split from the nearer endpoint. A short distance before a
-                # corner can disappear when measured from the far endpoint.
-                controls = self.parts[index]
-                with localcontext(self.context):
-                    if _straight_length(controls) is not None:
-                        return
-                part = _relative(controls, controls[0])
-                before, after = -float(self.ends[index]), float(self.ends[index+1])
-                if before <= after:
-                    t = _parameter(part, before)
-                    halves = _split(controls, t)
-                else:
-                    t = _parameter(_relative(controls[::-1], controls[-1]), after)
-                    right, left = _split(controls[::-1], t)
-                    halves = left[::-1], right[::-1]
-                    t = 1-t
-                # Keep the original parameter intervals in path order. Rounding
-                # the split controls near a join can distort or erase the tangent.
-                self.split_intervals[index] = (part, 0., t)
-                self.split_intervals[index+1] = (part, t, 1.)
-                self.parts[index:index+1] = halves
-                index += 1
-                self.ends.insert(index, Decimal(0))
-                self.errors.insert(index, Decimal(0))
 
     def _rotate(self, point):
         x, y = point
@@ -394,24 +356,15 @@ class _Path:
                     center = self.world(center)
                 return center, tuple(map(float, direction))
 
-        # Invert from the nearer endpoint, keeping the forward tangent.
-        if reverse:
-            part = part[::-1]
-        local = _relative(part, part[0])
-        t = 0. if d == 0 else _parameter(local, float(d))
-        if index in self.split_intervals:
-            original, first, last = self.split_intervals[index]
-            if reverse:
-                first, last = last, first
-            deriv = _derivative(original, (1-t)*first + t*last)
-        else:
-            deriv = _derivative(local, t)
-            if reverse:
-                deriv = (-deriv[0], -deriv[1])
-        length = math.hypot(*deriv)
-        with localcontext(self.context):
-            center = _bezier(part, Decimal.from_float(t))
-        return center if local_frame else self.world(center), (deriv[0]/length, deriv[1]/length)
+            # The table and the sample use the same decimal length. Work
+            # on the original cubic even when the alignment anchor is inside it.
+            measure = self.measures[index]
+            t = measure.parameter(measure.length-d if reverse else d)
+            center = _bezier(part, t)
+            dx, dy = _derivative(part, t)
+            length = (dx*dx + dy*dy).sqrt()
+            tangent = float(dx/length), float(dy/length)
+        return center if local_frame else self.world(center), tangent
 
 
 def _translate(point, dx, dy):
