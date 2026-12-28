@@ -27,7 +27,11 @@ class WorkflowTests(unittest.TestCase):
         text = WORKFLOWS['decomposition-foreground.yml']
         for event in ('pull_request', 'workflow_dispatch'):
             self.assertRegex(text, rf'(?m)^  {event}:$')
-        self.assertIn('group: ${{ github.workflow }}-${{ github.ref }}', text)
+        self.assertIn(
+            "  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' "
+            "&& format('pr-{0}', github.event.pull_request.number) || format('run-{0}', github.run_id) }}",
+            text.splitlines(),
+        )
         self.assertIn('cancel-in-progress: true', text)
         self.assertIn('runs-on: [self-hosted, linux, x64, cs-linux]', text)
         self.assertIn('-s tests -p test_decomposition_foreground.py ', text)
