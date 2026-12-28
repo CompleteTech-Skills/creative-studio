@@ -92,6 +92,23 @@ class AxisTests(unittest.TestCase):
                     result = find_revolute_axes(Geometry([ears, pin]), max_vertices=budget)
                     self.assertEqual(len(result), expected)
 
+    def test_pin_between_thin_ears(self):
+        pin = mesh('pin', cylinder(.0098, [-.0015, .0015]))
+        for thickness in (.00008, .00001):
+            edge = .002 + thickness
+            ears = mesh('ears', cylinder(.01, [-edge, -.002, .002, edge]))
+            with self.subTest(thickness=thickness):
+                self.assertEqual(find_revolute_axes(Geometry([ears, pin])), [])
+
+    def test_single_precision_end_rings_stay_together(self):
+        angle = np.deg2rad(31)
+        rotation = np.array([[1, 0, 0], [0, np.cos(angle), -np.sin(angle)],
+                             [0, np.sin(angle), np.cos(angle)]])
+        parts = [mesh(name, (cylinder(radius, [-.002, .002]) @ rotation.T
+                             + [.42, -.17, .31]).astype(np.float32))
+                 for name, radius in [('bore', .01), ('pin', .0098)]]
+        self.assertEqual(len(find_revolute_axes(Geometry(parts))), 1)
+
     def test_dense_point_cloud_ears_do_not_bridge_gap(self):
         band = np.linspace(.02, .021, 20)
         ears = mesh('ears', cylinder(.01, np.concatenate([-band, band]), count=32))

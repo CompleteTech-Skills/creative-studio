@@ -68,14 +68,15 @@ def _fit(points, direction):
     return point, radius, residual, lo + height, hi + height, axis
 
 
-def _cloud_labels(axial, selected, radius):
+def _cloud_labels(axial, selected, coordinate_scale):
     """Find gaps between axial bands using the sample before proximity clipping."""
     # Compare each gap with the distance to the next distinct height on
-    # either side. Look past within-ring scatter even on dense surfaces.
+    # either side. Use the same 0.1 micron noise floor as radial splitting
+    # for rounded mesh coordinates, plus a bound for projection roundoff.
     # Two end rings alone cannot distinguish a gap from a solid cylinder.
     heights = np.sort(axial)
     gaps = np.diff(heights)
-    tolerance = .01 * radius
+    tolerance = max(1e-7, 64 * np.finfo(float).eps * coordinate_scale)
     steps = np.flatnonzero(gaps > 2 * tolerance)
     low, high = heights[steps], heights[steps + 1]
     left = np.searchsorted(heights, low - tolerance, side='right') - 1
@@ -140,7 +141,7 @@ def _sections(points, direction, vertices, triangles, indices):
             else:
                 labels = _cloud_labels((vertices[members] - origin) @ direction,
                                        (points[group] - origin) @ direction,
-                                       np.median(radii[group]))
+                                       np.max(np.abs(vertices)))
             for label in np.unique(labels):
                 patch = points[group[labels == label]]
                 if len(patch) >= 12:
