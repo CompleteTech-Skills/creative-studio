@@ -1,3 +1,4 @@
+import hashlib
 import json
 import os
 import subprocess
@@ -25,9 +26,15 @@ class LedgerTests(unittest.TestCase):
                          references=[{'path': 'reference.png', 'origin': 'fixture'}],
                          transforms={'scale': 1}, outputs=['frame.png'])
 
-    @unittest.skipUnless(hasattr(os, 'mkfifo'), 'requires POSIX FIFOs')
-    def test_fifo_ledger_is_rejected_without_a_writer(self):
-        os.mkfifo(self.ledger)
+    def test_nonregular_ledger_is_rejected_without_a_writer(self):
+        self.ledger.mkdir()
+        self._probe_nonregular_ledger()
+        if hasattr(os, 'mkfifo'):
+            self.ledger.rmdir()
+            os.mkfifo(self.ledger)
+            self._probe_nonregular_ledger()
+
+    def _probe_nonregular_ledger(self):
         probe = """
 import json, sys
 from pathlib import Path
@@ -40,9 +47,9 @@ for call in (lambda: history(ledger), lambda: record(ledger, ledger.parent, **ar
         call()
     except ValueError:
         continue
-    raise AssertionError('accepted FIFO ledger')
+    raise AssertionError('accepted nonregular ledger')
 if verify(ledger, ledger.parent)['status'] != 'INVALID_RECORD':
-    raise AssertionError('verified FIFO ledger')
+    raise AssertionError('verified nonregular ledger')
 """
         subprocess.run([sys.executable, '-c', probe, str(self.ledger), json.dumps(self.args)],
                        cwd=Path(__file__).resolve().parents[1] / 'scripts', check=True, timeout=5)
@@ -93,6 +100,47 @@ if verify(ledger, ledger.parent)['status'] != 'INVALID_RECORD':
             self.assertEqual(self.ledger.read_bytes(), original)
             self.assertEqual(history(self.ledger), [entry])
 
+    def test_asset_changed_during_hashing(self):
+        record(self.ledger, self.root, **self.args)
+        original = self.ledger.read_bytes()
+        sha256 = hashlib.sha256
+        replacement = self.root / 'replacement'
+
+        for name, status in (('reference.png', 'SOURCE_MODIFIED'), ('frame.png', 'STALE_ARTIFACT')):
+            asset = self.root / name
+            content = asset.read_bytes()
+
+            class ChangingDigest:
+                def __init__(self, data=b''):
+                    self.digest = sha256(data)
+
+                def update(self, data):
+                    self.digest.update(data)
+                    if data == content:
+                        if os.name == 'nt':
+                            # Windows normally prevents replacing an open file.
+                            asset.write_bytes(b'x')
+                        else:
+                            replacement.write_bytes(b'x')
+                            replacement.replace(asset)
+
+                def hexdigest(self):
+                    return self.digest.hexdigest()
+
+            for operation in ('verify', 'record'):
+                with self.subTest(name=name, operation=operation):
+                    asset.write_bytes(content)
+                    self.ledger.write_bytes(original)
+                    with patch('hashlib.sha256', ChangingDigest):
+                        if operation == 'verify':
+                            self.assertEqual(verify(self.ledger, self.root)['status'], status)
+                        else:
+                            with self.assertRaises(ValueError):
+                                record(self.ledger, self.root, **self.args)
+                    self.assertEqual(asset.read_bytes(), b'x')
+                    self.assertEqual(self.ledger.read_bytes(), original)
+            asset.write_bytes(content)
+
     def test_file_changes_and_missing_files(self):
         record(self.ledger, self.root, **self.args)
         self.assertEqual(verify(self.ledger, self.root)['status'], 'VALID')
@@ -137,7 +185,12 @@ if verify(ledger, ledger.parent)['status'] != 'INVALID_RECORD':
                 self.stream.write(data[:10])
                 raise OSError('simulated full disk')
 
-        with patch('rig_errors.os.fdopen', side_effect=PartialWriter):
+        def fail_writes(fd, mode, **kwargs):
+            if mode == 'wb':
+                return PartialWriter(fd, mode)
+            return real_fdopen(fd, mode, **kwargs)
+
+        with patch('rig_errors.os.fdopen', side_effect=fail_writes):
             with self.assertRaises(OSError):
                 record(self.ledger, self.root, **self.args)
         self.assertEqual(self.ledger.read_bytes(), original)

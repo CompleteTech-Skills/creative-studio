@@ -6,13 +6,14 @@ separate paths when revisions must all remain verifiable. This local chain is
 not signed and cannot detect removal of its final entries without an external
 checkpoint. Review metadata is descriptive and never changes the review store.
 """
+import hashlib
 import json
 import os
 import re
 import stat
 from pathlib import Path
 
-from rig_errors import atomic_bytes, object_hash, portable_name, safe_path, sha256
+from rig_errors import atomic_bytes, object_hash, open_payload, portable_name
 
 MAX_ENTRY = 1024 * 1024
 MAX_LEDGER = 32 * 1024 * 1024
@@ -79,14 +80,23 @@ def _constant(value):
     raise ValueError('non-finite JSON number')
 
 
-def _path(root, name):
-    # safe_path rejects escapes and symlinks, including dangling links.
+def _asset_digest(root, name, ledger_info=None):
     if not isinstance(name, str):
         raise ValueError('asset path must be a portable string')
-    path = safe_path(root, name, exists=True)
-    if not path.is_file():
-        raise ValueError('asset is not a regular file')
-    return path
+    with open_payload(root, name) as (stream, info):
+        if ledger_info is not None and os.path.samestat(info, ledger_info):
+            raise ValueError('ledger cannot be an asset')
+        digest = hashlib.sha256()
+        remaining = info.st_size
+        while remaining:
+            chunk = stream.read(min(remaining, 1024 * 1024))
+            if not chunk:
+                raise ValueError('asset truncated while reading')
+            digest.update(chunk)
+            remaining -= len(chunk)
+        if stream.read(1):
+            raise ValueError('asset exceeds reported size')
+    return digest.hexdigest()
 
 
 def _descriptor(item, reference):
@@ -178,18 +188,13 @@ def record(ledger, root, *, request, seed, references, transforms, outputs, revi
     request_digest = object_hash(request)
     if not isinstance(references, list) or not isinstance(outputs, list) or not 1 <= len(references) <= MAX_ASSETS or not 1 <= len(outputs) <= MAX_ASSETS:
         raise ValueError('references and outputs are required')
-    def asset_path(name):
-        path = _path(root, name)
-        if ledger.exists() and path.samefile(ledger):
-            raise ValueError('ledger cannot be an asset')
-        return path
-
+    ledger_info = ledger.stat() if entries else None
     refs = []
     for item in references:
         if not isinstance(item, dict) or set(item) != {'path', 'origin'} or not isinstance(item['origin'], str) or item['origin'] not in ORIGINS:
             raise ValueError('invalid reference')
-        refs.append({'path': item['path'], 'origin': item['origin'], 'sha256': sha256(asset_path(item['path']))})
-    derived = [{'path': name, 'sha256': sha256(asset_path(name))} for name in outputs]
+        refs.append({'path': item['path'], 'origin': item['origin'], 'sha256': _asset_digest(root, item['path'], ledger_info)})
+    derived = [{'path': name, 'sha256': _asset_digest(root, name, ledger_info)} for name in outputs]
     entry = {'version': 1, 'sequence': len(entries) + 1,
              'previous_sha256': entries[-1]['entry_sha256'] if entries else None,
              'request_sha256': request_digest, 'seed': seed, 'references': refs,
@@ -217,7 +222,7 @@ def verify(ledger, root):
         for kind in changed:
             for asset in entry[kind]:
                 try:
-                    actual = sha256(_path(root, asset['path']))
+                    actual = _asset_digest(root, asset['path'])
                 except (OSError, ValueError):
                     actual = None
                 if actual != asset['sha256']:
