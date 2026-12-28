@@ -12,11 +12,15 @@ def _simple_contour(points):
     edges = list(zip(points, points[1:]))
 
     def orientation(a, b, c):
-        x1, y1 = b[0] - a[0], b[1] - a[1]
-        x2, y2 = c[0] - a[0], c[1] - a[1]
+        # Compute from the original coordinates so cancellation and rounded
+        # differences cannot turn a crossing into a collinear contact.
+        ax, ay = map(Fraction, a)
+        bx, by = map(Fraction, b)
+        cx, cy = map(Fraction, c)
+        x1, y1 = bx - ax, by - ay
+        x2, y2 = cx - ax, cy - ay
         cross = x1 * y2 - y1 * x2
-        tolerance = 8 * math.ulp(max(abs(x1 * y2), abs(y1 * x2)))
-        return 0 if abs(cross) <= tolerance else (1 if cross > 0 else -1)
+        return (cross > 0) - (cross < 0)
 
     def on_segment(a, b, p):
         return (min(a[0], b[0]) <= p[0] <= max(a[0], b[0]) and

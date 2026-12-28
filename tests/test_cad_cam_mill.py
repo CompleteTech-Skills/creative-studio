@@ -192,11 +192,13 @@ class HoldingTabsTests(unittest.TestCase):
             plan_holding_tabs(SQUARE, [-0.201, -1.2], [5], 2, 1)
 
     def test_tabs_require_simple_contour(self):
+        u = math.ulp(10.0)
         for contour in [
             [(0, 0), (10, 0), (0, 0)],
             [(0, 0), (10, 0), (5, 0), (5, 5), (0, 0)],
             [(0, 0), (10, 10), (0, 10), (10, 0), (0, 0)],
             [(0, 0), (10, 0), (10, 10), (5, 0), (0, 0)],
+            [(0, 0), (10, 10), (10 + 3 * u, 10 + u), (0, 6), (0, 0)],
         ]:
             with self.subTest(contour=contour), self.assertRaises(ValueError):
                 plan_holding_tabs(contour, [-3], [2], 1, 1)
@@ -204,6 +206,9 @@ class HoldingTabsTests(unittest.TestCase):
         contour = [(0, 0), (5, 0), (10, 0), (10, 10), (0, 10), (0, 0)]
         self.assertEqual(horizontal_lengths(plan_holding_tabs(contour, [-3], [5], 2, 1)[0]),
                          {-3: 38, -2: 2})
+        # A similarly close vertex on the other side does not cross.
+        contour = [(0, 0), (10, 10), (10 + u, 10 + 3 * u), (0, 6), (0, 0)]
+        self.assertEqual(len(plan_holding_tabs(contour, [-3], [2], 1, 1)), 1)
 
 
 if __name__ == '__main__':
