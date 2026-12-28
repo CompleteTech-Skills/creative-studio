@@ -1,11 +1,30 @@
 import json
 import math
+from pathlib import Path
+import subprocess
+import sys
 import unittest
 
-from scripts.harness_drawing import make_cut_list, check_tension
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
+from harness_drawing import make_cut_list, check_tension
 
 
 class HarnessDrawingTests(unittest.TestCase):
+    def test_discovery_without_checkout_root_on_path(self):
+        root = Path(__file__).resolve().parents[1]
+        code = (
+            "import sys, unittest; "
+            "sys.path.insert(0, sys.argv[1]); "
+            "loader = unittest.TestLoader(); "
+            "loader.discover(sys.argv[2], pattern='test_harness_drawing.py'); "
+            "assert not loader.errors, loader.errors"
+        )
+        result = subprocess.run(
+            [sys.executable, '-I', '-c', code, str(root / 'scripts'), str(root / 'tests')],
+            capture_output=True, text=True,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+
     def setUp(self):
         self.wires = [
             {'wire_id': 'W1', 'from_connector': 'J1', 'to_connector': 'J2',
