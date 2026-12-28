@@ -6,8 +6,8 @@ must be finite, simple, non-degenerate outer rings without holes. Rotation is
 about the input origin, followed by the reported translation. Sheet indices
 are zero based. Touching boundaries are allowed. This finite candidate heuristic
 is deterministic, but does not promise globally optimal packing. Coordinates,
-sheet dimensions and margins must be exactly representable as floats; lossy
-conversion is rejected rather than changing the geometry.
+sheet dimensions, margins and rotations must be exactly representable as floats.
+Lossy conversion raises ValueError.
 """
 import heapq
 import itertools
@@ -244,7 +244,7 @@ def nest(parts, sheet_width, sheet_height, rotations=(0,), margin=0):
     """
     try:
         width, height, margin = map(_geometry_float, (sheet_width, sheet_height, margin))
-        angles = [float(a) for a in rotations]
+        angles = [_geometry_float(a) for a in rotations]
         parts = list(parts)
     except (TypeError, ValueError, OverflowError) as exc:
         raise ValueError('invalid nesting parameters or geometry precision loss') from exc

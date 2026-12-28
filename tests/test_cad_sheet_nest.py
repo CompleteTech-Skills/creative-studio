@@ -48,6 +48,16 @@ class NestTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, 'precision'):
                     nest([], width, height, margin=margin)
 
+    def test_lossy_rotations_are_rejected_before_placement(self):
+        parts = [{'id': 'bar', 'polygon': rect(100, 1)}]
+        full_turns = 360 * 2**45
+        for rotations in ([full_turns + 1], [0, Fraction(1, 3)]):
+            with self.subTest(rotations=rotations):
+                with self.assertRaisesRegex(ValueError, 'precision'):
+                    nest(parts, 100, 1, rotations=rotations)
+        result = nest(parts, 100, 1, rotations=[full_turns])
+        self.assertEqual(result['placements'][0]['rotation'], full_turns)
+
     def assert_grid_clear(self, result, width, height):
         for sheet in range(result['sheets_used']):
             polygons = [p['polygon'] for p in result['placements'] if p['sheet'] == sheet]
