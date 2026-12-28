@@ -24,6 +24,37 @@ def tree():
 
 
 class ActuatorsTest(unittest.TestCase):
+    def test_replicated_targets_require_expansion(self):
+        t = tree()
+        body = t.getroot().find('worldbody/body')
+        replicate = ET.SubElement(body, 'replicate', count='2')
+        frame = ET.SubElement(replicate, 'frame')
+        ET.SubElement(ET.SubElement(frame, 'body'), 'joint', name='copy')
+        before = ET.tostring(t.getroot())
+        for mode in ('position', 'velocity', 'torque'):
+            with self.subTest(mode=mode):
+                p = profile(mode)
+                robotics_actuators.attach_actuators(t, p)
+                p['joints'].append(dict(p['joints'][0], joint_id='copy'))
+                with self.assertRaisesRegex(ValueError, 'replicate'):
+                    robotics_actuators.attach_actuators(t, p)
+                self.assertEqual(ET.tostring(t.getroot()), before)
+
+    def test_compiler_settings_follow_document_order(self):
+        for first, second, expected in [
+                (dict(autolimits='true'), dict(angle='radian'), '-2 5'),
+                (dict(angle='radian'), dict(autolimits='false'), None),
+                (dict(angle='degree', autolimits='false'),
+                 dict(angle='radian', autolimits='true'), '-2 5')]:
+            with self.subTest(first=first, second=second):
+                t = tree()
+                t.getroot().find('compiler').attrib = first
+                ET.SubElement(t.getroot(), 'compiler', second)
+                result = robotics_actuators.attach_actuators(t, profile())
+                actuator = result.getroot().find('actuator/position')
+                self.assertEqual(actuator.get('ctrlrange'), expected)
+                self.assertEqual(actuator.get('ctrllimited'), 'false' if expected is None else 'true')
+
     def test_springdamper_conflicts_are_rejected(self):
         for mode in ('position', 'velocity', 'torque'):
             with self.subTest(mode=mode):

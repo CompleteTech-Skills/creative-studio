@@ -18,7 +18,7 @@ existing actuator transmissions are rejected. Explicit keyframe controls are
 also rejected because adding actuators changes their required length. Nonzero
 joint springdamper settings are rejected because they can override damping.
 The original tree is never modified, including on failure. MJCF include files
-must be expanded first.
+and replicate blocks containing target joints must be expanded first.
 """
 import copy
 import math
@@ -72,6 +72,10 @@ def attach_actuators(tree, profile):
     if len(sections) > 1:
         raise ValueError('ambiguous actuator sections')
     targets = {item['joint_id'] for item in profile['joints']}
+    for replicate in world[0].iter('replicate'):
+        if any(j.tag in ('joint', 'freejoint') and j.get('name') in targets
+               for j in replicate.iter()):
+            raise ValueError('expand MJCF replicate blocks containing target joints first')
     if sections:
         for controller in sections[0]:
             joint = controller.get('joint') or controller.get('jointinparent')
@@ -79,13 +83,15 @@ def attach_actuators(tree, profile):
                 raise ValueError('indirect actuator transmission is ambiguous')
             if joint in targets:
                 raise ValueError('conflicting controller for ' + joint)
-    compiler = root.find('compiler')
-    angle = compiler.get('angle', 'degree') if compiler is not None else 'degree'
-    if angle not in ('degree', 'radian'):
-        raise ValueError('invalid compiler angle')
-    autolimits = compiler.get('autolimits', 'true') if compiler is not None else 'true'
-    if autolimits not in ('true', 'false'):
-        raise ValueError('invalid autolimits')
+    angle = 'degree'
+    autolimits = 'true'
+    for compiler in root.findall('compiler'):
+        angle = compiler.get('angle', angle)
+        autolimits = compiler.get('autolimits', autolimits)
+        if angle not in ('degree', 'radian'):
+            raise ValueError('invalid compiler angle')
+        if autolimits not in ('true', 'false'):
+            raise ValueError('invalid autolimits')
 
     # Work on a private copy even while checking later joints or conversions.
     result = copy.deepcopy(tree)
