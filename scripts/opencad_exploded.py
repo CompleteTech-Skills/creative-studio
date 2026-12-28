@@ -44,7 +44,8 @@ def _extreme(faces, choose):
 
 
 def _midpoint(a, b):
-    return a / 2 + b / 2
+    # Round once, after cancellation, without overflowing a float sum.
+    return float((Fraction(a) + Fraction(b)) / 2)
 
 
 def _radial_direction(a, b):

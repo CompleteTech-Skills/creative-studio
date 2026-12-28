@@ -107,6 +107,22 @@ class ExplodedTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'finite'):
             explode([{'id': 'a', 'bounds': huge}, {'id': 'b', 'bounds': huge}])
 
+    def test_leader_midpoint_spanning_zero(self):
+        x = 2**54
+        box = [[-x, 0, 0], [x + 2, 1, 1]]
+        result = explode([{"id": "part", "bounds": box}], factor=0)
+        self.assertEqual(result["leaders"]["part"],
+                         {"start": [1, 0.5, 0.5], "end": [1, 0.5, 0.5]})
+
+    def test_leader_midpoint_with_subnormal_bounds(self):
+        unit = math.ulp(0.0)
+        box = [[0, unit, 0], [1, 5 * unit, 1]]
+        parts = [{"id": "a", "bounds": box},
+                 {"id": "b", "bounds": box, "axis": [1, 0, 0]}]
+        leader = explode(parts, clearance=1)["leaders"]["b"]
+        self.assertEqual(leader["start"], [0.5, 3 * unit, 0.5])
+        self.assertEqual(leader["end"], [2.5, 3 * unit, 0.5])
+
     def test_radial_direction_at_translated_origin(self):
         for y in (0, 2**53):
             with self.subTest(y=y):
