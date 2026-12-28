@@ -12,8 +12,10 @@ import numpy as np
 import camera3d_math
 
 
-_POSITION_RTOL = 8 * np.finfo(float).eps
-_PROJECTION_RTOL = 2 * np.finfo(float).eps
+_POSITION_RTOL = Fraction(8 * math.ulp(1.))
+_PROJECTION_RTOL = Fraction(2 * math.ulp(1.))
+_HALF_SUBNORMAL_STEP = Fraction(math.ulp(0.)) / 2
+_CONTACT_RTOL = Fraction(1, 10**12)
 
 
 def _exact_vector(values):
@@ -39,14 +41,14 @@ def _exact_inverse_rotation(rotation):
     return adjugate / (a @ adjugate[:, 0])
 
 
-def _expand_side_plane(plane, error_weights, position_rtol):
+def _expand_side_plane(plane, error_weights, axis):
     # A Camera3D side distance is D = a*x + b*depth + c (or use y),
     # with depth = -z >= 0 in the finite frustum. The lateral error is
     # e*|a*x|. Bound it at the cut, not at potentially very long endpoints:
     # |a*x| <= |D| + |b|*depth + |c|. For D < 0, moving e*|D| to
     # the other side leaves (1-e)*D plus a linear allowance in depth.
-    e = Fraction(float(position_rtol + _PROJECTION_RTOL))
-    depth_error, offset_error = _exact_vector(error_weights[2:])
+    e = error_weights[axis] / abs(plane[axis]) if plane[axis] else 0
+    depth_error, offset_error = error_weights[2:]
     expanded = (1 - e) * plane
     expanded[2] -= depth_error + e * abs(plane[2])
     expanded[3] += offset_error + e * abs(plane[3])
@@ -110,7 +112,11 @@ def blocker_intersects_frustum(center, half_u, half_v, world_matrix, projection_
                 or abs(float(np.dot(u / unorm, v / vnorm))) > 1e-9):
             raise ValueError('blocker half-edges must be nonzero and perpendicular')
         world = camera3d_math._matrix(world_matrix, rigid=True)
-        projection = camera3d_math._matrix(projection_matrix)
+        projection = np.asarray(projection_matrix, dtype=float)
+        # A common power of two keeps the determinant and corner checks
+        # in range. Retain the original coefficients for clipping below.
+        exponent = math.frexp(np.max(np.abs(projection), initial=0.))[1]
+        normalized = camera3d_math._matrix(np.ldexp(projection, -exponent))
         clips = None if clip_distances is None else _validate_clips(clip_distances, projection)
         # A long half-edge can nearly cancel the center at a corner. Keep
         # the transform exact from the first subtraction through every cut.
@@ -126,7 +132,7 @@ def blocker_intersects_frustum(center, half_u, half_v, world_matrix, projection_
                    camera_center - camera_u + camera_v]
         polygon = [np.r_[corner, 1] for corner in corners]
         try:
-            projected = np.asarray(polygon, dtype=float) @ projection.T
+            projected = np.asarray(polygon, dtype=float) @ normalized.T
         except OverflowError as exc:
             raise ValueError('blocker projection must be finite') from exc
     if not np.isfinite(projected).all():
@@ -143,7 +149,7 @@ def blocker_intersects_frustum(center, half_u, half_v, world_matrix, projection_
         shift = inverse_rotation @ _decimal_offset(center, translation) - camera_center
         if shift.any():
             decimal_polygon = [np.r_[corner + shift, 1] for corner in corners]
-            close = _intersects(polygon, projection, clips, 1e-12)
+            close = _intersects(polygon, projection, clips, _CONTACT_RTOL)
             decimal_contact = _intersects(decimal_polygon, projection, clips, _POSITION_RTOL)
             # Either miss rules out the fallback, leaving the original
             # result intact. Two hits can resolve an uncertain first pass.
@@ -159,43 +165,47 @@ def _intersects(polygon, projection, clip_distances, position_rtol):
     """Return True for contact, False for a miss, or None for uncertain depth."""
     # Sutherland-Hodgman clipping works in homogeneous coordinates because each
     # of x+w, w-x, y+w, w-y, z+w and w-z is linear along an edge.
+    w = _exact_vector(projection[3])
     for axis in range(3):
+        row = _exact_vector(projection[axis])
+        # Keep tolerances as exact as the cuts. Even finite rows can
+        # overflow when added, and subnormal entries have fixed spacing.
+        coefficient_error = np.array([
+            max(_PROJECTION_RTOL * abs(value), _HALF_SUBNORMAL_STEP) if value else 0
+            for value in row])
         for sign in (1, -1):
             if not polygon:
                 return False
 
             # Combine the projection rows first so shared terms cancel (in
             # particular at the far plane), then bound error along this normal.
-            plane = projection[3] + sign * projection[axis]
-            exact_plane = _exact_vector(projection[3]) + sign * _exact_vector(projection[axis])
+            plane = w + sign * row
             if axis == 2 and clip_distances is not None:
                 # Use camera-space metres directly: -z - near and z + far.
                 near, far = clip_distances
-                plane = np.array([0., 0., -sign, -near if sign == 1 else far])
-                exact_plane = _exact_vector(plane)
+                plane = _exact_vector([0., 0., -sign, -near if sign == 1 else far])
             error_weights = position_rtol * np.abs(plane)
             if axis != 2 or clip_distances is None:
-                coefficient_error = _PROJECTION_RTOL * np.abs(projection[axis])
                 error_weights += coefficient_error
 
             # Use the same outward bound for classification and interpolation
             # so a crossing retains its allowance at the next plane.
             if axis != 2:
-                exact_plane = _expand_side_plane(exact_plane, error_weights, position_rtol)
+                plane = _expand_side_plane(plane, error_weights, axis)
 
-            distances = [exact_plane @ point for point in polygon]
+            distances = [plane @ point for point in polygon]
             if axis == 2:
                 # A rounded far plane can give every vertex the same distance
                 # but different uncertainties. Any reliable overlap suffices.
                 ambiguous = False
                 definite_overlap = False
                 for i, point in enumerate(polygon):
-                    magnitude = np.abs(point.astype(float))
+                    magnitude = np.abs(point)
                     tolerance = error_weights @ magnitude
                     if abs(distances[i]) <= tolerance:
                         distances[i] = 0
                         if (clip_distances is None
-                                and coefficient_error @ magnitude > 1e-12 * (np.abs(plane) @ magnitude)):
+                                and coefficient_error @ magnitude > _CONTACT_RTOL * (np.abs(plane) @ magnitude)):
                             ambiguous = True
                             continue
                     if distances[i] >= 0:

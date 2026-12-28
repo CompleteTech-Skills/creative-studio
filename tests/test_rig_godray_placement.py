@@ -73,6 +73,39 @@ class BlockerPlacementTests(unittest.TestCase):
                     self.assertEqual(self.intersects([0, 0, depth], [.2, 0, 0],
                                                      [0, .2, 0]), expected)
 
+    def test_near_contact_and_gap_at_extreme_projection_scales(self):
+        near, far = .01, 1000.
+        projection = self.projection.copy()
+        projection[2] = [0, 0, -(far + near)/(far - near), -2*far*near/(far - near)]
+        # At small scales the depth offset is subnormal. At the large
+        # scale both depth rows are finite but their sum overflows a float.
+        for scale in (1., 6e-308, 1e-308, 1e308):
+            self.projection = projection * scale
+            for gap in (0., 1e-12):
+                with self.subTest(scale=scale, gap=gap):
+                    self.assertEqual(self.intersects([0, 0, -near + gap], [.001, 0, 0],
+                                                     [0, .001, 0]), gap == 0)
+
+        # At this scale rounding in the stored depth offset alone spans
+        # the gap. The original clips still distinguish the two cases.
+        for gap in (0., 1e-12):
+            args = ([0, 0, -near + gap], [.001, 0, 0], [0, .001, 0],
+                    self.world, projection * 1e-312)
+            with self.assertRaisesRegex(ValueError, 'ambiguous depth'):
+                blocker_intersects_frustum(*args)
+            self.assertEqual(blocker_intersects_frustum(
+                *args, clip_distances=(near, far)), gap == 0)
+
+    def test_subnormal_orthographic_side_coefficient(self):
+        # The stored 1/400 scale rounds up, moving both side planes inward.
+        projection = np.diag([1/400, 1/400, -2/9, 1.])
+        projection[2, 3] = -11/9
+        self.projection = projection * 1e-307
+        for gap in (0., 1e-9):
+            with self.subTest(gap=gap):
+                self.assertEqual(self.intersects([401 + gap, 0, -2], [1, 0, 0],
+                                                 [0, 1, 0]), gap == 0)
+
     def test_extreme_clip_ranges_contact_and_gap(self):
         # Each case gives depth, expected intersection and whether the
         # projection alone leaves the result ambiguous.
