@@ -135,6 +135,48 @@ class CageTests(unittest.TestCase):
         np.testing.assert_array_equal(result.positions, [[2*step,h,0]])
         np.testing.assert_array_equal(result.morphs['slide']['POSITION'], [[2*step,0,0]])
 
+    def test_large_interior_keeps_motion_below_float_weight_range(self):
+        cage = box()
+        h, step = 2.**600, 2.**-600
+        cage.positions *= h
+        target = mesh([[h/4,h/2,step]], [])
+        target.morphs['slide'] = {'POSITION': np.array([[h/8,0,0]])}
+        binding = bind_cage(target, cage)
+        np.testing.assert_allclose(binding.weights, [[.5,0,.25,.25,0,0,0,0]], atol=1e-14)
+        np.testing.assert_array_equal(deform_with_cage(target, binding, cage.positions).positions,
+                                      target.positions)
+
+        # The top weights vanish in float64, but lifting a top control
+        # still changes the height. Estimate its slope on a unit box.
+        height = 2.**-40
+        sample = mesh([[.25,.5,height], [.375,.5,height]], [])
+        start, end = bind_cage(sample, box()).weights[:, 7] / height
+        moved = cage.positions.copy()
+        moved[7, 2] += h
+        result = deform_with_cage(target, binding, moved)
+        self.assertAlmostEqual(result.positions[0, 2] / step, 1 + start, places=10)
+        self.assertAlmostEqual(result.morphs['slide']['POSITION'][0, 2] / step,
+                               end - start, places=10)
+
+    def test_box_near_diagonal_recovers_unstable_weights(self):
+        cage = box()
+        target = mesh([[.3, .3, 1e-320]], [])
+        binding = bind_cage(target, cage)
+        # Rounding each of the four top weights can cost half a float step.
+        np.testing.assert_allclose(binding.weights @ cage.positions, target.positions,
+                                   rtol=1e-12, atol=2 * np.finfo(float).smallest_subnormal)
+
+    def test_reconstruction_near_slanted_edge(self):
+        cage = box()
+        cage.positions -= [.25,0,0]
+        cage.positions[:, 1] += .7*cage.positions[:, 0]
+        # Both adjacent faces have representable signed volumes, but
+        # normalizing the directions to the edge endpoints loses precision.
+        target = mesh([[0, 1e-50, 1e-50]], [])
+        binding = bind_cage(target, cage)
+        np.testing.assert_allclose(binding.weights[0], [.75,.25,0,0,0,0,0,0],
+                                   rtol=0, atol=1e-14)
+
     def test_extreme_affine_scale_preserves_finite_points_and_morphs(self):
         cage = tetra()
         unit = cage.positions.copy()

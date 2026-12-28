@@ -7,6 +7,7 @@ from copy import deepcopy
 from dataclasses import dataclass
 from decimal import Context, Decimal, localcontext
 from fractions import Fraction
+from itertools import chain
 from math import log10
 
 import numpy as np
@@ -14,6 +15,11 @@ import numpy as np
 from rig_mesh_precision import exact_coordinates, face_vectors
 
 MAX_WEIGHT_BYTES = 128 * 1024 * 1024
+
+# Negative surface_faces entries identify dense rows. A retried row may
+# contain weights too small to store, so also retry it on non-affine edits.
+_DENSE = -1
+_PRECISE = -2
 
 
 @dataclass(frozen=True)
@@ -150,12 +156,21 @@ def _angle(sine, cosine):
         angle = updated
 
 
-def _precise_weights(binding, x, step=0):
-    """Recover one row for cancellation-sensitive non-affine evaluation."""
-    p = binding.rest_cage
+def _weight_context(p, scale, x, step):
+    # Resolve small coordinates and morph steps relative to the cage, with
+    # guard digits for the spherical area. Either endpoint of a tiny gap
+    # can be near zero, so include the controls as well as the target.
+    sizes = chain(p.flat, x, np.atleast_1d(step))
+    smallest = min((abs(v) for v in sizes if v), default=1.)
+    lost = max(0, int(log10(scale) - log10(smallest)))
+    return localcontext(Context(prec=40 + lost))
+
+
+def _precise_weights(x, p, t, step=0):
+    """Recover one dense row for binding or non-affine evaluation."""
     delta = _exact_offsets(p, x) - step
     weights = np.full(len(p), Decimal(0))
-    for face in binding.cage_faces:
+    for face in t:
         a, b, c = delta[face]
         crosses = (_cross(b, c), _cross(c, a), _cross(a, b))
         volume = a @ crosses[0]
@@ -185,9 +200,9 @@ def _precise_weights(binding, x, step=0):
 
 
 def _coordinates(x, p, t, scale, offset=None):
-    """Return exact weights on one face, or dense weights and face index -1."""
+    """Return exact weights and a face index, or a dense row and its precision flag."""
     if len(p) == 4:
-        return _tetra_weights(x, p), -1
+        return _tetra_weights(x, p), _DENSE
     # Keep the low part of a morph point when the base is far from zero.
     # Subtract it after moving the controls into the point's local frame.
     if offset is None:
@@ -210,19 +225,34 @@ def _coordinates(x, p, t, scale, offset=None):
     normal = np.cross((b-a)/scale, (c-a)/scale)
     volume = np.einsum('ij,ij->i', delta[t[:, 0]], normal)
     near = np.flatnonzero(np.abs(volume) <= 1e-12)
+    retry = False
     for i in near:
         signed, barycentric = _face_coordinates(x, p[t[i]], tail)
         if barycentric is not None:
             return barycentric, i
         volume[i] = float(signed / Fraction(float(scale))**3)
+        # Finish checking for exact surface hits before retrying.
+        if signed and abs(volume[i]) < np.finfo(float).tiny:
+            retry = True
 
-    # A scaled distance can underflow even for a distinct surface point.
-    nearest = np.argmin(d)
-    if d[nearest] == 0:
-        w = np.zeros(len(p))
-        w[nearest] = 1
-        return w, -1
+    if not retry and np.all(d > 0):
+        with np.errstate(over='ignore', divide='ignore', invalid='ignore', under='ignore'):
+            w = _spherical_weights(delta, d, t, near, volume)
+        if w is not None:
+            return w, _DENSE
 
+    with _weight_context(p, scale, x, tail):
+        weights = _precise_weights(x, p, t, tail)
+    try:
+        w = weights.astype(float)
+    except OverflowError as exc:
+        raise ValueError('unrepresentable mean-value coordinates') from exc
+    if not np.isfinite(w).all() or not np.allclose(w @ delta, 0, atol=1e-9):
+        raise ValueError('unstable mean-value coordinates')
+    return w, _PRECISE
+
+
+def _spherical_weights(delta, d, t, near, volume):
     u = delta / d[:, None]
     u0, u1, u2 = u[t[:, 0]], u[t[:, 1]], u[t[:, 2]]
     cross = (np.cross(u1, u2), np.cross(u2, u0), np.cross(u0, u1))
@@ -248,7 +278,7 @@ def _coordinates(x, p, t, scale, offset=None):
     # exponent headroom for division and accumulation. Normalization
     # cancels this common power of two.
     factor = 2.0**-128
-    w = np.zeros(len(p))
+    w = np.zeros(len(delta))
     for i in range(3):
         j, k = (i+1)%3, (i+2)%3
         angle = (theta[valid, i] - cos[valid, j]*theta[valid, k]
@@ -257,11 +287,9 @@ def _coordinates(x, p, t, scale, offset=None):
         np.add.at(w, t[valid, i], contrib)
     total = w.sum()
     if not np.isfinite(w).all() or not np.isfinite(total) or abs(total) < factor * 1e-14:
-        raise ValueError('singular mean-value coordinates')
+        return None
     w /= total
-    if not np.allclose(w @ delta, 0, atol=1e-9):
-        raise ValueError('unstable mean-value coordinates')
-    return w, -1
+    return w if np.allclose(w @ delta, 0, atol=1e-9) else None
 
 
 def bind_cage(target_mesh, cage_mesh):
@@ -351,21 +379,15 @@ class _Deformation:
             self.coefficients = None
 
     def _precise_residual(self, i, step=None):
-        # Budget digits for the separation of the two points relative to
-        # the cage, plus guard digits for the spherical area calculation.
-        # Subtract before rounding even if the change is below float range.
         binding = self.binding
         x = binding.rest_target[i]
-        sizes = list(x)
-        if step is not None:
-            sizes.extend(step)
-        smallest = min((abs(v) for v in sizes if v), default=1.)
-        lost = max(0, int(log10(binding.cage_scale) - log10(smallest)))
-        with localcontext(Context(prec=40 + lost)):
-            start = _precise_weights(binding, x)
+        p, t = binding.rest_cage, binding.cage_faces
+        # Use the same precision for both rows and subtract before rounding.
+        with _weight_context(p, binding.cage_scale, x, 0 if step is None else step):
+            start = _precise_weights(x, p, t)
             if step is None:
                 return start @ self.exact[2]
-            end = _precise_weights(binding, x, step)
+            end = _precise_weights(x, p, t, step)
             return (end - start) @ self.exact[2]
 
     def _bound_residual(self, i):
@@ -384,12 +406,13 @@ class _Deformation:
         # A tiny step can disappear in the local coordinates themselves.
         # For larger steps also test for cancellation between the *original*
         # rows, before accepting the float difference.
-        if np.min(np.abs(offset[offset != 0])) >= 1e-4 * binding.cage_scale:
+        if (binding.surface_faces[i] != _PRECISE and
+                np.min(np.abs(offset[offset != 0])) >= 1e-4 * binding.cage_scale):
             w, face = _coordinates(binding.rest_target[i], binding.rest_cage,
                                    binding.cage_faces, binding.cage_scale, offset)
             if face >= 0 and binding.surface_faces[i] >= 0:
                 change = w @ self.exact[2][binding.cage_faces[face]] - self._bound_residual(i)
-            elif face < 0 and binding.surface_faces[i] < 0 and self.coefficients is not None:
+            elif face == binding.surface_faces[i] == _DENSE and self.coefficients is not None:
                 linear, _, residual = self.coefficients
                 start = binding.weights[i]
                 with np.errstate(over='ignore', invalid='ignore'):
@@ -430,10 +453,10 @@ class _Deformation:
                 # Losing five decimal digits leaves about eleven in float64.
                 uncertain = ~np.isfinite(result) | (np.abs(result) < 1e-5*magnitude)
 
-        # A surface weight can round to zero and hide its contribution
-        # entirely from the cancellation check.
+        # A weight can round to zero and hide its contribution entirely
+        # from the cancellation check on surface and high-precision rows.
         if not self.affine:
-            uncertain[self.binding.surface_faces >= 0] = True
+            uncertain[self.binding.surface_faces != _DENSE] = True
         linear, shift, residual = self.exact
         for i in np.flatnonzero(uncertain.any(axis=1)):
             value = exact_coordinates(points[i:i+1])[0] @ linear
