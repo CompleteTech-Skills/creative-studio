@@ -289,11 +289,11 @@ class JobContext:
 
     @property
     def token(self) -> str:
-        return self.id
+        return _identifier(self.id)
 
     @property
     def stage_dir(self) -> Path:
-        path = _safe_tree(self.manager.root / 'staging' / self.id)
+        path = _safe_tree(self.manager.root / 'staging' / _identifier(self.id))
         path.mkdir(mode=0o700, parents=True, exist_ok=True)
         return path
 

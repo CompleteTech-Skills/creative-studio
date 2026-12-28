@@ -1030,6 +1030,15 @@ JobManager(root/'jobs').run('crash-write',FileAdapter(root/'published'))
                         self.assertEqual({p.relative_to(self.root) for p in self.root.rglob('*')}, before)
         self.assertEqual(self.adapter.calls, [])
 
+    def test_context_revalidates_changed_id_before_staging_or_returning_token(self):
+        context = jobs.JobContext(self.manager, 'one', time.monotonic() + 10)
+        context.id = '../../outside'
+        with self.subTest(access='token'):
+            self.error('ASSET_JOB_ID', lambda: context.token)
+        with self.subTest(access='stage_dir'):
+            self.error('ASSET_JOB_ID', lambda: context.stage_dir)
+        self.assertFalse((self.root / 'outside').exists())
+
     def test_record_inventory_rejects_device_ids_before_inspection(self):
         from types import SimpleNamespace
         # Simulate a store copied from another OS without touching a device on Windows.
