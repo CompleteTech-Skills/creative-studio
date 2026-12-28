@@ -4,6 +4,7 @@ import struct
 import sys
 import tempfile
 import unittest
+from unittest import mock
 import wave
 import xml.etree.ElementTree as ET
 from pathlib import Path
@@ -18,6 +19,45 @@ import audio_timeline_viz as timeline
 
 
 class SpatialTimelineTests(unittest.TestCase):
+    def assert_ear_arrivals(self, samples, starts, positions, rate):
+        signed_delays = []
+        for start in starts:
+            window = np.abs(samples[start:start + int(rate * 0.03)].astype(float))
+            arrivals = []
+            expected = []
+            for channel, ear_x in enumerate((-HEAD_RADIUS, HEAD_RADIUS)):
+                # A relative threshold keeps the far ear's quieter leading edge
+                # measurable after attenuation and PCM quantization.
+                threshold = window[:, channel].max() * 0.02
+                self.assertGreater(threshold, 0)
+                crossings = np.flatnonzero(window[:, channel] >= threshold)
+                self.assertGreater(len(crossings), 0)
+                arrivals.append(start + int(crossings[0]))
+                distance = np.linalg.norm(positions[start] - [ear_x, 0, 0])
+                expected.append(start + distance * rate / SPEED_OF_SOUND)
+                self.assertGreater(arrivals[-1], start)
+                self.assertLessEqual(abs(arrivals[-1] - expected[-1]), 1.5)
+            signed_delay = arrivals[1] - arrivals[0]
+            signed_delays.append(signed_delay)
+            self.assertLessEqual(abs(signed_delay - (expected[1] - expected[0])), 1.5)
+        self.assertGreater(signed_delays[0], 0)  # Left ear is nearer.
+        self.assertLess(signed_delays[-1], 0)  # Right ear is nearer.
+
+    def test_common_head_centre_delay_is_rejected(self):
+        rate, count = 8000, 8000
+        starts = np.array([1000, 6000])
+        mono = np.zeros(count)
+        for start in starts:
+            mono[start:start + 8] = 0.5
+        positions = np.column_stack((np.linspace(-4, 4, count),
+                                     np.zeros(count), np.ones(count)))
+        # Keep channel-specific attenuation and filtering, but remove the
+        # distance between ears from the renderer's arrival-time calculation.
+        with mock.patch('audio_spatial_3d.HEAD_RADIUS', 0):
+            stereo = render_stereo(mono, rate, positions)
+        with self.assertRaises(AssertionError):
+            self.assert_ear_arrivals(stereo, starts, positions, rate)
+
     def test_source_clock_survives_spatial_pass_and_sheets(self):
         rate, seconds = 8000, 6
         count = rate * seconds
@@ -61,15 +101,8 @@ class SpatialTimelineTests(unittest.TestCase):
                                                  wav.readframes(count))).reshape(-1, 2)
             np.testing.assert_array_equal(decoded, pcm)
 
-            # The source clock is emission time: each ear hears a later peak.
-            for start in starts:
-                for channel, ear_x in enumerate((-HEAD_RADIUS, HEAD_RADIUS)):
-                    distance = np.linalg.norm(positions[start] - [ear_x, 0, 0])
-                    expected = start + distance * rate / SPEED_OF_SOUND
-                    window = np.abs(decoded[start:start + int(rate * 0.03), channel])
-                    peak = start + int(np.argmax(window))
-                    self.assertGreater(peak, start)
-                    self.assertLessEqual(abs(peak - expected), 10)
+            # The source clock is emission time; the nearer ear hears it first.
+            self.assert_ear_arrivals(decoded, starts, positions, rate)
             early = np.sum(decoded[starts[0]:starts[0] + 240].astype(float) ** 2, axis=0)
             late = np.sum(decoded[starts[-1]:starts[-1] + 240].astype(float) ** 2, axis=0)
             self.assertGreater(early[0], early[1] * 2)
