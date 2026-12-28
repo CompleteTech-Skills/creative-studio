@@ -93,7 +93,8 @@ class StudioProjectTests(unittest.TestCase):
 
     def test_casefolded_canonical_output_conflicts(self):
         for left, right in (('out/ß\u0301', 'out/sś'),
-                            ('out/\u1fb3\u0323', 'out/\u03b1\u0323\u03b9')):
+                            ('out/\u1fb3\u0323', 'out/\u03b1\u0323\u03b9'),
+                            ('out/\u1fb3\u0323', 'out/\u03b1\u03b9\u0323')):
             for first, second in ((left, right), (left, right + '/child'), (left + '/child', right)):
                 with self.subTest(first=first, second=second):
                     value = project()

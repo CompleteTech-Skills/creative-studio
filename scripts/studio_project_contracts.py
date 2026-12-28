@@ -47,6 +47,19 @@ def schemas():
     return {'studio-project.schema.json': schema}
 
 
+def _canonical_fold(path):
+    return unicodedata.normalize('NFD', unicodedata.normalize('NFD', path).casefold())
+
+
+def _check_output_ownership(keys):
+    seen = set()
+    for path in sorted(keys):
+        parts = path.split('/')
+        if path in seen or any('/'.join(parts[:index]) in seen for index in range(1, len(parts))):
+            raise ValueError('STUDIO_PROJECT_GRAPH: conflicting output ownership: ' + path)
+        seen.add(path)
+
+
 def validate_project(project):
     """Validate structure and graph, returning a deterministic dependency order.
 
@@ -74,15 +87,11 @@ def validate_project(project):
                 if any(len(part.encode('utf-8')) > 255 for part in path.split('/')):
                     raise ValueError('STUDIO_PROJECT_SCHEMA: path component exceeds 255 UTF-8 bytes')
                 if field == 'outputs':
-                    # Reorder combining marks before folding turns an iota subscript into a letter.
-                    decomposed = unicodedata.normalize('NFD', path)
-                    outputs.append((unicodedata.normalize('NFD', decomposed.casefold()), identifier))
-    seen = set()
-    for path, _ in sorted(outputs):
-        parts = path.split('/')
-        if path in seen or any('/'.join(parts[:index]) in seen for index in range(1, len(parts))):
-            raise ValueError('STUDIO_PROJECT_GRAPH: conflicting output ownership: ' + path)
-        seen.add(path)
+                    outputs.append(path)
+    # Decomposition can move marks across an iota subscript before it folds
+    # to a letter, so canonical folding can both gain and lose direct matches.
+    _check_output_ownership(path.casefold() for path in outputs)
+    _check_output_ownership(_canonical_fold(path) for path in outputs)
 
     indegree = {identifier: 0 for identifier in by_id}
     successors = {identifier: [] for identifier in by_id}
