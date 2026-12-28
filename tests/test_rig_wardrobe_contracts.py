@@ -171,6 +171,33 @@ class WardrobeContractTests(unittest.TestCase):
                     else:
                         validate_contract(value)
 
+    def test_only_project_manifests_use_the_json_byte_limit(self):
+        from jsonschema import Draft202012Validator
+
+        validator = Draft202012Validator(schemas()['wardrobe-loadout.schema.json'])
+        limit = rig_errors.MAX_JSON_BYTES
+        for field in ('rig/manifest/bytes', 'slots/helmet/item/manifest/bytes'):
+            valid = edit(LOADOUT, field, limit)
+            oversized = edit(LOADOUT, field, limit + 1)
+            with self.subTest(field=field, check='schema'):
+                validator.validate(valid)
+                self.assertFalse(validator.is_valid(oversized))
+            with self.subTest(field=field, check='validate_contract'):
+                validate_contract(valid)
+                self.rejects(oversized, 'WARDROBE_SCHEMA')
+            with self.subTest(field=field, check='check_loadout_items'):
+                check_loadout_items(valid, {'helmet': ITEM})
+                self.rejects(oversized, 'WARDROBE_SCHEMA', lambda value: check_loadout_items(value, {'helmet': ITEM}))
+
+        file_limit = 256 * 1024**2
+        item = edit(ITEM, 'mesh/bytes', file_limit)
+        for value in (item, LOADOUT):
+            extension = dict(namespace='notes', payload=record('notes.bin', file_limit))
+            value = dict(value, extensions=[extension])
+            Draft202012Validator(schemas()[value['kind'] + '.schema.json']).validate(value)
+            validate_contract(value)
+            self.rejects(edit(value, 'extensions/0/payload/bytes', file_limit + 1), 'WARDROBE_SCHEMA')
+
     def test_unsafe_and_colliding_paths_are_rejected(self):
         for value, field, suffix in ((ITEM, 'mesh', '.glb'), (LOADOUT, 'slots/helmet/item/manifest', '.json')):
             for path in ('../a', '/a', 'a/../b', './a', 'a//b', 'a\\b', 'C:/a', 'a:b', 'nul', 'a\x00', 'a\ud800'):

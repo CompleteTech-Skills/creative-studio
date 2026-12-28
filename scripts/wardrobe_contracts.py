@@ -48,7 +48,8 @@ def _definitions():
     rotation = arr(number, 4, 4)
     offset = obj(dict(translation_m=arr(dict(type='number', minimum=-MAX_OFFSET_M, maximum=MAX_OFFSET_M), 3, 3),
                       rotation=rotation))
-    document_ref = dict(id=identifier, version=version, manifest=ref('file'))
+    manifest = dict(ref('file'), properties=dict(bytes=dict(maximum=rig_errors.MAX_JSON_BYTES)))
+    document_ref = dict(id=identifier, version=version, manifest=manifest)
 
     slot = dict(type='string', enum=list(SLOTS))
     binding = dict(enum=list(BINDING_MODES))

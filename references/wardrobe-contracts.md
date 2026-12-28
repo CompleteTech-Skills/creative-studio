@@ -32,7 +32,9 @@ file only if the path, byte count and SHA-256 agree. Pass the project-relative
 `loadout_path` so the loadout file itself is reserved in the same tree and cannot
 be shared. A file cannot also be a directory.
 
-The caller must verify the exact byte count and SHA-256 before using a referenced file.
+Each rig or item manifest may be at most 32 MiB. Meshes and extension payloads
+may be up to 256 MiB each. The caller must verify the exact byte count and SHA-256
+before using a referenced file.
 When opening `rig.json`, also validate the native rig manifest and compare its `id`,
 `version` and `archetype` with the loadout's `rig` entry. `check_loadout_items` checks
 items against the declared archetype.
