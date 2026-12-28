@@ -12,6 +12,10 @@ import math
 from typography_builtin import glyph
 from typography_caps import triangulate_rings
 
+# Two round-trip float inputs can contribute 17 digits each to a product.
+# Leave room to sum a full line before rounding back to metres.
+_PRECISION = 40
+
 # Original font-specific optical adjustments, in ems. All other pairs are zero.
 KERNING = {('A', 'V'): -.08, ('A', 'W'): -.06, ('A', 'Y'): -.08,
            ('T', 'A'): -.06, ('T', 'o'): -.04, ('V', 'A'): -.08,
@@ -38,14 +42,16 @@ def _geometry(ch):
 
 
 def _metrics(text, size, tracking):
-    advances = [size*glyph(ch)[0] for ch in text]
-    gaps = [size*(tracking + KERNING.get(pair, 0)) for pair in zip(text, text[1:])]
+    size, tracking = Decimal(str(size)), Decimal(str(tracking))
+    advances = [size*Decimal(str(glyph(ch)[0])) for ch in text]
+    gaps = [size*(tracking + Decimal(str(KERNING.get(pair, 0)))) for pair in zip(text, text[1:])]
     return advances, gaps
 
 
 def _width(text, size, tracking):
-    advances, gaps = _metrics(text, size, tracking)
-    return math.fsum(advances + gaps)
+    with localcontext(Context(prec=_PRECISION)):
+        advances, gaps = _metrics(text, size, tracking)
+        return float(sum(advances) + sum(gaps))
 
 
 def _lines(text, width, size, tracking):
@@ -74,6 +80,34 @@ def _lines(text, width, size, tracking):
             line, _ = result[-1]
             result[-1] = (line, False)
     return result
+
+
+def _positions(text, size, tracking, alignment, width, wrapped, path):
+    # Negative tracking can cancel almost the entire advance. Round only
+    # after adding the half advance, so a corner still gets its outgoing
+    # tangent without snapping nearby midpoints to it.
+    with localcontext(Context(prec=_PRECISION)):
+        advances, gaps = _metrics(text, size, tracking)
+        length = sum(advances) + sum(gaps)
+        if path and float(length) > path.length + 1e-9:
+            raise ValueError('Text exceeds the curve length.')
+        if alignment == 'justify':
+            if path and gaps:
+                extra = (Decimal(str(path.length))-length)/len(gaps)
+                gaps = [gap+extra for gap in gaps]
+            elif not path and wrapped and ' ' in text:
+                extra = (Decimal(str(width))-length)/text.count(' ')
+                advances = [a+extra if ch == ' ' else a for a, ch in zip(advances, text)]
+        cursor = 0
+        if alignment == 'right':
+            cursor = -length
+        elif alignment == 'center':
+            cursor = -length/2
+        positions = []
+        for advance, gap in zip(advances, gaps + [0]):
+            positions.append((float(advance), float(cursor), float(cursor+advance/2)))
+            cursor += advance + gap
+        return positions
 
 
 def _bezier(points, t):
@@ -156,22 +190,20 @@ def _split(part, t):
         return [tuple((1-t)*a + t*b for a, b in zip(p, q))
                 for p, q in zip(points, points[1:])]
 
-    a, b, c = step(part)
-    d, e = step([a, b, c])
-    center, = step([d, e])
+    # Keep the split point and handles precise until the anchor is subtracted.
+    with localcontext(Context(prec=_PRECISION)):
+        t = Decimal.from_float(t)
+        a, b, c = step(part)
+        d, e = step([a, b, c])
+        center, = step([d, e])
     return [part[0], a, d, center], [center, e, c, part[-1]]
 
 
-def _part_length(part):
+def _relative(part, origin):
     # Subtract the round-trip decimal coordinates before converting offsets
     # to floats. Otherwise 10.3 - 10 can move a join many ulps past .3.
-    # Widening the snap tolerance by a world-coordinate ulp would also
-    # snap genuinely distinct distances near exactly represented controls.
-    with localcontext(Context(prec=34)):
-        origin = [Decimal(str(x)) for x in part[0]]
-        local = [tuple(float(Decimal(str(x))-a) for x, a in zip(point, origin))
-                 for point in part]
-    return math.dist(*local) if len(part) == 2 else _integral(local, 1)
+    with localcontext(Context(prec=_PRECISION)):
+        return [tuple(float(x-a) for x, a in zip(point, origin)) for point in part]
 
 
 class _Path:
@@ -185,11 +217,12 @@ class _Path:
             self.start = -fraction*self.length
             self.end = self.start+self.length
             return
-        points = curve['points_m']
+        points = [tuple(Decimal(str(x)) for x in p) for p in curve['points_m']]
         cubic = self.kind == 'cubic_bezier'
         stride = 3 if cubic else 1
         self.parts = [points[i:i+stride+1] for i in range(0, len(points)-1, stride)]
-        lengths = [_part_length(part) for part in self.parts]
+        local = [_relative(part, part[0]) for part in self.parts]
+        lengths = [_integral(part, 1) if cubic else math.dist(*part) for part in local]
         self.length = math.fsum(lengths)
         # Signed distances keep short suffixes precise even on long paths.
         if alignment == 'right':
@@ -206,14 +239,14 @@ class _Path:
             self.split_intervals = {}
             index = bisect_right(self.ends, 0.)-1
             if self.ends[index] != 0:
-                part = self.parts[index]
+                part = local[index]
                 t = _parameter(part, -self.ends[index])
                 # Both halves are sampled from the anchor. Keep their original
                 # parameter intervals because rounding the split controls near
                 # a join can distort or erase the tangent.
                 self.split_intervals[index] = (part, t, 0.)
                 self.split_intervals[index+1] = (part, t, 1.)
-                self.parts[index:index+1] = _split(part, t)
+                self.parts[index:index+1] = _split(self.parts[index], t)
                 index += 1
                 self.ends.insert(index, 0.)
             self.origin = self.parts[index-1][-1] if index else points[0]
@@ -236,34 +269,36 @@ class _Path:
         part = self.parts[index]
         start, end = self.ends[index:index+2]
         if self.kind == 'polyline':
-            length = math.dist(*part)
-            tangent = tuple((part[1][i]-part[0][i])/length for i in (0,1))
+            delta = _relative(part, part[0])[1]
+            length = math.hypot(*delta)
+            tangent = tuple(x/length for x in delta)
             if distance == end:
-                return tuple(part[1]), tangent
-            return tuple(part[0][i]+(distance-start)*tangent[i] for i in (0,1)), tangent
+                return tuple(map(float, part[1])), tangent
+            return tuple(float(part[0][i])+(distance-start)*tangent[i] for i in (0,1)), tangent
 
         # Sample away from the anchor, restoring the original tangent direction.
         reverse = end <= 0
         if reverse:
             part = part[::-1]
+        local = _relative(part, part[0])
         d = end-distance if reverse else distance-start
         if d == 0:
             t = 0.
         elif distance == (start if reverse else end):
             t = 1.
         else:
-            t = _parameter(part, d)
+            t = _parameter(local, d)
         if index in self.split_intervals:
             original, anchor, endpoint = self.split_intervals[index]
             deriv = _derivative(original, (1-t)*anchor + t*endpoint)
         else:
-            deriv = _derivative(part, t)
+            deriv = _derivative(local, t)
             if reverse:
                 deriv = (-deriv[0], -deriv[1])
         length = math.hypot(*deriv)
-        if cubic_origin is not None:
-            part = [(x-cubic_origin[0], y-cubic_origin[1]) for x, y in part]
-        return _bezier(part, t), (deriv[0]/length, deriv[1]/length)
+        # All pieces must share a frame for the ink intersection tests.
+        controls = _relative(part, cubic_origin or (0, 0))
+        return _bezier(controls, t), (deriv[0]/length, deriv[1]/length)
 
 
 def layout(record):
@@ -280,28 +315,10 @@ def layout(record):
     cubic_origin = path.origin if path else None
     output = []
     for line_no, (text, wrapped) in enumerate(lines):
-        advances, gaps = _metrics(text, size, tracking)
-        length = math.fsum(advances + gaps)
-        if path and length > path.length + 1e-9:
-            raise ValueError('Text exceeds the curve length.')
-        if alignment == 'justify':
-            if path and gaps:
-                extra = (path.length-length)/len(gaps)
-                gaps = [gap+extra for gap in gaps]
-            elif not path and wrapped and ' ' in text:
-                extra = (width-length)/text.count(' ')
-                advances = [a+extra if ch == ' ' else a for a, ch in zip(advances, text)]
-        for i, ch in enumerate(text):
+        positions = _positions(text, size, tracking, alignment, width, wrapped, path)
+        for ch, (advance, cursor, distance) in zip(text, positions):
             _, contours, triangles = _geometry(ch)
-            advance = advances[i]
-            # Sum from the alignment anchor without a running rounded cursor.
-            if alignment == 'right':
-                cursor = -math.fsum(advances[i:] + gaps[i:])
-            else:
-                offset = -length/2 if alignment == 'center' else 0.
-                cursor = math.fsum([offset] + advances[:i] + gaps[:i])
             if path:
-                distance = cursor+advance/2
                 tolerance = 8*math.ulp(max(size, abs(distance)))
                 if distance < path.start-tolerance or distance > path.end+tolerance:
                     raise ValueError('Glyph midpoint is outside the curve.')
@@ -310,7 +327,7 @@ def layout(record):
                 origin = (center[0]-tangent[0]*advance/2, center[1]-tangent[1]*advance/2)
             else:
                 tangent = (1., 0.); origin = (cursor, -line_no*record['leading_em']*size)
-                center = (origin[0]+advance/2, origin[1])
+                center = (distance, origin[1])
             def transform(p):
                 x, y = p[0]*size, p[1]*size
                 return (origin[0]+x*tangent[0]-y*tangent[1], origin[1]+x*tangent[1]+y*tangent[0])
@@ -326,8 +343,12 @@ def layout(record):
             output.append(dict(character=ch, line=line_no, origin=origin, center=center,
                                advance=advance, contours=rings, triangles=faces, bounds=bounds))
     if cubic_origin is not None:
+        # Add the same unrounded anchor back so a sampled join stays at
+        # its stated world coordinate, even when working from the right.
+        context = Context(prec=_PRECISION)
+
         def world(p):
-            return p[0]+cubic_origin[0], p[1]+cubic_origin[1]
+            return tuple(float(context.add(a, Decimal(str(x)))) for x, a in zip(p, cubic_origin))
 
         for item in output:
             for key in ('origin', 'center'):

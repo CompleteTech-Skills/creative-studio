@@ -106,6 +106,34 @@ class LayoutTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'overlap'):
             layout(s)
 
+    def test_translated_cubic_contact_across_join(self):
+        for alignment in ('left', 'right', 'center'):
+            with self.subTest(alignment=alignment):
+                points = [[x, -500] for x in (500, 500.0001, 500.0002, 500.0003,
+                                               500.0004, 500.0005, 500.0006)]
+                s = spec('||')
+                s.update(size_m=.0015, tracking_em=-.1, alignment=alignment,
+                         curve=dict(type='cubic_bezier', glyph_fit='rigid', points_m=points))
+                first, second = layout(s)['glyphs']
+                self.assertAlmostEqual(first['bounds'][2], second['bounds'][0], delta=math.ulp(500.))
+                if alignment != 'center':
+                    at_join = second if alignment == 'left' else first
+                    self.assertEqual(at_join['center'], (500.0003, -500))
+                # The overlap is smaller than one ulp in world coordinates.
+                s['tracking_em'] = -.10000000001
+                with self.assertRaisesRegex(ValueError, 'overlap'):
+                    layout(s)
+
+    def test_translated_diagonal_tangent(self):
+        points = [[500, 500], [500.0001, 500.0002], [500.0002, 500.0004], [500.0003, 500.0006]]
+        for kind, controls in (('polyline', points[:2]), ('cubic_bezier', points)):
+            for alignment in ('left', 'center', 'right'):
+                with self.subTest(kind=kind, alignment=alignment):
+                    path = _Path(dict(type=kind, points_m=controls), alignment)
+                    _, tangent = path.sample(0)
+                    self.assertAlmostEqual(tangent[0], 1/math.sqrt(5), delta=1e-15)
+                    self.assertAlmostEqual(tangent[1], 2/math.sqrt(5), delta=1e-15)
+
     def test_midpoint_roundoff_at_endpoints(self):
         for text, alignment, tracking, endpoint in (
                 ('A'*100 + ' i', 'right', -.4, 60),
@@ -238,6 +266,22 @@ class LayoutTests(unittest.TestCase):
                 self.assertAlmostEqual(g['center'][1], 0, places=9)
                 self.assertAlmostEqual(g['origin'][0], .9, places=9)
                 self.assertAlmostEqual(g['origin'][1], -.3 if curve['type'] == 'polyline' else .3, places=9)
+
+    def test_tracking_cancellation_at_corner(self):
+        # The final midpoint is .3 + tracking for ii and
+        # 1.5 - .08 + 3 * tracking for AVii, including the kerned pair.
+        for text, tracking, corner in (('ii', -.2997, .0003), ('AVii', -.4733, .0001)):
+            with self.subTest(text=text):
+                s = spec(text)
+                s.update(tracking_em=tracking, curve=dict(
+                    type='polyline', glyph_fit='rigid', points_m=[[0, 0], [corner, 0], [corner, 1]]))
+                last = layout(s)['glyphs'][-1]
+                self.assertEqual(last['center'], (corner, 0))
+                self.assertEqual(last['origin'], (corner, -.1))
+                s['tracking_em'] = math.nextafter(tracking, -1)
+                last = layout(s)['glyphs'][-1]
+                self.assertLess(last['center'][0], corner)
+                self.assertEqual(last['origin'][1], 0)
 
     def test_wrap_leading_and_repeated_spaces(self):
         for text, expected in [('A  B', [0, 2]), (' B', [1]), ('  B', [0, 1])]:
