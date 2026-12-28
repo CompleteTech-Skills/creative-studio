@@ -11,6 +11,28 @@ sys.path.insert(0, str(ROOT / 'scripts'))
 
 
 class WorkflowTests(unittest.TestCase):
+    def test_compositor_cancels_superseded_runs_and_limits_job_time(self):
+        text = WORKFLOWS['vfx-compositor.yml']
+        self.assertIn('concurrency:\n  group: ${{ github.workflow }}-${{ github.ref }}\n'
+                      '  cancel-in-progress: true\n', text)
+        job = text.split('\n  compositor:\n', 1)[1]
+        self.assertRegex(job, r'(?m)^    timeout-minutes: [1-9]\d*$')
+
+    def test_compositor_delivery_and_numerical_suites_are_selected(self):
+        from verify_public_delivery import regression_modules
+        delivery = regression_modules('2d')
+        self.assertIn('test_vfx_compositor_delivery.py', delivery)
+        self.assertIn('test_vfx_compositor_fx.py', delivery)
+        job = WORKFLOWS['vfx-compositor.yml'].split('\n  compositor:\n', 1)[1]
+        self.assertIn("discover('tests/optional', pattern='test_vfx_compositor_fx.py')", job)
+        self.assertIn('sys.exit(not result.wasSuccessful() or bool(result.skipped) or result.testsRun == 0)', job)
+
+    def test_mouth_cue_export_tests_are_selected_for_2d(self):
+        from verify_public_delivery import load_module, regression_modules
+        name = 'test_lipsync_2d_export.py'
+        self.assertIn(name, regression_modules('2d'))
+        self.assertGreaterEqual(load_module(name).countTestCases(), 4)
+
     def test_no_workflow_repeats_a_merge(self):
         for name, text in WORKFLOWS.items():
             with self.subTest(name=name):
@@ -22,6 +44,17 @@ class WorkflowTests(unittest.TestCase):
             with self.subTest(name=name):
                 for runner in re.findall(r'(?m)^    runs-on: (.+)$', text):
                     self.assertRegex(runner, r'self-hosted|^macos-')
+
+    def test_foreground_runs_on_self_hosted_linux_with_native_checks(self):
+        text = WORKFLOWS['decomposition-foreground.yml']
+        for event in ('pull_request', 'workflow_dispatch'):
+            self.assertRegex(text, rf'(?m)^  {event}:$')
+        self.assertIn('group: ${{ github.workflow }}-${{ github.ref }}', text)
+        self.assertIn('cancel-in-progress: true', text)
+        self.assertIn('runs-on: [self-hosted, linux, x64, cs-linux]', text)
+        self.assertIn('-s tests -p test_decomposition_foreground.py ', text)
+        self.assertIn('-s tests/optional -p test_decomposition_foreground_backend.py ', text)
+        self.assertIn("HATCH_FOREGROUND_BACKEND_TEST: '1'", text)
 
     def test_every_job_has_a_time_limit(self):
         for name, text in WORKFLOWS.items():

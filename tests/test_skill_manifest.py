@@ -6,9 +6,9 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 # The strictest supported harness refuses a larger entry point at small context sizes.
 MAX_ENTRY_POINT_CHARS = 15_000
-REFERENCE_GUIDES = ('3d-foundations.md', 'cast-production.md', 'lookdev-gaffer.md',
-                    'rig-workflow.md', 'state-selection.md', 'style-selection.md',
-                    'vfx2d-bubbles.md')
+REFERENCE_GUIDES = ('3d-foundations.md', 'cast-production.md', 'decomposition-foreground.md',
+                    'lookdev-gaffer.md', 'rig-workflow.md', 'state-selection.md',
+                    'style-selection.md', 'vfx2d-bubbles.md')
 LINK = re.compile(r'\]\(([^)\s]+)\)')
 
 
@@ -56,6 +56,23 @@ class SkillManifestTests(unittest.TestCase):
             with self.subTest(guide=guide):
                 self.assertIn('references/' + guide, links)
 
+    def test_3d_foundations_keep_model_lighting_and_verification_guides(self):
+        foundations = self.skill.split("## 3D document foundations\n", 1)[1].split("\n## ", 1)[0]
+        self.assertNotRegex(foundations, r"(?m)^(?:<<<<<<<|=======|>>>>>>>)")
+        links = local_links(foundations)
+        for guide in (
+            "references/3d-animation-poses.md",
+            "references/model3d/ply.md",
+            "references/model3d/collider-vertex-limit-status.md",
+            "references/lookdev-gaffer.md",
+            "references/lookdev-hdri.md",
+            "references/render3d-verification.md",
+            "references/render3d-archives.md",
+            "references/model3d/blender-named-parts.md",
+        ):
+            with self.subTest(guide=guide):
+                self.assertIn(guide, links)
+
     def test_single_models_entry_links_all_model_guides(self):
         foundations = self.skill.split("## 3D document foundations\n", 1)[1].split("\n## ", 1)[0]
         entries = [line for line in self.skill.splitlines() if line.startswith("- **Models:**")]
@@ -70,6 +87,21 @@ class SkillManifestTests(unittest.TestCase):
     def test_reference_map_links_continuity_replay_guide(self):
         reference_map = self.skill.split('## Reference map\n', 1)[1].split('\n## ', 1)[0]
         self.assertIn('references/continuity-temporal.md', local_links(reference_map))
+
+    def test_reference_map_links_foreground_compositor_and_vector_guides(self):
+        reference_map = self.skill.split('## Reference map\n', 1)[1].split('\n## ', 1)[0]
+        links = local_links(reference_map)
+        for guide in ('decomposition-foreground.md', 'vfx2d-compositor.md', 'vector-rig2d-contracts.md'):
+            with self.subTest(guide=guide):
+                self.assertIn('references/' + guide, links)
+
+    def test_foreground_and_gaffer_guides_are_in_their_workflow_sections(self):
+        for heading, guide in (('Reference map', 'decomposition-foreground.md'),
+                               ('3D document foundations', 'lookdev-gaffer.md')):
+            with self.subTest(guide=guide):
+                self.assertIn(guide, REFERENCE_GUIDES)
+                section = self.skill.split(f'## {heading}\n', 1)[1].split('\n## ', 1)[0]
+                self.assertIn('references/' + guide, local_links(section))
 
     def test_foundations_link_pbr_preset_guide(self):
         foundations = self.skill.split('## 3D document foundations\n', 1)[1].split('\n## ', 1)[0]

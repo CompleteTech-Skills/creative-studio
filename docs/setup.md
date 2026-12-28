@@ -36,6 +36,7 @@ Install only the row you need. Ordinary 2D use needs no 3D package, Blender, Nod
 | **Full 3D rigging and contract suite** | `-r requirements-rig-test.txt` | The 3D packages, Pillow, defusedxml, Playwright and pygltflib |
 | **Render3D image verification and `--test-scope all`** | `-r requirements-render3d-test.txt` | The rig test packages plus OpenEXR and pypng |
 | Optional [image analysis](../references/decomposition-analysis.md) | `-r requirements-analysis.txt` | OpenCV |
+| Optional [foreground instance segmentation](../references/decomposition-foreground.md) on Linux with procfs | `-r requirements-foreground.txt` | CPU builds of Torch and Torchvision. Download the pinned Mask R-CNN checkpoint separately. |
 | Optional [PyBullet physics worker](../references/physics-backends.md) | `-r requirements-physics-pybullet.txt`, on Python 3.11 | PyBullet and its own NumPy |
 
 Give each row its own virtual environment. `requirements-delivery.txt` and `requirements-rig-test.txt` pin different versions, so pip cannot install them together. `requirements-test.txt` only lists the oldest 2D versions; no gate uses it, and it has no 3D packages.
