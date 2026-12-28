@@ -10,6 +10,18 @@ from pbr_library_swatches import swatch_metrics
 
 
 class SwatchMetricsTests(unittest.TestCase):
+    def test_numpy_comparison_mask(self):
+        pixels = np.array([[[1., 0., 0.], [0., 1., 1.]]])
+        mask = pixels[..., 0] > .5
+        self.assertEqual(swatch_metrics(pixels, mask),
+                         swatch_metrics(pixels, [[True, False]]))
+
+    def test_numeric_masks_are_rejected(self):
+        for dtype in (int, float, np.uint8, np.float32):
+            for value in (0, 1):
+                with self.subTest(dtype=dtype, value=value), self.assertRaises(ValueError):
+                    swatch_metrics([[(0., 0., 0.)]], [[dtype(value)]])
+
     def test_numpy_integer_channels(self):
         for dtype in (np.uint8, np.int8, np.uint16, np.int16):
             with self.subTest(dtype=dtype):

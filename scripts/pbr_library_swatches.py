@@ -6,6 +6,13 @@ import math
 from collections.abc import Mapping, Set
 from numbers import Integral, Real
 
+try:
+    from numpy import bool_ as numpy_bool
+except ImportError:
+    _BOOLEAN_TYPES = (bool,)
+else:
+    _BOOLEAN_TYPES = (bool, numpy_bool)
+
 
 def _ordered_length(value):
     """Require a sized, indexable container with meaningful positional order."""
@@ -42,7 +49,7 @@ def swatch_metrics(pixels, foreground):
                 raise ValueError('pixels and foreground must be rectangular and match')
             for x in range(width):
                 pixel, include = row[x], mask_row[x]
-                if type(include) is not bool or _ordered_length(pixel) != 3:
+                if not isinstance(include, _BOOLEAN_TYPES) or _ordered_length(pixel) != 3:
                     raise ValueError('mask must be boolean and pixels must be RGB')
                 values = [pixel[channel] for channel in range(3)]
                 if any(isinstance(v, bool) or not isinstance(v, Real) or
