@@ -16,8 +16,10 @@ import hashlib
 import io
 import json
 import math
+import os
 from pathlib import Path
 import re
+import stat
 import struct
 import sys
 import warnings
@@ -480,9 +482,16 @@ def squash_with_summary(image, squash_factor=1., *, shear_x=0., pivot_xy=None, l
 
 def _read(path, limit, label):
     path = Path(path)
-    if not path.is_file():    # a pipe or device has no size to check
+    # Avoid opening known devices. A FIFO can still replace the file before open.
+    if not path.is_file():
         raise ValueError(f'{path.name}: not a regular file')
-    with path.open('rb') as stream:
+
+    def open_input(name, flags):
+        return os.open(name, flags | getattr(os, 'O_NONBLOCK', 0))
+
+    with io.open(path, 'rb', opener=open_input) as stream:
+        if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+            raise ValueError(f'{path.name}: not a regular file')
         data = stream.read(limit + 1)
     if len(data) > limit:
         raise ValueError(f'{path.name}: {label} exceeds {limit} bytes')

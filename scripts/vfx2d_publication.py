@@ -32,14 +32,26 @@ def _pin_output_ancestor(ancestor, stack):
     missing = []
     while True:
         try:
-            pinned = stack.enter_context(pinned_directory(ancestor))
+            if os.name == 'nt':
+                pinned = stack.enter_context(pinned_directory(ancestor))
+            else:
+                # Have the OS traverse every component, including .. inside links.
+                named = ancestor.stat()
+            break
         except FileNotFoundError:
-            if ancestor == ancestor.parent:
+            # Only ordinary missing children can be created below the pin.
+            if ancestor == ancestor.parent or ancestor.name == '..' or ancestor.is_symlink():
                 raise
             missing.append(ancestor.name)
             ancestor = ancestor.parent
-        else:
-            return ancestor, pinned, reversed(missing)
+
+    if os.name != 'nt':
+        # Resolve aliases such as macOS /var only after validating the path.
+        ancestor = Path(os.path.realpath(ancestor, strict=True))
+        pinned = stack.enter_context(pinned_directory(ancestor))
+        if not os.path.samestat(named, os.fstat(pinned)):
+            raise OSError(errno.ESTALE, 'output ancestor changed before pinning')
+    return ancestor, pinned, reversed(missing)
 
 
 def _open_output_parent(ancestor, parent, missing, stack):
@@ -92,11 +104,8 @@ def output_files(destination):
         raise ValueError('output path must not contain a NUL character')
     if os.name == 'nt':
         destination = validate_destination(destination)
-    else:
-        if destination.name in ('', '..') or '\\' in destination.name:
-            raise ValueError('output must name a new folder using a single filename component')
-        # Admit ordinary parent aliases such as macOS /var before pinning the physical path.
-        destination = Path(os.path.realpath(destination.parent)) / destination.name
+    elif destination.name in ('', '..') or '\\' in destination.name:
+        raise ValueError('output must name a new folder using a single filename component')
     if destination.exists() or destination.is_symlink():
         raise ValueError(f'output already exists: {destination.name}; choose a new folder')
     with ExitStack() as stack:

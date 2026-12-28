@@ -632,6 +632,50 @@ class CommandTests(unittest.TestCase):
         self.assertIn('choose a new folder', err)
         self.assertEqual([path.name for path in (self.root / 'out').iterdir()], ['keep.txt'])
 
+    def test_output_traversal_requires_existing_directories(self):
+        (self.root / 'existing').mkdir()
+        prefixes = ['idle.png/..', 'missing/..', 'existing/../idle.png/..', 'idle.png/../existing/..']
+        if os.name == 'posix':
+            (self.root / 'invalid').symlink_to('idle.png/../existing')
+            (self.root / 'dangling').symlink_to('missing/../existing')
+            prefixes.extend(('invalid', 'dangling'))
+        for index, prefix in enumerate(prefixes):
+            with self.subTest(prefix=prefix):
+                code, out, err = self.run_command(output=f'{prefix}/poses-{index}/crouch')
+                self.assertEqual((code, out), (1, ''))
+                self.assertFalse(json.loads(err)['ok'])
+                for parent in (self.root, self.root / 'existing'):
+                    self.assertFalse((parent / f'poses-{index}').exists())
+                self.assertFalse((self.root / 'missing').exists())
+
+    if os.name == 'posix':
+        def test_output_alias_can_traverse_a_directory_and_add_children(self):
+            (self.root / 'work/old').mkdir(parents=True)
+            (self.root / 'alias').symlink_to('work/old')
+            code, _, err = self.run_command(output='alias/../poses/new/crouch')
+            self.assertEqual((code, err), (0, ''))
+            self.assertTrue((self.root / 'work/poses/new/crouch/sprite.png').is_file())
+            self.assertFalse((self.root / 'poses').exists())
+
+        def test_output_alias_cannot_redirect_the_pin_after_validation(self):
+            for name in ('original', 'other'):
+                (self.root / name).mkdir()
+            alias = self.root / 'alias'
+            alias.symlink_to('original')
+            realpath = os.path.realpath
+
+            def redirect(path, *args, **kwargs):
+                if Path(path) == alias:
+                    alias.unlink()
+                    alias.symlink_to('other')
+                return realpath(path, *args, **kwargs)
+
+            with mock.patch.object(os.path, 'realpath', redirect):
+                code, out, err = self.run_command(output='alias/pose')
+            self.assertEqual((code, out), (1, ''))
+            self.assertFalse(json.loads(err)['ok'])
+            self.assertEqual(list((self.root / 'other').iterdir()), [])
+
     def test_an_output_that_appears_during_the_run_is_kept(self):
         def racing(*arguments, **options):
             (self.root / 'out').mkdir()
@@ -860,6 +904,33 @@ class CommandTests(unittest.TestCase):
         for source in sources:
             self.assertIn('not a regular file', self.run_command(source=source)[2])
             self.assertIn('not a regular file', self.run_command('--lattice', str(source))[2])
+
+    if hasattr(os, 'mkfifo'):
+        def test_input_replaced_by_a_pipe_at_open(self):
+            # The audit event precedes the actual open for both Path.open and os.open.
+            # Isolate the hook and bound the wait if the open ever blocks again.
+            code = """
+import os, sys
+from scripts.vfx2d_squash import main
+
+target = sys.argv.pop(1)
+def replace(event, args):
+    if event == 'open' and args[0] == target and os.path.isfile(target):
+        os.unlink(target)
+        os.mkfifo(target)
+
+sys.addaudithook(replace)
+raise SystemExit(main())
+"""
+            for target, extra in ((self.lattice, ['--lattice', str(self.lattice)]), (self.sprite, [])):
+                with self.subTest(target=target.name):
+                    result = subprocess.run([sys.executable, '-c', code, str(target), '--input', str(self.sprite),
+                                             '--output', str(self.root / 'out'), *extra], cwd=ROOT,
+                                            capture_output=True, text=True, timeout=5)
+                    self.assertTrue(target.is_fifo())
+                    self.assertEqual((result.returncode, result.stdout), (1, ''))
+                    self.assertEqual(json.loads(result.stderr), {'ok': False, 'error': f'{target.name}: not a regular file'})
+                    self.assertFalse((self.root / 'out').exists())
 
     def test_runs_without_optional_packages(self):
         code = ('import sys\n'
