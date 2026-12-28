@@ -1,0 +1,45 @@
+import {Box3, MathUtils, Quaternion, Vector3} from './vendor/build/three.module.min.js';
+
+/* Inputs are already evaluated: their matrixWorld and bone transforms must be current.
+   Extents are world-axis aligned, so placement changes do not affect their sizes.
+   Counts are position entries and complete triangles, summed per mesh. Deltas are B - A. */
+function measure(root) {
+  let vertices = 0, triangles = 0;
+  const box = new Box3(), point = new Vector3(), bones = new Map();
+  root.traverse(object => {
+    if (object.isBone) {
+      const id = object.userData.hatchBone?.id || object.name || '';
+      if (!bones.has(id)) bones.set(id, []);
+      bones.get(id).push(object);
+    }
+    if (!object.isMesh || !object.geometry?.attributes.position) return;
+    const geometry = object.geometry, count = geometry.attributes.position.count;
+    vertices += count;
+    triangles += Math.floor((geometry.index?.count ?? count) / 3);
+    for (let i = 0; i < count; i++) {
+      object.getVertexPosition(i, point).applyMatrix4(object.matrixWorld);
+      box.expandByPoint(point);
+    }
+  });
+  return {metrics: {vertices, triangles, extents: box.isEmpty() ? [0, 0, 0] : box.getSize(new Vector3()).toArray()}, bones};
+}
+
+/* Local bone identity follows the viewer's hatchBone id, falling back to name.
+   Duplicate or unnamed IDs are ambiguous, never compared or called unmatched. */
+export function comparePoses(rootA, rootB) {
+  const left = measure(rootA), right = measure(rootB), a = left.metrics, b = right.metrics;
+  const ids = [...new Set([...left.bones.keys(), ...right.bones.keys()])].sort();
+  const joints = [], ambiguous = [], unmatched = {a: [], b: []};
+  for (const id of ids) {
+    const as = left.bones.get(id) || [], bs = right.bones.get(id) || [];
+    if (!id || as.length > 1 || bs.length > 1) { ambiguous.push(id); continue; }
+    if (!as.length) { unmatched.b.push(id); continue; }
+    if (!bs.length) { unmatched.a.push(id); continue; }
+    const qa = new Quaternion().copy(as[0].quaternion).normalize();
+    const qb = new Quaternion().copy(bs[0].quaternion).normalize();
+    const degrees = MathUtils.radToDeg(2 * Math.acos(Math.min(1, Math.abs(qa.dot(qb)))));
+    joints.push({id, degrees, flagged: degrees > 1});
+  }
+  return {a, b, delta: {vertices: b.vertices - a.vertices, triangles: b.triangles - a.triangles,
+    extents: b.extents.map((value, i) => value - a.extents[i])}, joints, ambiguous, unmatched};
+}
