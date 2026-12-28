@@ -13,6 +13,7 @@ Constrained FABRIK is iterative and may stop at a local minimum; its residual
 is authoritative even when the iteration budget is exhausted.
 """
 from dataclasses import dataclass
+from fractions import Fraction
 import math
 
 
@@ -92,6 +93,13 @@ def solve_two_link(joints, target, *, bend_sign=1, root=None):
     points, target, root, lengths = _input(joints, target, root)
     if len(lengths) != 2 or type(bend_sign) is not int or bend_sign not in (-1, 1):
         raise ValueError('two links and a bend sign of +1 or -1 are required')
+    if root == points[0] and target == points[-1]:
+        # Test the supplied bend exactly so a nearly straight pin cannot
+        # round to the wrong side. A collinear pin admits either sign.
+        (rx, ry), (ex, ey), (tx, ty) = (map(Fraction, p) for p in points)
+        if bend_sign * ((tx-rx)*(ey-ry) - (ty-ry)*(ex-rx)) >= 0:
+            return _result(points, target, 1, lengths)
+
     a, b = lengths
     dx, dy = target[0] - root[0], target[1] - root[1]
     distance = math.hypot(dx, dy)
@@ -99,17 +107,19 @@ def solve_two_link(joints, target, *, bend_sign=1, root=None):
     short, long = sorted(lengths)
     offset = distance - long
     # Subtract the two larger sides first so a tiny third side survives.
-    folded = distance <= long-short if distance < long/2 else offset <= -short
-    if folded:
-        reach = long-short
-        along = a if a >= b else -a
+    inner_gap = distance - (long-short) if distance < long/2 else offset + short
+    tip = target
+    if inner_gap <= 0 or offset >= short:
+        projection = -short if inner_gap <= 0 else short
         height = 0.0
-    elif offset >= short:
-        reach = long+short
-        along = a
-        height = 0.0
+        if inner_gap < 0 or offset > short:
+            reach = long + projection
+            # Recover the part of the short link lost in the sum. It can
+            # be significant again when the root cancels most of the reach.
+            correction = projection - (reach - long)
+            tip = tuple((coord + reach*u) + correction*u
+                        for coord, u in zip(root, direction))
     else:
-        reach = distance
         # Factor the cosine rule around the nearly equal sides. Near the
         # root those are the links, otherwise use the target and long link.
         if distance < long/2:
@@ -117,12 +127,12 @@ def solve_two_link(joints, target, *, bend_sign=1, root=None):
         else:
             projection = offset + ((short-offset)/distance) * (short/2+offset/2)
         projection = max(-short, min(short, projection))
-        along = projection if a <= b else distance-projection
         height = math.sqrt(short-projection) * math.sqrt(short+projection)
+    # Apply the short link's whole offset before rounding to world coordinates.
+    anchor, along = (root, projection) if a <= b else (tip, -projection)
     height *= bend_sign
-    elbow = (root[0] + along*direction[0] - height*direction[1],
-             root[1] + along*direction[1] + height*direction[0])
-    tip = (root[0] + reach*direction[0], root[1] + reach*direction[1])
+    elbow = (anchor[0] + (along*direction[0] - height*direction[1]),
+             anchor[1] + (along*direction[1] + height*direction[0]))
     return _result((root, elbow, tip), target, 1, lengths)
 
 

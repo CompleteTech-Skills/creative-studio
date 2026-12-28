@@ -64,6 +64,58 @@ class PlanarIKTests(unittest.TestCase):
                     self.assertGreater(sign * result.joints[1][1], 0)
                     solve_two_link(result.joints, (4096, 0), bend_sign=sign)
 
+    def test_two_link_reuses_diagonal_pin(self):
+        for sign in (1, -1):
+            with self.subTest(sign=sign):
+                target = (3000 + 2**-18, sign * 4000)
+                chain = ((0, 0), (3000, sign * 4000), target)
+                result = solve_two_link(chain, target, bend_sign=sign)
+                self.assertEqual(result.joints, chain)
+                self.assertEqual(result.residual, 0)
+
+    def test_two_link_rebuilds_diagonal_pin_from_short_link(self):
+        short = 2**-18
+        for sign in (1, -1):
+            with self.subTest(sign=sign):
+                target = (3000 + short, sign * 4000)
+                chain = [(0, 0), (5000, 0), (5000, short)]
+                result = solve_two_link(chain, target, bend_sign=sign)
+                self.assertEqual(result.joints[-1], target)
+                self.assertEqual(result.residual, 0)
+                x, y = result.joints[1]
+                self.assertGreater(sign * (target[0]*y - target[1]*x), 0)
+                self.assertTrue(math.isclose(math.hypot(x, y), 5000, rel_tol=1e-8))
+                self.assertTrue(math.isclose(math.dist((x, y), target), short, rel_tol=1e-8))
+
+    def test_two_link_keeps_reachable_target_exact(self):
+        # Normalizing and rescaling (2, 5) rounds its x coordinate down.
+        target = (2, 5)
+        for chain in ([(0, 0), (4, 0), (7, 0)],
+                      [(0, 0), (1, 2.5), (2, 0)],
+                      [(0, 0), (4, 10), (6, 5)]):
+            with self.subTest(chain=chain):
+                result = solve_two_link(chain, target)
+                self.assertEqual(result.joints[-1], target)
+                self.assertEqual(result.residual, 0)
+
+    def test_two_link_clamps_short_link_near_origin(self):
+        short = 1e-13
+        chain = [(4096, 0), (0, 0), (short, 0)]
+        for side in (1, -1):
+            with self.subTest(side=side):
+                result = solve_two_link(chain, (side, 0))
+                self.assertEqual(result.joints, (chain[0], chain[1], (side*short, 0)))
+                self.assertEqual(result.residual, 1-short)
+
+    def test_two_link_pin_respects_new_bend_and_root(self):
+        chain = [(0, 0), (2, 0), (2, 2)]
+        mirrored = solve_two_link(chain, chain[-1], bend_sign=1)
+        self.assert_pose(mirrored, [2, 2], chain[-1], 0)
+        x, y = mirrored.joints[1]
+        self.assertGreater(y, x)
+        moved = solve_two_link(chain, chain[-1], root=(2, -2), bend_sign=-1)
+        self.assertEqual(moved.joints, ((2, -2), (2, 0), (2, 2)))
+
     def test_world_precision_cannot_preserve_link(self):
         root = (0, 4096)
         target = (4096, 4096)
