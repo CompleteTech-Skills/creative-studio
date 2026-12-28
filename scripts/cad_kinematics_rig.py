@@ -16,8 +16,9 @@ from rig_skeleton import validate_skeleton
 def compile_revolute_constraints(assembly: dict, skeleton: dict, link_to_bone: dict) -> list[dict]:
     """Validate matching trees and return ordered, native hinge constraints.
 
-    Pivot matching uses an absolute tolerance of one micrometer. Authoring
-    angles are passed unchanged to the native constraint validator.
+    Pivot matching uses an absolute tolerance of one micrometer. The native
+    hinges lock local translation and scale to rest as well as limiting rotation.
+    Authoring angles are passed unchanged to the native constraint validator.
     """
     validate_contract(assembly, 'cad-assembly')
     validate_skeleton(skeleton)
@@ -48,5 +49,6 @@ def compile_revolute_constraints(assembly: dict, skeleton: dict, link_to_bone: d
         axis = rotation.T @ np.asarray(joint['axis'], dtype=float)
         lower, upper = joint['limits']['angular_rad']
         constraints.append(dict(schema_version=1, id=joint['id'], bone=bone['id'], type='hinge',
-                                axis=axis.tolist(), minimum=lower, maximum=upper))
+                                axis=axis.tolist(), minimum=lower, maximum=upper,
+                                lock_translation_scale=True))
     return constraint_order(skeleton, constraints)

@@ -21,6 +21,8 @@ def constraint_order(skeleton: dict, constraints: list[dict]) -> list[dict]:
         require(c['id'] not in ids, 'RIG_CONSTRAINT_ID', 'Constraint IDs must be unique.')
         ids.add(c['id'])
         require(c['bone'] in bones, 'RIG_CONSTRAINT_REFERENCE', 'Constraint bone is missing.')
+        require(not c.get('lock_translation_scale', False) or c['type'] == 'hinge',
+                'RIG_CONSTRAINT_TYPE', 'Translation and scale locking requires a hinge.')
         if c['type'] in ('hinge', 'swing-twist', 'translation'):
             require('minimum' in c and 'maximum' in c and c['minimum'] <= c['maximum'],
                     'RIG_CONSTRAINT_RANGE', 'Constraint limits must be ordered.')
@@ -106,7 +108,11 @@ def _at_swing_limit(rotation: np.ndarray, maximum: float) -> np.ndarray:
 
 def apply_constraints(skeleton: dict, pose: dict, constraints: list[dict], *, ordered=False,
                       frame_diagnostics=nullcontext) -> tuple[dict, list[dict]]:
-    """Apply a batch, with optional diagnostic contexts for world frame reads."""
+    """Apply a batch, with optional diagnostic contexts for world frame reads.
+
+    Hinges with lock_translation_scale restore both local properties to rest.
+    Ordinary hinges only constrain rotation.
+    """
     result = deepcopy(pose)
     bones = {b['id']: b for b in skeleton['bones']}
     changes = []
@@ -120,6 +126,9 @@ def apply_constraints(skeleton: dict, pose: dict, constraints: list[dict], *, or
         axis = c.get('axis', [0, 1, 0])
         kind = c['type']
         if kind in ('hinge', 'swing-twist'):
+            if kind == 'hinge' and c.get('lock_translation_scale', False):
+                values['translation'] = list(bone['rest']['translation'])
+                values['scale'] = list(bone['rest']['scale'])
             swing, twist = swing_twist(delta, axis)
             angle = clamp_twist(signed_twist(twist, axis), c['minimum'], c['maximum'])
             if kind == 'hinge':swing = np.array(IDENTITY_Q)

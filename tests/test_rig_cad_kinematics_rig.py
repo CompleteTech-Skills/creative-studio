@@ -1,5 +1,7 @@
 import copy
+import json
 import math
+from pathlib import Path
 import unittest
 
 import numpy as np
@@ -7,6 +9,7 @@ import numpy as np
 from test_rig_cad_kinematics_contracts import assembly
 from cad_kinematics_rig import compile_revolute_constraints
 from rig_constraints import apply_constraints
+from rig_contracts import schemas
 from rig_errors import RigError
 from rig_math import axis_angle, qmul, transform_points
 from rig_skeleton import evaluate_fk, neutral_pose, skeleton_from_heads
@@ -82,6 +85,43 @@ class CadRigTests(unittest.TestCase):
             with self.subTest(a=a, mapping=mapping):
                 with self.assertRaises(RigError):
                     compile_revolute_constraints(a, s, mapping)
+
+    def test_translation_and_scale_overrides_are_locked(self):
+        constraints = json.loads(json.dumps(self.compile()))
+        rest = evaluate_fk(self.skeleton)
+        bone = next(b for b in self.skeleton['bones'] if b['id'] == 'arm')
+        for override in ({'translation': [5, -2, 7]}, {'scale': [2, .5, 3]},
+                         {'translation': [5, -2, 7], 'scale': [2, .5, 3]}):
+            with self.subTest(override=override):
+                pose = neutral_pose(self.skeleton)
+                pose['bones']['arm'] = dict(override, rotation=bone['rest']['rotation'])
+                original = copy.deepcopy(pose)
+                constrained, changes = apply_constraints(self.skeleton, pose, constraints)
+                self.assertEqual(pose, original)
+                self.assertTrue(any(change['bone'] == 'arm' for change in changes))
+                np.testing.assert_allclose(evaluate_fk(self.skeleton, constrained)['arm'], rest['arm'], atol=1e-8)
+
+    def test_ordinary_hinge_keeps_translation_and_scale(self):
+        constraints = self.compile()
+        for constraint in constraints:
+            constraint.pop('lock_translation_scale', None)
+        pose = neutral_pose(self.skeleton)
+        pose['bones']['arm'] = {'translation': [5, -2, 7], 'scale': [2, .5, 3]}
+        constrained, _ = apply_constraints(self.skeleton, pose, constraints)
+        self.assertEqual(constrained['bones']['arm']['translation'], [5, -2, 7])
+        self.assertEqual(constrained['bones']['arm']['scale'], [2, .5, 3])
+
+    def test_lock_flag_rejects_other_constraint_types(self):
+        constraints = self.compile()
+        constraints[0]['type'] = 'translation'
+        with self.assertRaises(RigError):
+            apply_constraints(self.skeleton, neutral_pose(self.skeleton), constraints)
+
+    def test_published_rig_schemas_match_contract(self):
+        profiles = Path(__file__).resolve().parents[1] / 'profiles'
+        for name, schema in schemas().items():
+            with self.subTest(schema=name):
+                self.assertEqual(json.loads((profiles / name).read_text(encoding='utf-8')), schema)
 
 
 def rotation(axis, angle):

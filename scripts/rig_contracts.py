@@ -82,7 +82,7 @@ def definitions() -> dict:
                                         'aim', 'copy-rotation', 'copy-position']},
                          axis=vec, minimum=num, maximum=num, swing=positive, target=identifier,
                          point=vec, influence=dict(type='number', minimum=0, maximum=1),
-                         axes=arr({'enum': [0, 1, 2]}, 1, 3)),
+                         lock_translation_scale=boolean, axes=arr({'enum': [0, 1, 2]}, 1, 3)),
                      ['schema_version', 'id', 'bone', 'type'])
     ik = obj(dict(schema_version={'const': 1}, id=identifier, bones=arr(identifier, 3, 256),
                   solver={'enum': ['two-bone', 'fabrik']}, pole=vec,

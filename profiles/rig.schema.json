@@ -734,6 +734,9 @@
                 "minimum": 0,
                 "maximum": 1
               },
+              "lock_translation_scale": {
+                "type": "boolean"
+              },
               "axes": {
                 "type": "array",
                 "items": {
@@ -1137,6 +1140,9 @@
                 "minimum": 0,
                 "maximum": 1
               },
+              "lock_translation_scale": {
+                "type": "boolean"
+              },
               "axes": {
                 "type": "array",
                 "items": {
@@ -1313,6 +1319,9 @@
           "type": "number",
           "minimum": 0,
           "maximum": 1
+        },
+        "lock_translation_scale": {
+          "type": "boolean"
         },
         "axes": {
           "type": "array",
@@ -4049,6 +4058,9 @@
                     "type": "number",
                     "minimum": 0,
                     "maximum": 1
+                  },
+                  "lock_translation_scale": {
+                    "type": "boolean"
                   },
                   "axes": {
                     "type": "array",
