@@ -25,16 +25,64 @@ def _multiply(left, right):
     return [a*e+c*f, b*e+d*f, a*g+c*h, b*g+d*h]
 
 
-def _translation_error(anchor, position, scale, rotation, expected):
-    # Recover position - R*S*anchor without rounding away the error itself.
+def _apply(matrix, point):
+    a, b, c, d, e, f = matrix
+    x, y = point
+    return [a*x + c*y + e, b*x + d*y + f]
+
+
+def _compose(parent, child):
+    return _multiply(parent[:4], child[:4]) + _apply(parent, child[4:])
+
+
+def _reconstruct(anchor, position, scale, rotation):
+    # Keep the emitted numbers exact after evaluating the rotation so that
+    # cancellation in the hierarchy cannot hide a displacement.
     angle = math.radians(rotation)
     cosine, sine = Fraction(math.cos(angle)), Fraction(math.sin(angle))
-    px, py = anchor
-    x = Fraction(scale[0])*px/100
-    y = Fraction(scale[1])*py/100
-    actual = [Fraction(position[0]) - cosine*x + sine*y,
-              Fraction(position[1]) - sine*x - cosine*y]
-    return [v - target for v, target in zip(actual, expected)]
+    sx, sy = (Fraction(value)/100 for value in scale)
+    linear = [cosine*sx, sine*sx, -sine*sy, cosine*sy]
+    offset = _apply(linear + [0, 0], list(map(Fraction, anchor)))
+    return linear + [Fraction(p) - v for p, v in zip(position, offset)]
+
+
+def _check_precision(dx, dy, what):
+    # One thousandth of a composition pixel.
+    if dx*dx + dy*dy > Fraction(1, 1_000_000):
+        raise ValueError(f'{what} loses precision at composition scale')
+
+
+def _check_artwork(paths, bones, transforms):
+    # Bones need not be in parent order. Compose both chains once, including
+    # the translations of descendants of a rounded rotation or scale.
+    worlds = {}
+    for path in paths:
+        current = path['bone']
+        chain = []
+        while current is not None and current not in worlds:
+            chain.append(current)
+            current = bones[current]['parent']
+        for key in reversed(chain):
+            source, emitted = transforms[key]
+            if current is not None:
+                parent, exported_parent = worlds[current]
+                source = _compose(parent, source)
+                emitted = _compose(exported_parent, emitted)
+            worlds[key] = source, emitted
+            current = key
+        source, emitted = worlds[path['bone']]
+        for contour in path['outline']:
+            for vertex in contour['vertices']:
+                point = vertex['point']
+                for key in ('point', 'handle_in', 'handle_out'):
+                    target = vertex[key]
+                    original = list(map(Fraction, target))
+                    # Lottie stores handles as rounded offsets from the vertex.
+                    recovered = original if key == 'point' else [
+                        Fraction(p) + Fraction(h - p) for p, h in zip(point, target)]
+                    x, y = _apply(source, original)
+                    u, v = _apply(emitted, recovered)
+                    _check_precision(u - x, v - y, 'Path geometry')
 
 
 def _similar(matrix):
@@ -132,6 +180,7 @@ def export_lottie(rig, profile):
                 raise ValueError('Uniform stroke under nonuniform transform is unsupported')
             if stroke['width_mode'] == 'fixed' and (not _similar(matrix) or not math.isclose(math.hypot(*matrix[:2]), fit, rel_tol=1e-9, abs_tol=0.0)):
                 raise ValueError('Fixed stroke under scaling is unsupported')
+    transforms = {}
     layers = []
     for bone in rig['bones']:
         a, b, c, d, e, f = bone['matrix']
@@ -152,7 +201,11 @@ def export_lottie(rig, profile):
         scale = [sx*100, sy*100]
         if not all(map(math.isfinite, position + scale)):
             raise ValueError('Non-finite bone transform')
-        dx, dy = _translation_error(bone['pivot'], position, scale, rotation, translation)
+        emitted = _reconstruct(bone['pivot'], position, scale, rotation)
+        factor = Fraction(fit) if bone['parent'] is None else 1
+        source = [Fraction(value)*factor for value in (a, b, c, d)] + translation
+        transforms[bone['id']] = source, emitted
+        dx, dy = emitted[4] - translation[0], emitted[5] - translation[1]
         if bone['parent'] is not None and (dx or dy):
             # Only ancestors magnify this error. Root positions already include fit.
             parent = world(bone['parent'])
@@ -160,9 +213,7 @@ def export_lottie(rig, profile):
                 raise ValueError('Non-finite parent transform')
             u, v, w, z = map(Fraction, parent)
             dx, dy = u*dx + w*dy, v*dx + z*dy
-        # Bound displacement to one thousandth of a composition pixel per layer.
-        if dx*dx + dy*dy > Fraction(1, 1_000_000):
-            raise ValueError('Bone translation loses precision at composition scale')
+        _check_precision(dx, dy, 'Bone translation')
         layer = {'ty': 4, 'ind': indices[bone['id']], 'nm': names[bone['id']],
                  'ks': _transform(bone['pivot'][:], position, scale, rotation),
                  'ip': 0, 'op': 1, 'st': 0, 'sr': 1,
@@ -170,6 +221,7 @@ def export_lottie(rig, profile):
         if bone['parent'] is not None:
             layer['parent'] = indices[bone['parent']]
         layers.append(layer)
+    _check_artwork(rig['paths'], bones, transforms)
     # Layers are front-to-back; bones without artwork can sit anywhere.
     order = {bone_id: i for i, bone_id in enumerate(dict.fromkeys(p['bone'] for p in rig['paths']))}
     layers.sort(key=lambda layer: order.get(rig['bones'][layer['ind']-1]['id'], -1), reverse=True)

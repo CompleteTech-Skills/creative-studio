@@ -6,6 +6,7 @@ import sys
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
+from vector_rig2d_contracts import validate_contract
 from export_lottie_json import export_lottie, validate_lottie
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -181,6 +182,48 @@ class LottieTests(unittest.TestCase):
                 scale = export_lottie(rig, profile)['layers'][0]['ks']['s']['k']
                 self.assertAlmostEqual(scale[0], 100)
                 self.assertAlmostEqual(scale[1], sign*100)
+
+    def test_zero_pivot_world_precision(self):
+        rig, profile = fixtures()
+        body, head = rig['bones']
+        body.update(pivot=[0, 0], matrix=[1e6, 0, 0, 1, 0, 0])
+        zoom = dict(body, id='zoom', parent='body', svg_id=None)
+        joint = dict(zoom, id='joint', parent='zoom', matrix=[1e5, 0, 0, 1, 0, 0])
+        head.update(parent='joint', pivot=[0, 0], matrix=[1e-17, 1, -1, 1e-17, 0, 0])
+        rig['bones'] = [body, zoom, joint, head]
+        path = rig['paths'][1]
+        rig['paths'] = [path]
+        path['stroke'] = None
+        points = [[80, 0], [120, 0], [120, 4e-16], [80, 4e-16]]
+        vertices = [dict(point=p, handle_in=p, handle_out=p, mode='corner') for p in points]
+        path['outline'] = [dict(closed=True, vertices=vertices)]
+        # The near-quarter turn maps (100, 0) to (100, 100) before rounding.
+        validate_contract(rig)
+        with self.assertRaisesRegex(ValueError, 'precision'):
+            export_lottie(rig, profile)
+
+        # Put the rotation on a parent with no artwork. Only the control
+        # points reach far enough from the origin to reveal the error.
+        rig['bones'].append(dict(zoom, id='leaf', parent='head', matrix=[1, 0, 0, 1, 0, 0]))
+        path['bone'] = 'leaf'
+        for point in points:
+            point[0] *= 1e-8
+        export_lottie(rig, profile)
+        for handle in ('handle_in', 'handle_out'):
+            with self.subTest(handle=handle):
+                vertices[1][handle] = [100, 0]
+                validate_contract(rig)
+                with self.assertRaisesRegex(ValueError, 'precision'):
+                    export_lottie(rig, profile)
+                vertices[1][handle] = vertices[1]['point']
+
+        # Rounding the parent scale to a percentage also changes how the
+        # child translation cancels the parent's offset.
+        head['matrix'] = [1.1, 0, 0, 1, -110, 0]
+        rig['bones'][-1]['matrix'] = [1e-12, 0, 0, 1e-12, 100, 0]
+        validate_contract(rig)
+        with self.assertRaisesRegex(ValueError, 'precision'):
+            export_lottie(rig, profile)
 
     def test_small_shear_amplified_by_parent(self):
         rig, profile = fixtures()
