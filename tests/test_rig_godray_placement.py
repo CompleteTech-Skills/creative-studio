@@ -32,6 +32,20 @@ class BlockerPlacementTests(unittest.TestCase):
         self.assertTrue(self.intersects([0, 0, -2], [4, 0, 0], [0, .25, 0]))
         self.assertTrue(self.intersects([0, 0, -2], [4, 0, 0], [0, 4, 0]))
 
+    def test_clipped_corner_contact_and_gap(self):
+        # The inner edge lies on 64x + y = 130 and meets the frustum only
+        # at (2, 2, -2). Moving it up separates it from the top plane.
+        projection = self.projection
+        for scale in (1., 1e-12, 1e12):
+            self.projection = projection * scale
+            for length in (133., 2.0 ** 40):
+                u = [-length / 64, length, 0]
+                v = [1, 1/64, 0]
+                for gap in (0., 1e-9):
+                    with self.subTest(scale=scale, length=length, gap=gap):
+                        center = [3.03125, 1/64 + gap, -2]
+                        self.assertEqual(self.intersects(center, u, v), gap == 0)
+
     def test_near_plane_crossing_and_far_rejection(self):
         self.assertTrue(self.intersects([0, 0, -1], [0.2, 0, 0], [0, 0.2, 0.5]))
         self.assertFalse(self.intersects([0, 0, -.4], [.2, 0, 0], [0, .2, 0]))

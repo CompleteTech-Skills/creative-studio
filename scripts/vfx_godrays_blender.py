@@ -4,11 +4,16 @@ Coordinates are canonical Y-up world meters, with the camera looking along
 local -Z. This module checks geometry only; it does not import Blender,
 select lights, configure Cycles or verify rendered shadows.
 """
+from fractions import Fraction
 import math
 
 import numpy as np
 
 import camera3d_math
+
+
+def _exact_vector(values):
+    return np.array([Fraction(float(value)) for value in values])
 
 
 def blocker_intersects_frustum(center, half_u, half_v, world_matrix, projection_matrix):
@@ -48,12 +53,23 @@ def blocker_intersects_frustum(center, half_u, half_v, world_matrix, projection_
         world_error = np.array([.5 * (math.ulp(c) + math.ulp(t))
                                 for c, t in zip(center, translation)])
         camera_u, camera_v = inverse_rotation @ u, inverse_rotation @ v
+        if not np.isfinite([camera_center, camera_u, camera_v]).all():
+            raise ValueError('blocker projection must be finite')
+
+        # For this small polygon, keep the camera-space values exact through
+        # corner construction and every cut. A long edge can lose a small
+        # offset at its endpoints or amplify rounding at the next plane.
+        camera_center = _exact_vector(camera_center)
+        camera_u, camera_v = _exact_vector(camera_u), _exact_vector(camera_v)
         corners = [camera_center - camera_u - camera_v,
                    camera_center + camera_u - camera_v,
                    camera_center + camera_u + camera_v,
                    camera_center - camera_u + camera_v]
-        polygon = [np.r_[corner, 1.] for corner in corners]
-        projected = np.asarray(polygon) @ projection.T
+        polygon = [np.r_[corner, 1] for corner in corners]
+        try:
+            projected = np.asarray(polygon, dtype=float) @ projection.T
+        except OverflowError as exc:
+            raise ValueError('blocker projection must be finite') from exc
     if not np.isfinite(projected).all():
         raise ValueError('blocker projection must be finite')
 
@@ -67,19 +83,20 @@ def blocker_intersects_frustum(center, half_u, half_v, world_matrix, projection_
             # Combine the projection rows first so shared terms cancel (in
             # particular at the far plane), then bound error along this normal.
             plane = projection[3] + sign * projection[axis]
+            exact_plane = _exact_vector(projection[3]) + sign * _exact_vector(projection[axis])
             normal = plane[:3] @ inverse_rotation
             translation_error = np.abs(normal) @ world_error
             # Camera3D's depth coefficients round during construction (sum,
             # difference, division and optional scaling). Allow four unit
             # roundoffs before row cancellation. The w row is exact. Bound
-            # dot product error separately using the combined plane terms.
+            # camera-space input rounding using the combined plane terms.
             eps = np.finfo(float).eps
             error_weights = eps * (2 * np.abs(projection[axis]) + 8 * np.abs(plane))
 
             def plane_distance(point):
-                distance = plane @ point
-                tolerance = translation_error + error_weights @ np.abs(point)
-                return 0.0 if abs(distance) <= tolerance else distance
+                distance = exact_plane @ point
+                tolerance = translation_error + error_weights @ np.abs(point.astype(float))
+                return 0 if abs(distance) <= tolerance else distance
 
             clipped = []
             previous = polygon[-1]
