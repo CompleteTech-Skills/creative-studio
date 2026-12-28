@@ -114,6 +114,8 @@ def apply_constraints(skeleton: dict, pose: dict, constraints: list[dict], *, or
     Ordinary hinges only constrain rotation.
     """
     result = deepcopy(pose)
+    # deepcopy preserves aliases, but constraint writes must stay local to each bone.
+    result['bones'] = {name: dict(channels) for name, channels in result['bones'].items()}
     bones = {b['id']: b for b in skeleton['bones']}
     changes = []
     batch = list(constraints) if ordered else constraint_order(skeleton, constraints)

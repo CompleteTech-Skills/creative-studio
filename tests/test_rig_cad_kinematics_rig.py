@@ -101,6 +101,19 @@ class CadRigTests(unittest.TestCase):
                 self.assertTrue(any(change['bone'] == 'arm' for change in changes))
                 np.testing.assert_allclose(evaluate_fk(self.skeleton, constrained)['arm'], rest['arm'], atol=1e-8)
 
+    def test_shared_overrides_preserve_sibling_pivots(self):
+        constraints = self.compile()
+        rest = evaluate_fk(self.skeleton)
+        pose = neutral_pose(self.skeleton)
+        pose['bones'] = dict.fromkeys(['arm', 'other'], {})
+        for source in (pose, json.loads(json.dumps(pose))):
+            with self.subTest(shared=source is pose):
+                constrained, _ = apply_constraints(self.skeleton, source, constraints)
+                world = evaluate_fk(self.skeleton, constrained)
+                for name in ('arm', 'other'):
+                    np.testing.assert_allclose(world[name][:3, 3], rest[name][:3, 3], atol=1e-8)
+                    self.assertEqual(source['bones'][name], {})
+
     def test_locked_hinge_restores_pivot_before_aim(self):
         constraints = self.compile()
         rest = evaluate_fk(self.skeleton)['arm']
