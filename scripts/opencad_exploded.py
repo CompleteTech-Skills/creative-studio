@@ -48,17 +48,22 @@ def _midpoint(a, b):
     return float((Fraction(a) + Fraction(b)) / 2)
 
 
-def _radial_direction(a, b):
-    # Twice the center difference stays exact even when the two midpoints
-    # round to the same float. Scale before conversion to avoid overflow.
-    delta = [(b_lo.exact + b_hi.exact) - (a_lo.exact + a_hi.exact)
-             for a_lo, a_hi, b_lo, b_hi in zip(*a, *b)]
-    scale = max(map(abs, delta))
+def _unit_direction(vector):
+    # Scale before float conversion so the norm stays between 1 and sqrt(3).
+    scale = max(map(abs, vector))
     if not scale:
-        return (1.0, 0.0, 0.0)
-    scaled = [float(x / scale) for x in delta]
+        return None
+    scaled = [float(x / scale) for x in vector]
     length = math.hypot(*scaled)
     return tuple(x / length for x in scaled)
+
+
+def _radial_direction(a, b):
+    # Twice the center difference stays exact even when the two midpoints
+    # round to the same float.
+    delta = [(b_lo.exact + b_hi.exact) - (a_lo.exact + a_hi.exact)
+             for a_lo, a_hi, b_lo, b_hi in zip(*a, *b)]
+    return _unit_direction(delta) or (1.0, 0.0, 0.0)
 
 
 def _retry_limit(initial, component, clearance):
@@ -115,11 +120,9 @@ def explode(parts, factor=1.0, *, clearance=0.01, max_moves=10000):
         _check_extents(*bounds, lo, hi)
         axis = None
         if 'axis' in part:
-            axis = _vector(part['axis'], 'axis')
-            length = math.hypot(*axis)
-            if not math.isfinite(length) or length == 0:
+            axis = _unit_direction(_vector(part['axis'], 'axis'))
+            if axis is None:
                 raise ValueError('axis must be finite and nonzero')
-            axis = tuple(x / length for x in axis)
         nodes[key] = {'lo': bounds[0], 'hi': bounds[1], 'axis': axis, 'parent': part.get('parent')}
         children[key] = []
     for key, node in nodes.items():

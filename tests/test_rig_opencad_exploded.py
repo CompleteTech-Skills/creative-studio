@@ -123,6 +123,19 @@ class ExplodedTests(unittest.TestCase):
         self.assertEqual(leader["start"], [0.5, 3 * unit, 0.5])
         self.assertEqual(leader["end"], [2.5, 3 * unit, 0.5])
 
+    def test_axis_at_extreme_scales(self):
+        cube = [[0, 0, 0], [1, 1, 1]]
+        fixed = {"id": "fixed", "bounds": cube}
+        moving = {"id": "moving", "bounds": cube}
+        tiny = math.ulp(0.0)
+        for axis, equivalent in (([1, 1, 0], [1.7e308, 1.7e308, 0]),
+                                 ([3, -2, 0], [3 * tiny, -2 * tiny, 0])):
+            with self.subTest(axis=equivalent):
+                expected = explode([fixed, dict(moving, axis=axis)], clearance=1)
+                actual = explode([fixed, dict(moving, axis=equivalent)], clearance=1)
+                self.assertEqual(actual, expected)
+                self.assertEqual(actual["unresolved"], [])
+
     def test_radial_direction_at_translated_origin(self):
         for y in (0, 2**53):
             with self.subTest(y=y):
