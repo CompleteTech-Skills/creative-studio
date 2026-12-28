@@ -19,6 +19,50 @@ class FieldTests(unittest.TestCase):
                                            [sample] * 2, (1, 1, 1), 2e16).item()
                 self.assertAlmostEqual(value, -sign / np.sqrt(2), places=14)
 
+    def test_weighted_cancellation_preserves_original_differences(self):
+        sample = [1e16, 1e16, 0.]
+        points = [[1., 0., 0.], [0., 1., 0.]]
+        # Equal distances give equal weights. Only the first x offset loses 1.
+        for sign in (1., -1.):
+            with self.subTest(sign=sign):
+                value = evaluate_mls_field(points, [[sign, 0., 0.], [-sign, 0., 0.]],
+                                           [sample] * 2, (1, 1, 1), 2e16).item()
+                self.assertEqual(value, -sign / 2)
+
+    def test_weighted_cancellation_preserves_normal_products(self):
+        # The large x products cancel, leaving the common y contribution.
+        sample = [1e16, 1., 0.]
+        value = evaluate_mls_field([[0., 0., 0.]] * 2, [[3., 4., 0.], [-3., 4., 0.]],
+                                   [sample] * 2, (1, 1, 1), 2e16).item()
+        self.assertEqual(value, .8)
+
+    def test_weighted_cancellation_preserves_normal_lengths(self):
+        # For a y component h, the first unit x component is 1/sqrt(1+h*h).
+        # The mean is -x*h*h/4 to within float64 precision, even when h*h
+        # underflows. The second case spans over 600 decimal places.
+        for x, h in ((2.**54, 2.**-27), (2.**1000, 2.**-1000)):
+            with self.subTest(x=x):
+                sample = [x, 0., 0.]
+                value = evaluate_mls_field([[0., 0., 0.]] * 2, [[1., h, 0.], [-1., 0., 0.]],
+                                           [sample] * 2, (1, 1, 1), 2*x).item()
+                self.assertEqual(value, -x*h*h/4)
+
+    def test_weighted_cancellation_preserves_weight_difference(self):
+        # The nearer point's weight is larger by a factor of exp(2e-16 - 1e-32).
+        # This shifts the equal-weight mean of -0.5 by almost exactly one.
+        sample = [1e16, 0., 0.]
+        value = evaluate_mls_field([[1., 0., 0.], [0., 0., 0.]], [[1., 0., 0.], [-1., 0., 0.]],
+                                   [sample] * 2, (1, 1, 1), 2e16).item()
+        self.assertAlmostEqual(value, .5, places=14)
+
+    def test_weighted_cancellation_rounds_subnormals_once(self):
+        tiny = np.nextafter(0., 1.)
+        sample = [2 * tiny, 0., 0.]
+        # In units of tiny, the mean is 1/sqrt(101) - 1/sqrt(2).
+        value = evaluate_mls_field([[0., 0., 0.]] * 2, [[1., 10., 0.], [-1., 1., 0.]],
+                                   [sample] * 2, (1, 1, 1), 1.).item()
+        self.assertEqual(value, -tiny)
+
     def test_weighted_cancellation_preserves_small_distance(self):
         sample = [1e200, 1e-200, 0.]
         for sign in (1., -1.):

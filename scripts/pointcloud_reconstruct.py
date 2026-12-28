@@ -8,7 +8,7 @@ outside the scanned surface; zero is reserved for an actual field value.
 This stage neither estimates normals nor produces a mesh.
 """
 from collections import Counter
-from fractions import Fraction
+from decimal import Context, Decimal, localcontext
 from itertools import product
 import math
 import operator
@@ -71,43 +71,62 @@ def _as_float64(value):
     return converted
 
 
-def _within_radius(position, point, radius):
-    # Float denominators are powers of two. Scale to a common integer grid
-    # before subtraction so even a tiny offset survives cancellation or rounding.
-    ratios = [x.as_integer_ratio() for x in (*position, *point, radius)]
+def _integer_grid(values):
+    # Float denominators are powers of two, so the largest is a common multiple.
+    ratios = [x.as_integer_ratio() for x in values]
     scale = max(d for _, d in ratios)
-    x, y, z, px, py, pz, r = (n * (scale // d) for n, d in ratios)
-    return (x - px) ** 2 + (y - py) ** 2 + (z - pz) ** 2 <= r ** 2
+    return scale, tuple(n * (scale // d) for n, d in ratios)
 
 
-def _range_safe_projection(position, point, normal, scale, scaled_norm, radius):
-    """Project using product exponents before dividing by the normal's norm."""
-    products = []
-    for x, p, n in zip(position, point, normal):
-        if n:
-            xn, xd = float(x).as_integer_ratio()
-            pn, pd = float(p).as_integer_ratio()
-            dd = max(xd, pd)
-            dn = xn * (dd // xd) - pn * (dd // pd)
-            nn, nd = float(n).as_integer_ratio()
-            products.append((dn * nn, -(dd.bit_length() + nd.bit_length() - 2)))
-    if not products:
-        return 0.0
-    exponent = min(e for _, e in products)
-    total = sum(m << (e - exponent) for m, e in products)
-    if total == 0:
-        return 0.0
-    bits = abs(total).bit_length()
-    mantissa = total / (1 << bits)
-    sm, se = math.frexp(scale)
-    fraction, shift = math.frexp(mantissa / (sm * scaled_norm))
-    power = exponent + bits - se + shift
-    # The exact projection cannot exceed the accepted radius. Compare before
-    # restoring the exponent, since rounding the norm can overflow ldexp.
-    limit_fraction, limit_power = math.frexp(radius)
-    if (power, abs(fraction)) > (limit_power, limit_fraction):
-        return math.copysign(radius, fraction)
-    return math.ldexp(fraction, power)
+def _offset(position, point, radius):
+    scale, (x, y, z, px, py, pz, r) = _integer_grid((*position, *point, radius))
+    return scale, (x - px, y - py, z - pz), r
+
+
+def _within_radius(position, point, radius):
+    _, (x, y, z), r = _offset(position, point, radius)
+    return x**2 + y**2 + z**2 <= r**2
+
+
+def _projection_parts(scale, offset, normal):
+    """Return integers a, b for a signed projection of a / sqrt(b)."""
+    # The normal's common denominator cancels when dividing by its length.
+    _, (nx, ny, nz) = _integer_grid(normal)
+    x, y, z = offset
+    dot = x*nx + y*ny + z*nz
+    return dot, scale**2 * (nx**2 + ny**2 + nz**2)
+
+
+def _precise_mean(position, points, normals, selected, radius):
+    """Recompute opposing contributions before rounding any of them to float."""
+    # Combine equal factors in integers. Symmetric pairs cancel exactly, but
+    # their weights still count in the denominator of the mean.
+    groups = {}
+    for j in selected:
+        scale, offset, r = _offset(position, points[j], radius)
+        dot, divisor2 = _projection_parts(scale, offset, normals[j])
+        x, y, z = offset
+        key = (x**2 + y**2 + z**2, r, divisor2)
+        subtotal, count = groups.get(key, (0, 0))
+        groups[key] = (subtotal + dot, count + 1)
+
+    # Cancellation can expose errors in the Gaussian and normal length too.
+    # Increase precision only if fewer than 26 digits survive cancellation
+    # (17 for float64, six for the point count, plus guard digits). The last
+    # pass spans the entire float64 range, from 1e308 down to 5e-324.
+    for precision in (48, 96, 192, 384, 672):
+        with localcontext(Context(prec=precision)):
+            total = weight_sum = magnitude = Decimal(0)
+            for (distance2, r, divisor2), (dot, count) in groups.items():
+                weight = (Decimal(-4 * distance2) / r**2).exp()
+                term = weight * dot / Decimal(divisor2).sqrt()
+                total += term
+                magnitude += abs(term)
+                weight_sum += weight * count
+            mean = total / weight_sum
+            if abs(total) >= magnitude.scaleb(26 - precision):
+                break
+    return float(mean)
 
 
 def evaluate_mls_field(points, normals, bounds, shape, radius, *, max_work=MAX_WORK):
@@ -209,12 +228,10 @@ def evaluate_mls_field(points, normals, bounds, shape, radius, *, max_work=MAX_W
             inside[i] = _within_radius(position, points[candidates[i]], radius)
         if not np.any(inside):
             continue
-        weights = np.exp(-4.0 * distance2[inside])
         selected = np.asarray(candidates)[inside]
         selected_displacement = displacement[inside]
-        # Keep three-term sums well below overflow. For extreme rows, align
-        # product exponents before summing, also avoiding premature rounding
-        # when several subnormal products contribute to a distance.
+        # Keep three-term sums below overflow and avoid rounding tiny
+        # products individually when several contribute to one distance.
         unit = normals[selected]
         fallback = imprecise[selected]
         if radius > np.finfo(float).max / 4:
@@ -228,21 +245,21 @@ def evaluate_mls_field(points, normals, bounds, shape, radius, *, max_work=MAX_W
         fallback |= np.any(products > 0, axis=1) & np.any(products < 0, axis=1)
         products[fallback] = 0.
         signed = products.sum(axis=1)
-        for i in np.flatnonzero(fallback):
-            j = selected[i]
-            signed[i] = _range_safe_projection(position, points[j], original_normals[j],
-                                               scale[j], scaled_norms[j], radius)
+        if fallback.any():
+            with localcontext(Context(prec=48)):
+                for i in np.flatnonzero(fallback):
+                    j = selected[i]
+                    factor, offset, _ = _offset(position, points[j], radius)
+                    dot, divisor2 = _projection_parts(factor, offset, original_normals[j])
+                    signed[i] = float(Decimal(dot) / Decimal(divisor2).sqrt())
         magnitude = np.max(np.abs(signed))
         if magnitude == 0:
             field[index] = 0.0
-        elif np.any(signed > 0) and np.any(signed < 0):
-            # Exact products and accumulation keep small terms when large
-            # weighted distances cancel, including across the float range.
-            exact_weights = [Fraction.from_float(float(w)) for w in weights]
-            total = sum((w * Fraction.from_float(float(d))
-                         for w, d in zip(exact_weights, signed)), Fraction())
-            field[index] = float(total / sum(exact_weights, Fraction()))
+        elif (np.any(signed > 0) and np.any(signed < 0)) or magnitude < tiny:
+            # A subnormal projection can round to zero and hide its sign.
+            field[index] = _precise_mean(position, points, original_normals, selected, radius)
         else:
+            weights = np.exp(-4.0 * distance2[inside])
             scaled = signed / magnitude
             mean = np.dot(weights / weights.sum(), scaled)
             field[index] = np.clip(mean, scaled.min(), scaled.max()) * magnitude
