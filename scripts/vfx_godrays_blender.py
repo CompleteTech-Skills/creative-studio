@@ -143,34 +143,35 @@ def blocker_intersects_frustum(center, half_u, half_v, world_matrix, projection_
                 coefficient_error = 2 * eps * np.abs(projection[axis])
                 error_weights += coefficient_error
 
-            # After the side cuts, only the deepest point matters for near
-            # rejection and the shallowest for far rejection. A crossing
-            # polygon can have ambiguous vertices but a definite overlap.
-            if axis == 2 and clip_distances is None:
-                best = max(polygon, key=lambda point: exact_plane @ point)
-                magnitude = np.abs(best.astype(float))
-                uncertainty = coefficient_error @ magnitude
-                if (uncertainty > 1e-12 * (np.abs(plane) @ magnitude)
-                        and abs(exact_plane @ best) <= translation_error + error_weights @ magnitude):
-                    raise ValueError('ambiguous depth; supply original clip_distances')
-
             # Use the same outward bound for classification and interpolation
             # so a crossing retains its allowance at the next plane.
             if axis != 2:
                 exact_plane = _expand_side_plane(exact_plane, error_weights, translation_error)
 
-            def plane_distance(point):
-                distance = exact_plane @ point
-                if axis != 2:
-                    return distance
-                tolerance = translation_error + error_weights @ np.abs(point.astype(float))
-                return 0 if abs(distance) <= tolerance else distance
+            distances = [exact_plane @ point for point in polygon]
+            if axis == 2:
+                # A rounded far plane can give every vertex the same distance
+                # but different uncertainties. Any reliable overlap suffices.
+                ambiguous = False
+                definite_overlap = False
+                for i, point in enumerate(polygon):
+                    magnitude = np.abs(point.astype(float))
+                    tolerance = translation_error + error_weights @ magnitude
+                    if abs(distances[i]) <= tolerance:
+                        distances[i] = 0
+                        if (clip_distances is None
+                                and coefficient_error @ magnitude > 1e-12 * (np.abs(plane) @ magnitude)):
+                            ambiguous = True
+                            continue
+                    if distances[i] >= 0:
+                        definite_overlap = True
+                if ambiguous and not definite_overlap:
+                    raise ValueError('ambiguous depth; supply original clip_distances')
 
             clipped = []
             previous = polygon[-1]
-            prev_distance = plane_distance(previous)
-            for current in polygon:
-                distance = plane_distance(current)
+            prev_distance = distances[-1]
+            for current, distance in zip(polygon, distances):
                 if (distance >= 0) != (prev_distance >= 0):
                     fraction = prev_distance / (prev_distance - distance)
                     clipped.append(previous + fraction * (current - previous))

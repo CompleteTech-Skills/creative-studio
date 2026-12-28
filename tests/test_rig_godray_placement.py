@@ -89,6 +89,21 @@ class BlockerPlacementTests(unittest.TestCase):
                         else:
                             self.assertEqual(blocker_intersects_frustum(*args), expected)
 
+    def test_rounded_far_plane_is_independent_of_edge_direction(self):
+        near, far = 1e-8, 1e9
+        self.projection[2] = [0, 0, -(far + near)/(far - near), -2*far*near/(far - near)]
+        # The z coefficient rounds to -1. All corners tie on far distance,
+        # but only the edge at depth 1 proves an intersection.
+        center = [0, 0, -500000000]
+        for direction in (1, -1):
+            with self.subTest(direction=direction):
+                self.assertTrue(self.intersects(
+                    center, [0, 0, direction * 499999999], [0, .1, 0]))
+
+        # If the shallow edge is clipped away, depth is still ambiguous.
+        with self.assertRaisesRegex(ValueError, 'ambiguous depth'):
+            self.intersects([1e8, 0, -500000000], [0, 0, -499999999], [0, .1, 0])
+
     def test_ambiguous_orthographic_near_plane(self):
         near, far = .001, 100000.
         projection = np.eye(4)
