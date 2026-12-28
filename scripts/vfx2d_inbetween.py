@@ -105,97 +105,94 @@ def _corners(ink, dx, dy, np):
                  for y in (top+y0, top+y1) for x in (left+x0, left+x1))
 
 
+def _filter_groups(motion, shifts):
+    """Keep corresponding rows or columns together on whole-pixel axes."""
+    fx, fy = (_pixel_shift(d) % 1 for d in motion)
+    (ax, ay), (bx, by) = [(x % 1.0, y % 1.0) for x, y in shifts]
+    if fx and fy:
+        filters = tuple(((1-x)*(1-y), x*(1-y), (1-x)*y, x*y)
+                        for x, y in ((ax, ay), (bx, by)))
+        yield (0, 1, 2, 3), 1., filters
+    elif fx:
+        for row, weight in enumerate((1-ay, ay)):
+            yield (2*row, 2*row+1), weight, ((1-ax, ax), (1-bx, bx))
+    elif fy:
+        for col, weight in enumerate((1-ax, ax)):
+            yield (col, col+2), weight, ((1-ay, ay), (1-by, by))
+    else:
+        for k, weight in enumerate(((1-ax)*(1-ay), ax*(1-ay), (1-ax)*ay, ax*ay)):
+            yield (k,), weight, ((1.,), (1.,))
+
+
 def _corner_weights(first, second, motion, shifts, alphas, neighbors, np):
     """Split the filter between premultiplied ink and distance coverage."""
-    tl, tr, bl, br = (a == b for a, b in zip(first, second))
-    # Fractional motion gives the filters different weights along that
-    # axis. Require a constant class across each such row or column, but
-    # keep independent weights along any whole-pixel axis.
-    if _pixel_shift(motion[0]) % 1:
-        tl = tr = tl & tr & (first[0] == first[1])
-        bl = br = bl & br & (first[2] == first[3])
-    if _pixel_shift(motion[1]) % 1:
-        tl = bl = tl & bl & (first[0] == first[2])
-        tr = br = tr & br & (first[1] == first[3])
+    def ratio(part, total):
+        return np.divide(part, total, out=np.zeros_like(total), where=total > 0)
 
-    # Shared transparent corners belong to the same edge as the ink.
-    # Split their extended foreground in proportion to the changing ink
-    # so even a tiny change cannot switch the whole edge to distance coverage.
-    # Both filters have the same weight per group of aligned corners.
-    aligned = (tl, tr, bl, br)
-    shared = tuple(match & (ink != 0) for match, ink in zip(aligned, first))
-    dx, dy = (d % 1 for d in shifts[0])
-    weights = ((1-dx)*(1-dy), dx*(1-dy), (1-dx)*dy, dx*dy)
-    changed = sum(w * ~match for w, match in zip(weights, aligned))
-    total = changed + sum(w * ink for w, ink in zip(weights, shared))
-    # Wholly empty filters continue to use the distance field.
-    fraction = np.divide(changed, total, out=np.ones_like(total, dtype=float), where=total > 0)
-    extended = tuple(np.where(match & (ink == 0), fraction, ~match)
-                     for match, ink in zip(aligned, first))
-    matches = [list(shared), list(shared)]
-    changes = [list(extended), list(extended)]
+    matches = [[None]*4 for _ in range(2)]
+    shared_empty = [[None]*4 for _ in range(2)]
+    shared = total = 0.
+    for group, weight, filters in _filter_groups(motion, shifts):
+        # Each filter mixes the same classes with its own bilinear weights.
+        # At an integer crossing the departing neighbor's weight tends to zero.
+        faint, core, edge = [], [], []
+        core_alpha, edge_alpha = [], []
+        for side, corners in enumerate((first, second)):
+            weights = filters[side]
+            faint.append(sum(w * (corners[k] == 1) for k, w in zip(group, weights)))
+            solid = [w * (corners[k] == 2) for k, w in zip(group, weights)]
+            fringe = [w * ((corners[k] == 1) & neighbors[side][k]) for k, w in zip(group, weights)]
+            core.append(sum(solid))
+            edge.append(sum(fringe))
+            core_alpha.append(sum(w * alphas[side][k] for k, w in zip(group, solid)))
+            edge_alpha.append(sum(w * alphas[side][k] for k, w in zip(group, fringe)))
 
-    # When one filter sees a uniform ink class, the other filter can
-    # contribute just the matching part of its footprint. This avoids an
-    # abrupt change when a tiny neighbor enters at an integer crossing.
-    fractional = [bool(_pixel_shift(d) % 1) for d in motion]
-    for axis in (0, 1):
-        if not fractional[axis]:
-            continue
-        groups = ((0, 1), (2, 3)) if axis == 0 else ((0, 2), (1, 3))
-        portions = [d[axis] % 1 for d in shifts]
-        for i, j in groups:
-            for uniform, mixed in ((0, 1), (1, 0)):
-                classes = (first, second)
-                u, m = classes[uniform], classes[mixed]
-                eligible = (u[i] == u[j]) & (u[i] != 0) & (m[i] != m[j])
-                if fractional[1-axis]:
-                    # Keep the perpendicular filter in one class in each
-                    # image; opposite diagonal marks are not corresponding.
-                    other_i, other_j = (i ^ 2, j ^ 2) if axis == 0 else (i ^ 1, j ^ 1)
-                    eligible &= ((u[i] == u[other_i]) & (u[j] == u[other_j]) &
-                                 (m[i] == m[other_i]) & (m[j] == m[other_j]))
-                mi, mj = m[i] == u[i], m[j] == u[i]
-                amount = (1-portions[mixed]) * mi + portions[mixed] * mj
-                for k, same in ((i, mi), (j, mj)):
-                    matches[uniform][k] = np.where(eligible, amount, matches[uniform][k])
-                    matches[mixed][k] = np.where(eligible, same, matches[mixed][k])
-                    changes[uniform][k] = np.where(eligible, 1-amount, changes[uniform][k])
-                    changes[mixed][k] = np.where(eligible, 1-same.astype(float), changes[mixed][k])
+        # Two sparse silhouettes can have equal weights yet be disjoint.
+        # Only their combined coverage above one must overlap.
+        shared_core = np.maximum(core[0] + core[1] - 1, 0)
+        core_share = [ratio(shared_core, amount) for amount in core]
+        edge_share = []
+        for side in (0, 1):
+            other = 1-side
+            # A threshold crossing preserves the common opacity of the
+            # overlapping edge and core. The excess follows the distance.
+            overlap = np.maximum(edge[side] + core[other] - 1, 0)
+            common = overlap * np.minimum(ratio(edge_alpha[side], edge[side]),
+                                          ratio(core_alpha[other], core[other]))
+            edge_share.append(ratio(common, edge_alpha[side]))
+            core_share[other] += ratio(common, core_alpha[other])
 
-    if all(fractional):
-        classes = (first, second)
-        for uniform, mixed in ((0, 1), (1, 0)):
-            u, m = classes[uniform], classes[mixed]
-            eligible = (u[0] != 0)
-            for k in range(1, 4):
-                eligible &= u[k] == u[0]
-            mx, my = (d % 1 for d in shifts[mixed])
-            weights = ((1-mx)*(1-my), mx*(1-my), (1-mx)*my, mx*my)
-            same = [corner == u[0] for corner in m]
-            amount = sum(w * match for w, match in zip(weights, same))
-            for k in range(4):
-                matches[uniform][k] = np.where(eligible, amount, matches[uniform][k])
-                matches[mixed][k] = np.where(eligible, same[k], matches[mixed][k])
-                changes[uniform][k] = np.where(eligible, 1-amount, changes[uniform][k])
-                changes[mixed][k] = np.where(eligible, 1-same[k].astype(float), changes[mixed][k])
+        empty = [np.maximum(1-f-c, 0) for f, c in zip(faint, core)]
+        occupied = 1 - empty[0] * empty[1]
+        total += weight * occupied
+        aligned = len(group) == 1
+        if aligned:
+            # Aligned pixels outside both cores fade directly, even if
+            # only one carries faint ink.
+            shared += weight * (occupied - np.abs(core[0] - core[1]))
+        else:
+            shared += weight * (shared_core + faint[0] * faint[1])
 
-    # A faint pixel next to the core and its corresponding core pixel share
-    # their common opacity; only the excess follows the changing distance.
-    # Fractional filters must retain the same classes across each axis.
-    for k in range(4):
-        a, b = alphas[0][k].astype(float), alphas[1][k].astype(float)
-        crossing = (((first[k] == 1) & (second[k] == 2) & neighbors[0][k]) |
-                    ((first[k] == 2) & (second[k] == 1) & neighbors[1][k]))
-        for axis in (0, 1):
-            if fractional[axis]:
-                other = k ^ (1 if axis == 0 else 2)
-                crossing &= (first[k] == first[other]) & (second[k] == second[other])
-        common = np.minimum(a, b)
-        for side, alpha in enumerate((a, b)):
-            part = np.divide(common, alpha, out=np.zeros_like(common), where=alpha > 0)
-            matches[side][k] = np.where(crossing, part, matches[side][k])
-            changes[side][k] = np.where(crossing, 1-part, changes[side][k])
+        for side, corners in enumerate((first, second)):
+            other = 1-side
+            # _sample supplies the corner's own weight, so a faint match
+            # needs just the opposite filter's contribution.
+            faint_share = 1-core[other] if aligned else faint[other]
+            for k in group:
+                ink = corners[k]
+                share = np.where(ink == 2, core_share[side],
+                                 faint_share + neighbors[side][k] * edge_share[side])
+                # An empty corner paired with aligned faint ink contributes
+                # transparent black, without extending a nearby core into it.
+                share = np.where(ink == 0, faint[other] if aligned else 0, share)
+                matches[side][k] = np.clip(share, 0, 1)
+                shared_empty[side][k] = (ink == 0) * empty[other]
+
+    # Shared transparent corners extend foreground in proportion to the
+    # changing ink. Wholly empty filters still use the distance field.
+    unchanged = np.clip(ratio(shared, total), 0, 1)
+    changes = [[1 - share - empty * unchanged for share, empty in zip(ink, blank)]
+               for ink, blank in zip(matches, shared_empty)]
     return matches, changes
 
 

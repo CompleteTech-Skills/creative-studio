@@ -280,7 +280,7 @@ class InbetweenTests(unittest.TestCase):
         # fractional centroid shift they can also have equal weights in
         # the same corner at (3, 2), despite sampling different positions.
         for start, pixel in ((3, (2, 2)), (4, (3, 2))):
-            for background, ink in ((0, 255), (0, 96), (1, 255)):
+            for background, ink in ((0, 255), (0, 96), (1, 255), (64, 255)):
                 a = Image.new('RGBA', (12, 12), (40, 50, 60, background))
                 b = a.copy()
                 for image, dots in ((a, (1, 5)), (b, (start, 9))):
@@ -289,10 +289,15 @@ class InbetweenTests(unittest.TestCase):
                 for t in (.499, .5, .501):
                     with self.subTest(pixel=pixel, background=background, ink=ink, t=t):
                         result = vfx2d_inbetween.interpolate(a, b, t)
-                        # Corresponding faint background contributes its own
-                        # bilinear weight when the centroid motion is integral.
-                        expected = 1 if start == 3 and background == 1 and ink == 255 else 0
-                        self.assertEqual(result.getpixel(pixel)[3], expected)
+                        # With fractional motion, each filter sees 13/16
+                        # background at the midpoint. Only their shared
+                        # faint ink should survive the disjoint dots.
+                        color = result.getpixel(pixel)
+                        if start == 4 and background:
+                            self.assertAlmostEqual(color[3], background * (13/16)**2, delta=1)
+                            np.testing.assert_allclose(color[:3], (40, 50, 60), atol=1)
+                        else:
+                            self.assertEqual(color[3], background)
 
     def test_changed_mask_still_uses_distance_over_faint_ink(self):
         a = Image.new('RGBA', (7, 1), (40, 50, 60, 1))
@@ -416,20 +421,50 @@ class InbetweenTests(unittest.TestCase):
             self.assertTrue(np.all(alpha[3:5, 3:5] > 0))
             self.assertEqual(int(alpha[3:5, 3:5].sum()), 176)
 
+    def test_core_mark_crosses_integer_sampling_without_flashing(self):
+        a = Image.new('RGBA', (12, 1))
+        b = Image.new('RGBA', a.size)
+        for image, dots in ((a, (1, 6)), (b, (4, 8))):
+            for x in dots:
+                image.putpixel((x, 0), (200, 40, 10, 255))
+        # At t=.8 half the ink is shared. The remaining half has distance
+        # coverage .7 (distances +1 and 0), for a total of .85.
+        for t in (.79999, .8, .80001):
+            with self.subTest(t=t):
+                result = vfx2d_inbetween.interpolate(a, b, t)
+                self.assertAlmostEqual(result.getpixel((8, 0))[3], .85 * 255, delta=1)
+
+    def test_moving_threshold_crossing_keeps_common_edge_opacity(self):
+        a = Image.new('RGBA', (12, 1))
+        b = Image.new('RGBA', a.size)
+        for x, alpha in ((1, 255), (5, 255), (6, 127)):
+            a.putpixel((x, 0), (200, 40, 10, alpha))
+        for x, alpha in ((1, 255), (4, 255), (8, 128), (9, 128)):
+            b.putpixel((x, 0), (200, 40, 10, alpha))
+        for t in (.39999, .4, .40001):
+            with self.subTest(t=t):
+                result = vfx2d_inbetween.interpolate(a, b, t)
+                self.assertAlmostEqual(result.getpixel((7, 0))[3], 127, delta=1)
+
     def test_faint_mark_crosses_integer_sampling_on_both_axes(self):
         a = Image.new('RGBA', (12, 1))
         b = Image.new('RGBA', a.size)
         for x, alpha in ((1, 255), (6, 96)):
             a.putpixel((x, 0), (200, 40, 10, alpha))
-        for x, alpha in ((3, 255), (4, 255), (8, 96), (9, 96)):
+        for x, alpha in ((3, 255), (4, 255), (8, 96)):
             b.putpixel((x, 0), (200, 40, 10, alpha))
-        for transpose in (False, True):
-            first = a.transpose(Image.Transpose.TRANSPOSE) if transpose else a
-            second = b.transpose(Image.Transpose.TRANSPOSE) if transpose else b
-            for t in (.399, .4, .401):
-                with self.subTest(transpose=transpose, t=t):
-                    pixel = (0, 7) if transpose else (7, 0)
-                    self.assertAlmostEqual(vfx2d_inbetween.interpolate(first, second, t).getpixel(pixel)[3], 96, delta=1)
+        for wide, crossing, midpoint in ((False, 48, 54), (True, 96, 72)):
+            if wide:
+                b.putpixel((9, 0), (200, 40, 10, 96))
+            for transpose in (False, True):
+                first = a.transpose(Image.Transpose.TRANSPOSE) if transpose else a
+                second = b.transpose(Image.Transpose.TRANSPOSE) if transpose else b
+                pixel = (0, 7) if transpose else (7, 0)
+                # At t=.5 each single-pixel mark contributes 3/4.
+                for t, expected in ((.399, crossing), (.4, crossing), (.401, crossing), (.5, midpoint)):
+                    with self.subTest(wide=wide, transpose=transpose, t=t):
+                        result = vfx2d_inbetween.interpolate(first, second, t)
+                        self.assertAlmostEqual(result.getpixel(pixel)[3], expected, delta=1)
 
     def test_faint_mark_crossing_with_fractional_motion_on_both_axes(self):
         a = Image.new('RGBA', (12, 12))
@@ -439,12 +474,33 @@ class InbetweenTests(unittest.TestCase):
             for x in (3, 4):
                 b.putpixel((x, y), (200, 40, 10, 255))
         a.putpixel((6, 5), (200, 40, 10, 96))
-        for y in (6, 7, 8, 9):
-            for x in (8, 9):
-                b.putpixel((x, y), (200, 40, 10, 96))
-        for t in (.399, .4, .401):
-            with self.subTest(t=t):
-                self.assertAlmostEqual(vfx2d_inbetween.interpolate(a, b, t).getpixel((7, 6))[3], 96, delta=1)
+        b.putpixel((8, 7), (200, 40, 10, 96))
+        for wide, expected in ((False, 24), (True, 96)):
+            if wide:
+                ImageDraw.Draw(b).rectangle((8, 6, 9, 9), fill=(200, 40, 10, 96))
+            for t in (.399, .4, .401):
+                with self.subTest(wide=wide, t=t):
+                    result = vfx2d_inbetween.interpolate(a, b, t)
+                    self.assertAlmostEqual(result.getpixel((7, 6))[3], expected, delta=1)
+
+    def test_antialiased_edge_fades_despite_distant_core_changes(self):
+        ink = (200, 40, 10)
+        a = Image.new('RGBA', (12, 1))
+        a.putpixel((3, 0), (*ink, 255))
+        a.putpixel((2, 0), (*ink, 96))
+        b = Image.new('RGBA', a.size, (0, 0, 255, 0))
+        for x in (0, 3, 6):
+            b.putpixel((x, 0), (*ink, 255))
+        for reverse in (False, True):
+            first, second = (b, a) if reverse else (a, b)
+            for t in (.0001, .01, .1, .5, .9, .99, .9999):
+                with self.subTest(reverse=reverse, t=t):
+                    result = vfx2d_inbetween.interpolate(first, second, t)
+                    expected = 96 * (t if reverse else 1-t)
+                    *rgb, alpha = result.getpixel((2, 0))
+                    self.assertAlmostEqual(alpha, expected, delta=1)
+                    if alpha:
+                        self.assertEqual(tuple(rgb), ink)
 
     def test_stationary_threshold_crossing_keeps_common_edge_opacity(self):
         a = Image.new('RGBA', (3, 1))
