@@ -14,6 +14,7 @@ Earth gravity in world -Z. Positions are metres, mass kilograms, inertia kg m²,
 angles radians and torque N m. This is a single-pose static check only.
 Invalid input or non-finite intermediate results raise ValueError.
 """
+from fractions import Fraction
 import math
 
 
@@ -43,7 +44,7 @@ def _id(value, label):
 
 def gravity_loads(links, joints, gravity_m_s2=(0, 0, -9.81)):
     """Validate the tree and return joint-specific static holding demands."""
-    gravity = _vector(gravity_m_s2, 3, 'gravity_m_s2')
+    gravity = tuple(map(Fraction, _vector(gravity_m_s2, 3, 'gravity_m_s2')))
     if not isinstance(links, (list, tuple)) or not links:
         raise ValueError('links: expected a nonempty sequence')
     if not isinstance(joints, (list, tuple)):
@@ -61,7 +62,7 @@ def gravity_loads(links, joints, gravity_m_s2=(0, 0, -9.81)):
             inertia = _vector(link['principal_inertia_kg_m2'], 3, f'{name} inertia')
             if min(inertia) < 0 or max(inertia) > sum(sorted(inertia)[:2]):
                 raise ValueError(f'{name}: impossible principal inertia')
-            bodies[name] = (mass, com)
+            bodies[name] = (Fraction(mass), tuple(map(Fraction, com)))
         children = {name: [] for name in bodies}
         incoming = {}
         ids = set()
@@ -77,7 +78,8 @@ def gravity_loads(links, joints, gravity_m_s2=(0, 0, -9.81)):
                 raise ValueError(f'{name}: invalid tree reference')
             origin = _vector(joint['origin_m'], 3, f'{name} origin_m')
             axis = _vector(joint['axis'], 3, f'{name} axis')
-            if not math.isclose(math.hypot(*axis), 1.0, rel_tol=1e-9, abs_tol=1e-9):
+            length = math.hypot(*axis)
+            if not math.isclose(length, 1.0, rel_tol=1e-9, abs_tol=1e-9):
                 raise ValueError(f'{name}: axis must be unit length')
             limits = _vector(joint['limits_rad'], 2, f'{name} limits_rad')
             if limits[0] > limits[1]:
@@ -89,7 +91,9 @@ def gravity_loads(links, joints, gravity_m_s2=(0, 0, -9.81)):
                 raise ValueError(f'{name}: capacity must be nonnegative')
             incoming[child] = name
             children[parent].append(child)
-            records[child] = (name, origin, axis, capacity)
+            # A common exact divisor preserves the direction even for oblique axes.
+            unit_axis = tuple(Fraction(v) / Fraction(length) for v in axis)
+            records[child] = (name, tuple(map(Fraction, origin)), unit_axis, capacity)
     except (KeyError, TypeError) as exc:
         raise ValueError(f'malformed link or joint: {exc}') from None
 
@@ -106,22 +110,22 @@ def gravity_loads(links, joints, gravity_m_s2=(0, 0, -9.81)):
         raise ValueError('links must form one connected tree')
 
     results = {}
+    # Keep exact world moments through translation and projection. Rounding
+    # any of these products before cancellation can hide or create a load.
+    totals = {}
     for node in reversed(order):
         mass, com = bodies[node]
         try:
+            total_mass = mass
+            world = [mass * coordinate for coordinate in com]
+            for child in children[node]:
+                child_mass, child_world = totals.pop(child)
+                total_mass += child_mass
+                for i in range(3):
+                    world[i] += child_world[i]
+            totals[node] = total_mass, world
             origin = records[node][1] if node in records else com
-            # Sum each descendant about this origin directly. Shifting a rounded
-            # child moment can manufacture torque when the true offsets cancel.
-            subtree = []
-            pending = [node]
-            while pending:
-                descendant = pending.pop()
-                subtree.append(bodies[descendant])
-                pending.extend(children[descendant])
-            total_mass = math.fsum(body_mass for body_mass, _ in subtree)
-            moment = tuple(math.fsum(body_mass * (body_com[i] - origin[i])
-                                     for body_mass, body_com in subtree)
-                           for i in range(3))
+            moment = tuple(world[i] - total_mass * origin[i] for i in range(3))
             if not all(math.isfinite(v) for v in (total_mass, *moment)):
                 raise ValueError('non-finite mass or first moment')
             if node in records:
@@ -130,7 +134,7 @@ def gravity_loads(links, joints, gravity_m_s2=(0, 0, -9.81)):
                 cross = (lever[1]*gravity[2] - lever[2]*gravity[1],
                          lever[2]*gravity[0] - lever[0]*gravity[2],
                          lever[0]*gravity[1] - lever[1]*gravity[0])
-                demand = abs(math.fsum(axis[i] * cross[i] for i in range(3)))
+                demand = float(abs(sum(axis[i] * cross[i] for i in range(3))))
                 margin = capacity - demand
                 if not math.isfinite(demand) or not math.isfinite(margin):
                     raise ValueError(f'{name}: non-finite torque')

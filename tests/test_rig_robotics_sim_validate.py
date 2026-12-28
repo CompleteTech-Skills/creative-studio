@@ -18,6 +18,38 @@ def hinge(name, parent, child, capacity=20, origin=(0, 0, 0), axis=(0, 1, 0)):
 
 
 class GravityTest(unittest.TestCase):
+    def test_displaced_hinge_between_opposing_loads(self):
+        links = [link('base', 1, [0, 0, 0]), link('a', 1, [-1, 0, 0]),
+                 link('b', 1, [1, 0, 0])]
+        joints = [hinge('first', 'base', 'a', 0, origin=(1e-17, 0, 0)),
+                  hinge('second', 'a', 'b')]
+        result = validation.gravity_loads(links, joints)['first']
+        self.assertAlmostEqual(result['demand_nm'] / 1.962e-16, 1)
+        self.assertTrue(result['underpowered'])
+
+    def test_oblique_axis_and_one_step_offset(self):
+        for axis in ((.6, .8, 0), (.6, .8000000005, 0)):
+            with self.subTest(axis=axis):
+                links = [link('base', 1, [0, 0, 0]), link('arm', 3, list(axis))]
+                joint = hinge('first', 'base', 'arm', 0, axis=axis)
+                result = validation.gravity_loads(links, [joint])['first']
+                self.assertEqual(result['demand_nm'], 0)
+                self.assertFalse(result['underpowered'])
+
+                links[1]['com_m'][0] = math.nextafter(axis[0], math.inf)
+                result = validation.gravity_loads(links, [joint])['first']
+                expected = 3 * 9.81 * math.ulp(axis[0]) * axis[1] / math.hypot(*axis)
+                self.assertTrue(math.isclose(result['demand_nm'], expected, rel_tol=1e-14))
+                self.assertTrue(result['underpowered'])
+
+    def test_near_unit_axis_at_capacity(self):
+        links = [link('base', 1, [0, 0, 0]), link('arm', 1, [1, 0, 0])]
+        for length in (1.0000000005, .9999999995):
+            with self.subTest(length=length):
+                joint = hinge('first', 'base', 'arm', 1, axis=(0, length, 0))
+                result = validation.gravity_loads(links, [joint], (0, 0, -1))['first']
+                self.assertEqual(result, dict(demand_nm=1, margin_nm=0, underpowered=False))
+
     def test_shifted_hinge_cancellation_and_real_offset(self):
         links = [link('base', 1, [0, 0, 0])] + [
             link(name, 1, [0, 0, 0]) for name in ('a', 'b', 'c')]
