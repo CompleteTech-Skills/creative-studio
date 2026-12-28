@@ -98,15 +98,18 @@ def _texel_sampler(view_tri, values, size, mode, pixel_grid):
             scaled = scaled // unit
         return np.minimum(scaled, size - 1).astype(np.intp)
 
+    # Use Python integers before any arithmetic. Float conversion can lose
+    # mirror parity, and subtracting unsigned NumPy scalars can wrap.
+    scalar = int if values.dtype.kind in 'iu' else float
     if size == 1 or values[0] == values[1] == values[2]:
-        value = Fraction(float(values[0])) * size
+        value = Fraction(scalar(values[0])) * size
         index = wrap(np.array([value.numerator], dtype=object), value.denominator)[0]
         return lambda x, y, mask: np.full(x.shape, index, dtype=np.intp)
 
     # Solve exactly once so cancellation in the determinant or gradients
     # cannot affect the error bound for evaluating the plane.
     (ax, ay), (bx, by), (cx, cy) = view_tri
-    a, b, c = (Fraction(float(v)) * size for v in values)
+    a, b, c = (Fraction(scalar(v)) * size for v in values)
     det = (bx-ax)*(cy-ay) - (cx-ax)*(by-ay)
     if not det:
         return None
@@ -117,6 +120,16 @@ def _texel_sampler(view_tri, values, size, mode, pixel_grid):
     start = a + dx*(first_x-ax) + dy*(first_y-ay)
     dx, dy = dx*pixel_size, -dy*pixel_size
     base, step_x, step_y, unit = _integer_plane(start, dx, dy)
+
+    def exact(x, y):
+        scaled = base + step_x*x.astype(object) + step_y*y.astype(object)
+        return wrap(scaled, unit)
+
+    # At 2**52 binary64 spacing reaches one texel. Check before conversion
+    # so even the largest finite UVs cannot overflow here or at pixel indices
+    # up to 2047 during evaluation.
+    if max(abs(base), abs(step_x), abs(step_y)) >= unit * 2**52:
+        return lambda x, y, mask: exact(x, y)
     offset, gx, gy = map(float, (start, dx, dy))
 
     def sample(x, y, mask):
@@ -129,8 +142,7 @@ def _texel_sampler(view_tri, values, size, mode, pixel_grid):
         indices = wrap(scaled, 1)
         if np.any(uncertain):
             # Python integers keep even sub-ulp offsets on the correct side.
-            exact = base + step_x*x[uncertain].astype(object) + step_y*y[uncertain].astype(object)
-            indices[uncertain] = wrap(exact, unit)
+            indices[uncertain] = exact(x[uncertain], y[uncertain])
         return indices
     return sample
 
@@ -326,7 +338,7 @@ def render_rig_preview(rig,destination=None,*,clip=None,time=0.,pose=None,width=
         errors[rank] = 8*np.finfo(float).eps*magnitude + np.finfo(float).tiny
         if texture is not None:
             centered = centered_points(mesh,triangle)
-            uv=mesh.attributes['TEXCOORD_0'][triangle].astype(np.float64)
+            uv=mesh.attributes['TEXCOORD_0'][triangle]
             h,w=texture.shape[:2]
             # Rounding each projected vertex separately can split an affine
             # mask edge at a triangle boundary. Share the exact view for U and V.

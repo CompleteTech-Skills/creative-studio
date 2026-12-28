@@ -312,6 +312,47 @@ class TexturePreviewTests(unittest.TestCase):
         card.attributes['TEXCOORD_0']=self.uv.astype(np.uint8)
         np.testing.assert_array_equal(self.render(),expected)
 
+    def test_mirrored_mask_preserves_64_bit_integer_uvs(self):
+        self.geometry.samplers = [dict(wrapS=33648)]
+        self.geometry.materials = [
+            dict(pbrMetallicRoughness=dict(baseColorTexture=dict(index=0)), alphaMode='MASK'),
+            dict(pbrMetallicRoughness=dict(baseColorFactor=[0,0,1,1]))]
+        front = self.card('front', 1, 0)
+        self.geometry.meshes = [front, self.card('back', 0, 1)]
+        for dtype, even in ((np.uint64, 2**53), (np.int64, -2**53)):
+            odd = even + (1 if even > 0 else -1)
+            for right in (odd, even):
+                with self.subTest(dtype=dtype, right=right):
+                    uv = np.zeros((4, 2), dtype=dtype)
+                    uv[:,0] = [odd, right, right, odd]
+                    front.attributes['TEXCOORD_0'] = uv
+                    # Odd integers mirror to the hole. An adjacent even
+                    # endpoint brings the opaque texel back halfway across.
+                    card = self.render()[10:88, 11:89]
+                    split = 78 if right == odd else 39
+                    self.assertTrue(np.all(card[:,:split,2] > 200))
+                    if right == even:
+                        self.assertTrue(np.all(card[:,split:,0] > 200))
+
+    def test_extreme_finite_uvs_clamp_and_repeat(self):
+        self.geometry.materials = [dict(pbrMetallicRoughness=dict(baseColorTexture=dict(index=0)))]
+        self.geometry.meshes = [self.card('card', 0, 0)]
+        # Descending U overflows the plane offset. Ascending U has a
+        # finite offset but overflows when the step is multiplied by x.
+        for left, right in ((1e308, 0.), (0., 1e308)):
+            self.uv[:,0] = [left, right, right, left]
+            for mode in (33071, 10497):
+                with self.subTest(left=left, mode=mode), np.errstate(over='raise', invalid='raise'):
+                    self.geometry.samplers = [dict(wrapS=mode)]
+                    card = self.render()[10:88, 11:89]
+                    # Pixel centers span the 78 columns at odd multiples
+                    # of 1/156. All clamped samples are beyond the right edge.
+                    green = np.array([
+                        mode == 33071 or (int(left)*(156-i) + int(right)*i) % 156 >= 78
+                        for i in range(1, 156, 2)])
+                    self.assertTrue(np.all(card[:,green,1] > 200))
+                    self.assertTrue(np.all(card[:,~green,0] > 200))
+
     def set_png(self,color,raster,width=2,height=1,interlace=0,*,depth=16,key=None):
         import struct,zlib
         from rig_models import TextureImage
