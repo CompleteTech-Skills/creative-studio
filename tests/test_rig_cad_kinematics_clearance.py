@@ -17,6 +17,33 @@ def box(center, half):
 
 
 class ClearanceTests(unittest.TestCase):
+    def test_small_offsets_at_large_contact_distance(self):
+        for offset, penetrations, touching in (
+                (-2e-8, 1, 0), (-1e-9, 0, 1), (1e-9, 0, 1), (2e-8, 0, 0)):
+            with self.subTest(offset=offset):
+                links = {'a': box([0, 0, 0], [1e9, 1, 1]),
+                         'b': box([offset, 0, 0], [1e9, 1, 1])}
+                sample = [{'frame': 0, 'transforms': {'a': matrix(), 'b': matrix(x=2e9)}}]
+                report = check_clearance(links, sample)
+                self.assertEqual(len(report['penetrations']), penetrations)
+                self.assertEqual(len(report['touching']), touching)
+
+    def test_small_radius_contributes_to_large_projection(self):
+        links = {'a': box([0, 0, 0], [1e9, 1, 1]),
+                 'b': box([1e9, 0, 0], [2e-8, 1, 1])}
+        sample = [{'frame': 0, 'transforms': {k: matrix() for k in links}}]
+        self.assertEqual(len(check_clearance(links, sample)['penetrations']), 1)
+
+    def test_adjacent_large_integer_centers_and_translations(self):
+        positions = {'a': 2**53 + 1, 'b': 2**53 + 2}
+        for translated in (False, True):
+            with self.subTest(translated=translated):
+                links = {k: box([0 if translated else x, 0, 0], [.75, 1, 1])
+                         for k, x in positions.items()}
+                transforms = {k: matrix(x=x if translated else 0) for k, x in positions.items()}
+                report = check_clearance(links, [{'frame': 0, 'transforms': transforms}])
+                self.assertEqual(len(report['penetrations']), 1)
+
     def test_common_rotation_preserves_small_penetration(self):
         links = {'a': box([1000000002, 0, 0], [1.00000001, 1, 1]),
                  'b': box([1000000004, 0, 0], [1.00000001, 1, 1])}

@@ -13,12 +13,14 @@ positive overlaps within tolerance are classified as touching.
 
 import itertools
 import math
+import sys
 from fractions import Fraction
 
 MAX_LINKS = 128
 MAX_SAMPLES = 1024
 MAX_PAIR_SAMPLES = 100000
 _RIGID_TOL = 1e-9
+_MAX_LENGTH = int(sys.float_info.max)
 
 
 def _vector(value, length, name):
@@ -27,12 +29,12 @@ def _vector(value, length, name):
     if any(isinstance(x, bool) or not isinstance(x, (int, float)) for x in value):
         raise ValueError(f"{name} must contain finite numbers")
     try:
-        result = tuple(float(x) for x in value)
+        finite = all(math.isfinite(x) for x in value)
     except (ValueError, OverflowError) as exc:
         raise ValueError(f"{name} must contain finite numbers") from exc
-    if not all(math.isfinite(x) for x in result):
+    if not finite:
         raise ValueError(f"{name} must contain finite numbers")
-    return result
+    return tuple(Fraction(x) for x in value)
 
 
 def _dot(a, b):
@@ -40,12 +42,9 @@ def _dot(a, b):
 
 
 def _cross(a, b):
-    def difference(i, j):
-        p, q = a[i]*b[j], a[j]*b[i]
-        if abs(p - q) <= 1e-8 * max(abs(p), abs(q)):
-            return float(Fraction(a[i])*Fraction(b[j]) - Fraction(a[j])*Fraction(b[i]))
-        return p - q
-    return (difference(1, 2), difference(2, 0), difference(0, 1))
+    return (a[1]*b[2] - a[2]*b[1],
+            a[2]*b[0] - a[0]*b[2],
+            a[0]*b[1] - a[1]*b[0])
 
 
 def _transform(box, matrix):
@@ -59,43 +58,35 @@ def _transform(box, matrix):
            for i in range(3) for j in range(3)) or abs(_dot(_cross(axes[0], axes[1]), axes[2]) - 1) > _RIGID_TOL:
         raise ValueError('transform must be a proper rigid matrix')
     local, extents = box
-    offsets = tuple(tuple(m[i][j] * local[j] for j in range(3)) for i in range(3))
-    translation = tuple(m[i][3] for i in range(3))
-    if (not all(math.isfinite(x) for row in offsets for x in row) or
-            not all(math.isfinite(sum(offsets[i]) + translation[i]) for i in range(3))):
+    center = tuple(_dot(row[:3], local) + row[3] for row in m[:3])
+    if any(abs(x) > _MAX_LENGTH for x in center):
         raise ValueError('transformed center exceeds numeric range')
-    return (translation, local), axes, extents
+    half_edges = [tuple(x * extent for x in axis) for axis, extent in zip(axes, extents)]
+    return center, axes, half_edges
 
 
 def _classify(a, b, tolerance):
-    try:
-        # Preserve the product bits until after the two world centers cancel.
-        delta = tuple(float(Fraction(b[0][0][i]) - Fraction(a[0][0][i]) +
-                            sum((Fraction(b[1][j][i]) * Fraction(b[0][1][j]) -
-                                 Fraction(a[1][j][i]) * Fraction(a[0][1][j])
-                                 for j in range(3)), Fraction(0)))
-                      for i in range(3))
-    except OverflowError as exc:
-        raise ValueError('center separation exceeds numeric range') from exc
-    if not all(math.isfinite(x) for x in delta):
+    delta = tuple(y - x for x, y in zip(a[0], b[0]))
+    if any(abs(x) > _MAX_LENGTH for x in delta):
         raise ValueError('center separation exceeds numeric range')
     axes = a[1] + b[1] + [_cross(x, y) for x in a[1] for y in b[1]]
+    edges = a[2] + b[2]
     touch = False
     for axis in axes:
-        length = math.hypot(*axis)
-        if length == 0:
+        length_squared = _dot(axis, axis)
+        if not length_squared:
             continue
-        axis = tuple(x / length for x in axis)
+        # Keep projections exact. Squaring scales the tolerance to the raw
+        # axis without rounding a square root or a normalized direction.
         distance = abs(_dot(delta, axis))
-        radius = sum(ext * abs(_dot(direction, axis))
-                     for obj in (a, b) for direction, ext in zip(obj[1], obj[2]))
-        if not math.isfinite(distance) or not math.isfinite(radius):
+        radius = sum(abs(_dot(edge, axis)) for edge in edges)
+        if max(distance, radius)**2 > _MAX_LENGTH**2 * length_squared:
             raise ValueError('projection exceeds numeric range')
         overlap = radius - distance
-        if overlap < -tolerance:
-            return 'separate'
-        if overlap <= tolerance:
+        if overlap**2 <= tolerance**2 * length_squared:
             touch = True
+        elif overlap < 0:
+            return 'separate'
     return 'touching' if touch else 'penetrations'
 
 
