@@ -111,12 +111,22 @@ def rasterize(triangles, world_matrix, projection_matrix, width, height, near, f
             or not math.isclose(projection[2, 3], expected_b, rel_tol=4*np.finfo(float).eps)):
         raise ValueError('near and far must match the projection')
     rotation = world[:3, :3]
-    axis = int(np.argmax(np.abs(rotation[:, 2])))
-    aligned = abs(rotation[axis, 2]) == 1 and np.count_nonzero(rotation[:, 2]) == 1
-    # Exact arithmetic starts at the camera-space floats. Keep projection,
-    # clipping and sample bounds consistent even on a pixel-center boundary.
+    # Compute axial coordinates exactly from the supplied floats. Even
+    # subtracting the origin can round an outside vertex onto a plane.
+    basis = [(i, Fraction(float(v))) for i, v in enumerate(rotation[:, 2]) if v]
+    origin_z = sum(Fraction(float(world[i, 3])) * v for i, v in basis)
+    near, far = Fraction(float(near)), Fraction(float(far))
+    boundaries = {}
+    if len(basis) == 1 and abs(basis[0][1]) == 1:
+        # Preserve inclusive axis-aligned planes at their representable
+        # world coordinates, without extending them to adjacent floats.
+        axis, sign = basis[0]
+        origin = float(world[axis, 3])
+        for plane in (near, far):
+            boundary = origin - float(sign) * float(plane)
+            if boundary != origin:
+                boundaries[boundary] = -plane
     optics = np.array([[Fraction(float(v)) for v in row] for row in projection[:2, :3]])
-    near, far = float(near), float(far)
     prepared = []
     semantics = {}
     work = 0
@@ -140,23 +150,14 @@ def rasterize(triangles, world_matrix, projection_matrix, width, height, near, f
         camera = relative @ rotation
         if not np.isfinite(camera).all():
             raise ValueError('camera-space coordinates must be finite')
-        if aligned:
-            # Subtracting the origin can lose many ulps of the distance.
-            # Match the representable world boundary without widening it.
-            for plane in (near, far):
-                boundary = world[axis, 3] - rotation[axis, 2] * plane
-                if boundary != world[axis, 3]:
-                    camera[vertices[:, axis] == boundary, 2] = -plane
-        else:
-            # Bound dot-product rounding even when opposing terms cancel.
-            eps = np.finfo(float).eps
-            error = 4 * eps * (np.abs(relative) @ np.abs(rotation[:, 2]))
-            for plane in (near, far):
-                snap = np.abs(-camera[:, 2] - plane) <= np.minimum(error, 4 * eps * plane)
-                camera[snap, 2] = -plane
-        poly = [np.array([Fraction(float(v)) for v in row]) for row in camera]
-        poly = _clip(poly, Fraction(near), True)
-        poly = _clip(poly, Fraction(far), False)
+        poly = []
+        for vertex, (x, y, _) in zip(vertices, camera):
+            z = sum(Fraction(float(vertex[i])) * v for i, v in basis) - origin_z
+            if boundaries:
+                z = boundaries.get(vertex[axis], z)
+            poly.append(np.array([Fraction(float(x)), Fraction(float(y)), z]))
+        poly = _clip(poly, near, True)
+        poly = _clip(poly, far, False)
         projected = [_project(point, optics, width, height) for point in poly]
         for i in range(1, len(poly)-1):
             screen = projected[0], projected[i], projected[i+1]

@@ -197,6 +197,42 @@ class RasterTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'match the projection'):
             self.render([])
 
+    def test_rotated_clipping_planes(self):
+        def render_at(vertices, near, far):
+            self.projection[2, 2:] = [-(far + near) / (far - near),
+                                      -2 * far * near / (far - near)]
+            return rasterize([self.triangle(vertices)], self.world, self.projection,
+                             9, 9, near, far)
+
+        self.world[:3, :3] = [[.8, 0, .6], [0, 1, 0], [-.6, 0, .8]]
+        vertices = [[-5, -2, -2.5], [-1, -2, -5.5], [-3, 2, -4]]
+        gap = 3 * np.spacing(5.)
+        for near, far in ((5 + gap, 20), (1, 5 - gap)):
+            with self.subTest(near=near, far=far):
+                self.assertFalse(render_at(vertices, near, far)['instance'].any())
+
+        # Binary fractions make every axial depth exactly 5. Moving the
+        # camera by less than one ulp of Z still changes which side wins.
+        tilt = 2.0**-30
+        self.world[:3, :3] = [[1, 0, tilt], [0, 1, 0], [-tilt, 0, 1]]
+        vertices = [[-2, -2, -5 + 2*tilt], [2, -2, -5 - 2*tilt], [0, 2, -5]]
+        for near, far, direction in ((5, 20, -1), (1, 5, 1)):
+            with self.subTest(near=near, far=far):
+                self.world[2, 3] = 0
+                on = render_at(vertices, near, far)
+                self.assertEqual(on['instance'][4, 4], 1)
+                self.assertEqual(on['depth'][4, 4], 5)
+                self.world[2, 3] = direction * 2.0**-54
+                self.assertFalse(render_at(vertices, near, far)['instance'].any())
+
+    def test_translated_clipping_preserves_small_world_offsets(self):
+        # Subtraction in float64 would round both outside depths to the plane.
+        for plane, z in ((self.near, 2.0**-56), (self.far, -2.0**-56)):
+            with self.subTest(plane=plane):
+                self.world[2, 3] = plane
+                tri = self.triangle([[-plane, -plane, z], [plane, -plane, z], [0, plane, z]])
+                self.assertFalse(self.render([tri])['instance'].any())
+
     def test_translated_near_plane_rounding(self):
         self.near, self.far = .1, 20
         self.projection[2, 2] = -(self.far + self.near) / (self.far - self.near)
