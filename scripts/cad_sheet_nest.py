@@ -130,16 +130,13 @@ def _edges(poly):
         yield u-x, v-y
 
 
-def _valid_placement(outline, triangles, area, expected_edges):
+def _valid_placement(outline, area, expected_edges):
     # Translation can shear the part even when its area is unchanged.
     for actual, expected in zip(_edges(outline), expected_edges):
         if not all(math.isclose(a, e, rel_tol=_EPS, abs_tol=_EPS)
                    for a, e in zip(actual, expected)):
             return False
-    # Rounding can merge vertices, fold a diagonal or change the part's area.
-    # Require the original triangulation to still tile a simple CCW outline.
-    if any(_orientation(*tri) <= 0 for tri in triangles):
-        return False
+    # Rounding can merge vertices, cross edges or change the part's area.
     try:
         return (math.isclose(_area(outline), area, rel_tol=_EPS) and
                 _prepare(outline) == outline)
@@ -306,12 +303,21 @@ def nest(parts, sheet_width, sheet_height, rotations=(0,), margin=0):
                 angle, rotated, _, edges = variants[order]
                 placed = [(x+dx, y+dy) for x,y in rotated]
                 triangles = [(placed[a], placed[b], placed[c]) for a, b, c in faces]
-                if not any(_overlap(placed, other, triangles, other_triangles)
-                           for other, other_triangles in occupied):
-                    if not _valid_placement(placed, triangles, area, edges):
+                # Rounding can invalidate a diagonal while leaving the ring simple.
+                # Rebuild before collision checks so both parts use CCW triangles.
+                rebuild = any(_orientation(*tri) <= 0 for tri in triangles)
+                if rebuild:
+                    if not _valid_placement(placed, area, edges):
                         continue
-                    chosen = (sheet_index, angle, dx, dy, _simplify(placed), triangles)
-                    break
+                    triangles = _triangles(placed)
+                if any(_overlap(placed, other, triangles, other_triangles)
+                       for other, other_triangles in occupied):
+                    continue
+                # On the cached path, defer the quadratic ring check until now.
+                if not rebuild and not _valid_placement(placed, area, edges):
+                    continue
+                chosen = (sheet_index, angle, dx, dy, _simplify(placed), triangles)
+                break
             if chosen:
                 break
         if chosen is None:

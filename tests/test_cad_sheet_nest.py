@@ -139,6 +139,35 @@ class NestTests(unittest.TestCase):
         self.assertEqual(placement['polygon'],
                          [(x*c-y*s+dx, x*s+y*c+dy) for x, y in ring])
 
+    def test_flipped_ear_at_margin(self):
+        # Translation turns the shallow convex corner into a concave one.
+        ring = [(0.1, 0.3), (1, 3), (1, 4), (0, 4), (0, 0)]
+        for start in (0, 1):
+            with self.subTest(start=start):
+                points = ring[start:] + ring[:start]
+                result = nest([{'id': 'upper', 'polygon': points}], 10, 12, margin=4)
+                placement = result['placements'][0]
+                self.assertEqual(placement['translation'], (4, 4))
+                self.assertEqual(placement['polygon'], [(x+4, y+4) for x, y in points])
+
+    def test_flipped_ear_contact_in_both_orders(self):
+        # The two parts share the bent edge. The old diagonal would cut
+        # through the lower part after translation.
+        upper = {'id': 'upper', 'polygon': [(0.1, 0.3), (1, 3), (1, 4), (0, 4), (0, 0)]}
+        lower = {'id': 'lower', 'polygon': [(0, 0), (1, 0), (1, 3), (0.1, 0.3)]}
+        for parts in ([upper, lower], [lower, upper]):
+            with self.subTest(first=parts[0]['id']):
+                result = nest(parts, 9, 12, margin=4)
+                self.assertEqual(result['sheets_used'], 1)
+                a, b = result['placements']
+                self.assertEqual((a['translation'], b['translation']), ((4, 4), (4, 4)))
+                self.assertFalse(polygons_overlap(a['polygon'], b['polygon']))
+
+    def test_flattened_ear_at_margin(self):
+        ring = [(0.1, math.nextafter(0.1, 0)), (1, 1), (1, 2), (0, 2), (0, 0)]
+        result = nest([{'id': 'upper', 'polygon': ring}], 9, 10, margin=4)
+        self.assertEqual(result['placements'][0]['polygon'], [(5, 5), (5, 6), (4, 6), (4, 4)])
+
     def test_midpoint_drift_below_edge_tolerance(self):
         margin = 2**20
         # The endpoint survives translation, but the midpoint loses half an ulp.
