@@ -1507,6 +1507,12 @@ def _opacity(item, parent=1):
     return combined
 
 
+def _has_clip(nodes):
+    """Look for clips in the painted subtree without expanding their definitions."""
+    return any(node.clip or (isinstance(node, Group) and _has_clip(node.children))
+               for node in nodes if node.opacity)
+
+
 def _spans(crossings, rule):
     """Yield spans directly from sorted crossings without storing another row."""
     # Closed contours end each scanline outside, so the next scanline starts there.
@@ -1875,6 +1881,10 @@ class _Canvas:
         shape = isinstance(node, Shape)
         parts = [part for part in (node.fill, node.stroke) if part] if shape else node.children
         if opacity < 1 and len(parts) > 1:
+            # A byte buffer would round clipped coverage before the group fade.
+            if not shape and _has_clip(node.children):
+                self.paint_clipped(image, node, matrix, opacity)
+                return
             # Overlapping parts fade together, not one by one.
             target = self.new()
             self.parts(target, node, matrix, 1)
@@ -1986,11 +1996,17 @@ def _rasterize(document, layers, missing, width, height, dpi, allow_unsupported)
     size, matrix = _viewport(document, width, height, dpi)
     canvas = _Canvas(*size)
     image = canvas.new()
-    for layer in layers:
-        if layer.node:
-            canvas.draw(image, layer.node, matrix)
-    if document.opacity < 1:
-        canvas.fade(image, _opacity(document))
+    nodes = tuple(layer.node for layer in layers if layer.node)
+    opacity = _opacity(document)
+    if opacity < 1 and _has_clip(nodes):
+        # Root opacity also fades the selected layers as one group.
+        root = Group(None, None, IDENTITY, None, document.opacity, nodes)
+        canvas.paint_clipped(image, root, matrix, opacity)
+    else:
+        for node in nodes:
+            canvas.draw(image, node, matrix)
+        if opacity < 1:
+            canvas.fade(image, opacity)
     # Fading can leave color under pixels that are now fully transparent.
     return Image.alpha_composite(Image.new('RGBA', size), image)
 

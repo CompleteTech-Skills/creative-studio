@@ -131,6 +131,24 @@ class ClipTests(unittest.TestCase):
         for doc in (group, root):
             self.assertEqual(rasterize(doc).getpixel((0, 0)), (255, 0, 0, 15))
 
+    def test_parent_fade_composites_nested_clip_before_averaging(self):
+        body = ('<defs><clipPath id="c"><rect width=".5" height="1"/></clipPath></defs>'
+                '<rect width=".5" height="1" fill="red"/>'
+                '<g id="front"><rect width="1" height="1" fill="blue" clip-path="url(#c)"/></g>')
+        group = document(f'<g opacity="40%">{body}</g>')
+        root = parse_svg(('<svg xmlns="http://www.w3.org/2000/svg" width="1" height="1" opacity="40%">'
+                          f'{body}</svg>').encode())
+        # The clipped blue paint covers every red sample. Fade the combined half pixel once.
+        for name, doc, selection in (('group', group, None), ('root', root, None), ('layer', root, 'front')):
+            with self.subTest(name=name):
+                self.assertEqual(rasterize(doc, selection).getpixel((0, 0)), (0, 0, 255, 51))
+
+    def test_root_fade_preserves_fractional_clipped_alpha(self):
+        doc = parse_svg(b'<svg xmlns="http://www.w3.org/2000/svg" width="1" height="1" opacity="40%">'
+                        b'<defs><clipPath id="c"><rect width=".6875" height="1"/></clipPath></defs>'
+                        b'<rect width="1" height="1" fill="#ff000002" clip-path="url(#c)"/></svg>')
+        self.assertEqual(rasterize(doc).getpixel((0, 0)), (255, 0, 0, 1))
+
     def test_clipped_overlay_rounds_color_channels_after_blending(self):
         doc = document('<defs><clipPath id="c"><rect width="10" height="10"/></clipPath></defs>'
                        '<g clip-path="url(#c)"><rect width="1" height="1"/>'

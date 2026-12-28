@@ -80,6 +80,21 @@ class SvgDecompositionTests(unittest.TestCase):
                         '</g>')
                 self.assertEqual(render_mask(body, attribute, 1), bytes([255]))
 
+    def test_faint_clip_survives_group_fade_with_or_without_a_sibling(self):
+        source = self.root / 'pixel.svg'
+        for name, sibling in (('alone', ''), ('sibling', '<g/>')):
+            with self.subTest(name=name):
+                source.write_text('<svg xmlns="http://www.w3.org/2000/svg" width="1" height="1">'
+                                  '<defs><clipPath id="c"><rect width=".6875" height="1"/></clipPath></defs>'
+                                  '<g opacity="40%"><rect width="1" height="1" fill="#ff000002" '
+                                  f'clip-path="url(#c)"/>{sibling}</g></svg>')
+                # 2 * .6875 * .4 = .55, which rounds to one alpha unit.
+                self.assertEqual(rasterize(load_svg(source)).getpixel((0, 0)), (255, 0, 0, 1))
+                target = self.root / name
+                result = convert_svg(source, target)
+                with Image.open(target / result['components'][0]['mask']['path']) as mask:
+                    self.assertEqual(mask.getpixel((0, 0)), 255)
+
     def test_clipped_layers_keep_explicit_origin_and_use_clipped_bounds_for_default(self):
         source = self.write_svg('<defs><clipPath id="window"><rect x="2" y="1" width="4" height="4"/>'
                                 '</clipPath></defs>'
