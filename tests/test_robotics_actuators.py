@@ -82,6 +82,39 @@ class ActuatorsTest(unittest.TestCase):
                     robotics_actuators.attach_actuators(t, p)
                 self.assertEqual(ET.tostring(t.getroot()), before)
 
+    def test_main_actuator_defaults_are_rejected(self):
+        for mode, tag, attrs in [
+                ('position', 'position', dict(inheritrange='1')),
+                ('position', 'position', dict(timeconst='0.1')),
+                ('velocity', 'general', dict(group='2')),
+                ('torque', 'velocity', dict(group='2'))]:
+            with self.subTest(mode=mode, tag=tag, attrs=attrs):
+                t = tree()
+                root = t.getroot()
+                defaults = ET.SubElement(root, 'default')
+                ET.SubElement(defaults, tag, attrs)
+                if 'timeconst' in attrs:
+                    ET.SubElement(ET.SubElement(root, 'actuator'), 'position', joint='other')
+                    ET.SubElement(ET.SubElement(root, 'keyframe'), 'key', act='0.5')
+                before = ET.tostring(root)
+                with self.assertRaisesRegex(ValueError, 'actuator defaults'):
+                    robotics_actuators.attach_actuators(t, profile(mode))
+                self.assertEqual(ET.tostring(t.getroot()), before)
+
+    def test_named_actuator_defaults_do_not_affect_new_controllers(self):
+        t = tree()
+        root = t.getroot()
+        defaults = ET.SubElement(root, 'default')
+        ET.SubElement(defaults, 'geom', density='1000')
+        named = ET.SubElement(defaults, 'default', {'class': 'filtered'})
+        ET.SubElement(named, 'position', timeconst='0.1')
+        ET.SubElement(ET.SubElement(root, 'actuator'), 'position',
+                      {'class': 'filtered', 'joint': 'other'})
+        ET.SubElement(ET.SubElement(root, 'keyframe'), 'key', act='0.5')
+        result = robotics_actuators.attach_actuators(t, profile()).getroot()
+        self.assertEqual(result.find('keyframe/key').get('act'), '0.5')
+        self.assertEqual(result.find("actuator/position[@joint='hinge']").get('ctrlrange'), '-2 5')
+
     def test_explicit_keyframe_controls_are_rejected(self):
         t = tree()
         a = ET.SubElement(t.getroot(), 'actuator')

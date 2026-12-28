@@ -13,8 +13,8 @@ velocity controls are bounded by the profile's speed. MJCF position and motor
 actuators do not impose a joint velocity ceiling: max_velocity_rad_s is only a
 control bound in velocity mode. No simulation or model generation is done.
 
-To avoid guessing inherited joint settings, joint defaults and indirect
-existing actuator transmissions are rejected. Explicit keyframe controls are
+Joint defaults, main actuator defaults and indirect existing actuator
+transmissions are rejected. Explicit keyframe controls are
 also rejected because adding actuators changes their required length. Nonzero
 joint springdamper settings are rejected because they can override damping.
 The original tree is never modified, including on failure. MJCF include files
@@ -50,7 +50,7 @@ def attach_actuators(tree, profile):
 
     Targets must be unique named hinge joints in worldbody. Existing direct
     controllers for a target, indirect controllers, unexpanded includes and
-    inherited joint defaults are rejected rather than silently overridden.
+    inherited joint or main actuator defaults are rejected.
     """
     validate(profile)
     if profile['kind'] != 'actuator-dynamics-profile':
@@ -65,6 +65,15 @@ def attach_actuators(tree, profile):
         raise ValueError('explicit keyframe ctrl must be removed before attachment')
     if any(default.find('joint') is not None for default in root.iter('default')):
         raise ValueError('joint defaults must be expanded first')
+    # All actuator shortcuts share one general actuator default. Classless
+    # controllers inherit the main class only, never its nested subclasses.
+    actuator_defaults = {
+        'general', 'motor', 'position', 'velocity', 'intvelocity', 'damper',
+        'cylinder', 'muscle', 'adhesion', 'dcmotor', 'plugin',
+    }
+    if any(child.tag in actuator_defaults for default in root.findall('default')
+           for child in default):
+        raise ValueError('main actuator defaults must be expanded first')
     world = root.findall('worldbody')
     if len(world) != 1:
         raise ValueError('expected one worldbody')
