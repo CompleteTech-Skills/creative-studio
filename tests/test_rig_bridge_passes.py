@@ -67,6 +67,28 @@ class PassTests(unittest.TestCase):
         self.assertEqual(images['depth'].getpixel((0, 0)), (0, 0, 0, 255))
         self.assertEqual(images['depth'].getpixel((1, 0)), (255, 255, 255, 128))
 
+    def test_large_integer_depth_bounds_preserve_endpoints(self):
+        for dtype in (np.int64, np.uint64, object):
+            for near in (2**53, 2**63 - 3):
+                with self.subTest(dtype=dtype, near=near):
+                    depths = np.array([[near, near + 1, 0],
+                                       [near - 1, near + 2, near]], dtype=dtype)
+                    images, bounds = self.encode(depth=depths, z_min_m=near, z_max_m=near + 1)
+                    self.assertEqual(bounds, {'z_min_m': near, 'z_max_m': near + 1})
+                    self.assertEqual([images['depth'].getpixel(pos)[0] for pos in
+                                      ((0, 0), (1, 0), (0, 1), (1, 1))],
+                                     [0, 255, 0, 255])
+
+    def test_mixed_depth_types_preserve_large_offsets(self):
+        near = 2**53 + 1
+        far = float(2**53 + 4)
+        depths = np.array([[near, float(2**53 + 2), 0],
+                           [far, near - 1, near + 1]], dtype=object)
+        images, _ = self.encode(depth=depths, z_min_m=near, z_max_m=far)
+        self.assertEqual([images['depth'].getpixel(pos)[0] for pos in
+                          ((0, 0), (1, 0), (0, 1), (1, 1), (2, 1))],
+                         [0, 85, 255, 0, 85])
+
     def test_large_adjacent_material_slots_keep_distinct_colors(self):
         for dtype in (np.int64, np.uint64, object):
             with self.subTest(dtype=dtype):

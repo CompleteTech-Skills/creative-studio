@@ -11,10 +11,23 @@ Every output retains the color image's exact alpha, including partial coverage.
 """
 from collections.abc import Mapping
 import math
-from numbers import Real
+from fractions import Fraction
+from numbers import Integral, Real
 
 import numpy as np
 from PIL import Image
+
+
+def _difference(left, right):
+    """Subtract mixed integer and floating-point values without losing the integer."""
+    if isinstance(left, Integral) != isinstance(right, Integral):
+        def exact(value):
+            return Fraction(int(value)) if isinstance(value, Integral) else Fraction(float(value))
+        try:
+            return float(exact(left) - exact(right))
+        except OverflowError:
+            return math.inf
+    return left - right
 
 
 def encode_passes(color, normals, depth, material_indices, palette, z_min_m, z_max_m):
@@ -24,7 +37,7 @@ def encode_passes(color, normals, depth, material_indices, palette, z_min_m, z_m
     if any(isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v)
            for v in (z_min_m, z_max_m)) or z_min_m >= z_max_m:
         raise ValueError('depth bounds must be finite and increasing')
-    span = z_max_m - z_min_m
+    span = _difference(z_max_m, z_min_m)
     if not math.isfinite(span):
         raise ValueError('depth bounds span must be finite')
     if not isinstance(palette, Mapping):
@@ -54,11 +67,11 @@ def encode_passes(color, normals, depth, material_indices, palette, z_min_m, z_m
         raise ValueError('foreground samples must be real numbers')
     try:
         n = n.astype(np.float64)
-        d = d.astype(np.float64)
+        finite_depth = d.astype(np.float64)
         slot_ids = [int(slot) for slot in s]
     except (TypeError, ValueError, OverflowError) as exc:
         raise ValueError('foreground samples must be finite') from exc
-    if not np.isfinite(n).all() or not np.isfinite(d).all():
+    if not np.isfinite(n).all() or not np.isfinite(finite_depth).all():
         raise ValueError('foreground samples must be finite')
     if (np.abs(n) > 1).any():
         raise ValueError('normal components must be in [-1, 1]')
@@ -69,7 +82,11 @@ def encode_passes(color, normals, depth, material_indices, palette, z_min_m, z_m
     normal_rgb[:] = (128, 128, 255)
     normal_rgb[visible] = np.floor((n + 1) * 127.5 + 0.5).astype(np.uint8)
     depth_rgb = np.zeros((height, width, 3), dtype=np.uint8)
-    encoded_depth = np.floor((np.clip(d, z_min_m, z_max_m) - z_min_m) / span * 255 + 0.5).astype(np.uint8)
+    # Clamp and subtract before converting to float, so adjacent large integer
+    # depths do not collapse to the same floating-point value.
+    offsets = np.array([_difference(min(max(value, z_min_m), z_max_m), z_min_m)
+                        for value in d], dtype=np.float64)
+    encoded_depth = np.floor(offsets / span * 255 + 0.5).astype(np.uint8)
     depth_rgb[visible] = encoded_depth[:, None]
     material_rgb = np.zeros((height, width, 3), dtype=np.uint8)
     material_rgb[visible] = np.array([colors[slot] for slot in slot_ids], dtype=np.uint8).reshape(-1, 3)
