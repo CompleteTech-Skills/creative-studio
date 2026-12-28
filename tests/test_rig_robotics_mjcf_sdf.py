@@ -55,6 +55,17 @@ class MjcfWriterTests(unittest.TestCase):
                     with self.assertRaises(ValueError):
                         write_mjcf(link)
 
+    def test_world_is_reserved_for_body_but_not_joint(self):
+        for child in (False, True):
+            with self.subTest(child=child):
+                link = self.arm()
+                (link.children[0] if child else link).name = 'world'
+                with self.assertRaises(ValueError):
+                    write_mjcf(link)
+        link = self.arm()
+        link.joint.name = 'world'
+        self.assertEqual(ET.fromstring(write_mjcf(link)).find('./worldbody/body/joint').get('name'), 'world')
+
     def test_rotated_arm(self):
         root = ET.fromstring(write_mjcf(self.arm()))
         self.assertEqual(root.find('compiler').get('angle'), 'radian')

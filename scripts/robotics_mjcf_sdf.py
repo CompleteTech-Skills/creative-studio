@@ -77,7 +77,7 @@ def write_mjcf(root: Link) -> str:
     document = ET.Element('mujoco')
     ET.SubElement(document, 'compiler', angle='radian')
     world = ET.SubElement(document, 'worldbody')
-    seen_objects, link_names, joint_names = set(), set(), set()
+    seen_objects, link_names, joint_names = set(), {'world'}, set()
     pending = [(root, world, 1)]
     while pending:
         link, parent, depth = pending.pop()
