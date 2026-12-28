@@ -78,6 +78,46 @@ class LayoutTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, 'overlap'):
                     layout(s)
 
+    def test_cubic_coincident_simpson_estimates(self):
+        points = [[0, 0], [1, 1], [2, 3.2478063019683763], [3, 0]]
+        s = spec('A')
+        s.update(size_m=7.85, curve=dict(type='cubic_bezier', glyph_fit='rigid', points_m=points))
+        # 64 inscribed chords already span more than the 4.71 m advance.
+        self.assertGreater(_Path(s['curve']).length, 4.7168)
+        self.assertAlmostEqual(layout(s)['glyphs'][0]['advance'], 4.71)
+        s['size_m'] = 7.87
+        with self.assertRaisesRegex(ValueError, 'exceeds the curve'):
+            layout(s)
+
+    def test_translated_cubic_contact_and_overlap(self):
+        s = spec('||')
+        points = [[x, -500] for x in (500, 500.0002, 500.0004, 500.0006)]
+        s.update(size_m=.0015000000000497948, tracking_em=-.1,
+                 curve=dict(type='cubic_bezier', glyph_fit='rigid', points_m=points))
+        result = layout(s)
+        first, second = result['glyphs']
+        self.assertEqual(first['origin'], (500, -500))
+        self.assertAlmostEqual(second['center'][0], 500.0003, delta=1e-13)
+        self.assertAlmostEqual(first['bounds'][2], second['bounds'][0], delta=1e-13)
+        self.assertEqual(result['bounds'][0], first['bounds'][0])
+        self.assertTrue(all(x >= 500 and y >= -500 for face in first['triangles'] for x, y in face))
+        self.assertIn('500.', result['svg_path'])
+        s['tracking_em'] = -.1000000001
+        with self.assertRaisesRegex(ValueError, 'overlap'):
+            layout(s)
+
+    def test_midpoint_roundoff_at_endpoints(self):
+        for text, alignment, tracking, endpoint in (
+                ('A i', 'right', -.4, 3), ('i A', 'left', math.nextafter(-.4, -1), 0)):
+            with self.subTest(alignment=alignment):
+                s = spec(text)
+                s.update(alignment=alignment, tracking_em=tracking,
+                         curve=dict(type='polyline', points_m=[[0, 0], [3, 0]], glyph_fit='rigid'))
+                self.assertEqual(layout(s)['glyphs'][1]['center'], (endpoint, 0))
+                s['tracking_em'] = -.400000001
+                with self.assertRaisesRegex(ValueError, 'midpoint is outside'):
+                    layout(s)
+
     def test_cubic_arc_length_at_small_scale(self):
         # The parabola (t, t**2) has a closed-form arc length.
         scale = .001

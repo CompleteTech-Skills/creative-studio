@@ -82,29 +82,46 @@ def _derivative(points, t):
 def _integral(points, end, start=0.):
     # Adaptive Simpson integration handles nonuniform parameter speeds even on
     # a perfectly straight cubic, where flatness-based subdivision fails.
-    def f(t): return math.hypot(*_derivative(points, t))
+    def f(t):
+        dx, dy = _derivative(points, t)
+        return dx, dy, math.hypot(dx, dy)
+
+    def bounds(a, b, fa, fm, fb):
+        # The derivative is quadratic. Recover its middle Bezier control
+        # vector from the midpoint. Scaled by (b-a)/3, the three vectors
+        # are the subcurve's control edges, whose sum is its chord.
+        middle = tuple(2*fm[i] - (fa[i]+fb[i])/2 for i in (0, 1))
+        chord = math.hypot(*(fa[i]+middle[i]+fb[i] for i in (0, 1)))
+        polygon = fa[2]+math.hypot(*middle)+fb[2]
+        return chord*(b-a)/3, polygon*(b-a)/3
+
     def recurse(a, b, fa, fm, fb, whole, tol, depth):
         m = (a+b)/2; l = (a+m)/2; r = (m+b)/2
         if m == a or m == b:
             return whole
         fl, fr = f(l), f(r)
-        left = (m-a)*(fa+4*fl+fm)/6
-        right = (b-m)*(fm+4*fr+fb)/6
+        left = (m-a)*(fa[2]+4*fl[2]+fm[2])/6
+        right = (b-m)*(fm[2]+4*fr[2]+fb[2])/6
         delta = left+right-whole
-        if depth == 0 or abs(delta) <= 15*tol:
-            return left+right+delta/15
-        return recurse(a,m,fa,fl,fm,left,tol/2,depth-1)+recurse(m,b,fm,fr,fb,right,tol/2,depth-1)
+        # Coarse Simpson estimates can coincide even on a curved segment.
+        # Require two subdivisions before trusting the error estimate.
+        if depth == 44 or (depth >= 2 and abs(delta) <= 15*tol):
+            estimate = left+right+delta/15
+            lower, upper = bounds(a, b, fa, fm, fb)
+            if lower-tol <= estimate <= upper+tol or depth == 44:
+                return min(upper, max(lower, estimate))
+        return recurse(a,m,fa,fl,fm,left,tol/2,depth+1)+recurse(m,b,fm,fr,fb,right,tol/2,depth+1)
     if end == start:
         return 0.0
     a, b, c = f(start), f((start+end)/2), f(end)
-    whole = (end-start)*(a+4*b+c)/6
+    whole = (end-start)*(a[2]+4*b[2]+c[2])/6
     # Scale the error budget with the interval length so even small glyphs
     # can touch within the separating-axis tolerance.
     # Near a turn, derivative terms can nearly cancel. Avoid subdividing
     # below the rounding noise in those terms.
     step = max(math.dist(p, q) for p, q in zip(points, points[1:]))
     tol = max(2e-15*whole, (end-start)*math.ulp(step))
-    return recurse(start, end, a, b, c, whole, tol, 44)
+    return recurse(start, end, a, b, c, whole, tol, 0)
 
 
 class _Path:
@@ -123,7 +140,7 @@ class _Path:
             self.ends.append(self.ends[-1]+length)
         self.length = self.ends[-1]
 
-    def sample(self, distance):
+    def sample(self, distance, cubic_origin=None):
         if self.kind == 'arc':
             c = self.curve; sign = 1 if c['sweep_deg'] > 0 else -1
             angle = math.radians(c['start_deg']) + sign*distance/c['radius_m']
@@ -162,7 +179,11 @@ class _Path:
                     d -= length
                 else:
                     hi = t
-        point = _bezier(part, t); deriv = _derivative(part, t); length = math.hypot(*deriv)
+        deriv = _derivative(part, t)
+        length = math.hypot(*deriv)
+        if cubic_origin is not None:
+            part = [(x-cubic_origin[0], y-cubic_origin[1]) for x, y in part]
+        point = _bezier(part, t)
         return point, (deriv[0]/length, deriv[1]/length)
 
 
@@ -176,7 +197,10 @@ def layout(record):
     size, tracking, width = record['size_m'], record['tracking_em'], record['line_width_m']
     path = _Path(curve) if curve['type'] != 'none' else None
     lines = _lines(record['text'], width, size, tracking)
-    output = []; all_points = []
+    # Keep all cubic pieces in one frame through placement and collision
+    # testing. Translating already rounded world vertices loses small gaps.
+    cubic_origin = curve['points_m'][0] if path and path.kind == 'cubic_bezier' else None
+    output = []
     for line_no, (text, wrapped) in enumerate(lines):
         length = _width(text, size, tracking)
         if path and length > path.length + 1e-9:
@@ -198,9 +222,11 @@ def layout(record):
                 advance += extra
             if path:
                 distance = cursor+advance/2
-                if distance < 0 or distance > path.length:
+                tolerance = 8*math.ulp(max(size, path.length))
+                if distance < -tolerance or distance > path.length+tolerance:
                     raise ValueError('Glyph midpoint is outside the curve.')
-                center, tangent = path.sample(distance)
+                distance = min(path.length, max(0., distance))
+                center, tangent = path.sample(distance, cubic_origin)
                 origin = (center[0]-tangent[0]*advance/2, center[1]-tangent[1]*advance/2)
             else:
                 tangent = (1., 0.); origin = (cursor, -line_no*record['leading_em']*size)
@@ -210,7 +236,7 @@ def layout(record):
                 return (origin[0]+x*tangent[0]-y*tangent[1], origin[1]+x*tangent[1]+y*tangent[0])
             rings = [[transform(p) for p in ring] for ring in contours]
             faces = [[transform(p) for p in face] for face in triangles]
-            points = [p for ring in rings for p in ring]; all_points.extend(points)
+            points = [p for ring in rings for p in ring]
             bounds = _bounds(points)
             if path and path.kind in ('arc', 'cubic_bezier') and bounds:
                 for previous in output:
@@ -223,9 +249,21 @@ def layout(record):
             if i+1 < len(text):
                 cursor += size*(tracking+KERNING.get((ch,text[i+1]), 0))
                 if path: cursor += extra
+    if cubic_origin is not None:
+        def world(p):
+            return p[0]+cubic_origin[0], p[1]+cubic_origin[1]
+
+        for item in output:
+            for key in ('origin', 'center'):
+                item[key] = world(item[key])
+            for key in ('contours', 'triangles'):
+                item[key] = [[world(p) for p in ring] for ring in item[key]]
+            item['bounds'] = _bounds([p for ring in item['contours'] for p in ring])
+    all_points = []
     commands = []
     for item in output:
         for ring in item['contours']:
+            all_points.extend(ring)
             commands.append('M ' + ' L '.join(f'{x:.12g} {y:.12g}' for x,y in ring) + ' Z')
     return dict(glyphs=output, bounds=_bounds(all_points), svg_path=' '.join(commands))
 
