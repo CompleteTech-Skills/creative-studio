@@ -107,6 +107,24 @@ class BlueprintTests(unittest.TestCase):
         self.assertEqual(blueprint_svg(mesh(vertices, faces)),
                          blueprint_svg(mesh(vertices + [(10,0,1e12)], faces)))
 
+    def test_hidden_segment_survives_large_depth_translation(self):
+        gap = 2 ** -18
+        vertices = [(-1, 0, 0), (1, 0, 0), (0, -1, 0),
+                    (0, -0.5, gap), (1/512, 0, gap), (0, 0.5, gap)]
+        faces = [(0, 1, 2), (3, 4, 5)]
+        _, lines = segments(blueprint_svg(mesh(vertices, faces)))
+        self.assertIn(((1000, 500, 1001.95312, 500), True), lines)
+        translated = [(x, y, z + 2 ** 30) for x, y, z in vertices]
+        self.assertEqual(segments(blueprint_svg(mesh(translated, faces)))[1], lines)
+
+    def test_split_position_survives_large_horizontal_translation(self):
+        vertices = [(-1, 0, 0), (1, 0, 0), (0, -1, 0),
+                    (0, -1, 1), (1, 2, 1), (0, 2, 1)]
+        faces = [(0, 1, 2), (3, 4, 5)]
+        translated = [(x + 2 ** 30, y, z) for x, y, z in vertices]
+        self.assertEqual(blueprint_svg(mesh(translated, faces)),
+                         blueprint_svg(mesh(vertices, faces)))
+
     def test_partial_occlusion_splits_rear_boundary(self):
         # A rear plate and a raised panel joined along their lower edge.
         vertices = [(0,0,0),(4,0,0),(4,2,0),(0,2,0),

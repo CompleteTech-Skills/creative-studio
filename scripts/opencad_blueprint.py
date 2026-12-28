@@ -58,8 +58,9 @@ def _covered_interval(p, q, triangle, depth_epsilon):
         interval = _clip_positive(*interval, x, y-x)
         if interval is None:
             return None
-    zp = sum(w * v[2] for w, v in zip(wp, triangle)) - p[2] - depth_epsilon
-    zq = sum(w * v[2] for w, v in zip(wq, triangle)) - q[2] - depth_epsilon
+    # Subtract the common depth before large extrapolation weights amplify it.
+    zp = sum(w * (v[2] - p[2]) for w, v in zip(wp, triangle)) - depth_epsilon
+    zq = sum(w * (v[2] - q[2]) for w, v in zip(wq, triangle)) - depth_epsilon
     return _clip_positive(*interval, zp, zq-zp)
 
 
@@ -147,7 +148,7 @@ def blueprint_svg(mesh, crease_angle_deg=30.0):
             pieces.append((start, 1.0, False))
         for lo, hi, hidden in pieces:
             def point(t):
-                return ((p[0] + (q[0]-p[0])*t-minx)*1000,
+                return ((p[0]-minx + (q[0]-p[0])*t)*1000,
                         (maxy-p[1]-(q[1]-p[1])*t)*1000)
             x1, y1 = point(lo)
             x2, y2 = point(hi)
