@@ -131,25 +131,42 @@ def _signed_box(values, peak, coverage, threshold, premultiplied, radius,
 
 def _blur(rgb, coverage, threshold, premultiplied, radius, target, strength):
     # Compare in covered units so small alpha cannot overflow straight RGB.
-    cutoff = threshold * coverage if premultiplied else threshold
+    with np.errstate(under='ignore'):
+        cutoff = threshold * coverage if premultiplied else threshold
     peak = np.maximum(np.max(rgb, axis=2, keepdims=True), 0)
     excess = peak - cutoff
     exact = rgb.min(axis=(0, 1)) < 0
-    # A subnormal excess can round away during averaging before bloom gain.
-    near = (excess > 0) & (excess < np.finfo(np.float64).tiny)
     if premultiplied and threshold not in (0, 1):
         # When the excess is no larger than the cutoff, subtraction can
         # amplify rounding in threshold * coverage. Use the integer product
         # over this whole range, including a rounded tie. Full coverage is exact.
-        near |= (coverage < 1) & (peak > 0) & (excess >= 0) & (excess <= cutoff)
-    if near.any():
-        exact |= np.any((rgb != 0) & near, axis=(0, 1))
+        near = (coverage < 1) & (peak > 0) & (excess >= 0) & (excess <= cutoff)
+        if near.any():
+            exact |= np.any((rgb != 0) & near, axis=(0, 1))
 
     fraction = np.maximum(excess, 0)
     np.divide(fraction, peak, out=fraction, where=peak > 0)
-    light = rgb * fraction
-    if not premultiplied:
-        light *= coverage
+    with np.errstate(under='ignore'):
+        light = rgb * fraction
+        if not premultiplied:
+            light *= coverage
+
+    # A weak channel can round to zero even when the peak is normal. Check
+    # the original contributors as well as their covered light, allowing for
+    # both box divisions and the temporary HDR scaling in _box_axis.
+    kernel = 2 * radius + 1
+    scale = 1 << kernel.bit_length()
+    tiny = np.finfo(np.float64).tiny
+    floor = tiny * kernel**2 * scale
+    # With partial destination coverage, strength below one is applied to
+    # light first. Above one it multiplies coverage first, so subnormal
+    # coverage can distort the gain for every contributing channel.
+    if premultiplied and strength < 1 and np.any((coverage > 0) & (coverage < 1)):
+        floor = max(floor, tiny * kernel**2 / strength)
+    elif premultiplied and strength > 1 and np.any((coverage > 0) & (coverage < tiny)):
+        floor = math.inf
+    exact |= np.any((rgb > 0) & (excess > 0) & (light < floor), axis=(0, 1))
+
     precise = {}
     for channel in range(3):
         plane = light[..., channel:channel + 1]
@@ -207,7 +224,8 @@ def apply_effect(frame, effect, *, alpha):
         light *= strength
         gain = destination
     else:
-        gain = strength * destination
+        with np.errstate(under='ignore'):
+            gain = strength * destination
     target = result[..., :3]
     # Bloom gain is at most 10. Leave room for both terms until a signed
     # destination can cancel an otherwise unrepresentable halo.

@@ -81,6 +81,57 @@ class BloomTests(unittest.TestCase):
                     result = apply_effect(image, doc, alpha=alpha)
                     self.assertEqual(result[0, 1, 0], expected)
 
+    def test_weak_channel_survives_bloom_averaging_and_gain(self):
+        doc = effect('bloom', threshold=0, strength=10)
+        image = frame(7)[:1]
+        for red in (10 * math.ulp(0.), np.finfo(np.float64).tiny):
+            image[0, 0, :3] = [red, 1, 0]
+            expected = float(Fraction(red) * 10 / 81)
+            for alpha in ('straight', 'premultiplied'):
+                for source in (image, image.transpose(1, 0, 2)):
+                    for distant in (0, -1):
+                        with self.subTest(red=red, alpha=alpha, shape=source.shape, distant=distant):
+                            source[..., 0].flat[-1] = distant
+                            result = apply_effect(source, doc, alpha=alpha)
+                            self.assertEqual(result[..., 0].flat[1], expected)
+
+    def test_weak_channels_accumulate_before_source_rounding(self):
+        tiny = math.ulp(0.)
+        # Each covered red sample rounds to zero before filtering, but nine
+        # together produce a representable halo after amplification.
+        image = frame(4)
+        image[:3, :3] = [tiny, 1, 0, .5]
+        bloom = effect('bloom', threshold=0, strength=10)
+        result = apply_effect(image, bloom, alpha='straight')
+        self.assertEqual(result[3, 3, 0], tiny)
+
+    def test_weak_channel_accumulates_before_threshold_rounding(self):
+        tiny = math.ulp(0.)
+        # Thresholding leaves four samples of 1.25 units. Rounding them to
+        # one unit each would lose the glow at the center (5/9 versus 4/9).
+        image = frame(3)
+        image[:, 0, :3] = [5 * tiny, 1, 0]
+        image[1, 2] = image[1, 0]
+        glow = effect('glow', threshold=.75, radius_pixels=1)
+        result = apply_effect(image, glow, alpha='premultiplied')
+        self.assertEqual(result[1, 1, 0], tiny)
+
+    def test_premultiplied_gain_preserves_subnormal_factors(self):
+        tiny = math.ulp(0.)
+        image = frame(7)[:1]
+        # Both strength * coverage and filtered light * strength can lose
+        # precision before the third factor is applied.
+        for light, strength, coverage in ((2.**900, 1.5, tiny), (1.375, tiny, .375)):
+            image[0, 0, 0] = 81 * light
+            image[0, 1, 3] = coverage
+            doc = effect('bloom', threshold=0, strength=strength)
+            expected = float(Fraction(light) * Fraction(strength) * Fraction(coverage))
+            for distant in (0, -1):
+                with self.subTest(strength=strength, distant=distant):
+                    image[0, -1, 0] = distant
+                    result = apply_effect(image, doc, alpha='premultiplied')
+                    self.assertEqual(result[0, 1, 0], expected)
+
     def test_signed_halo_combines_with_destination_before_rounding(self):
         doc = effect('glow', threshold=0, radius_pixels=1)
         image = frame(3)[:1].copy()
