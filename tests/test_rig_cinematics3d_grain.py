@@ -29,6 +29,17 @@ class GrainTests(unittest.TestCase):
         self.assertEqual(random.getstate(), state)
         self.assertEqual(self.image[0][0], (0.5, 0.5, 0.5, 1.0))
 
+    def test_integral_float_seed_matches_integer(self):
+        image = [row[:2] for row in self.image[:2]]
+        for seed in (0, 42, 1000000):
+            effect = deepcopy(self.effect)
+            for frame in (0, 3):
+                with self.subTest(seed=seed, frame=frame):
+                    effect['operation']['parameters']['seed'] = seed
+                    expected = apply_grain(image, effect, frame)
+                    effect['operation']['parameters']['seed'] = float(seed)
+                    self.assertEqual(expected, apply_grain(image, effect, frame))
+
     def test_bypass_alpha_bounds_and_noise(self):
         for enabled, strength in [(False, 0.4), (True, 0.0)]:
             effect = deepcopy(self.effect)

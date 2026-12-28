@@ -41,7 +41,7 @@ def apply_grain(image, effect, frame):
                 raise ValueError('Samples must be finite numbers in [0, 1].')
     params = effect['operation']['parameters']
     strength = params['strength'] if effect['enabled'] else 0
-    seed = params['seed']
+    seed = int(params['seed'])
     result = []
     for y, row in enumerate(image):
         output_row = []
