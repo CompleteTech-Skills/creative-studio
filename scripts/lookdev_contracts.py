@@ -19,7 +19,10 @@ from pathlib import Path
 import re
 import unicodedata
 
-from rig_errors import RigError, decode_json, finite_json, require
+if __package__:
+    from .rig_errors import RigError, decode_json, finite_json, require
+else:
+    from rig_errors import RigError, decode_json, finite_json, require
 
 MAX_RESOURCE_BYTES = 2 * 1024 * 1024
 MAX_RESOURCES = 1024

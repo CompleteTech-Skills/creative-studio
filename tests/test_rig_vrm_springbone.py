@@ -10,6 +10,14 @@ from vrm_springbone import build_springbone
 
 
 class SpringBoneTests(unittest.TestCase):
+    def test_rig_gates_keep_springbone_and_main_additions(self):
+        from test_rig_gate import GROUPS
+        for group, name in (('interoperability', 'test_rig_vrm_springbone.py'),
+                            ('schema-math', 'test_rig_vrm_humanoid.py'),
+                            ('animation-ik', 'test_rig_facial_idle.py')):
+            with self.subTest(group=group, name=name):
+                self.assertEqual(GROUPS[group].count(name), 1)
+
     def setUp(self):
         self.document = {"nodes": [
             {"children": [1, 4]}, {"children": [2]}, {"children": [3]}, {},
