@@ -1,4 +1,5 @@
 import copy
+import json
 from pathlib import Path
 import sys
 import subprocess
@@ -8,7 +9,8 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
 import midi_smf
-from midi_contracts import CONVENTIONS, SEQUENCE
+import midi_seq
+from midi_contracts import CONVENTIONS, SEQUENCE, SCALES
 
 
 def fixture():
@@ -103,6 +105,42 @@ class WriterTests(unittest.TestCase):
             midi_smf.write_smf(seq)
         code = "import sys;sys.path[:0]=['scripts','tests'];import midi_smf,test_midi_smf_write as t;midi_smf.write_smf(t.fixture());midi_smf.quantize_starts(t.fixture(),32)"
         subprocess.run([sys.executable, '-S', '-c', code], check=True)
+
+    def test_all_key_modes(self):
+        for scale in SCALES:
+            with self.subTest(scale=scale):
+                seq = fixture()
+                seq['keys'] = [dict(tick=0, tonic='C', scale=scale)]
+                if scale in ('major', 'minor'):
+                    data = midi_smf.write_smf(seq)
+                    mode = int(scale == 'minor')
+                    self.assertIn(bytes((0xff, 0x59, 2, 0 if not mode else 0xfd, mode)), data)
+                else:
+                    with self.assertRaisesRegex(ValueError, 'key signatures'):
+                        midi_smf.write_smf(seq)
+
+    def test_decoded_decimal_tempos_and_bounds(self):
+        def decoded(token):
+            payload = json.dumps(fixture()).replace('"bpm": 120', '"bpm": ' + token, 1)
+            return midi_seq._decode(payload.encode(), 'test')
+
+        for token in ('120.5', '4.0000000000000000001', '999.9999999999999999999'):
+            with self.subTest(token=token):
+                seq = decoded(token)
+                midi_smf.write_smf(seq)
+                midi_smf.quantize_starts(seq, 8)
+        for token in ('3.9999999999999999999', '1000.0000000000000001', 'true'):
+            with self.subTest(token=token):
+                seq = decoded(token)
+                for operation in (midi_smf.write_smf, lambda s: midi_smf.quantize_starts(s, 8)):
+                    with self.assertRaises(ValueError):
+                        operation(seq)
+        for value in (float('inf'), float('-inf'), float('nan')):
+            seq = fixture()
+            seq['tempo_events'][0]['bpm'] = value
+            for operation in (midi_smf.write_smf, lambda s: midi_smf.quantize_starts(s, 8)):
+                with self.assertRaises(ValueError):
+                    operation(seq)
 
 
 if __name__ == '__main__':

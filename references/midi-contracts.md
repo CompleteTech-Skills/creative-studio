@@ -220,9 +220,21 @@ timelines. Refuse any conversion that cannot meet the sequence limits.
 | End of track | Use the latest end as the initial `length_ticks`, then allow for same-tick hits below |
 | Pitch bend, pressure, lyrics, markers and system messages | No field. Report what was left out |
 
-For a key signature (`FF 59 02 sf mi`), export the signed `key_sharps` count
-and mode byte for major or minor. Other scales cannot be represented exactly and
-are refused. Import recovers the conventional major or minor name for those bytes.
+For a key signature (`FF 59 02 sf mi`), export the signed `key_sharps(tonic, scale)` count
+and the mode byte below. Other scales cannot be represented exactly and are refused.
+Import recovers the conventional major or minor name for those bytes.
+
+| Scale | Mode byte |
+| --- | --- |
+| `major` | 0 |
+| `minor` | 1 |
+| `harmonic_minor` | Refused |
+| `dorian` | Refused |
+| `phrygian` | Refused |
+| `lydian` | Refused |
+| `mixolydian` | Refused |
+| `major_pentatonic` | Refused |
+| `minor_pentatonic` | Refused |
 
 On import, collect tempos, time signatures and keys from every track. Report any in later tracks
 of a type 1 file. Sort by tick, then track number, then order within the track. At each tick keep

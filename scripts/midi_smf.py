@@ -366,13 +366,14 @@ def _sequence_for_output(sequence):
     """Check the sequence schema and semantics without optional dependencies."""
     import math
     import re
-    from midi_contracts import schemas, _sequence, _files
+    from midi_contracts import schemas, _sequence, _files, _decimal
 
     def matches(value, schema):
         kind = schema.get('type')
         types = {'object': lambda v: isinstance(v, dict), 'array': lambda v: isinstance(v, list),
                  'string': lambda v: isinstance(v, str), 'integer': lambda v: type(v) is int,
-                 'number': lambda v: type(v) in (int, float) and math.isfinite(v),
+                 'number': lambda v: isinstance(v, (int, float)) and not isinstance(v, bool)
+                 and (isinstance(v, int) or math.isfinite(v)),
                  'null': lambda v: v is None}
         if kind and not types[kind](value):
             return False
@@ -400,8 +401,11 @@ def _sequence_for_output(sequence):
                 return False
             if 'pattern' in schema and not re.search(schema['pattern'], value):
                 return False
-        if type(value) in (int, float):
-            if not math.isfinite(value) or value < schema.get('minimum', value) or value > schema.get('maximum', value):
+        if isinstance(value, (int, float)) and not isinstance(value, bool):
+            if isinstance(value, float) and not math.isfinite(value):
+                return False
+            if ('minimum' in schema and _decimal(value) < _decimal(schema['minimum']) or
+                    'maximum' in schema and _decimal(value) > _decimal(schema['maximum'])):
                 return False
         return True
 
