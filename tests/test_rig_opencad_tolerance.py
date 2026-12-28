@@ -32,6 +32,27 @@ def notched_prism(polygon):
 
 
 class WallTests(unittest.TestCase):
+    def test_exact_wall_limit(self):
+        limit = 1000 / 1024
+        mesh = box([49 / 1024, 49 / 1024, 1 / 1024])
+        report = wall_thickness_report(mesh, min_wall_mm=limit)
+        self.assertEqual(report['violations'], [])
+        self.assertEqual(report['sampled_minimum_mm'], limit)
+        self.assertEqual(len(report['samples']), 12)
+
+    def test_thinner_than_limit_even_when_display_rounds_to_limit(self):
+        mesh = box([1, 1, 1 / 1024])
+        mesh.positions[:4, 2] = 2**-65
+        report = wall_thickness_report(mesh, min_wall_mm=1000 / 1024)
+        self.assertEqual([s['source_face'] for s in report['violations']], [0, 1, 2, 3])
+
+    def test_minimum_breaks_rounded_tie(self):
+        mesh = box([1, 1, 1])
+        mesh.positions[mesh.positions[:, 0] == 0, 0] = 2**-55
+        report = wall_thickness_report(mesh, min_wall_mm=1000)
+        self.assertEqual(report['minimum_sample']['source_face'], 6)
+        self.assertIn(report['minimum_sample'], report['violations'])
+
     def test_translated_integer_box(self):
         mesh = box([3, 6, 6])
         mesh.positions = mesh.positions.astype(np.int64)

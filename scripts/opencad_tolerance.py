@@ -12,13 +12,32 @@ Samples are not a global minimum or a manufacturing certification.
 """
 import math
 import numbers
+from decimal import Context, Decimal, localcontext
+from fractions import Fraction
 
 import numpy as np
 
 from opencad_manifold import solid_measure_report
+from rig_mesh_precision import exact_coordinates, exact_cross
 
 
 _MAX_INTERSECTIONS = 1_000_000
+
+
+def _hit_squared_mm(source, target):
+    """Recompute the selected centroid-to-plane distance in input precision."""
+    inward = [-x for x in exact_cross(source)]
+    normal = exact_cross(target)
+    projection = sum(a * b for a, b in zip(inward, normal))
+    # Three times the displacement from the centroid to a target vertex.
+    vertex, = exact_coordinates(target[:1])
+    offset = [3 * x - sum(axis) for x, axis in zip(vertex, zip(*exact_coordinates(source)))]
+    gap = sum(a * b for a, b in zip(offset, normal))
+    if projection <= 0 or gap <= 0:
+        return None
+    # The ray uses an unnormalized normal. Squaring keeps its length exact.
+    factor = Fraction(1000 * gap, 3 * projection)
+    return factor**2 * sum(x * x for x in inward)
 
 
 def _possible_contact(origin, contact, triangles, normals, eps):
@@ -53,8 +72,9 @@ def wall_thickness_report(mesh, min_wall_mm=1.2, *, max_intersections=_MAX_INTER
     """Measure one deterministic inward ray per face, returning millimeters.
 
     Face IDs index the original triangle array. A violation is a resolved
-    sample strictly below min_wall_mm. Unresolved samples are listed separately;
-    neither an empty violations list nor a sampled minimum certifies a solid.
+    sample strictly below min_wall_mm before rounding for display.
+    Unresolved samples are listed separately.
+    Neither an empty violations list nor a sampled minimum certifies a solid.
     The work budget counts every source-face/target-face intersection, including
     self pairs, and is checked before topology analysis or ray arrays are made.
     """
@@ -102,6 +122,14 @@ def wall_thickness_report(mesh, min_wall_mm=1.2, *, max_intersections=_MAX_INTER
     normals /= lengths[:, None]
     centers = points[:, 0] + (edge1 + edge2) / 3
     samples, unresolved, violations = [], [], []
+    if isinstance(min_wall_mm, numbers.Integral):
+        limit = int(min_wall_mm)
+    elif hasattr(min_wall_mm, 'as_integer_ratio'):
+        limit = Fraction(*min_wall_mm.as_integer_ratio())
+    else:
+        limit = Fraction(float(min_wall_mm))
+    limit_squared = limit**2
+    minimum = minimum_squared = None
     eps = 1e-12
     for source in range(count):
         direction = -normals[source]
@@ -144,15 +172,23 @@ def wall_thickness_report(mesh, min_wall_mm=1.2, *, max_intersections=_MAX_INTER
         if _possible_contact(centers[source], contact, points[ambiguous], normals[ambiguous], eps):
             unresolved.append(dict(source_face=source, reason='ambiguous first hit'))
             continue
-        thickness = float(distance[hit] * scale * 1000)
-        if not math.isfinite(thickness):
+        squared = _hit_squared_mm(mesh.positions[mesh.triangles[source]],
+                                  mesh.positions[mesh.triangles[hit]])
+        if squared is None:
+            unresolved.append(dict(source_face=source, reason='ambiguous first hit', hit_face=hit))
+            continue
+        # Take the root before converting to float to avoid range loss.
+        with localcontext(Context(prec=40)):
+            thickness = float((Decimal(squared.numerator) / squared.denominator).sqrt())
+        if not math.isfinite(thickness) or thickness == 0:
             unresolved.append(dict(source_face=source, reason='distance outside finite range', hit_face=hit))
             continue
         sample = dict(source_face=source, hit_face=hit, thickness_mm=thickness)
         samples.append(sample)
-        if thickness < min_wall_mm:
+        if minimum_squared is None or squared < minimum_squared:
+            minimum, minimum_squared = sample, squared
+        if squared < limit_squared:
             violations.append(sample.copy())
-    minimum = min(samples, key=lambda item: item['thickness_mm']) if samples else None
     return dict(kind='opencad-sampled-wall-thickness', min_wall_mm=float(min_wall_mm),
                 sampled_minimum_mm=minimum['thickness_mm'] if minimum else None,
                 minimum_sample=minimum, samples=samples, unresolved_samples=unresolved,
