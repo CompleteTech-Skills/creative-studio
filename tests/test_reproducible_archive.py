@@ -137,6 +137,41 @@ class ReproducibleArchiveTests(unittest.TestCase):
                         archive.pack(root, [name], destination, kind)
                     self.assertEqual(destination.read_bytes(), b'unchanged')
 
+    def test_normalized_name_limits_before_collisions_and_lookup(self):
+        root = self.tree('a')
+        destination = self.base / 'out'
+        destination.write_bytes(b'unchanged')
+        expanding = '\u0344' * 64  # 128 bytes become 256 in NFC.
+        names = (expanding, expanding + '/file', 'a/' * 512 + 'x',
+                 ('é' * 127 + '/') * 4 + 'ééx')
+        for kind in ('zip', 'tar.gz'):
+            for name in names:
+                with self.subTest(kind=kind, name=name), mock.patch.object(
+                    archive, '_name_keys', side_effect=AssertionError('collision check')
+                ):
+                    with self.assertRaisesRegex(ValueError, 'too long'):
+                        archive.pack(root, [name], destination, kind)
+                    self.assertEqual(destination.read_bytes(), b'unchanged')
+
+    def test_normalized_name_limits_inclusive(self):
+        root = self.tree('a')
+        name = 'x/' + '/'.join(['a' * 255] * 3 + ['b' * 254])
+        self.assertEqual(len(name.encode()), 1024)
+        with self.assertRaises(FileNotFoundError):
+            archive.pack(root, [name], self.base / 'out', 'zip')
+
+    def test_collision_keys_are_scoped_to_the_parent(self):
+        root = self.tree('a')
+        (root / 'dir/run.sh').write_bytes(b'one')
+        (root / 'other').mkdir()
+        (root / 'other/RUN.SH').write_bytes(b'two')
+        names = ['dir/run.sh', 'other/RUN.SH', 'dir/café.txt']
+        archive.pack(root, names, self.base / 'out', 'zip')
+        with zipfile.ZipFile(self.base / 'out') as z:
+            self.assertEqual(z.namelist(), sorted(names))
+        with self.assertRaisesRegex(ValueError, 'colliding'):
+            archive.pack(root, names + ['dir/RUN.SH'], self.base / 'out', 'zip')
+
     def test_rejects_hard_links(self):
         root = self.tree('a')
         os.link(root / 'run.sh', root / 'other')

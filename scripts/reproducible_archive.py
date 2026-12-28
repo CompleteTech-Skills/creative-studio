@@ -2,7 +2,8 @@
 
 ``pack(root, names, destination, format)`` accepts relative POSIX file names.
 Only regular files are packed. Executable files get mode 0755, others 0644.
-The limits apply to the number and total uncompressed bytes of members. Inputs
+NFC names allow 1024 UTF-8 bytes overall and 255 per component. The configurable
+limits apply to the number and total uncompressed bytes of members. Inputs
 must remain unchanged during packing; this is not a hostile-filesystem sandbox.
 """
 
@@ -62,6 +63,10 @@ def _inventory(root, names, max_members, max_bytes):
         parts = name.split('/')
         normalized = [unicodedata.normalize('NFC', p) for p in parts]
         canonical = '/'.join(normalized)
+        if len(canonical.encode('utf-8')) > 1024:
+            raise ValueError('member path is too long')
+        if any(len(part.encode('utf-8')) > 255 for part in normalized):
+            raise ValueError('member path component is too long')
         try:
             existing_relative(canonical)
         except ValueError as exc:
@@ -71,12 +76,16 @@ def _inventory(root, names, max_members, max_bytes):
         if name in seen:
             raise ValueError('duplicate or colliding member')
         seen.add(name)
-        for i, part in enumerate(parts):
-            # Parents have already been checked, so their spelling is unique.
-            parent = '/'.join(parts[:i])
+        # Share one opaque ID across all keys for a component. Descendants
+        # can then identify their parent without storing full path prefixes.
+        parent = None
+        for part in parts:
+            node = (part, object())
             for key in _name_keys(part):
-                if components.setdefault((parent, key), part) != part:
+                node = components.setdefault((parent, key), node)
+                if node[0] != part:
                     raise ValueError('colliding path components')
+            parent = node[1]
         path = root
         for part in parts:
             path = path / part
