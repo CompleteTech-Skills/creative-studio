@@ -83,6 +83,11 @@ class TypographyAcceptanceTests(unittest.TestCase):
         self.assertEqual(early.getpixel((ORIGIN[0] + STEP + 5, ORIGIN[1] + 15))[3], 0)
         self.assertGreater(settled.getpixel((ORIGIN[0] + STEP + 5, ORIGIN[1] + 15))[3], 0)
         self.assertEqual(settled.getpixel((0, 0)), (0, 0, 0, 0))
+        for index, char in enumerate(TEXT):
+            x = ORIGIN[0] + index * STEP
+            with self.subTest(glyph=char, index=index):
+                self.assertIsNotNone(settled.crop((x, ORIGIN[1], x + MASK_SIZE[0],
+                                                   ORIGIN[1] + MASK_SIZE[1])).getbbox())
         # Interior samples are well away from rasterized edges: one counter in 0,
         # and the upper and lower counters in 8.
         for char, points in [('0', [(15, 15)]), ('8', [(25, 15), (25, 55)])]:
@@ -90,6 +95,8 @@ class TypographyAcceptanceTests(unittest.TestCase):
             for dx, dy in points:
                 with self.subTest(counter=char, point=(dx, dy)):
                     self.assertEqual(settled.getpixel((x + dx, ORIGIN[1] + dy)), (0, 0, 0, 0))
+                    for stroke_x in (5, 45):
+                        self.assertEqual(settled.getpixel((x + stroke_x, ORIGIN[1] + dy))[3], 255)
 
         def png_bytes(frame):
             output = io.BytesIO()
