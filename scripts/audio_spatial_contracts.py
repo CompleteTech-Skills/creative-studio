@@ -11,6 +11,7 @@ import os
 from pathlib import Path
 import re
 import stat
+import struct
 import unicodedata
 import wave
 
@@ -119,12 +120,18 @@ def regular_input(path):
 
 class _PCMReader(wave.Wave_read):
     def _read_fmt_chunk(self, chunk):
-        # wave derives frame size and discards the declared block alignment.
-        # Read it from the same fmt chunk, including for extensible PCM.
-        header = chunk.read(14)
-        if len(header) != 14:
+        # wave discards the block alignment and extensible PCM valid bits.
+        header = chunk.read(16)
+        if len(header) != 16:
             raise EOFError
-        alignment = int.from_bytes(header[12:14], 'little')
+        tag, alignment, bits = struct.unpack('<H10xHH', header)
+        if tag == wave.WAVE_FORMAT_EXTENSIBLE:
+            extension = chunk.read(4)
+            if len(extension) != 4:
+                raise EOFError
+            valid_bits = int.from_bytes(extension[2:4], 'little')
+            if valid_bits > bits:
+                raise ValueError('WAV valid bits exceed container width')
         chunk.seek(0)
         super()._read_fmt_chunk(chunk)
         if alignment != self.getnchannels() * self.getsampwidth():

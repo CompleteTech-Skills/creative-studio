@@ -230,6 +230,23 @@ class SpatialTests(unittest.TestCase):
         with patch.object(Path, 'resolve', resolve), self.assertRaises(ValueError):
             self.validate(scene())
 
+    def test_extensible_pcm_valid_bits_fit_container(self):
+        for bits, valid_bits in ((16, 24), (32, 24), (16, 16), (32, 33)):
+            with self.subTest(bits=bits, valid_bits=valid_bits):
+                width = bits // 8
+                fmt = struct.pack('<HHIIHHHHI16s', wave.WAVE_FORMAT_EXTENSIBLE, 1,
+                                  48000, 48000 * width, width, bits, 22, valid_bits,
+                                  4, wave.KSDATAFORMAT_SUBTYPE_PCM)
+                body = b'WAVEfmt ' + struct.pack('<I', len(fmt)) + fmt
+                body += b'data' + struct.pack('<I', width) + bytes(width)
+                (self.root / 'source.wav').write_bytes(
+                    b'RIFF' + struct.pack('<I', len(body)) + body)
+                if valid_bits > bits:
+                    with self.assertRaisesRegex(ValueError, 'valid bits'):
+                        self.validate(scene())
+                else:
+                    self.assertTrue(self.validate(scene())['valid'])
+
     def test_pcm_data_must_contain_complete_frames(self):
         def make_wav(data, declared, alignment):
             fmt = struct.pack('<HHIIHH', 1, 2, 48000, 48000 * alignment, alignment, 16)
