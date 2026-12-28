@@ -28,7 +28,23 @@ def png(width=32, height=16):
     return output.getvalue()
 
 
+def pixel_data(image):
+    return image.get_flattened_data() if hasattr(image, 'get_flattened_data') else image.getdata()
+
+
 class ViewerTest(unittest.TestCase):
+    def test_pixel_data_supports_old_and_new_pillow(self):
+        class OldImage:
+            def getdata(self):
+                return [(1, 2, 3)]
+
+        class NewImage(OldImage):
+            def get_flattened_data(self):
+                return [(4, 5, 6)]
+
+        self.assertEqual(list(pixel_data(OldImage())), [(1, 2, 3)])
+        self.assertEqual(list(pixel_data(NewImage())), [(4, 5, 6)])
+
     def test_deterministic_offline_document(self):
         source = png()
         html = generate_viewer(source)
@@ -107,7 +123,7 @@ class ViewerTest(unittest.TestCase):
         html = generate_viewer(png()).decode()
         script = re.search(r'<script>(.*?)</script>', html, re.S).group(1)
         # Execute the actual embedded math and sample the synthetic panorama's labels.
-        pixels = list(Image.open(io.BytesIO(png())).convert('RGB').get_flattened_data())
+        pixels = list(pixel_data(Image.open(io.BytesIO(png())).convert('RGB')))
         harness = 'const labels = ' + json.dumps(pixels) + r'''
 const assert = require('assert');
 const near = (a,b) => assert.ok(Math.abs(a-b)<1e-9, `${a} != ${b}`);
