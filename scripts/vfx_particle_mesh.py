@@ -90,15 +90,6 @@ def _coordinates(values):
     return result
 
 
-def _unit_normal(vector):
-    # Scale exact integer components before converting to float.
-    scale = max(map(abs, vector))
-    if not scale:
-        raise ValueError('Mesh contains degenerate faces.')
-    scaled = np.array([x / scale for x in vector])
-    return scaled / math.hypot(*scaled)
-
-
 def _integer_grid(values):
     # Every float denominator is a power of two, so the largest one
     # converts every coordinate to integer units without rounding.
@@ -115,8 +106,9 @@ def _exact_geometry(vertices, triangles, seeds, origin):
     sites = points[len(vertices):]
     a, b, c = points[triangles].transpose(1, 0, 2)
     normals = np.cross(b - a, c - a)
-    unit_normals = np.array([_unit_normal(n) for n in normals])
     for point, normal in zip(a, normals):
+        if not any(normal):
+            raise ValueError('Mesh contains degenerate faces.')
         if np.any((sites - point) @ normal >= 0):
             raise ValueError('Seeds must be strictly inside the mesh.')
     source = points[:len(vertices)]
@@ -128,7 +120,7 @@ def _exact_geometry(vertices, triangles, seeds, origin):
     for point, normal in zip(a, normals):
         if np.any(source @ normal > point @ normal):
             raise ValueError('Mesh must be outward and convex.')
-    return source, sites, unit_normals, offset, scale
+    return source, sites, normals, offset, scale
 
 
 def _winding(vertices, triangles, seed):
@@ -173,9 +165,6 @@ def _validated(mesh, seeds, impulse):
             or not np.isfinite(s).all() or isinstance(impulse, bool)
             or not math.isfinite(speed) or speed < 0):
         raise ValueError('Invalid seeds or impulse.')
-    span = float(np.max(np.ptp(p, axis=0)))
-    if not math.isfinite(span) or span <= 0:
-        raise ValueError('Mesh has no finite extent.')
     if len(np.unique(p, axis=0)) != len(p):
         raise ValueError('Mesh must use welded vertices.')
     if len(np.unique(raw)) != len(p):
@@ -194,10 +183,10 @@ def _validated(mesh, seeds, impulse):
                 pending.append(neighbor)
     if len(seen) != len(raw):
         raise ValueError('Mesh must be a single connected shell.')
-    return p, raw, s, speed, span
+    return p, raw, s, speed
 
 
-def _bisectors(sites, scale, span):
+def _bisectors(sites, extent):
     planes = [[] for _ in sites]
     for i, seed in enumerate(sites):
         for j in range(i + 1, len(sites)):
@@ -208,10 +197,9 @@ def _bisectors(sites, scale, span):
             # 2 * dot(delta, x) <= dot(delta, site_i + site_j).
             total = seed + sites[j]
             plane = (*(2 * delta), -(delta @ total))
-            normal = _unit_normal(delta)
-            midpoint = np.array([x / (2 * scale) / span for x in total])
-            planes[i].append((plane, normal, midpoint))
-            planes[j].append((tuple(-x for x in plane), -normal, midpoint))
+            midpoint = np.asarray(total / (2 * extent), dtype=float)
+            planes[i].append((plane, delta, midpoint))
+            planes[j].append((tuple(-x for x in plane), -delta, midpoint))
     return planes
 
 
@@ -293,9 +281,18 @@ def _triangulate(face, points):
 
 
 def _check_plane(points, restored, point, normal, extent, boundary):
+    # Coordinates are divided by each axis extent. Transform the normal
+    # inversely and measure distances in units of the projected box width.
+    projected = normal * extent
+    width = sum(abs(projected))
+    # Cap the tolerance at CLIP_TOL times the longest world-space span.
+    # Bound the ratio before converting either squared length to float.
+    width2 = width**2
+    limit2 = max(extent)**2 * (normal @ normal)
+    tol = CLIP_TOL * math.sqrt(min(width2, limit2) / width2)
+    normal = np.asarray(projected / width, dtype=float)
     # A vertex on the boundary must stay there. A one-sided containment
     # check alone would allow rounding to dent the shard inward.
-    tol = CLIP_TOL * min(1.0, extent @ np.abs(normal))
     distance = (restored - point) @ normal
     on_plane = np.abs((points - point) @ normal) <= tol
     if np.any(distance > tol) or np.any(distance[on_plane] < -tol):
@@ -345,16 +342,18 @@ def fracture_convex(mesh, seeds, *, impulse=1.0):
     faces and shards outside their cells raise ValueError. Rounding may sweep
     out at most CELL_VOLUME_RTOL times the volume of each returned shard.
     """
-    source, triangles, seeds, speed, span = _validated(mesh, seeds, impulse)
+    source, triangles, seeds, speed = _validated(mesh, seeds, impulse)
     # Divide before rounding so even a sum outside float range is safe.
     # Keep the exact centroid for impulses near the clipping origin.
     centroid = [sum(map(Fraction, axis)) / len(source) for axis in source.T]
     origin = np.asarray(centroid, dtype=float)
     points, sites, normals, offset, scale = _exact_geometry(source, triangles, seeds, origin)
-    p = (source - origin) / span
-    planes = _bisectors(sites, scale, span)
+    # A span or centroid offset can exceed float range. Take differences
+    # on the integer grid and divide there, keeping even the short axes.
+    extent = np.ptp(points, axis=0)
+    p = np.asarray(points / extent, dtype=float)
+    planes = _bisectors(sites, extent)
     velocities = _impulse_velocities(centroid, seeds, speed)
-    extent = np.ptp(p, axis=0)
     pieces = []
     for i, velocity in enumerate(velocities):
         vertices = [(*v, 1) for v in points]
@@ -368,7 +367,7 @@ def fracture_convex(mesh, seeds, *, impulse=1.0):
         clipped = np.array([vertices[k] for k in used], dtype=object)
         denominators = clipped[:, 3] * scale
         numerators = clipped[:, :3] + clipped[:, 3:] * offset
-        result = np.asarray(clipped[:, :3] / denominators[:, None], dtype=float) / span
+        result = np.asarray(clipped[:, :3] / (clipped[:, 3:] * extent), dtype=float)
         positions = np.asarray(numerators / denominators[:, None], dtype=float)
         rounded, grid = _integer_grid(positions)
         tris = []
@@ -377,7 +376,7 @@ def fracture_convex(mesh, seeds, *, impulse=1.0):
         indices = np.asarray(tris, dtype=int)
         # Check the actual float coordinates, not just the pre-restoration mesh.
         # A large world-space origin can move a cap into a neighboring cell.
-        restored = (positions - origin) / span
+        restored = np.asarray((rounded * scale - offset * grid) / (extent * grid), dtype=float)
         for _, normal, midpoint in planes[i]:
             _check_plane(result, restored, midpoint, normal, extent, 'Voronoi cell')
         for point, normal in zip(p[triangles[:, 0]], normals):

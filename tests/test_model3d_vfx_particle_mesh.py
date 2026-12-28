@@ -134,6 +134,16 @@ class FractureTests(unittest.TestCase):
                 np.testing.assert_array_equal(piece.velocity, [0, 0, 0])
                 self.assertAlmostEqual(volume(piece.mesh) / volume(mesh), 1.0)
 
+    def check_exact_volume(self, mesh, site, expected):
+        # Sum exact signed tetrahedra about an interior seed. Even the
+        # coordinate differences may be outside the range of a float.
+        offsets = np.array([[Fraction(x) - Fraction(y) for x, y in zip(p, site)]
+                            for p in mesh.positions])
+        u, v, w = offsets[mesh.triangles].transpose(1, 0, 2)
+        volumes6 = (u * np.cross(v, w)).sum(axis=1)
+        self.assertTrue(np.all(volumes6 > 0))
+        self.assertEqual(sum(volumes6) / 6, expected)
+
     def test_narrow_prism_cap_has_positive_exact_ears(self):
         cube = box(2, 2, 2)
         e = 2**-29
@@ -144,7 +154,6 @@ class FractureTests(unittest.TestCase):
         x, y = (a + b) / 2
         seeds = np.array([[x, y, -.5], [x, y, .5]])
         # The two terms of the XY determinant round to the same float.
-        # Sum exact signed tetrahedra about each interior seed instead.
         for axis in range(3):
             mesh = Mesh('prism', np.roll(positions, axis, axis=1), cube.triangles)
             sites = np.roll(seeds, axis, axis=1)
@@ -152,13 +161,7 @@ class FractureTests(unittest.TestCase):
                 pieces = fracture_convex(mesh, sites)
                 self.assertEqual(len(pieces), 2)
                 for piece, site in zip(pieces, sites):
-                    shard = piece.mesh
-                    offsets = np.array([[Fraction(x) - Fraction(y) for x, y in zip(p, site)]
-                                        for p in shard.positions])
-                    u, v, w = offsets[shard.triangles].transpose(1, 0, 2)
-                    volumes6 = (u * np.cross(v, w)).sum(axis=1)
-                    self.assertTrue(np.all(volumes6 > 0))
-                    self.assertEqual(sum(volumes6) / 6, 2 * Fraction(e)**2)
+                    self.check_exact_volume(piece.mesh, site, 2 * Fraction(e)**2)
 
     def test_thin_box_rejects_dented_top_fan(self):
         cube = box(2, 2, 2)
@@ -287,6 +290,56 @@ class FractureTests(unittest.TestCase):
         np.testing.assert_array_equal(piece.mesh.positions, positions)
         np.testing.assert_array_equal(piece.velocity, [0, 0, 0])
         self.assertEqual(volume(piece.mesh), 8)
+
+    def test_box_with_overflowing_span(self):
+        cube = box(2, 2, 2)
+        for axis in range(3):
+            scale = np.roll([2.0**1023, 2.0**-512, 2.0**-512], axis)
+            mesh = Mesh('wide', cube.positions * scale, cube.triangles)
+            with self.subTest(axis=axis, cut=None), np.errstate(over='raise', invalid='raise'):
+                piece, = fracture_convex(mesh, [[0, 0, 0]])
+                np.testing.assert_array_equal(piece.mesh.positions, mesh.positions)
+                np.testing.assert_array_equal(piece.mesh.triangles, mesh.triangles)
+                np.testing.assert_array_equal(piece.velocity, [0, 0, 0])
+                self.check_exact_volume(piece.mesh, [0, 0, 0], 4)
+            for cut in (axis, (axis + 1) % 3):
+                with self.subTest(axis=axis, cut=cut), np.errstate(over='raise', invalid='raise'):
+                    direction = np.eye(3)[cut]
+                    seeds = np.array([-direction, direction]) * (scale / 2)
+                    left, right = fracture_convex(mesh, seeds)
+                    self.assertEqual(left.mesh.positions[:, cut].max(), 0)
+                    self.assertEqual(right.mesh.positions[:, cut].min(), 0)
+                    np.testing.assert_array_equal(left.velocity, -direction)
+                    np.testing.assert_array_equal(right.velocity, direction)
+                    self.check_exact_volume(left.mesh, seeds[0], 2)
+                    self.check_exact_volume(right.mesh, seeds[1], 2)
+
+    def test_overflowing_centroid_offsets_and_bisector(self):
+        # Both the tip and the cut exceed float range relative to the centroid.
+        vertices = np.array([[-1.5, 0, 0], [1.5, 0, 0], [-1.5, 1, 0], [-1.5, 0, 1]])
+        triangles = np.array([[0, 2, 1], [0, 1, 3], [0, 3, 2], [1, 2, 3]])
+        scale = np.array([2.0**1023, 2.0**-512, 2.0**-512])
+        mesh = Mesh('wide', vertices * scale, triangles)
+        seeds = np.array([[1.25, 1 / 128, 1 / 128], [1.375, 1 / 128, 1 / 128]]) * scale
+        with np.errstate(over='raise', invalid='raise'):
+            base, tip = fracture_convex(mesh, seeds)
+        cut = 1.3125 * scale[0]
+        self.assertEqual(base.mesh.positions[:, 0].max(), cut)
+        self.assertEqual(tip.mesh.positions[:, 0].min(), cut)
+        self.check_exact_volume(tip.mesh, seeds[1], .25 / 16**3)
+        self.check_exact_volume(base.mesh, seeds[0], .25 - .25 / 16**3)
+
+    def test_short_axis_boundary_survives_extreme_span(self):
+        cube = box(2, 2, 2)
+        center = 2.0**-496
+        step = np.spacing(center)
+        # Half a step exceeds the boundary tolerance but still passes the
+        # volume check. Scaling Y by the X span would erase the error.
+        seeds = [[0, center - 2 * step, 0], [0, center + 3 * step, 0]]
+        for length in (2.0**1022, 2.0**1023):
+            positions = cube.positions * [length, 2.0**-512, 2.0**-512] + [0, center, 0]
+            with self.subTest(length=length), self.assertRaisesRegex(ValueError, 'Voronoi cell'):
+                fracture_convex(Mesh('wide', positions, cube.triangles), seeds)
 
     def test_close_oblique_bisector(self):
         d = 2**-27
