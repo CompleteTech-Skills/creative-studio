@@ -81,6 +81,58 @@ class ActuatorsTest(unittest.TestCase):
         result = robotics_actuators.attach_actuators(t, profile())
         self.assertEqual(result.find('actuator/position').get('ctrllimited'), 'false')
 
+    def test_passive_dynamics_require_enabled_effects(self):
+        for flag, field, attribute in [('damper', 'damping', 'damping'),
+                                       ('frictionloss', 'friction_loss', 'frictionloss'),
+                                       ('constraint', 'friction_loss', 'frictionloss')]:
+            for mode in ('position', 'velocity', 'torque'):
+                with self.subTest(flag=flag, mode=mode):
+                    t = tree()
+                    root = t.getroot()
+                    option = ET.SubElement(root, 'option')
+                    ET.SubElement(option, 'flag', {flag: 'enable'})
+                    ET.SubElement(option, 'flag', {flag: 'disable'})
+                    ET.SubElement(ET.SubElement(root, 'option'), 'flag', contact='disable')
+                    before = ET.tostring(root)
+                    p = profile(mode)
+                    with self.assertRaisesRegex(ValueError, attribute):
+                        robotics_actuators.attach_actuators(t, p)
+                    self.assertEqual(ET.tostring(root), before)
+
+                    p['joints'][0][field] = 0
+                    result = robotics_actuators.attach_actuators(t, p)
+                    self.assertEqual(result.find('.//joint').get(attribute), '0')
+                    ET.SubElement(ET.SubElement(root, 'option'), 'flag', {flag: 'enable'})
+                    result = robotics_actuators.attach_actuators(t, profile(mode))
+                    self.assertGreater(float(result.find('.//joint').get(attribute)), 0)
+
+    def test_global_flags_determine_effective_position_limits(self):
+        for flag in ('limit', 'constraint'):
+            with self.subTest(flag=flag):
+                t = tree()
+                root = t.getroot()
+                p = profile()
+                p['joints'][0]['friction_loss'] = 0
+                ET.SubElement(ET.SubElement(root, 'option'), 'flag', {flag: 'enable'})
+                ET.SubElement(ET.SubElement(root, 'option'), 'flag', {flag: 'disable'})
+                option = ET.SubElement(root, 'option')
+                for clamp in ('enable', 'disable'):
+                    ET.SubElement(option, 'flag', clampctrl=clamp)
+                    position = robotics_actuators.attach_actuators(t, p).find('actuator/position')
+                    self.assertEqual(position.get('ctrllimited'), 'false')
+                    self.assertIsNone(position.get('ctrlrange'))
+
+                for mode in ('velocity', 'torque'):
+                    p['joints'][0]['control_mode'] = mode
+                    with self.assertRaisesRegex(ValueError, 'clampctrl'):
+                        robotics_actuators.attach_actuators(t, p)
+                ET.SubElement(option, 'flag', {flag: 'enable'})
+                with self.assertRaisesRegex(ValueError, 'clampctrl'):
+                    robotics_actuators.attach_actuators(t, profile())
+                ET.SubElement(option, 'flag', clampctrl='enable')
+                position = robotics_actuators.attach_actuators(t, profile()).find('actuator/position')
+                self.assertEqual(position.get('ctrlrange'), '-2 5')
+
     def test_actuation_group_disables_follow_document_order(self):
         for groups in ('0', '2  00  3'):
             t = tree()
@@ -313,6 +365,49 @@ class ActuatorsTest(unittest.TestCase):
                 p = profile(mode)
                 p['joints'][0][field] = Decimal('1e-340')
                 robotics_actuators.attach_actuators(tree(), p)
+
+    def test_rounding_cannot_raise_joint_torque_limit(self):
+        for mode in ('position', 'velocity', 'torque'):
+            with self.subTest(mode=mode):
+                t = tree()
+                p = profile(mode)
+                p['joints'][0].update(gear_ratio=1e12, max_torque_nm=Decimal('3e-312'))
+                before = ET.tostring(t.getroot())
+                original = copy.deepcopy(p)
+                with self.assertRaisesRegex(ValueError, 'unrepresentable'):
+                    robotics_actuators.attach_actuators(t, p)
+                self.assertEqual(ET.tostring(t.getroot()), before)
+                self.assertEqual(p, original)
+
+        # The smallest float is safe when the requested limit matches it.
+        p = profile('torque')
+        p['joints'][0].update(gear_ratio=1e12, max_torque_nm=Decimal('4.9406564584124654e-312'))
+        motor = robotics_actuators.attach_actuators(tree(), p).find('actuator/motor')
+        self.assertEqual(float(motor.get('forcerange').split()[1]), 5e-324)
+        self.assertEqual(motor.get('ctrlrange'), motor.get('forcerange'))
+
+    def test_rounding_cannot_expand_other_control_bounds(self):
+        for mode in ('position', 'velocity'):
+            with self.subTest(mode=mode):
+                t = tree()
+                p = profile(mode)
+                p['joints'][0].update(gear_ratio=0.1, max_velocity_rad_s=Decimal('3e-323'))
+                t.find('.//joint').set('range', '-3e-323 3e-323')
+                before = ET.tostring(t.getroot())
+                with self.assertRaisesRegex(ValueError, 'unrepresentable'):
+                    robotics_actuators.attach_actuators(t, p)
+                self.assertEqual(ET.tostring(t.getroot()), before)
+
+    def test_material_rounding_of_other_actuator_values_is_rejected(self):
+        for field in ('gear_ratio', 'kp', 'kv', 'damping', 'armature', 'friction_loss'):
+            with self.subTest(field=field):
+                p = profile()
+                p['joints'][0].update(gear_ratio=1, max_torque_nm=1e-300, kp=0, kv=0)
+                p['joints'][0][field] = Decimal('3e-324')
+                t = tree()
+                del t.find('.//joint').attrib['range']
+                with self.assertRaisesRegex(ValueError, 'unrepresentable'):
+                    robotics_actuators.attach_actuators(t, p)
 
     def test_precise_values_are_scaled_before_float_conversion(self):
         for mode, field in [('position', 'kp'), ('position', 'kv'), ('velocity', 'kv')]:

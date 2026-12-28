@@ -7,8 +7,11 @@ velocity, and joint torque is gear times actuator force. Therefore actuator
 force limits are joint torque / gear, and PD gains are joint gains / gear**2.
 Position controls use geared radians, velocity controls geared rad/s, and
 motor controls motor-side Nm. Passive joint properties are not geared again.
+Emitted values must preserve joint-side quantities within 1e-12 relative error.
 
-Position control bounds follow the joint's effective range. When autolimits
+Positive damping requires damper, and positive friction loss requires both
+frictionloss and constraint. Disabling limit or constraint leaves position
+controls unbounded. Otherwise bounds follow the joint's range. When autolimits
 is disabled, a target joint with a range must specify limited as true or false.
 Velocity controls are bounded by the profile's speed. Actuation and the default
 actuator group 0 must be enabled. Bounded controls also require MJCF control
@@ -33,20 +36,24 @@ from robotics_sim_contracts import validate
 
 
 def _number(value):
-    converted = float(value)
-    if not math.isfinite(converted) or (value != 0 and converted == 0):
-        raise ValueError('unrepresentable actuator value')
-    return format(converted, '.17g')
+    return format(value, '.17g')
 
 
-def _scaled(value, gear, power):
+def _scaled(value, gear=1, power=1, *, angle_scale=1):
+    """Convert to an MJCF float and check the result in joint-side units."""
     # Use the emitted gear value, but retain the original input precision until
     # after scaling. A fixed context also isolates this from caller settings.
     with localcontext(Context(prec=50, Emin=MIN_EMIN, Emax=MAX_EMAX)):
-        scaled = Decimal(value) * Decimal(gear) ** power
-        converted = float(scaled)
-    if not math.isfinite(converted) or (value != 0 and converted == 0):
-        raise ValueError('unrepresentable actuator value')
+        gear = Decimal(gear)
+        requested = Decimal(value) * Decimal(angle_scale)
+        converted = float(requested * gear ** power)
+        if not math.isfinite(converted) or (value != 0 and converted == 0):
+            raise ValueError('unrepresentable actuator value')
+        # A nonzero subnormal can still overshoot a limit. Undo the gearing
+        # in Decimal so force * gear is compared without another float rounding.
+        actual = Decimal(converted) * gear ** (-power)
+        if abs(actual - requested) > abs(requested) * Decimal('1e-12'):
+            raise ValueError('unrepresentable actuator value')
     return converted
 
 
@@ -135,18 +142,19 @@ def attach_actuators(tree, profile):
                 raise ValueError('indirect actuator transmission is ambiguous')
             if joint in targets:
                 raise ValueError('conflicting controller for ' + joint)
-    clampctrl = 'enable'
-    actuation = 'enable'
+    flags = {}
     disabled_groups = ''
     for option in root.findall('option'):
         disabled_groups = option.get('actuatorgroupdisable', disabled_groups)
         for flag in option.findall('flag'):
-            clampctrl = flag.get('clampctrl', clampctrl)
-            actuation = flag.get('actuation', actuation)
-    if actuation == 'disable':
+            flags.update(flag.attrib)
+    if flags.get('actuation') == 'disable':
         raise ValueError('profile controllers require actuation enabled')
     if 0 in map(int, disabled_groups.split()):
         raise ValueError('actuatorgroupdisable disables actuator group 0')
+    constraints = flags.get('constraint') != 'disable'
+    limits_enabled = constraints and flags.get('limit') != 'disable'
+    friction_enabled = constraints and flags.get('frictionloss') != 'disable'
 
     angle = 'degree'
     autolimits = 'true'
@@ -173,6 +181,10 @@ def attach_actuators(tree, profile):
             raise ValueError('missing, ambiguous, or non-hinge joint: ' + name)
         joint = matches[0]
         bounds = _joint_range(joint, autolimits)
+        if item['damping'] > 0 and flags.get('damper') == 'disable':
+            raise ValueError('positive damping requires damper enabled')
+        if item['friction_loss'] > 0 and not friction_enabled:
+            raise ValueError('positive friction loss requires frictionloss and constraint enabled')
         try:
             _check_joint_force_range(joint, autolimits, float(item['max_torque_nm']))
             springdamper = joint.get('springdamper')
@@ -183,18 +195,14 @@ def attach_actuators(tree, profile):
                         raise ValueError('unsupported joint springdamper')
                 except InvalidOperation as exc:
                     raise ValueError('invalid joint springdamper') from exc
-            gear = float(item['gear_ratio'])
-            if not math.isfinite(gear) or gear <= 0:
-                raise ValueError('unrepresentable gear ratio')
+            gear = _scaled(item['gear_ratio'])
             force = _scaled(item['max_torque_nm'], gear, -1)
-            if force <= 0:
-                raise ValueError('unrepresentable actuator limits')
             attrs = {'joint': name, 'gear': _number(gear), 'forcelimited': 'true',
                      'forcerange': _number(-force) + ' ' + _number(force)}
             mode = item['control_mode']
             if mode == 'position':
                 attrs.update(kp=_gain(item['kp'], gear), kv=_gain(item['kv'], gear))
-                if bounds is not None:
+                if bounds is not None and limits_enabled:
                     try:
                         precise = [Decimal(x) for x in bounds.split()]
                         values = [float(x) for x in precise]
@@ -209,11 +217,8 @@ def attach_actuators(tree, profile):
                     if (radians[0] >= radians[1]
                             or any(x != 0 and y == 0 for x, y in zip(values, radians))):
                         raise ValueError('unrepresentable joint range')
-                    with localcontext(Context(prec=50, Emin=MIN_EMIN, Emax=MAX_EMAX)):
-                        scaled = [float(x * Decimal(scale) * Decimal(gear)) for x in precise]
-                    if (any(not math.isfinite(x) for x in scaled)
-                            or any(x != 0 and y == 0 for x, y in zip(radians, scaled))
-                            or scaled[0] >= scaled[1]):
+                    scaled = [_scaled(x, gear, angle_scale=scale) for x in precise]
+                    if scaled[0] >= scaled[1]:
                         raise ValueError('unrepresentable control range')
                     attrs.update(ctrllimited='true', ctrlrange=' '.join(_number(x) for x in scaled))
                 else:
@@ -224,11 +229,11 @@ def attach_actuators(tree, profile):
                              ctrlrange=_number(-speed) + ' ' + _number(speed))
             else:
                 attrs.update(ctrllimited='true', ctrlrange=_number(-force) + ' ' + _number(force))
-            if attrs['ctrllimited'] == 'true' and clampctrl == 'disable':
+            if attrs['ctrllimited'] == 'true' and flags.get('clampctrl') == 'disable':
                 raise ValueError('bounded controls require clampctrl enabled')
-            joint.set('damping', _number(item['damping']))
-            joint.set('armature', _number(item['armature']))
-            joint.set('frictionloss', _number(item['friction_loss']))
+            joint.set('damping', _number(_scaled(item['damping'])))
+            joint.set('armature', _number(_scaled(item['armature'])))
+            joint.set('frictionloss', _number(_scaled(item['friction_loss'])))
             ET.SubElement(section, {'torque': 'motor'}.get(mode, mode), attrs)
         except (OverflowError, ZeroDivisionError) as exc:
             raise ValueError('unrepresentable actuator settings') from exc
