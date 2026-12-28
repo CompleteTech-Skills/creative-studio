@@ -684,11 +684,13 @@ class CueTests(unittest.TestCase):
 
     def test_rewritten_scene_must_not_break_other_hash_references(self):
         scene = self.read('project.json')['scenes'][0]
-        evidence = self.root / 'evidence' / 'original.json'
+        evidence_path = 'evidence/original.json'
+        evidence = self.root / evidence_path
         evidence.parent.mkdir()
         evidence.hardlink_to(self.root / scene['path'])
         target = self.home / 'cues'
-        paths = [scene['path'], 'evidence/original.json']
+        # Leave a scene alias last even on case-sensitive filesystems.
+        paths = [evidence_path, scene['path']]
         if (self.root / scene['path'].upper()).exists():
             paths.append(scene['path'].upper())
         for path in paths:
@@ -701,6 +703,8 @@ class CueTests(unittest.TestCase):
         # A separate copy with the same digest is safe to preserve as evidence.
         evidence.unlink()
         evidence.write_bytes((self.root / scene['path']).read_bytes())
+        with self.edit('cast.json') as cast:
+            cast['characters'][0]['provenance']['references'] = [dict(scene, path=evidence_path)]
         self.export(shot_id='exchange')
         bundle = load_project(self.root)
         evidence.unlink()
