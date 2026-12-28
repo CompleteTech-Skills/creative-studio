@@ -59,6 +59,14 @@ def _component(item, seen):
         raise ValueError('Missing component geometry') from exc
     if min(size) <= 0 or z[0] >= z[1]:
         raise ValueError('Component sizes and height must be positive')
+    # A residual sine or cosine can tilt a long edge enough to lose contact.
+    # Match only exact multiples so nearby rotations keep their real tilt.
+    quarter = math.pi / 2
+    turns = round(angle / quarter)
+    if angle == turns * quarter:
+        if turns % 2:
+            size = size[::-1]
+        return name, center, (size[0]/2, size[1]/2), z, _WORLD
     c, s = math.cos(angle), math.sin(angle)
     return (name, center, (size[0]/2, size[1]/2), z, ((c, s), (-s, c)))
 

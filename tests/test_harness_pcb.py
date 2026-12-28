@@ -31,6 +31,20 @@ class ClearanceTests(unittest.TestCase):
         parts[1]['center'] = (0, .1)
         self.assertEqual(len(check_clearances(parts, [])), 1)
 
+    def test_quarter_turn_long_edge_contact_and_gap(self):
+        for turns in (1, -1, 2, 3, 4, 11):
+            part = component('a', size=(.2, .002), angle=turns * (math.pi / 2))
+            for tangent in (-.09, .09):
+                for gap in (0, 8 * math.ulp(.002)):
+                    normal = -(.002 + gap)
+                    center = (normal, tangent) if turns % 2 else (tangent, normal)
+                    with self.subTest(turns=turns, tangent=tangent, gap=gap, kind='hole'):
+                        h = hole('h', center, .001)
+                        self.assertEqual(bool(check_clearances([part], [h])), gap == 0)
+                    with self.subTest(turns=turns, tangent=tangent, gap=gap, kind='rectangle'):
+                        b = component('b', center, (.002, .002))
+                        self.assertEqual(bool(check_clearances([part, b], [])), gap == 0)
+
     def test_hole_corner_and_containment(self):
         parts = [component('chip')]
         holes = [hole('outside', (1.2, 1.2), .25),
