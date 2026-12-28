@@ -113,6 +113,7 @@ class RootMotionTests(unittest.TestCase):
                                        (Fraction(3, 11), 3, 9 / 11),
                                        (np.float32(.3), 2, 2 * float(np.float32(.3))),
                                        (Fraction.from_float(1.0000005), 2, 2.000001),
+                                       (1.0000004, 5, 5.000002), (1.0000004, 3, 3.0000012),
                                        (1.0000005, 2, 2.000001), (1.0000015, 4, 4.000006)):
             self.clip['duration'] = duration
             self.track['times'] = [0, duration]
@@ -120,7 +121,7 @@ class RootMotionTests(unittest.TestCase):
             stationary, motion = extract_root_motion(self.rig, self.clip)
             restored = restore_root_motion(self.rig, *json.loads(json.dumps([stationary, motion])))
             for name, clip in (('original', self.clip), ('stationary', stationary), ('restored', restored)):
-                with self.subTest(duration=duration, clip=name):
+                with self.subTest(duration=duration, cycles=cycles, clip=name):
                     frame = evaluate_animation(self.rig, clip, time, loop=True)
                     self.assertEqual((frame['cycle'], frame['time']), (cycles, 0.))
                     self.assertEqual(frame['pose']['bones']['b1']['translation'], child['values'][0])
