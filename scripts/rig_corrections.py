@@ -82,9 +82,10 @@ def _apply_rig_corrections(rig, correction, *, persist=True, resolve_template=No
     result=deepcopy(rig);skeleton_changed=False;rebuild=False;template_changed=False;invalidated=[]
     previous_skeleton=rig.manifest['skeleton']
     specs=[];evidence={};original_ids={};corrected_elements=set()
-    # A missing entry after a bend prevents later translations from reviving
-    # the original basis. Endpoint lists are replaced, never edited in place.
-    translated = {b['id']: b for b in previous_skeleton['bones']} if previous_skeleton else {}
+    # Each completed pair carries its most recently established world basis.
+    # None denotes the authored basis; bent bases are computed only at the end
+    # so an intermediate, temporarily degenerate edit remains admissible.
+    translated = {b['id']: (b, None) for b in previous_skeleton['bones']} if previous_skeleton else {}
     pending_endpoints = {}
     if result.manifest['skeleton']:
         for bone in result.skeleton['bones']:
@@ -137,10 +138,10 @@ def _apply_rig_corrections(rig, correction, *, persist=True, resolve_template=No
                         pending.update(fields)
                         if len(pending) == 2:
                             current = index[target]
-                            if _same_translation(translated[original], current):
-                                translated[original] = {k: current[k] for k in pending}
-                            else:
-                                del translated[original]
+                            prior, frame = translated[original]
+                            if current['roll'] != prior['roll'] or not _same_translation(prior, current):
+                                frame = {k: deepcopy(current[k]) for k in ('head', 'tail', 'roll')}
+                            translated[original] = ({k: deepcopy(current[k]) for k in ('head', 'tail', 'roll')}, frame)
                             pending.clear()
                     if renamed!=target:
                         if target in original_ids:original_ids[renamed]=original_ids.pop(target)
@@ -262,15 +263,20 @@ def _apply_rig_corrections(rig, correction, *, persist=True, resolve_template=No
                         (parent is None and old['parent'] is None or
                          parent is not None and parent in original_ids and original_ids[parent]==old['parent']))
                     parent_unchanged=(parent is None or (same_parent and np.array_equal(parent_world,old_world[old['parent']])))
-                    if unchanged and same_parent and parent_unchanged:
+                    tracked=translated.get(original_ids.get(name))
+                    authored_frame=tracked is None or tracked[1] is None
+                    if unchanged and same_parent and parent_unchanged and authored_frame:
                         bone['rest']=deepcopy(old['rest']);worlds[name]=old_world[old['id']]
                     else:
                         # A trailing single-endpoint change is a bend, even
                         # if rounding could explain the other endpoint staying put.
-                        last = translated.get(original_ids.get(name))
-                        moved = (last is not None and bone['roll'] == old['roll'] and
+                        last, frame = tracked if tracked is not None else (None, None)
+                        moved = (last is not None and bone['roll'] == last['roll'] and
                                  all(bone[k] == last[k] for k in ('head', 'tail')))
-                        if unchanged or moved:
+                        if moved:
+                            world=(old_world[old['id']].copy() if frame is None else bone_matrix(**frame))
+                            world[:3,3]=bone['head']
+                        elif unchanged and authored_frame:
                             world=old_world[old['id']].copy();world[:3,3]=bone['head']
                         else:
                             world=bone_matrix(bone['head'],bone['tail'],bone['roll'])

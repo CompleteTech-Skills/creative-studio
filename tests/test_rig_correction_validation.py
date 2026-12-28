@@ -272,6 +272,38 @@ class RigDirectAuthorityTests(unittest.TestCase):
                  dict(operation='bone-update', target='new', value={'tail': endpoints['tail']})]
         np.testing.assert_allclose(evaluate_fk(apply(rig, split).skeleton)['new'], expected, atol=1e-12)
 
+    def test_bend_then_rounded_translation_matches_separate_corrections(self):
+        import numpy as np
+        from rig_math import bone_matrix
+        from rig_skeleton import evaluate_fk, skeleton_from_heads
+
+        rig = load_rig(self.root)
+        rig.manifest['skeleton'] = skeleton_from_heads([
+            dict(id='b1', role='root', parent=None, head=[0., 0., 0.], tail=[0., 1., 0.])])
+        d, x = 2. ** -24, 2. ** 29
+        bent = dict(head=[0., 0., 0.], tail=[d, d, 0.])
+        moved = dict(head=[x, 0., 0.], tail=[x, d, 0.])
+
+        def apply(source, edits):
+            correction = self.correction(source, 'root')
+            correction['edits'] = edits
+            return apply_rig_corrections(source, correction, persist=False)[0]
+
+        bend = dict(operation='bone-update', target='b1', value=bent)
+        move = dict(operation='bone-update', target='b1', value=moved)
+        separate = apply(apply(rig, [bend]), [move])
+        expected = evaluate_fk(separate.skeleton)['b1']
+        np.testing.assert_allclose(expected[:3, :3], bone_matrix(**bent)[:3, :3], atol=1e-12)
+        for split in (False, True):
+            with self.subTest(split=split):
+                edits = [bend, move] if not split else [
+                    bend, dict(operation='bone-update', target='b1', value={'head': moved['head']}),
+                    dict(operation='bone-update', target='b1', value={'id': 'renamed'}),
+                    dict(operation='bone-update', target='renamed', value={'tail': moved['tail']})]
+                actual = apply(rig, edits)
+                name = 'renamed' if split else 'b1'
+                np.testing.assert_allclose(evaluate_fk(actual.skeleton)[name], expected, atol=1e-12)
+
     def test_viewer_single_endpoint_export_matches_sparse_bend(self):
         import json
         from pathlib import Path
