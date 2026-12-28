@@ -123,5 +123,11 @@ PNG base-color textures using TEXCOORD_0, and identical clamp-to-edge samplers.
 Other texture channels, transforms, extensions and incompatible samplers are
 rejected. The atlas uses 8-bit RGBA. Convert any 16-bit PNG to 8-bit before
 packing. Atlas and input images are subject to the native texture pixel and
-memory budgets. Transparent gutters do not replicate edge colors or guarantee
+memory budgets.
+
+For nearest filtering at the base level, the packer uses float32 source UVs
+and float32 multiplication to identify each vertex's texel. It rejects a
+mapping if the encoded UV cannot address that texel in the atlas with both
+float32 and double precision multiplication. Interpolation across triangles
+can still shift sampling boundaries. Transparent gutters do not replicate edge colors or guarantee
 freedom from filtering or mipmap bleed. Review the result for the intended renderer.

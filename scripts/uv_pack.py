@@ -24,6 +24,33 @@ from rig_import import _decode_texture
 from uv_diagnostics import inspect_uvs
 
 
+def _map_uvs(uv, origin, extent, size, nearest):
+    mapped = (uv * extent + origin) / size
+    # Clamp to the tile, or to the translated source texel when the
+    # sampler can use nearest filtering at the base level.
+    start = np.asarray(origin)
+    end = start + extent
+    if nearest:
+        source_pixels = np.multiply(uv, extent, dtype=np.float32)
+        start = start + np.minimum(source_pixels.astype(np.int64), np.asarray(extent) - 1)
+        end = start + 1
+
+    # Keep both double and float32 pixel products in [start, end).
+    # Even a UV just below end / size can multiply back to end.
+    lo = (start / size).astype(np.float32)
+    lo = np.where(lo * np.asarray(size, dtype=np.float64) < start,
+                  np.nextafter(lo, np.float32(np.inf)), lo)
+    hi = (end / size).astype(np.float32)
+    scale = np.asarray(size, dtype=np.float32)
+    outside = hi * scale >= end
+    while np.any(outside):
+        np.nextafter(hi, np.float32(-np.inf), out=hi, where=outside)
+        outside = hi * scale >= end
+    if np.any(lo > hi):
+        raise ValueError('Atlas UV cannot be represented in float32')
+    return np.clip(mapped.astype(np.float32), lo, hi)
+
+
 def pack_atlas(source: Geometry, size: tuple[int, int], padding_px: int = 0):
     """Return a new Geometry and its content rectangles; never mutate source.
 
@@ -88,6 +115,8 @@ def pack_atlas(source: Geometry, size: tuple[int, int], padding_px: int = 0):
             or sampler.get('wrapS', 10497) != 33071 or sampler.get('wrapT', 10497) != 33071):
         raise ValueError('Unsupported sampler: clamp-to-edge is required')
 
+    nearest = (sampler.get('magFilter') == 9728
+               or sampler.get('minFilter') in (9728, 9984, 9986))
     rects = []
     x = y = shelf = 0
     for _, (w, h) in images:
@@ -109,18 +138,7 @@ def pack_atlas(source: Geometry, size: tuple[int, int], padding_px: int = 0):
                 atlas.paste(tile, (x, y))
         mesh = deepcopy(original)
         uv = np.asarray(original.attributes['TEXCOORD_0'], dtype=np.float64)
-        mapped = (uv * [w, h] + [x, y]) / [width, height]
-        # Clamp to float32 values inside the content rectangle: the sampler
-        # clamps at the atlas edge, not at each original image's edge.
-        lower = np.array([x / width, y / height])
-        upper = np.array([(x + w) / width, (y + h) / height])
-        lo = lower.astype(np.float32)
-        hi = upper.astype(np.float32)
-        lo = np.where(lo.astype(np.float64) < lower, np.nextafter(lo, np.float32(np.inf)), lo)
-        hi = np.where(hi.astype(np.float64) >= upper, np.nextafter(hi, np.float32(-np.inf)), hi)
-        if np.any(lo > hi):
-            raise ValueError('Atlas tile cannot be represented in float32 UV coordinates')
-        mesh.attributes['TEXCOORD_0'] = np.clip(mapped.astype(np.float32), lo, hi)
+        mesh.attributes['TEXCOORD_0'] = _map_uvs(uv, (x, y), (w, h), size, nearest)
         mesh.material = 0
         meshes.append(mesh)
     data = BytesIO()

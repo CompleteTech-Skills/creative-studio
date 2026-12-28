@@ -18,9 +18,9 @@ from uv_diagnostics import inspect_uvs
 from uv_pack import pack_atlas, export_atlas
 
 
-def fixture():
+def fixture(sizes=((4, 6), (7, 3), (5, 5), (3, 4))):
     meshes, images, textures, materials = [], [], [], []
-    for i, (w, h) in enumerate([(4, 6), (7, 3), (5, 5), (3, 4)]):
+    for i, (w, h) in enumerate(sizes):
         image = Image.new('RGBA', (w, h))
         for y in range(h):
             for x in range(w):
@@ -36,6 +36,34 @@ def fixture():
 
 
 class AtlasTests(unittest.TestCase):
+    def assert_nearest_readback(self, g, size, index, coordinate, expected):
+        g.samplers[0].update(magFilter=9728, minFilter=9728)
+        g.meshes[index].attributes['TEXCOORD_0'][:] = coordinate
+        with tempfile.TemporaryDirectory() as td:
+            destination = Path(td) / 'packed'
+            export_atlas(g, size, 0, destination)
+            doc = read_gltf(destination / 'model.glb')
+            primitive = doc.json['meshes'][index]['primitives'][0]
+            uv = doc.accessor(primitive['attributes']['TEXCOORD_0'])
+            with Image.open(destination / 'atlas.png') as image:
+                for dtype in (np.float32, np.float64):
+                    pixels = np.multiply(uv, size, dtype=dtype)
+                    for x, y in pixels.astype(int):
+                        self.assertEqual(image.getpixel((int(x), int(y))), expected)
+
+    def test_nearest_upper_edges_round_outward_in_float32(self):
+        g = fixture([(5, 5), (1, 5), (6, 1)])
+        self.assert_nearest_readback(g, (6, 6), 0, (1., 1.), (0, 80, 80, 255))
+
+    def test_nearest_interior_boundary_after_export(self):
+        g = fixture([(12, 12), (2, 2), (12, 2), (2, 2)])
+        self.assert_nearest_readback(g, (22, 22), 3, (.5, .5), (120, 20, 20, 255))
+
+    def test_nearest_just_below_interior_boundary_after_export(self):
+        g = fixture([(12, 12), (2, 2), (12, 2), (2, 2)])
+        below = np.nextafter(np.float32(.5), np.float32(0))
+        self.assert_nearest_readback(g, (16, 16), 3, (below, below), (120, 0, 0, 255))
+
     def test_nearest_edge_samples_stay_in_tile_after_export(self):
         g = fixture()
         g.meshes = g.meshes[:2]
