@@ -1,0 +1,63 @@
+"""Offline rectangular gobo placement against Camera3D's finite frustum.
+
+Coordinates are canonical Y-up world meters, with the camera looking along
+local -Z. This module checks geometry only; it does not import Blender,
+select lights, configure Cycles or verify rendered shadows.
+"""
+import numpy as np
+
+import camera3d_math
+
+
+def blocker_intersects_frustum(center, half_u, half_v, world_matrix, projection_matrix):
+    """Return whether a finite rectangular blocker touches the camera frustum.
+
+    ``center`` and the two perpendicular, nonzero half-edge vectors are in
+    world space. ``world_matrix`` is the evaluated rigid Camera3D camera
+    transform and ``projection_matrix`` its OpenGL-depth projection. Clip the
+    entire rectangle against all six homogeneous clip planes before any
+    perspective divide. Boundary contact, including a single point or edge,
+    counts as an intersection; consequently it is not cleanly outside.
+    """
+    def vector(value):
+        try:
+            result = np.asarray(value, dtype=float)
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise ValueError('blocker vectors must be finite 3-vectors') from exc
+        if result.shape != (3,) or not np.isfinite(result).all():
+            raise ValueError('blocker vectors must be finite 3-vectors')
+        return result
+
+    center, u, v = (vector(value) for value in (center, half_u, half_v))
+    with np.errstate(over='ignore', invalid='ignore'):
+        unorm, vnorm = np.linalg.norm(u), np.linalg.norm(v)
+        if (not np.isfinite(unorm) or not np.isfinite(vnorm) or unorm == 0 or vnorm == 0
+                or abs(float(np.dot(u / unorm, v / vnorm))) > 1e-9):
+            raise ValueError('blocker half-edges must be nonzero and perpendicular')
+        world = camera3d_math._matrix(world_matrix, rigid=True)
+        projection = camera3d_math._matrix(projection_matrix)
+        transform = projection @ np.linalg.inv(world)
+        corners = [center - u - v, center + u - v, center + u + v, center - u + v]
+        polygon = [transform @ np.r_[corner, 1.] for corner in corners]
+    if not np.isfinite(polygon).all():
+        raise ValueError('blocker projection must be finite')
+
+    # Sutherland-Hodgman clipping works in homogeneous coordinates because each
+    # of x+w, w-x, y+w, w-y, z+w and w-z is linear along an edge.
+    for axis in range(3):
+        for sign in (1, -1):
+            if not polygon:
+                return False
+            clipped = []
+            previous = polygon[-1]
+            prev_distance = previous[3] + sign * previous[axis]
+            for current in polygon:
+                distance = current[3] + sign * current[axis]
+                if (distance >= 0) != (prev_distance >= 0):
+                    fraction = prev_distance / (prev_distance - distance)
+                    clipped.append(previous + fraction * (current - previous))
+                if distance >= 0:
+                    clipped.append(current)
+                previous, prev_distance = current, distance
+            polygon = clipped
+    return bool(polygon)

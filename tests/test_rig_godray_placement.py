@@ -1,0 +1,73 @@
+import math
+import pathlib
+import sys
+import unittest
+
+import numpy as np
+
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1] / 'scripts'))
+from vfx_godrays_blender import blocker_intersects_frustum
+
+
+class BlockerPlacementTests(unittest.TestCase):
+    def setUp(self):
+        self.world = np.eye(4)
+        # Camera3D OpenGL perspective, 90-degree square field, near 1, far 10.
+        self.projection = np.array([[1, 0, 0, 0], [0, 1, 0, 0],
+                                    [0, 0, -11/9, -20/9], [0, 0, -1, 0]])
+
+    def intersects(self, center, u, v, world=None):
+        return blocker_intersects_frustum(center, u, v,
+                                          self.world if world is None else world,
+                                          self.projection)
+
+    def test_inside_outside_and_boundary(self):
+        self.assertTrue(self.intersects([0, 0, -2], [0.2, 0, 0], [0, 0.2, 0]))
+        self.assertFalse(self.intersects([10, 0, -2], [1, 0, 0], [0, 1, 0]))
+        self.assertTrue(self.intersects([3, 0, -2], [1, 0, 0], [0, 0.5, 0]))
+        self.assertFalse(self.intersects([3.001, 0, -2], [1, 0, 0], [0, 0.5, 0]))
+        self.assertFalse(self.intersects([0, 0, 2], [1, 0, 0], [0, 1, 0]))
+
+    def test_crossing_and_enclosing_with_all_corners_outside(self):
+        self.assertTrue(self.intersects([0, 0, -2], [4, 0, 0], [0, .25, 0]))
+        self.assertTrue(self.intersects([0, 0, -2], [4, 0, 0], [0, 4, 0]))
+
+    def test_near_plane_crossing_and_far_rejection(self):
+        self.assertTrue(self.intersects([0, 0, -1], [0.2, 0, 0], [0, 0.2, 0.5]))
+        self.assertFalse(self.intersects([0, 0, -.4], [.2, 0, 0], [0, .2, 0]))
+        self.assertFalse(self.intersects([0, 0, -11], [.2, 0, 0], [0, .2, 0]))
+
+    def test_translated_rotated_camera(self):
+        angle = math.pi / 2
+        world = np.array([[math.cos(angle), 0, math.sin(angle), 5],
+                          [0, 1, 0, 2], [-math.sin(angle), 0, math.cos(angle), 3],
+                          [0, 0, 0, 1]])
+        def point(p):
+            return (world @ np.r_[p, 1])[:3]
+        def direction(p):
+            return world[:3, :3] @ p
+        self.assertTrue(self.intersects(point([0, 0, -2]), direction([1, 0, 0]), direction([0, 1, 0]), world))
+        self.assertFalse(self.intersects(point([8, 0, -2]), direction([1, 0, 0]), direction([0, 1, 0]), world))
+
+    def test_orthographic_projection(self):
+        self.projection = np.diag([0.5, 0.5, -2/9, 1.0])
+        self.projection[2, 3] = -11/9
+        self.assertTrue(self.intersects([0, 0, -2], [3, 0, 0], [0, 3, 0]))
+        self.assertFalse(self.intersects([4, 0, -2], [1, 0, 0], [0, 1, 0]))
+
+    def test_invalid_geometry_and_matrices(self):
+        for center, u, v in [([0, 0, -2], [0, 0, 0], [0, 1, 0]),
+                             ([0, 0, -2], [1, 0, 0], [1, 1, 0]),
+                             ([0, 0, float('nan')], [1, 0, 0], [0, 1, 0]),
+                             ([0, 0], [1, 0, 0], [0, 1, 0])]:
+            with self.subTest(center=center, u=u, v=v), self.assertRaises(ValueError):
+                self.intersects(center, u, v)
+        with self.assertRaises(ValueError):
+            self.intersects([0, 0, -2], [1, 0, 0], [0, 1, 0], np.zeros((4, 4)))
+        self.projection = np.zeros((4, 4))
+        with self.assertRaises(ValueError):
+            self.intersects([0, 0, -2], [1, 0, 0], [0, 1, 0])
+
+
+if __name__ == '__main__':
+    unittest.main()
