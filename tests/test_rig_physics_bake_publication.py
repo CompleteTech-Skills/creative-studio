@@ -42,6 +42,46 @@ class BakePublicationTests(unittest.TestCase):
             return self.backend.bake(self.result, self.dest)
         return physics.demonstrate(self.dest, self.backend)
 
+    def test_temporary_space_only_for_source_verification(self):
+        scratch = self.root / 'scratch'
+        scratch.mkdir()
+        capacity = sum(item['bytes'] for item in self.result.files
+                        if item['path'].startswith('inputs/'))
+        write = physics._write
+
+        def limited_write(path, data):
+            if path.is_relative_to(scratch):
+                used = sum(file.stat().st_size for file in scratch.rglob('*') if file.is_file())
+                if used + len(data) > capacity:
+                    raise OSError(errno.ENOSPC, 'temporary filesystem full')
+            write(path, data)
+
+        for kind in ('bake', 'demo'):
+            with self.subTest(kind=kind), patch.object(tempfile, 'tempdir', str(scratch)), \
+                    patch.object(physics, '_write', limited_write):
+                self.dest = self.root / kind
+                self.publish(kind)
+                cache = self.dest if kind == 'bake' else self.dest / 'cache'
+                self.assertEqual(physics.verify_cache(cache)['status'], 'hash-and-contract-verified')
+                self.assertEqual(list(scratch.iterdir()), [])
+
+    def test_demo_keeps_nested_writes_and_cleanup_in_moved_workspace(self):
+        moved = self.root / 'moved'
+        foreign = self.root / 'foreign'
+        foreign.mkdir()
+
+        def move_workspace(*args, **kwargs):
+            workspace, = self.root.glob('.physics-demo-*')
+            workspace.rename(moved)
+            workspace.symlink_to(foreign, target_is_directory=True)
+            return self.result
+
+        with patch.object(self.backend, 'simulate', side_effect=move_workspace):
+            self.publish('demo')
+        self.assertEqual(list(foreign.iterdir()), [])
+        self.assertEqual(list(moved.iterdir()), [])
+        self.assertEqual(physics.verify_cache(self.dest / 'cache')['status'], 'hash-and-contract-verified')
+
     def test_legacy_path_publication_and_conflict(self):
         stage = self.root / 'stage'
         stage.mkdir()
@@ -100,7 +140,12 @@ class BakePublicationTests(unittest.TestCase):
         export = self.backend.export_animation
         def remove_export(*args, **kwargs):
             report = export(*args, **kwargs)
-            (Path(args[1]) / 'export.json').unlink()
+            target = args[1]
+            fd = os.open(target.name, os.O_RDONLY | os.O_DIRECTORY, dir_fd=target.parent_fd)
+            try:
+                os.unlink('export.json', dir_fd=fd)
+            finally:
+                os.close(fd)
             return report
         with patch.object(self.backend, 'export_animation', side_effect=remove_export):
             with self.assertRaises(physics.BackendError) as error:

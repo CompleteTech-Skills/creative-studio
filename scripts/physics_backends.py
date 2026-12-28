@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import argparse
 from collections import deque
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, nullcontext
 from copy import deepcopy
 from dataclasses import asdict, dataclass
 from fractions import Fraction
@@ -311,13 +311,28 @@ def _publish(stage, destination):
         raise BackendError('PHYSICS_PUBLICATION_UNAVAILABLE', 'Exclusive output publication failed safely: '+str(exc), category='setup-error') from exc
 
 
-def _publish_inventory(destination, build_files):
+@dataclass(frozen=True)
+class _DemoChild:
+    parent_fd: int
+    name: str
+
+
+def _publication_target(value):
+    if isinstance(value, _DemoChild):
+        path_name(value.name)
+        require('/' not in value.name, 'PHYSICS_PATH', 'Expected a single directory name.')
+        return Path(value.name), Path(value.name), value.parent_fd
+    requested = Path(value).absolute()
+    return requested, _destination_path(requested), None
+
+
+def _publish_inventory(destination, build_files, **options):
     try:
         from physics_publication import DirectoryCleanupError, publish_checked_directory
     except ImportError as exc:
         raise BackendError('PHYSICS_DEPENDENCY', 'Install the reviewed shared exclusive publication primitive (#198).') from exc
     try:
-        return publish_checked_directory(destination, build_files), None
+        return publish_checked_directory(destination, build_files, **options), None
     except BackendError:
         raise
     except DirectoryCleanupError as exc:
@@ -335,9 +350,9 @@ def _snapshot_workspace(root):
         return {name: reader.read(name) for name in sorted(names)}
 
 
-def _published_path(requested, receipt):
+def _published_path(requested, receipt, parent_fd=None):
     try:
-        info = os.stat(requested, follow_symlinks=False)
+        info = os.stat(requested, dir_fd=parent_fd, follow_symlinks=False)
         return str(requested) if (info.st_dev, info.st_ino) == receipt['identity'] else None
     except OSError:
         return None
@@ -353,6 +368,10 @@ class _Reader:
     def __init__(self, root):
         require(os.open in os.supports_dir_fd and hasattr(os, 'O_NOFOLLOW'),
                 'PHYSICS_PLATFORM_UNSUPPORTED', 'Secure cache inspection currently requires POSIX descriptor-relative I/O.')
+        if isinstance(root, _DemoChild):
+            self.fd = os.open(root.name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW,
+                              dir_fd=root.parent_fd)
+            return
         root = Path(root)
         require(not root.is_symlink(), 'PHYSICS_PATH', 'Cache root must not be a symlink.', category='cache-corruption')
         try:
@@ -1557,38 +1576,34 @@ class BlenderBackend:
     def bake(self, result, destination):
         owner = self._owner(result)
         require(self._results.get(result.token) == result, 'PHYSICS_OWNERSHIP', 'Only this attempt\'s unmodified actual simulation result may be published.')
-        requested = Path(destination).absolute()
-        destination = _destination_path(requested)
+        requested, destination, parent_fd = _publication_target(destination)
         def build_files():
-            with _temporary_workspace(prefix='.physics-bake-') as stage:
-                with _Reader(result.root) as reader:
-                    for file in result.files:
-                        payload = reader.read(file['path'])
-                        require(digest(payload) == file['sha256'] and len(payload) == file['bytes'], 'PHYSICS_CACHE_CORRUPT', 'Simulation artifacts changed before publication.', category='cache-corruption')
-                        _write(stage/file['path'], payload)
-                world = owner['world']
-                cache = dict(schema_version=1, kind='hatch-3d-physics-cache', id='cache-' + result.token,
-                    world_sha256=result.world_sha256, physics_input_sha256=result.world_sha256, backend=result.backend,
-                    frame_range=world['frame_range'], fps=world['fps'], fixed_step=world['solver']['fixed_step'],
-                    substeps=world['solver']['substeps'], sample_count=world['frame_range']['end'], files=list(result.files),
-                    upstream_hashes=sorted({item['sha256'] for item in owner['inventory'].values()}),
-                    seed=world['solver']['seed'], reproducibility='verified-cache-replay', numerical_tolerance=1e-5,
-                    usage=result.usage, fixture=result.fixture, review_status='unreviewed')
-                validator, error_type = _contracts()
-                try:
-                    validator(cache, 'PhysicsCache')
-                except error_type as exc:
-                    raise BackendError('PHYSICS_SCHEMA', str(exc), category='invalid-input') from exc
-                _write(stage/'cache.json', canonical(cache))
-                verify_cache(stage, expected_world_sha256=result.world_sha256)
-                files = _snapshot_workspace(stage)
-                require(set(files) == {item['path'] for item in result.files} | {'cache.json'} and
-                        all(len(files[item['path']]) == item['bytes'] and digest(files[item['path']]) == item['sha256']
-                            for item in result.files) and files['cache.json'] == canonical(cache),
-                        'PHYSICS_CACHE_CORRUPT', 'Verified cache changed before publication.', category='cache-corruption')
-                return files
-        receipt, cleanup_diagnostic = _publish_inventory(destination, build_files)
-        return dict(status='baked-and-verified', destination=_published_path(requested, receipt),
+            files = {}
+            with _Reader(result.root) as reader:
+                for item in result.files:
+                    payload = reader.read(item['path'])
+                    require(digest(payload) == item['sha256'] and len(payload) == item['bytes'],
+                            'PHYSICS_CACHE_CORRUPT', 'Simulation artifacts changed before publication.',
+                            category='cache-corruption')
+                    files[item['path']] = payload
+            world = owner['world']
+            cache = dict(schema_version=1, kind='hatch-3d-physics-cache', id='cache-' + result.token,
+                world_sha256=result.world_sha256, physics_input_sha256=result.world_sha256, backend=result.backend,
+                frame_range=world['frame_range'], fps=world['fps'], fixed_step=world['solver']['fixed_step'],
+                substeps=world['solver']['substeps'], sample_count=world['frame_range']['end'], files=list(result.files),
+                upstream_hashes=sorted({item['sha256'] for item in owner['inventory'].values()}),
+                seed=world['solver']['seed'], reproducibility='verified-cache-replay', numerical_tolerance=1e-5,
+                usage=result.usage, fixture=result.fixture, review_status='unreviewed')
+            validator, error_type = _contracts()
+            try:
+                validator(cache, 'PhysicsCache')
+            except error_type as exc:
+                raise BackendError('PHYSICS_SCHEMA', str(exc), category='invalid-input') from exc
+            files['cache.json'] = canonical(cache)
+            _read_cache(_InventoryReader(files), expected_world_sha256=result.world_sha256)
+            return files
+        receipt, cleanup_diagnostic = _publish_inventory(destination, build_files, parent_fd=parent_fd)
+        return dict(status='baked-and-verified', destination=_published_path(requested, receipt, parent_fd),
                     requested_destination=str(requested), cleanup_diagnostic=cleanup_diagnostic,
                     cache_sha256=receipt['sha256']['cache.json'], world_sha256=result.world_sha256,
                     sample_count=owner['world']['frame_range']['end'], fixture=result.fixture,
@@ -2035,6 +2050,25 @@ def _validate_samples(value, world, world_hash, fixture):
                     'PHYSICS_NUMERICAL_INSTABILITY', 'Sample quaternion/position exceeds numerical limits.', category='numerical-instability')
 
 
+class _InventoryReader:
+    """Read the exact bytes destined for publication without a scratch cache."""
+
+    def __init__(self, files):
+        self.files = files
+
+    def names(self):
+        directories = {parent for name in self.files for parent in Path(name).parents if parent != Path('.')}
+        require(len(self.files) + len(directories) <= MAX_FILES + 32, 'PHYSICS_CACHE_CORRUPT',
+                'Cache tree entry limit exceeded.', category='cache-corruption')
+        return set(self.files)
+
+    def read(self, name, limit):
+        payload = self.files[name]
+        require(len(payload) <= limit, 'PHYSICS_CACHE_CORRUPT',
+                'Cache payload exceeds its size limit.', category='cache-corruption')
+        return payload
+
+
 def _read_cache(root, *, expected_world_sha256=None):
     try:
         return _read_cache_impl(root,expected_world_sha256=expected_world_sha256)
@@ -2046,7 +2080,8 @@ def _read_cache(root, *, expected_world_sha256=None):
 
 def _read_cache_impl(root, *, expected_world_sha256=None):
     validator, error_type = _contracts()
-    with _Reader(root) as reader:
+    source = nullcontext(root) if isinstance(root, _InventoryReader) else _Reader(root)
+    with source as reader:
         manifest_payload=reader.read('cache.json', MAX_DOCUMENT_BYTES)
         manifest = parse(manifest_payload)
         try:
@@ -2235,8 +2270,7 @@ def export_animation(root, destination, *, format='native-transform-json'):
     require(format == 'native-transform-json', 'PHYSICS_EXPORT_UNSUPPORTED',
             'Only exact sampled native-transform-json export is implemented.', category='capability-gap')
     manifest, world, states, _ = _read_cache(root)
-    requested = Path(destination).absolute()
-    destination = _destination_path(requested)
+    requested, destination, parent_fd = _publication_target(destination)
     payload = dict(schema_version=1, kind='hatch-physics-transform-animation',
         source_world_sha256=manifest['world_sha256'], source='hash-bound-cache-samples',
         execution_evidence='retained unsigned solver receipt; not a cryptographic identity attestation',
@@ -2255,7 +2289,7 @@ def export_animation(root, destination, *, format='native-transform-json'):
     except ImportError as exc:
         raise BackendError('PHYSICS_DEPENDENCY', 'Install the reviewed shared exclusive publication primitive (#198).') from exc
     try:
-        receipt = publish_checked_directory(destination, build_files)
+        receipt = publish_checked_directory(destination, build_files, parent_fd=parent_fd)
     except BackendError:
         raise
     except DirectoryCleanupError as exc:
@@ -2268,7 +2302,7 @@ def export_animation(root, destination, *, format='native-transform-json'):
     else:
         cleanup_diagnostic = None
     try:
-        info = os.stat(requested, follow_symlinks=False)
+        info = os.stat(requested, dir_fd=parent_fd, follow_symlinks=False)
         current = str(requested) if (info.st_dev, info.st_ino) == receipt['identity'] else None
     except OSError:
         current = None
@@ -2284,16 +2318,19 @@ def demonstrate(destination,backend):
     requested=Path(destination).absolute()
     destination=_destination_path(requested)
     result_info = {}
-    def build_files():
+    def build_files(stage_fd):
+        from physics_publication import write_inventory
         with ExitStack() as cleanup:
-            stage=_workspace_in(cleanup,prefix='.physics-demo-')
-            for path,payload in payloads.items():_write(stage/'sources'/path,payload)
-            _write(stage/'physics-world.json',canonical(world))
+            stage = _DemoChild(stage_fd, '.')
+            cache = _DemoChild(stage_fd, 'cache')
+            animation = _DemoChild(stage_fd, 'animation')
+            write_inventory(stage_fd, {'sources/' + name: data for name, data in payloads.items()})
+            write_inventory(stage_fd, {'physics-world.json': canonical(world)})
             prepared=backend._prepare(world,payloads,cleanup)
             result=backend.simulate(prepared,verify_consumption=backend.backend_id=='blender')
             result_info['world_sha256'] = result.world_sha256
-            cache_report=backend.bake(result,stage/'cache')
-            export_report=backend.export_animation(stage/'cache',stage/'animation')
+            cache_report=backend.bake(result,cache)
+            export_report=backend.export_animation(cache,animation)
             result_info['nested_cleanup_diagnostics'] = {name: diagnostic for name, diagnostic in
                 (('cache', cache_report['cleanup_diagnostic']), ('animation', export_report['cleanup_diagnostic']))
                 if diagnostic is not None}
@@ -2304,7 +2341,7 @@ def demonstrate(destination,backend):
             require(heights[0]>heights[1] and freefall_error<=.02 and resting_error<=.03,
                     'PHYSICS_DEMO_NUMERICS','Actual demonstration failed its independent gravity/resting-height tolerances.',category='numerical-instability')
             checked_files = _snapshot_workspace(stage)
-            cache_verification = verify_cache(stage/'cache')
+            cache_verification = verify_cache(cache)
             required_receipts = {'cache/cache.json': cache_report['cache_sha256'],
                                  'animation/export.json': export_report['metadata_sha256'],
                                  'animation/transforms.json': export_report['sha256']}
@@ -2348,12 +2385,12 @@ def demonstrate(destination,backend):
                 native_restart='unsupported; clean restart only',visual_review='not-performed')
             if (prepared.root/'native-consumption.json').is_file():
                 report['native_consumption_control']=parse((prepared.root/'native-consumption.json').read_bytes())
-            _write(stage/'acceptance.json',canonical(report))
+            write_inventory(stage_fd, {'acceptance.json': canonical(report)})
             checked_files['acceptance.json'] = canonical(report)
             require(_snapshot_workspace(stage) == checked_files, 'PHYSICS_CACHE_CORRUPT',
                     'Demonstration files changed before publication.', category='cache-corruption')
             return checked_files
-    receipt, cleanup_diagnostic = _publish_inventory(destination, build_files)
+    receipt, cleanup_diagnostic = _publish_inventory(destination, build_files, workspace=True)
     return dict(status='executed-and-verified', destination=_published_path(requested, receipt),
                 requested_destination=str(requested), cleanup_diagnostic=cleanup_diagnostic,
                 nested_cleanup_diagnostics=result_info['nested_cleanup_diagnostics'],

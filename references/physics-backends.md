@@ -265,7 +265,10 @@ cleanup failures in `nested_cleanup_diagnostics`, both in its result and in
 processes running as the same user. These publishers retain an empty
 `.physics-export-*` wrapper after success or failure when cleanup succeeds; it
 may retain contents if cleanup fails. The outer name is never removed because it
-could have been replaced. The demonstration publishes its nested files without
+could have been replaced. Bake verifies its inventory in memory. Source verification still uses temporary
+storage for the retained inputs. The demonstration stages its nested outputs on
+the destination filesystem and leaves an empty `.physics-demo-*` wrapper after
+successful cleanup. It publishes its nested files without
 including the empty wrappers from its internal publishers. Direct-cache rendering
 retains its existing path-based publication behavior.
 
