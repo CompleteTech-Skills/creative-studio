@@ -118,7 +118,7 @@ def rasterize(triangles, world_matrix, projection_matrix, width, height, near, f
     origin = exact(world[:3, 3])
     optics = exact(projection[:2, :3])
     near, far = Fraction(float(near)), Fraction(float(far))
-    boundaries = {}
+    clip_near, clip_far = near, far
     basis = [(i, v) for i, v in enumerate(rotation[:, 2]) if v]
     if len(basis) == 1 and abs(basis[0][1]) == 1:
         # Accept the rounded world coordinate of an axis-aligned plane
@@ -127,12 +127,17 @@ def rasterize(triangles, world_matrix, projection_matrix, width, height, near, f
         for plane in (near, far):
             boundary = float(origin[axis]) - float(sign) * float(plane)
             if math.isfinite(boundary):
-                z = (Fraction(boundary) - origin[axis]) * sign
-                # Never snap across half the clipping interval, even
+                distance = (origin[axis] - Fraction(boundary)) * sign
+                # Never extend a boundary by half the clipping interval, even
                 # when both planes round to the same world coordinate.
-                error = abs(z + plane)
+                error = abs(distance - plane)
                 if error <= plane * _PLANE_REL_TOL and 2 * error < far - near:
-                    boundaries[z] = -plane
+                    # Extend clipping outward only. Moving vertices would
+                    # change the exact depth plane of a sloping face.
+                    if plane == near:
+                        clip_near = min(near, distance)
+                    else:
+                        clip_far = max(far, distance)
     prepared = []
     semantics = {}
     work = 0
@@ -153,12 +158,8 @@ def rasterize(triangles, world_matrix, projection_matrix, width, height, near, f
         # For row vectors the rigid inverse rotation is right multiplication
         # by the camera basis. Subtract the origin before the dot products.
         camera = (exact(vertices) - origin) @ rotation
-        poly = list(camera)
-        if boundaries:
-            for point in poly:
-                point[2] = boundaries.get(point[2], point[2])
-        poly = _clip(poly, near, True)
-        poly = _clip(poly, far, False)
+        poly = _clip(list(camera), clip_near, True)
+        poly = _clip(poly, clip_far, False)
         projected = [_project(point, optics, width, height) for point in poly]
         for i in range(1, len(poly)-1):
             screen = projected[0], projected[i], projected[i+1]
@@ -208,7 +209,10 @@ def rasterize(triangles, world_matrix, projection_matrix, width, height, near, f
             ids[update] = instance
             semantic_ids[start:stop, x0:x1+1][update] = semantic
         visible = instances[top:bottom] != 0
-        depth[top:bottom][visible] = denominators[visible] / numerators[visible]
+        # Report accepted boundary samples within the requested range
+        # only after comparing their unmodified depths.
+        values = denominators[visible] / numerators[visible]
+        depth[top:bottom][visible] = np.clip(values.astype(float), float(near), float(far))
     y, x = np.nonzero(instances)
     labels, inverse = np.unique(instances[y, x], return_inverse=True)
     xmin = np.full(len(labels), width); xmax = np.zeros(len(labels), dtype=int)

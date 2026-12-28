@@ -105,6 +105,22 @@ class RasterTests(unittest.TestCase):
                     self.assertEqual(out['instance'][4, 4], 3)
                     self.assertEqual(out['depth'][4, 4], 4.1)
 
+    def test_coplanar_ties_at_rounded_clipping_boundaries(self):
+        # Both faces lie on z = -depth - x. Only the larger face has
+        # vertices at the rounded world coordinate of a clipping plane.
+        for depth in (2, 19):
+            for shift, large_id, small_id in ((2**-54, 7, 3), (-2**-54, 3, 7)):
+                self.world[2, 3] = shift
+                large = self.triangle([[-1, -1, 1-depth], [-1, 1, 1-depth],
+                                       [1, 0, -1-depth]], large_id)
+                small = self.triangle([[-.5, -1, .5-depth], [-.5, 1, .5-depth],
+                                       [.5, 0, -.5-depth]], small_id)
+                for scene in ([large, small], [small, large]):
+                    with self.subTest(depth=depth, shift=shift, first=scene[0]['instance_id']):
+                        out = rasterize(scene, self.world, self.projection, 9, 9, 1, 20)
+                        self.assertEqual(out['instance'][4, 4], 3)
+                        self.assertEqual(out['depth'][4, 4], depth)
+
     def test_shared_edge_depth_ignores_third_vertex(self):
         a = [-1.5, 1.5, -3]
         for b in ([1.5, -1.5, -3], [2, -2, -4]):
