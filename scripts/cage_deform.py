@@ -9,7 +9,7 @@ from fractions import Fraction
 
 import numpy as np
 
-from rig_mesh_precision import face_vectors
+from rig_mesh_precision import exact_coordinates, face_vectors
 
 MAX_WEIGHT_BYTES = 128 * 1024 * 1024
 
@@ -99,10 +99,22 @@ def _tetra_weights(x, p):
         raise ValueError("unrepresentable tetrahedral weights") from exc
 
 
-def _coordinates(x, p, t, scale):
+def _coordinates(x, p, t, scale, offset=None):
     if len(p) == 4:
         return _tetra_weights(x, p)
-    delta = (p - x) / scale
+    # Keep the low part of a morph point when the base is far from zero.
+    # Subtract it after moving the controls into the point's local frame.
+    if offset is None:
+        delta = (p - x) / scale
+    else:
+        base, step = np.array(exact_coordinates(np.stack((x, offset))))
+        point = base + step
+        try:
+            x = point.astype(float)
+        except OverflowError as exc:
+            raise ValueError('nonfinite morph positions') from exc
+        tail = point - exact_coordinates(x[None])[0]
+        delta = ((p - x) - tail.astype(float)) / scale
     d = np.hypot.reduce(delta, axis=1)
     nearest = np.argmin(d)
     if d[nearest] == 0:
@@ -118,6 +130,8 @@ def _coordinates(x, p, t, scale):
     near = np.flatnonzero(np.abs(volume) <= 1e-12)
     for i in near:
         e, f, v = _exact_offsets([b[i], c[i], x], a[i])
+        if offset is not None:
+            v += tail
         n = _cross(e, f)
         signed = -v @ n
         if signed:
@@ -211,48 +225,101 @@ def _deformed_normals(positions, triangles):
     return normals
 
 
-def _evaluate(rest, w, cage, delta):
-    # Rounded weights can erase small details at cage scale. Apply the
-    # change to the saved target, using uniform translations directly.
-    with np.errstate(over='ignore', invalid='ignore'):
-        uniform = np.all(delta == delta[0], axis=0)
-        change = w @ delta
-        change[:, uniform] = delta[0, uniform]
-        positions = rest + change
+def _affine_split(binding, cage):
+    # Choose four widely separated controls by distance from the first
+    # point, then the line, then the plane. Solve in exact arithmetic so
+    # even a tiny translation or residual survives at large cage scales.
+    rest = binding.rest_cage
+    d = (rest - rest[0]) / binding.cage_scale
+    i = np.argmax(np.linalg.norm(d, axis=1))
+    normals = np.cross(d[i], d)
+    j = np.argmax(np.linalg.norm(normals, axis=1))
+    k = np.argmax(np.abs(d @ normals[j]))
+    indices = [i, j, k]
+    source = np.array(exact_coordinates(rest))
+    moved = np.array(exact_coordinates(cage))
+    a, b, c = source[indices] - source[0]
+    cofactors = np.array([_cross(b, c), _cross(c, a), _cross(a, b)])
+    volume = a @ cofactors[0]
+    if not volume:
+        raise ValueError('singular cage volume')
+    linear = cofactors.T @ (moved[indices] - moved[0]) / volume
+    shift = moved[0] - source[0] @ linear
+    residual = moved - source @ linear - shift
+    return linear, shift, residual
 
-        # A large contraction can cancel the rest position completely.
-        # Prefer direct evaluation where its weighted terms are smaller,
-        # or where subtracting opposite finite endpoints overflowed.
-        magnitude = np.abs(w)
-        direct = magnitude @ np.abs(cage) < magnitude @ np.abs(delta)
-        direct |= ~np.isfinite(positions)
-        if direct.any():
-            np.copyto(positions, w @ cage, where=direct)
-    if not np.isfinite(positions).all():
-        raise ValueError('nonfinite deformed positions')
-    return positions
+
+class _Deformation:
+    def __init__(self, binding, cage):
+        self.exact = _affine_split(binding, cage)
+        linear, _, residual = self.exact
+        self.affine = not np.any(residual)
+        self.translation = self.affine and np.array_equal(linear, np.eye(3))
+        # A scale can underflow even when the scaled point is representable.
+        if any(v and abs(v) < float(np.finfo(float).tiny) for v in linear.flat):
+            self.coefficients = None
+            return
+        try:
+            self.coefficients = tuple(part.astype(float) for part in self.exact)
+        except OverflowError:
+            # Finite controls can span more than the float64 range.
+            self.coefficients = None
+
+    def evaluate(self, points, weights=None, *, vectors=False):
+        # Mean-value coordinates reproduce affine maps. Apply that part
+        # directly, since distinct points may have identical rounded weights.
+        # A morph supplies vectors and differences of weights, so its
+        # translation cancels before either endpoint is rounded.
+        if self.coefficients is None:
+            result = np.empty_like(points)
+            uncertain = np.ones_like(points, dtype=bool)
+        else:
+            linear, shift, residual = self.coefficients
+            with np.errstate(over='ignore', invalid='ignore'):
+                result = points @ linear
+                magnitude = np.abs(points) @ np.abs(linear)
+                if not vectors:
+                    result += shift
+                    magnitude += np.abs(shift)
+                if not self.affine:
+                    result += weights @ residual
+                    magnitude += np.abs(weights) @ np.abs(residual)
+                # Losing five decimal digits leaves about eleven in float64.
+                uncertain = ~np.isfinite(result) | (np.abs(result) < 1e-5*magnitude)
+
+        # Recompute only components subject to severe cancellation, such
+        # as a control contracted almost to zero or a distant translation.
+        linear, shift, residual = self.exact
+        for i, axis in np.argwhere(uncertain):
+            value = exact_coordinates(points[i:i+1])[0] @ linear[:, axis]
+            if not vectors:
+                value += shift[axis]
+            if not self.affine:
+                value += exact_coordinates(weights[i:i+1])[0] @ residual[:, axis]
+            try:
+                result[i, axis] = float(value)
+            except OverflowError as exc:
+                raise ValueError('nonfinite deformed positions') from exc
+        return result
 
 
-def _morph_offsets(offsets, binding, cage, delta, positions):
+def _morph_offsets(offsets, binding, deformation):
     offsets = _positions(offsets)
-    if offsets.shape != positions.shape:
+    if offsets.shape != binding.rest_target.shape:
         raise ValueError('morph positions must match target topology')
-    if np.array_equal(cage, binding.rest_cage):
+    if deformation.translation:
         return offsets.copy()
+    if deformation.affine:
+        return deformation.evaluate(offsets, vectors=True)
 
-    # A nonlinear cage needs distinct coordinates for each displaced point.
-    # Stream them so morphs do not multiply the binding's weight storage.
+    # Stream displaced coordinates so morphs do not multiply weight storage.
     result = np.zeros_like(offsets)
     for i in np.flatnonzero(np.any(offsets, axis=1)):
-        with np.errstate(over='ignore'):
-            point = binding.rest_target[i] + offsets[i]
-        if not np.isfinite(point).all():
-            raise ValueError('nonfinite morph positions')
-        w = _coordinates(point, binding.rest_cage, binding.cage_faces, binding.cage_scale)
-        moved = _evaluate(point[None], w[None], cage, delta)
-        with np.errstate(over='ignore'):
-            result[i] = moved[0] - positions[i]
-    return _positions(result)
+        w = _coordinates(binding.rest_target[i], binding.rest_cage, binding.cage_faces,
+                         binding.cage_scale, offsets[i])
+        change = w - binding.weights[i]
+        result[i] = deformation.evaluate(offsets[i:i+1], change[None], vectors=True)[0]
+    return result
 
 
 def deform_with_cage(target_mesh, weights, deformed_cage_positions):
@@ -262,16 +329,15 @@ def deform_with_cage(target_mesh, weights, deformed_cage_positions):
     cage = _positions(deformed_cage_positions)
     if not isinstance(weights, CageBinding) or weights.weights.shape != (len(target), len(cage)) or not np.array_equal(t, weights.target_triangles) or not np.isfinite(weights.weights).all():
         raise ValueError('binding does not match target or cage topology')
-    with np.errstate(over='ignore'):
-        delta = cage - weights.rest_cage
-    positions = _evaluate(weights.rest_target, weights.weights, cage, delta)
+    deformation = _Deformation(weights, cage)
+    positions = deformation.evaluate(weights.rest_target, weights.weights)
     result = deepcopy(target_mesh)
     result.positions = positions
     result.attributes['NORMAL'] = _deformed_normals(positions, t)
     result.attributes.pop('TANGENT', None)
     for morph in result.morphs.values():
         if 'POSITION' in morph:
-            morph['POSITION'] = _morph_offsets(morph['POSITION'], weights, cage, delta, positions)
+            morph['POSITION'] = _morph_offsets(morph['POSITION'], weights, deformation)
         morph.pop('TANGENT', None)
         morph.pop('NORMAL', None)
     return result

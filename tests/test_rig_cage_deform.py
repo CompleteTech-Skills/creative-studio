@@ -52,6 +52,38 @@ class CageTests(unittest.TestCase):
                     np.testing.assert_array_equal(result.attributes['NORMAL'],
                                                   np.tile([0,0,1], (3,1)))
 
+            rotation = np.array([[0,0,1], [0,1,0], [-1,0,0]])
+            for matrix in (2*np.eye(3), .5*np.eye(3), rotation):
+                with self.subTest(count=len(controls), matrix=matrix):
+                    result = deform_with_cage(target, binding, controls @ matrix.T)
+                    np.testing.assert_array_equal(result.positions, rest @ matrix.T)
+                    normal = matrix[:, 2] / np.linalg.norm(matrix[:, 2])
+                    np.testing.assert_array_equal(result.attributes['NORMAL'], np.tile(normal, (3,1)))
+
+    def test_large_box_preserves_affine_motion_with_one_extra_change(self):
+        cage = box()
+        cage.positions = (2*cage.positions - 1) * 2**56
+        target = mesh([[0,0,0], [1,0,0], [0,1,0]], [[0,1,2]])
+        binding = bind_cage(target, cage)
+        moved = 2*cage.positions
+        moved[6, 0] += 32
+        expected = 2*target.positions
+        expected[:, 0] += 32*binding.weights[:, 6]
+        np.testing.assert_allclose(deform_with_cage(target, binding, moved).positions,
+                                   expected, rtol=0, atol=1e-13)
+
+    def test_extreme_affine_scale_preserves_finite_points_and_morphs(self):
+        cage = tetra()
+        unit = cage.positions.copy()
+        cage.positions *= 2.**600
+        target = mesh(cage.positions[:3], [[0,1,2]])
+        target.morphs['lift'] = {'POSITION': np.tile(cage.positions[3], (3,1))}
+        binding = bind_cage(target, cage)
+        moved = unit * 2.**-600
+        result = deform_with_cage(target, binding, moved)
+        np.testing.assert_array_equal(result.positions, moved[:3])
+        np.testing.assert_array_equal(result.morphs['lift']['POSITION'], np.tile(moved[3], (3,1)))
+
     def test_single_control_contraction_preserves_tiny_position(self):
         cage = box()
         target = mesh(cage.positions[[0,1,3]], [[0,1,2]])
@@ -194,6 +226,41 @@ class CageTests(unittest.TestCase):
         cage.triangles[:] = 0  # Evaluation must use the bound cage topology.
         result = deform_with_cage(target, binding, moved)
         np.testing.assert_allclose(active_shape(result), [[0,0,.5], [1,0,.5], [1,1,1.5]])
+
+    def test_distant_morph_follows_translation_and_scaling(self):
+        cage = tetra()
+        shift = np.array([2.**54, 0, 0])
+        local = 16*cage.positions
+        cage.positions = local + shift
+        points = np.array([[4,2,2], [8,2,2], [4,4,2]])
+        target = mesh(points + shift, [[0,1,2]])
+        offsets = np.tile([1.,0.,0.], (3,1))
+        target.morphs['slide'] = {'POSITION': offsets}
+        target.morph_defaults['slide'] = 1
+        binding = bind_cage(target, cage)
+        for scale in (1, 2):
+            with self.subTest(scale=scale):
+                result = deform_with_cage(target, binding, scale*local)
+                np.testing.assert_array_equal(active_shape(result), scale*(points + offsets))
+                np.testing.assert_array_equal(result.morphs['slide']['POSITION'], scale*offsets)
+
+    def test_distant_morph_follows_local_box_stretch(self):
+        cage = box()
+        shift = np.array([2.**54, 0, 0])
+        local = 16*cage.positions
+        cage.positions = local + shift
+        target = mesh(cage.positions[[0,3,4]], [[0,1,2]])
+        target.morphs['slide'] = {'POSITION': np.tile([1.,0.,0.], (3,1))}
+        target.morph_defaults['slide'] = 1
+        moved = local.copy()
+        moved[1, 0] = 32
+        binding = bind_cage(target, cage)
+        result = deform_with_cage(target, binding, moved)
+        np.testing.assert_allclose(active_shape(result), [[2,0,0], [1,16,0], [1,0,16]])
+        # The output origin must not erase a deformed offset either.
+        distant = deform_with_cage(target, binding, moved + shift)
+        np.testing.assert_allclose(distant.morphs['slide']['POSITION'],
+                                   [[2,0,0], [1,0,0], [1,0,0]])
 
     def test_invalid_morph_positions_are_rejected(self):
         cage = tetra()
