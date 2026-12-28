@@ -1,7 +1,9 @@
 """Keep the CI free of repeated runs without losing a test."""
 from pathlib import Path
 import re
+import subprocess
 import sys
+import tempfile
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -22,6 +24,44 @@ class WorkflowTests(unittest.TestCase):
             with self.subTest(name=name):
                 self.assertNotRegex(text, r'(?m)^on:.*\bpush\b|^  push:')
                 self.assertRegex(text, r'(?m)^  cancel-in-progress: ')
+
+    def test_only_superseded_pull_requests_share_a_group(self):
+        # Even with cancel-in-progress disabled, GitHub replaces pending runs.
+        for name, text in WORKFLOWS.items():
+            with self.subTest(name=name):
+                self.assertIn(
+                    "  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' "
+                    "&& format('pr-{0}', github.event.pull_request.number) || format('run-{0}', github.run_id) }}\n",
+                    text)
+                self.assertIn("  cancel-in-progress: true\n", text)
+
+    def test_lookdev_workers_keep_discovery_and_propagate_failures(self):
+        runner = '.github/scripts/run_lookdev.py'
+        for workflow in ('lookdev-pbr.yml', 'lookdev-styles.yml'):
+            self.assertEqual(WORKFLOWS[workflow].count('python ' + runner), 1)
+        with tempfile.TemporaryDirectory() as directory:
+            tests = Path(directory) / 'tests'
+            tests.mkdir()
+            (tests / 'test_other.py').write_text('raise AssertionError', encoding='utf-8')
+            for name in ('lookdev_new', 'test_rig_lookdev', 'test_lookdev_extra'):
+                (tests / (name + '.py')).write_text(
+                    'import unittest\nclass Case(unittest.TestCase):\n'
+                    f'    def test_{name}(self): pass\n', encoding='utf-8')
+
+            def run():
+                return subprocess.run([sys.executable, str(ROOT / runner)], cwd=directory,
+                                      capture_output=True, text=True)
+
+            passed = run()
+            self.assertEqual(passed.returncode, 0, passed.stderr)
+            self.assertEqual(passed.stderr.count(' ... ok'), 3)
+            (tests / 'test_lookdev_failure.py').write_text(
+                'import unittest\nclass Case(unittest.TestCase):\n'
+                '    def test_failure(self): self.fail("worker failure")\n', encoding='utf-8')
+            failed = run()
+            self.assertNotEqual(failed.returncode, 0)
+            self.assertIn('AssertionError: worker failure', failed.stderr)
+            self.assertEqual(failed.stderr.count(' ... ok'), 3)
 
     def test_only_macos_jobs_use_hosted_runners(self):
         for name, text in WORKFLOWS.items():
