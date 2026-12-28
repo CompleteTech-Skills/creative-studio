@@ -577,6 +577,11 @@ class CommandTests(unittest.TestCase):
             code = main(['--input', str(source or self.sprite), '--output', str(self.root / output), *extra])
         return code, out.getvalue(), err.getvalue()
 
+    def assert_empty_wrapper(self, parent):
+        wrappers = list(parent.glob('.vfx2d-*'))
+        self.assertEqual(len(wrappers), 1)
+        self.assertEqual(list(wrappers[0].iterdir()), [])
+
     def test_writes_the_sprite_and_its_record(self):
         before = self.sprite.read_bytes()
         code, out, err = self.run_command('--squash-factor', '0.8', '--shear-x', '-0.1', '--pivot', '64,99.5',
@@ -597,7 +602,9 @@ class CommandTests(unittest.TestCase):
                                                'pixels_sha256': hashlib.sha256(expected.tobytes()).hexdigest()})
         self.assertEqual(sorted(path.name for path in (self.root / 'out').iterdir()), ['sprite.png', 'squash.json'])
         self.assertEqual(self.sprite.read_bytes(), before)
-        self.assertEqual(sorted(path.name for path in self.root.iterdir()), ['bend.json', 'idle.png', 'out'])
+        self.assert_empty_wrapper(self.root)
+        self.assertEqual(sorted(path.name for path in self.root.iterdir() if not path.name.startswith('.vfx2d-')),
+                         ['bend.json', 'idle.png', 'out'])
 
     def test_both_calls_are_available_from_the_scripts_package(self):
         code = ("from scripts.vfx2d_squash import squash, write_squash\n"
@@ -633,13 +640,135 @@ class CommandTests(unittest.TestCase):
             self.assertEqual(self.run_command()[0], 1)
         self.assertEqual(list((self.root / 'out').iterdir()), [])
 
-    def test_a_failed_write_leaves_nothing_behind(self):
-        before = sorted(self.root.iterdir())
-        with mock.patch.object(Path, 'write_bytes', side_effect=OSError('disk full')):
-            self.assertIn('disk full', self.run_command()[2])
+    def test_output_ancestor_is_pinned_during_rendering(self):
+        parent = self.root / 'parent'
+        parent.mkdir()
+        moved = self.root / 'moved'
+
+        def render(*args, **options):
+            if os.name == 'nt':
+                with self.assertRaises(OSError):
+                    parent.rename(moved)
+            else:
+                parent.rename(moved)
+                parent.mkdir()
+            return squash_with_summary(*args, **options)
+
+        with mock.patch.object(vfx2d_squash, 'squash_with_summary', render):
+            code, out, err = self.run_command(output='parent/poses/crouch')
+        if os.name == 'nt':
+            self.assertEqual((code, err), (0, ''))
+            self.assertTrue((parent / 'poses/crouch/sprite.png').is_file())
+        else:
+            self.assertEqual((code, out), (1, ''))
+            self.assertFalse(json.loads(err)['ok'])
+            self.assertEqual(list(parent.iterdir()), [])
+            self.assertEqual(list(moved.iterdir()), [])
+
+    def test_publication_stays_with_the_pinned_parent_and_stage(self):
+        for move_parent in (True, False):
+            with self.subTest(move_parent=move_parent):
+                parent = self.root / ('parent' if move_parent else 'wrapper')
+                parent.mkdir()
+                target = parent / 'out'
+                moved = parent.with_suffix('.moved')
+                real_open = io.open
+                marker = None
+
+                def replace_before_second_write(file, mode, *args, **kwargs):
+                    nonlocal marker
+                    if Path(file).name == 'squash.json' and mode in ('wb', 'xb'):
+                        wrapper, = parent.glob('.vfx2d-*')
+                        self.assertTrue((wrapper / 'payload/sprite.png').is_file())
+                        original = parent if move_parent else wrapper
+                        marker = wrapper / 'user-data'
+                        if os.name == 'nt':
+                            with self.assertRaises(OSError):
+                                original.rename(moved)
+                        else:
+                            original.rename(moved)
+                            wrapper.mkdir(parents=True)
+                            marker.write_text('keep', encoding='utf-8')
+                    return real_open(file, mode, *args, **kwargs)
+
+                with mock.patch.object(io, 'open', side_effect=replace_before_second_write):
+                    code, out, err = self.run_command(output=target)
+                self.assertIsNotNone(marker)
+                if os.name == 'nt':
+                    self.assertFalse(moved.exists())
+                    self.assert_empty_wrapper(parent)
+                else:
+                    self.assertEqual(marker.read_text(encoding='utf-8'), 'keep')
+                    if move_parent:
+                        self.assertFalse(target.exists())
+                        target = moved / target.name
+                        self.assert_empty_wrapper(moved)
+                    else:
+                        self.assertEqual(list(moved.iterdir()), [])
+                self.assertEqual((code, err), (0, ''))
+                record = json.loads((target / 'squash.json').read_bytes())
+                self.assertEqual({'ok': True, **record}, json.loads(out))
+                self.assertEqual(hashlib.sha256((target / 'sprite.png').read_bytes()).hexdigest(),
+                                 record['image']['sha256'])
+
+    def test_replaced_payload_cannot_be_published(self):
+        real_open = io.open
+
+        def replace_payload(file, mode, *args, **kwargs):
+            if Path(file).name == 'squash.json' and mode in ('wb', 'xb'):
+                wrapper, = self.root.glob('.vfx2d-*')
+                payload = wrapper / 'payload'
+                if os.name == 'nt':
+                    with self.assertRaises(OSError):
+                        payload.rename(wrapper / 'moved')
+                else:
+                    payload.rename(wrapper / 'moved')
+                    payload.mkdir()
+            return real_open(file, mode, *args, **kwargs)
+
+        with mock.patch.object(io, 'open', side_effect=replace_payload):
+            code, out, err = self.run_command()
+        if os.name == 'nt':
+            self.assertEqual((code, err), (0, ''))
+            self.assertTrue((self.root / 'out/sprite.png').is_file())
+        else:
+            self.assertEqual((code, out), (1, ''))
+            self.assertIn('directory changed', json.loads(err)['error'])
+            self.assertFalse((self.root / 'out').exists())
+        self.assert_empty_wrapper(self.root)
+
+    def test_a_failed_write_leaves_no_partial_output(self):
+        real_open = io.open
+
+        def fail_second_write(file, mode, *args, **kwargs):
+            if Path(file).name == 'squash.json' and mode in ('wb', 'xb'):
+                raise OSError('disk full')
+            return real_open(file, mode, *args, **kwargs)
+
+        with mock.patch.object(io, 'open', side_effect=fail_second_write):
+            code, out, err = self.run_command()
+        self.assertEqual((code, out, json.loads(err)), (1, '', {'ok': False, 'error': 'disk full'}))
         self.assertIn('squash_factor', self.run_command('--squash-factor', 'nan')[2])
         self.assertIn('padding of', self.run_command('--squash-factor', '0.3')[2])
-        self.assertEqual(sorted(self.root.iterdir()), before)
+        self.assertFalse((self.root / 'out').exists())
+        self.assert_empty_wrapper(self.root)
+
+    def test_both_staged_files_are_verified_before_publication(self):
+        real_open = io.open
+        for name in ('sprite.png', 'squash.json'):
+            with self.subTest(name=name):
+                def corrupt_readback(file, mode, *args, **kwargs):
+                    if Path(file).name == name and mode == 'rb':
+                        return io.BytesIO(b'wrong bytes')
+                    return real_open(file, mode, *args, **kwargs)
+
+                target = self.root / name / 'out'
+                with mock.patch.object(io, 'open', side_effect=corrupt_readback):
+                    code, out, err = self.run_command(output=target)
+                self.assertEqual((code, out), (1, ''))
+                self.assertIn('differs', json.loads(err)['error'])
+                self.assertFalse(target.exists())
+                self.assert_empty_wrapper(target.parent)
 
     def test_usage_errors_exit_with_two(self):
         for extra in (('--pivot', '5'), ('--pivot=-1,5',), ('--pivot', 'nan,5'), ('--squash-factor', 'x'), ('--padding', '1.5')):
@@ -668,12 +797,16 @@ class CommandTests(unittest.TestCase):
         Image.new('RGB', (8, 8)).save(jpeg, 'JPEG')
         Image.new('I;16', (8, 8), 16384).save(gray, 'PNG')
         late = b''.join(chunk(b'IHDR', struct.pack('>2I5B', *size, 8, 6, 0, 0, 0)) for size in ((8, 8), (1500, 1400)))
+        rgb_header = chunk(b'IHDR', struct.pack('>2I5B', 1, 1, 8, 2, 0, 0, 0))
+        palette_header = chunk(b'IHDR', struct.pack('>2I5B', 1, 1, 8, 3, 0, 0, 0))
+        late_palette = png(None, bytes(4), rgb_header)[:-12] + palette_header + chunk(b'tRNS', b'') + chunk(b'IEND', b'')
         cases = {'empty': (b'', ''), 'text': (b'not an image', 'not a readable'), 'truncated': (good[:len(good) // 2], ''),
                  'jpeg': (jpeg.getvalue(), 'not a readable'), 'animated': (animated.getvalue(), 'single drawings'),
                  'gray': (gray.getvalue(), '16-bit'), 'huge': (png((2_000_001, 1)), '2000000 pixels'),
                  'bomb warning': (png((10_000, 10_000)), '2000000 pixels'),
                  'bomb error': (png((60_000, 60_000)), '2000000 pixels'),
                  'second header': (png(None, header=late), '2000000 pixels'),
+                 'late palette header': (late_palette, ''),
                  'missing rows': (png((128, 128), b'\0' * 9), ''),
                  'invalid animation': (good[:33] + chunk(b'acTL', bytes(8)) + good[33:], 'Invalid APNG'),
                  'empty late color profile': (good[:-12] + chunk(b'iCCP', b'') + good[-12:], '')}

@@ -18,10 +18,8 @@ import json
 import math
 from pathlib import Path
 import re
-import shutil
 import struct
 import sys
-import tempfile
 import warnings
 
 # The affine API can be imported without Pillow. The shared asset limits
@@ -35,10 +33,10 @@ except ModuleNotFoundError as exc:
 else:
     if __package__:
         from .asset_contracts import MAX_SOURCE_BYTES, MAX_SOURCE_PIXELS
-        from .atomic_publish import _rename_no_replace
+        from .vfx2d_publication import output_files
     else:
         from asset_contracts import MAX_SOURCE_BYTES, MAX_SOURCE_PIXELS
-        from atomic_publish import _rename_no_replace
+        from vfx2d_publication import output_files
 
 MIN_FACTOR, MAX_FACTOR = .25, 4.
 MAX_SHEAR = 2.
@@ -509,7 +507,7 @@ def _load(path):
         raise ValueError(f'{name}: not a readable PNG or WebP drawing') from None
     except (Image.DecompressionBombWarning, Image.DecompressionBombError):
         raise ValueError(f'{name}: drawing exceeds {MAX_SOURCE_PIXELS} pixels') from None
-    except (ValueError, OSError, SyntaxError, EOFError, IndexError, struct.error, UserWarning) as exc:
+    except (ValueError, TypeError, OSError, SyntaxError, EOFError, IndexError, struct.error, UserWarning) as exc:
         raise ValueError(f'{name}: {exc}') from exc
     return image, hashlib.sha256(data).hexdigest()
 
@@ -541,28 +539,18 @@ def write_squash(source, destination, squash_factor=1., **options):
     """Write sprite.png and squash.json into a new folder, or nothing, and return the record."""
     if Image is None:
         raise ValueError('Pillow is required to render a sprite')
-    destination = Path(destination)
-    if destination.exists() or destination.is_symlink():
-        raise ValueError(f'output already exists: {destination.name}; choose a new folder')
-    image, source_hash = _load(source)
-    result, summary = squash_with_summary(image, squash_factor, **options)
-    encoded = io.BytesIO()
-    result.save(encoded, format='PNG')
-    record = {'schema_version': 1, 'kind': 'vfx2d-squash', 'source_sha256': source_hash, **summary,
-              'pillow': PILLOW_VERSION,
-              'image': {'path': 'sprite.png', 'size': list(result.size),
-                        'sha256': hashlib.sha256(encoded.getvalue()).hexdigest(),
-                        'pixels_sha256': hashlib.sha256(result.tobytes()).hexdigest()}}
-    destination.parent.mkdir(parents=True, exist_ok=True)
-    holder = Path(tempfile.mkdtemp(prefix='.vfx2d-', dir=destination.parent))
-    try:
-        stage = holder / 'payload'
-        stage.mkdir()
-        (stage / 'sprite.png').write_bytes(encoded.getvalue())
-        (stage / 'squash.json').write_bytes((json.dumps(record, indent=2) + '\n').encode('utf-8'))
-        _rename_no_replace(stage, destination)
-    finally:
-        shutil.rmtree(holder, ignore_errors=True)
+    with output_files(destination) as files:
+        image, source_hash = _load(source)
+        result, summary = squash_with_summary(image, squash_factor, **options)
+        encoded = io.BytesIO()
+        result.save(encoded, format='PNG')
+        record = {'schema_version': 1, 'kind': 'vfx2d-squash', 'source_sha256': source_hash, **summary,
+                  'pillow': PILLOW_VERSION,
+                  'image': {'path': 'sprite.png', 'size': list(result.size),
+                            'sha256': hashlib.sha256(encoded.getvalue()).hexdigest(),
+                            'pixels_sha256': hashlib.sha256(result.tobytes()).hexdigest()}}
+        files['sprite.png'] = encoded.getvalue()
+        files['squash.json'] = (json.dumps(record, indent=2) + '\n').encode('utf-8')
     return record
 
 

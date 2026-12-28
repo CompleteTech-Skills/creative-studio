@@ -10,7 +10,9 @@ Only Pillow is required; NumPy is not used.
 python scripts/vfx2d_squash.py --input idle.png --squash-factor 0.8 --output work/crouch
 ```
 
-This writes `sprite.png`, here 0.8 times as tall and 1 / 0.8 = 1.25 times as wide, and `squash.json`, which records the settings, the measurements below and the SHA-256 of the image. The input file is never changed. The output must be a new folder, and it appears complete or not at all. The command prints the same record; errors go to stderr as JSON with exit code 1, or as a usage message with exit code 2.
+This writes `sprite.png`, here 0.8 times as tall and 1 / 0.8 = 1.25 times as wide, and `squash.json`, which records the settings, the measurements below and the SHA-256 of the image. The input file is never changed. The output must be a new folder, and it appears complete or not at all. The command prints the same record. Errors go to stderr as JSON with exit code 1, or as a usage message with exit code 2.
+
+The command holds the nearest existing output folder open while rendering and verifies both files before publishing. On Linux and macOS, if the output parent moves during the writes, the result stays with that parent. On local Windows drives, open handles prevent those moves. An empty `.vfx2d-*` staging folder can remain beside the output after publication or a write error.
 
 | Option | Default | Effect |
 | --- | --- | --- |

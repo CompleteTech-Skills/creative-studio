@@ -26,6 +26,18 @@ class WindowsPublicationContracts(unittest.TestCase):
             self.assertEqual([p.name for p in root.iterdir()], ['original'])
             self.assertEqual((root / 'original').read_bytes(), b'user bytes')
 
+    def test_package_import_preserves_rename_failure(self):
+        root = Path(__file__).resolve().parents[1]
+        with mock.patch.object(sys, 'path', [str(root), *sys.path]), mock.patch.dict(sys.modules, {'atomic_publish': None}):
+            from scripts import atomic_windows as packaged
+
+            conflict = FileExistsError('target exists')
+            with mock.patch.object(packaged, '_api') as api, mock.patch.object(packaged, '_error', return_value=conflict):
+                api.return_value.SetFileInformationByHandle.return_value = False
+                with self.assertRaises(FileExistsError) as caught:
+                    packaged._rename_handle(1, 'target')
+                self.assertIs(caught.exception, conflict)
+
     def test_pin_closes_all_handles_and_preserves_body_error(self):
         primary = ValueError('body failed')
         closed = []
