@@ -1,4 +1,6 @@
 import math
+import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -6,10 +8,26 @@ from pathlib import Path
 import numpy as np
 from PIL import Image
 
-from scripts.visual_regression import compare_images
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
+from visual_regression import compare_images
 
 
 class VisualRegressionTests(unittest.TestCase):
+    def test_delivery_runner_discovers_module_without_checkout_on_path(self):
+        scripts = Path(__file__).resolve().parents[1] / 'scripts'
+        code = (
+            'import sys; sys.path.insert(0, sys.argv[1]); '
+            'from verify_public_delivery import load_module; '
+            'suite = load_module("test_rig_visual_regression.py"); '
+            'assert suite.countTestCases() >= 7; '
+            'assert not any(isinstance(t, __import__("unittest").loader._FailedTest) '
+            'for group in suite for t in group)'
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            result = subprocess.run([sys.executable, '-I', '-c', code, str(scripts)],
+                                    cwd=directory, capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
