@@ -29,6 +29,33 @@ class FractureTests(unittest.TestCase):
                     self.assertAlmostEqual(cells[x].min(), low, delta=1e-15)
                     self.assertAlmostEqual(cells[x].max(), high, delta=1e-15)
 
+    def test_integer_coordinates_must_survive_float_conversion(self):
+        center = 2**53
+        cube = box(32, 32, 32)
+        positions = cube.positions.astype(np.int64) + [center, 0, 0]
+        mesh = Mesh('translated', positions, cube.triangles)
+        seeds = [[center + 1, 0, 0], [center + 5, 0, 0]]
+        for values in (seeds, np.array(seeds, dtype=np.uint64), [[center + 1, 0., 0]]):
+            with self.subTest(values=values), self.assertRaises(ValueError):
+                fracture_convex(mesh, values)
+
+        piece, = fracture_convex(mesh, [[center + 2, 0, 0]])
+        np.testing.assert_array_equal(piece.velocity, [1, 0, 0])
+        positions[positions[:, 0] > center, 0] += 1
+        with self.assertRaises(ValueError):
+            fracture_convex(mesh, [[center, 0, 0]])
+
+    def test_connected_double_winding_is_rejected(self):
+        ring = np.array([[1., 0, 0], [0, 1, 0], [-1, 0, 0], [0, -1, 0]])
+        positions = np.vstack((ring, ring * (1 - 2**-42), [0, 0, 1], [0, 0, -1]))
+        triangles = []
+        for i in range(8):
+            j = (i + 1) % 8
+            triangles.extend([[8, i, j], [9, j, i]])
+        mesh = Mesh('double', positions, np.array(triangles))
+        with self.assertRaises(ValueError):
+            fracture_convex(mesh, [[0, 0, 0]])
+
     def test_unrepresentable_translated_shard_is_rejected(self):
         mesh = box(8, 8, 8)
         center = 2**52 + 8

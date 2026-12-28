@@ -41,13 +41,24 @@ def _impulse_directions(vertices, seeds):
         yield direction / math.hypot(*direction)
 
 
+def _coordinates(values):
+    # Preserve integers even in mixed lists, where dtype inference alone
+    # could round them before we can check the conversion.
+    original = np.asarray(values, dtype=object)
+    result = original.astype(float)
+    for value, converted in zip(original.flat, result.flat):
+        if isinstance(value, (int, np.integer)) and int(value) != float(converted):
+            raise ValueError('Integer coordinate loses precision.')
+    return result
+
+
 def _validated(mesh, seeds, impulse):
     if not isinstance(mesh, Mesh):
         raise ValueError('Expected a Mesh.')
     try:
-        p = np.asarray(mesh.positions, dtype=float)
+        p = _coordinates(mesh.positions)
         raw = np.asarray(mesh.triangles)
-        s = np.asarray(seeds, dtype=float)
+        s = _coordinates(seeds)
         speed = float(impulse)
     except (TypeError, ValueError, OverflowError) as exc:
         raise ValueError('Invalid mesh, seeds or impulse.') from exc
@@ -104,6 +115,17 @@ def _validated(mesh, seeds, impulse):
             raise ValueError('Mesh must be outward and convex.')
         if np.any((s - point) @ normal >= -tol):
             raise ValueError('Seeds must be strictly inside the mesh.')
+    # Paired edges can still wind around the seed more than once. Sum
+    # signed triangle solid angles using unit rays from the interior seed.
+    rays = p - s[0]
+    rays /= np.linalg.norm(rays, axis=1)[:, None]
+    a, b, c = rays[raw].transpose(1, 0, 2)
+    numerator = np.sum(a * np.cross(b, c), axis=1)
+    denominator = 1 + np.sum(a * b + b * c + c * a, axis=1)
+    solid_angle = math.fsum(2 * np.arctan2(numerator, denominator))
+    # Windings differ by 4 pi. Allow roundoff near a face or edge.
+    if not math.isclose(solid_angle, 4 * math.pi, abs_tol=1e-4):
+        raise ValueError('Mesh must wind exactly once around an interior seed.')
     # Subtract before scaling so close seeds retain their bisector direction.
     planes = [[] for _ in s]
     for i, seed in enumerate(s):
@@ -210,6 +232,7 @@ def fracture_convex(mesh, seeds, *, impulse=1.0):
     """Return one deterministic DebrisPiece per distinct strictly interior seed.
 
     Input must be one welded, closed, consistently outward convex triangle mesh.
+    Integer coordinates must be exactly representable as floats.
     Seed count, input size and intermediate polygon growth are bounded. Velocity
     points from the input vertex centroid toward the seed, scaled by impulse;
     a seed at that centroid receives zero velocity. Invalid input or shards that
