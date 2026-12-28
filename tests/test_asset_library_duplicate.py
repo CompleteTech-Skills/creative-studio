@@ -70,26 +70,34 @@ class DuplicateTests(unittest.TestCase):
         source = self.fixture.newer(self.source)
         source['dependencies'] = [dict(target=target, purpose='Retained mesh', required=True,
             origin='authored', relationship='direct', capabilities=[])]
-        source['publication']['integration'] = 'native-reference'
+        mesh, evidence = source['files']
+        source['metadata']['style_refs'] = [target]
+        source['provenance'].update(
+            permissions=[evidence], provider=[dict(name='Test provider', receipt=evidence)],
+            source_records=[dict(file=mesh, source_uri='local:triangle', original_filename='triangle.obj',
+                                 acquired_at=source['identity']['created_at'], author=source['metadata']['author'])],
+            edits=['Prepared triangle fixture'],
+        )
+        source['publication'].update(integration='native-reference', visibility='project-local')
+        source['previews'] = [dict(
+            type='thumbnail', source_version_sha256=self.source['sha256'], backend='fixture',
+            backend_version='1', width=1, height=1, status='generated', file=mesh,
+            settings_file=evidence, camera_file=evidence, lighting_file=evidence,
+            settings_sha256=evidence['sha256'], camera_sha256=evidence['sha256'], lighting_sha256=evidence['sha256'],
+        )]
         source = seal(source)
         reference = self.versions.create(source, self.fixture.sources, previous=self.source)
         self.versions.promote(reference, expected_revision=0)
         self.library.update_annotations(reference, expected_revision=0, tags=['old'], favorite=True, note='Prior review')
         duplicate = self.versions.duplicate(reference, identity=self.identity(), version='2.0.0')
         result = self.library.resolve(duplicate)
-        self.assertEqual(result['files'], source['files'])
-        self.assertEqual(result['dependencies'], source['dependencies'])
-        self.assertEqual(result['provenance']['sources'], source['provenance']['sources'])
-        self.assertEqual(result['provenance']['license_evidence'], source['provenance']['license_evidence'])
-        self.assertEqual(result['metadata']['license'], source['metadata']['license'])
-        self.assertEqual(result['metadata']['allowed_uses'], source['metadata']['allowed_uses'])
-        self.assertEqual(result['metadata']['author'], source['metadata']['author'])
-        self.assertTrue(result['provenance']['fixture'])
-        self.assertEqual(result['provenance']['method'], 'fixture')
-        self.assertIn(reference, result['provenance']['parents'])
-        self.assertEqual(result['publication']['integration'], 'not-exercised')
-        self.assertEqual(result['metadata']['review_status'], 'unreviewed')
-        self.assertEqual(result['previews'], [])
+        expected = deepcopy(source)
+        expected.update(identity=self.identity(), version='2.0.0', previews=[])
+        expected['publication'].update(integration='not-exercised', visibility='private')
+        expected['provenance']['parents'].append(reference)
+        expected['provenance']['edits'].append(
+            'Duplicated exact registered payload into a new library identity; native source IDs unchanged.')
+        self.assertEqual(result, seal(expected))
         self.assertIsNone(self.versions.state(duplicate['id'])['promoted'])
         self.assertEqual(self.library.annotations(duplicate)['tags'], [])
         self.assertFalse(self.library.annotations(duplicate)['favorite'])
@@ -200,6 +208,31 @@ class DuplicateTests(unittest.TestCase):
         self.assertIn(self.source, provenance['parents'])
         self.assertIn(first, provenance['parents'])
         self.assertEqual(len(provenance['edits']), len(set(provenance['edits'])))
+
+    def test_source_history_is_checked_before_cancellable_publication(self):
+        newer = self.library.register(self.fixture.newer(self.source), self.fixture.sources)
+        candidate = deepcopy(self.fixture.manifest)
+        candidate['identity'] = self.identity()
+        candidate['provenance']['parents'] = [self.source]
+        candidate = seal(candidate)
+
+        def cancel():
+            raise InterruptedError('cancel copy')
+
+        def publish(history):
+            return self.library.register(candidate, self.fixture.sources, expected_identity_refs=[],
+                                         expected_source_refs=history, before_publish=cancel)
+
+        with self.assertRaises(RigError) as stale:
+            publish([self.source])
+        self.assertEqual(stale.exception.report['code'], 'LIBRARY_CONFLICT')
+        with self.assertRaisesRegex(InterruptedError, 'cancel copy'):
+            publish([self.source, newer])
+
+        reopened = AssetLibrary(self.library.root)
+        self.assertEqual(reopened.identity_references(candidate['identity']['id']), [])
+        copied = AssetVersions(reopened).duplicate(self.source, identity=candidate['identity'])
+        self.assertIn(self.source, reopened.resolve(copied)['provenance']['parents'])
 
     def test_source_release_during_staging_conflicts_before_copy_publication(self):
         original = self.library._read_resolved_file

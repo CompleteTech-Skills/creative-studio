@@ -113,3 +113,25 @@ Sizes are whole pixels at 1x.
 The size, margins and padding must be whole pixels at every scale, because a border that ends
 inside a pixel would blur or shift its corner. A 15-pixel margin therefore cannot be used at
 1.5x. A scaled frame has at most 16,384 pixels per side and 67,108,864 in all.
+
+## Rest-pose multi-DPI baking
+
+`vector_multidpi_bake.bake_multidpi(rig, scales, destination)` validates a rig
+and renders its rest pose independently at each distinct integer scale from 1
+through 16. Pass a decoded rig object and an existing destination directory.
+It creates one `sheet@Nx.png` per scale and `multidpi-manifest.json`; each sheet
+has a single cell covering the complete view box. The 1x cell size is the view
+box width and height rounded up to whole pixels. The view box fits centered
+without distortion, and every cell dimension scales exactly with its tier.
+The manifest records each sheet filename and its cell's pixel coordinates and
+size. Existing files are not overwritten. The sum of sheet pixels and each
+rasterizer canvas are checked against their limits before rendering.
+All renders are staged in the destination before exclusive publication, which
+requires hard-link support. If publication fails partway through, already
+published files remain and may need manual removal before retrying.
+
+The baker preserves path order, parent transforms, cubic handles, solid paint,
+and `transform` strokes. It rejects omitted features, extensions and the
+`uniform` and `fixed` stroke modes rather than approximating them. Shape keys
+are not applied to the rest pose. This callable has no shared command-line
+entry point; integration into the dispatcher remains separate.
