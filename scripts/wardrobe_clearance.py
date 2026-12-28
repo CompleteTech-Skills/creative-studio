@@ -57,14 +57,10 @@ def _query(point, triangles):
         n2 = np.einsum('ij,ij->i', n, n)
         proj = point - n * (np.einsum('ij,ij->i', point - a, n) / n2)[:, None]
         ap = proj - a
-        d00 = np.einsum('ij,ij->i', ab, ab)
-        d01 = np.einsum('ij,ij->i', ab, ac)
-        d11 = np.einsum('ij,ij->i', ac, ac)
-        d20 = np.einsum('ij,ij->i', ap, ab)
-        d21 = np.einsum('ij,ij->i', ap, ac)
-        denom = d00 * d11 - d01 * d01
-        u = (d11*d20 - d01*d21) / denom
-        v = (d00*d21 - d01*d20) / denom
+        # Cross products avoid cancellation in the Gram determinant for thin faces.
+        with np.errstate(divide='ignore', invalid='ignore', over='ignore'):
+            u = np.einsum('ij,ij->i', np.cross(ap, ac), n) / n2
+            v = np.einsum('ij,ij->i', np.cross(ab, ap), n) / n2
         candidates = [proj]
         for x, y in ((a, b), (b, c), (c, a)):
             edge = y - x
@@ -72,7 +68,8 @@ def _query(point, triangles):
                         np.einsum('ij,ij->i', edge, edge), 0, 1)
             candidates.append(x + t[:, None] * edge)
         distances = np.stack([np.sum((p - point)**2, axis=1) for p in candidates])
-        distances[0, (u < 0) | (v < 0) | (u + v > 1)] = np.inf
+        distances[0, (~np.isfinite(u)) | (~np.isfinite(v)) |
+                  (u < 0) | (v < 0) | (u + v > 1)] = np.inf
         choice, idx = np.unravel_index(np.argmin(distances), distances.shape)
         if distances[choice, idx] < best:
             best = float(distances[choice, idx])

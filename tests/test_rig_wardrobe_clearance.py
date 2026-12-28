@@ -28,6 +28,18 @@ def vest():
 
 
 class ClearanceTests(unittest.TestCase):
+    def test_clear_vertex_beyond_thin_triangle(self):
+        vertices = np.array([[0., 0., 0.], [1., 0., 0.],
+                             [1., 1e-9, 0.], [0., 0., -1.]])
+        faces = np.array([[0, 1, 2], [0, 3, 1], [1, 3, 2], [2, 3, 0]])
+        body = Geometry([Mesh('body', vertices, faces)])
+        point = np.array([[2., 0., .001]])
+        item = Geometry([Mesh('item', point.copy(), np.empty((0, 3), dtype=int))])
+        with np.errstate(invalid='raise', divide='raise'):
+            result, report = correct_clearance(item, body, .02)
+        np.testing.assert_array_equal(result.meshes[0].positions, point)
+        self.assertEqual(report['unresolved'], [])
+
     def test_tight_vest_and_distant_bevel(self):
         item = vest(); before = deepcopy(item)
         result, report = correct_clearance(item, torso(), .02)
