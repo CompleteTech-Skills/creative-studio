@@ -82,6 +82,7 @@ def _apply_rig_corrections(rig, correction, *, persist=True, resolve_template=No
     result=deepcopy(rig);skeleton_changed=False;rebuild=False;template_changed=False;invalidated=[]
     previous_skeleton=rig.manifest['skeleton']
     specs=[];evidence={};original_ids={};corrected_elements=set()
+    supplied_endpoints={}
     if result.manifest['skeleton']:
         for bone in result.skeleton['bones']:
             specs.append({k:deepcopy(bone[k]) for k in ('id','role','parent','head','tail','deform','mirror','roll')})
@@ -123,6 +124,11 @@ def _apply_rig_corrections(rig, correction, *, persist=True, resolve_template=No
                     structural_edit=any(field != 'role' and value[field]!=index[target].get(field) for field in value)
                     if structural_edit:rebuild=True
                     require(renamed==target or renamed not in index, 'RIG_BONE_EDIT', 'Renamed bone ID already exists.')
+                    # Accumulate explicit fields across edits, even when rounding
+                    # leaves one endpoint unchanged. Original IDs follow renames.
+                    if target in original_ids:
+                        supplied_endpoints.setdefault(original_ids[target], set()).update(
+                            {'head', 'tail'}.intersection(value))
                     index[target].update(value)
                     if renamed!=target:
                         if target in original_ids:original_ids[renamed]=original_ids.pop(target)
@@ -247,6 +253,7 @@ def _apply_rig_corrections(rig, correction, *, persist=True, resolve_template=No
                         bone['rest']=deepcopy(old['rest']);worlds[name]=old_world[old['id']]
                     else:
                         translated=(old is not None and bone['roll']==old['roll'] and
+                            supplied_endpoints.get(old['id']) == {'head', 'tail'} and
                             _same_translation(old, bone))
                         if unchanged or translated:
                             world=old_world[old['id']].copy();world[:3,3]=bone['head']

@@ -207,6 +207,36 @@ class RigDirectAuthorityTests(unittest.TestCase):
         np.testing.assert_allclose(evaluate_fk(bent.skeleton)['b1'][:3, :3],
                                    bone_matrix(head, tail)[:3, :3], atol=1e-12)
 
+    def test_rounding_tie_requires_both_endpoints_for_translation(self):
+        import numpy as np
+        from rig_math import bone_matrix
+        from rig_skeleton import evaluate_fk, skeleton_from_heads
+
+        rig = load_rig(self.root)
+        x, d = 2.0 ** 29, 2.0 ** -23
+        head, tail = [x+2*d, 0., 0.], [x+2*d, d, 0.]
+        # Adding d/2 to either original X rounds to the same even value.
+        for field in ('head', 'tail'):
+            original = dict(head=head, tail=tail)
+            original[field] = [x+d, original[field][1], 0.]
+            rig.manifest['skeleton'] = skeleton_from_heads([
+                dict(id='b1', role='root', parent=None, **original)])
+            endpoints = dict(head=head, tail=tail)
+            other = 'head' if field == 'tail' else 'tail'
+            for both in (False, True):
+                with self.subTest(field=field, both=both):
+                    correction = self.correction(rig, 'root')
+                    edits = correction['edits']
+                    edits[0]['value'] = {field: endpoints[field]}
+                    edits.append(dict(operation='bone-update', target='b1', value={'id': 'renamed'}))
+                    if both:
+                        edits.append(dict(operation='bone-update', target='renamed',
+                                          value={other: endpoints[other]}))
+                    result, _ = apply_rig_corrections(rig, correction, persist=False)
+                    expected = bone_matrix(**original) if both else bone_matrix(head, tail)
+                    np.testing.assert_allclose(evaluate_fk(result.skeleton)['renamed'][:3, :3],
+                                               expected[:3, :3], atol=1e-12)
+
     def test_translation_rounding_intervals(self):
         from rig_corrections import _same_translation
 
