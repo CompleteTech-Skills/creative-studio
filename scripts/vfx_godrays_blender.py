@@ -16,6 +16,14 @@ def _exact_vector(values):
     return np.array([Fraction(float(value)) for value in values])
 
 
+def _exact_inverse_rotation(rotation):
+    # Invert the stored 3x3 matrix exactly, including any rounding in its
+    # entries. The columns of the adjugate are cross products of the rows.
+    a, b, c = map(_exact_vector, rotation)
+    adjugate = np.column_stack((np.cross(b, c), np.cross(c, a), np.cross(a, b)))
+    return adjugate / (a @ adjugate[:, 0])
+
+
 def _expand_side_plane(plane, error_weights, translation_error):
     # A Camera3D side distance is D = a*x + b*depth + c (or use y),
     # with depth = -z >= 0 in the finite frustum. The lateral error is
@@ -88,24 +96,18 @@ def blocker_intersects_frustum(center, half_u, half_v, world_matrix, projection_
         projection = camera3d_math._matrix(projection_matrix)
         if clip_distances is not None:
             near, far = _validate_clips(clip_distances, projection)
-        # Subtract translation before rotating and projecting so that large
-        # world coordinates do not cancel in the projection matrix product.
-        inverse_rotation = np.linalg.inv(world[:3, :3])
+        # A long half-edge can nearly cancel the center at a corner. Keep
+        # the transform exact from the first subtraction through every cut.
+        inverse_rotation = _exact_inverse_rotation(world[:3, :3])
         translation = world[:3, 3]
-        camera_center = inverse_rotation @ (center - translation)
+        camera_center = inverse_rotation @ (_exact_vector(center) - _exact_vector(translation))
+        camera_u = inverse_rotation @ _exact_vector(u)
+        camera_v = inverse_rotation @ _exact_vector(v)
         # Each stored coordinate can differ from its intended value by half
         # a unit in the last place, even when subtraction itself is exact.
         world_error = np.array([.5 * (math.ulp(c) + math.ulp(t))
                                 for c, t in zip(center, translation)])
-        camera_u, camera_v = inverse_rotation @ u, inverse_rotation @ v
-        if not np.isfinite([camera_center, camera_u, camera_v]).all():
-            raise ValueError('blocker projection must be finite')
 
-        # For this small polygon, keep the camera-space values exact through
-        # corner construction and every cut. A long edge can lose a small
-        # offset at its endpoints or amplify rounding at the next plane.
-        camera_center = _exact_vector(camera_center)
-        camera_u, camera_v = _exact_vector(camera_u), _exact_vector(camera_v)
         corners = [camera_center - camera_u - camera_v,
                    camera_center + camera_u - camera_v,
                    camera_center + camera_u + camera_v,
@@ -133,7 +135,7 @@ def blocker_intersects_frustum(center, half_u, half_v, world_matrix, projection_
                 # Use camera-space metres directly: -z - near and z + far.
                 plane = np.array([0., 0., -sign, -near if sign == 1 else far])
                 exact_plane = _exact_vector(plane)
-            normal = plane[:3] @ inverse_rotation
+            normal = (exact_plane[:3] @ inverse_rotation).astype(float)
             translation_error = np.abs(normal) @ world_error
             eps = np.finfo(float).eps
             error_weights = 8 * eps * np.abs(plane)

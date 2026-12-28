@@ -122,6 +122,30 @@ class BlockerPlacementTests(unittest.TestCase):
         self.assertTrue(self.intersects(point([0, 0, -2]), direction([1, 0, 0]), direction([0, 1, 0]), world))
         self.assertFalse(self.intersects(point([8, 0, -2]), direction([1, 0, 0]), direction([0, 1, 0]), world))
 
+    def test_rotated_long_edge_contact_and_gap(self):
+        self.world[:2, :2] = [[.6, -.8], [.8, .6]]
+        projection = np.diag([2/2.4, 2/4, -2/9, 1.])
+        projection[2, 3] = -11/9
+        # The nearest edge at world x=2 maps to (1.2, -1.6) on the right plane.
+        for scale in (1e-12, 1., 1e12):
+            self.projection = projection * scale
+            for gap in (0., 1e-12):
+                with self.subTest(scale=scale, gap=gap):
+                    self.assertEqual(self.intersects([4095 + gap, 0, -2], [4093, 0, 0],
+                                                     [0, 0, .25]), gap == 0)
+
+    def test_translated_long_edge_contact_and_gap(self):
+        # The farthest visible depth is 1.1. Subtracting the camera position
+        # at the center first can round 4096.1 up and lose the contact at z=0.
+        near, far = 1., 1.1
+        self.projection[2] = [0, 0, -(far + near)/(far - near), -2*far*near/(far - near)]
+        for gap in (0., 1e-12):
+            with self.subTest(gap=gap):
+                self.world[2, 3] = far + gap
+                self.assertEqual(blocker_intersects_frustum(
+                    [0, 0, -4095], [.25, 0, 0], [0, 0, 4095], self.world,
+                    self.projection, clip_distances=(near, far)), gap == 0)
+
     def test_translated_camera_near_contact_and_gap(self):
         world = np.eye(4)
         world[2, 3] = 57
