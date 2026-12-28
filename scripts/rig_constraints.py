@@ -45,7 +45,13 @@ def constraint_order(skeleton: dict, constraints: list[dict]) -> list[dict]:
         active.remove(name);done.add(name);order.append(name)
     for name in hierarchy_order(skeleton):visit(name)
     priority = {name: i for i, name in enumerate(order)}
-    return sorted(constraints, key=lambda c: (priority[c['bone']], c['type'] in ('hinge', 'ball', 'swing-twist', 'locked'), c['id']))
+    # Finish positions before world-space rotations, and keep angular limits last.
+    def phase(c):
+        if c['type'] == 'copy-position':return 0
+        if c['type'] == 'translation':return 1
+        if c['type'] in ('hinge', 'ball', 'swing-twist', 'locked'):return 3
+        return 2
+    return sorted(constraints, key=lambda c: (priority[c['bone']], phase(c), c['id']))
 
 
 def clamp_twist(angle: float, minimum: float, maximum: float) -> float:
@@ -63,6 +69,41 @@ def clamp_twist(angle: float, minimum: float, maximum: float) -> float:
     return minimum if lower < upper else maximum
 
 
+def _rotation_delta(rest, rotation) -> np.ndarray:
+    # Multiplying inverse(rest) by rest can leave a spurious unlocked
+    # component. Match both stored and normalized rest exactly, in either
+    # sign, so a genuinely small rotation still reaches the constraint.
+    rest = np.asarray(rest, dtype=float)
+    normalized = quaternion(rest)
+    if (np.array_equal(rotation, rest) or np.array_equal(rotation, -rest)
+            or np.array_equal(rotation, normalized) or np.array_equal(rotation, -normalized)):
+        return np.array(IDENTITY_Q)
+    # Form the relative rotation before normalizing the key. At a half
+    # turn, rounding an exact zero scalar can reverse a twist limit tie.
+    inverse = normalized * [-1., -1., -1., 1.]
+    delta = quaternion(qmul(inverse, vector(rotation, 4)))
+    if abs(delta[3]) <= .9995:  # Same near-rotation threshold as slerp.
+        return -delta if delta[3] < 0 else delta
+
+    rotation = quaternion(rotation)
+    scalar = np.dot(normalized, rotation)
+    if scalar < 0:
+        rotation, scalar = -rotation, -scalar
+    # Inverse rest times rest has zero vector part. Subtract first so
+    # nearly equal products cannot cancel a small local rotation.
+    delta = qmul(inverse, rotation - normalized)
+    delta[3] = scalar
+    return quaternion(delta)
+
+
+def _at_swing_limit(rotation: np.ndarray, maximum: float) -> np.ndarray:
+    """Place an over-limit rotation on the boundary along its shortest arc."""
+    # Interpolation can overshoot small limits. Normalize even tiny axes
+    # before axis_angle applies its direction-vector validity check.
+    axis = rotation[:3] if rotation[3] >= 0 else -rotation[:3]
+    return axis_angle(axis / math.hypot(*axis), maximum)
+
+
 def apply_constraints(skeleton: dict, pose: dict, constraints: list[dict], *, ordered=False,
                       frame_diagnostics=nullcontext) -> tuple[dict, list[dict]]:
     """Apply a batch, with optional diagnostic contexts for world frame reads."""
@@ -75,7 +116,7 @@ def apply_constraints(skeleton: dict, pose: dict, constraints: list[dict], *, or
         before = dict(values)
         rest_q = bone['rest']['rotation']
         q = values.get('rotation', rest_q)
-        delta = quaternion(qmul(qinverse(rest_q), q))
+        delta = _rotation_delta(rest_q, q)
         axis = c.get('axis', [0, 1, 0])
         kind = c['type']
         if kind in ('hinge', 'swing-twist'):
@@ -83,17 +124,26 @@ def apply_constraints(skeleton: dict, pose: dict, constraints: list[dict], *, or
             angle = clamp_twist(signed_twist(twist, axis), c['minimum'], c['maximum'])
             if kind == 'hinge':swing = np.array(IDENTITY_Q)
             elif qangle(swing) > c.get('swing', math.pi):
-                swing = slerp(IDENTITY_Q, swing, c['swing']/qangle(swing))
+                swing = _at_swing_limit(swing, c['swing'])
             values['rotation'] = quaternion(qmul(rest_q, qmul(swing, axis_angle(axis, float(angle))))).tolist()
         elif kind == 'ball':
-            angle = qangle(delta);maximum = c.get('swing', math.pi)
-            if angle > maximum:values['rotation'] = quaternion(qmul(rest_q, slerp(IDENTITY_Q, delta, maximum/angle))).tolist()
+            maximum = c.get('swing', math.pi)
+            if qangle(delta) > maximum:
+                values['rotation'] = quaternion(qmul(rest_q, _at_swing_limit(delta, maximum))).tolist()
         elif kind == 'locked':
-            if delta[3] < 0:delta = -delta
-            angle = qangle(delta)
-            v = unit(delta[:3])*angle if np.linalg.norm(delta[:3]) > 1e-9 else np.zeros(3)
+            # Project in half-angle space. A fixed cutoff on the quaternion
+            # vector can erase a retained rotation when playback locks it again.
+            v = delta[:3].copy()
+            length = math.hypot(*v)
             v[c.get('axes', [0, 1, 2])] = 0
-            limited = axis_angle(v, float(np.linalg.norm(v))) if np.linalg.norm(v) > 1e-9 else IDENTITY_Q
+            remaining = math.hypot(*v)
+            if not remaining:
+                limited = IDENTITY_Q
+            elif remaining == length:
+                limited = np.r_[v, delta[3]]
+            else:
+                half = math.atan2(length, delta[3]) * (remaining / length)
+                limited = np.r_[v * (math.sin(half) / remaining), math.cos(half)]
             values['rotation'] = quaternion(qmul(rest_q, limited)).tolist()
         elif kind == 'translation':
             v = vector(values.get('translation', bone['rest']['translation']))-vector(bone['rest']['translation'])

@@ -161,3 +161,156 @@ class RigCorrectionValidationTests(unittest.TestCase):
             evidence=[dict(path='validation/test-evidence.json', sha256=sha256(rig.root/'validation/test-evidence.json'))],
             dimensions={k:dict(verdict='approved', note='Synthetic gate test only') for k in REVIEW_DIMENSIONS})
         self.assertEqual(apply_review(rig, receipt)['status'], 'approved')
+
+
+class RigDirectAuthorityTests(unittest.TestCase):
+    def setUp(self):
+        from pathlib import Path
+        from rig_jobs import create_run, save_rig
+        from test_rig_math import chain_skeleton
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        parent = Path(self.temp.name)
+        source = parent / 'triangle.obj'
+        source.write_text('v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n')
+        rig = create_run(source, parent / 'run', identifier='authority')
+        rig.manifest['skeleton'] = chain_skeleton(3)
+        save_rig(rig, operation='test-skeleton')
+        self.root = rig.root
+        (self.root / 'unrelated.txt').write_bytes(b'keep this artifact\n')
+
+    def correction(self, rig, role):
+        return dict(schema_version=1, kind='hatch-3d-rig-correction',
+                    rig_id=rig.manifest['id'], rig_version=rig.manifest['version'],
+                    expected_sha256=rig_signature(rig.manifest), author='unit fixture',
+                    reason='Authority regression', created_at=timestamp(),
+                    edits=[dict(operation='bone-update', target='b1', value={'role': role})])
+
+    def snapshot(self):
+        return {p.relative_to(self.root).as_posix(): p.read_bytes()
+                for p in self.root.rglob('*') if p.is_file()}
+
+    def test_stale_public_handle_preserves_every_file_and_fresh_paths_work(self):
+        from rig_api import apply_rig_corrections as public_apply
+        first, stale = load_rig(self.root), load_rig(self.root)
+        stale_edit = self.correction(stale, 'stale-role')
+        updated, _ = public_apply(first, self.correction(first, 'fresh-role'))
+        files = self.snapshot()
+        with self.assertRaises(RigError) as caught:
+            public_apply(stale, stale_edit)
+        self.assertEqual(caught.exception.report['code'], 'RIG_STALE_CORRECTION')
+        self.assertEqual(files, self.snapshot())
+        self.assertEqual(load_rig(self.root).skeleton['bones'][1]['role'], 'fresh-role')
+        # A detached preview still uses the submitted handle and writes nothing.
+        preview, _ = public_apply(stale, stale_edit, persist=False)
+        self.assertEqual(preview.skeleton['bones'][1]['role'], 'stale-role')
+        self.assertEqual(files, self.snapshot())
+        result = mutate(self.root, 'correct', {'correction': self.correction(updated, 'dispatch-role')})
+        self.assertEqual(result['status'], 'succeeded')
+        self.assertEqual(load_rig(self.root).skeleton['bones'][1]['role'], 'dispatch-role')
+
+    def test_same_version_changed_signature_is_stale(self):
+        from rig_errors import atomic_json
+        handle = load_rig(self.root)
+        edit = self.correction(handle, 'submitted')
+        active = deepcopy(handle.manifest)
+        active['skeleton']['bones'][1]['role'] = 'other'
+        atomic_json(self.root / 'rig.json', active)
+        files = self.snapshot()
+        with self.assertRaises(RigError) as caught:
+            apply_rig_corrections(handle, edit)
+        self.assertEqual(caught.exception.report['code'], 'RIG_STALE_CORRECTION')
+        self.assertEqual(files, self.snapshot())
+
+    def test_direct_writer_respects_native_lock(self):
+        from rig_errors import job_lock
+        handle = load_rig(self.root)
+        edit = self.correction(handle, 'locked')
+        with job_lock(self.root):
+            files = self.snapshot()
+            with self.assertRaises(RigError) as caught:
+                apply_rig_corrections(handle, edit)
+            self.assertEqual(caught.exception.report['code'], 'RIG_BUSY')
+            self.assertEqual(files, self.snapshot())
+
+
+class TemplateReplacementRegressionTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.rig = fixture(self.temp.name)
+
+    def correction(self, edit):
+        return dict(schema_version=1, kind='hatch-3d-rig-correction',
+                    rig_id=self.rig.manifest['id'], rig_version=self.rig.manifest['version'],
+                    expected_sha256=rig_signature(self.rig.manifest), author='fixture',
+                    reason='Replace fitted template', created_at=timestamp(), edits=[edit])
+
+    def replace(self, template, landmarks=None):
+        from rig_api import apply_rig_corrections as public_apply
+        value = {'template': template}
+        if landmarks is not None:
+            value['landmarks'] = landmarks
+        self.rig, _ = public_apply(self.rig, self.correction(
+            dict(operation='template', target='skeleton', value=value)))
+        self.rig = load_rig(self.rig.root)
+
+    def test_replacements_advance_active_version_and_reject_saved_stale_pose(self):
+        from pathlib import Path
+        from rig_animation import save_pose, load_pose
+        from rig_jobs import next_version
+        from rig_operations import pose_operation
+        from rig_skeleton import neutral_pose
+        from rig_templates import load_rig_template
+        template = load_rig_template('custom')
+        template['id'] = 'authored-fixture'
+        initial = self.rig.skeleton['version']
+        self.replace(template, {'root': {'head': [0, 0, 0], 'tail': [0, 1, 0], 'approved': True}})
+        first = deepcopy(self.rig.skeleton)
+        self.assertEqual(first['version'], next_version(initial))
+        pose_path = Path(self.temp.name) / 'saved-pose.json'
+        save_pose(pose_path, neutral_pose(first))
+        retained = {p: p.read_bytes() for p in self.rig.root.rglob('*')
+                    if p.is_file() and ('revisions' in p.parts or 'corrections' in p.parts or 'source' in p.parts)}
+        self.replace(template, {'root': {'head': [0, 0, 0], 'tail': [0, 2, 0], 'approved': True}})
+        self.assertEqual(self.rig.skeleton['version'], next_version(first['version']))
+        self.assertEqual(self.rig.manifest['archetype'], 'authored-fixture')
+        self.assertNotEqual(first['bones'][0]['tail'], self.rig.skeleton['bones'][0]['tail'])
+        with self.assertRaises(RigError) as caught:
+            pose_operation(self.rig, {'pose': load_pose(pose_path)})
+        self.assertEqual(caught.exception.report['code'], 'RIG_POSE_VERSION')
+        fresh = neutral_pose(self.rig.skeleton)
+        self.assertEqual(pose_operation(self.rig, {'pose': fresh})['rig_version'], self.rig.skeleton['version'])
+        previous = self.rig.skeleton['version']
+        self.rig, _ = apply_rig_corrections(self.rig, self.correction(
+            dict(operation='bone-update', target='root', value={'tail': [0, 3, 0]})))
+        self.assertEqual(self.rig.skeleton['version'], next_version(previous))
+        for path, contents in retained.items():
+            self.assertEqual(path.read_bytes(), contents)
+
+    def test_direct_quadruped_and_failed_fit_preserve_run(self):
+        from pathlib import Path
+        from rig_package import package_rig, restore_rig
+        from rig_states import rig_capabilities
+        from rig_retarget import build_retarget_profile
+        self.replace('custom')
+        before = {p: p.read_bytes() for p in self.rig.root.rglob('*') if p.is_file() and p.name != '.rig.lock'}
+        with self.assertRaises(RigError):
+            self.replace('custom', {'root': {'head': [0, 0, 0], 'tail': [0, 0, 0], 'approved': True}})
+        self.assertEqual(before, {p: p.read_bytes() for p in self.rig.root.rglob('*') if p.is_file() and p.name != '.rig.lock'})
+        self.replace('quadruped')
+        self.assertEqual(self.rig.manifest['archetype'], 'quadruped')
+        self.assertEqual(len(self.rig.skeleton['bones']), 27)
+        archive = Path(self.temp.name) / 'direct.zip'
+        dest = Path(self.temp.name) / 'restored'
+        package_rig(self.rig.root, archive)
+        restore_rig(archive, dest)
+        restored = load_rig(dest)
+        self.assertEqual(restored.manifest['archetype'], 'quadruped')
+        self.assertIn('quadrupedal', rig_capabilities(restored))
+        self.assertTrue(build_retarget_profile(self.rig, restored)['mapping'])
+        other = deepcopy(restored)
+        other.manifest['archetype'] = 'custom'
+        with self.assertRaises(RigError) as caught:
+            build_retarget_profile(other, restored)
+        self.assertEqual(caught.exception.report['code'], 'RIG_RETARGET_ARCHETYPE')

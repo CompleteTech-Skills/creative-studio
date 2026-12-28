@@ -23,6 +23,13 @@ class Passing(unittest.TestCase):
 
 
 class ShardedRegressionTests(unittest.TestCase):
+    def test_pointcloud_icp_is_in_model3d_not_2d(self):
+        tests = ROOT / 'tests'
+        name = 'test_model3d_pointcloud_icp.py'
+        self.assertIn(name, [path.name for path in tests.glob('test_model3d_*.py')])
+        self.assertNotIn(name, gate.regression_modules('2d'))
+        self.assertNotIn('test_pointcloud_icp.py', gate.regression_modules('2d'))
+
     def run_gate(self, files, **options):
         """Run synthetic test files through the real worker processes."""
         with tempfile.TemporaryDirectory(prefix='hatch-shards-') as temporary:
