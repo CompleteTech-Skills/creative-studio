@@ -288,6 +288,29 @@ class WindTests(unittest.TestCase):
                                        time=math.copysign(16, t), **args)
                 self.assertLess(math.dist(actual, expected), 1e-12)
 
+    def test_large_seeds_repeat_across_integer_digit_limits(self):
+        code = """import json, sys
+sys.path.insert(0, 'scripts')
+from physics_wind_presets import sample_wind
+seeds = (10**640 - 1, 10**640, 10**4300)
+args = dict(position=(0, 0, 0), time=0, direction=(1, 0, 0), speed=2)
+samples = {}
+for kind in ('gusting_wind', 'turbulence_noise'):
+    samples[kind] = [sample_wind(kind, seed=sign * seed, **args)
+                     for seed in seeds for sign in (1, -1)]
+print(json.dumps(samples))"""
+        root = Path(__file__).resolve().parents[1]
+
+        def samples(limit):
+            args = [sys.executable, '-X', f'int_max_str_digits={limit}', '-c', code]
+            return json.loads(subprocess.check_output(args, cwd=root))
+
+        unlimited = samples(0)
+        self.assertEqual(samples(640), unlimited)
+        for kind, velocities in unlimited.items():
+            with self.subTest(kind=kind):
+                self.assertEqual(len(set(map(tuple, velocities))), len(velocities))
+
     def test_fresh_process_reproducibility_and_no_global_random(self):
         code = """import json, sys
 sys.path.insert(0, 'scripts')

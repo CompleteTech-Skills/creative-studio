@@ -17,6 +17,10 @@ import hashlib
 import math
 
 
+# Python's smallest configurable decimal conversion limit is 640 digits.
+_DECIMAL_SEED_LIMIT = 10**640
+
+
 def _number(value, name):
     try:
         value = float(value)
@@ -38,8 +42,10 @@ def _vector(value, name):
 
 
 def _phase(seed, channel, harmonic):
-    # Stable byte encoding, independent of Python hash randomization and RNG state.
-    key = f'{seed}:{channel}:{harmonic}'.encode('ascii')
+    # Keep existing decimal keys where always safe. The 0x prefix keeps
+    # larger signed seeds distinct regardless of the interpreter's limit.
+    seed_key = str(seed) if abs(seed) < _DECIMAL_SEED_LIMIT else hex(seed)
+    key = f'{seed_key}:{channel}:{harmonic}'.encode('ascii')
     bits = int.from_bytes(hashlib.sha256(key).digest()[:8], 'big') >> 11
     return math.tau * (bits / (1 << 53))
 
