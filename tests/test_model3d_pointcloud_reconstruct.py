@@ -11,6 +11,36 @@ from pointcloud_reconstruct import evaluate_mls_field, MAX_POINTS
 
 
 class FieldTests(unittest.TestCase):
+    def test_grid_span_overflows_before_radius_scaling(self):
+        bounds = ((-1e308, 0., 0.), (1e308, 0., 0.))
+        with np.errstate(over='raise', invalid='raise'):
+            field = evaluate_mls_field([[0., 0., 0.]], [[1., 0., 0.]],
+                                       bounds, (3, 1, 1), 1e308)
+        np.testing.assert_array_equal(field[:, 0, 0], [-1e308, 0., 1e308])
+
+    def test_point_and_axis_bins_across_overflowing_span(self):
+        # The upper endpoint is four bins from the lower corner.
+        bounds = ((0., -1e308, 0.), (0., 1e308, 0.))
+        with np.errstate(over='raise', invalid='raise'):
+            field = evaluate_mls_field([[0., 1e308, 0.]], [[0., 1., 0.]],
+                                       bounds, (1, 5, 1), 5e307)
+        np.testing.assert_array_equal(field[0, :, 0], [np.nan, np.nan, np.nan, -5e307, 0.])
+
+    def test_overflowing_candidate_distance_is_outside_radius(self):
+        # Both bins fit directly, but the second sample is two radii away.
+        bounds = ((0., 0., 0.), (0., 0., 1e308))
+        with np.errstate(over='raise', invalid='raise'):
+            field = evaluate_mls_field([[0., 0., -1e308]], [[0., 0., 1.]],
+                                       bounds, (1, 1, 2), 1e308)
+        np.testing.assert_array_equal(field[0, 0, :], [1e308, np.nan])
+
+    def test_overflowing_span_still_checks_bin_limit(self):
+        lower = [-1e308, 0., 0.]
+        upper = [1e308, 0., 0.]
+        for point, end in ((lower, upper), (upper, lower)):
+            with self.subTest(point=point), self.assertRaisesRegex(ValueError, 'coordinate range'):
+                evaluate_mls_field([point], [[1., 0., 0.]], [lower, end], (1, 1, 1), 1e296)
+
     def test_subnormal_grid_stays_bounded_and_supported(self):
         t = np.nextafter(0., 1.)
         # A single tangent plane through the origin returns the axis coordinate.

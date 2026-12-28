@@ -90,6 +90,21 @@ def _grid_axis(lower, upper, count):
                      for i in range(count)])
 
 
+def _bin_coordinates(values, lower, radius):
+    """Compute (values - lower) / radius even when the span exceeds float64."""
+    with np.errstate(over='ignore'):
+        offsets = values - lower
+        overflow = np.isinf(offsets)
+        offsets /= radius
+        if overflow.any():
+            # Opposite large coordinates can be halved exactly. Restore the
+            # factor only after division so the intermediate span fits.
+            origins = np.broadcast_to(lower, values.shape)
+            half_span = values[overflow] * .5 - origins[overflow] * .5
+            offsets[overflow] = (half_span / radius) * 2
+    return offsets
+
+
 def _offset(position, point, radius):
     scale, (x, y, z, px, py, pz, r) = _integer_grid((*position, *point, radius))
     return scale, (x - px, y - py, z - pz), r
@@ -196,9 +211,8 @@ def evaluate_mls_field(points, normals, bounds, shape, radius, *, max_work=MAX_W
 
     # Binning relative to the lower grid corner avoids huge absolute keys.
     # Reject unrepresentable coordinate/radius ratios before integer conversion.
-    with np.errstate(over='ignore', invalid='ignore', divide='ignore'):
-        point_bins = (points - bounds[0]) / radius
-        grid_extent = (bounds[1] - bounds[0]) / radius
+    point_bins = _bin_coordinates(points, bounds[0], radius)
+    grid_extent = _bin_coordinates(bounds[1], bounds[0], radius)
     if (not np.isfinite(point_bins).all() or not np.isfinite(grid_extent).all()
             or np.any(np.abs(point_bins) > 1e12) or np.any(grid_extent > 1e12)):
         raise ValueError('coordinate range is too large relative to radius')
@@ -207,7 +221,7 @@ def evaluate_mls_field(points, normals, bounds, shape, radius, *, max_work=MAX_W
         bins.setdefault(tuple(key), []).append(i)
     axes = [_grid_axis(bounds[0, i], bounds[1, i], shape[i]) for i in range(3)]
     # Generate bin keys using the exact coordinates that evaluation will use.
-    axis_bins = [np.floor((axis - bounds[0, i]) / radius).astype(np.int64)
+    axis_bins = [np.floor(_bin_coordinates(axis, bounds[0, i], radius)).astype(np.int64)
                  for i, axis in enumerate(axes)]
     axis_counts = [Counter(axis) for axis in axis_bins]
     # Reserve both traversals before searching even the first neighborhood.
@@ -230,7 +244,10 @@ def evaluate_mls_field(points, normals, bounds, shape, radius, *, max_work=MAX_W
         if not candidates:
             continue
         position = np.array([axes[i][index[i]] for i in range(3)])
-        displacement = position - points[candidates]
+        # An overflowing displacement exceeds every finite radius, so its
+        # infinite distance safely excludes the candidate before projection.
+        with np.errstate(over='ignore'):
+            displacement = position - points[candidates]
         delta = displacement / radius
         distance2 = np.einsum('ij,ij->i', delta, delta)
         inside = distance2 <= 1.0
