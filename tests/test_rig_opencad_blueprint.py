@@ -235,3 +235,34 @@ class BlueprintTests(unittest.TestCase):
             blueprint_svg(mesh([(0,0,0),(1,0,0),(0,1,0)], [(0,1,3)]))
         with self.assertRaises(ValueError):
             blueprint_svg(mesh([(0,0,0),(1,0,0),(0,1,0)], [(0,1,2)]), -1)
+
+    def test_int64_translation_preserves_dimensions(self):
+        n = 2**53
+        item = Mesh('test', np.array([(n,0,0), (n+3,0,0), (n,1,0)], dtype=np.int64),
+                    np.array([(0,1,2)]))
+        root, lines = segments(blueprint_svg(item))
+        self.assertIn('Width: 3000 mm', ''.join(root.itertext()))
+        self.assertIn(((0, 1000, 3000, 1000), False), lines)
+
+    def test_int64_translation_preserves_depth(self):
+        vertices = np.array([(1,1,0), (2,1,0), (1,2,0),
+                             (0,0,1), (4,0,1), (0,4,1)], dtype=np.int64)
+        faces = np.array([(0,1,2), (3,4,5)])
+        item = Mesh('test', vertices + [0, 0, 2**53], faces)
+        _, lines = segments(blueprint_svg(item))
+        self.assertIn(((1000, 3000, 2000, 3000), True), lines)
+
+    def test_sliver_survives_cross_product_cancellation(self):
+        h = 2**-27
+        item = mesh([(0,0,0), (1,1+h,0), (1-h,1,0)], [(0,1,2)])
+        _, lines = segments(blueprint_svg(item))
+        self.assertEqual(len(lines), 3)
+
+    def test_small_fold_respects_threshold(self):
+        for shift, limit in ((30, 5e-8), (50, 5e-14)):
+            with self.subTest(shift=shift):
+                item = mesh([(0,0,0), (1,0,0), (0,1,0), (0,-1,2**-shift)],
+                            [(0,1,2), (1,0,3)])
+                shared = ((0, 1000, 1000, 1000), False)
+                self.assertIn(shared, segments(blueprint_svg(item, limit))[1])
+                self.assertNotIn(shared, segments(blueprint_svg(item, 2*limit))[1])
