@@ -143,6 +143,29 @@ class ReplayPublicationTests(unittest.TestCase):
                 if case == 'foreign':
                     self.assertEqual((self.out / 'keep').read_bytes(), b'unrelated')
 
+    def test_temporary_cleanup_failure_prevents_publication(self):
+        cleanup = tempfile.TemporaryDirectory.cleanup
+        for prefix in ('hatch-physics-runtime-', 'hatch-physics-prepared-'):
+            with self.subTest(prefix=prefix):
+                self.out = self.root / prefix
+                cleaned = []
+
+                def fail_cleanup(directory):
+                    cleanup(directory)
+                    name = Path(directory.name).name
+                    cleaned.append(name)
+                    if name.startswith(prefix):
+                        raise OSError('temporary cleanup failed')
+
+                with patch.object(tempfile.TemporaryDirectory, 'cleanup', fail_cleanup):
+                    with self.assertRaises(p.BackendError) as caught:
+                        self.run_replay()
+                self.assertEqual(caught.exception.report['code'], 'PHYSICS_PUBLICATION_UNAVAILABLE')
+                self.assertIn('temporary cleanup failed', str(caught.exception))
+                self.assertTrue(any(name.startswith('hatch-physics-runtime-') for name in cleaned))
+                self.assertTrue(any(name.startswith('hatch-physics-prepared-') for name in cleaned))
+                self.assertFalse(self.out.exists())
+
     def test_cleanup_failure_preserves_matching_destination(self):
         with patch.object(atomic_publish, '_clear_private_directory_fd',
                           side_effect=OSError('cleanup failed')):

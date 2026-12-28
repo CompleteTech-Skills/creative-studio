@@ -3,6 +3,7 @@
 Only integer cached poses are verified. Animation between samples is not a
 solver result. This produces diagnostic evidence, never artistic approval.
 """
+from contextlib import ExitStack
 from io import BytesIO
 from pathlib import Path
 import math
@@ -90,8 +91,9 @@ def render_direct_cache(cache, destination, executable=None):
     requested = Path(destination).absolute()
     destination = p._new_destination(requested)
     initial = p.verify_cache(cache)
-    with tempfile.TemporaryDirectory(prefix='hatch-physics-prepared-') as temporary, \
-            tempfile.TemporaryDirectory(prefix='hatch-physics-runtime-') as runtime:
+    with ExitStack() as workspaces:
+        temporary = workspaces.enter_context(tempfile.TemporaryDirectory(prefix='hatch-physics-prepared-'))
+        runtime = workspaces.enter_context(tempfile.TemporaryDirectory(prefix='hatch-physics-runtime-'))
         root = Path(temporary)
         source = root/'source-cache'
         source.mkdir(mode=0o700)
@@ -239,6 +241,8 @@ def render_direct_cache(cache, destination, executable=None):
                       len(replay_manifest) <= world['budgets']['bake_file_bytes'],
                       'PHYSICS_RESOURCE_LIMIT', 'Replay inventory exceeds admitted retained budget.')
             retained['replay.json'] = replay_manifest
+            # Only retained bytes are needed from here. Finish cleanup before commit.
+            workspaces.close()
             p._remaining(deadline)
             return retained
 
