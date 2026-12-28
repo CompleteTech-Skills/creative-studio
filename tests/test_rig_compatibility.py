@@ -68,10 +68,27 @@ assert 'test_rig_lookdev_scopes.py' not in patterns
         ):
             self.assertEqual(groups['schema-math'].count(filename), 1, filename)
 
-    def test_schema_math_preserves_vrm_volume_mjcf_and_stereo_coverage(self):
+    def test_schema_math_preserves_vrm_and_volume_coverage(self):
         groups = runpy.run_path(str(ROOT / 'scripts/test_rig_gate.py'))['GROUPS']
-        for filename in ('test_rig_vrm_humanoid.py', 'test_rig_vfx_volume_fields.py', 'test_rig_robotics_mjcf_sdf.py', 'test_rig_camera3d_vr360_acceptance.py'):
+        for filename in ('test_rig_vrm_humanoid.py', 'test_rig_vfx_volume_fields.py'):
             self.assertEqual(groups['schema-math'].count(filename), 1, filename)
+
+    def test_mjcf_jpeg_stereo_and_nla_each_run_in_one_gate(self):
+        groups = runpy.run_path(str(ROOT / 'scripts/test_rig_gate.py'))['GROUPS']
+        for gate, filename in (
+            ('schema-math', 'test_rig_robotics_mjcf_sdf.py'),
+            ('skinning', 'test_rig_jpeg_work.py'),
+            ('schema-math', 'test_rig_camera3d_vr360_acceptance.py'),
+            ('animation-ik', 'test_rig_nla_evaluator.py'),
+        ):
+            with self.subTest(filename=filename):
+                matches = [name for name, files in groups.items() for file in files if file == filename]
+                self.assertEqual(matches, [gate])
+
+    def test_skinning_runs_load_limits_and_jpeg_work_once(self):
+        groups = runpy.run_path(str(ROOT / 'scripts/test_rig_gate.py'))['GROUPS']
+        for filename in ('test_rig_load_limits.py', 'test_rig_jpeg_work.py'):
+            self.assertEqual(groups['skinning'].count(filename), 1, filename)
 
     def test_volume_density_runs_only_with_numpy(self):
         from unittest.mock import patch
