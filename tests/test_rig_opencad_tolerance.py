@@ -55,22 +55,32 @@ class WallTests(unittest.TestCase):
         polygon = [(0, 0), (3, 0), (3, 2 + 3 * 2**-20), (1.5, 2), (0, 3)]
         self.assert_grazing_unresolved(polygon, 3)
 
+    def test_grazing_shallow_approach(self):
+        # The shallow incoming face puts the computed hit short of the
+        # steep departing face, even though the ray grazes their edge.
+        polygon = [(0, 0), (3, 0), (3, 3), (1.5, 2),
+                   (.75, 2 + 3 * 2**-20), (0, 3)]
+        self.assert_grazing_unresolved(polygon, 3)
+
     def assert_grazing_unresolved(self, polygon, height):
+        n = len(polygon)
         positions = np.array([(x, y, z) for z in (0, height) for x, y in polygon])
-        caps = [(0, 3, 1), (1, 3, 2), (0, 4, 3),
-                (5, 6, 8), (6, 7, 8), (5, 8, 9)]
+        top = [(0, 1, 3), (1, 2, 3)] + [(0, i, i + 1) for i in range(3, n - 1)]
+        caps = [tuple(reversed(face)) for face in top] + [tuple(i + n for i in face) for face in top]
         sides = []
-        for i in range(5):
-            j = (i + 1) % 5
-            sides.extend([(i, j, j + 5), (i, j + 5, i + 5)])
+        for i in range(n):
+            j = (i + 1) % n
+            sides.extend([(i, j, j + n), (i, j + n, i + n)])
         mesh = Mesh('notch', positions, np.array(caps + sides))
+        source = len(mesh.triangles) - 1
+        departing, approaching = len(caps) + 4, len(caps) + 7
         for swap in (False, True):
             if swap:
-                mesh.triangles[[10, 13]] = mesh.triangles[[13, 10]]
+                mesh.triangles[[departing, approaching]] = mesh.triangles[[approaching, departing]]
             report = wall_thickness_report(mesh, min_wall_mm=2000)
-            self.assertIn(15, [item['source_face'] for item in report['unresolved_samples']])
-            self.assertNotIn(15, [item['source_face'] for item in report['samples']])
-            self.assertNotIn(15, [item['source_face'] for item in report['violations']])
+            self.assertIn(source, [item['source_face'] for item in report['unresolved_samples']])
+            self.assertNotIn(source, [item['source_face'] for item in report['samples']])
+            self.assertNotIn(source, [item['source_face'] for item in report['violations']])
 
     def test_coplanar_seams(self):
         # Face 0's ray lands on the diagonal shared by the two top faces.

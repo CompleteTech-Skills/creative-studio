@@ -135,7 +135,10 @@ def wall_thickness_report(mesh, min_wall_mm=1.2, *, max_intersections=_MAX_INTER
         # a much larger ray-distance error. Check the segment against every
         # non-opposing face, even if its ray intersection missed the edge.
         # Opposing faces on a coplanar seam still count as one crossing.
-        contact = centers[source] + distance[hit] * direction
+        # Extend only the ambiguity check by the plane tolerance projected
+        # along the ray. The measured distance stays at the original hit.
+        uncertainty = eps / abs(projections[hit])
+        contact = centers[source] + (distance[hit] + uncertainty) * direction
         ambiguous = (projections >= -eps) | (np.abs(det) <= eps * lengths)
         ambiguous[source] = False
         if _possible_contact(centers[source], contact, points[ambiguous], normals[ambiguous], eps):
