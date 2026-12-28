@@ -249,6 +249,13 @@ class RigBindShapeScaleTests(unittest.TestCase):
         builder.write(path)
         return path
 
+    def test_morph_parallel_bind_shift_preserves_shared_zero(self):
+        # Rounding -.1 shifts the tip along the base. Both normals are
+        # (0, 0, 1-w), including the shared collapse at weight one.
+        lower = [[0, 0, 0]]*2 + [[0, -1, 0]]
+        path = self.synthetic(1, 0, child_x=.1, morphs=[(lower, 0)])
+        self.assertIsNotNone(load_character_model(path).skeleton)
+
     def test_morph_narrow_crossing_between_keys(self):
         # Near weight 4/3 the two tip heights have opposite signs for
         # less than 3e-9 of the weight range.
@@ -388,12 +395,46 @@ class RigBindShapeScaleTests(unittest.TestCase):
     def test_fixed_thin_face_can_gain_height_from_bind_rounding(self):
         # The inverse rounds toward zero, adding 1.526e-6 to a 1e-6 height.
         for motion in (None, (0, 'translation', [[0, 0, 0], [1, 0, 0]]),
+                       (0, 'scale', [[1, 1, 1], [2, 2, 2]]),
                        (0, 'rotation', [[0, 0, 0, 1], [0, 0, 1, 0]])):
             with self.subTest(motion=motion):
                 path = self.synthetic(1, 0, child_y=100.1,
                                       vertices=[[0, 0, 0], [1, 0, 0], [0, 1e-6, 0]],
                                       animation=motion)
                 self.assertEqual(bool(load_character_model(path).clips), motion is not None)
+
+    def test_root_scale_preserves_proportions_of_nonuniform_rest(self):
+        rest, zero = [2, 1, 1], [0, 0, 0]
+        # The first cubic handle is negative, but 1 - 4t(1-t)^2 stays positive.
+        for mode, keys in (('STEP', [rest, [4, 2, 2]]),
+                           ('CUBICSPLINE', [zero, rest, [-8, -4, -4], zero, rest, zero])):
+            with self.subTest(mode=mode):
+                path = self.synthetic(1, 0, root_scale=2, child_y=100.1, interpolation=mode,
+                                      vertices=[[0, 0, 0], [1, 0, 0], [0, 1e-6, 0]],
+                                      animation=(0, 'scale', keys))
+                self.assertTrue(load_character_model(path).clips)
+
+    def test_root_scale_can_change_normal_agreement_between_uniform_keys(self):
+        # At the midpoint only Y doubles, making the negative contribution
+        # of the two opposing Y heights outweigh their shared Z height.
+        rest, zero = [1, 1, 1], [0, 0, 0]
+        keys = [zero, rest, [0, 4, 0], [0, -4, 0], rest, zero]
+        path = self.synthetic(1, 0, child_y=100.1, interpolation='CUBICSPLINE',
+                              vertices=[[0, 0, 0], [1, 0, 0], [0, -1e-6, 1e-6]],
+                              animation=(0, 'scale', keys))
+        with self.assertRaises(RigError) as caught:
+            load_character_model(path)
+        self.assertEqual(caught.exception.report['code'], 'RIG_BIND_SHAPE')
+
+    def test_root_scale_with_rounded_weights_can_reverse_thin_face(self):
+        # The tip loses about 7.15e-7 from weighting the root translation.
+        # Halving the height moves only the baked tip below the base.
+        path = self.synthetic(1, 0, root_y=32, child_y=100.1, child_weight=.9,
+                              vertices=[[0, 0, 0], [1, 0, 0], [0, 1e-6, 0]],
+                              animation=(0, 'scale', [[1, 1, 1], [.5, .5, .5]]))
+        with self.assertRaises(RigError) as caught:
+            load_character_model(path)
+        self.assertEqual(caught.exception.report['code'], 'RIG_BIND_SHAPE')
 
     def test_root_turn_with_rounded_weights_can_reverse_thin_face(self):
         # At a quarter turn the offset lowers the tip in the rotated frame

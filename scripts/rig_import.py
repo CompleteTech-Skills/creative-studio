@@ -237,18 +237,16 @@ def _even_scales(scales: np.ndarray) -> np.ndarray:
     return np.where(_scale_is_noise(scales), scales.mean(axis=-1, keepdims=True), scales)
 
 
-def _cubic_scale_is_noise(controls, splits_left=8):
-    """Prove the evaluated curve stays in the near-uniform region."""
-    inside = _scale_is_noise(controls).ravel()
+def _cubic_in_bounds(controls, contains, splits_left=8):
+    """Prove a cubic stays in a convex region using subdivided Bezier hulls."""
+    inside = contains(controls).ravel()
     if inside.all():return True
     if not (splits_left and inside[0] and inside[-1]):return False
-    # The relative spread constraints are linear inequalities on XYZ. Each
-    # subdivided Bezier hull can prove them even if the original hull is too wide.
     edges = (controls[:-1]+controls[1:])/2
     inner = (edges[:-1]+edges[1:])/2
     middle = (inner[0]+inner[1])/2
-    return (_cubic_scale_is_noise(np.array([controls[0], edges[0], inner[0], middle]), splits_left-1)
-            and _cubic_scale_is_noise(np.array([middle, inner[1], edges[2], controls[3]]), splits_left-1))
+    return (_cubic_in_bounds(np.array([controls[0], edges[0], inner[0], middle]), contains, splits_left-1)
+            and _cubic_in_bounds(np.array([middle, inner[1], edges[2], controls[3]]), contains, splits_left-1))
 
 
 def _rest_worlds(nodes, parents, order, source):
@@ -393,7 +391,8 @@ def _repair_scale_track(track):
     if track['interpolation'] == 'CUBICSPLINE':
         outgoing, incoming = _cubic_handles(track, values)
         for i, dt in enumerate(np.diff(track['times'])):
-            uniform_curve = _cubic_scale_is_noise(np.array([values[i], outgoing[i], incoming[i], values[i+1]]))
+            controls = np.array([values[i], outgoing[i], incoming[i], values[i+1]])
+            uniform_curve = _cubic_in_bounds(controls, _scale_is_noise)
             if uniform_curve or _scale_is_noise(outgoing[i]).item():
                 track['out_tangents'][i] = ((outgoing[i].mean()-clean[i])*3/dt).tolist()
             if uniform_curve or _scale_is_noise(incoming[i]).item():
@@ -647,7 +646,7 @@ def _preserves_winding(triangles, baked, shifts):
 
 
 def _single_morph_winding(ab, ac, u, v, sa, sc, su, sv):
-    """Certify positive normal agreement on [-2, 2] by exact subdivision."""
+    """Certify identical normals or positive agreement on [-2, 2] exactly."""
     # The minimum can be much smaller than roundoff in the expanded
     # quartic. Clear the common binary denominator of the stored edges
     # before forming either normal, including the source corrections.
@@ -677,11 +676,14 @@ def _single_morph_winding(ab, ac, u, v, sa, sc, su, sv):
         return ([2*x for x in left], mid), (mid, [2*x for x in right])
 
     def certify(baked, original, depth):
+        before, after = normals(*original), normals(*baked)
+        # Identical normal polynomials also agree at any shared collapse.
+        if before == after:
+            return True
         # Positive coefficients prove positivity throughout this interval.
         # The omitted quartic binomial divisors are all positive.
         coefficients = [0]*5
-        before = normals(*original)
-        for i, a in enumerate(normals(*baked)):
+        for i, a in enumerate(after):
             for j, b in enumerate(before):
                 coefficients[i+j] += sum(x*y for x, y in zip(a, b))
         if min(coefficients) > 0:
@@ -1162,6 +1164,29 @@ def _edge_agreement_box(edges, errors, radii, uncertainty, condition, depth, sli
     return uncertain, index
 
 
+def _proportional_scale(track, rest):
+    """Prove the root scale stays a positive scalar multiple of its rest scale."""
+    def parallel(vectors):
+        ratios = vectors / rest
+        return np.all(ratios == ratios[:, :1])
+
+    values = track['values']
+    if not np.all(values > 0) or not parallel(values):
+        return False
+    if track['interpolation'] != 'CUBICSPLINE':
+        return True
+    # Check the active derivatives directly, before adding them to the keys
+    # could round away a change of direction. Only one axis needs a sign check.
+    if not parallel(track['out_tangents'][:-1]) or not parallel(track['in_tangents'][1:]):
+        return False
+    out, incoming = _cubic_handles(track, values)
+    for i in np.flatnonzero((out[:, 0] <= 0) | (incoming[:, 0] <= 0)):
+        controls = np.array([values[i, 0], out[i, 0], incoming[i, 0], values[i+1, 0]])
+        if not _cubic_in_bounds(controls, lambda x: x > 0, splits_left=32):
+            return False
+    return True
+
+
 def _animated_winding(triangles, positions, morphs, skin, shapes, joints, nodes, parents, world, tracks, local_motion, memory_bytes=2**31):
     """Propagate weighted edge contributions up the animated hierarchy."""
     used = np.unique(skin.indices[skin.weights != 0])
@@ -1179,15 +1204,17 @@ def _animated_winding(triangles, positions, morphs, skin, shapes, joints, nodes,
     relevant = ancestors & tracks.keys()
     if not relevant:
         return True
-    # Shared transforms act on the combined normal. Avoid subdividing a
-    # rigid rotation just because the individual vertices travel far.
+    # Equal weight totals cancel shared translations. A root rotation
+    # and proportional scale rotate and stretch both rest normals together.
+    # A nested rotation could instead precede a nonuniform parent scale.
+    def preserves_rest_angles(i):
+        if i in parents:
+            return tracks[i].keys() <= {'translation'}
+        return ('scale' not in tracks[i] or
+                _proportional_scale(tracks[i]['scale'], nodes[i].get('scale', [1., 1., 1.])))
+
     common = set.intersection(*(set(path) for path in paths.values()))
-    if relevant <= common and all(
-            tracks[i].keys() <= ({'translation', 'rotation'} if i not in parents else {'translation'})
-            for i in relevant):
-        # Equal total weights cancel shared translations. A root rotation
-        # rotates both rest normals together, even with static scale below it.
-        # A nested rotation could instead precede a nonuniform parent scale.
+    if relevant <= common and all(preserves_rest_angles(i) for i in relevant):
         totals = skin.weights.sum(axis=1, dtype=float)
         if np.all(totals == totals[0]):
             return True
