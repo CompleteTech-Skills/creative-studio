@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from copy import deepcopy
 from dataclasses import dataclass, field
+from functools import lru_cache
 import io
 from pathlib import Path
 import struct
@@ -667,7 +668,16 @@ def _preserves_morph_winding(triangles, baked, shifts, morph_edges):
         error = ea * bc + ec * ba + ea * ec
         uncertain = np.flatnonzero((error != 0) & (normal <= error))
         if len(uncertain) and len(morph_edges) != 1:
-            return False
+            def pairs(x, y):
+                return np.stack((x[uncertain], y[uncertain]))
+            def differences(values):
+                return pairs(values[b]-values[a], values[c]-values[a])
+            movement = np.stack([pairs(ab, ac)] + [pairs(u, v) for u, v in edges])
+            errors = np.stack([pairs(sa, sc)] + [differences(d) for _, d in morph_edges])
+            zeros = np.zeros(movement.shape[:-1])
+            if not _edge_agreement(movement, errors, zeros, zeros):
+                return False
+            continue
         for i in uncertain:
             delta, shift_delta = morph_edges[0]
             u, v = delta[b[i]] - delta[a[i]], delta[c[i]] - delta[a[i]]
@@ -769,51 +779,281 @@ def _consistent_bind_shapes(shapes, joint_worlds, positions, inverses=None, skin
             and (skin is None or _bind_bake_preserves_positions(shapes, positions, skin, mesh_offsets, triangles, morphs, amplification)))
 
 
-def _bind_amplification(document, joints, parents, world):
-    """Bound animated world linear maps relative to each rest world map."""
-    nodes = document.json['nodes']
-    ancestors = set()
-    for joint in joints:
-        ancestor = joint
-        while ancestor is not None:
-            ancestors.add(ancestor)
-            ancestor = parents.get(ancestor)
-    maxima = {i: np.linalg.norm(node_matrix(nodes[i])[:3, :3], ord=2) for i in ancestors}
-    for animation in document.json.get('animations', []):
-        for channel in animation.get('channels', []):
-            target = channel['target']
-            if target.get('path') != 'scale':
+def _bind_motion(clips, ids, nodes, parents, world, scale):
+    """Express validated tracks in source units, once for all primitives."""
+    lookup = {name: i for i, name in ids.items()}
+    for clip in clips.values():
+        tracks = {}
+        for item in clip['tracks']:
+            path = item['path']
+            if path == 'weights':
                 continue
-            node = target['node']
-            if node not in ancestors:
-                continue
-            sampler = animation['samplers'][channel['sampler']]
-            times = document.accessor(sampler['input']).ravel().astype(float)
-            raw = document.accessor(sampler['output']).astype(float)
-            interpolation = sampler.get('interpolation', 'LINEAR')
-            if not len(times):
-                maxima[node] = float('inf')
-                continue
-            if interpolation == 'CUBICSPLINE' and raw.size == len(times)*9:
-                values = raw.reshape(-1, 3, 3)
-                track = dict(values=values[:, 1], in_tangents=values[:, 0],
-                             out_tangents=values[:, 2], times=times, interpolation=interpolation)
-                controls = _curve_controls(track)
-            elif interpolation in ('LINEAR', 'STEP') and raw.size == len(times)*3:
-                controls = raw.reshape(-1, 3)
-            else:
-                maxima[node] = float('inf')
-                continue
-            maxima[node] = max(maxima[node], np.max(np.abs(controls)))
-    result = []
-    for joint in joints:
-        magnitude = 1.
-        ancestor = joint
-        while ancestor is not None:
-            magnitude *= maxima[ancestor]
-            ancestor = parents.get(ancestor)
-        result.append(max(1., magnitude * np.linalg.norm(np.linalg.inv(world[joint][:3, :3]), ord=2)))
-    return np.asarray(result)
+            i = lookup[item['target']]
+            track = dict(item)
+            for key in ('times', 'values', 'in_tangents', 'out_tangents'):
+                if key in track:
+                    track[key] = np.asarray(track[key], dtype=float)
+                    if key != 'times' and i not in parents and path != 'rotation':
+                        track[key] /= scale
+            tracks.setdefault(i, {})[path] = track
+
+        # Factor W(t) W(rest)^-1 into local changes conjugated by each
+        # rest parent. Static links cancel, including nonuniform scales.
+        factors = {}
+        for i in ids:
+            parent = parents.get(i)
+            factor = factors.get(parent, 1.)
+            local = tracks.get(i, {})
+            if 'scale' in local or 'rotation' in local:
+                ratios = (_curve_controls(local['scale']) / nodes[i].get('scale', [1., 1., 1.])
+                          if 'scale' in local else np.ones((1, 3)))
+                gain = np.max(np.abs(ratios))
+                if parent is not None:
+                    axes = world[parent][:3, :3]
+                    rest = qmatrix(nodes[i].get('rotation', IDENTITY_Q))
+                    rotation = _constant_rotation(local.get('rotation'), rest)
+                    if rotation is None:
+                        gain *= np.linalg.cond(axes)
+                    elif np.any(ratios != ratios[:, :1]) or not np.array_equal(rest, rotation):
+                        # The norm of an interpolated matrix is bounded by
+                        # the largest norm at its Bezier controls.
+                        changes = ((axes @ rotation) * ratios[:, None, :]) @ np.linalg.inv(axes @ rest)
+                        gain = np.linalg.norm(changes, ord=2, axis=(1, 2)).max()
+                factor *= gain
+            factors[i] = factor
+        if tracks:
+            # Primitives sharing a skeleton revisit the same time intervals.
+            @lru_cache(maxsize=1024)
+            def local_motion(i, lo, hi, channels=tracks):
+                return _local_motion(nodes[i], channels.get(i), lo, hi)
+
+            yield tracks, factors, local_motion
+
+
+def _interval_controls(track, lo, hi):
+    """Enclose a half-open span, clipping the first and last Bezier segments."""
+    from rig_animation import evaluate_track
+    times, values = track['times'], track['values']
+    first = max(0, times.searchsorted(lo, side='right') - 1)
+    stop = max(first + 1, times.searchsorted(hi))
+    mode = track['interpolation']
+    if lo == hi:
+        return evaluate_track(track, lo)[None, :]
+    if mode == 'STEP' or hi <= times[0] or lo >= times[-1]:
+        return values[first:stop]
+    if mode == 'LINEAR':
+        return np.vstack((evaluate_track(track, lo), values[first+1:stop], evaluate_track(track, hi)))
+    last = min(len(times)-1, stop)
+    span = slice(first, last+1)
+    part = {k: track[k][span] for k in ('times', 'values', 'in_tangents', 'out_tangents')}
+    out, incoming = _cubic_handles(part, values[span])
+    controls = np.stack((values[first:last], out, incoming, values[first+1:last+1]), axis=1)
+    # de Casteljau subdivision keeps the original (unnormalized) quaternion curve.
+    def split(points, u):
+        ab, bc, cd = (1-u)*points[:-1] + u*points[1:]
+        left, right = (1-u)*ab + u*bc, (1-u)*bc + u*cd
+        mid = (1-u)*left + u*right
+        return [points[0], ab, left, mid], [mid, right, cd, points[3]]
+    if lo > times[first]:
+        controls[0] = split(controls[0], (lo-times[first])/(times[first+1]-times[first]))[1]
+    if hi < times[last]:
+        start = max(lo, times[last-1])
+        controls[-1] = split(controls[-1], (hi-start)/(times[last]-start))[0]
+    return controls.reshape(-1, values.shape[1])
+
+
+def _local_motion(node, tracks, lo, hi):
+    """Center transform, bounds on linear and translation deviations, and norm."""
+    if not tracks:
+        matrix = node_matrix(node)
+        return matrix[:3, :3], matrix[:3, 3], 0., 0., np.linalg.norm(matrix[:3, :3], 2)
+
+    def bounds(path, default):
+        if path not in tracks:
+            return np.asarray(node.get(path, default)), 0.
+        controls = _interval_controls(tracks[path], lo, hi)
+        center = (controls.min(axis=0) + controls.max(axis=0))/2
+        return center, np.linalg.norm(controls-center, axis=1).max()
+
+    translation, dt = bounds('translation', [0., 0., 0.])
+    scale, ds = bounds('scale', [1., 1., 1.])
+    rotation, dr = node.get('rotation', IDENTITY_Q), 0.
+    if 'rotation' in tracks:
+        track = tracks['rotation']
+        q = _interval_controls(track, lo, hi)
+        lengths = np.linalg.norm(q, axis=1)
+        if np.min(lengths) <= EPS:
+            dr = 2.
+        else:
+            q = q / lengths[:, None]
+            if track['interpolation'] != 'CUBICSPLINE':
+                # SLERP travels in the positive cone of sign-aligned keys.
+                signs = np.where(np.sum(q[1:]*q[:-1], axis=1) < 0, -1, 1)
+                q[1:] *= np.cumprod(signs)[:, None]
+            rotation = q[0]
+            # A convex quaternion cone of half-angle theta bounds rotation
+            # matrix differences by 2 sin(theta), at most twice the chord.
+            dr = min(2., 2*np.max(np.linalg.norm(q-rotation, axis=1)))
+    size = np.max(np.abs(scale))
+    return qmatrix(rotation)*scale, translation, ds + dr*size, dt, size + ds
+
+
+def _edge_agreement(edges, errors, radii, uncertainty, condition=1., depth=0):
+    """Prove agreement for a box of morph weights and an interval of time.
+
+    Rows are the base and the morph coefficients of the two triangle edges.
+    Radii enclose their motion around the center pose. A perturbation shorter
+    than the baked normal cannot reverse it, even after a shared linear map
+    whose cofactor matrix has the same condition number as that map.
+    """
+    def lengths(v):
+        return np.linalg.norm(v, axis=-1)
+
+    a, b = edges[0]
+    ra, rb = radii[0] + 2*(lengths(edges[1:]) + radii[1:]).sum(axis=0)
+    ea, eb = lengths(errors[0]) + uncertainty[0] + 2*(lengths(errors[1:]) + uncertainty[1:]).sum(axis=0)
+    la, lb = lengths(a), lengths(b)
+    error = ea*(lb+rb) + eb*(la+ra) + ea*eb
+    margin = lengths(np.cross(a, b)) - ra*lb - rb*la - ra*rb
+    if not np.all(np.isfinite(error) & np.isfinite(margin)):
+        return False
+    uncertain = (error > 0) & (margin <= condition*error)
+    if not np.any(uncertain):
+        return True
+    if len(edges) == 1 or depth >= 20:
+        return False
+    # Split the most influential weight, retaining the same [-2,2]
+    # parameterization in each half. Only revisit unresolved faces.
+    edges, errors = edges[:, :, uncertain], errors[:, :, uncertain]
+    radii, uncertainty = radii[:, :, uncertain], uncertainty[:, :, uncertain]
+    influence = lengths(edges[1:]) + lengths(errors[1:]) + radii[1:] + uncertainty[1:]
+    index = 1 + np.argmax(influence.sum(axis=(1, 2)))
+    # If time variation dominates, let the caller narrow the time interval.
+    if not np.any(influence) or np.max(radii[0]) > 4*np.max(influence):
+        return False
+
+    def half(data, direction):
+        result = data.copy()
+        result[0] += direction*data[index]
+        result[index] *= .5
+        return result
+
+    for sign in (-1, 1):
+        if not _edge_agreement(half(edges, sign), half(errors, sign), half(radii, 1),
+                               half(uncertainty, 1), condition, depth+1):
+            return False
+    return True
+
+
+def _animated_winding(triangles, positions, morphs, skin, shapes, joints, nodes, parents, world, tracks, local_motion):
+    """Propagate weighted edge contributions up the animated hierarchy."""
+    used = np.unique(skin.indices[skin.weights != 0])
+    if not len(used):
+        return True  # validate_skin reports the invalid weight sums.
+    paths = {}
+    for j in used:
+        path = []
+        i = joints[j]
+        while i is not None:
+            path.append(i)
+            i = parents.get(i)
+        paths[j] = path
+    ancestors = set().union(*paths.values())
+    relevant = ancestors & tracks.keys()
+    if not relevant:
+        return True
+    times = np.unique(np.concatenate([t['times'] for i in relevant for t in tracks[i].values()]))
+    # Shared transforms act on the combined normal. Avoid subdividing a
+    # rigid rotation just because the individual vertices travel far.
+    common = set.intersection(*(set(path) for path in paths.values()))
+    condition = 1.
+    offset = 0.
+    for i in world:
+        if i not in common:
+            continue
+        local = tracks.get(i, {})
+        matrix = node_matrix(nodes[i])
+        if 'scale' in local:
+            controls = _curve_controls(local['scale'])
+            minimum = controls.min()
+            if minimum <= 0:
+                common.clear()
+                condition, offset = 1., 0.
+                break
+            condition *= np.max(controls.max(axis=1)/controls.min(axis=1))
+        else:
+            high, _, minimum = np.linalg.svd(matrix[:3, :3], compute_uv=False)
+            condition *= high/minimum
+        # Weight sums may differ by rounding. In the common frame a
+        # translation contributes A^-1 t times the difference of the sums.
+        translations = (_curve_controls(local['translation']) if 'translation' in local
+                        else matrix[None, :3, 3])
+        offset = (offset + np.linalg.norm(translations, axis=1).max())/minimum
+    order = [i for i in reversed(world) if i in ancestors and i not in common]
+    batch = max(16, 2048 // ((1+len(morphs))*len(used)))
+    for start in range(0, len(triangles), batch):
+        vertices, faces = np.unique(triangles[start:start+batch], return_inverse=True)
+        points = np.stack([positions[vertices]] + [values[vertices] for values, _ in morphs])
+        indices, weights_at_vertex = skin.indices[vertices], skin.weights[vertices]
+        base = {}
+        for j in np.unique(indices[weights_at_vertex != 0]):
+            weights = np.where(indices == j, weights_at_vertex, 0.).sum(axis=1, dtype=float)
+            i = joints[j]
+            inverse = np.linalg.inv(world[i][:3, :3])
+            def weighted_edges(matrix):
+                data = points @ matrix[:3, :3].T
+                data[0] += matrix[:3, 3]
+                data = (data @ inverse.T)*weights[None, :, None]
+                return np.stack([data[:, k] - data[:, faces[:, 0]] for k in faces.T[1:]], axis=1)
+            reference = shapes[0].copy()
+            reference[:3, 3] -= world[i][:3, 3]
+            edges = weighted_edges(reference)
+            error = weighted_edges(shapes[j]-shapes[0])
+            mass = np.zeros(edges.shape[:-1])
+            mass[0] = (weights[faces[:, 1:]] - weights[faces[:, :1]]).T
+            base[i] = edges, error, mass, np.zeros_like(mass), np.zeros_like(mass)
+        if not any(np.any(data[1]) for data in base.values()):
+            continue
+
+        # Bound subdivision work even for a curve that follows a nearly
+        # collapsed face. Exhaustion means winding could not be certified.
+        remaining = 1024 + 16*len(times)
+
+        def check(lo, hi, depth=0):
+            nonlocal remaining
+            remaining -= 1
+            if remaining < 0:
+                return False
+            pending = base.copy()
+            for i in order:
+                if i not in pending:
+                    continue
+                edge, error, mass, radius, uncertainty = pending.pop(i)
+                linear, translation, dl, dt, size = local_motion(i, lo, hi)
+                radius = size*radius + dl*np.linalg.norm(edge, axis=-1) + dt*np.abs(mass)
+                uncertainty = size*uncertainty + dl*np.linalg.norm(error, axis=-1)
+                edge = edge @ linear.T + mass[..., None]*translation
+                contribution = edge, error @ linear.T, mass, radius, uncertainty
+                parent = parents.get(i)
+                if parent in pending:
+                    contribution = tuple(a+b for a, b in zip(pending[parent], contribution))
+                pending[parent] = contribution
+            edge, error, mass, radius, uncertainty = next(iter(pending.values()))
+            if _edge_agreement(edge, error, radius + offset*np.abs(mass), uncertainty, condition):
+                return True
+            if depth >= 32 or lo == hi or not (np.any(radius) or np.any(uncertainty)):
+                return False
+            left, right = times.searchsorted(lo, side='right'), times.searchsorted(hi)
+            mid = times[(left+right)//2] if left < right else (lo+hi)/2
+            return check(lo, mid, depth+1) and check(mid, hi, depth+1)
+
+        # STEP tracks can jump at the final key, outside the half-open spans.
+        if not check(times[0], times[-1]):
+            return False
+        has_step = any(t['interpolation'] == 'STEP' for i in relevant for t in tracks[i].values())
+        if has_step and not check(times[-1], times[-1]):
+            return False
+    return True
 
 
 def _gltf_model(path, *, scale=1., limits=None, source_reader=None, _animation_targets=None) -> ImportedModel:
@@ -832,6 +1072,7 @@ def _gltf_model(path, *, scale=1., limits=None, source_reader=None, _animation_t
     if any('material' not in p for m in document.json.get('meshes', []) for p in m.get('primitives', [])):
         geometry.materials.append(dict(name='Default material'))
     weights, node_meshes = {}, {}
+    binds = []
     for node_id in order:
         node = document.json['nodes'][node_id]
         if 'mesh' not in node:continue
@@ -926,11 +1167,7 @@ def _gltf_model(path, *, scale=1., limits=None, source_reader=None, _animation_t
                         'RIG_MORPH_RANGE', 'Default morph weights must reference targets within [-2, 2].')
                 deltas = [(fields['POSITION'], amount) for fields, amount in zip(morphs.values(), defaults)
                           if 'POSITION' in fields]
-                amplification = _bind_amplification(document, joints, parents, world)
-                require(_consistent_bind_shapes(source_shapes, [world[j] for j in joints], positions,
-                                                matrices, skin, triangles, deltas, amplification), 'RIG_BIND_SHAPE',
-                        'Inconsistent source bind shapes need explicit Blender repair; original bytes are preserved.')
-                del deltas
+                binds.append((source_shapes, joints, positions, matrices, skin, triangles, deltas))
             for fields in morphs.values():
                 fields['POSITION'] = (fields['POSITION'] @ matrix[:3, :3].T if 'POSITION' in fields
                                       else np.zeros_like(positions))
@@ -940,11 +1177,25 @@ def _gltf_model(path, *, scale=1., limits=None, source_reader=None, _animation_t
                         source_mesh.get('name', name), region, node_id, dict(zip(morphs, defaults)))
             geometry.meshes.append(mesh);node_meshes.setdefault(node_id, []).append(name)
             if skin:weights[name] = skin
+    clips = _animations(document, ids, node_meshes, geometry, parents, scale)
+    nodes = document.json['nodes']
+    motion = list(_bind_motion(clips, ids, nodes, parents, world, scale)) if binds else []
+    for shapes, joints, positions, matrices, skin, triangles, deltas in binds:
+        amplification = np.ones(len(joints))
+        for _, factors, _ in motion:
+            amplification = np.maximum(amplification, [factors[j] for j in joints])
+        require(_consistent_bind_shapes(shapes, [world[j] for j in joints], positions,
+                                        matrices, skin, triangles, deltas, amplification)
+                and (np.all(shapes == shapes[0]) or all(
+                    _animated_winding(triangles, positions, deltas, skin, shapes, joints,
+                                      nodes, parents, world, tracks, local_motion)
+                    for tracks, _, local_motion in motion)),
+                'RIG_BIND_SHAPE',
+                'Inconsistent source bind shapes need explicit Blender repair; original bytes are preserved.')
     validate_geometry(geometry, document.limits)
     if weights:
         from rig_skinning import validate_skin
         for mesh in geometry.meshes:validate_skin(weights[mesh.id], mesh, skeleton, document.limits)
-    clips = _animations(document, ids, node_meshes, geometry, parents, scale)
     if evened:
         _repair_animation_clips(clips, skeleton, ids, parents, document.json['nodes'], world, scale)
         document.warnings.append('Bone scales whose axes differed only by rounding were evened out.')

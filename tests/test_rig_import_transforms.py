@@ -197,13 +197,16 @@ class RigBindShapeScaleTests(unittest.TestCase):
         self.assertFalse(_consistent_bind_shapes(shapes, worlds, positions))
 
     def synthetic(self, size, offset, delta=0, linear=0, *, x_scale=1, y_delta=0, child_x=None,
-                  y_columns=None, child_weight=1, vertices=None, x_shear=0, morphs=(), animation=None):
+                  y_columns=None, child_weight=1, vertices=None, x_shear=0, morphs=(), animation=None,
+                  child_scale=1, child_y=None, interpolation='LINEAR'):
         builder = GltfBuilder()
         positions = builder.accessor(vertices or [[0, 0, 0], [size, 0, 0], [0, size, 0]], 'VEC3', bounds=True)
         joints = builder.accessor([[0, 0, 0, 0]]*2 + [[0, 1, 0, 0]], 'VEC4', 5123)
         weights = builder.accessor([[1, 0, 0, 0]]*2 + [[1-child_weight, child_weight, 0, 0]], 'VEC4')
         inverse = [np.eye(4), np.eye(4)]
         child = [0, size, 0] if child_x is None else [child_x, 0, 0]
+        if child_y is not None:
+            child[1] = child_y
         for matrix in inverse:
             matrix[0, 0] = x_scale
             if child_x is not None:
@@ -211,6 +214,7 @@ class RigBindShapeScaleTests(unittest.TestCase):
         inverse[1][:3, 3] -= child
         inverse[1][1, 3] += delta
         inverse[1][1, 1] += y_delta
+        inverse[1][0, 0] /= child_scale
         inverse[1][0, 0] += linear
         inverse[1][1, 0] += x_shear
         if y_columns is not None:
@@ -218,7 +222,7 @@ class RigBindShapeScaleTests(unittest.TestCase):
                 matrix[:3, 1] = column
         builder.json.update(meshes=[dict(primitives=[dict(attributes=dict(POSITION=positions, JOINTS_0=joints, WEIGHTS_0=weights))])],
                             nodes=[dict(translation=[offset, 0, 0], children=[1]),
-                                   dict(translation=child), dict(mesh=0, skin=0)],
+                                   dict(translation=child, scale=[child_scale, 1, 1]), dict(mesh=0, skin=0)],
                             skins=[dict(joints=[0, 1], inverseBindMatrices=builder.accessor(inverse, 'MAT4'))],
                             scenes=[dict(nodes=[0, 2])])
         if morphs:
@@ -229,12 +233,65 @@ class RigBindShapeScaleTests(unittest.TestCase):
         if animation:
             node, target, values = animation
             times = builder.accessor([0, 1], 'SCALAR', bounds=True)
-            output = builder.accessor(values, 'SCALAR' if target == 'weights' else 'VEC3')
-            builder.json['animations'] = [dict(samplers=[dict(input=times, output=output)],
+            output = builder.accessor(values, 'SCALAR' if target == 'weights' else 'VEC4' if target == 'rotation' else 'VEC3')
+            builder.json['animations'] = [dict(samplers=[dict(input=times, output=output, interpolation=interpolation)],
                                                channels=[dict(sampler=0, target=dict(node=node, path=target))])]
         path = self.root/'synthetic.glb'
         builder.write(path)
         return path
+
+    def test_joint_motion_checks_winding_between_keys(self):
+        vertices = [[0, 0, 0], [1000, 0, 0], [0, 1, 0]]
+        # At -.7 both faces point down, but on the way only one crosses zero first.
+        for end, mode in ((.001, 'LINEAR'), (-.7, 'LINEAR'), (1, 'CUBICSPLINE')):
+            with self.subTest(end=end, mode=mode):
+                ys = [1, end] if mode == 'LINEAR' else [0, 1, -4, 4, 1, 0]
+                path = self.synthetic(1, 0, -.002, vertices=vertices, interpolation=mode,
+                                      animation=(1, 'translation', [[0, y, 0] for y in ys]))
+                with self.assertRaises(RigError) as caught:
+                    load_character_model(path)
+                self.assertEqual(caught.exception.report['code'], 'RIG_BIND_SHAPE')
+        for end, mode in ((.003, 'LINEAR'), (-1, 'STEP')):
+            path = self.synthetic(1, 0, -.002, vertices=vertices, interpolation=mode,
+                                  animation=(1, 'translation', [[0, 1, 0], [0, end, 0]]))
+            self.assertTrue(load_character_model(path).clips)
+
+    def test_joint_motion_combines_skin_and_morph_weights(self):
+        # At weight two the morph lowers the tip by .4. Its half-weighted
+        # translation lowers it another .5995. Neither alone flips the face.
+        path = self.synthetic(1, 0, -.002, vertices=[[0, 0, 0], [1000, 0, 0], [0, 1, 0]],
+                              child_weight=.5, morphs=[([[0, 0, 0]]*2 + [[0, -.2, 0]], 0)],
+                              animation=(1, 'translation', [[0, 1, 0], [0, -.199, 0]]))
+        with self.assertRaises(RigError) as caught:
+            load_character_model(path)
+        self.assertEqual(caught.exception.report['code'], 'RIG_BIND_SHAPE')
+
+    def test_joint_motion_rotation_winding(self):
+        # The pivot at y=1 leaves the baked tip at .001 after a half turn.
+        path = self.synthetic(1, 0, .002, vertices=[[0, 0, 0], [1000, 0, 0], [0, 1.999, 0]],
+                              animation=(1, 'rotation', [[0, 0, 0, 1], [0, 0, 1, 0]]))
+        with self.assertRaises(RigError) as caught:
+            load_character_model(path)
+        self.assertEqual(caught.exception.report['code'], 'RIG_BIND_SHAPE')
+
+    def test_two_morphs_refine_winding_with_rounded_bind(self):
+        x = [[0, 0, 0], [0, 0, 1], [0, 0, 0]]
+        y = [[0, 0, 0], [0, 0, 0], [0, 0, 1]]
+        path = self.synthetic(1, 0, child_y=.1, morphs=[(x, 0), (y, 0)])
+        self.assertIsNotNone(load_character_model(path).skeleton)
+        # Neither target can collapse the face alone.
+        lower = [[0, 0, 0]]*2 + [[0, -.3, 0]]
+        path = self.synthetic(1, 0, child_y=.1, morphs=[(lower, 0), (lower, 0)])
+        with self.assertRaises(RigError) as caught:
+            load_character_model(path)
+        self.assertEqual(caught.exception.report['code'], 'RIG_BIND_SHAPE')
+
+    def test_static_anisotropy_does_not_amplify_rounding(self):
+        for motion in (None, (1, 'translation', [[0, .1, 0], [0, .2, 0]]),
+                       (1, 'scale', [[100000, 1, 1], [100000, 2, 1]])):
+            with self.subTest(motion=motion):
+                path = self.synthetic(1, 0, child_y=.1, child_scale=100000, animation=motion)
+                self.assertIsNotNone(load_character_model(path).skeleton)
 
     def test_different_joint_translations_cannot_reverse_thin_triangle(self):
         for height in (.001, 1):
