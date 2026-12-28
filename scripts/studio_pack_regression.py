@@ -8,9 +8,10 @@ are nonnegative absolute differences, one per metric; equality passes. Counts
 are nonnegative integers. All other measurements are nonnegative finite
 numbers. Missing rows and an empty pack fail rather than implying coverage.
 The returned JSON-compatible object can be rendered with ``render_markdown``.
-In Markdown identities, spaces and nonprintable characters (including controls
-and format characters) are shown as Unicode escapes (``\u`` or
-``\U`` followed by hexadecimal digits) and literal backslashes are doubled.
+Markdown shows nonprintable and default-ignorable characters as Unicode
+escapes (double backslashes distinguish literal escape spellings). Identity
+spaces are escaped too. Embedded diagnostic line breaks remain distinct
+from the generated separators between findings.
 When a floating-point difference rounds, ``difference_exact`` contains its
 exact decimal value as text; Markdown uses that value for the comparison.
 The caller is responsible for supplying measurements and provenance findings.
@@ -111,24 +112,28 @@ def compare_pack(current, baseline, tolerances):
             'rows': results}
 
 
-def _cell(value):
-    value = html.escape(str(value), quote=False)
-    value = re.sub(r'([\\`*_{}\[\]()#+\-.!|~])', r'\\\1', value)
-    return value.replace('\r\n', '\n').replace('\r', '\n').replace('\n', '<br>')
+# Unicode DerivedCoreProperties.txt, Default_Ignorable_Code_Point ranges
+# that str.isprintable() does not already exclude.
+_PRINTABLE_IGNORABLE = re.compile(
+    r'[\u034f\u115f-\u1160\u17b4-\u17b5\u180b-\u180d\u180f'
+    r'\u3164\ufe00-\ufe0f\uffa0\U000e0100-\U000e01ef]'
+)
 
 
-def _identity_cell(identity):
-    # Escape backslashes too, so literal escape-like names remain distinct.
+def _cell(value, *, escape_spaces=False):
+    # Escape backslashes too, so literal escape spellings remain distinct.
     visible = []
-    for char in identity:
+    for char in str(value):
         if char == '\\':
             visible.append('\\\\')
-        elif char == ' ' or not char.isprintable():
+        elif ((escape_spaces and char == ' ') or not char.isprintable()
+              or _PRINTABLE_IGNORABLE.fullmatch(char)):
             code = ord(char)
             visible.append(f'\\u{code:04x}' if code <= 0xffff else f'\\U{code:08x}')
         else:
             visible.append(char)
-    return _cell(''.join(visible))
+    value = html.escape(''.join(visible), quote=False)
+    return re.sub(r'([\\`*_{}\[\]()#+\-.!|~])', r'\\\1', value)
 
 
 def render_markdown(summary):
@@ -147,6 +152,6 @@ def render_markdown(summary):
                        [f'provenance: {value}' for value in row['provenance_failures']] +
                        [f'baseline rubric: {value}' for value in row['baseline_rubric_failures']] +
                        [f'baseline provenance: {value}' for value in row['baseline_provenance_failures']])
-        lines.append(f"| {_identity_cell(row['identity'])} | {row['status']} | {metrics} | "
+        lines.append(f"| {_cell(row['identity'], escape_spaces=True)} | {row['status']} | {metrics} | "
                      f"{'<br>'.join(_cell(item) for item in diagnostics)} |")
     return '\n'.join(lines) + '\n'

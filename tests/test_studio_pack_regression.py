@@ -81,7 +81,7 @@ class PackRegressionTests(unittest.TestCase):
         current = row('a|b'); current['provenance_failures'] = ['stale | artifact\nnew line']
         table = regression.render_markdown(regression.compare_pack([current], [row('a|b')], TOLERANCES))
         self.assertIn(r'a\|b', table)
-        self.assertIn(r'stale \| artifact<br>new line', table)
+        self.assertIn(r'stale \| artifact\\u000anew line', table)
 
     def test_markdown_distinguishes_whitespace_in_identities(self):
         names = ['fox', 'fox ', ' fox', 'fox  cub', 'fox\tcub',
@@ -113,6 +113,35 @@ class PackRegressionTests(unittest.TestCase):
         self.assertIn(r'| fox\\\\u200b | pass |', table)
         self.assertIn(r'| fox\\u0000 | pass |', table)
         self.assertIn(r'| fox\\U000e0061 | pass |', table)
+
+    def test_markdown_distinguishes_printable_default_ignorables(self):
+        for char in '\u034f\u115f\u1160\u17b4\u180b\u180f\u3164\ufe0f\uffa0\U000e0100':
+            with self.subTest(char=ascii(char)):
+                spelling = char.encode('unicode_escape').decode('ascii')
+                baseline = [row('fox'), row('fox' + char), row('fox' + spelling)]
+                current = copy.deepcopy(baseline)
+                current[1]['metrics']['mesh_count'] += 1
+                table = regression.render_markdown(regression.compare_pack(current, baseline, TOLERANCES))
+                self.assertIn('| fox | pass |', table)
+                self.assertIn(r'| fox\\' + spelling[1:] + ' | fail |', table)
+                self.assertIn(r'| fox\\\\' + spelling[1:] + ' | pass |', table)
+
+    def test_markdown_distinguishes_embedded_breaks_from_findings(self):
+        def report(rubric, provenance):
+            current = row('fox')
+            current['rubric_failures'] = [rubric]
+            current['provenance_failures'] = provenance
+            return regression.render_markdown(regression.compare_pack([current], [row('fox')], TOLERANCES))
+
+        separate = report('bad edge', ['stale'])
+        self.assertIn('rubric: bad edge<br>provenance: stale', separate)
+        for br in ('\n', '\r', '\r\n', '\x85', '\u2028', '\u2029'):
+            with self.subTest(br=br):
+                embedded = report('bad edge' + br + 'provenance: stale', [])
+                self.assertNotEqual(embedded, separate)
+                self.assertNotIn(br, embedded.split('rubric: ')[1].split(' |')[0])
+                literal = ''.join(f'\\u{ord(c):04x}' for c in br)
+                self.assertNotEqual(embedded, report('bad edge' + literal + 'provenance: stale', []))
 
     def test_empty_pack_reports_failure_and_no_coverage(self):
         result = regression.compare_pack([], [], TOLERANCES)
