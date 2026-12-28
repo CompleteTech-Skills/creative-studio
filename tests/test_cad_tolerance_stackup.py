@@ -29,6 +29,19 @@ class LinearStackupTests(unittest.TestCase):
                 self.assertEqual(result['cpk'], -low)
                 self.assertEqual(result['diagnostics']['cpk_pass'], low < 0)
 
+    def test_cpk_rounds_from_exact_variance(self):
+        # RSS is 25/37.5 = 2/3, so Cpk is exactly half the signed gap.
+        items = [dict(name=name, nominal=0, sensitivity=1, lower=0, upper=width)
+                 for name, width in [('a', 7), ('b', 24)]]
+        unit = math.ulp(0.0)
+        for gap, expected in [(3 * unit, 2 * unit), (5 * unit, 2 * unit), (2, 1)]:
+            for sign in (1, -1):
+                with self.subTest(gap=gap, sign=sign):
+                    result = analyze_1d(items, min_gap=-sign * gap, max_gap=gap,
+                                        tolerance_sigma=18.75)
+                    self.assertEqual(result['cpk'], sign * expected)
+                    self.assertEqual(result['rss_std'], 2 / 3)
+
     def test_cpk_overflow_midpoint(self):
         # With RSS 1/6, Cpk is twice the integer gap. At the midpoint
         # rounding the normalized spread up can hide genuine overflow.
