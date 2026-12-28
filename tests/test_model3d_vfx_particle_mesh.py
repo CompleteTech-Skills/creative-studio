@@ -192,6 +192,7 @@ class FractureTests(unittest.TestCase):
 
     def test_size_limits_precede_all_array_conversion(self):
         cube = box(2, 2, 2)
+        long_text = '0' * 100_000
         for field, limit in (('positions', MAX_INPUT_VERTICES),
                              ('triangles', MAX_INPUT_FACES), ('seeds', MAX_SEEDS)):
             row = [0, 0, 0]
@@ -202,7 +203,18 @@ class FractureTests(unittest.TestCase):
                 'wide last row': [row] * 3 + [range(1000)],
                 'extra axis': np.broadcast_to(0, (4, 3, 1000)),
                 'nested value': [row] * 3 + [[0, 0, range(1000)]],
+                'repeated string': [[0, 0, long_text]] * limit,
+                'broadcast string': np.broadcast_to(long_text, (limit, 3)),
             }
+            if field == 'triangles':
+                cases.update({
+                    'float array': cube.triangles.astype(float),
+                    'float buffer': memoryview(cube.triangles.astype(float)),
+                    'object array': cube.triangles.astype(object),
+                    'float index': [row] * 3 + [[0, 1, 2.0]],
+                    'boolean index': [row] * 3 + [[False, 1, 2]],
+                    'timedelta index': [row] * 3 + [[np.timedelta64(0, 's'), 1, 2]],
+                })
             for case, values in cases.items():
                 inputs = dict(positions=cube.positions, triangles=cube.triangles, seeds=[row])
                 inputs[field] = values
@@ -211,6 +223,17 @@ class FractureTests(unittest.TestCase):
                         np, 'asarray', side_effect=AssertionError('converted before validation')):
                     with self.assertRaises(ValueError):
                         fracture_convex(mesh, inputs['seeds'])
+
+    def test_integer_triangle_inputs(self):
+        cube = box(2, 2, 2)
+        indices = cube.triangles.astype(np.uint16)
+        cases = {'lists': indices.tolist(), 'array rows': list(indices),
+                 'array': indices, 'buffer': memoryview(indices)}
+        for case, triangles in cases.items():
+            with self.subTest(case=case):
+                mesh = Mesh('cube', cube.positions, triangles)
+                piece, = fracture_convex(mesh, [[0, 0, 0]])
+                np.testing.assert_array_equal(piece.mesh.triangles, cube.triangles)
 
     def test_reject_invalid_inputs(self):
         mesh = box(2, 2, 2)

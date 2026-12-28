@@ -9,6 +9,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from fractions import Fraction
 import math
+from numbers import Number
 
 import numpy as np
 
@@ -42,19 +43,37 @@ def _impulse_directions(vertices, seeds):
         yield direction / math.hypot(*direction)
 
 
-def _check_triples(values, minimum, maximum):
-    # Inspect views without copying them. For sequences, NumPy would also
-    # expand nested values, so check every row down to the scalar level.
+def _check_triples(values, minimum, maximum, *, indices=False):
+    # A single string can set the item width for every index in a sequence.
+    # Boxing a broadcast string array as coordinates can also copy each item.
+    kinds = 'iu' if indices else 'iuf'
+
+    def valid_scalar(value):
+        if isinstance(value, np.generic):
+            return value.dtype.kind in kinds
+        return isinstance(value, int if indices else Number) and not isinstance(value, (bool, complex))
+
     if isinstance(values, (np.ndarray, memoryview)):
         if values.ndim != 2 or values.shape[1] != 3 or not minimum <= len(values) <= maximum:
             raise ValueError('Invalid or oversized array.')
+        if isinstance(values, memoryview):
+            # Inspect the scalar buffer format without materializing the view.
+            code = values.format.lstrip('@=<>!')
+            formats = 'bBhHiIlLqQnN' if indices else 'bBhHiIlLqQnNefdg'
+            if len(code) != 1 or code not in formats:
+                raise ValueError('Invalid buffer format.')
+        elif not indices and values.dtype.kind == 'O':
+            if not all(map(valid_scalar, values.flat)):
+                raise ValueError('Expected numeric coordinates.')
+        elif values.dtype.kind not in kinds:
+            raise ValueError('Invalid array dtype.')
         return
     if not isinstance(values, Sequence) or not minimum <= len(values) <= maximum:
         raise ValueError('Invalid or oversized sequence.')
     for row in values:
         if (not isinstance(row, (Sequence, np.ndarray)) or len(row) != 3
-                or not all(np.isscalar(value) for value in row)):
-            raise ValueError('Expected rows of three scalars.')
+                or not all(map(valid_scalar, row))):
+            raise ValueError('Expected rows of three numeric scalars.')
 
 
 def _coordinates(values):
@@ -73,7 +92,7 @@ def _validated(mesh, seeds, impulse):
         raise ValueError('Expected a Mesh.')
     try:
         _check_triples(mesh.positions, 4, MAX_INPUT_VERTICES)
-        _check_triples(mesh.triangles, 4, MAX_INPUT_FACES)
+        _check_triples(mesh.triangles, 4, MAX_INPUT_FACES, indices=True)
         _check_triples(seeds, 1, MAX_SEEDS)
         p = _coordinates(mesh.positions)
         raw = np.asarray(mesh.triangles)
@@ -251,7 +270,8 @@ def fracture_convex(mesh, seeds, *, impulse=1.0):
     """Return one deterministic DebrisPiece per distinct strictly interior seed.
 
     Input must be one welded, closed, consistently outward convex triangle mesh.
-    Integer coordinates must be exactly representable as floats.
+    Triangle indices must be integers. Positions and seeds must be real
+    numbers, with integer coordinates exactly representable as floats.
     Seed count, input size and intermediate polygon growth are bounded. Velocity
     points from the input vertex centroid toward the seed, scaled by impulse;
     a seed at that centroid receives zero velocity. Invalid input or shards that
