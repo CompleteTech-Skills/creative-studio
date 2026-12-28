@@ -75,3 +75,52 @@ Source snapshots canonicalize the explicitly selected root once so system path
 aliases work on macOS and Windows; descendant symlinks remain rejected. Native
 glTF source hierarchies are capped at depth 256 as well as 10,000 total nodes,
 returning a structured resource diagnostic before Python recursion limits.
+
+## UV diagnostics
+
+`python scripts/model3d.py check-uvs --file model.glb` loads the model through
+`rig_import.load_character_model` and emits a JSON report for each mesh. The
+Python API `uv_diagnostics.inspect_uvs(mesh, texture_resolution=(1024, 1024))`
+accepts the native indexed mesh and a positive integer width and height. It is
+read-only and reports missing `TEXCOORD_0` explicitly. Integer positions and UVs
+retain their full precision. Extended-precision floating coordinates that cannot
+be represented exactly as Python floats produce `UV_INVALID`. Each island comprises
+triangles connected by shared indexed edges; its bounds include their referenced
+vertices. The out-of-range ratio is the fraction of referenced vertices with a
+coordinate outside the inclusive unit square.
+
+Flipped triangles have negative signed UV area. Zero UV-area and zero 3D-area
+triangles are counted separately and omitted from stretch and density statistics.
+Area stretch is absolute UV area divided by 3D area in square meters. Texel density
+is the square root of UV area times texture width and height divided by 3D area,
+in pixels per meter; the min, median and max are per-triangle, unweighted
+statistics. Empty statistics are `null`. If a positive stretch rounds to zero or
+overflows in floating point, diagnostics fail with `UV_INVALID`.
+A bounded spatial grid counts pairs of
+triangles with positive-area UV intersections once, including coincident faces;
+shared borders do not count. The count is per mesh and does not compare separate
+meshes. Dense overlaps can still require quadratic pair comparisons. The command
+uses the default 1024 by 1024 resolution and reports diagnostics, not a UV quality
+approval or an unwrap.
+
+## Offline box projection
+
+`uv_unwrap.box_project(mesh, margin=0.01)` returns a new native `Mesh` with
+`TEXCOORD_0` replaced. It groups triangles by signed dominant face normal, with
+X, then Y, then Z breaking ties. Six fixed tiles form a 3-by-2 grid; margin is
+an inset in UV units on every tile edge and must be at least zero and less than
+1/6. Each chart keeps its projected aspect ratio. Vertices are shared within a
+signed-axis chart and split at its seams; positions, triangle corner order, all
+other vertex attributes, morph deltas and mesh metadata are retained. Unused
+vertices are omitted. Input arrays are not modified. External per-vertex data,
+including skin weights stored separately from the mesh, is not remapped.
+Meshes with tangent attributes or tangent morph deltas are rejected: the new
+UVs require a compatible tangent basis and morph deltas, which this function
+does not compute.
+
+The function rejects degenerate or unrepresentable geometry, and uses
+`inspect_uvs` to reject out-of-range, degenerate or overlapping results. In
+particular, different surfaces that overlap in the same signed projection need
+another unwrap method. This is an offline box fallback, not a smart projection,
+lightmap worker or texture atlas compositor. The cube and cylinder fixtures
+check the resulting UVs numerically; they are not visual approval.

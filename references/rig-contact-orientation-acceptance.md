@@ -7,8 +7,9 @@ solver to report convergence. Explicit contact orientation takes precedence.
 Later contacts can move an earlier endpoint; the earlier solver report alone is
 therefore insufficient evidence of the final pose. At each distinct time from
 the union of all contacts' existing seven samples, validation checks the final
-pose against every active required orientation. Each contact's position and
-drift continue to use its own seven samples.
+pose against every active position target and required orientation. Position
+error and planted drift use all these active observations; the reported position
+sample counts still describe the seven scheduled samples per contact.
 
 The angular threshold is the native solver's fixed `1e-5` radians. The chain's
 `tolerance` field remains positional. No new solver or chain field is introduced.
@@ -25,7 +26,7 @@ version, angular maximum, sample count, and convergence in scalar metrics under
 `contact_orientation/<clip-id>/<clip-content-sha256>/`. The hash covers the
 canonical clip object used for evaluation, including programmatic edits. The
 report's existing rig hash continues to bind the source manifest.
-Position-only legacy acceptance remains unchanged.
+Position-only acceptance uses the same final-pose position and drift checks.
 
 The independently authored `tests/test_rig_contact_orientation_validation.py`
 uses actual native rigs, clip evaluation, FK, and a separate rotation-matrix

@@ -4,7 +4,7 @@ from __future__ import annotations
 from contextlib import contextmanager
 from copy import deepcopy
 from dataclasses import dataclass
-from itertools import permutations, product
+from itertools import combinations, permutations, product
 import math
 import numpy as np
 from rig_contracts import validate_contract
@@ -12,7 +12,7 @@ from rig_constraints import apply_constraints, constraint_order
 from rig_errors import RigError, require
 from rig_math import (EPS, compose, decompose, matrix_quaternion, qangle, qbetween, qinverse, qmatrix,
                       qmul, quaternion, transform_matrix, unit, vector)
-from rig_skeleton import evaluate_fk
+from rig_skeleton import bone_world, evaluate_fk
 
 
 @dataclass
@@ -99,13 +99,26 @@ def _fold_parent_axis_turns(parent_axes, seed, source, target, direction_toleran
             yield dict(rotation=rotation.tolist(), scale=seed['scale'])
 
 
+def _fold_scale_columns(matrix, numerator, denominator, bounded_ratio=1.):
+    """Multiply columns by ratios without overflowing intermediate ratios."""
+    m, me = np.frexp(matrix)
+    n, ne = np.frexp(numerator)
+    d, de = np.frexp(denominator)
+    with np.errstate(over='ignore', under='ignore', invalid='ignore'):
+        return np.ldexp(m * bounded_ratio * (n / d), me + ne - de)
+
+
 def _fold_axis_permutations(root, seed, source):
     """Permute local axes when their world directions retain all pairwise angles."""
-    lengths = np.linalg.norm(root, axis=0)
-    axes = root / lengths
+    # Only ratios of column lengths are needed; keep even near-maximum
+    # columns bounded before taking their Euclidean lengths.
+    column_scales = np.max(np.abs(root), axis=0)
+    normalized = root / column_scales
+    lengths = np.array([math.hypot(*normalized[:, i]) for i in range(3)])
+    axes = normalized / lengths
     gram = axes.T @ axes
     coordinates = np.linalg.solve(axes, source)
-    scales = np.asarray(seed['scale'])
+    scales = vector(seed['scale'])
     for order in permutations(range(3)):
         indices = list(order)
         for signs in product((1., -1.), repeat=3):
@@ -117,8 +130,13 @@ def _fold_axis_permutations(root, seed, source):
             # Match the original world column lengths with local scales. The
             # resulting rigid turn can still be followed by a parent symmetry.
             rotation = quaternion(qmul(seed['rotation'], matrix_quaternion(permutation)))
-            reoriented = dict(rotation=rotation.tolist(),
-                              scale=(scales[indices] * (lengths / lengths[indices])).tolist())
+            # Even the bounded length ratio can overflow a near-maximum seed
+            # before the column scale ratio compensates for it.
+            adjusted = _fold_scale_columns(scales[indices], column_scales, column_scales[indices],
+                                           lengths / lengths[indices])
+            if not np.isfinite(adjusted).all():
+                continue
+            reoriented = dict(rotation=rotation.tolist(), scale=adjusted.tolist())
             yield reoriented, axes @ (permutation @ coordinates)
 
 
@@ -130,7 +148,52 @@ def _fold_symmetry_candidates(parent_axes, root, seed, source, direction, direct
         yield from _fold_parent_axis_turns(parent_axes, permuted, axis, direction, direction_tolerance, bounds)
 
 
-def _fold_root_transform(parent, root, seed, source, target, target_resolution):
+def _fold_partial_products(left, right):
+    """Intermediate terms of a matrix product with one twist-dependent factor."""
+    # Matrix kernels can accumulate the dot products in different orders.
+    # Each product or partial sum uses a proper subset of at most four terms.
+    terms = [left[..., :, k:k+1] * right[..., k:k+1, :] for k in range(left.shape[-1])]
+    for count in range(1, len(terms)):
+        for subset in combinations(terms, count):
+            yield sum(subset)
+
+
+def _fold_finite_twists(turn_parts, frames, pivot, descendants, relative_parent, local_parts):
+    """Split arcs at float limits of completed FK entries and intermediate sums."""
+    # Work in units of the float limit, so even the difference between
+    # opposite near-maximum positions fits. Only positions use the pivot.
+    with np.errstate(under='ignore'):
+        columns = np.stack(frames)[:, :3] / np.finfo(float).max
+        columns[:, :, 3] -= columns[0, :, 3].copy()
+        # Each frame has constant, cosine and sine matrices for the turn.
+        world = np.asarray(turn_parts) @ columns[:, None]
+        world[:, 0, :, 3] += pivot / np.finfo(float).max
+        limits = list(world)
+        # At the root the local transform varies. Below it the parent
+        # varies, including its absolute position in the fourth column.
+        limits.extend(_fold_partial_products(relative_parent, local_parts))
+        for parent_index, transform in descendants:
+            limits.extend(_fold_partial_products(world[parent_index], transform))
+        constant, cosine, sine = np.concatenate(limits, axis=2)
+    boundaries = set()
+    for a, b, c in zip(constant.flat, cosine.flat, sine.flat):
+        radius = math.hypot(b, c)
+        if not radius:
+            continue
+        for level in (-1., 1.):
+            if abs(level - a) <= radius:
+                center = math.atan2(c, b)
+                offset = math.acos((level - a) / radius)
+                boundaries.update(((center - offset) % math.tau, (center + offset) % math.tau))
+    if boundaries:
+        ordered = sorted(boundaries)
+        for start, end in zip(ordered, [*ordered[1:], ordered[0] + math.tau]):
+            yield (start + end) / 2
+        yield from ordered
+
+
+def _fold_root_transform(parent, frames, pivot, descendants, seed, source, target, target_resolution,
+                         fits_after_constraints):
     """Choose a rigid pole turn that is representable as local TRS.
 
     Pole direction fixes the swing, but leaves a twist about that direction.
@@ -150,6 +213,7 @@ def _fold_root_transform(parent, root, seed, source, target, target_resolution):
     identity = np.eye(3)
     # Cancel root column magnitudes before solving for the world turn. Local
     # bone scales can span many orders even when the parent is well-conditioned.
+    root = frames[0][:3, :3]
     column_scales = np.max(np.abs(root), axis=0)
     require(np.all(column_scales > 0), 'RIG_SINGULAR_TRANSFORM',
             'Closed-chain pole steering needs an invertible root transform.')
@@ -157,12 +221,19 @@ def _fold_root_transform(parent, root, seed, source, target, target_resolution):
     # The measured turn uses a linear solve. Allow its conditioning to amplify
     # arithmetic roundoff, but cap the error even for poorly resolved frames.
     eps = np.finfo(float).eps
-    parent_axes = np.linalg.svd(parent)
-    stretches = parent_axes[1]
-    require(stretches[-1] > 0, 'RIG_SINGULAR_TRANSFORM',
+    # Solve against unit-sized parent columns. Restore their scales on the
+    # rows of the local solution, together with the root column scales.
+    parent_scales = np.max(np.abs(parent), axis=0)
+    require(np.all(parent_scales > 0), 'RIG_SINGULAR_TRANSFORM',
             'Closed-chain pole steering needs an invertible parent transform.')
-    root_condition = np.linalg.cond(scaled_root)
-    conditioning = max(stretches[0] / stretches[-1], root_condition)
+    relative_parent = parent / parent_scales
+    # The SVD supplies symmetry candidates and a capped error estimate only.
+    # It may lose tiny stretches, so leave invertibility to the scaled solve.
+    with np.errstate(under='ignore'):
+        parent_axes = np.linalg.svd(parent / np.max(parent_scales))
+    stretches = parent_axes[1]
+    parent_condition = stretches[0] / max(stretches[-1], stretches[0] / 4096)
+    conditioning = max(parent_condition, np.linalg.cond(scaled_root))
     roundoff = min(16 * conditioning, 65536) * eps
     # This scalar only filters candidate generators. Final pole admission uses
     # the independently resolved coordinate intervals below, so a large X
@@ -188,28 +259,68 @@ def _fold_root_transform(parent, root, seed, source, target, target_resolution):
                 return False
         return upper > 0
 
+    # An overflowing ancestor prevents absolute pivot evaluation. In that
+    # case the relative pivot is useful for candidate generation only; every
+    # candidate must pass the ordered constraints and full absolute FK.
+    unknown_pivot = pivot is None
+    if unknown_pivot:
+        pivot = frames[0][:3, 3]
+    fk_parent = np.eye(4)
+    fk_parent[:3, :3] = parent
+
     def pole_error(oriented):
         try:
-            local_frame = compose(rotation=oriented['rotation'], scale=oriented['scale'])[:3, :3]
+            local = compose(rotation=oriented['rotation'], scale=oriented['scale'])
         except RigError as exc:
             if exc.report['code'] == 'RIG_SINGULAR_TRANSFORM':
                 return math.inf
             raise
-        world = parent @ local_frame
-        turn = np.linalg.solve(scaled_root.T, (world / column_scales).T).T
+        with np.errstate(over='ignore', under='ignore', invalid='ignore'):
+            candidate = fk_parent @ local
+            candidate[:3, 3] = pivot
+            root_overflow = not np.isfinite(candidate).all()
+            if root_overflow:
+                # Check rigidity and pole alignment in seed units even when
+                # absolute FK overflows. Only a match warrants an FK error.
+                scaled_local = _fold_scale_columns(local[:3, :3], parent_scales[:, None], column_scales)
+                world = relative_parent @ scaled_local
+            else:
+                world = candidate[:3, :3] / column_scales
+        if not np.isfinite(world).all():
+            return math.inf
+        turn = np.linalg.solve(scaled_root.T, world.T).T
         if np.linalg.det(turn) > 0 and np.max(np.abs(turn.T @ turn - identity)) <= roundoff:
             axis = turn @ source
             if pole_matches(axis):
+                if unknown_pivot or root_overflow:
+                    return (np.max(np.abs(axis - direction))
+                            if fits_after_constraints(oriented) else math.inf)
+                # A finite root can still overflow a descendant, including
+                # branches outside the chain. Replay FK in hierarchy order.
+                products = [candidate]
+                with np.errstate(over='ignore', invalid='ignore'):
+                    for parent_index, transform in descendants:
+                        product_world = products[parent_index] @ transform
+                        if not np.isfinite(product_world).all():
+                            # A local limit may correct the overflow before
+                            # the first world read. Check the full pass once.
+                            if not fits_after_constraints(oriented):
+                                return math.inf
+                            break
+                        products.append(product_world)
                 return np.max(np.abs(axis - direction))
         return math.inf
 
     def try_world_turn(rotation):
         value = np.eye(4)
         try:
-            value[:3, :3] = np.linalg.solve(parent, rotation @ root)
+            solved = np.linalg.solve(relative_parent, rotation @ scaled_root)
+            value[:3, :3] = _fold_scale_columns(solved, column_scales, parent_scales[:, None])
+            if not np.isfinite(value).all():
+                return None
             oriented = decompose(value)
         except RigError as exc:
-            if exc.report['code'] in ('RIG_SHEAR', 'RIG_SINGULAR_TRANSFORM'):
+            if exc.report['code'] in ('RIG_SHEAR', 'RIG_SINGULAR_TRANSFORM', 'RIG_NONFINITE'):
                 return None
             raise
         columns = value[:3, :3] / oriented['scale']
@@ -236,15 +347,28 @@ def _fold_root_transform(parent, root, seed, source, target, target_resolution):
     perpendicular = np.eye(3) - parallel
     x, y, z = direction
     cross = np.array([[0., -z, y], [z, 0., -x], [-y, x, 0.]])
-    constant, cosine, sine = (np.linalg.solve(parent, part @ swing @ root)
-                              for part in (parallel, perpendicular, cross))
-    # Uniform rescaling leaves all zero dot-product conditions unchanged and
-    # avoids overflow while forming polynomial coefficients.
-    bound = max(float(np.max(np.abs(part))) for part in (constant, cosine, sine))
-    require(math.isfinite(bound) and bound > 0, 'RIG_SHEAR',
+    turn_parts = tuple(part @ swing for part in (parallel, perpendicular, cross))
+    world_parts = tuple(part @ scaled_root for part in turn_parts)
+    solved = np.linalg.solve(relative_parent, np.stack(world_parts))
+    require(np.isfinite(solved).all() and np.any(solved, axis=(0, 1)).all(), 'RIG_SHEAR',
             'Cannot resolve a rigid closed-chain pole turn.')
-    constant, cosine, sine = (part / bound for part in (constant, cosine, sine))
-    candidates = [math.pi]  # The half-angle substitution omits this point.
+    # Divide each row by its parent scale, cancelling a common power of
+    # two per column across all three parts before restoring the exponents.
+    mantissa, exponent = np.frexp(solved)
+    scale, shift = np.frexp(parent_scales[:, None])
+    exponent -= shift
+    # Zero entries have no scale and must not set the column exponent.
+    largest = np.max(exponent, axis=(0, 1), where=solved != 0, initial=np.iinfo(exponent.dtype).min)
+    with np.errstate(under='ignore'):
+        constant, cosine, sine = np.ldexp(mantissa / scale, exponent - largest)
+    # For uniform parents every twist preserves orthogonality, so the
+    # polynomial roots alone need not sample any finite arc.
+    # Parent column scales cancel against the rows of the local solution
+    # in each FK product. Restore only the root column scales in limit units.
+    local_parts = _fold_scale_columns(solved, column_scales, np.finfo(float).max)
+    candidates = list(_fold_finite_twists(turn_parts, frames, pivot, descendants,
+                                          relative_parent, local_parts))
+    roots = [math.pi]  # The half-angle substitution omits this point.
     for i, j in ((0, 1), (0, 2), (1, 2)):
         c0 = constant[:, i] @ constant[:, j] + .5 * (
             cosine[:, i] @ cosine[:, j] + sine[:, i] @ sine[:, j])
@@ -253,15 +377,16 @@ def _fold_root_transform(parent, root, seed, source, target, target_resolution):
         c2 = .5 * (cosine[:, i] @ cosine[:, j] - sine[:, i] @ sine[:, j])
         s2 = .5 * (cosine[:, i] @ sine[:, j] + sine[:, i] @ cosine[:, j])
         coefficients = np.array([c0-c1+c2, 2*s1-4*s2, 2*c0-6*c2, 2*s1+4*s2, c0+c1+c2])
-        magnitude = float(np.max(np.abs(coefficients)))
-        if magnitude:
+        coefficient_magnitude = float(np.max(np.abs(coefficients)))
+        if coefficient_magnitude:
             # Multiple real roots can acquire small imaginary parts in a
             # polynomial solve. Every candidate is checked in the original
             # matrices, so retaining its real part cannot admit local shear.
-            for value in np.roots(coefficients / magnitude):
+            for value in np.roots(coefficients / coefficient_magnitude):
                 if math.isfinite(float(value.real)):
-                    candidates.append(2 * math.atan(float(value.real)))
-    for angle in sorted(candidates, key=abs):
+                    roots.append(2 * math.atan(float(value.real)))
+    # Prefer arc interiors to entries at the rounding limit.
+    for angle in candidates + sorted(roots, key=abs):
         rotation = (parallel + math.cos(angle) * perpendicular + math.sin(angle) * cross) @ swing
         oriented = try_world_turn(rotation)
         if oriented is not None:
@@ -901,29 +1026,87 @@ def _solve_ik(skeleton: dict, pose: dict, chain: dict, target, *, pole,
         # Rotate the closed seed coherently at its root. Reconstructing every
         # joint from translated world points loses small segments at large
         # origins and changes the seed's internal frames and blended geometry.
-        world = _solve_fk(skeleton, result, frame)
+        world = seed_world
         root = names[0]
-        bone = next(bone for bone in skeleton['bones'] if bone['id'] == root)
+        bones = {bone['id']: bone for bone in skeleton['bones']}
+        # Only the pivot needs absolute FK before steering. Travel may
+        # overflow a seed descendant that fits after the turn.
+        pivot = world[root][:3, 3]
+        if frame is not None:
+            path = []
+            name = root
+            while name:
+                path.append(bones[name])
+                name = bones[name]['parent']
+            absolute = None
+            try:
+                with np.errstate(over='ignore', invalid='ignore'):
+                    for ancestor in reversed(path):
+                        absolute = bone_world(ancestor, result['bones'].get(ancestor['id'], {}), absolute)
+                pivot = absolute[:3, 3]
+            except RigError as exc:
+                if exc.report['code'] != 'RIG_NONFINITE' or not constrained:
+                    raise
+                pivot = None
+        # Cache descendants in FK order for absolute trial products.
+        indices = {root: 0}
+        descendants = []
+        for name in world:
+            parent = bones[name]['parent']
+            if parent in indices:
+                indices[name] = len(indices)
+                local = {**bones[name]['rest'], **result['bones'].get(name, {})}
+                descendants.append((indices[parent], transform_matrix(local)))
+        frames = [world[name] for name in indices]
+        bone = bones[root]
         parent = bone['parent']
         seed = {**bone['rest'], **result['bones'].get(root, {})}
         # Form the first segment before adding the translated world origin.
         # Its native local offset is available exactly; subtracting rounded
         # world points would discard that information at distant origins.
-        first = next(bone for bone in skeleton['bones'] if bone['id'] == names[1])
+        first = bones[names[1]]
         first_seed = {**first['rest'], **result['bones'].get(names[1], {})}
         source = world[root][:3, :3] @ vector(first_seed['translation'])
         target_resolution = np.array([math.ulp(float(origin[i])) + math.ulp(float(pole[i]))
                                       for i in range(3)])
+
+        def apply_turn(current, oriented):
+            current['bones'].setdefault(root, {}).update(
+                rotation=oriented['rotation'], scale=oriented['scale'])
+            return apply_pass(current)
+
+        fk_overflow = None
+
+        def fits_after_constraints(oriented):
+            nonlocal fk_overflow
+            # Replay the first rigid match to get the exact failing bone.
+            # Only constraints can repair subsequent overflows.
+            if fk_overflow is not None and not constrained:
+                return False
+            try:
+                with np.errstate(over='ignore', invalid='ignore'):
+                    trial, _ = apply_turn(deepcopy(result), oriented)
+                    evaluate_fk(skeleton, trial)
+            except RigError as exc:
+                if exc.report['code'] != 'RIG_NONFINITE':
+                    raise
+                if fk_overflow is None:
+                    fk_overflow = exc.with_traceback(None)
+                return False
+            return True
+
         try:
             oriented = _fold_root_transform(world[parent][:3, :3] if parent else np.eye(3),
-                                            world[root][:3, :3], seed, source, pole_delta,
-                                            target_resolution)
+                                            frames, pivot, descendants, seed, source, pole_delta,
+                                            target_resolution, fits_after_constraints)
+        except RigError as exc:
+            if exc.report['code'] == 'RIG_SHEAR' and fk_overflow is not None:
+                raise fk_overflow from None
+            raise
         except np.linalg.LinAlgError as exc:
             raise RigError('RIG_SINGULAR_TRANSFORM',
                            'Closed-chain pole steering needs a numerically invertible transform.') from exc
-        result['bones'].setdefault(root, {}).update(
-            rotation=oriented['rotation'], scale=oriented['scale'])
-        result, changes = apply_pass(result)
+        result, changes = apply_turn(result, oriented)
         iterations = 1
     elif (len(names) == 3 and distance <= 1e-9
           and abs(lengths[0]-lengths[1]) <= 1e-9):
