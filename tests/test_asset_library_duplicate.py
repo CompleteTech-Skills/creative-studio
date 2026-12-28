@@ -1,5 +1,5 @@
 """Exact asset duplication, canonical closure and publication recovery."""
-from contextlib import closing
+from contextlib import closing, contextmanager
 from copy import deepcopy
 import hashlib
 import json
@@ -281,14 +281,33 @@ class DuplicateTests(unittest.TestCase):
                     else:
                         self.fail('Expected staging error')
 
-    @unittest.skipUnless(os.name == 'posix', 'Symlink temp-root alias is a POSIX regression.')
     def test_owned_staging_uses_canonical_path_through_temporary_root_alias(self):
-        target = self.fixture.root / 'physical-temp'; target.mkdir()
-        alias = self.fixture.root / 'alias-temp'; alias.symlink_to(target, target_is_directory=True)
+        target = self.fixture.root / 'physical-temp'
+        target.mkdir()
+        alias = self.fixture.root / 'alias-temp'
+        if os.name == 'nt':
+            subprocess.run(['cmd.exe', '/d', '/c', 'mklink', '/J', alias.name, target.name],
+                           cwd=self.fixture.root, check=True, capture_output=True, timeout=15)
+            self.addCleanup(alias.rmdir)
+        else:
+            alias.symlink_to(target, target_is_directory=True)
+            self.addCleanup(alias.unlink)
+
         factory = tempfile.TemporaryDirectory
+
+        @contextmanager
+        def aliased_directory(**kwargs):
+            with factory(dir=alias, **kwargs) as directory:
+                staging = Path(directory)
+                self.assertEqual(staging.parent, alias)
+                self.assertNotEqual(staging, staging.resolve(strict=True))
+                self.assertEqual(staging.resolve(strict=True), target / staging.name)
+                yield directory
+
         with patch('asset_library_versions.tempfile.TemporaryDirectory',
-                   side_effect=lambda **kwargs: factory(dir=alias, **kwargs)):
+                   side_effect=aliased_directory) as create_staging:
             copied = self.versions.duplicate(self.source, identity=self.identity())
+        create_staging.assert_called()
         self.assertEqual(self.library.read_file(copied, 'mesh/triangle.obj'),
                          self.library.read_file(self.source, 'mesh/triangle.obj'))
 
