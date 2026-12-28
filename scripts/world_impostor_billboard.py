@@ -9,6 +9,8 @@ from dataclasses import dataclass
 import hashlib
 import io
 import math
+import os
+import stat
 from pathlib import Path
 
 import numpy as np
@@ -22,6 +24,7 @@ from rig_models import Geometry, Mesh, TextureImage, validate_geometry
 DIRECTIONS = ('N', 'NE', 'E', 'SE', 'S', 'SW', 'W', 'NW')
 ROLES = ('color', 'normal', 'depth')
 ANCHOR_TOLERANCE_PX = 1e-7
+ATLAS_BYTE_LIMIT = 64 * 1024 * 1024
 
 
 @dataclass
@@ -63,6 +66,7 @@ def build_card(passes, framing, *, direction='N'):
                     or not -ANCHOR_TOLERANCE_PX <= anchor[0] <= width + ANCHOR_TOLERANCE_PX
                     or not -ANCHOR_TOLERANCE_PX <= anchor[1] <= height + ANCHOR_TOLERANCE_PX
                     or len(matrix) != 4 or any(len(row) != 4 or not all(_number(v) for v in row) for row in matrix)
+                    or tuple(matrix[3]) != (0, 0, 0, 1)
                     or not math.isclose(anchor[0], width/2 + matrix[0][3]*scale, abs_tol=1e-7)
                     or not math.isclose(anchor[1], height/2 - matrix[1][3]*scale, abs_tol=1e-7)):
                 raise ValueError('invalid projected origin')
@@ -84,9 +88,13 @@ def build_card(passes, framing, *, direction='N'):
             if len(set(layout.values())) != 8:
                 raise ValueError('cells must be unique')
             path = Path(descriptor['path'])
-            if path.stat().st_size > 64 * 1024 * 1024:
+            fd = os.open(path, os.O_RDONLY | getattr(os, 'O_BINARY', 0) | getattr(os, 'O_NONBLOCK', 0))
+            with os.fdopen(fd, 'rb') as source:
+                if not stat.S_ISREG(os.fstat(source.fileno()).st_mode):
+                    raise ValueError('atlas must be a regular file')
+                raw = source.read(ATLAS_BYTE_LIMIT + 1)
+            if len(raw) > ATLAS_BYTE_LIMIT:
                 raise ValueError('atlas exceeds byte limit')
-            raw = path.read_bytes()
             mime, _ = _decode_texture(raw, DEFAULT_LIMITS)
             if mime != 'image/png':
                 raise ValueError('atlas must be a PNG')
@@ -129,11 +137,23 @@ def build_card(passes, framing, *, direction='N'):
         'directions': records, 'pass_sha256': {role: hashlib.sha256(data[role]).hexdigest() for role in ROLES}})
 
 
+def _check_spans(positions, expected):
+    spans = np.ptp(np.asarray(positions, dtype=np.float64)[:, :2], axis=0)
+    if (not np.all(np.isfinite(spans)) or np.any(spans <= 0)
+            or not np.allclose(spans, expected, rtol=1e-6, atol=0)):
+        raise ValueError('card spans did not survive float32 conversion')
+
+
 def export_card(card, destination):
     """Export via the native GLB writer and reopen to verify geometry and UVs."""
     path = Path(destination)
     if path.suffix.lower() != '.glb':
         raise ValueError('destination must be a GLB')
+    mesh = card.geometry.meshes[0]
+    spans = np.ptp(np.asarray(mesh.positions, dtype=np.float64)[:, :2], axis=0)
+    with np.errstate(over='ignore', invalid='ignore'):
+        float_positions = np.asarray(mesh.positions, dtype=np.float32)
+    _check_spans(float_positions, spans)
     receipt = export_geometry(card.geometry, path)
     doc = read_gltf(path)
     primitive = doc.json['meshes'][0]['primitives'][0]
@@ -141,7 +161,7 @@ def export_card(card, destination):
     normals = doc.accessor(primitive['attributes']['NORMAL'])
     uv = doc.accessor(primitive['attributes']['TEXCOORD_0'])
     indices = doc.accessor(primitive['indices']).reshape(-1, 3)
-    mesh = card.geometry.meshes[0]
+    _check_spans(positions, spans)
     if (indices.shape != (2, 3) or not np.array_equal(indices, mesh.triangles)
             or not np.allclose(positions, mesh.positions, rtol=1e-6, atol=1e-7)
             or not np.array_equal(normals, mesh.attributes['NORMAL'])

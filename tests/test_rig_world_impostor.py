@@ -4,6 +4,7 @@ from pathlib import Path
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 import numpy as np
 from PIL import Image
@@ -96,6 +97,62 @@ class ImpostorTests(unittest.TestCase):
         path.write_bytes(data)
         with self.assertRaises(ValueError):
             build_card(self.passes, self.framing)
+
+    def test_atlas_reads_are_bounded_and_regular(self):
+        path = self.passes['color']['path']
+        path.write_bytes(b'x' * 33)
+        with mock.patch('world_impostor_billboard.ATLAS_BYTE_LIMIT', 32, create=True), \
+             mock.patch('world_impostor_billboard._decode_texture') as decode:
+            with self.assertRaisesRegex(ValueError, 'byte limit'):
+                build_card(self.passes, self.framing)
+            decode.assert_not_called()
+        directory = Path(self.tmp.name)
+        self.passes['color']['path'] = directory
+        with self.assertRaises(ValueError):
+            build_card(self.passes, self.framing)
+        device = Path('/dev/zero')
+        if device.exists():
+            self.passes['color']['path'] = device
+            with self.assertRaisesRegex(ValueError, 'regular'):
+                build_card(self.passes, self.framing)
+
+    def test_non_affine_matrix_rejected(self):
+        for row in ([0, 0, 0, 0], [0, 0, 1, 1]):
+            framing = copy.deepcopy(self.framing)
+            framing['views'][0]['world_to_camera'] = [
+                *framing['views'][0]['world_to_camera'][:3], row]
+            with self.subTest(row=row), self.assertRaises(ValueError):
+                build_card(self.passes, framing)
+
+    def test_float32_card_span_must_survive_export(self):
+        framing = frame_turntable([[(0, 0, 0), (0, 1e-50, 0)]],
+                                  elevation_deg=0, width=4, height=4)
+        path = Path(self.tmp.name) / 'collapsed.glb'
+        with self.assertRaisesRegex(ValueError, 'span'):
+            export_card(build_card(self.passes, framing), path)
+        self.assertFalse(path.exists())
+
+    def test_reopened_card_span_must_survive(self):
+        framing = frame_turntable([[(-2.5e-8, 0, 0), (2.5e-8, 5e-8, 0)]],
+                                  elevation_deg=0, width=4, height=4)
+        card = build_card(self.passes, framing)
+        path = Path(self.tmp.name) / 'bad.glb'
+        from rig_gltf import read_gltf as real_read_gltf
+        def corrupt_read(path):
+            doc = real_read_gltf(path)
+            original = doc.accessor
+            position = doc.json['meshes'][0]['primitives'][0]['attributes']['POSITION']
+            def accessor(index):
+                data = original(index)
+                if index == position:
+                    data = data.copy()
+                    data[:, 0] = 0
+                return data
+            doc.accessor = accessor
+            return doc
+        with mock.patch('world_impostor_billboard.read_gltf', side_effect=corrupt_read):
+            with self.assertRaises(ValueError):
+                export_card(card, path)
 
     def test_small_card_normals(self):
         framing = frame_turntable([[(-2.5e-7, 0, 0), (2.5e-7, 5e-7, 0)]],
