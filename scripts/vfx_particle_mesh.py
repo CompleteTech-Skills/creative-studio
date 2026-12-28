@@ -85,7 +85,10 @@ def _clip(vertices, faces, normal, midpoint):
     used_distances = [distances[v] for face in faces for v in face]
     distances = [0.0 if abs(d) <= clip_tol else d for d in distances]
     if max(distances[v] for face in faces for v in face) <= 0:
-        if 0 < max(used_distances) <= clip_tol:
+        # Account for rounding in earlier intersections as well as the dot
+        # product; coordinates are normalized to roughly unit scale.
+        roundoff = 16 * np.finfo(float).eps
+        if roundoff < max(used_distances) <= clip_tol:
             raise ValueError('Clip is too close to an existing boundary to resolve.')
         return vertices, faces
     intersections = {}
@@ -143,7 +146,7 @@ def fracture_convex(mesh, seeds, *, impulse=1.0):
     Seed count, input size and intermediate polygon growth are bounded. Velocity
     points from the input vertex centroid toward the seed, scaled by impulse;
     a seed at that centroid receives zero velocity. Invalid input or shards that
-    cannot be represented without collapsed faces raise ValueError.
+    cannot be represented inside their cells without collapsed faces raise ValueError.
     """
     p, triangles, s, speed, origin, span, tol = _validated(mesh, seeds, impulse)
     pieces = []
@@ -171,10 +174,19 @@ def fracture_convex(mesh, seeds, *, impulse=1.0):
                 result.append(np.mean([result[k] for k in f], axis=0))
                 tris.extend([[a, b, c] for a, b in zip(f, f[1:] + f[:1])])
         direction = seed - center
-        length = np.linalg.norm(direction)
-        velocity = (direction / length) * speed if length > tol else np.zeros(3)
+        length = math.hypot(*direction)
+        velocity = (direction / length) * speed if length > 0 else np.zeros(3)
         positions = np.asarray(result) * span + origin
         indices = np.asarray(tris, dtype=int)
+        # Check the actual float coordinates, not just the pre-restoration mesh.
+        # A large world-space origin can move a cap into a neighboring cell.
+        restored = (positions - origin) / span
+        for j, other in enumerate(s):
+            if i != j:
+                normal = other - seed
+                normal /= np.linalg.norm(normal)
+                if np.any((restored - (seed + other) / 2) @ normal > 1e-12):
+                    raise ValueError('Shard cannot be represented inside its Voronoi cell.')
         # Test the actual returned coordinates in a local, scaled frame. Large
         # translations can round distinct vertices to the same float.
         local = (positions - positions[0]) / span

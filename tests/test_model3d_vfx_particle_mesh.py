@@ -36,6 +36,25 @@ class FractureTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             fracture_convex(translated, [[center-1, 0, 0], [center, 0, 0], [center+1, 0, 0]])
 
+    def test_square_seed_permutations(self):
+        seeds = [(x, y, 0) for x in (.1, .3) for y in (.1, .3)]
+        for order in permutations(seeds):
+            with self.subTest(order=order):
+                self.check_pieces(box(2, 2, 2), order)
+
+    def test_noncollapsed_unrepresentable_cap_is_rejected(self):
+        mesh = box(8, 8, 8)
+        center = 2**52 + 8
+        translated = Mesh('translated', mesh.positions + [center, 0, 0], mesh.triangles)
+        for seeds in ([[center-2, 0, 0], [center+1, 0, 0]],
+                      [[center+1, 0, 0], [center-2, 0, 0]]):
+            with self.subTest(seeds=seeds), self.assertRaises(ValueError):
+                fracture_convex(translated, seeds)
+
+    def test_small_off_center_impulse(self):
+        piece, = fracture_convex(box(2, 2, 2), [[1e-9, 0, 0]])
+        np.testing.assert_array_equal(piece.velocity, [1, 0, 0])
+
     def test_large_finite_impulse(self):
         piece, = fracture_convex(box(2, 2, 2), [[.5, 0, 0]], impulse=1e308)
         np.testing.assert_array_equal(piece.velocity, [1e308, 0, 0])
