@@ -63,6 +63,28 @@ class MateSolverTest(unittest.TestCase):
         np.testing.assert_allclose(result['transforms']['spacer']['translation'], untouched['translation'])
         self.assertTrue(all(r['angle_rad'] < 1e-4 for r in result['residuals']))
 
+    def test_small_plane_error_is_corrected(self):
+        sets, graph, poses = fixture()
+        graph['mates'] = [dict(graph['mates'][1], offset_m=0)]
+        poses['flange'] = dict(translation=[0, 0, 5e-11], quaternion=[0, 0, 0, 1])
+        result = solver.solve_mates(graph, sets, poses, position_tolerance=1e-12)
+        self.assertEqual(result['diagnostic'], 'CONVERGED')
+        self.assertLessEqual(result['residuals'][0]['position_m'], 1e-12)
+
+    def test_near_unit_axes_keep_axial_motion_free(self):
+        sets, graph, poses = fixture()
+        sets[0]['datums'].append(dict(id='point', type='point', point_m=[0, 0, 0]))
+        for mate_type in ('coaxial', 'concentric'):
+            with self.subTest(mate_type=mate_type):
+                graph['mates'] = [dict(graph['mates'][0], type=mate_type)]
+                sets[0]['datums'][0]['direction'] = [0, 0, 1.0000000005]
+                poses['flange'] = dict(translation=[0, 0, 1], quaternion=[0, 0, 0, 1])
+                vector, details = solver.mate_residuals(graph, sets, poses)
+                self.assertLess(details[0]['position_m'], 1e-12)
+                result = solver.solve_mates(graph, sets, poses, position_tolerance=1e-10)
+                self.assertEqual(result['diagnostic'], 'CONVERGED')
+                np.testing.assert_allclose(result['transforms']['flange']['translation'], [0, 0, 1], atol=1e-12)
+
     def test_flip_and_unsupported(self):
         sets, graph, poses = fixture()
         graph['mates'] = [dict(graph['mates'][1], flip_normal=True)]

@@ -49,7 +49,11 @@ def _prepare(graph, datum_sets, transforms):
     for mate in graph['mates']:
         if mate['type'] not in ('coplanar', 'coaxial', 'concentric'):
             raise ValueError('Unsupported mate type: ' + mate['type'])
-    datums = {s['part_id']: {d['id']: d for d in s['datums']} for s in datum_sets}
+    # Validation accepts near-unit directions; projections require unit vectors.
+    datums = {s['part_id']: {d['id']: (dict(d, direction=np.asarray(d['direction'], dtype=float) /
+                                            np.linalg.norm(d['direction']))
+                              if 'direction' in d else d)
+                             for d in s['datums']} for s in datum_sets}
     if set(transforms) != set(datums):
         raise ValueError('Transforms must cover exactly the datum parts')
     state = {}
@@ -159,7 +163,9 @@ def solve_mates(graph, datum_sets, transforms, *, max_iterations=100,
             jac[:, col] = (_evaluate(mates, datums, _step(state, parts, delta))[0] -
                            _evaluate(mates, datums, _step(state, parts, -delta))[0]) / (2*h)
         gradient = jac.T @ residual
-        if not gradient.size or np.linalg.norm(gradient, ord=np.inf) < 1e-10:
+        # Do not declare stationarity at a scale larger than the requested accuracy.
+        stationarity = min(1e-10, position_tolerance * 1e-3, angle_tolerance * 1e-3)
+        if not gradient.size or np.linalg.norm(gradient, ord=np.inf) < stationarity:
             diagnostic = 'CONFLICTING_MATES'
             break
         change = np.linalg.solve(jac.T @ jac + damping*np.eye(jac.shape[1]), -gradient)
