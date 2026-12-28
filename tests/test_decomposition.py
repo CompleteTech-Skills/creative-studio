@@ -408,6 +408,13 @@ class DecompositionTests(unittest.TestCase):
             decomposition.create_decomposition(source, self.root, annotations=annotation, background='keep')
         self.assertFalse(self.root.exists())
 
+    def test_foreground_schema_matches_reader(self):
+        import jsonschema
+        from decomposition_foreground import RECEIPT
+        schema = read_json(ROOT / 'profiles' / 'decomposition-foreground.schema.json')
+        self.assertEqual(schema, {'$schema': 'https://json-schema.org/draft/2020-12/schema', **RECEIPT})
+        jsonschema.Draft202012Validator.check_schema(schema)
+
     def test_published_schemas_match_runtime_and_allow_only_explicit_extensions(self):
         import jsonschema
         fixture = self.fixture()
