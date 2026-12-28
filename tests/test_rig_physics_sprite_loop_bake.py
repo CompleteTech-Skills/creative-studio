@@ -77,6 +77,35 @@ class SampledLoopTests(unittest.TestCase):
         np.testing.assert_array_equal(q, before_q); np.testing.assert_array_equal(v, before_v)
         self.assertTrue(a.passed)
 
+    def test_zero_threshold_rejects_rounded_endpoints(self):
+        q = self.q[:3]
+        for dtype in (np.int64, np.uint64):
+            pre = np.zeros((3, 1, 3), dtype=dtype)
+            final = pre.copy()
+            pre[-1, 0, 0] = final[0, 0, 0] = 2**53
+            for samples, index in ((final, 0), (pre, -1)):
+                with self.subTest(dtype=dtype, index=index):
+                    samples[index, 0, 0] = 2**53 + 1
+                    with self.assertRaises(ValueError):
+                        blend_sampled_cycles(q, pre, q, final, blend_window_frames=2,
+                                             rotation_threshold_rad=0., position_threshold=0.)
+                    samples[index, 0, 0] = 2**53
+
+    def test_exact_large_integer_and_mixed_sequence(self):
+        final = self.v.tolist()
+        final[0][0][0] = 2**53 + 2
+        out = self.blend(self.q, self.v, self.q, final)
+        self.assertEqual(int(out.positions[0, 0, 0]), 2**53 + 2)
+        final[0][0][0] = 2**53 + 1
+        with self.assertRaises(ValueError):
+            self.blend(self.q, self.v, self.q, final)
+
+    def test_rejects_lossy_rotation_conversion(self):
+        q = self.q.astype(np.complex128)
+        q[0, 0, 0] = 1j
+        with self.assertRaises(ValueError):
+            self.blend(self.q, self.v, q, self.v)
+
     def test_invalid_layouts_and_options(self):
         cases = [(self.q[:1], self.v[:1], self.q[:1], self.v[:1]),
                  (self.q[:-1], self.v, self.q, self.v),
