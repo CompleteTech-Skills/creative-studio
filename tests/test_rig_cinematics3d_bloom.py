@@ -91,6 +91,31 @@ class BloomTests(unittest.TestCase):
                 actual = result[edge, 0, 0] if vertical else result[0, edge, 0]
                 self.assertAlmostEqual(actual, 3 / 9)
 
+    def test_hdr_window_average_stays_finite(self):
+        doc = effect('glow', threshold=0, radius_pixels=1)
+        # Three columns also force a large intermediate into the vertical pass.
+        for shape in ((1, 2), (2, 1), (2, 3)):
+            with self.subTest(shape=shape), np.errstate(over='raise'):
+                image = np.zeros((*shape, 4))
+                image[..., 3] = 1
+                image[..., :2] = [1e308, -1e308]
+                counts = np.full(shape, 2)
+                if shape == (2, 3):
+                    counts[:] = [4, 6, 4]
+                expected = image.copy()
+                expected[..., :2] += counts[..., None] * (image[..., :2] / 9)
+                result = apply_effect(image, doc, alpha='straight')
+                np.testing.assert_allclose(result, expected, rtol=1e-14)
+
+    def test_premultiplied_hdr_avoids_intermediate_overflow(self):
+        image = frame(9)
+        image[..., 0] = 1e308
+        image[..., 3] = .01
+        doc = effect('bloom', threshold=0, strength=10)
+        with np.errstate(over='raise'):
+            result = apply_effect(image, doc, alpha='premultiplied')
+        np.testing.assert_allclose(result[4, 4], [1.1e308, 0, 0, .01], rtol=1e-14)
+
     def test_rounded_filter_budget(self):
         doc = effect('glow', radius_pixels=2)
         image = np.zeros((2, 3, 4))

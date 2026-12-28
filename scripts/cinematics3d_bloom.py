@@ -39,6 +39,13 @@ def _box_axis(values, radius, axis):
     extra = (-length) % kernel
     blocks = np.pad(moved, ((0, extra), (0, 0), (0, 0))).reshape(
         -1, kernel, *moved.shape[1:])
+    # Leave headroom for rounding even when every sample is at the limit.
+    # A power of two keeps the scaling exact for normal values.
+    scale = 1 << kernel.bit_length()
+    bound = np.finfo(np.float64).max / scale
+    rescale = values.max() > bound or values.min() < -bound
+    if rescale:
+        blocks /= scale
     prefix = np.cumsum(blocks, axis=1).reshape(-1, *moved.shape[1:])
     suffix = np.cumsum(blocks[:, ::-1], axis=1)[:, ::-1].reshape(-1, *moved.shape[1:])
     starts = np.arange(values.shape[axis])
@@ -46,7 +53,12 @@ def _box_axis(values, radius, axis):
     sums = prefix[ends]
     split = starts % kernel != 0
     sums[split] += suffix[starts[split]]
-    return np.moveaxis(sums / kernel, 0, axis)
+    sums /= kernel
+    if rescale:
+        # Roundoff cannot legitimately take an average beyond the input range.
+        np.clip(sums, -bound, bound, out=sums)
+        sums *= scale
+    return np.moveaxis(sums, 0, axis)
 
 
 def apply_effect(frame, effect, *, alpha):
@@ -83,16 +95,20 @@ def apply_effect(frame, effect, *, alpha):
     if max(height * rounded_width, width * rounded_height) > MAX_PADDED_SAMPLES:
         raise ValueError('Filter exceeds work budget')
     coverage = result[..., 3:4]
-    straight = result[..., :3].copy()
+    rgb = np.where(coverage > 0, result[..., :3], 0)
+    threshold = params['threshold']
     if alpha == 'premultiplied':
-        np.divide(straight, coverage, out=straight, where=coverage > 0)
-    straight = np.where(coverage > 0, straight, 0)
-    peak = np.maximum(np.max(straight, axis=2, keepdims=True), 0)
+        # Compare in covered units so small alpha cannot overflow straight RGB.
+        threshold = threshold * coverage
+    peak = np.maximum(np.max(rgb, axis=2, keepdims=True), 0)
     fraction = np.zeros_like(peak)
-    np.divide(np.maximum(peak - params['threshold'], 0), peak, out=fraction, where=peak > 0)
-    light = straight * fraction * coverage
+    np.divide(np.maximum(peak - threshold, 0), peak, out=fraction, where=peak > 0)
+    light = rgb * fraction
+    if alpha == 'straight':
+        light *= coverage
     light = _box_axis(_box_axis(light, radius, 1), radius, 0)
-    result[..., :3] += light * strength * (coverage if alpha == 'premultiplied' else (coverage > 0))
+    destination = coverage if alpha == 'premultiplied' else (coverage > 0)
+    result[..., :3] += light * (strength * destination)
     if not np.isfinite(result).all():
         raise ValueError('Frame values exceed numeric range')
     return result
