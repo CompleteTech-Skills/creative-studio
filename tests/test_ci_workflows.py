@@ -23,6 +23,16 @@ class WorkflowTests(unittest.TestCase):
                 self.assertNotRegex(text, r'(?m)^on:.*\bpush\b|^  push:')
                 self.assertRegex(text, r'(?m)^  cancel-in-progress: ')
 
+    def test_only_superseded_pull_requests_share_a_group(self):
+        # Even with cancel-in-progress disabled, GitHub replaces pending runs.
+        for name, text in WORKFLOWS.items():
+            with self.subTest(name=name):
+                self.assertIn(
+                    "  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' "
+                    "&& format('pr-{0}', github.event.pull_request.number) || format('run-{0}', github.run_id) }}\n",
+                    text)
+                self.assertIn("  cancel-in-progress: true\n", text)
+
     def test_only_macos_jobs_use_hosted_runners(self):
         for name, text in WORKFLOWS.items():
             with self.subTest(name=name):
