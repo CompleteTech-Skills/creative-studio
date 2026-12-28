@@ -109,7 +109,8 @@ class RootMotionTests(unittest.TestCase):
         self.clip.update(loop=True, tracks=[self.track, child], events=[marker])
         self.track['values'] = [[0, 0, 0], [1, 0, 0]]
         for duration, cycles, time in ((Fraction(1, 10), 10, 1), (Fraction(1, 3), 3, 1),
-                                       (np.float32(.3), 2, 2 * float(np.float32(.3)))):
+                                       (np.float32(.3), 2, 2 * float(np.float32(.3))),
+                                       (1.0000005, 2, 2.000001), (1.0000015, 4, 4.000006)):
             self.clip['duration'] = duration
             self.track['times'] = [0, duration]
             child['times'] = [0, duration / 2]

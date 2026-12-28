@@ -111,6 +111,16 @@ def loop_seconds(value) -> Fraction:
     return simple if float(simple) == seconds else exact
 
 
+def _loop_divmod(time, duration):
+    # Recovering a simple fraction for only one float can move an exact
+    # boundary. Check the binary values first, without rounding exact inputs.
+    if isinstance(time, (float, np.floating)) and isinstance(duration, (float, np.floating)):
+        cycles, remainder = divmod(Fraction(float(time)), Fraction(float(duration)))
+        if not remainder:
+            return cycles, remainder
+    return divmod(loop_seconds(time), loop_seconds(duration))
+
+
 def evaluate_animation(rig: RigAsset, clip: dict | str, time: float, *, loop=False,
                        contacts=True, constraints=True, _validated=False) -> dict:
     clip = rig.clips[clip] if isinstance(clip, str) else clip
@@ -118,7 +128,7 @@ def evaluate_animation(rig: RigAsset, clip: dict | str, time: float, *, loop=Fal
     require(math.isfinite(time) and time >= 0, 'RIG_ANIMATION_TIME', 'Evaluation time must be finite and nonnegative.')
     duration = clip['duration']
     if loop and clip['loop']:
-        cycles, remainder = divmod(loop_seconds(time), loop_seconds(duration))
+        cycles, remainder = _loop_divmod(time, duration)
         local_time = float(remainder)
     else:
         cycles, local_time = 0, min(float(duration), float(time))
