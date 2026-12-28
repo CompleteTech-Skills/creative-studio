@@ -223,11 +223,14 @@ class RigDirectAuthorityTests(unittest.TestCase):
                 dict(id='b1', role='root', parent=None, **original)])
             endpoints = dict(head=head, tail=tail)
             other = 'head' if field == 'tail' else 'tail'
-            for both in (False, True):
-                with self.subTest(field=field, both=both):
+            for both, prior_pair in ((False, False), (True, False), (False, True)):
+                with self.subTest(field=field, both=both, prior_pair=prior_pair):
                     correction = self.correction(rig, 'root')
                     edits = correction['edits']
                     edits[0]['value'] = {field: endpoints[field]}
+                    if prior_pair:
+                        # A completed pair must not supply the missing endpoint of a later bend.
+                        edits.insert(0, dict(operation='bone-update', target='b1', value=original))
                     edits.append(dict(operation='bone-update', target='b1', value={'id': 'renamed'}))
                     if both:
                         edits.append(dict(operation='bone-update', target='renamed',
@@ -236,6 +239,79 @@ class RigDirectAuthorityTests(unittest.TestCase):
                     expected = bone_matrix(**original) if both else bone_matrix(head, tail)
                     np.testing.assert_allclose(evaluate_fk(result.skeleton)['renamed'][:3, :3],
                                                expected[:3, :3], atol=1e-12)
+
+    def test_batched_translations_match_separate_moves(self):
+        import numpy as np
+        from rig_skeleton import evaluate_fk, skeleton_from_heads
+
+        rig = load_rig(self.root)
+        rig.manifest['skeleton'] = skeleton_from_heads([
+            dict(id='b1', role='root', parent=None, head=[0., .1, 0.],
+                 tail=[0., .2, 0.], roll=.7)])
+        bone = rig.skeleton['bones'][0]
+        bone['roll'] = 0.  # Imported twist is encoded only in the rest transform.
+        authored = evaluate_fk(rig.skeleton)['b1'][:3, :3]
+
+        def apply(source, edits):
+            correction = self.correction(source, 'root')
+            correction['edits'] = edits
+            return apply_rig_corrections(source, correction, persist=False)[0]
+
+        steps = []
+        endpoints = {key: bone[key] for key in ('head', 'tail')}
+        for delta in (1., -.75):
+            endpoints = {key: [x, y+delta, z] for key, (x, y, z) in endpoints.items()}
+            steps.append(dict(operation='bone-update', target='b1', value=endpoints))
+        separate = apply(apply(rig, steps[:1]), steps[1:])
+        expected = evaluate_fk(separate.skeleton)['b1']
+        np.testing.assert_allclose(expected[:3, :3], authored, atol=1e-12)
+        np.testing.assert_allclose(evaluate_fk(apply(rig, steps).skeleton)['b1'], expected, atol=1e-12)
+
+        split = [steps[0], dict(operation='bone-update', target='b1', value={'head': endpoints['head']}),
+                 dict(operation='bone-update', target='b1', value={'id': 'new'}),
+                 dict(operation='bone-update', target='new', value={'tail': endpoints['tail']})]
+        np.testing.assert_allclose(evaluate_fk(apply(rig, split).skeleton)['new'], expected, atol=1e-12)
+
+    def test_viewer_single_endpoint_export_matches_sparse_bend(self):
+        import json
+        from pathlib import Path
+        import shutil
+        import subprocess
+        import numpy as np
+        from rig_skeleton import evaluate_fk, skeleton_from_heads
+
+        node = shutil.which('node')
+        if not node:
+            self.skipTest('Node required for viewer correction download')
+        # Run the download callback with form values and capture the JSON before Blob creation.
+        viewer = Path(__file__).resolve().parents[1] / 'assets/rig-viewer/viewer.js'
+        source = viewer.read_text(encoding='utf-8')
+        handler = source[source.index("$('download-correction').onclick"):source.index('let comparisonFile')]
+        script = """
+            const {config, form} = JSON.parse(require('fs').readFileSync(0, 'utf8'));
+            const $ = id => form[id], fail = error => { throw error; };
+            const jsonDownload = (_, data) => process.stdout.write(JSON.stringify(data));
+        """ + handler + "\n$('download-correction').onclick();"
+        rig = load_rig(self.root)
+        x, d = 2. ** 29, 2. ** -23
+        for field in ('tail', 'head'):
+            endpoints = dict(head=[x+2*d, 0., 0.], tail=[x+2*d, d, 0.])
+            original = deepcopy(endpoints)
+            original[field][0] = x+d
+            rig.manifest['skeleton'] = skeleton_from_heads([
+                dict(id='b1', role='root', parent=None, **original)])
+            form = {'bone': {'value': 'b1'}, 'author': {'value': 'unit fixture'},
+                    'download-correction': {}, 'correction-json': {
+                        'value': json.dumps(dict(parent=None, role='root', **endpoints))}}
+            config = dict(rig=rig.manifest, rig_sha256=rig_signature(rig.manifest))
+            exported = json.loads(subprocess.check_output(
+                [node, '-e', script], input=json.dumps(dict(config=config, form=form)), text=True))
+            sparse = self.correction(rig, 'root')
+            sparse['edits'][0]['value'] = {field: endpoints[field]}
+            actual, _ = apply_rig_corrections(rig, exported, persist=False)
+            expected, _ = apply_rig_corrections(rig, sparse, persist=False)
+            np.testing.assert_allclose(evaluate_fk(actual.skeleton)['b1'], evaluate_fk(expected.skeleton)['b1'])
+            self.assertEqual(set(exported['edits'][0]['value']) & {'head', 'tail'}, {field})
 
     def test_translation_rounding_intervals(self):
         from rig_corrections import _same_translation

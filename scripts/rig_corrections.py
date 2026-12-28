@@ -82,7 +82,10 @@ def _apply_rig_corrections(rig, correction, *, persist=True, resolve_template=No
     result=deepcopy(rig);skeleton_changed=False;rebuild=False;template_changed=False;invalidated=[]
     previous_skeleton=rig.manifest['skeleton']
     specs=[];evidence={};original_ids={};corrected_elements=set()
-    supplied_endpoints={}
+    # A missing entry after a bend prevents later translations from reviving
+    # the original basis. Endpoint lists are replaced, never edited in place.
+    translated = {b['id']: b for b in previous_skeleton['bones']} if previous_skeleton else {}
+    pending_endpoints = {}
     if result.manifest['skeleton']:
         for bone in result.skeleton['bones']:
             specs.append({k:deepcopy(bone[k]) for k in ('id','role','parent','head','tail','deform','mirror','roll')})
@@ -124,12 +127,21 @@ def _apply_rig_corrections(rig, correction, *, persist=True, resolve_template=No
                     structural_edit=any(field != 'role' and value[field]!=index[target].get(field) for field in value)
                     if structural_edit:rebuild=True
                     require(renamed==target or renamed not in index, 'RIG_BONE_EDIT', 'Renamed bone ID already exists.')
-                    # Accumulate explicit fields across edits, even when rounding
-                    # leaves one endpoint unchanged. Original IDs follow renames.
-                    if target in original_ids:
-                        supplied_endpoints.setdefault(original_ids[target], set()).update(
-                            {'head', 'tail'}.intersection(value))
                     index[target].update(value)
+                    # Compare each completed pair to its own starting position.
+                    # Split edits may straddle renames or edits to other bones.
+                    original = original_ids.get(target)
+                    fields = {'head', 'tail'}.intersection(value)
+                    if fields and original in translated:
+                        pending = pending_endpoints.setdefault(original, set())
+                        pending.update(fields)
+                        if len(pending) == 2:
+                            current = index[target]
+                            if _same_translation(translated[original], current):
+                                translated[original] = {k: current[k] for k in pending}
+                            else:
+                                del translated[original]
+                            pending.clear()
                     if renamed!=target:
                         if target in original_ids:original_ids[renamed]=original_ids.pop(target)
                         for uncertainty in result.manifest['uncertainties']:
@@ -222,6 +234,7 @@ def _apply_rig_corrections(rig, correction, *, persist=True, resolve_template=No
             template=value['template'] if resolve_template is None else resolve_template(value['template'])
             fitted=generate_skeleton(result.geometry,template,landmarks=value.get('landmarks'),character_id=result.manifest['character']['id'])
             corrected_elements.clear()
+            translated.clear()
             for key in ('skeleton','controllers','attachments','uncertainties'):result.manifest[key]=fitted[key]
             result.manifest['archetype']=fitted['template_id']
             specs=[{k:b[k] for k in ('id','role','parent','head','tail','deform','mirror','roll')} for b in fitted['skeleton']['bones']]
@@ -252,10 +265,12 @@ def _apply_rig_corrections(rig, correction, *, persist=True, resolve_template=No
                     if unchanged and same_parent and parent_unchanged:
                         bone['rest']=deepcopy(old['rest']);worlds[name]=old_world[old['id']]
                     else:
-                        translated=(old is not None and bone['roll']==old['roll'] and
-                            supplied_endpoints.get(old['id']) == {'head', 'tail'} and
-                            _same_translation(old, bone))
-                        if unchanged or translated:
+                        # A trailing single-endpoint change is a bend, even
+                        # if rounding could explain the other endpoint staying put.
+                        last = translated.get(original_ids.get(name))
+                        moved = (last is not None and bone['roll'] == old['roll'] and
+                                 all(bone[k] == last[k] for k in ('head', 'tail')))
+                        if unchanged or moved:
                             world=old_world[old['id']].copy();world[:3,3]=bone['head']
                         else:
                             world=bone_matrix(bone['head'],bone['tail'],bone['roll'])
