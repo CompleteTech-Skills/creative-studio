@@ -209,7 +209,10 @@ def validate_contract(value):
             'Expected a versioned 2D vector puppet clip.', stage='vector-clip2d', expected=CLIP)
     _count_keyframes(value)
     _structure(value, schemas()[CLIP + '.schema.json'], 'VECTOR_CLIP2D_SCHEMA')
-    rate(value['fps'])
+    try:
+        rate(value['fps'])
+    except RigError as exc:
+        raise RigError(exc.report['code'], exc.report['message'], stage='vector-clip2d', asset='/fps') from exc
     seen = set()
     for index, track in enumerate(value['tracks']):
         # The property also tells a bone from a shape key with the same ID.

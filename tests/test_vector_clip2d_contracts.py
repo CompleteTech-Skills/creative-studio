@@ -4,8 +4,10 @@ from copy import deepcopy
 import errno
 import io
 import json
+import os
 from pathlib import Path
 import random
+import stat
 import subprocess
 import sys
 import tempfile
@@ -182,7 +184,10 @@ class ShapeTests(ClipCase):
         for numerator, denominator in ((24, 1), (30000, 1001), (24000, 1001), (1, 1000), (1000, 1)):
             validate_contract(edit(clip(), 'fps', dict(numerator=numerator, denominator=denominator)))
         for numerator, denominator in ((1001, 1), (1, 1001)):
-            self.rejects(edit(clip(), 'fps', dict(numerator=numerator, denominator=denominator)), 'ANIMATION_RATE')
+            value = edit(clip(), 'fps', dict(numerator=numerator, denominator=denominator))
+            report = self.rejects(value, 'ANIMATION_RATE', '/fps')
+            self.assertEqual(report['stage'], 'vector-clip2d')
+            self.assertEqual(report['message'], 'Frame rate outside [0.001,1000].')
 
     def test_declared_files_need_portable_unambiguous_paths(self):
         payload = dict(path='notes.json', sha256='a' * 64, bytes=1)
@@ -438,6 +443,11 @@ class CommandTests(unittest.TestCase):
         report = self.rejects('VECTOR_CLIP2D_REFERENCE', None, '--rig', str(self.rig))
         self.assertEqual(report['asset'], '/tracks/0/target')
 
+    def test_invalid_rate_identifies_the_clip_with_a_rig(self):
+        self.write(edit(clip(), 'fps', dict(numerator=1001, denominator=1)))
+        report = self.rejects('ANIMATION_RATE', None, '--rig', str(self.rig))
+        self.assertEqual((report['stage'], report['asset']), ('vector-clip2d', '/fps'))
+
     def test_hostile_json(self):
         text = json.dumps(clip())
         for token in ('NaN', 'Infinity', '-Infinity', '1e999'):
@@ -480,11 +490,31 @@ class CommandTests(unittest.TestCase):
                 report = self.rejects('VECTOR_CLIP2D_FILE')
                 self.assertEqual('Permission denied' in report['message'], isinstance(error, OSError))
 
+    def test_input_paths_must_resolve_as_written(self):
+        present = self.root / 'present'
+        present.mkdir()
+        status, result = self.run_cli('validate', '--file', str(present / '..' / self.document.name),
+                                      '--rig', str(present / '..' / self.rig.name))
+        self.assertEqual((status, result['ok']), (0, True))
+        if os.name == 'posix':
+            for option, path in (('--file', self.document), ('--rig', self.rig)):
+                for bad in (self.root / 'absent' / '..' / path.name, path / '..' / path.name,
+                            str(path) + '/', str(path) + '/.'):
+                    with self.subTest(option=option, path=str(bad)):
+                        document = bad if option == '--file' else self.document
+                        rig_path = bad if option == '--rig' else self.rig
+                        report = self.rejects('VECTOR_CLIP2D_FILE', document, '--rig', str(rig_path))
+                        self.assertIn(option, report['message'])
+                        self.assertNotIn('absent', json.dumps(report))
+
     def test_cli_refuses_symbolic_links_before_opening(self):
         for option, linked in (('--file', self.document), ('--rig', self.rig)):
             with self.subTest(option=option), \
-                    mock.patch.object(Path, 'is_symlink', autospec=True, side_effect=lambda path: path == linked), \
+                    mock.patch.object(vector_clip2d, 'os', wraps=os) as filesystem, \
                     mock.patch.object(vector_clip2d, 'open_payload', wraps=vector_clip2d.open_payload) as opened:
+                filesystem.lstat.side_effect = lambda path: (
+                    mock.Mock(st_mode=stat.S_IFLNK) if Path(path) == linked else os.lstat(path))
+                filesystem.path = os.path
                 report = self.rejects('VECTOR_CLIP2D_FILE', None, '--rig', str(self.rig))
                 self.assertIn(option, report['message'])
                 self.assertEqual(opened.call_args_list, [] if option == '--file' else [
