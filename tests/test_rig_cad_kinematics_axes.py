@@ -1,11 +1,13 @@
 import sys
 import unittest
+from unittest.mock import patch
 from pathlib import Path
 
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
 from rig_models import Geometry, Mesh
+import cad_kinematics_axes as axes
 from cad_kinematics_axes import find_revolute_axes
 
 
@@ -169,6 +171,61 @@ class AxisTests(unittest.TestCase):
             pin = mesh('pin', cylinder(.00906, [-length, length]))
             with self.subTest(length=length):
                 self.assertEqual(len(find_revolute_axes(Geometry([bore, pin]))), expected)
+
+    def test_topology_partition_and_reuse(self):
+        count = 32
+        faces = []
+        for i in range(count):
+            j = (i + 1) % count
+            faces.extend([(i, j, i + count), (j, j + count, i + count)])
+        # Interleave the faces of three disconnected sleeves.
+        vertices = np.concatenate([cylinder(.01, [z - .01, z + .01], count=count)
+                                   for z in (-.04, 0, .04)])
+        triangles = np.array([np.array(face) + k * 2 * count
+                              for face in faces for k in range(3)])
+        parts = [Mesh(str(i), vertices, triangles) for i in range(8)]
+        visits = []
+
+        def record(local_faces, members, indices):
+            visits.append((len(local_faces), len(members)))
+            return original(local_faces, members, indices)
+
+        original = axes._surface_labels
+        with patch.object(axes, '_surface_labels', record):
+            self.assertEqual(len(find_revolute_axes(Geometry(parts[:2]))), 1)
+            pair_visits = sum(n for n, _ in visits)
+            visits.clear()
+            with patch.object(axes, '_sections', wraps=axes._sections) as sections:
+                self.assertEqual(len(find_revolute_axes(Geometry(parts))), 28)
+        self.assertEqual(set(visits), {(len(faces), 2 * count)})
+        # Three components and three directions per mesh. Radial groups
+        # can vary, but total triangle visits should grow only with parts.
+        self.assertEqual(sections.call_count, 3 * 3 * len(parts))
+        self.assertEqual(sum(n for n, _ in visits), 4 * pair_visits)
+
+    def test_topology_budget_stops_before_incomplete_pair(self):
+        count = 16
+        # The short cylinder's axial direction is tried first. Exhausting
+        # work on a later direction must discard that pair's earlier fit.
+        vertices = cylinder(.01, [-.003, .003], count=count)
+        triangles = np.array([(i, (i + 1) % count, i + count) for i in range(count)])
+        parts = [Mesh(str(i), vertices, triangles) for i in range(12)]
+        original = axes._surface_labels
+        with patch.object(axes, '_surface_labels', wraps=original) as scans:
+            first = find_revolute_axes(Geometry(parts), max_pairs=1)
+        self.assertEqual(len(first), 1)
+        # Count partitioning, three projections and each group's edge passes.
+        partition = len(vertices) + 2 * len(triangles)
+        group = len(vertices) + 3 * len(triangles)
+        first_cost = 2 * (partition + 3 * len(vertices)) + scans.call_count * group
+        first_scans = scans.call_count
+        # Stop just before or just after scanning the third part's axial group.
+        for extra in (0, 1):
+            limit = first_cost + partition + len(vertices) + group - 1 + extra
+            with patch.object(axes, '_MAX_TOPOLOGY_WORK', limit), \
+                    patch.object(axes, '_surface_labels', wraps=original) as scans:
+                self.assertEqual(find_revolute_axes(Geometry(parts)), first)
+            self.assertEqual(scans.call_count, first_scans + extra)
 
     def test_limits_and_distant_parts(self):
         geometry, _, _ = fixture()

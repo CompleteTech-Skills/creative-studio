@@ -6,6 +6,7 @@ complex surfaces, partial arcs and sampled meshes may produce no candidate.
 """
 from __future__ import annotations
 
+from functools import lru_cache
 import itertools
 import math
 
@@ -13,6 +14,24 @@ import numpy as np
 
 
 _MIN_ALIGNMENT = math.cos(math.radians(1))
+
+
+# Shared by partitioning, full vertex projections and all three edge passes.
+_MAX_TOPOLOGY_WORK = 12_000_000
+
+
+class _TopologyLimit(Exception):
+    pass
+
+
+class _TopologyBudget:
+    def __init__(self):
+        self.remaining = _MAX_TOPOLOGY_WORK
+
+    def charge(self, work):
+        if work > self.remaining:
+            raise _TopologyLimit
+        self.remaining -= work
 
 
 def _fit(points, direction):
@@ -89,7 +108,7 @@ def _cloud_labels(axial, selected, coordinate_scale):
     return np.searchsorted(heights[cuts] + gaps[cuts] / 2, selected)
 
 
-def _sections(points, direction, vertices, triangles, indices):
+def _sections(points, direction, vertices, triangles, indices, budget):
     """Split distinct concentric radii around a preliminary circle center."""
     origin = points.mean(axis=0)
     basis = np.eye(3)[np.argmin(np.abs(direction))]
@@ -123,6 +142,8 @@ def _sections(points, direction, vertices, triangles, indices):
     groups = np.split(order, cuts)
     fits = []
     boundaries = (sorted_radii[cuts - 1] + sorted_radii[cuts]) / 2
+    if triangles.size:
+        budget.charge(len(vertices))
     full_xy = np.column_stack(((vertices - origin) @ u, (vertices - origin) @ v))
     full_radii = np.linalg.norm(full_xy - solution[:2], axis=1)
     for number, group in enumerate(groups):
@@ -135,6 +156,8 @@ def _sections(points, direction, vertices, triangles, indices):
                 lower = max(lower, boundaries[number - 1])
             if number < len(boundaries):
                 upper = min(upper, boundaries[number])
+            if triangles.size:
+                budget.charge(len(vertices) + 3 * len(triangles))
             members = (full_radii >= lower) & (full_radii <= upper)
             if triangles.size:
                 labels = _surface_labels(triangles, members, indices[group])
@@ -169,17 +192,23 @@ def _surface_labels(triangles, members, indices):
                 parent[root_b] = root_a
     return np.array([root(index) for index in indices])
 
-def _components(mesh, vertex_count, sampled_indices):
-    """Label samples by full-mesh connectivity, or group a point cloud."""
+
+def _components(mesh, points, sampled_indices, budget):
+    """Partition full faces and map sample slots to component-local vertices."""
     triangles = np.asarray(mesh.triangles)
     if triangles.size == 0:
-        return np.zeros(len(sampled_indices), dtype=int)
-    # Do not join components when topology cannot be processed safely.
+        slots = np.arange(len(points))
+        return [(slots, points, triangles, slots)]
+    vertices = np.asarray(mesh.positions)
+    vertex_count = len(vertices)
     if (vertex_count > 1_000_000 or triangles.ndim != 2 or
             triangles.shape[1] != 3 or len(triangles) > 2_000_000 or
-            not np.issubdtype(triangles.dtype, np.integer) or
-            np.any(triangles < 0) or np.any(triangles >= vertex_count)):
-        return None
+            not np.issubdtype(triangles.dtype, np.integer)):
+        return []
+    # Reserve connectivity and partitioning before even validating indices.
+    budget.charge(vertex_count + 2 * len(triangles))
+    if np.any(triangles < 0) or np.any(triangles >= vertex_count):
+        return []
     parent = np.arange(vertex_count)
 
     def root(index):
@@ -194,17 +223,24 @@ def _components(mesh, vertex_count, sampled_indices):
             root_b = root(vertex)
             if root_a != root_b:
                 parent[root_b] = root_a
-    return np.array([root(index) for index in sampled_indices])
-
-
-def _component_sections(points, labels, direction, vertices, triangles, indices):
-    fits = []
-    for label in np.unique(labels):
-        mask = labels == label
-        part = points[mask]
-        if len(part) >= 12:
-            fits.extend(_sections(part, direction, vertices, triangles, indices[mask]))
-    return fits
+    labels = np.array([root(index) for index in sampled_indices])
+    # All three corners share a root, so one lookup identifies each face.
+    face_labels = np.fromiter((root(i) for i in triangles[:, 0]), dtype=int,
+                              count=len(triangles))
+    order = np.argsort(face_labels, kind='stable')
+    sorted_labels = face_labels[order]
+    components = []
+    names, counts = np.unique(labels, return_counts=True)
+    for name in names[counts >= 12]:
+        slots = np.flatnonzero(labels == name)
+        start = np.searchsorted(sorted_labels, name)
+        end = np.searchsorted(sorted_labels, name, side='right')
+        faces = triangles[order[start:end]]
+        ids, inverse = np.unique(faces, return_inverse=True)
+        local = np.searchsorted(ids, sampled_indices[slots])
+        components.append((slots, np.asarray(vertices[ids], dtype=float),
+                           inverse.reshape(faces.shape), local))
+    return components
 
 
 def find_revolute_axes(geometry, *, max_pairs=4096, max_vertices=4096, proximity_m=.001):
@@ -214,6 +250,9 @@ def find_revolute_axes(geometry, *, max_pairs=4096, max_vertices=4096, proximity
     meshes are sampled uniformly by index to ``max_vertices`` per part. Limits
     are explicit because sampling and truncation can miss real joints. Meshed
     parts over one million vertices or two million triangles are skipped.
+    Topology work is capped at 12 million vertex or triangle units across
+    all meshes, including one triangle unit per edge pass. If a pair would
+    exceed the budget, only previously completed pairs are returned.
     """
     if type(max_pairs) is not int or not 0 <= max_pairs <= 4096:
         raise ValueError('max_pairs must be an integer from 0 to 4096')
@@ -233,20 +272,33 @@ def find_revolute_axes(geometry, *, max_pairs=4096, max_vertices=4096, proximity
         if not np.isfinite(points).all():
             prepared.append(None)
             continue
-        labels = _components(mesh, len(values), indices)
-        if labels is None:
-            prepared.append(None)
-            continue
-        triangles = np.asarray(mesh.triangles)
-        vertices = np.asarray(values, dtype=float) if triangles.size else points
-        prepared.append((points, labels, points.min(axis=0), points.max(axis=0),
-                         vertices, triangles, indices))
+        prepared.append((points, points.min(axis=0), points.max(axis=0), indices))
+
+    budget = _TopologyBudget()
+
+    @lru_cache(maxsize=256)
+    def components(index):
+        points, _, _, indices = prepared[index]
+        return _components(meshes[index], points, indices, budget)
+
+    @lru_cache(maxsize=1024)
+    def sections(index, mask_bytes, direction):
+        mask = np.frombuffer(mask_bytes, dtype=bool)
+        points = prepared[index][0]
+        fits = []
+        for slots, vertices, triangles, local in components(index):
+            selected = mask[slots]
+            if np.count_nonzero(selected) >= 12:
+                fits.extend(_sections(points[slots[selected]], np.asarray(direction),
+                                      vertices, triangles, local[selected], budget))
+        return fits
+
     result = []
     for i, j in itertools.islice(itertools.combinations(range(len(meshes)), 2), max_pairs):
         if prepared[i] is None or prepared[j] is None:
             continue
-        a, alabels, amin, amax, avertices, atriangles, aindices = prepared[i]
-        b, blabels, bmin, bmax, bvertices, btriangles, bindices = prepared[j]
+        a, amin, amax, _ = prepared[i]
+        b, bmin, bmax, _ = prepared[j]
         if np.any(amin > bmax + proximity_m) or np.any(bmin > amax + proximity_m):
             continue
         # Keep only vertices near the other part's bounds. Padding accommodates
@@ -254,22 +306,25 @@ def find_revolute_axes(geometry, *, max_pairs=4096, max_vertices=4096, proximity
         padding = max(proximity_m, .2 * max(np.max(amax - amin), np.max(bmax - bmin)))
         amask = np.all((a >= bmin - padding) & (a <= bmax + padding), axis=1)
         bmask = np.all((b >= amin - padding) & (b <= amax + padding), axis=1)
-        aa, aa_labels = a[amask], alabels[amask]
-        bb, bb_labels = b[bmask], blabels[bmask]
+        aa, bb = a[amask], b[bmask]
         if len(aa) < 12 or len(bb) < 12:
             continue
-        directions = []
+        directions = {}
         for points in (aa, bb):
             centered = points - points.mean(axis=0)
             _, vectors = np.linalg.eigh(centered.T @ centered)
-            directions.extend(vectors.T)
+            for direction in vectors.T:
+                if direction[np.argmax(np.abs(direction))] < 0:
+                    direction = -direction
+                directions[tuple(direction)] = direction
         fits = []
-        for direction in directions:
-            if direction[np.argmax(np.abs(direction))] < 0:
-                direction = -direction
-            for fa, fb in itertools.product(
-                    _component_sections(aa, aa_labels, direction, avertices, atriangles, aindices[amask]),
-                    _component_sections(bb, bb_labels, direction, bvertices, btriangles, bindices[bmask])):
+        for key, direction in directions.items():
+            try:
+                first = sections(i, amask.tobytes(), key)
+                second = sections(j, bmask.tobytes(), key)
+            except _TopologyLimit:
+                return result
+            for fa, fb in itertools.product(first, second):
                 pa, ra, ea, alo, ahi, axis_a = fa
                 pb, rb, eb, blo, bhi, axis_b = fb
                 if axis_a @ axis_b < _MIN_ALIGNMENT:
