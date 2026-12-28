@@ -338,6 +338,7 @@ def _animations(document, ids, node_meshes, geometry, parents, scale):
             interpolation = sampler.get('interpolation', 'LINEAR')
             require(interpolation in ('STEP', 'LINEAR', 'CUBICSPLINE'), 'RIG_INTERPOLATION', 'Unsupported interpolation.')
             raw = document.accessor(sampler['output']).astype(float)
+            output = document.json['accessors'][_index(sampler['output'], len(document.json['accessors']), 'accessor')]
             targets = node_meshes.get(node, []) if path == 'weights' else [ids.get(node)]
             require(bool(targets) and all(t is not None for t in targets), 'RIG_ANIMATION_REFERENCE', 'Animation references unavailable geometry or bones.')
             for destination in targets:
@@ -345,6 +346,15 @@ def _animations(document, ids, node_meshes, geometry, parents, scale):
                 require(width > 0 and raw.size == len(times)*width*(3 if interpolation == 'CUBICSPLINE' else 1),
                         'RIG_ANIMATION_VALUES', 'Animation output count does not match its target/time base.')
                 values = raw.reshape(len(times), 3, width) if interpolation == 'CUBICSPLINE' else raw.reshape(len(times), width)
+                component_max = {5120: 127, 5121: 255, 5122: 32767, 5123: 65535}.get(output.get('componentType'))
+                if path == 'rotation' and output.get('normalized', False) and component_max:
+                    keys = values[:, 1] if interpolation == 'CUBICSPLINE' else values
+                    lengths = np.linalg.norm(keys, axis=1)
+                    # Four components rounded by at most half a step give a vector
+                    # error of at most one step, hence the same bound on its norm.
+                    require(np.all(np.abs(lengths-1) <= 1/component_max + 1e-12),
+                            'RIG_QUATERNION', 'Rotation keyframes must be unit quaternions within quantization error.')
+                    keys /= lengths[:, None]
                 if path in ('translation', 'scale') and node not in parents:values = values*scale
                 item = dict(schema_version=1, target=destination, path=path, interpolation=interpolation, times=times.tolist())
                 if interpolation == 'CUBICSPLINE':
