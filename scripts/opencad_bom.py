@@ -132,7 +132,7 @@ def to_csv(rows):
 
 def _markdown(value):
     text = html.escape(str(value), quote=False).replace('\\', '\\\\').replace('|', r'\|')
-    for char in '`*_[]':
+    for char in '`*_[]~':
         text = text.replace(char, '\\' + char)
     return text.replace('\r\n', '\n').replace('\r', '\n').replace('\n', '<br>')
 

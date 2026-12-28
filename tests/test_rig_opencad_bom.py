@@ -90,6 +90,11 @@ class InventoryTests(unittest.TestCase):
         self.assertIn(r'bolt, "A" \|<br>line', markdown)
         self.assertIn(r'\*label\*', to_markdown(inventory([self.part('*label*')])))
 
+    def test_markdown_escapes_tildes_in_all_labels(self):
+        rows = inventory([self.part('~~bolt~~', material='~~steel~~')])
+        self.assertEqual(to_markdown(rows).splitlines()[-1],
+                         r'| \~\~bolt\~\~ | \~\~steel\~\~ | 1 | 2 × 3 × 4 | \~\~bolt\~\~ |')
+
     def test_csv_preserves_lone_carriage_returns(self):
         name = 'bolt\rA'
         material = 'steel\rgrade'
