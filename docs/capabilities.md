@@ -136,6 +136,7 @@ Creative Studio keeps the [hatch-pet skill](../SKILL.md) name. Run scripts from 
 | Check flat pattern panels, seams, tacks and cloth materials. No meshing, sewing or draping. | Contract only | `cloth_pattern.py validate --file FILE` | [Patterns](../references/cloth-pattern-contracts.md) |
 | Check lettering on lines or curves, beveled letters and engraved, raised or cut-out signs. No glyphs, meshes or plates produced. | Contract only | `typography.py validate --file FILE` | [Typography](../references/typography-contracts.md) |
 | Import type 0 and type 1 Standard MIDI files as sequence records with conversion notices. | Works | `midi_smf.read_smf(path)` | [MIDI import](../references/midi-contracts.md#from-and-to-a-midi-file) |
+| Serialize type 0 and 1 MIDI and optionally quantize note starts. | Works | `midi_smf.write_smf`, `midi_smf.quantize_starts` | [MIDI export](../references/midi-contracts.md#from-and-to-a-midi-file) |
 | Check linked sequences, synth patches and score arrangements. No audio synthesis. | Contract only | `midi_seq.py validate --file FILE` | [Music](../references/midi-contracts.md) |
 | Validate 3D editor projects, sessions and runtime state. | Contract only | `editor3d_contracts.py`, `editor3d_adapters.py` | [3D conventions](../references/3d-foundations.md), [editor design](scene-editor/architecture.md) |
 | Author CAD or USD assets with OpenSCAD, FreeCAD, CadQuery/OCP or OpenUSD (`usd-core`). No installation needed today. | Planned | None | [Format scope](../references/model3d/discovery.md) |
