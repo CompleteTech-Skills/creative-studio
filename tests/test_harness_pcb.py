@@ -73,6 +73,19 @@ class ClearanceTests(unittest.TestCase):
         self.assertEqual(len(check_clearances([part], [hole('h', (.501025, 0), .000025)])), 1)
         self.assertEqual(check_clearances([part], [hole('h', (.501025 + 1e-12, 0), .000025)]), [])
 
+    def test_hole_gap_after_translation_along_edge(self):
+        for swap in (False, True):
+            for translation in (0, 2048, -2048):
+                def point(normal, tangent):
+                    return (tangent, normal) if swap else (normal, tangent)
+
+                part = component('a', center=point(0, translation), size=(.002, .002))
+                with self.subTest(swap=swap, translation=translation):
+                    contact = hole('h', point(.001025, translation), .000025)
+                    separated = hole('h', point(.001025 + 1e-12, translation), .000025)
+                    self.assertEqual(len(check_clearances([part], [contact])), 1)
+                    self.assertEqual(check_clearances([part], [separated]), [])
+
     def test_computed_height_contact_and_gap(self):
         a = component('a', z=(0, .3))
         b = component('b', z=(.1 + .2, 1))

@@ -100,10 +100,10 @@ def _overlap(a, b):
 
 def _hole_overlap(part, hole):
     delta = (hole[1][0]-part[1][0], hole[1][1]-part[1][1])
-    dx = max(abs(_dot(delta, part[4][0])) - part[2][0], 0.0)
-    dy = max(abs(_dot(delta, part[4][1])) - part[2][1], 0.0)
-    error = math.hypot(*(_projection_error(part[1], hole[1], axis) for axis in part[4]))
-    return not _greater(math.hypot(dx, dy), hole[2], error)
+    excess = (max(abs(_dot(delta, axis)) - part[2][i] -
+                  _projection_error(part[1], hole[1], axis), 0.0)
+              for i, axis in enumerate(part[4]))
+    return not _greater(math.hypot(*excess), hole[2])
 
 
 def check_clearances(components, holes):
