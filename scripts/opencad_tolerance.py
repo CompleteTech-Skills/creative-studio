@@ -1,0 +1,105 @@
+"""Sampled wall thickness for canonical indexed meshes in meters.
+
+This estimator accepts one closed, consistently outward-wound shell with
+positive signed volume. It assumes that shell bounds an embedded solid: the
+manifold check does not detect self-intersections, nested cavities or overlaps.
+Those geometries, and multiple shells, are not supported. One centroid per
+triangle is cast inward; only the first surface hit with an opposing normal is
+measured. Missing, tangent or non-opposing hits are unresolved. Floating-point
+intersection tolerances can also leave very small features unresolved.
+
+Samples are not a global minimum or a manufacturing certification.
+"""
+import math
+import numbers
+
+import numpy as np
+
+from opencad_manifold import solid_measure_report
+
+
+_MAX_INTERSECTIONS = 1_000_000
+
+
+def wall_thickness_report(mesh, min_wall_mm=1.2, *, max_intersections=_MAX_INTERSECTIONS):
+    """Measure one deterministic inward ray per face, returning millimeters.
+
+    Face IDs index the original triangle array. A violation is a resolved
+    sample strictly below min_wall_mm. Unresolved samples are listed separately;
+    neither an empty violations list nor a sampled minimum certifies a solid.
+    The work budget counts every source-face/target-face intersection, including
+    self pairs, and is checked before topology analysis or ray arrays are made.
+    """
+    if (isinstance(min_wall_mm, (bool, np.bool_)) or not isinstance(min_wall_mm, numbers.Real)
+            or not math.isfinite(min_wall_mm) or min_wall_mm <= 0):
+        raise ValueError('min_wall_mm must be finite and positive')
+    if (isinstance(max_intersections, bool) or not isinstance(max_intersections, int)
+            or not 0 < max_intersections <= _MAX_INTERSECTIONS):
+        raise ValueError('invalid intersection work budget')
+    try:
+        count = len(mesh.triangles)
+    except (AttributeError, TypeError):
+        raise ValueError('expected an indexed mesh') from None
+    if count * count > max_intersections:
+        raise ValueError('intersection work budget exceeded')
+
+    solid = solid_measure_report(mesh)
+    parts = solid['components']
+    if len(parts) != 1 or parts[0]['signed_volume_m3'] is None:
+        raise ValueError('mesh is not a suitable single closed manifold shell')
+    if parts[0]['signed_volume_m3'] <= 0:
+        raise ValueError('shell must have outward winding and positive volume')
+
+    # Normalize to a local unit box to make numerical tolerances scale-relative.
+    positions = np.asarray(mesh.positions, dtype=np.float64)
+    origin = positions[mesh.triangles[0, 0]]
+    local = positions - origin
+    scale = float(np.max(np.abs(local)))
+    if not math.isfinite(scale) or scale <= 0:
+        raise ValueError('mesh scale is not suitable for ray casting')
+    points = local[mesh.triangles] / scale
+    edge1 = points[:, 1] - points[:, 0]
+    edge2 = points[:, 2] - points[:, 0]
+    normals = np.cross(edge1, edge2)
+    lengths = np.linalg.norm(normals, axis=1)
+    if not np.isfinite(lengths).all() or np.any(lengths == 0):
+        raise ValueError('mesh faces are not suitable for ray casting')
+    normals /= lengths[:, None]
+    centers = points[:, 0] + (edge1 + edge2) / 3
+    samples, unresolved, violations = [], [], []
+    eps = 1e-12
+    for source in range(count):
+        direction = -normals[source]
+        pvec = np.cross(direction, edge2)
+        det = np.einsum('ij,ij->i', edge1, pvec)
+        valid = np.abs(det) > eps * lengths
+        inv = np.zeros(count)
+        inv[valid] = 1 / det[valid]
+        tvec = centers[source] - points[:, 0]
+        u = np.einsum('ij,ij->i', tvec, pvec) * inv
+        qvec = np.cross(tvec, edge1)
+        v = np.einsum('j,ij->i', direction, qvec) * inv
+        distance = np.einsum('ij,ij->i', edge2, qvec) * inv
+        valid &= (u >= -eps) & (v >= -eps) & (u + v <= 1 + eps) & (distance > eps)
+        valid[source] = False
+        candidates = np.flatnonzero(valid)
+        if not len(candidates):
+            unresolved.append(dict(source_face=source, reason='no forward hit'))
+            continue
+        hit = int(candidates[np.argmin(distance[candidates])])
+        if np.dot(normals[source], normals[hit]) >= -eps:
+            unresolved.append(dict(source_face=source, reason='first hit is not opposing', hit_face=hit))
+            continue
+        thickness = float(distance[hit] * scale * 1000)
+        if not math.isfinite(thickness):
+            unresolved.append(dict(source_face=source, reason='distance outside finite range', hit_face=hit))
+            continue
+        sample = dict(source_face=source, hit_face=hit, thickness_mm=thickness)
+        samples.append(sample)
+        if thickness < min_wall_mm:
+            violations.append(sample.copy())
+    minimum = min(samples, key=lambda item: item['thickness_mm']) if samples else None
+    return dict(kind='opencad-sampled-wall-thickness', min_wall_mm=float(min_wall_mm),
+                sampled_minimum_mm=minimum['thickness_mm'] if minimum else None,
+                minimum_sample=minimum, samples=samples, unresolved_samples=unresolved,
+                violations=violations, global_minimum_certified=False)
