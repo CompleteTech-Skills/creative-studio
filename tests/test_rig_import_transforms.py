@@ -198,7 +198,7 @@ class RigBindShapeScaleTests(unittest.TestCase):
 
     def synthetic(self, size, offset, delta=0, linear=0, *, x_scale=1, y_delta=0, child_x=None,
                   y_columns=None, child_weight=1, vertices=None, x_shear=0, morphs=(), animation=None,
-                  child_scale=1, child_y=None, interpolation='LINEAR'):
+                  child_scale=1, child_y=None, interpolation='LINEAR', root_rotation=None):
         builder = GltfBuilder()
         positions = builder.accessor(vertices or [[0, 0, 0], [size, 0, 0], [0, size, 0]], 'VEC3', bounds=True)
         joints = builder.accessor([[0, 0, 0, 0]]*2 + [[0, 1, 0, 0]], 'VEC4', 5123)
@@ -225,6 +225,8 @@ class RigBindShapeScaleTests(unittest.TestCase):
                                    dict(translation=child, scale=[child_scale, 1, 1]), dict(mesh=0, skin=0)],
                             skins=[dict(joints=[0, 1], inverseBindMatrices=builder.accessor(inverse, 'MAT4'))],
                             scenes=[dict(nodes=[0, 2])])
+        if root_rotation is not None:
+            builder.json['nodes'][0]['rotation'] = root_rotation
         if morphs:
             mesh = builder.json['meshes'][0]
             mesh['primitives'][0]['targets'] = [
@@ -239,6 +241,16 @@ class RigBindShapeScaleTests(unittest.TestCase):
         path = self.root/'synthetic.glb'
         builder.write(path)
         return path
+
+    def test_joint_motion_parallel_slide_preserves_thin_face(self):
+        # The float32 inverse of .1 shifts the tip by only 1.49e-9 in Y.
+        # Even on a diagonal base the whole slide preserves the altitude.
+        for slope in (0, 1):
+            with self.subTest(slope=slope):
+                path = self.synthetic(1, 0, child_y=.1,
+                                      vertices=[[0, 0, 0], [1, slope, 0], [0, .001, 0]],
+                                      animation=(1, 'translation', [[0, .1, 0], [2, .1+2*slope, 0]]))
+                self.assertTrue(load_character_model(path).clips)
 
     def test_joint_motion_checks_winding_between_keys(self):
         vertices = [[0, 0, 0], [1000, 0, 0], [0, 1, 0]]
@@ -315,6 +327,54 @@ class RigBindShapeScaleTests(unittest.TestCase):
         with self.assertRaises(RigError) as caught:
             load_character_model(source)
         self.assertEqual(caught.exception.report['code'], 'RIG_BIND_SHAPE')
+
+    def test_scale_direction_limits_inverse_translation_error(self):
+        # Rounding -10.1 to float32 introduces a Y error of about 3.81e-7.
+        for node in (0, 1):
+            with self.subTest(node=node):
+                safe = self.synthetic(1, 0, child_y=10.1,
+                                      animation=(node, 'scale', [[1, 1, 1], [1000, 1, 1]]))
+                self.assertTrue(load_character_model(safe).clips)
+                unsafe = self.synthetic(1, 0, child_y=-10.1,
+                                        animation=(node, 'scale', [[1, 1, 1], [1, 1000, 1]]))
+                with self.assertRaises(RigError) as caught:
+                    load_character_model(unsafe)
+                self.assertEqual(caught.exception.report['code'], 'RIG_BIND_SHAPE')
+
+    def test_scale_direction_in_rotated_joint_frame(self):
+        # Both world components change, but the error lies on local Y.
+        turn = axis_angle([0, 0, 1], np.pi/4).tolist()
+        for end in ([1000, 1, 1], [1, 1000, 1]):
+            path = self.synthetic(1, 0, child_y=-10.1, root_rotation=turn,
+                                  animation=(1, 'scale', [[1, 1, 1], end]))
+            if end[0] == 1000:
+                self.assertTrue(load_character_model(path).clips)
+            else:
+                with self.assertRaises(RigError) as caught:
+                    load_character_model(path)
+                self.assertEqual(caught.exception.report['code'], 'RIG_BIND_SHAPE')
+
+    def test_scale_direction_preserves_stationary_edges(self):
+        # Even the scalar displacement bound passes (9.54e-5). Winding
+        # must account for the fact that the child tip has no local X.
+        path = self.synthetic(1, 0, child_y=3.1,
+                              animation=(1, 'scale', [[1, 1, 1], [1000, 1, 1]]))
+        self.assertTrue(load_character_model(path).clips)
+
+    def test_scale_direction_limits_morph_only_error(self):
+        # The base is in XZ. Only the morph exposes the Y column mismatch.
+        vertices = [[0, 0, 0], [1, 0, 0], [0, 0, 1]]
+        morphs = [([[0, 0, 0]]*2 + [[0, .1, 0]], 0)]
+        for node in (0, 1):
+            with self.subTest(node=node):
+                safe = self.synthetic(1, 0, vertices=vertices, y_delta=1e-6, morphs=morphs,
+                                      animation=(node, 'scale', [[1, 1, 1], [1000, 1, 1]]))
+                self.assertTrue(load_character_model(safe).clips)
+                unsafe = self.synthetic(1, 0, vertices=vertices, y_delta=1e-6, morphs=morphs,
+                                        animation=(node, 'scale', [[1, 1, 1], [1, 1000, 1]]))
+                with self.assertRaises(RigError) as caught:
+                    load_character_model(unsafe)
+                self.assertEqual(caught.exception.report['code'], 'RIG_BIND_SHAPE')
 
     def test_animated_joint_or_ancestor_scale_cannot_amplify_bind_error(self):
         # At the final key, the source and baked vertices differ by two units.

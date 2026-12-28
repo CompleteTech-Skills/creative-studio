@@ -696,6 +696,46 @@ def _preserves_morph_winding(triangles, baked, shifts, morph_edges):
     return True
 
 
+def _directional_error(vectors, gains):
+    """Bound each error through every clip, including the rest pose."""
+    lengths = np.hypot.reduce(vectors, axis=1)
+    bound = lengths.copy()
+    for gain, changes in gains:
+        if gain <= 1:
+            continue
+        limit = lengths*gain
+        if changes is not None:
+            # Propagate a box around the signed vector, from joint to root.
+            # Change basis before applying scale so an unchanged local axis
+            # stays unchanged even if the rest parent is rotated.
+            center, radius = vectors, np.zeros_like(vectors)
+            for inverse, mid, spread, axes in changes:
+                center = center @ inverse.T
+                radius = radius @ np.abs(inverse.T)
+                radius = radius*(np.abs(mid)+spread) + np.abs(center)*spread
+                center = (center*mid) @ axes.T
+                radius = radius @ np.abs(axes.T)
+            limit = np.minimum(limit, np.hypot.reduce(np.abs(center)+radius, axis=1))
+        bound = np.maximum(bound, limit)
+    return bound
+
+
+def _directional_drift(differences, positions, skin, morphs, rows, amplification):
+    """Refine only vertices whose scalar gain could exceed the mesh limit."""
+    indices, weights = skin.indices[rows], skin.weights[rows]
+    drift = np.zeros(len(rows))
+    for j in np.unique(indices[weights != 0]):
+        mass = np.where(indices == j, weights, 0.).sum(axis=1, dtype=float)
+        used = mass != 0
+        vertices = rows[used]
+        linear, offset = differences[j, :, :3], differences[j, :, 3]
+        bound = _directional_error(positions[vertices] @ linear.T + offset, amplification[j])
+        for values, _ in morphs:
+            bound += 2*_directional_error(values[vertices] @ linear.T, amplification[j])
+        drift[used] += mass[used]*bound
+    return drift
+
+
 def _bind_bake_preserves_positions(shapes, positions, skin, baked, triangles, morphs, amplification=None):
     """Limit weighted bind errors to 0.01% of the transformed base mesh span."""
     require(skin.indices.min() >= 0 and skin.indices.max() < len(shapes),
@@ -706,6 +746,10 @@ def _bind_bake_preserves_positions(shapes, positions, skin, baked, triangles, mo
     if not np.any(differences):
         return True
     limit = 1e-4 * np.max(np.ptp(baked, axis=0))
+    factors = np.ones(len(shapes))
+    if amplification:
+        for j, gains in enumerate(amplification):
+            factors[j] = np.max([1.] + [gain for gain, _ in gains])
     # Add signed weighted errors to the reference edges to recover the
     # source edges without introducing a common world translation.
     shifts = np.zeros_like(baked)
@@ -731,10 +775,14 @@ def _bind_bake_preserves_positions(shapes, positions, skin, baked, triangles, mo
                 bound += 2 * np.hypot.reduce(change, axis=1)
                 if amount:
                     default_shifts[batch] += change * (weights[:, None] * amount)
-            factor = 1 if amplification is None else amplification[skin.indices[batch, k]]
-            drift += bound * weights * factor
-        if not np.all(drift <= limit):
-            return False
+            drift += bound * weights * factors[skin.indices[batch, k]]
+        failed = np.flatnonzero(~(drift <= limit))
+        if len(failed):
+            if not amplification or not np.any(factors > 1):
+                return False
+            refined = _directional_drift(differences, positions, skin, morphs, start+failed, amplification)
+            if not np.all(refined <= limit):
+                return False
     if not _preserves_winding(triangles, baked, shifts):
         return False
     if morphs and not _preserves_morph_winding(
@@ -799,28 +847,38 @@ def _bind_motion(clips, ids, nodes, parents, world, scale):
 
         # Factor W(t) W(rest)^-1 into local changes conjugated by each
         # rest parent. Static links cancel, including nonuniform scales.
+        # Keep the scalar gain for a cheap first pass. When rotations
+        # are fixed, also retain the local changes in joint-to-root order.
         factors = {}
         for i in ids:
             parent = parents.get(i)
-            factor = factors.get(parent, 1.)
+            factor, changes = factors.get(parent, (1., ()))
             local = tracks.get(i, {})
             if 'scale' in local or 'rotation' in local:
                 ratios = (_curve_controls(local['scale']) / nodes[i].get('scale', [1., 1., 1.])
                           if 'scale' in local else np.ones((1, 3)))
                 gain = np.max(np.abs(ratios))
-                if parent is not None:
-                    axes = world[parent][:3, :3]
-                    rest = qmatrix(nodes[i].get('rotation', IDENTITY_Q))
-                    rotation = _constant_rotation(local.get('rotation'), rest)
-                    if rotation is None:
-                        gain *= np.linalg.cond(axes)
-                    elif np.any(ratios != ratios[:, :1]) or not np.array_equal(rest, rotation):
+                axes = world[parent][:3, :3] if parent is not None else np.eye(3)
+                rest = qmatrix(nodes[i].get('rotation', IDENTITY_Q))
+                rotation = _constant_rotation(local.get('rotation'), rest)
+                if rotation is None:
+                    gain *= np.linalg.cond(axes)
+                    changes = None
+                else:
+                    inverse = np.linalg.inv(axes @ rest)
+                    animated = axes @ rotation
+                    if parent is not None and (np.any(ratios != ratios[:, :1])
+                                               or not np.array_equal(rest, rotation)):
                         # The norm of an interpolated matrix is bounded by
                         # the largest norm at its Bezier controls.
-                        changes = ((axes @ rotation) * ratios[:, None, :]) @ np.linalg.inv(axes @ rest)
-                        gain = np.linalg.norm(changes, ord=2, axis=(1, 2)).max()
+                        controls = (animated * ratios[:, None, :]) @ inverse
+                        gain = np.linalg.norm(controls, ord=2, axis=(1, 2)).max()
+                    if changes is not None:
+                        mid = (ratios.min(axis=0) + ratios.max(axis=0))/2
+                        spread = np.max(np.abs(ratios-mid), axis=0)
+                        changes = ((inverse, mid, spread, animated),) + changes
                 factor *= gain
-            factors[i] = factor
+            factors[i] = factor, changes
         if tracks:
             # Primitives sharing a skeleton revisit the same time intervals.
             @lru_cache(maxsize=1024)
@@ -866,17 +924,26 @@ def _local_motion(node, tracks, lo, hi):
     """Center transform, bounds on linear and translation deviations, and norm."""
     if not tracks:
         matrix = node_matrix(node)
-        return matrix[:3, :3], matrix[:3, 3], 0., 0., np.linalg.norm(matrix[:3, :3], 2)
+        return matrix[:3, :3], matrix[:3, 3], 0., 0., None, np.linalg.norm(matrix[:3, :3], 2)
 
-    def bounds(path, default):
+    def controls(path, default):
         if path not in tracks:
-            return np.asarray(node.get(path, default)), 0.
-        controls = _interval_controls(tracks[path], lo, hi)
-        center = (controls.min(axis=0) + controls.max(axis=0))/2
-        return center, np.linalg.norm(controls-center, axis=1).max()
+            return np.asarray(node.get(path, default))[None, :]
+        return _interval_controls(tracks[path], lo, hi)
 
-    translation, dt = bounds('translation', [0., 0., 0.])
-    scale, ds = bounds('scale', [1., 1., 1.])
+    translations = controls('translation', [0., 0., 0.])
+    translation = (translations.min(axis=0) + translations.max(axis=0))/2
+    dt = np.linalg.norm(translations-translation, axis=1).max()
+    slide = None
+    track = tracks.get('translation')
+    if (track is not None and dt and track['interpolation'] == 'LINEAR' and len(translations) == 2
+            and track['times'][0] <= lo and hi <= track['times'][-1]):
+        # One linear segment. Keep its signed coefficient for time in [-1, 1].
+        slide = (translations[1]-translations[0])/2
+        dt = 0.
+    scales = controls('scale', [1., 1., 1.])
+    scale = (scales.min(axis=0) + scales.max(axis=0))/2
+    ds = np.max(np.abs(scales-scale), axis=0)
     rotation, dr = node.get('rotation', IDENTITY_Q), 0.
     if 'rotation' in tracks:
         track = tracks['rotation']
@@ -894,11 +961,13 @@ def _local_motion(node, tracks, lo, hi):
             # A convex quaternion cone of half-angle theta bounds rotation
             # matrix differences by 2 sin(theta), at most twice the chord.
             dr = min(2., 2*np.max(np.linalg.norm(q-rotation, axis=1)))
-    size = np.max(np.abs(scale))
-    return qmatrix(rotation)*scale, translation, ds + dr*size, dt, size + ds
+    # Fixed rotation preserves the length of the per-axis scale error.
+    # With rotation motion, use the operator norm of each difference.
+    deviation = ds if not dr else np.max(ds) + dr*np.max(np.abs(scale))
+    return qmatrix(rotation)*scale, translation, deviation, dt, slide, np.max(np.abs(scales))
 
 
-def _edge_agreement(edges, errors, radii, uncertainty, condition=1., depth=0):
+def _edge_agreement(edges, errors, radii, uncertainty, condition=1., depth=0, slide=None):
     """Prove agreement for a box of morph weights and an interval of time.
 
     Rows are the base and the morph coefficients of the two triangle edges.
@@ -913,8 +982,15 @@ def _edge_agreement(edges, errors, radii, uncertainty, condition=1., depth=0):
     ra, rb = radii[0] + 2*(lengths(edges[1:]) + radii[1:]).sum(axis=0)
     ea, eb = lengths(errors[0]) + uncertainty[0] + 2*(lengths(errors[1:]) + uncertainty[1:]).sum(axis=0)
     la, lb = lengths(a), lengths(b)
+    margin = lengths(np.cross(a, b))
+    if slide is not None:
+        # Expand (a + t*u) x (b + t*v) before taking lengths. Motion
+        # parallel to the opposite edge contributes no linear term.
+        u, v = slide
+        margin -= lengths(np.cross(a, v) + np.cross(u, b)) + lengths(np.cross(u, v))
+        la, lb = la + lengths(u), lb + lengths(v)
     error = ea*(lb+rb) + eb*(la+ra) + ea*eb
-    margin = lengths(np.cross(a, b)) - ra*lb - rb*la - ra*rb
+    margin -= ra*lb + rb*la + ra*rb
     if not np.all(np.isfinite(error) & np.isfinite(margin)):
         return False
     uncertain = (error > 0) & (margin <= condition*error)
@@ -925,6 +1001,8 @@ def _edge_agreement(edges, errors, radii, uncertainty, condition=1., depth=0):
     # Split the most influential weight, retaining the same [-2,2]
     # parameterization in each half. Only revisit unresolved faces.
     edges, errors = edges[:, :, uncertain], errors[:, :, uncertain]
+    if slide is not None:
+        slide = slide[:, uncertain]
     radii, uncertainty = radii[:, :, uncertain], uncertainty[:, :, uncertain]
     influence = lengths(edges[1:]) + lengths(errors[1:]) + radii[1:] + uncertainty[1:]
     index = 1 + np.argmax(influence.sum(axis=(1, 2)))
@@ -940,7 +1018,7 @@ def _edge_agreement(edges, errors, radii, uncertainty, condition=1., depth=0):
 
     for sign in (-1, 1):
         if not _edge_agreement(half(edges, sign), half(errors, sign), half(radii, 1),
-                               half(uncertainty, 1), condition, depth+1):
+                               half(uncertainty, 1), condition, depth+1, slide):
             return False
     return True
 
@@ -1011,7 +1089,7 @@ def _animated_winding(triangles, positions, morphs, skin, shapes, joints, nodes,
             error = weighted_edges(shapes[j]-shapes[0])
             mass = np.zeros(edges.shape[:-1])
             mass[0] = (weights[faces[:, 1:]] - weights[faces[:, :1]]).T
-            base[i] = edges, error, mass, np.zeros_like(mass), np.zeros_like(mass)
+            base[i] = edges, error, mass, np.zeros_like(mass), np.zeros_like(mass), np.zeros_like(edges[0])
         if not any(np.any(data[1]) for data in base.values()):
             continue
 
@@ -1028,20 +1106,28 @@ def _animated_winding(triangles, positions, morphs, skin, shapes, joints, nodes,
             for i in order:
                 if i not in pending:
                     continue
-                edge, error, mass, radius, uncertainty = pending.pop(i)
-                linear, translation, dl, dt, size = local_motion(i, lo, hi)
-                radius = size*radius + dl*np.linalg.norm(edge, axis=-1) + dt*np.abs(mass)
-                uncertainty = size*uncertainty + dl*np.linalg.norm(error, axis=-1)
+                edge, error, mass, radius, uncertainty, slide = pending.pop(i)
+                linear, translation, dl, dt, velocity, size = local_motion(i, lo, hi)
+                radius = size*radius + np.linalg.norm(dl*edge, axis=-1) + dt*np.abs(mass)
+                uncertainty = size*uncertainty + np.linalg.norm(dl*error, axis=-1)
+                # Only the base has translation mass. A changing parent
+                # linear map can also perturb the inherited slide.
+                radius[0] += np.linalg.norm(dl*slide, axis=-1)
+                slide = slide @ linear.T
+                if velocity is not None:
+                    slide += mass[0, ..., None]*velocity
                 edge = edge @ linear.T + mass[..., None]*translation
-                contribution = edge, error @ linear.T, mass, radius, uncertainty
+                contribution = edge, error @ linear.T, mass, radius, uncertainty, slide
                 parent = parents.get(i)
                 if parent in pending:
                     contribution = tuple(a+b for a, b in zip(pending[parent], contribution))
                 pending[parent] = contribution
-            edge, error, mass, radius, uncertainty = next(iter(pending.values()))
-            if _edge_agreement(edge, error, radius + offset*np.abs(mass), uncertainty, condition):
+            edge, error, mass, radius, uncertainty, slide = next(iter(pending.values()))
+            moving = np.any(slide)
+            if _edge_agreement(edge, error, radius + offset*np.abs(mass), uncertainty,
+                               condition, slide=slide if moving else None):
                 return True
-            if depth >= 32 or lo == hi or not (np.any(radius) or np.any(uncertainty)):
+            if depth >= 32 or lo == hi or not (moving or np.any(radius) or np.any(uncertainty)):
                 return False
             left, right = times.searchsorted(lo, side='right'), times.searchsorted(hi)
             mid = times[(left+right)//2] if left < right else (lo+hi)/2
@@ -1181,9 +1267,7 @@ def _gltf_model(path, *, scale=1., limits=None, source_reader=None, _animation_t
     nodes = document.json['nodes']
     motion = list(_bind_motion(clips, ids, nodes, parents, world, scale)) if binds else []
     for shapes, joints, positions, matrices, skin, triangles, deltas in binds:
-        amplification = np.ones(len(joints))
-        for _, factors, _ in motion:
-            amplification = np.maximum(amplification, [factors[j] for j in joints])
+        amplification = [[factors[j] for _, factors, _ in motion] for j in joints]
         require(_consistent_bind_shapes(shapes, [world[j] for j in joints], positions,
                                         matrices, skin, triangles, deltas, amplification)
                 and (np.all(shapes == shapes[0]) or all(
