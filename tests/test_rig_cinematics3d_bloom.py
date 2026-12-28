@@ -117,6 +117,33 @@ class BloomTests(unittest.TestCase):
                     result = apply_effect(source, doc, alpha='straight')
                     self.assertAlmostEqual(result[1, 1, 0], 3 / 9)
 
+    def test_signed_hdr_threshold_survives_cancellation(self):
+        image = frame(3)[:1]
+        image[0, 0, :2] = [2**55, 0]
+        image[0, 2, :2] = [-2**55, 2**54]
+        for doc, area in ((effect('glow', threshold=1, radius_pixels=1), 9),
+                          (effect('bloom', threshold=1, strength=1), 81)):
+            for coverage in (1, .375):
+                image[0, ::2, 3] = coverage
+                for alpha in ('straight', 'premultiplied'):
+                    source = image.copy()
+                    if alpha == 'premultiplied':
+                        source[..., :3] *= source[..., 3:4]
+                    for pixels in (source, source.transpose(1, 0, 2)):
+                        with self.subTest(area=area, coverage=coverage, alpha=alpha, shape=pixels.shape):
+                            result = apply_effect(pixels, doc, alpha=alpha)
+                            # Opposite red sources cancel, leaving corrections of -1 and +2.
+                            self.assertEqual(result[..., 0].flat[1], coverage / area)
+
+    def test_signed_hdr_near_threshold(self):
+        image = frame(3)[:1]
+        image[0, 0, 0] = 2
+        image[0, 2, :2] = [-2**52, np.nextafter(1., 2.)]
+        doc = effect('glow', threshold=1, radius_pixels=1)
+        result = apply_effect(image, doc, alpha='straight')
+        # The negative source extracts -2**52 / (2**52 + 1).
+        self.assertEqual(result[0, 1, 0], 1 / (9 * (2**52 + 1)))
+
     def test_signed_windows_at_edges(self):
         image = frame(5)[:, :4]
         image[..., 1] = 1
