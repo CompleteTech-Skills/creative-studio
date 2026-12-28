@@ -1,0 +1,93 @@
+"""Straight SVG extrusion: fill, manifoldness, diagnostics and interchange."""
+import collections
+from pathlib import Path
+import sys
+import tempfile
+import unittest
+
+import numpy as np
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
+from vector_svg import IDENTITY, parse_svg
+from vector_svg_extrude import extrude_shape
+from model3d_interchange import export_mesh
+from rig_import import load_character_model
+
+
+def shape(path, rule='evenodd'):
+    svg = f'<svg xmlns="http://www.w3.org/2000/svg" width="20" height="20"><path fill-rule="{rule}" d="{path}"/></svg>'
+    return parse_svg(svg.encode()).layers[0].node
+
+
+def path_for(rings):
+    return ' '.join('M ' + ' L '.join(f'{x} {y}' for x, y in ring) + ' Z' for ring in rings)
+
+
+OUTER = [(0,0),(10,0),(10,10),(0,10)]
+HOLE1 = [(1,1),(1,3),(3,3),(3,1)]
+HOLE2 = [(6,5),(6,8),(9,8),(9,5)]
+
+
+class ExtrusionTests(unittest.TestCase):
+    def verify_mesh(self, geometry, expected):
+        mesh = geometry.meshes[0]
+        edges = collections.Counter((int(a), int(b)) for face in mesh.triangles
+                                    for a,b in zip(face, list(face[1:])+[face[0]]))
+        self.assertTrue(edges)
+        for (a,b), count in edges.items():
+            self.assertEqual(count, 1)
+            self.assertEqual(edges[b,a], 1)
+        p = mesh.positions
+        volume = sum(np.dot(p[a], np.cross(p[b], p[c])) for a,b,c in mesh.triangles) / 6
+        self.assertAlmostEqual(volume, expected)
+
+    def test_two_holes_reversed_rings_mirror_and_roundtrip(self):
+        for reverse in (False, True):
+            for matrix in (IDENTITY, (-1,0,0,1,12,2)):
+                rings = [list(reversed(r)) if reverse else r for r in (OUTER, HOLE1, HOLE2)]
+                with self.subTest(reverse=reverse, matrix=matrix):
+                    geometry = extrude_shape(shape(path_for(rings)), matrix, .01, .02)
+                    self.verify_mesh(geometry, 87 * .01**2 * .02)
+                    with tempfile.TemporaryDirectory() as tmp:
+                        target = Path(tmp)/'out'
+                        export_mesh(geometry, target)
+                        reopened = load_character_model(target/'model.glb').geometry
+                        self.verify_mesh(reopened, 87 * .01**2 * .02)
+                        self.assertEqual(reopened.triangle_count, geometry.triangle_count)
+
+    def test_nonzero_and_nested_island(self):
+        same = list(reversed(HOLE1))
+        island = [(1.5,1.5),(2.5,1.5),(2.5,2.5),(1.5,2.5)]
+        for rule, rings, area in [('nonzero', [OUTER,same],100),
+                                  ('evenodd',[OUTER,same],96),
+                                  ('nonzero',[OUTER,HOLE1,island],97)]:
+            with self.subTest(rule=rule):
+                self.verify_mesh(extrude_shape(shape(path_for(rings),rule), IDENTITY, .1, .2), area*.1**2*.2)
+
+    def test_transform_scale_and_explicit_close(self):
+        item = shape('M1 2 L4 2 L4 5 L1 5 L1 2 Z')
+        geometry = extrude_shape(item, (2,0,0,3,7,-2), .01, .2)
+        vertices = {tuple(v) for v in geometry.meshes[0].positions}
+        self.assertIn((.09, -.04, 0), vertices)
+        self.assertIn((.15, -.13, .2), vertices)
+        self.verify_mesh(geometry, 9 * 6 * .01**2 * .2)
+
+    def test_diagnostics(self):
+        for data, message in [('M0 0 L2 0 L0 2', '(?i)open'),
+                              ('M0 0 C1 0 1 1 0 1 Z', '(?i)curv'),
+                              ('M0 0 L2 2 L0 2 L2 0 Z', 'intersect'),
+                              (path_for([OUTER,[(0,1),(2,1),(2,2),(0,2)]]), 'touch')]:
+            with self.subTest(data=data), self.assertRaisesRegex(ValueError, message):
+                extrude_shape(shape(data), IDENTITY, .1, .2)
+        for scale, depth in [(0,.2),(.1,0),(float('nan'),.2)]:
+            with self.assertRaises(ValueError):
+                extrude_shape(shape(path_for([OUTER])), IDENTITY, scale, depth)
+
+    def test_budget(self):
+        ring = [(i, i*i) for i in range(257)]
+        with self.assertRaisesRegex(ValueError, 'many|limit|budget'):
+            extrude_shape(shape(path_for([ring])), IDENTITY, .001, .1)
+
+
+if __name__ == '__main__':
+    unittest.main()
