@@ -8,6 +8,15 @@ from itertools import groupby
 import math
 
 
+def _length_error_bound(a, b, measured):
+    """Bound the error in a positive edge length without rounding a square root."""
+    dx, dy = (Fraction(end) - Fraction(start) for start, end in zip(a, b))
+    length = Fraction(measured)
+    # |true - length| = |true² - length²| / (true + length).
+    # The longer coordinate displacement is a lower bound on true.
+    return abs(dx * dx + dy * dy - length * length) / (max(abs(dx), abs(dy)) + length)
+
+
 def _simple_contour(points):
     """Reject crossings, nonadjacent contacts and adjacent retracing."""
     edges = list(zip(points, points[1:]))
@@ -61,7 +70,8 @@ def plan_holding_tabs(contour, pass_depths, tab_centers_mm, tab_width_mm, tab_he
     and earlier passes must not cut below the tab top. Vertical segments at
     boundaries represent the rectangular transitions. Tab widths and heights
     must be representable to within a relative error of 1e-9. Boundary
-    positions must be accurate to within 1e-9 times the tab width.
+    positions must be accurate to within 1e-9 times the tab width. The
+    preview rejects tabs if edge length rounding could exceed that tolerance.
     """
     def number(value):
         if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
@@ -120,12 +130,14 @@ def plan_holding_tabs(contour, pass_depths, tab_centers_mm, tab_width_mm, tab_he
     if not centers:
         return shallow + [[(x, y, depths[-1]) for x, y in clean]]
 
-    # Keep unrounded sums of the measured lengths for boundary validation.
-    # A short tab can be much smaller than the precision of a long prefix.
+    # Exact sums preserve short offsets, but math.dist can already have
+    # rounded each length. Track that uncertainty separately.
     prefixes = [Fraction(0)]
+    prefix_errors = [Fraction(0)]
     cumulative = [0.0]
-    for length in lengths:
+    for a, b, length in zip(clean, clean[1:], lengths):
         prefixes.append(prefixes[-1] + Fraction(length))
+        prefix_errors.append(prefix_errors[-1] + _length_error_bound(a, b, length))
         cumulative.append(cumulative[-1] + length)
     # Use the same perimeter for wrapping and the closing vertex even when
     # sum() is more accurate than the running additions above.
@@ -186,7 +198,17 @@ def plan_holding_tabs(contour, pass_depths, tab_centers_mm, tab_width_mm, tab_he
             for start, end, emitted in zip(clean[edge], clean[edge + 1], (x, y)):
                 intended = fraction * (Fraction(end) - Fraction(start))
                 error.append(Fraction(emitted) - Fraction(start) - intended)
-            if math.hypot(*error) > width * 1e-9:
+            # Charge only the part of the edge traversed to this boundary.
+            # A start wrapped backwards uses the suffix from here to the seam.
+            edge_error = prefix_errors[edge + 1] - prefix_errors[edge]
+            if wrap == -1:
+                uncertainty = prefix_errors[-1] - prefix_errors[edge + 1]
+                uncertainty += abs(1 - fraction) * edge_error
+            else:
+                uncertainty = prefix_errors[edge] + wrap * prefix_errors[-1]
+                uncertainty += abs(fraction) * edge_error
+            remaining = Fraction(width) / 10**9 - uncertainty
+            if remaining < 0 or sum(e * e for e in error) > remaining * remaining:
                 raise ValueError('tab boundary displaced by rounding')
             if z == tab_top:
                 run += 1

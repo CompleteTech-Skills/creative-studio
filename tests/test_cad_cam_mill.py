@@ -144,6 +144,32 @@ class HoldingTabsTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             plan_holding_tabs(contour, [-3], [n + 8], 4, 1)
 
+    def test_reject_shift_from_rounded_edge_length(self):
+        n = 2**53
+        rectangle = [(-1, 0), (n, 0), (n, 16), (-1, 16), (-1, 0)]
+        # The first edge measures n + 1. Rounding it to n puts the tab
+        # at Y=6..10 instead of Y=5..9, with no change in width.
+        with self.subTest(edge='horizontal'), self.assertRaises(ValueError):
+            plan_holding_tabs(rectangle, [-3], [n + 8], 4, 1)
+        # Both long edges lose 1 mm from the perimeter used for wrapping.
+        with self.subTest(edge='seam'), self.assertRaises(ValueError):
+            plan_holding_tabs(rectangle, [-3], [2 * n + 28], 16, 1)
+
+        # The coordinate differences are exact but the hypotenuse rounds
+        # down to n, losing almost a quarter millimeter.
+        rise = 2**26
+        diagonal = [(0, 0), (n, rise), (n, rise + 16), (0, 16), (0, 0)]
+        with self.subTest(edge='diagonal'), self.assertRaises(ValueError):
+            plan_holding_tabs(diagonal, [-3], [n + 8], 4, 1)
+        with self.subTest(edge='inside diagonal'), self.assertRaises(ValueError):
+            plan_holding_tabs(diagonal, [-3], [n // 2], 4, 1)
+
+        # At center zero, the start is measured back from the seam.
+        # Errors in the two long edges cancel out of that distance.
+        final, = plan_holding_tabs(rectangle, [-3], [0], 8, 1)
+        self.assertIn((-1, 4, -2), final)
+        self.assertIn((3, 0, -2), final)
+
     def test_reject_compensating_width_errors(self):
         shifted = [(x + 2**53, y) for x, y in SQUARE]
         # The two runs measure 4 and 2, preserving only the total width.
