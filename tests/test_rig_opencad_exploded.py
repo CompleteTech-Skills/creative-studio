@@ -3,6 +3,7 @@ import math
 import unittest
 import sys
 import subprocess
+from fractions import Fraction
 from unittest import mock
 from pathlib import Path
 
@@ -450,6 +451,24 @@ class ExplodedTests(unittest.TestCase):
         ]
         with self.assertRaisesRegex(ValueError, 'clearance'):
             explode(parts, clearance=1, max_moves=2)
+
+    def test_clearance_when_gap_subtraction_rounds_up(self):
+        clearance = 2**54
+        for sign in (1, -1):
+            with self.subTest(sign=sign):
+                def box(lo, hi):
+                    a, b = sorted((sign * lo, sign * hi))
+                    return [[a, 0, 0], [b, 1, 1]]
+
+                parts = [{"id": "wall", "bounds": box(0, 1)},
+                         {"id": "part", "bounds": box(-3, 5), "axis": [sign, 0, 0]}]
+                offsets = explode(parts, clearance=clearance)["offsets"]
+                wall = sign + offsets["wall"][0]
+                part = -3 * sign + offsets["part"][0]
+                # At the first candidate, float subtraction rounds a gap
+                # of 2**54 - 1 up to the requested clearance.
+                gap = sign * (Fraction(part) - Fraction(wall))
+                self.assertGreaterEqual(gap, clearance)
 
     def test_clearance_survives_rounded_translated_faces(self):
         for sign in (1, -1):

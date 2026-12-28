@@ -178,7 +178,8 @@ def explode(parts, factor=1.0, *, clearance=0.01, max_moves=10000):
                     b[0][i].exact < a[1][i].exact for i in range(3)))
 
     def has_clearance(left, right):
-        return (right.rounded - left.rounded >= clearance and
+        # Float subtraction can round a short gap up to the clearance.
+        return (Fraction(right.rounded) - Fraction(left.rounded) >= clearance and
                 right.exact - left.exact >= clearance)
 
     def separated(a, b):
