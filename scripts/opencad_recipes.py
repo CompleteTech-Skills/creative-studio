@@ -93,5 +93,5 @@ def validate_recipe(value, overrides=None):
     require(value['result'] in seen, 'OPENCAD_RECIPE_RESULT', 'Result must reference an operation.', stage='opencad')
     result = deepcopy(value)
     for name, number in overrides.items():
-        result['parameters'][name]['default'] = number
+        result['parameters'][name] = {**result['parameters'][name], 'default': number}
     return result

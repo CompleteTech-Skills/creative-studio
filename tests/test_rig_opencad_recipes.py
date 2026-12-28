@@ -62,6 +62,17 @@ class RecipeTests(unittest.TestCase):
             item['parameters']['width'].update(change)
             self.rejected(item)
 
+    def test_override_does_not_change_shared_parameter_specs(self):
+        shared = {'default': 2, 'min': 1, 'max': 20}
+        self.recipe['parameters'] = {'width': shared, 'bore': shared}
+        original = copy.deepcopy(self.recipe)
+        overrides = {'width': 12}
+        result = recipes.validate_recipe(self.recipe, overrides)
+        self.assertEqual(result['parameters']['width']['default'], 12)
+        self.assertEqual(result['parameters']['bore']['default'], 2)
+        self.assertEqual(self.recipe, original)
+        self.assertEqual(overrides, {'width': 12})
+
     def test_closed_fields_operations_and_identifiers(self):
         for mutate in (
             lambda v: v.update(extra=1),
