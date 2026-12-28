@@ -190,6 +190,74 @@ class RigDirectAuthorityTests(unittest.TestCase):
         return {p.relative_to(self.root).as_posix(): p.read_bytes()
                 for p in self.root.rglob('*') if p.is_file()}
 
+    def import_nonuniform_chain(self, *, twist=0.):
+        from pathlib import Path
+        from rig_gltf import export_gltf
+        from rig_jobs import create_run
+        from rig_math import axis_angle
+        from rig_skinning import generate_skin_weights
+
+        parent = Path(self.temp.name)
+        authored = fixture(parent, animated=False)
+        root = authored.skeleton['bones'][0]
+        root['rest']['scale'] = [2., 1., 1.]
+        root['rest']['rotation'] = axis_angle([0, 1, 0], twist).tolist()
+        authored.weights = generate_skin_weights(authored.geometry, authored.skeleton)
+        source = parent / 'scaled.glb'
+        export_gltf(authored, source, bake=False)
+        return create_run(source, parent / 'scaled', identifier='scaled')
+
+    def test_nonuniform_parent_allows_bend_and_preserves_descendant(self):
+        import numpy as np
+        from rig_math import bone_matrix
+        from rig_skeleton import evaluate_fk
+
+        rig = self.import_nonuniform_chain()
+        before = evaluate_fk(rig.skeleton)
+        np.testing.assert_allclose(before['b0'], np.diag([2., 1., 1., 1.]))
+        correction = self.correction(rig, 'joint-1')
+        # A bend within the equally scaled YZ plane needs no change to the root.
+        correction['edits'][0]['value'] = {'tail': [0., 2., 1.]}
+        preview, _ = apply_rig_corrections(rig, correction, persist=False)
+        self.assertEqual(preview.skeleton['bones'][0]['rest'], rig.skeleton['bones'][0]['rest'])
+        np.testing.assert_allclose(evaluate_fk(preview.skeleton)['b1'],
+                                   bone_matrix([0, 1, 0], [0, 2, 1]), atol=1e-12)
+
+        # The local shear can be below decompose's tolerance while the
+        # recomposed world frame exceeds it under the parent's scale.
+        tail = [6e-7, 2., 0.]
+        correction['edits'][0]['value'] = {'tail': tail}
+        preview, _ = apply_rig_corrections(rig, correction, persist=False)
+        np.testing.assert_allclose(evaluate_fk(preview.skeleton)['b1'],
+                                   bone_matrix([0, 1, 0], tail), atol=1e-12)
+
+        correction['edits'][0]['value'] = {'tail': [1., 2., 0.]}
+        updated, report = apply_rig_corrections(rig, correction)
+        saved = load_rig(updated.root)
+        self.assertIn('skins', report['invalidated'])
+        self.assertFalse(saved.weights)
+        after = evaluate_fk(saved.skeleton)
+        np.testing.assert_allclose(after['b0'], np.eye(4), atol=1e-12)
+        np.testing.assert_allclose(after['b1'], bone_matrix([0, 1, 0], [1, 2, 0]), atol=1e-12)
+        np.testing.assert_allclose(after['b2'], before['b2'], atol=1e-12)
+
+    def test_nonuniform_inherited_scale_preserves_twist_and_existing_sibling(self):
+        import numpy as np
+        from rig_math import bone_matrix
+        from rig_skeleton import evaluate_fk
+
+        rig = self.import_nonuniform_chain(twist=.7)
+        before = evaluate_fk(rig.skeleton)
+        correction = self.correction(rig, 'joint-1')
+        branch = dict(role='extra', parent='b1', head=[0, 1, 0], tail=[1, 2, 0], deform=False)
+        correction['edits'] = [dict(operation='bone-add', target='branch', value=branch)]
+        updated, _ = apply_rig_corrections(rig, correction, persist=False)
+        after = evaluate_fk(updated.skeleton)
+        np.testing.assert_allclose(after['b0'], before['b0'], atol=1e-12)
+        np.testing.assert_allclose(after['b1'][:3, :3], before['b1'][:3, :3] / [2, 1, 1], atol=1e-12)
+        np.testing.assert_allclose(after['b2'], before['b2'], atol=1e-12)
+        np.testing.assert_allclose(after['branch'], bone_matrix(branch['head'], branch['tail']), atol=1e-12)
+
     def test_one_ulp_bend_rebuilds_rest_basis(self):
         import numpy as np
         from rig_math import bone_matrix

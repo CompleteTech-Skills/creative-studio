@@ -125,6 +125,8 @@ The primary weight method diffuses segment-distance seeds over actual mesh adjac
 
 The correction envelope is strict and contains `rig_id`, `rig_version`, `expected_sha256`, author, reason, timestamp and ordered edits. Supported edits cover bone add/remove/update/rename/reparent, limits and IK chains, sockets, facial controllers/expressions, weights and template replacement. Bone corrections advance the skeleton version and invalidate animations, state mappings, validation and review. Role-only corrections preserve authored rest transforms and active skin bindings. Rebind after adding, removing, renaming or reparenting bones, changing endpoints, roll, mirror links or deform flags, or replacing the template. Previous revisions retain their files. Weight changes retain compatible channels but invalidate deformation evidence and review.
 
+If a corrected child frame would require shear under an unevenly scaled parent, the correction resets that parent's world scale to one while keeping its position and orientation. It recalculates the local transforms of all the parent's children so each keeps its intended world frame.
+
 ```bash
 python scripts/rig.py review-ui --run-dir output/character --destination output/review
 python -m http.server 8765 --bind 127.0.0.1 --directory output/review

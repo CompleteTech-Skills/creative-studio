@@ -5,11 +5,11 @@ from fractions import Fraction
 import math
 import numpy as np
 from rig_contracts import validate_contract
-from rig_errors import atomic_json, job_lock, object_hash, require, safe_path, sha256
+from rig_errors import RigError, atomic_json, job_lock, object_hash, require, safe_path, sha256
 from rig_jobs import next_version, save_rig
 from rig_models import load_rig, rig_signature
 from rig_skeleton import evaluate_fk, hierarchy_order, skeleton_from_heads, validate_skeleton
-from rig_math import bone_matrix, decompose
+from rig_math import bone_matrix, decompose, transform_matrix
 from rig_ik import validate_controllers
 from rig_skinning import edit_weights, copy_weights, smooth_weights, validate_skin
 
@@ -50,6 +50,43 @@ def _same_translation(old, bone):
         if low == high and (float(Fraction(oh) + low) != nh or float(Fraction(ot) + low) != nt):
             return False
     return True
+
+
+def _localize_rest_frames(bones, worlds, changed):
+    """Express target worlds as local TRS, keeping reusable authored rests."""
+    children = {name: [] for name in bones}
+    for name, bone in bones.items():
+        if bone['parent'] is not None:
+            children[bone['parent']].append(name)
+
+    # Worlds were collected parent first. Resolve children before committing
+    # their parent's own local transform, since its scale may need to change.
+    for parent in reversed(worlds):
+        pending = [name for name in children[parent] if name in changed]
+        if pending:
+            inverse = np.linalg.inv(worlds[parent])
+            try:
+                for name in pending:
+                    rest = decompose(inverse @ worlds[name])
+                    # The parent's scale can amplify a small local rounding
+                    # error into shear when FK reconstructs the world frame.
+                    decompose(worlds[parent] @ transform_matrix(rest))
+                    bones[name]['rest'] = rest
+            except RigError as exc:
+                if exc.report['code'] != 'RIG_SHEAR':
+                    raise
+                # A rotated child can be incompatible with uneven world scale.
+                # Keep the parent's position and axes, stripping only its scale.
+                # Re-express every sibling so none inherits that scale change.
+                world = worlds[parent].copy()
+                world[:3, :3] /= decompose(world)['scale']
+                worlds[parent] = world
+                changed.add(parent)
+                inverse = np.linalg.inv(world)
+                for name in children[parent]:
+                    bones[name]['rest'] = decompose(inverse @ worlds[name])
+        if bones[parent]['parent'] is None and parent in changed:
+            bones[parent]['rest'] = decompose(worlds[parent])
 
 
 def validate_correction_binding(rig, correction):
@@ -266,6 +303,7 @@ def _apply_rig_corrections(rig, correction, *, persist=True, resolve_template=No
                 old_world=evaluate_fk(previous_skeleton)
                 new_bones={b['id']:b for b in skeleton['bones']}
                 worlds={}
+                changed=set()
                 for name in hierarchy_order(skeleton):
                     bone=new_bones[name];old=old_bones.get(original_ids.get(name))
                     parent=bone['parent'];parent_world=worlds.get(parent)
@@ -291,8 +329,9 @@ def _apply_rig_corrections(rig, correction, *, persist=True, resolve_template=No
                             world=old_world[old['id']].copy();world[:3,3]=bone['head']
                         else:
                             world=bone_matrix(bone['head'],bone['tail'],bone['roll'])
-                        bone['rest']=decompose(np.linalg.inv(parent_world) @ world if parent is not None else world)
                         worlds[name]=world
+                        changed.add(name)
+                _localize_rest_frames(new_bones, worlds, changed)
             for b in skeleton['bones']:b['evidence']=evidence[b['id']]
         result.manifest['skeleton']=skeleton
         invalidated=['animations','state_mapping','review','validation'];result.clips={};result.manifest['state_mapping']={}
