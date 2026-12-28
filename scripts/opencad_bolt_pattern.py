@@ -68,6 +68,19 @@ def _cross(a, b):
             a[0]*b[1] - a[1]*b[0])
 
 
+def _circle_offsets(count):
+    # In pitch units. A trig residual at an exact quarter turn can exceed
+    # the entire placement tolerance for a very small bore.
+    quarters = ((.5, 0.), (0., .5), (-.5, 0.), (0., -.5))
+    for i in range(count):
+        quadrant, remainder = divmod(4 * i, count)
+        if remainder == 0:
+            yield quarters[quadrant]
+        else:
+            angle = math.tau * i / count
+            yield math.cos(angle) / 2, math.sin(angle) / 2
+
+
 def expand_pattern(pattern, plane, *, max_instances=MAX_INSTANCES):
     """Validate and return ordered dictionaries with center and X/Y/Z axes.
 
@@ -85,7 +98,7 @@ def expand_pattern(pattern, plane, *, max_instances=MAX_INSTANCES):
         if abs(dot) > _ORTHOGONAL_TOLERANCE:
             raise ValueError('reference and normal must be orthogonal')
         y = _unit(_cross(z, reference), 'plane Y axis')
-        x = _cross(y, z)
+        x = _unit(_cross(y, z), 'plane X axis')
         diameter = _number(pattern['clearance_diameter'], 'clearance_diameter')
         kind = pattern['type']
         if kind == 'bolt_circle':
@@ -100,10 +113,10 @@ def expand_pattern(pattern, plane, *, max_instances=MAX_INSTANCES):
             if count > 1 and chord_ratio < clearance_ratio and not math.isclose(
                     chord_ratio, clearance_ratio, rel_tol=2 * math.ulp(1.0)):
                 raise ValueError('bore clearance circles overlap or coincide')
-            extent_x = extent_y = pitch / 2
+            pitch_x = pitch_y = pitch
             # Multiplication and division round each angle. Allow two ulps
             # of a full turn per endpoint, converted to arc length.
-            offset_allowance = 4 * math.ulp(math.tau) * extent_x
+            offset_allowance = 2 * math.ulp(math.tau) * pitch
         elif kind == 'rect_grid':
             columns = _count(pattern['columns'], 'columns')
             rows = _count(pattern['rows'], 'rows')
@@ -113,31 +126,54 @@ def expand_pattern(pattern, plane, *, max_instances=MAX_INSTANCES):
             pitch_y = _number(pattern['pitch_y'], 'pitch_y', zero=rows == 1)
             if (columns > 1 and pitch_x < diameter) or (rows > 1 and pitch_y < diameter):
                 raise ValueError('bore clearance circles overlap or coincide')
-            step_x = tuple(pitch_x * a for a in x)
-            step_y = tuple(pitch_y * b for b in y)
-            extent_x = (columns - 1) / 2 * pitch_x
-            extent_y = (rows - 1) / 2 * pitch_y
+            half_columns = (columns - 1) / 2
+            half_rows = (rows - 1) / 2
             # Translation can cancel most of an offset, hiding its rounding
-            # scale. Budget three ulps per axis at each endpoint for index
-            # times pitch, projection onto the frame and vector addition.
-            offset_allowance = 6 * (math.ulp(extent_x) + math.ulp(extent_y))
+            # scale. Twice the largest index times the pitch ulp bounds
+            # the extent ulp without forming a potentially infinite extent.
+            offset_allowance = 6 * ((columns - 1) * math.ulp(pitch_x)
+                                    + (rows - 1) * math.ulp(pitch_y))
         else:
             raise ValueError('unknown pattern type')
     except (KeyError, TypeError) as exc:
         raise ValueError('missing or invalid pattern or plane field') from exc
 
+    # A local grid extent can overflow even when every world component
+    # fits. Project each pitch before applying the index. For tiny bores,
+    # scale before projection and halving, independently per component
+    # so a large pitch on the other axis cannot overflow or hide a tilt.
+    gap_scale = 1.0 / sys.float_info.min if diameter < sys.float_info.min else 1.0
+    scale_limit = sys.float_info.max / MAX_INSTANCES / gap_scale
+
+    def project(pitch, axis):
+        for direction in axis:
+            scale = gap_scale if abs(pitch * direction) < scale_limit else 1.0
+            yield pitch * (direction * scale), scale
+
+    step_x = tuple(project(pitch_x, x))
+    step_y = tuple(project(pitch_y, y))
+
+    def projected_offset(u, v):
+        for (a, sx), (b, sy) in zip(step_x, step_y):
+            if sx == sy:
+                yield u*a + v*b, sx
+            elif not u or not a:
+                yield v*b, sy
+            elif not v or not b:
+                yield u*a, sx
+            else:
+                # Only a sum involving a large term needs world units.
+                yield u*a/sx + v*b/sy, 1.0
+
     def centers():
         if kind == 'bolt_circle':
-            offsets = ((extent_x * math.cos(2 * math.pi * i / count),
-                        extent_y * math.sin(2 * math.pi * i / count))
-                       for i in range(count))
+            offsets = _circle_offsets(count)
         else:
-            offsets = (((col - (columns - 1) / 2) * pitch_x,
-                        (row - (rows - 1) / 2) * pitch_y)
+            offsets = ((col - half_columns, row - half_rows)
                        for row in range(rows) for col in range(columns))
         for u, v in offsets:
-            offset = tuple(u*a + v*b for a, b in zip(x, y))
-            point = tuple(c + o for c, o in zip(center, offset))
+            offset = tuple(projected_offset(u, v))
+            point = tuple(c + o/s for c, (o, s) in zip(center, offset))
             # A rotated circle can fit even if its enclosing square overflows.
             if not all(map(math.isfinite, point)):
                 raise ValueError('pattern coordinates exceed finite range')
@@ -151,20 +187,20 @@ def expand_pattern(pattern, plane, *, max_instances=MAX_INSTANCES):
     # Neighboring coordinates differ by at most three diameters. For huge
     # bores scale before subtraction so even a sum of three products fits.
     point_scale = 0.125 if diameter > sys.float_info.max / 16 else 1.0
-    # Scale subnormal gaps up only after subtracting any common translation.
-    # Otherwise individual projection products can round by a large fraction
-    # of the gap before fsum sees them.
-    gap_scale = 1.0 / sys.float_info.min if diameter < sys.float_info.min else 1.0
     clearance_scale = point_scale * gap_scale
     scaled_diameter = diameter * clearance_scale
     # In world units the cap can round up to a whole subnormal step or
-    # down to zero. Apply it separately in projection units for clearance.
+    # down to zero. Compare offsets, steps and clearance in scaled units.
     scaled_tolerance = scaled_diameter * _RELATIVE_PLACEMENT_TOLERANCE
-    placement_tolerance = diameter * _RELATIVE_PLACEMENT_TOLERANCE
+
+    def displacement_error(previous, current, expected):
+        # Cancel the common translation before scaling up. Subtract the
+        # intended component in its own units, then scale only the error.
+        return math.hypot(*(((b - a) * s - e) * (clearance_scale / s)
+                            for a, b, (e, s) in zip(previous, current, expected)))
 
     def check_step(previous, current, expected):
-        actual = tuple(b - a for a, b in zip(previous, current))
-        if math.dist(actual, expected) > placement_tolerance:
+        if displacement_error(previous, current, expected) > scaled_tolerance:
             raise ValueError('world coordinates cannot preserve the grid pitch')
 
     points = []
@@ -173,9 +209,9 @@ def expand_pattern(pattern, plane, *, max_instances=MAX_INSTANCES):
         # Translation can distort the pattern within the plane even when
         # the rounded centers still satisfy clearance. Check all three axes.
         allowance = 2 * math.hypot(*(math.ulp(c) for c in point)) + 8 * math.ulp(diameter)
-        displacement = tuple(p - c for p, c in zip(point, center))
-        if math.dist(displacement, offset) > min(placement_tolerance, allowance):
-            raise ValueError('world coordinates cannot preserve the bore offset')
+        offset_limit = min(scaled_tolerance, allowance * clearance_scale)
+        if displacement_error(center, point, offset) > offset_limit:
+            raise ValueError('bore offset exceeds the clearance-based placement tolerance')
         # Combining projected offsets can erase a small step even at the
         # origin. Compare row-major neighbors with independently projected pitches.
         if kind == 'rect_grid':

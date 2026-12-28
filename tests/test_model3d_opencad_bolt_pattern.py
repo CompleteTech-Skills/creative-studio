@@ -132,6 +132,43 @@ class BoltPatternTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'clearance'):
             expand_pattern(circle, plane)
 
+    def test_subnormal_projection_must_preserve_offsets(self):
+        tiny = math.ulp(0.)
+        plane = {'center': (0, 0, 0), 'normal': (1, 2, 0), 'reference': (2, -1, 0)}
+        circle = {'type': 'bolt_circle', 'count': 2, 'pitch_diameter': 2 * tiny,
+                  'clearance_diameter': tiny}
+        grid = {'type': 'rect_grid', 'columns': 3, 'rows': 1,
+                'pitch_x': 2 * tiny, 'pitch_y': 0, 'clearance_diameter': tiny}
+        # Both patterns still clear the bores after rounding off the plane.
+        for pattern in (circle, grid):
+            with self.subTest(kind=pattern['type']), self.assertRaisesRegex(ValueError, 'offset'):
+                expand_pattern(pattern, plane)
+        # Even without rotation, halving an odd pitch loses half a unit.
+        with self.assertRaisesRegex(ValueError, 'offset'):
+            expand_pattern({**circle, 'pitch_diameter': 3 * tiny},
+                           {**plane, 'reference': (0, 0, 1)})
+
+    def test_subnormal_grid_step_tolerance_cannot_round_up(self):
+        # Both endpoints move half a unit, but the pitch grows by a full unit.
+        pitch = 700003 * math.ulp(0.)
+        plane = {'center': (0, 0, 0), 'normal': (0, 0, 1), 'reference': (1, 0, 0)}
+        grid = {'type': 'rect_grid', 'columns': 2, 'rows': 1,
+                'pitch_x': pitch, 'pitch_y': 0, 'clearance_diameter': pitch}
+        with self.assertRaisesRegex(ValueError, 'grid pitch'):
+            expand_pattern(grid, plane)
+
+    def test_subnormal_grid_step_with_large_cross_pitch(self):
+        tiny = math.ulp(0.)
+        grid = {'type': 'rect_grid', 'columns': 3, 'rows': 2,
+                'pitch_x': 2 * tiny, 'pitch_y': 1e308, 'clearance_diameter': tiny}
+        # The short step keeps its Z component but loses both tilted components.
+        tilted = {'center': (0, 0, 0), 'normal': (1, 1, -2e-5), 'reference': (1e-5, 1e-5, 1)}
+        with self.assertRaises(ValueError):
+            expand_pattern(grid, tilted)
+        aligned = {**tilted, 'normal': (1, 1, 0), 'reference': (0, 0, 1)}
+        centers = [p['center'] for p in expand_pattern(grid, aligned)]
+        self.assertEqual([p[2] for p in centers], [-2 * tiny, 0, 2 * tiny] * 2)
+
     def test_subnormal_oblique_tangency(self):
         # (3, 4, 12) has length 13. Both centers are exactly representable.
         tiny = math.ulp(0.)
@@ -141,6 +178,16 @@ class BoltPatternTests(unittest.TestCase):
         centers = [p['center'] for p in expand_pattern(circle, plane)]
         self.assertEqual(centers, [(3 * tiny, 4 * tiny, 12 * tiny),
                                    (-3 * tiny, -4 * tiny, -12 * tiny)])
+
+    def test_exact_quarter_turns_with_subnormal_clearance(self):
+        # The residual of cos(3*pi/2) would move the last bore by one unit.
+        radius = sys.float_info.min
+        plane = {'center': (0, 0, 0), 'normal': (0, 0, 1), 'reference': (1, 0, 0)}
+        circle = {'type': 'bolt_circle', 'count': 4, 'pitch_diameter': 2 * radius,
+                  'clearance_diameter': math.ulp(0.)}
+        centers = [p['center'] for p in expand_pattern(circle, plane)]
+        self.assertEqual(centers, [(radius, 0, 0), (0, radius, 0),
+                                   (-radius, 0, 0), (0, -radius, 0)])
 
     def test_subnormal_chord_cannot_round_up_to_clearance(self):
         tiny = math.ulp(0.)
@@ -171,6 +218,37 @@ class BoltPatternTests(unittest.TestCase):
                 self.assertEqual(centers[1], (0, 0, 0))
                 for outer in (centers[0], centers[2]):
                     self.assertTrue(math.isclose(math.hypot(*outer), 1e308))
+
+    def test_grid_extent_can_overflow_before_projection(self):
+        plane = {'center': (0, 0, 0), 'normal': (0, 0, 1), 'reference': (1, 1, 0)}
+        for columns, rows, sign in ((5, 1, 1), (1, 5, -1)):
+            grid = {'type': 'rect_grid', 'columns': columns, 'rows': rows,
+                    'pitch_x': 1e308 if columns > 1 else 0,
+                    'pitch_y': 1e308 if rows > 1 else 0, 'clearance_diameter': 1e308}
+            with self.subTest(columns=columns, rows=rows):
+                centers = [p['center'] for p in expand_pattern(grid, plane)]
+                self.assertEqual(len(centers), 5)
+                step = 1e308 / math.sqrt(2)
+                for i, (x, y, z) in enumerate(centers, -2):
+                    self.assertTrue(math.isclose(x, sign * i * step))
+                    self.assertTrue(math.isclose(y, i * step))
+                    self.assertEqual(z, 0)
+                with self.assertRaisesRegex(ValueError, 'finite range'):
+                    expand_pattern(grid, {**plane, 'reference': (1, 0, 0)})
+
+    def test_maximum_pitch_on_oblique_plane(self):
+        # The cross product can round just above one on the reference axis.
+        pitch = sys.float_info.max
+        plane = {'center': (0, 0, 0), 'normal': (0, 1, 8), 'reference': (1, 0, 0)}
+        grid = {'type': 'rect_grid', 'columns': 2, 'rows': 1,
+                'pitch_x': pitch, 'pitch_y': 0, 'clearance_diameter': pitch}
+        circle = {'type': 'bolt_circle', 'count': 2, 'pitch_diameter': pitch,
+                  'clearance_diameter': pitch}
+        for pattern, first in ((grid, -pitch / 2), (circle, pitch / 2)):
+            with self.subTest(kind=pattern['type']):
+                placements = expand_pattern(pattern, plane)
+                self.assertEqual(placements[0]['x_axis'], (1, 0, 0))
+                self.assertEqual([p['center'] for p in placements], [(first, 0, 0), (-first, 0, 0)])
 
     def test_large_translated_circle_checks_actual_centers(self):
         plane = {'center': (8e307, 0, 0), 'normal': (0, 0, 1), 'reference': (1, 1, 0)}
