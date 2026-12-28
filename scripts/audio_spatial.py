@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Inspect and validate a spatial audio scene without rendering sound."""
 import argparse
+from decimal import Decimal, InvalidOperation
 import json
 from pathlib import Path
 import sys
@@ -26,11 +27,12 @@ def main():
                 data = stream.read(MAX_RECORD_BYTES + 1)
             if len(data) > MAX_RECORD_BYTES:
                 raise ValueError('scene file exceeds size limit')
-            scene = decode_json(data, max_bytes=MAX_RECORD_BYTES, mark_rounded_integers=True)
+            # Bounds and sample order depend on the exact JSON values.
+            scene = decode_json(data, max_bytes=MAX_RECORD_BYTES, parse_float=Decimal)
             result = validate_scene(scene, args.file.resolve().parent)
         print(json.dumps(result, allow_nan=False))
         return 0
-    except (ValueError, OSError, UnicodeError, RecursionError) as exc:
+    except (ValueError, OSError, UnicodeError, RecursionError, InvalidOperation) as exc:
         print(f'validation failed: {exc}', file=sys.stderr)
         return 1
 

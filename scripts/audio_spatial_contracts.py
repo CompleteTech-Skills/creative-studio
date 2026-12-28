@@ -6,6 +6,7 @@ orientation, portable paths and complete WAV decoding.
 """
 from contextlib import contextmanager
 from copy import deepcopy
+from decimal import Decimal
 import math
 import os
 from pathlib import Path
@@ -60,7 +61,7 @@ def _fields(value, names, label):
 
 
 def _number(value, label, minimum=None, strict=False):
-    if type(value) not in (int, float):
+    if type(value) not in (int, float, Decimal):
         raise ValueError(f'{label}: expected finite number')
     try:
         finite = math.isfinite(value)
@@ -85,7 +86,7 @@ def _trajectory(items, listener=False):
         _fields(sample, ('time_s', 'position', 'forward', 'up') if listener else ('time_s', 'position'), 'sample')
         t = sample['time_s']; _number(t, 'time_s', 0)
         if t <= previous or t > 86400:
-            raise ValueError('sample times must increase strictly and be at most 86400 seconds')
+            raise ValueError('time_s: sample times must increase strictly and be at most 86400 seconds')
         previous = t
         _vector(sample['position'], 'position')
         if listener:
@@ -93,10 +94,12 @@ def _trajectory(items, listener=False):
             _vector(f, 'forward'); _vector(u, 'up')
             # Normalize first to avoid overflow and underflow in the cross product.
             def unit(v):
-                scale = max(map(abs, v))
+                # Scale before float conversion so tiny directions do not become zero.
+                components = [Decimal(x) for x in v]
+                scale = max(x.copy_abs() for x in components)
                 if not scale:
                     raise ValueError('orientation vectors must be nonzero')
-                w = [x / scale for x in v]
+                w = [float(x / scale) for x in components]
                 length = math.sqrt(sum(x*x for x in w))
                 return [x / length for x in w]
             f, u = unit(f), unit(u)

@@ -331,20 +331,79 @@ class SpatialTests(unittest.TestCase):
                 self.assertIn(f'Duplicate JSON key: {key}', result.stderr)
                 self.assertNotIn('Traceback', result.stderr)
 
-    def test_cli_rejects_numbers_rounded_onto_bounds(self):
+    def run_scene_json(self, raw):
         spec = self.root / 'scene.json'
-        command = [sys.executable, '-S', str(ROOT / 'scripts/audio_spatial.py'),
-                   'validate', '--file', str(spec)]
+        spec.write_text(raw, encoding='utf-8')
+        return subprocess.run(
+            [sys.executable, '-S', str(ROOT / 'scripts/audio_spatial.py'),
+             'validate', '--file', str(spec)], capture_output=True, text=True)
+
+    def test_cli_accepts_rounded_numbers_inside_bounds(self):
+        raw = json.dumps(scene())
+        for original, replacement in (
+            ('"gain_db": 0', '"gain_db": 0.99999999999999999'),
+            ('"position": [0,', '"position": [-1.00000000000000001,'),
+            ('"forward": [0, 0, -1]', '"forward": [0, 0, -1e-400]'),
+            ('"up": [0, 1, 0]', '"up": [0, 1.00000000000000001, 0]'),
+            ('"ref_distance_m": 1', '"ref_distance_m": 1e-400'),
+            ('"rolloff": 1', '"rolloff": 1e-400'),
+            ('"air_absorption": 0', '"air_absorption": 1e-400'),
+            ('"doppler_scale": 1', '"doppler_scale": 1e-400'),
+            ('"time_s": 0', '"time_s": 1e-400'),
+            ('"time_s": 1', '"time_s": 86399.999999999999'),
+        ):
+            with self.subTest(replacement=replacement):
+                self.assertIn(original, raw)
+                result = self.run_scene_json(raw.replace(original, replacement, 1))
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertTrue(json.loads(result.stdout)['valid'])
+
+    def test_cli_orders_rounded_sample_times_exactly(self):
+        for track in ('listener', 'trajectory'):
+            value = scene()
+            samples = value['listener'] if track == 'listener' else value['emitters'][0]['trajectory']
+            samples[:] = [dict(samples[0], time_s=key) for key in ('first', 'second')]
+            raw = json.dumps(value)
+            for first, second, valid in (
+                ('0', '1e-400', True),
+                ('0.99999999999999999', '1', True),
+                ('0.50000000000000001', '0.50000000000000002', True),
+                ('86399.999999999999', '86400.0', True),
+                ('0.50000000000000002', '0.50000000000000001', False),
+                ('1.00000000000000001', '1', False),
+                ('1e-400', '10e-401', False),
+            ):
+                with self.subTest(track=track, first=first, second=second):
+                    result = self.run_scene_json(raw.replace('"first"', first).replace('"second"', second))
+                    if valid:
+                        self.assertEqual(result.returncode, 0, result.stderr)
+                    else:
+                        self.assertEqual(result.returncode, 1, result.stdout)
+                        self.assertIn('increase strictly', result.stderr)
+                        self.assertNotIn('Traceback', result.stderr)
+
+    def test_cli_rejects_unsupported_numbers_cleanly(self):
+        raw = json.dumps(scene())
+        for token in ('true', 'NaN', '1e400', '1e9999999999999999999999'):
+            with self.subTest(token=token):
+                result = self.run_scene_json(raw.replace('"gain_db": 0', f'"gain_db": {token}'))
+                self.assertEqual(result.returncode, 1, result.stdout)
+                self.assertEqual(result.stdout, '')
+                self.assertIn('validation failed:', result.stderr)
+                self.assertNotIn('Traceback', result.stderr)
+
+    def test_cli_rejects_numbers_rounded_onto_bounds(self):
         value = scene()
         value['emitters'][0]['rolloff'] = 0.0
         value['emitters'][0]['trajectory'][-1]['time_s'] = 86400.0
         raw = json.dumps(value)
-        spec.write_text(raw, encoding='utf-8')
-        result = subprocess.run(command, capture_output=True, text=True)
+        result = self.run_scene_json(raw)
         self.assertEqual(result.returncode, 0, result.stderr)
 
         # Insert the original decimal tokens without rounding them in the test.
         for field, boundary, outside in (
+            ('ref_distance_m', '1', '-1e-400'),
+            ('ref_distance_m', '1', '0.0'),
             ('rolloff', '0.0', '-1e-400'),
             ('air_absorption', '0', '-1e-400'),
             ('doppler_scale', '1', '-1e-400'),
@@ -353,8 +412,7 @@ class SpatialTests(unittest.TestCase):
         ):
             with self.subTest(field=field, outside=outside):
                 payload = raw.replace(f'"{field}": {boundary}', f'"{field}": {outside}', 1)
-                spec.write_text(payload, encoding='utf-8')
-                result = subprocess.run(command, capture_output=True, text=True)
+                result = self.run_scene_json(payload)
                 self.assertEqual(result.returncode, 1, result.stdout)
                 self.assertEqual(result.stdout, '')
                 self.assertIn(f'validation failed: {field}', result.stderr)
