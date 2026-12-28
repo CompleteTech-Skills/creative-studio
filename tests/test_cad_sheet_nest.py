@@ -221,6 +221,19 @@ class NestTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'placement'):
                 nest([{'id': 'square', 'polygon': square}], 2, 2)
 
+    def test_tiny_negative_rotation(self):
+        angle = -1e-20
+        bar = rect(1e16, 1)
+        placement = nest([{'id': 'bar', 'polygon': bar}], 2e16, 2,
+                         rotations=[angle])['placements'][0]
+        self.assertEqual(placement['rotation'], angle)
+        radians = math.radians(angle)
+        c, s = math.cos(radians), math.sin(radians)
+        dx, dy = placement['translation']
+        self.assertEqual(dy, -1e16*s)
+        self.assertEqual(placement['polygon'],
+                         [(x*c-y*s+dx, x*s+y*c+dy) for x, y in bar])
+
     def test_small_rotation_transform_replays(self):
         n = 100000000
         square = [(n+x, n+y) for x, y in rect(1, 1)]
@@ -228,7 +241,7 @@ class NestTests(unittest.TestCase):
             with self.subTest(angle=angle):
                 placement = nest([{'id': 'square', 'polygon': square}], 2, 2,
                                  rotations=[angle])['placements'][0]
-                radians = math.radians(placement['rotation'] % 360)
+                radians = math.radians(angle)
                 c, s = math.cos(radians), math.sin(radians)
                 dx, dy = placement['translation']
                 replay = [(x*c-y*s+dx, x*s+y*c+dy) for x, y in square]
@@ -286,6 +299,39 @@ class NestTests(unittest.TestCase):
             _, peak = tracemalloc.get_traced_memory()
         finally:
             tracemalloc.stop()
+        self.assertLess(peak, 8 * 1024 * 1024)
+
+    def test_offset_prefix_matches_exhaustive_order(self):
+        occupied = [([(11, 5), (9, 3), (6, 8)], []),
+                    ([(4, 4), (2, 3), (9, 8)], [])]
+        rotated = [(-2, 1), (2, 1), (2, 4)]
+        bounds = (-2, 1, 2, 4)
+        for axis in (0, 1):
+            shifts = {1 - bounds[axis]}
+            shifts.update(p[axis] - q[axis] for ring, _ in occupied
+                          for p in ring for q in rotated)
+            feasible = sorted(d for d in shifts if d + bounds[axis] >= 1
+                              and d + bounds[axis+2] <= 10)
+            for limit in (1, 3, 20):
+                self.assertEqual(cad_sheet_nest._offsets(
+                    occupied, rotated, axis, bounds, 1, 10, limit), feasible[:limit])
+
+    def test_many_rotations_on_occupied_sheet_use_bounded_memory(self):
+        parts = []
+        for slope in range(1, 4):
+            fan = [(0, 0)]
+            for k in range(63):
+                x = 1000000 + 300000*slope + 1000*k
+                fan.append((x, slope*x + k*k))
+            parts.append({'id': str(slope), 'polygon': fan})
+        parts.append({'id': 'small', 'polygon': [(k, k*k) for k in range(64)]})
+        tracemalloc.start()
+        try:
+            result = nest(parts, 1e9, 1e9, rotations=range(16))
+            _, peak = tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
+        self.assertEqual([p['sheet'] for p in result['placements'][:3]], [0, 0, 0])
         self.assertLess(peak, 8 * 1024 * 1024)
 
     def test_import_without_repository_root(self):

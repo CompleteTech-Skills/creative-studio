@@ -173,6 +173,47 @@ def polygons_overlap(a, b):
     return _overlap(a, b, _triangles(a), _triangles(b))
 
 
+def _rotation(angle):
+    # Evaluate only the small signed departure from an exact quarter turn.
+    degrees = math.remainder(angle, 360)
+    turns = round(degrees / 90)
+    residual = math.radians(degrees - 90 * turns)
+    c, s = math.cos(residual), math.sin(residual)
+    return ((c, s), (-s, c), (-c, -s), (s, -c))[turns % 4]
+
+
+def _offsets(occupied, rotated, axis, bounds, margin, maximum, limit):
+    """Keep the smallest distinct feasible shifts for one axis."""
+    low, high = bounds[axis], bounds[axis+2]
+    start = margin - low
+    if start + low < margin:
+        start = math.nextafter(start, math.inf)
+    kept = set()
+    heap = []
+    if margin <= start + low and start + high <= maximum:
+        kept.add(start)
+        heap.append(-start)
+    # Each row of differences increases, so once the largest retained
+    # shift is reached the rest of that row cannot improve the prefix.
+    coords = sorted((q[axis] for q in rotated), reverse=True)
+    for existing, _ in occupied:
+        for point in existing:
+            for coord in coords:
+                shift = point[axis] - coord
+                if len(heap) == limit and shift >= -heap[0]:
+                    break
+                if shift + high > maximum:
+                    break
+                if shift + low < margin or shift in kept:
+                    continue
+                if len(heap) == limit:
+                    kept.remove(-heapq.heapreplace(heap, -shift))
+                else:
+                    heapq.heappush(heap, -shift)
+                kept.add(shift)
+    return sorted(kept)
+
+
 def _candidate_stream(xs, ys, bounds, order):
     """Yield one rotation's candidates in bottom-left order without a grid."""
     for dy in ys:
@@ -239,13 +280,7 @@ def nest(parts, sheet_width, sheet_height, rotations=(0,), margin=0):
         faces = [(indices[a], indices[b], indices[c]) for a, b, c in _triangles(poly)]
         variants = []
         for angle in angles:
-            normalized = angle % 360
-            if normalized in (0, 90, 180, 270):
-                c, s = ((1.0, 0.0), (0.0, 1.0),
-                        (-1.0, 0.0), (0.0, -1.0))[int(normalized // 90)]
-            else:
-                rad = math.radians(normalized)
-                c, s = math.cos(rad), math.sin(rad)
+            c, s = _rotation(angle)
             rotated = [(x*c-y*s, x*s+y*c) for x,y in outline]
             bounds = _bounds(rotated)
             if (all(math.isfinite(v) for v in bounds) and
@@ -258,29 +293,18 @@ def nest(parts, sheet_width, sheet_height, rotations=(0,), margin=0):
         chosen = None
         for sheet_index in range(len(sheets)+1):
             occupied = sheets[sheet_index] if sheet_index < len(sheets) else []
-            streams = []
-            for order, (angle, rotated, bounds, _) in enumerate(variants):
-                dx, dy = margin-bounds[0], margin-bounds[1]
-                if dx+bounds[0] < margin:
-                    dx = math.nextafter(dx, math.inf)
-                if dy+bounds[1] < margin:
-                    dy = math.nextafter(dy, math.inf)
-                xs, ys = {dx}, {dy}
-                for existing, _ in occupied:
-                    for px, py in existing:
-                        for qx, qy in rotated:
-                            xs.add(px-qx)
-                            ys.add(py-qy)
-                xs = sorted(dx for dx in xs if margin <= dx+bounds[0]
-                            and dx+bounds[2] <= max_x)
-                ys = sorted(dy for dy in ys if margin <= dy+bounds[1]
-                            and dy+bounds[3] <= max_y)
-                streams.append(_candidate_stream(xs, ys, bounds, order))
-            candidates = heapq.merge(*streams)
+            limit = len(variants)  # One margin alignment per empty-sheet variant.
             if occupied:
                 pairs = len(faces) * sum(len(tris) for _, tris in occupied)
                 limit = max(1, min(4096, 1_000_000 // pairs))
-                candidates = itertools.islice(candidates, limit)
+            # No candidate in the first limit entries of the merged streams
+            # can need more than limit distinct shifts on either axis.
+            streams = []
+            for order, (_, rotated, bounds, _) in enumerate(variants):
+                xs = _offsets(occupied, rotated, 0, bounds, margin, max_x, limit)
+                ys = _offsets(occupied, rotated, 1, bounds, margin, max_y, limit)
+                streams.append(_candidate_stream(xs, ys, bounds, order))
+            candidates = itertools.islice(heapq.merge(*streams), limit)
             for _, _, order, dx, dy in candidates:
                 angle, rotated, _, edges = variants[order]
                 replay = [(x+dx, y+dy) for x,y in rotated]
