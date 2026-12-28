@@ -348,6 +348,42 @@ class CageTests(unittest.TestCase):
         np.testing.assert_allclose(bind_cage(target, cage).weights,
                                    [[0, .9, .1, 0], [.5, .3, .2, 0]], atol=1e-14)
 
+    def test_cancelling_fan_normals_keep_small_face_in_every_order(self):
+        cage = tetra()
+        faces = [[0,1,2], [0,2,3], [0,3,4]]
+        for e in (2.**-55, 2.**-600):
+            # The three crosses sum to (e, e**2, e), even when e**2
+            # underflows before normalization or 1 + e rounds to 1.
+            points = [[0,0,0], [1,0,0], [0,1,0], [-e,1,0], [1,0,e]]
+            expected = np.array([1, e, 1]) / np.sqrt(2)
+            for order in permutations(faces):
+                with self.subTest(e=e, order=order):
+                    target = mesh(points, order)
+                    result = deform_with_cage(target, bind_cage(target, cage), cage.positions)
+                    np.testing.assert_allclose(result.attributes['NORMAL'][0], expected, rtol=1e-13)
+
+    def test_cancelling_morph_normals_keep_offsets_below_vertex_precision(self):
+        cage = tetra()
+        e = 2.**-55
+        target = mesh([[0,0,0], [1,0,0], [0,1,0], [0,1,0], [1,0,e]],
+                      [[0,1,2], [0,2,3], [0,3,4]])
+        offsets = np.zeros_like(target.positions)
+        offsets[1, 0], offsets[3, 0] = e, -e
+        target.morphs['stretch'] = {'POSITION': offsets}
+        result = deform_with_cage(target, bind_cage(target, cage), cage.positions)
+        active = result.attributes['NORMAL'] + result.morphs['stretch']['NORMAL']
+        # The Z sum is (1 + e) + e - 1. Adding offsets to positions in
+        # float64 before taking the exact crosses would lose the first e.
+        np.testing.assert_allclose(active[0], np.array([1, e, 2]) / np.sqrt(5), rtol=1e-13)
+
+    def test_exactly_cancelling_normals_use_collapsed_fallback(self):
+        cage = tetra()
+        e = 2.**-55
+        target = mesh([[0,0,0], [1,0,0], [0,1,0], [0,e,0], [1,1,0], [1,e,0]],
+                      [[0,1,2], [0,1,3], [0,4,1], [0,5,1]])
+        result = deform_with_cage(target, bind_cage(target, cage), cage.positions)
+        np.testing.assert_array_equal(result.attributes['NORMAL'][:2], [[0,1,0], [0,1,0]])
+
     def test_mixed_scale_normals_preserve_area_weighting(self):
         cage = tetra()
         target = mesh(cage.positions, [[0,1,2], [0,3,1]])

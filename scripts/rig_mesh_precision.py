@@ -1,6 +1,7 @@
 """Precision checks for indexed triangle geometry."""
 import math
 from fractions import Fraction
+from itertools import groupby
 
 import numpy as np
 
@@ -79,6 +80,67 @@ def face_vectors(positions, triangles, *, with_errors=False, offsets=None):
                 errors[face] = 0
     vectors = np.asarray(cross, dtype=np.float64)
     return (vectors, logs, errors) if with_errors else (vectors, logs)
+
+
+def weighted_normal_sums(positions, triangles, face_data, *, offsets=None, groups=None,
+                         count=None, contacts=None):
+    """Return scaled area sums per vertex, or per smooth fan given groups and count.
+
+    Pass face_vectors(..., with_errors=True) for the same positions and offsets.
+    Exactly cancelling sums stay zero so callers can handle undefined normals.
+    """
+    cross, logs, face_error = face_data
+    if groups is None:
+        groups, count = triangles, len(positions)
+    maximum = np.full(count, -np.inf)
+    for i in range(3):
+        np.maximum.at(maximum, groups[:, i], logs)
+    normals = np.zeros((count, 3), dtype=np.float64)
+    total_weight = np.zeros(count, dtype=np.float64)
+    total_error = np.zeros(count, dtype=np.float64)
+    incident_count = np.zeros(count, dtype=np.intp)
+    valid = np.isfinite(logs)
+    eps = np.finfo(np.float64).eps
+    with np.errstate(under='ignore'):
+        for i in range(3):
+            vertices = groups[valid, i]
+            log_weight = logs[valid] - maximum[vertices]
+            weight = np.exp(log_weight)
+            np.add.at(normals, vertices, cross[valid] * weight[:, None])
+            np.add.at(total_weight, vertices, weight)
+            np.add.at(total_error, vertices, (face_error[valid] + eps * np.abs(log_weight)) * weight)
+            np.add.at(incident_count, vertices, 1)
+    # Recompute a direction when accumulated face and summation errors could
+    # change it appreciably. The exact sum recovers underflowed weights.
+    # Crease fans use a tighter angular bound than ordinary shading.
+    tolerance = 1e-7 if contacts is None else 5e-9
+    scale = np.max(np.abs(normals), axis=1)
+    rounding = eps * (incident_count + 4) * total_weight
+    with np.errstate(under='ignore'):
+        uncertain = (total_weight > 0) & (scale * tolerance <= total_error + rounding)
+    if contacts is not None:
+        # Equal directions at vertex-only contacts must compare identically
+        # even when the fans have different areas and accumulation orders.
+        uncertain[contacts] = True
+    if uncertain.any():
+        faces, corners = np.nonzero(valid[:, None] & uncertain[groups])
+        vertices = groups[faces, corners]
+        # Keep only one vertex's exact sum in memory. Each face is visited at
+        # most three times, once per uncertain corner.
+        order = np.argsort(vertices, kind='stable')
+        for vertex, group in groupby(order, key=vertices.__getitem__):
+            exact = [0, 0, 0]
+            for incidence in group:
+                face = triangles[faces[incidence]]
+                step = None if offsets is None else offsets[face]
+                cross_exact = exact_cross(positions[face], step)
+                exact = [a + b for a, b in zip(exact, cross_exact)]
+            magnitude = max(map(abs, exact))
+            if magnitude:
+                normals[vertex] = [float(Fraction(x) / Fraction(magnitude)) for x in exact]
+            else:
+                normals[vertex] = 0
+    return normals
 
 
 def preserves_face_winding(source_positions, source_triangles, target_positions, target_triangles,

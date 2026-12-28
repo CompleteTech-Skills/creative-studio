@@ -13,7 +13,7 @@ from math import log10
 
 import numpy as np
 
-from rig_mesh_precision import exact_coordinates, face_vectors
+from rig_mesh_precision import exact_coordinates, face_vectors, weighted_normal_sums
 
 MAX_WEIGHT_BYTES = 128 * 1024 * 1024
 
@@ -335,20 +335,8 @@ def bind_cage(target_mesh, cage_mesh):
 
 
 def _deformed_normals(positions, triangles, offsets=None):
-    faces, log_area = face_vectors(positions, triangles, offsets=offsets)
-    active = np.isfinite(log_area)
-    triangles, faces, log_area = triangles[active], faces[active], log_area[active]
-
-    # Scale by the largest incident face at each vertex so relative areas
-    # survive even when the unscaled cross products would overflow.
-    local_max = np.full(len(positions), -np.inf)
-    for indices in triangles.T:
-        np.maximum.at(local_max, indices, log_area)
-
-    normals = np.zeros_like(positions)
-    for indices in triangles.T:
-        relative = np.exp(log_area - local_max[indices])
-        np.add.at(normals, indices, faces * relative[:, None])
+    face_data = face_vectors(positions, triangles, with_errors=True, offsets=offsets)
+    normals = weighted_normal_sums(positions, triangles, face_data, offsets=offsets)
     length = np.hypot.reduce(normals, axis=1)
     valid = length > 0
     normals[valid] /= length[valid, None]
