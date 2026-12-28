@@ -245,18 +245,22 @@ def _shell_groups(mesh):
 def _solid(mesh):
     # Release edge and face-vector storage before indexing any cavity walls.
     groups = _shell_groups(mesh)
+    signs = {}
     cavities = []
     for index, group in enumerate(groups):
         # The volume helper scales every supplied position, so keep indices local.
         vertex_ids, inverse = np.unique(mesh.triangles[group], return_inverse=True)
         sign = _closed_volume_sign(mesh.positions[vertex_ids], inverse.reshape(-1, 3))
         require(sign != 0, 'MODEL3D_3MF_SOLID', 'Closed components must have nonzero volume.')
+        # Conversion preserves face order, so the first face identifies the shell.
+        signs[group[0]] = sign
         if sign < 0:
             cavities.append(index)
     if cavities:
         # Positive fill counts all enclosing shells, including other voids.
         require(len(cavities) < len(groups), 'MODEL3D_3MF_SOLID', 'A solid needs an outward shell.')
         _check_cavities(mesh, groups, cavities)
+    return signs
 
 
 class _BoundedBuffer(io.BytesIO):
@@ -278,7 +282,8 @@ def write_3mf(geometry: Geometry, *, limits=None) -> bytes:
     bits wide. Triangles must be integer Nx3 NumPy arrays. Vertex attributes
     must be a dictionary containing at most NORMAL. Unsupported appearances fail.
     Inward shells must be strictly enclosed in positive material of the same
-    mesh. Cavity walls may not touch or intersect other shells.
+    mesh. Cavity walls may not touch or intersect other shells. Conversion
+    must preserve each shell's orientation.
     """
     budget = _limits(limits)
     require(isinstance(geometry, Geometry), 'MODEL3D_3MF_GEOMETRY', 'Expected Geometry.')
@@ -327,17 +332,17 @@ def write_3mf(geometry: Geometry, *, limits=None) -> bytes:
     longest = max(len(name) for name in object_names + material_names)
     estimate += 2 * (6 * longest + 2) * 4
     require(estimate <= budget['memory_bytes'], 'MODEL3D_3MF_LIMIT', 'Name memory budget exceeded.')
-    for mesh in geometry.meshes:
-        _solid(mesh)
+    source_signs = [_solid(mesh) for mesh in geometry.meshes]
     colors = [_color(geometry.materials[i]) for i in used]
     matrix = conversion_matrix(target_basis='right-handed-z-up', unit_scale=1000)
     converted = transform_geometry(_conversion_geometry(geometry.meshes), matrix, limits=native_limits)
-    for source, target in zip(geometry.meshes, converted.meshes):
+    for source, target, signs in zip(geometry.meshes, converted.meshes, source_signs):
         # The inverse rotation is an exact axis permutation and sign change.
         canonical = target.positions[:, [0, 2, 1]] * [1, 1, -1]
         require(preserves_face_winding(source.positions, source.triangles, canonical, target.triangles),
                 'MODEL3D_3MF_SOLID', 'Coordinate conversion collapsed or flipped a face.')
-        _solid(target)
+        require(_solid(target) == signs, 'MODEL3D_3MF_SOLID',
+                'Coordinate conversion reversed the orientation of a shell.')
     # Reserve space for both the ZIP buffer and the returned bytes.
     remaining = budget['memory_bytes'] - estimate
     stream = _BoundedBuffer(min(budget['file_bytes'], budget['total_bytes'], remaining // 2))

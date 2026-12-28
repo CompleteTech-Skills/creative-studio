@@ -40,6 +40,15 @@ def nested_tetrahedra(*scales):
     return Geometry([mesh], [{}])
 
 
+def unit_cube():
+    points = np.array([[0, 0, 0], [1, 0, 0], [1, 1, 0], [0, 1, 0],
+                       [0, 0, 1], [1, 0, 1], [1, 1, 1], [0, 1, 1]])
+    faces = [[0, 2, 1], [0, 3, 2], [4, 5, 6], [4, 6, 7],
+             [0, 1, 5], [0, 5, 4], [3, 6, 2], [3, 7, 6],
+             [0, 4, 7], [0, 7, 3], [1, 2, 6], [1, 6, 5]]
+    return points, faces
+
+
 class Output(unittest.TestCase):
     def test_package_and_geometry(self):
         g = fixture()
@@ -117,14 +126,10 @@ class Output(unittest.TestCase):
     def test_cavities_under_shared_edges(self):
         # Rays from each first vertex hit the cube's top diagonal in both
         # coordinate systems. Each pair of triangles must count exactly once.
-        cube = 64 * np.array([[0, 0, 0], [1, 0, 0], [1, 1, 0], [0, 1, 0],
-                              [0, 0, 1], [1, 0, 1], [1, 1, 1], [0, 1, 1]])
-        faces = [[0, 2, 1], [0, 3, 2], [4, 5, 6], [4, 6, 7],
-                 [0, 1, 5], [0, 5, 4], [3, 6, 2], [3, 7, 6],
-                 [0, 4, 7], [0, 7, 3], [1, 2, 6], [1, 6, 5]]
+        cube, faces = unit_cube()
         g = nested_tetrahedra(1)
         mesh = g.meshes[0]
-        mesh.positions = np.vstack([cube] + [mesh.positions.astype(int) + 6*i + 1 for i in range(10)])
+        mesh.positions = np.vstack([64 * cube] + [mesh.positions.astype(int) + 6*i + 1 for i in range(10)])
         mesh.triangles = np.vstack([faces] + [mesh.triangles[:, [0, 2, 1]] + 8 + 4*i for i in range(10)])
         write_3mf(g)
         # A second inward shell inside the first cavity would be accepted
@@ -189,6 +194,26 @@ class Output(unittest.TestCase):
             g.meshes[0].positions = np.array(points)
             with self.subTest(points=points), self.assertRaises(RigError):
                 write_3mf(g)
+
+    def test_rejects_shell_reversal_after_conversion(self):
+        # Millimeter rounding reverses the tetrahedron's signed volume
+        # without flipping any face. Both orientations fit inside the cube.
+        cube, faces = unit_cube()
+        thin = np.array([[0, 0, 0], [1, 0, 1e-5], [0, 1, 2e-5], [1, 1, 3e-5]])
+        tetra = fixture().meshes[0].triangles
+        for paired in (False, True):
+            g = fixture()
+            mesh = g.meshes[1]
+            mesh.positions = np.vstack([4 * cube - 2, thin])
+            mesh.triangles = np.vstack([faces, tetra + 8])
+            if paired:
+                # The second shell flips the other way, preserving the cavity count.
+                mesh.positions = np.vstack([mesh.positions, thin - [1.5, 0, 0]])
+                mesh.triangles = np.vstack([mesh.triangles, tetra[:, ::-1] + 12])
+            with self.subTest(paired=paired):
+                with self.assertRaises(RigError) as error:
+                    write_3mf(g)
+                self.assertEqual(error.exception.report['code'], 'MODEL3D_3MF_SOLID')
 
     def test_decimal_volume_survives_serialization(self):
         g = fixture()
