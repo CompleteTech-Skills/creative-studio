@@ -90,22 +90,39 @@ def _coordinates(values):
     return result
 
 
-def _check_interior(vertices, triangles, seeds):
-    # All binary float denominators are powers of two. In units of the
-    # smallest fraction we can test the sign of each plane distance exactly,
-    # even when a seed is one float away from a sloping face.
-    ratios = [x.as_integer_ratio() for x in np.vstack((vertices, seeds)).flat]
+def _unit_normal(vector):
+    # Scale exact integer components before converting to float.
+    scale = max(map(abs, vector))
+    if not scale:
+        raise ValueError('Mesh contains degenerate faces.')
+    scaled = np.array([x / scale for x in vector])
+    return scaled / math.hypot(*scaled)
+
+
+def _integer_grid(values):
+    # Every float denominator is a power of two, so the largest one
+    # converts every coordinate to integer units without rounding.
+    ratios = [x.as_integer_ratio() for x in values.flat]
     scale = max(d for _, d in ratios)
-    points = np.array([n * (scale // d) for n, d in ratios], dtype=object).reshape(-1, 3)
+    points = np.array([n * (scale // d) for n, d in ratios], dtype=object)
+    return points.reshape(-1, 3), scale
+
+
+def _exact_geometry(vertices, triangles, seeds, origin):
+    points, scale = _integer_grid(np.vstack((vertices, seeds, origin)))
+    offset = points[-1].copy()
+    points = points[:-1] - offset
     sites = points[len(vertices):]
     a, b, c = points[triangles].transpose(1, 0, 2)
     normals = np.cross(b - a, c - a)
+    unit_normals = np.array([_unit_normal(n) for n in normals])
     for point, normal in zip(a, normals):
         if np.any((sites - point) @ normal >= 0):
             raise ValueError('Seeds must be strictly inside the mesh.')
     # Paired edges can still wind around the seed more than once.
     if _winding(points[:len(vertices)], triangles, sites[0]) != 1:
         raise ValueError('Mesh must wind exactly once around an interior seed.')
+    return points[:len(vertices)], sites, unit_normals, offset, scale
 
 
 def _winding(vertices, triangles, seed):
@@ -158,13 +175,6 @@ def _validated(mesh, seeds, impulse):
         origin = np.array([math.fsum(axis) / len(p) for axis in p.T])
     except OverflowError as exc:
         raise ValueError('Centroid sum exceeds numerical range.') from exc
-    world_vertices = p
-    p = (p - origin) / span
-    world_seeds = s
-    s = (world_seeds - origin) / span
-    if not np.isfinite(p).all() or not np.isfinite(s).all():
-        raise ValueError('Coordinates exceed numerical range.')
-    tol = 1e-9
     if len(np.unique(p, axis=0)) != len(p):
         raise ValueError('Mesh must use welded vertices.')
     if len(np.unique(raw)) != len(p):
@@ -183,54 +193,48 @@ def _validated(mesh, seeds, impulse):
                 pending.append(neighbor)
     if len(seen) != len(raw):
         raise ValueError('Mesh must be a single connected shell.')
-    faces = p[raw]
-    normals = np.cross(faces[:, 1] - faces[:, 0], faces[:, 2] - faces[:, 0])
-    lengths = np.linalg.norm(normals, axis=1)
-    if np.any(lengths <= tol * tol):
-        raise ValueError('Mesh contains degenerate faces.')
-    normals /= lengths[:, None]
-    for point, normal in zip(faces[:, 0], normals):
-        if np.max((p - point) @ normal) > tol:
-            raise ValueError('Mesh must be outward and convex.')
-    _check_interior(world_vertices, raw, world_seeds)
-    # Normalize the world-space difference by its own scale. Dividing by
-    # the mesh span first can erase a nonzero separation by underflow.
-    planes = [[] for _ in s]
-    for i, seed in enumerate(s):
-        for j in range(i + 1, len(s)):
-            delta = world_seeds[j] - world_seeds[i]
-            scale = np.max(np.abs(delta))
-            if scale == 0:
+    return p, raw, s, speed, origin, span
+
+
+def _bisectors(sites, scale, span):
+    planes = [[] for _ in sites]
+    for i, seed in enumerate(sites):
+        for j in range(i + 1, len(sites)):
+            delta = sites[j] - seed
+            if not any(delta):
                 raise ValueError('Seeds must be distinct.')
-            delta /= scale
-            normal = delta / math.hypot(*delta)
-            midpoint = (seed + s[j]) / 2
-            planes[i].append((normal, midpoint))
-            planes[j].append((-normal, midpoint))
-    directions = _impulse_directions(world_vertices, world_seeds)
-    return p, raw, directions, speed, origin, span, normals, planes
+            # In integer grid units the nearer half-space is
+            # 2 * dot(delta, x) <= dot(delta, site_i + site_j).
+            total = seed + sites[j]
+            plane = (*(2 * delta), -(delta @ total))
+            normal = _unit_normal(delta)
+            midpoint = np.array([x / (2 * scale) / span for x in total])
+            planes[i].append((plane, normal, midpoint))
+            planes[j].append((tuple(-x for x in plane), -normal, midpoint))
+    return planes
 
 
-def _clip(vertices, faces, normal, midpoint, extent):
-    # Bound roundoff from earlier intersections and the signed distance
-    # along the cut normal. A long perpendicular axis contributes nothing.
-    roundoff = 16 * np.finfo(float).eps * (extent @ np.abs(normal))
-    distances = [float(np.dot(v - midpoint, normal)) for v in vertices]
-    distances = [0.0 if abs(d) <= roundoff else d for d in distances]
+def _clip(vertices, faces, plane):
+    # Each vertex (x, y, z, w) represents (x, y, z) / w in integer grid units.
+    # Exact signs distinguish a redundant cut from a very thin cell, even
+    # when its endpoints were created by earlier cuts.
+    nx, ny, nz, c = plane
+    distances = [nx * x + ny * y + nz * z + c * w for x, y, z, w in vertices]
     if max(distances[v] for face in faces for v in face) <= 0:
         return vertices, faces
     intersections = {}
     out = []
 
     def intersection(a, b):
-        if distances[a] == 0: return a
-        if distances[b] == 0: return b
         key = tuple(sorted((a, b)))
         if key not in intersections:
-            t = distances[a] / (distances[a] - distances[b])
+            # Opposite signs give positive weights. Reduce the common
+            # factor so successive cuts do not multiply denominators.
+            da, db = abs(distances[a]), abs(distances[b])
+            point = [db * x + da * y for x, y in zip(vertices[a], vertices[b])]
+            divisor = math.gcd(*point)
             intersections[key] = len(vertices)
-            vertices.append(vertices[a] + t * (vertices[b] - vertices[a]))
-            distances.append(0.0)
+            vertices.append(tuple(x // divisor for x in point))
         return intersections[key]
 
     for face in faces:
@@ -273,9 +277,13 @@ def _triangulate(face, points):
     # so the remaining polygon cannot be just a chain of collinear points.
     while len(face) > 3:
         polygon = points[face]
+        # Scaling each nonconstant axis preserves convexity and keeps
+        # squared areas representable even on the smallest caps.
+        extent = np.ptp(polygon, axis=0)
+        polygon = (polygon - polygon[0]) / np.where(extent == 0, 1, extent)
         edges = np.roll(polygon, -1, axis=0) - polygon
         turns = np.cross(np.roll(edges, 1, axis=0), edges)
-        normal = np.cross(polygon - polygon[0], edges).sum(axis=0)
+        normal = np.cross(polygon, edges).sum(axis=0)
         areas = turns @ normal
         i = int(np.argmax(np.minimum(areas, normal @ normal - areas)))
         yield [face[i-1], face[i], face[(i+1) % len(face)]]
@@ -293,6 +301,17 @@ def _check_plane(points, restored, point, normal, extent, boundary):
         raise ValueError(f'Shard cannot be represented on its {boundary} boundary.')
 
 
+def _check_volume(positions, indices):
+    # Check the rounded output itself. Dividing every axis by the longest
+    # span can underflow both the area and the volume of a slender shard.
+    points, _ = _integer_grid(positions)
+    a, b, c = points[indices].transpose(1, 0, 2)
+    cross = np.cross(b - a, c - a)
+    volume6 = ((a - points[0]) * cross).sum()
+    if np.any(np.all(cross == 0, axis=1)) or volume6 <= 0:
+        raise ValueError('Shard cannot be represented without collapsed faces or volume.')
+
+
 def fracture_convex(mesh, seeds, *, impulse=1.0):
     """Return one deterministic DebrisPiece per distinct strictly interior seed.
 
@@ -304,40 +323,45 @@ def fracture_convex(mesh, seeds, *, impulse=1.0):
     a seed at that centroid receives zero velocity. Invalid input or shards that
     cannot be represented inside their cells without collapsed faces raise ValueError.
     """
-    p, triangles, directions, speed, origin, span, normals, planes = _validated(mesh, seeds, impulse)
+    source, triangles, seeds, speed, origin, span = _validated(mesh, seeds, impulse)
+    points, sites, normals, offset, scale = _exact_geometry(source, triangles, seeds, origin)
+    p = (source - origin) / span
+    for point, normal in zip(p[triangles[:, 0]], normals):
+        if np.max((p - point) @ normal) > 1e-9:
+            raise ValueError('Mesh must be outward and convex.')
+    planes = _bisectors(sites, scale, span)
+    directions = _impulse_directions(source, seeds)
     extent = np.ptp(p, axis=0)
     pieces = []
     for i, direction in enumerate(directions):
-        vertices = [v.copy() for v in p]
+        vertices = [(*v, 1) for v in points]
         faces = [list(tri) for tri in triangles]
-        for normal, midpoint in planes[i]:
-            vertices, faces = _clip(vertices, faces, normal, midpoint, extent)
+        for plane, _, _ in planes[i]:
+            vertices, faces = _clip(vertices, faces, plane)
         used = sorted({v for face in faces for v in face})
         remap = {old: new for new, old in enumerate(used)}
-        result = np.asarray([vertices[k] for k in used])
+        # Convert directly from the grid in both frames. Restoring world
+        # positions from rounded local coordinates can erase a narrow cut.
+        result = np.empty((len(used), 3))
+        positions = np.empty_like(result)
+        for row, k in enumerate(used):
+            x, y, z, w = vertices[k]
+            for axis, v in enumerate((x, y, z)):
+                result[row, axis] = v / (w * scale) / span
+                positions[row, axis] = (v + w * offset[axis]) / (w * scale)
         tris = []
         for face in faces:
-            tris.extend(_triangulate([remap[k] for k in face], result))
+            tris.extend(_triangulate([remap[k] for k in face], positions))
         velocity = direction * speed
-        positions = result * span + origin
         indices = np.asarray(tris, dtype=int)
         # Check the actual float coordinates, not just the pre-restoration mesh.
         # A large world-space origin can move a cap into a neighboring cell.
         restored = (positions - origin) / span
-        for normal, midpoint in planes[i]:
+        for _, normal, midpoint in planes[i]:
             _check_plane(result, restored, midpoint, normal, extent, 'Voronoi cell')
         for point, normal in zip(p[triangles[:, 0]], normals):
             _check_plane(result, restored, point, normal, extent, 'source mesh')
-        # Test the actual returned coordinates in a local, scaled frame. Large
-        # translations can round distinct vertices to the same float.
-        local = (positions - positions[0]) / span
-        triangles_local = local[indices]
-        cross = np.cross(triangles_local[:, 1] - triangles_local[:, 0],
-                         triangles_local[:, 2] - triangles_local[:, 0])
-        volume6 = np.einsum('ij,ij->i', triangles_local[:, 0], cross).sum()
-        if (not np.isfinite(local).all() or np.any(np.all(cross == 0, axis=1))
-                or not np.isfinite(volume6) or volume6 <= 0):
-            raise ValueError('Shard cannot be represented without collapsed faces or volume.')
+        _check_volume(positions, indices)
         shard = Mesh(f'debris-{i}', positions, indices)
         pieces.append(DebrisPiece(shard, velocity))
     return pieces

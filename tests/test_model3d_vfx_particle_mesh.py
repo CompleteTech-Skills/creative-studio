@@ -2,7 +2,7 @@
 import sys
 import unittest
 from unittest.mock import patch
-from itertools import permutations
+from itertools import permutations, product
 from collections import Counter
 from decimal import Decimal
 from fractions import Fraction
@@ -31,6 +31,39 @@ class FractureTests(unittest.TestCase):
                                      (3e-9, 1.5e-9, 1)):
                     self.assertAlmostEqual(cells[x].min(), low, delta=1e-15)
                     self.assertAlmostEqual(cells[x].max(), high, delta=1e-15)
+
+    def test_cut_next_to_box_face(self):
+        for axis, side, step in product(range(3), (-1, 1), (2**-49, 2**-53)):
+            cut = 1 - 2 * step
+            for xs in permutations((1 - step, 1 - 3 * step)):
+                with self.subTest(axis=axis, side=side, xs=xs):
+                    seeds = np.zeros((2, 3))
+                    seeds[:, axis] = np.multiply(xs, side)
+                    pieces = self.check_pieces(box(2, 2, 2), seeds)
+                    narrow = pieces[xs.index(1 - step)].mesh
+                    wide = pieces[xs.index(1 - 3 * step)].mesh
+                    self.assertEqual((side * wide.positions[:, axis]).max(), cut)
+                    self.assertEqual((side * narrow.positions[:, axis]).min(), cut)
+                    self.assertAlmostEqual(volume(narrow) / (8 * step), 1.0)
+
+    def test_oblique_cut_next_to_box_corner(self):
+        step = 2**-49
+        for xs in permutations((1 - step, 1 - 3 * step)):
+            with self.subTest(xs=xs):
+                pieces = self.check_pieces(box(2, 2, 2), [[x, x, x] for x in xs])
+                corner = pieces[xs.index(1 - step)].mesh
+                # The tetrahedron meets each edge 6 steps from the corner.
+                self.assertAlmostEqual(volume(corner) / ((6 * step)**3 / 6), 1.0)
+
+    def test_close_parallel_cuts_in_every_order(self):
+        step = 2**-49
+        for xs in permutations((-step, 0, step)):
+            with self.subTest(xs=xs):
+                pieces = fracture_convex(box(2, 2, 2), [[x, 0, 0] for x in xs])
+                middle = pieces[xs.index(0)].mesh
+                self.assertEqual(middle.positions[:, 0].min(), -step / 2)
+                self.assertEqual(middle.positions[:, 0].max(), step / 2)
+                self.assertAlmostEqual(volume(middle) / (4 * step), 1.0)
 
     def test_exact_coordinates_must_survive_float_conversion(self):
         center = 2**53
@@ -66,6 +99,22 @@ class FractureTests(unittest.TestCase):
                 piece, = fracture_convex(mesh, [[0, 0, 0]])
                 np.testing.assert_array_equal(piece.velocity, [0, 0, 0])
                 self.assertAlmostEqual(volume(piece.mesh) / volume(mesh), 1.0)
+
+    def test_slender_box_with_tiny_end_faces(self):
+        cube = box(1, 1, 1)
+        for long, short in ((1, 2**-31), (2.0**400, 2.0**-200)):
+            for axis in range(3):
+                dimensions = [short] * 3
+                dimensions[axis] = long
+                with self.subTest(axis=axis, dimensions=dimensions):
+                    mesh = Mesh('slender', cube.positions * dimensions, cube.triangles)
+                    piece, = fracture_convex(mesh, [[0, 0, 0]])
+                    np.testing.assert_array_equal(piece.mesh.positions, mesh.positions)
+                    self.assertEqual(volume(piece.mesh), long * short**2)
+                    seeds = np.zeros((2, 3))
+                    seeds[:, axis] = [-long / 4, long / 4]
+                    for half in self.check_pieces(mesh, seeds):
+                        self.assertEqual(volume(half.mesh), long * short**2 / 2)
 
     def test_slender_box_short_axis_cuts(self):
         mesh = box(10000, 0.0001, 0.0001)
