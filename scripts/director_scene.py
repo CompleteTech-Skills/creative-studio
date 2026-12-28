@@ -125,12 +125,14 @@ def scene_document():
         item['transform']['rotation'] = (axis_angle([0,1,0], math.pi) if actor=='aster' else _moss_rotation()).tolist()
         nodes.append(item)
     cameras=[]
-    for name, position, target in [('wide',[0.,2.3,2.6],[.2,1.,-1.2]),('investigation',[-2.3,2.1,1.7],[.1,1.15,-1.4])]:
+    wide_target = [.2, 1., -1.2]
+    for name, position, target in [('wide',[0.,2.3,2.6],wide_target),('investigation',[-2.3,2.1,1.7],[.1,1.15,-1.4])]:
         item=node(name,'camera','root');item['transform'].update(translation=position,rotation=look_at(position,target).tolist())
         item['camera']=dict(projection='perspective',near=.05,far=100,vertical_fov=.9,orthographic_height=5.)
         nodes.append(item);cameras.append(name)
     for name, position, energy in [('key-light',[-2.,4.,1.],650.),('fill-light',[3.,3.,-1.],450.)]:
-        item=node(name,'light','root');item['transform']['translation']=position
+        item = node(name, 'light', 'root')
+        item['transform'].update(translation=position, rotation=look_at(position, wide_target).tolist())
         item['light']=dict(type='area',color=[1.,.92,.8],intensity=energy)
         nodes.append(item)
     scene=dict(schema_version=1,kind='scene3d-scene',id='director-laboratory',version='1.0.0',revision=0,
@@ -372,6 +374,29 @@ def _run_blender(stage, executable, payload):
     return decode_json(Path(live['report']).read_bytes())
 
 
+def _blender_lights(scene, transforms):
+    # Area lights and cameras both face local -Z. Only the world basis changes.
+    return {
+        item['id']: dict(matrix=blender_camera_transform(transforms[item['id']]['world_matrix']).tolist(),
+                         energy=item['light']['intensity'], color=item['light']['color'])
+        for item in scene['nodes'] if item['type'] == 'light'
+    }
+
+
+def _verify_lights(lights, state):
+    require(set(state) == set(lights), 'DIRECTOR_BLENDER_LIGHTS', 'Native light identities differ.')
+    for name, expected in lights.items():
+        actual = state[name]
+        world = np.asarray(expected['matrix'])
+        direction = np.asarray(actual.get('direction'))
+        require(direction.shape == (3,) and np.allclose(direction, -world[:3, 2], atol=1e-6, rtol=0),
+                'DIRECTOR_BLENDER_LIGHTS', f'Native light direction differs for {name}.')
+        require(np.allclose(actual['color'], expected['color'], atol=1e-6, rtol=0) and
+                np.allclose(actual['position'], world[:3, 3], atol=1e-6, rtol=0) and
+                math.isclose(actual['energy'], expected['energy'], abs_tol=1e-6),
+                'DIRECTOR_BLENDER_LIGHTS', f'Native light state differs for {name}.')
+
+
 def _verify_laboratory(samples, geometry):
     expected = geometry.by_id()
     for sample in samples:
@@ -415,20 +440,14 @@ def build_performance(asset_root,destination,*,blender=None):
             laboratory='assets/laboratory.glb',key='assets/access-key.glb',
             key_frames=[dict(frame=s['frame'],matrix=to_blender(s['key_matrix']).tolist()) for s in all_samples],
             cameras={name:dict(matrix=blender_camera_transform(transforms[name]['world_matrix']).tolist(),fov=.9) for name in scene['cameras']},
-            lights={item['id']:dict(position=(np.array(item['transform']['translation'])[[0,2,1]]*np.array([1,-1,1])).tolist(),energy=item['light']['intensity'],color=item['light']['color']) for item in scene['nodes'] if item['type']=='light'},
+            lights=_blender_lights(scene, transforms),
             world=dict(background=scene['world']['background'],exposure=scene['world']['exposure']),samples=SAMPLES)
         executable = find_blender(blender)
         created = _run_blender(stage, executable, job)
         reopened = _run_blender(stage, executable, dict(mode='reopen', input='laboratory.blend',
                                 report='blender-reopened.json', samples=SAMPLES))
         require(reopened['armatures'] == 2 and reopened['cameras'] == 2 and reopened['lights'] == 2, 'DIRECTOR_BLENDER_STRUCTURE', 'Native scene lacks required rig/camera/light structure.')
-        require(set(reopened['light_state']) == set(job['lights']), 'DIRECTOR_BLENDER_LIGHTS', 'Native light identities differ.')
-        for name, expected in job['lights'].items():
-            actual = reopened['light_state'][name]
-            require(np.allclose(actual['color'], expected['color'], atol=1e-6, rtol=0) and
-                    np.allclose(actual['position'], expected['position'], atol=1e-6, rtol=0) and
-                    math.isclose(actual['energy'], expected['energy'], abs_tol=1e-6),
-                    'DIRECTOR_BLENDER_LIGHTS', 'Native light state differs from canonical scene.')
+        _verify_lights(job['lights'], reopened['light_state'])
         require(np.allclose(reopened['world']['background'], job['world']['background'], atol=1e-6, rtol=0) and
                 math.isclose(reopened['world']['exposure'], job['world']['exposure'], abs_tol=1e-6),
                 'DIRECTOR_BLENDER_WORLD', 'Native world state differs from canonical scene.')

@@ -61,7 +61,8 @@ def create(job):
         marker=scene.timeline_markers.new(name,frame=frame);marker.camera=bpy.data.objects[name]
     for name,data in job['lights'].items():
         light=bpy.data.objects.new(name,bpy.data.lights.new(name,'AREA'));scene.collection.objects.link(light)
-        light.location=data['position'];light.data.energy=data['energy'];light.data.color=data['color'];light.data.shape='DISK';light.data.size=4
+        light.matrix_world = Matrix(data['matrix'])
+        light.data.energy=data['energy'];light.data.color=data['color'];light.data.shape='DISK';light.data.size=4
     scene.render.engine='CYCLES';scene.cycles.device='CPU';scene.cycles.samples=16
     scene.render.threads_mode='FIXED';scene.render.threads=2
     scene.render.resolution_x=640;scene.render.resolution_y=360;scene.render.resolution_percentage=100
@@ -95,7 +96,10 @@ def inspect(job):
     return dict(blender_version=bpy.app.version_string,samples=samples,meshes=sum(o.type=='MESH' for o in scene.objects),
         armatures=sum(o.type=='ARMATURE' for o in scene.objects),actions=len(bpy.data.actions),
         cameras=sum(o.type=='CAMERA' for o in scene.objects),lights=sum(o.type=='LIGHT' for o in scene.objects),
-        light_state={o.name:dict(position=list(o.location),energy=o.data.energy,color=list(o.data.color)) for o in scene.objects if o.type=='LIGHT'},
+        light_state={o.name: dict(position=list(o.matrix_world.translation),
+                                  direction=list(-o.matrix_world.to_3x3().col[2].normalized()),
+                                  energy=o.data.energy, color=list(o.data.color))
+                     for o in scene.objects if o.type == 'LIGHT'},
         world=dict(background=list(scene.world.node_tree.nodes['Background'].inputs['Color'].default_value)[:3],exposure=scene.view_settings.exposure))
 
 

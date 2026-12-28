@@ -91,7 +91,10 @@ Blender process reopens it with automatic script execution disabled. Its
 samples must include both robots, every native mesh, both cameras and lights,
 and the prop. Robot vertices must match native skinning in canonical meters. Each
 laboratory component must match its staged GLB identity and world vertices.
-Prop samples and selected cameras must match independently.
+Prop samples and selected cameras must match independently. Both area lights
+aim at the wide camera's target between the robots. The adapter checks each
+reopened light's world position, local −Z direction in world space, energy
+and color against the canonical scene.
 Numerical consistency does not establish artistic approval.
 
 `performance.json` retains hashes, measured comparisons and explicit unreviewed

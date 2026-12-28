@@ -17,10 +17,12 @@ from rig_import import load_character_model
 from subprocess import CompletedProcess
 import numpy as np
 from director_assets import _generate_assets, LAB_PARTS, _bundle_inventory
-from rig_math import transform_points
+from rig_math import axis_angle, transform_points
+from scene3d_math import evaluate_transforms
 from rig_skeleton import evaluate_fk
 from director_scene import (KEY_IN_HAND, author_clip, scene_document, evaluate_frame, validate_visibility,
-                            _copy_assets, build_performance, _run_blender, _verify_laboratory, _verify_sources)
+                            _blender_lights, _copy_assets, build_performance, _run_blender,
+                            _verify_laboratory, _verify_lights, _verify_sources)
 from rig_animation import evaluate_animation
 from rig_models import load_rig
 from rig_jobs import save_rig
@@ -28,6 +30,36 @@ from director_scene_helpers import change_rig_provenance, pin_fingers_to_pelvis
 
 
 class PerformanceEvidenceTests(unittest.TestCase):
+    def test_area_lights_aim_at_wide_shot_target(self):
+        scene = scene_document()
+        transforms = evaluate_transforms(scene)
+        for name in scene['lights']:
+            with self.subTest(light=name):
+                world = np.asarray(transforms[name]['world_matrix'])
+                aim = [.2, 1., -1.2] - world[:3, 3]
+                np.testing.assert_allclose(-world[:3, 2], aim / np.linalg.norm(aim), atol=1e-12)
+
+    def test_blender_lights_include_parent_rotation_and_reject_changed_aim(self):
+        scene = scene_document()
+        root = next(node for node in scene['nodes'] if node['id'] == 'root')
+        root['transform']['rotation'] = axis_angle([0, 1, 0], .6).tolist()
+        transforms = evaluate_transforms(scene)
+        lights = _blender_lights(scene, transforms)
+        state = {}
+        for name in scene['lights']:
+            world = np.asarray(transforms[name]['world_matrix'])
+            x, y, z = world[:3, 3]
+            dx, dy, dz = -world[:3, 2]
+            state[name] = dict(position=[x, -z, y], direction=[dx, -dz, dy],
+                               energy=lights[name]['energy'], color=lights[name]['color'])
+        _verify_lights(lights, state)
+        for name in scene['lights']:
+            with self.subTest(light=name):
+                wrong = deepcopy(state)
+                wrong[name]['direction'] = [0., 0., -1.]
+                with self.assertRaisesRegex(RigError, 'direction'):
+                    _verify_lights(lights, wrong)
+
     def test_skill_links_performance_guide(self):
         root = Path(__file__).resolve().parents[1]
         entry = (root/'SKILL.md').read_text(encoding='utf-8')
@@ -488,6 +520,10 @@ class DirectorSceneTests(unittest.TestCase):
 
         with patch('director_scene._copy_assets', self._replace_live_receipt_after_capture(source)):
             report = build_performance(source, target)
+        for name in self.scene['lights']:
+            light = report['reopened']['light_state'][name]
+            aim = np.array([.2, 1.2, 1.]) - light['position']
+            np.testing.assert_allclose(light['direction'], aim / np.linalg.norm(aim), atol=1e-6)
         snapshot = target / 'assets'
         self.assertFalse((snapshot / 'library/private-notes.txt').exists())
         self.assertEqual((source / 'assets.json').read_bytes(), b'{}')
