@@ -31,7 +31,7 @@ def _read(path, limit):
     return data
 
 
-def _png(path):
+def _png(path, *, raw_rgba=False):
     data = _read(path, MAX_BYTES)
     try:
         data, transparency = _png_for_decode(data)
@@ -58,6 +58,9 @@ def _png(path):
                                                      ImageCms.createProfile('sRGB'), outputMode='RGBA')
                 except (ImageCms.PyCMSError, OSError, TypeError, ValueError) as exc:
                     raise ValueError('Invalid or unsupported PNG ICC profile.') from exc
+            if raw_rgba:
+                # Canvas readback loses RGB precision at low alpha.
+                return rgba.size, base64.b64encode(rgba.tobytes()).decode('ascii')
             # Embed only decoded pixels, without metadata or executable content.
             output = io.BytesIO()
             rgba.info.clear()
@@ -94,7 +97,7 @@ def generate_review(manifest_path, frame_path, margins):
             if total > MAX_PIXELS:
                 raise ValueError('Sheets exceed pixel budget.')
             encoded[str(scale)] = png
-        frame_size, frame = _png(frame_path)
+        frame_size, frame = _png(frame_path, raw_rgba=True)
         margins = _sides(margins, frame_size, 'margins')
         if total + frame_size[0] * frame_size[1] > MAX_PIXELS:
             raise ValueError('Images exceed pixel budget.')
@@ -121,6 +124,11 @@ body{font:16px system-ui,sans-serif;margin:2rem;background:#f4f4f4;color:#222} c
 <label>Width <input id="width" type="number" step="1"></label><label>Height <input id="height" type="number" step="1"></label>
 <div class="nine-scroll"><canvas id="nine" aria-label="Resized nine-slice"></canvas></div>
 <script>
+function decodeFrame(encoded) {
+  const bytes=atob(encoded), pixels=new Uint8Array(bytes.length);
+  for(let i=0;i<bytes.length;i++) pixels[i]=bytes.charCodeAt(i);
+  return pixels;
+}
 // Pure pixel mapping matches Pillow's nearest-neighbor center sampling.
 function ninePixels(src, sw, sh, m, dw, dh) {
   const [l,t,r,b]=m, out=new Uint8ClampedArray(dw*dh*4);
@@ -147,9 +155,9 @@ function logicalPoint(x,y,w,h,bw,bh) {
 }
 function sheetPoint(x,y,s,w,h) { return [Math.min(w-1,Math.floor(x*s)),Math.min(h-1,Math.floor(y*s))]; }
 if (typeof document !== 'undefined') {
-const data=__PAYLOAD__, images={}, frame=new Image();
+const data=__PAYLOAD__, images={};
 const load = (image, text) => new Promise((ok,fail)=>{image.onload=ok;image.onerror=fail;image.src='data:image/png;base64,'+text;});
-Promise.all([...[1,2,4].map(s=>{images[s]=new Image();return load(images[s],data.sheets[s]);}),load(frame,data.frame)]).then(()=>{
+Promise.all([1,2,4].map(s=>{images[s]=new Image();return load(images[s],data.sheets[s]);})).then(()=>{
   const [bw,bh]=data.size, overview=document.getElementById('overview');
   overview.width=bw;overview.height=bh;overview.getContext('2d').drawImage(images[1],0,0);
   function show(x,y) {
@@ -165,9 +173,7 @@ Promise.all([...[1,2,4].map(s=>{images[s]=new Image();return load(images[s],data
   overview.addEventListener('pointermove',e=>{const r=overview.getBoundingClientRect();show(...logicalPoint(e.clientX-r.left,e.clientY-r.top,r.width,r.height,bw,bh));});
   show(bw/2,bh/2);
   const [sw,sh]=data.frameSize, [l,t,r,b]=data.margins;
-  const source=document.createElement('canvas');source.width=sw;source.height=sh;
-  const ctx=source.getContext('2d');ctx.drawImage(frame,0,0);
-  const pixels=ctx.getImageData(0,0,sw,sh).data, output=document.getElementById('nine');
+  const pixels=decodeFrame(data.frame), output=document.getElementById('nine');
   const width=document.getElementById('width'),height=document.getElementById('height');
   width.min=l+r+1;height.min=t+b+1;width.max=4096;height.max=4096;width.value=sw;height.value=sh;
   function update() {
