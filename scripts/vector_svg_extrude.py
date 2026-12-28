@@ -17,7 +17,7 @@ from vector_svg import Shape, _apply
 
 
 def _source_contacts(rings):
-    """Reject crossings and contacts before rounding by an affine transform."""
+    """Reject contacts and zero-area rings before affine rounding."""
     def intersects(a, b, c, d):
         if any(max(x, y) < min(z, w) or max(z, w) < min(x, y)
                for x, y, z, w in zip(a, b, c, d)):
@@ -37,8 +37,9 @@ def _source_contacts(rings):
                 or (cdb == 0 and on_segment(c, d, b)))
 
     previous = []
-    for ring in rings:
-        exact = [tuple(Fraction(v) for v in point) for point in ring]
+    exact_rings = [[tuple(Fraction(v) for v in point) for point in ring]
+                   for ring in rings]
+    for exact in exact_rings:
         edges = list(zip(exact, exact[1:] + exact[:1]))
         for i, (a, b) in enumerate(edges):
             for j in range(i + 2, len(edges)):
@@ -47,6 +48,10 @@ def _source_contacts(rings):
             if any(intersects(a, b, c, d) for c, d in previous):
                 raise ValueError('Outline rings touch or cross.')
         previous.extend(edges)
+    for ring in exact_rings:
+        if sum(a[0] * b[1] - a[1] * b[0]
+               for a, b in zip(ring, ring[1:] + ring[:1])) == 0:
+            raise ValueError('Outline has no area.')
 
 
 def extrude_shape(shape, matrix, meters_per_unit, thickness_m):

@@ -96,6 +96,14 @@ class ExtrusionTests(unittest.TestCase):
                     with self.assertRaisesRegex(ValueError, 'touch|cross'):
                         extrude_shape(shape(data, rule), matrix, .1, .2)
 
+    def test_zero_source_area_before_rounding(self):
+        ring = [(0, 0), (1, 3), (3, 9)]
+        for points in (ring, list(reversed(ring))):
+            for rule in ('evenodd', 'nonzero'):
+                with self.subTest(points=points, rule=rule):
+                    with self.assertRaisesRegex(ValueError, 'area'):
+                        extrude_shape(shape(path_for([points]), rule), IDENTITY, .1, .2)
+
     def test_singular_transform_before_rounding(self):
         item = shape('M0 0 L1 0 L3 1 Z')
         for matrix in ((1, 3, 0, 0, 0, 0), (1e200, 1e200, 1e200, 1e200, 0, 0)):
