@@ -16,6 +16,7 @@ MAX_SEEDS = 64
 MAX_INPUT_FACES = 4096
 MAX_INTERMEDIATE_FACES = 8192
 MAX_INPUT_VERTICES = 4096
+CLIP_TOL = 1e-12
 
 
 @dataclass(frozen=True)
@@ -49,7 +50,8 @@ def _validated(mesh, seeds, impulse):
     # Work relative to a nearby origin to keep plane tests stable after translation.
     origin = p.mean(axis=0)
     p = (p - origin) / span
-    s = (s - origin) / span
+    world_seeds = s
+    s = (world_seeds - origin) / span
     if not np.isfinite(p).all() or not np.isfinite(s).all():
         raise ValueError('Coordinates exceed numerical range.')
     tol = 1e-9
@@ -71,24 +73,32 @@ def _validated(mesh, seeds, impulse):
             raise ValueError('Mesh must be outward and convex.')
         if np.any((s - point) @ normal >= -tol):
             raise ValueError('Seeds must be strictly inside the mesh.')
-    for i in range(len(s)):
-        if np.any(np.linalg.norm(s[i+1:] - s[i], axis=1) <= tol):
-            raise ValueError('Seeds must be distinct.')
-    return p, raw.astype(int), s, speed, origin, span, tol
+    # Subtract before scaling so close seeds retain their bisector direction.
+    planes = [[] for _ in s]
+    for i, seed in enumerate(s):
+        for j in range(i + 1, len(s)):
+            delta = (world_seeds[j] - world_seeds[i]) / span
+            length = math.hypot(*delta)
+            if length <= tol:
+                raise ValueError('Seeds must be distinct.')
+            normal = delta / length
+            midpoint = (seed + s[j]) / 2
+            planes[i].append((normal, midpoint))
+            planes[j].append((-normal, midpoint))
+    return p, raw.astype(int), s, speed, origin, span, normals, planes
 
 
 def _clip(vertices, faces, normal, midpoint):
     distances = [float(np.dot(v - midpoint, normal)) for v in vertices]
     # Keep this much smaller than the validated minimum seed separation.
     # If snapping would suppress a whole cut, reject the ambiguous result.
-    clip_tol = 1e-12
     used_distances = [distances[v] for face in faces for v in face]
-    distances = [0.0 if abs(d) <= clip_tol else d for d in distances]
+    distances = [0.0 if abs(d) <= CLIP_TOL else d for d in distances]
     if max(distances[v] for face in faces for v in face) <= 0:
         # Account for rounding in earlier intersections as well as the dot
         # product; coordinates are normalized to roughly unit scale.
         roundoff = 16 * np.finfo(float).eps
-        if roundoff < max(used_distances) <= clip_tol:
+        if roundoff < max(used_distances) <= CLIP_TOL:
             raise ValueError('Clip is too close to an existing boundary to resolve.')
         return vertices, faces
     intersections = {}
@@ -148,17 +158,13 @@ def fracture_convex(mesh, seeds, *, impulse=1.0):
     a seed at that centroid receives zero velocity. Invalid input or shards that
     cannot be represented inside their cells without collapsed faces raise ValueError.
     """
-    p, triangles, s, speed, origin, span, tol = _validated(mesh, seeds, impulse)
+    p, triangles, s, speed, origin, span, normals, planes = _validated(mesh, seeds, impulse)
     pieces = []
-    center = p.mean(axis=0)
     for i, seed in enumerate(s):
         vertices = [v.copy() for v in p]
         faces = [list(tri) for tri in triangles]
-        for j, other in enumerate(s):
-            if i != j:
-                normal = other - seed
-                normal /= np.linalg.norm(normal)
-                vertices, faces = _clip(vertices, faces, normal, (seed + other) / 2)
+        for normal, midpoint in planes[i]:
+            vertices, faces = _clip(vertices, faces, normal, midpoint)
         # Compact to referenced vertices. Face-center fans preserve every boundary
         # edge, including collinear vertices introduced by neighboring cuts.
         used = sorted({v for face in faces for v in face})
@@ -173,20 +179,20 @@ def fracture_convex(mesh, seeds, *, impulse=1.0):
                 c = len(result)
                 result.append(np.mean([result[k] for k in f], axis=0))
                 tris.extend([[a, b, c] for a, b in zip(f, f[1:] + f[:1])])
-        direction = seed - center
-        length = math.hypot(*direction)
-        velocity = (direction / length) * speed if length > 0 else np.zeros(3)
+        # The normalized seed is already relative to the vertex centroid.
+        length = math.hypot(*seed)
+        velocity = (seed / length) * speed if length > 0 else np.zeros(3)
         positions = np.asarray(result) * span + origin
         indices = np.asarray(tris, dtype=int)
         # Check the actual float coordinates, not just the pre-restoration mesh.
         # A large world-space origin can move a cap into a neighboring cell.
         restored = (positions - origin) / span
-        for j, other in enumerate(s):
-            if i != j:
-                normal = other - seed
-                normal /= np.linalg.norm(normal)
-                if np.any((restored - (seed + other) / 2) @ normal > 1e-12):
-                    raise ValueError('Shard cannot be represented inside its Voronoi cell.')
+        for normal, midpoint in planes[i]:
+            if np.any((restored - midpoint) @ normal > CLIP_TOL):
+                raise ValueError('Shard cannot be represented inside its Voronoi cell.')
+        for point, normal in zip(p[triangles[:, 0]], normals):
+            if np.any((restored - point) @ normal > CLIP_TOL):
+                raise ValueError('Shard cannot be represented inside the source mesh.')
         # Test the actual returned coordinates in a local, scaled frame. Large
         # translations can round distinct vertices to the same float.
         local = (positions - positions[0]) / span

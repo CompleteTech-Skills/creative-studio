@@ -51,6 +51,31 @@ class FractureTests(unittest.TestCase):
             with self.subTest(seeds=seeds), self.assertRaises(ValueError):
                 fracture_convex(translated, seeds)
 
+    def test_centered_non_cubic_box_has_zero_impulse(self):
+        piece, = fracture_convex(box(3, 1, 1), [[0, 0, 0]])
+        np.testing.assert_array_equal(piece.velocity, [0, 0, 0])
+
+    def test_close_oblique_bisector(self):
+        d = 2**-27
+        for seeds in permutations(((1, 0, 0), (1 + d, d, 0))):
+            with self.subTest(seeds=seeds):
+                pieces = fracture_convex(box(3, 3, 3), seeds)
+                for seed, piece in zip(seeds, pieces):
+                    x, y, _ = piece.mesh.positions.T
+                    boundary = max(x + y) if seed[0] == 1 else min(x + y)
+                    self.assertAlmostEqual(boundary, 1 + d, delta=3e-12)
+
+    def test_restored_shard_outside_source_is_rejected(self):
+        triangles = np.array([[0, 2, 1], [0, 1, 3], [0, 3, 2], [1, 2, 3]])
+        vertices = np.array([[0., 0, 0], [8, 0, 0], [0, 8, 0], [0, 0, 8]])
+        seeds = np.array([[1, 2, 1], [1, 2.5, 1]])
+        self.check_pieces(Mesh('tetrahedron', vertices, triangles), seeds)
+        # At y=2.25 the edge intersection rounds from local x=5.75 to 6.
+        offset = [2**52 + 8, 0, 0]
+        translated = Mesh('translated', vertices + offset, triangles)
+        with self.assertRaisesRegex(ValueError, 'source mesh'):
+            fracture_convex(translated, seeds + offset)
+
     def test_small_off_center_impulse(self):
         piece, = fracture_convex(box(2, 2, 2), [[1e-9, 0, 0]])
         np.testing.assert_array_equal(piece.velocity, [1, 0, 0])
