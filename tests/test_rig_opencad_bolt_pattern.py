@@ -9,6 +9,21 @@ from opencad_bolt_pattern import expand_pattern
 
 
 class BoltPatternTests(unittest.TestCase):
+    def test_tangent_grid_translated_to_start_at_origin(self):
+        for axis in (0, 1):
+            plane = {'center': (5, 0, 0) if axis == 0 else (0, 5, 0),
+                     'normal': (0, 0, 1), 'reference': (1, 0, 0)}
+            grid = {'type': 'rect_grid', 'columns': 1001 if axis == 0 else 1,
+                    'rows': 1001 if axis == 1 else 1, 'clearance_diameter': .01,
+                    'pitch_x': .01 if axis == 0 else 0, 'pitch_y': .01 if axis == 1 else 0}
+            with self.subTest(axis=axis):
+                placements = expand_pattern(grid, plane)
+                self.assertEqual(len(placements), 1001)
+                self.assertEqual(placements[0]['center'], (0, 0, 0))
+                self.assertAlmostEqual(placements[1]['center'][axis], .01, delta=math.ulp(5.))
+                with self.assertRaisesRegex(ValueError, 'overlap'):
+                    expand_pattern({**grid, 'clearance_diameter': math.nextafter(.01, 1.)}, plane)
+
     def setUp(self):
         self.plane = {'center': (0.1, -0.2, 0.3),
                       'normal': (0, 1, 1), 'reference': (1, 0, 0)}
