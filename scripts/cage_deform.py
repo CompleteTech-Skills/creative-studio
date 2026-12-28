@@ -5,7 +5,9 @@ Cage positions supplied for evaluation must use the original vertex ordering.
 """
 from copy import deepcopy
 from dataclasses import dataclass
+from decimal import Context, Decimal, localcontext
 from fractions import Fraction
+from math import log10
 
 import numpy as np
 
@@ -117,6 +119,69 @@ def _face_coordinates(x, triangle, tail=0):
     if min(alpha, beta, gamma) < 0:
         return 0, None
     return 0, np.array([alpha, beta, gamma])
+
+
+def _decimal(value):
+    return Decimal(value.numerator) / Decimal(value.denominator)
+
+
+def _angle(sine, cosine):
+    """atan2 for a positive sine, with both arguments scaled equally."""
+    # Halve the angle until the tangent series converges quickly. Use
+    # cot(theta/2) = (1 + cos(theta))/sin(theta) only in the acute case.
+    factor = 1
+    while cosine < 8*sine:
+        radius = (cosine*cosine + sine*sine).sqrt()
+        if cosine < 0:
+            sine, cosine = radius - cosine, sine
+        else:
+            cosine += radius
+        factor *= 2
+    tangent = sine / cosine
+    ratio = -tangent*tangent
+    angle = power = tangent
+    denominator = 1
+    while True:
+        power *= ratio
+        denominator += 2
+        updated = angle + power / denominator
+        if updated == angle:
+            return factor * angle
+        angle = updated
+
+
+def _precise_weights(binding, x, step=0):
+    """Recover one row for cancellation-sensitive non-affine evaluation."""
+    p = binding.rest_cage
+    delta = _exact_offsets(p, x) - step
+    weights = np.full(len(p), Decimal(0))
+    for face in binding.cage_faces:
+        a, b, c = delta[face]
+        crosses = (_cross(b, c), _cross(c, a), _cross(a, b))
+        volume = a @ crosses[0]
+        if not volume:
+            _, barycentric = _face_coordinates(x, p[face], step)
+            if barycentric is not None:
+                result = np.full(len(p), Fraction(0))
+                result[face] = barycentric
+                return result
+            continue
+
+        # Twice the spherical triangle's vector area is the sum of its
+        # edge angles times their unit normals. Resolve it in the basis
+        # (a,b,c) by signed volumes to get the same weights as _coordinates.
+        area = np.full(3, Decimal(0))
+        normals = np.array([[_decimal(v) for v in cross] for cross in crosses])
+        for normal, dot in zip(normals, (b @ c, c @ a, a @ b)):
+            length = (normal @ normal).sqrt()
+            area += normal * (_angle(length, _decimal(dot)) / length)
+        weights[face] += (normals @ area) / _decimal(volume)
+
+    weights = np.array([Fraction(w) for w in weights])
+    total = weights.sum()
+    if not total:
+        raise ValueError('singular mean-value coordinates')
+    return weights / total
 
 
 def _coordinates(x, p, t, scale, offset=None):
@@ -285,42 +350,68 @@ class _Deformation:
             # Finite controls can span more than the float64 range.
             self.coefficients = None
 
+    def _precise_residual(self, i, step=None):
+        # Budget digits for the separation of the two points relative to
+        # the cage, plus guard digits for the spherical area calculation.
+        # Subtract before rounding even if the change is below float range.
+        binding = self.binding
+        x = binding.rest_target[i]
+        sizes = list(x)
+        if step is not None:
+            sizes.extend(step)
+        smallest = min((abs(v) for v in sizes if v), default=1.)
+        lost = max(0, int(log10(binding.cage_scale) - log10(smallest)))
+        with localcontext(Context(prec=40 + lost)):
+            start = _precise_weights(binding, x)
+            if step is None:
+                return start @ self.exact[2]
+            end = _precise_weights(binding, x, step)
+            return (end - start) @ self.exact[2]
+
     def _bound_residual(self, i):
         binding = self.binding
         residual = self.exact[2]
         face = binding.surface_faces[i]
         if face < 0:
-            return exact_coordinates(binding.weights[i:i+1])[0] @ residual
+            return self._precise_residual(i)
         indices = binding.cage_faces[face]
         _, barycentric = _face_coordinates(binding.rest_target[i], binding.rest_cage[indices])
         return barycentric @ residual[indices]
 
     def morph_vector(self, i, offset):
         binding = self.binding
-        w, face = _coordinates(binding.rest_target[i], binding.rest_cage, binding.cage_faces,
-                               binding.cage_scale, offset)
-        if face < 0 and binding.surface_faces[i] < 0:
-            change = w - binding.weights[i]
-            return self.evaluate(offset[None], change[None], vectors=True)[0]
+        change = None
+        # A tiny step can disappear in the local coordinates themselves.
+        # For larger steps also test for cancellation between the *original*
+        # rows, before accepting the float difference.
+        if np.min(np.abs(offset[offset != 0])) >= 1e-4 * binding.cage_scale:
+            w, face = _coordinates(binding.rest_target[i], binding.rest_cage,
+                                   binding.cage_faces, binding.cage_scale, offset)
+            if face >= 0 and binding.surface_faces[i] >= 0:
+                change = w @ self.exact[2][binding.cage_faces[face]] - self._bound_residual(i)
+            elif face < 0 and binding.surface_faces[i] < 0 and self.coefficients is not None:
+                linear, _, residual = self.coefficients
+                start = binding.weights[i]
+                with np.errstate(over='ignore', invalid='ignore'):
+                    value = offset @ linear + (w - start) @ residual
+                    magnitude = (np.abs(offset) @ np.abs(linear)
+                                 + (np.abs(w) + np.abs(start)) @ np.abs(residual))
+                    if np.isfinite(value).all() and np.all(np.abs(value) >= 1e-5*magnitude):
+                        return value
 
-        # Subtract the two residuals before rounding, even when the morph
-        # crosses a triangle boundary or only one endpoint is on the cage.
-        linear, _, residual = self.exact
-        if face >= 0:
-            end = w @ residual[binding.cage_faces[face]]
-        else:
-            end = exact_coordinates(w[None])[0] @ residual
-        value = exact_coordinates(offset[None])[0] @ linear + end - self._bound_residual(i)
+        step = np.array(exact_coordinates(offset[None])[0])
+        if change is None:
+            change = self._precise_residual(i, step)
+        value = step @ self.exact[0] + change
         try:
             return value.astype(float)
         except OverflowError as exc:
             raise ValueError('nonfinite deformed positions') from exc
 
-    def evaluate(self, points, weights=None, *, vectors=False):
+    def evaluate(self, points, *, vectors=False):
         # Mean-value coordinates reproduce affine maps. Apply that part
         # directly, since distinct points may have identical rounded weights.
-        # A morph supplies vectors and differences of weights, so its
-        # translation cancels before either endpoint is rounded.
+        # Only affine morphs can be evaluated as a batch of vectors.
         if self.coefficients is None:
             result = np.empty_like(points)
             uncertain = np.ones_like(points, dtype=bool)
@@ -333,6 +424,7 @@ class _Deformation:
                     result += shift
                     magnitude += np.abs(shift)
                 if not self.affine:
+                    weights = self.binding.weights
                     result += weights @ residual
                     magnitude += np.abs(weights) @ np.abs(residual)
                 # Losing five decimal digits leaves about eleven in float64.
@@ -340,7 +432,7 @@ class _Deformation:
 
         # A surface weight can round to zero and hide its contribution
         # entirely from the cancellation check.
-        if not vectors and not self.affine:
+        if not self.affine:
             uncertain[self.binding.surface_faces >= 0] = True
         linear, shift, residual = self.exact
         for i in np.flatnonzero(uncertain.any(axis=1)):
@@ -348,10 +440,7 @@ class _Deformation:
             if not vectors:
                 value += shift
             if not self.affine:
-                if vectors:
-                    value += exact_coordinates(weights[i:i+1])[0] @ residual
-                else:
-                    value += self._bound_residual(i)
+                value += self._bound_residual(i)
             try:
                 result[i] = value.astype(float)
             except OverflowError as exc:
@@ -383,14 +472,15 @@ def deform_with_cage(target_mesh, weights, deformed_cage_positions):
     if not isinstance(weights, CageBinding) or weights.weights.shape != (len(target), len(cage)) or not np.array_equal(t, weights.target_triangles) or not np.isfinite(weights.weights).all():
         raise ValueError('binding does not match target or cage topology')
     deformation = _Deformation(weights, cage)
-    positions = deformation.evaluate(weights.rest_target, weights.weights)
+    positions = deformation.evaluate(weights.rest_target)
     result = deepcopy(target_mesh)
     result.positions = positions
     result.attributes['NORMAL'] = _deformed_normals(positions, t)
     result.attributes.pop('TANGENT', None)
-    for morph in result.morphs.values():
+    for name, morph in result.morphs.items():
         if 'POSITION' in morph:
-            morph['POSITION'] = _morph_offsets(morph['POSITION'], weights, deformation)
+            # deepcopy preserves aliases between names. Always read the source.
+            morph['POSITION'] = _morph_offsets(target_mesh.morphs[name]['POSITION'], weights, deformation)
         morph.pop('TANGENT', None)
         morph.pop('NORMAL', None)
     return result

@@ -31,6 +31,20 @@ def box():
                  [1,2,6],[1,6,5],[2,3,7],[2,7,6],[3,0,4],[3,4,7]])
 
 
+def center_slopes():
+    # Differentiate the box weights along X at a well-resolved scale.
+    # A unit slide on a box of radius 2**56 is in this linear limit.
+    unit = box()
+    unit.positions = 2*unit.positions - 1
+
+    def slopes(step):
+        samples = mesh([[-step,0,0], [step,0,0]], [])
+        left, right = bind_cage(samples, unit).weights
+        return (right - left) / (2*step)
+
+    return (4*slopes(2**-10) - slopes(2**-9)) / 3
+
+
 class CageTests(unittest.TestCase):
     def test_large_cage_preserves_small_triangle_and_rest_positions(self):
         for cage in (tetra(), box()):
@@ -310,6 +324,83 @@ class CageTests(unittest.TestCase):
         distant = deform_with_cage(target, binding, moved + shift)
         np.testing.assert_allclose(distant.morphs['slide']['POSITION'],
                                    [[2,0,0], [1,0,0], [1,0,0]])
+
+    def test_interior_morph_is_independent_of_control_numbering(self):
+        unit = box()
+        unit.positions = 2*unit.positions - 1
+        lift = center_slopes()[1]
+        target = mesh([[0,0,0]], [])
+        for h, step in ((2.**56, 1.), (2.**600, 2.**-600)):
+            target.morphs['slide'] = {'POSITION': np.array([[step,0,0]])}
+            for order in (np.arange(8), np.array([0,3,2,1,4,5,6,7])):
+                with self.subTest(h=h, order=order):
+                    inverse = np.argsort(order)
+                    cage = mesh(h*unit.positions[order], inverse[unit.triangles])
+                    moved = cage.positions.copy()
+                    moved[inverse[1], 2] += h
+                    result = deform_with_cage(target, bind_cage(target, cage), moved)
+                    np.testing.assert_allclose(result.morphs['slide']['POSITION'] / step,
+                                               [[1,0,lift]], atol=1e-11, rtol=0)
+
+    def test_interior_weights_keep_small_difference_between_opposite_controls(self):
+        cage = box()
+        h = 2.**56
+        cage.positions = h*(2*cage.positions - 1)
+        target = mesh([[0,0,0], [1,0,0]], [])
+        moved = cage.positions.copy()
+        # The two corners have equal center weights but different X slopes.
+        moved[[1,7], 2] += [h,-h]
+        result = deform_with_cage(target, bind_cage(target, cage), moved)
+        slopes = center_slopes()
+        np.testing.assert_allclose(result.positions[:, 2], [0, slopes[1] - slopes[7]],
+                                   atol=1e-11, rtol=0)
+
+    def test_interior_morph_keeps_small_change_during_large_slide(self):
+        unit = box()
+        unit.positions = 2*unit.positions - 1
+        h = 2.**56
+        cage = mesh(h*unit.positions, unit.triangles)
+        target = mesh([[-h/4,1,0]], [])
+        target.morphs['slide'] = {'POSITION': np.array([[h/2,0,0]])}
+        moved = cage.positions.copy()
+        moved[[1,3], 2] += h
+        result = deform_with_cage(target, bind_cage(target, cage), moved)
+        # A half turn about Z swaps the lifted controls and maps the start
+        # to (h/4,-1,0). Only a two-unit Y difference remains.
+        step = 2**-16
+        samples = mesh([[.25,-step,0], [.25,step,0]], [])
+        lo, hi = bind_cage(samples, unit).weights[:, [1,3]].sum(axis=1)
+        self.assertAlmostEqual(result.morphs['slide']['POSITION'][0, 2],
+                               (hi-lo)/step, places=8)
+
+    def test_morph_from_surface_to_interior_keeps_small_weight_change(self):
+        cage = box()
+        h = 2.**56
+        cage.positions *= h
+        target = mesh([[h/4,h/2,0]], [])
+        target.morphs['up'] = {'POSITION': np.array([[0.,0.,1.]])}
+        moved = cage.positions.copy()
+        moved[3, 0] -= h
+        result = deform_with_cage(target, bind_cage(target, cage), moved)
+        # One-sided second-order reference at the unit scale.
+        step = 2**-14
+        samples = mesh([[.25,.5,z] for z in (0, step, 2*step)], [])
+        a, b, c = bind_cage(samples, box()).weights[:, 3]
+        dx = (3*a - 4*b + c)/(2*step)
+        np.testing.assert_allclose(result.morphs['up']['POSITION'], [[dx,0,1]], atol=1e-7)
+
+    def test_shared_morph_dictionary_is_deformed_once(self):
+        cage = tetra()
+        target = mesh([[.1,.1,.1], [.3,.1,.1], [.1,.3,.1]], [[0,1,2]])
+        offsets = np.tile([0.,0.,.1], (3,1))
+        target.morphs['first'] = target.morphs['second'] = {'POSITION': offsets.copy()}
+        result = deform_with_cage(target, bind_cage(target, cage), 2*cage.positions)
+        for name in target.morphs:
+            with self.subTest(name=name):
+                np.testing.assert_array_equal(target.morphs[name]['POSITION'], offsets)
+                np.testing.assert_array_equal(result.morphs[name]['POSITION'], 2*offsets)
+                result.morph_defaults = {name: 1}
+                np.testing.assert_allclose(active_shape(result), 2*(target.positions + offsets))
 
     def test_invalid_morph_positions_are_rejected(self):
         cage = tetra()
