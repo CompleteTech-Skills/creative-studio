@@ -1,4 +1,5 @@
 """Offline linear-frame bloom and glow behavior."""
+import math
 import sys
 import unittest
 from unittest.mock import patch
@@ -90,6 +91,44 @@ class BloomTests(unittest.TestCase):
                 edge = 0 if reverse else -1
                 actual = result[edge, 0, 0] if vertical else result[0, edge, 0]
                 self.assertAlmostEqual(actual, 3 / 9)
+
+    def test_tiny_strength_and_coverage_preserve_hdr_halo(self):
+        tiny = 2.0**-600
+        image = np.zeros((1, 2, 4))
+        image[0, 0] = [2.0**1000, 0, 0, 1]
+        image[0, 1, 3] = tiny
+        doc = effect('bloom', threshold=0, strength=tiny)
+        for alpha, coverage in (('straight', 1), ('premultiplied', tiny)):
+            with self.subTest(alpha=alpha):
+                result = apply_effect(image, doc, alpha=alpha)
+                np.testing.assert_allclose(result[0, 1, 0], 2.0**400 / 81 * coverage,
+                                           rtol=1e-14, atol=0)
+
+    def test_signed_hdr_cancellation_preserves_small_halo(self):
+        doc = effect('glow', threshold=0, radius_pixels=1)
+        for split_rows in (False, True):
+            image = frame(3)
+            image[0, 0, :2] = [2**55, 1]
+            image[0, 1, :2] = [3, 1]
+            image[int(split_rows), 2, :2] = [-2**55, 1]
+            for vertical in (False, True):
+                with self.subTest(split_rows=split_rows, vertical=vertical):
+                    source = image.transpose(1, 0, 2) if vertical else image
+                    result = apply_effect(source, doc, alpha='straight')
+                    self.assertAlmostEqual(result[1, 1, 0], 3 / 9)
+
+    def test_signed_windows_at_edges(self):
+        image = frame(5)[:, :4]
+        image[..., 1] = 1
+        image[2, :, 0] = [2.0**900, 3, -2.0**900, 6]
+        doc = effect('glow', threshold=0, radius_pixels=1)
+        for source in (image, image.transpose(1, 0, 2)):
+            red = source[..., 0]
+            padded = np.pad(red, 1)
+            result = apply_effect(source, doc, alpha='straight')
+            for y, x in np.ndindex(red.shape):
+                halo = math.fsum(padded[y:y + 3, x:x + 3].flat) / 9
+                self.assertEqual(result[y, x, 0], red[y, x] + halo)
 
     def test_hdr_window_average_stays_finite(self):
         doc = effect('glow', threshold=0, radius_pixels=1)

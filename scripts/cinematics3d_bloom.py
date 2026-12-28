@@ -61,6 +61,57 @@ def _box_axis(values, radius, axis):
     return np.moveaxis(sums, 0, axis)
 
 
+def _signed_box(values, radius):
+    # A horizontal subtotal can lose a small term that survives cancellation
+    # only in the vertical pass. Keep both rolling sums in exact units of the
+    # smallest float64 subnormal, rounding just once at the final division.
+    if values.shape[1] > values.shape[0]:
+        return _signed_box(values.T, radius).T
+
+    unit_denominator = 1 << 1074
+
+    def units(value):
+        numerator, denominator = float(value).as_integer_ratio()
+        return numerator << (unit_denominator.bit_length() - denominator.bit_length())
+
+    height, width = values.shape
+    result = np.empty_like(values)
+    divisor = (2 * radius + 1)**2 * unit_denominator
+    columns = [0] * width
+    for row in range(-radius, height):
+        if row + radius < height:
+            for x, value in enumerate(values[row + radius]):
+                columns[x] += units(value)
+        if row < 0:
+            continue
+        if row > radius:
+            for x, value in enumerate(values[row - radius - 1]):
+                columns[x] -= units(value)
+        total = sum(columns[:radius])
+        for x in range(width):
+            if x + radius < width:
+                total += columns[x + radius]
+            if x > radius:
+                total -= columns[x - radius - 1]
+            result[row, x] = total / divisor
+    return result
+
+
+def _blur(light, radius):
+    if radius == 0:
+        return light
+    mixed = (light.min(axis=(0, 1)) < 0) & (light.max(axis=(0, 1)) > 0)
+    if not mixed.any():
+        return _box_axis(_box_axis(light, radius, 1), radius, 0)
+    for channel in range(3):
+        plane = light[..., channel:channel + 1]
+        if mixed[channel]:
+            plane[..., 0] = _signed_box(plane[..., 0], radius)
+        else:
+            plane[:] = _box_axis(_box_axis(plane, radius, 1), radius, 0)
+    return light
+
+
 def apply_effect(frame, effect, *, alpha):
     """Return a new float64 frame after one validated bloom or glow effect.
 
@@ -106,9 +157,15 @@ def apply_effect(frame, effect, *, alpha):
     light = rgb * fraction
     if alpha == 'straight':
         light *= coverage
-    light = _box_axis(_box_axis(light, radius, 1), radius, 0)
+    light = _blur(light, radius)
     destination = coverage if alpha == 'premultiplied' else (coverage > 0)
-    gain = strength * destination
+    # Two tiny factors can underflow together even for a bright halo.
+    # For amplification, combine with coverage first to avoid overflow.
+    if strength < 1:
+        light *= strength
+        gain = destination
+    else:
+        gain = strength * destination
     target = result[..., :3]
     # Bloom gain is at most 10. Leave room for both terms until a signed
     # destination can cancel an otherwise unrepresentable halo.
