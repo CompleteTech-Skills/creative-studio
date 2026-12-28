@@ -4,11 +4,12 @@
 ``link_id``, positive ``mass_kg``, world-space ``com_m`` and three nonnegative
 ``principal_inertia_kg_m2`` values about its center of mass. Each hinge supplies
 ``joint_id``, ``parent_link``, ``child_link``, world-space ``origin_m`` and unit
-``axis``, ordered ``limits_rad``, and nonnegative ``max_torque_nm``. All links
+``axis``, ordered ``limits_rad`` containing zero, and nonnegative ``max_torque_nm``. All links
 must form one rooted tree. The root's mass is not carried by any hinge.
 
 The result maps joint IDs to absolute holding demand, capacity minus demand
-(``margin_nm``), and an ``underpowered`` flag. Gravity defaults to standard
+(``margin_nm``), and an ``underpowered`` flag. A demand up to four floating-point
+steps above capacity is treated as equal to capacity, with zero margin. Gravity defaults to standard
 Earth gravity in world -Z. Positions are metres, mass kilograms, inertia kg m²,
 angles radians and torque N m. This is a single-pose static check only.
 Invalid input or non-finite intermediate results raise ValueError.
@@ -81,6 +82,8 @@ def gravity_loads(links, joints, gravity_m_s2=(0, 0, -9.81)):
             limits = _vector(joint['limits_rad'], 2, f'{name} limits_rad')
             if limits[0] > limits[1]:
                 raise ValueError(f'{name}: limits must be ordered')
+            if not limits[0] <= 0 <= limits[1]:
+                raise ValueError(f'{name}: limits must include zero')
             capacity = _number(joint['max_torque_nm'], f'{name} max_torque_nm')
             if capacity < 0:
                 raise ValueError(f'{name}: capacity must be nonnegative')
@@ -107,15 +110,19 @@ def gravity_loads(links, joints, gravity_m_s2=(0, 0, -9.81)):
     for node in reversed(order):
         mass, com = bodies[node]
         try:
+            origin = records[node][1] if node in records else com
             total_mass = math.fsum([mass] + [totals[c][0] for c in children[node]])
-            moment = tuple(math.fsum([mass * com[i]] + [totals[c][1][i] for c in children[node]])
+            moment = tuple(math.fsum(
+                [mass * (com[i] - origin[i])] +
+                [totals[c][1][i] + totals[c][0] * (records[c][1][i] - origin[i])
+                 for c in children[node]])
                            for i in range(3))
             if not all(math.isfinite(v) for v in (total_mass, *moment)):
                 raise ValueError('non-finite mass or first moment')
             totals[node] = (total_mass, moment)
             if node in records:
                 name, origin, axis, capacity = records[node]
-                lever = tuple(moment[i] - total_mass * origin[i] for i in range(3))
+                lever = moment
                 cross = (lever[1]*gravity[2] - lever[2]*gravity[1],
                          lever[2]*gravity[0] - lever[0]*gravity[2],
                          lever[0]*gravity[1] - lever[1]*gravity[0])
@@ -123,8 +130,10 @@ def gravity_loads(links, joints, gravity_m_s2=(0, 0, -9.81)):
                 margin = capacity - demand
                 if not math.isfinite(demand) or not math.isfinite(margin):
                     raise ValueError(f'{name}: non-finite torque')
+                if margin < 0 and -margin <= 4 * max(math.ulp(demand), math.ulp(capacity)):
+                    margin = 0.0
                 results[name] = dict(demand_nm=demand, margin_nm=margin,
-                                     underpowered=demand > capacity)
+                                     underpowered=margin < 0)
         except (OverflowError, ValueError) as exc:
             raise ValueError(f'{node}: invalid gravity calculation: {exc}') from None
     return results

@@ -18,6 +18,44 @@ def hinge(name, parent, child, capacity=20, origin=(0, 0, 0), axis=(0, 1, 0)):
 
 
 class GravityTest(unittest.TestCase):
+    def test_limits_must_include_zero(self):
+        links = [link('base', 1, [0, 0, 0]), link('arm', 1, [1, 0, 0])]
+        joint = hinge('shoulder', 'base', 'arm')
+        for limits in ([0.5, 1], [-1, -0.5]):
+            with self.subTest(limits=limits), self.assertRaises(ValueError):
+                validation.gravity_loads(links, [dict(joint, limits_rad=limits)])
+        for limits in ([0, 1], [-1, 0], [0, 0]):
+            with self.subTest(limits=limits):
+                self.assertIn('shoulder', validation.gravity_loads(
+                    links, [dict(joint, limits_rad=limits)]))
+
+    def test_rounding_at_capacity_and_relative_moments(self):
+        links = [link('base', 1, [0, 0, 0]), link('arm', 1, [.1, 0, 1]),
+                 link('tip', 5, [.1, 0, 2])]
+        joints = [hinge('shoulder', 'base', 'arm', 0, origin=(.1, 0, 0)),
+                  hinge('elbow', 'arm', 'tip', 0, origin=(.1, 0, 1))]
+        result = validation.gravity_loads(links, joints)
+        for joint in result.values():
+            self.assertEqual(joint['demand_nm'], 0)
+            self.assertEqual(joint['margin_nm'], 0)
+            self.assertFalse(joint['underpowered'])
+
+        joints[1]['origin_m'] = (.2, 0, 1)
+        result = validation.gravity_loads(links, joints)
+        self.assertEqual(result['shoulder']['demand_nm'], 0)
+        self.assertAlmostEqual(result['elbow']['demand_nm'], 4.905)
+
+        links = links[:2]
+        links[1]['com_m'] = [.1, 0, 0]
+        joint = hinge('shoulder', 'base', 'arm', .981)
+        result = validation.gravity_loads(links, [joint])['shoulder']
+        self.assertEqual(result['margin_nm'], 0)
+        self.assertFalse(result['underpowered'])
+        joint['max_torque_nm'] = .98
+        result = validation.gravity_loads(links, [joint])['shoulder']
+        self.assertLess(result['margin_nm'], 0)
+        self.assertTrue(result['underpowered'])
+
     def test_arm_and_capacity(self):
         links = [link('base', 1, [0, 0, 0]), link('arm', 2, [1, 0, 0]),
                  link('tip', 3, [2, 0, 0])]
