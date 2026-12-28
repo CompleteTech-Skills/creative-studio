@@ -106,6 +106,28 @@ class LayoutTests(unittest.TestCase):
                         with self.assertRaisesRegex(ValueError, 'overlap'):
                             layout(validate_contract(s))
 
+    def test_distant_cubic_contact_and_overlap(self):
+        # The path doubles back. Both bars lie about 600 m from the
+        # start, with their edges meeting at x = 600.00025.
+        for joins in (True, False):
+            with self.subTest(joins=joins):
+                def curve(end):
+                    xs = [0, 600.00025, 900, 600.000375, 600.0005, end]
+                    if not joins:
+                        xs = [0, 900, 600.000375, end]
+                    return straight_segments('cubic_bezier', [[x, 0] for x in xs])
+
+                s = spec(' ||')
+                s.update(size_m=.0025, alignment='justify', curve=curve(600.00075))
+                _, first, second = layout(validate_contract(s))['glyphs']
+                self.assertEqual(first['bounds'][2], 600.00025)
+                self.assertEqual(second['bounds'][0], 600.00025)
+                # Shortening the last leg moves the last bar twice as
+                # far as the middle one. Their overlap is below one ulp.
+                s['curve'] = curve(600.0007499999999)
+                with self.assertRaisesRegex(ValueError, 'overlap'):
+                    layout(validate_contract(s))
+
     def test_justified_returning_path_corner(self):
         # At a long path distance, distinguish a midpoint 1e-14 m before
         # a corner from one exactly on it after 255 justified gaps.
@@ -380,6 +402,55 @@ class LayoutTests(unittest.TestCase):
                     g = layout(s)['glyphs'][0]
                     self.assertEqual(g['center'], (corner, y))
                     self.assertEqual(g['origin'], (corner, y-.3))
+
+    def test_measured_cubic_join(self):
+        # Speed .3*(1+t**2) gives the curved piece length .4 exactly.
+        bend = [[0, 0], [.1, 0], [.2, .1], [.2, .3]]
+        tail = [[.4, .3], [.6, .3], [.8, .3]]
+        for alignment, text, size, points, origin in (
+                ('left', '|', 4, bend + tail, (-.2, .3)),
+                ('justify', '| ', 4, bend + [[1, .3], [2, .3], [3, .3]], (-.2, .3)),
+                ('center', '|', 4, bend + [[.3, .3], [.5, .3], [.6, .3]], (-.2, .3)),
+                ('right', '|', 4, (bend + tail)[::-1], (.2, .7))):
+            with self.subTest(alignment=alignment, text=text):
+                s = spec(text)
+                s.update(alignment=alignment, size_m=size, curve=dict(
+                    type='cubic_bezier', glyph_fit='rigid', points_m=points))
+                bar = layout(validate_contract(s))['glyphs'][text.index('|')]
+                self.assertEqual(bar['center'], (.2, .3))
+                self.assertEqual(bar['origin'], origin)
+
+        # The speed is quadratic, so Simpson's rule is exact apart from
+        # roundoff. A smaller advance can still land just before the join.
+        s = spec('|')
+        s.update(size_m=3.999999999999997, curve=dict(
+            type='cubic_bezier', glyph_fit='rigid', points_m=bend + tail))
+        bar = layout(validate_contract(s))['glyphs'][0]
+        self.assertLess(bar['center'][1], .3)
+        self.assertLess(bar['origin'][1], 0)
+
+    def test_justified_join_uncertainty(self):
+        # The middle bar includes half the length of the bend after the
+        # join. The incoming straight segment adds no measurement error.
+        points = [[0, -.4], [0, -.3], [0, -.1],
+                  [0, 0], [.1, 0], [.2, .1], [.2, .3]]
+        s = spec(' | ')
+        s.update(alignment='justify', size_m=.5, curve=dict(
+            type='cubic_bezier', glyph_fit='rigid', points_m=points))
+        bar = layout(validate_contract(s))['glyphs'][1]
+        self.assertEqual(bar['center'], (0, 0))
+        self.assertEqual(bar['origin'], (-.05, 0))
+
+        # The measured bend contributes equally to the last bar's distance
+        # and to the join, so a real 1e-17 m shortfall still matters.
+        points = [[0, -.3], [.1, -.3], [.2, -.2], [.2, 0],
+                  [.4, 0], [.6, 0], [.8, 0],
+                  [.8, .00003], [.8, .00007], [.8, .00009999999999999]]
+        s = spec(' |')
+        s.update(alignment='justify', size_m=.001, curve=dict(
+            type='cubic_bezier', glyph_fit='rigid', points_m=points))
+        bar = layout(validate_contract(s))['glyphs'][-1]
+        self.assertEqual(bar['origin'][1], 0)
 
     def test_join_uses_outgoing_tangent(self):
         curves = [

@@ -107,7 +107,8 @@ def _positions(text, size, tracking, alignment, width, wrapped, path):
         positions = []
         for i, (advance, gap) in enumerate(zip(advances, gaps + [0])):
             position = cursor + i*gap_extra
-            positions.append((float(advance), float(position), position+advance/2))
+            share = Decimal(i)/len(gaps) if path and alignment == 'justify' and gaps else 0
+            positions.append((float(advance), float(position), position+advance/2, share))
             cursor += advance + gap
         return positions
 
@@ -123,6 +124,7 @@ def _derivative(points, t):
 
 
 def _integral(points, end, start=0.):
+    """Return the measured length and its estimated absolute error."""
     # Adaptive Simpson integration handles nonuniform parameter speeds even on
     # a perfectly straight cubic, where flatness-based subdivision fails.
     def f(t):
@@ -138,9 +140,13 @@ def _integral(points, end, start=0.):
         polygon = fa[2]+math.hypot(*middle)+fb[2]
         return chord*(b-a)/3, polygon*(b-a)/3
 
+    error = 0.
+
     def recurse(a, b, fa, fm, fb, whole, tol, depth):
+        nonlocal error
         m = (a+b)/2; l = (a+m)/2; r = (m+b)/2
         if m == a or m == b:
+            error += math.ulp(whole)
             return whole
         fl, fr = f(l), f(r)
         left = (m-a)*(fa[2]+4*fl[2]+fm[2])/6
@@ -152,10 +158,14 @@ def _integral(points, end, start=0.):
             estimate = left+right+delta/15
             lower, upper = bounds(a, b, fa, fm, fb)
             if lower-tol <= estimate <= upper+tol or depth == 44:
-                return min(upper, max(lower, estimate))
+                value = min(upper, max(lower, estimate))
+                # Count the observed correction, not the entire budget.
+                # Simpson can integrate a curved piece's speed exactly.
+                error += abs(delta)/15 + abs(value-estimate)
+                return value
         return recurse(a,m,fa,fl,fm,left,tol/2,depth+1)+recurse(m,b,fm,fr,fb,right,tol/2,depth+1)
     if end == start:
-        return 0.0
+        return 0.0, 0.0
     a, b, c = f(start), f((start+end)/2), f(end)
     whole = (end-start)*(a[2]+4*b[2]+c[2])/6
     # Scale the error budget with the interval length so even small glyphs
@@ -164,7 +174,8 @@ def _integral(points, end, start=0.):
     # below the rounding noise in those terms.
     step = max(math.dist(p, q) for p, q in zip(points, points[1:]))
     tol = max(2e-15*whole, (end-start)*math.ulp(step))
-    return recurse(start, end, a, b, c, whole, tol, 0)
+    length = recurse(start, end, a, b, c, whole, tol, 0)
+    return length, error + math.ulp(length)
 
 
 def _parameter(part, d):
@@ -175,7 +186,7 @@ def _parameter(part, d):
         t = (lo+hi)/2
         if t == lo or t == hi:
             break
-        length = _integral(part, t, lo)
+        length, _ = _integral(part, t, lo)
         if length == d:
             break
         if length < d:
@@ -208,33 +219,43 @@ def _relative(part, origin):
         return [tuple(float(x-a) for x, a in zip(point, origin)) for point in part]
 
 
+def _straight_length(part):
+    # A validated straight cubic follows its chord, even with uneven handles.
+    x, y = part[0]
+    dx, dy = part[-1][0]-x, part[-1][1]-y
+    if all((u-x)*dy == (v-y)*dx for u, v in part[1:-1]):
+        return (dx*dx + dy*dy).sqrt()
+    return None
+
+
 def _measure(parts, alignment):
     # Keep both sides of each join in decimal through subtraction. Rounding
     # the total first can lose the sign of a small offset from the midpoint.
     with localcontext(Context(prec=_PRECISION)):
         distances = [Decimal(0)]
-        uncertainty = 0.
+        errors = [Decimal(0)]
         for part in parts:
-            x, y = part[0]
-            dx, dy = part[-1][0]-x, part[-1][1]-y
-            if all((u-x)*dy == (v-y)*dx for u, v in part[1:-1]):
-                # Polylines and validated straight cubics follow their chord.
-                length = (dx*dx + dy*dy).sqrt()
-            else:
-                measured = _integral(_relative(part, part[0]), 1)
+            error = 0
+            length = _straight_length(part)
+            if length is None:
+                measured, uncertainty = _integral(_relative(part, part[0]), 1)
                 length = Decimal.from_float(measured)
-                uncertainty += math.ulp(measured)
+                error = Decimal.from_float(uncertainty)
             distances.append(distances[-1]+length)
+            errors.append(errors[-1]+error)
         total = distances[-1]
         anchor = {'center': total/2, 'right': total}.get(alignment, 0)
         ends = [d-anchor for d in distances]
-        # At the midpoint each measured segment contributes half its
-        # rounding error. Decimal roots and sums round at decimal precision.
-        error = len(parts)*(total.next_plus()-total)
-        if alignment == 'center':
-            error += Decimal.from_float(uncertainty/2)
-            ends = [Decimal(0) if abs(d) <= error else d for d in ends]
-        return total, ends, error
+        # Right alignment measures from the end. Centering weights both
+        # sides of each join equally. Justification varies by glyph.
+        rounding = len(parts)*(total.next_plus()-total)
+        if alignment == 'right':
+            errors = [errors[-1]-e for e in errors]
+        elif alignment == 'center':
+            half = errors[-1]/2
+            errors = [half]*len(ends)
+            ends = [Decimal(0) if abs(d) <= half+rounding else d for d in ends]
+        return total, ends, errors, rounding
 
 
 def _arc_rotation(curve, fraction):
@@ -252,7 +273,6 @@ class _Path:
     def __init__(self, curve, alignment='left'):
         self.curve = curve
         self.kind = curve['type']
-        self.origin = None
         self.context = Context(prec=_PRECISION)
         if self.kind == 'arc':
             fraction = {'right': 1., 'center': .5}.get(alignment, 0.)
@@ -268,7 +288,7 @@ class _Path:
         cubic = self.kind == 'cubic_bezier'
         stride = 3 if cubic else 1
         self.parts = [points[i:i+stride+1] for i in range(0, len(points)-1, stride)]
-        self.decimal_length, self.ends, self.anchor_error = _measure(self.parts, alignment)
+        self.decimal_length, self.ends, self.errors, self.rounding = _measure(self.parts, alignment)
         self.length = float(self.decimal_length)
         self.start, self.end = self.ends[0], self.ends[-1]
         if cubic:
@@ -278,6 +298,9 @@ class _Path:
                 # Split from the nearer endpoint. A short distance before a
                 # corner can disappear when measured from the far endpoint.
                 controls = self.parts[index]
+                with localcontext(self.context):
+                    if _straight_length(controls) is not None:
+                        return
                 part = _relative(controls, controls[0])
                 before, after = -float(self.ends[index]), float(self.ends[index+1])
                 if before <= after:
@@ -295,7 +318,7 @@ class _Path:
                 self.parts[index:index+1] = halves
                 index += 1
                 self.ends.insert(index, Decimal(0))
-            self.origin = self.parts[index-1][-1] if index else points[0]
+                self.errors.insert(index, Decimal(0))
 
     def _rotate(self, point):
         x, y = point
@@ -306,21 +329,26 @@ class _Path:
         if self.kind == 'arc':
             x, y = self._rotate(point)
             return self.origin[0]+x, self.origin[1]+y
-        # Add the unrounded cubic anchor back so a sampled join stays
-        # at its stated world coordinate, even when working from the right.
-        return tuple(float(self.context.add(a, Decimal(str(x)))) for x, a in zip(point, self.origin))
+        return tuple(map(float, point))
 
-    def _locate(self, distance):
+    def _locate(self, distance, share):
         # A float sample can be one rounding step off a join. Applying that
         # allowance to decimal midpoints could erase a real offset on a long path.
-        error = self.anchor_error
+        rounding = self.rounding
         if not isinstance(distance, Decimal):
-            error = max(error, Decimal.from_float(math.ulp(distance)))
+            rounding = max(rounding, Decimal.from_float(math.ulp(distance)))
             distance = Decimal.from_float(distance)
         with localcontext(self.context):
             join = bisect_right(self.ends, distance)
             for j in (join-1, join):
-                if 0 <= j < len(self.ends) and abs(distance-self.ends[j]) <= error:
+                if not 0 <= j < len(self.ends):
+                    continue
+                error = self.errors[j]
+                if share:
+                    # The glyph includes this share of the total length.
+                    # Errors before the join cancel in the same proportion.
+                    error = (1-share)*error + share*(self.errors[-1]-error)
+                if abs(distance-self.ends[j]) <= rounding+error:
                     distance = self.ends[j]
                     break
             index = min(bisect_right(self.ends, distance)-1, len(self.parts)-1)
@@ -328,9 +356,12 @@ class _Path:
             # either the accumulated path length or a long segment's length.
             before = distance-self.ends[index]
             after = self.ends[index+1]-distance
-            return index, after < before, float(min(before, after))
+            return index, after < before, min(before, after)
 
-    def sample(self, distance, *, local_frame=False):
+    def sample(self, distance, *, local_frame=False, share=0):
+        """Return the center and tangent. For internal placement, keep
+        arcs relative to their anchor and cubic centers in decimal.
+        """
         if self.kind == 'arc':
             radius = self.curve['radius_m']
             sign = 1 if self.curve['sweep_deg'] > 0 else -1
@@ -342,21 +373,26 @@ class _Path:
             if local_frame:
                 return center, tangent
             return self.world(center), self._rotate(tangent)
-        index, reverse, d = self._locate(distance)
+        index, reverse, d = self._locate(distance, share)
         part = self.parts[index]
-        if self.kind == 'polyline':
-            delta = _relative(part, part[0])[1]
-            length = math.hypot(*delta)
-            tangent = tuple(x/length for x in delta)
-            origin = part[-1] if reverse else part[0]
-            offset = -d if reverse else d
-            return tuple(float(origin[i])+offset*tangent[i] for i in (0,1)), tangent
+        with localcontext(self.context):
+            length = _straight_length(part)
+            if length is not None:
+                # Direct interpolation avoids rounding a large distance to
+                # a float parameter before two nearby centers are compared.
+                direction = tuple((b-a)/length for a, b in zip(part[0], part[-1]))
+                origin = part[-1] if reverse else part[0]
+                offset = -d if reverse else d
+                center = tuple(a+offset*u for a, u in zip(origin, direction))
+                if not local_frame or self.kind == 'polyline':
+                    center = self.world(center)
+                return center, tuple(map(float, direction))
 
         # Invert from the nearer endpoint, keeping the forward tangent.
         if reverse:
             part = part[::-1]
         local = _relative(part, part[0])
-        t = 0. if d == 0 else _parameter(local, d)
+        t = 0. if d == 0 else _parameter(local, float(d))
         if index in self.split_intervals:
             original, first, last = self.split_intervals[index]
             if reverse:
@@ -367,9 +403,16 @@ class _Path:
             if reverse:
                 deriv = (-deriv[0], -deriv[1])
         length = math.hypot(*deriv)
-        # All pieces must share a frame for the ink intersection tests.
-        controls = _relative(part, self.origin if local_frame else (0, 0))
-        return _bezier(controls, t), (deriv[0]/length, deriv[1]/length)
+        with localcontext(self.context):
+            center = _bezier(part, Decimal.from_float(t))
+        return center if local_frame else self.world(center), (deriv[0]/length, deriv[1]/length)
+
+
+def _translate(point, dx, dy):
+    if isinstance(point[0], Decimal):
+        with localcontext(Context(prec=_PRECISION)):
+            return point[0]+Decimal(str(dx)), point[1]+Decimal(str(dy))
+    return point[0]+dx, point[1]+dy
 
 
 def layout(record):
@@ -386,7 +429,7 @@ def layout(record):
     output = []
     for line_no, (text, wrapped) in enumerate(lines):
         positions = _positions(text, size, tracking, alignment, width, wrapped, path)
-        for ch, (advance, cursor, distance) in zip(text, positions):
+        for ch, (advance, cursor, distance, share) in zip(text, positions):
             _, contours, triangles = _geometry(ch)
             if path:
                 tolerance = Decimal.from_float(8*math.ulp(max(size, abs(float(distance)))))
@@ -394,14 +437,14 @@ def layout(record):
                         path.context.subtract(distance, path.end) > tolerance):
                     raise ValueError('Glyph midpoint is outside the curve.')
                 distance = min(path.end, max(path.start, distance))
-                center, tangent = path.sample(distance, local_frame=True)
-                origin = (center[0]-tangent[0]*advance/2, center[1]-tangent[1]*advance/2)
+                center, tangent = path.sample(distance, local_frame=True, share=share)
+                origin = _translate(center, -tangent[0]*advance/2, -tangent[1]*advance/2)
             else:
                 tangent = (1., 0.); origin = (cursor, -line_no*record['leading_em']*size)
                 center = (float(distance), origin[1])
             def transform(p):
                 x, y = p[0]*size, p[1]*size
-                return (origin[0]+x*tangent[0]-y*tangent[1], origin[1]+x*tangent[1]+y*tangent[0])
+                return _translate(origin, x*tangent[0]-y*tangent[1], x*tangent[1]+y*tangent[0])
             rings = [[transform(p) for p in ring] for ring in contours]
             faces = [[transform(p) for p in face] for face in triangles]
             points = [p for ring in rings for p in ring]
@@ -409,11 +452,16 @@ def layout(record):
             if path and path.kind in ('arc', 'cubic_bezier') and bounds:
                 for previous in output:
                     if previous['bounds'] and _boxes_overlap(bounds, previous['bounds']):
-                        if any(_triangles_overlap(a, b) for a in faces for b in previous['triangles']):
+                        first, second = faces, previous['triangles']
+                        if path.kind == 'cubic_bezier':
+                            # Round only after both glyphs share a nearby origin.
+                            first = [_relative(face, center) for face in first]
+                            second = [_relative(face, center) for face in second]
+                        if any(_triangles_overlap(a, b) for a in first for b in second):
                             raise ValueError('Glyph ink overlaps on the curve.')
             output.append(dict(character=ch, line=line_no, origin=origin, center=center,
                                advance=advance, contours=rings, triangles=faces, bounds=bounds))
-    if path and path.origin is not None:
+    if path and path.kind in ('arc', 'cubic_bezier'):
         for item in output:
             for key in ('origin', 'center'):
                 item[key] = path.world(item[key])
