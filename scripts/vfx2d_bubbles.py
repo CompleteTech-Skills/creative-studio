@@ -208,10 +208,11 @@ def _check_selected_text(text):
         if char.isspace() or char in _JAPANESE_MARKS:
             continue
         name = unicodedata.name(char, '')
-        if (category[0] in ('M', 'C') or
+        # Emoji skin tone modifiers are Sk, unlike most emoji symbols (So).
+        if (category[0] in ('M', 'C') or category == 'So' or 0x1F3FB <= ord(char) <= 0x1F3FF or
             (category[0] == 'L' and not (name.startswith(('LATIN ', 'GREEK ', 'CYRILLIC ',
                 'CJK UNIFIED IDEOGRAPH-', 'CJK COMPATIBILITY IDEOGRAPH-', 'HIRAGANA ', 'KATAKANA ',
-                'HANGUL SYLLABLE ')))) or category == 'So'):
+                'HANGUL SYLLABLE '))))):
             raise ValueError(f'text requires unsupported shaping or symbols (U+{ord(char):04X})')
 
 

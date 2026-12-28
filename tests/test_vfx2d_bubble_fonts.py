@@ -97,6 +97,15 @@ class FontBubbles(unittest.TestCase):
             with self.subTest(text=text), self.assertRaisesRegex(ValueError, error):
                 bubbles.render_bubble(text, font=self.path, **self.options)
 
+    def test_refuses_mapped_emoji_modifiers_before_font_lookup(self):
+        for code in range(0x1F3FB, 0x1F400):
+            with self.subTest(code=hex(code)):
+                self.path.write_bytes(make_font([b"", polygon(SQUARE)], code=code))
+                with mock.patch.object(bubble_truetype, "load_font", wraps=bubble_truetype.load_font) as load:
+                    with self.assertRaisesRegex(ValueError, rf"unsupported shaping or symbols .*U\+{code:X}"):
+                        bubbles.render_bubble(chr(code), font=self.path, font_size=40, **self.options)
+                    load.assert_not_called()
+
     def test_rendered_glyphs_match_freetype(self):
         loaded = bubble_truetype.load_font(self.path, 'éΩЖ你好日本 ')
         ref = ImageFont.truetype(io.BytesIO(self.data), 200, layout_engine=ImageFont.Layout.BASIC)
