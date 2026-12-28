@@ -264,11 +264,14 @@ after staged verification leaves an empty wrapper and no replay destination.
 If cleanup fails, the wrapper may still contain files. A demo can include this
 wrapper beside its animation.
 
-Only animation export reports `requested_destination`, `destination` and
-`cleanup_diagnostic`. On success, `destination` is null if the requested path
-no longer identifies the published directory. A cleanup diagnostic means
-publication committed but cleanup failed. Do not retry the export as though
-it had failed.
+Animation export and DIRECT replay return the absolute form of the
+requested path in `requested_destination`. After commit, `destination` is that path
+only if its device and inode still match the published directory. It is null
+if the path is missing, cannot be checked, or names a different entry.
+A non-null `cleanup_diagnostic` reports a failure after commit. Neither case
+means publication should be retried. DIRECT replay returns `committed: true`
+in all these cases. These publication fields appear only in the return value
+and stay out of `replay-report.json` and `replay.json`.
 
 The remaining physics publishers use path-based publication and remove only
 their own stage.

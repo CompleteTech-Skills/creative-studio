@@ -87,7 +87,8 @@ def _unchanged(root, bindings):
 
 def render_direct_cache(cache, destination, executable=None):
     started = time.monotonic()
-    destination = p._new_destination(destination)
+    requested = Path(destination).absolute()
+    destination = p._new_destination(requested)
     initial = p.verify_cache(cache)
     with tempfile.TemporaryDirectory(prefix='hatch-physics-prepared-') as temporary, \
             tempfile.TemporaryDirectory(prefix='hatch-physics-runtime-') as runtime:
@@ -246,14 +247,19 @@ def render_direct_cache(cache, destination, executable=None):
         except ImportError as exc:
             raise p.BackendError('PHYSICS_DEPENDENCY', 'Install the reviewed shared exclusive publication primitive (#198).') from exc
         try:
-            publish_checked_directory(destination, build_files, before_commit=lambda: p._remaining(deadline))
+            publication = publish_checked_directory(
+                destination, build_files, before_commit=lambda: p._remaining(deadline))
         except p.BackendError:
             raise
-        except DirectoryCleanupError:
-            # The checked result has already committed; retain the replay report contract.
-            pass
+        except DirectoryCleanupError as exc:
+            publication = exc.receipt
+            cleanup_diagnostic = str(exc.__cause__)
         except FileExistsError as exc:
             raise p.BackendError('PHYSICS_DESTINATION_EXISTS', 'A destination created during staging was preserved.', category='invalid-input') from exc
         except (OSError, ValueError) as exc:
             raise p.BackendError('PHYSICS_PUBLICATION_UNAVAILABLE', 'Exclusive output publication failed safely: '+str(exc), category='setup-error') from exc
-        return result
+        else:
+            cleanup_diagnostic = None
+        return dict(result, committed=True, requested_destination=str(requested),
+                    destination=p._published_destination(requested, publication),
+                    cleanup_diagnostic=cleanup_diagnostic)

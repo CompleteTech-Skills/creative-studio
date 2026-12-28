@@ -2197,6 +2197,14 @@ def inspect_cache(root, frame):
     return value
 
 
+def _published_destination(requested, receipt):
+    try:
+        info = os.stat(requested, follow_symlinks=False)
+        return str(requested) if (info.st_dev, info.st_ino) == receipt['identity'] else None
+    except OSError:
+        return None
+
+
 def export_animation(root, destination, *, format='native-transform-json'):
     require(format == 'native-transform-json', 'PHYSICS_EXPORT_UNSUPPORTED',
             'Only exact sampled native-transform-json export is implemented.', category='capability-gap')
@@ -2233,11 +2241,7 @@ def export_animation(root, destination, *, format='native-transform-json'):
         raise BackendError('PHYSICS_PUBLICATION_UNAVAILABLE', 'Exclusive output publication failed safely: '+str(exc), category='setup-error') from exc
     else:
         cleanup_diagnostic = None
-    try:
-        info = os.stat(requested, follow_symlinks=False)
-        current = str(requested) if (info.st_dev, info.st_ino) == receipt['identity'] else None
-    except OSError:
-        current = None
+    current = _published_destination(requested, receipt)
     return dict(status='exported', destination=current, requested_destination=str(requested),
                 cleanup_diagnostic=cleanup_diagnostic, sha256=receipt['sha256']['transforms.json'], format=format,
                 sample_count=len(states['samples']), fixture=manifest['fixture'], review_status='unreviewed')

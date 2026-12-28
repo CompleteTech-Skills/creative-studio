@@ -96,6 +96,14 @@ class ReplayPublicationTests(unittest.TestCase):
         self.assertEqual((self.out / 'scene.blend').read_bytes(), b'verified scene')
         self.assertEqual((next(self.root.glob('.physics-export-*')) / 'foreign').read_bytes(), b'keep')
         manifest = p.parse((self.out / 'replay.json').read_bytes())
+        self.assertTrue(result['committed'])
+        self.assertEqual(result['requested_destination'], str(self.out))
+        self.assertEqual(result['destination'], str(self.out))
+        self.assertIsNone(result['cleanup_diagnostic'])
+        saved = p.parse((self.out / 'replay-report.json').read_bytes())
+        for key in ('committed', 'requested_destination', 'destination', 'cleanup_diagnostic'):
+            self.assertNotIn(key, saved)
+            self.assertNotIn(key, manifest)
         self.assertEqual(manifest['reports'], result['reports'])
         names = {item['path'] for item in manifest['files']}
         self.assertEqual(names | {'replay.json'},
@@ -105,6 +113,64 @@ class ReplayPublicationTests(unittest.TestCase):
         for item in manifest['files']:
             data = (self.out / item['path']).read_bytes()
             self.assertEqual((len(data), p.digest(data)), (item['bytes'], item['sha256']))
+
+    def test_parent_replaced_before_commit(self):
+        rename = publication.rename_no_replace_at
+        for case in ('missing', 'foreign', 'link'):
+            with self.subTest(case=case):
+                parent = self.root / case
+                parent.mkdir()
+                moved = self.root / (case + '-moved')
+                self.out = parent / 'out'
+
+                def replace(source_fd, source, dest_fd, dest):
+                    parent.rename(moved)
+                    parent.mkdir()
+                    if case == 'foreign':
+                        self.out.mkdir()
+                        (self.out / 'keep').write_bytes(b'unrelated')
+                    elif case == 'link':
+                        self.out.symlink_to(moved / 'out', target_is_directory=True)
+                    rename(source_fd, source, dest_fd, dest)
+
+                with patch.object(publication, 'rename_no_replace_at', side_effect=replace):
+                    result = self.run_replay()
+                self.assertEqual((moved / 'out/scene.blend').read_bytes(), b'verified scene')
+                self.assertTrue(result['committed'])
+                self.assertEqual(result['requested_destination'], str(self.out))
+                self.assertIsNone(result['destination'])
+                self.assertIsNone(result['cleanup_diagnostic'])
+                if case == 'foreign':
+                    self.assertEqual((self.out / 'keep').read_bytes(), b'unrelated')
+
+    def test_cleanup_failure_preserves_matching_destination(self):
+        with patch.object(atomic_publish, '_clear_private_directory_fd',
+                          side_effect=OSError('cleanup failed')):
+            result = self.run_replay()
+        self.assertTrue(result['committed'])
+        self.assertEqual(result['destination'], str(self.out))
+        self.assertIn('cleanup failed', result['cleanup_diagnostic'])
+
+    def test_cleanup_failure_checks_requested_parent_alias(self):
+        parent = self.root / 'original'
+        parent.mkdir()
+        alias = self.root / 'alias'
+        alias.symlink_to(parent, target_is_directory=True)
+        self.out = alias / 'out'
+
+        def fail_cleanup(*args):
+            alias.unlink()
+            alias.mkdir()
+            self.out.mkdir()
+            raise OSError('cleanup failed')
+
+        with patch.object(atomic_publish, '_clear_private_directory_fd', side_effect=fail_cleanup):
+            result = self.run_replay()
+        self.assertTrue((parent / 'out/replay.json').is_file())
+        self.assertTrue(result['committed'])
+        self.assertEqual(result['requested_destination'], str(self.out))
+        self.assertIsNone(result['destination'])
+        self.assertIn('cleanup failed', result['cleanup_diagnostic'])
 
     def test_workspace_changed_before_copy(self):
         publish = publication.publish_checked_directory
