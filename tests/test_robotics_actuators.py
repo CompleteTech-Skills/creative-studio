@@ -24,6 +24,33 @@ def tree():
 
 
 class ActuatorsTest(unittest.TestCase):
+    def test_springdamper_conflicts_are_rejected(self):
+        for mode in ('position', 'velocity', 'torque'):
+            with self.subTest(mode=mode):
+                t = tree()
+                t.getroot().find('.//joint').set('springdamper', '0.1 1')
+                before = ET.tostring(t.getroot())
+                with self.assertRaisesRegex(ValueError, 'springdamper'):
+                    robotics_actuators.attach_actuators(t, profile(mode))
+                self.assertEqual(ET.tostring(t.getroot()), before)
+        t.getroot().find('.//joint').set('springdamper', '0 0')
+        robotics_actuators.attach_actuators(t, profile())
+
+    def test_unrepresentable_scaled_position_ranges_are_rejected(self):
+        for bounds, gear in [('-1e-30 1e-30', 1e-300),
+                             ('1e-30 1', 1e-300),
+                             ('1e308 1.1e308', 4)]:
+            with self.subTest(bounds=bounds):
+                t = tree()
+                t.getroot().find('.//joint').set('range', bounds)
+                p = profile()
+                p['joints'][0].update(gear_ratio=gear, max_torque_nm=1,
+                                      max_velocity_rad_s=1, kp=0, kv=0)
+                before = ET.tostring(t.getroot())
+                with self.assertRaises(ValueError):
+                    robotics_actuators.attach_actuators(t, p)
+                self.assertEqual(ET.tostring(t.getroot()), before)
+
     def test_explicit_keyframe_controls_are_rejected(self):
         t = tree()
         a = ET.SubElement(t.getroot(), 'actuator')

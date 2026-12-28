@@ -15,12 +15,15 @@ control bound in velocity mode. No simulation or model generation is done.
 
 To avoid guessing inherited joint settings, joint defaults and indirect
 existing actuator transmissions are rejected. Explicit keyframe controls are
-also rejected because adding actuators changes their required length. The original tree is never
-modified, including on failure. MJCF include files must be expanded first.
+also rejected because adding actuators changes their required length. Nonzero
+joint springdamper settings are rejected because they can override damping.
+The original tree is never modified, including on failure. MJCF include files
+must be expanded first.
 """
 import copy
 import math
 import xml.etree.ElementTree as ET
+from decimal import Decimal, InvalidOperation
 
 from robotics_sim_contracts import validate
 
@@ -99,6 +102,14 @@ def attach_actuators(tree, profile):
             raise ValueError('missing, ambiguous, or non-hinge joint: ' + name)
         joint = matches[0]
         try:
+            springdamper = joint.get('springdamper')
+            if springdamper is not None:
+                try:
+                    pair = [Decimal(x) for x in springdamper.split()]
+                    if len(pair) != 2 or any(not x.is_finite() or x != 0 for x in pair):
+                        raise ValueError('unsupported joint springdamper')
+                except InvalidOperation as exc:
+                    raise ValueError('invalid joint springdamper') from exc
             gear = float(item['gear_ratio'])
             if not math.isfinite(gear) or gear <= 0:
                 raise ValueError('unrepresentable gear ratio')
@@ -119,11 +130,24 @@ def attach_actuators(tree, profile):
                 if is_limited:
                     if bounds is None:
                         raise ValueError('limited joint has no range')
-                    values = [float(x) for x in bounds.split()]
+                    try:
+                        precise = [Decimal(x) for x in bounds.split()]
+                        values = [float(x) for x in precise]
+                    except InvalidOperation as exc:
+                        raise ValueError('invalid joint range') from exc
                     if len(values) != 2 or not all(map(math.isfinite, values)) or values[0] >= values[1]:
                         raise ValueError('invalid joint range')
+                    if any(original != 0 and converted == 0 for original, converted in zip(precise, values)):
+                        raise ValueError('unrepresentable joint range')
                     scale = math.pi / 180 if angle == 'degree' else 1
-                    attrs.update(ctrllimited='true', ctrlrange=' '.join(_number(x * scale * gear) for x in values))
+                    radians = [x * scale for x in values]
+                    scaled = [x * gear for x in radians]
+                    if (any(not math.isfinite(x) for x in scaled)
+                            or any(x != 0 and y == 0 for x, y in zip(values, radians))
+                            or any(x != 0 and y == 0 for x, y in zip(radians, scaled))
+                            or scaled[0] >= scaled[1]):
+                        raise ValueError('unrepresentable control range')
+                    attrs.update(ctrllimited='true', ctrlrange=' '.join(_number(x) for x in scaled))
                 else:
                     attrs['ctrllimited'] = 'false'
             elif mode == 'velocity':
