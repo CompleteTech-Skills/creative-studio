@@ -43,6 +43,8 @@ class OpenSCADMeshTests(unittest.TestCase):
         np.testing.assert_allclose(loaded.attributes['NORMAL'], np.tile(normal, (3, 1)), atol=1e-6)
 
     def test_explicit_units(self):
+        with self.assertRaises(TypeError):
+            read_binary_stl(self.path)
         mesh = read_binary_stl(self.path, source_unit='m').meshes[0]
         np.testing.assert_allclose(mesh.positions[0], [10, 30, -20])
         with self.assertRaises(RigError):
@@ -67,10 +69,10 @@ class OpenSCADMeshTests(unittest.TestCase):
         self.path.write_bytes(two[:80] + struct.pack('<I', 2) + two[84:] * 2)
         with patch('opencad_openscad.np.empty', side_effect=AssertionError('allocated')):
             with self.assertRaises(RigError):
-                read_binary_stl(self.path, limits={'triangles': 1})
+                read_binary_stl(self.path, source_unit='mm', limits={'triangles': 1})
         for bad in ({'vertices': True}, {'vertices': 0}, {'vertices': 1000001}, {'unknown': 1}):
             with self.subTest(bad=bad), self.assertRaises(RigError):
-                read_binary_stl(self.path, limits=bad)
+                read_binary_stl(self.path, source_unit='mm', limits=bad)
         self.path.write_bytes(b'\0' * 80 + struct.pack('<I', 0xffffffff))
         with patch('opencad_openscad.np.empty', side_effect=AssertionError('allocated')):
             with self.assertRaises(RigError):

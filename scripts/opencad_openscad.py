@@ -19,10 +19,11 @@ from rig_models import Geometry, Mesh
 _UNITS = {'mm': .001, 'cm': .01, 'm': 1.0}
 
 
-def read_binary_stl(path, *, source_unit='mm', limits=None):
+def read_binary_stl(path, *, source_unit, limits=None):
     """Read an exact binary STL and return canonical meter-space Geometry.
 
-    Limits may lower Model3D's file_bytes, vertices, triangles and memory_bytes
+    The source unit must be explicitly selected as mm, cm or m. Limits may lower
+    Model3D's file_bytes, vertices, triangles and memory_bytes
     ceilings. The intermediate must remain unchanged while being read. Stored
     STL normals are ignored; zero-area facets are rejected, not repaired.
     """
