@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import math
 import re
+from fractions import Fraction
 
 
 def _property(value):
@@ -87,7 +88,11 @@ def export_lottie(rig, profile):
     for bone in rig['bones']:
         a, b, c, d, e, f = bone['matrix']
         sx = math.hypot(a, b)
-        if not sx or abs(a*c+b*d) > 1e-9 * sx * math.hypot(c, d):
+        # Even tiny discarded shear can be magnified by an ancestor. Require
+        # exactly orthogonal input columns, using exact arithmetic on the input
+        # numbers so cancellation or underflow cannot hide a nonzero dot product.
+        dot = Fraction(a)*Fraction(c) + Fraction(b)*Fraction(d)
+        if not sx or dot:
             raise ValueError('Sheared or singular bone transform is unsupported')
         sy = (a*d-b*c)/sx
         if not sy:

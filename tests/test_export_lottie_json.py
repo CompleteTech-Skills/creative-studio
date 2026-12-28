@@ -137,6 +137,15 @@ class LottieTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'Fixed stroke'):
             export_lottie(rig, profile)
 
+    def test_small_shear_amplified_by_parent(self):
+        rig, profile = fixtures()
+        rig['paths'] = [rig['paths'][1]]
+        rig['paths'][0]['stroke'] = None
+        rig['bones'][0].update(pivot=[0, 0], matrix=[1000000, 0, 0, .01, 0, 0])
+        rig['bones'][1].update(pivot=[0, 0], matrix=[.000001, 0, .00000009, 100, 0, 0])
+        with self.assertRaisesRegex(ValueError, 'Sheared'):
+            export_lottie(rig, profile)
+
 
 if __name__ == '__main__':
     unittest.main()
