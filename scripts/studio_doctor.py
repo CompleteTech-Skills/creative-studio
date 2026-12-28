@@ -2,6 +2,8 @@
 import argparse
 import importlib.metadata
 import json
+import os
+from pathlib import Path
 import re
 import shutil
 import subprocess
@@ -39,17 +41,22 @@ def inventory():
         packages[name] = _package(distribution, version)
 
     tools = {name: _tool(name, rig[name]) for name in ('ffmpeg', 'node', 'blender')}
+    blender_path = rig['blender']
+    if blender_path and not Path(blender_path).is_file():
+        tools['blender'] = _tool('Blender (check HATCH_BLENDER)', None)
     for name in ('ffprobe', 'openscad', 'freecadcmd', 'usdchecker'):
         tools[name] = _tool(name, shutil.which(name))
-    tools['khronos_validator'] = _tool('Khronos glTF Validator', rig['khronos_validator'])
+    validator = Path(os.environ.get('HATCH_GLTF_VALIDATOR_ROOT') or
+                     Path(__file__).resolve().parents[1] / 'tools/rig/node_modules/gltf-validator')
+    tools['khronos_validator'] = _tool('Khronos glTF Validator', (validator / 'package.json').is_file())
 
-    if rig['blender']:
+    if tools['blender']['available']:
         blender = tools['blender']
         version = None
         try:
             probe = subprocess.run([rig['blender'], '--version'], capture_output=True,
                                    encoding='utf-8', errors='replace', timeout=5, check=False)
-            match = re.match(r'Blender\s+([0-9][A-Za-z0-9.+_-]*)', probe.stdout)
+            match = re.match(r'Blender\s+(\d+(?:\.\d+)+)(?=\s|$)', probe.stdout)
             if probe.returncode == 0 and match:
                 version = match.group(1)
         except (OSError, subprocess.SubprocessError):

@@ -2,8 +2,10 @@ import contextlib
 import importlib.metadata
 import io
 import json
+import os
 import subprocess
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -43,13 +45,38 @@ class StudioDoctorTests(unittest.TestCase):
             self.assertIn(name, report['tools'])
 
     def test_failed_blender_probe_is_distinct_from_discovery(self):
-        self.rig['blender'] = '/private/bin/blender'
+        self.rig['blender'] = sys.executable
         with mock.patch.object(studio_doctor.subprocess, 'run', side_effect=subprocess.TimeoutExpired('blender', 5)):
             report = studio_doctor.inventory()
         self.assertTrue(report['tools']['blender']['available'])
         self.assertEqual(report['tools']['blender']['version_check'], 'failed')
         self.assertTrue(report['core_available'])
         self.assertNotIn('/private/', json.dumps(report))
+
+    def test_stale_blender_override_is_missing_and_not_probed(self):
+        with tempfile.TemporaryDirectory() as directory:
+            self.rig['blender'] = str(Path(directory) / 'removed-blender')
+            with mock.patch.object(studio_doctor.subprocess, 'run') as probe:
+                item = studio_doctor.inventory()['tools']['blender']
+        self.assertFalse(item['available'])
+        self.assertEqual(item['version_check'], 'not_run')
+        self.assertIn('HATCH_BLENDER', item['hint'])
+        probe.assert_not_called()
+
+    def test_empty_validator_override_uses_missing_default(self):
+        self.patchers[0].stop()
+        with tempfile.TemporaryDirectory() as directory:
+            fake_script = Path(directory) / 'scripts' / 'studio_doctor.py'
+            fake_script.parent.mkdir()
+            with mock.patch.object(studio_doctor, '__file__', str(fake_script)), \
+                 mock.patch.dict(os.environ, {'HATCH_GLTF_VALIDATOR_ROOT': ''}):
+                item = studio_doctor.inventory()['tools']['khronos_validator']
+                self.assertFalse(item['available'])
+                self.assertTrue(item['hint'])
+                package = Path(directory) / 'tools/rig/node_modules/gltf-validator/package.json'
+                package.parent.mkdir(parents=True)
+                package.write_text('{}', encoding='utf-8')
+                self.assertTrue(studio_doctor.inventory()['tools']['khronos_validator']['available'])
 
     def test_video_tools_are_optional_for_2d(self):
         for ffmpeg, ffprobe in ((None, 'ffprobe'), ('ffmpeg', None), (None, None)):
@@ -70,8 +97,9 @@ class StudioDoctorTests(unittest.TestCase):
                         self.assertIn(name, item['hint'])
 
     def test_blender_probe_requires_success_and_version(self):
-        self.rig['blender'] = 'blender'
-        for code, output in ((0, ''), (0, 'Wrapper 1.0\n'), (1, 'Blender 4.5.3\n')):
+        self.rig['blender'] = sys.executable
+        for code, output in ((0, ''), (0, 'Wrapper 1.0\n'), (1, 'Blender 4.5.3\n'),
+                             (0, 'Blender 3D wrapper\n'), (0, 'Blender 4.5.3/extra\n')):
             with self.subTest(code=code, output=output):
                 probe = subprocess.CompletedProcess([], code, output, '')
                 with mock.patch.object(studio_doctor.subprocess, 'run', return_value=probe):
@@ -82,11 +110,11 @@ class StudioDoctorTests(unittest.TestCase):
                 self.assertTrue(item['hint'])
 
     def test_invalid_blender_stderr_preserves_json_and_core_status(self):
-        self.rig['blender'] = 'blender'
+        self.rig['blender'] = sys.executable
         run = subprocess.run
 
         def run_launcher(command, **kwargs):
-            self.assertEqual(command, ['blender', '--version'])
+            self.assertEqual(command, [sys.executable, '--version'])
             launcher = "import sys\nprint('Blender 4.5.3')\nsys.stderr.buffer.write(bytes([255]))"
             return run([sys.executable, '-c', launcher], **kwargs)
 
@@ -110,8 +138,8 @@ class StudioDoctorTests(unittest.TestCase):
         self.assertNotIn('/private/', out.getvalue())
 
     def test_successful_blender_probe(self):
-        self.rig['blender'] = '/private/bin/blender'
-        with mock.patch.object(studio_doctor.subprocess, 'run', return_value=subprocess.CompletedProcess([], 0, 'Blender 4.5.3\n', '')):
+        self.rig['blender'] = sys.executable
+        with mock.patch.object(studio_doctor.subprocess, 'run', return_value=subprocess.CompletedProcess([], 0, 'Blender 4.5.3 LTS\n', '')):
             item = studio_doctor.inventory()['tools']['blender']
         self.assertEqual(item['version_check'], 'passed')
         self.assertEqual(item['version'], '4.5.3')
