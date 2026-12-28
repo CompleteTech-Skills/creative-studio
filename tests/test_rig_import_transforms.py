@@ -247,6 +247,19 @@ class RigBindShapeScaleTests(unittest.TestCase):
         inverse[1, 1, 3] += .00003
         self.assertFalse(_consistent_bind_shapes(worlds @ inverse, worlds, positions, inverse))
 
+    def test_differently_rotated_rounding_boxes_share_nonzero_bind(self):
+        worlds = np.array([np.eye(4), np.eye(4)])
+        worlds[0, :3, 3] = [1024.00005, 0, 1]
+        worlds[1, :2, :2] = np.array([[1, -1], [1, 1]]) / np.sqrt(2)
+        worlds[1, :3, 3] = [724*np.sqrt(2), .00004, 1]
+        bind = np.eye(4)
+        bind[2, 3] = 1
+        inverse = (np.linalg.inv(worlds) @ bind).astype(np.float32)
+        positions = np.array([[0., 0, 0], [1, 0, 0], [0, 1, 0]])
+        self.assertTrue(_consistent_bind_shapes(worlds @ inverse, worlds, positions, inverse))
+        inverse[1, 0, 3] += .00025
+        self.assertFalse(_consistent_bind_shapes(worlds @ inverse, worlds, positions, inverse))
+
     def test_tiny_and_offset_rigs_reject_translation_and_linear_changes(self):
         for size, offset in ((1e-3, 0), (1, 1e6)):
             for delta, linear in ((size*.01, 0), (0, .01)):

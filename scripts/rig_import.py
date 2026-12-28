@@ -520,6 +520,52 @@ def _repair_animation_clips(clips, skeleton, ids, parents, nodes, world, scale):
                     'Scale-noise repair may exceed the animation joint displacement limit in clip '+name+'.')
 
 
+def _halfspaces_intersect(planes):
+    """Find a point in 3D halfspaces, reducing violated planes to 2D and 1D."""
+    point = np.zeros(3)
+    slack = 32 * np.finfo(float).eps
+    for i, (normal, bound) in enumerate(planes):
+        if normal @ point <= bound + slack:
+            continue
+        origin = normal * bound
+        axis = np.eye(3)[np.argmin(np.abs(normal))]
+        u = np.cross(normal, axis)
+        u /= np.linalg.norm(u)
+        v = np.cross(normal, u)
+        point2 = np.zeros(2)
+        prior = []
+        for prev_normal, prev_bound in planes[:i]:
+            row = np.array([prev_normal @ u, prev_normal @ v])
+            limit = prev_bound - prev_normal @ origin
+            length = np.linalg.norm(row)
+            if length < slack:
+                if limit < -slack:
+                    return False
+                continue
+            row /= length
+            limit /= length
+            if row @ point2 > limit + slack:
+                base = row * limit
+                direction = np.array([-row[1], row[0]])
+                low, high = -np.inf, np.inf
+                for old_row, old_limit in prior:
+                    a = old_row @ direction
+                    b = old_limit - old_row @ base
+                    if abs(a) < slack:
+                        if b < -slack:
+                            return False
+                    elif a > 0:
+                        high = min(high, b/a)
+                    else:
+                        low = max(low, b/a)
+                if low > high + slack:
+                    return False
+                point2 = base + np.clip(0., low, high) * direction
+            prior.append((row, limit))
+        point = origin + u*point2[0] + v*point2[1]
+    return True
+
+
 def _consistent_bind_translations(translations, joint_worlds, inverses, tolerance):
     residual = translations - translations[0]
     if np.all(np.abs(residual) <= tolerance):
@@ -550,13 +596,35 @@ def _consistent_bind_translations(translations, joint_worlds, inverses, toleranc
     if fits(np.zeros(3)) or fits(-translations[0]):
         return True
 
-    # The reference inverse can itself have rounded. Intersect the world
-    # bounds, then verify the candidate in joint space so a rotated axis
-    # cannot lend its rounding allowance to an unrelated direction.
+    # Quickly reject disjoint axis-aligned bounds. The actual regions are
+    # rotated boxes expanded by the world-space residual tolerance.
     lo = np.minimum(axes * lower[:, None, :], axes * upper[:, None, :]).sum(axis=2)
     hi = np.maximum(axes * lower[:, None, :], axes * upper[:, None, :]).sum(axis=2)
-    candidate = np.clip(np.zeros(3), (residual + lo).max(axis=0), (residual + hi).min(axis=0))
-    return fits(candidate)
+    if np.any((residual + lo).max(axis=0) > (residual + hi).min(axis=0) + 2*tolerance):
+        return False
+
+    # Each expanded box is a zonotope with generators from the joint axes
+    # and the three tolerance axes. Its facet normals are cross products of
+    # pairs of generators. Test the intersection of all such halfspaces.
+    center = residual + (axes @ ((lower + upper)/2)[..., None])[..., 0]
+    generators = axes * ((upper - lower)/2)[:, None, :]
+    scale = max(np.max(np.abs(center)), np.max(np.abs(generators)), tolerance)
+    if scale == 0:
+        return True
+    constraints = []
+    for c, matrix, gen in zip(center/scale, axes, generators/scale):
+        directions = np.column_stack((matrix, np.eye(3)))
+        for j in range(6):
+            for k in range(j):
+                normal = np.cross(directions[:, j], directions[:, k])
+                length = np.linalg.norm(normal)
+                if length < np.finfo(float).eps:
+                    continue
+                normal /= length
+                radius = np.sum(np.abs(normal @ gen)) + tolerance/scale*np.sum(np.abs(normal))
+                midpoint = normal @ c
+                constraints.extend(((normal, midpoint + radius), (-normal, -midpoint + radius)))
+    return _halfspaces_intersect(constraints)
 
 
 def _consistent_bind_shapes(shapes, joint_worlds, positions, inverses=None):
