@@ -108,14 +108,52 @@ class LayoutTests(unittest.TestCase):
 
     def test_midpoint_roundoff_at_endpoints(self):
         for text, alignment, tracking, endpoint in (
+                ('A'*100 + ' i', 'right', -.4, 60),
                 ('A i', 'right', -.4, 3), ('i A', 'left', math.nextafter(-.4, -1), 0)):
             with self.subTest(alignment=alignment):
                 s = spec(text)
                 s.update(alignment=alignment, tracking_em=tracking,
-                         curve=dict(type='polyline', points_m=[[0, 0], [3, 0]], glyph_fit='rigid'))
-                self.assertEqual(layout(s)['glyphs'][1]['center'], (endpoint, 0))
+                         curve=dict(type='polyline', points_m=[[0, 0], [endpoint or 3, 0]], glyph_fit='rigid'))
+                self.assertEqual(layout(s)['glyphs'][text.index(' ')]['center'], (endpoint, 0))
                 s['tracking_em'] = -.400000001
                 with self.assertRaisesRegex(ValueError, 'midpoint is outside'):
+                    layout(s)
+
+    def test_long_path_corner(self):
+        path = _Path(dict(type='polyline', points_m=[[0, 0], [1000, 0], [1000, 1]]))
+        self.assertEqual(path.sample(1000 - 5e-10)[1], (1, 0))
+        self.assertEqual(path.sample(math.nextafter(1000, 0))[1], (0, 1))
+        for tail in (.0002999995, .0003):
+            with self.subTest(tail=tail):
+                s = spec('A')
+                s.update(size_m=.001, alignment='right',
+                         curve=dict(type='polyline', glyph_fit='rigid',
+                                    points_m=[[0, 0], [1000, 0], [1000, tail]]))
+                g = layout(s)['glyphs'][0]
+                if tail < .0003:
+                    self.assertLess(g['center'][0], 1000)
+                    self.assertEqual(g['origin'][1], 0)
+                else:
+                    self.assertEqual(g['center'], (1000, 0))
+                    self.assertAlmostEqual(g['origin'][1], -.0003)
+
+    def test_small_bars_on_long_cubic(self):
+        for alignment, controls in (
+                ('right', (0, 256, 512, 768)),
+                ('right', (0, 100, 200, 300, 500, 760, 768)),
+                ('center', (0, 256, 512, 768)),
+                ('center', (0, 8, 512, 768))):
+            with self.subTest(alignment=alignment, controls=controls):
+                s = spec('||')
+                s.update(size_m=.001, tracking_em=-.1, alignment=alignment,
+                         curve=dict(type='cubic_bezier', glyph_fit='rigid',
+                                    points_m=[[x, 0] for x in controls]))
+                first, second = layout(s)['glyphs']
+                anchor = 768 if alignment == 'right' else 384
+                self.assertAlmostEqual(first['bounds'][2], second['bounds'][0], delta=math.ulp(anchor))
+                self.assertAlmostEqual(second['center'][0], anchor + (-.0001 if alignment == 'right' else .00005))
+                s['tracking_em'] = -.1000000001
+                with self.assertRaisesRegex(ValueError, 'overlap'):
                     layout(s)
 
     def test_cubic_arc_length_at_small_scale(self):
