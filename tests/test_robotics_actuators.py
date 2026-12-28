@@ -62,6 +62,45 @@ class ActuatorsTest(unittest.TestCase):
                             robotics_actuators.attach_actuators(t, profile(mode))
                     self.assertEqual(ET.tostring(t.getroot()), before)
 
+    def test_actuation_flag_follows_document_order(self):
+        t = tree()
+        root = t.getroot()
+        # Even an unbounded position controller needs actuation.
+        del t.find('.//joint').attrib['range']
+        ET.SubElement(ET.SubElement(root, 'option'), 'flag', actuation='enable')
+        ET.SubElement(ET.SubElement(root, 'option'), 'flag', actuation='disable')
+        ET.SubElement(ET.SubElement(root, 'option'), 'flag', clampctrl='enable')
+        before = ET.tostring(root)
+        for mode in ('position', 'velocity', 'torque'):
+            with self.subTest(mode=mode):
+                with self.assertRaisesRegex(ValueError, 'actuation'):
+                    robotics_actuators.attach_actuators(t, profile(mode))
+                self.assertEqual(ET.tostring(root), before)
+
+        ET.SubElement(ET.SubElement(root, 'option'), 'flag', actuation='enable')
+        result = robotics_actuators.attach_actuators(t, profile())
+        self.assertEqual(result.find('actuator/position').get('ctrllimited'), 'false')
+
+    def test_actuation_group_disables_follow_document_order(self):
+        for groups in ('0', '2  00  3'):
+            t = tree()
+            root = t.getroot()
+            ET.SubElement(ET.SubElement(root, 'actuator'), 'motor', joint='other', group='1')
+            ET.SubElement(root, 'option', actuatorgroupdisable='2')
+            ET.SubElement(root, 'option', actuatorgroupdisable=groups)
+            ET.SubElement(ET.SubElement(root, 'option'), 'flag', actuation='enable')
+            before = ET.tostring(root)
+            for mode in ('position', 'velocity', 'torque'):
+                with self.subTest(groups=groups, mode=mode):
+                    with self.assertRaisesRegex(ValueError, 'group 0'):
+                        robotics_actuators.attach_actuators(t, profile(mode))
+                    self.assertEqual(ET.tostring(root), before)
+
+            ET.SubElement(root, 'option', actuatorgroupdisable='2 10')
+            result = robotics_actuators.attach_actuators(t, profile('velocity'))
+            self.assertEqual(result.find('actuator/velocity').get('joint'), 'hinge')
+            self.assertEqual(result.find('actuator/motor').get('group'), '1')
+
     def test_bounded_controls_require_effective_clamping(self):
         t = tree()
         root = t.getroot()

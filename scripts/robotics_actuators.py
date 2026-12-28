@@ -10,8 +10,9 @@ motor controls motor-side Nm. Passive joint properties are not geared again.
 
 Position control bounds follow the joint's effective range. When autolimits
 is disabled, a target joint with a range must specify limited as true or false.
-Velocity controls are bounded by the profile's speed. Bounded controls require
-MJCF control clamping to be enabled. MJCF position and motor
+Velocity controls are bounded by the profile's speed. Actuation and the default
+actuator group 0 must be enabled. Bounded controls also require MJCF control
+clamping to be enabled. MJCF position and motor
 actuators do not impose a joint velocity ceiling: max_velocity_rad_s is only a
 control bound in velocity mode. No simulation or model generation is done.
 
@@ -135,8 +136,18 @@ def attach_actuators(tree, profile):
             if joint in targets:
                 raise ValueError('conflicting controller for ' + joint)
     clampctrl = 'enable'
-    for flag in root.findall('option/flag'):
-        clampctrl = flag.get('clampctrl', clampctrl)
+    actuation = 'enable'
+    disabled_groups = ''
+    for option in root.findall('option'):
+        disabled_groups = option.get('actuatorgroupdisable', disabled_groups)
+        for flag in option.findall('flag'):
+            clampctrl = flag.get('clampctrl', clampctrl)
+            actuation = flag.get('actuation', actuation)
+    if actuation == 'disable':
+        raise ValueError('profile controllers require actuation enabled')
+    if 0 in map(int, disabled_groups.split()):
+        raise ValueError('actuatorgroupdisable disables actuator group 0')
+
     angle = 'degree'
     autolimits = 'true'
     for compiler in root.findall('compiler'):
