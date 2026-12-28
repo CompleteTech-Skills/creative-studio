@@ -79,7 +79,7 @@ def _within_radius(position, point, radius):
     return (x - px) ** 2 + (y - py) ** 2 + (z - pz) ** 2 <= r ** 2
 
 
-def _range_safe_projection(displacement, normal, scale, scaled_norm):
+def _range_safe_projection(displacement, normal, scale, scaled_norm, radius):
     """Project using product exponents before dividing by the normal's norm."""
     products = []
     for d, n in zip(displacement, normal):
@@ -96,8 +96,14 @@ def _range_safe_projection(displacement, normal, scale, scaled_norm):
     bits = abs(total).bit_length()
     mantissa = total / (1 << bits)
     sm, se = math.frexp(scale)
-    return math.ldexp(mantissa / (sm * scaled_norm), exponent + bits - se)
-
+    fraction, shift = math.frexp(mantissa / (sm * scaled_norm))
+    power = exponent + bits - se + shift
+    # The exact projection cannot exceed the accepted radius. Compare before
+    # restoring the exponent, since rounding the norm can overflow ldexp.
+    limit_fraction, limit_power = math.frexp(radius)
+    if (power, abs(fraction)) > (limit_power, limit_fraction):
+        return math.copysign(radius, fraction)
+    return math.ldexp(fraction, power)
 
 
 def evaluate_mls_field(points, normals, bounds, shape, radius, *, max_work=MAX_WORK):
@@ -150,7 +156,8 @@ def evaluate_mls_field(points, normals, bounds, shape, radius, *, max_work=MAX_W
     normals = normals / scale[:, None]
     scaled_norms = np.linalg.norm(normals, axis=1)
     normals /= scaled_norms[:, None]
-    lost_components = np.any((original_normals != 0) & (normals == 0), axis=1)
+    tiny = np.finfo(float).tiny
+    imprecise = np.any((original_normals != 0) & (np.abs(normals) < tiny), axis=1)
 
     # Binning relative to the lower grid corner avoids huge absolute keys.
     # Reject unrepresentable coordinate/radius ratios before integer conversion.
@@ -201,11 +208,23 @@ def evaluate_mls_field(points, normals, bounds, shape, radius, *, max_work=MAX_W
         weights = np.exp(-4.0 * distance2[inside])
         selected = np.asarray(candidates)[inside]
         selected_displacement = displacement[inside]
-        signed = np.einsum('ij,ij->i', selected_displacement, normals[selected])
-        for i in np.flatnonzero(lost_components[selected]):
+        # Keep three-term sums well below overflow. For extreme rows, align
+        # product exponents before summing, also avoiding premature rounding
+        # when several subnormal products contribute to a distance.
+        unit = normals[selected]
+        fallback = imprecise[selected]
+        if radius > np.finfo(float).max / 4:
+            fallback |= np.any(np.abs(selected_displacement) > np.finfo(float).max / 4, axis=1)
+        with np.errstate(under='ignore'):
+            products = selected_displacement * unit
+        fallback |= np.any((selected_displacement != 0) & (unit != 0)
+                           & (np.abs(products) < tiny), axis=1)
+        products[fallback] = 0.
+        signed = products.sum(axis=1)
+        for i in np.flatnonzero(fallback):
             j = selected[i]
             signed[i] = _range_safe_projection(selected_displacement[i], original_normals[j],
-                                               scale[j], scaled_norms[j])
+                                               scale[j], scaled_norms[j], radius)
         magnitude = np.max(np.abs(signed))
         if magnitude == 0:
             field[index] = 0.0

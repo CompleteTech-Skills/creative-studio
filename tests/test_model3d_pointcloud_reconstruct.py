@@ -104,6 +104,33 @@ class FieldTests(unittest.TestCase):
                                            [sample] * 2, (1, 1, 1), 1e300).item()
                 self.assertAlmostEqual(value / 1e-100, sign, places=14)
 
+    def test_surviving_subnormal_normal_component(self):
+        sample = [1e308, 0., 0.]
+        for x in (2.5e-16, -2.5e-16):
+            with self.subTest(x=x):
+                value = evaluate_mls_field([[0., 0., 0.]], [[x, 1e308, 0.]],
+                                           [sample] * 2, (1, 1, 1), 1e308).item()
+                self.assertAlmostEqual(value / x, 1., places=14)
+
+    def test_projection_near_float64_limit(self):
+        sample = [1.791483468172981e308, 1.4929028901441509e307, 0.]
+        limit = np.finfo(float).max
+        for sign in (1., -1.):
+            for z in (0., np.nextafter(0., 1.)):
+                with self.subTest(sign=sign, z=z), np.errstate(over='raise', invalid='raise'):
+                    normal = [12 * sign, sign, z]
+                    value = evaluate_mls_field([[0., 0., 0.]], [normal],
+                                               [sample] * 2, (1, 1, 1), limit).item()
+                    self.assertTrue(np.isfinite(value))
+                    self.assertAlmostEqual(value / limit, sign, places=14)
+
+    def test_projection_rounds_subnormal_sum_once(self):
+        tiny = np.nextafter(0., 1.)
+        sample = [tiny] * 3
+        value = evaluate_mls_field([[0., 0., 0.]], [[1., 1., 1.]],
+                                   [sample] * 2, (1, 1, 1), 1.).item()
+        self.assertEqual(value, 2 * tiny)
+
     def test_normal_underflow_with_cancelling_large_products(self):
         sample = [5e299, 5e299, 1e299]
         value = evaluate_mls_field([[0., 0., 0.]], [[1e300, -1e300, 1e-100]],
