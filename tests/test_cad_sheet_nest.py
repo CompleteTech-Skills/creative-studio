@@ -236,6 +236,22 @@ class NestTests(unittest.TestCase):
     def test_small_polygon_overlap(self):
         self.assertTrue(polygons_overlap(rect(.00002, .0001), rect(.00004, .00004)))
 
+    def test_tiny_scaled_polygons(self):
+        for side in (5e-10, 1e-200):
+            with self.subTest(side=side):
+                square = rect(side, side)
+                clockwise = list(reversed(square))
+                overlap = [(x + side/2, y) for x, y in square]
+                touching = [(x + side, y) for x, y in square]
+                self.assertTrue(polygons_overlap(clockwise, overlap))
+                self.assertFalse(polygons_overlap(square, touching))
+                result = nest([{'id': 'tiny', 'polygon': clockwise}], 2*side, 2*side)
+                self.assertEqual(result['sheets_used'], 1)
+                self.assertEqual(result['material_utilization_pct'], 25)
+
+        with self.assertRaisesRegex(ValueError, 'zero area'):
+            polygons_overlap([(0, 0), (1e-200, 0), (2e-200, 0)], rect(1, 1))
+
     def test_small_polygon_placement(self):
         a, b = rect(.00002, .0001), rect(.00004, .00004)
         result = nest([{'id': 'a', 'polygon': a}, {'id': 'b', 'polygon': b}], 1, 1)

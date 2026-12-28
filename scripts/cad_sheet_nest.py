@@ -31,14 +31,11 @@ def _orientation(a, b, p):
 
 
 def _area(poly):
-    # Even determinants with reliable signs can cancel in a concave ring.
-    # Sum exactly and round only once, after halving.
+    # Keep the exact area: float conversion can underflow for tiny polygons,
+    # and determinants can cancel in a concave ring.
     points = [tuple(map(Fraction, point)) for point in poly]
     twice = sum(_determinant(points[0], a, b) for a, b in zip(points[1:], points[2:]))
-    try:
-        return float(twice / 2)
-    except OverflowError as exc:
-        raise ValueError('polygon area is too large') from exc
+    return twice / 2
 
 
 def _bounds(poly):
@@ -80,8 +77,7 @@ def _prepare(points):
             if _segments_intersect(poly[i], poly[(i+1)%n], poly[j], poly[(j+1)%n]):
                 raise ValueError('polygon must be simple')
     area = _area(poly)
-    x1, y1, x2, y2 = _bounds(poly)
-    if abs(area) <= _EPS * max(x2-x1, y2-y1):
+    if area == 0:
         raise ValueError('polygon has zero area')
     if area < 0:
         poly.reverse()
@@ -138,7 +134,7 @@ def _valid_placement(outline, area, expected_edges):
             return False
     # Rounding can merge vertices, cross edges or change the part's area.
     try:
-        return (math.isclose(_area(outline), area, rel_tol=_EPS) and
+        return (abs(_area(outline) - area) <= _EPS * abs(area) and
                 _prepare(outline) == outline)
     except (ValueError, OverflowError):
         return False
@@ -265,9 +261,7 @@ def nest(parts, sheet_width, sheet_height, rotations=(0,), margin=0):
             raise ValueError('part must contain id and polygon') from exc
         ids.add(ident)
         area = _area(outline)
-        if not math.isfinite(area):
-            raise ValueError('no representable placement for part: ' + ident)
-        total_area += Fraction(area)
+        total_area += area
         # A collinear vertex can move off its edge during rotation or translation.
         # Include it in the shared triangulation so every candidate tracks that edge.
         indices = {point: i for i, point in enumerate(outline)}
