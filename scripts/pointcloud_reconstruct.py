@@ -49,12 +49,45 @@ def _matrix_shape(value, rows=None):
     return len(value)
 
 
+def _as_float64(value):
+    # Preserve mixed sequence elements until after the precision check.
+    source = np.asarray(value, dtype=None if isinstance(value, np.ndarray) else object)
+    converted = np.asarray(source, dtype=np.float64)
+    if source.dtype.kind in 'iu':
+        # NumPy comparisons can round the integer operand to float64 too.
+        large = source[np.abs(converted) >= 2**53]
+        lossy = any(int(x) != float(x) for x in large)
+    elif source.dtype.kind == 'O':
+        lossy = any(
+            (isinstance(x, (int, np.integer)) and int(x) != float(y))
+            or (isinstance(x, np.longdouble) and x != y)
+            for x, y in zip(source.flat, converted.flat)
+        )
+    else:
+        lossy = source.dtype.itemsize > 8 and not np.array_equal(source, converted)
+    if lossy:
+        raise ValueError('input cannot be represented exactly as float64')
+    return converted
+
+
+def _within_radius(position, point, radius):
+    # Float denominators are powers of two. Scale to a common integer grid
+    # before subtraction so even a tiny offset survives cancellation or rounding.
+    ratios = [x.as_integer_ratio() for x in (*position, *point, radius)]
+    scale = max(d for _, d in ratios)
+    x, y, z, px, py, pz, r = (n * (scale // d) for n, d in ratios)
+    return (x - px) ** 2 + (y - py) ** 2 + (z - pz) ** 2 <= r ** 2
+
+
 def evaluate_mls_field(points, normals, bounds, shape, radius, *, max_work=MAX_WORK):
     """Return float64 values indexed [x, y, z]; unsupported values are NaN.
 
     ``bounds`` is (minimum, maximum), each a 3-vector; ``shape`` contains
     three counts, each 1..128. A singleton axis samples its minimum. Radius is
-    positive, in the same units as points. The work limit charges one visit
+    positive, in the same units as points. Integer and extended precision
+    inputs must be exactly representable as float64.
+
+    The work limit charges one visit
     and 125 bin lookups per distinct grid bin in preflight and per sample
     in evaluation. Each candidate per sample costs one additional unit,
     even outside the spherical cutoff. The limit cannot exceed MAX_WORK.
@@ -71,12 +104,16 @@ def evaluate_mls_field(points, normals, bounds, shape, radius, *, max_work=MAX_W
     count = _matrix_shape(points)
     _matrix_shape(normals, count)
     _matrix_shape(bounds, 2)
+    if isinstance(radius, np.ndarray) and radius.ndim == 0:
+        radius = radius[()]
+    if not isinstance(radius, (int, float, np.integer, np.floating)):
+        raise ValueError('expected a real scalar radius')
     try:
-        radius = float(radius)
-        points = np.asarray(points, dtype=np.float64)
-        normals = np.asarray(normals, dtype=np.float64)
-        bounds = np.asarray(bounds, dtype=np.float64)
-    except (TypeError, ValueError, OverflowError):
+        radius = float(_as_float64(radius))
+        points = _as_float64(points)
+        normals = _as_float64(normals)
+        bounds = _as_float64(bounds)
+    except (TypeError, OverflowError):
         raise ValueError('expected numeric points, normals, bounds and radius') from None
     if (not math.isfinite(radius) or radius <= 0 or points.ndim != 2
             or points.shape[1:] != (3,) or not 1 <= len(points) <= MAX_POINTS
@@ -134,7 +171,7 @@ def evaluate_mls_field(points, normals, bounds, shape, radius, *, max_work=MAX_W
         # Resolve rounding on either side of the inclusive cutoff in input units.
         near = np.flatnonzero(np.abs(distance2 - 1.0) <= 8 * np.finfo(float).eps)
         for i in near:
-            inside[i] = math.hypot(*displacement[i]) <= radius
+            inside[i] = _within_radius(position, points[candidates[i]], radius)
         if not np.any(inside):
             continue
         weights = np.exp(-4.0 * distance2[inside])

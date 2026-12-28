@@ -114,6 +114,41 @@ class FieldTests(unittest.TestCase):
                 else:
                     self.assertEqual(value, expected)
 
+    def test_lossy_float64_inputs(self):
+        origin = [0, 0, 0]
+        normal = [[1, 0, 0]]
+        x = 2**53
+        for row in ([x + 1, 0., 0], np.array([x + 1, 0, 0], dtype=np.int64),
+                    np.array([x + 1, 0, 0], dtype=np.uint64)):
+            matrix = [row] if isinstance(row, list) else row[None, :]
+            bounds = [row, row] if isinstance(row, list) else np.stack([row, row])
+            for points, limits in ((matrix, [[x, 0, 0]] * 2), ([[x, 0, 0]], bounds)):
+                with self.subTest(points=points, bounds=limits), self.assertRaises(ValueError):
+                    evaluate_mls_field(points, normal, limits, (1, 1, 1), .5)
+        for kwargs in (dict(radius=x + 3), dict(normals=[[1, x + 1, 0]])):
+            args = dict(points=[origin], normals=normal, bounds=[origin] * 2,
+                        shape=(1, 1, 1), radius=1)
+            with self.subTest(kwargs=kwargs), self.assertRaises(ValueError):
+                evaluate_mls_field(**(args | kwargs))
+        value = evaluate_mls_field([[x + 2, 0, 0]], normal, [[x, 0, 0]] * 2,
+                                   (1, 1, 1), 2)
+        self.assertEqual(value.item(), -2)
+
+    @unittest.skipUnless(np.finfo(np.longdouble).nmant > 52, 'no extended precision')
+    def test_extended_precision_coordinates(self):
+        x = np.nextafter(np.longdouble(1), np.longdouble(2))
+        for points in ([[x, 0, 0]], np.array([[x, 0, 0]], dtype=np.longdouble)):
+            with self.subTest(points=points), self.assertRaises(ValueError):
+                evaluate_mls_field(points, [[1, 0, 0]], [[1, 0, 0]] * 2, (1, 1, 1), 1.)
+
+    def test_outside_radius_rounds_to_boundary(self):
+        for point, sample, radius in (([0, 0, 0], [100000000, 1, 0], 100000000),
+                                      ([-2.**-54, 0, 0], [1, 0, 0], 1)):
+            with self.subTest(point=point):
+                field = evaluate_mls_field([point], [[1, 0, 0]], [sample] * 2,
+                                           (1, 1, 1), radius)
+                self.assertTrue(np.isnan(field.item()))
+
     def test_shape_rejects_long_iterator_without_exhausting_it(self):
         def axes():
             yield from (1, 1, 1, 1)
