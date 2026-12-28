@@ -20,10 +20,7 @@ from pathlib import Path
 import re
 import sys
 
-from atomic_publish import pinned_directory_fd, private_stage_fd, rename_no_replace_at, windows_private_stage
-from lookdev_contracts import canonical_bytes, portable_path, validate_resource
-from lookdev_textures import Limits, verify_texture_document
-from rig_errors import RigError, decode_json, require, timestamp
+# Keep script-only imports local so the fixture can also be used from the checkout root.
 
 # Raise this whenever a recipe gives different pixels than before.
 VERSION = '1.0.1'
@@ -111,6 +108,8 @@ PATTERNS = {
 
 
 def _check(condition, code, message, asset=None, **details):
+    from rig_errors import require
+
     require(condition, 'PROC_TEXTURE_' + code, message, stage='lookdev', asset=asset, **details)
 
 
@@ -119,6 +118,8 @@ def _libraries():
         import numpy
         from PIL import Image
     except ImportError as exc:
+        from rig_errors import RigError
+
         raise RigError('PROC_TEXTURE_DEPENDENCY', 'Making textures needs NumPy and Pillow; '
                        'install requirements-rig-test.txt.', stage='lookdev') from exc
     return numpy, Image
@@ -446,6 +447,8 @@ def _band(np, spec, field, first, last):
 
 def _synthesis_digest(key, recipe_hash, pixel_hash, png_hash):
     """Bind the map's role and recipe to both representations of its pixels."""
+    from lookdev_contracts import canonical_bytes
+
     return hashlib.sha256(canonical_bytes([key, recipe_hash, pixel_hash, png_hash])).hexdigest()
 
 
@@ -488,6 +491,9 @@ def synthesize(pattern, **options):
 
 def recipe_text(spec):
     """The recipe as one line of canonical JSON, as it is stored in every texture record."""
+    from lookdev_contracts import canonical_bytes
+    from rig_errors import RigError
+
     try:
         return canonical_bytes(spec).decode('utf-8').rstrip('\n')
     except (TypeError, ValueError, OverflowError):
@@ -522,6 +528,9 @@ def _checked_maps(maps):
 def texture_records(spec, maps, name, *, folder='', created_at=None, attribution=None, license_id=UNKNOWN,
                     license_source=None):
     """Return a validated texture3d record per map. Paths are `folder` plus the file name."""
+    from lookdev_contracts import portable_path, validate_resource
+    from rig_errors import RigError, decode_json, timestamp
+
     _check(isinstance(name, str) and re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._-]{0,99}', name), 'NAME',
            'Use 1 to 100 letters, digits, dots, underscores or hyphens, starting with a letter or digit.', 'name')
     created_at = timestamp() if created_at is None else created_at
@@ -573,6 +582,8 @@ def texture_records(spec, maps, name, *, folder='', created_at=None, attribution
 
 def _publish_files(destination, files):
     """Keep the parent and private stage pinned from creation through exclusive rename."""
+    from atomic_publish import pinned_directory_fd, private_stage_fd, rename_no_replace_at, windows_private_stage
+
     if os.name == 'nt':
         with windows_private_stage(destination.parent, prefix='.textures-') as stage:
             for name, data in files.items():
@@ -598,6 +609,10 @@ def _publish_files(destination, files):
 
 def _set_files(maps, records):
     """Check a snapshot of the exact bytes that will be published."""
+    from lookdev_contracts import canonical_bytes
+    from lookdev_textures import Limits, verify_texture_document
+    from rig_errors import RigError, decode_json
+
     images = _checked_maps(maps)
     records = dict(records) if isinstance(records, Mapping) else {}
     _check(records.keys() == MAPS.keys(), 'SET', 'Expected one record for each of the six maps.')
@@ -646,6 +661,8 @@ def _io_message(error):
 
 def write_set(destination, maps, records):
     """Publish all maps and records as one new folder; an existing path is never replaced."""
+    from rig_errors import RigError
+
     try:
         destination = Path(destination)
         _check(destination.name not in ('', '..') and '\0' not in str(destination), 'OUTPUT',
@@ -689,7 +706,8 @@ def generate_texture_set(kind, *, width=512, height=512, seed=0):
     if type(seed) is not int or not 0 <= seed < 2**64:
         raise ValueError('seed must be an unsigned 64-bit integer')
 
-    np, Image = _libraries()
+    import numpy as np
+    from PIL import Image
 
     def _png(array):
         stream = io.BytesIO()
@@ -807,12 +825,16 @@ def _generate(args):
 
 class _ArgumentParser(argparse.ArgumentParser):
     def error(self, message):
+        from rig_errors import RigError
+
         # argparse's message can quote user-supplied option names and values.
         raise RigError('PROC_TEXTURE_ARGUMENT', 'Invalid command or option. Use --help for usage.',
                        stage='lookdev') from None
 
 
 def main(argv=None):
+    from rig_errors import RigError
+
     parser = _ArgumentParser(description='Write seamless procedural PBR texture sets.')
     commands = parser.add_subparsers(dest='command', required=True)
     commands.add_parser('patterns', help='List the patterns, their parameters and their defaults.')

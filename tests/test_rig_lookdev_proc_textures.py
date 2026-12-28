@@ -20,6 +20,7 @@ sys.path.insert(0, str(ROOT / 'scripts'))
 import numpy as np
 from PIL import Image
 
+import atomic_publish
 from lookdev_contracts import Registry, canonical_bytes, default_surface, validate_resource
 import lookdev_procedural_textures as proc
 from lookdev_textures import linear_to_srgb, verify_texture_document
@@ -674,7 +675,7 @@ class CommandTests(unittest.TestCase):
     def test_parent_replacement_before_writes_cannot_redirect_the_set(self):
         parent, moved = self.root / 'parent', self.root / 'moved'
         parent.mkdir()
-        stage = proc.private_stage_fd
+        stage = atomic_publish.private_stage_fd
 
         @contextlib.contextmanager
         def move_parent(*args, **kwargs):
@@ -685,7 +686,7 @@ class CommandTests(unittest.TestCase):
 
         spec, maps = small('grid_tile')
         records = proc.texture_records(spec, maps, 'tiles')
-        with mock.patch.object(proc, 'private_stage_fd', move_parent):
+        with mock.patch.object(atomic_publish, 'private_stage_fd', move_parent):
             proc.write_set(parent / 'set', maps, records)
         self.assertEqual(list(parent.iterdir()), [])
         self.assertEqual(len(list((moved / 'set').iterdir())), 12)
@@ -694,7 +695,7 @@ class CommandTests(unittest.TestCase):
     def test_replaced_wrapper_cannot_redirect_publication(self):
         spec, maps = small('grid_tile')
         records = proc.texture_records(spec, maps, 'tiles')
-        publish = proc.rename_no_replace_at
+        publish = atomic_publish.rename_no_replace_at
 
         def replace_wrapper(*args):
             wrapper, = self.root.glob('.textures-*')
@@ -703,7 +704,7 @@ class CommandTests(unittest.TestCase):
             publish(*args)
             self.assertTrue((wrapper / 'set').is_dir())
 
-        with mock.patch.object(proc, 'rename_no_replace_at', replace_wrapper):
+        with mock.patch.object(atomic_publish, 'rename_no_replace_at', replace_wrapper):
             proc.write_set(self.output, maps, records)
         for key, item in maps.items():
             self.assertEqual((self.output / (key + '.png')).read_bytes(), item.png)
@@ -801,8 +802,9 @@ class CommandTests(unittest.TestCase):
                 records['ao']['file']['sha256'] = '0' * 64
             return result
 
-        with mock.patch.object(proc, 'verify_texture_document', change_after_verification):
+        with mock.patch('lookdev_textures.verify_texture_document', change_after_verification):
             proc.write_set(self.output, maps, records)
+        self.assertEqual(records['ao']['file']['sha256'], '0' * 64)
         self.assertEqual((self.output / 'ao.json').read_bytes(), expected)
 
     def test_write_checks_records_against_the_pngs(self):
@@ -845,7 +847,7 @@ class CommandTests(unittest.TestCase):
             from atomic_windows import PrivateStage
             owner, method = PrivateStage, 'publish_to'
         else:
-            owner, method = proc, 'rename_no_replace_at'
+            owner, method = atomic_publish, 'rename_no_replace_at'
         publish = getattr(owner, method)
 
         def late(*args):
@@ -872,7 +874,7 @@ class CommandTests(unittest.TestCase):
         spec, maps = small('grid_tile')
         records = proc.texture_records(spec, maps, 'tiles')
         staging = 'windows_private_stage' if os.name == 'nt' else 'private_stage_fd'
-        for owner, method in ((Path, 'is_dir'), (os.path, 'lexists'), (proc, staging)):
+        for owner, method in ((Path, 'is_dir'), (os.path, 'lexists'), (atomic_publish, staging)):
             with self.subTest(method=method):
                 failure = OSError(errno.EACCES, 'Permission denied', str(self.output))
                 with mock.patch.object(owner, method, side_effect=failure), self.assertRaises(RigError) as caught:
@@ -941,6 +943,18 @@ class CommandTests(unittest.TestCase):
 
 
 class ProceduralTexturesTests(unittest.TestCase):
+    def test_fixture_from_checkout_root(self):
+        # Ignore PYTHONPATH and start without this test module's sys.path change.
+        code = """
+from scripts.lookdev_procedural_textures import generate_texture_set
+fixture = generate_texture_set('brushed_metal', width=16, height=16)
+print(*sorted(fixture['maps']))
+"""
+        result = subprocess.run([sys.executable, '-E', '-c', code], cwd=ROOT,
+                                capture_output=True, text=True, timeout=60)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.split(), ['ao', 'base_color', 'height', 'metallic', 'normal', 'roughness'])
+
     def test_decoded_maps_and_contracts(self):
         for kind in ('brushed_metal', 'woven_fabric'):
             with self.subTest(kind=kind):
