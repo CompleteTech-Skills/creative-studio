@@ -11,7 +11,7 @@ import math
 _EXTENSION = "VRMC_materials_mtoon"
 _COLORS = frozenset({"shadeColorFactor", "matcapFactor", "parametricRimColorFactor",
                      "outlineColorFactor"})
-_RANGES = {"shadingShiftFactor": (-1, 1), "shadingToonyFactor": (0, 1),
+_RANGES = {"shadingShiftFactor": (None, None), "shadingToonyFactor": (0, 1),
            "giEqualizationFactor": (0, 1), "outlineWidthFactor": (0, None)}
 _MODES = frozenset({"none", "worldCoordinates", "screenCoordinates"})
 
@@ -23,7 +23,7 @@ def _number(value, name, lower, upper):
         finite = math.isfinite(value)
     except OverflowError:
         finite = False
-    if not finite or value < lower or (upper is not None and value > upper):
+    if not finite or (lower is not None and value < lower) or (upper is not None and value > upper):
         raise ValueError(f"{name} is outside its allowed range")
 
 

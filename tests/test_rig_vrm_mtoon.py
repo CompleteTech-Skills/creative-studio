@@ -63,11 +63,20 @@ assert suite.countTestCases() >= 6, suite.countTestCases()
         for mode in ("none", "worldCoordinates", "screenCoordinates"):
             serialize_mtoon_material({}, {"outlineWidthMode": mode})
 
+    def test_shading_shift_accepts_unbounded_finite_values(self):
+        for value in (-2.0, -1.01, 1.01, 2.0):
+            with self.subTest(value=value):
+                result = serialize_mtoon_material({}, {"shadingShiftFactor": value})
+                self.assertEqual(result["extensions"]["VRMC_materials_mtoon"]
+                                 ["shadingShiftFactor"], value)
+
     def test_invalid_controls(self):
         bad = [{"shadeColorFactor": [1, 2]}, {"shadeColorFactor": [0, 0, 0, 0]},
                {"shadeColorFactor": "red"}, {"matcapFactor": [0, float('nan'), 1]},
                {"outlineColorFactor": [-0.1, 0, 0]}, {"parametricRimColorFactor": [0, 0, 1.1]},
-               {"shadingShiftFactor": -1.01}, {"shadingToonyFactor": 1.01},
+               {"shadingShiftFactor": float('nan')}, {"shadingShiftFactor": float('inf')},
+               {"shadingShiftFactor": float('-inf')}, {"shadingShiftFactor": True},
+               {"shadingToonyFactor": 1.01},
                {"giEqualizationFactor": float('inf')}, {"outlineWidthFactor": -0.01},
                {"outlineWidthFactor": True}, {"outlineWidthMode": "screen"},
                {"shadingToonyFacotr": 0.5}, {"specVersion": "1.0"}]
