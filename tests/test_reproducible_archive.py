@@ -116,6 +116,24 @@ class ReproducibleArchiveTests(unittest.TestCase):
                     with self.assertRaisesRegex(ValueError, 'colliding'):
                         archive.pack(root, names, self.base / 'bad', kind)
 
+    def test_hfs_ignorable_collisions(self):
+        root = self.tree('a')
+        destination = self.base / 'out'
+        for char in ('\u200c', '\u200d', '\u200f', '\u202a', '\u202e',
+                     '\u206a', '\u206f', '\ufeff'):
+            for names in (['ab.txt', f'a{char}b.txt'],
+                          ['dir/ab/one', f'dir/A{char}B/two']):
+                for name in names:
+                    path = root / name
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    path.write_bytes(name.encode())
+                for kind in ('zip', 'tar.gz'):
+                    with self.subTest(kind=kind, names=ascii(names)):
+                        destination.write_bytes(b'unchanged')
+                        with self.assertRaisesRegex(ValueError, 'colliding'):
+                            archive.pack(root, names, destination, kind)
+                        self.assertEqual(destination.read_bytes(), b'unchanged')
+
     def test_rejects_dos_short_names_in_all_components(self):
         root = self.tree('a')
         destination = self.base / 'out'

@@ -25,6 +25,8 @@ from portable_paths import existing_relative, is_windows_device_name
 DEFAULT_MAX_MEMBERS = 10000
 DEFAULT_MAX_BYTES = 1024 * 1024 * 1024
 _CHUNK = 1024 * 1024
+# Entries mapped to zero by the HFS+ FastUnicodeCompare table (Apple TN1150).
+_HFS_IGNORABLE = re.compile(r'[\u200c-\u200f\u202a-\u202e\u206a-\u206f\ufeff]')
 
 
 def _epoch():
@@ -54,6 +56,8 @@ def _looks_like_dos_alias(part):
 def _name_keys(part):
     # Folding can introduce combining marks even when the input is NFC.
     yield 'direct', unicodedata.normalize('NFD', part.casefold())
+    hfs = _HFS_IGNORABLE.sub('', part)
+    yield 'hfs', unicodedata.normalize('NFD', unicodedata.normalize('NFD', hfs).casefold())
     for form in ('NFC', 'NFD'):
         yield form, unicodedata.normalize('NFD', unicodedata.normalize(form, part).casefold())
 
