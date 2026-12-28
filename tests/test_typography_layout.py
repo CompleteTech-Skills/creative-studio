@@ -5,7 +5,7 @@ import sys
 import unittest
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1] / 'scripts'))
-from typography_contracts import CONVENTIONS, LAYOUT
+from typography_contracts import CONVENTIONS, LAYOUT, validate_contract
 from typography_layout import layout, _Path, _geometry, _triangles_overlap
 
 
@@ -15,6 +15,15 @@ def spec(text='A8O&B'):
                 font=dict(source='builtin:geometric-sans', file=None), size_m=1,
                 tracking_em=0, leading_em=1.2, alignment='left',
                 line_width_m=None, curve=dict(type='none'))
+
+
+def straight_segments(kind, corners):
+    points = [corners[0]]
+    for start, end in zip(corners, corners[1:]):
+        if kind == 'cubic_bezier':
+            points.extend([a+(b-a)*i/3 for a, b in zip(start, end)] for i in (1, 2))
+        points.append(end)
+    return dict(type=kind, glyph_fit='rigid', points_m=points)
 
 
 class LayoutTests(unittest.TestCase):
@@ -77,6 +86,42 @@ class LayoutTests(unittest.TestCase):
                 s['tracking_em'] = -.1000000001
                 with self.assertRaisesRegex(ValueError, 'overlap'):
                     layout(s)
+
+    def test_justified_returning_path(self):
+        # After the loop, the bars should touch at x = .0001. Exercise
+        # both a short last leg and a long one ending near the first bar.
+        for kind in ('cubic_bezier', 'polyline'):
+            for side, start in ((300, 0), (75.00001, 0), (300, -300)):
+                with self.subTest(kind=kind, side=side, start=start):
+                    corners = [[0, 0], [side, 0], [side, side], [start, side], [start, 0], [.0003, 0]]
+                    s = spec('||')
+                    s.update(size_m=.001, alignment='justify', curve=straight_segments(kind, corners))
+                    first, second = layout(validate_contract(s))['glyphs']
+                    self.assertAlmostEqual(second['center'][0], .0002, delta=1e-16)
+                    self.assertAlmostEqual(first['bounds'][2], .0001, delta=1e-16)
+                    self.assertAlmostEqual(second['bounds'][0], .0001, delta=1e-16)
+                    if kind == 'cubic_bezier':
+                        corners[-1][0] = .00029999999999
+                        s['curve'] = straight_segments(kind, corners)
+                        with self.assertRaisesRegex(ValueError, 'overlap'):
+                            layout(validate_contract(s))
+
+    def test_justified_returning_path_corner(self):
+        # At a long path distance, distinguish a midpoint 1e-14 m before
+        # a corner from one exactly on it after 255 justified gaps.
+        for kind in ('polyline', 'cubic_bezier'):
+            for gaps, tail in ((1, .00009999999999), (255, .0001)):
+                with self.subTest(kind=kind, gaps=gaps):
+                    corners = [[0, 0], [600, 0], [0, 0], [.0002, 0], [.0002, -tail]]
+                    s = spec(' '*gaps + '|')
+                    s.update(size_m=.001, alignment='justify', curve=straight_segments(kind, corners))
+                    last = layout(validate_contract(s))['glyphs'][-1]
+                    if tail < .0001:
+                        self.assertEqual(last['origin'][1], 0)
+                        self.assertAlmostEqual(last['center'][0], .00019999999999, delta=1e-16)
+                    else:
+                        self.assertEqual(last['center'], (.0002, 0))
+                        self.assertEqual(last['origin'], (.0002, .0001))
 
     def test_cubic_coincident_simpson_estimates(self):
         points = [[0, 0], [1, 1], [2, 3.2478063019683763], [3, 0]]

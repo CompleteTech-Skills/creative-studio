@@ -83,19 +83,19 @@ def _lines(text, width, size, tracking):
 
 
 def _positions(text, size, tracking, alignment, width, wrapped, path):
-    # Negative tracking can cancel almost the entire advance. Round only
-    # after adding the half advance, so a corner still gets its outgoing
-    # tangent without snapping nearby midpoints to it.
+    # Keep the midpoint in decimal until sampling. Negative tracking can
+    # cancel the advance, and a long path can dwarf the final segment.
     with localcontext(Context(prec=_PRECISION)):
         advances, gaps = _metrics(text, size, tracking)
         length = sum(advances) + sum(gaps)
         if path and float(length) > path.length + 1e-9:
             raise ValueError('Text exceeds the curve length.')
+        gap_extra = 0
         if alignment == 'justify':
             if path and gaps:
-                # Rounding the total here can move a small midpoint across a join.
-                extra = (path.decimal_length-length)/len(gaps)
-                gaps = [gap+extra for gap in gaps]
+                # Apply each cumulative share once. Repeatedly adding a
+                # rounded fraction can put an exact midpoint past a join.
+                gap_extra = (path.decimal_length-length)/len(gaps)
             elif not path and wrapped and ' ' in text:
                 extra = (Decimal(str(width))-length)/text.count(' ')
                 advances = [a+extra if ch == ' ' else a for a, ch in zip(advances, text)]
@@ -105,8 +105,9 @@ def _positions(text, size, tracking, alignment, width, wrapped, path):
         elif alignment == 'center':
             cursor = -length/2
         positions = []
-        for advance, gap in zip(advances, gaps + [0]):
-            positions.append((float(advance), float(cursor), float(cursor+advance/2)))
+        for i, (advance, gap) in enumerate(zip(advances, gaps + [0])):
+            position = cursor + i*gap_extra
+            positions.append((float(advance), float(position), position+advance/2))
             cursor += advance + gap
         return positions
 
@@ -226,13 +227,13 @@ def _measure(parts, alignment):
             distances.append(distances[-1]+length)
         total = distances[-1]
         anchor = {'center': total/2, 'right': total}.get(alignment, 0)
-        ends = [float(d-anchor) for d in distances]
+        ends = [d-anchor for d in distances]
         # At the midpoint each measured segment contributes half its
         # rounding error. Decimal roots and sums round at decimal precision.
-        error = 0.
+        error = len(parts)*(total.next_plus()-total)
         if alignment == 'center':
-            error = uncertainty/2 + len(parts)*float(total.next_plus()-total)
-            ends = [0. if abs(d) <= error else d for d in ends]
+            error += Decimal.from_float(uncertainty/2)
+            ends = [Decimal(0) if abs(d) <= error else d for d in ends]
         return total, ends, error
 
 
@@ -252,12 +253,13 @@ class _Path:
         self.curve = curve
         self.kind = curve['type']
         self.origin = None
+        self.context = Context(prec=_PRECISION)
         if self.kind == 'arc':
             fraction = {'right': 1., 'center': .5}.get(alignment, 0.)
             self.length = curve['radius_m'] * abs(math.radians(curve['sweep_deg']))
             self.decimal_length = Decimal(str(self.length))
-            self.start = -fraction*self.length
-            self.end = self.start+self.length
+            self.start = self.context.multiply(Decimal(-fraction), self.decimal_length)
+            self.end = self.context.add(self.start, self.decimal_length)
             # Anchor the local x axis on the radius at the alignment point.
             self.rotation = _arc_rotation(curve, fraction)
             self.origin = self._rotate((curve['radius_m'], 0.))
@@ -271,13 +273,13 @@ class _Path:
         self.start, self.end = self.ends[0], self.ends[-1]
         if cubic:
             self.split_intervals = {}
-            index = bisect_right(self.ends, 0.)-1
+            index = bisect_right(self.ends, 0)-1
             if self.ends[index] != 0:
                 # Split from the nearer endpoint. A short distance before a
                 # corner can disappear when measured from the far endpoint.
                 controls = self.parts[index]
                 part = _relative(controls, controls[0])
-                before, after = -self.ends[index], self.ends[index+1]
+                before, after = -float(self.ends[index]), float(self.ends[index+1])
                 if before <= after:
                     t = _parameter(part, before)
                     halves = _split(controls, t)
@@ -286,16 +288,14 @@ class _Path:
                     right, left = _split(controls[::-1], t)
                     halves = left[::-1], right[::-1]
                     t = 1-t
-                # Both halves are sampled from the anchor. Keep their original
-                # parameter intervals because rounding the split controls near
-                # a join can distort or erase the tangent.
-                self.split_intervals[index] = (part, t, 0.)
+                # Keep the original parameter intervals in path order. Rounding
+                # the split controls near a join can distort or erase the tangent.
+                self.split_intervals[index] = (part, 0., t)
                 self.split_intervals[index+1] = (part, t, 1.)
                 self.parts[index:index+1] = halves
                 index += 1
-                self.ends.insert(index, 0.)
+                self.ends.insert(index, Decimal(0))
             self.origin = self.parts[index-1][-1] if index else points[0]
-            self.context = Context(prec=_PRECISION)
 
     def _rotate(self, point):
         x, y = point
@@ -310,11 +310,31 @@ class _Path:
         # at its stated world coordinate, even when working from the right.
         return tuple(float(self.context.add(a, Decimal(str(x)))) for x, a in zip(point, self.origin))
 
+    def _locate(self, distance):
+        # A float sample can be one rounding step off a join. Applying that
+        # allowance to decimal midpoints could erase a real offset on a long path.
+        error = self.anchor_error
+        if not isinstance(distance, Decimal):
+            error = max(error, Decimal.from_float(math.ulp(distance)))
+            distance = Decimal.from_float(distance)
+        with localcontext(self.context):
+            join = bisect_right(self.ends, distance)
+            for j in (join-1, join):
+                if 0 <= j < len(self.ends) and abs(distance-self.ends[j]) <= error:
+                    distance = self.ends[j]
+                    break
+            index = min(bisect_right(self.ends, distance)-1, len(self.parts)-1)
+            # Subtract before rounding. A short offset can disappear against
+            # either the accumulated path length or a long segment's length.
+            before = distance-self.ends[index]
+            after = self.ends[index+1]-distance
+            return index, after < before, float(min(before, after))
+
     def sample(self, distance, *, local_frame=False):
         if self.kind == 'arc':
             radius = self.curve['radius_m']
             sign = 1 if self.curve['sweep_deg'] > 0 else -1
-            angle = sign*distance/radius
+            angle = sign*float(distance)/radius
             # Keep small angular separations independent of the start angle.
             # The half-angle identity avoids subtracting nearly equal radii.
             center = (-2*radius*math.sin(angle/2)**2, radius*math.sin(angle))
@@ -322,40 +342,26 @@ class _Path:
             if local_frame:
                 return center, tangent
             return self.world(center), self._rotate(tangent)
-        # Allow local rounding at a join, then choose the outgoing part.
-        join = bisect_right(self.ends, distance)
-        for j in (join-1, join):
-            if 0 < j < len(self.parts):
-                error = max(self.anchor_error, math.ulp(self.ends[j]))
-                if abs(distance-self.ends[j]) <= error:
-                    distance = self.ends[j]
-                    break
-        index = min(bisect_right(self.ends, distance)-1, len(self.parts)-1)
+        index, reverse, d = self._locate(distance)
         part = self.parts[index]
-        start, end = self.ends[index:index+2]
         if self.kind == 'polyline':
             delta = _relative(part, part[0])[1]
             length = math.hypot(*delta)
             tangent = tuple(x/length for x in delta)
-            if distance == end:
-                return tuple(map(float, part[1])), tangent
-            return tuple(float(part[0][i])+(distance-start)*tangent[i] for i in (0,1)), tangent
+            origin = part[-1] if reverse else part[0]
+            offset = -d if reverse else d
+            return tuple(float(origin[i])+offset*tangent[i] for i in (0,1)), tangent
 
-        # Sample away from the anchor, restoring the original tangent direction.
-        reverse = end <= 0
+        # Invert from the nearer endpoint, keeping the forward tangent.
         if reverse:
             part = part[::-1]
         local = _relative(part, part[0])
-        d = end-distance if reverse else distance-start
-        if d == 0:
-            t = 0.
-        elif distance == (start if reverse else end):
-            t = 1.
-        else:
-            t = _parameter(local, d)
+        t = 0. if d == 0 else _parameter(local, d)
         if index in self.split_intervals:
-            original, anchor, endpoint = self.split_intervals[index]
-            deriv = _derivative(original, (1-t)*anchor + t*endpoint)
+            original, first, last = self.split_intervals[index]
+            if reverse:
+                first, last = last, first
+            deriv = _derivative(original, (1-t)*first + t*last)
         else:
             deriv = _derivative(local, t)
             if reverse:
@@ -383,15 +389,16 @@ def layout(record):
         for ch, (advance, cursor, distance) in zip(text, positions):
             _, contours, triangles = _geometry(ch)
             if path:
-                tolerance = 8*math.ulp(max(size, abs(distance)))
-                if distance < path.start-tolerance or distance > path.end+tolerance:
+                tolerance = Decimal.from_float(8*math.ulp(max(size, abs(float(distance)))))
+                if (path.context.subtract(path.start, distance) > tolerance or
+                        path.context.subtract(distance, path.end) > tolerance):
                     raise ValueError('Glyph midpoint is outside the curve.')
                 distance = min(path.end, max(path.start, distance))
                 center, tangent = path.sample(distance, local_frame=True)
                 origin = (center[0]-tangent[0]*advance/2, center[1]-tangent[1]*advance/2)
             else:
                 tangent = (1., 0.); origin = (cursor, -line_no*record['leading_em']*size)
-                center = (distance, origin[1])
+                center = (float(distance), origin[1])
             def transform(p):
                 x, y = p[0]*size, p[1]*size
                 return (origin[0]+x*tangent[0]-y*tangent[1], origin[1]+x*tangent[1]+y*tangent[0])
