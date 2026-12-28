@@ -112,12 +112,14 @@ _HTML = r'''<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Vector 2D review</title><style>
 body{font:16px system-ui,sans-serif;margin:2rem;background:#f4f4f4;color:#222} canvas{background:repeating-conic-gradient(#ddd 0 25%,#fff 0 50%) 0 0/16px 16px;image-rendering:pixelated;max-width:100%} .loupes{display:flex;flex-wrap:wrap;gap:1rem} label{display:inline-block;margin:1rem 1rem 1rem 0} #overview{cursor:crosshair} output{font-variant-numeric:tabular-nums}
+.nine-scroll{overflow-x:auto} #nine{display:block;max-width:none}
 </style></head><body><h1>Vector 2D review</h1>
 <p>Move the pointer over the sheet to compare the same logical point at each independently rendered scale.</p>
 <canvas id="overview" aria-label="1x sheet"></canvas><p id="point"></p>
 <div class="loupes"><div>1x<br><canvas id="loupe1" width="192" height="192"></canvas></div><div>2x<br><canvas id="loupe2" width="192" height="192"></canvas></div><div>4x<br><canvas id="loupe4" width="192" height="192"></canvas></div></div>
 <h2>Nine-slice</h2><p>Fixed corners; nearest-neighbor stretched edges and center. Dimensions are in pixels.</p>
-<label>Width <input id="width" type="number" step="1"></label><label>Height <input id="height" type="number" step="1"></label><br><canvas id="nine" aria-label="Resized nine-slice"></canvas>
+<label>Width <input id="width" type="number" step="1"></label><label>Height <input id="height" type="number" step="1"></label>
+<div class="nine-scroll"><canvas id="nine" aria-label="Resized nine-slice"></canvas></div>
 <script>
 // Pure pixel mapping matches Pillow's nearest-neighbor center sampling.
 function ninePixels(src, sw, sh, m, dw, dh) {

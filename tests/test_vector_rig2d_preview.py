@@ -66,6 +66,9 @@ class PreviewTests(unittest.TestCase):
         self.assertNotIn(b'http://', a)
         self.assertNotIn(b'https://', a)
         self.assertIn(b'<canvas', a)
+        self.assertRegex(a, rb"#nine\s*\{[^}]*max-width:\s*none")
+        self.assertIn(b'<div class="nine-scroll"><canvas id="nine"', a)
+        self.assertRegex(a, rb"\.nine-scroll\s*\{[^}]*overflow-x:\s*auto")
 
     def test_accepts_baker_output(self):
         destination = self.path / 'baked'
@@ -248,6 +251,20 @@ class PreviewTests(unittest.TestCase):
             page.locator('#height').press('Tab')
             pixels = page.locator('#nine').evaluate("c => Array.from(c.getContext('2d').getImageData(0,0,c.width,c.height).data)")
             self.assertEqual(pixels, list(stretch(Image.open(self.frame), (1, 1, 1, 1), (3, 3)).tobytes()))
+            page.set_viewport_size({"width": 640, "height": 480})
+            page.locator("#height").fill("200")
+            nine = page.locator("#nine")
+            for width in (500, 1200):
+                page.locator("#width").fill(str(width))
+                page.locator("#width").press("Tab")
+                box = nine.bounding_box()
+                self.assertEqual((box["width"], box["height"]), (width, 200))
+            self.assertTrue(nine.evaluate("""canvas => {
+                const pane = canvas.parentElement;
+                pane.scrollLeft = 100;
+                return pane.scrollLeft === 100 &&
+                    document.documentElement.scrollWidth <= window.innerWidth;
+            }"""))
             self.assertFalse([url for url in requests if url.startswith(('http:', 'https:'))])
             self.assertEqual(errors, [])
             browser.close()
