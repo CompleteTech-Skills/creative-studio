@@ -31,7 +31,7 @@ def fixture():
     glyphs = bubble_truetype._mapping(tables[b'cmap'][1], set(map(ord, ' Ae')))
     mapping = {' ': glyphs[32], 'é': glyphs[101], 'Ω': glyphs[65], 'Ж': glyphs[65],
                '你': glyphs[65], '好': glyphs[101], '日': glyphs[65], '本': glyphs[101]}
-    mapping.update(dict.fromkeys('スーパー時々一〇年〡〸', glyphs[65]))
+    mapping.update(dict.fromkeys('スーパー時々一〇年〡〸，！？「」!026word', glyphs[65]))
     groups = b''.join(struct.pack('>III', ord(c), ord(c), g) for c, g in sorted(mapping.items()))
     sub = struct.pack('>HHIII', 12, 0, 16 + len(groups), 0, len(mapping)) + groups
     tables[b'cmap'] = (0, struct.pack('>HHHHI', 0, 1, 3, 10, 12) + sub)
@@ -91,6 +91,17 @@ class FontBubbles(unittest.TestCase):
         self.assertGreater(len(record['lines']), 1)
         self.assertEqual(''.join(record['lines']), text)
 
+    def test_wrap_after_cjk_closing_punctuation(self):
+        for prefix in ('你好，', '「日」', '一日！？', '一日!', '時々'):
+            for suffix in ('2026', 'word'):
+                with self.subTest(prefix=prefix, suffix=suffix):
+                    _, _, record = bubbles.render_bubble(prefix + suffix, font=self.path, font_size=40,
+                        frame=(280, 260), bubble_rect=(0, 0, 180, 230), speaker_xy=(250, 230))
+                    self.assertEqual(record['lines'], [prefix, suffix])
+        text = '一一一日，word'
+        self.assertEqual(bubbles._wrap_selected([[text]], dict.fromkeys(text, 10), 40),
+                         ['一一一', '日，', 'word'])
+
     def test_wrap_consecutive_ideographic_numerals(self):
         for numeral in '〇〡〸':
             with self.subTest(numeral=numeral):
@@ -145,6 +156,8 @@ class FontBubbles(unittest.TestCase):
         lines = bubbles._wrap_selected([['你（好）日本', 'abc']], widths, 30)
         self.assertEqual(lines, ['你', '（好）', '日本', 'abc'])
         self.assertIsNone(bubbles._wrap_selected([['abc']], widths, 20))
+        for word in ('20.26', 'don’t'):
+            self.assertIsNone(bubbles._wrap_selected([[word]], dict.fromkeys(word, 10), 30))
 
     def test_adjacent_cjk_quotes_wrap_between_phrases(self):
         for text in ('「日」「本」', '（日）（本）', '『日』『本』', '(日)(本)'):

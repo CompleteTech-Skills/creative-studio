@@ -256,7 +256,15 @@ def _wrap_selected(paragraphs, widths, limit, bounds=None):
     """Wrap at word and CJK character boundaries, preserving spaces and punctuation."""
     lines = []
     opening = '（［｛〈《「『【〔〖〘〚“‘('
-    closing = '、。，．！？：；）］｝〉》」』】〕〗〙〛”’)!?.,:;' + _JAPANESE_MARKS
+    cjk_closing = '、。，．！？：；）］｝〉》」』】〕〗〙〛' + _JAPANESE_MARKS
+    closing = cjk_closing + '”’)!?.,:;'
+
+    def break_after(piece):
+        if piece[-1] not in closing:
+            return _cjk(piece[-1])
+        # Shared punctuation can also be internal to a decimal or contraction.
+        return any(c in cjk_closing or _cjk(c) for c in piece)
+
     for words in paragraphs:
         chunks = []
         for word in words:
@@ -266,7 +274,7 @@ def _wrap_selected(paragraphs, widths, limit, bounds=None):
                     pieces.append(char)
                 elif char in closing or pieces[-1][-1] in opening:
                     pieces[-1] += char
-                elif (_cjk(char) or _cjk(pieces[-1][-1]) or
+                elif (_cjk(char) or break_after(pieces[-1]) or
                       (char in opening and pieces[-1][-1] in closing)):
                     pieces.append(char)
                 else:
