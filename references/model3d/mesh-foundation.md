@@ -104,3 +104,25 @@ shared borders do not count. The count is per mesh and does not compare separate
 meshes. Dense overlaps can still require quadratic pair comparisons. The command
 uses the default 1024 by 1024 resolution and reports diagnostics, not a UV quality
 approval or an unwrap.
+
+## Offline box projection
+
+`uv_unwrap.box_project(mesh, margin=0.01)` returns a new native `Mesh` with
+`TEXCOORD_0` replaced. It groups triangles by signed dominant face normal, with
+X, then Y, then Z breaking ties. Six fixed tiles form a 3-by-2 grid; margin is
+an inset in UV units on every tile edge and must be at least zero and less than
+1/6. Each chart keeps its projected aspect ratio. Vertices are shared within a
+signed-axis chart and split at its seams; positions, triangle corner order, all
+other vertex attributes, morph deltas and mesh metadata are retained. Unused
+vertices are omitted. Input arrays are not modified. External per-vertex data,
+including skin weights stored separately from the mesh, is not remapped.
+Meshes with tangent attributes or tangent morph deltas are rejected: the new
+UVs require a compatible tangent basis and morph deltas, which this function
+does not compute.
+
+The function rejects degenerate or unrepresentable geometry, and uses
+`inspect_uvs` to reject out-of-range, degenerate or overlapping results. In
+particular, different surfaces that overlap in the same signed projection need
+another unwrap method. This is an offline box fallback, not a smart projection,
+lightmap worker or texture atlas compositor. The cube and cylinder fixtures
+check the resulting UVs numerically; they are not visual approval.
