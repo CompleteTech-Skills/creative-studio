@@ -111,17 +111,26 @@ def render_inspection_svg(*, contributors, worst_case, mean, sigma, spec_limits,
     baseline = top + 150
     text(root, 30, top, 'Dimensional distribution and worst-case interval', font_size=15)
     el(root, 'line', x1=100, y1=baseline, x2=800, y2=baseline, stroke='#222')
+    dimensions = (spec_lo, spec_hi, mean, wc_lo, wc_hi)
+    labels = [_fmt(value) for value in dimensions]
+    if any(a != b and x == y for i, (a, x) in enumerate(zip(dimensions, labels))
+           for b, y in zip(dimensions[i+1:], labels[i+1:])):
+        labels = [repr(value) for value in dimensions]
     for index, (ident, value, color, title) in enumerate((('spec-lower', spec_lo, '#b33', 'LSL'),
                                        ('spec-upper', spec_hi, '#b33', 'USL'),
                                        ('mean', mean, '#467', 'Mean'))):
         x = _fmt(xpos(value))
         el(root, 'line', id=ident, x1=x, x2=x, y1=top+20, y2=baseline,
            stroke=color, stroke_dasharray='4 3')
-        text(root, 100, baseline+20+18*index, f'{title}: {_fmt(value)} {unit}',
+        text(root, 100, baseline+20+18*index, f'{title}: {labels[index]} {unit}',
              font_size=11, fill=color)
-    el(root, 'line', id='worst-case', x1=_fmt(xpos(wc_lo)), x2=_fmt(xpos(wc_hi)),
-       y1=baseline-12, y2=baseline-12, stroke='#df8b22', stroke_width=6)
-    text(root, 100, baseline+78, f'Worst case: {_fmt(wc_lo)} to {_fmt(wc_hi)} {unit}', font_size=12)
+    if wc_lo == wc_hi:
+        el(root, 'circle', id='worst-case', cx=_fmt(xpos(wc_lo)), cy=baseline-12,
+           r=6, fill='#df8b22')
+    else:
+        el(root, 'line', id='worst-case', x1=_fmt(xpos(wc_lo)), x2=_fmt(xpos(wc_hi)),
+           y1=baseline-12, y2=baseline-12, stroke='#df8b22', stroke_width=6)
+    text(root, 100, baseline+78, f'Worst case: {labels[3]} to {labels[4]} {unit}', font_size=12)
     if sigma:
         points = []
         for i in range(81):

@@ -79,6 +79,27 @@ class InspectionSheetTests(unittest.TestCase):
                 self.assertIn(f'Cpk: {cpk} | threshold: {threshold} | {status}',
                               ''.join(badge.itertext()))
 
+    def test_narrow_dimensions_have_distinct_visible_labels(self):
+        root = ET.fromstring(make(spec_limits=(1000, 1000.00004),
+                                  mean=1000.00002, sigma=0.000002,
+                                  worst_case=(1000.00001, 1000.00003), unit='mm'))
+        labels = [node.text for node in root.findall('.//s:text', NS)]
+        for expected in ('LSL: 1000.0 mm', 'USL: 1000.00004 mm',
+                         'Mean: 1000.00002 mm',
+                         'Worst case: 1000.00001 to 1000.00003 mm'):
+            self.assertIn(expected, labels)
+
+    def test_coincident_worst_case_is_visible_behind_zero_spread(self):
+        root = ET.fromstring(make(spec_limits=(9, 11), mean=10, sigma=0,
+                                  worst_case=(10, 10)))
+        point = root.find('.//s:circle[@id="worst-case"]', NS)
+        self.assertIsNotNone(point)
+        spread = root.find('.//*[@id="zero-spread"]', NS)
+        self.assertEqual(float(point.get('cx')), float(spread.get('x1')))
+        self.assertGreater(2 * float(point.get('r')), float(spread.get('stroke-width')))
+        self.assertEqual(point.get('fill'), '#df8b22')
+        self.assertLess(list(root).index(point), list(root).index(spread))
+
     def test_invalid_inputs(self):
         cases = [dict(mean=math.nan), dict(sigma=math.inf), dict(sigma=-1),
                  dict(cpk=math.nan), dict(cpk_threshold=-1), dict(spec_limits=(2, 2)),
