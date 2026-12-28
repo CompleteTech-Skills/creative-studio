@@ -13,6 +13,7 @@ positive overlaps within tolerance are classified as touching.
 
 import itertools
 import math
+from fractions import Fraction
 
 MAX_LINKS = 128
 MAX_SAMPLES = 1024
@@ -39,7 +40,12 @@ def _dot(a, b):
 
 
 def _cross(a, b):
-    return (a[1]*b[2]-a[2]*b[1], a[2]*b[0]-a[0]*b[2], a[0]*b[1]-a[1]*b[0])
+    def difference(i, j):
+        p, q = a[i]*b[j], a[j]*b[i]
+        if abs(p - q) <= 1e-8 * max(abs(p), abs(q)):
+            return float(Fraction(a[i])*Fraction(b[j]) - Fraction(a[j])*Fraction(b[i]))
+        return p - q
+    return (difference(1, 2), difference(2, 0), difference(0, 1))
 
 
 def _transform(box, matrix):
@@ -58,13 +64,16 @@ def _transform(box, matrix):
     if (not all(math.isfinite(x) for row in offsets for x in row) or
             not all(math.isfinite(sum(offsets[i]) + translation[i]) for i in range(3))):
         raise ValueError('transformed center exceeds numeric range')
-    return (translation, offsets), axes, extents
+    return (translation, local), axes, extents
 
 
 def _classify(a, b, tolerance):
     try:
-        delta = tuple(math.fsum((b[0][0][i], -a[0][0][i],
-                                 *b[0][1][i], *(-x for x in a[0][1][i])))
+        # Preserve the product bits until after the two world centers cancel.
+        delta = tuple(float(Fraction(b[0][0][i]) - Fraction(a[0][0][i]) +
+                            sum((Fraction(b[1][j][i]) * Fraction(b[0][1][j]) -
+                                 Fraction(a[1][j][i]) * Fraction(a[0][1][j])
+                                 for j in range(3)), Fraction(0)))
                       for i in range(3))
     except OverflowError as exc:
         raise ValueError('center separation exceeds numeric range') from exc

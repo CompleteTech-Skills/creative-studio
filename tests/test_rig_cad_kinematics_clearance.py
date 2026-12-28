@@ -17,6 +17,24 @@ def box(center, half):
 
 
 class ClearanceTests(unittest.TestCase):
+    def test_common_rotation_preserves_small_penetration(self):
+        links = {'a': box([1000000002, 0, 0], [1.00000001, 1, 1]),
+                 'b': box([1000000004, 0, 0], [1.00000001, 1, 1])}
+        rotation = [[.6, -.8, 0, 0], [.8, .6, 0, 0], [0, 0, 1, 0], [0, 0, 0, 1]]
+        sample = [{'frame': 0, 'transforms': {k: rotation for k in links}}]
+        self.assertEqual(len(check_clearance(links, sample)['penetrations']), 1)
+
+    def test_rotated_nearly_parallel_long_edges_separate(self):
+        u, v, w = (.6, .48, -.64), (-.8, .36, -.48), (0, .8, .6)
+        s = math.sin(7.071e-13) / math.sqrt(2)
+        a = [[u[i], v[i], w[i], 0] for i in range(3)] + [[0, 0, 0, 1]]
+        b = [[u[i] + s*(v[i]-w[i]), v[i]-s*u[i], w[i]+s*u[i],
+              2.0000002*(v[i]+w[i])] for i in range(3)] + [[0, 0, 0, 1]]
+        links = {k: box([0, 0, 0], [1e6, 1, 1]) for k in ('a', 'b')}
+        result = check_clearance(links, [{'frame': 0, 'transforms': {'a': a, 'b': b}}])
+        self.assertEqual(result['penetrations'], [])
+        self.assertEqual(result['touching'], [])
+
     def test_common_translation_preserves_small_penetration(self):
         links = {'a': box([0, 0, 0], [.10000001, 1, 1]),
                  'b': box([.2, 0, 0], [.10000001, 1, 1])}
