@@ -78,6 +78,20 @@ class WallTests(unittest.TestCase):
             self.assertIn(27, [item['source_face'] for item in report['unresolved_samples']])
             self.assertNotIn(27, [item['source_face'] for item in report['samples']])
 
+    def test_near_parallel_notch_crossings_are_unresolved(self):
+        # Face 27 exits at x=.375 and reenters at .625 before the far wall.
+        d = 2**-45
+        # Move the shoulders in the second case so adjacent edges fall
+        # outside the intersection tolerance and cannot mask the crossings.
+        for height, shoulder_x in ((.75, .125), (.505, .249)):
+            with self.subTest(height=height):
+                mesh = notched_prism([(0, 0), (1, 0), (1, height), (.75, .5 + d),
+                                      (.5, .5 - d), (.25, .5 + d), (shoulder_x, height), (0, .75)])
+                report = wall_thickness_report(mesh, min_wall_mm=500)
+                self.assertNotIn(27, [item['source_face'] for item in report['samples']])
+                self.assertIn(dict(source_face=27, reason='ambiguous first hit'),
+                              report['unresolved_samples'])
+
     def test_near_origin_notch_is_unresolved(self):
         mesh = notched_prism([(0, 0), (1, 0), (1, 1), (6e-13, 1),
                               (6e-13, .5), (3e-13, .5), (3e-13, 1), (0, 1)])

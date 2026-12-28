@@ -21,6 +21,34 @@ from opencad_manifold import solid_measure_report
 _MAX_INTERSECTIONS = 1_000_000
 
 
+def _possible_contact(origin, contact, triangles, normals, eps):
+    """Clip the whole segment against each near-parallel triangle within eps."""
+    if not len(triangles):
+        return False
+    # A shallow crossing can occur anywhere before the first reliable hit.
+    # Intersect the allowed segment fractions for the two sides of the
+    # plane tolerance band and the three inward-facing edge half-spaces.
+    lower = np.zeros(len(triangles))
+    upper = np.ones(len(triangles))
+    edges = np.roll(triangles, -1, axis=1) - triangles
+    inward = np.cross(normals[:, None], edges)
+    inward /= np.linalg.norm(inward, axis=2, keepdims=True)
+    planes = [(triangles[:, 0], normals), (triangles[:, 0], -normals)]
+    planes.extend((triangles[:, i], inward[:, i]) for i in range(3))
+    for point, normal in planes:
+        start = np.einsum('ij,ij->i', origin - point, normal) + eps
+        end = np.einsum('ij,ij->i', contact - point, normal) + eps
+        # Only divide for a change of side, where the fraction is in [0, 1].
+        entering = (start < 0) & (end >= 0)
+        leaving = (start >= 0) & (end < 0)
+        fraction = np.divide(start, start - end, where=entering | leaving,
+                             out=np.zeros_like(start))
+        lower[(start < 0) & (end < 0)] = np.inf
+        lower[entering] = np.maximum(lower[entering], fraction[entering])
+        upper[leaving] = np.minimum(upper[leaving], fraction[leaving])
+    return np.any(lower <= upper)
+
+
 def wall_thickness_report(mesh, min_wall_mm=1.2, *, max_intersections=_MAX_INTERSECTIONS):
     """Measure one deterministic inward ray per face, returning millimeters.
 
@@ -100,20 +128,11 @@ def wall_thickness_report(mesh, min_wall_mm=1.2, *, max_intersections=_MAX_INTER
             continue
         hit = int(candidates[np.argmin(distance[candidates])])
         coincident = candidates[np.abs(distance[candidates] - distance[hit]) <= eps]
-        # Parallel faces cannot produce a ray/triangle intersection above.
-        # Check whether the first contact lies on one of them: the ray then
-        # travels along that face, so the contact is tangent and ambiguous.
         contact = centers[source] + distance[hit] * direction
         parallel = np.abs(det) <= eps * lengths
         parallel[source] = False
-        on_plane = np.abs(np.einsum('ij,ij->i', contact - points[:, 0], normals)) <= eps
-        inside = np.ones(count, dtype=bool)
-        for i in range(3):
-            edge = points[:, (i + 1) % 3] - points[:, i]
-            side = np.einsum('ij,ij->i', np.cross(edge, contact - points[:, i]), normals)
-            inside &= side >= -eps * np.linalg.norm(edge, axis=1)
-        if np.any(parallel & on_plane & inside):
-            unresolved.append(dict(source_face=source, reason='ambiguous first hit', hit_face=hit))
+        if _possible_contact(centers[source], contact, points[parallel], normals[parallel], eps):
+            unresolved.append(dict(source_face=source, reason='ambiguous first hit'))
             continue
         projections = normals[coincident] @ normals[source]
         if np.any(projections < -eps) and np.any(projections >= -eps):
