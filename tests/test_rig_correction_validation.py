@@ -190,6 +190,37 @@ class RigDirectAuthorityTests(unittest.TestCase):
         return {p.relative_to(self.root).as_posix(): p.read_bytes()
                 for p in self.root.rglob('*') if p.is_file()}
 
+    def test_one_ulp_bend_rebuilds_rest_basis(self):
+        import numpy as np
+        from rig_math import bone_matrix
+        from rig_skeleton import evaluate_fk, skeleton_from_heads
+
+        rig = load_rig(self.root)
+        x, d = 2.0 ** 29, 2.0 ** -23
+        head = [x, 0., 0.]
+        rig.manifest['skeleton'] = skeleton_from_heads([
+            dict(id='b1', role='root', parent=None, head=head, tail=[x, d, 0.])])
+        tail = [x+d, d, 0.]
+        correction = self.correction(rig, 'root')
+        correction['edits'][0]['value'] = {'tail': tail}
+        bent, _ = apply_rig_corrections(rig, correction, persist=False)
+        np.testing.assert_allclose(evaluate_fk(bent.skeleton)['b1'][:3, :3],
+                                   bone_matrix(head, tail)[:3, :3], atol=1e-12)
+
+    def test_translation_rounding_intervals(self):
+        from rig_corrections import _same_translation
+
+        x, d = 2.0 ** 29, 2.0 ** -23
+        def endpoints(a, b):
+            return dict(head=[a, 0., 0.], tail=[b, 1., 0.])
+
+        # Adding half a step rounds opposite ways at adjacent even/odd inputs.
+        old = endpoints(x, x+d)
+        self.assertTrue(_same_translation(old, endpoints(x, x+2*d)))
+        self.assertFalse(_same_translation(old, endpoints(x+d, x+3*d)))
+        # Relocating near zero cannot hide a change to the original separation.
+        self.assertFalse(_same_translation(old, endpoints(0., 2*d)))
+
     def test_stale_public_handle_preserves_every_file_and_fresh_paths_work(self):
         from rig_api import apply_rig_corrections as public_apply
         first, stale = load_rig(self.root), load_rig(self.root)
@@ -336,6 +367,8 @@ class ImportedRestCorrectionTests(unittest.TestCase):
         self.rig.manifest['uncertainties'] = [dict(element=self.rig.skeleton['bones'][-1]['id'],
             code='RIG_ANATOMY_UNCERTAIN', message='Independent evidence',
             evidence=dict(source='human-landmark', reference='Prior evidence', confidence=.8), resolution='pending')]
+        self.rig.manifest['state_mapping'] = {
+            'idle': dict(status='supported', clips=[next(iter(self.rig.clips))], reason='Fixture clip')}
         save_rig(self.rig, operation='test-prior-revision')
         self.rig = load_rig(self.rig.root)
 
@@ -422,6 +455,7 @@ class ImportedRestCorrectionTests(unittest.TestCase):
         self.assertTrue(any('revisions' in path.parts for path in files))
         source = self.source.read_bytes()
         self.assertTrue(before.clips)
+        self.assertTrue(before.manifest['state_mapping'])
         leaf = skeleton['bones'][-1]['id']
         self.assertEqual(skeleton['bones'][0]['rest']['scale'], [2., 2., 2.])
         self.assertNotEqual(skeleton['bones'][-1]['rest']['rotation'], [0., 0., 0., 1.])
@@ -435,7 +469,8 @@ class ImportedRestCorrectionTests(unittest.TestCase):
             np.testing.assert_allclose(fk[old['id']], evaluate_fk(after.skeleton)[old['id']])
         self.assertEqual(after.skeleton['bones'][-1]['role'], 'new-role')
         self.assertNotIn('skins', report['invalidated'])
-        self.assertIn('animations', report['invalidated'])
+        self.assertEqual(set(report['invalidated']), {'animations', 'state_mapping', 'review', 'validation'})
+        self.assertFalse(after.manifest['state_mapping'])
         self.assertFalse(after.clips)
         self.assertEqual(before.manifest['uncertainties'], after.manifest['uncertainties'])
         self.assertEqual(before.manifest['geometry']['data'], after.manifest['geometry']['data'])

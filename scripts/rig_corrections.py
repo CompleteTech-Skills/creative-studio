@@ -1,6 +1,7 @@
 """Hash-bound manual corrections; geometry and original sources remain immutable."""
 from __future__ import annotations
 from copy import deepcopy
+from fractions import Fraction
 import math
 import numpy as np
 from rig_contracts import validate_contract
@@ -23,13 +24,26 @@ def _validate_bone_spec(spec):
     validate_contract(bone, 'Bone')
 
 
+def _translation_bounds(original, target):
+    # Only the result of adding the displacement is rounded. The spacing
+    # above and below a power of two differs, so use both neighbours.
+    center = Fraction(target)
+    lower = Fraction(math.nextafter(target, -math.inf))
+    upper = Fraction(math.nextafter(target, math.inf))
+    return (lower + center) / 2 - Fraction(original), (center + upper) / 2 - Fraction(original)
+
+
 def _same_translation(old, bone):
-    # Bound rounding in the four endpoint values and the two subtractions on
-    # each axis independently. This does not scale tolerance across axes.
     for oh, ot, nh, nt in zip(old['head'], old['tail'], bone['head'], bone['tail']):
-        dh, dt = nh-oh, nt-ot
-        tolerance = sum(math.ulp(float(x)) for x in (oh, ot, nh, nt, dh, dt)) / 2
-        if abs(dh-dt) > tolerance:
+        if oh == nh and ot == nt:
+            continue
+        head_min, head_max = _translation_bounds(oh, nh)
+        tail_min, tail_max = _translation_bounds(ot, nt)
+        low, high = max(head_min, tail_min), min(head_max, tail_max)
+        if low > high:
+            return False
+        # At a shared boundary both ties must round to the requested values.
+        if low == high and (float(Fraction(oh) + low) != nh or float(Fraction(ot) + low) != nt):
             return False
     return True
 
