@@ -62,6 +62,23 @@ class SkillManifestTests(unittest.TestCase):
                 self.assertEqual(len(rows), 1)
                 self.assertIn('../' + guide, local_links(rows[0]))
 
+    def test_3d_foundations_keep_model_lighting_and_verification_guides(self):
+        foundations = self.skill.split("## 3D document foundations\n", 1)[1].split("\n## ", 1)[0]
+        self.assertNotRegex(foundations, r"(?m)^(?:<<<<<<<|=======|>>>>>>>)")
+        links = local_links(foundations)
+        for guide in (
+            "references/3d-animation-poses.md",
+            "references/model3d/ply.md",
+            "references/model3d/collider-vertex-limit-status.md",
+            "references/lookdev-gaffer.md",
+            "references/lookdev-hdri.md",
+            "references/render3d-verification.md",
+            "references/render3d-archives.md",
+            "references/model3d/blender-named-parts.md",
+        ):
+            with self.subTest(guide=guide):
+                self.assertIn(guide, links)
+
     def test_single_models_entry_links_all_model_guides(self):
         foundations = self.skill.split("## 3D document foundations\n", 1)[1].split("\n## ", 1)[0]
         entries = [line for line in self.skill.splitlines() if line.startswith("- **Models:**")]

@@ -11,6 +11,12 @@ sys.path.insert(0, str(ROOT / 'scripts'))
 
 
 class WorkflowTests(unittest.TestCase):
+    def test_mouth_cue_export_tests_are_selected_for_2d(self):
+        from verify_public_delivery import load_module, regression_modules
+        name = 'test_lipsync_2d_export.py'
+        self.assertIn(name, regression_modules('2d'))
+        self.assertGreaterEqual(load_module(name).countTestCases(), 4)
+
     def test_no_workflow_repeats_a_merge(self):
         for name, text in WORKFLOWS.items():
             with self.subTest(name=name):
