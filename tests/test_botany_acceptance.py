@@ -5,6 +5,7 @@ import math
 from pathlib import Path
 import sys
 import unittest
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
 from botany_tree import grow_tree
@@ -72,6 +73,14 @@ class BotanyAcceptanceTests(unittest.TestCase):
             self.assertVectorClose(to_tree(frame[0]), (0, 0, 0))
         self.assertGreater(max(math.dist(to_tree(displacement), (0, 0, 0))
                                for frame in samples for displacement in frame[2:]), 1e-6)
+        for first, second in ((0.0, 1.0), (0.0, 0.5)):
+            self.assertGreater(
+                max(math.dist(to_tree(a), to_tree(b))
+                    for a, b in zip(by_time[first][2:], by_time[second][2:],
+                                    strict=True)),
+                1e-6,
+                msg=f'branches must move between {first} and {second} seconds',
+            )
         for first, second in ((0.0, 4.0), (0.5, 4.5)):
             for a, b in zip(by_time[first], by_time[second]):
                 self.assertVectorClose(to_tree(a), to_tree(b))
@@ -87,6 +96,20 @@ class BotanyAcceptanceTests(unittest.TestCase):
         for time, frame in zip(reordered_times, other_samples):
             for a, b in zip(frame, by_time[time]):
                 self.assertVectorClose(to_tree(a), to_tree(b))
+
+    def test_stationary_wind_fails_motion_check(self):
+        real_sample_wind = sample_wind
+        for fixed_time in (0.0, 0.5, 1.0):
+            def frozen_wind(vertices, kinds, branch_ids, parents, times, period,
+                            amplitude=0.1, fixed_time=fixed_time):
+                return real_sample_wind(vertices, kinds, branch_ids, parents,
+                                        [fixed_time] * len(times), period, amplitude)
+
+            with self.subTest(fixed_time=fixed_time):
+                with mock.patch.object(
+                        sys.modules[__name__], 'sample_wind', side_effect=frozen_wind):
+                    with self.assertRaisesRegex(AssertionError, 'branches must move'):
+                        self.test_seeded_tree_wind_loop()
 
 
 if __name__ == '__main__':
