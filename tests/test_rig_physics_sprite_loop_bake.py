@@ -51,6 +51,21 @@ class SampledLoopTests(unittest.TestCase):
                                    [0., 0., math.sin(math.pi / 8), math.cos(math.pi / 8)], atol=1e-12)
         np.testing.assert_array_equal(out.rotations[:3], self.q[:3])
 
+    def test_final_rotation_copies_target_exactly_on_short_arc(self):
+        target = np.array([.001, 0., 0., math.sqrt(1. - .001**2)])
+        tail = np.array([.02, 0., 0., math.sqrt(1. - .02**2)])
+        for sign in (1., -1.):
+            with self.subTest(sign=sign):
+                final = self.q.copy()
+                final[0, 0] = target
+                final[-1, 0] = sign * tail
+                pre = self.q.copy()
+                pre[-1, 0] = target
+                out = self.blend(pre, self.v, final, self.v, rot=0., pos=0.)
+                np.testing.assert_array_equal(out.rotations[-1, 0], sign * target)
+                self.assertEqual(out.rotation_error_rad, 0.)
+                self.assertTrue(out.passed)
+
     def test_periodic_and_repeat_without_mutation(self):
         q = self.q.copy(); v = self.v.copy(); v[1:4, 0, 1] = [.1, .3, .1]
         before_q, before_v = q.copy(), v.copy()

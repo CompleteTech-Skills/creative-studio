@@ -66,7 +66,10 @@ def blend_sampled_cycles(pre_rotations, pre_positions, final_rotations, final_po
         weight = (i - start) / (blend_window_frames - 1)
         for j in range(fr.shape[1]):
             if not np.array_equal(fr[i, j], pr[i, j]):
-                rotations[i, j] = slerp(fr[i, j], pr[i, j], weight)
+                if i == fr.shape[0] - 1:
+                    rotations[i, j] = -pr[i, j] if np.dot(fr[i, j], pr[i, j]) < 0 else pr[i, j]
+                else:
+                    rotations[i, j] = slerp(fr[i, j], pr[i, j], weight)
         # Convex combination avoids overflow from subtracting opposing extremes.
         for j in range(fp.shape[1]):
             if not np.array_equal(fp[i, j], pp[i, j]):
