@@ -35,10 +35,10 @@ def _area_comparison_is_clear(area2, product_sum, minimum):
 
 
 def _oriented_area2(a, b, c, *, minimum=0):
-    """Signed double area for geometric predicates on validated float coordinates."""
+    """Signed double area for geometric predicates on float or exact rational coordinates."""
     left, right = _turn_products(a,b,c)
     area2 = left-right
-    if _area_comparison_is_clear(area2, abs(left)+abs(right), minimum):
+    if isinstance(area2, Fraction) or _area_comparison_is_clear(area2, abs(left)+abs(right), minimum):
         return area2
     return _turn(tuple(map(Fraction, a)), tuple(map(Fraction, b)), tuple(map(Fraction, c)))
 
@@ -70,6 +70,14 @@ def _contains(ring, point):
     return sum((a[1] > z) != (b[1] > z)
                and ((_oriented_area2(a,b,point) > 0) == (b[1] > a[1]))
                for a,b in _edges(ring)) % 2 == 1
+
+
+def _containers(rings):
+    """Return enclosing ring indices for each disjoint contour in input order."""
+    return [
+        [j for j, other in enumerate(rings) if i != j and _contains(other, ring[0])]
+        for i, ring in enumerate(rings)
+    ]
 
 
 def _signed_area2(ring):
@@ -157,8 +165,8 @@ def _clip_ears(vertices, boundary, min_ear_area2, edge_tolerance, diagonal_toler
     return faces, indices
 
 
-def triangulate_rings(sources):
-    """Triangulate non-touching rings, raising ValueError for invalid outlines."""
+def _validate_rings(sources):
+    """Return normalized rings, signed double areas and enclosing ring indices."""
     if not isinstance(sources, (list, tuple)) or not sources or len(sources) > MAX_POINTS // 3:
         raise ValueError('Expected a bounded nonempty list of rings.')
     if any(not isinstance(r, (list, tuple)) or len(r) < 3 for r in sources):
@@ -190,13 +198,15 @@ def triangulate_rings(sources):
                 raise ValueError('Outline rings touch or cross.')
         rings.append(ring)
         areas.append(area)
+    return rings, areas, _containers(rings)
+
+
+def triangulate_rings(sources):
+    """Triangulate non-touching rings, raising ValueError for invalid outlines."""
+    rings, areas, containers = _validate_rings(sources)
 
     # Disjoint simple rings have a chain of containers. Its deepest member
     # is the parent even when distinct rings round to the same area.
-    containers = [
-        [j for j, other in enumerate(rings) if i != j and _contains(other, ring[0])]
-        for i, ring in enumerate(rings)
-    ]
     depths = [len(chain) for chain in containers]
     parents = [max(chain, key=depths.__getitem__, default=None) for chain in containers]
     vertices, boundaries = [], []
