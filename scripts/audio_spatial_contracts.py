@@ -123,11 +123,11 @@ def regular_input(path):
 
 class _PCMReader(wave.Wave_read):
     def _read_fmt_chunk(self, chunk):
-        # wave discards the block alignment and extensible PCM size and valid bits.
+        # wave discards the byte rate, block alignment, extension size and valid bits.
         header = chunk.read(16)
         if len(header) != 16:
             raise EOFError
-        tag, alignment, bits = struct.unpack('<H10xHH', header)
+        tag, byte_rate, alignment, bits = struct.unpack('<H6xIHH', header)
         if tag == wave.WAVE_FORMAT_EXTENSIBLE:
             extension = chunk.read(4)
             if len(extension) != 4:
@@ -145,6 +145,8 @@ class _PCMReader(wave.Wave_read):
         super()._read_fmt_chunk(chunk)
         if alignment != self.getnchannels() * self.getsampwidth():
             raise ValueError('invalid WAV block alignment')
+        if byte_rate != self.getframerate() * alignment:
+            raise ValueError('invalid WAV byte rate')
 
 
 def _wav(root, ref, rate, remaining_budget):

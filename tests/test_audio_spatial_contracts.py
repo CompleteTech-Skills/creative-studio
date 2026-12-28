@@ -285,6 +285,21 @@ class SpatialTests(unittest.TestCase):
                 else:
                     self.assertTrue(self.validate(scene())['valid'])
 
+    def test_pcm_byte_rate_matches_sample_rate_and_block_alignment(self):
+        path = self.root / 'source.wav'
+        for extensible, expected in ((False, 96000), (True, 144000)):
+            if extensible:
+                self.write_extensible_pcm(24, 20)
+            self.assertTrue(self.validate(scene())['valid'])
+            data = bytearray(path.read_bytes())
+            self.assertEqual(struct.unpack_from('<I', data, 28)[0], expected)
+            for byte_rate in (0, expected - 1, expected + 1):
+                with self.subTest(extensible=extensible, byte_rate=byte_rate):
+                    struct.pack_into('<I', data, 28, byte_rate)
+                    path.write_bytes(data)
+                    with self.assertRaisesRegex(ValueError, 'byte rate'):
+                        self.validate(scene())
+
     def test_pcm_data_must_contain_complete_frames(self):
         def make_wav(data, declared, alignment):
             fmt = struct.pack('<HHIIHH', 1, 2, 48000, 48000 * alignment, alignment, 16)
