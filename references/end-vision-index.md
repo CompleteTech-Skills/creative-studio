@@ -1,7 +1,9 @@
 # End-vision entry points on this checkout
 
-Run commands from the repository root with Python 3.10 or later. These are
-bounded offline entry points, not a single Studio application. The proposed
+Run commands from the repository root. For the complete index, use the tested
+Python 3.12 environment. Python 3.10+ supports ordinary 2D work; Python 3.11+
+is required for `requirements-rig.txt` and the test environment that includes it.
+These are bounded offline entry points, not a single Studio application. The proposed
 `scripts/studio.py`, `scripts/studio_doctor.py`, `scripts/opencad.py`,
 `scripts/geonodes.py` and `scripts/bridge_2d3d.py` are absent. The actual
 interfaces below have separate inputs and ownership. [Setup](../docs/setup.md)

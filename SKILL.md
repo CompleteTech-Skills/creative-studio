@@ -86,6 +86,8 @@ Run each from this skill's directory: `python scripts/doctor.py`. If the harness
 
 ## Reference map
 
+- [End-vision entry points](references/end-vision-index.md): offline interfaces, dependencies and limits.
+
 - [Workflow](references/workflow.md): preparation, acquisition, validation, review and delivery commands.
 - [Style catalog](references/style-catalog.md): complete IDs, aliases, modifiers, compatibility and extension schema.
 - [Sources and identity](references/sources-and-identity.md): schemas and complete import recipe.
