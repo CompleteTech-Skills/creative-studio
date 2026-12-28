@@ -487,7 +487,8 @@ class RigWorkflowTests(unittest.TestCase):
              patch('rig_viewer.create_review_ui', side_effect=build), \
              patch('rig_browser.verify_browser', side_effect=compare):
             for missing in ('index.html', 'character.glb', 'review.json', 'viewer.js',
-                            'vendor/build/three.core.min.js', None):
+                            'vendor/build/three.core.min.js', 'viewer-picking.js',
+                            'viewer-boundaries.js', None):
                 with self.subTest(missing=missing):
                     if missing:
                         path = retained/missing
@@ -497,7 +498,7 @@ class RigWorkflowTests(unittest.TestCase):
                         result = verify_rig_demos.verify(Path(self.temp.name), browser=True)
                         entry = result['fixtures'][0]
                         self.assertNotIn('viewer', entry['artifacts'])
-                        if missing:
+                        if missing and missing not in ('viewer-picking.js', 'viewer-boundaries.js'):
                             self.assertNotIn('retained_viewer', entry['artifacts'])
                             self.assertFalse(path.exists())
                         else:

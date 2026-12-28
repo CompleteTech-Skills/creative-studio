@@ -7,13 +7,17 @@ from rig_models import rig_signature
 
 
 _VIEWER_ASSETS = Path(__file__).resolve().parents[1]/'assets/rig-viewer'
+# Standalone helpers are not loaded by the generated viewer. Older retained
+# bundles remain usable without them.
+_OPTIONAL_ASSETS = {Path('viewer-picking.js'), Path('viewer-boundaries.js')}
 
 
 def review_ui_complete(destination: Path) -> bool:
-    """Check that every generated and copied viewer file is present."""
+    """Check that generated files and required viewer assets are present."""
     return (all((destination/name).is_file() for name in ('character.glb', 'review.json'))
             and all((destination/asset.relative_to(_VIEWER_ASSETS)).is_file()
-                    for asset in _VIEWER_ASSETS.rglob('*') if asset.is_file()))
+                    for asset in _VIEWER_ASSETS.rglob('*')
+                    if asset.is_file() and asset.relative_to(_VIEWER_ASSETS) not in _OPTIONAL_ASSETS))
 
 
 def create_review_ui(rig,destination,*,clip_aliases=None,reduced_motion_clip=None):
