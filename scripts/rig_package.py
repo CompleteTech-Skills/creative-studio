@@ -9,9 +9,9 @@ import shutil
 import stat
 import tempfile
 import zipfile
-import unicodedata
 import errno
 from atomic_publish import _rename_no_replace, _validate_publication_path
+from portable_paths import name_keys as _name_keys
 from rig_contracts import DEFAULT_LIMITS, merge_limits
 from rig_errors import RigError, MAX_JSON_BYTES, atomic_bytes, decode_json, job_lock, open_payload, portable_name, require, safe_path, sha256
 from rig_models import load_rig, rig_signature
@@ -20,14 +20,6 @@ from rig_zip import zip_read_scope, open_zip_reader
 
 # Bound cleanup recursion on Python versions where shutil.rmtree is recursive.
 _MAX_ARCHIVE_DEPTH = 128
-
-
-def _name_keys(name):
-    # Composition can change which side of a combining mark a folded iota lands on.
-    # Folding can introduce combining marks, so compare every result in NFD.
-    yield 'direct', unicodedata.normalize('NFD', name.casefold())
-    for form in ('NFC', 'NFD'):
-        yield form, unicodedata.normalize('NFD', unicodedata.normalize(form, name).casefold())
 
 
 class _Names:
