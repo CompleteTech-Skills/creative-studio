@@ -65,6 +65,29 @@ class WallTests(unittest.TestCase):
         mesh.positions = np.vstack((mesh.positions, [1e9, 0, 0]))
         self.assertEqual(wall_thickness_report(mesh), expected)
 
+    def test_subdivided_cube_preserves_unaffected_rays(self):
+        # The short edge can disappear when translated by one, or its
+        # squared length can underflow even with vertex 1 as the origin.
+        for length in (2**-55, 2**-600):
+            cube = box([1, 1, 1])
+            cube.positions[:, 0] -= 1
+            cube.positions = np.vstack((cube.positions, [-length, 0, 0]))
+            cube.triangles[[0, 4]] = [[0, 2, 8], [0, 8, 5]]
+            cube.triangles = np.vstack((cube.triangles, [8, 2, 1], [8, 1, 5]))
+            for first in (0, 1):
+                with self.subTest(length=length, first=first):
+                    order = np.arange(9)
+                    order[[0, 1]] = [first, 1 - first]
+                    mesh = Mesh('cube', cube.positions[order], order[cube.triangles])
+                    with np.errstate(invalid='raise', divide='raise'):
+                        report = wall_thickness_report(mesh, min_wall_mm=1000)
+                    self.assertEqual([s['source_face'] for s in report['samples']], list(range(12)))
+                    self.assertEqual([s['thickness_mm'] for s in report['samples']], [1000] * 12)
+                    self.assertEqual(report['violations'], [])
+                    # Only the new centroids lie within tolerance of the x=0 wall.
+                    self.assertEqual(report['unresolved_samples'], [
+                        dict(source_face=i, reason='ambiguous first hit') for i in (12, 13)])
+
     def test_grazing_notch(self):
         # A ray from face 15 grazes the vertical edge at the notch tip.
         polygon = [(0, 0), (2, 0), (2, 2), (4/3, 4/3), (0, 2)]

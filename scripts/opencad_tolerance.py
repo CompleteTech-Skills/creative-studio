@@ -77,7 +77,26 @@ def _first_hit(source, faces):
     return hit, nearest**2 * _dot(inward, inward)
 
 
-def _possible_contact(origin, contact, triangles, normals, eps):
+def _unit_direction(vector):
+    # Scale each nonzero integer vector independently before taking its norm.
+    scale = max(map(abs, vector))
+    scaled = [x / scale for x in vector]
+    length = math.hypot(*scaled)
+    return [x / length for x in scaled]
+
+
+def _contact_normals(faces):
+    """Build face and inward edge normals on the exact grid before rounding."""
+    normals, inward = [], []
+    for _, ab, ac, normal in faces:
+        bc = tuple(c - b for b, c in zip(ab, ac))
+        ca = tuple(-x for x in ac)
+        normals.append(_unit_direction(normal))
+        inward.append([_unit_direction(_cross(normal, edge)) for edge in (ab, bc, ca)])
+    return np.array(normals), np.array(inward)
+
+
+def _possible_contact(origin, contact, triangles, normals, inward, eps):
     """Clip the whole segment against each supplied triangle within eps."""
     if not len(triangles):
         return False
@@ -86,9 +105,6 @@ def _possible_contact(origin, contact, triangles, normals, eps):
     # plane tolerance band and the three inward-facing edge half-spaces.
     lower = np.zeros(len(triangles))
     upper = np.ones(len(triangles))
-    edges = np.roll(triangles, -1, axis=1) - triangles
-    inward = np.cross(normals[:, None], edges)
-    inward /= np.linalg.norm(inward, axis=2, keepdims=True)
     planes = [(triangles[:, 0], normals), (triangles[:, 0], -normals)]
     planes.extend((triangles[:, i], inward[:, i]) for i in range(3))
     for point, normal in planes:
@@ -145,15 +161,7 @@ def wall_thickness_report(mesh, min_wall_mm=1.2, *, max_intersections=_MAX_INTER
     local = [tuple(x - y for x, y in zip(row, vertices[0])) for row in vertices]
     extent = max(abs(x) for row in local for x in row)
     points = np.array([[x / extent for x in row] for row in local])[indices]
-    edges = np.roll(points, -1, axis=1) - points
-    if np.any(np.linalg.norm(edges, axis=2) == 0):
-        raise ValueError('mesh faces are not suitable for ray casting')
-    normals = []
-    for _, _, _, normal in faces:
-        magnitude = max(map(abs, normal))
-        normals.append([x / magnitude for x in normal])
-    normals = np.array(normals)
-    normals /= np.linalg.norm(normals, axis=1, keepdims=True)
+    normals, inward = _contact_normals(faces)
     centers = points.mean(axis=1)
     samples, unresolved, violations = [], [], []
     if isinstance(min_wall_mm, numbers.Integral):
@@ -193,7 +201,8 @@ def wall_thickness_report(mesh, min_wall_mm=1.2, *, max_intersections=_MAX_INTER
         contact = centers[source] + (distance + uncertainty) * direction
         ambiguous = projections >= -eps
         ambiguous[source] = False
-        if _possible_contact(centers[source], contact, points[ambiguous], normals[ambiguous], eps):
+        if _possible_contact(centers[source], contact, points[ambiguous],
+                             normals[ambiguous], inward[ambiguous], eps):
             unresolved.append(dict(source_face=source, reason='ambiguous first hit'))
             continue
         squared = grid_squared * mm_per_unit_squared
