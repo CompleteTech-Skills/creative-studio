@@ -1,6 +1,7 @@
 """Pack an explicit inventory into a reproducible ZIP or gzip-compressed TAR.
 
 ``pack(root, names, destination, format)`` accepts relative POSIX file names.
+Components resembling generated DOS 8.3 aliases are excluded.
 Only regular files are packed. Executable files get mode 0755, others 0644.
 NFC names allow 1024 UTF-8 bytes overall and 255 per component. The configurable
 limits apply to the number and total uncompressed bytes of members. Inputs
@@ -11,6 +12,7 @@ import datetime
 import gzip
 import os
 from pathlib import Path
+import re
 import stat
 import tarfile
 import tempfile
@@ -39,6 +41,14 @@ def _epoch():
     if date.year > 2107:
         raise ValueError('SOURCE_DATE_EPOCH is out of range for ZIP')
     return result
+
+
+def _looks_like_dos_alias(part):
+    # Windows can assign a numeric suffix on extraction, even when the
+    # source filesystem treats the short and long spellings as distinct.
+    stem, _, extension = part.partition('.')
+    return (len(stem) <= 8 and len(extension) <= 3 and '.' not in extension
+            and re.search(r'~[0-9]+$', stem) is not None)
 
 
 def _name_keys(part):
@@ -71,7 +81,7 @@ def _inventory(root, names, max_members, max_bytes):
             existing_relative(canonical)
         except ValueError as exc:
             raise ValueError('member name is not portable') from exc
-        if any(is_windows_device_name(part) for part in normalized):
+        if any(is_windows_device_name(part) or _looks_like_dos_alias(part) for part in normalized):
             raise ValueError('member name is not portable')
         if name in seen:
             raise ValueError('duplicate or colliding member')

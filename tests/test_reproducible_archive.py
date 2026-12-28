@@ -116,6 +116,26 @@ class ReproducibleArchiveTests(unittest.TestCase):
                     with self.assertRaisesRegex(ValueError, 'colliding'):
                         archive.pack(root, names, self.base / 'bad', kind)
 
+    def test_rejects_dos_short_names_in_all_components(self):
+        root = self.tree('a')
+        destination = self.base / 'out'
+        destination.write_bytes(b'unchanged')
+        for long_name, short_name in (
+            ('LONGFILENAME.TXT', 'LONGFI~1.TXT'),
+            ('dir/LONGDIRECTORY/a', 'dir/longdi~1/b'),
+        ):
+            # Create the literal short spelling first so Windows cannot
+            # allocate it as an alias when creating the long sibling.
+            for name in (short_name, long_name):
+                path = root / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(name.encode())
+            for kind in ('zip', 'tar.gz'):
+                with self.subTest(kind=kind, name=short_name):
+                    with self.assertRaisesRegex(ValueError, 'not portable'):
+                        archive.pack(root, [long_name, short_name], destination, kind)
+                    self.assertEqual(destination.read_bytes(), b'unchanged')
+
     def test_reserved_device_names_in_all_components(self):
         root = self.tree('a')
         for stem in ('COM¹', 'COM²', 'COM³', 'LPT¹', 'LPT²', 'LPT³', 'CONIN$', 'CONOUT$'):
