@@ -6,12 +6,15 @@ indices. Degenerate faces are rejected. Work is bounded by the edge/triangle
 pair limit; this is a small-mesh drawing routine, not a general CAD renderer.
 """
 from collections import defaultdict
+from decimal import Context
+from fractions import Fraction
 import math
 from numbers import Integral
 import xml.etree.ElementTree as ET
 
 
 _MAX_PAIRS = 1_000_000
+_STROKE_WIDTH = 0.4
 
 
 def _cross(a, b):
@@ -59,8 +62,8 @@ def _clip_positive(lo, hi, a, b):
         return lo, hi
     if a < 0 and b < 0:
         return None
-    # Only divide for a crossing within the edge.
-    t = a / (a - b)
+    # Even cuts that round to the same float can be millimetres apart.
+    t = Fraction(a, a - b)
     if a < 0:
         lo = max(lo, t)
     else:
@@ -81,7 +84,7 @@ def _covered_interval(p, q, triangle):
         return sign * _cross(v, w), sign * _cross(w, u), sign * _cross(u, v)
 
     wp, wq = weights(p), weights(q)
-    interval = (0.0, 1.0)
+    interval = (0, 1)
     for x, y in zip(wp, wq):
         interval = _clip_positive(*interval, x, y)
         if interval is None:
@@ -97,23 +100,22 @@ def _covered_interval(p, q, triangle):
 def _projected_strokes(edges):
     """Sweep collinear projections together, including reversed edges."""
     groups = {}
-    for a, b, p, q, pieces in edges:
+    for p, q, pieces in edges:
         # A primitive integer direction and line offset identify coincident
         # projections without merging the sides of a very thin triangle.
-        u, v = _sub(b[:2], a[:2])
+        u, v = _sub(q[:2], p[:2])
         divisor = math.gcd(u, v)
         if u < 0 or (u == 0 and v < 0):
             divisor = -divisor
         direction = (u // divisor, v // divisor)
-        key = (direction, _cross(direction, a))
-        direction, events = groups.setdefault(key, ((u, -v), []))
-        dx, dy = _sub(q, p)
+        key = (direction, _cross(direction, p))
+        direction, events = groups.setdefault(key, ((u, v), []))
 
         # Order endpoints along the dominant axis of the first edge.
         axis = int(abs(direction[1]) > abs(direction[0]))
         sign = 1 if direction[axis] > 0 else -1
         def endpoint(t):
-            x, y = q if t == 1 else (p[0] + dx*t, p[1] + dy*t)
+            x, y = p[0] + u*t, p[1] + v*t
             return (sign * (x, y)[axis], x, y)
 
         for lo, hi, hidden in pieces:
@@ -184,21 +186,35 @@ def blueprint_svg(mesh, crease_angle_deg=30.0):
     used = [positions[i] for i in sorted({i for face in faces for i in face})]
     minx, maxx = min(p[0] for p in used), max(p[0] for p in used)
     miny, maxy = min(p[1] for p in used), max(p[1] for p in used)
+
+    def mm(distance):
+        return float(distance * 1000 / scale)
+
     try:
-        width, height = (maxx-minx)*1000 / scale, (maxy-miny)*1000 / scale
+        width, height = mm(maxx - minx), mm(maxy - miny)
     except OverflowError as exc:
         raise ValueError('mesh dimensions are too large') from exc
-    def fmt(x):
-        return format(0.0 if abs(x) < 1e-12 else x, '.12g')
-    label_text = f'Width: {fmt(width)} mm; Height: {fmt(height)} mm'
+    label_text = f'Width: {width:.12g} mm; Height: {height:.12g} mm'
     # Fix the text advance in SVG units so the viewport does not depend on
     # the font installed by the viewer. Leave space for glyph overhang.
     label_width = len(label_text) * 5
-    viewport_width = max(width, 1, label_width + 4)
-    root = ET.Element('svg', xmlns='http://www.w3.org/2000/svg', viewBox=f'0 0 {fmt(viewport_width)} {fmt(max(height, 1) + 20)}', width=f'{fmt(viewport_width)}mm', height=f'{fmt(max(height, 1) + 20)}mm')
+    # Move the viewBox origin to inset the drawing without changing its scale.
+    margin = max(2, _STROKE_WIDTH / 2, math.ulp(width), math.ulp(height))
+    viewport_width = max(width, label_width) + 2 * margin
+    viewport_height = max(height, 1) + 20 + 2 * margin
+    root = ET.Element('svg', xmlns='http://www.w3.org/2000/svg',
+                      viewBox=f'{-margin} {-margin} {viewport_width} {viewport_height}',
+                      width=f'{viewport_width}mm', height=f'{viewport_height}mm')
     triangles = [tuple(positions[i] for i in f) for f in faces]
-    def point(v):
-        return ((v[0]-minx)*1000 / scale, (maxy-v[1])*1000 / scale)
+
+    # Reserve at least 12 fractional digits in mm even at the far edge.
+    # An absolute float coordinate there can lose a whole short stroke.
+    digits = len(str(int(max(width, height))))
+    numbers = Context(prec=max(20, digits + 12))
+
+    def coordinate(distance):
+        n, d = distance.as_integer_ratio()
+        return str(numbers.divide(n * 1000, d * scale))
 
     projected = []
     for (i, j), adjacent in edges:
@@ -213,29 +229,31 @@ def blueprint_svg(mesh, crease_angle_deg=30.0):
                     intervals.append(interval)
         merged = []
         for lo, hi in sorted(intervals):
-            if merged and lo <= merged[-1][1] + 1e-12:
+            if merged and lo <= merged[-1][1]:
                 merged[-1] = (merged[-1][0], max(merged[-1][1], hi))
             else:
                 merged.append((lo, hi))
         pieces = []
-        start = 0.0
+        start = 0
         for lo, hi in merged:
-            if lo > start + 1e-12:
+            if lo > start:
                 pieces.append((start, lo, False))
-            if hi > lo + 1e-12:
-                pieces.append((lo, hi, True))
-            start = max(start, hi)
-        if start < 1 - 1e-12:
-            pieces.append((start, 1.0, False))
-        projected.append((p, q, point(p), point(q), pieces))
+            pieces.append((lo, hi, True))
+            start = hi
+        if start < 1:
+            pieces.append((start, 1, False))
+        projected.append((p, q, pieces))
 
-    for (x1, y1), (x2, y2), hidden in _projected_strokes(projected):
-        attrs = {'class': 'edge', 'x1': fmt(x1), 'y1': fmt(y1), 'x2': fmt(x2), 'y2': fmt(y2), 'stroke': 'black', 'stroke-width': '0.4'}
+    for a, b, hidden in _projected_strokes(projected):
+        attrs = {'class': 'edge',
+                 'x1': coordinate(a[0] - minx), 'y1': coordinate(maxy - a[1]),
+                 'x2': coordinate(b[0] - minx), 'y2': coordinate(maxy - b[1]),
+                 'stroke': 'black', 'stroke-width': str(_STROKE_WIDTH)}
         if hidden:
             # Fit at least two dash-gap cycles along the projected piece.
-            dash = min(4.0, math.hypot(x2 - x1, y2 - y1) / 4)
+            dash = min(4.0, math.hypot(mm(b[0] - a[0]), mm(b[1] - a[1])) / 4)
             attrs['stroke-dasharray'] = f'{dash:.12g},{dash:.12g}'
         ET.SubElement(root, 'line', attrs)
-    label = ET.SubElement(root, 'text', {'x': '2', 'y': fmt(max(height, 1)+10), 'font-size': '5', 'font-family': 'monospace', 'textLength': fmt(label_width), 'lengthAdjust': 'spacingAndGlyphs'})
+    label = ET.SubElement(root, 'text', {'x': '0', 'y': str(max(height, 1)+10), 'font-size': '5', 'font-family': 'monospace', 'textLength': str(label_width), 'lengthAdjust': 'spacingAndGlyphs'})
     label.text = label_text
     return ET.tostring(root, encoding='unicode', short_empty_elements=True)

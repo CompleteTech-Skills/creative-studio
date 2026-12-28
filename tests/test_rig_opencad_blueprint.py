@@ -1,5 +1,6 @@
 import sys
 import unittest
+from decimal import Decimal
 from pathlib import Path
 from xml.etree import ElementTree as ET
 
@@ -131,6 +132,29 @@ class BlueprintTests(unittest.TestCase):
         self.assertLessEqual(float(text.get('x')) + float(text.get('textLength')) + 2, x + width)
         self.assertIn('Width: 10 mm; Height: 20 mm', text.text)
 
+    def test_wide_plate_strokes_fit_viewport_at_mm_scale(self):
+        vertices = [(0,0,0), (.2,0,0), (.2,.1,0), (0,.1,0)]
+        root, lines = segments(blueprint_svg(mesh(vertices, [(0,1,2), (0,2,3)])))
+        left, top, width, height = map(float, root.get('viewBox').split())
+        self.assertEqual(float(root.get('width')[:-2]), width)
+        self.assertEqual(float(root.get('height')[:-2]), height)
+        self.assertEqual(len(lines), 4)
+        xs, ys = [], []
+        for line in root.findall('{*}line'):
+            radius = float(line.get('stroke-width')) / 2
+            self.assertEqual(radius, .2)
+            for end in ('1', '2'):
+                x, y = float(line.get('x' + end)), float(line.get('y' + end))
+                self.assertTrue(left + radius <= x <= left + width - radius)
+                self.assertTrue(top + radius <= y <= top + height - radius)
+                xs.append(x)
+                ys.append(y)
+        self.assertEqual(max(xs) - min(xs), 200)
+        self.assertEqual(max(ys) - min(ys), 100)
+        label = root.find('{*}text')
+        self.assertGreater(float(label.get('y')) - float(label.get('font-size')), max(ys))
+        self.assertLess(float(label.get('y')) + float(label.get('font-size')), top + height)
+
     def test_unused_positions_do_not_affect_drawing_or_visibility(self):
         vertices = [(0,0,0), (2,0,0), (2,1,0), (0,1,0),
                     (.5,.25,1), (1.5,.25,1), (1.5,.75,1), (.5,.75,1)]
@@ -180,6 +204,53 @@ class BlueprintTests(unittest.TestCase):
         translated = [(x + 2 ** 30, y, z) for x, y, z in vertices]
         self.assertEqual(blueprint_svg(mesh(translated, faces)),
                          blueprint_svg(mesh(vertices, faces)))
+
+    def test_long_edge_narrow_occlusion(self):
+        # The middle span must survive both clipping and SVG number formatting.
+        for length in (1_000_000, 1_000_000_000, 10_000_000_000):
+            with self.subTest(length=length):
+                half = length / 2
+                vertices = [(-half,0,0), (half,0,0), (0,-1,0),
+                            (0,-1,1), (.0005,0,1), (0,1,1)]
+                _, lines = segments(blueprint_svg(mesh(vertices, [(0,1,2), (3,4,5)])))
+                middle = [(a, c, hidden) for (a,b,c,d), hidden in lines if b == d == 1000]
+                x = half * 1000
+                self.assertEqual(middle, [(0, x, False), (x, x+.5, True), (x+.5, 2*x, False)])
+
+    def test_long_edge_visible_gaps_and_ends(self):
+        # Each triangle hides an interval on y=0. The three solid spans
+        # are all 0.5 mm long, including the ones at the edge endpoints.
+        length = 1_000_000_000
+        vertices = [(0,0,0), (length,0,0), (0,-1,0),
+                    (.0005,-1,1), (1,0,1), (.0005,1,1),
+                    (1.0005,-1,1), (length-.0005,0,1), (1.0005,1,1)]
+        _, lines = segments(blueprint_svg(mesh(vertices, [(0,1,2), (3,4,5), (6,7,8)])))
+        middle = [(a, c, hidden) for (a,b,c,d), hidden in lines if b == d == 1000]
+        end = length * 1000
+        self.assertEqual(middle, [(0, .5, False), (.5, 1000, True), (1000, 1000.5, False),
+                                  (1000.5, end-.5, True), (end-.5, end, False)])
+
+    def test_long_edge_reversed_near_endpoint(self):
+        # Both cuts round to t=1 in binary64. Their drawing coordinates
+        # near the origin are still distinct.
+        vertices = [(10**14,0,0), (0,0,0), (0,-1,0),
+                    (.001,-1,1), (.0015,0,1), (.001,1,1)]
+        _, lines = segments(blueprint_svg(mesh(vertices, [(0,1,2), (3,4,5)])))
+        self.assertIn(((1.5, 1000, 1, 1000), True), lines)
+
+    def test_long_edge_distinct_svg_coordinates_beyond_float_precision(self):
+        # The two absolute SVG x coordinates round to the same binary64 value.
+        half = 10**14
+        vertices = [(-half,0,0), (half,0,0), (0,-1,0),
+                    (0,-1,1), (.0005,0,1), (0,1,1)]
+        root = ET.fromstring(blueprint_svg(mesh(vertices, [(0,1,2), (3,4,5)])))
+        middle = [line for line in root.findall('{*}line[@stroke-dasharray]')
+                  if line.get('y1') == line.get('y2')]
+        self.assertEqual(len(middle), 1)
+        line = middle[0]
+        self.assertEqual(Decimal(line.get('x1')), half * 1000)
+        self.assertEqual(Decimal(line.get('x2')) - Decimal(line.get('x1')), Decimal('0.5'))
+        self.assertEqual(line.get('stroke-dasharray'), '0.125,0.125')
 
     def test_partial_occlusion_splits_rear_boundary(self):
         # A rear plate and a raised panel joined along their lower edge.
