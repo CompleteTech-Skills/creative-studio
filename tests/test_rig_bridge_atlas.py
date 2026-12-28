@@ -77,6 +77,26 @@ class BridgeAtlas(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     assemble_atlas(self.request, self.receipt, self.profile, set(self.clips.values()), cells)
 
+    def test_assembly_uses_verified_bytes_when_mapping_changes(self):
+        replacement = png((192, 208), (250, 3, 4, 255))
+
+        class ChangingCells(dict):
+            def __init__(self, cells):
+                super().__init__(cells)
+                self.reads = 0
+
+            def __getitem__(self, key):
+                if key == ('idle', 0):
+                    self.reads += 1
+                    if self.reads > 1:
+                        return replacement
+                return super().__getitem__(key)
+
+        self.cells = ChangingCells(self.cells)
+        atlas = self.assemble()
+        self.assertEqual(atlas.getpixel((25, 25)), (1, 1, 99, 255))
+        self.assertEqual(self.cells.reads, 1)
+
     def test_dimensions_and_invalid_png(self):
         for data in (png((191, 208), (1, 2, 3, 255)), b'not a png'):
             with self.subTest(data=data[:12]):

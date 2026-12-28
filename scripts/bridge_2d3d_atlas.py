@@ -23,10 +23,12 @@ def assemble_atlas(request, receipt, profile, available_clips, cells):
                 for row in receipt['rows'] for frame in row['frames']}
     if set(cells) != set(expected):
         raise ValueError('supplied cells differ from receipt')
+    verified_cells = {}
     for key, digest in expected.items():
         data = cells[key]
         if not isinstance(data, bytes) or hashlib.sha256(data).hexdigest() != digest:
             raise ValueError(f'cell digest differs for {key!r}')
+        verified_cells[key] = data
 
     layout = profile['layout']
     size = (layout['cell_width'], layout['cell_height'])
@@ -34,7 +36,7 @@ def assemble_atlas(request, receipt, profile, available_clips, cells):
     for row_index, state in enumerate(profile['states']):
         for index in range(state['frames']):
             try:
-                with Image.open(io.BytesIO(cells[(state['id'], index)])) as image:
+                with Image.open(io.BytesIO(verified_cells[(state['id'], index)])) as image:
                     if image.format != 'PNG':
                         raise ValueError('cell must be a PNG')
                     if image.size != size:
