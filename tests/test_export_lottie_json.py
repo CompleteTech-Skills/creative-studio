@@ -326,6 +326,92 @@ class LottieTests(unittest.TestCase):
                 stroke['width'] = .00004
                 export_lottie(rig, profile)
 
+        # Rounding the incoming offset to (-100, -100) retracts the
+        # second control onto the first. The start cap turns 45 degrees.
+        rig['bones'] = [head]
+        head.update(parent=None, matrix=[1, 0, 0, 1, 40, 40])
+        stroke.update(cap='square', width=20)
+        start = dict(point=[0, 0], handle_in=[0, 0], handle_out=[0, 0], mode='corner')
+        end = dict(point=[100, 100], handle_in=[0, 1e-15], handle_out=[100, 100], mode='corner')
+        path['outline'] = [dict(closed=False, vertices=[start, end])]
+        validate_contract(rig)
+        with self.assertRaisesRegex(ValueError, 'precision'):
+            export_lottie(rig, profile)
+        stroke['width'] = .00004
+        export_lottie(rig, profile)
+
+    def test_rounded_stroke_tangents(self):
+        rig, profile = fixtures()
+        path = rig['paths'][2]
+        rig['paths'] = [path]
+        stroke = path['stroke']
+        stroke.update(width=20, cap='butt', join='bevel')
+        origin = dict(point=[0, 0], handle_in=[0, 0], handle_out=[0, 0], mode='corner')
+        far = dict(point=[100, 100], handle_in=[100, 100], handle_out=[0, 1e-15], mode='corner')
+        other = dict(point=[0, 100], handle_in=[0, 100], handle_out=[0, 100], mode='corner')
+        for closed, vertices in (
+            (False, [far, origin]),           # End cap
+            (False, [far, origin, other]),    # Interior join
+            (True, [origin, other, far]),     # Closing segment
+        ):
+            with self.subTest(closed=closed, count=len(vertices)):
+                path['outline'] = [dict(closed=closed, vertices=vertices)]
+                validate_contract(rig)
+                with self.assertRaisesRegex(ValueError, 'precision'):
+                    export_lottie(rig, profile)
+
+        # A fallback can also reverse direction or rotate without vanishing.
+        path['outline'] = [dict(closed=False, vertices=[far, origin])]
+        for control in ([-1e-15, -1e-15], [1e-15, 1e-14]):
+            with self.subTest(control=control):
+                far['handle_out'] = control
+                validate_contract(rig)
+                with self.assertRaisesRegex(ValueError, 'precision'):
+                    export_lottie(rig, profile)
+        # Collinear fallback and negligible rotation are both safe.
+        far['handle_out'] = [1e-15, 1e-15]
+        export_lottie(rig, profile)
+        far['handle_out'] = [1, 1e-15]
+        export_lottie(rig, profile)
+
+        # A tiny rotation can switch a bevel to a miter at the cutoff.
+        stroke.update(join='miter', miter_limit=4)
+        path['outline'] = [dict(closed=False, vertices=[far, origin, other])]
+        export_lottie(rig, profile)
+        with self.subTest(join='miter cutoff'):
+            stroke['miter_limit'] = 1.4142135623730951
+            validate_contract(rig)
+            with self.assertRaisesRegex(ValueError, 'precision'):
+                export_lottie(rig, profile)
+
+        # Both tips fit, but the acute join magnifies the same rotation.
+        with self.subTest(join='acute miter'):
+            point = [1, 3e-6]
+            other.update(point=point, handle_in=point, handle_out=point)
+            stroke['miter_limit'] = 1_000_000
+            validate_contract(rig)
+            with self.assertRaisesRegex(ValueError, 'precision'):
+                export_lottie(rig, profile)
+
+    def test_rounded_primary_handle_under_zoom(self):
+        rig, profile = fixtures()
+        path = rig['paths'][2]
+        rig['paths'] = [path]
+        for bone in rig['bones']:
+            bone.update(pivot=[0, 0], matrix=[2**19, 0, 0, 2**19, 0, 0])
+        start = dict(point=[100, 100], handle_in=[100, 100], handle_out=[0, 1e-15], mode='corner')
+        end = dict(point=[0, 0], handle_in=[1, 1], handle_out=[0, 0], mode='corner')
+        path['outline'] = [dict(closed=False, vertices=[start, end])]
+        stroke = path['stroke']
+        stroke.update(width_mode='transform', cap='butt', width=4096)
+        # Both primary handles remain extended. The control moves less
+        # than .0003 pixels, but the wide cap rotates by over .002 pixels.
+        validate_contract(rig)
+        with self.assertRaisesRegex(ValueError, 'precision'):
+            export_lottie(rig, profile)
+        stroke['width'] = 2
+        export_lottie(rig, profile)
+
     def test_small_shear_amplified_by_parent(self):
         rig, profile = fixtures()
         rig['paths'] = [rig['paths'][1]]

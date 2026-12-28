@@ -107,25 +107,118 @@ def _reconstruct(anchor, position, scale, rotation):
     return linear + [Fraction(p) - v for p, v in zip(position, offset)]
 
 
-def _check_precision(error_sq, what, stroke_sq=0):
-    # One thousandth of a composition pixel.
-    # Compare sqrt(error_sq) + sqrt(stroke_sq) to the tolerance exactly.
-    remaining = Fraction(1, 1_000_000) - error_sq - stroke_sq
+def _check_precision(error_sq, what, stroke_sq=0, turn_sq=0):
+    # Compare the sum of the lengths to 0.001 pixels without rounding.
+    tolerance_sq = Fraction(1, 1_000_000)
+    if turn_sq:
+        # Square sqrt(error_sq) + sqrt(stroke_sq) <= tolerance - sqrt(turn_sq).
+        # This leaves another comparison of two radicals against a rational.
+        remaining = tolerance_sq + turn_sq - error_sq - stroke_sq
+        if turn_sq > tolerance_sq or remaining < 0:
+            raise ValueError(f'{what} loses precision at composition scale')
+        error_sq, stroke_sq = 4 * error_sq * stroke_sq, 4 * tolerance_sq * turn_sq
+        tolerance_sq = remaining**2
+    remaining = tolerance_sq - error_sq - stroke_sq
     if remaining < 0 or remaining**2 < 4 * error_sq * stroke_sq:
         raise ValueError(f'{what} loses precision at composition scale')
 
 
-def _stroke_error_sq(stroke, contour, source, emitted):
-    if not stroke:
+def _handle_offset(vertex, key):
+    return [h - p for p, h in zip(vertex['point'], vertex[key])]
+
+
+def _controls(vertex):
+    """Pair each absolute control with its recovery from Lottie's rounded offset."""
+    point = list(map(Fraction, vertex['point']))
+
+    def handle(key):
+        offsets = _handle_offset(vertex, key)
+        return list(map(Fraction, vertex[key])), [p + Fraction(d) for p, d in zip(point, offsets)]
+
+    return (point, point), handle('handle_in'), handle('handle_out')
+
+
+def _tangent(point, near, far, end):
+    # At either end of a cubic, look inward to the first distinct control
+    # or the opposite endpoint. Rounding can change which one that is.
+    for control in (near, far, end):
+        if control != point:
+            return control[0] - point[0], control[1] - point[1]
+    return 0, 0
+
+
+def _turn_error_sq(before, after):
+    """Upper bound on squared distance between two unit tangents."""
+    if before == after:
         return 0
+    x, y = before
+    u, v = after
+    if x*u + y*v <= 0:
+        return 4
+    # For acute angles, 2(1 - cos) <= 2 sin².
+    return 2 * (x*v - y*u)**2 / ((x*x + y*y) * (u*u + v*v))
+
+
+def _uses_miter(left, right, limit_sq):
+    # Both directions point away from the join. A miter fits when the
+    # cosine of their angle is <= 1 - 2/limit². Compare signed squares.
+    x, y = left
+    u, v = right
+    dot = x*u + y*v
+    cutoff = 1 - 2 / limit_sq
+    return dot*abs(dot) <= cutoff*abs(cutoff) * (x*x + y*y) * (u*u + v*v)
+
+
+def _stroke_turn_sq(vertices, closed, stroke):
+    """Bound cap and join displacement in units of the stroke radius."""
+    if all(a == b for vertex in vertices for a, b in vertex):
+        return 0
+    segments = []
+    for i in range(len(vertices) if closed else len(vertices) - 1):
+        p, _, outgoing = vertices[i]
+        q, incoming, _ = vertices[(i + 1) % len(vertices)]
+        start = tuple(_tangent(*cubic) for cubic in zip(p, outgoing, incoming, q))
+        end = tuple(_tangent(*cubic) for cubic in zip(q, incoming, outgoing, p))
+        if start[0] != (0, 0):  # Skip constant cubics when finding adjacent tangents.
+            segments.append((start, end))
+
+    turn_sq = max((_turn_error_sq(*pair) for segment in segments for pair in segment), default=0)
+    if not turn_sq:
+        return 0
+    # A square corner rotates at sqrt(2) times the radius.
+    bound = turn_sq * (2 if not closed and stroke['cap'] == 'square' else 1)
+    if stroke['join'] == 'miter':
+        limit_sq = Fraction(stroke['miter_limit'])**2
+        for i in range(0 if closed else 1, len(segments)):
+            left, right = segments[i-1][1], segments[i][0]
+            before, after = (_uses_miter(a, b, limit_sq) for a, b in zip(left, right))
+            if before != after:
+                # Crossing the cutoff replaces the tip with a bevel.
+                return max(bound, 4 * limit_sq)
+            if before:
+                # The tip is 2n/|n|² for the sum n of the unit normals.
+                # Its change is 2|n-n'|/(|n||n'|), with |n| >= 2/limit.
+                change_sq = max(_turn_error_sq(*left), _turn_error_sq(*right))
+                bound = max(bound, min(4 * limit_sq, limit_sq**2 * change_sq))
+    return bound
+
+
+def _stroke_errors_sq(stroke, contour, source, emitted, vertices):
+    if not stroke:
+        return 0, 0
     # Bound the local offset from the centerline in units of half-width.
     # Square cap corners reach sqrt(2), and only joins can reach the miter limit.
     reach_sq = 2 if not contour['closed'] and stroke['cap'] == 'square' else 1
     if stroke['join'] == 'miter' and (contour['closed'] or len(contour['vertices']) > 2):
         reach_sq = max(reach_sq, Fraction(stroke['miter_limit'])**2)
-    # The Frobenius norm bounds the displacement of any unit direction.
+    # Split the displacement into a change of matrix at the recovered
+    # offset and a change of offset under the original world matrix.
+    radius_sq = (Fraction(stroke['width']) / 2)**2
     linear_sq = sum(abs(e - s)**2 for e, s in zip(emitted[:4], source[:4]))
-    return linear_sq * reach_sq * (Fraction(stroke['width']) / 2)**2
+    turn_sq = _stroke_turn_sq(vertices, contour['closed'], stroke)
+    if turn_sq:
+        turn_sq *= sum(s*s for s in source[:4])
+    return linear_sq * reach_sq * radius_sq, turn_sq * radius_sq
 
 
 def _check_stroke_transform(stroke, source, fit):
@@ -165,19 +258,17 @@ def _check_artwork(paths, bones, transforms, fit):
         for contour in path['outline']:
             # A Bezier curve's error is bounded by its largest control point error.
             error_sq = 0
+            vertices = []
             for vertex in contour['vertices']:
-                point = vertex['point']
-                for key in ('point', 'handle_in', 'handle_out'):
-                    target = vertex[key]
-                    original = list(map(Fraction, target))
-                    # Lottie stores handles as rounded offsets from the vertex.
-                    recovered = original if key == 'point' else [
-                        Fraction(p) + Fraction(h - p) for p, h in zip(point, target)]
+                controls = _controls(vertex)
+                if path['stroke']:
+                    vertices.append(controls)
+                for original, recovered in controls:
                     x, y = _apply(source, original)
                     u, v = _apply(emitted, recovered)
                     error_sq = max(error_sq, abs(u - x)**2 + abs(v - y)**2)
-            stroke_sq = _stroke_error_sq(path['stroke'], contour, source, emitted)
-            _check_precision(error_sq, 'Path geometry', stroke_sq)
+            stroke_sq, turn_sq = _stroke_errors_sq(path['stroke'], contour, source, emitted, vertices)
+            _check_precision(error_sq, 'Path geometry', stroke_sq, turn_sq)
 
 
 def _color(value):
@@ -190,7 +281,7 @@ def _shape(path):
         vertices = contour['vertices']
         points = [v['point'][:] for v in vertices]
         def offsets(handle):
-            return [[v[handle][i] - v['point'][i] for i in range(2)] for v in vertices]
+            return [_handle_offset(v, handle) for v in vertices]
         items.append({'ty': 'sh', 'ks': _property({'v': points, 'i': offsets('handle_in'),
                                                     'o': offsets('handle_out'), 'c': contour['closed']})})
     stroke = path['stroke']
