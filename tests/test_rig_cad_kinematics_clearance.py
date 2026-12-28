@@ -1,0 +1,75 @@
+import math
+import sys
+import unittest
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
+from cad_kinematics_clearance import check_clearance
+
+
+def matrix(angle=0, x=0, y=0, z=0):
+    c, s = math.cos(angle), math.sin(angle)
+    return [[c, -s, 0, x], [s, c, 0, y], [0, 0, 1, z], [0, 0, 0, 1]]
+
+
+def box(center, half):
+    return {'center': center, 'half_extents': half}
+
+
+class ClearanceTests(unittest.TestCase):
+    def test_rotating_arm_and_cleared_obstacle(self):
+        links = {'arm': box([1, 0, 0], [1, .1, .1]),
+                 'obstacle': box([0, 1.5, 0], [.2, .2, .2])}
+        samples = [{'frame': i, 'joint_angle': a, 'transforms':
+                    {'arm': matrix(a), 'obstacle': matrix()}}
+                   for i, a in enumerate((0, math.pi / 2))]
+        report = check_clearance(links, samples)
+        self.assertEqual(len(report['penetrations']), 1)
+        self.assertEqual(report['penetrations'][0]['links'], ['arm', 'obstacle'])
+        self.assertEqual(report['penetrations'][0]['frame'], 1)
+        self.assertEqual(report['penetrations'][0]['joint_angle'], math.pi / 2)
+        links['obstacle'] = box([0, 3, 0], [.2, .2, .2])
+        self.assertEqual(check_clearance(links, samples)['penetrations'], [])
+
+    def test_touch_and_explicit_allowed_pair(self):
+        links = {'a': box([0, 0, 0], [1, 1, 1]), 'b': box([2, 0, 0], [1, 1, 1])}
+        sample = [{'frame': 0, 'transforms': {'a': matrix(), 'b': matrix()}}]
+        report = check_clearance(links, sample)
+        self.assertEqual(len(report['touching']), 1)
+        self.assertEqual(report['penetrations'], [])
+        links['b']['center'][0] = 1
+        self.assertEqual(check_clearance(links, sample, allowed_pairs=[('b', 'a')])['penetrations'], [])
+        with self.assertRaises(ValueError):
+            check_clearance(links, sample, allowed_pairs=[('a', 'missing')])
+
+    def test_rotated_boxes_world_bounds_overlap_but_boxes_separate(self):
+        links = {'a': box([0, 0, 0], [2, .1, .1]), 'b': box([0, 0, 0], [2, .1, .1])}
+        sample = [{'frame': 0, 'transforms': {'a': matrix(math.pi/4), 'b': matrix(math.pi/4, 0, .5)}}]
+        report = check_clearance(links, sample)
+        self.assertEqual(report['penetrations'], [])
+        self.assertEqual(report['touching'], [])
+
+    def test_edge_cross_axis_separates(self):
+        # All six face axes overlap, but a pair of edges supplies a separating axis.
+        tilted = [[0.0836052555235335, 0.9525260727183735, 0.2927528685436858, -1.0347720076249223],
+                  [-0.7555161945068474, 0.2521519493702771, -0.6046607927314792, -0.9515947775980962],
+                  [-0.6497733767143251, -0.1706267130917112, 0.7407301017865972, 0.07261856451626936],
+                  [0, 0, 0, 1]]
+        links = {k: box([0, 0, 0], [1, .3, .2]) for k in ('a', 'b')}
+        result = check_clearance(links, [{'joint_angle': 0, 'transforms': {'a': matrix(), 'b': tilted}}])
+        self.assertEqual(result['penetrations'], [])
+        self.assertEqual(result['touching'], [])
+
+    def test_invalid_transforms_and_limits(self):
+        links = {'a': box([0, 0, 0], [1, 1, 1]), 'b': box([0, 0, 0], [1, 1, 1])}
+        for bad in ([[2,0,0,0],[0,1,0,0],[0,0,1,0],[0,0,0,1]],
+                    [[-1,0,0,0],[0,1,0,0],[0,0,1,0],[0,0,0,1]],
+                    [[1,0,0,float('nan')],[0,1,0,0],[0,0,1,0],[0,0,0,1]]):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                check_clearance(links, [{'frame': 0, 'transforms': {'a': bad, 'b': matrix()}}])
+        with self.assertRaises(ValueError):
+            check_clearance(links, [{'frame': i, 'transforms': {'a': matrix(), 'b': matrix()}} for i in range(1025)])
+
+
+if __name__ == '__main__':
+    unittest.main()
