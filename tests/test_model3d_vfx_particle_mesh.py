@@ -1,6 +1,7 @@
 """Convex Voronoi fracture contracts, independent of rendering."""
 import sys
 import unittest
+from unittest.mock import patch
 from itertools import permutations
 from collections import Counter
 from pathlib import Path
@@ -9,7 +10,7 @@ import numpy as np
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
 from model3d_geometry import box, cylinder
 from rig_models import Mesh
-from vfx_particle_mesh import fracture_convex
+from vfx_particle_mesh import MAX_INPUT_FACES, MAX_INPUT_VERTICES, MAX_SEEDS, fracture_convex
 
 
 def volume(mesh):
@@ -188,6 +189,28 @@ class FractureTests(unittest.TestCase):
         piece, = fracture_convex(mesh, [[0, 0, 0]])
         np.testing.assert_array_equal(piece.velocity, [0, 0, 0])
         self.assertAlmostEqual(volume(piece.mesh), volume(mesh))
+
+    def test_size_limits_precede_all_array_conversion(self):
+        cube = box(2, 2, 2)
+        for field, limit in (('positions', MAX_INPUT_VERTICES),
+                             ('triangles', MAX_INPUT_FACES), ('seeds', MAX_SEEDS)):
+            row = [0, 0, 0]
+            cases = {
+                'broadcast': np.broadcast_to(0, (limit + 1, 3)),
+                'long sequence': [row] * (limit + 1),
+                'wide array': np.broadcast_to(0, (4, 1000)),
+                'wide last row': [row] * 3 + [range(1000)],
+                'extra axis': np.broadcast_to(0, (4, 3, 1000)),
+                'nested value': [row] * 3 + [[0, 0, range(1000)]],
+            }
+            for case, values in cases.items():
+                inputs = dict(positions=cube.positions, triangles=cube.triangles, seeds=[row])
+                inputs[field] = values
+                mesh = Mesh('invalid', inputs['positions'], inputs['triangles'])
+                with self.subTest(field=field, case=case), patch.object(
+                        np, 'asarray', side_effect=AssertionError('converted before validation')):
+                    with self.assertRaises(ValueError):
+                        fracture_convex(mesh, inputs['seeds'])
 
     def test_reject_invalid_inputs(self):
         mesh = box(2, 2, 2)

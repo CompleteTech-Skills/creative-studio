@@ -5,6 +5,7 @@ and materials are not transferred. Coordinates and velocity use the caller's
 units. This module does not simulate the returned initial velocities.
 """
 from collections import Counter
+from collections.abc import Sequence
 from dataclasses import dataclass
 from fractions import Fraction
 import math
@@ -41,6 +42,21 @@ def _impulse_directions(vertices, seeds):
         yield direction / math.hypot(*direction)
 
 
+def _check_triples(values, minimum, maximum):
+    # Inspect views without copying them. For sequences, NumPy would also
+    # expand nested values, so check every row down to the scalar level.
+    if isinstance(values, (np.ndarray, memoryview)):
+        if values.ndim != 2 or values.shape[1] != 3 or not minimum <= len(values) <= maximum:
+            raise ValueError('Invalid or oversized array.')
+        return
+    if not isinstance(values, Sequence) or not minimum <= len(values) <= maximum:
+        raise ValueError('Invalid or oversized sequence.')
+    for row in values:
+        if (not isinstance(row, (Sequence, np.ndarray)) or len(row) != 3
+                or not all(np.isscalar(value) for value in row)):
+            raise ValueError('Expected rows of three scalars.')
+
+
 def _coordinates(values):
     # Preserve integers even in mixed lists, where dtype inference alone
     # could round them before we can check the conversion.
@@ -56,6 +72,9 @@ def _validated(mesh, seeds, impulse):
     if not isinstance(mesh, Mesh):
         raise ValueError('Expected a Mesh.')
     try:
+        _check_triples(mesh.positions, 4, MAX_INPUT_VERTICES)
+        _check_triples(mesh.triangles, 4, MAX_INPUT_FACES)
+        _check_triples(seeds, 1, MAX_SEEDS)
         p = _coordinates(mesh.positions)
         raw = np.asarray(mesh.triangles)
         s = _coordinates(seeds)
