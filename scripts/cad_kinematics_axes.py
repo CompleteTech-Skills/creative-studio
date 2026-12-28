@@ -105,7 +105,18 @@ def _sections(points, direction, vertices, triangles, indices):
     sorted_radii = radii[order]
     # Limit the number of sections and do not promote isolated outliers.
     band_margin = max(1e-7, .04 * np.median(radii))
-    cuts = np.flatnonzero(np.diff(sorted_radii) > band_margin) + 1
+    gaps = np.diff(sorted_radii)
+    split = gaps > band_margin
+    # Even a small shoulder breaks axial support. Compare each gap with
+    # the radial scatter of a minimum-sized patch on either side so that
+    # distinct plateaus split without fragmenting a noisy cylinder.
+    size = 12
+    cuts_at = np.arange(size, len(order) - size + 1)
+    left = sorted_radii[cuts_at - 1] - sorted_radii[cuts_at - size]
+    right = sorted_radii[cuts_at + size - 1] - sorted_radii[cuts_at]
+    scatter = np.maximum(left, right)
+    split[cuts_at - 1] |= gaps[cuts_at - 1] > np.maximum(1e-7, scatter)
+    cuts = np.flatnonzero(split) + 1
     if len(cuts) > 16:
         return []
     groups = np.split(order, cuts)

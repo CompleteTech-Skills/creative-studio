@@ -131,17 +131,27 @@ class AxisTests(unittest.TestCase):
                     a, b = k * count + i, k * count + (i + 1) % count
                     faces.extend([(a, b, a + count), (b, b + count, a + count)])
             return vertices, np.array(faces)
-        for step_radius in (.015, .04):
+        for step_radius, pin_radius in ((.015, .0098), (.04, .0098), (.01035, .0092)):
             vertices, faces = rings([.01, .01, step_radius, step_radius, .01, .01],
                                     [-.03, -.02, -.02, .02, .02, .03])
             bore = Mesh('bore', vertices, faces)
             for levels, expected in [([-.018, .018], 0), ([-.035, .035], 1)]:
-                vertices, faces = rings([.0098, .0098], levels)
+                vertices, faces = rings([pin_radius, pin_radius], levels)
                 pin = Mesh('pin', vertices, faces)
                 for budget in (4096, 300):
                     with self.subTest(step_radius=step_radius, levels=levels, budget=budget):
                         self.assertEqual(len(find_revolute_axes(Geometry([bore, pin]),
                                                                 max_vertices=budget)), expected)
+
+    def test_small_step_in_point_cloud(self):
+        bore = mesh('bore', np.concatenate([
+            cylinder(.01, [-.03, -.02, .02, .03]),
+            cylinder(.0101, [-.02, -.01, 0, .01, .02]),
+        ]))
+        for length, expected in [(.018, 0), (.035, 1)]:
+            pin = mesh('pin', cylinder(.00906, [-length, length]))
+            with self.subTest(length=length):
+                self.assertEqual(len(find_revolute_axes(Geometry([bore, pin]))), expected)
 
     def test_limits_and_distant_parts(self):
         geometry, _, _ = fixture()
