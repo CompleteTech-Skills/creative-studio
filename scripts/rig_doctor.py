@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import shutil
+import subprocess
 
 
 def rig_capability_description():
@@ -14,6 +15,31 @@ def rig_capability_description():
         exports=['glb','gltf','blend','transparent-frames','portable-zip'],
         review='Hash-bound numerical evidence and separate visual approval; synthetic fixtures retain their provenance.',
         generation_provider='No remote 3D provider is configured. Import genuine generated meshes with their provenance.')
+
+
+def _validator_module_root(scripts):
+    # Resolve as the adapter would, without executing the validator's entry point.
+    node = shutil.which('node')
+    if not node:
+        return None
+    adapter = scripts / 'rig_validate_gltf.cjs'
+    resolve = """
+        const adapterRequire = require('module').createRequire(process.argv[1]);
+        process.stdout.write(adapterRequire.resolve(process.env.HATCH_GLTF_VALIDATOR_ROOT));
+    """
+    try:
+        result = subprocess.run([node, '-e', resolve, str(adapter)], capture_output=True,
+                                encoding='utf-8', timeout=5, check=True)
+        entry = Path(result.stdout)
+        if entry.is_absolute():
+            for directory in entry.parents:
+                if directory.name == 'node_modules':
+                    break
+                if (directory / 'package.json').is_file():
+                    return directory
+    except (OSError, ValueError, subprocess.SubprocessError):
+        pass
+    return None
 
 
 def _has_gltf_validator():
@@ -27,6 +53,10 @@ def _has_gltf_validator():
         root = Path(override)
         if request in ('.', '..') or request.startswith(('./', '../')):
             root = Path(os.path.normpath(scripts / root))
+        elif not root.is_absolute():
+            root = _validator_module_root(scripts)
+            if root is None:
+                return False
     manifest = root / 'package.json'
     try:
         if not manifest.is_file():

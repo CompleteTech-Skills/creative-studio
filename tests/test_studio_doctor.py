@@ -3,6 +3,7 @@ import importlib.metadata
 import io
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -15,6 +16,8 @@ import studio_doctor
 
 
 class DiscoveryTests(unittest.TestCase):
+    node = shutil.which("node")
+
     def setUp(self):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.enterContext(mock.patch.dict(os.environ, {
@@ -65,6 +68,35 @@ class DiscoveryTests(unittest.TestCase):
                     item = studio_doctor.inventory()["tools"]["khronos_validator"]
                     self.assertEqual(item["available"], expected)
                     self.assertEqual(item["hint"] is None, expected)
+
+    def test_bare_validator_requests_ignore_working_directory(self):
+        (self.root / "scripts").mkdir()
+        studio_doctor.shutil.which.side_effect = {"node": self.node}.get
+        with contextlib.chdir(self.root), mock.patch.dict(os.environ, NODE_PATH=""):
+            for request in ("tools/rig/node_modules/gltf-validator", "local-validator"):
+                with self.subTest(request=request):
+                    package = self.root / request
+                    package.mkdir(parents=True)
+                    (package / "package.json").write_text('{"name":"gltf-validator"}', encoding="utf-8")
+                    os.environ["HATCH_GLTF_VALIDATOR_ROOT"] = request
+                    item = studio_doctor.inventory()["tools"]["khronos_validator"]
+                    self.assertFalse(item["available"])
+                    self.assertTrue(item["hint"])
+
+    @unittest.skipUnless(node, "Node is required for module resolution")
+    def test_bare_validator_package_resolves_from_adapter_without_loading(self):
+        package = self.root / "scripts/node_modules/local-validator"
+        package.mkdir(parents=True)
+        (package / "package.json").write_text(
+            '{"name":"gltf-validator","main":"lib/main.js"}', encoding="utf-8")
+        (package / "lib").mkdir()
+        (package / "lib/main.js").write_text('throw Error("unexpected load")', encoding="utf-8")
+        studio_doctor.shutil.which.side_effect = {"node": self.node}.get
+        os.environ["HATCH_GLTF_VALIDATOR_ROOT"] = "local-validator"
+        with contextlib.chdir(self.root):
+            item = studio_doctor.inventory()["tools"]["khronos_validator"]
+        self.assertTrue(item["available"])
+        self.assertIsNone(item["hint"])
 
     def test_validator_override_requires_validator_metadata(self):
         os.environ['HATCH_GLTF_VALIDATOR_ROOT'] = str(self.root)
