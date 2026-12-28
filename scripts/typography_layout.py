@@ -93,7 +93,8 @@ def _positions(text, size, tracking, alignment, width, wrapped, path):
             raise ValueError('Text exceeds the curve length.')
         if alignment == 'justify':
             if path and gaps:
-                extra = (Decimal(str(path.length))-length)/len(gaps)
+                # Rounding the total here can move a small midpoint across a join.
+                extra = (path.decimal_length-length)/len(gaps)
                 gaps = [gap+extra for gap in gaps]
             elif not path and wrapped and ' ' in text:
                 extra = (Decimal(str(width))-length)/text.count(' ')
@@ -232,7 +233,7 @@ def _measure(parts, alignment):
         if alignment == 'center':
             error = uncertainty/2 + len(parts)*float(total.next_plus()-total)
             ends = [0. if abs(d) <= error else d for d in ends]
-        return float(total), ends, error
+        return total, ends, error
 
 
 def _arc_rotation(curve, fraction):
@@ -254,6 +255,7 @@ class _Path:
         if self.kind == 'arc':
             fraction = {'right': 1., 'center': .5}.get(alignment, 0.)
             self.length = curve['radius_m'] * abs(math.radians(curve['sweep_deg']))
+            self.decimal_length = Decimal(str(self.length))
             self.start = -fraction*self.length
             self.end = self.start+self.length
             # Anchor the local x axis on the radius at the alignment point.
@@ -264,7 +266,8 @@ class _Path:
         cubic = self.kind == 'cubic_bezier'
         stride = 3 if cubic else 1
         self.parts = [points[i:i+stride+1] for i in range(0, len(points)-1, stride)]
-        self.length, self.ends, self.anchor_error = _measure(self.parts, alignment)
+        self.decimal_length, self.ends, self.anchor_error = _measure(self.parts, alignment)
+        self.length = float(self.decimal_length)
         self.start, self.end = self.ends[0], self.ends[-1]
         if cubic:
             self.split_intervals = {}

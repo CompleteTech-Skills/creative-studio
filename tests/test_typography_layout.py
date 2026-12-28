@@ -367,6 +367,30 @@ class LayoutTests(unittest.TestCase):
                 self.assertLess(last['center'][0], corner)
                 self.assertEqual(last['origin'][1], 0)
 
+    def test_justified_tracking_at_corner(self):
+        # With advances .2, .2, .6 the second midpoint is (length - .4)/2.
+        # Both totals round to .4002, hiding the difference between an
+        # exact join and a midpoint just before the join.
+        for height, width in ((.00010000000000001, .00010000000000001),
+                              (.0001, .00009999999999999)):
+            # Use the same advances with disjoint ink on the cubic.
+            for text, kind, points in (
+                    ('iiA', 'polyline', [[0, -height], [0, 0], [width, 0], [width, .4]]),
+                    ("'i_", 'cubic_bezier', [[0, -height], [0, -.00007], [0, -.00003], [0, 0],
+                                            [.00003, 0], [.00007, 0], [width, 0],
+                                            [width, -.1], [width, -.3], [width, -.4]])):
+                with self.subTest(kind=kind, width=width):
+                    s = spec(text)
+                    s.update(alignment='justify', tracking_em=-.3, curve=dict(
+                        type=kind, glyph_fit='rigid', points_m=points))
+                    second = layout(s)['glyphs'][1]
+                    if width == height:
+                        self.assertEqual(second['origin'], (-.1, 0))
+                        self.assertEqual(second['center'], (0, 0))
+                    else:
+                        self.assertLess(second['center'][1], 0)
+                        self.assertEqual(second['origin'][0], 0)
+
     def test_wrap_leading_and_repeated_spaces(self):
         for text, expected in [('A  B', [0, 2]), (' B', [1]), ('  B', [0, 1])]:
             with self.subTest(text=text):
