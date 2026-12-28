@@ -86,6 +86,36 @@ class GradeTests(unittest.TestCase):
         pixels = np.array([[[1e308, 0, 0, 1]]])
         with self.assertRaises(RigError): apply_grade(pixels, self._effect(gain=10))
 
+    def test_subclass_cannot_hide_invalid_pixels(self):
+        class FloatDtype(np.ndarray):
+            dtype = np.dtype('float64')
+
+        class ClippedAlpha(np.ndarray):
+            def __getitem__(self, key):
+                values = super().__getitem__(key)
+                if key == (Ellipsis, 3):
+                    return values.clip(0, 1)
+                return values
+
+        class AlwaysFinite(np.ndarray):
+            def __array_ufunc__(self, ufunc, method, *args, **kwargs):
+                if ufunc is np.isfinite:
+                    return np.ones(self.shape, dtype=bool)
+                return getattr(ufunc, method)(*map(np.asarray, args), **kwargs)
+
+        cases = [
+            (np.zeros((1, 1, 4), dtype=int).view(FloatDtype), 'GRADE_PIXELS'),
+            (np.array([[[0., 0., 0., 1.5]]]).view(ClippedAlpha), 'GRADE_ALPHA'),
+            (np.array([[[np.nan, 0., 0., 1.]]]).view(AlwaysFinite), 'GRADE_PIXELS'),
+        ]
+        for enabled in (True, False):
+            self.effect['enabled'] = enabled
+            for pixels, code in cases:
+                with self.subTest(enabled=enabled, subclass=type(pixels).__name__):
+                    with self.assertRaises(RigError) as error:
+                        apply_grade(pixels, self.effect)
+                    self.assertEqual(error.exception.report['code'], code)
+
     def test_reject_masked_arrays(self):
         for enabled in (True, False):
             effect = copy.deepcopy(self.effect)

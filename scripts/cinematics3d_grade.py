@@ -29,17 +29,20 @@ def apply_grade(pixels, effect):
     effect = validate_document(effect)
     require(effect['kind'] == 'cinematics3d-effect' and effect['operation']['type'] == 'color-grade',
             'GRADE_EFFECT', 'Expected a color-grade effect document.')
-    require(isinstance(pixels, np.ndarray) and not np.ma.isMaskedArray(pixels)
-            and pixels.ndim == 3 and pixels.shape[2] == 4
+    require(isinstance(pixels, np.ndarray) and not np.ma.isMaskedArray(pixels),
+            'GRADE_PIXELS', 'Expected an unmasked NumPy array.')
+    pixels = np.asarray(pixels)
+    require(pixels.ndim == 3 and pixels.shape[2] == 4
             and pixels.dtype in (np.dtype('float32'), np.dtype('float64')),
             'GRADE_PIXELS', 'Expected an unmasked H x W x 4 float32 or float64 array.')
     height, width, _ = pixels.shape
     require(height > 0 and width > 0 and height * width <= MAX_PIXELS,
             'GRADE_LIMIT', 'Image must contain between 1 and 1,000,000 pixels.')
-    require(bool(np.isfinite(pixels).all()), 'GRADE_PIXELS', 'Pixels must be finite.')
-    require(bool(((pixels[..., 3] >= 0) & (pixels[..., 3] <= 1)).all()),
-            'GRADE_ALPHA', 'Straight alpha must be in [0, 1].')
     result = np.array(pixels, dtype=np.float64, copy=True)
+    require(bool(np.isfinite(result).all()), 'GRADE_PIXELS', 'Pixels must be finite.')
+    alpha = result[..., 3]
+    require(bool(((alpha >= 0) & (alpha <= 1)).all()),
+            'GRADE_ALPHA', 'Straight alpha must be in [0, 1].')
     if not effect['enabled']:
         return result
     params = effect['operation']['parameters']
