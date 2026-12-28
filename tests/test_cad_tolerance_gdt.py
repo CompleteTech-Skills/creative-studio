@@ -68,8 +68,38 @@ class TruePositionTests(unittest.TestCase):
                 args = dict(surface=surface, modifier=modifier,
                             minimum_m=0.0079, maximum_m=0.008,
                             largest_inscribed_m=0.00793, smallest_circumscribed_m=0.00799)
-                self.assertTrue(self.evaluate(**args, dx_m=0.000055).passed)
+                allowed = self.evaluate(**args, dx_m=0).allowed_tolerance_m
+                self.assertTrue(self.evaluate(**args, dx_m=allowed / 2).passed)
                 self.assertFalse(self.evaluate(**args, dx_m=0.00005500000000001).passed)
+
+    def test_small_bonus_does_not_grant_diameter_scale_slack(self):
+        for surface, modifier, size in (
+            ("hole", "MMC", math.nextafter(1.0, math.inf)),
+            ("shaft", "LMC", math.nextafter(1.0, math.inf)),
+            ("shaft", "MMC", math.nextafter(2.0, -math.inf)),
+            ("hole", "LMC", math.nextafter(2.0, -math.inf)),
+        ):
+            with self.subTest(surface=surface, modifier=modifier):
+                bonus = size - 1.0 if size < 1.5 else 2.0 - size
+                args = dict(surface=surface, modifier=modifier, minimum_m=1.0,
+                            maximum_m=2.0, largest_inscribed_m=size,
+                            smallest_circumscribed_m=size, nominal_tolerance_m=0,
+                            dy_m=0)
+                boundary = self.evaluate(**args, dx_m=bonus / 2)
+                excessive = self.evaluate(**args, dx_m=bonus)
+                self.assertEqual(boundary.allowed_tolerance_m, bonus)
+                self.assertTrue(boundary.passed)
+                self.assertEqual(excessive.deviation_m, 2 * bonus)
+                self.assertFalse(excessive.passed)
+
+    def test_position_rounding_slack_is_at_tolerance_scale(self):
+        allowed = 1.0
+        near = math.nextafter(allowed, math.inf)
+        far = math.nextafter(math.nextafter(near, math.inf), math.inf)
+        self.assertTrue(self.evaluate(modifier="RFS", nominal_tolerance_m=allowed,
+                                      dx_m=near / 2, dy_m=0).passed)
+        self.assertFalse(self.evaluate(modifier="RFS", nominal_tolerance_m=allowed,
+                                       dx_m=far / 2, dy_m=0).passed)
 
     def test_each_diameter_must_meet_size_limits(self):
         for surface in ("hole", "shaft"):

@@ -23,7 +23,11 @@ def evaluate_true_position(*, largest_inscribed_m, smallest_circumscribed_m,
     MMC uses the inscribed diameter for a hole and the circumscribed diameter
     for a shaft; LMC uses the other diameter. RFS has no bonus. Both supplied
     sizes must be within limits for every modifier. Limit and tolerance boundaries
-    are inclusive. Malformed inputs raise ValueError.
+    are inclusive. Inputs are treated as their supplied floating-point values;
+    deviations up to two ulps of the computed allowed tolerance above the
+    boundary pass to account for rounding in the sum and distance. No allowance
+    is made for uncertainty in the measured diameters. Malformed inputs raise
+    ValueError.
     """
     values = (largest_inscribed_m, smallest_circumscribed_m, minimum_m,
               maximum_m, dx_m, dy_m, nominal_tolerance_m)
@@ -42,7 +46,6 @@ def evaluate_true_position(*, largest_inscribed_m, smallest_circumscribed_m,
     deviation = 2 * math.hypot(dx_m, dy_m)
     in_limits = minimum_m <= largest_inscribed_m <= smallest_circumscribed_m <= maximum_m
     bonus = 0.0
-    rounding = 0.0
     if in_limits and modifier != "RFS":
         use_inscribed = (surface == "hole") == (modifier == "MMC")
         if use_inscribed:
@@ -50,15 +53,10 @@ def evaluate_true_position(*, largest_inscribed_m, smallest_circumscribed_m,
         else:
             upper, lower = maximum_m, smallest_circumscribed_m
         bonus = upper - lower
-        # Subtraction can expose rounding of both diameters. Their combined
-        # half-ulp errors are bounded by one ulp of the larger operand.
-        if bonus:
-            rounding = math.ulp(upper)
     allowed = nominal_tolerance_m + bonus
     if not math.isfinite(deviation) or not math.isfinite(allowed):
         raise ValueError("calculated result is not finite")
-    # Account for rounding in the sum and the two-axis distance.
-    if allowed:
-        rounding += 2 * math.ulp(allowed)
+    # Do not turn diameter-scale input uncertainty into extra position tolerance.
+    rounding = 2 * math.ulp(allowed) if allowed else 0.0
     passed = in_limits and deviation - allowed <= rounding
     return TruePositionResult(deviation, bonus, allowed, passed)
