@@ -89,6 +89,22 @@ class MateSolverTest(unittest.TestCase):
         self.assertEqual(result['diagnostic'], 'CONVERGED')
         self.assertLessEqual(result['residuals'][0]['position_m'], 1e-12)
 
+    def test_nearly_parallel_planes_with_opposite_offsets(self):
+        sets, graph, poses = fixture()
+        poses['flange'] = deepcopy(poses['shaft'])
+        graph['mates'] = []
+        for name, sign in (('left', -1), ('right', 1)):
+            normal = [sign * 1e-4, 0, math.sqrt(1 - 1e-8)]
+            for part in sets[:2]:
+                part['datums'].append(dict(id=name, type='plane', point_m=[0, 0, 0], direction=normal))
+            graph['mates'].append(dict(type='coplanar', part_a='shaft', datum_a=name,
+                                       part_b='flange', datum_b=name, offset_m=sign * 2e-8))
+
+        result = solver.solve_mates(graph, sets, poses, position_tolerance=1e-8)
+        self.assertEqual(result['diagnostic'], 'CONVERGED')
+        self.assertTrue(all(r['position_m'] <= 1e-8 for r in result['residuals']))
+        np.testing.assert_allclose(result['transforms']['flange']['translation'], [2e-4, 0, 0], atol=1e-12)
+
     def test_near_unit_axes_keep_axial_motion_free(self):
         sets, graph, poses = fixture()
         sets[0]['datums'].append(dict(id='point', type='point', point_m=[0, 0, 0]))

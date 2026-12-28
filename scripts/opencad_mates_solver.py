@@ -113,6 +113,18 @@ def _step(state, parts, step):
     return updated
 
 
+def _improving_step(state, parts, mates, datums, residual, change):
+    # Bound both translation and rotation updates to keep linearization local.
+    length = np.linalg.norm(change)
+    if length > 1:
+        change /= length
+    candidate = _step(state, parts, change)
+    new_residual, _ = _evaluate(mates, datums, candidate)
+    if new_residual @ new_residual < residual @ residual:
+        return candidate
+    return None
+
+
 def _same_angular_branches(sample, reference, mates):
     """Unwrap sampled direction logarithms near pi for differentiation."""
     start = 0
@@ -179,26 +191,25 @@ def solve_mates(graph, datum_sets, transforms, *, max_iterations=100,
             jac[:, col] = (_same_angular_branches(plus, residual, mates) -
                            _same_angular_branches(minus, residual, mates)) / (2*h)
         gradient = jac.T @ residual
-        # Do not declare stationarity at a scale larger than the requested accuracy.
-        stationarity = min(1e-10, position_tolerance * 1e-3, angle_tolerance * 1e-3)
-        if not gradient.size or np.linalg.norm(gradient, ord=np.inf) < stationarity:
-            diagnostic = 'CONFLICTING_MATES'
-            break
-        change = np.linalg.solve(jac.T @ jac + damping*np.eye(jac.shape[1]), -gradient)
-        # Bound both translation and rotation updates to keep linearization local.
-        length = np.linalg.norm(change)
-        if length > 1:
-            change /= length
-        candidate = _step(state, parts, change)
-        new_residual, _ = _evaluate(mates, datums, candidate)
-        if new_residual @ new_residual < residual @ residual:
+        # Nearly dependent constraints can cancel the gradient. Probe the
+        # Jacobian directly before concluding that no bounded step helps.
+        candidate = None
+        threshold = min(1e-10, position_tolerance * 1e-3, angle_tolerance * 1e-3)
+        if np.linalg.norm(gradient, ord=np.inf) < threshold or damping == 1e12:
+            change = np.linalg.lstsq(jac, -residual, rcond=None)[0]
+            candidate = _improving_step(state, parts, mates, datums, residual, change)
+            predicted = residual + jac @ change
+            if candidate is None and (damping == 1e12 or predicted @ predicted >= residual @ residual):
+                diagnostic = 'CONFLICTING_MATES'
+                break
+        if candidate is None:
+            change = np.linalg.solve(jac.T @ jac + damping*np.eye(jac.shape[1]), -gradient)
+            candidate = _improving_step(state, parts, mates, datums, residual, change)
+        if candidate is not None:
             state = candidate
             damping = max(damping / 3, 1e-12)
         else:
             damping = min(damping * 10, 1e12)
-            if damping == 1e12:
-                diagnostic = 'CONFLICTING_MATES'
-                break
     output = {part: {'translation': t.tolist(), 'quaternion': _quaternion(r)}
               for part, (t, r) in state.items()}
     # Preserve the anchored record exactly, including quaternion representation.
