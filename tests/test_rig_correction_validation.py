@@ -241,6 +241,25 @@ class RigDirectAuthorityTests(unittest.TestCase):
         np.testing.assert_allclose(after['b1'], bone_matrix([0, 1, 0], [1, 2, 0]), atol=1e-12)
         np.testing.assert_allclose(after['b2'], before['b2'], atol=1e-12)
 
+    def test_small_bend_preserves_distant_descendant_under_uneven_scale(self):
+        import numpy as np
+        from rig_math import bone_matrix
+        from rig_skeleton import evaluate_fk
+
+        rig = self.import_nonuniform_chain()
+        child = rig.skeleton['bones'][2]
+        child['rest']['translation'] = [0., 2., 0.]
+        child.update(head=[0., 3., 0.], tail=[0., 4., 0.], length=1.)
+        before = evaluate_fk(rig.skeleton)
+        correction = self.correction(rig, 'joint-1')
+        # Both shear checks pass, but the basis error grows over two meters.
+        tail = [4e-7, 2., 0.]
+        correction['edits'][0]['value'] = {'tail': tail}
+        preview, _ = apply_rig_corrections(rig, correction, persist=False)
+        after = evaluate_fk(preview.skeleton)
+        np.testing.assert_allclose(after['b1'], bone_matrix([0, 1, 0], tail), atol=1e-12)
+        np.testing.assert_allclose(after['b2'], before['b2'], atol=1e-12)
+
     def test_nonuniform_inherited_scale_preserves_twist_and_existing_sibling(self):
         import numpy as np
         from rig_math import bone_matrix
@@ -340,6 +359,28 @@ class RigDirectAuthorityTests(unittest.TestCase):
                  dict(operation='bone-update', target='new', value={'tail': endpoints['tail']})]
         np.testing.assert_allclose(evaluate_fk(apply(rig, split).skeleton)['new'], expected, atol=1e-12)
 
+    def test_roll_then_rounded_translation_matches_separate_corrections(self):
+        import numpy as np
+        from rig_skeleton import evaluate_fk, skeleton_from_heads
+
+        rig = load_rig(self.root)
+        d, x = 2. ** -24, 2. ** 29
+        rig.manifest['skeleton'] = skeleton_from_heads([
+            dict(id='b1', role='root', parent=None, head=[0., 0., 0.], tail=[d, d, 0.])])
+        roll = dict(operation='bone-update', target='b1', value={'roll': .4})
+        move = dict(operation='bone-update', target='b1',
+                    value=dict(head=[x, 0., 0.], tail=[x+d, d, 0.]))
+
+        def apply(source, edits):
+            correction = self.correction(source, 'root')
+            correction['edits'] = edits
+            return apply_rig_corrections(source, correction, persist=False)[0]
+
+        separate = apply(apply(rig, [roll]), [move])
+        batch = apply(rig, [roll, move])
+        np.testing.assert_allclose(evaluate_fk(batch.skeleton)['b1'],
+                                   evaluate_fk(separate.skeleton)['b1'], atol=1e-12)
+
     def test_bend_then_rounded_translation_matches_separate_corrections(self):
         import numpy as np
         from rig_math import bone_matrix
@@ -366,15 +407,15 @@ class RigDirectAuthorityTests(unittest.TestCase):
             separate = apply(apply(rig, [bend]), [move])
             expected = evaluate_fk(separate.skeleton)['b1']
             np.testing.assert_allclose(expected[:3, :3], bone_matrix(**bent)[:3, :3], atol=1e-12)
-            first, second = ('tail', 'head') if field == 'tail' else ('head', 'tail')
-            for split in (False, True):
-                with self.subTest(field=field, split=split):
-                    edits = [bend, move] if not split else [
+            for first in (None, 'head', 'tail'):
+                with self.subTest(field=field, first=first):
+                    second = 'tail' if first == 'head' else 'head'
+                    edits = [bend, move] if first is None else [
                         bend, dict(operation='bone-update', target='b1', value={first: moved[first]}),
                         dict(operation='bone-update', target='b1', value={'id': 'renamed'}),
                         dict(operation='bone-update', target='renamed', value={second: moved[second]})]
                     actual = apply(rig, edits)
-                    name = 'renamed' if split else 'b1'
+                    name = 'renamed' if first else 'b1'
                     np.testing.assert_allclose(evaluate_fk(actual.skeleton)[name], expected, atol=1e-12)
 
     def test_viewer_single_endpoint_export_matches_sparse_bend(self):

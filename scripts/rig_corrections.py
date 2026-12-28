@@ -70,7 +70,13 @@ def _localize_rest_frames(bones, worlds, changed):
                     rest = decompose(inverse @ worlds[name])
                     # The parent's scale can amplify a small local rounding
                     # error into shear when FK reconstructs the world frame.
-                    decompose(worlds[parent] @ transform_matrix(rest))
+                    reconstructed = worlds[parent] @ transform_matrix(rest)
+                    decompose(reconstructed)
+                    # Children are localized against the target. Even accepted
+                    # shear can rotate their offsets when converted to TRS.
+                    require(np.allclose(reconstructed[:3, :3], worlds[name][:3, :3],
+                                        rtol=1e-12, atol=1e-12),
+                            'RIG_SHEAR', 'Local TRS cannot reproduce the requested world basis.')
                     bones[name]['rest'] = rest
             except RigError as exc:
                 if exc.report['code'] != 'RIG_SHEAR':
@@ -172,24 +178,29 @@ def _apply_rig_corrections(rig, correction, *, persist=True, resolve_template=No
                     original = original_ids.get(target)
                     fields = {'head', 'tail'}.intersection(value)
                     current = index[target]
-                    if fields and original in translated:
-                        pending = pending_endpoints.setdefault(original, set())
+                    roll_changed = 'roll' in value and value['roll'] != current['roll']
+                    if original in translated and (fields or roll_changed):
                         prior, frame = translated[original]
-                        # Writing the same endpoint again starts a new move.
-                        # Capture the preceding bend before overwriting it.
-                        if pending & fields:
-                            bent = _frame_spec(current)
-                            if any(bent[k] != prior[k] for k in bent):
-                                prior = frame = bent
-                                translated[original] = (prior, frame)
-                            pending.clear()
-                        pending.update(fields)
-                        if len(pending) == 2:
-                            pair = _frame_spec({**current, **value})
-                            if pair['roll'] != prior['roll'] or not _same_translation(prior, pair):
-                                frame = pair
-                            translated[original] = (pair, frame)
-                            pending.clear()
+                        pending = pending_endpoints.pop(original, None)
+                        updated = _frame_spec({**current, **value})
+                        if roll_changed:
+                            # Subsequent moves must carry the axes at this edit.
+                            translated[original] = (updated, updated)
+                        elif (pending and len(fields) == 1 and pending not in fields
+                              and _same_translation(prior, updated)):
+                            translated[original] = (updated, frame)
+                        else:
+                            # An unmatched write was a bend. The next write
+                            # may start a move, even on the opposite endpoint.
+                            if pending and current[pending] != prior[pending]:
+                                prior = frame = _frame_spec(current)
+                            if len(fields) == 2:
+                                if not _same_translation(prior, updated):
+                                    frame = updated
+                                prior = updated
+                            else:
+                                pending_endpoints[original] = next(iter(fields))
+                            translated[original] = (prior, frame)
                     current.update(value)
                     if renamed!=target:
                         if target in original_ids:original_ids[renamed]=original_ids.pop(target)
