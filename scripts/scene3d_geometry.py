@@ -181,6 +181,7 @@ def revolve(profile, segments=24, *, closed=None):
 
     Off the axis, allow roundoff up to 1e-12 of each coordinate's span
     if the closing band stays valid. Pass closed=False to retain any gap.
+    Welded loops and profiles with both ends on the axis face outward.
     """
     count(segments,'segments')
     profile = [(r, y) for r, y in profile]
@@ -221,6 +222,16 @@ def revolve(profile, segments=24, *, closed=None):
     if not weld_seam:
         final_band = band_faces(rings[-1], add_ring(*profile[-1]))
     faces.extend(final_band)
+    # Only actual welded loops and profiles ending on the axis enclose a
+    # solid. An explicitly open off-axis seam must keep its original winding.
+    if weld_seam or (profile[0][0] == 0 and profile[-1][0] == 0):
+        loop = profile[:-1] if weld_seam else profile
+        points = [(Fraction(float(r)), Fraction(float(y))) for r, y in loop]
+        r0, y0 = points[0]
+        area = sum((r1-r0)*(y2-y0) - (r2-r0)*(y1-y0)
+                   for (r1,y1), (r2,y2) in zip(points, points[1:]))
+        if area < 0:
+            faces = [[a, c, b] for a, b, c in faces]
     return Mesh(vertices, faces).validate()
 
 
