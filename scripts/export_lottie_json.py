@@ -35,11 +35,72 @@ def _compose(parent, child):
     return _multiply(parent[:4], child[:4]) + _apply(parent, child[4:])
 
 
+class _Bound:
+    """Rational midpoint and absolute error through affine composition."""
+
+    def __init__(self, value, error=0):
+        self.value = value
+        self.error = error
+
+    def __neg__(self):
+        return _Bound(-self.value, self.error)
+
+    def __add__(self, other):
+        if not isinstance(other, _Bound):
+            other = _Bound(other)
+        return _Bound(self.value + other.value, self.error + other.error)
+
+    __radd__ = __add__
+
+    def __sub__(self, other):
+        return self + (-other)
+
+    def __rsub__(self, other):
+        return -self + other
+
+    def __abs__(self):
+        return abs(self.value) + self.error
+
+    def __mul__(self, other):
+        if not isinstance(other, _Bound):
+            other = _Bound(other)
+        error = abs(self.value)*other.error + self.error*abs(other)
+        return _Bound(self.value*other.value, error)
+
+    __rmul__ = __mul__
+
+
+def _rotation_components(rotation):
+    # Reduce the exact degree value before converting to radians. In
+    # particular, quarter turns have no residual or uncertainty.
+    degrees = Fraction(rotation)
+    turns = round(degrees / 90)
+    remainder = degrees - 90*turns
+    if not remainder:
+        return ((1, 0), (0, 1), (-1, 0), (0, -1))[turns % 4]
+
+    # Fixed-point Taylor sums on [-pi/4, pi/4], independent of platform
+    # libm. The truncated pi and rounding x cost < 1 unit together.
+    unit = 10**36
+    pi = 3141592653589793238462643383279502884
+    x = round(remainder * pi / 180)
+
+    def series(start, term):
+        total = term
+        for n in range(start + 2, 37, 2):
+            term = (-term*x*x) // (unit*unit*n*(n-1))
+            total += term
+        # Each recurrence contracts previous error by at least half and
+        # adds < 1 unit. At most 19 terms each err by < 2 units, the
+        # omitted tail is < 1/37!, and sin and cos are 1-Lipschitz.
+        return _Bound(Fraction(total, unit), Fraction(40, unit))
+
+    c, s = series(0, unit), series(1, x)
+    return ((c, s), (-s, c), (-c, -s), (s, -c))[turns % 4]
+
+
 def _reconstruct(anchor, position, scale, rotation):
-    # Keep the emitted numbers exact after evaluating the rotation so that
-    # cancellation in the hierarchy cannot hide a displacement.
-    angle = math.radians(rotation)
-    cosine, sine = Fraction(math.cos(angle)), Fraction(math.sin(angle))
+    cosine, sine = _rotation_components(rotation)
     sx, sy = (Fraction(value)/100 for value in scale)
     linear = [cosine*sx, sine*sx, -sine*sy, cosine*sy]
     offset = _apply(linear + [0, 0], list(map(Fraction, anchor)))
@@ -63,7 +124,7 @@ def _stroke_error_sq(stroke, contour, source, emitted):
     if stroke['join'] == 'miter' and (contour['closed'] or len(contour['vertices']) > 2):
         reach_sq = max(reach_sq, Fraction(stroke['miter_limit'])**2)
     # The Frobenius norm bounds the displacement of any unit direction.
-    linear_sq = sum((e - s)**2 for e, s in zip(emitted[:4], source[:4]))
+    linear_sq = sum(abs(e - s)**2 for e, s in zip(emitted[:4], source[:4]))
     return linear_sq * reach_sq * (Fraction(stroke['width']) / 2)**2
 
 
@@ -114,7 +175,7 @@ def _check_artwork(paths, bones, transforms, fit):
                         Fraction(p) + Fraction(h - p) for p, h in zip(point, target)]
                     x, y = _apply(source, original)
                     u, v = _apply(emitted, recovered)
-                    error_sq = max(error_sq, (u - x)**2 + (v - y)**2)
+                    error_sq = max(error_sq, abs(u - x)**2 + abs(v - y)**2)
             stroke_sq = _stroke_error_sq(path['stroke'], contour, source, emitted)
             _check_precision(error_sq, 'Path geometry', stroke_sq)
 
@@ -189,16 +250,22 @@ def export_lottie(rig, profile):
         if determinant < 0:
             sy = -sy
         local[bone['id']] = (sx, sy, math.degrees(math.atan2(b, a)))
+
+    # Keep ancestor products exact for the pivot check, even if large
+    # terms cancel. Cache prefixes for deep or unordered hierarchies.
+    linear_worlds = {None: [Fraction(fit), 0, 0, Fraction(fit)]}
+
     def world(bone_id):
-        matrix = [fit, 0, 0, fit]
         chain = []
-        while bone_id is not None:
-            bone = bones[bone_id]
-            chain.append(bone['matrix'][:4])
-            bone_id = bone['parent']
-        for part in reversed(chain):
-            matrix = _multiply(matrix, part)
+        while bone_id not in linear_worlds:
+            chain.append(bone_id)
+            bone_id = bones[bone_id]['parent']
+        matrix = linear_worlds[bone_id]
+        for key in reversed(chain):
+            part = list(map(Fraction, bones[key]['matrix'][:4]))
+            matrix = linear_worlds[key] = _multiply(matrix, part)
         return matrix
+
     transforms = {}
     layers = []
     for bone in rig['bones']:
@@ -225,14 +292,11 @@ def export_lottie(rig, profile):
         source = [Fraction(value)*factor for value in (a, b, c, d)] + translation
         transforms[bone['id']] = source, emitted
         dx, dy = emitted[4] - translation[0], emitted[5] - translation[1]
-        if bone['parent'] is not None and (dx or dy):
+        if bone['parent'] is not None and (abs(dx) or abs(dy)):
             # Only ancestors magnify this error. Root positions already include fit.
-            parent = world(bone['parent'])
-            if not all(map(math.isfinite, parent)):
-                raise ValueError('Non-finite parent transform')
-            u, v, w, z = map(Fraction, parent)
+            u, v, w, z = world(bone['parent'])
             dx, dy = u*dx + w*dy, v*dx + z*dy
-        _check_precision(dx*dx + dy*dy, 'Bone translation')
+        _check_precision(abs(dx)**2 + abs(dy)**2, 'Bone translation')
         layer = {'ty': 4, 'ind': indices[bone['id']], 'nm': names[bone['id']],
                  'ks': _transform(bone['pivot'][:], position, scale, rotation),
                  'ip': 0, 'op': 1, 'st': 0, 'sr': 1,

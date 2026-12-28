@@ -240,6 +240,37 @@ class LottieTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'precision'):
             export_lottie(rig, profile)
 
+        # The binary cosine of pi/2 would reproduce the input exactly,
+        # hiding a 61-pixel difference at (100, 0) from the encoded 90°.
+        joint['matrix'][0] = 1e4
+        residue = 6.123233995736766e-17
+        head['matrix'] = [residue, 1, -1, residue, 0, 0]
+        validate_contract(rig)
+        with self.assertRaisesRegex(ValueError, 'precision'):
+            export_lottie(rig, profile)
+
+        for a, b in ((0, 1), (0, -1), (-1, 0)):
+            with self.subTest(a=a, b=b):
+                head['matrix'] = [a, b, -b, a, 0, 0]
+                export_lottie(rig, profile)
+
+        # The binary sine and cosine also round on opposite sides of
+        # sqrt(1/2). A float round trip through 45° hides both errors.
+        a, b = 0.7071067811865476, 0.7071067811865475
+        head['matrix'] = [a, b, -b, a, 0, 0]
+        validate_contract(rig)
+        with self.assertRaisesRegex(ValueError, 'precision'):
+            export_lottie(rig, profile)
+        head['pivot'] = [1, 0]
+        validate_contract(rig)
+        with self.assertRaisesRegex(ValueError, 'Bone translation'):
+            export_lottie(rig, profile)
+        joint['matrix'][0] = 1e-6
+        export_lottie(rig, profile)
+
+        head['pivot'] = [0, 0]
+        joint['matrix'][0] = 1e5
+        head['matrix'] = [1e-17, 1, -1, 1e-17, 0, 0]
         # Put the rotation on a parent with no artwork. Only the control
         # points reach far enough from the origin to reveal the error.
         rig['bones'].append(dict(zoom, id='leaf', parent='head', matrix=[1, 0, 0, 1, 0, 0]))
@@ -269,7 +300,7 @@ class LottieTests(unittest.TestCase):
         body.update(pivot=[0, 0], matrix=[2**19, 0, 0, 1, 0, 0])
         zoom = dict(body, id='zoom', parent='body', svg_id=None)
         joint = dict(zoom, id='joint', parent='zoom')
-        head.update(parent='joint', pivot=[0, 0], matrix=[2**-57, 1, -1, 2**-57, 0, 0])
+        head.update(parent='joint', pivot=[0, 0], matrix=[2**-54, 1, -1, 2**-54, 0, 0])
         rig['bones'] = [body, zoom, joint, head]
         path = rig['paths'][2]
         rig['paths'] = [path]
@@ -277,7 +308,7 @@ class LottieTests(unittest.TestCase):
         stroke.update(width_mode='transform', miter_limit=4)
 
         # The centerline is accurate, but rounding to 90 degrees moves a
-        # unit normal by 7.82 pixels after the ancestors scale X by 2**57.
+        # unit normal by 8 pixels after the ancestors scale X by 2**57.
         h = 2**-50
         for cap, join, width, points in (
             ('butt', 'round', 2, [[0, 0], [0, h]]),
