@@ -27,6 +27,8 @@ joint springdamper settings are rejected because they can override damping.
 The original tree is never modified, including on failure. MJCF include files
 and replicate blocks containing target joints must be expanded first.
 Active joint actuator force ranges must contain the profile's torque range.
+With actuator gravity compensation enabled, an active joint force range must
+match the profile torque in both directions to bound the combined force.
 """
 import copy
 import math
@@ -110,11 +112,16 @@ def _position_range(bounds, angle, gear):
 def _check_joint_force_range(joint, autolimits, torque):
     limited = joint.get('actuatorfrclimited', 'auto')
     bounds = joint.get('actuatorfrcrange')
+    gravcomp = joint.get('actuatorgravcomp', 'false')
+    if gravcomp not in ('true', 'false'):
+        raise ValueError('invalid joint actuatorgravcomp setting')
     if limited not in ('true', 'false', 'auto'):
         raise ValueError('invalid joint actuatorfrclimited setting')
     if limited == 'auto' and bounds is not None and autolimits == 'false':
         raise ValueError('joint actuatorfrcrange requires explicit actuatorfrclimited when autolimits is false')
     if limited == 'false' or (limited == 'auto' and bounds is None):
+        if gravcomp == 'true':
+            raise ValueError('actuatorgravcomp requires matching joint actuatorfrcrange')
         return
     if bounds is None:
         raise ValueError('limited joint has no actuatorfrcrange')
@@ -129,6 +136,9 @@ def _check_joint_force_range(joint, autolimits, torque):
     capacity = min(-values[0], values[1])
     if Decimal.from_float(capacity) < torque:
         raise ValueError('joint actuatorfrcrange conflicts with profile torque')
+    if gravcomp == 'true' and (Decimal.from_float(-values[0]) != torque
+                               or Decimal.from_float(values[1]) != torque):
+        raise ValueError('actuatorgravcomp requires matching joint actuatorfrcrange')
 
 
 def attach_actuators(tree, profile):

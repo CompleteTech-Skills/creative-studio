@@ -24,6 +24,54 @@ def tree():
 
 
 class ActuatorsTest(unittest.TestCase):
+    def test_actuator_gravity_compensation_requires_matching_joint_clamp(self):
+        cases = [
+            (None, None, 'true', False),
+            ('false', '-12 12', 'true', False),
+            ('true', '-20 20', 'true', False),
+            ('auto', '-12 20', 'true', False),
+            ('true', '-20 12', 'true', False),
+            ('true', '-11 12', 'true', False),
+            ('auto', '-12 12', 'false', False),
+            ('auto', '-12 12', 'true', True),
+            ('true', '-12 12', 'false', True),
+        ]
+        for mode in ('position', 'velocity', 'torque'):
+            for limited, bounds, autolimits, accepted in cases:
+                with self.subTest(mode=mode, limited=limited, bounds=bounds, autolimits=autolimits):
+                    t = tree()
+                    t.find('compiler').set('autolimits', autolimits)
+                    joint = t.find('.//joint')
+                    joint.set('limited', 'true')
+                    joint.set('actuatorgravcomp', 'true')
+                    if limited is not None:
+                        joint.set('actuatorfrclimited', limited)
+                    if bounds is not None:
+                        joint.set('actuatorfrcrange', bounds)
+                    before = ET.tostring(t.getroot())
+                    if accepted:
+                        robotics_actuators.attach_actuators(t, profile(mode))
+                    else:
+                        with self.assertRaises(ValueError):
+                            robotics_actuators.attach_actuators(t, profile(mode))
+                    self.assertEqual(ET.tostring(t.getroot()), before)
+
+    def test_gravity_compensation_checks_actual_float_clamp(self):
+        for mode in ('position', 'velocity', 'torque'):
+            for torque, bounds in [(Decimal('0.1'), '-0.1 0.1'),
+                                   (Decimal('12'), '-12 12.000000000000002')]:
+                with self.subTest(mode=mode, torque=torque, bounds=bounds):
+                    t = tree()
+                    joint = t.find('.//joint')
+                    joint.set('actuatorgravcomp', 'true')
+                    joint.set('actuatorfrcrange', bounds)
+                    p = profile(mode)
+                    p['joints'][0]['max_torque_nm'] = torque
+                    before = ET.tostring(t.getroot())
+                    with self.assertRaises(ValueError):
+                        robotics_actuators.attach_actuators(t, p)
+                    self.assertEqual(ET.tostring(t.getroot()), before)
+
     def test_joint_actuator_force_clamps(self):
         cases = [
             ('true', '15 20', 'true', False),
