@@ -5,6 +5,8 @@ import xml.etree.ElementTree as ET
 from fractions import Fraction
 from pathlib import Path
 
+import numpy as np
+
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
 from cad_tolerance_callout import render_inspection_svg
 
@@ -32,6 +34,26 @@ class InspectionSheetTests(unittest.TestCase):
         badge = root.find('.//*[@id="capability"]', NS)
         self.assertEqual(badge.get('data-status'), 'fail')
         self.assertIn('1.33', ''.join(badge.itertext()))
+
+    def test_unsigned_percentages_rank_full_bar_first(self):
+        root = ET.fromstring(make(contributors=[('A', np.uint8(0)), ('B', np.uint8(100))]))
+        bars = root.findall('s:rect', NS)
+        self.assertEqual([(bar.get('data-name'), float(bar.get('width'))) for bar in bars],
+                         [('B', 400), ('A', 0)])
+
+    def test_normal_curve_preserves_small_offsets_at_large_mean(self):
+        mean = 1e16
+        for radius, sigma, endpoints in ((4, 0.25, (362.5, 537.5)), (2, 0.75, (100, 800))):
+            with self.subTest(sigma=sigma):
+                bounds = (mean - radius, mean + radius)
+                root = ET.fromstring(make(mean=mean, sigma=sigma, spec_limits=bounds,
+                                          worst_case=bounds))
+                curve = root.find('.//*[@id="normal-curve"]')
+                points = [tuple(map(float, pair.split(',')))
+                          for pair in curve.get('points').split()]
+                self.assertEqual((points[0][0], points[-1][0]), endpoints)
+                self.assertEqual(min(points, key=lambda point: point[1])[0], 450)
+                self.assertTrue(all(a[0] < b[0] for a, b in zip(points, points[1:])))
 
     def test_common_axis_on_asymmetric_bounds(self):
         root = ET.fromstring(make())

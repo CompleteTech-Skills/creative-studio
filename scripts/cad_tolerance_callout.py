@@ -101,15 +101,22 @@ def render_inspection_svg(*, contributors, worst_case, mean, sigma, spec_limits,
             rows.append((name, percent))
     except (TypeError, ValueError) as exc:
         raise ValueError('invalid contributors') from exc
-    rows.sort(key=lambda row: (-row[1], row[0]))
+    # Stable sorts preserve label order on ties without negating unsigned values.
+    rows.sort(key=lambda row: row[0])
+    rows.sort(key=lambda row: row[1], reverse=True)
 
-    lo = min(spec_lo, wc_lo, mean - 4 * sigma)
-    hi = max(spec_hi, wc_hi, mean + 4 * sigma)
+    # Keep curve offsets smaller than the spacing between floats near the mean.
+    lo = min(spec_lo - mean, wc_lo - mean, -4 * sigma)
+    hi = max(spec_hi - mean, wc_hi - mean, 4 * sigma)
     span = hi - lo
     if not all(math.isfinite(n) for n in (lo, hi, span)) or span <= 0:
         raise ValueError('dimensional range is too large')
+
+    def offset_x(offset):
+        return 100 + 700 * ((offset - lo) / span)
+
     def xpos(value):
-        return 100 + 700 * ((value - lo) / span)
+        return offset_x(value - mean)
 
     root = ET.Element(f'{{{SVG}}}svg', {'role': 'img', 'aria-label': 'Stack inspection sheet'})
     def el(parent, tag, **attrs):
@@ -163,7 +170,7 @@ def render_inspection_svg(*, contributors, worst_case, mean, sigma, spec_limits,
         points = []
         for i in range(81):
             z = -4 + i / 10
-            x = xpos(mean + z * sigma)
+            x = offset_x(z * sigma)
             y = baseline - 110 * math.exp(-0.5 * z * z)
             points.append(f'{_fmt(x)},{_fmt(y)}')
         el(root, 'polyline', id='normal-curve', points=' '.join(points),
