@@ -520,6 +520,29 @@ def _repair_animation_clips(clips, skeleton, ids, parents, nodes, world, scale):
                     'Scale-noise repair may exceed the animation joint displacement limit in clip '+name+'.')
 
 
+def _consistent_bind_shapes(shapes, joint_worlds, positions):
+    """Compare in source units, with no tolerance derived from the world origin.
+
+    glTF inverse binds are float32. Allow 64 float32 epsilons for accumulated
+    storage and matrix-product rounding. Linear components use their own
+    dimensionless magnitude; translations use the larger of the joint span
+    and the mesh span transformed by the reference linear part. Subtracting
+    before transforming the mesh avoids making an offset part of its size.
+    A zero extent has zero translation tolerance: with no measurable size
+    there is no justified absolute distance to forgive.
+    """
+    epsilon = 64 * np.finfo(np.float32).eps
+    linear = shapes[:, :3, :3]
+    linear_size = np.max(np.abs(linear))
+    joint_span = np.ptp(np.array([world[:3, 3] for world in joint_worlds]), axis=0)
+    mesh_offsets = (positions - positions[0]) @ linear[0].T
+    mesh_span = np.ptp(mesh_offsets, axis=0)
+    extent = max(np.max(joint_span), np.max(mesh_span))
+    return (np.all(np.abs(linear - linear[0]) <= epsilon * linear_size)
+            and np.all(np.abs(shapes[:, :3, 3] - shapes[0, :3, 3]) <= epsilon * extent)
+            and np.all(np.abs(shapes[:, 3, :] - shapes[0, 3, :]) <= epsilon))
+
+
 def _gltf_model(path, *, scale=1., limits=None, source_reader=None, _animation_targets=None) -> ImportedModel:
     document = read_gltf(path, limits, source_reader=source_reader)
     require(np.isfinite(scale) and 0 < scale <= 10000, 'RIG_SCALE', 'Import scale must be finite and positive.')
@@ -563,10 +586,10 @@ def _gltf_model(path, *, scale=1., limits=None, source_reader=None, _animation_t
                 require(len(matrices) >= len(joints), 'RIG_BIND_MATRIX', 'Imported inverse bind array is incomplete.')
                 matrices = matrices[:len(joints)]
                 # Inverse binds belong to the source axes, so compare them before any noise was removed.
-                bind_shapes = np.array([np.diag([scale, scale, scale, 1.]) @ world[j] @ m for j, m in zip(joints, matrices)])
-                require(np.allclose(bind_shapes, bind_shapes[0], atol=1e-4), 'RIG_BIND_SHAPE',
+                source_shapes = np.array([world[j] @ m for j, m in zip(joints, matrices)])
+                require(_consistent_bind_shapes(source_shapes, [world[j] for j in joints], positions), 'RIG_BIND_SHAPE',
                         'Inconsistent source bind shapes need explicit Blender repair; original bytes are preserved.')
-                matrix = bind_shapes[0]
+                matrix = np.diag([scale, scale, scale, 1.]) @ source_shapes[0]
                 sets = sorted(int(k.split('_')[1]) for k in attributes if k.startswith('JOINTS_'))
                 require(sets and sets == list(range(len(sets))), 'RIG_MISSING_SKIN', 'Skinned mesh needs consecutive JOINTS/WEIGHTS sets.')
                 require(len(sets)*4 <= document.limits['influences'], 'RIG_INFLUENCE_PROFILE', 'Select the explicit eight-influence profile to preserve additional weights.')

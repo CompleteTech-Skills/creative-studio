@@ -6,7 +6,7 @@ import unittest
 import numpy as np
 
 from rig_gltf import GltfBuilder, export_geometry, node_matrix
-from rig_import import load_character_model
+from rig_import import _consistent_bind_shapes, load_character_model
 from rig_jobs import create_run
 from rig_errors import RigError, sha256
 from rig_math import axis_angle, decompose
@@ -146,6 +146,82 @@ class RigImportTransformTests(unittest.TestCase):
 def read_document(path):
     data = path.read_bytes()
     return json.loads(data[20:20+int.from_bytes(data[12:16], 'little')])
+
+
+class RigBindShapeScaleTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+
+    def perturb(self, path, delta):
+        import struct
+        data = bytearray(path.read_bytes())
+        doc = read_document(path)
+        accessor = doc['accessors'][doc['skins'][0]['inverseBindMatrices']]
+        view = doc['bufferViews'][accessor['bufferView']]
+        self.assertEqual(view['buffer'], 0)
+        stride = view.get('byteStride', 64)
+        start = 20 + int.from_bytes(data[12:16], 'little') + 8
+        offset = start + view.get('byteOffset', 0) + accessor.get('byteOffset', 0) + stride + 12*4
+        value = struct.unpack_from('<f', data, offset)[0]
+        struct.pack_into('<f', data, offset, value + delta)
+        out = self.root/'perturbed.glb'
+        out.write_bytes(data)
+        return out
+
+    def test_roundtrip_exports_and_changed_inverse_binds_at_each_scale(self):
+        for name in ('humanoid', 'quadruped', 'robotic', 'winged-creature'):
+            source = ROOT/'examples/rig-3d'/name/'exports/character.roundtrip.glb'
+            changed = self.perturb(source, .1)
+            for scale in (.01, 1, 100, 1000):
+                with self.subTest(name=name, scale=scale):
+                    if name != 'robotic' and scale >= 100:
+                        # The existing animation repair has a fixed meter displacement limit.
+                        with self.assertRaises(RigError) as repair:
+                            load_character_model(source, scale=scale)
+                        self.assertEqual(repair.exception.report['code'], 'RIG_SHEAR')
+                        self.assertIn('joint displacement limit', str(repair.exception))
+                    else:
+                        self.assertIsNotNone(load_character_model(source, scale=scale).skeleton)
+                    with self.assertRaises(RigError) as caught:
+                        load_character_model(changed, scale=scale)
+                    self.assertEqual(caught.exception.report['code'], 'RIG_BIND_SHAPE')
+
+    def test_zero_extent_has_no_absolute_translation_allowance(self):
+        shapes = np.array([np.eye(4), np.eye(4)])
+        worlds = [np.eye(4), np.eye(4)]
+        positions = np.zeros((3, 3))
+        self.assertTrue(_consistent_bind_shapes(shapes, worlds, positions))
+        shapes[1, 0, 3] = 1e-12
+        self.assertFalse(_consistent_bind_shapes(shapes, worlds, positions))
+
+    def synthetic(self, size, offset, delta=0, linear=0):
+        builder = GltfBuilder()
+        positions = builder.accessor([[0, 0, 0], [size, 0, 0], [0, size, 0]], 'VEC3', bounds=True)
+        joints = builder.accessor([[0, 0, 0, 0]]*3, 'VEC4', 5123)
+        weights = builder.accessor([[1, 0, 0, 0]]*3, 'VEC4')
+        inverse = [np.eye(4), np.eye(4)]
+        inverse[1][1, 3] = -size + delta
+        inverse[1][0, 0] += linear
+        builder.json.update(meshes=[dict(primitives=[dict(attributes=dict(POSITION=positions, JOINTS_0=joints, WEIGHTS_0=weights))])],
+                            nodes=[dict(translation=[offset, 0, 0], children=[1]),
+                                   dict(translation=[0, size, 0]), dict(mesh=0, skin=0)],
+                            skins=[dict(joints=[0, 1], inverseBindMatrices=builder.accessor(inverse, 'MAT4'))],
+                            scenes=[dict(nodes=[0, 2])])
+        path = self.root/'synthetic.glb'
+        builder.write(path)
+        return path
+
+    def test_tiny_and_offset_rigs_reject_translation_and_linear_changes(self):
+        for size, offset in ((1e-3, 0), (1, 1e6)):
+            for delta, linear in ((size*.01, 0), (0, .01)):
+                path = self.synthetic(size, offset, delta, linear)
+                for scale in (.01, 1, 100, 1000):
+                    with self.subTest(size=size, offset=offset, delta=delta, linear=linear, scale=scale):
+                        with self.assertRaises(RigError) as caught:
+                            load_character_model(path, scale=scale)
+                        self.assertEqual(caught.exception.report['code'], 'RIG_BIND_SHAPE')
 
 
 class RigImportScaleNoiseTests(unittest.TestCase):
