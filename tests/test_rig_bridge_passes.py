@@ -1,5 +1,6 @@
 from fractions import Fraction
 import io
+import math
 from pathlib import Path
 import sys
 import unittest
@@ -67,6 +68,39 @@ class PassTests(unittest.TestCase):
         images, _ = self.encode(depth=depth)
         self.assertEqual(images['depth'].getpixel((0, 0)), (0, 0, 0, 255))
         self.assertEqual(images['depth'].getpixel((1, 0)), (255, 255, 255, 128))
+
+    def test_finite_depth_outliers_beyond_float64(self):
+        huge = 10**400
+        depths = np.array([[-huge, huge, np.nan],
+                           [-Fraction(huge, 3), Fraction(huge, 3), 1.5]], dtype=object)
+        images, _ = self.encode(depth=depths)
+        self.assertEqual(np.asarray(images['depth'])[:, :, 0].tolist(),
+                         [[0, 255, 0], [0, 255, 128]])
+
+        limit = np.finfo(np.longdouble).max
+        if limit > np.finfo(np.float64).max:
+            depths[0, :2] = [-limit, limit]
+            images, _ = self.encode(depth=depths)
+            self.assertEqual(images['depth'].getpixel((0, 0)), (0, 0, 0, 255))
+            self.assertEqual(images['depth'].getpixel((1, 0)), (255, 255, 255, 128))
+
+    def test_nonfinite_depth_is_rejected_before_clamping(self):
+        depths = self.depth.astype(object)
+        for sample in (math.inf, -math.inf, np.longdouble('inf'), np.longdouble('nan')):
+            with self.subTest(sample=sample), self.assertRaises(ValueError):
+                depths[0, 0] = sample
+                self.encode(depth=depths)
+
+    def test_subnormal_depth_interval_preserves_midpoint(self):
+        depths = self.depth.astype(object)
+        depths[0, 0] = Fraction(1, 2**1075)
+        images, _ = self.encode(depth=depths, z_min_m=0, z_max_m=math.ulp(0.0))
+        self.assertEqual(images['depth'].getpixel((0, 0)), (128, 128, 128, 255))
+
+    def test_unrepresentable_depth_bounds_and_span_raise_value_error(self):
+        for near, far in ((0, 10**400), (-10**308, 10**308), (-1e308, 1e308)):
+            with self.subTest(near=near), self.assertRaises(ValueError):
+                self.encode(z_min_m=near, z_max_m=far)
 
     def test_large_integer_depth_bounds_preserve_endpoints(self):
         for dtype in (np.int64, np.uint64, object):
