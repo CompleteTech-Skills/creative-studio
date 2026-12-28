@@ -44,10 +44,19 @@ class WallTests(unittest.TestCase):
         mesh.positions = np.vstack((mesh.positions, [1e9, 0, 0]))
         self.assertEqual(wall_thickness_report(mesh), expected)
 
-    def test_grazing_notch_and_coplanar_seams(self):
+    def test_grazing_notch(self):
         # A ray from face 15 grazes the vertical edge at the notch tip.
         polygon = [(0, 0), (2, 0), (2, 2), (4/3, 4/3), (0, 2)]
-        positions = np.array([(x, y, z) for z in (0, 1) for x, y in polygon])
+        self.assert_grazing_unresolved(polygon, 1)
+
+    def test_grazing_shallow_notch(self):
+        # Rounding the centroid one ulp above the tip separates the two
+        # computed ray distances by much more than the spatial tolerance.
+        polygon = [(0, 0), (3, 0), (3, 2 + 3 * 2**-20), (1.5, 2), (0, 3)]
+        self.assert_grazing_unresolved(polygon, 3)
+
+    def assert_grazing_unresolved(self, polygon, height):
+        positions = np.array([(x, y, z) for z in (0, height) for x, y in polygon])
         caps = [(0, 3, 1), (1, 3, 2), (0, 4, 3),
                 (5, 6, 8), (6, 7, 8), (5, 8, 9)]
         sides = []
@@ -58,9 +67,12 @@ class WallTests(unittest.TestCase):
         for swap in (False, True):
             if swap:
                 mesh.triangles[[10, 13]] = mesh.triangles[[13, 10]]
-            report = wall_thickness_report(mesh)
+            report = wall_thickness_report(mesh, min_wall_mm=2000)
             self.assertIn(15, [item['source_face'] for item in report['unresolved_samples']])
             self.assertNotIn(15, [item['source_face'] for item in report['samples']])
+            self.assertNotIn(15, [item['source_face'] for item in report['violations']])
+
+    def test_coplanar_seams(self):
         # Face 0's ray lands on the diagonal shared by the two top faces.
         cube = box([1, 1, 1])
         cube.triangles[2:4] = [[4, 5, 7], [5, 6, 7]]

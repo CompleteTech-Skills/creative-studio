@@ -22,7 +22,7 @@ _MAX_INTERSECTIONS = 1_000_000
 
 
 def _possible_contact(origin, contact, triangles, normals, eps):
-    """Clip the whole segment against each near-parallel triangle within eps."""
+    """Clip the whole segment against each supplied triangle within eps."""
     if not len(triangles):
         return False
     # A shallow crossing can occur anywhere before the first reliable hit.
@@ -127,19 +127,19 @@ def wall_thickness_report(mesh, min_wall_mm=1.2, *, max_intersections=_MAX_INTER
             unresolved.append(dict(source_face=source, reason='no forward hit'))
             continue
         hit = int(candidates[np.argmin(distance[candidates])])
-        coincident = candidates[np.abs(distance[candidates] - distance[hit]) <= eps]
-        contact = centers[source] + distance[hit] * direction
-        parallel = np.abs(det) <= eps * lengths
-        parallel[source] = False
-        if _possible_contact(centers[source], contact, points[parallel], normals[parallel], eps):
-            unresolved.append(dict(source_face=source, reason='ambiguous first hit'))
-            continue
-        projections = normals[coincident] @ normals[source]
-        if np.any(projections < -eps) and np.any(projections >= -eps):
-            unresolved.append(dict(source_face=source, reason='ambiguous first hit', hit_face=hit))
-            continue
-        if np.dot(normals[source], normals[hit]) >= -eps:
+        projections = normals @ normals[source]
+        if projections[hit] >= -eps:
             unresolved.append(dict(source_face=source, reason='first hit is not opposing', hit_face=hit))
+            continue
+        # At a grazing edge, a shallow face amplifies spatial roundoff into
+        # a much larger ray-distance error. Check the segment against every
+        # non-opposing face, even if its ray intersection missed the edge.
+        # Opposing faces on a coplanar seam still count as one crossing.
+        contact = centers[source] + distance[hit] * direction
+        ambiguous = (projections >= -eps) | (np.abs(det) <= eps * lengths)
+        ambiguous[source] = False
+        if _possible_contact(centers[source], contact, points[ambiguous], normals[ambiguous], eps):
+            unresolved.append(dict(source_face=source, reason='ambiguous first hit'))
             continue
         thickness = float(distance[hit] * scale * 1000)
         if not math.isfinite(thickness):
