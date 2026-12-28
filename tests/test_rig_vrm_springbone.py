@@ -1,9 +1,12 @@
 """Offline contracts for the VRMC_springBone extension fragment."""
 import copy
 import json
+from pathlib import Path
+import sys
 import unittest
 
-from scripts.vrm_springbone import build_springbone
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
+from vrm_springbone import build_springbone
 
 
 class SpringBoneTests(unittest.TestCase):
@@ -74,6 +77,49 @@ class SpringBoneTests(unittest.TestCase):
                 change()
                 with self.assertRaises(ValueError):
                     self.build()
+
+    def test_spring_paths_must_not_overlap(self):
+        self.document = {"nodes": [{"children": [1]}, {"children": [2]},
+                                   {"children": [3]}, {}]}
+        self.colliders = []
+        self.groups = []
+        for paths in (([0, 2], [2, 3]), ([0, 2], [1, 3]),
+                      ([0, 3], [1]), ([1], [1])):
+            for ordered in (paths, paths[::-1]):
+                with self.subTest(paths=ordered):
+                    self.springs = [{"joints": [{"node": n} for n in path]}
+                                    for path in ordered]
+                    with self.assertRaises(ValueError):
+                        self.build()
+
+    def test_center_must_be_own_root_or_uncontrolled_ancestor(self):
+        for center in (0, 1):
+            with self.subTest(valid_center=center):
+                self.springs[0]['center'] = center
+                self.build()
+        for center in (2, 3, 4, 5):
+            with self.subTest(invalid_center=center):
+                self.springs[0]['center'] = center
+                with self.assertRaises(ValueError):
+                    self.build()
+
+        # The center is an ancestor of the root but is controlled by the
+        # other spring, or is a descendant of a node on that spring's path.
+        self.document = {"nodes": [{"children": [1]}, {"children": [2]},
+                                   {"children": [3]}, {"children": [4]}, {}]}
+        self.colliders = []
+        self.groups = []
+        for other_path, center in (([0], 0), ([0], 1), ([0, 2], 1), ([0, 1], 2)):
+            for reverse in (False, True):
+                with self.subTest(other_path=other_path, center=center, reverse=reverse):
+                    self.springs = [
+                        {"joints": [{"node": 3}, {"node": 4}], "center": center},
+                        {"joints": [{"node": n} for n in other_path]},
+                    ]
+                    if reverse:
+                        self.springs.reverse()
+                    with self.assertRaises(ValueError):
+                        self.build()
 
 
 if __name__ == '__main__':
