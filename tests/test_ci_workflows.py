@@ -13,7 +13,10 @@ sys.path.insert(0, str(ROOT / 'scripts'))
 class WorkflowTests(unittest.TestCase):
     def test_compositor_cancels_superseded_runs_and_limits_job_time(self):
         text = WORKFLOWS['vfx-compositor.yml']
-        self.assertIn('concurrency:\n  group: ${{ github.workflow }}-${{ github.ref }}\n'
+        self.assertIn('concurrency:\n  group: ${{ github.workflow }}-'
+                      "${{ github.event_name == 'pull_request' && "
+                      "format('pr-{0}', github.event.pull_request.number) || "
+                      "format('run-{0}', github.run_id) }}\n"
                       '  cancel-in-progress: true\n', text)
         job = text.split('\n  compositor:\n', 1)[1]
         self.assertRegex(job, r'(?m)^    timeout-minutes: [1-9]\d*$')
