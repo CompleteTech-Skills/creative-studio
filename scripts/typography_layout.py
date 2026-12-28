@@ -190,10 +190,16 @@ class _Path:
         self.ends = [0. if abs(d) <= self.anchor_error else d for d in self.ends]
         self.start, self.end = self.ends[0], self.ends[-1]
         if cubic:
+            self.split_intervals = {}
             index = bisect_right(self.ends, 0.)-1
             if self.ends[index] != 0:
                 part = self.parts[index]
                 t = _parameter(part, -self.ends[index])
+                # Both halves are sampled from the anchor. Keep their original
+                # parameter intervals because rounding the split controls near
+                # a join can distort or erase the tangent.
+                self.split_intervals[index] = (part, t, 0.)
+                self.split_intervals[index+1] = (part, t, 1.)
                 self.parts[index:index+1] = _split(part, t)
                 index += 1
                 self.ends.insert(index, 0.)
@@ -234,8 +240,14 @@ class _Path:
             t = 1.
         else:
             t = _parameter(part, d)
-        deriv = _derivative(part, t)
-        length = math.hypot(*deriv) * (-1 if reverse else 1)
+        if index in self.split_intervals:
+            original, anchor, endpoint = self.split_intervals[index]
+            deriv = _derivative(original, (1-t)*anchor + t*endpoint)
+        else:
+            deriv = _derivative(part, t)
+            if reverse:
+                deriv = (-deriv[0], -deriv[1])
+        length = math.hypot(*deriv)
         if cubic_origin is not None:
             part = [(x-cubic_origin[0], y-cubic_origin[1]) for x, y in part]
         return _bezier(part, t), (deriv[0]/length, deriv[1]/length)

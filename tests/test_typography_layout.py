@@ -164,6 +164,24 @@ class LayoutTests(unittest.TestCase):
         expected = scale * (math.sqrt(5)/2 + math.asinh(2)/4)
         self.assertAlmostEqual(path.length, expected, delta=scale*1e-13)
 
+    def test_centered_cubic_just_before_join(self):
+        # The midpoint precedes the corner by less than half an ulp at x=768.
+        # Rounding the split controls can erase just the x component or both.
+        for rise in (0., .125):
+            with self.subTest(rise=rise):
+                step = math.hypot(.25, rise)
+                tail = step - 2**-47
+                points = [[768-i*.25, -i*rise] for i in (3, 2, 1, 0)]
+                points.extend([[768, i*tail] for i in (1, 2, 3)])
+                s = spec('A')
+                s.update(alignment='center', curve=dict(
+                    type='cubic_bezier', glyph_fit='rigid', points_m=points))
+                g = layout(s)['glyphs'][0]
+                self.assertAlmostEqual(g['center'][0], 768, delta=math.ulp(768.))
+                for origin, center, component in zip(g['origin'], g['center'], (.25, rise)):
+                    self.assertAlmostEqual(center-origin, g['advance']/2 * component/step,
+                                           delta=math.ulp(768.))
+
     def test_cubic_exact_endpoints_and_join(self):
         points = [[0, 0], [1e-8, 0], [3e-6, 1000], [6e-6, 0]]
         s = spec('A')
