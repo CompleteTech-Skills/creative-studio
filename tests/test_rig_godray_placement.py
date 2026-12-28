@@ -49,6 +49,19 @@ class BlockerPlacementTests(unittest.TestCase):
                     self.assertEqual(self.intersects([0, 0, depth], [.2, 0, 0],
                                                      [0, .2, 0]), expected)
 
+    def test_extreme_clip_ranges_contact_and_gap(self):
+        for near, far, contact, outside in ((1., 1.01, 1., 1. - 1e-12),
+                                            (.001, 100000., 100000., 100000.005)):
+            projection = np.eye(4)
+            projection[2] = [0, 0, -(far + near)/(far - near), -2*far*near/(far - near)]
+            projection[3] = [0, 0, -1, 0]
+            for scale in (1e-12, 1., 1e12):
+                self.projection = projection * scale
+                for depth, expected in ((contact, True), (outside, False)):
+                    with self.subTest(near=near, far=far, scale=scale, depth=depth):
+                        self.assertEqual(self.intersects([0, 0, -depth], [.2, 0, 0],
+                                                         [0, .2, 0]), expected)
+
     def test_translated_rotated_camera(self):
         angle = math.pi / 2
         world = np.array([[math.cos(angle), 0, math.sin(angle), 5],

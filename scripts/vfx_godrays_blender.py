@@ -52,8 +52,9 @@ def blocker_intersects_frustum(center, half_u, half_v, world_matrix, projection_
                    camera_center + camera_u - camera_v,
                    camera_center + camera_u + camera_v,
                    camera_center - camera_u + camera_v]
-        polygon = [projection @ np.r_[corner, 1.] for corner in corners]
-    if not np.isfinite(polygon).all():
+        polygon = [np.r_[corner, 1.] for corner in corners]
+        projected = np.asarray(polygon) @ projection.T
+    if not np.isfinite(projected).all():
         raise ValueError('blocker projection must be finite')
 
     # Sutherland-Hodgman clipping works in homogeneous coordinates because each
@@ -65,15 +66,19 @@ def blocker_intersects_frustum(center, half_u, half_v, world_matrix, projection_
 
             # Combine the projection rows first so shared terms cancel (in
             # particular at the far plane), then bound error along this normal.
-            normal = (projection[3, :3] + sign * projection[axis, :3]) @ inverse_rotation
+            plane = projection[3] + sign * projection[axis]
+            normal = plane[:3] @ inverse_rotation
             translation_error = np.abs(normal) @ world_error
+            # Camera3D's depth coefficients round during construction (sum,
+            # difference, division and optional scaling). Allow four unit
+            # roundoffs before row cancellation. The w row is exact. Bound
+            # dot product error separately using the combined plane terms.
+            eps = np.finfo(float).eps
+            error_weights = eps * (2 * np.abs(projection[axis]) + 8 * np.abs(plane))
 
             def plane_distance(point):
-                distance = point[3] + sign * point[axis]
-                # Account for rounding in the projection and plane sum, while
-                # retaining the homogeneous scale of the clip coordinates.
-                tolerance = (translation_error + 8 * np.finfo(float).eps
-                             * max(abs(point[3]), abs(point[axis])))
+                distance = plane @ point
+                tolerance = translation_error + error_weights @ np.abs(point)
                 return 0.0 if abs(distance) <= tolerance else distance
 
             clipped = []
