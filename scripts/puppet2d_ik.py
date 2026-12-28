@@ -8,7 +8,7 @@ FABRIK limits are signed turns from one segment to the next, in radians, in
 can be passed as joints with a new root to seed a moving-root world pin.
 Both solvers raise ValueError if world-coordinate precision cannot preserve
 a segment length to within 1e-8 relative error. The two-link solver also
-raises ValueError if rounding loses a reflected pin's bend. FABRIK raises
+raises ValueError if rounding loses or reverses a required bend. FABRIK raises
 ValueError if a returned turn would miss its limits by more than 1e-12 radians.
 Constrained FABRIK is iterative and may stop at a local minimum; its residual
 is authoritative even when the iteration budget is exhausted.
@@ -101,76 +101,76 @@ def solve_two_link(joints, target, *, bend_sign=1, root=None):
     points, target, root, lengths = _input(joints, target, root)
     if len(lengths) != 2 or type(bend_sign) is not int or bend_sign not in (-1, 1):
         raise ValueError('two links and a bend sign of +1 or -1 are required')
+    rx, ry = map(Fraction, root)
+    tx, ty = map(Fraction, target)
+    dx, dy = tx-rx, ty-ry
+    distance_sq = dx*dx + dy*dy
+
+    def bent_result(elbow):
+        # Check the rounded world coordinates, even when both lengths pass.
+        x, y = map(Fraction, elbow)
+        if bend_sign * (dx*(y-ry) - dy*(x-rx)) <= 0:
+            raise ValueError("insufficient world-coordinate precision to preserve bend")
+        return _result((root, elbow, target), target, 1, lengths)
+
     if root == points[0] and target == points[-1]:
-        # Test the supplied bend exactly so a nearly straight pin cannot
-        # round to the wrong side. A collinear pin admits either sign.
-        (rx, ry), (ex, ey), (tx, ty) = (map(Fraction, p) for p in points)
-        dx, dy = tx-rx, ty-ry
+        # A collinear pin admits either sign.
+        ex, ey = map(Fraction, points[1])
         cross = dx*(ey-ry) - dy*(ex-rx)
         if bend_sign * cross >= 0:
             return _result(points, target, 1, lengths)
 
         # Rounded lengths can describe a straight chain. Reflect the elbow
         # by subtracting twice its exact projection onto the normal (-dy, dx).
-        scale = 2*cross / (dx*dx + dy*dy)
+        scale = 2*cross / distance_sq
         try:
             elbow = (float(ex + scale*dy), float(ey - scale*dx))
         except OverflowError as exc:
             raise ValueError("insufficient world-coordinate precision to reflect elbow") from exc
-        x, y = map(Fraction, elbow)
-        if bend_sign * (dx*(y-ry) - dy*(x-rx)) <= 0:
-            raise ValueError("insufficient world-coordinate precision to preserve bend")
+        return bent_result(elbow)
+
+    def squared(p, q):
+        return sum((Fraction(x)-Fraction(y))**2 for x, y in zip(p, q))
+
+    # Keep the signed projection and the reach test exact. Even the order
+    # of the links can be lost when their lengths round to the same float.
+    first = squared(points[0], points[1])
+    second = squared(points[1], points[2])
+    twice_dot = first + distance_sq - second
+    area_sq = 4*first*distance_sq - twice_dot**2
+    direction = _unit(target[0]-root[0], target[1]-root[1],
+                      _unit(points[1][0]-points[0][0], points[1][1]-points[0][1]))
+    if distance_sq and area_sq >= 0:
+        scale = twice_dot / (2*distance_sq)
+        px, py = rx + scale*dx, ry + scale*dy
+        height = bend_sign * _sqrt_fraction(area_sq / (4*distance_sq))
+        try:
+            elbow = (float(px - Fraction(height*direction[1])),
+                     float(py + Fraction(height*direction[0])))
+        except OverflowError as exc:
+            raise ValueError("insufficient world-coordinate precision to place elbow") from exc
+        if area_sq:
+            return bent_result(elbow)
         return _result((root, elbow, target), target, 1, lengths)
 
-    a, b = lengths
-    dx, dy = target[0] - root[0], target[1] - root[1]
-    distance = math.hypot(dx, dy)
-    direction = _unit(dx, dy, _unit(points[1][0]-points[0][0], points[1][1]-points[0][1]))
+    # Outside reach, or at the root with no target direction, the links
+    # are collinear. Use the original heading for the latter case.
     short, long = sorted(lengths)
-    offset = distance - long
-    # Subtract the two larger sides first so a tiny third side survives.
-    inner_gap = distance - (long-short) if distance < long/2 else offset + short
-    tip = target
-    exact_bend = None
-    if distance and min(abs(inner_gap), abs(offset-short)) <= 8 * math.ulp(long):
-        def squared(p, q):
-            return sum((Fraction(x)-Fraction(y))**2 for x, y in zip(p, q))
-
-        first = squared(points[0], points[1])
-        second = squared(points[1], points[2])
-        short_sq, long_sq = (first, second) if a <= b else (second, first)
-        distance_sq = squared(root, target)
-        area_sq = 4*short_sq*distance_sq - (short_sq + distance_sq - long_sq)**2
-        if area_sq > 0:
-            exact_bend = (float((short_sq + distance_sq - long_sq) /
-                                (2 * Fraction(distance))),
-                          _sqrt_fraction(area_sq / (4*distance_sq)))
-    if exact_bend is not None:
-        projection, height = exact_bend
-    elif inner_gap <= 0 or offset >= short:
-        projection = -short if inner_gap <= 0 else short
-        height = 0.0
-        if inner_gap < 0 or offset > short:
-            reach = long + projection
-            # Recover the part of the short link lost in the sum. It can
-            # be significant again when the root cancels most of the reach.
-            correction = projection - (reach - long)
-            tip = tuple((coord + reach*u) + correction*u
-                        for coord, u in zip(root, direction))
+    folded = distance_sq < first + second
+    projection = -short if folded else short
+    if folded and short > long/2:
+        # Rationalize the small inner radius instead of subtracting two
+        # nearly equal rounded lengths.
+        reach = float(abs(first - second) / Fraction(long + short))
+        correction = 0.0
     else:
-        # Factor the cosine rule around the nearly equal sides. Near the
-        # root those are the links, otherwise use the target and long link.
-        if distance < long/2:
-            projection = distance/2 + ((short-long)/distance) * (short/2+long/2)
-        else:
-            projection = offset + ((short-offset)/distance) * (short/2+offset/2)
-        projection = max(-short, min(short, projection))
-        height = math.sqrt(short-projection) * math.sqrt(short+projection)
-    # Apply the short link's whole offset before rounding to world coordinates.
-    anchor, along = (root, projection) if a <= b else (tip, -projection)
-    height *= bend_sign
-    elbow = (anchor[0] + (along*direction[0] - height*direction[1]),
-             anchor[1] + (along*direction[1] + height*direction[0]))
+        reach = long + projection
+        # Recover the part of the short link lost in the sum. It can
+        # be significant again when the root cancels most of the reach.
+        correction = projection - (reach - long)
+    tip = tuple((coord + reach*u) + correction*u for coord, u in zip(root, direction))
+    anchor, along = (root, projection) if first <= second else (tip, -projection)
+    elbow = tuple(coord + along*u for coord, u in zip(anchor, direction))
     return _result((root, elbow, tip), target, 1, lengths)
 
 

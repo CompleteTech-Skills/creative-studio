@@ -50,6 +50,30 @@ class PlanarIKTests(unittest.TestCase):
                     for a, b, length in zip(result.joints, result.joints[1:], lengths):
                         self.assertAlmostEqual(math.dist(a, b), length, places=10)
 
+    def test_two_link_rotated_diagonal_fold(self):
+        # The rounded diagonal lengths can differ by less than the true
+        # inner radius, or even compare equal.
+        for s in (2**-39, 2**-41, -2**-39):
+            chain = [(0, 0), (4096, 4096), (-s, -s)]
+            for sign in (1, -1):
+                with self.subTest(s=s, sign=sign):
+                    result = solve_two_link(chain, (s, s), bend_sign=sign)
+                    self.assertEqual(result.joints, ((0, 0), (-4096, -4096), (s, s)))
+                    self.assertEqual(result.residual, 0)
+
+    def test_two_link_clamps_inside_diagonal_fold(self):
+        for s in (2**-39, 2**-41, -2**-39):
+            chain = [(0, 0), (4096, 4096), (-s, -s)]
+            target = (0.75*s, 0.75*s)
+            with self.subTest(s=s):
+                result = solve_two_link(chain, target)
+                x, y = result.joints[1]
+                self.assertAlmostEqual(x, -4096)
+                self.assertAlmostEqual(y, -4096)
+                for coord in result.joints[-1]:
+                    self.assertTrue(math.isclose(coord, s, rel_tol=1e-14))
+                self.assertTrue(math.isclose(result.residual, math.dist(target, (s, s))))
+
     def test_two_link_asymmetric_lengths_keep_both_bends(self):
         for chain in ([(0, 0), (4096, 0), (4096, 0.00001)],
                       [(0, 0), (4096, 0), (4096, 1e-13)],
@@ -137,6 +161,28 @@ class PlanarIKTests(unittest.TestCase):
                     self.assert_pose(result, lengths, target, 0)
                     self.assertAlmostEqual(result.joints[1][0], expected_x)
                     self.assertAlmostEqual(result.joints[1][1], -sign * 1e-7, places=18)
+
+    def test_two_link_rejects_reversed_bend_after_translation(self):
+        u = 2**-40
+        chain = [(0, 0), (50, 7*u/16), (200, 0)]
+        for side in (1, -1):
+            root = (0, side*4096)
+            target = (200, side*(4096 + u))
+            with self.subTest(side=side):
+                # Both candidate elbows round onto the horizontal through
+                # the root. Only one is on the requested side of the axis.
+                with self.assertRaisesRegex(ValueError, 'precision.*bend'):
+                    solve_two_link(chain, target, root=root, bend_sign=side)
+                result = solve_two_link(chain, target, root=root, bend_sign=-side)
+                self.assertEqual(result.joints, (root, (50, root[1]), target))
+
+    def test_two_link_rejects_flattened_bend_after_translation(self):
+        for height, y in ((2**-44, 4096), (1e-4, 2**42)):
+            chain = [(0, 0), (100, height), (200, 0)]
+            for sign in (1, -1):
+                with self.subTest(height=height, sign=sign):
+                    with self.assertRaisesRegex(ValueError, 'precision.*bend'):
+                        solve_two_link(chain, (200, y), root=(0, y), bend_sign=sign)
 
     def test_two_link_rejects_unrepresentable_reflection(self):
         # Both reflected coordinates round back to the original elbow.
