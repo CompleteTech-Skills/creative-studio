@@ -41,8 +41,10 @@ export function inspectIntersection(intersection, snap = 'point') {
   const contributions = new Map();
   if (object.isSkinnedMesh && weights && skinIndices) {
     indices.forEach((index, i) => {
+      const vertexJoints = new THREE.Vector4().fromBufferAttribute(skinIndices, index);
+      const vertexWeights = new THREE.Vector4().fromBufferAttribute(weights, index);
       for (let j = 0; j < 4; j++) {
-        const joint = skinIndices.getComponent(index, j), weight = weights.getComponent(index, j) * factors[i];
+        const joint = vertexJoints.getComponent(j), weight = vertexWeights.getComponent(j) * factors[i];
         if (weight !== 0) contributions.set(joint, (contributions.get(joint) ?? 0) + weight);
       }
     });

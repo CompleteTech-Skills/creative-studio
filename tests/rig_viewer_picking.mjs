@@ -46,6 +46,23 @@ assert.deepEqual(posed.joints.map(j => j.name), ['joint0', 'joint1', 'joint2', '
 near(posed.fullWeightSum, 1); near(posed.retainedWeightSum, .9);
 const snapped = inspectIntersection(skinHit, 'vertex');
 vector(snapped.point, [1, 2, 3]); near(snapped.uv.x, 0); near(snapped.uv.y, 0);
+// Half-float attributes must be decoded just as they are during skinning.
+const halfIndices = new THREE.Float16BufferAttribute(new Uint16Array(12), 4);
+const halfWeights = new THREE.Float16BufferAttribute(new Uint16Array(12), 4);
+for (let i = 0; i < 3; i++) {
+  halfIndices.setXYZW(i, 1, 0, 0, 0);
+  halfWeights.setXYZW(i, 1, 0, 0, 0);
+}
+geo.setAttribute('skinIndex', halfIndices); geo.setAttribute('skinWeight', halfWeights);
+const halfHit = new THREE.Raycaster(new THREE.Vector3(1.5, 2.5, 10), new THREE.Vector3(0,0,-1)).intersectObject(skin)[0];
+assert.ok(halfHit);
+for (const mode of ['point', 'edge', 'vertex']) {
+  const halfPick = inspectIntersection(halfHit, mode);
+  near(halfPick.fullWeightSum, 1); near(halfPick.retainedWeightSum, 1);
+  assert.equal(halfPick.joints.length, 1);
+  assert.equal(halfPick.joints[0].index, 1); assert.equal(halfPick.joints[0].name, 'joint1');
+  near(halfPick.joints[0].weight, 1);
+}
 geo.deleteAttribute('uv'); assert.equal(inspectIntersection(skinHit).uv, null);
 // A face can become degenerate after posing, even though a prior raycast produced a hit.
 geo.setAttribute('position', new THREE.Float32BufferAttribute([0,0,0, 0,0,0, 0,0,0], 3));
