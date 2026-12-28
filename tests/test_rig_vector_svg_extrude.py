@@ -72,6 +72,16 @@ class ExtrusionTests(unittest.TestCase):
         self.assertIn((.15, -.13, .2), vertices)
         self.verify_mesh(geometry, 9 * 6 * .01**2 * .2)
 
+    def test_thin_triangle_has_opposite_nonzero_cap_normals(self):
+        item = shape('M0 0 L1 1.0000000000001 L8192 8192 Z')
+        mesh = extrude_shape(item, IDENTITY, 1, 1).meshes[0]
+        normals = {}
+        for a, b, c in mesh.positions[mesh.triangles]:
+            if a[2] == b[2] == c[2]:
+                normals[a[2]] = np.cross(b - a, c - a)
+        self.assertGreater(normals[1][2], 0)
+        np.testing.assert_array_equal(normals[0], -normals[1])
+
     def test_affine_cancellation_preserves_width_and_volume(self):
         item = shape('M500000 500000 L500000.00000000006 500000 L500001 500001 Z')
         # The parsed second vertex has x - y = 2**-34.

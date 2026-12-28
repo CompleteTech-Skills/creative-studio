@@ -134,7 +134,8 @@ def extrude_shape(shape, matrix, meters_per_unit, thickness_m):
     vertices, cap, boundaries = triangulate_rings(rings)
     n = len(vertices)
     positions = np.array([(x, y, z) for z in (0., float(thickness_m)) for x, y in vertices], dtype=float)
-    faces = [[c, b, a] for a, b, c in cap]
+    # Keep the triangulator's subtraction origin so rounding cannot erase the back normal.
+    faces = [[a, c, b] for a, b, c in cap]
     faces.extend([a+n, b+n, c+n] for a, b, c in cap)
     for boundary in boundaries:
         for a, b in zip(boundary, boundary[1:] + boundary[:1]):
