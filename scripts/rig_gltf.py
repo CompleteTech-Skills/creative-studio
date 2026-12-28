@@ -480,11 +480,25 @@ def _export_geometry(builder: GltfBuilder, geometry, *, weights=None, bone_nodes
     validate_geometry(geometry)
     if include_materials:
         builder.json['materials'] = deepcopy(geometry.materials)
-    if geometry.extensions_used:builder.json['extensionsUsed'] = geometry.extensions_used.copy()
     if geometry.images:
         builder.json['images'] = [dict(name=i.name, mimeType=i.mime_type, bufferView=builder.view(i.data)) for i in geometry.images]
     if geometry.textures:builder.json['textures'] = deepcopy(geometry.textures)
     if geometry.samplers:builder.json['samplers'] = deepcopy(geometry.samplers)
+    # Scan only emitted resources, including extension payloads and texture info.
+    found = set()
+    pending = [builder.json[key] for key in ('materials', 'textures', 'samplers') if key in builder.json]
+    while pending:
+        value = pending.pop()
+        if isinstance(value, dict):
+            extensions = value.get('extensions')
+            if isinstance(extensions, dict):found.update(extensions)
+            pending.extend(value.values())
+        elif isinstance(value, list):
+            pending.extend(value)
+    used = list(dict.fromkeys([*builder.json.get('extensionsUsed', []), *geometry.extensions_used]))
+    used.extend(sorted(found - set(used)))
+    if used:builder.json['extensionsUsed'] = used
+    else:builder.json.pop('extensionsUsed', None)
     mesh_nodes = {}
     for mesh in geometry.meshes:
         attributes = {'POSITION': builder.accessor(mesh.positions, 'VEC3', target=34962, bounds=True)}
