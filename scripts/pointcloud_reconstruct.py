@@ -126,7 +126,7 @@ def _projection_parts(scale, offset, normal):
 
 
 def _precise_mean(position, points, normals, selected, radius):
-    """Recompute opposing contributions before rounding any of them to float."""
+    """Recompute the weighted mean before rounding any contribution to float."""
     # Combine equal factors in integers. Symmetric pairs cancel exactly, but
     # their weights still count in the denominator of the mean.
     groups = {}
@@ -317,6 +317,7 @@ def evaluate_mls_field(points, normals, bounds, shape, radius, *, max_work=MAX_W
         fallback |= np.any(products > 0, axis=1) & np.any(products < 0, axis=1)
         products[fallback] = 0.
         signed = products.sum(axis=1)
+        rounded_to_zero = False
         if fallback.any():
             with localcontext(Context(prec=48)):
                 for i in np.flatnonzero(fallback):
@@ -324,15 +325,23 @@ def evaluate_mls_field(points, normals, bounds, shape, radius, *, max_work=MAX_W
                     factor, offset, _ = _offset(position, points[j], radius)
                     dot, divisor2 = _projection_parts(factor, offset, original_normals[j])
                     signed[i] = float(Decimal(dot) / Decimal(divisor2).sqrt())
+                    # A finite-precision quotient can miss a rounding midpoint.
+                    if dot and signed[i] == 0:
+                        rounded_to_zero = True
+                        break
         magnitude = np.max(np.abs(signed))
-        if magnitude == 0:
+        if magnitude == 0 and not rounded_to_zero:
             field[index] = 0.0
-        elif (np.any(signed > 0) and np.any(signed < 0)) or magnitude < tiny:
-            # A subnormal projection can round to zero and hide its sign.
-            field[index] = _precise_mean(position, points, original_normals, selected, radius)
-        else:
+            continue
+        if (not rounded_to_zero and magnitude > tiny
+                and not (np.any(signed > 0) and np.any(signed < 0))):
             weights = np.exp(-4.0 * distance2[inside])
             scaled = signed / magnitude
             mean = np.dot(weights / weights.sum(), scaled)
-            field[index] = np.clip(mean, scaled.min(), scaled.max()) * magnitude
+            value = np.clip(mean, scaled.min(), scaled.max()) * magnitude
+            # Even a normal maximum can yield a subnormal weighted mean.
+            if abs(value) > tiny:
+                field[index] = value
+                continue
+        field[index] = _precise_mean(position, points, original_normals, selected, radius)
     return field

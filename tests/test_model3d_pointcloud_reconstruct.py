@@ -11,6 +11,30 @@ from pointcloud_reconstruct import evaluate_mls_field, MAX_POINTS
 
 
 class FieldTests(unittest.TestCase):
+    def test_projection_just_above_half_smallest_subnormal(self):
+        tiny = np.nextafter(0., 1.)
+        h = 2.**-200
+        sample = [0., 2.**-875, tiny]
+        # In units of tiny, (1/2 + h) / sqrt(1 + 2*h*h) exceeds 1/2.
+        for sign in (1., -1.):
+            with self.subTest(sign=sign):
+                normal = [sign, sign*h, sign*h]
+                value = evaluate_mls_field([[0., 0., 0.]], [normal],
+                                           [sample] * 2, (1, 1, 1), 1.).item()
+                self.assertEqual(value, sign * tiny)
+
+    def test_normal_projection_can_have_subnormal_mean(self):
+        smallest_normal = np.finfo(float).tiny
+        tiny = np.nextafter(0., 1.)
+        origin = [0., 0., 0.]
+        points = [[-smallest_normal - tiny, 0., 0.], [0., 2 * smallest_normal, 0.]]
+        # Equal weights would give a midpoint. The nonzero projection is nearer.
+        for sign in (1., -1.):
+            with self.subTest(sign=sign):
+                value = evaluate_mls_field(points, [[sign, 0., 0.]] * 2,
+                                           [origin] * 2, (1, 1, 1), 1.).item()
+                self.assertEqual(value, sign * (smallest_normal / 2 + tiny))
+
     def test_unequal_weights_round_below_subnormal_midpoint(self):
         tiny = np.nextafter(0., 1.)
         origin = [0., 0., 0.]
