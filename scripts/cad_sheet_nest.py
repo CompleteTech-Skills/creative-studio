@@ -5,7 +5,9 @@ width and height, rotations in degrees, and an optional edge margin. Polygons
 must be finite, simple, non-degenerate outer rings without holes. Rotation is
 about the input origin, followed by the reported translation. Sheet indices
 are zero based. Touching boundaries are allowed. This finite candidate heuristic
-is deterministic, but does not promise globally optimal packing.
+is deterministic, but does not promise globally optimal packing. Coordinates,
+sheet dimensions and margins must be exactly representable as floats; lossy
+conversion is rejected rather than changing the geometry.
 """
 import heapq
 import itertools
@@ -13,6 +15,13 @@ import math
 from fractions import Fraction
 
 _EPS = 1e-9
+
+
+def _geometry_float(value):
+    converted = float(value)
+    if math.isfinite(converted) and Fraction(value) != Fraction(converted):
+        raise ValueError('geometry conversion loses precision')
+    return converted
 
 
 def _determinant(a, b, c):
@@ -60,9 +69,9 @@ def _segments_intersect(a, b, c, d):
 
 def _prepare(points):
     try:
-        poly = [(float(x), float(y)) for x, y in points]
+        poly = [(_geometry_float(x), _geometry_float(y)) for x, y in points]
     except (TypeError, ValueError, OverflowError) as exc:
-        raise ValueError('polygon must contain finite coordinate pairs') from exc
+        raise ValueError('polygon must contain coordinate pairs without precision loss') from exc
     if len(poly) > 1 and poly[0] == poly[-1]:
         poly.pop()
     if not 3 <= len(poly) <= 256 or any(not math.isfinite(v) for p in poly for v in p):
@@ -234,11 +243,11 @@ def nest(parts, sheet_width, sheet_height, rotations=(0,), margin=0):
     Utilization is polygon area divided by the full area of sheets used.
     """
     try:
-        width, height, margin = float(sheet_width), float(sheet_height), float(margin)
+        width, height, margin = map(_geometry_float, (sheet_width, sheet_height, margin))
         angles = [float(a) for a in rotations]
         parts = list(parts)
     except (TypeError, ValueError, OverflowError) as exc:
-        raise ValueError('invalid nesting parameters') from exc
+        raise ValueError('invalid nesting parameters or geometry precision loss') from exc
     if (not all(math.isfinite(v) for v in (width, height, margin)) or
             width <= 0 or height <= 0 or margin < 0 or
             2*margin >= width or 2*margin >= height):

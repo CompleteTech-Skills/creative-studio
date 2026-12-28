@@ -4,6 +4,7 @@ import subprocess
 import sys
 import tracemalloc
 import unittest
+from fractions import Fraction
 from pathlib import Path
 from unittest.mock import patch
 
@@ -27,6 +28,26 @@ def inside(point, polygon):
 
 
 class NestTests(unittest.TestCase):
+    def test_lossy_coordinates_are_rejected_before_geometry_checks(self):
+        n = 2**53
+        distorted = [(n+3, 0), (n+6, 0), (n+6, 1), (n+3, 1)]
+        other = [(n, 0), (n+4, 0), (n+4, 1), (n, 1)]
+        with self.assertRaisesRegex(ValueError, 'precision'):
+            nest([{'id': 'wide', 'polygon': distorted}], 2, 1)
+        with self.assertRaisesRegex(ValueError, 'precision'):
+            polygons_overlap(other, distorted)
+        with self.assertRaisesRegex(ValueError, 'precision'):
+            polygons_overlap(rect(1, 1), [(0, 0), (Fraction(1, 3), 0), (0, 1)])
+        self.assertFalse(polygons_overlap(other, [(n+4, 0), (n+6, 0),
+                                                   (n+6, 1), (n+4, 1)]))
+
+    def test_lossy_sheet_dimensions_and_margin_are_rejected(self):
+        n = 2**53
+        for width, height, margin in [(n+3, 10, 0), (10, n+3, 0), (n+8, n+8, n+3)]:
+            with self.subTest(width=width, height=height, margin=margin):
+                with self.assertRaisesRegex(ValueError, 'precision'):
+                    nest([], width, height, margin=margin)
+
     def assert_grid_clear(self, result, width, height):
         for sheet in range(result['sheets_used']):
             polygons = [p['polygon'] for p in result['placements'] if p['sheet'] == sheet]
