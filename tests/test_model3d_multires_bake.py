@@ -53,6 +53,18 @@ class MultiresBakeTests(unittest.TestCase):
         scalar = encoded['height']
         self.assertTrue(np.all(np.abs(reconstruct(low, frames, scalar)[:, 2] - high[:, 2]) <= scalar['scale'][0]/2 + 1e-12))
 
+    def test_uint16_subnormal_ranges(self):
+        low = np.zeros((2, 3))
+        frames = np.repeat(np.eye(3)[None], 2, axis=0)
+        unit = np.finfo(np.float64).smallest_subnormal
+        # The ideal scale rounds to zero for z and down to one unit for x.
+        high = np.array([[0, 0, 0], [-80000 * unit, 0, 1e-320]])
+        records = bake(low, high, frames, 'uint16')
+        for kind, expected in (('height', high * [0, 0, 1]), ('vector', high)):
+            with self.subTest(kind=kind):
+                np.testing.assert_array_equal(reconstruct(low, frames, records[kind]), expected)
+        np.testing.assert_array_equal(records['vector']['scale'], [2 * unit, 0, unit])
+
     def test_reconstruction_rejects_invalid_records(self):
         low = np.zeros((2, 3))
         frames = np.repeat(np.eye(3)[None], 2, axis=0)

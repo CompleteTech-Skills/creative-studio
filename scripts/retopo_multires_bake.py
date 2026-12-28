@@ -56,7 +56,13 @@ def _encode(values, encoding):
                 'scale': np.ones(values.shape[1]), 'bias': np.zeros(values.shape[1])}
     if encoding == 'uint16':
         bias = values.min(axis=0)
-        scale = (values.max(axis=0) - bias) / 65535.0
+        span = values.max(axis=0) - bias
+        # Round subnormal steps up when rounding down would clip the
+        # maximum or collapse a varying channel to a zero step.
+        with np.errstate(under='ignore'):
+            scale = span / 65535.0
+            short = (scale < np.finfo(np.float64).tiny) & (scale * 65535.0 < span)
+            scale[short] = np.nextafter(scale[short], np.inf)
         safe_scale = np.where(scale == 0, 1, scale)
         data = np.rint((values - bias) / safe_scale).clip(0, 65535).astype(np.uint16)
         return {'encoding': encoding, 'values': data, 'scale': scale, 'bias': bias}
