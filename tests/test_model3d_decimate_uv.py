@@ -32,6 +32,17 @@ class ProtectionTests(unittest.TestCase):
         self.assertEqual(protected_edges(m, crease_angle_deg=180, lock_boundaries=False),
                          {(0,1): ('crease',)})
 
+    def test_thin_fold_and_nearby_angle(self):
+        d = 2**-35
+        positions = [(0,0,0), (1,2,3), (1+d,2-d,3), (1,-1,0)]
+        m = mesh(positions, [(0,1,2), (1,0,3)])
+        self.assertEqual(protected_edges(m, crease_angle_deg=180, lock_boundaries=False),
+                         {(0,1): ('crease',)})
+        m.positions[3, 2] = 0.001
+        self.assertEqual(protected_edges(m, crease_angle_deg=180, lock_boundaries=False), {})
+        self.assertEqual(protected_edges(m, crease_angle_deg=179, lock_boundaries=False),
+                         {(0,1): ('crease',)})
+
     def test_split_uv_and_reversed_face_traversal(self):
         m = mesh([(0,0,0), (1,0,0), (0,1,0), (1,0,0), (0,0,0), (1,-1,0)],
                  [(0,1,2), (3,4,5)], [(0,0), (1,0), (0,1), (1,1), (0,1), (1,0)])

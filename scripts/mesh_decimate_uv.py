@@ -12,7 +12,7 @@ from collections import defaultdict
 
 import numpy as np
 
-from model3d_topology import _check
+from model3d_topology import _check, _refine_crease_faces
 from rig_errors import require
 from rig_mesh_precision import face_vectors
 
@@ -44,7 +44,10 @@ def protected_edges(mesh, crease_angle_deg=35.0, lock_uv_seams=True,
 
     positions, triangles = mesh.positions, mesh.triangles
     uv_sets = [uv for name, uv in mesh.attributes.items() if name.startswith('TEXCOORD_')]
-    normals, _ = face_vectors(positions, triangles)
+    normals, _, face_error = face_vectors(positions, triangles, with_errors=True)
+    # Bound the angular error of each normalized cross, as in topology's
+    # crease selection. Refine only faces whose error can affect a decision.
+    angular_error = np.degrees(4 * face_error)
     lengths = np.linalg.norm(normals, axis=1)
     indexed = defaultdict(list)
     geometric = defaultdict(list)
@@ -80,6 +83,12 @@ def protected_edges(mesh, crease_angle_deg=35.0, lock_uv_seams=True,
         if lengths[f1] and lengths[f2]:
             n1, n2 = normals[f1], normals[f2]
             angle = math.degrees(math.atan2(np.linalg.norm(np.cross(n1, n2)), np.dot(n1, n2)))
+            threshold = crease_angle_deg - 1e-10
+            rounding = math.degrees(64 * np.finfo(np.float64).eps)
+            if abs(angle - threshold) <= angular_error[f1] + angular_error[f2] + rounding:
+                _refine_crease_faces(mesh, normals, angular_error, (f1, f2))
+                n1, n2 = normals[f1], normals[f2]
+                angle = math.degrees(math.atan2(np.linalg.norm(np.cross(n1, n2)), np.dot(n1, n2)))
             if angle + 1e-10 >= crease_angle_deg:
                 reasons[edge1].add('crease')
                 reasons[edge2].add('crease')
