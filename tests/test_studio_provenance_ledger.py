@@ -3,6 +3,7 @@ import os
 import sys
 import tempfile
 import unittest
+from itertools import product
 from pathlib import Path
 from unittest.mock import patch
 
@@ -80,11 +81,11 @@ class LedgerTests(unittest.TestCase):
         first = record(self.ledger, self.root, **self.args)
         original = self.ledger.read_bytes()
         collision = {'\U0001f600': 1, '\ud83d\ude00': 2}
-        for field, value in (('request', {'nested': [collision]}),
-                             ('transforms', {'nested': [collision]}),
-                             ('review', {'nested': [collision]}),
-                             ('transforms', {'nested': ['\ud800']})):
+        for field, container, item in product(('request', 'transforms', 'review'),
+                                              (list, tuple), (collision, '\ud800')):
+            value = {'nested': container([item])}
             with self.subTest(field=field, value=value):
+                self.ledger.write_bytes(original)
                 args = dict(self.args, **{field: value})
                 with self.assertRaises(ValueError):
                     record(self.ledger, self.root, **args)
