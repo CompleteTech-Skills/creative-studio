@@ -117,6 +117,22 @@ class SupportSiteTests(unittest.TestCase):
         site = select_support_sites(vertices, [(0, 1, 2), (3, 4, 5)],
                                     buildplate_y=0, tip_gap=.25)['sites'][0]
         self.assertEqual(site['blocking_faces'], [])
+        self.assertEqual(site['status'], 'clear')
+        self.assertGreater(site['position'][0], x)
+        self.assertEqual(site['position'], (Fraction(1, 3), 3, 0))
+
+    def test_reported_centroid_keeps_pillar_clear_of_wall(self):
+        # The exact Z is just beyond the radius. Rounding it to float
+        # would put the edge of the reported pillar on the wall at Z = 0.
+        radius = 1 / 3
+        vertices = [(-1, 1, -1), (1, 1, -1), (0, 2, 3),
+                    (-1, .5, 0), (1, .5, 0), (0, 1, 0)]
+        site = select_support_sites(vertices, [(0, 1, 2), (3, 4, 5)],
+                                    buildplate_y=0, tip_gap=.5,
+                                    pillar_radius=radius)['sites'][0]
+        self.assertEqual(site['status'], 'clear')
+        self.assertGreater(site['position'][2], radius)
+        self.assertEqual(site['position'], (0, Fraction(4, 3), Fraction(1, 3)))
 
     def test_touching_and_separated_ledges(self):
         for height, expected in ((1.15, 'obstructed'), (1.150001, 'clear')):

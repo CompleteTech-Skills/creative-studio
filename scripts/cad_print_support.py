@@ -182,9 +182,12 @@ def select_support_sites(vertices, triangles, *, overhang_deg=45, buildplate_y=N
     and never sampled. Each remaining face contributes one centroid candidate;
     exceeding a work limit, including max_vertices, raises ValueError instead
     of silently truncating.
-    Clearance is the distance from the tip down to the highest potentially
-    intersecting surface (or the buildplate), conservatively bounded by triangle
-    vertex heights. ``blocking_faces`` identifies all possible intersections.
+    Each site's ``position`` is the exact centroid as three Fraction values.
+    Keep X and Z exact when placing a pillar, since rounding can move it
+    into contact with an obstruction. ``tip_y`` and ``clearance`` are float
+    approximations. Clearance is the distance from the tip down to the highest
+    potentially intersecting surface (or the buildplate), conservatively bounded
+    by triangle vertex heights. ``blocking_faces`` identifies all possible intersections.
     """
     max_triangles = _limit(max_triangles, 'max_triangles')
     max_samples = _limit(max_samples, 'max_samples')
@@ -273,7 +276,7 @@ def select_support_sites(vertices, triangles, *, overhang_deg=45, buildplate_y=N
         # round upward, so a touching surface cannot be skipped by rounding.
         height = Fraction(sum(grid[i][1] for i in faces[idx]), 3 * scale)
         xz = tuple(sum(projected[i][axis] for i in faces[idx]) // 3 for axis in (0, 1))
-        center = (xz[0] / scale, float(height), xz[1] / scale)
+        center = (Fraction(xz[0], scale), height, Fraction(xz[1], scale))
         exact_tip = height - Fraction(gap)
         try:
             tip = float(exact_tip)
