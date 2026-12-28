@@ -114,6 +114,9 @@ signed-axis chart and split at its seams; positions, triangle corner order, all
 other vertex attributes, morph deltas and mesh metadata are retained. Unused
 vertices are omitted. Input arrays are not modified. External per-vertex data,
 including skin weights stored separately from the mesh, is not remapped.
+Meshes with tangent attributes or tangent morph deltas are rejected: the new
+UVs require a compatible tangent basis and morph deltas, which this function
+does not compute.
 
 The function rejects degenerate or unrepresentable geometry, and uses
 `inspect_uvs` to reject out-of-range, degenerate or overlapping results. In

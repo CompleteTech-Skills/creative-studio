@@ -19,10 +19,15 @@ def box_project(mesh, margin=0.01):
     every side of each tile. A chart preserves aspect ratio. Faces that overlap
     within a projection are rejected rather than silently producing bad UVs.
     Vertex arrays and morph deltas are duplicated at signed-axis seams.
+    Tangent attributes and tangent morph deltas are unsupported because the
+    replacement UVs require a new tangent basis.
     """
     require(isinstance(margin, (int, float)) and not isinstance(margin, bool)
             and math.isfinite(margin) and 0 <= margin < 1/6,
             'UV_MARGIN', 'Margin must be finite and in [0, 1/6).')
+    require('TANGENT' not in mesh.attributes
+            and all('TANGENT' not in fields for fields in mesh.morphs.values()),
+            'UV_TANGENT', 'Mesh tangent attributes and tangent morph deltas must be removed or recomputed for the new UVs.')
     positions = np.asarray(mesh.positions)
     triangles = np.asarray(mesh.triangles)
     require(positions.ndim == 2 and positions.shape[1] == 3 and len(positions) > 0,

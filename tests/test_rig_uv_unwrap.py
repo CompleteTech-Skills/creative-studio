@@ -31,6 +31,24 @@ def cylinder(n=16):
 
 
 class BoxProjectionTests(unittest.TestCase):
+    def test_rejects_old_tangent_basis_and_morph_tangents(self):
+        # Old (y, x) UVs make +Y the tangent with negative handedness;
+        # the +Z projection instead maps U to +X.
+        for tangent_attribute, tangent_morph in ((True, False), (False, True), (True, True)):
+            with self.subTest(tangent_attribute=tangent_attribute, tangent_morph=tangent_morph):
+                mesh = Mesh('normal-mapped', np.array([[0., 0, 0], [1, 0, 0], [0, 1, 0]]),
+                            np.array([[0, 1, 2]]), attributes={
+                                'NORMAL': np.tile([0., 0, 1], (3, 1)),
+                                'TEXCOORD_0': np.array([[0., 0], [0, 1], [1, 0]])})
+                if tangent_attribute:
+                    mesh.attributes['TANGENT'] = np.tile([0., 1, 0, -1], (3, 1))
+                mesh.morphs = {'plain': {'POSITION': np.zeros((3, 3))}}
+                if tangent_morph:
+                    mesh.morphs['animated'] = {'POSITION': np.zeros((3, 3)),
+                                               'TANGENT': np.zeros((3, 3))}
+                with self.assertRaisesRegex(RigError, 'tangent'):
+                    box_project(mesh)
+
     def test_fixtures_and_determinism(self):
         for mesh in (cube(), cylinder()):
             with self.subTest(mesh=mesh.id):
