@@ -112,7 +112,7 @@ Run each from this skill's directory: `python scripts/doctor.py`. If the harness
 
 ## 3D document foundations
 
-Read [3D foundations](references/3d-foundations.md) before authoring separately versioned 3D documents. Each bounded foundation validates its own contracts; none is a complete generator, editor, scheduler or renderer.
+Read [3D foundations](references/3d-foundations.md) before writing versioned 3D documents. Each foundation validates its own contracts. None is a full generator, editor, scheduler or renderer.
 
 - **Animation:** `python scripts/animation3d.py validate --file FILE`; see [animation contracts](references/3d-animation-contracts.md) and [pose editing](references/3d-animation-poses.md).
 - **Scenes:** `python scripts/scene3d_contracts.py PROJECT_ROOT` and `python scripts/scene3d_edit.py`; see [Scene3D contracts](references/scene3d-contracts.md) and [service](references/scene3d-service.md).
@@ -120,7 +120,8 @@ Read [3D foundations](references/3d-foundations.md) before authoring separately 
 - **Materials** — Validate [PBR material presets](references/pbr-material-presets.md) with `python scripts/pbr_library_contracts.py validate --file FILE`.
 - **Cinematics:** `python scripts/cinematics3d_contracts.py --validate FILE`; see [cinematic contracts](references/cinematics3d-contracts.md).
 - **Cloth patterns:** `python scripts/cloth_pattern.py validate --file FILE`; see [cloth pattern contracts](references/cloth-pattern-contracts.md).
-- Use [studio gaffer rigs](references/lookdev-gaffer.md) to size and power lights from a subject's world bounding box.
+- [Studio gaffer rigs](references/lookdev-gaffer.md) size and power lights from world bounds.
+- [Generate HDR environments](references/lookdev-hdri.md).
 - See [Render3D image verification](references/render3d-verification.md) for independent PNG and EXR checks and their evidence limits.
 - [Archive and restore Render3D deliveries](references/render3d-archives.md).
 
