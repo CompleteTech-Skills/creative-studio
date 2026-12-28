@@ -15,10 +15,11 @@ import tempfile
 import numpy as np
 from PIL import Image
 
+from atomic_publish import _rename_no_replace
 from rig_models import Geometry, TextureImage, validate_geometry
 from model3d_interchange import export_mesh
 from rig_contracts import DEFAULT_LIMITS
-from rig_errors import atomic_bytes, require
+from rig_errors import require
 from rig_import import _decode_texture
 from uv_diagnostics import inspect_uvs
 
@@ -67,8 +68,10 @@ def pack_atlas(source: Geometry, size: tuple[int, int], padding_px: int = 0):
         with Image.open(BytesIO(img.data)) as picture:
             if picture.format != 'PNG':
                 raise ValueError('Base-color material image must be PNG')
-            if img.data[24:26] == b'\x10\x00':
-                raise ValueError('16-bit grayscale PNG is not supported')
+            # IHDR stores bit depth before color type. Pillow can expose
+            # 16-bit truecolor as RGB or RGBA even before conversion.
+            if img.data[24] == 16:
+                raise ValueError('16-bit PNG is not supported')
             dimensions = picture.size
         pixels = dimensions[0] * dimensions[1]
         require(0 < pixels <= 16_777_216 and (atlas_pixels + pixels) * 16 <= DEFAULT_LIMITS['memory_bytes'] // 2,
@@ -128,18 +131,21 @@ def pack_atlas(source: Geometry, size: tuple[int, int], padding_px: int = 0):
     return result, rects
 
 
-def export_atlas(source: Geometry, size: tuple[int, int], padding_px: int, glb_path, png_path):
-    """Write a shared-texture GLB and the identical standalone atlas PNG."""
-    glb_path, png_path = Path(glb_path), Path(png_path)
-    if glb_path.suffix.lower() != '.glb':
-        raise ValueError('Model destination must have a .glb extension')
-    if glb_path.resolve() == png_path.resolve() or (glb_path.exists() and png_path.exists() and glb_path.samefile(png_path)):
-        raise ValueError('Model and PNG destinations must be distinct')
+def export_atlas(source: Geometry, size: tuple[int, int], padding_px: int, destination: str | Path):
+    """Publish model.glb and its atlas.png together in a new directory."""
+    destination = Path(destination).absolute()
+    parent = destination.parent.resolve(strict=True)
+    destination = parent / destination.name
+    if destination.exists() or destination.is_symlink():
+        raise FileExistsError(destination)
+
     geometry, rects = pack_atlas(source, size, padding_px)
     # Interchange validates the encoded mesh by reimporting before publication.
-    with tempfile.TemporaryDirectory(prefix='.atlas-', dir=glb_path.absolute().parent) as temporary:
+    with tempfile.TemporaryDirectory(prefix='.atlas-', dir=parent) as temporary:
         staged = Path(temporary) / 'verified'
         export_mesh(geometry, staged, format='glb')
-        atomic_bytes(glb_path, (staged / 'model.glb').read_bytes())
-    atomic_bytes(png_path, geometry.images[0].data)
+        # The interchange manifest covers only the GLB, not this pair.
+        (staged / 'manifest.json').unlink()
+        (staged / 'atlas.png').write_bytes(geometry.images[0].data)
+        _rename_no_replace(staged, destination)
     return rects

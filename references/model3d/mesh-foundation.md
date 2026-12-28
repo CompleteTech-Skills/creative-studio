@@ -107,8 +107,10 @@ approval or an unwrap.
 
 `uv_pack.pack_atlas(geometry, (width, height), padding_px)` returns a new
 `Geometry` and pixel rectangles `(left, top, width, height)` in mesh order.
-`uv_pack.export_atlas(geometry, size, padding_px, glb_path, png_path)` writes
-that geometry as a GLB and the same PNG separately. Pillow and the rigging
+`uv_pack.export_atlas(geometry, size, padding_px, destination)` publishes
+`model.glb` and the identical embedded texture as `atlas.png` together in a
+new directory. The parent must exist. Publication fails if the destination
+already exists, even as an empty directory. Pillow and the rigging
 requirements are needed. The source geometry and images are left unchanged.
 
 The deterministic shelf layout retains each whole PNG at its original size,
@@ -119,8 +121,7 @@ UVs must be present and within the unit square; the packer checks them with
 `inspect_uvs`. Materials must have compatible identical non-texture properties,
 PNG base-color textures using TEXCOORD_0, and identical clamp-to-edge samplers.
 Other texture channels, transforms, extensions and incompatible samplers are
-rejected. 16-bit grayscale PNGs are rejected; convert them to 8-bit before
+rejected. The atlas uses 8-bit RGBA. Convert any 16-bit PNG to 8-bit before
 packing. Atlas and input images are subject to the native texture pixel and
-memory budgets. Output destinations must be distinct and the model must use
-the .glb extension. Transparent gutters do not replicate edge colors or guarantee freedom
-from filtering or mipmap bleed; review the result for the intended renderer.
+memory budgets. Transparent gutters do not replicate edge colors or guarantee
+freedom from filtering or mipmap bleed. Review the result for the intended renderer.

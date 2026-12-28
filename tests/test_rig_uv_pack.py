@@ -1,8 +1,10 @@
 import copy
 import io
+import struct
 import sys
 import tempfile
 import unittest
+import zlib
 from unittest.mock import patch
 from pathlib import Path
 
@@ -41,8 +43,9 @@ class AtlasTests(unittest.TestCase):
         g.meshes[0].attributes['TEXCOORD_0'][:] = [1., .25]
         g.meshes[1].attributes['TEXCOORD_0'][:] = [0., 1.]
         with tempfile.TemporaryDirectory() as td:
-            glb, png = Path(td)/'atlas.glb', Path(td)/'atlas.png'
-            export_atlas(g, (16, 8), 0, glb, png)
+            destination = Path(td) / 'packed'
+            export_atlas(g, (16, 8), 0, destination)
+            glb, png = destination / 'model.glb', destination / 'atlas.png'
             doc = read_gltf(glb)
             image = Image.open(png).convert('RGBA')
             for part, expected in zip(doc.json['meshes'], [(0, 60, 20, 255), (40, 0, 40, 255)]):
@@ -56,12 +59,10 @@ class AtlasTests(unittest.TestCase):
         g = fixture()
         g.meshes[0].positions[:, 0] += 2**24
         with tempfile.TemporaryDirectory() as td:
-            glb, png = Path(td)/'atlas.glb', Path(td)/'atlas.png'
-            glb.write_bytes(b'old glb'); png.write_bytes(b'old png')
+            destination = Path(td) / 'packed'
             with self.assertRaisesRegex(ValueError, 'Encoded'):
-                export_atlas(g, (24, 24), 0, glb, png)
-            self.assertEqual(glb.read_bytes(), b'old glb')
-            self.assertEqual(png.read_bytes(), b'old png')
+                export_atlas(g, (24, 24), 0, destination)
+            self.assertEqual(list(Path(td).iterdir()), [])
 
     def test_shared_attributes_are_remapped_independently(self):
         g = fixture()
@@ -88,26 +89,58 @@ class AtlasTests(unittest.TestCase):
         image = Image.fromarray(np.array([[16384, 49152]], dtype=np.uint16))
         data = io.BytesIO(); image.save(data, format='PNG')
         g.images[0] = TextureImage('gray', 'image/png', data.getvalue())
-        with self.assertRaisesRegex(ValueError, '16-bit grayscale'):
+        with self.assertRaisesRegex(ValueError, '16-bit'):
             pack_atlas(g, (24, 24))
 
-    def test_export_rejects_aliases_and_non_glb(self):
+    def test_16_bit_color_rejected_before_conversion(self):
+        def chunk(kind, data):
+            return (struct.pack('>I', len(data)) + kind + data
+                    + struct.pack('>I', zlib.crc32(kind + data)))
+
+        for color_type, channels in [(2, 3), (4, 2), (6, 4)]:
+            with self.subTest(color_type=color_type):
+                header = struct.pack('>IIBBBBB', 2, 1, 16, color_type, 0, 0, 0)
+                row = b'\0' + b'\x12\x00' * channels + b'\x12\xff' * channels
+                png = (b'\x89PNG\r\n\x1a\n' + chunk(b'IHDR', header)
+                       + chunk(b'IDAT', zlib.compress(row)) + chunk(b'IEND', b''))
+                g = fixture()
+                g.images[0] = TextureImage('precise', 'image/png', png)
+                with self.assertRaisesRegex(ValueError, '16-bit'):
+                    pack_atlas(g, (24, 24))
+
+    def test_export_preserves_existing_destinations(self):
         with tempfile.TemporaryDirectory() as td:
-            glb = Path(td) / 'atlas.glb'
-            glb.write_bytes(b'original')
-            png = Path(td) / 'atlas.png'
-            with self.assertRaisesRegex(ValueError, 'distinct'):
-                export_atlas(fixture(), (24, 24), 0, glb, glb)
-            try:
-                png.symlink_to(glb)
-            except (OSError, NotImplementedError):
-                pass
-            else:
-                with self.assertRaisesRegex(ValueError, 'distinct'):
-                    export_atlas(fixture(), (24, 24), 0, glb, png)
-            with self.assertRaisesRegex(ValueError, 'glb'):
-                export_atlas(fixture(), (24, 24), 0, Path(td) / 'atlas.gltf', png)
-            self.assertEqual(glb.read_bytes(), b'original')
+            destination = Path(td) / 'packed'
+            destination.write_bytes(b'original')
+            with self.assertRaises(FileExistsError):
+                export_atlas(fixture(), (24, 24), 0, destination)
+            self.assertEqual(destination.read_bytes(), b'original')
+            destination.unlink()
+            destination.mkdir()
+            for name in ('model.glb', 'atlas.png'):
+                artifact = destination / name
+                artifact.write_bytes(b'original')
+                with self.assertRaises(FileExistsError):
+                    export_atlas(fixture(), (24, 24), 0, destination)
+                self.assertEqual(list(destination.iterdir()), [artifact])
+                self.assertEqual(artifact.read_bytes(), b'original')
+                artifact.unlink()
+
+    def test_publication_race_preserves_empty_directory(self):
+        from atomic_publish import _rename_no_replace
+
+        def race(stage, target):
+            self.assertEqual({p.name for p in stage.iterdir()}, {'model.glb', 'atlas.png'})
+            target.mkdir()
+            _rename_no_replace(stage, target)
+
+        with tempfile.TemporaryDirectory() as td:
+            destination = Path(td) / 'packed'
+            with patch('uv_pack._rename_no_replace', side_effect=race):
+                with self.assertRaises(FileExistsError):
+                    export_atlas(fixture(), (24, 24), 0, destination)
+            self.assertEqual(list(Path(td).iterdir()), [destination])
+            self.assertEqual(list(destination.iterdir()), [])
 
     def test_pack_and_readback(self):
         source = fixture(); original = copy.deepcopy(source)
@@ -132,11 +165,13 @@ class AtlasTests(unittest.TestCase):
                       attributes={'TEXCOORD_0': np.concatenate([m.attributes['TEXCOORD_0'] for m in packed.meshes])})
         self.assertEqual(inspect_uvs(merged)['overlapping_triangle_pairs'], 0)
         with tempfile.TemporaryDirectory() as td:
-            path = Path(td)/'atlas.glb'; png = Path(td)/'atlas.png'
-            self.assertEqual(export_atlas(source, (24, 24), 2, path, png), rects)
+            destination = Path(td) / 'packed'
+            path, png = destination / 'model.glb', destination / 'atlas.png'
+            self.assertEqual(export_atlas(source, (24, 24), 2, destination), rects)
             self.assertEqual(png.read_bytes(), packed.images[0].data)
             doc = read_gltf(path)
             buffer, offset, length, _ = doc.view(doc.json['images'][0]['bufferView'])
+            self.assertEqual(buffer[offset:offset+length], png.read_bytes())
             image = Image.open(io.BytesIO(buffer[offset:offset+length])).convert('RGBA')
             self.assertEqual(len(doc.json['materials']), 1)
             for i, part in enumerate(doc.json['meshes']):
