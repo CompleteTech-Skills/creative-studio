@@ -19,6 +19,12 @@ def torso():
     return Geometry([Mesh('torso', vertices, faces)])
 
 
+def combined_body(first, second):
+    positions = np.vstack((first.positions, second.positions))
+    faces = np.vstack((first.triangles, second.triangles + len(first.positions)))
+    return Geometry([Mesh('combined', positions, faces)])
+
+
 def vest():
     # A front panel, with one embedded vertex, a near neighbor and a distant bevel.
     vertices = np.array([[0,0,.08],[.08,0,.13],[.16,0,.22],
@@ -34,7 +40,11 @@ class ClearanceTests(unittest.TestCase):
         second = deepcopy(first)
         second.id = 'second'
         second.positions += [1, 0, 0]
-        body = Geometry([first, second])
+        for body in (Geometry([first, second]), combined_body(first, second)):
+            with self.subTest(meshes=len(body.meshes)):
+                self.check_overlap(body, first, second)
+
+    def check_overlap(self, body, first, second):
         point = np.array([[0., 0., 0.]])
         item = Geometry([Mesh('item', point, np.empty((0, 3), dtype=int))])
 
@@ -46,9 +56,17 @@ class ClearanceTests(unittest.TestCase):
         self.assertEqual(report['unresolved'], [])
         # The corrected point must lie outside both boxes.
         p = result.meshes[0].positions[0]
-        for mesh in body.meshes:
+        for mesh in (first, second):
             low, high = mesh.positions.min(axis=0), mesh.positions.max(axis=0)
             self.assertTrue(np.any(p <= low) or np.any(p >= high))
+
+    def test_inward_component_cannot_hide_in_larger_body(self):
+        outer = torso().meshes[0]
+        inner = torso().meshes[0]
+        inner.positions *= .5
+        inner.triangles = inner.triangles[:, ::-1]
+        with self.assertRaisesRegex(ValueError, 'outward orientation'):
+            correct_clearance(vest(), combined_body(outer, inner), 0)
 
     def test_clear_vertex_beyond_thin_triangle(self):
         vertices = np.array([[0., 0., 0.], [1., 0., 0.],

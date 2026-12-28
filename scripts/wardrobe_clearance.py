@@ -12,6 +12,35 @@ import math
 import numpy as np
 
 
+def _face_components(faces):
+    """Group faces by shared edges, preserving input order for distance ties."""
+    edges = defaultdict(list)
+    for index, face in enumerate(faces):
+        for a, b in zip(face, np.roll(face, -1)):
+            edges[tuple(sorted((int(a), int(b))))].append((index, a < b))
+
+    neighbors = [[] for _ in faces]
+    for uses in edges.values():
+        if len(uses) != 2 or uses[0][1] == uses[1][1]:
+            raise ValueError('Body must be closed and consistently oriented')
+        (i, _), (j, _) = uses
+        neighbors[i].append(j)
+        neighbors[j].append(i)
+
+    seen = set()
+    for start in range(len(faces)):
+        if start in seen:
+            continue
+        component = [start]
+        seen.add(start)
+        for i in component:
+            for j in neighbors[i]:
+                if j not in seen:
+                    seen.add(j)
+                    component.append(j)
+        yield sorted(component)
+
+
 def _body_triangles(body):
     chunks = []
     for mesh in body.meshes:
@@ -22,22 +51,17 @@ def _body_triangles(body):
                 or not np.issubdtype(f.dtype, np.integer) or (f < 0).any()
                 or (f >= len(v)).any()):
             raise ValueError('Invalid body mesh')
-        edges = defaultdict(list)
-        for face in f:
-            for a, b in zip(face, np.roll(face, -1)):
-                edges[tuple(sorted((int(a), int(b))))].append((int(a), int(b)))
-        if any(len(e) != 2 or e[0] != e[1][::-1] for e in edges.values()):
-            raise ValueError('Body must be closed and consistently oriented')
-        tri = v[f]
-        cross = np.cross(tri[:, 1] - tri[:, 0], tri[:, 2] - tri[:, 0])
-        if np.any(np.linalg.norm(cross, axis=1) == 0):
-            raise ValueError('Degenerate body triangle')
-        # Translation to a local origin makes the volume test less cancellation-prone.
-        local = tri - v[0]
-        volume6 = np.einsum('ij,ij->i', local[:, 0], np.cross(local[:, 1], local[:, 2])).sum()
-        if not np.isfinite(volume6) or volume6 <= 0:
-            raise ValueError('Body must have outward orientation and positive volume')
-        chunks.append(tri)
+        for component in _face_components(f):
+            tri = v[f[component]]
+            cross = np.cross(tri[:, 1] - tri[:, 0], tri[:, 2] - tri[:, 0])
+            if np.any(np.linalg.norm(cross, axis=1) == 0):
+                raise ValueError('Degenerate body triangle')
+            # Translation to a local origin makes the volume test less cancellation-prone.
+            local = tri - tri[0, 0]
+            volume6 = np.einsum('ij,ij->i', local[:, 0], np.cross(local[:, 1], local[:, 2])).sum()
+            if not np.isfinite(volume6) or volume6 <= 0:
+                raise ValueError('Body must have outward orientation and positive volume')
+            chunks.append(tri)
     if not chunks:
         raise ValueError('Body is empty')
     return chunks
@@ -87,7 +111,7 @@ def _query(point, triangles):
 
 
 def _query_bodies(point, bodies):
-    """Return the most restrictive signed clearance among the body meshes."""
+    """Return the most restrictive signed clearance among all closed body components."""
     queries = (_query(point, triangles) for triangles in bodies)
     return min(queries, key=lambda q: -q[0] if q[3] else q[0])
 
