@@ -259,7 +259,9 @@ parent is moved during publication, the result remains in the pinned parent. The
 success report gives the requested destination separately; its destination is null
 if that path no longer identifies the published directory. A cleanup diagnostic
 on a success report means publication committed but cleanup failed; do not retry
-the operation as though it had failed. The private stage does not isolate hostile
+the operation as though it had failed. The demo reports nested cache and animation
+cleanup failures in `nested_cleanup_diagnostics`, both in its result and in
+`acceptance.json`. The private stage does not isolate hostile
 processes running as the same user. These publishers retain an empty
 `.physics-export-*` wrapper after success or failure when cleanup succeeds; it
 may retain contents if cleanup fails. The outer name is never removed because it

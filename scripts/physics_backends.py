@@ -298,7 +298,20 @@ def _write(path, payload):
         stream.write(payload)
 
 
-def _publish(destination, build_files):
+def _publish(stage, destination):
+    try:
+        from atomic_publish import _rename_no_replace
+    except ImportError as exc:
+        raise BackendError('PHYSICS_DEPENDENCY', 'Install the reviewed shared exclusive publication primitive (#198).') from exc
+    try:
+        _rename_no_replace(stage, destination)
+    except FileExistsError as exc:
+        raise BackendError('PHYSICS_DESTINATION_EXISTS', 'A destination created during staging was preserved.', category='invalid-input') from exc
+    except OSError as exc:
+        raise BackendError('PHYSICS_PUBLICATION_UNAVAILABLE', 'Exclusive output publication failed safely: '+str(exc), category='setup-error') from exc
+
+
+def _publish_inventory(destination, build_files):
     try:
         from physics_publication import DirectoryCleanupError, publish_checked_directory
     except ImportError as exc:
@@ -1574,7 +1587,7 @@ class BlenderBackend:
                             for item in result.files) and files['cache.json'] == canonical(cache),
                         'PHYSICS_CACHE_CORRUPT', 'Verified cache changed before publication.', category='cache-corruption')
                 return files
-        receipt, cleanup_diagnostic = _publish(destination, build_files)
+        receipt, cleanup_diagnostic = _publish_inventory(destination, build_files)
         return dict(status='baked-and-verified', destination=_published_path(requested, receipt),
                     requested_destination=str(requested), cleanup_diagnostic=cleanup_diagnostic,
                     cache_sha256=receipt['sha256']['cache.json'], world_sha256=result.world_sha256,
@@ -2260,7 +2273,8 @@ def export_animation(root, destination, *, format='native-transform-json'):
     except OSError:
         current = None
     return dict(status='exported', destination=current, requested_destination=str(requested),
-                cleanup_diagnostic=cleanup_diagnostic, sha256=receipt['sha256']['transforms.json'], format=format,
+                cleanup_diagnostic=cleanup_diagnostic, sha256=receipt['sha256']['transforms.json'],
+                metadata_sha256=receipt['sha256']['export.json'], format=format,
                 sample_count=len(states['samples']), fixture=manifest['fixture'], review_status='unreviewed')
 
 
@@ -2280,6 +2294,9 @@ def demonstrate(destination,backend):
             result_info['world_sha256'] = result.world_sha256
             cache_report=backend.bake(result,stage/'cache')
             export_report=backend.export_animation(stage/'cache',stage/'animation')
+            result_info['nested_cleanup_diagnostics'] = {name: diagnostic for name, diagnostic in
+                (('cache', cache_report['cleanup_diagnostic']), ('animation', export_report['cleanup_diagnostic']))
+                if diagnostic is not None}
             source=parse((prepared.root/'states.json').read_bytes())
             heights=[next(body for body in source['samples'][frame]['bodies'] if body['id']=='ball')['translation'][1] for frame in (0,12,48)]
             freefall_error=abs(heights[1]-(3-.5*9.81*.5**2))
@@ -2300,6 +2317,10 @@ def demonstrate(destination,backend):
                     {name for name in checked_files if name.startswith('sources/')} ==
                         {'sources/' + name for name in payloads} and
                     digest(checked_files['cache/cache.json']) == cache_report['cache_sha256'] and
+                    all(len(checked_files['cache/' + item['path']]) == item['bytes'] and
+                        digest(checked_files['cache/' + item['path']]) == item['sha256']
+                        for item in cache_manifest['files']) and
+                    digest(checked_files['animation/export.json']) == export_report['metadata_sha256'] and
                     digest(checked_files['animation/transforms.json']) == export_report['sha256'] == animation_metadata['sha256'] and
                     len(checked_files['animation/transforms.json']) == animation_metadata['bytes'] and
                     {name for name in checked_files if name.startswith('animation/')} ==
@@ -2312,6 +2333,7 @@ def demonstrate(destination,backend):
                 source_files=len(payloads),world_sha256=result.world_sha256,
                 native_source='Scene3D contract/hash closure plus genuine decoded OBJ meshes',
                 simulation_usage=result.usage,cache=cache_verification,cache_manifest_sha256=cache_report['cache_sha256'],
+                nested_cleanup_diagnostics=result_info['nested_cleanup_diagnostics'],
                 animation={**export_report, 'destination': 'animation' if export_report['destination'] else None,
                            'requested_destination': 'animation'},
                 numerical=dict(frames=[0,12,48],actual_heights_m=heights,continuous_freefall_error_m=freefall_error,
@@ -2324,9 +2346,10 @@ def demonstrate(destination,backend):
             require(_snapshot_workspace(stage) == checked_files, 'PHYSICS_CACHE_CORRUPT',
                     'Demonstration files changed before publication.', category='cache-corruption')
             return checked_files
-    receipt, cleanup_diagnostic = _publish(destination, build_files)
+    receipt, cleanup_diagnostic = _publish_inventory(destination, build_files)
     return dict(status='executed-and-verified', destination=_published_path(requested, receipt),
                 requested_destination=str(requested), cleanup_diagnostic=cleanup_diagnostic,
+                nested_cleanup_diagnostics=result_info['nested_cleanup_diagnostics'],
                 world_sha256=result_info['world_sha256'], fixture=True, review_status='unreviewed',
                 sample_count=world['frame_range']['end'])
 

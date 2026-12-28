@@ -42,6 +42,58 @@ class BakePublicationTests(unittest.TestCase):
             return self.backend.bake(self.result, self.dest)
         return physics.demonstrate(self.dest, self.backend)
 
+    def test_legacy_path_publication_and_conflict(self):
+        stage = self.root / 'stage'
+        stage.mkdir()
+        (stage / 'data').write_bytes(b'published')
+        physics._publish(stage, self.dest)
+        self.assertEqual((self.dest / 'data').read_bytes(), b'published')
+        stage.mkdir()
+        with self.assertRaises(physics.BackendError) as error:
+            physics._publish(stage, self.dest)
+        self.assertEqual(error.exception.report['code'], 'PHYSICS_DESTINATION_EXISTS')
+        self.assertTrue(stage.is_dir())
+        self.assertEqual((self.dest / 'data').read_bytes(), b'published')
+
+    def test_demo_rejects_tampering_before_first_snapshot(self):
+        snapshot = physics._snapshot_workspace
+        for name in ('animation/export.json', 'cache/states.json'):
+            with self.subTest(name=name):
+                self.dest = self.root / name.split('/')[0]
+                def tamper(root):
+                    files = snapshot(root)
+                    if name in files and 'animation/export.json' in files:
+                        if name == 'animation/export.json':
+                            metadata = json.loads(files[name])
+                            metadata['review_status'] = 'approved'
+                            files[name] = physics.canonical(metadata)
+                        else:
+                            files[name] = b'damaged cache'
+                    return files
+                with patch.object(physics, '_snapshot_workspace', side_effect=tamper):
+                    with self.assertRaises(physics.BackendError) as error:
+                        self.publish('demo')
+                self.assertEqual(error.exception.report['code'], 'PHYSICS_CACHE_CORRUPT')
+                self.assertFalse(self.dest.exists())
+
+    def test_demo_reports_only_nested_cache_cleanup_failure(self):
+        clear = atomic_publish._clear_private_directory_fd
+        calls = []
+        def fail_first(fd):
+            calls.append(fd)
+            if len(calls) == 1:
+                raise OSError(errno.EIO, 'cache cleanup failed')
+            return clear(fd)
+        with patch.object(atomic_publish, '_clear_private_directory_fd', side_effect=fail_first):
+            report = self.publish('demo')
+        self.assertEqual(report['status'], 'executed-and-verified')
+        self.assertIsNone(report['cleanup_diagnostic'])
+        self.assertIn('cache cleanup failed', report['nested_cleanup_diagnostics']['cache'])
+        self.assertNotIn('animation', report['nested_cleanup_diagnostics'])
+        acceptance = json.loads((self.dest / 'acceptance.json').read_bytes())
+        self.assertEqual(acceptance['nested_cleanup_diagnostics'], report['nested_cleanup_diagnostics'])
+        self.assertEqual(physics.verify_cache(self.dest / 'cache')['status'], 'hash-and-contract-verified')
+
     def test_complete_results_and_moved_stage(self):
         rename = publication.rename_no_replace_at
         for kind in ('bake', 'demo'):
