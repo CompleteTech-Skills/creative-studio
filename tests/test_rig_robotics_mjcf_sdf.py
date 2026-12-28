@@ -94,6 +94,46 @@ class MjcfWriterTests(unittest.TestCase):
         for actual, expected in zip(rotate(iq, (0, 1, 0)), (0, 0, 1)):
             self.assertAlmostEqual(actual, expected, delta=1e-8)
 
+    def test_moving_body_minimum(self):
+        tiny = 1e-20
+        below = math.nextafter(1e-15, 0)
+        cases = [(tiny, (tiny,) * 3), (below, (1, 1, 1))]
+        for axis in range(3):
+            moments = [1, 1, 1]
+            moments[axis] = below
+            cases.append((1, moments))
+        for mass, inertia in cases:
+            with self.subTest(mass=mass, inertia=inertia):
+                root = self.arm()
+                leaf = root.children[0]
+                leaf.mass, leaf.inertia = mass, inertia
+                with self.assertRaisesRegex(ValueError, 'mjMINVAL'):
+                    write_mjcf(root)
+        for value in (1e-15, 2e-15):
+            root = self.arm()
+            leaf = root.children[0]
+            leaf.mass, leaf.inertia = value, (value,) * 3
+            inertial = ET.fromstring(write_mjcf(root)).find('./worldbody/body/body/inertial')
+            self.assertEqual(numbers(inertial, 'mass'), (value,))
+            self.assertEqual(numbers(inertial, 'diaginertia'), (value,) * 3)
+
+    def test_minimum_requires_one_qualifying_body_in_each_moving_group(self):
+        root = self.arm()
+        root.mass = 1e-20
+        # The hinged arm cannot supply mass to its sliding parent.
+        with self.assertRaisesRegex(ValueError, 'mjMINVAL'):
+            write_mjcf(root)
+        fixed = Link('fixed', (0, 0, 0), (0, 0, 0, 1), 1, (1e-20,) * 3)
+        root.children.append(fixed)
+        # Mass and inertia on separate welded bodies do not suffice.
+        with self.assertRaisesRegex(ValueError, 'mjMINVAL'):
+            write_mjcf(root)
+        fixed.children.append(Link('tip', (0, 0, 0), (0, 0, 0, 1), 1, (1, 1, 1)))
+        self.assertIsNotNone(ET.fromstring(write_mjcf(root)).find(".//body[@name='tip']"))
+        fixed.children.clear()
+        root.joint = None
+        write_mjcf(root)  # World-fixed bodies have no moving-body minimum.
+
     def test_invalid_physics_and_geometry(self):
         for field, value in [('mass', 0), ('mass', float('nan')), ('inertia', (1, 1, 3)),
                              ('inertia', (0, 1, 1)), ('rotation', (0, 0, 0, 0)),

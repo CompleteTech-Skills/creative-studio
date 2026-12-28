@@ -16,6 +16,7 @@ from rig_math import BLENDER_FROM_CANONICAL, matrix_quaternion, qmatrix
 
 MAX_LINKS = 1024
 MAX_DEPTH = 128
+_MJ_MINVAL = 1e-15
 _BASIS = BLENDER_FROM_CANONICAL[:3, :3]
 
 
@@ -78,9 +79,10 @@ def write_mjcf(root: Link) -> str:
     ET.SubElement(document, 'compiler', angle='radian')
     world = ET.SubElement(document, 'worldbody')
     seen_objects, link_names, joint_names = set(), {'world'}, set()
-    pending = [(root, world, 1)]
+    undersized = set()
+    pending = [(root, world, 1, None)]
     while pending:
-        link, parent, depth = pending.pop()
+        link, parent, depth, moving_body = pending.pop()
         if not isinstance(link, Link) or depth > MAX_DEPTH or len(seen_objects) >= MAX_LINKS:
             raise ValueError('invalid or oversized link tree')
         if id(link) in seen_objects:
@@ -100,6 +102,13 @@ def write_mjcf(root: Link) -> str:
         inertia = _values(link.inertia, 3, 'inertia')
         if mass <= 0 or any(x <= 0 for x in inertia) or any(inertia[i] > inertia[(i+1)%3] + inertia[(i+2)%3] for i in range(3)):
             raise ValueError('invalid mass or principal moments')
+        # MuJoCo CheckBodyMassInertia requires one qualifying body per welded
+        # group. A joint starts a new group, even below another moving body.
+        if link.joint is not None:
+            moving_body = name
+            undersized.add(moving_body)
+        if moving_body is not None and mass >= _MJ_MINVAL and min(inertia) >= _MJ_MINVAL:
+            undersized.discard(moving_body)
         center = _values(link.center, 3, 'center')
         body = ET.SubElement(parent, 'body', name=name, pos=_text(_BASIS @ translation),
                              quat=_quat(_BASIS @ qmatrix(rotation) @ _BASIS.T))
@@ -127,5 +136,7 @@ def write_mjcf(root: Link) -> str:
                           axis=_text(_BASIS @ (axis / length)), limited='true', range=_text(limits))
         if not isinstance(link.children, (tuple, list)) or len(link.children) > MAX_LINKS:
             raise ValueError('invalid children')
-        pending.extend((child, body, depth + 1) for child in reversed(link.children))
+        pending.extend((child, body, depth + 1, moving_body) for child in reversed(link.children))
+    if undersized:
+        raise ValueError(f"moving body {min(undersized)!r} lacks mass or inertia meeting mjMINVAL")
     return ET.tostring(document, encoding='unicode')
