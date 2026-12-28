@@ -1,4 +1,5 @@
 """Sampled NLA rotation composition, checked on all three basis vectors."""
+from itertools import product
 import math
 from pathlib import Path
 import sys
@@ -36,6 +37,21 @@ class SampledRotationTests(unittest.TestCase):
         for weight in (0, .5, 1):
             expected = qmatrix(axis_angle([0, 0, 1], math.radians(-10 + 22 * weight)))
             self.assert_orientation(compose_rotation(a, b, weight, 'REPLACE'), expected)
+
+    def test_half_turn_midpoint_is_independent_of_input_signs(self):
+        identity = np.array([0, 0, 0, 1])
+        x_turn = np.array([1, 0, 0, 0])
+        for reference, axis in ((identity, [1, 0, 0]), (x_turn, [0, 1, 0]), (x_turn, [0, 0, 1])):
+            edited = qmul(reference, [*axis, 0])
+            midpoint = qmatrix(axis_angle(axis, math.pi / 2))
+            for u, e in product((1, -1), repeat=2):
+                with self.subTest(mode='REPLACE', axis=axis, u=u, e=e):
+                    result = compose_rotation(u * reference, e * edited, .5, 'REPLACE')
+                    self.assert_orientation(result, qmatrix(reference) @ midpoint)
+                for b in (1, -1):
+                    with self.subTest(mode='ADD', axis=axis, u=u, e=e, b=b):
+                        result = compose_rotation(u * identity, e * edited, .5, 'ADD', base=b * reference)
+                        self.assert_orientation(result, midpoint)
 
     def test_smoothstep_sampled_transition(self):
         underlying = axis_angle([1, 0, 0], .4)

@@ -5,6 +5,8 @@ column-vector convention. For ADD, the local delta is inverse(base) * edited;
 we SLERP identity to that delta and postmultiply underlying by the result.
 Thus the delta acts in the underlying rotation's local frame. REPLACE SLERPs
 underlying to edited on the shortest arc. Quaternion signs are immaterial.
+At an exact half-turn, choose the local axis whose first nonzero XYZ
+component is positive.
 """
 from __future__ import annotations
 
@@ -31,9 +33,11 @@ def compose_rotation(underlying: Sequence[float], edited: Sequence[float],
             'RIG_NLA_WEIGHT', 'Blend weight must be finite and in [0, 1].')
     underlying = quaternion(underlying, strict=True)
     edited = quaternion(edited, strict=True)
-    if mode == 'REPLACE':
-        return slerp(underlying, edited, weight)
-    require(base is not None, 'RIG_NLA_BASE', 'Additive rotation requires a base sample.')
-    base = quaternion(base, strict=True)
-    delta = quaternion(qmul(qinverse(base), edited))
+    reference = underlying
+    if mode == 'ADD':
+        require(base is not None, 'RIG_NLA_BASE', 'Additive rotation requires a base sample.')
+        reference = quaternion(base, strict=True)
+    delta = quaternion(qmul(qinverse(reference), edited))
+    if delta[3] == 0 and next(c for c in delta[:3] if c != 0) < 0:
+        delta = -delta
     return quaternion(qmul(underlying, slerp(IDENTITY_Q, delta, weight)))
