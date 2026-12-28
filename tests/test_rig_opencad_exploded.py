@@ -107,6 +107,55 @@ class ExplodedTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'finite'):
             explode([{'id': 'a', 'bounds': huge}, {'id': 'b', 'bounds': huge}])
 
+    def test_radial_direction_at_translated_origin(self):
+        for y in (0, 2**53):
+            with self.subTest(y=y):
+                parts = [
+                    {"id": "a", "bounds": [[0, y, 0], [1, y + 8, 1]]},
+                    {"id": "b", "bounds": [[0, y, 0], [1, y + 6, 1]]},
+                ]
+                result = explode(parts, clearance=2)
+                self.assertEqual(result["offsets"]["b"], [0, -8, 0])
+                self.assertEqual(result["unresolved"], [])
+
+    def test_radial_direction_for_exact_tie(self):
+        y = 2**54
+        # Both centers are y + 6, but converting b's faces to floats
+        # gives [y, y + 8] and makes its center appear lower.
+        parts = [
+            {"id": "a", "bounds": [[0, y, 0], [1, y + 12, 1]]},
+            {"id": "b", "bounds": [[0, y + 2, 0], [1, y + 10, 1]]},
+        ]
+        self.assertEqual(explode(parts, clearance=2)["offsets"]["b"], [3, 0, 0])
+
+    def test_radial_direction_after_group_translation(self):
+        y = 2**53
+        box = [[0, 0, 0], [1, 8, 1]]
+        parts = [
+            {"id": "wall", "bounds": [[0, 0, 0], [1, y - 2, 1]]},
+            {"id": "group", "bounds": box, "axis": [0, 1, 0]},
+            {"id": "a", "parent": "group", "bounds": box},
+            {"id": "b", "parent": "group", "bounds": [[0, 1, 0], [1, 8, 1]]},
+        ]
+        # The inherited offset rounds both low faces to y. The exact
+        # centers still differ, so b must continue along positive Y.
+        result = explode(parts, clearance=2)
+        self.assertEqual(result["offsets"]["a"], [0, y, 0])
+        self.assertEqual(result["offsets"]["b"], [0, y + 10, 0])
+        self.assertEqual(result["unresolved"], [])
+
+    def test_radial_direction_at_extreme_scales(self):
+        # Twice the center difference can exceed the float range, or the
+        # center difference itself can be smaller than the least subnormal.
+        for size, lo, hi in ((2.0**1020, -12, 12), (math.ulp(0.0), -1, 2)):
+            with self.subTest(size=size):
+                parts = [
+                    {"id": "a", "bounds": [[0, lo * size, 0], [1, size, 1]]},
+                    {"id": "b", "bounds": [[0, -size, 0], [1, hi * size, 1]]},
+                ]
+                result = explode(parts, clearance=size)
+                self.assertEqual(result["offsets"]["b"], [0, 3 * size, 0])
+
     def test_clearance_at_translated_origin(self):
         box = [[1000, 0, 0], [1001, 1, 1]]
         for axis in (None, [-1, 0, 0], [2, 1, 0]):

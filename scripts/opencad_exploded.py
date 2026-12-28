@@ -47,6 +47,19 @@ def _midpoint(a, b):
     return a / 2 + b / 2
 
 
+def _radial_direction(a, b):
+    # Twice the center difference stays exact even when the two midpoints
+    # round to the same float. Scale before conversion to avoid overflow.
+    delta = [(b_lo.exact + b_hi.exact) - (a_lo.exact + a_hi.exact)
+             for a_lo, a_hi, b_lo, b_hi in zip(*a, *b)]
+    scale = max(map(abs, delta))
+    if not scale:
+        return (1.0, 0.0, 0.0)
+    scaled = [float(x / scale) for x in delta]
+    length = math.hypot(*scaled)
+    return tuple(x / length for x in scaled)
+
+
 def _retry_limit(initial, component, clearance):
     """Largest float within one extra clearance along the limiting axis."""
     limit = Fraction(initial) + Fraction(clearance) / abs(Fraction(component))
@@ -189,17 +202,7 @@ def explode(parts, factor=1.0, *, clearance=0.01, max_moves=10000):
                         continue
                     direction = nodes[key]['axis']
                     if direction is None:
-                        # Halve before subtracting to avoid overflow for opposite
-                        # large centers; normalization is unchanged by scaling.
-                        delta = [_midpoint(b[0][i].rounded, b[1][i].rounded) / 2 -
-                                 _midpoint(a[0][i].rounded, a[1][i].rounded) / 2 for i in range(3)]
-                        scale = max(map(abs, delta))
-                        if scale:
-                            unit = [x / scale for x in delta]
-                            length = math.hypot(*unit)
-                            direction = tuple(x / length for x in unit)
-                        else:
-                            direction = (1.0, 0.0, 0.0)
+                        direction = _radial_direction(a, b)
                     distances = []
                     for i, component in enumerate(direction):
                         if not component:
