@@ -64,17 +64,49 @@ class BlockerPlacementTests(unittest.TestCase):
                                                      [0, .2, 0]), expected)
 
     def test_extreme_clip_ranges_contact_and_gap(self):
-        for near, far, contact, outside in ((1., 1.01, 1., 1. - 1e-12),
-                                            (.001, 100000., 100000., 100000.005)):
+        # Each case gives depth, expected intersection and whether the
+        # projection alone leaves the result ambiguous.
+        for near, far, cases in (
+                (1., 1.01, [(1., True, False), (1. - 1e-12, False, False)]),
+                (.001, 100000., [(100000., True, True), (100000.001, False, True),
+                                 (100000.005, False, False)])):
             projection = np.eye(4)
             projection[2] = [0, 0, -(far + near)/(far - near), -2*far*near/(far - near)]
             projection[3] = [0, 0, -1, 0]
             for scale in (1e-12, 1., 1e12):
                 self.projection = projection * scale
-                for depth, expected in ((contact, True), (outside, False)):
+                for depth, expected, ambiguous in cases:
                     with self.subTest(near=near, far=far, scale=scale, depth=depth):
-                        self.assertEqual(self.intersects([0, 0, -depth], [.2, 0, 0],
-                                                         [0, .2, 0]), expected)
+                        args = ([0, 0, -depth], [.2, 0, 0], [0, .2, 0],
+                                self.world, self.projection)
+                        self.assertEqual(blocker_intersects_frustum(
+                            *args, clip_distances=(near, far)), expected)
+                        if ambiguous:
+                            with self.assertRaisesRegex(ValueError, 'ambiguous depth'):
+                                blocker_intersects_frustum(*args)
+                        else:
+                            self.assertEqual(blocker_intersects_frustum(*args), expected)
+
+    def test_ambiguous_orthographic_near_plane(self):
+        near, far = .001, 100000.
+        projection = np.eye(4)
+        projection[2] = [0, 0, -2/(far-near), -(far+near)/(far-near)]
+        for gap in (0., 1e-11):
+            args = ([0, 0, -near + gap], [.2, 0, 0], [0, .2, 0], self.world, projection)
+            with self.assertRaisesRegex(ValueError, 'ambiguous depth'):
+                blocker_intersects_frustum(*args)
+            self.assertEqual(blocker_intersects_frustum(
+                *args, clip_distances=(near, far)), gap == 0)
+
+        # An uncertain endpoint does not make a clear crossing ambiguous.
+        self.assertTrue(blocker_intersects_frustum(
+            [0, 0, -near - .1], [.2, 0, 0], [0, .2, .1], self.world, projection))
+
+    def test_invalid_clip_distances(self):
+        for clips in ((1, 11), (10, 1), (0, 10), (1, math.inf), (1,)):
+            with self.subTest(clips=clips), self.assertRaises(ValueError):
+                blocker_intersects_frustum([0, 0, -2], [.2, 0, 0], [0, .2, 0],
+                                           self.world, self.projection, clip_distances=clips)
 
     def test_translated_rotated_camera(self):
         angle = math.pi / 2
