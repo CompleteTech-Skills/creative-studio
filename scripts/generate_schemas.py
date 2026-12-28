@@ -52,6 +52,7 @@ def build():
         '$defs':{'identity':identity,'source':source,'annotation':annotation},
         'oneOf':[{'$ref':'#/$defs/'+name} for name in ('identity','source','annotation')]}
     from style_registry import catalog_schema
+    from botany_contracts import schemas as botany_schemas
     from decomposition_spec import schemas as decomposition_schemas
     from decomposition_foreground import RECEIPT as foreground_receipt
     from rig_contracts import schemas as rig_schemas
@@ -74,6 +75,7 @@ def build():
     from vector_clip2d_contracts import schemas as vector_clip2d_schemas
     from continuity_capabilities import schemas as continuity_capability_schemas
     return {ROOT/'profiles/profile.schema.json':profile,ROOT/'profiles/asset-inputs.schema.json':inputs,
+            **{ROOT / 'profiles' / name: value for name, value in botany_schemas().items()},
             ROOT/'profiles/style-catalog.schema.json':catalog_schema(),
             **{ROOT / 'profiles' / name: value for name, value in decomposition_schemas().items()},
             ROOT / 'profiles/decomposition-foreground.schema.json': {

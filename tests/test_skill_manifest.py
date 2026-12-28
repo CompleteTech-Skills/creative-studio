@@ -126,11 +126,26 @@ class SkillManifestTests(unittest.TestCase):
         entries = [line for line in self.skill.splitlines() if line.startswith('- **Materials**')]
         self.assertEqual(len(entries), 1)
         self.assertIn(entries[0], foundations.splitlines())
-        self.assertIn('references/pbr-material-presets.md', local_links(entries[0]))
+        links = local_links(entries[0])
+        self.assertEqual(links.count('references/pbr-material-presets.md'), 1)
+        self.assertEqual(links.count('references/lookdev-procedural-textures.md'), 1)
+        self.assertIn('python scripts/pbr_library_contracts.py validate --file', entries[0])
 
     def test_models_link_to_ply_guide(self):
         models = next(line for line in self.skill.splitlines() if line.startswith('- **Models:**'))
         self.assertIn('references/model3d/ply.md', local_links(models))
+
+    def test_plant_validation_in_3d_foundations(self):
+        section = self.skill.split('## 3D document foundations\n', 1)[1].split('\n## ', 1)[0]
+        entries = [line for line in section.splitlines() if 'references/botany-contracts.md' in local_links(line)]
+        self.assertEqual(len(entries), 1)
+        self.assertIn('python scripts/botany.py validate --file FILE', entries[0])
+
+    def test_plant_validation_in_capabilities(self):
+        rows = [line for line in read('docs/capabilities.md').splitlines()
+                if '../references/botany-contracts.md' in local_links(line)]
+        self.assertEqual(len(rows), 1)
+        self.assertIn('| Contract only | `botany.py validate --file FILE` |', rows[0])
 
     def test_local_links_resolve(self):
         for document in ('SKILL.md', *('references/' + guide for guide in REFERENCE_GUIDES)):
