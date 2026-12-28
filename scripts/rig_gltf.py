@@ -492,7 +492,8 @@ def _export_geometry(builder: GltfBuilder, geometry, *, weights=None, bone_nodes
         if isinstance(value, dict):
             extensions = value.get('extensions')
             if isinstance(extensions, dict):found.update(extensions)
-            pending.extend(value.values())
+            # extras holds application data, even when it contains an 'extensions' key.
+            pending.extend(child for key, child in value.items() if key != 'extras')
         elif isinstance(value, list):
             pending.extend(value)
     used = list(dict.fromkeys([*builder.json.get('extensionsUsed', []), *geometry.extensions_used]))

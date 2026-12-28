@@ -65,6 +65,21 @@ class ExportExtensionsTests(unittest.TestCase):
         self.assertEqual(builder.json['extensionsUsed'], ['VENDOR_nested', 'VENDOR_sampler', 'VENDOR_texture'])
         self.assertEqual(builder.json['extensionsRequired'], ['VENDOR_required'])
 
+    def test_extras_survive_export_without_declaring_metadata_as_extensions(self):
+        metadata = {'extensions': {'editorSettings': {}},
+                    'history': [{'extensions': {'previousSettings': {}}}]}
+        self.geometry.materials = [{'extras': metadata}]
+        self.geometry.textures[0]['extras'] = metadata
+        self.geometry.samplers[0]['extras'] = metadata
+        for export, model in ((export_geometry, self.geometry), (export_gltf, self.rig)):
+            with self.subTest(export=export.__name__):
+                path = Path(self.temp.name) / (export.__name__ + '-extras.glb')
+                export(model, path)
+                doc = read_gltf(path).json
+                for key in ('materials', 'textures', 'samplers'):
+                    self.assertEqual(doc[key][0]['extras'], metadata)
+                self.assertNotIn('extensionsUsed', doc)
+
     def test_plain_material_omits_declaration_and_validation_still_runs(self):
         self.geometry.materials = [{}]
         self.geometry.textures = []
