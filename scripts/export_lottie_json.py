@@ -25,6 +25,18 @@ def _multiply(left, right):
     return [a*e+c*f, b*e+d*f, a*g+c*h, b*g+d*h]
 
 
+def _translation_error(anchor, position, scale, rotation, expected):
+    # Recover position - R*S*anchor without rounding away the error itself.
+    angle = math.radians(rotation)
+    cosine, sine = Fraction(math.cos(angle)), Fraction(math.sin(angle))
+    px, py = anchor
+    x = Fraction(scale[0])*px/100
+    y = Fraction(scale[1])*py/100
+    actual = [Fraction(position[0]) - cosine*x + sine*y,
+              Fraction(position[1]) - sine*x - cosine*y]
+    return [v - target for v, target in zip(actual, expected)]
+
+
 def _similar(matrix):
     a, b, c, d = matrix
     x, y = math.hypot(a, b), math.hypot(c, d)
@@ -83,7 +95,9 @@ def export_lottie(rig, profile):
             previous = bone
     x, y, width, height = rig['view_box']
     fit = min(profile['width']/width, profile['height']/height)
-    offset = [(profile['width']-width*fit)/2 - x*fit, (profile['height']-height*fit)/2 - y*fit]
+    if not math.isfinite(fit):
+        raise ValueError('Non-finite view box fit')
+    padding = [(profile['width']-width*fit)/2, (profile['height']-height*fit)/2]
     local = {}
     for bone in rig['bones']:
         a, b, c, d, e, f = bone['matrix']
@@ -91,12 +105,14 @@ def export_lottie(rig, profile):
         # Even tiny discarded shear can be magnified by an ancestor. Require
         # exactly orthogonal input columns, using exact arithmetic on the input
         # numbers so cancellation or underflow cannot hide a nonzero dot product.
-        dot = Fraction(a)*Fraction(c) + Fraction(b)*Fraction(d)
-        if not sx or dot:
+        fa, fb, fc, fd = map(Fraction, (a, b, c, d))
+        determinant = fa*fd - fb*fc
+        if not determinant or fa*fc + fb*fd:
             raise ValueError('Sheared or singular bone transform is unsupported')
-        sy = (a*d-b*c)/sx
-        if not sy:
-            raise ValueError('Singular bone transform is unsupported')
+        # A subnormal determinant can retain its sign but lose most of its precision.
+        sy = math.hypot(c, d)
+        if determinant < 0:
+            sy = -sy
         local[bone['id']] = (sx, sy, math.degrees(math.atan2(b, a)))
     def world(bone_id):
         matrix = [fit, 0, 0, fit]
@@ -120,13 +136,35 @@ def export_lottie(rig, profile):
     for bone in rig['bones']:
         a, b, c, d, e, f = bone['matrix']
         px, py = bone['pivot']
-        position = [a*px+c*py+e, b*px+d*py+f]
         sx, sy, rotation = local[bone['id']]
+        translation = [Fraction(e), Fraction(f)]
+        pivot = [a*px+c*py, b*px+d*py]
         if bone['parent'] is None:
-            position = [position[i]*fit+offset[i] for i in range(2)]
+            # Subtract the view origin before scaling to preserve centering.
+            translation = [(v - Fraction(origin))*Fraction(fit) + Fraction(pad)
+                           for v, origin, pad in zip(translation, (x, y), padding)]
+            pivot = [v*fit for v in pivot]
             sx, sy = sx*fit, sy*fit
+        try:
+            position = [v + float(t) for v, t in zip(pivot, translation)]
+        except OverflowError as exc:
+            raise ValueError('Non-finite bone translation') from exc
+        scale = [sx*100, sy*100]
+        if not all(map(math.isfinite, position + scale)):
+            raise ValueError('Non-finite bone transform')
+        dx, dy = _translation_error(bone['pivot'], position, scale, rotation, translation)
+        if bone['parent'] is not None and (dx or dy):
+            # Only ancestors magnify this error. Root positions already include fit.
+            parent = world(bone['parent'])
+            if not all(map(math.isfinite, parent)):
+                raise ValueError('Non-finite parent transform')
+            u, v, w, z = map(Fraction, parent)
+            dx, dy = u*dx + w*dy, v*dx + z*dy
+        # Bound displacement to one thousandth of a composition pixel per layer.
+        if dx*dx + dy*dy > Fraction(1, 1_000_000):
+            raise ValueError('Bone translation loses precision at composition scale')
         layer = {'ty': 4, 'ind': indices[bone['id']], 'nm': names[bone['id']],
-                 'ks': _transform(bone['pivot'][:], position, [sx*100, sy*100], rotation),
+                 'ks': _transform(bone['pivot'][:], position, scale, rotation),
                  'ip': 0, 'op': 1, 'st': 0, 'sr': 1,
                  'shapes': [_shape(path) for path in reversed(rig['paths']) if path['bone'] == bone['id']]}
         if bone['parent'] is not None:

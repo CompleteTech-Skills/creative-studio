@@ -137,6 +137,51 @@ class LottieTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'Fixed stroke'):
             export_lottie(rig, profile)
 
+    def test_pivot_rounding_amplified_by_ancestors(self):
+        rig, profile = fixtures()
+        rig['paths'] = [rig['paths'][1]]
+        rig['paths'][0]['stroke'] = None
+        body, head = rig['bones']
+        body.update(pivot=[0, 0], matrix=[1e6, 0, 0, 1e6, 0, 0])
+        zoom = dict(body, id='zoom', parent='body', svg_id=None)
+        joint = dict(body, id='joint', parent='zoom', svg_id=None,
+                     pivot=[1e6, 0], matrix=[1, 0, 0, 1, 4e-11, 0])
+        head.update(parent='joint', pivot=[0, 0], matrix=[1e-12, 0, 0, 1e-12, 0, 0])
+        rig['bones'] = [body, zoom, joint, head]
+        # Losing the joint offset moves the face center from x=140 to x=100.
+        with self.assertRaisesRegex(ValueError, 'translation'):
+            export_lottie(rig, profile)
+
+    def test_root_pivot_rounding_amplified_by_fit(self):
+        rig, profile = fixtures()
+        rig['view_box'] = [0, 0, 2e-10, 2.4e-10]
+        rig['bones'][0].update(pivot=[0, 1e6], matrix=[1, 0, 0, 1, 0, 4e-11])
+        with self.assertRaisesRegex(ValueError, 'translation'):
+            export_lottie(rig, profile)
+
+    def test_large_view_box_origin_preserves_centering(self):
+        rig, profile = fixtures()
+        rig['view_box'] = [1e6, 0, 2e-10, 4.8e-10]
+        rig['paths'] = [rig['paths'][1]]
+        head = rig['bones'][1]
+        rig['bones'] = [head]
+        head.update(parent=None, pivot=[0, 0], matrix=[2e-12, 0, 0, 2e-12, 1e6, 0])
+        position = export_lottie(rig, profile)['layers'][0]['ks']['p']['k']
+        self.assertAlmostEqual(position[0], 50)
+
+    def test_fitted_scales_with_subnormal_determinant(self):
+        rig, profile = fixtures()
+        rig['view_box'] = [0, 0, 4e-160, 4.8e-160]
+        rig['paths'] = [rig['paths'][1]]
+        head = rig['bones'][1]
+        rig['bones'] = [head]
+        for sign in (1, -1):
+            with self.subTest(sign=sign):
+                head.update(parent=None, pivot=[0, 0], matrix=[2e-162, 0, 0, sign*2e-162, 0, 0])
+                scale = export_lottie(rig, profile)['layers'][0]['ks']['s']['k']
+                self.assertAlmostEqual(scale[0], 100)
+                self.assertAlmostEqual(scale[1], sign*100)
+
     def test_small_shear_amplified_by_parent(self):
         rig, profile = fixtures()
         rig['paths'] = [rig['paths'][1]]
