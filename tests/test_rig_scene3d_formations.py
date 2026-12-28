@@ -57,6 +57,20 @@ class FormationTests(unittest.TestCase):
         a, b = (slot['position'] for slot in slots)
         self.assertGreaterEqual(math.hypot(a[0] - b[0], a[2] - b[2]), .6)
 
+    def test_wedge_retries_when_rounding_erases_backward_offset(self):
+        actors = [{'id': 'a', 'radius': .5}, {'id': 'b', 'radius': .5}]
+        anchor = dict(self.anchor, translation=[0, 0, 1e16])
+        slots = plan_formation('wedge', actors, anchor)
+        self.assertEqual(len(slots), 2)
+        for slot in slots:
+            self.assertLess(slot['position'][2], anchor['translation'][2])
+
+    def test_wedge_rejects_level_slots_at_every_scale(self):
+        actors = [{'id': 'a', 'radius': .5}, {'id': 'b', 'radius': .5}]
+        anchor = dict(self.anchor, translation=[0, 0, 1e18])
+        with self.assertRaises(FormationError):
+            plan_formation('wedge', actors, anchor)
+
     def test_invalid_obstacle_collections(self):
         for obstacles in (None, '', {}, 42, 'box'):
             with self.subTest(obstacles=obstacles), self.assertRaises(ValueError):

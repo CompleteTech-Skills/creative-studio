@@ -114,6 +114,9 @@ def plan_formation(kind, actors, anchor, *, obstacles=(), leader_radius=0, clear
             _finite(x, z)
             radius = parsed[i][1]
             dx, dz = _finite(x - origin[0], z - origin[2])
+            # World-space rounding can erase the backward offset.
+            if kind == 'wedge' and _finite(dx * fx + dz * fz) >= 0:
+                return False
             if _finite(math.hypot(dx, dz)) < _finite(radius + leader_radius + clearance):
                 return False
             for j, (other_x, other_z) in enumerate(points[:i]):
