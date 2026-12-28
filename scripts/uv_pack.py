@@ -10,12 +10,13 @@ from __future__ import annotations
 from copy import deepcopy
 from io import BytesIO
 from pathlib import Path
+import tempfile
 
 import numpy as np
 from PIL import Image
 
 from rig_models import Geometry, TextureImage, validate_geometry
-from rig_gltf import export_geometry
+from model3d_interchange import export_mesh
 from rig_contracts import DEFAULT_LIMITS
 from rig_errors import atomic_bytes, require
 from rig_import import _decode_texture
@@ -105,7 +106,18 @@ def pack_atlas(source: Geometry, size: tuple[int, int], padding_px: int = 0):
                 atlas.paste(tile, (x, y))
         mesh = deepcopy(original)
         uv = np.asarray(original.attributes['TEXCOORD_0'], dtype=np.float64)
-        mesh.attributes['TEXCOORD_0'] = (uv * [w, h] + [x, y]) / [width, height]
+        mapped = (uv * [w, h] + [x, y]) / [width, height]
+        # Clamp to float32 values inside the content rectangle: the sampler
+        # clamps at the atlas edge, not at each original image's edge.
+        lower = np.array([x / width, y / height])
+        upper = np.array([(x + w) / width, (y + h) / height])
+        lo = lower.astype(np.float32)
+        hi = upper.astype(np.float32)
+        lo = np.where(lo.astype(np.float64) < lower, np.nextafter(lo, np.float32(np.inf)), lo)
+        hi = np.where(hi.astype(np.float64) >= upper, np.nextafter(hi, np.float32(-np.inf)), hi)
+        if np.any(lo > hi):
+            raise ValueError('Atlas tile cannot be represented in float32 UV coordinates')
+        mesh.attributes['TEXCOORD_0'] = np.clip(mapped.astype(np.float32), lo, hi)
         mesh.material = 0
         meshes.append(mesh)
     data = BytesIO()
@@ -124,6 +136,10 @@ def export_atlas(source: Geometry, size: tuple[int, int], padding_px: int, glb_p
     if glb_path.resolve() == png_path.resolve() or (glb_path.exists() and png_path.exists() and glb_path.samefile(png_path)):
         raise ValueError('Model and PNG destinations must be distinct')
     geometry, rects = pack_atlas(source, size, padding_px)
-    export_geometry(geometry, glb_path)
+    # Interchange validates the encoded mesh by reimporting before publication.
+    with tempfile.TemporaryDirectory(prefix='.atlas-', dir=glb_path.absolute().parent) as temporary:
+        staged = Path(temporary) / 'verified'
+        export_mesh(geometry, staged, format='glb')
+        atomic_bytes(glb_path, (staged / 'model.glb').read_bytes())
     atomic_bytes(png_path, geometry.images[0].data)
     return rects

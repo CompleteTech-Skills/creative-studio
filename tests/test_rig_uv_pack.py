@@ -34,6 +34,35 @@ def fixture():
 
 
 class AtlasTests(unittest.TestCase):
+    def test_nearest_edge_samples_stay_in_tile_after_export(self):
+        g = fixture()
+        g.meshes = g.meshes[:2]
+        g.samplers[0].update(magFilter=9728, minFilter=9728)
+        g.meshes[0].attributes['TEXCOORD_0'][:] = [1., .25]
+        g.meshes[1].attributes['TEXCOORD_0'][:] = [0., 1.]
+        with tempfile.TemporaryDirectory() as td:
+            glb, png = Path(td)/'atlas.glb', Path(td)/'atlas.png'
+            export_atlas(g, (16, 8), 0, glb, png)
+            doc = read_gltf(glb)
+            image = Image.open(png).convert('RGBA')
+            for part, expected in zip(doc.json['meshes'], [(0, 60, 20, 255), (40, 0, 40, 255)]):
+                uv = doc.accessor(part['primitives'][0]['attributes']['TEXCOORD_0'])
+                for u, v in uv:
+                    px = min(15, max(0, int(float(u)*16)))
+                    py = min(7, max(0, int(float(v)*8)))
+                    self.assertEqual(image.getpixel((px, py)), expected)
+
+    def test_export_rejects_float32_face_collapse_before_publication(self):
+        g = fixture()
+        g.meshes[0].positions[:, 0] += 2**24
+        with tempfile.TemporaryDirectory() as td:
+            glb, png = Path(td)/'atlas.glb', Path(td)/'atlas.png'
+            glb.write_bytes(b'old glb'); png.write_bytes(b'old png')
+            with self.assertRaisesRegex(ValueError, 'Encoded'):
+                export_atlas(g, (24, 24), 0, glb, png)
+            self.assertEqual(glb.read_bytes(), b'old glb')
+            self.assertEqual(png.read_bytes(), b'old png')
+
     def test_shared_attributes_are_remapped_independently(self):
         g = fixture()
         g.meshes = g.meshes[:2]
@@ -114,9 +143,9 @@ class AtlasTests(unittest.TestCase):
                 uv = doc.accessor(part['primitives'][0]['attributes']['TEXCOORD_0'])
                 x, y, w, h = rects[i]
                 np.testing.assert_allclose(uv, np.array([[x,y],[x+w,y],[x+w,y+h],[x,y+h]])/24, atol=1e-7)
-                # Sample just inside opposite corners using glTF's upper-left UV origin.
+                # The sampler clamps only at the atlas edges.
                 for j, expected in [(0, (i*40, 0, 0, 255)), (2, (i*40, (w-1)*20, (h-1)*20, 255))]:
-                    u, v = uv[j]; px = min(x+w-1, max(x, int(u*24))); py = min(y+h-1, max(y, int(v*24)))
+                    u, v = uv[j]; px = min(23, max(0, int(float(u)*24))); py = min(23, max(0, int(float(v)*24)))
                     self.assertEqual(image.getpixel((px, py)), expected)
 
     def test_rejections(self):
