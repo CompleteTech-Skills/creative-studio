@@ -86,15 +86,20 @@ Run each from this skill's directory: `python scripts/doctor.py`. If the harness
 
 ## Reference map
 
+- [End-vision entry points](references/end-vision-index.md): offline interfaces, dependencies and limits.
+
 - [Workflow](references/workflow.md): preparation, acquisition, validation, review and delivery commands.
 - [Style catalog](references/style-catalog.md): complete IDs, aliases, modifiers, compatibility and extension schema.
 - [Sources and identity](references/sources-and-identity.md): schemas and complete import recipe.
+- [Duplicate an asset](references/asset-library-versions.md#duplicate-as-a-new-asset)
 - [Extraction and review](references/extraction-and-review.md): annotations, filters, calibration and evidence UI.
 - [Comic bubbles](references/vfx2d-bubbles.md) covers speech, thought and shout bubbles with wrapped lettering and tails.
 - [2D particle strips](references/vfx2d-particles.md) for seeded effects such as landing dust, impact sparks and smoke.
 - [Character decomposition](references/character-decomposition.md) and [optional foreground proposals](references/decomposition-foreground.md).
 - [2D ground shadows, rim light and glow](references/vfx2d-compositor.md)
+- [Squash, stretch and bend sprites](references/vfx2d-squash.md) with `scripts/vfx2d_squash.py`.
 - [2D vector rig contracts](references/vector-rig2d-contracts.md): puppet rigs, Lottie export profiles and 9-slice UI packs; validate with `python scripts/vector_rig2d.py validate --file FILE`.
+- [2D vector puppet clips](references/vector-clip2d-contracts.md) (validation only) `python scripts/vector_clip2d.py validate --file CLIP.json`.
 - [Portability and operations](references/portability-and-operations.md): limits, stale work, delegation, cleanup, schema migration, archives and restore.
 - See the [local artifact cache](references/studio-artifact-cache.md) for storing and restoring finished build outputs from Python.
 - [Playback and extensions](references/playback-and-extensions.md): state-machine and exporter/consumer contracts.
@@ -115,9 +120,11 @@ Run each from this skill's directory: `python scripts/doctor.py`. If the harness
 Read [3D foundations](references/3d-foundations.md) before writing versioned 3D documents. Each foundation validates its own contracts. None is a full generator, editor, scheduler or renderer.
 
 - **Animation:** `python scripts/animation3d.py validate --file FILE`; see [animation contracts](references/3d-animation-contracts.md) and [pose editing](references/3d-animation-poses.md).
+- [Director laboratory performance](references/director-performance.md)
 - **Scenes:** `python scripts/scene3d_contracts.py PROJECT_ROOT` and `python scripts/scene3d_edit.py`; see [Scene3D contracts](references/scene3d-contracts.md) and [service](references/scene3d-service.md).
 - **Models:** `python scripts/model3d.py validate --file MANIFEST --root PROJECT_ROOT` and `python scripts/model3d.py mesh ...`. See [contracts](references/model3d-contracts.md), [meshes](references/model3d/mesh-foundation.md), [PLY](references/model3d/ply.md), [named parts in Blender](references/model3d/blender-named-parts.md) and [collider vertex limits](references/model3d/collider-vertex-limit-status.md).
-- **Materials** — [PBR presets](references/pbr-material-presets.md) and [procedural textures](references/lookdev-procedural-textures.md).
+- **Materials** — Validate [PBR presets](references/pbr-material-presets.md) with `python scripts/pbr_library_contracts.py validate --file FILE`. See [procedural textures](references/lookdev-procedural-textures.md).
+- [Plant contracts](references/botany-contracts.md) — `python scripts/botany.py validate --file FILE`.
 - **Cinematics:** `python scripts/cinematics3d_contracts.py --validate FILE`; see [cinematic contracts](references/cinematics3d-contracts.md).
 - **Cloth patterns:** `python scripts/cloth_pattern.py validate --file FILE`; see [cloth pattern contracts](references/cloth-pattern-contracts.md).
 - [Studio gaffer rigs](references/lookdev-gaffer.md) size and power lights from world bounds.

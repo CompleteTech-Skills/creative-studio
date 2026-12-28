@@ -49,6 +49,15 @@ class DependencyDocumentTests(unittest.TestCase):
         self.matrix = section('docs/setup.md', '## Environments and optional tools')
         self.gates = section('CONTRIBUTING.md', '## Test environments and gates')
 
+    def test_end_vision_python_versions_match_environments(self):
+        intro = read('references/end-vision-index.md').split('## ', 1)[0]
+        text = ' '.join(intro.split())
+        self.assertIn('Python 3.12', text)
+        self.assertIn('Python 3.11+', text)
+        self.assertIn('Python 3.10+', text)
+        self.assertRegex(text, r'Python 3\.10\+[^.]*2D')
+        self.assertRegex(text, r'Python 3\.11\+[^.]*requirements-rig\.txt')
+
     def test_links_to_sections_resolve(self):
         # tests/test_markdown_links.py checks that the linked files exist, but not their sections.
         for document in DOCUMENTS:
