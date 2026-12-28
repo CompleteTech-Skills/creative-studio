@@ -43,6 +43,15 @@ def volume(p, t):
 
 
 class TaubinTests(unittest.TestCase):
+    def test_duplicate_faces_are_rejected_in_either_winding(self):
+        p, _ = tetrahedron()
+        for duplicate in ([0, 1, 2], [2, 1, 0], [1, 2, 0]):
+            for iterations in (0, 1):
+                with self.subTest(duplicate=duplicate, iterations=iterations):
+                    with self.assertRaises(RigError) as raised:
+                        taubin_smooth(p[:3], np.array([[0, 1, 2], duplicate]), iterations)
+                    self.assertEqual(raised.exception.report['code'], 'MODEL3D_TOPOLOGY')
+
     def test_zero_and_hand_computed_pair(self):
         p, t = tetrahedron()
         np.testing.assert_array_equal(taubin_smooth(p, t, 0), p)

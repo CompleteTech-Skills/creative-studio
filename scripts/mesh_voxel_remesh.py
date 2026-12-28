@@ -47,6 +47,9 @@ def taubin_smooth(positions, triangles, iterations=4, *, limits=None):
             and np.all(triangles[:, 1] != triangles[:, 2])
             and np.all(triangles[:, 2] != triangles[:, 0]),
             'MODEL3D_TOPOLOGY', 'Triangles must have distinct indices.')
+    faces = np.sort(triangles, axis=1)
+    require(len(np.unique(faces, axis=0)) == nt,
+            'MODEL3D_TOPOLOGY', 'Surface must not contain duplicate triangles.')
     edges, counts = mesh_edges(triangles)
     require(np.all(counts == 2), 'MODEL3D_TOPOLOGY', 'Surface must be closed along every edge.')
     degree = np.bincount(edges.ravel().astype(np.intp), minlength=nv)
