@@ -94,6 +94,16 @@ class MjcfWriterTests(unittest.TestCase):
         for actual, expected in zip(rotate(iq, (0, 1, 0)), (0, 0, 1)):
             self.assertAlmostEqual(actual, expected, delta=1e-8)
 
+    def test_principal_moment_triangle_at_float_boundary(self):
+        link = self.arm()
+        link.inertia = (1e12, 999999999999.9999, 0.00007)
+        with self.assertRaisesRegex(ValueError, 'principal moments'):
+            write_mjcf(link)
+
+        link.inertia = (1e12, 999999999999.9999, 0.0001220703125)
+        inertial = ET.fromstring(write_mjcf(link)).find('./worldbody/body/inertial')
+        self.assertEqual(numbers(inertial, 'diaginertia'), link.inertia)
+
     def test_moving_body_minimum(self):
         tiny = 1e-20
         below = math.nextafter(1e-15, 0)

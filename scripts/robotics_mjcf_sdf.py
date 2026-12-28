@@ -8,6 +8,7 @@ for hinges and meters for slides. The root is a body relative to worldbody.
 MJCF uses Z-up local frames, normalized WXYZ quaternions and radians.
 """
 from dataclasses import dataclass, field
+from fractions import Fraction
 import math
 import xml.etree.ElementTree as ET
 
@@ -100,7 +101,8 @@ def write_mjcf(root: Link) -> str:
         rotation /= length
         mass = _values([link.mass], 1, 'mass')[0]
         inertia = _values(link.inertia, 3, 'inertia')
-        if mass <= 0 or any(x <= 0 for x in inertia) or any(inertia[i] > inertia[(i+1)%3] + inertia[(i+2)%3] for i in range(3)):
+        smallest, middle, largest = sorted(map(Fraction, inertia))
+        if mass <= 0 or smallest <= 0 or largest > smallest + middle:
             raise ValueError('invalid mass or principal moments')
         # MuJoCo CheckBodyMassInertia requires one qualifying body per welded
         # group. A joint starts a new group, even below another moving body.
