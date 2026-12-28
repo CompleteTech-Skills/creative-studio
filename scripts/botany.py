@@ -7,6 +7,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import stat
 import sys
 
 from botany_contracts import (AXES, JsonFloat, KEYS_PER_CYCLE, KINDS, LIMITS, MAX_RECORD_BYTES, PHYLLOTAXIS,
@@ -36,7 +37,7 @@ def capabilities():
 
 @contextmanager
 def _open(root, name, where):
-    """Open one file under root; errors name its place in the record or its option, never a file or folder."""
+    """Open a declared payload under root, reporting only its place in the record."""
     try:
         with open_payload(root, name) as opened:
             yield opened
@@ -63,13 +64,21 @@ def _folder(path, option):
     raise RigError('BOTANY_IO', 'Cannot find this folder.', stage=STAGE, asset=option)
 
 
-def _read_record(folder, name):
-    with _open(folder, name, '--file') as (stream, _):
-        payload = stream.read(MAX_RECORD_BYTES + 1)
-        require(len(payload) <= MAX_RECORD_BYTES, 'BOTANY_LIMIT', 'The JSON record is too large.', stage=STAGE,
-                asset='--file', expected=MAX_RECORD_BYTES)
+def _open_nonblocking(path, flags):
+    return os.open(path, flags | getattr(os, 'O_NONBLOCK', 0))
+
+
+def _read_record(path):
+    """Read the caller's local file. Only paths inside the record must be portable."""
     try:
-        return decode_json(payload, parse_float=JsonFloat)
+        with open(os.fspath(path), 'rb', opener=_open_nonblocking) as stream:
+            if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+                raise ValueError('Expected a regular file.')
+            payload = stream.read(MAX_RECORD_BYTES + 1)
+    except (OSError, ValueError):
+        raise RigError('BOTANY_IO', 'Cannot read the input file.', stage=STAGE, asset='--file') from None
+    try:
+        return decode_json(payload, max_bytes=MAX_RECORD_BYTES, parse_float=JsonFloat)
     except RigError as exc:
         # The shared message for a repeated key contains that key.
         code, message = exc.report['code'], exc.report['message']
@@ -97,18 +106,14 @@ def _verify(root, where, record):
 
 def validate_file(path, root=None):
     """Validate one JSON record and the exact bytes of every file it declares under root."""
-    # Split before constructing a Path, which drops a trailing slash or "/.".
-    parent, name = os.path.split(path)
-    require(name not in ('', '.', '..'), 'BOTANY_IO', 'Expected a file name.', stage=STAGE, asset='--file')
-    folder = _folder(parent or '.', '--file')
-    value = validate_contract(_read_record(folder, name))
+    value = validate_contract(_read_record(path))
     if 'units' in value:
         return dict(ok=True, schema_version=1, kind=value['kind'])
     files = {record['path']: (where, record) for where, record in reversed(file_references(value))}
-    if files and root is not None:
-        folder = _folder(root, '--root')
-    for where, record in files.values():
-        _verify(folder, where, record)
+    if files:
+        folder = _folder(os.path.dirname(path) or '.', '--file') if root is None else _folder(root, '--root')
+        for where, record in files.values():
+            _verify(folder, where, record)
     return dict(ok=True, schema_version=1, kind=value['kind'], id=value['id'], version=value['version'],
                 contract_valid=True, files_verified=len(files), plant_built=False, network_calls=False)
 

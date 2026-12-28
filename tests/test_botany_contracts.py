@@ -638,16 +638,19 @@ class CommandTests(unittest.TestCase):
     def test_bad_records(self):
         for payload, code in ((b'{"alice": 1, "alice": 2}', 'RIG_JSON_DUPLICATE'), (b'\xff', 'RIG_JSON'),
                               (b'{', 'RIG_JSON'), (b'[' * 70 + b']' * 70, 'RIG_JSON_DEPTH'),
-                              (b'{"a": NaN}', 'RIG_NONFINITE'), (b'{"a": 1e999}', 'RIG_NONFINITE'),
-                              (b' ' * (1024**2 + 1), 'BOTANY_LIMIT')):
+                              (b'{"a": NaN}', 'RIG_NONFINITE'), (b'{"a": 1e999}', 'RIG_NONFINITE')):
             with self.subTest(payload=payload[:24]):
                 self.fails(self.write(payload), [code])
         self.fails(self.write(tree(kind=HOME)), ['BOTANY_KIND'], '/kind')
         self.fails(self.write([]), ['BOTANY_KIND'], '/')
         self.fails(self.write(tree(recursion_depth=13)), ['BOTANY_SCHEMA'], '/recursion_depth')
-        # The largest record that is still read.
-        payload = json.dumps(tree()).encode()
-        self.assertTrue(self.run_cli('validate', '--file', self.write(payload.ljust(1024**2)))['ok'])
+
+    def test_record_size_limit_and_error_code(self):
+        for sample in (standalone_tree(), tree()):
+            with self.subTest(standalone='units' in sample):
+                payload = json.dumps(sample).encode().ljust(1024**2)
+                self.assertTrue(self.run_cli('validate', '--file', self.write(payload))['ok'])
+                self.fails(self.write(payload + b' '), ['RIG_LIMIT_JSON'])
 
     def test_declared_files_are_verified(self):
         record, assets = self.write(vine()), self.root / 'assets'
@@ -682,28 +685,44 @@ class CommandTests(unittest.TestCase):
         self.assertEqual(self.run_cli('validate', '--file', record)['files_verified'], 1)
 
     def test_files_that_cannot_be_opened(self):
-        missing = ['RIG_MISSING_ASSET', 'BOTANY_IO', 'RIG_PAYLOAD_IO']  # Systems report over-long names differently.
         long = 'x' * 300
-        for path, codes in ((self.root / 'missing.json', missing[:1]),
-                            (self.root / 'missing/record.json', ['BOTANY_IO']),
-                            (self.root, missing[:1]), (self.root / 'alice?.json', ['RIG_PATH']),
-                            (self.root / (long + '.json'), missing), (self.root / long / 'record.json', ['BOTANY_IO']),
-                            (str(self.root) + '/a\0b.json', ['RIG_PATH']),
-                            (str(self.root) + '/a\0b/record.json', ['BOTANY_IO']),
-                            (str(self.root) + '/\ud800.json', ['RIG_PATH'])):
+        for path in (self.root / 'missing.json', self.root / 'missing/record.json',
+                     self.root, self.root / 'alice?.json', self.root / (long + '.json'),
+                     self.root / long / 'record.json', str(self.root) + '/a\0b.json',
+                     str(self.root) + '/a\0b/record.json', str(self.root) + '/\ud800.json'):
             with self.subTest(path=ascii(str(path)[-20:])):
-                self.fails(path, codes)
+                self.fails(path, ['BOTANY_IO'])
+        record = self.write(vine())
         # Windows may refuse an over-long name while the folder is resolved, and older Pythons a link loop.
         for error in (OSError(206, 'The name is too long', HOME), ValueError(HOME), RuntimeError(HOME)):
             with self.subTest(error=error), mock.patch.object(os.path, 'realpath', side_effect=error):
-                self.fails(self.root / 'record.json', ['BOTANY_IO'])
+                self.fails(record, ['BOTANY_IO'])
         for error, code in ((PermissionError(13, 'denied', HOME), 'BOTANY_IO'), (RuntimeError(HOME), 'BOTANY_IO'),
                             (RigError('RIG_PAYLOAD_IO', HOME, asset=HOME), 'RIG_PAYLOAD_IO')):
             with self.subTest(error=error), mock.patch.object(botany, 'open_payload', side_effect=error):
-                self.fails(self.root / 'record.json', [code])
+                self.fails(record, [code], '/target/file')
 
     # Creating a link needs a privilege on Windows, and a skipped test would fail the delivery check there.
     if os.name != 'nt':
+        def test_standalone_local_names_and_symlinks(self):
+            for sample, name in ((standalone_tree(), 'tree:oak.json'), (standalone_wind(), 'wind?.json')):
+                record = self.write(sample, name)
+                link = self.root / (sample['kind'] + '.json')
+                link.symlink_to(record.name)
+                for path in (record, link):
+                    with self.subTest(path=path.name):
+                        self.assertEqual(self.run_cli('validate', '--file', path),
+                                         dict(ok=True, schema_version=1, kind=sample['kind']))
+
+        def test_record_pipe_is_rejected_without_waiting_for_a_writer(self):
+            pipe = self.root / 'input.json'
+            os.mkfifo(pipe)
+            result = subprocess.run([sys.executable, 'scripts/botany.py', 'validate', '--file', str(pipe)],
+                                    cwd=ROOT, capture_output=True, text=True, timeout=10)
+            self.assertEqual((result.returncode, result.stdout), (2, ''))
+            self.assertNotIn('alice', result.stderr)
+            self.assertEqual(json.loads(result.stderr)['error']['code'], 'BOTANY_IO')
+
         def test_parent_traversal_requires_a_directory(self):
             record = self.write(vine())
             self.write(PAYLOAD, 'wall.obj')
@@ -724,7 +743,7 @@ class CommandTests(unittest.TestCase):
                 with self.subTest(suffix=suffix):
                     self.fails(str(record) + suffix, ['BOTANY_IO'])
 
-        def test_links_are_refused_but_not_linked_folders(self):
+        def test_local_links_are_allowed_but_payload_links_are_refused(self):
             real = self.root / 'real'
             real.mkdir()
             self.write(tree(), 'real/record.json')
@@ -733,11 +752,21 @@ class CommandTests(unittest.TestCase):
             (self.root / 'inside.json').symlink_to('real/record.json')
             (self.root / 'outside.json').symlink_to(EXAMPLES / 'tree.json')
             (self.root / 'loop.json').symlink_to('loop.json')
-            self.fails(self.root / 'inside.json', ['RIG_SYMLINK'])
-            self.fails(self.root / 'outside.json', ['RIG_PATH'])
-            self.fails(self.root / 'loop.json', ['RIG_SYMLINK', 'BOTANY_IO'])
+            for name in ('inside.json', 'outside.json'):
+                self.assertTrue(self.run_cli('validate', '--file', self.root / name)['ok'])
+            self.fails(self.root / 'loop.json', ['BOTANY_IO'])
+            self.write(PAYLOAD, 'real/data.obj')
+            (real / 'wall.obj').symlink_to('data.obj')
+            record = self.write(vine(), 'real/vine.json')
+            link = self.root / 'vine.json'
+            link.symlink_to(record)
+            self.write(PAYLOAD, 'wall.obj')
+            self.assertEqual(self.run_cli('validate', '--file', link)['files_verified'], 1)
+            self.fails(link, ['RIG_SYMLINK'], '/target/file', real)
+            self.fails(record, ['RIG_SYMLINK'], '/target/file')
+            (real / 'wall.obj').unlink()
             (real / 'wall.obj').symlink_to(EXAMPLES / 'column.obj')
-            self.fails(self.write(vine(), 'real/vine.json'), ['RIG_PATH'], '/target/file')
+            self.fails(record, ['RIG_PATH'], '/target/file')
 
     def test_capabilities_need_only_the_standard_library(self):
         blocked = "import sys\nfor name in ('jsonschema', 'numpy', 'PIL', 'bpy'): sys.modules[name] = None\n"

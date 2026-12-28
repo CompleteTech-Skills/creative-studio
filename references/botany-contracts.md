@@ -11,9 +11,13 @@ python scripts/botany.py validate --file examples/botany/vine.json --root exampl
 ```
 
 `capabilities` needs only the Python standard library. It lists the records, presets, axes and
-limits. `validate` needs `requirements-rig.txt`, but not NumPy or Pillow. It also checks the size
-and SHA-256 of every file that a record names; `--root` is the folder their paths start from, by
-default the folder of the record. Failures print a JSON error to stderr and exit with status 2. An
+limits. `validate` needs `requirements-rig.txt`, but not NumPy or Pillow. The local `--file` path
+can be a symbolic link to a regular file. An unreadable record returns `BOTANY_IO` and a record
+over 1 MiB returns `RIG_LIMIT_JSON`.
+
+Files named inside the record must use portable paths without symbolic links. Their paths start
+at `--root`, which defaults to the folder containing the supplied `--file` path, even for a link.
+Validation checks each file's size and SHA-256. Failures print a JSON error to stderr and exit with status 2. An
 error names the place in the record, such as `/roots_m/1`, and never repeats a rejected text, an
 unknown field name or a local path.
 
