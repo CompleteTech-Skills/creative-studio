@@ -159,6 +159,13 @@ class FontBubbles(unittest.TestCase):
         for word in ('20.26', 'don’t'):
             self.assertIsNone(bubbles._wrap_selected([[word]], dict.fromkeys(word, 10), 30))
 
+    def test_wrap_before_cjk_opening_punctuation(self):
+        for prefix, phrase in (('2026', '「日」'), ('word', '（本）'), ('abc', '『日』')):
+            with self.subTest(prefix=prefix, phrase=phrase):
+                text = prefix + phrase
+                self.assertEqual(bubbles._wrap_selected([[text]], dict.fromkeys(text, 10), 40),
+                                 [prefix, phrase])
+
     def test_adjacent_cjk_quotes_wrap_between_phrases(self):
         for text in ('「日」「本」', '（日）（本）', '『日』『本』', '(日)(本)'):
             with self.subTest(text=text):

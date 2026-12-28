@@ -274,8 +274,7 @@ def _wrap_selected(paragraphs, widths, limit, bounds=None):
                     pieces.append(char)
                 elif char in closing or pieces[-1][-1] in opening:
                     pieces[-1] += char
-                elif (_cjk(char) or break_after(pieces[-1]) or
-                      (char in opening and pieces[-1][-1] in closing)):
+                elif char in opening or _cjk(char) or break_after(pieces[-1]):
                     pieces.append(char)
                 else:
                     pieces[-1] += char
