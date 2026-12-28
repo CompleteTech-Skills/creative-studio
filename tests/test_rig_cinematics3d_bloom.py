@@ -1,0 +1,84 @@
+"""Offline linear-frame bloom and glow behavior."""
+import sys
+import unittest
+from unittest.mock import patch
+from pathlib import Path
+
+import numpy as np
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
+from cinematics3d_contracts import default_effect
+from rig_errors import RigError
+from cinematics3d_bloom import apply_effect
+
+
+def effect(kind, **params):
+    doc = default_effect(kind, kind)
+    doc['operation']['parameters'].update(params)
+    return doc
+
+
+def frame(size=15):
+    result = np.zeros((size, size, 4), dtype=np.float64)
+    result[..., 3] = 1
+    return result
+
+
+class BloomTests(unittest.TestCase):
+    def test_impulse_bloom_symmetric_hdr_and_alpha(self):
+        image = frame()
+        image[7, 7, :3] = 10
+        original = image.copy()
+        result = apply_effect(image, effect('bloom', threshold=1, strength=1), alpha='straight')
+        self.assertGreater(result[7, 7, 0], 10)
+        self.assertGreater(result[7, 8, 0], 0)
+        self.assertAlmostEqual(result[7, 8, 0], result[7, 6, 0])
+        self.assertAlmostEqual(result[8, 7, 0], result[6, 7, 0])
+        np.testing.assert_array_equal(result[..., 3], image[..., 3])
+        np.testing.assert_array_equal(image, original)
+
+    def test_threshold_edges_and_radius(self):
+        image = frame()
+        image[0, 0, :3] = 4
+        image[8, 8, :3] = .5
+        narrow = apply_effect(image, effect('glow', threshold=1, radius_pixels=1), alpha='straight')
+        wide = apply_effect(image, effect('glow', threshold=1, radius_pixels=3), alpha='straight')
+        self.assertEqual(narrow[-1, -1, 0], 0)
+        self.assertEqual(narrow[8, 8, 0], .5)
+        self.assertEqual(narrow[0, 2, 0], 0)
+        self.assertGreater(wide[0, 2, 0], 0)
+
+    def test_disabled_zero_strength_and_validation(self):
+        image = frame()
+        image[7, 7, 0] = 5
+        disabled = effect('glow')
+        disabled['enabled'] = False
+        for doc in (disabled, effect('bloom', strength=0)):
+            np.testing.assert_array_equal(apply_effect(image, doc, alpha='straight'), image)
+        with self.assertRaises(RigError):
+            apply_effect(image, effect('bloom', strength=-1), alpha='straight')
+        with self.assertRaises(ValueError):
+            apply_effect(image, effect('glare'), alpha='straight')
+        for bad in (np.zeros((2, 2, 3)), np.zeros((0, 2, 4)), np.zeros((2, 2, 4), dtype=np.uint8)):
+            with self.assertRaises(ValueError):
+                apply_effect(bad, effect('glow'), alpha='straight')
+        with patch('cinematics3d_bloom.np.pad', side_effect=AssertionError('allocated filter')):
+            with self.assertRaises(ValueError):
+                apply_effect(np.zeros((1000, 1000, 4)), effect('glow', radius_pixels=4096), alpha='straight')
+
+    def test_alpha_modes_and_hidden_colors(self):
+        straight = frame(9)
+        straight[4, 4] = [8, 4, 2, .5]
+        straight[0, 0] = [100, 100, 100, 0]
+        premul = straight.copy()
+        premul[..., :3] *= premul[..., 3:4]
+        doc = effect('glow', threshold=1, radius_pixels=2)
+        a = apply_effect(straight, doc, alpha='straight')
+        b = apply_effect(premul, doc, alpha='premultiplied')
+        np.testing.assert_allclose(a[..., :3] * a[..., 3:4], b[..., :3])
+        np.testing.assert_array_equal(a[..., 3], straight[..., 3])
+        self.assertEqual(a[0, 1, 0], 0)
+
+
+if __name__ == '__main__':
+    unittest.main()

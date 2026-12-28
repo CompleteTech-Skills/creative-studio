@@ -1,0 +1,85 @@
+"""Offline scene-linear RGBA bloom and glow for Cinematics3D effect documents.
+
+A normalized separable box kernel has uniform weights over [-r, r] on each
+axis, with zero outside the frame (no wrap or edge renormalization). Bloom
+uses a fixed 4-pixel radius; glow uses ceil(radius_pixels), including radius 0.
+The bright pass uses the largest straight RGB channel and extracts only the
+portion above threshold, preserving its hue. Glow has unit strength.
+
+Light is weighted by source coverage, blurred in premultiplied space, then
+added through destination coverage. Alpha is unchanged: transparent pixels
+cannot receive a visible halo, and callers needing halos outside coverage must
+provide a suitable compositing surface. Both alpha representations are
+supported, including hidden RGB in straight input. No display transform occurs.
+"""
+from __future__ import annotations
+
+import math
+
+import numpy as np
+
+from cinematics3d_contracts import validate_document
+
+MAX_PIXELS = 2_000_000
+MAX_PADDED_SAMPLES = 8_000_000
+BLOOM_RADIUS = 4
+
+
+def _box_axis(values, radius, axis):
+    if radius == 0:
+        return values
+    padding = [(0, 0)] * 3
+    padding[axis] = (radius, radius)
+    padded = np.pad(values, padding, mode='constant')
+    # Add a leading zero so differences give the sum of each complete window.
+    prefix_padding = [(0, 0)] * 3
+    prefix_padding[axis] = (1, 0)
+    prefix = np.pad(np.cumsum(padded, axis=axis), prefix_padding, mode='constant')
+    upper = [slice(None)] * 3
+    lower = [slice(None)] * 3
+    upper[axis] = slice(2 * radius + 1, None)
+    lower[axis] = slice(None, -(2 * radius + 1))
+    return (prefix[tuple(upper)] - prefix[tuple(lower)]) / (2 * radius + 1)
+
+
+def apply_effect(frame, effect, *, alpha):
+    """Return a new float64 frame after one validated bloom or glow effect.
+
+    Input must be a finite H x W x 4 floating NumPy array, with alpha in [0,1].
+    Pixel and padded sample limits are checked before any filter allocation.
+    """
+    validate_document(effect)
+    if effect['kind'] != 'cinematics3d-effect' or effect['operation']['type'] not in ('bloom', 'glow'):
+        raise ValueError('Expected a bloom or glow effect document')
+    if alpha not in ('straight', 'premultiplied'):
+        raise ValueError('Expected straight or premultiplied alpha')
+    if (not isinstance(frame, np.ndarray) or frame.ndim != 3 or frame.shape[2] != 4
+            or not np.issubdtype(frame.dtype, np.floating)):
+        raise ValueError('Expected a floating H x W x 4 frame')
+    height, width = frame.shape[:2]
+    if not height or not width or height * width > MAX_PIXELS:
+        raise ValueError('Frame exceeds pixel budget or is empty')
+    params = effect['operation']['parameters']
+    radius = BLOOM_RADIUS if effect['operation']['type'] == 'bloom' else math.ceil(params['radius_pixels'])
+    if max(height * (width + 2 * radius), width * (height + 2 * radius)) > MAX_PADDED_SAMPLES:
+        raise ValueError('Filter exceeds work budget')
+    if not np.isfinite(frame).all() or np.any(frame[..., 3] < 0) or np.any(frame[..., 3] > 1):
+        raise ValueError('Frame must be finite with alpha in [0, 1]')
+    result = frame.astype(np.float64, copy=True)
+    strength = params.get('strength', 1)
+    if not effect['enabled'] or strength == 0:
+        return result
+    coverage = result[..., 3:4]
+    straight = result[..., :3].copy()
+    if alpha == 'premultiplied':
+        np.divide(straight, coverage, out=straight, where=coverage > 0)
+    straight = np.where(coverage > 0, straight, 0)
+    peak = np.maximum(np.max(straight, axis=2, keepdims=True), 0)
+    fraction = np.zeros_like(peak)
+    np.divide(np.maximum(peak - params['threshold'], 0), peak, out=fraction, where=peak > 0)
+    light = straight * fraction * coverage
+    light = _box_axis(_box_axis(light, radius, 1), radius, 0)
+    result[..., :3] += light * strength * (coverage if alpha == 'premultiplied' else (coverage > 0))
+    if not np.isfinite(result).all():
+        raise ValueError('Frame values exceed numeric range')
+    return result
