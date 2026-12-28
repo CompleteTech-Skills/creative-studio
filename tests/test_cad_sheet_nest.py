@@ -59,6 +59,46 @@ class NestTests(unittest.TestCase):
         self.assertEqual(result['sheets_used'], 1)
         self.assert_grid_clear(result, 4, 2)
 
+    def test_strip_across_internal_diagonal(self):
+        square = [(1, 0), (1, 1), (0, 1), (0, 0)]
+        t = 1.2e-9
+        strip = [(0, t), (t, 0), (1, 1-t), (1-t, 1)]
+        self.assertTrue(polygons_overlap(square, strip))
+        result = nest([{'id': 'square', 'polygon': square},
+                       {'id': 'strip', 'polygon': strip}], 1, 1)
+        self.assertEqual(result['sheets_used'], 2)
+
+    def test_contact_and_narrow_intersections(self):
+        self.assertFalse(polygons_overlap([(0, 0), (1, 0), (1, 1)],
+                                          [(0, 0), (1, 1), (0, 1)]))
+        self.assertTrue(polygons_overlap(rect(1, 1),
+                                         [(1-1e-12, 0), (2, 0), (2, 1), (1-1e-12, 1)]))
+
+    def test_nearly_collinear_intersection(self):
+        # The penetrating vertex has determinant one, lost in float products.
+        n = 2**30
+        a = [(0, 0), (n, n+1), (0, n)]
+        b = [(n-1, n), (n-1, 0), (2*n, 0)]
+        self.assertTrue(polygons_overlap(a, b))
+
+    def test_area_preserving_shear(self):
+        margin = 2**53
+        side = 2*margin + 8
+        triangle = [(0, 0), (4, 0), (1, 4)]
+        with self.assertRaisesRegex(ValueError, 'representable'):
+            nest([{'id': 'triangle', 'polygon': triangle}], side, side, margin=margin)
+
+    def test_large_utilization(self):
+        w, h = 2**512, 2**511
+        result = nest([{"id": "full", "polygon": rect(w, h)}], w, h)
+        self.assertEqual(result["material_utilization_pct"], 100)
+        for exponent, count, width_factor in [(509, 1, 1), (511, 4, 1), (511, 1, 4)]:
+            with self.subTest(exponent=exponent, count=count, width_factor=width_factor):
+                side = 2**exponent
+                parts = [{'id': str(i), 'polygon': rect(side, side)} for i in range(count)]
+                result = nest(parts, width_factor*side, side)
+                self.assertEqual(result['material_utilization_pct'], 100 / width_factor)
+
     def test_small_polygon_overlap(self):
         self.assertTrue(polygons_overlap(rect(.00002, .0001), rect(.00004, .00004)))
 

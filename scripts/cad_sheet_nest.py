@@ -10,6 +10,7 @@ is deterministic, but does not promise globally optimal packing.
 import heapq
 import itertools
 import math
+from fractions import Fraction
 
 _EPS = 1e-9
 
@@ -24,7 +25,11 @@ def _orientation_tolerance(a, b):
 
 def _area(poly):
     origin = poly[0]
-    return math.fsum(_cross(origin, a, b) for a, b in zip(poly, poly[1:]+poly[:1])) / 2
+    # Halve each determinant before summing so twice the area need not fit.
+    try:
+        return math.fsum(_cross(origin, a, b) / 2 for a, b in zip(poly, poly[1:]+poly[:1]))
+    except OverflowError as exc:
+        raise ValueError('polygon area is too large') from exc
 
 
 def _bounds(poly):
@@ -107,7 +112,17 @@ def _triangles(poly):
     return result
 
 
-def _valid_placement(placed, triangles, area):
+def _edges(poly):
+    for (x, y), (u, v) in zip(poly, poly[1:]+poly[:1]):
+        yield u-x, v-y
+
+
+def _valid_placement(placed, triangles, area, expected_edges):
+    # Translation can shear the part even when its area is unchanged.
+    for actual, expected in zip(_edges(placed), expected_edges):
+        if not all(math.isclose(a, e, rel_tol=_EPS, abs_tol=_EPS)
+                   for a, e in zip(actual, expected)):
+            return False
     # Rounding can merge vertices, fold a diagonal or change the part's area.
     # Require the original triangulation to still tile a simple CCW outline.
     if any(_cross(*tri) <= 0 for tri in triangles):
@@ -119,15 +134,23 @@ def _valid_placement(placed, triangles, area):
         return False
 
 
+def _left(a, b, p):
+    """Strict orientation, resolving cancellation near a supporting line exactly."""
+    if p == a or p == b:
+        return False
+    u = (b[0]-a[0]) * (p[1]-a[1])
+    v = (b[1]-a[1]) * (p[0]-a[0])
+    if abs(u-v) > 8 * math.ulp(max(abs(u), abs(v))):
+        return u > v
+    return _cross(*(tuple(map(Fraction, point)) for point in (a, b, p))) > 0
+
+
 def _triangles_overlap(a, b):
-    # The separating-axis theorem treats a shared edge or point as non-overlap.
-    for tri in (a, b):
+    # For CCW triangles a separating edge has no opposing vertex strictly
+    # to its left. A distance allowance here would open gaps at internal edges.
+    for tri, other in ((a, b), (b, a)):
         for p, q in zip(tri, tri[1:]+tri[:1]):
-            axis = (q[1]-p[1], p[0]-q[0])
-            length = math.hypot(*axis)
-            aa = [(v[0]-p[0])*axis[0]+(v[1]-p[1])*axis[1] for v in a]
-            bb = [(v[0]-p[0])*axis[0]+(v[1]-p[1])*axis[1] for v in b]
-            if min(max(aa), max(bb))-max(min(aa), min(bb)) <= _EPS*length:
+            if not any(_left(p, q, v) for v in other):
                 return False
     return True
 
@@ -135,7 +158,7 @@ def _triangles_overlap(a, b):
 def _overlap(a, b, ta, tb):
     x1,y1,x2,y2 = _bounds(a)
     u1,v1,u2,v2 = _bounds(b)
-    if min(x2,u2)-max(x1,u1) <= _EPS or min(y2,v2)-max(y1,v1) <= _EPS:
+    if min(x2,u2) <= max(x1,u1) or min(y2,v2) <= max(y1,v1):
         return False
     return any(_triangles_overlap(x, y) for x in ta for y in tb)
 
@@ -179,7 +202,8 @@ def nest(parts, sheet_width, sheet_height, rotations=(0,), margin=0):
     if len(parts) > 256:
         raise ValueError('at most 256 parts are supported')
     ids, sheets, placements = set(), [], []
-    total_area = 0.0
+    # Keep sums and sheet products representable even beyond float range.
+    total_area = Fraction()
     for part in parts:
         try:
             ident = part['id']
@@ -192,7 +216,7 @@ def nest(parts, sheet_width, sheet_height, rotations=(0,), margin=0):
         area = _area(poly)
         if not math.isfinite(area):
             raise ValueError('no representable placement for part: ' + ident)
-        total_area += area
+        total_area += Fraction(area)
         # Rigid transforms preserve triangle connectivity across all candidates.
         indices = {point: i for i, point in enumerate(poly)}
         faces = [(indices[a], indices[b], indices[c]) for a, b, c in _triangles(poly)]
@@ -208,14 +232,15 @@ def nest(parts, sheet_width, sheet_height, rotations=(0,), margin=0):
             rotated = [(x*c-y*s, x*s+y*c) for x,y in poly]
             bounds = _bounds(rotated)
             if bounds[2]-bounds[0] <= width-2*margin+_EPS and bounds[3]-bounds[1] <= height-2*margin+_EPS:
-                variants.append((angle, rotated, bounds))
+                edges = [(x*c-y*s, x*s+y*c) for x, y in _edges(poly)]
+                variants.append((angle, rotated, bounds, edges))
         if not variants:
             raise ValueError('part does not fit on a sheet: ' + ident)
         chosen = None
         for sheet_index in range(len(sheets)+1):
             occupied = sheets[sheet_index] if sheet_index < len(sheets) else []
             streams = []
-            for order, (angle, rotated, bounds) in enumerate(variants):
+            for order, (angle, rotated, bounds, _) in enumerate(variants):
                 dx, dy = margin-bounds[0], margin-bounds[1]
                 if dx+bounds[0] < margin-_EPS:
                     dx = math.nextafter(dx, math.inf)
@@ -238,12 +263,12 @@ def nest(parts, sheet_width, sheet_height, rotations=(0,), margin=0):
                 limit = max(1, min(4096, 1_000_000 // pairs))
                 candidates = itertools.islice(candidates, limit)
             for _, _, order, dx, dy in candidates:
-                angle, rotated, _ = variants[order]
+                angle, rotated, _, edges = variants[order]
                 placed = [(x+dx, y+dy) for x,y in rotated]
                 triangles = [(placed[a], placed[b], placed[c]) for a, b, c in faces]
                 if not any(_overlap(placed, other, triangles, other_triangles)
                            for other, other_triangles in occupied):
-                    if not _valid_placement(placed, triangles, area):
+                    if not _valid_placement(placed, triangles, area, edges):
                         continue
                     chosen = (sheet_index, angle, dx, dy, placed, triangles)
                     break
@@ -257,5 +282,6 @@ def nest(parts, sheet_width, sheet_height, rotations=(0,), margin=0):
         sheets[sheet_index].append((placed, triangles))
         placements.append({'id': ident, 'sheet': sheet_index, 'rotation': angle,
                            'translation': (dx, dy), 'polygon': placed})
+    sheet_area = Fraction(width) * Fraction(height) * len(sheets)
     return {'placements': placements, 'sheets_used': len(sheets),
-            'material_utilization_pct': 100*total_area/(len(sheets)*width*height) if sheets else 0.0}
+            'material_utilization_pct': float(total_area / sheet_area * 100) if sheets else 0.0}
