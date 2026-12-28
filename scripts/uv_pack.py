@@ -21,7 +21,6 @@ from model3d_interchange import export_mesh
 from rig_contracts import DEFAULT_LIMITS
 from rig_errors import require
 from rig_import import _decode_texture
-from uv_diagnostics import inspect_uvs
 
 
 def _map_uvs(uv, origin, extent, size, nearest):
@@ -106,10 +105,10 @@ def pack_atlas(source: Geometry, size: tuple[int, int], padding_px: int = 0):
         require(0 < pixels <= 16_777_216 and (atlas_pixels + pixels) * 16 <= DEFAULT_LIMITS['memory_bytes'] // 2,
                 'RIG_LIMIT_TEXTURE', 'Atlas and texture exceed the pixel/memory budget.')
         images.append((img, dimensions))
-        report = inspect_uvs(mesh, dimensions)
-        uv = np.asarray(mesh.attributes.get('TEXCOORD_0'))
-        if report['status'] != 'ok' or report['out_of_range_ratio'] or np.any((uv < 0) | (uv > 1)):
-            raise ValueError('UV coordinates must be present and within [0, 1]')
+        # validate_geometry checks the binding, per-vertex shape and finiteness.
+        uv = np.asarray(mesh.attributes['TEXCOORD_0'])
+        if uv.dtype.kind not in 'fiu' or np.any((uv < 0) | (uv > 1)):
+            raise ValueError('UV coordinates must be real and within [0, 1]')
     if any(s != samplers[0] for s in samplers[1:]):
         raise ValueError('Conflicting texture samplers')
     sampler = samplers[0]

@@ -41,6 +41,33 @@ def png_chunk(kind, data):
 
 
 class AtlasTests(unittest.TestCase):
+    def test_repeated_uv_layout_skips_overlap_scan(self):
+        g = fixture([(4, 4)])
+        mesh = g.meshes[0]
+        count = 10_000
+        mesh.positions = np.tile(mesh.positions, (count, 1))
+        mesh.positions[:, 0] += np.repeat(2 * np.arange(count), 4)
+        mesh.triangles = (mesh.triangles + 4 * np.arange(count)[:, None, None]).reshape(-1, 3)
+        mesh.attributes['TEXCOORD_0'] = np.tile(mesh.attributes['TEXCOORD_0'], (count, 1))
+
+        with patch('uv_diagnostics._overlaps', side_effect=AssertionError('overlap scan')):
+            packed, rects = pack_atlas(g, (8, 8))
+        self.assertEqual(rects, [(0, 0, 4, 4)])
+        np.testing.assert_allclose(packed.meshes[0].attributes['TEXCOORD_0'],
+                                   mesh.attributes['TEXCOORD_0'] / 2)
+
+    def test_invalid_uv_arrays(self):
+        for uv in (None, np.zeros((4, 3)), np.full((4, 2), np.nan),
+                   np.full((4, 2), 0.5 + 0.5j), np.full((4, 2), 1.01)):
+            with self.subTest(uv=uv):
+                g = fixture([(4, 4)])
+                if uv is None:
+                    del g.meshes[0].attributes['TEXCOORD_0']
+                else:
+                    g.meshes[0].attributes['TEXCOORD_0'] = uv
+                with self.assertRaises(ValueError):
+                    pack_atlas(g, (8, 8))
+
     def test_unsafe_sampler_combinations(self):
         for mag, minimum in [(9729, 9729), (9728, 9729), (9729, 9728)]:
             with self.subTest(mag=mag, minimum=minimum):

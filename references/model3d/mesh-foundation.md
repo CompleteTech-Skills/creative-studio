@@ -117,8 +117,9 @@ The deterministic shelf layout retains each whole PNG at its original size,
 including when the mesh uses only part of its texture. Each image receives the
 requested padding on every side. glTF UVs and PNG coordinates both
 start at the upper left. This is rectangle packing, not a UV unwrap or baking.
-UVs must be present and within the unit square; the packer checks them with
-`inspect_uvs`. Materials must have compatible identical non-texture properties,
+Every vertex must have finite, real UV coordinates within the unit square.
+Triangles may reuse the same UV layout. Packing skips overlap diagnostics.
+Materials must have identical non-texture properties,
 PNG base-color textures using TEXCOORD_0, and identical clamp-to-edge samplers.
 Other texture channels, transforms, extensions and incompatible samplers are
 rejected. The atlas uses 8-bit RGBA. Convert any 16-bit PNG to 8-bit before
