@@ -196,10 +196,14 @@ def _wav(root, ref, rate, remaining_budget):
 def validate_scene(value, root):
     """Validate one scene and its bounded WAVs, returning a small validation report."""
     _fields(value, ('schema_version', 'kind', 'units', 'sample_rate', 'output_mode', 'listener', 'emitters'), 'scene')
-    if type(value['schema_version']) is not int or value['schema_version'] != 1 or value['kind'] != 'spatial-audio-scene' or value['units'] != UNITS:
+    # JSON Schema integers can have decimal or exponent notation. Compare exactly.
+    version = value['schema_version']
+    _number(version, 'schema_version')
+    if version != 1 or value['kind'] != 'spatial-audio-scene' or value['units'] != UNITS:
         raise ValueError('invalid version, kind or canonical units')
     rate = value['sample_rate']
-    if type(rate) is not int or rate not in SAMPLE_RATES or value['output_mode'] not in OUTPUT_MODES:
+    _number(rate, 'sample_rate')
+    if rate not in SAMPLE_RATES or value['output_mode'] not in OUTPUT_MODES:
         raise ValueError('unsupported sample rate or output mode')
     _trajectory(value['listener'], listener=True)
     emitters = value['emitters']

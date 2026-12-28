@@ -353,6 +353,35 @@ class SpatialTests(unittest.TestCase):
             [sys.executable, '-S', str(ROOT / 'scripts/audio_spatial.py'),
              'validate', '--file', str(spec)], capture_output=True, text=True)
 
+    def test_cli_accepts_schema_integers_in_decimal_and_exponent_form(self):
+        from jsonschema import Draft202012Validator
+        from audio_spatial_contracts import schemas
+
+        validator = Draft202012Validator(schemas()['spatial-audio-scene.schema.json'])
+        for field, token in (
+            ('schema_version', '1.0'), ('schema_version', '10e-1'),
+            ('sample_rate', '48000.0'), ('sample_rate', '4.8e4'),
+        ):
+            with self.subTest(field=field, token=token):
+                raw = json.dumps(dict(scene(), **{field: 'number'})).replace('"number"', token)
+                value = json.loads(raw)
+                validator.validate(value)
+                result = self.run_scene_json(raw)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertTrue(json.loads(result.stdout)['valid'])
+                self.assertTrue(self.validate(value)['valid'])
+
+    def test_cli_rejects_invalid_schema_integers(self):
+        for field, near in (('schema_version', '1.00000000000000001'),
+                            ('sample_rate', '48000.000000000001')):
+            raw = json.dumps(dict(scene(), **{field: 'number'}))
+            for token in ('true', 'NaN', '1e400', '2.0', near):
+                with self.subTest(field=field, token=token):
+                    result = self.run_scene_json(raw.replace('"number"', token))
+                    self.assertEqual(result.returncode, 1, result.stdout)
+                    self.assertIn('validation failed:', result.stderr)
+                    self.assertNotIn('Traceback', result.stderr)
+
     def test_cli_accepts_rounded_numbers_inside_bounds(self):
         raw = json.dumps(scene())
         for original, replacement in (
