@@ -19,6 +19,23 @@ from rig_models import validate_geometry
 from model3d_interchange import export_mesh
 
 
+def _scale_float64(value):
+    # A mixed NumPy integer/float comparison can round both operands.
+    if isinstance(value, np.integer) and value.dtype.kind in 'iu':
+        value = int(value)
+    if isinstance(value, bool) or not isinstance(value, (int, float, np.floating)):
+        raise ValueError('scale_m must be a finite positive number')
+    try:
+        scale = float(value)
+    except OverflowError as exc:
+        raise ValueError('scale_m exceeds float64 range') from exc
+    if not math.isfinite(scale) or scale <= 0:
+        raise ValueError('scale_m must be a finite positive number')
+    if scale.as_integer_ratio() != value.as_integer_ratio():
+        raise ValueError('scale_m loses precision in float64')
+    return scale
+
+
 def _positions_float64(positions):
     kind = positions.dtype.kind
     if kind not in 'iuf':
@@ -66,16 +83,13 @@ def visualize_deviation(nominal, perturbed, reference_normals, *, scale_m):
 
     The signed value is dot(perturbed - nominal, reference normal), in meters.
     Positions must be real and convertible to float64 without rounding.
+    scale_m must be positive, finite and exactly representable as float64.
     Nonzero projections that round to zero in float64 are rejected.
     Both meshes must have zero default morph weights because we measure base positions.
     Normals must have integer or floating dtype and unit length within 1e-6.
     The caller is responsible for correspondence and the choice of normals.
     """
-    if isinstance(scale_m, (bool, np.bool_)) or not isinstance(scale_m, (int, float, np.integer, np.floating)):
-        raise ValueError('scale_m must be a finite positive number')
-    scale = float(scale_m)
-    if not math.isfinite(scale) or scale <= 0:
-        raise ValueError('scale_m must be a finite positive number')
+    scale = _scale_float64(scale_m)
     validate_geometry(nominal)
     validate_geometry(perturbed)
     if len(nominal.meshes) != 1 or len(perturbed.meshes) != 1:

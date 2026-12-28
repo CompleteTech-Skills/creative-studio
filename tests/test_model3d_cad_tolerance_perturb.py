@@ -125,6 +125,36 @@ class DeviationTests(unittest.TestCase):
         _, report = visualize_deviation(self.nominal, self.perturbed, self.normals, scale_m=1)
         self.assertEqual((report['negative_saturated'], report['positive_saturated']), (1, 1))
 
+    def test_lossy_integer_scales_are_rejected(self):
+        # The displacement equals the requested limit, but exceeds its float64 rounding.
+        self.nominal.meshes[0].positions[0, 2] = -1
+        self.perturbed.meshes[0].positions[0, 2] = 2**53
+        for dtype in (int, np.int64, np.uint64):
+            with self.subTest(dtype=dtype), self.assertRaisesRegex(ValueError, 'scale_m'):
+                visualize_deviation(self.nominal, self.perturbed, self.normals,
+                                    scale_m=dtype(2**53 + 1))
+
+    @unittest.skipUnless(np.finfo(np.longdouble).nmant > np.finfo(np.float64).nmant,
+                         'longdouble has no additional precision')
+    def test_lossy_longdouble_scale_is_rejected(self):
+        self.perturbed.meshes[0].positions[0, 2] = 1
+        with self.assertRaisesRegex(ValueError, 'scale_m'):
+            visualize_deviation(self.nominal, self.perturbed, self.normals,
+                                scale_m=1 - np.longdouble(2)**-60)
+
+    def test_exact_large_scales_match_report_and_colors(self):
+        limit = 2**53 + 2
+        self.nominal.meshes[0].positions[:2, 2] = [-2, 2]
+        self.perturbed.meshes[0].positions[:3, 2] = [2**53, -2**53, limit // 2]
+        for dtype in (int, np.int64, np.uint64, np.longdouble):
+            with self.subTest(dtype=dtype):
+                colored, report = visualize_deviation(self.nominal, self.perturbed, self.normals,
+                                                       scale_m=dtype(limit))
+                self.assertEqual(report['scale_m'], limit)
+                self.assertEqual((report['negative_saturated'], report['positive_saturated']), (0, 0))
+                np.testing.assert_array_equal(colored.meshes[0].attributes['COLOR_0'][:3],
+                                              [[1, 0, 0, 1], [0, 0, 1, 1], [1, .5, .5, 1]])
+
     def test_unrepresentable_nonzero_projection_is_rejected(self):
         self.perturbed.meshes[0].positions[0] = [0, 0, np.nextafter(0., 1.)]
         self.normals[0] = [np.sqrt(.75), 0, .5]
@@ -135,7 +165,7 @@ class DeviationTests(unittest.TestCase):
         for normals in [np.zeros((5, 3)), np.ones((5, 3)), np.full((5, 3), np.nan), np.ones((4, 3))]:
             with self.subTest(normals=normals), self.assertRaises((ValueError, RigError)):
                 visualize_deviation(self.nominal, self.perturbed, normals, scale_m=1)
-        for scale in [0, -1, float('nan'), float('inf'), True]:
+        for scale in [0, -1, float('nan'), float('inf'), True, 2**1024, np.timedelta64(1, 'ns')]:
             with self.subTest(scale=scale), self.assertRaises((ValueError, RigError)):
                 visualize_deviation(self.nominal, self.perturbed, self.normals, scale_m=scale)
         changed = deepcopy(self.perturbed)
