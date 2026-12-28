@@ -385,6 +385,40 @@ class RigBindShapeScaleTests(unittest.TestCase):
                         load_character_model(path)
                     self.assertEqual(caught.exception.report['code'], 'RIG_BIND_SHAPE')
 
+    def test_fixed_thin_face_can_gain_height_from_bind_rounding(self):
+        # The inverse rounds toward zero, adding 1.526e-6 to a 1e-6 height.
+        for motion in (None, (0, 'translation', [[0, 0, 0], [1, 0, 0]])):
+            with self.subTest(motion=motion):
+                path = self.synthetic(1, 0, child_y=100.1,
+                                      vertices=[[0, 0, 0], [1, 0, 0], [0, 1e-6, 0]],
+                                      animation=motion)
+                self.assertEqual(bool(load_character_model(path).clips), motion is not None)
+
+    def test_fixed_child_pose_checks_signed_thin_face_normals(self):
+        # Rounding the translation key lowers only the baked tip by 1.526e-6.
+        for height in (2e-6, 1e-6):
+            with self.subTest(height=height):
+                path = self.synthetic(1, 0, child_y=100.1,
+                                      vertices=[[0, 0, 0], [1, 0, 0], [0, height, 0]],
+                                      animation=(1, 'translation', [[0, 100.1, 0]]*2))
+                if height == 2e-6:
+                    self.assertTrue(load_character_model(path).clips)
+                else:
+                    with self.assertRaises(RigError) as caught:
+                        load_character_model(path)
+                    self.assertEqual(caught.exception.report['code'], 'RIG_BIND_SHAPE')
+
+    def test_straight_cubic_and_linear_slides_preserve_thin_face(self):
+        start, end = [0, .1, 0], [2, .1, 0]
+        tangent, zero = [2, 0, 0], [0, 0, 0]
+        for mode, keys in (('LINEAR', [start, end]),
+                           ('CUBICSPLINE', [zero, start, tangent, tangent, end, zero])):
+            with self.subTest(mode=mode):
+                path = self.synthetic(1, 0, child_y=.1, interpolation=mode,
+                                      vertices=[[0, 0, 0], [1, 0, 0], [0, 1e-5, 0]],
+                                      animation=(1, 'translation', keys))
+                self.assertTrue(load_character_model(path).clips)
+
     def test_joint_motion_parallel_slide_preserves_thin_face(self):
         # The float32 inverse of .1 shifts the tip by only 1.49e-9 in Y.
         # Even on a diagonal base the whole slide preserves the altitude.

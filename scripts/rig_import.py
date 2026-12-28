@@ -628,16 +628,20 @@ def _consistent_bind_translations(translations, joint_worlds, inverses, toleranc
     return _halfspaces_intersect(constraints)
 
 
+def _fixed_edges_agree(ab, ac, dab, dac):
+    after = np.cross(ab, ac)
+    before = np.cross(ab + dab, ac + dac)
+    # A face already degenerate in both meshes has no winding to lose.
+    unchanged = np.all(before == after, axis=1)
+    return np.all(unchanged | (np.einsum('ij,ij->i', before, after) > 0))
+
+
 def _preserves_winding(triangles, baked, shifts):
     """Compare face normals before any common reflection correction."""
     for start in range(0, len(triangles), 8192):
         a, b, c = triangles[start:start + 8192].T
         ab, ac = baked[b] - baked[a], baked[c] - baked[a]
-        after = np.cross(ab, ac)
-        before = np.cross(ab + (shifts[b] - shifts[a]), ac + (shifts[c] - shifts[a]))
-        # A face already degenerate in both meshes has no winding to lose.
-        unchanged = np.all(before == after, axis=1)
-        if not np.all(unchanged | (np.einsum('ij,ij->i', before, after) > 0)):
+        if not _fixed_edges_agree(ab, ac, shifts[b] - shifts[a], shifts[c] - shifts[a]):
             return False
     return True
 
@@ -1001,11 +1005,18 @@ def _local_motion(node, tracks, lo, hi):
     dt = np.linalg.norm(translations-translation, axis=1).max()
     slide = None
     track = tracks.get('translation')
-    if (track is not None and dt and track['interpolation'] == 'LINEAR' and len(translations) == 2
-            and track['times'][0] <= lo and hi <= track['times'][-1]):
-        # One linear segment. Keep its signed coefficient for time in [-1, 1].
-        slide = (translations[1]-translations[0])/2
+    if (track is not None and dt and track['times'][0] <= lo and hi <= track['times'][-1]
+            and (track['interpolation'], len(translations)) in (('LINEAR', 2), ('CUBICSPLINE', 4))):
+        # One segment. Keep its chord as a signed slide over [-1, 1].
+        # Subtracting the degree-elevated chord from the cubic controls
+        # leaves a Bezier residual with zero endpoints.
+        start, end = translations[0], translations[-1]
+        translation = (start + end)/2
+        slide = (end - start)/2
         dt = 0.
+        if len(translations) == 4:
+            chord = np.stack((start + (end-start)/3, end - (end-start)/3))
+            dt = np.linalg.norm(translations[1:3] - chord, axis=1).max()
     scales = controls('scale', [1., 1., 1.])
     scale = (scales.min(axis=0) + scales.max(axis=0))/2
     ds = np.max(np.abs(scales-scale), axis=0)
@@ -1137,10 +1148,16 @@ def _animated_winding(triangles, positions, morphs, skin, shapes, joints, nodes,
     relevant = ancestors & tracks.keys()
     if not relevant:
         return True
-    times = np.unique(np.concatenate([t['times'] for i in relevant for t in tracks[i].values()]))
     # Shared transforms act on the combined normal. Avoid subdividing a
     # rigid rotation just because the individual vertices travel far.
     common = set.intersection(*(set(path) for path in paths.values()))
+    if relevant <= common and all(tracks[i].keys() == {'translation'} for i in relevant):
+        # Equal total weights cancel every shared translation on each
+        # edge. Rest winding (including the morph range) already passed.
+        totals = skin.weights.sum(axis=1, dtype=float)
+        if np.all(totals == totals[0]):
+            return True
+    times = np.unique(np.concatenate([t['times'] for i in relevant for t in tracks[i].values()]))
     condition = 1.
     minima = {}
     for i in world:
@@ -1223,10 +1240,13 @@ def _animated_winding(triangles, positions, morphs, skin, shapes, joints, nodes,
             center = np.zeros(3)
             velocity = np.zeros(3)
             spread = 0.
+            fixed_linear = np.eye(3)
             for i in world:
                 if i not in common:
                     continue
                 linear, translation, dl, dt, step, _ = local_motion(i, lo, hi)
+                if fixed_linear is not None:
+                    fixed_linear = None if np.any(dl) else fixed_linear @ linear
                 inverse = np.linalg.inv(linear)
                 center = inverse @ (center + translation)
                 velocity = inverse @ (velocity + (step if step is not None else 0.))
@@ -1236,6 +1256,22 @@ def _animated_winding(triangles, positions, morphs, skin, shapes, joints, nodes,
             edge = edge + mass[..., None]*center
             slide = slide + mass[0, ..., None]*velocity
             radius = radius + spread*np.abs(mass)
+            if fixed_linear is not None:
+                # Compare fixed faces in world space: a nonuniform common
+                # scale can change the angle between the two normals.
+                fixed = ~(np.any(radius, axis=(0, 1)) | np.any(uncertainty, axis=(0, 1))
+                          | np.any(slide, axis=(0, 2)) | np.any(edge[1:], axis=(0, 1, 3))
+                          | np.any(error[1:], axis=(0, 1, 3)))
+                if np.any(fixed):
+                    a, b = edge[0][:, fixed] @ fixed_linear.T
+                    da, db = error[0][:, fixed] @ fixed_linear.T
+                    if not _fixed_edges_agree(a, b, da, db):
+                        return False
+                    if np.all(fixed):
+                        return True
+                    edge, error, radius, uncertainty = (
+                        data[:, :, ~fixed] for data in (edge, error, radius, uncertainty))
+                    slide = slide[:, ~fixed]
             moving = np.any(slide)
             if _edge_agreement(edge, error, radius, uncertainty,
                                condition, slide=slide if moving else None):
