@@ -165,6 +165,14 @@ class WorkflowTests(unittest.TestCase):
         self.assertIn("HATCH_SCENE3D_WINDOWS_SNAPSHOT: '1'", windows)
         self.assertIn('test_scene3d_snapshot_publication_windows.py', windows)
 
+    def test_bolt_patterns_run_on_every_system(self):
+        workflow = WORKFLOWS["model3d-contracts.yml"]
+        self.assertIn("os: [ubuntu-latest, windows-latest, macos-latest]", workflow)
+        pattern = "test_model3d_*.py"
+        self.assertIn(f"- run: python -m unittest discover -s tests -p '{pattern}' ", workflow)
+        selected = {path.name for path in (ROOT / "tests").glob(pattern)}
+        self.assertIn("test_model3d_opencad_bolt_pattern.py", selected)
+
     def test_strict_jpeg_runs_on_every_system(self):
         gate = (ROOT / 'scripts/test_rig_gate.py').read_text(encoding='utf-8')
         for name in ('test_rig_jpeg.py', 'test_rig_texture_integrity.py'):

@@ -120,7 +120,7 @@ def _publication_stage(parent, *, prefix):
         yield stage
 
 
-def publish_checked_directory(destination, build_files, *, parent_fd=None, workspace=False):
+def publish_checked_directory(destination, build_files, *, parent_fd=None, workspace=False, before_commit=None):
     """Admit, serialize and publish through one pinned parent."""
     # Without a parent descriptor we can still report a conflict, never publish.
     if not atomic_publish.private_stage_fd_supported() and os.path.lexists(destination):
@@ -155,6 +155,8 @@ def publish_checked_directory(destination, build_files, *, parent_fd=None, works
                         raise OSError(errno.ESTALE, 'verified publication payload name changed')
                     receipt = {'identity': (held.st_dev, held.st_ino),
                                'sha256': {name: digest for name, (_, digest) in expected.items()}}
+                    if before_commit is not None:
+                        before_commit()
                     rename_no_replace_at(stage, 'payload', parent, destination.name)
                     committed = True
                 finally:
