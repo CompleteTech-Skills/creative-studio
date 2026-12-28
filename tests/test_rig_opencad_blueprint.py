@@ -44,6 +44,41 @@ class BlueprintTests(unittest.TestCase):
         self.assertTrue(lines)
         self.assertTrue(all(p[0] == p[2] or p[1] == p[3] for p, _ in lines))
         self.assertTrue(any(not hidden for _, hidden in lines))
+        _, lines = segments(blueprint_svg(item, crease_angle_deg=100))
+        visible = {frozenset(((p[0], p[1]), (p[2], p[3])))
+                   for p, hidden in lines if not hidden}
+        self.assertEqual(visible, {
+            frozenset(((0, 0), (2000, 0))),
+            frozenset(((0, 1000), (2000, 1000))),
+            frozenset(((0, 0), (0, 1000))),
+            frozenset(((2000, 0), (2000, 1000))),
+        })
+
+    def test_tilted_coplanar_seam_at_zero_threshold(self):
+        item = mesh([(0,0,0), (1,0,1), (1,1,1), (0,1,0)],
+                    [(0,1,2), (0,2,3)])
+        _, lines = segments(blueprint_svg(item, crease_angle_deg=0))
+        self.assertEqual(len(lines), 4)
+        self.assertTrue(all(p[0] == p[2] or p[1] == p[3] for p, _ in lines))
+
+    def test_narrow_mesh_label_fits_viewport_at_mm_scale(self):
+        item = mesh([(0,0,0), (.01,0,0), (0,.02,0)], [(0,1,2)])
+        root, _ = segments(blueprint_svg(item))
+        text = root.find('{http://www.w3.org/2000/svg}text')
+        x, y, width, height = map(float, root.get('viewBox').split())
+        self.assertEqual(float(root.get('width')[:-2]), width)
+        self.assertEqual(float(root.get('height')[:-2]), height)
+        self.assertEqual(text.get('lengthAdjust'), 'spacingAndGlyphs')
+        self.assertGreaterEqual(float(text.get('x')) + float(text.get('textLength')) + 2, 10)
+        self.assertLessEqual(float(text.get('x')) + float(text.get('textLength')) + 2, x + width)
+        self.assertIn('Width: 10 mm; Height: 20 mm', text.text)
+
+    def test_unused_positions_do_not_affect_drawing_or_visibility(self):
+        vertices = [(0,0,0), (2,0,0), (2,1,0), (0,1,0),
+                    (.5,.25,1), (1.5,.25,1), (1.5,.75,1), (.5,.75,1)]
+        faces = [(0,1,2), (0,2,3), (4,5,6), (4,6,7)]
+        self.assertEqual(blueprint_svg(mesh(vertices, faces)),
+                         blueprint_svg(mesh(vertices + [(10,0,1e12)], faces)))
 
     def test_partial_occlusion_splits_rear_boundary(self):
         # A rear plate and a raised panel joined along their lower edge.

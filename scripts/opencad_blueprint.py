@@ -95,23 +95,31 @@ def blueprint_svg(mesh, crease_angle_deg=30.0):
         selected = len(adjacent) != 2
         if not selected:
             n, m = (normals[i] for i in adjacent)
-            dot = max(-1.0, min(1.0, sum(x*y for x, y in zip(n, m))))
-            angle = math.degrees(math.acos(dot))
-            selected = (n[2] * m[2] < 0 or (angle > 1e-7 and angle >= crease_angle_deg))
+            dot = sum(x*y for x, y in zip(n, m))
+            cross = (n[1]*m[2]-n[2]*m[1], n[2]*m[0]-n[0]*m[2], n[0]*m[1]-n[1]*m[0])
+            angle = math.degrees(math.atan2(math.hypot(*cross), dot))
+            silhouette = (n[2] > 0 and m[2] <= 0) or (m[2] > 0 and n[2] <= 0)
+            selected = silhouette or (angle > 1e-7 and angle >= crease_angle_deg)
         if selected:
             edges.append((edge, adjacent))
     if len(edges) * len(faces) > _MAX_PAIRS:
         raise ValueError('mesh exceeds drawing work limit')
-    minx, maxx = min(p[0] for p in positions), max(p[0] for p in positions)
-    miny, maxy = min(p[1] for p in positions), max(p[1] for p in positions)
-    span = max(maxx-minx, maxy-miny, max(p[2] for p in positions)-min(p[2] for p in positions))
+    used = [positions[i] for i in sorted({i for face in faces for i in face})]
+    minx, maxx = min(p[0] for p in used), max(p[0] for p in used)
+    miny, maxy = min(p[1] for p in used), max(p[1] for p in used)
+    span = max(maxx-minx, maxy-miny, max(p[2] for p in used)-min(p[2] for p in used))
     epsilon = span * 1e-9
     width, height = (maxx-minx)*1000, (maxy-miny)*1000
     if not all(math.isfinite(x) for x in (span, width, height)):
         raise ValueError('mesh dimensions are too large')
     def fmt(x):
         return format(0.0 if abs(x) < 1e-12 else x, '.12g')
-    root = ET.Element('svg', xmlns='http://www.w3.org/2000/svg', viewBox=f'0 0 {fmt(max(width, 1))} {fmt(max(height, 1) + 20)}', width=f'{fmt(max(width, 1))}mm', height=f'{fmt(max(height, 1) + 20)}mm')
+    label_text = f'Width: {fmt(width)} mm; Height: {fmt(height)} mm'
+    # Fix the text advance in SVG units so the viewport does not depend on
+    # the font installed by the viewer. Leave space for glyph overhang.
+    label_width = len(label_text) * 5
+    viewport_width = max(width, 1, label_width + 4)
+    root = ET.Element('svg', xmlns='http://www.w3.org/2000/svg', viewBox=f'0 0 {fmt(viewport_width)} {fmt(max(height, 1) + 20)}', width=f'{fmt(viewport_width)}mm', height=f'{fmt(max(height, 1) + 20)}mm')
     triangles = [tuple(positions[i] for i in f) for f in faces]
     for (i, j), adjacent in edges:
         p, q = positions[i], positions[j]
@@ -149,6 +157,6 @@ def blueprint_svg(mesh, crease_angle_deg=30.0):
             if hidden:
                 attrs['stroke-dasharray'] = '4,4'
             ET.SubElement(root, 'line', attrs)
-    label = ET.SubElement(root, 'text', {'x': '0', 'y': fmt(max(height, 1)+10), 'font-size': '5'})
-    label.text = f'Width: {fmt(width)} mm; Height: {fmt(height)} mm'
+    label = ET.SubElement(root, 'text', {'x': '2', 'y': fmt(max(height, 1)+10), 'font-size': '5', 'font-family': 'monospace', 'textLength': fmt(label_width), 'lengthAdjust': 'spacingAndGlyphs'})
+    label.text = label_text
     return ET.tostring(root, encoding='unicode', short_empty_elements=True)
