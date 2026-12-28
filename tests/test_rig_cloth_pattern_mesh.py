@@ -84,6 +84,14 @@ class MeshTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'collapsed.*triangle'):
             mesh_pattern(value, anchors={'torso': matrix})
 
+    def test_rejects_narrow_full_cylinder_wrap(self):
+        p = rectangle('a', 1, .002, 1)
+        p['placement']['cylinder_radius_m'] = 1 / (2 * math.pi)
+        value = pattern(p)
+        validate_contract(value)
+        with self.assertRaisesRegex(ValueError, 'collapsed.*triangle'):
+            mesh_pattern(value)
+
     def test_smooth_panel_minimum_angle(self):
         points = [[math.cos(2*math.pi*i/20), math.sin(2*math.pi*i/20)] for i in range(20)]
         p = panel('round', points)
