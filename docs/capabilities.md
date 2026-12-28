@@ -37,6 +37,7 @@ Creative Studio keeps the [hatch-pet skill](../SKILL.md) name. Run scripts from 
 | Add shadows, rim light and glow to transparent art. | Works | `vfx2d_compositor.py` | [Compositing](../references/vfx2d-compositor.md) |
 | Build 16- or 47-tile atlases and 2:1 isometric packs, check seams and write Tiled and Godot metadata. | Works | `sprite2d_isotiles.py` | [Tiles](../references/sprite2d-isotiles.md) |
 | Describe cubic Bézier puppets on SVG group bones, Lottie profiles and nine-slice packs. No binding, morphing, drawing or export. | Contract only | `vector_rig2d.py validate --file FILE` | [Vector rigs](../references/vector-rig2d-contracts.md) |
+| Validate bone and shape key tracks for a 2D vector puppet. | Contract only | `vector_clip2d.py validate --file CLIP.json [--rig RIG.json]` | [Vector puppet clips](../references/vector-clip2d-contracts.md) |
 
 ## Decomposition
 
