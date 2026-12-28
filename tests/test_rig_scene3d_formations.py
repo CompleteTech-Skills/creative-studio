@@ -81,6 +81,23 @@ class FormationTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             plan_formation('line', self.actors, self.anchor)
 
+    def test_overflow_never_returns_invalid_geometry(self):
+        identity = {'translation': [0, 0, 0], 'rotation': [0, 0, 0, 1]}
+        cases = [
+            ('circle_conversation', [{'id': 'a', 'radius': 1e308}], identity, {}),
+            ('wedge', [{'id': 'a', 'radius': 1e308}], identity, {}),
+            ('circle_conversation', [{'id': 'a', 'radius': 1e308}], identity,
+             {'leader_radius': 1e308}),
+            ('wedge', [{'id': 'a', 'radius': 1e307}],
+             dict(identity, translation=[0, 0, -1.79e308]), {}),
+            ('circle_conversation', [{'id': 'a', 'radius': 1}],
+             dict(identity, translation=[1e308, 0, 0]),
+             {'obstacles': [{'min': [-1e308, 0, 0], 'max': [-1e308, 1, 1]}]}),
+        ]
+        for kind, actors, anchor, options in cases:
+            with self.subTest(kind=kind, anchor=anchor, options=options), self.assertRaises(ValueError):
+                plan_formation(kind, actors, anchor, **options)
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -22,11 +22,23 @@ class FormationError(ValueError):
 
 
 def _number(value, name, minimum=None):
-    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f'{name} must be a finite number')
+    try:
+        value = float(value)
+    except OverflowError as exc:
+        raise ValueError(f'{name} must be a finite number') from exc
+    if not math.isfinite(value):
         raise ValueError(f'{name} must be a finite number')
     if minimum is not None and value < minimum:
         raise ValueError(f'{name} must be at least {minimum}')
-    return float(value)
+    return value
+
+
+def _finite(*values):
+    if not all(math.isfinite(value) for value in values):
+        raise FormationError('formation geometry exceeds finite numeric range')
+    return values[0] if len(values) == 1 else values
 
 
 def _vector(value, length, name):
@@ -90,25 +102,29 @@ def plan_formation(kind, actors, anchor, *, obstacles=(), leader_radius=0, clear
         return []
 
     max_radius = max(r for _, r in parsed)
-    step = 2 * max_radius + clearance
+    step = _finite(2 * max_radius + clearance)
     count = len(parsed)
     # A common radius keeps the conversation center at the anchor even with
     # unequal footprints. The chord bound separates every neighboring pair.
-    circle_radius = max(leader_radius + max_radius + clearance,
-                        step / (2 * math.sin(math.pi / count)) if count > 1 else 0)
+    circle_radius = max(_finite(leader_radius + max_radius + clearance),
+                        _finite(step / (2 * math.sin(math.pi / count))) if count > 1 else 0)
 
     def clear(points):
         for i, (x, z) in enumerate(points):
+            _finite(x, z)
             radius = parsed[i][1]
-            if math.hypot(x - origin[0], z - origin[2]) < radius + leader_radius + clearance:
+            dx, dz = _finite(x - origin[0], z - origin[2])
+            if _finite(math.hypot(dx, dz)) < _finite(radius + leader_radius + clearance):
                 return False
             for j, (other_x, other_z) in enumerate(points[:i]):
-                if math.hypot(x - other_x, z - other_z) < radius + parsed[j][1] + clearance:
+                dx, dz = _finite(x - other_x, z - other_z)
+                if _finite(math.hypot(dx, dz)) < _finite(radius + parsed[j][1] + clearance):
                     return False
             for lo, hi in boxes:
-                dx = max(lo[0] - x, 0, x - hi[0])
-                dz = max(lo[2] - z, 0, z - hi[2])
-                if math.hypot(dx, dz) < radius + clearance:
+                left, right, near, far = _finite(lo[0] - x, x - hi[0], lo[2] - z, z - hi[2])
+                dx = max(left, 0, right)
+                dz = max(near, 0, far)
+                if _finite(math.hypot(dx, dz)) < _finite(radius + clearance):
                     return False
         return True
 
@@ -118,14 +134,14 @@ def plan_formation(kind, actors, anchor, *, obstacles=(), leader_radius=0, clear
             for i in range(count):
                 if kind == 'circle_conversation':
                     angle = yaw + 2 * math.pi * (i / count + turn / 16)
-                    distance = circle_radius + scale * step
+                    distance = _finite(circle_radius + scale * step)
                     x = origin[0] + distance * math.sin(angle)
                     z = origin[2] + distance * math.cos(angle)
                 else:
                     row = i // 2 + 1
                     side = -1 if i % 2 == 0 else 1
-                    back = leader_radius + max_radius + clearance + (row - 1 + scale) * step
-                    lateral = side * row * step * (1 + scale) / 2
+                    back = _finite(leader_radius + max_radius + clearance + (row - 1 + scale) * step)
+                    lateral = _finite(side * row * step * (1 + scale) / 2)
                     x = origin[0] - back * math.sin(yaw) + lateral * math.cos(yaw)
                     z = origin[2] - back * math.cos(yaw) - lateral * math.sin(yaw)
                 points.append((x, z))
