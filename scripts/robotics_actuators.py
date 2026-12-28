@@ -8,6 +8,7 @@ force limits are joint torque / gear, and PD gains are joint gains / gear**2.
 Position controls use geared radians, velocity controls geared rad/s, and
 motor controls motor-side Nm. Passive joint properties are not geared again.
 Emitted values must preserve joint-side quantities within 1e-12 relative error.
+The same tolerance applies to joint bounds in radians used for position control.
 
 Positive damping requires damper, and positive friction loss requires both
 frictionloss and constraint. Disabling limit or constraint leaves position
@@ -35,15 +36,22 @@ from decimal import Context, Decimal, InvalidOperation, MAX_EMAX, MIN_EMIN, loca
 from robotics_sim_contracts import validate
 
 
+_CONTEXT = Context(prec=50, Emin=MIN_EMIN, Emax=MAX_EMAX)
+
+
 def _number(value):
     return format(value, '.17g')
+
+
+def _within_tolerance(actual, requested):
+    return abs(actual - requested) <= abs(requested) * Decimal('1e-12')
 
 
 def _scaled(value, gear=1, power=1, *, angle_scale=1):
     """Convert to an MJCF float and check the result in joint-side units."""
     # Use the emitted gear value, but retain the original input precision until
     # after scaling. A fixed context also isolates this from caller settings.
-    with localcontext(Context(prec=50, Emin=MIN_EMIN, Emax=MAX_EMAX)):
+    with localcontext(_CONTEXT):
         gear = Decimal(gear)
         requested = Decimal(value) * Decimal(angle_scale)
         converted = float(requested * gear ** power)
@@ -52,7 +60,7 @@ def _scaled(value, gear=1, power=1, *, angle_scale=1):
         # A nonzero subnormal can still overshoot a limit. Undo the gearing
         # in Decimal so force * gear is compared without another float rounding.
         actual = Decimal(converted) * gear ** (-power)
-        if abs(actual - requested) > abs(requested) * Decimal('1e-12'):
+        if not _within_tolerance(actual, requested):
             raise ValueError('unrepresentable actuator value')
     return converted
 
@@ -73,6 +81,32 @@ def _joint_range(joint, autolimits):
     return None if limited == 'false' else bounds
 
 
+def _position_range(bounds, angle, gear):
+    try:
+        precise = [Decimal(x) for x in bounds.split()]
+        values = [float(x) for x in precise]
+    except InvalidOperation as exc:
+        raise ValueError('invalid joint range') from exc
+    if len(values) != 2 or not all(map(math.isfinite, values)) or values[0] >= values[1]:
+        raise ValueError('invalid joint range')
+
+    # MJCF parses each bound as a float before converting degrees to radians.
+    # Gearing the original decimals can hide rounding at either step.
+    scale = math.pi / 180 if angle == 'degree' else 1
+    radians = [x * scale for x in values]
+    if radians[0] >= radians[1]:
+        raise ValueError('unrepresentable joint range')
+    with localcontext(_CONTEXT):
+        for original, effective in zip(precise, radians):
+            if not _within_tolerance(Decimal(effective), original * Decimal(scale)):
+                raise ValueError('unrepresentable joint range')
+
+    scaled = [_scaled(x, gear, angle_scale=scale) for x in precise]
+    if scaled[0] >= scaled[1]:
+        raise ValueError('unrepresentable control range')
+    return ' '.join(_number(x) for x in scaled)
+
+
 def _check_joint_force_range(joint, autolimits, torque):
     limited = joint.get('actuatorfrclimited', 'auto')
     bounds = joint.get('actuatorfrcrange')
@@ -91,7 +125,9 @@ def _check_joint_force_range(joint, autolimits, torque):
     if (len(values) != 2 or not all(map(math.isfinite, values))
             or values[0] >= values[1]):
         raise ValueError('invalid joint actuatorfrcrange')
-    if values[0] > -torque or values[1] < torque:
+    # The profile requires the full torque in both directions.
+    capacity = min(-values[0], values[1])
+    if Decimal.from_float(capacity) < torque:
         raise ValueError('joint actuatorfrcrange conflicts with profile torque')
 
 
@@ -186,7 +222,8 @@ def attach_actuators(tree, profile):
         if item['friction_loss'] > 0 and not friction_enabled:
             raise ValueError('positive friction loss requires frictionloss and constraint enabled')
         try:
-            _check_joint_force_range(joint, autolimits, float(item['max_torque_nm']))
+            torque = Decimal(item['max_torque_nm'])
+            _check_joint_force_range(joint, autolimits, torque)
             springdamper = joint.get('springdamper')
             if springdamper is not None:
                 try:
@@ -196,31 +233,14 @@ def attach_actuators(tree, profile):
                 except InvalidOperation as exc:
                     raise ValueError('invalid joint springdamper') from exc
             gear = _scaled(item['gear_ratio'])
-            force = _scaled(item['max_torque_nm'], gear, -1)
+            force = _scaled(torque, gear, -1)
             attrs = {'joint': name, 'gear': _number(gear), 'forcelimited': 'true',
                      'forcerange': _number(-force) + ' ' + _number(force)}
             mode = item['control_mode']
             if mode == 'position':
                 attrs.update(kp=_gain(item['kp'], gear), kv=_gain(item['kv'], gear))
                 if bounds is not None and limits_enabled:
-                    try:
-                        precise = [Decimal(x) for x in bounds.split()]
-                        values = [float(x) for x in precise]
-                    except InvalidOperation as exc:
-                        raise ValueError('invalid joint range') from exc
-                    if len(values) != 2 or not all(map(math.isfinite, values)) or values[0] >= values[1]:
-                        raise ValueError('invalid joint range')
-                    if any(original != 0 and converted == 0 for original, converted in zip(precise, values)):
-                        raise ValueError('unrepresentable joint range')
-                    scale = math.pi / 180 if angle == 'degree' else 1
-                    radians = [x * scale for x in values]
-                    if (radians[0] >= radians[1]
-                            or any(x != 0 and y == 0 for x, y in zip(values, radians))):
-                        raise ValueError('unrepresentable joint range')
-                    scaled = [_scaled(x, gear, angle_scale=scale) for x in precise]
-                    if scaled[0] >= scaled[1]:
-                        raise ValueError('unrepresentable control range')
-                    attrs.update(ctrllimited='true', ctrlrange=' '.join(_number(x) for x in scaled))
+                    attrs.update(ctrllimited='true', ctrlrange=_position_range(bounds, angle, gear))
                 else:
                     attrs['ctrllimited'] = 'false'
             elif mode == 'velocity':

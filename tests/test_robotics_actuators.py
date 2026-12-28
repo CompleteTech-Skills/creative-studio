@@ -62,6 +62,28 @@ class ActuatorsTest(unittest.TestCase):
                             robotics_actuators.attach_actuators(t, profile(mode))
                     self.assertEqual(ET.tostring(t.getroot()), before)
 
+    def test_joint_force_clamps_preserve_precise_torque(self):
+        for mode in ('position', 'velocity', 'torque'):
+            p = profile(mode)
+            p['joints'][0].update(gear_ratio=1e-160, max_torque_nm=Decimal('7e-324'),
+                                  kp=0, kv=0)
+            t = tree()
+            joint = t.find('.//joint')
+            joint.set('actuatorfrcrange', '-1e-323 1e-323')
+            result = robotics_actuators.attach_actuators(t, p)
+            force = float(result.find('actuator/*').get('forcerange').split()[1])
+            self.assertAlmostEqual(force, 7e-164, delta=1e-177)
+
+            # The requested torque and the narrower bound round to the same float.
+            for limited, bounds in [('auto', '-5e-324 1e-323'), ('true', '-1e-323 5e-324')]:
+                with self.subTest(mode=mode, bounds=bounds):
+                    joint.set('actuatorfrclimited', limited)
+                    joint.set('actuatorfrcrange', bounds)
+                    before = ET.tostring(t.getroot())
+                    with self.assertRaisesRegex(ValueError, 'actuatorfrcrange'):
+                        robotics_actuators.attach_actuators(t, p)
+                    self.assertEqual(ET.tostring(t.getroot()), before)
+
     def test_actuation_flag_follows_document_order(self):
         t = tree()
         root = t.getroot()
@@ -279,6 +301,20 @@ class ActuatorsTest(unittest.TestCase):
                     robotics_actuators.attach_actuators(t, p)
                 self.assertEqual(ET.tostring(t.getroot()), before)
 
+    def test_material_rounding_of_joint_bounds_before_gearing_is_rejected(self):
+        p = profile()
+        p['joints'][0].update(gear_ratio=1e12, kp=0, kv=0)
+        for angle, bounds in [('radian', '-7e-324 0'), ('radian', '0 3e-324'),
+                              ('degree', '0 4e-322')]:
+            with self.subTest(angle=angle, bounds=bounds):
+                t = tree()
+                t.find('compiler').set('angle', angle)
+                t.find('.//joint').set('range', bounds)
+                before = ET.tostring(t.getroot())
+                with self.assertRaisesRegex(ValueError, 'unrepresentable joint range'):
+                    robotics_actuators.attach_actuators(t, p)
+                self.assertEqual(ET.tostring(t.getroot()), before)
+
     def test_degree_range_collapsing_before_gearing_is_rejected(self):
         t = tree()
         t.getroot().find('compiler').set('angle', 'degree')
@@ -424,11 +460,14 @@ class ActuatorsTest(unittest.TestCase):
         self.assertAlmostEqual(float(actuator.get('forcerange').split()[1]), 3e-164, delta=1e-178)
         self.assertEqual(actuator.get('forcerange'), actuator.get('ctrlrange'))
         t = tree()
-        t.getroot().find('.//joint').set('range', '-3e-324 3e-324')
+        # Both joint bounds survive float conversion within tolerance. Gearing
+        # the rounded upper bound would still lose digits in the control range.
+        t.find('.//joint').set('range', '-4.9406564584124654e-324 4.940656458414e-312')
         p = profile()
         p['joints'][0].update(gear_ratio=1e12, kp=0, kv=0)
         actuator = robotics_actuators.attach_actuators(t, p).getroot().find('actuator/position')
-        self.assertAlmostEqual(float(actuator.get('ctrlrange').split()[1]), 3e-312, delta=1e-323)
+        self.assertEqual(list(map(float, actuator.get('ctrlrange').split())),
+                         [-4.9406564584124654e-312, 4.940656458414e-300])
 
     def test_unused_unrepresentable_speed_does_not_block_attachment(self):
         for mode in ('position', 'torque', 'velocity'):
