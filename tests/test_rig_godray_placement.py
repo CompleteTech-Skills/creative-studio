@@ -169,6 +169,30 @@ class BlockerPlacementTests(unittest.TestCase):
                 self.assertEqual(self.intersects([0, 0, depth], [.2, 0, 0],
                                                  [0, .2, 0], world), expected)
 
+    def test_large_translation_preserves_contact_and_gaps(self):
+        # At 1e16 the spacing is 2 m. These center offsets are exact and
+        # the half-edges are independent of the precision of world positions.
+        for axis, offset, reach in ((0, 4, 2), (0, -4, 2), (1, 4, 2), (1, -4, 2),
+                                    (2, 0, 1), (2, -12, 2)):
+            self.world[:3, 3] = 0
+            self.world[axis, 3] = 1e16
+            center = [0, 0, -2]
+            center[axis] = 1e16 + offset
+            v = np.eye(3)[0 if axis == 1 else 1] * .5
+            for clips in (None, (1, 10)):
+                for extent in (reach, reach - 2e-13, .5):
+                    with self.subTest(axis=axis, offset=offset, clips=clips, extent=extent):
+                        u = np.eye(3)[axis] * extent
+                        self.assertEqual(blocker_intersects_frustum(
+                            center, u, v, self.world, self.projection,
+                            clip_distances=clips), extent == reach)
+
+        # The shortest decimal for this exact integer rounds the offset
+        # from 32 to 30. It must not move the edge through the right plane.
+        self.world[:3, 3] = [1e17, 0, 0]
+        self.assertFalse(self.intersects([1e17 + 32, 0, -2], [30 - 2e-13, 0, 0],
+                                         [0, .5, 0]))
+
     def test_fractional_contact_after_translation(self):
         near, far = .01, 100
         projection = np.array([[1, 0, 0, 0], [0, 1, 0, 0],
@@ -189,6 +213,12 @@ class BlockerPlacementTests(unittest.TestCase):
                 with self.subTest(scale=scale, gap=gap, plane='right'):
                     self.world[:3, 3] = [57, 0, 0]
                     self.assertEqual(self.intersects([57.042 + gap, 0, -.04], u, v), gap == 0)
+
+            # Although the printed coordinates differ by .01, the stored
+            # positions put the blocker more than 9e-9 m short of the near plane.
+            with self.subTest(scale=scale, plane='near', translation=1e9):
+                self.world[:3, 3] = [0, 0, 1e9]
+                self.assertFalse(self.intersects([0, 0, 999999999.99], u, v))
 
     def test_orthographic_projection(self):
         self.projection = np.diag([0.5, 0.5, -2/9, 1.0])

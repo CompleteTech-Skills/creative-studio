@@ -12,8 +12,23 @@ import numpy as np
 import camera3d_math
 
 
+_POSITION_RTOL = 8 * np.finfo(float).eps
+_PROJECTION_RTOL = 2 * np.finfo(float).eps
+
+
 def _exact_vector(values):
     return np.array([Fraction(float(value)) for value in values])
+
+
+def _decimal_offset(center, translation):
+    # Preserve integers exactly. At large magnitudes a float can print
+    # as a different integer that rounds back to the same float.
+    def decimal(value):
+        value = float(value)
+        return Fraction(value) if value.is_integer() else Fraction(str(value))
+
+    return np.array([decimal(c) - decimal(t) if t else Fraction(float(c))
+                     for c, t in zip(center, translation)])
 
 
 def _exact_inverse_rotation(rotation):
@@ -24,17 +39,17 @@ def _exact_inverse_rotation(rotation):
     return adjugate / (a @ adjugate[:, 0])
 
 
-def _expand_side_plane(plane, error_weights, translation_error):
+def _expand_side_plane(plane, error_weights, position_rtol):
     # A Camera3D side distance is D = a*x + b*depth + c (or use y),
     # with depth = -z >= 0 in the finite frustum. The lateral error is
     # e*|a*x|. Bound it at the cut, not at potentially very long endpoints:
     # |a*x| <= |D| + |b|*depth + |c|. For D < 0, moving e*|D| to
     # the other side leaves (1-e)*D plus a linear allowance in depth.
-    e = Fraction(float(10 * np.finfo(float).eps))  # 8 for position, 2 for projection
+    e = Fraction(float(position_rtol + _PROJECTION_RTOL))
     depth_error, offset_error = _exact_vector(error_weights[2:])
     expanded = (1 - e) * plane
     expanded[2] -= depth_error + e * abs(plane[2])
-    expanded[3] += offset_error + e * abs(plane[3]) + Fraction(float(translation_error))
+    expanded[3] += offset_error + e * abs(plane[3])
     return expanded
 
 
@@ -70,7 +85,9 @@ def blocker_intersects_frustum(center, half_u, half_v, world_matrix, projection_
     transform and ``projection_matrix`` its OpenGL-depth projection. Clip the
     entire rectangle against all six homogeneous clip planes before any
     perspective divide. Boundary contact, including a single point or edge,
-    counts as an intersection; consequently it is not cleanly outside.
+    counts as an intersection. For translated positions, also accept contact
+    in their round-trip decimal representation if the stored coordinates
+    agree to 1e-12 relative to the camera-space plane terms.
 
     Supply the original Camera3D (near_clip_m, far_clip_m) as
     ``clip_distances`` to avoid cancellation in the depth planes. If the
@@ -94,8 +111,7 @@ def blocker_intersects_frustum(center, half_u, half_v, world_matrix, projection_
             raise ValueError('blocker half-edges must be nonzero and perpendicular')
         world = camera3d_math._matrix(world_matrix, rigid=True)
         projection = camera3d_math._matrix(projection_matrix)
-        if clip_distances is not None:
-            near, far = _validate_clips(clip_distances, projection)
+        clips = None if clip_distances is None else _validate_clips(clip_distances, projection)
         # A long half-edge can nearly cancel the center at a corner. Keep
         # the transform exact from the first subtraction through every cut.
         inverse_rotation = _exact_inverse_rotation(world[:3, :3])
@@ -103,10 +119,6 @@ def blocker_intersects_frustum(center, half_u, half_v, world_matrix, projection_
         camera_center = inverse_rotation @ (_exact_vector(center) - _exact_vector(translation))
         camera_u = inverse_rotation @ _exact_vector(u)
         camera_v = inverse_rotation @ _exact_vector(v)
-        # Each stored coordinate can differ from its intended value by half
-        # a unit in the last place, even when subtraction itself is exact.
-        world_error = np.array([.5 * (math.ulp(c) + math.ulp(t))
-                                for c, t in zip(center, translation)])
 
         corners = [camera_center - camera_u - camera_v,
                    camera_center + camera_u - camera_v,
@@ -120,6 +132,22 @@ def blocker_intersects_frustum(center, half_u, half_v, world_matrix, projection_
     if not np.isfinite(projected).all():
         raise ValueError('blocker projection must be finite')
 
+    if _intersects(polygon, projection, clips, _POSITION_RTOL):
+        return True
+
+    # A decimal contact such as 57 - 56.99 = .01 can fall just outside
+    # after conversion to binary. Require both a decimal contact and
+    # a locally small gap. A world-coordinate ULP can span the frustum.
+    if not translation.any():
+        return False
+    shift = inverse_rotation @ _decimal_offset(center, translation) - camera_center
+    if not shift.any() or not _intersects(polygon, projection, clips, 1e-12):
+        return False
+    decimal_polygon = [np.r_[corner + shift, 1] for corner in corners]
+    return _intersects(decimal_polygon, projection, clips, _POSITION_RTOL)
+
+
+def _intersects(polygon, projection, clip_distances, position_rtol):
     # Sutherland-Hodgman clipping works in homogeneous coordinates because each
     # of x+w, w-x, y+w, w-y, z+w and w-z is linear along an edge.
     for axis in range(3):
@@ -133,20 +161,18 @@ def blocker_intersects_frustum(center, half_u, half_v, world_matrix, projection_
             exact_plane = _exact_vector(projection[3]) + sign * _exact_vector(projection[axis])
             if axis == 2 and clip_distances is not None:
                 # Use camera-space metres directly: -z - near and z + far.
+                near, far = clip_distances
                 plane = np.array([0., 0., -sign, -near if sign == 1 else far])
                 exact_plane = _exact_vector(plane)
-            normal = (exact_plane[:3] @ inverse_rotation).astype(float)
-            translation_error = np.abs(normal) @ world_error
-            eps = np.finfo(float).eps
-            error_weights = 8 * eps * np.abs(plane)
+            error_weights = position_rtol * np.abs(plane)
             if axis != 2 or clip_distances is None:
-                coefficient_error = 2 * eps * np.abs(projection[axis])
+                coefficient_error = _PROJECTION_RTOL * np.abs(projection[axis])
                 error_weights += coefficient_error
 
             # Use the same outward bound for classification and interpolation
             # so a crossing retains its allowance at the next plane.
             if axis != 2:
-                exact_plane = _expand_side_plane(exact_plane, error_weights, translation_error)
+                exact_plane = _expand_side_plane(exact_plane, error_weights, position_rtol)
 
             distances = [exact_plane @ point for point in polygon]
             if axis == 2:
@@ -156,7 +182,7 @@ def blocker_intersects_frustum(center, half_u, half_v, world_matrix, projection_
                 definite_overlap = False
                 for i, point in enumerate(polygon):
                     magnitude = np.abs(point.astype(float))
-                    tolerance = translation_error + error_weights @ magnitude
+                    tolerance = error_weights @ magnitude
                     if abs(distances[i]) <= tolerance:
                         distances[i] = 0
                         if (clip_distances is None
