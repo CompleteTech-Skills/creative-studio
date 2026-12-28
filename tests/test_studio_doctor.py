@@ -52,6 +52,20 @@ class DiscoveryTests(unittest.TestCase):
         package.write_text('{"name": "gltf-validator"}', encoding='utf-8')
         self.assertTrue(studio_doctor.inventory()['tools']['khronos_validator']['available'])
 
+    def test_relative_validator_override_uses_adapter_directory(self):
+        (self.root / "scripts").mkdir()
+        relative = "tools/rig/node_modules/gltf-validator"
+        package = self.root / relative
+        package.mkdir(parents=True)
+        (package / "package.json").write_text('{"name": "gltf-validator"}', encoding="utf-8")
+        with contextlib.chdir(self.root):
+            for prefix, expected in (("../", True), ("./", False)):
+                with self.subTest(prefix=prefix):
+                    os.environ["HATCH_GLTF_VALIDATOR_ROOT"] = prefix + relative
+                    item = studio_doctor.inventory()["tools"]["khronos_validator"]
+                    self.assertEqual(item["available"], expected)
+                    self.assertEqual(item["hint"] is None, expected)
+
     def test_validator_override_requires_validator_metadata(self):
         os.environ['HATCH_GLTF_VALIDATOR_ROOT'] = str(self.root)
         package = self.root / 'package.json'

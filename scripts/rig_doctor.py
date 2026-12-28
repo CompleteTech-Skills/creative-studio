@@ -17,10 +17,17 @@ def rig_capability_description():
 
 
 def _has_gltf_validator():
-    # Match the empty-override fallback in rig_validate_gltf.cjs.
-    root = os.environ.get('HATCH_GLTF_VALIDATOR_ROOT') or (
-        Path(__file__).resolve().parents[1] / 'tools/rig/node_modules/gltf-validator')
-    manifest = Path(root) / 'package.json'
+    scripts = Path(__file__).resolve().parent
+    override = os.environ.get('HATCH_GLTF_VALIDATOR_ROOT')
+    if not override:
+        root = scripts.parent / 'tools/rig/node_modules/gltf-validator'
+    else:
+        # Node resolves explicit relative requests from rig_validate_gltf.cjs.
+        request = override.replace(os.sep, '/')
+        root = Path(override)
+        if request in ('.', '..') or request.startswith(('./', '../')):
+            root = Path(os.path.normpath(scripts / root))
+    manifest = root / 'package.json'
     try:
         if not manifest.is_file():
             return False
