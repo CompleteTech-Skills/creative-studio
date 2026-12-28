@@ -15,7 +15,7 @@ import math
 from typing import TypedDict
 
 from lookdev_tracks import MAX_FRAME, evaluate_track, validate_track
-from rig_errors import require
+from rig_errors import RigError, require
 
 
 class AlphaDissolve(TypedDict):
@@ -58,7 +58,10 @@ def _color(value):
 def _sample(value, frame, kind, low=0, high=_LIMIT):
     check = _color if kind == 'color' else lambda v: _number(v, low, high)
     if isinstance(value, dict):
-        track = validate_track(value)
+        try:
+            track = validate_track(value)
+        except OverflowError as exc:
+            raise RigError('LOOKDEV_FX', 'Track contains a number too large to validate.') from exc
         require(track['property'] == kind, 'LOOKDEV_FX', 'Incorrect track semantic.')
         for key in track['keys']:
             check(key['value'])
@@ -70,7 +73,8 @@ def _phase(freq, frame, fps):
     # Exact rational reduction before float conversion avoids losing the phase
     # for large absolute frames and non-integral rates.
     cycles = Fraction(freq) * frame * fps[1] / fps[0]
-    return float(cycles % 1)
+    phase = float(cycles % 1)
+    return 0.0 if phase == 1.0 else phase
 
 
 def evaluate_effect(effect, frame, *, fps, interval):

@@ -52,6 +52,28 @@ class AnimatedFxTests(unittest.TestCase):
         self.assertAlmostEqual(self.sample(self.scan, 3)['scan_phase'], .25)
         self.assertEqual(self.sample(self.scan, 12)['scan_phase'], 0)
 
+    def test_scan_phase_rounding_at_cycle_boundary(self):
+        scan = dict(self.scan, scan_freq=.3)
+        self.assertEqual(self.sample(scan, 80)['scan_phase'], 0.0)
+        self.assertTrue(0 <= self.sample(scan, 79)['scan_phase'] < 1)
+
+    def test_oversized_track_values_and_tangents_raise_rig_error(self):
+        oversized = 10**400
+        for field, value in [('progress', track(0, oversized)),
+                             ('edge_color', track([0, 0, 0], [0, oversized, 0], 'color'))]:
+            with self.subTest(field=field), self.assertRaises(RigError):
+                self.sample(dict(self.dissolve, **{field: value}), 0)
+        for field, value in [('progress', 0), ('edge_color', [0, 0, 0])]:
+            for tangent in ('in_tangent', 'out_tangent'):
+                huge = oversized if field == 'progress' else [0, oversized, 0]
+                normal = 0 if field == 'progress' else [0, 0, 0]
+                key = {'frame': 0, 'value': value, 'in_tangent': normal, 'out_tangent': normal}
+                key[tangent] = huge
+                cubic = {'property': 'scalar' if field == 'progress' else 'color',
+                         'interpolation': 'cubic', 'keys': [key]}
+                with self.subTest(field=field, tangent=tangent), self.assertRaises(RigError):
+                    self.sample(dict(self.dissolve, **{field: cubic}), 0)
+
     def test_invalid_inputs(self):
         bad_effects = [dict(self.dissolve, progress=-.1), dict(self.dissolve, progress=float('nan')),
                        dict(self.dissolve, edge_width=1.1), dict(self.dissolve, edge_color=[1, -1, 0]),
