@@ -1,0 +1,84 @@
+import math
+import pathlib
+import sys
+import unittest
+import xml.etree.ElementTree as ET
+
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1] / 'scripts'))
+from robotics_mjcf_sdf import Link, Joint, write_mjcf, MAX_LINKS
+
+
+def rotate(q, v):
+    # Independent wxyz quaternion-vector rotation.
+    w, x, y, z = q
+    a = (x, y, z)
+    cross = lambda u, v: (u[1]*v[2]-u[2]*v[1], u[2]*v[0]-u[0]*v[2], u[0]*v[1]-u[1]*v[0])
+    t = tuple(2 * n for n in cross(a, v))
+    c = cross(a, t)
+    return tuple(v[i] + w*t[i] + c[i] for i in range(3))
+
+
+def numbers(element, attribute):
+    return tuple(map(float, element.attrib[attribute].split()))
+
+
+class MjcfWriterTests(unittest.TestCase):
+    def arm(self):
+        s = math.sqrt(0.5)
+        child = Link('arm', (1, 0, 0), (s, 0, 0, s), 2, (2, 3, 4),
+                     (0, 1, 0), Joint('elbow', 'hinge', (0, 1, 0), (0, 0, 0), (-0.5, 1.2)))
+        return Link('base', (1, 2, 3), (0, 0, s, s), 3, (1, 2, 2),
+                    (0, 0, 0), Joint('root', 'slide', (1, 0, 0), (0, 0, 0), (-1, 2)), [child])
+
+    def test_rotated_arm(self):
+        root = ET.fromstring(write_mjcf(self.arm()))
+        self.assertEqual(root.find('compiler').get('angle'), 'radian')
+        base = root.find('./worldbody/body')
+        child = base.find('body')
+        self.assertEqual(child.find('joint').get('type'), 'hinge')
+        self.assertEqual(numbers(child.find('joint'), 'range'), (-0.5, 1.2))
+        self.assertEqual(numbers(base.find('joint'), 'range'), (-1, 2))
+        self.assertEqual(float(child.find('inertial').get('mass')), 2)
+        self.assertEqual(numbers(child.find('inertial'), 'diaginertia'), (2, 3, 4))
+        for body in (base, child):
+            self.assertAlmostEqual(sum(x*x for x in numbers(body, 'quat')), 1)
+        bq, cq = numbers(base, 'quat'), numbers(child, 'quat')
+        bp, cp = numbers(base, 'pos'), numbers(child, 'pos')
+        def world(v):
+            return tuple(bp[i] + rotate(bq, tuple(cp[j] + rotate(cq, v)[j] for j in range(3)))[i] for i in range(3))
+        for actual, expected in zip(world(numbers(child.find('joint'), 'pos')), (1, -3, 3)):
+            self.assertAlmostEqual(actual, expected, delta=1e-5)
+        for actual, expected in zip(world(numbers(child.find('inertial'), 'pos')), (1, -4, 3)):
+            self.assertAlmostEqual(actual, expected, delta=1e-5)
+        axis = rotate(bq, rotate(cq, numbers(child.find('joint'), 'axis')))
+        for actual, expected in zip(axis, (0, -1, 0)):
+            self.assertAlmostEqual(actual, expected, delta=1e-5)
+        # Inertial axes must retain the principal tensor after the basis change.
+        iq = numbers(child.find('inertial'), 'quat')
+        for actual, expected in zip(rotate(iq, (0, 1, 0)), (0, 0, 1)):
+            self.assertAlmostEqual(actual, expected, delta=1e-8)
+
+    def test_invalid_physics_and_geometry(self):
+        for field, value in [('mass', 0), ('mass', float('nan')), ('inertia', (1, 1, 3)),
+                             ('inertia', (0, 1, 1)), ('rotation', (0, 0, 0, 0)),
+                             ('translation', (float('inf'), 0, 0))]:
+            with self.subTest(field=field, value=value):
+                link = self.arm()
+                setattr(link, field, value)
+                with self.assertRaises(ValueError): write_mjcf(link)
+        for joint in [Joint('j', 'ball', (1, 0, 0), (0, 0, 0), (0, 1)),
+                      Joint('j', 'hinge', (0, 0, 0), (0, 0, 0), (0, 1)),
+                      Joint('j', 'slide', (1, 0, 0), (0, 0, 0), (2, 1))]:
+            link = self.arm(); link.joint = joint
+            with self.assertRaises(ValueError): write_mjcf(link)
+
+    def test_duplicates_cycles_and_bounds(self):
+        link = self.arm(); link.children.append(Link('arm', (0, 0, 0), (0, 0, 0, 1), 1, (1, 1, 1)))
+        with self.assertRaises(ValueError): write_mjcf(link)
+        link = self.arm(); link.children[0].children.append(link)
+        with self.assertRaises(ValueError): write_mjcf(link)
+        link = self.arm(); link.children = [Link(str(i), (0, 0, 0), (0, 0, 0, 1), 1, (1, 1, 1)) for i in range(MAX_LINKS)]
+        with self.assertRaises(ValueError): write_mjcf(link)
+
+
+if __name__ == '__main__': unittest.main()
