@@ -278,6 +278,17 @@ class MeasureTests(unittest.TestCase):
 
 
 class TransformTests(unittest.TestCase):
+    def test_large_integer_yaw_wraps_before_float_conversion(self):
+        source = rows_of([[(0., 2., 4.), (1., 3., 5.), (6., 8., 10.), (9., 7., 1.)],
+                          [(1., 0., 0.), (0., 2., 0.), (0., 0., 3.), (4., 5., 6.)]])
+        for yaw in (360 * 10**17 + 90, -360 * 10**17 - 90):
+            with self.subTest(yaw=yaw):
+                self.assertEqual(hdri.transform(source, yaw_degrees=yaw),
+                                 hdri.transform(source, yaw_degrees=yaw % 360))
+        for yaw in (10**309, -(10**309)):
+            with self.subTest(yaw=yaw), self.assertRaises(RigError):
+                hdri.transform(source, yaw_degrees=yaw)
+
     def test_positive_quarter_turn_moves_the_center_lobe_to_the_right(self):
         image = np.zeros((64, 128, 3))
         image[24:35, 56:72] = (8., 4., 2.)

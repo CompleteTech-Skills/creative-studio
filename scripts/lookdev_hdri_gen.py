@@ -389,7 +389,11 @@ def transform(rows, *, yaw_degrees=0, exposure_stops=0):
     Exposure in [-32, 32] stops applies a gain of 2**exposure_stops. Raises
     RigError for invalid inputs or a result above the maximum RGBE channel.
     """
-    yaw = _number(yaw_degrees, -sys.float_info.max, sys.float_info.max, 'yaw_degrees')
+    if isinstance(yaw_degrees, int):
+        # Preserve integer precision until after wrapping, while validating the original value.
+        yaw = _number(yaw_degrees, -sys.float_info.max, sys.float_info.max, 'yaw_degrees', whole=True) % 360
+    else:
+        yaw = _number(yaw_degrees, -sys.float_info.max, sys.float_info.max, 'yaw_degrees')
     stops = _number(exposure_stops, -32, 32, 'exposure_stops')
     _check(isinstance(rows, (list, tuple)) and 1 <= len(rows) <= MAX_RECIPE_WIDTH // 2,
            'DIMENSIONS', 'Expected a 2:1 image up to 2048 pixels wide.', 'rows')
