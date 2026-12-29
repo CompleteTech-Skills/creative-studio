@@ -159,9 +159,13 @@ def _validate_png_chunks(data):
         elif kind in (b'PLTE', b'IDAT'):
             before_palette_and_pixels = False
         elif kind in (b'sRGB', b'iCCP', b'cICP'):
-            if kind == b'iCCP' and data[24] == 16 and data[25] in (2, 6):
-                # Pillow discards the low bytes before the ICC transform.
-                raise ValueError('16-bit RGB and RGBA keyframes with ICC profiles require conversion to sRGB first')
+            if kind == b'iCCP':
+                if data[25] not in (2, 3, 6):
+                    # Pillow decodes 16-bit grayscale+alpha as RGBA while dropping low bytes.
+                    raise ValueError('keyframe requires a valid RGB ICC profile on an RGB or palette PNG')
+                if data[24] == 16 and data[25] in (2, 6):
+                    # Pillow discards the low bytes before the ICC transform.
+                    raise ValueError('16-bit RGB and RGBA keyframes with ICC profiles require conversion to sRGB first')
             if kind == b'sRGB' and (not before_palette_and_pixels or size != 1 or data[start] > 3):
                 raise ValueError('invalid keyframe sRGB chunk')
             if kind == b'cICP' and (size != 4 or data[start:start + 4] != bytes((1, 13, 0, 1))):

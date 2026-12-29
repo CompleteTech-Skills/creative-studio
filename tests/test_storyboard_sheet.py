@@ -230,6 +230,34 @@ class StoryboardTest(unittest.TestCase):
                     self.module.export(*self.parse(), out, '2x2')
                 self.assertFalse(out.exists())
 
+    def test_reader_rejects_profiled_grayscale_and_16_bit_grayscale_alpha(self):
+        from test_silent_video_frame_color import SRGB_COLORANTS, chunk, icc_profile, numbers, tagged
+
+        profile = b'Linear RGB\0\0' + zlib.compress(icc_profile(*SRGB_COLORANTS, (1.0,)))
+        self.shots[-1]['keyframe'] = 'last.png'
+        self.write()
+        path = self.root / 'last.png'
+        cases = (
+            ('LA16', 16, 4, b'\0\0\0\xff\xff\0\xff\xff\xff', True),
+            ('LA8', 8, 4, b'\0\0\xff\xff\xff', True),
+            ('L8', 8, 0, b'\0\0\xff', True),
+            ('L16', 16, 0, b'\0\0\0\0\xff', False),
+        )
+        for label, depth, color_type, row, unprofiled_ok in cases:
+            with self.subTest(case=label):
+                out = self.root / label
+                header = numbers(2, 1) + bytes((depth, color_type, 0, 0, 0))
+                png = (b'\x89PNG\r\n\x1a\n' + chunk(b'IHDR', header) +
+                       chunk(b'IDAT', zlib.compress(row)) + chunk(b'IEND', b''))
+                path.write_bytes(png)
+                if unprofiled_ok:
+                    self.parse()
+
+                path.write_bytes(tagged(png, (b'iCCP', profile)))
+                with self.assertRaisesRegex(ValueError, 'RGB ICC profile on an RGB or palette PNG'):
+                    self.module.export(*self.parse(), out, '2x2')
+                self.assertFalse(out.exists())
+
     def test_reader_requires_one_initial_png_header(self):
         from test_silent_video_frame_color import chunk, tagged
 
