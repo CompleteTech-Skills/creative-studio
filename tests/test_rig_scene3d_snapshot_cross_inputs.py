@@ -3,8 +3,10 @@ from copy import deepcopy
 from pathlib import Path
 import tempfile
 import unittest
+from unittest.mock import patch
 
 from rig_errors import RigError
+import scene3d_snapshot
 from scene3d_contracts import load_project
 from scene3d_example import build_example
 from scene3d_snapshot import snapshot_project
@@ -40,8 +42,16 @@ class SnapshotCrossInputPaths(unittest.TestCase):
             for name, supplied in cases:
                 with self.subTest(name=name):
                     destination = root / 'rejected'
-                    with self.assertRaises(RigError) as caught:
-                        snapshot_project(source, destination, **supplied)
+                    with (
+                        patch.object(scene3d_snapshot, 'private_stage', wraps=scene3d_snapshot.private_stage) as linux_stage,
+                        patch.object(scene3d_snapshot, 'private_stage_fd', wraps=scene3d_snapshot.private_stage_fd) as mac_stage,
+                        patch.object(scene3d_snapshot, 'windows_private_stage', wraps=scene3d_snapshot.windows_private_stage) as windows_stage,
+                        patch.object(scene3d_snapshot.tempfile, 'TemporaryDirectory', wraps=tempfile.TemporaryDirectory) as fallback_stage,
+                    ):
+                        with self.assertRaises(RigError) as caught:
+                            snapshot_project(source, destination, **supplied)
+                        for stage in (linux_stage, mac_stage, windows_stage, fallback_stage):
+                            stage.assert_not_called()
                     self.assertEqual(caught.exception.report['code'], 'SCENE3D_SNAPSHOT_PATH')
                     self.assertFalse(destination.exists())
                     self.assertEqual(
