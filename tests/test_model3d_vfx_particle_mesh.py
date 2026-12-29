@@ -405,6 +405,28 @@ class FractureTests(unittest.TestCase):
         piece, = fracture_convex(box(2, 2, 2), [[.5, 0, 0]], impulse=1e308)
         np.testing.assert_array_equal(piece.velocity, [1e308, 0, 0])
 
+    def test_impulse_rejects_invalid_scalars_before_float_conversion(self):
+        mesh = box(2, 2, 2)
+        for impulse in (True, np.bool_(True), np.bool_(False), 1 + 0j,
+                        np.complex64(2 + 3j), np.complex128(2),
+                        '2', np.array(2.0), np.timedelta64(2, 'ns'),
+                        Fraction(-1, 2**1100), Decimal('-1e-400'),
+                        float('nan'), np.float64('inf'), Decimal('NaN'),
+                        Decimal('sNaN'), 10**400):
+            with self.subTest(impulse=impulse), self.assertRaises(ValueError):
+                fracture_convex(mesh, [[.5, 0, 0]], impulse=impulse)
+
+    def test_impulse_accepts_nonnegative_real_scalars(self):
+        mesh = box(2, 2, 2)
+        for impulse, speed in ((2, 2.0), (np.int64(2), 2.0), (np.uint64(2), 2.0),
+                               (np.float32(.5), .5), (np.longdouble(.5), .5),
+                               (Fraction(1, 3), 1 / 3), (Decimal('.1'), .1),
+                               (-0.0, 0.0), (Decimal('-0'), 0.0),
+                               (Fraction(1, 2**1100), 0.0)):
+            with self.subTest(impulse=impulse):
+                piece, = fracture_convex(mesh, [[.5, 0, 0]], impulse=impulse)
+                np.testing.assert_array_equal(piece.velocity, [speed, 0, 0])
+
     def test_impulse_preserves_tiny_direction_components(self):
         cube = box(1, 1, 1)
         mesh = Mesh('large', cube.positions * 2.0**600, cube.triangles)

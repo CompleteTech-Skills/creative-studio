@@ -7,9 +7,10 @@ units. This module does not simulate the returned initial velocities.
 from collections import Counter
 from collections.abc import Sequence
 from dataclasses import dataclass
+from decimal import Decimal
 from fractions import Fraction
 import math
-from numbers import Number
+from numbers import Number, Real
 
 import numpy as np
 
@@ -145,6 +146,14 @@ def _validated(mesh, seeds, impulse):
     if not isinstance(mesh, Mesh):
         raise ValueError('Expected a Mesh.')
     try:
+        # A float conversion can discard an imaginary part or round a
+        # negative value to zero. Check the original scalar first.
+        if (not isinstance(impulse, (Real, Decimal))
+                or isinstance(impulse, (bool, np.bool_, np.timedelta64))
+                or (isinstance(impulse, Decimal) and not impulse.is_finite())
+                or impulse < 0):
+            raise ValueError('Expected a nonnegative real impulse.')
+        speed = float(impulse)
         _check_triples(mesh.positions, 4, MAX_INPUT_VERTICES)
         _check_triples(mesh.triangles, 4, MAX_INPUT_FACES, indices=True)
         _check_triples(seeds, 1, MAX_SEEDS)
@@ -152,7 +161,6 @@ def _validated(mesh, seeds, impulse):
         # Keep mixed signed and unsigned integers exact until bounds are checked.
         raw = np.asarray(mesh.triangles, dtype=object)
         s = _coordinates(seeds)
-        speed = float(impulse)
     except (TypeError, ValueError, OverflowError) as exc:
         raise ValueError('Invalid mesh, seeds or impulse.') from exc
     if (p.ndim != 2 or p.shape[1:] != (3,) or not 4 <= len(p) <= MAX_INPUT_VERTICES
@@ -162,8 +170,7 @@ def _validated(mesh, seeds, impulse):
         raise ValueError('Invalid or oversized mesh.')
     raw = raw.astype(np.intp)
     if (s.ndim != 2 or s.shape[1:] != (3,) or not 1 <= len(s) <= MAX_SEEDS
-            or not np.isfinite(s).all() or isinstance(impulse, bool)
-            or not math.isfinite(speed) or speed < 0):
+            or not np.isfinite(s).all() or not math.isfinite(speed)):
         raise ValueError('Invalid seeds or impulse.')
     if len(np.unique(p, axis=0)) != len(p):
         raise ValueError('Mesh must use welded vertices.')
@@ -336,11 +343,13 @@ def fracture_convex(mesh, seeds, *, impulse=1.0):
     Input must be one welded, closed, consistently outward convex triangle mesh.
     Triangle indices must be integers. Positions and seeds must be real
     numbers exactly representable as floats.
-    Seed count, input size and intermediate polygon growth are bounded. Velocity
-    points from the input vertex centroid toward the seed, scaled by impulse;
-    a seed at that centroid receives zero velocity. Invalid input, collapsed
-    faces and shards outside their cells raise ValueError. Rounding may sweep
-    out at most CELL_VOLUME_RTOL times the volume of each returned shard.
+    Seed count, input size and intermediate polygon growth are bounded.
+    Velocity points from the input vertex centroid toward the seed and is
+    scaled by a nonnegative real impulse that converts to a finite float.
+    Boolean impulses are invalid. A seed at the centroid receives zero velocity.
+    Invalid input, collapsed faces and shards outside their cells raise
+    ValueError. Rounding may sweep out at most CELL_VOLUME_RTOL times the
+    volume of each returned shard.
     """
     source, triangles, seeds, speed = _validated(mesh, seeds, impulse)
     # Divide before rounding so even a sum outside float range is safe.
