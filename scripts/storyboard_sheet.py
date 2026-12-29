@@ -18,6 +18,8 @@ Grayscale PNGs without an alpha channel must use at most 8 bits per sample.
 For 16-bit RGB PNGs, use an alpha channel instead of a tRNS transparency key.
 Use sRGB or untagged PNGs, or RGB and palette PNGs with a valid RGB ICC
 profile. Sheets convert profiled colors to sRGB before compositing.
+Profiled 16-bit RGB and RGBA PNGs are unsupported. Convert their colors to
+sRGB at full precision before saving them as 8-bit PNGs for export.
 Use valid EXIF metadata with orientation values from 1 to 8 when present.
 PNG text keywords that conflict with image settings are rejected.
 The deck re-encodes oriented pixels and retains only the RGB ICC profile
@@ -157,6 +159,9 @@ def _validate_png_chunks(data):
         elif kind in (b'PLTE', b'IDAT'):
             before_palette_and_pixels = False
         elif kind in (b'sRGB', b'iCCP', b'cICP'):
+            if kind == b'iCCP' and data[24] == 16 and data[25] in (2, 6):
+                # Pillow discards the low bytes before the ICC transform.
+                raise ValueError('16-bit RGB and RGBA keyframes with ICC profiles require conversion to sRGB first')
             if kind == b'sRGB' and (not before_palette_and_pixels or size != 1 or data[start] > 3):
                 raise ValueError('invalid keyframe sRGB chunk')
             if kind == b'cICP' and (size != 4 or data[start:start + 4] != bytes((1, 13, 0, 1))):

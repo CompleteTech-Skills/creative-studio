@@ -206,6 +206,30 @@ class StoryboardTest(unittest.TestCase):
         Image.new('RGB', (2, 1)).save(path, transparency=(0, 0, 0))
         self.parse()
 
+    def test_reader_rejects_profiled_16_bit_rgb_and_rgba(self):
+        from test_silent_video_frame_color import SRGB_COLORANTS, chunk, icc_profile, numbers, tagged
+
+        profile = b'Linear RGB\0\0' + zlib.compress(icc_profile(*SRGB_COLORANTS, (1.0,)))
+        self.shots[-1]['keyframe'] = 'last.png'
+        self.write()
+        path = self.root / 'last.png'
+        for mode, color_type, alpha in (('RGB', 2, b''), ('RGBA', 6, b'\xff\xff')):
+            with self.subTest(mode=mode):
+                out = self.root / mode
+                header = numbers(2, 1) + bytes((16, color_type, 0, 0, 0))
+                # Linear samples 0 and 255 map to sRGB levels 0 and 13.
+                # Pillow discards the low bytes and decodes both pixels as black.
+                row = b'\0' + bytes(6) + alpha + b'\0\xff' * 3 + alpha
+                png = (b'\x89PNG\r\n\x1a\n' + chunk(b'IHDR', header) +
+                       chunk(b'IDAT', zlib.compress(row)) + chunk(b'IEND', b''))
+                path.write_bytes(png)
+                self.parse()
+
+                path.write_bytes(tagged(png, (b'iCCP', profile)))
+                with self.assertRaisesRegex(ValueError, '16-bit.*ICC.*sRGB'):
+                    self.module.export(*self.parse(), out, '2x2')
+                self.assertFalse(out.exists())
+
     def test_reader_requires_one_initial_png_header(self):
         from test_silent_video_frame_color import chunk, tagged
 
