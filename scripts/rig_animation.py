@@ -126,11 +126,14 @@ def loop_seconds(value) -> Fraction:
 def _loop_divmod(time, duration):
     period = loop_seconds(duration)
     if isinstance(time, (float, np.floating)):
+        sample = Fraction(float(time))
+        # When JSON changes an exact period, keep the sample's exact value too.
+        if isinstance(duration, (Rational, Decimal)) and period != loop_seconds(float(duration)):
+            return divmod(sample, period)
         # A boundary can round either way. Compare the rounded multiple
         # before simplifying the sample, without snapping adjacent floats.
-        sample = float(time)
-        cycles = round(Fraction(sample) / period)
-        if float(cycles * period) == sample:
+        cycles = round(sample / period)
+        if float(cycles * period) == float(time):
             return cycles, Fraction(0)
     return divmod(loop_seconds(time), period)
 

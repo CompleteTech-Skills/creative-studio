@@ -160,6 +160,30 @@ class RootMotionTests(unittest.TestCase):
         self.assertEqual(evaluate_animation(self.rig, restored, 1)['pose'],
                          evaluate_animation(self.rig, self.clip, 1)['pose'])
 
+    def test_exact_sample_time_when_loop_period_loses_precision_in_json(self):
+        marker = dict(schema_version=1, time=0, type='marker', target=self.root)
+        child = dict(schema_version=1, target='b1', path='translation', interpolation='STEP',
+                     values=[[0, 1, 0], [0, 2, 0]])
+        self.clip.update(loop=True, tracks=[self.track, child], events=[marker])
+        self.track.update(interpolation='STEP', values=[[0, 0, 0], [2, 0, 0], [5, 0, 0]])
+        for duration, samples, child_y, root_x in (
+            (Fraction(1, 10) + Fraction(1, 10**20), (1, 1.0, np.float32(1)), 2, 50),
+            (Decimal('0.10000000000000000001'), (0.3,), 2, 12),
+            (Fraction(1, 10) + Fraction(1, 10**18), (0.1,), 1, 5),
+            (Decimal('0.09999999999999999999'), (1.0,), 1, 50),
+        ):
+            self.clip['duration'] = duration
+            child['times'] = [0, duration / 2]
+            self.track['times'] = [*child['times'], duration]
+            for time in samples:
+                with self.subTest(duration=duration, time=time, sample_type=type(time).__name__):
+                    cycle, local = divmod(Fraction(float(time)), Fraction(duration))
+                    frame = evaluate_animation(self.rig, self.clip, time, loop=True)
+                    self.assertEqual((frame['cycle'], frame['time']), (cycle, float(local)))
+                    self.assertEqual(frame['pose']['bones']['b1']['translation'], [0, child_y, 0])
+                    self.assertEqual(frame['events'], [marker] if child_y == 1 else [])
+                    self.assertEqual(frame['root_motion'][0], root_x)
+
     def test_event_beyond_duration_at_json_precision(self):
         for time, duration in ((np.float32(4.3), 4.3), (4.2, np.float32(4.2)),
                                (Decimal('1.00000000000000001'), 1.0),
