@@ -685,6 +685,7 @@
                   "swing-twist",
                   "translation",
                   "locked",
+                  "scale",
                   "aim",
                   "copy-rotation",
                   "copy-position"
@@ -733,6 +734,9 @@
                 "type": "number",
                 "minimum": 0,
                 "maximum": 1
+              },
+              "lock_translation_scale": {
+                "type": "boolean"
               },
               "axes": {
                 "type": "array",
@@ -1088,6 +1092,7 @@
                   "swing-twist",
                   "translation",
                   "locked",
+                  "scale",
                   "aim",
                   "copy-rotation",
                   "copy-position"
@@ -1136,6 +1141,9 @@
                 "type": "number",
                 "minimum": 0,
                 "maximum": 1
+              },
+              "lock_translation_scale": {
+                "type": "boolean"
               },
               "axes": {
                 "type": "array",
@@ -1265,6 +1273,7 @@
             "swing-twist",
             "translation",
             "locked",
+            "scale",
             "aim",
             "copy-rotation",
             "copy-position"
@@ -1313,6 +1322,9 @@
           "type": "number",
           "minimum": 0,
           "maximum": 1
+        },
+        "lock_translation_scale": {
+          "type": "boolean"
         },
         "axes": {
           "type": "array",
@@ -3288,6 +3300,41 @@
         "roundtrip_sha256": {
           "type": "string",
           "pattern": "^[0-9a-f]{64}$"
+        },
+        "warnings": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "code": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 4096
+              },
+              "message": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 4096
+              },
+              "expected": {
+                "type": "integer",
+                "minimum": 1
+              },
+              "observed": {
+                "type": "integer",
+                "minimum": 1
+              }
+            },
+            "required": [
+              "code",
+              "message",
+              "expected",
+              "observed"
+            ]
+          },
+          "minItems": 1,
+          "maxItems": 16
         }
       },
       "required": [
@@ -3966,6 +4013,7 @@
                       "swing-twist",
                       "translation",
                       "locked",
+                      "scale",
                       "aim",
                       "copy-rotation",
                       "copy-position"
@@ -4014,6 +4062,9 @@
                     "type": "number",
                     "minimum": 0,
                     "maximum": 1
+                  },
+                  "lock_translation_scale": {
+                    "type": "boolean"
                   },
                   "axes": {
                     "type": "array",

@@ -24,6 +24,57 @@ class RigAnimationTests(unittest.TestCase):
         track=dict(times=[0.,1.],values=[[0,0,0],[2,4,6]],path='translation',interpolation='STEP')
         np.testing.assert_allclose(evaluate_track(track,.999),[0,0,0]);np.testing.assert_allclose(evaluate_track(track,1),[2,4,6])
         track['interpolation']='LINEAR';np.testing.assert_allclose(evaluate_track(track,.25),[.5,1,1.5])
+
+    def test_locked_hinge_reports_small_translation_and_scale_corrections(self):
+        rest = next(b['rest'] for b in self.rig.skeleton['bones'] if b['id'] == 'b1')
+        rest['translation'] = [1000, 0, 0]
+        self.rig.manifest['controllers']['constraints'] = [
+            dict(schema_version=1, id='pivot', bone='b1', type='hinge', axis=[0, 0, 1],
+                 minimum=-1, maximum=1, lock_translation_scale=True)]
+        for channel, value in (('translation', [1000.005, 0, 0]), ('scale', [1.000005, 1, 1])):
+            with self.subTest(channel=channel):
+                start = neutral_pose(self.rig.skeleton)
+                end = deepcopy(start)
+                end['bones']['b1'] = {channel: value}
+                clip = clip_from_poses(self.rig, 'offset', [0., 1.], [start, end])
+                self.assertEqual(evaluate_animation(self.rig, clip, 0.)['constraints_applied'], [])
+                played = evaluate_animation(self.rig, clip, 1.)
+                self.assertEqual(played['pose']['bones']['b1'][channel], rest[channel])
+                self.assertEqual(played['constraints_applied'],
+                                 [dict(constraint='pivot', bone='b1', type='hinge')])
+
+    def test_exact_interior_rotation_key_preserves_stored_components(self):
+        # Within the unit-length tolerance, but another normalization changes it.
+        key = [0., 0., .6, .800001]
+        values = np.array([[0., 0., 0., 1.], key, [0., 0., 1., 0.]])
+        for interpolation in ('LINEAR', 'CUBICSPLINE'):
+            with self.subTest(interpolation=interpolation):
+                track = dict(times=[0., 1., 2.], values=values, path='rotation', interpolation=interpolation)
+                if interpolation == 'CUBICSPLINE':
+                    track.update(in_tangents=np.zeros_like(values), out_tangents=np.zeros_like(values))
+                sample = evaluate_track(track, 1.)
+                np.testing.assert_array_equal(sample, key)
+                self.assertFalse(np.shares_memory(sample, values))
+                nearby = evaluate_track(track, math.nextafter(1., 2.))
+                self.assertAlmostEqual(np.linalg.norm(nearby), 1.)
+
+    def test_held_rotation_preserves_components_only_on_constant_spans(self):
+        key = np.array([0., 0., .6, .800001])
+        values = np.array([key, key, -key])
+        track = dict(times=[0., 1., 2.], values=values, path='rotation', interpolation='LINEAR')
+        for time in (.25, 1.75):
+            np.testing.assert_array_equal(evaluate_track(track, time), key)
+
+        values[2] = key
+        track.update(interpolation='CUBICSPLINE', in_tangents=np.zeros_like(values),
+                     out_tangents=np.zeros_like(values))
+        track['in_tangents'][1, 0] = 1.
+        track['out_tangents'][1, 0] = 1.
+        self.assertLess(evaluate_track(track, .5)[0], 0.)
+        self.assertGreater(evaluate_track(track, 1.5)[0], 0.)
+        track['in_tangents'][1, 0] = 0.
+        np.testing.assert_array_equal(evaluate_track(track, .25), key)
+
     def test_cubic_hermite_uses_tangents_and_quaternion_normalization(self):
         track=dict(times=[0.,2.],values=[[0,0,0],[2,0,0]],in_tangents=[[0,0,0],[0,0,0]],out_tangents=[[2,0,0],[0,0,0]],path='translation',interpolation='CUBICSPLINE')
         np.testing.assert_allclose(evaluate_track(track,1),[1.5,0,0])

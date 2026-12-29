@@ -80,15 +80,27 @@ def evaluate_track(track: dict, time: float) -> np.ndarray:
     if time <= times[0]:return values[0].copy()
     if time >= times[-1]:return values[-1].copy()
     right = int(np.searchsorted(times, time, side='right'));left = right-1
+    # Even at zero weight, interpolation can renormalize a rest rotation.
+    if time == times[left] or track['interpolation'] == 'STEP':
+        return values[left].copy()
     dt = times[right]-times[left];u = (time-times[left])/dt
-    if track['interpolation'] == 'STEP':return values[left].copy()
+    a, b = values[left], values[right]
+    # Renormalizing a held rotation can change which side of a half-turn
+    # a joint limit sees. Preserve the same components as at the keys.
     if track['interpolation'] == 'CUBICSPLINE':
-        a, b = values[left], values[right]
-        out_tangent = np.asarray(track['out_tangents'][left], dtype=float);in_tangent = np.asarray(track['in_tangents'][right], dtype=float)
+        out_tangent = np.asarray(track['out_tangents'][left], dtype=float)
+        in_tangent = np.asarray(track['in_tangents'][right], dtype=float)
+        if (track['path'] == 'rotation' and np.array_equal(a, b)
+                and not np.any(out_tangent) and not np.any(in_tangent)):
+            return a.copy()
         result = (2*u**3-3*u**2+1)*a+(u**3-2*u**2+u)*dt*out_tangent+(-2*u**3+3*u**2)*b+(u**3-u**2)*dt*in_tangent
         return quaternion(result) if track['path'] == 'rotation' else result
-    if track['path'] == 'rotation':return slerp(values[left], values[right], u)
-    return values[left]*(1-u)+values[right]*u
+    if track['path'] == 'rotation':
+        # SLERP takes the shortest arc, so opposite signs also hold still.
+        if np.array_equal(a, b) or np.array_equal(a, -b):
+            return a.copy()
+        return slerp(a, b, u)
+    return a*(1-u)+b*u
 
 
 def contact_is_active(contact: dict, time: float, duration: float) -> bool:

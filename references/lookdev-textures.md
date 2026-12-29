@@ -22,6 +22,8 @@ Noninterlaced 16-bit grayscale/RGB PNG with optional alpha is reconstructed at
 full sample precision after the native importer verifies its container. All five
 PNG row filters preserve low bits; Pillow's implicit 8-bit conversion is not used.
 16-bit interlaced PNG rejects explicitly rather than silently losing precision.
+To make an environment map instead of importing one, use
+[`lookdev_hdri_gen.py`](lookdev-hdri.md).
 
 `verify_texture_document(document, payload)` first validates the existing
 Texture3D contract, then checks exact hash/bytes and decoded dimensions, channels,
@@ -42,6 +44,9 @@ These are analytic engineering textures; they are not provider-generated assets
 or material-quality approval. Normal generation accepts normalized [0,1] height
 samples, converts integer arrays before arithmetic, and differentiates the field
 with an explicit repeat/clamp/mirror boundary and positive-Y tangent convention.
+
+For sets that must tile without a seam, with occlusion and texture records, use
+[`lookdev_procedural_textures.py`](lookdev-procedural-textures.md).
 
 `mipmaps(decoded)` computes an area-filtered pyramid in linear/data space,
 including odd-sized inputs without dropping edge pixels. Normal maps are

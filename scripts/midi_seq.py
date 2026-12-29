@@ -28,9 +28,10 @@ def capabilities():
                 constants=dict(middle_c=MIDDLE_C, a4=A4, stolen_voice_fade_s=STOLEN_VOICE_FADE_S),
                 output_modes={name: list(channels) for name, channels in OUTPUT_MODES.items()}, endings=list(ENDINGS),
                 implemented=['strict-contract-validation', 'hash-bound-file-verification', 'linked-record-checks',
-                             'tick-to-time-conversion', 'sound-length-prediction'],
+                             'tick-to-time-conversion', 'sound-length-prediction',
+                             'piano-roll-svg-python', 'piano-roll-png-pillow-python'],
                 not_implemented=['midi-file-reading', 'midi-file-writing', 'quantizing', 'synthesis', 'composition',
-                                 'piano-rolls', 'beat-grid-checks'],
+                                 'piano-roll-cli', 'beat-grid-checks'],
                 network_calls=False)
 
 
