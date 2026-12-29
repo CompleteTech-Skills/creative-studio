@@ -208,6 +208,36 @@ class SvgDecompositionTests(unittest.TestCase):
             self.assertEqual(mask.getpixel((5, 5)), 0)
         self.assertEqual(recompose(target).tobytes(), rasterize(load_svg(source)).tobytes())
 
+    def test_near_opaque_root_fades_flattened_pixels_only(self):
+        source = self.root / 'near-opaque.svg'
+        for opacity in ('0.99999999999999999', '99.999999999999995%'):
+            for extra_front_pixel in (False, True):
+                with self.subTest(opacity=opacity, extra_front_pixel=extra_front_pixel):
+                    extra = '<rect x="2" width="1" height="1"/>' if extra_front_pixel else ''
+                    source.write_text('<svg xmlns="http://www.w3.org/2000/svg" width="4" height="1" '
+                                      f'opacity="{opacity}">'
+                                      '<defs><clipPath id="c"><rect width="4" height="1"/></clipPath></defs>'
+                                      '<g id="back" clip-path="url(#c)">'
+                                      '<rect width="1" height="1" fill="#ff000001" opacity=".5"/>'
+                                      '<rect x="1" width="1" height="1"/>'
+                                      '<rect x="3" width="1" height="1" fill="#ff000001" opacity=".5"/>'
+                                      '</g><g id="front">'
+                                      '<rect width="1" height="1" fill="#0000ff01" opacity=".5"/>'
+                                      f'{extra}</g></svg>')
+                    # The fade erases the isolated half-alpha unit, but the two overlapping paints survive.
+                    flattened = rasterize(load_svg(source))
+                    extra_alpha = 255 if extra_front_pixel else 0
+                    self.assertEqual(flattened.getchannel('A').tobytes(), bytes([1, 255, extra_alpha, 0]))
+                    target = self.root / f'{opacity}-{extra_front_pixel}'
+                    result = convert_svg(source, target)
+                    masks = {c['id']: c['mask']['path'] for c in result['components']}
+                    self.assertEqual(set(masks), {'back', 'front'})
+                    with Image.open(target / masks['back']) as mask:
+                        self.assertEqual(mask.tobytes(), bytes([0, 255, 0, 0]))
+                    with Image.open(target / masks['front']) as mask:
+                        self.assertEqual(mask.tobytes(), bytes([255, 0, extra_alpha, 0]))
+                    self.assertEqual(recompose(target).tobytes(), flattened.tobytes())
+
     def test_identifier_collision_with_existing_hash_suffix(self):
         ids = ['a-b', 'a-b-648fa9b31bc7ff7e', 'a_b']
         source = self.write_svg(''.join(

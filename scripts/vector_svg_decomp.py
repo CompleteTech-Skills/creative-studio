@@ -59,7 +59,7 @@ def convert_svg(source, run_dir, *, width=None, height=None, dpi=None,
     if len(layers) > MAX_COMPONENTS or len(layers) * flattened.width * flattened.height > MAX_MASK_PIXELS:
         raise ValueError('SVG layers exceed decomposition mask working-set bounds')
     _, viewport = _viewport(document, width, height, dpi)
-    ownership_document = replace(document, opacity=1)
+    ownership_document = replace(document, opacity=1, _exact_opacity=None)
     components, used, used_runs = [], set(), 0
     for index, layer in enumerate(layers):
         rendered = rasterize(ownership_document, layer.id, **options)
