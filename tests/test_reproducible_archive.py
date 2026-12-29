@@ -340,16 +340,39 @@ class ReproducibleArchiveTests(unittest.TestCase):
     def test_zip_times_stay_inside_the_dos_range(self):
         source = self.tree('source')
         for epoch, expected, date in ((0, archives.ZIP_EPOCH, (1980, 1, 1, 0, 0, 0)),
-                                      (archives.MAX_EPOCH, archives.MAX_EPOCH, (2107, 12, 31, 23, 59, 58))):
+                                      (4354819199, 4354819198, (2107, 12, 31, 23, 59, 58))):
             result = archives.pack(source, self.root / f'{epoch}.zip', source_date_epoch=epoch)
             self.assertEqual(result['mtime'], expected)
             with zipfile.ZipFile(self.root / f'{epoch}.zip') as archive:
                 self.assertEqual(archive.infolist()[0].date_time, date)
 
+    def test_final_second_of_2107_for_tar_and_zip(self):
+        source = self.tree('source')
+        with mock.patch.dict(os.environ, {'SOURCE_DATE_EPOCH': '4354819199'}):
+            for suffix in FORMATS:
+                with self.subTest(suffix=suffix):
+                    path = self.root / ('last' + suffix)
+                    result = archives.pack(source, path)
+                    if suffix == '.zip':
+                        self.assertEqual(result['mtime'], 4354819198)
+                        with zipfile.ZipFile(path) as archive:
+                            self.assertEqual({item.date_time for item in archive.infolist()},
+                                             {(2107, 12, 31, 23, 59, 58)})
+                    else:
+                        self.assertEqual(result['mtime'], 4354819199)
+                        with tarfile.open(path) as archive:
+                            self.assertEqual({item.mtime for item in archive.getmembers()}, {4354819199})
+            os.environ['SOURCE_DATE_EPOCH'] = '4354819200'
+            for suffix in FORMATS:
+                with self.subTest(invalid=suffix):
+                    destination = self.root / ('invalid' + suffix)
+                    self.refuses('ARCHIVE_EPOCH', archives.pack, source, destination)
+                    self.assertFalse(destination.exists())
+
     def test_malformed_source_date_epoch_is_refused(self):
         source = self.tree('source')
         for value in ('', ' 1', '1.5', '-1', '+1', '1_0', '0x10', '\u0661', 'now', '1\n', '9' * 5000,
-                      str(archives.MAX_EPOCH + 1)):
+                      '4354819200'):
             with self.subTest(value=value[:20]):
                 self.refuses('ARCHIVE_EPOCH', archives.pack, source, self.root / 'o.zip', source_date_epoch=value)
                 os.environ['SOURCE_DATE_EPOCH'] = value

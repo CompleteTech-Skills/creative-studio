@@ -43,7 +43,7 @@ FORMATS = {'.zip': 'zip', '.tar.gz': 'tar.gz', '.tgz': 'tar.gz'}
 CHUNK = 64 * 1024
 # ZIP dates cover 1980 to 2107 in steps of two seconds.
 ZIP_EPOCH = 315532800
-MAX_EPOCH = 4354819198
+MAX_EPOCH = 4354819199
 # What a damaged or hostile archive can make the standard library raise.
 _MALFORMED = (zipfile.BadZipFile, tarfile.TarError, gzip.BadGzipFile, zlib.error, struct.error,
               EOFError, RuntimeError, ValueError, OverflowError, LookupError)
