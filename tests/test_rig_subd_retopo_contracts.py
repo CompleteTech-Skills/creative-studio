@@ -2,6 +2,7 @@ import copy
 from decimal import Decimal
 import json
 import math
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -135,6 +136,39 @@ class ContractTests(unittest.TestCase):
         for value in (dict(cage(), cage={}), dict(displacement(), base_cage={})):
             with self.assertRaises(RigError):
                 contracts.validate_contract(value)
+
+    if os.name != 'nt':
+        def test_posix_local_legacy_filenames(self):
+            def run(*args, cwd=None):
+                return subprocess.run([sys.executable, str(ROOT / 'scripts/subd_retopo.py'), *args],
+                                      cwd=cwd, capture_output=True, text=True, timeout=20)
+
+            with tempfile.TemporaryDirectory() as directory:
+                folder = Path(directory)
+                for value, name in ((cage(), 'CON.json'), (displacement(), 'NUL.json'),
+                                    (cage(), 'spec:1.json'), (cage(), 'spec.'),
+                                    (cage(), 'cafe\u0301.json')):
+                    target = folder / name
+                    target.write_text(json.dumps(value), encoding='utf-8')
+                    for args, cwd in ((('validate', '--file', str(target)), None),
+                                      (('validate', '--file', name), folder)):
+                        result = run(*args, cwd=cwd)
+                        with self.subTest(name=name, relative=cwd is not None):
+                            self.assertEqual(result.returncode, 0, result.stderr)
+                            self.assertEqual(json.loads(result.stdout),
+                                             dict(ok=True, kind=value['kind'], contract_valid=True,
+                                                  references_verified=False, executed=False))
+                link = folder / 'link.json'
+                link.symlink_to('CON.json')
+                result = run('validate', '--file', str(link))
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(json.loads(result.stdout)['kind'], 'subd-surface-spec')
+                # Declared reference fields inside a legacy request still enforce portable names.
+                bad = folder / 'CON.json'
+                bad.write_text(json.dumps(dict(displacement(), base_cage_ref='CON.obj')), encoding='utf-8')
+                result = run('validate', '--file', str(bad))
+                self.assertEqual(result.returncode, 2)
+                self.assertEqual(json.loads(result.stderr)['error']['code'], 'SUBD_REFERENCE')
 
 
 if __name__ == '__main__':

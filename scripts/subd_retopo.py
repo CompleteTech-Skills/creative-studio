@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import stat
 import sys
 
 from rig_errors import MAX_JSON_BYTES, RigError, decode_json, open_payload, require
@@ -41,24 +42,50 @@ def _verified(root, identity, record, keep=False):
     return b''.join(kept)
 
 
+def _open_nonblocking(path, flags):
+    return os.open(path, flags | getattr(os, 'O_NONBLOCK', 0))
+
+
+def _read_record(path):
+    """Read the caller's local file without applying portable payload naming rules."""
+    try:
+        with open(os.fspath(path), 'rb', opener=_open_nonblocking) as stream:
+            if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+                raise RigError('SUBD_RETOPO_IO', 'Expected a regular file.', stage='subd-retopo', asset='--file')
+            return stream.read(MAX_JSON_BYTES + 1)
+    except (OSError, ValueError) as exc:
+        if isinstance(exc, RigError):
+            raise
+        reason = (os.strerror(exc.errno)
+                  if isinstance(exc, OSError) and type(exc.errno) is int and exc.errno > 0 else None)
+        message = 'Cannot read the file or folder: ' + reason if reason else 'Cannot read the input file.'
+        raise RigError('SUBD_RETOPO_IO', message, stage='subd-retopo', asset='--file') from None
+
+
 def validate_file(path, root=None):
     """Validate one record and the exact bytes of every file it declares under root."""
+    payload = _read_record(path)
+    value = validate_contract(decode_json(payload, preserve_decimals=True))
+    if is_legacy_request(value):
+        require(len(payload) <= LEGACY_LIMITS['record_bytes'], 'SUBD_LIMIT', 'Request file is too large.',
+                stage='subd-retopo')
+        return dict(ok=True, kind=value['kind'], contract_valid=True, references_verified=False, executed=False)
     path = Path(path)
-    directory = Path(os.path.realpath(path.parent))
-    root = Path(os.path.realpath(root)) if root is not None else directory
+    try:
+        has_root = True if root is None else os.path.isdir(root)
+    except ValueError:
+        has_root = False
+    require(has_root, 'SUBD_RETOPO_ROOT', 'Choose an existing project directory.', stage='subd-retopo')
+    try:
+        directory = Path(os.path.realpath(path.parent))
+        root = Path(os.path.realpath(root)) if root is not None else directory
+    except ValueError:
+        raise RigError('SUBD_RETOPO_ROOT', 'Choose an existing project directory.', stage='subd-retopo') from None
     require(root.is_dir(), 'SUBD_RETOPO_ROOT', 'Choose an existing project directory.', stage='subd-retopo')
     require(directory.is_relative_to(root), 'SUBD_RETOPO_PATH', 'Record is outside the selected project root.',
             stage='subd-retopo')
     info = root.stat()
     identity = info.st_dev, info.st_ino
-    name = (directory / path.name).relative_to(root).as_posix()
-    with open_payload(root, name, root_identity=identity) as (stream, _):
-        payload = stream.read(MAX_JSON_BYTES + 1)
-        value = validate_contract(decode_json(payload, preserve_decimals=True))
-    if is_legacy_request(value):
-        require(len(payload) <= LEGACY_LIMITS['record_bytes'], 'SUBD_LIMIT', 'Request file is too large.',
-                stage='subd-retopo')
-        return dict(ok=True, kind=value['kind'], contract_valid=True, references_verified=False, executed=False)
     surface = value['surface'] if value['kind'] == DISPLACEMENT else None
     require(surface is None or surface['bytes'] <= MAX_JSON_BYTES, 'SUBD_RETOPO_LIMIT',
             'The subdivision spec is too large.', asset='/surface/bytes', stage='subd-retopo', expected=MAX_JSON_BYTES)

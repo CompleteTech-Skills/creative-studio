@@ -8,6 +8,7 @@ import hashlib
 import io
 import json
 import math
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -1387,9 +1388,14 @@ class CommandTests(unittest.TestCase):
         with mock.patch('rig_errors.MAX_JSON_BYTES', 100), mock.patch.object(subd_retopo, 'MAX_JSON_BYTES', 100):
             self.rejects('RIG_LIMIT_JSON')
         self.rejects('SUBD_RETOPO_ROOT', '--root', str(self.root / 'missing'))
+        self.rejects('SUBD_RETOPO_ROOT', '--root', str(self.root) + '/a\0b')
         self.rejects('SUBD_RETOPO_PATH', '--root', str(self.root / 'out'))
         self.manifest.unlink()
-        self.rejects('RIG_MISSING_ASSET')
+        self.rejects('SUBD_RETOPO_IO')
+        for bad_path in (self.root, str(self.root) + '/a\0b.json', str(self.root) + '/\ud800.json'):
+            with self.subTest(bad_path=ascii(str(bad_path)[-20:])):
+                self.manifest = bad_path
+                self.rejects('SUBD_RETOPO_IO')
 
     def test_path_errors_hide_names_on_stderr(self):
         name = 'private-prefix/sculpt.glb'
@@ -1409,9 +1415,10 @@ class CommandTests(unittest.TestCase):
         (self.root / name).write_bytes(b'')
         self.rejects('SUBD_RETOPO_SIZE')
         self.manifest = self.root / 'private-prefix.'
-        self.rejects('RIG_PATH')
+        self.rejects('SUBD_RETOPO_IO')
         self.manifest = self.root / 'private-prefix.json'
-        self.rejects('RIG_MISSING_ASSET')
+        self.rejects('SUBD_RETOPO_IO')
+        self.write(surface())
         self.rejects('SUBD_RETOPO_PATH', '--root', str(self.root / 'out'))
 
     def test_validate_rejects_a_symlink_loop(self):
@@ -1455,8 +1462,53 @@ class CommandTests(unittest.TestCase):
 
     def test_operating_system_errors_hide_the_local_path(self):
         with mock.patch('os.open', side_effect=PermissionError(13, 'Permission denied', str(self.manifest))):
+            self.assertEqual(self.rejects('SUBD_RETOPO_IO')['message'],
+                             'Cannot read the file or folder: Permission denied')
+        real_open = os.open
+
+        def deny_payload(path, *args, **kwargs):
+            if os.fspath(path) == str(self.manifest):
+                return real_open(path, *args, **kwargs)
+            raise PermissionError(13, 'Permission denied', str(self.root / 'sculpt.glb'))
+
+        with mock.patch('os.open', side_effect=deny_payload):
             self.assertEqual(self.rejects('RIG_PAYLOAD_IO')['message'],
                              'Cannot read the file or folder: Permission denied')
+
+    if os.name != 'nt':
+        def test_local_record_paths_do_not_require_portable_payload_names(self):
+            for name in ('CON.json', 'private-prefix.', 'spec:1.json'):
+                self.manifest = self.root / 'records' / name
+                self.bind(surface())
+                status, result = self.validate()
+                with self.subTest(name=name):
+                    self.assertEqual(status, 0, result)
+                    self.assertEqual((result['files'], result['payloads_verified']), (3, True))
+            link = self.root / 'link.json'
+            link.symlink_to('records/CON.json')
+            status, result = self.run_cli('validate', '--file', str(link))
+            self.assertEqual(status, 0, result)
+            self.assertEqual((result['files'], result['payloads_verified']), (3, True))
+            # Non-directory parent traversal in --root is still rejected.
+            self.manifest = self.root / 'records/CON.json'
+            self.rejects('SUBD_RETOPO_ROOT', '--root', str(self.root / 'cage.obj/..'))
+            # Declared payloads inside the record still enforce portable names and reject symlinks.
+            self.write(edit(surface(), 'cage/file/path', 'CON.obj'))
+            self.rejects('SUBD_RETOPO_SCHEMA')
+
+        def test_local_record_pipe_and_symlink_loop_are_rejected_safely(self):
+            pipe = self.root / 'private-prefix.fifo'
+            os.mkfifo(pipe)
+            result = subprocess.run([sys.executable, str(ROOT / 'scripts/subd_retopo.py'),
+                                     'validate', '--file', str(pipe)],
+                                    capture_output=True, text=True, timeout=10)
+            self.assertEqual((result.returncode, result.stdout), (2, ''))
+            self.assertNotIn('private-prefix', result.stderr)
+            self.assertEqual(json.loads(result.stderr)['error']['code'], 'SUBD_RETOPO_IO')
+            loop = self.root / 'private-prefix-loop.json'
+            loop.symlink_to(loop.name)
+            self.manifest = loop
+            self.rejects('SUBD_RETOPO_IO')
 
     def test_validate_rejects_a_symlinked_source(self):
         (self.root / 'real.glb').write_bytes(b'fixture')

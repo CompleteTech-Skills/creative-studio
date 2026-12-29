@@ -18,12 +18,13 @@ python scripts/subd_retopo.py validate --file SPEC.json --root PROJECT_ROOT
 `available: false`. Its `limits` describe legacy requests; `record_limits` describes
 the file-bound records below.
 
-`validate` needs `requirements-rig.txt`. For the file-bound records below it checks the size and SHA-256
-of every file the record declares. This includes the cage and extension files named
-in a displacement record's subdivision spec. All paths use the same `--root`, which
-defaults to the top-level record's directory. Repeated paths must agree on size and
-hash and count once toward the 1 GiB total. The command does not decode geometry,
-so it reports `geometry_inspected: false`.
+`validate` needs `requirements-rig.txt`. It reads `--file` as a local regular file (which may
+be a symbolic link to one). For the file-bound records below it checks the size and SHA-256
+of every file the record declares, using portable paths without symbolic links. This includes
+the cage and extension files named in a displacement record's subdivision spec. All declared
+paths use the same `--root`, which defaults to the top-level record's directory. Repeated paths
+must agree on size and hash and count once toward the 1 GiB total. The command does not decode
+geometry, so it reports `geometry_inspected: false`.
 Failures print a JSON error to stderr and exit with status 2.
 
 Definitions live in `scripts/subd_retopo_contracts.py`. `python scripts/generate_schemas.py`
