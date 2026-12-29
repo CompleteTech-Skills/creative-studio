@@ -2,6 +2,7 @@
 import json
 import os
 from pathlib import Path
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -33,6 +34,75 @@ def fixture():
                          stroke=dict(color='#000000', opacity=1, width=.5, width_mode='transform', cap='round', join='round', miter_limit=4))]
     rig['shape_keys'] = []
     return rig
+
+
+class BakeCliTests(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.rig = self.root / 'rig.json'
+        self.rig.write_text(json.dumps(fixture()))
+        self.out = self.root / 'sheets'
+        self.out.mkdir()
+
+    def bake(self, scales, status=0):
+        result = subprocess.run([sys.executable, ROOT / 'scripts/vector_rig2d.py', 'bake-multidpi',
+                                 '--rig', self.rig, '--scales', scales, '--destination', self.out],
+                                capture_output=True, text=True, timeout=30)
+        self.assertEqual(result.returncode, status, result.stderr)
+        self.assertEqual(result.stdout if status else result.stderr, '')
+        self.assertNotIn(str(self.root), result.stderr)
+        report = json.loads(result.stderr if status else result.stdout)
+        self.assertEqual(report['ok'], status == 0)
+        return report['error'] if status else report['manifest']
+
+    def test_aligned_edges_sharper_than_bilinear(self):
+        rig = fixture()
+        # The child's translation puts the rectangle at (6, 5) in the 1x cell.
+        corners = [vertex(4, 2), vertex(16, 2), vertex(16, 17), vertex(4, 17)]
+        rig['paths'][0].update(stroke=None, outline=[dict(closed=True, vertices=corners)])
+        self.rig.write_text(json.dumps(rig))
+        manifest = self.bake('1,2,4')
+        self.assertEqual(manifest, json.loads((self.out / 'multidpi-manifest.json').read_text()))
+        for s in (1, 2, 4):
+            entry = manifest['sheets'][str(s)]
+            self.assertEqual(entry['cell'], dict(x=0, y=0, width=24*s, height=24*s))
+            with Image.open(self.out / entry['file']) as sheet:
+                self.assertEqual((sheet.mode, sheet.size), ('RGBA', (24*s, 24*s)))
+                self.assertTrue(all(r == g == b == 0 for r, g, b, a in sheet.get_flattened_data() if a == 0))
+                alpha = sheet.getchannel('A')
+                self.assertEqual(alpha.point(lambda a: 255 if a >= 128 else 0).getbbox(), (6*s, 5*s, 18*s, 20*s))
+                if s == 1:
+                    base = alpha
+                else:
+                    # Compare the adjacent pixels straddling the known left edge.
+                    def contrast(image):
+                        return image.getpixel((6*s, 10*s)) - image.getpixel((6*s-1, 10*s))
+
+                    self.assertGreater(contrast(alpha), contrast(base.resize(sheet.size, Image.Resampling.BILINEAR)))
+
+    def test_selects_only_requested_tiers_in_existing_directory(self):
+        other = self.out / 'sheet@1x.png'
+        other.write_bytes(b'keep')
+        self.assertEqual(set(self.bake('2')['sheets']), {'2'})
+        self.assertEqual({p.name for p in self.out.iterdir()}, {'sheet@1x.png', 'sheet@2x.png', 'multidpi-manifest.json'})
+        self.assertEqual(other.read_bytes(), b'keep')
+        self.assertIn('exist', self.bake('4', 2)['message'])
+        self.assertFalse((self.out / 'sheet@4x.png').exists())
+
+    def test_invalid_scales_rig_and_destination_publish_nothing(self):
+        for scales in ('1,', '1.5', '1,1', '0', '17'):
+            with self.subTest(scales=scales):
+                self.assertIn('scale', self.bake(scales, 2)['message'].lower())
+        self.rig.write_text('{"private":0,"private":1}')
+        error = self.bake('1', 2)
+        self.assertEqual(error['code'], 'RIG_JSON_DUPLICATE')
+        self.assertNotIn('private', str(error))
+        self.rig.unlink()
+        self.assertIn('--rig', self.bake('1', 2)['message'])
+        self.out.rmdir()
+        self.rig.write_text(json.dumps(fixture()))
+        self.assertIn('exist', self.bake('1', 2)['message'])
+        self.assertFalse(self.out.exists())
 
 
 class BakeTests(unittest.TestCase):
