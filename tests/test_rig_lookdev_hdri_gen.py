@@ -277,6 +277,88 @@ class MeasureTests(unittest.TestCase):
             self.assertAlmostEqual(hdri._fading(value) / (-math.expm1(-value) / value), 1, delta=1e-14)
 
 
+class TransformTests(unittest.TestCase):
+    def test_positive_quarter_turn_moves_the_center_lobe_to_the_right(self):
+        image = np.zeros((64, 128, 3))
+        image[24:35, 56:72] = (8., 4., 2.)
+        source = rows_of(image)
+        result = hdri.transform(source, yaw_degrees=90)
+
+        np.testing.assert_array_equal(result, rows_of(np.roll(image, 32, axis=1)))
+        before, after = hdri.measure(source), hdri.measure(result)
+        self.assertEqual(max(after['plane_irradiance'],
+                             key=lambda side: after['plane_irradiance'][side]['luminance']), 'right')
+        np.testing.assert_allclose(after['plane_irradiance']['right']['rgb'],
+                                   before['plane_irradiance']['center']['rgb'], rtol=1e-12, atol=0)
+
+    def test_fractional_yaw_blends_both_sides_of_the_seam_in_linear_light(self):
+        image = np.array([[(0., 2., 4.), (0., 0., 0.), (0., 0., 0.), (8., 6., 0.)],
+                          [(1., 1., 1.)] * 4])
+        source = rows_of(image)
+        expected = rows_of([[(2., 3., 3.), (0., .5, 1.), (0., 0., 0.), (6., 4.5, 0.)],
+                            [(1., 1., 1.)] * 4])
+        self.assertEqual(hdri.transform(source, yaw_degrees=22.5), expected)
+        self.assertEqual(hdri.transform(source, yaw_degrees=-337.5), expected)
+
+    def test_exposure_scales_sphere_and_plane_irradiance_including_above_one(self):
+        source = hdri.render(hdri.recipe(STUDIO, width=128))
+        before = hdri.measure(source)
+        for stops, scale in ((2., 4.), (-.5, 1 / math.sqrt(2))):
+            with self.subTest(stops=stops):
+                after = hdri.measure(hdri.transform(source, exposure_stops=stops))
+                self.assertGreater(after['peak_channel'], 1.)
+                self.assertAlmostEqual(after['peak_channel'], before['peak_channel'] * scale, places=12)
+                np.testing.assert_allclose(after['sphere_irradiance']['rgb'],
+                                           np.array(before['sphere_irradiance']['rgb']) * scale, rtol=1e-12, atol=0)
+                for side in hdri.DIRECTIONS:
+                    self.assertAlmostEqual(after['plane_irradiance'][side]['luminance'],
+                                           before['plane_irradiance'][side]['luminance'] * scale, places=12)
+
+    def test_identity_preserves_generated_and_decoded_rows_without_aliasing(self):
+        rendered_rows = hdri.render(hdri.recipe(CHECKER, width=128))
+        decoded_rows = hdri.decode_hdr(hdri.encode_hdr(rendered_rows))
+        for source in (rendered_rows, decoded_rows):
+            snapshot = [line[:] for line in source]
+            result = hdri.transform(source)
+            self.assertEqual(result, snapshot)
+            self.assertIsNot(result, source)
+            for original, transformed in zip(source, result):
+                self.assertIsNot(original, transformed)
+            self.assertEqual(hdri.transform(source, yaw_degrees=360), snapshot)
+            result[0][0] = -1.
+            self.assertEqual(source, snapshot)
+
+    def test_invalid_dimensions_are_rejected(self):
+        line = hdri.array('d', [0.]) * 12
+        over_width = hdri.array('d', [0.]) * (3 * 2050)
+        for name, rows in (('empty image', []), ('empty row', [line[:0]]),
+                           ('not 2:1', [line]), ('incomplete RGB triple', [line[:-1], line[:-1]]),
+                           ('ragged', [line, line[:-3]]), ('row is missing', [line, None]),
+                           ('oversize', [over_width] * 1025)):
+            with self.subTest(name=name), self.assertRaises(RigError):
+                hdri.transform(rows)
+
+    def test_invalid_yaw_exposure_and_channels_are_rejected(self):
+        source = rows_of([[(0., 0., 0.), (2., 4., 8.)]])
+        for name, values in (('yaw_degrees', (math.nan, math.inf, -math.inf, '90', True)),
+                             ('exposure_stops', (math.nan, math.inf, -math.inf, 33, -33, '1', False))):
+            for value in values:
+                with self.subTest(name=name, value=value), self.assertRaises(RigError):
+                    hdri.transform(source, **{name: value})
+        for value in (-1., math.nan, math.inf, -math.inf):
+            with self.subTest(value=value), self.assertRaises(RigError):
+                line = source[0][:]
+                line[0] = value
+                hdri.transform([line])
+
+    def test_transformed_radiance_must_fit_the_rgbe_range(self):
+        peak = math.ldexp(255., 119)
+        source = rows_of([[(peak / 2, 1., 0.), (1., 0., 0.)]])
+        self.assertEqual(hdri.transform(source, exposure_stops=1)[0][0], peak)
+        with self.assertRaises(RigError):
+            hdri.transform(source, exposure_stops=2)
+
+
 class SceneTests(unittest.TestCase):
     def test_air_mass_uses_float_multiplication(self):
         rows, _ = hdri._grid(2048)

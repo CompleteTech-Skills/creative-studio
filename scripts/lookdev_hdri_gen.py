@@ -43,6 +43,7 @@ GENERATOR = 'lookdev_hdri_gen'
 MIN_WIDTH, MAX_RECIPE_WIDTH, WIDTH_STEP = 128, 2048, 16
 LUMINANCE = (.2126, .7152, .0722)
 DIRECTIONS = ('center', 'right', 'back', 'left', 'up', 'down')
+MAX_RGBE_CHANNEL = math.ldexp(255., 119)
 UNKNOWN = 'NOASSERTION'
 LN2 = 0.6931471805599453
 
@@ -377,6 +378,52 @@ def render(spec):
     """The scene-linear RGB rows of a recipe, from the top, as arrays of doubles."""
     draw = dict(studio_softbox_3point=_studio, physical_sky_day=_sky, calibration_checker_dome=_checker)
     return list(draw[spec['preset']](spec['width'], spec['parameters']))
+
+
+def transform(rows, *, yaw_degrees=0, exposure_stops=0):
+    """Return independent, top-down double rows after yaw and exposure.
+
+    The input is a 2:1 image up to 2048 pixels wide, with finite nonnegative
+    RGB channels interleaved in each row. Positive yaw moves radiance right,
+    blending neighboring pixels in linear light across the longitude seam.
+    Exposure in [-32, 32] stops applies a gain of 2**exposure_stops. Raises
+    RigError for invalid inputs or a result above the maximum RGBE channel.
+    """
+    yaw = _number(yaw_degrees, -sys.float_info.max, sys.float_info.max, 'yaw_degrees')
+    stops = _number(exposure_stops, -32, 32, 'exposure_stops')
+    _check(isinstance(rows, (list, tuple)) and 1 <= len(rows) <= MAX_RECIPE_WIDTH // 2,
+           'DIMENSIONS', 'Expected a 2:1 image up to 2048 pixels wide.', 'rows')
+    width = 2 * len(rows)
+    _check(all(isinstance(line, (array, list, tuple)) and len(line) == 3 * width for line in rows),
+           'DIMENSIONS', 'Expected interleaved RGB rows of equal length for a 2:1 image.', 'rows')
+
+    # Sample from the opposite direction of the yaw. Start from the nearest
+    # column so the interpolation weight stays at or below one half.
+    offset = -math.remainder(yaw, 360.) * width / 360.
+    nearest = round(offset)
+    residual = offset - nearest
+    first = 3 * (nearest % width)
+    neighbor = 3 * ((nearest + (1 if residual > 0 else -1)) % width)
+    fraction = abs(residual)
+    gain = 2.0 ** stops
+
+    result = []
+    for line in rows:
+        _check(all(isinstance(value, (int, float)) and not isinstance(value, bool)
+                   and 0 <= value <= sys.float_info.max for value in line),
+               'RADIANCE', 'Expected finite nonnegative RGB channels.', 'rows')
+        if not isinstance(line, array) or line.typecode != 'd':
+            line = array('d', line)
+        turned = line[first:] + line[:first]
+        if fraction:
+            adjacent = line[neighbor:] + line[:neighbor]
+            turned = array('d', ((a + (b - a) * fraction) * gain for a, b in zip(turned, adjacent)))
+        elif gain != 1:
+            turned = array('d', (value * gain for value in turned))
+        _check(max(turned) <= MAX_RGBE_CHANNEL,
+               'RADIANCE', 'Transformed radiance exceeds the RGBE range.', 'rows')
+        result.append(turned)
+    return result
 
 
 def _luminance(rgb):

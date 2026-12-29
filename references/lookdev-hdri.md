@@ -128,3 +128,29 @@ recipe = report['recipe']
 spec, files = synthesize(recipe['preset'], width=recipe['width'], parameters=recipe['parameters'],
                          exr_bits=report['files']['exr']['bit_depth'])
 ```
+
+### Yaw and exposure
+
+`transform(rows, *, yaw_degrees=0, exposure_stops=0)` accepts the top-down rows of
+interleaved scene-linear RGB doubles returned by `render` and `decode_hdr`. Width must
+be twice the height and at most 2048 pixels, with three values per pixel in every row.
+It returns fresh `array('d')` rows, including when both settings are zero.
+
+Yaw must be finite and wraps every 360 degrees. Positive yaw moves content toward
+increasing azimuth, so +90 degrees moves a light at the center to the right. Fractional
+column shifts blend adjacent columns in linear light, including across the longitude seam.
+Exposure accepts −32 to +32 stops inclusive and multiplies each channel by
+`2 ** exposure_stops`. Input channels must be finite and nonnegative. The output limit
+per channel is `255 * 2**119`, the largest decoded RGBE value. Invalid arguments or
+out-of-range output raise `RigError`.
+
+```python
+from scripts.lookdev_hdri_gen import measure, recipe, render, transform
+
+rows = render(recipe('physical_sky_day', width=128))
+adjusted = transform(rows, yaw_degrees=90, exposure_stops=1)
+measure(adjusted)['sphere_irradiance']['luminance']
+```
+
+The offline tests cover yaw direction, seam interpolation and irradiance scaling for
+the HDRI yaw and exposure portion of issue #87. [LookDev HDRI tests](../tests/test_rig_lookdev_hdri_gen.py)
