@@ -17,7 +17,7 @@ python scripts/subd_retopo.py validate --file SPEC.json --root PROJECT_ROOT
 `capabilities` needs only the Python standard library. It lists the operations, all with
 `available: false`, and the limits.
 
-`validate` needs `requirements-rig.txt`. It checks one record, then the size and SHA-256
+`validate` needs `requirements-rig.txt`. For the file-bound records below it checks the size and SHA-256
 of every file the record declares. This includes the cage and extension files named
 in a displacement record's subdivision spec. All paths use the same `--root`, which
 defaults to the top-level record's directory. Repeated paths must agree on size and
@@ -29,6 +29,12 @@ Definitions live in `scripts/subd_retopo_contracts.py`. `python scripts/generate
 writes the matching files in `profiles/`, and CI runs it with `--check`. Lengths are in
 meters. Every field is required except `extensions`, a list of namespaced payload files as
 in the Model3D records. `validate` checks those files but does not interpret them.
+
+Earlier v1 requests also validate. A subdivision request uses `max_output_polygons`
+and a displacement request uses `base_cage_ref`, `sculpt_ref`, `encoding` and `scale`.
+These requests have a 1 MiB record limit. For them, `validate` checks the request fields
+and reports `references_verified: false`. A file-bound displacement spec requires a
+file-bound subdivision spec.
 
 ## Subdivision spec
 

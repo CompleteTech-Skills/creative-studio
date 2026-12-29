@@ -7,9 +7,11 @@ registration verifies bytes and evidence, never geometry or production approval.
 from __future__ import annotations
 
 from contextlib import ExitStack, contextmanager
+import errno
 import hashlib
 import json
 import math
+import ntpath
 import os
 from pathlib import Path, PurePath, PureWindowsPath
 import random
@@ -19,7 +21,7 @@ import sqlite3
 import stat
 import sys
 import tempfile
-from typing import BinaryIO, Iterator, Literal, NoReturn, Protocol, TypeVar, cast
+from typing import BinaryIO, Callable, Iterator, Literal, NoReturn, Protocol, TypeVar, cast
 
 from asset_library_types import (AssetAnnotations, AssetFile, AssetFormat, AssetRef, AssetVersion,
                                  SceneAssetReference)
@@ -122,8 +124,69 @@ def _owned_stream(fd: int) -> Iterator[BinaryIO]:
         os.close(fd)
 
 
-def _read_source_bytes(path: _SourcePath, limit: int | float = MAX_FILE_BYTES,
-                       *, allow_empty: bool = False) -> bytes:
+def _windows_source_path(path: str) -> str:
+    path = ntpath.normcase(path)
+    if path.startswith('\\\\?\\unc\\'):
+        return '\\\\' + path[8:]
+    if path.startswith('\\\\?\\'):
+        return path[4:]
+    return path
+
+
+def _windows_long_leaf_path(path: str) -> str:
+    """Expand an 8.3 leaf name without resolving links."""
+    import ctypes
+    from ctypes import wintypes
+
+    operation = ctypes.WinDLL('kernel32', use_last_error=True).GetLongPathNameW
+    operation.argtypes = [wintypes.LPCWSTR, wintypes.LPWSTR, wintypes.DWORD]
+    operation.restype = wintypes.DWORD
+    buffer = ctypes.create_unicode_buffer(32768)
+    length = operation(path, buffer, len(buffer))
+    if 0 < length < len(buffer):
+        expanded = buffer.value
+        if ntpath.dirname(_windows_source_path(expanded)) == ntpath.dirname(_windows_source_path(path)):
+            return expanded
+    return path
+
+
+_POSIX_ACL_ACCESS = 'system.posix_acl_access'
+_UNAVAILABLE_POSIX_ACL = object()
+_ABSENT_POSIX_ACL_ERRNOS = frozenset(
+    getattr(errno, name)
+    for name in ('ENODATA', 'ENOATTR', 'ENOTSUP', 'EOPNOTSUPP', 'ENOSYS', 'EINVAL')
+    if hasattr(errno, name)
+)
+
+
+def _read_posix_acl(fd: int) -> bytes | object | None:
+    """Capture the Linux POSIX access ACL from an already-open descriptor."""
+    if not sys.platform.startswith('linux') or not hasattr(os, 'getxattr'):
+        return None
+    try:
+        return os.getxattr(fd, _POSIX_ACL_ACCESS)
+    except OSError as exc:
+        if exc.errno in _ABSENT_POSIX_ACL_ERRNOS:
+            return None
+        return _UNAVAILABLE_POSIX_ACL
+
+
+class _VerifiedSource(tuple):
+    """(path, payload) pair carrying the opened descriptor's permission metadata."""
+
+    mode: int
+    posix_acl: bytes | object | None
+
+    def __new__(cls, path: Path, payload: bytes, mode: int,
+                posix_acl: bytes | object | None = None) -> _VerifiedSource:
+        value = super().__new__(cls, (path, payload))
+        value.mode = mode
+        value.posix_acl = posix_acl
+        return value
+
+
+def _read_source_at(path: _SourcePath, limit: int | float = MAX_FILE_BYTES,
+                    *, allow_empty: bool = False, allow_windows_leaf_alias: bool = False) -> tuple[Path, bytes]:
     """Reject symlink/reparse components, bound allocation, detect changed files."""
     if type(allow_empty) is not bool:
         _fail('LIMIT', 'Empty-file admission must be an explicit boolean.')
@@ -134,15 +197,28 @@ def _read_source_bytes(path: _SourcePath, limit: int | float = MAX_FILE_BYTES,
         info = component.lstat()
         if stat.S_ISLNK(info.st_mode) or getattr(info, 'st_file_attributes', 0) & 0x400:
             _fail('SYMLINK', 'Source paths cannot contain symlinks or reparse points.', path)
+        if component == path and stat.S_ISDIR(info.st_mode):
+            # Keep the library's source error for directories without opening them.
+            raise RigError('LIBRARY_SOURCE', 'Expected a regular file.', asset=path.name or None,
+                           expected='regular file', observed='directory')
+        if component == path and not stat.S_ISREG(info.st_mode):
+            _fail('PAYLOAD', 'Expected a bounded regular file.', path)
     flags = os.O_RDONLY | getattr(os, 'O_BINARY', 0) | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_NONBLOCK', 0)
-    if sys.platform != 'win32' and os.name == 'posix':
+    windows = sys.platform == 'win32'
+    if windows:
+        expected_path = os.path.abspath(path)
+        if allow_windows_leaf_alias:
+            # Pin the expected spelling before opening, after checking for reparse points.
+            expected_path = _windows_long_leaf_path(expected_path)
+    if not windows and os.name == 'posix':
         # Walk using retained directory descriptors so a concurrently replaced
         # ancestor cannot redirect an untrusted source read outside that tree.
-        parent_fd = os.open(path.anchor, os.O_RDONLY | os.O_DIRECTORY)
+        search = getattr(os, 'O_SEARCH', getattr(os, 'O_PATH', os.O_RDONLY))
+        directory_flags = search | os.O_DIRECTORY | os.O_NOFOLLOW
+        parent_fd = os.open(path.anchor, directory_flags)
         try:
             for part in path.parts[1:-1]:
-                child_fd = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW,
-                                   dir_fd=parent_fd)
+                child_fd = os.open(part, directory_flags, dir_fd=parent_fd)
                 os.close(parent_fd)
                 parent_fd = child_fd
             fd = os.open(path.name, flags, dir_fd=parent_fd)
@@ -151,11 +227,9 @@ def _read_source_bytes(path: _SourcePath, limit: int | float = MAX_FILE_BYTES,
     else:
         fd = os.open(path, flags)
     with _owned_stream(fd) as stream:
-        if sys.platform == 'win32':
+        if windows:
             # Check the kernel handle's normalized final location before any
             # bytes are read. This catches a raced junction/ancestor redirect.
-            # Canonical long source paths are required on Windows; aliases fail
-            # closed rather than guessing whether a redirected file is trusted.
             import ctypes
             from ctypes import wintypes
             import msvcrt
@@ -168,39 +242,53 @@ def _read_source_bytes(path: _SourcePath, limit: int | float = MAX_FILE_BYTES,
             length = operation(handle, buffer, len(buffer), 0)
             if not length or length >= len(buffer):
                 _fail('PATH', 'Cannot verify the canonical source handle location.', path)
-            actual = buffer.value
-            if actual.startswith('\\\\?\\UNC\\'):
-                actual = '\\\\' + actual[8:]
-            elif actual.startswith('\\\\?\\'):
-                actual = actual[4:]
-            if os.path.normcase(actual) != os.path.normcase(os.path.abspath(path)):
+            if _windows_source_path(buffer.value) != _windows_source_path(expected_path):
                 _fail('PATH', 'Source was redirected or does not use its canonical long path.', path)
         before = os.fstat(stream.fileno())
         if not stat.S_ISREG(before.st_mode) or not minimum <= before.st_size <= limit:
             _fail('PAYLOAD', 'Expected a nonempty bounded regular file.', path)
+        before_acl = _read_posix_acl(stream.fileno())
         payload = stream.read(limit + 1)
         after = os.fstat(stream.fileno())
+        after_acl = _read_posix_acl(stream.fileno())
     if (len(payload) != before.st_size or len(payload) > limit or
-        (before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns, before.st_ctime_ns) !=
-        (after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns, after.st_ctime_ns)):
+        before_acl != after_acl or
+        (before.st_dev, before.st_ino, before.st_mode, before.st_size, before.st_mtime_ns, before.st_ctime_ns) !=
+        (after.st_dev, after.st_ino, after.st_mode, after.st_size, after.st_mtime_ns, after.st_ctime_ns)):
         _fail('CHANGED', 'Source changed during bounded reading.', path)
-    return payload
+    if windows and allow_windows_leaf_alias:
+        path = path.with_name(ntpath.basename(expected_path))
+    return _VerifiedSource(path, payload, stat.S_IMODE(before.st_mode), before_acl)
 
 
-def read_source_bytes(path: _SourcePath, limit: int | float = MAX_FILE_BYTES,
-                      *, allow_empty: bool = False) -> bytes:
-    """Read bounded regular bytes; empty-file admission is explicit and opt-in."""
+def _read_source_bytes(path: _SourcePath, limit: int | float = MAX_FILE_BYTES,
+                       *, allow_empty: bool = False, allow_windows_leaf_alias: bool = False) -> bytes:
+    return _read_source_at(path, limit, allow_empty=allow_empty,
+                           allow_windows_leaf_alias=allow_windows_leaf_alias)[1]
+
+
+def read_source_at(path: _SourcePath, limit: int | float = MAX_FILE_BYTES,
+                   *, allow_empty: bool = False, allow_windows_leaf_alias: bool = False) -> tuple[Path, bytes]:
+    """Return the verified path and bounded bytes from the same open file."""
     resolved = None
     try:
         resolved = Path(path)
-        return _read_source_bytes(resolved, limit, allow_empty=allow_empty)
+        return _read_source_at(resolved, limit, allow_empty=allow_empty,
+                               allow_windows_leaf_alias=allow_windows_leaf_alias)
     except RigError:
         raise
     except (OSError, TypeError, ValueError) as exc:
         name = resolved.name if resolved is not None else ''
-        # No cause: a chained traceback would print the original host path.
-        raise RigError('LIBRARY_SOURCE', 'Cannot safely read the source file: ' + _os_reason(exc),
-                       asset=name or None) from None
+        reason = _os_reason(exc)
+        raise RigError('LIBRARY_SOURCE', 'Cannot safely read the source file: ' + reason,
+                       asset=name or None, observed=reason) from None
+
+
+def read_source_bytes(path: _SourcePath, limit: int | float = MAX_FILE_BYTES,
+                      *, allow_empty: bool = False, allow_windows_leaf_alias: bool = False) -> bytes:
+    """Read bounded regular bytes; empty-file admission is explicit and opt-in."""
+    return read_source_at(path, limit, allow_empty=allow_empty,
+                          allow_windows_leaf_alias=allow_windows_leaf_alias)[1]
 
 
 def detect_format(payload: bytes, *, allow_indented_obj: bool = False) -> tuple[AssetFormat, str]:
@@ -525,7 +613,9 @@ class AssetLibrary:
             self.storage.ready()
 
     def register(self, manifest: AssetVersion, sources: dict[str, _SourcePathType], *,
-                 expected_identity_refs: list[AssetRef] | None = None) -> AssetRef:
+                 expected_identity_refs: list[AssetRef] | None = None,
+                 expected_source_refs: list[AssetRef] | None = None,
+                 before_publish: Callable[[], None] | None = None) -> AssetRef:
         """Register all inventoried logical files from explicit source paths.
 
         Files are always re-read and hashed; a supplied manifest never certifies
@@ -533,6 +623,10 @@ class AssetLibrary:
         exact-byte store (optional dependency resolution is a later policy).
         Supply the identity's observed references to require that exact history
         at publication. An empty list requires a previously unused identity.
+        Supplying a nonempty source history for duplication requires canonical
+        storage and guards that history in the same transaction.
+        A trusted caller may raise from before_publish to cancel under the
+        writer lock, while all SQL writes can still be rolled back.
         """
         manifest = cast(AssetVersion, load_manifest(canonical_bytes(manifest)))
         if not isinstance(sources, dict):
@@ -565,8 +659,27 @@ class AssetLibrary:
                 if expected['id'] != identity or key in expected_history:
                     _fail('REQUEST', 'Expected identity references must be unique and match this identity.')
                 expected_history.add(key)
+        source_history = None
+        if expected_source_refs is not None:
+            if (not isinstance(expected_source_refs, list) or not expected_source_refs
+                    or len(expected_source_refs) > MAX_VERSIONS):
+                _fail('REQUEST', 'Expected source references must be a nonempty bounded list.')
+            source_history = set()
+            for expected in expected_source_refs:
+                validate(expected, 'AssetRef')
+                key = (expected['id'], expected['version'], expected['sha256'])
+                if expected['id'] != expected_source_refs[0]['id'] or key in source_history:
+                    _fail('REQUEST', 'Expected source references must be unique and share an identity.')
+                source_history.add(key)
         with self._connect() as db:
             self._begin_writer(db)
+            if source_history is not None:
+                if self.storage is None:
+                    _fail('DURABILITY', 'Upgrade legacy storage before duplicating assets.')
+                source_id = expected_source_refs[0]['id']
+                current = set(db.execute('SELECT id,version,sha256 FROM versions WHERE id=?', (source_id,)))
+                if current != source_history:
+                    _fail('CONFLICT', 'Source history changed after lifecycle validation; reload before duplicating.')
             if expected_history is not None:
                 current = set(db.execute('SELECT id,version,sha256 FROM versions WHERE id=?', (identity,)))
                 if current != expected_history:
@@ -619,6 +732,9 @@ class AssetLibrary:
                        (identity, version, 0, canonical_bytes(annotations)))
             if self.storage:
                 self.storage.check_projection(db, pending=(identity, version))
+            if before_publish is not None:
+                before_publish()
+            if self.storage:
                 self.storage.append(dict(schema_version=1, kind='version', value=manifest), payloads)
         return reference
 
@@ -636,15 +752,25 @@ class AssetLibrary:
             self.storage.check_version(manifest)
         return manifest
 
+    def _read_verified_payload(self, db: sqlite3.Connection, f: AssetFile) -> bytes:
+        row = db.execute('SELECT payload FROM blobs WHERE sha256=? AND length(payload)=?', (f['sha256'], f['bytes'])).fetchone()
+        if not row or len(row[0]) != f['bytes'] or hashlib.sha256(row[0]).hexdigest() != f['sha256']:
+            _fail('CORRUPT', 'Required inventoried content is absent or corrupt.', f['path'])
+        if self.storage:
+            payload = self.storage._read(self.storage.root / 'blobs' / f['sha256'], f['bytes'])
+            if payload != row[0]:
+                _fail('CORRUPT', 'Canonical immutable payload differs from its verified index.', f['path'])
+        return cast(bytes, row[0])
+
     def _verify_payloads(self, db: sqlite3.Connection, manifest: AssetVersion) -> None:
         for f in manifest['files']:
-            row = db.execute('SELECT payload FROM blobs WHERE sha256=? AND length(payload)=?', (f['sha256'], f['bytes'])).fetchone()
-            if not row or len(row[0]) != f['bytes'] or hashlib.sha256(row[0]).hexdigest() != f['sha256']:
-                _fail('CORRUPT', 'Required inventoried content is absent or corrupt.', f['path'])
-            if self.storage:
-                payload = self.storage._read(self.storage.root / 'blobs' / f['sha256'], f['bytes'])
-                if payload != row[0]:
-                    _fail('CORRUPT', 'Canonical immutable payload differs from its verified index.', f['path'])
+            self._read_verified_payload(db, f)
+
+    def _read_resolved_file(self, record: AssetFile) -> bytes:
+        """Recheck one file from a previously resolved manifest for staging."""
+        with self._connect() as db:
+            self._begin_reader(db)
+            return self._read_verified_payload(db, record)
 
     def resolve(self, reference: AssetRef) -> AssetVersion:
         validate(reference, 'AssetRef')

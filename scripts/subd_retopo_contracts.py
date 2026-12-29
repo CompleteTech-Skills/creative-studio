@@ -12,6 +12,7 @@ from collections.abc import Mapping
 from copy import deepcopy
 from decimal import Decimal, ROUND_CEILING, ROUND_FLOOR, localcontext
 from functools import lru_cache
+from math import gcd
 from numbers import Real
 import unicodedata
 
@@ -28,6 +29,8 @@ BIT_DEPTHS = ('float32_exr', 'uint16_png')
 # A quad renders as two triangles, so the Model3D triangle ceiling allows half as many faces.
 LIMITS = dict(levels=5, faces=MODEL3D_LIMITS['triangles'] // 2, vertices=MODEL3D_LIMITS['vertices'],
               memory_bytes=MODEL3D_LIMITS['memory_bytes'], creases=65536, image_size=8192, margin_px=256)
+LEGACY_LIMITS = dict(record_bytes=1024 * 1024, creases=10000, vertex_index=10000000,
+                     max_output_polygons=10000000, reference_length=1024)
 BUDGET = ('faces', 'vertices', 'memory_bytes')
 RATIO_TOLERANCE = Decimal('1e-9')
 
@@ -98,17 +101,51 @@ def _definitions():
     return dict(file=file, documents=dict(zip(KINDS, (surface, report, displacement))))
 
 
+@lru_cache(maxsize=1)
+def _legacy_definitions():
+    index = dict(type='integer', minimum=0, maximum=LEGACY_LIMITS['vertex_index'])
+    weight = dict(type='number', minimum=0, maximum=1)
+    edge = obj(dict(vertices=arr(index, 2, 2), weight=weight))
+    vertex = obj(dict(vertex=index, weight=weight))
+    common = dict(schema_version=dict(type='integer', const=1))
+    reference = dict(type='string', minLength=1, maxLength=LEGACY_LIMITS['reference_length'])
+    return {
+        SURFACE: obj(dict(common, kind={'const': SURFACE}, level=dict(type='integer', minimum=1, maximum=5),
+                          vertex_creases=arr(vertex, 0, LEGACY_LIMITS['creases']),
+                          edge_creases=arr(edge, 0, LEGACY_LIMITS['creases']),
+                          uv_boundary={'enum': list(UV_BOUNDARIES)},
+                          max_output_polygons=dict(type='integer', minimum=1,
+                                                   maximum=LEGACY_LIMITS['max_output_polygons']))),
+        DISPLACEMENT: obj(dict(common, kind={'const': DISPLACEMENT}, base_cage_ref=reference, sculpt_ref=reference,
+                               space={'enum': ['tangent', 'object']}, encoding={'enum': list(BIT_DEPTHS)},
+                               scale=dict(type='number'))),
+    }
+
+
 def schemas():
     """Fresh Draft 2020-12 schemas; callers cannot mutate the canonical definitions."""
     definitions = deepcopy(_definitions())
+    legacy = deepcopy(_legacy_definitions())
     return {kind + '.schema.json': {
         '$schema': 'https://json-schema.org/draft/2020-12/schema', 'title': 'Hatch ' + kind.replace('-', ' ') + ' v1',
-        'description': 'Structural validation only; runtime checks counts, budgets, consistency and exact payloads.',
-        '$defs': {'file': deepcopy(definitions['file'])}, **document}
+        'description': ('Structural validation of file-bound records and earlier v1 requests.' if kind in legacy else
+                        'Structural validation only; runtime checks counts, budgets, consistency and exact payloads.'),
+        '$defs': {'file': deepcopy(definitions['file'])},
+        **({'oneOf': [document, legacy[kind]]} if kind in legacy else document)}
         for kind, document in definitions['documents'].items()}
 
 
+def is_legacy_request(value):
+    """Identify the shape of an earlier v1 request before validating it."""
+    kind = value['kind']
+    return ((kind == SURFACE and 'cage' not in value and 'max_output_polygons' in value) or
+            (kind == DISPLACEMENT and 'base_cage' not in value and
+             ('base_cage_ref' in value or 'sculpt_ref' in value)))
+
+
 def _file_fields(value):
+    if is_legacy_request(value):
+        return
     if value['kind'] == SURFACE:
         yield '/cage/file/path', value['cage']['file']
     else:
@@ -288,8 +325,10 @@ def _pure_multi_fits(multi, triangles, quads, ngons, extra):
         hi_m = min(hi_m, 5 * (ngons // 3))
     if lo_m > hi_m:
         return False
-    for m in (*range(lo_m, min(hi_m + 1, lo_m + 20)), *range(max(lo_m + 20, hi_m - 19), hi_m + 1)):
-        if _two_sizes_fit(multi - m, t_lo, t_hi, q_lo, q_hi) and _ngon_multi_fits(m, ngons, extra):
+    lengths = range(lo_m + (-lo_m % 5), hi_m + 1, 5) if not extra else range(lo_m, hi_m + 1)
+    for m in lengths:
+        if (_two_sizes_fit(multi - m, t_lo, t_hi, q_lo, q_hi) and
+                (not extra or _ngon_multi_fits(m, ngons, extra))):
             return True
     return False
 
@@ -314,19 +353,14 @@ def _fixed_ngons_fit(boundary, interior, multi, sides, triangles, quads, ngons, 
     if q0 > q_hi:
         return False
     t0 = (rem - 4 * q0) // 3
-    j_max = (q_hi - q0) // 3
-    j_q3 = (max(0, 3 - q0) + 2) // 3
-    j_t3 = (t0 - 3) // 4
     fewest = int(boundary > 0) + 2 * int(interior > 0)
     most = boundary // 3 + 2 * (interior // 3)
     f0 = (triangles - t0) + (quads - q0) + nbi
-    pivots = (0, j_max, j_q3, j_t3, max(j_q3, fewest - f0), min(j_t3, most - f0),
-              (t0 - multi) // 4, (multi // 4 * 3 - q0) // 3,
-              (t0 - triangles + 2 * (interior // 3)) // 4, (quads - 2 * (interior // 4) - q0) // 3)
-    for j in {c + d for c in pivots for d in range(-6, 7) if 0 <= c + d <= j_max}:
+    j_lo, j_hi = max(0, fewest - f0), min((q_hi - q0) // 3, most - f0)
+    for j in range(j_lo, j_hi + 1):
         qm, tm = q0 + 3 * j, t0 - 4 * j
-        if (_bi_fits(boundary, interior, triangles - tm, quads - qm, nbi, ebi) and
-                _pure_multi_fits(multi, tm, qm, nm, em)):
+        if (_pure_multi_fits(multi, tm, qm, nm, em) and
+                _bi_fits(boundary, interior, triangles - tm, quads - qm, nbi, ebi)):
             return True
     return False
 
@@ -415,30 +449,53 @@ def _cycle_sizes_fit(boundary, interior, multi, sides, triangles, quads, ngons, 
                 nm_lo = ngons - n_hi
                 if nm_lo // 3 >= multi // 5 and sides < 5 * nm_lo + 3 * (multi % 5):
                     continue
-            # Check exact feasibility for forced and bounded splits.
-            t_count = (t_hi - t_lo) // step + 1
-            q_count = (q_hi - q_lo) // step + 1
-            n_count = (n_hi - n_lo) // step + 1
-            if t_count * q_count * n_count <= 512:
-                for t_bi in range(t_lo, t_hi + 1, step):
-                    q_top = min(q_hi, (bi_corners - 3 * t_bi - 5 * min_nbi) // 4)
-                    if not boundary:
-                        q_top -= q_top % 2
-                    for q_bi in range(q_lo, q_top + 1, step):
-                        rem_bi = bi_corners - 3 * t_bi - 4 * q_bi
-                        lo = max(n_lo, fewest - t_bi - q_bi, (rem_bi - extra + 4) // 5)
-                        hi = min(n_hi, most - t_bi - q_bi, rem_bi // 5)
-                        if not boundary:
-                            lo += lo % 2
-                            hi -= hi % 2
-                        for n_bi in range(lo, hi + 1, step):
-                            e_bi = rem_bi - 5 * n_bi
-                            if (_bi_fits(boundary, interior, t_bi, q_bi, n_bi, e_bi) and
-                                    _pure_multi_fits(multi, triangles - t_bi, quads - q_bi,
-                                                     ngons - n_bi, extra - e_bi)):
-                                return True
-                continue
-            return True
+            # The fixed triangle and quad copies leave a known number of
+            # nonmanifold n-gon sides. Each n-gon uses at most the length
+            # still available after reserving the other required cycles.
+            longest = multi - 3 * t_on - 4 * q_on
+            shortest = 5
+            lengths = []
+            if not t_on and not q_on:
+                longest -= 5  # The single-cycle case was tested above.
+            elif longest < 10:
+                # Only one n-gon cycle fits. Its length must leave room
+                # for the fixed-size cycles and divide the sides together
+                # with the lengths of those cycles.
+                fixed_divisor = gcd(3 * t_on, 4 * q_on)
+                lengths = [length for length in range(5, longest + 1)
+                           if sides % gcd(length, fixed_divisor) == 0 and
+                           _two_sizes_fit(multi - length, t_on, (triangles - t_lo) // 3,
+                                          q_on, (quads - q_lo) // 3)]
+                if not lengths:
+                    continue
+                shortest, longest = lengths[0], lengths[-1]
+            if not extra:
+                if shortest > 5:
+                    continue
+                longest = 5
+                lengths = [5]
+            for t_bi in range(t_lo, t_hi + 1, step):
+                q_top = min(q_hi, (bi_corners - 3 * t_bi - 5 * n_lo) // 4)
+                for q_bi in range(q_lo, q_top + 1, step):
+                    rem_bi = bi_corners - 3 * t_bi - 4 * q_bi
+                    rem_multi = sides - 3 * (triangles - t_bi) - 4 * (quads - q_bi)
+                    lo = max(n_lo, fewest - t_bi - q_bi, (rem_bi - extra + 4) // 5,
+                             ngons - rem_multi // shortest)
+                    hi = min(n_hi, most - t_bi - q_bi, rem_bi // 5,
+                             ngons - (rem_multi + longest - 1) // longest)
+                    candidates = range(lo + (-lo % step), hi + 1, step)
+                    if lengths:
+                        # Each candidate length fixes the copy count.
+                        candidates = [ngons - rem_multi // length for length in lengths
+                                      if rem_multi % length == 0]
+                    for n_bi in candidates:
+                        if not lo <= n_bi <= hi or n_bi % step:
+                            continue
+                        e_bi = rem_bi - 5 * n_bi
+                        if (_pure_multi_fits(multi, triangles - t_bi, quads - q_bi,
+                                             ngons - n_bi, extra - e_bi) and
+                                _bi_fits(boundary, interior, t_bi, q_bi, n_bi, e_bi)):
+                            return True
     return False
 
 
@@ -517,126 +574,103 @@ def _loops_fit(lengths, count, target):
     low, high = sum(lengths[-count:]), sum(lengths[:count])
     if not low < target < high:
         return target in (low, high)
-    # Bit s of reachable[k] marks a sum of s edges from k loops. Process
-    # repeated lengths in binary batches so even many short loops stay cheap.
-    reachable = [1] + [0] * count
-    mask = (1 << (target + 1)) - 1
+    base, reachable = _piece_sums(lengths, target, count)
+    return bool((reachable[count] >> (target - count * base)) & 1)
+
+
+def _piece_sums(lengths, limit, max_count):
+    # Bit s of reachable[k] records k pieces totalling k * base + s
+    # vertices. Subtract the shortest length to keep repeated pieces compact.
+    base = min(lengths, default=0)
+    reachable = [1] + [0] * max_count
+    mask = (1 << (min(limit, sum(lengths)) + 1)) - 1
     used = 0
     for length, copies in Counter(lengths).items():
         batch = 1
         while copies:
             take = min(batch, copies)
-            for k in range(min(count, used + take), take - 1, -1):
-                reachable[k] |= (reachable[k - take] << (take * length)) & mask
-            used += take
+            if take <= max_count and take * length <= limit:
+                for count in range(min(max_count, used + take), take - 1, -1):
+                    reachable[count] |= (reachable[count - take] << (take * (length - base))) & mask
+                used += take
             copies -= take
             batch *= 2
-    return bool(reachable[count] >> target)
+    return base, reachable
 
 
-def _subset_sums(lengths, limit, start=1):
-    reachable = start
-    mask = (1 << (limit + 1)) - 1
-    for length, copies in Counter(lengths).items():
-        if length > limit:
-            continue
-        batch = 1
-        while copies:
-            take = min(batch, copies)
-            reachable |= (reachable << (take * length)) & mask
-            copies -= take
-            batch *= 2
-    return reachable
+def _attainable_sizes(bits, base, low, high):
+    first = max(0, low - base)
+    stop = min(high - base + 1, bits.bit_length())
+    if first >= stop:
+        return
+    bits = (bits >> first) & ((1 << (stop - first)) - 1)
+    while bits:
+        bit = bits & -bits
+        yield base + first + bit.bit_length() - 1
+        bits ^= bit
 
 
-def _side_cycles(total, free, long_paths, pairs_only, excess):
-    if total == 0:
-        return 0, 0
-    if total < 3:
-        return None
-    if free >= pairs_only:
-        return 1, (total - excess) // 3
-    return 1, long_paths + free + (pairs_only - free) // 2
+def _path_cycles_fit(faces, boundary, interior, long_b, long_i, room_b, room_i, pairs):
+    # A residual side can close as one cycle. To maximize its cycles, close
+    # each long path separately. The remaining vertices can make triangles,
+    # except that each two-vertex path needs a free vertex or another pair.
+    b_lo, i_lo = int(boundary > 0), int(interior > 0)
+    if faces < b_lo + 2 * i_lo:
+        return False
+    pair_lo = max(0, pairs - room_i // 2)
+    pair_hi = min(pairs, room_b // 2)
+    if (faces - b_lo) % 2:
+        needed = b_lo + 1 - long_b
+        if room_b // 3 < needed:
+            return False
+        pair_hi = min(pair_hi, room_b - 2 * needed)
+    if pair_lo > pair_hi:
+        return False
+
+    # As more pairs move to the boundary, the interior capacity rises until
+    # its triangle limit, then the boundary capacity can only fall. Before
+    # this turning point the weighted sum rises within each parity of pairs.
+    pivot = pairs - (room_i - 2 * (room_i // 3))
+    pivot = min(pair_hi, max(pair_lo, pivot))
+    for pairs_b in range(max(pair_lo, pivot - 1), min(pair_hi, pivot + 1) + 1):
+        b_hi = long_b + min(room_b // 3, (room_b - pairs_b) // 2)
+        i_hi = long_i + min(room_i // 3, (room_i - (pairs - pairs_b)) // 2)
+        if faces <= b_hi + 2 * i_hi:
+            return True
+    return False
 
 
 def _degree_two_creases_fit(vertices, faces, boundary, loops, paths, max_new):
     interior = vertices - boundary
-    loop_total, path_total = sum(loops), sum(paths)
-    free = vertices - loop_total - path_total
-    cycles = len(loops)
-    loop_counts, path_counts = Counter(loops), Counter(paths)
-    product = 1
-    for counts in (loop_counts, path_counts):
-        for copies in counts.values():
-            product *= copies + 1
-            if product > 256:
-                break
-        if product > 256:
-            break
-    if product <= 256:
-        # Check exact boundary/interior splits of whole loops and paths.
-        loop_states = [(0, 0)]
-        for length, copies in loop_counts.items():
-            loop_states = [(size + take * length, count + take)
-                           for size, count in loop_states
-                           for take in range(copies + 1)
-                           if size + take * length <= boundary]
-        valid_loops = []
-        for size_b, count_b in loop_states:
-            rem_b, rem_i = boundary - size_b, interior - (loop_total - size_b)
-            if rem_i >= 0 and rem_b not in (1, 2) and rem_i not in (1, 2):
-                valid_loops.append((count_b, rem_b, rem_i))
-        if not valid_loops:
-            return False
-        total_m2 = path_counts.get(2, 0)
-        total_p3 = len(paths) - total_m2
-        total_exc = sum(max(0, size - 3) for size in paths)
-        path_states = [(0, 0, 0, 0)]
-        for length, copies in path_counts.items():
-            is2 = int(length == 2)
-            is3 = 1 - is2
-            exc = max(0, length - 3)
-            path_states = [(size + take * length, p3 + take * is3, m2 + take * is2, ex + take * exc)
-                           for size, p3, m2, ex in path_states
-                           for take in range(copies + 1)
-                           if size + take * length <= boundary]
-        for count_b, rem_b, rem_i in valid_loops:
-            count_i = cycles - count_b
-            for size_pb, p3_b, m2_b, exc_b in path_states:
-                free_b, free_i = rem_b - size_pb, rem_i - (path_total - size_pb)
-                if free_b < 0 or free_i < 0:
-                    continue
-                b_rng = _side_cycles(rem_b, free_b, p3_b, m2_b, exc_b)
-                i_rng = _side_cycles(rem_i, free_i, total_p3 - p3_b, total_m2 - m2_b, total_exc - exc_b)
-                if b_rng is None or i_rng is None:
-                    continue
-                b_lo, b_hi = b_rng
-                i_lo, i_hi = i_rng
-                if count_b + b_lo + 2 * (count_i + i_lo) <= faces <= count_b + b_hi + 2 * (count_i + i_hi):
-                    if b_hi > b_lo or (faces - (count_b + b_lo)) % 2 == 0:
-                        return True
+    loop_total, cycles = sum(loops), len(loops)
+    pairs = paths.count(2)
+    long_paths = [length for length in paths if length > 2]
+    path_total = sum(long_paths)
+
+    # Each fixed boundary loop accounts for one face and each fixed interior
+    # loop for two. Keep the count and length of a split coupled all the way
+    # through the allocation of open crease paths and free vertices.
+    lo_count = max(0, 2 * cycles - faces)
+    hi_count = min(cycles, boundary // 3, 2 * (cycles + max_new) - faces)
+    if lo_count > hi_count:
         return False
-    # For large piece sets, check reachable loop and path sums plus unmarked vertices.
-    loop_sums = _subset_sums(loops, min(boundary, loop_total))
-    if boundary <= loop_total and (loop_sums >> boundary) & 1:
-        k_lo = max(1, 2 * cycles - faces + 2)
-        k_hi = min(cycles, boundary // 3, 2 * (cycles + max_new) - faces)
-        if k_lo % 2 != faces % 2:
-            k_lo += 1
-        if k_lo <= k_hi:
-            return True
-    if interior <= loop_total and (loop_sums >> (loop_total - interior)) & 1:
-        if max(1, faces - cycles - max_new) <= min(cycles, interior // 3, faces - cycles - 1):
-            return True
-    lo_s, hi_s = max(0, loop_total - interior + 3), min(loop_total, boundary - 3)
-    if lo_s <= hi_s:
-        start = (loop_sums >> lo_s) & ((1 << (hi_s - lo_s + 1)) - 1)
-        if start:
-            limit = min(boundary, loop_total + path_total)
-            both = _subset_sums(paths, limit, start=start << lo_s)
-            lo_t = max(0, boundary - free)
-            if lo_t <= limit and ((both >> lo_t) & ((1 << (limit - lo_t + 1)) - 1)):
-                return True
+    loop_base, loop_sums = _piece_sums(loops, boundary, hi_count)
+    path_base, path_sums = _piece_sums(long_paths, boundary, min(len(long_paths), boundary // 3))
+    for count_b in range(lo_count, hi_count + 1):
+        remaining_faces = faces - (2 * cycles - count_b)
+        for length in _attainable_sizes(loop_sums[count_b], count_b * loop_base,
+                                        max(0, loop_total - interior), boundary):
+            rem_b, rem_i = boundary - length, interior - (loop_total - length)
+            if rem_b in (1, 2) or rem_i in (1, 2):
+                continue
+            lo_paths = max(0, len(long_paths) - rem_i // 3)
+            hi_paths = min(len(path_sums) - 1, rem_b // 3)
+            for long_b in range(lo_paths, hi_paths + 1):
+                for size in _attainable_sizes(path_sums[long_b], long_b * path_base, path_total - rem_i, rem_b):
+                    room_b, room_i = rem_b - size, rem_i - (path_total - size)
+                    if _path_cycles_fit(remaining_faces, rem_b, rem_i, long_b, len(long_paths) - long_b,
+                                        room_b, room_i, pairs):
+                        return True
     return False
 
 
@@ -1166,6 +1200,7 @@ def check_surface(displacement, surface):
     for value, kind in ((displacement, DISPLACEMENT), (surface, SURFACE)):
         validate_contract(value)
         _need(value['kind'] == kind, 'KIND', 'Expected a different kind of document.', expected=kind)
+        _need(not is_legacy_request(value), 'SURFACE', 'Expected a file-bound record.', asset='/surface')
     base, cage = displacement['base_cage'], surface['cage']['file']
     _need((base['sha256'], base['bytes']) == (cage['sha256'], cage['bytes']), 'SURFACE',
           'The subdivision spec describes another cage.', asset='/surface')
@@ -1209,14 +1244,69 @@ def _schema_error(value, schema):
     return error
 
 
+@lru_cache(maxsize=1)
+def _legacy_validator_class():
+    from jsonschema import Draft202012Validator, validators
+
+    types = Draft202012Validator.TYPE_CHECKER.redefine('integer', lambda checker, item: type(item) is int)
+    types = types.redefine('number', lambda checker, item: type(item) is int or isinstance(item, float))
+    return validators.extend(Draft202012Validator, type_checker=types)
+
+
+def _validate_legacy(value, kind):
+    try:
+        validator = _legacy_validator_class()(_legacy_definitions()[kind])
+    except ImportError as exc:
+        raise RigError('SUBD_DEPENDENCY', 'Install requirements-rig.txt for validation.', stage='subd-retopo') from exc
+    try:
+        error = next(validator.iter_errors(value), None)
+    except ValueError:
+        raise RigError('SUBD_SCHEMA', 'A number is outside its allowed range.', stage='subd-retopo') from None
+    if error is not None:
+        raise RigError('SUBD_SCHEMA', 'Invalid request field.', stage='subd-retopo',
+                       asset='/' + '/'.join(map(str, error.absolute_path)))
+
+    if kind == SURFACE:
+        seen_vertices, seen_edges = set(), set()
+        for index, crease in enumerate(value['vertex_creases']):
+            vertex = crease['vertex']
+            pointer = f'/vertex_creases/{index}'
+            require(vertex not in seen_vertices, 'SUBD_DUPLICATE', 'Duplicate vertex crease.',
+                    stage='subd-retopo', asset=pointer)
+            require(0 <= _exact(crease['weight']) <= 1, 'SUBD_SCHEMA', 'Crease weight is out of range.',
+                    stage='subd-retopo', asset=pointer + '/weight')
+            seen_vertices.add(vertex)
+        for index, crease in enumerate(value['edge_creases']):
+            a, b = crease['vertices']
+            edge = tuple(sorted((a, b)))
+            pointer = f'/edge_creases/{index}'
+            require(a != b and edge not in seen_edges, 'SUBD_EDGE', 'Edge must be distinct and unique.',
+                    stage='subd-retopo', asset=pointer)
+            require(0 <= _exact(crease['weight']) <= 1, 'SUBD_SCHEMA', 'Crease weight is out of range.',
+                    stage='subd-retopo', asset=pointer + '/weight')
+            seen_edges.add(edge)
+    else:
+        for field in ('base_cage_ref', 'sculpt_ref'):
+            try:
+                portable_name(value[field], profile='scene3d')
+            except RigError:
+                raise RigError('SUBD_REFERENCE', 'Reference must be a portable relative path.',
+                               stage='subd-retopo', asset='/' + field) from None
+    return value
+
+
 def validate_contract(value):
     """Validate strict shape and internal consistency; never read files or run an operation."""
     finite_json(value)
     kind = value.get('kind') if isinstance(value, dict) else None
     _need(isinstance(kind, str) and kind in KINDS, 'KIND', 'Expected a versioned subdivision or retopology document.',
           expected=list(KINDS))
+    if is_legacy_request(value):
+        return _validate_legacy(value, kind)
+    definitions = _definitions()
+    schema = {'$defs': {'file': definitions['file']}, **definitions['documents'][kind]}
     try:
-        error = _schema_error(value, schemas()[kind + '.schema.json'])
+        error = _schema_error(value, schema)
     except ImportError as exc:
         raise RigError('SUBD_RETOPO_DEPENDENCY', 'Install requirements-rig.txt for contract validation.',
                        stage='subd-retopo') from exc

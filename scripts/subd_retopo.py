@@ -9,15 +9,16 @@ from pathlib import Path
 import sys
 
 from rig_errors import MAX_JSON_BYTES, RigError, decode_json, open_payload, require
-from subd_retopo_contracts import (BIT_DEPTHS, DISPLACEMENT, KINDS, LIMITS, OPERATIONS, UV_BOUNDARIES, VERSION,
-                                   check_surface, file_references, validate_contract)
+from subd_retopo_contracts import (BIT_DEPTHS, DISPLACEMENT, KINDS, LEGACY_LIMITS, LIMITS, OPERATIONS,
+                                   UV_BOUNDARIES, VERSION, check_surface, file_references, is_legacy_request,
+                                   validate_contract)
 
 
 def capabilities():
     """Report what this version can do; no operation is available yet."""
     return dict(schema_version=1, implementation_version=VERSION, contracts=list(KINDS),
                 operations={name: dict(available=False) for name in OPERATIONS}, limits=dict(LIMITS),
-                uv_boundaries=list(UV_BOUNDARIES), bit_depths=list(BIT_DEPTHS),
+                uv_boundaries=list(UV_BOUNDARIES), bit_depths=list(BIT_DEPTHS), legacy_limits=dict(LEGACY_LIMITS),
                 implemented=['strict-contract-validation', 'output-budget-check', 'hash-bound-payload-verification'],
                 not_implemented=list(OPERATIONS), network_calls=False)
 
@@ -51,8 +52,12 @@ def validate_file(path, root=None):
     identity = info.st_dev, info.st_ino
     name = (directory / path.name).relative_to(root).as_posix()
     with open_payload(root, name, root_identity=identity) as (stream, _):
-        # decode_json rejects anything over the shared limit.
-        value = validate_contract(decode_json(stream.read(MAX_JSON_BYTES + 1), preserve_decimals=True))
+        payload = stream.read(MAX_JSON_BYTES + 1)
+        value = validate_contract(decode_json(payload, preserve_decimals=True))
+    if is_legacy_request(value):
+        require(len(payload) <= LEGACY_LIMITS['record_bytes'], 'SUBD_LIMIT', 'Request file is too large.',
+                stage='subd-retopo')
+        return dict(ok=True, kind=value['kind'], contract_valid=True, references_verified=False, executed=False)
     surface = value['surface'] if value['kind'] == DISPLACEMENT else None
     require(surface is None or surface['bytes'] <= MAX_JSON_BYTES, 'SUBD_RETOPO_LIMIT',
             'The subdivision spec is too large.', asset='/surface/bytes', stage='subd-retopo', expected=MAX_JSON_BYTES)

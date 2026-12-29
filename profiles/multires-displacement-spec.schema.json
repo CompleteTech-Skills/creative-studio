@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "title": "Hatch multires displacement spec v1",
-  "description": "Structural validation only; runtime checks counts, budgets, consistency and exact payloads.",
+  "description": "Structural validation of file-bound records and earlier v1 requests.",
   "$defs": {
     "file": {
       "type": "object",
@@ -30,123 +30,174 @@
       ]
     }
   },
-  "type": "object",
-  "additionalProperties": false,
-  "properties": {
-    "schema_version": {
-      "const": 1
-    },
-    "kind": {
-      "const": "multires-displacement-spec"
-    },
-    "id": {
-      "type": "string",
-      "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}(?![\\s\\S])"
-    },
-    "version": {
-      "type": "string",
-      "maxLength": 64,
-      "pattern": "^(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)(?![\\s\\S])"
-    },
-    "base_cage": {
-      "$ref": "#/$defs/file"
-    },
-    "surface": {
-      "$ref": "#/$defs/file"
-    },
-    "sculpt": {
-      "$ref": "#/$defs/file"
-    },
-    "channels": {
-      "enum": [
-        "height",
-        "vector"
-      ]
-    },
-    "space": {
-      "enum": [
-        "tangent",
-        "object"
-      ]
-    },
-    "bit_depth": {
-      "enum": [
-        "float32_exr",
-        "uint16_png"
-      ]
-    },
-    "scale_m": {
-      "type": "number",
-      "minimum": 1e-09,
-      "maximum": 1000000.0
-    },
-    "midlevel": {
-      "type": "number",
-      "minimum": 0,
-      "maximum": 1
-    },
-    "image": {
+  "oneOf": [
+    {
       "type": "object",
       "additionalProperties": false,
       "properties": {
-        "width": {
-          "type": "integer",
-          "minimum": 1,
-          "maximum": 8192
+        "schema_version": {
+          "const": 1
         },
-        "height": {
-          "type": "integer",
-          "minimum": 1,
-          "maximum": 8192
+        "kind": {
+          "const": "multires-displacement-spec"
         },
-        "margin_px": {
-          "type": "integer",
+        "id": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}(?![\\s\\S])"
+        },
+        "version": {
+          "type": "string",
+          "maxLength": 64,
+          "pattern": "^(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)(?![\\s\\S])"
+        },
+        "base_cage": {
+          "$ref": "#/$defs/file"
+        },
+        "surface": {
+          "$ref": "#/$defs/file"
+        },
+        "sculpt": {
+          "$ref": "#/$defs/file"
+        },
+        "channels": {
+          "enum": [
+            "height",
+            "vector"
+          ]
+        },
+        "space": {
+          "enum": [
+            "tangent",
+            "object"
+          ]
+        },
+        "bit_depth": {
+          "enum": [
+            "float32_exr",
+            "uint16_png"
+          ]
+        },
+        "scale_m": {
+          "type": "number",
+          "minimum": 1e-09,
+          "maximum": 1000000.0
+        },
+        "midlevel": {
+          "type": "number",
           "minimum": 0,
-          "maximum": 256
+          "maximum": 1
+        },
+        "image": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "width": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 8192
+            },
+            "height": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 8192
+            },
+            "margin_px": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 256
+            }
+          },
+          "required": [
+            "width",
+            "height",
+            "margin_px"
+          ]
+        },
+        "extensions": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "namespace": {
+                "type": "string",
+                "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}(?![\\s\\S])"
+              },
+              "payload": {
+                "$ref": "#/$defs/file"
+              }
+            },
+            "required": [
+              "namespace",
+              "payload"
+            ]
+          },
+          "minItems": 0,
+          "maxItems": 32
         }
       },
       "required": [
-        "width",
-        "height",
-        "margin_px"
+        "schema_version",
+        "kind",
+        "id",
+        "version",
+        "base_cage",
+        "surface",
+        "sculpt",
+        "channels",
+        "space",
+        "bit_depth",
+        "scale_m",
+        "midlevel",
+        "image"
       ]
     },
-    "extensions": {
-      "type": "array",
-      "items": {
-        "type": "object",
-        "additionalProperties": false,
-        "properties": {
-          "namespace": {
-            "type": "string",
-            "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}(?![\\s\\S])"
-          },
-          "payload": {
-            "$ref": "#/$defs/file"
-          }
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "schema_version": {
+          "type": "integer",
+          "const": 1
         },
-        "required": [
-          "namespace",
-          "payload"
-        ]
+        "kind": {
+          "const": "multires-displacement-spec"
+        },
+        "base_cage_ref": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 1024
+        },
+        "sculpt_ref": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 1024
+        },
+        "space": {
+          "enum": [
+            "tangent",
+            "object"
+          ]
+        },
+        "encoding": {
+          "enum": [
+            "float32_exr",
+            "uint16_png"
+          ]
+        },
+        "scale": {
+          "type": "number"
+        }
       },
-      "minItems": 0,
-      "maxItems": 32
+      "required": [
+        "schema_version",
+        "kind",
+        "base_cage_ref",
+        "sculpt_ref",
+        "space",
+        "encoding",
+        "scale"
+      ]
     }
-  },
-  "required": [
-    "schema_version",
-    "kind",
-    "id",
-    "version",
-    "base_cage",
-    "surface",
-    "sculpt",
-    "channels",
-    "space",
-    "bit_depth",
-    "scale_m",
-    "midlevel",
-    "image"
   ]
 }

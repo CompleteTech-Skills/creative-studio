@@ -441,6 +441,22 @@ class ContractTests(unittest.TestCase):
         validate_contract(single_ngon)
         self.rejects(edit(single_ngon, 'result/face_corners', 31), 'TOPOLOGY', '/result')
 
+    def test_large_nonmanifold_split_needs_a_cycle_allocation(self):
+        pentagons = [tuple(range(5)), tuple(range(5, 10))]
+        boundary_quads = [tuple(range(start, start + 4)) for start in range(10, 62, 4)]
+        boundary_ngons = [tuple(range(start, start + 35)) for start in range(62, 377, 35)]
+        boundary_ngons.append(tuple(range(377, 410)))
+        audit = report(pentagons * 40 + boundary_quads + boundary_ngons)
+        self.assertEqual(audit['result']['face_corners'], 800)
+        validate_contract(audit)
+        # On ten nonmanifold edges the cycles must have lengths 10, 5+5,
+        # or 4+6. None can supply 401 sides from whole copies.
+        self.rejects(edit(audit, 'result/face_corners', 801), 'TOPOLOGY', '/result')
+        closed_faces = pentagons * 40 + 2 * (boundary_quads + boundary_ngons)
+        closed = report(closed_faces)
+        validate_contract(closed)
+        self.rejects(edit(closed, 'result/face_corners', 1201), 'TOPOLOGY', '/result')
+
     def test_degree_two_multiple_cycles_need_three_copies_each(self):
         tri_and_quad = [(0, 1, 2)] * 3 + [(3, 4, 5, 6)] * 3
         valid = report(tri_and_quad)
@@ -512,6 +528,37 @@ class ContractTests(unittest.TestCase):
                        dict(vertices=[4, 5], weight=1)]
         validate_contract(surface([(0, 1, 2, 3, 4, 5)] * 2, edge_creases=three_edges))
         self.rejects(surface([(0, 1, 2)] * 2 + [(3, 4, 5)] * 2, edge_creases=three_edges), 'CREASE', '/edge_creases')
+
+    def test_large_crease_split_needs_a_matching_loop_count(self):
+        loops, start = [], 0
+        for length in (5, 5, 6, 7, 8, 9, 11, 12, 13):
+            loops.append(tuple(range(start, start + length)))
+            start += length
+        triangles = [(start, start + 1, start + 2), (start + 3, start + 4, start + 5)]
+        creases = [dict(vertices=list(pair), weight=1) for pair in sides_of(loops)]
+        cage = surface(loops[:2] + 2 * (loops[2:] + triangles), edge_creases=creases)
+        self.assertEqual(cage['cage']['face_corners'], 154)
+        validate_contract(cage)
+        # Eleven loops and 21 faces require just one ten-edge boundary loop.
+        # With the marked loops and six free vertices, ten needs two loops.
+        self.rejects(edit(cage, 'cage/faces', 21), 'CREASE', '/edge_creases')
+
+        # The boundary can also use an unfinished seven-vertex path and
+        # three free vertices, provided they close as two separate loops.
+        closing = [loops[3][0], loops[3][-1]]
+        cage['edge_creases'] = [item for item in creases if item['vertices'] != closing]
+        validate_contract(cage)
+        self.rejects(edit(cage, 'cage/faces', 21), 'CREASE', '/edge_creases')
+        # The path can grow to ten when the remaining free triangle is
+        # enough to supply the requested face count.
+        validate_contract(edit(cage, 'cage/faces', 19))
+
+        # Reversing the boundary/interior split must still keep the length
+        # and loop count together, including the two-vertex paths.
+        extra_creases = [dict(vertices=list(triangle[:2]), weight=1) for triangle in triangles]
+        reverse = surface(2 * loops[:2] + loops[2:] + triangles, edge_creases=creases + extra_creases)
+        validate_contract(reverse)
+        self.rejects(edit(reverse, 'cage/faces', 14), 'CREASE', '/edge_creases')
 
     def test_full_crease_graph_cannot_pinch_a_manifold(self):
         # The same counts fit two neighbouring quads, but a bridge
@@ -1062,8 +1109,10 @@ class ContractTests(unittest.TestCase):
                 self.assertEqual(json.loads((ROOT / 'profiles' / name).read_text(encoding='utf-8')), schema)
                 Draft202012Validator.check_schema(schema)
                 Draft202012Validator(schema).validate(build())
-                schema['properties'].clear()
-                self.assertTrue(schemas()[name]['properties'])
+                properties = schema.get('oneOf', [schema])[0]['properties']
+                properties.clear()
+                fresh = schemas()[name]
+                self.assertTrue(fresh.get('oneOf', [fresh])[0]['properties'])
 
 
 class CommandTests(unittest.TestCase):
@@ -1121,7 +1170,10 @@ class CommandTests(unittest.TestCase):
         self.rejects('RIG_MISSING_ASSET')
 
     def test_validate_reads_the_subdivision_spec_of_a_displacement(self):
+        legacy = dict(schema_version=1, kind=SURFACE, level=1, uv_boundary='edge_only',
+                      edge_creases=[], vertex_creases=[], max_output_polygons=1000)
         for content, code in ((edit(surface(), 'cage/file', record('cage.obj', b'changed')), 'SUBD_RETOPO_SURFACE'),
+                              (legacy, 'SUBD_RETOPO_SURFACE'),
                               (report(), 'SUBD_RETOPO_KIND'), (b'{', 'RIG_JSON'), (b'\xff\xfe', 'RIG_JSON'),
                               (edit(surface(), 'limits/faces', 95), 'MODEL3D_TOPOLOGY_LIMIT'),
                               (edit(surface(), 'level', 9), 'SUBD_RETOPO_SCHEMA')):

@@ -19,7 +19,10 @@ from pathlib import Path
 import re
 import unicodedata
 
-from rig_errors import RigError, decode_json, finite_json, require
+if __package__:
+    from .rig_errors import RigError, decode_json, finite_json, require
+else:
+    from rig_errors import RigError, decode_json, finite_json, require
 
 MAX_RESOURCE_BYTES = 2 * 1024 * 1024
 MAX_RESOURCES = 1024
@@ -402,6 +405,11 @@ def _graph_checks(value):
             'LOOKDEV_OUTPUT', 'Graph output must reference a surface socket.')
 
 
+def _policy_checks(policy):
+    require(not (policy['strict'] and (policy['allow_approximations'] or policy['fallback'] != 'reject')),
+            'LOOKDEV_POLICY', 'Strict rendering forbids approximations and fallback.')
+
+
 def validate_resource(value):
     """Validate one document; use Registry to check dependency closure and bytes."""
     finite_json(value)
@@ -421,8 +429,7 @@ def validate_resource(value):
         require(len(value.get(field, [])) == len(set(value.get(field, []))), 'LOOKDEV_DUPLICATE', 'Duplicate ' + field)
     policy = value.get('render_policy')
     if policy:
-        require(not (policy['strict'] and (policy['allow_approximations'] or policy['fallback'] != 'reject')),
-                'LOOKDEV_POLICY', 'Strict rendering forbids approximations and fallback.')
+        _policy_checks(policy)
     dependencies = value['dependencies']
     keys = [(r['id'], r['version']) for r in dependencies]
     require(len(keys) == len(set(keys)), 'LOOKDEV_DUPLICATE', 'Duplicate or conflicting dependencies.')
@@ -754,11 +761,11 @@ def _check_compatibility(resource, supported_features, *, resolved_material=Fals
     return _check_features(policy, supported_features, needed)
 
 
-def read_document(path):
-    """Read a bounded regular JSON file without blocking on a named pipe."""
+def read_resource_bytes(path, max_bytes):
+    """Read a bounded regular file without blocking on a named pipe."""
     path = Path(path)
     before = path.lstat()
-    require(stat.S_ISREG(before.st_mode) and before.st_size <= MAX_RESOURCE_BYTES,
+    require(stat.S_ISREG(before.st_mode) and before.st_size <= max_bytes,
             'LOOKDEV_INPUT', 'Expected a bounded regular resource file, not a link/device/pipe.')
     flags = os.O_RDONLY | getattr(os, 'O_BINARY', 0) | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_NONBLOCK', 0)
     fd = os.open(path, flags)
@@ -766,11 +773,16 @@ def read_document(path):
         opened = os.fstat(stream.fileno())
         require(stat.S_ISREG(opened.st_mode) and (opened.st_dev, opened.st_ino) == (before.st_dev, before.st_ino),
                 'LOOKDEV_CHANGED', 'Resource file changed while opening.')
-        payload = stream.read(MAX_RESOURCE_BYTES + 1)
+        payload = stream.read(max_bytes + 1)
         after = os.fstat(stream.fileno())
-        require(len(payload) <= MAX_RESOURCE_BYTES and (opened.st_size, opened.st_mtime_ns) == (after.st_size, after.st_mtime_ns),
+        require(len(payload) <= max_bytes and (opened.st_size, opened.st_mtime_ns) == (after.st_size, after.st_mtime_ns),
                 'LOOKDEV_CHANGED', 'Resource file changed or exceeds the byte bound.')
-    return decode_json(payload)
+    return payload
+
+
+def read_document(path):
+    """Read a bounded regular JSON resource."""
+    return decode_json(read_resource_bytes(path, MAX_RESOURCE_BYTES))
 
 
 def main():
