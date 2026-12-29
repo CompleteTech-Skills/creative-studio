@@ -47,6 +47,37 @@ class VerificationRejectionTests(unittest.TestCase):
         description['accessors'][1]['count'] = 2
         self.assertGreater(_generated_workspace(document, [0], limits), authored_positions)
 
+    def test_jpeg_limits_precede_validation_and_count_each_embedded_image(self):
+        import io
+        from PIL import Image
+
+        stream = io.BytesIO()
+        Image.new('RGB', (8, 8)).save(stream, format='JPEG')
+        data = stream.getvalue()
+        scan = data.index(b'\xff\xda')
+        for count, comments, limit in ((1, 5000, 4096), (5, 3500, 16384)):
+            with self.subTest(images=count), tempfile.TemporaryDirectory() as directory:
+                builder = GltfBuilder()
+                position = builder.accessor([[0, 0, 0], [1, 0, 0], [0, 1, 0]], 'VEC3', bounds=True)
+                view = builder.view(data[:scan] + b'\xff\xfe\x00\x02' * comments + data[scan:])
+                builder.json.update(
+                    scenes=[dict(nodes=[0])], nodes=[dict(mesh=0)],
+                    meshes=[dict(primitives=[dict(attributes=dict(POSITION=position))])],
+                    images=[dict(mimeType='image/jpeg', bufferView=view) for _ in range(count)])
+                path = Path(directory) / 'embedded.glb'
+                builder.write(path)
+                with (
+                    patch('asset_library_validation.validate_gltf') as independent,
+                    patch('asset_library_validation.load_character_model') as native,
+                    self.assertRaises(RigError) as error,
+                ):
+                    validate_asset(_stage_record(path.read_bytes()), {})
+                independent.assert_not_called()
+                native.assert_not_called()
+                self.assertEqual(error.exception.report['code'], 'RIG_LIMIT_JPEG_SEGMENTS')
+                self.assertEqual(error.exception.report['expected'], limit)
+                self.assertEqual(error.exception.report['observed'], limit + 1)
+
     def test_aggregate_native_bone_budget_precedes_independent_validation(self):
         builder = GltfBuilder()
         positions = builder.accessor([[0, 0, 0], [1, 0, 0], [0, 1, 0]], 'VEC3', bounds=True)

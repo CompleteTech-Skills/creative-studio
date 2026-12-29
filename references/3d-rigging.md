@@ -125,7 +125,9 @@ The primary weight method diffuses segment-distance seeds over actual mesh adjac
 
 `rig.json` is the active manifest. Geometry/weights/clips live in immutable content-addressed files. Previous manifests and correction documents remain under `rig/revisions` and `rig/corrections`. Every mutation promotes the final manifest atomically after dependent files are written. A failed promotion leaves the prior active revision usable.
 
-The correction envelope is strict and contains `rig_id`, `rig_version`, `expected_sha256`, author, reason, timestamp and ordered edits. Supported edits cover bone add/remove/update/rename/reparent, limits and IK chains, sockets, facial controllers/expressions, weights and template replacement. Bone changes invalidate active skins, animations, state mappings and reviews while preserving their old files. Weight changes retain compatible channels but invalidate deformation evidence and review.
+The correction envelope is strict and contains `rig_id`, `rig_version`, `expected_sha256`, author, reason, timestamp and ordered edits. Supported edits cover bone add/remove/update/rename/reparent, limits and IK chains, sockets, facial controllers/expressions, weights and template replacement. Bone corrections advance the skeleton version and invalidate animations, state mappings, validation and review. Role-only corrections preserve authored rest transforms and active skin bindings. Rebind after adding, removing, renaming or reparenting bones, changing endpoints, roll, mirror links or deform flags, or replacing the template. Previous revisions retain their files. Weight changes retain compatible channels but invalidate deformation evidence and review.
+
+If a corrected child frame would require shear under an unevenly scaled parent, the correction resets that parent's world scale to one while keeping its position and orientation. It recalculates the local transforms of all the parent's children so each keeps its intended world frame.
 
 ```bash
 python scripts/rig.py review-ui --run-dir output/character --destination output/review
@@ -135,6 +137,8 @@ python scripts/rig.py weights --run-dir output/character --method auto
 ```
 
 Before a correction writes history or a revision, it validates every declared IK chain against the corrected skeleton using the same declaration checks as validation/export. Missing or repeated bones, disconnected hierarchy, non-unit orientation and evaluated rest segments at or below `1e-8` meters are rejected. Rejection preserves the active manifest, immutable assets, correction history and caller's rig. The operation dispatcher retains a failed-job diagnostic separately; it does not promote a correction. Valid skeleton edits can still invalidate skins and animation, and need not pass animation-readiness validation before saving.
+
+For a bend, edit one endpoint and leave **Translate bone** unchecked. The viewer omits unchanged endpoints by default. For a translation, apply the same offset to the head and tail and check **Translate bone**. The viewer exports both endpoints, using the original position for any omitted endpoint. This lets the correction preserve the authored orientation even when rounding leaves one endpoint unchanged.
 
 The viewer downloads a correction bound to the current revision. A later edit makes that correction stale. `bone-edit --bone ID --file fields.json --author NAME --reason TEXT` creates the same bound operation from CLI fields. Use `weights-inspect --mesh ID --vertex N`; JSON weight edits can assign normalized weights, smooth, copy, explicitly mirror reviewed vertex pairs, lock or unlock vertices. Mirroring never silently invents symmetry.
 
