@@ -8,6 +8,20 @@ import unittest
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'scripts'))
 from camera3d_math import projection_matrix, project, unproject, world_transform
+import test_rig_gate
+import verify_public_delivery
+
+
+class ProjectionGateSelection(unittest.TestCase):
+    def test_projection_oracles_run_in_schema_math_not_2d(self):
+        name = Path(__file__).name
+        self.assertEqual(name, 'test_rig_camera3d_projection_oracles.py')
+        self.assertIn(name, test_rig_gate.GROUPS['schema-math'])
+        self.assertNotIn(name, verify_public_delivery.regression_modules('2d'))
+        compatibility = (p.name for p in (ROOT / 'tests').glob('test_*.py')
+                         if not p.name.startswith(('test_rig_', 'test_model3d_',
+                                                   'test_render3d_', 'test_animation3d_')))
+        self.assertNotIn(name, compatibility)
 
 
 class CameraProjectionOracles(unittest.TestCase):
