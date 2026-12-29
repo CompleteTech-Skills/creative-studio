@@ -1882,30 +1882,40 @@ class ReproducibleArchiveTests(unittest.TestCase):
         self.assertTrue(report['committed'])
         self.assertEqual(report['receipt'], expected)
 
-    @unittest.skipUnless(Path('/dev/full').exists(), 'requires /dev/full')
     def test_buffered_receipt_flush_failure_keeps_stderr_as_json(self):
         source = self.tree('source', {'note.txt': b'hello'})
         archive = self.root / 'input.zip'
         archives.pack(source, archive)
-        packed, extracted = self.root / 'packed.zip', self.root / 'extracted'
         script = Path(archives.__file__).resolve()
         env = os.environ.copy()
         env.pop('PYTHONUNBUFFERED', None)
-        cases = (('pack', source, packed, packed), ('extract', archive, extracted, archive))
-        for command, input_path, destination, archive_path in cases:
-            with self.subTest(command=command), open('/dev/full', 'wb') as sink:
-                process = subprocess.run(
-                    [sys.executable, str(script), command, str(input_path), str(destination)],
-                    stdout=sink, stderr=subprocess.PIPE, env=env, timeout=30)
-                self.assertEqual(process.returncode, 2, process.stderr.decode(errors='replace'))
-                report = json.loads(process.stderr)
-                self.assertEqual((report['ok'], report['committed'], report['error']['code']),
-                                 (False, True, 'ARCHIVE_IO'))
-                receipt = report['receipt']
-                self.assertTrue(receipt['ok'])
-                self.assertEqual(receipt['sha256'], hashlib.sha256(archive_path.read_bytes()).hexdigest())
-                if command == 'extract':
-                    self.assertEqual((destination / 'note.txt').read_bytes(), b'hello')
+        sinks = ['pipe']
+        if Path('/dev/full').exists():
+            sinks.append('full')
+        for sink_type in sinks:
+            packed = self.root / f'packed-{sink_type}.zip'
+            extracted = self.root / f'extracted-{sink_type}'
+            cases = (('pack', source, packed, packed), ('extract', archive, extracted, archive))
+            for command, input_path, destination, archive_path in cases:
+                with self.subTest(command=command, sink=sink_type), contextlib.ExitStack() as stack:
+                    if sink_type == 'full':
+                        sink = stack.enter_context(open('/dev/full', 'wb'))
+                    else:
+                        read_fd, write_fd = os.pipe()
+                        os.close(read_fd)
+                        sink = stack.enter_context(os.fdopen(write_fd, 'wb'))
+                    process = subprocess.run(
+                        [sys.executable, str(script), command, str(input_path), str(destination)],
+                        stdout=sink, stderr=subprocess.PIPE, env=env, timeout=30)
+                    self.assertEqual(process.returncode, 2, process.stderr.decode(errors='replace'))
+                    report = json.loads(process.stderr)
+                    self.assertEqual((report['ok'], report['committed'], report['error']['code']),
+                                     (False, True, 'ARCHIVE_IO'))
+                    receipt = report['receipt']
+                    self.assertTrue(receipt['ok'])
+                    self.assertEqual(receipt['sha256'], hashlib.sha256(archive_path.read_bytes()).hexdigest())
+                    if command == 'extract':
+                        self.assertEqual((destination / 'note.txt').read_bytes(), b'hello')
 
     def test_help_names_the_zlib_dependency_and_inventory_digest(self):
         output = io.StringIO()
