@@ -777,6 +777,28 @@ class DopesheetTests(unittest.TestCase):
             for point in points:
                 self.assertGreaterEqual(int(point.get('points').split()[0].split(',')[1]), bottom)
 
+    def test_cli_rig_fractional_ticks_preserve_exact_frames(self):
+        duration = 0.3333333333333333
+        clip = {'duration': duration, 'fps': 24,
+                'tracks': [{'target': 'joint', 'path': 'rotation', 'times': [0, duration]}]}
+        exact_end = str(Fraction('0.3333333333333333') * 24)
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory)
+            source = base / 'clip.json'
+            source.write_text(json.dumps(clip), encoding='utf-8')
+            svg_path, html_path = base / 'out.svg', base / 'out.html'
+            result = subprocess.run([sys.executable, ds.__file__, source, '--format', 'rig-clip',
+                                     '--svg', svg_path, '--html', html_path],
+                                    capture_output=True, text=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            svg = svg_path.read_text(encoding='utf-8')
+            self.assertIn(svg, html_path.read_text(encoding='utf-8'))
+            root = ET.fromstring(svg)
+            tick = root.findall('{*}text')[-1]
+            self.assertEqual(tick.text, '≈8')
+            self.assertEqual(tick.findtext('{*}title'), exact_end)
+            self.assertIsNotNone(root.find(f'.//*[@data-kind="key"][@data-frame="{exact_end}"]'))
+
     def test_cli_writes_parseable_offline_files(self):
         with tempfile.TemporaryDirectory() as directory:
             base = Path(directory)

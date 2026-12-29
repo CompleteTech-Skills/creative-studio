@@ -433,7 +433,7 @@ def to_svg(chart):
     for i in range(TICK_INTERVALS + 1):
         frame = end * i / TICK_INTERVALS
         exact = show(frame)
-        visible = exact if len(exact) * CHAR_WIDTH < tick_spacing else f'≈{frame:.7g}'
+        visible = exact if len(exact) * CHAR_WIDTH < tick_spacing else f'≈{float(frame):.7g}'
         fitted_text(root, {'class': 'tick', 'x': fmt(x(frame)), 'y': '20', 'text-anchor': 'middle'},
                     visible, exact)
     # Leave room for point markers centered on frame zero.
