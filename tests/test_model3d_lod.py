@@ -23,7 +23,7 @@ from model3d_primitives import primitive
 from model3d_topology import subdivide_mesh
 from rig_errors import RigError
 from rig_import import load_character_model
-from rig_models import Geometry, Mesh
+from rig_models import Geometry, Mesh, TextureImage
 
 ROOT = Path(__file__).resolve().parents[1]
 MATERIAL = dict(name='diffuse', pbrMetallicRoughness=dict(metallicFactor=0., roughnessFactor=.65))
@@ -135,6 +135,42 @@ class SimplifyTests(LodCase):
         mesh = Mesh('slits', points, faces, attributes={'COLOR_0': colors})
         chain = generate_lods(Geometry([mesh], [MATERIAL]), ratios=(.75,), seam_weight=0.)
         self.assertEqual(edge_uses(chain.levels[1].meshes[0]), edge_uses(mesh))
+
+    def test_two_branch_seam_cannot_move_into_a_chart_interior(self):
+        # The seam runs 0-6-5, with matching values at 6 and splits at 0 and 5.
+        # The shortest edge is 6-7. Only removing 7 preserves the seam.
+        points = np.array([[0., 0, 0], [1, 0, 0], [2, 0, 0], [2, 1, 0], [1, 1, 0], [0, 1, 0],
+                           [.99, .5, 0], [1.01, .5, 0], [0, 0, 0], [0, 1, 0]])
+        faces = np.array([[0, 1, 6], [1, 7, 6], [1, 2, 7], [2, 3, 7],
+                          [3, 4, 7], [4, 6, 7], [4, 5, 6], [9, 8, 6]])
+
+        def reduce(mesh):
+            chain = generate_lods(Geometry([mesh], [MATERIAL]), ratios=(.75,), seam_weight=0.)
+            reduced = chain.levels[1].meshes[0]
+            self.assertEqual(len(reduced.triangles), 6)
+            np.testing.assert_array_equal(reduced.positions[reduced.triangles[-1]], points[[5, 0, 6]])
+            return reduced
+
+        for name in lod.CARRIED:
+            with self.subTest(name=name):
+                values = np.ones((10, 4 if name == 'COLOR_0' else 2))
+                values[8:, 0] = 0.
+                reduced = reduce(Mesh('chart', points, faces, attributes=channel_attributes(name, values)))
+                np.testing.assert_array_equal(reduced.attributes[name][reduced.triangles[-1]], values[faces[-1]])
+
+        # Edge 6-7 is on the UV seam but off the color seam. Moving 7 onto
+        # 6 can simplify the UV seam without moving the color seam off its path.
+        mixed = faces.copy()
+        upper = mixed[4:]
+        upper[upper == 6] = 10
+        upper[upper == 7] = 11
+        colors, uv = np.ones((12, 4)), np.ones((12, 2))
+        colors[8:10, 0] = uv[10:, 0] = 0.
+        mesh = Mesh('mixed', np.vstack([points, points[[6, 7]]]), mixed,
+                    attributes={'COLOR_0': colors, 'TEXCOORD_0': uv})
+        reduced = reduce(mesh)
+        for name, values in mesh.attributes.items():
+            np.testing.assert_array_equal(reduced.attributes[name][reduced.triangles[-1]], values[mixed[-1]])
 
     def test_seam_tip_cannot_split_a_connected_chart(self):
         points = np.array([[0., 0, 0], [1, 0, 0], [1, 1, 0], [0, 1, 0], [.1, .1, 0], [1, 1, 0]])
@@ -1076,6 +1112,43 @@ class PublishTests(LodCase):
                 self.refuses('MODEL3D_LOD_INPUT', lambda: export_lods(chain, destination, name='box'))
                 self.assertFalse(destination.exists())
 
+    def test_export_refuses_level_appearance_and_identity_edits_before_staging(self):
+        from PIL import Image
+
+        def pixel(color):
+            stream = io.BytesIO()
+            Image.new('RGB', (1, 1), color).save(stream, format='PNG')
+            return stream.getvalue()
+
+        material = copy.deepcopy(MATERIAL)
+        material['pbrMetallicRoughness']['baseColorTexture'] = dict(index=0)
+        image = TextureImage('pixel', 'image/png', pixel('white'))
+        geometry = Geometry([grid(3, uv=True)], [material], [image], [dict(source=0, sampler=0)],
+                            [dict(wrapS=33071)])
+        chain = generate_lods(geometry, ratios=(.5,))
+        level = chain.levels[1]
+        red = copy.deepcopy(level.materials)
+        red[0]['pbrMetallicRoughness']['baseColorFactor'] = [1., 0., 0., 1.]
+        edited = (
+            (level, 'materials', red),
+            (level, 'textures', [dict(source=0)]),
+            (level, 'samplers', [dict(wrapS=10497)]),
+            (level, 'extensions_used', ['KHR_materials_unlit']),
+            (level, 'images', [TextureImage(image.name, image.mime_type, pixel('blue'))]),
+            (level, 'images', [TextureImage('renamed', image.mime_type, image.data)]),
+            (level, 'images', [TextureImage(image.name, 'image/jpeg', image.data)]),
+            (level.meshes[0], 'name', 'renamed'),
+            (level.meshes[0], 'region', 'other'),
+            (level.meshes[0], 'source_node', 17),
+        )
+        destination = self.root / 'out'
+        for index, (target, field, value) in enumerate(edited):
+            with self.subTest(field=field, edit=index), mock.patch.object(target, field, value):
+                with mock.patch.object(lod.tempfile, 'mkdtemp', side_effect=AssertionError('staging began')):
+                    self.refuses('MODEL3D_LOD_INPUT', lambda: export_lods(chain, destination, name='sheet'))
+        self.assertEqual(list(self.root.iterdir()), [])
+        export_lods(chain, destination, name='sheet')
+
     def test_tiny_weld_tolerance_returns_private_json(self):
         mesh = Mesh('open', np.array([[0., 0, 0], [1, 1, 1], [.5, .2, .5]]), np.array([[0, 1, 2]]))
         lod.export_mesh(Geometry([mesh], [MATERIAL]), self.root / 'input')
@@ -1241,6 +1314,36 @@ bpy.ops.wm.save_as_mainfile(filepath=sys.argv[-1])
             self.refuses('MODEL3D_LOD_RECORD', lambda: validate_lods(record))
         coarse['open_boundary_preserved'] = False
         validate_lods(record)
+
+    def test_record_checks_edge_incidence_on_a_single_triangle(self):
+        mesh = Mesh('triangle', np.eye(3), np.array([[0, 1, 2]]))
+        chain = generate_lods(Geometry([mesh], [MATERIAL]), ratios=(.5,))
+        valid = export_lods(chain, self.root / 'triangle', name='triangle')
+        for claims in (dict(boundary_edges=0, watertight=True),
+                       dict(boundary_edges=4),
+                       dict(inconsistent_winding_edges=1),
+                       dict(nonmanifold_edges=1, boundary_edges=2, two_manifold=False),
+                       dict(nonmanifold_edges=1, boundary_edges=0, watertight=True, two_manifold=False)):
+            with self.subTest(claims=claims):
+                record = copy.deepcopy(valid)
+                for level in record['levels']:
+                    level['meshes'][0].update(claims)
+                self.refuses('MODEL3D_LOD_RECORD', lambda: validate_lods(record))
+
+    def test_record_allows_nonmanifold_edges_with_more_than_three_uses(self):
+        points = np.array([[0., 0, 0], [1, 0, 0], [0, 1, 0], [0, 0, 1], [0, -1, 0], [0, 0, -1]])
+        for count in (3, 4):
+            with self.subTest(count=count):
+                mesh = Mesh('fan', points, np.array([[0, 1, i + 2] for i in range(count)]))
+                chain = generate_lods(Geometry([mesh], [MATERIAL]), ratios=(.5,))
+                record = export_lods(chain, self.root / str(count), name='fan')
+                for level in record['levels']:
+                    part = level['meshes'][0]
+                    self.assertEqual((part['nonmanifold_edges'], part['boundary_edges']), (1, 2 * count))
+                    if count == 3:
+                        part['boundary_edges'] -= 1
+                if count == 3:
+                    self.refuses('MODEL3D_LOD_RECORD', lambda: validate_lods(record))
 
     def test_record_rejects_inconsistent_claims(self):
         valid = export_lods(self.chain, self.root / 'out', name='ball')

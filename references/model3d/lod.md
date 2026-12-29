@@ -16,9 +16,9 @@ is also printed. Failures print a JSON error to stderr and exit with status 2.
 From Python, `generate_lods(geometry, ratios=(.5, .2))` returns the levels and their
 measurements, `export_lods` publishes them, and `model3d_lod.split_normals_by_angle(mesh, angle_rad)`
 rebuilds normals on its own. The normal helper also refuses morph targets and tangents.
-LOD0 shares the input geometry. If you edit the source, a level's mesh data or the
-measurements, generate the chain again before export. Export checks for these changes
-before writing files.
+LOD0 shares the input geometry. If you edit the source or a level, generate the chain
+again before export. Before writing files, export checks the measurements, mesh buffers
+and identity, materials, textures, samplers, image metadata and bytes, and glTF extensions.
 
 ## How a level is made
 
@@ -43,10 +43,11 @@ These never change:
 - Open boundaries after facet stitching. The collapse step keeps material borders fixed.
 - Nonmanifold edges, vertices that join separate fans of triangles, and edges with
   conflicting winding. They are counted, not repaired.
-- The layout of UV and color seams. Vertices can slide along a seam but not leave it.
-  Junctions with more than two branches in a UV or color channel stay fixed,
-  even when separate sectors reuse the same values. `--seam-weight` sets how
-  strongly a seam also keeps its shape.
+- The connections of UV and color seams. A vertex with two seam branches in a channel
+  can slide only along that seam when the collapse preserves its split. A single tip
+  can move within the same chart interior in its channel. Junctions with more than two
+  branches in a channel stay fixed, even when separate sectors reuse the same values.
+  `--seam-weight` sets how strongly a seam also keeps its shape.
 
 A collapse that would turn a face over, fold a UV chart, or join separate parts of the
 surface is refused. A closed 2-manifold source therefore gives closed 2-manifold levels.

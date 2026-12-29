@@ -540,12 +540,11 @@ def _quadrics(data, seam_weight):
             split = at_start | at_end
             degree = np.bincount(np.concatenate([starts[split], ends[split]]), minlength=len(points))
             fixed |= degree > 2
-            # A spoke also cuts the fan at its unsplit end. Wedge comparisons
-            # alone cannot see this endpoint, even with nonzero seam weight.
+            # A single spoke can end without a split at this vertex.
+            # Two such spokes still make a seam that crosses the fan.
             bit = 1 << index
             channels[degree > 0] |= bit
-            tips[starts[at_end & ~at_start]] |= bit
-            tips[ends[at_start & ~at_end]] |= bit
+            tips[degree == 1] |= bit
     return result, fixed, channels.tolist(), tips.tolist()
 
 
@@ -587,6 +586,7 @@ def _collapse(data, target, limit, seam_weight):
         movable[vertex] = False
     attributes = {name: np.asarray(data.mesh.attributes[name], dtype=np.float64).tolist()
                   for name in CARRIED if name in data.mesh.attributes}
+    channel_values = [(1 << index, attributes[name]) for index, name in enumerate(CARRIED) if name in attributes]
     charts = [values for name, values in attributes.items() if name.startswith('TEXCOORD_')]
     stamp = [0] * len(points)
     limit *= limit
@@ -625,6 +625,13 @@ def _collapse(data, target, limit, seam_weight):
         shared = [f for f in around_u if v in faces[f]]
         if len(shared) != 2:
             return None
+        # A continuing seam can move only across a split edge in that
+        # channel. The wedge checks below require both ends to keep the split.
+        continuing = channels[u] & ~tips[u]
+        if continuing:
+            first, second = (wedges[f][faces[f].index(u)] for f in shared)
+            if any(continuing & bit and values[first] == values[second] for bit, values in channel_values):
+                return None
         common = {i for f in around_u for i in faces[f]} & {i for f in around_v for i in faces[f]}
         if len(common) != 4:
             return None
@@ -941,14 +948,17 @@ class LodChain:
 
 
 def _chain_digest(levels, record):
-    """Bind the measurements to the exact ordered mesh buffers without rounding."""
+    """Bind the measurements to the geometry and appearance of every level."""
     digest = hashlib.sha256(object_hash(record).encode('ascii'))
     for geometry in levels:
-        digest.update(object_hash(len(geometry.meshes)).encode('ascii'))
+        images = [(image.name, image.mime_type, hashlib.sha256(image.data).hexdigest()) for image in geometry.images]
+        digest.update(object_hash([len(geometry.meshes), geometry.materials, geometry.textures,
+                                   geometry.samplers, geometry.extensions_used, images]).encode('ascii'))
         for mesh in geometry.meshes:
             _check_attributes(mesh)
             names = sorted(mesh.attributes)
-            digest.update(object_hash([mesh.id, int(mesh.material), names]).encode('ascii'))
+            digest.update(object_hash([mesh.id, mesh.name, mesh.region, mesh.source_node,
+                                       int(mesh.material), names]).encode('ascii'))
             for values in (mesh.positions, mesh.triangles, *(mesh.attributes[key] for key in names)):
                 array = np.ascontiguousarray(values)
                 digest.update(object_hash([array.shape, array.dtype.str]).encode('ascii'))

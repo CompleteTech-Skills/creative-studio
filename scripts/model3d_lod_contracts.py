@@ -121,6 +121,14 @@ def validate_lods(value):
             check(part['target_met'] == (part['triangles'] <= target),
                   'target_met must follow from the triangle counts.')
             check(part['max_error_m'] <= part['error_bound_m'], 'A measured error cannot exceed its bound.')
+            triangles, nonmanifold = part['triangles'], part['nonmanifold_edges']
+            # A triangle uses each of its three edges once. A winding
+            # conflict has two uses, and a nonmanifold edge has at least three.
+            remaining = 3 * triangles - part['boundary_edges'] - 2 * part['inconsistent_winding_edges'] - 3 * nonmanifold
+            check(remaining >= 0 and (nonmanifold == 0 or triangles >= 3),
+                  'Edge counts require more triangle uses than the mesh has.')
+            check(remaining % 2 == 0 or (nonmanifold > 0 and triangles >= 4),
+                  'An odd leftover edge use needs a nonmanifold edge with at least four uses.')
             check(part['watertight'] == (part['boundary_edges'] == 0), 'Watertight means exactly zero boundary edges.')
             if part['open_boundary_preserved']:
                 check(part['boundary_edges'] == source['boundary_edges'],
