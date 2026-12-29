@@ -245,13 +245,34 @@ def claim_range(starts, pending, start, end):
     return [0] + [pos - start for pos in covered if pos > start]
 
 
-def has_zip_directory(data, pos, size):
+def has_zip_directory(data, pos, record):
     # The directory immediately precedes the end record, regardless of
     # any prefix. Let ZipFile resolve ZIP64 sizes and offsets itself.
     locator = pos - zipfile.sizeEndCentDir64Locator
     if locator >= 0 and data.startswith(zipfile.stringEndArchive64Locator, locator):
         return True
-    return size == 0 or (size <= pos and data.startswith(zipfile.stringCentralDir, pos - size))
+    size = record[zipfile._ECD_SIZE]
+    if size == 0:
+        return (record[zipfile._ECD_ENTRIES_THIS_DISK] == record[zipfile._ECD_ENTRIES_TOTAL] == 0
+                and record[zipfile._ECD_OFFSET] <= pos)
+    return size <= pos and data.startswith(zipfile.stringCentralDir, pos - size)
+
+
+def first_zip_header_end(data, stop):
+    """Find the earliest complete local or central header and filename."""
+    earliest = stop + 1
+    for magic, layout, name_index in (
+        (zipfile.stringFileHeader, zipfile.structFileHeader, zipfile._FH_FILENAME_LENGTH),
+        (zipfile.stringCentralDir, zipfile.structCentralDir, zipfile._CD_FILENAME_LENGTH),
+    ):
+        size = struct.calcsize(layout)
+        pos = 0
+        while (pos := data.find(magic, pos, earliest)) != -1 and pos + size < earliest:
+            length = struct.unpack_from(layout, data, pos)[name_index]
+            if length:
+                earliest = min(earliest, pos + size + length)
+            pos += len(magic)
+    return earliest
 
 
 def in_zip_range(ranges, pos):
@@ -269,6 +290,7 @@ def scan_zip(data, depth, starts, pending, scanned, trailing):
     covered = [(-end, start) for start, end in scanned]
     heapify(covered)
     metadata = []
+    header_end = None
     unconfirmed = None
     total = 0
 
@@ -298,9 +320,14 @@ def scan_zip(data, depth, starts, pending, scanned, trailing):
         if in_zip_range(covered, pos):
             continue
         record = struct.unpack_from(zipfile.structEndArchive, data, pos)
-        if not has_zip_directory(data, pos, record[zipfile._ECD_SIZE]):
+        if not has_zip_directory(data, pos, record):
             if unconfirmed is None and not in_zip_range(metadata, pos):
-                unconfirmed = pos
+                # A stray end signature alone does not imply a damaged ZIP.
+                # Probes move backwards, so one header search suffices.
+                if header_end is None:
+                    header_end = first_zip_header_end(data, pos)
+                if header_end <= pos:
+                    unconfirmed = pos
             continue
         # Keep all local headers through the fixed end record. Comments
         # and trailing bytes remain available in the original data.

@@ -323,6 +323,42 @@ class EvidencePathGuard(unittest.TestCase):
                 self.git("add", path.name)
                 self.assertEqual(self.scan_tracked(), (1, "Tracked file contains a restricted folder name.\n"))
 
+    def test_tracked_scan_ignores_isolated_zip_ends(self):
+        path = self.repo / "evidence.bin"
+        signature = zipfile.stringEndArchive + b"A" * 18
+        note = b"x" * 70000
+        cases = (
+            ("long suffix", signature + note),
+            ("two signatures", b"prefix" + signature + note + signature),
+            ("no room for filename", zipfile.stringFileHeader + b"A" * 30 + signature + note),
+            ("zero size", zipfile.stringEndArchive + bytes(12) + b"A" * 6),
+        )
+        for codec, compress in (("raw", bytes), ("gzip", gzip.compress), *XZ_BZIP2_COMPRESSORS):
+            for case, data in cases:
+                with self.subTest(codec=codec, case=case):
+                    path.write_bytes(compress(data))
+                    self.git("add", path.name)
+                    self.assertEqual(self.scan_tracked(), (0, ""))
+
+    def test_tracked_scan_reports_damaged_zip_before_long_suffix(self):
+        path = self.repo / "evidence.bin"
+        data = self.receipt_zip(b"clean")
+        directory = data.index(zipfile.stringCentralDir)
+        end = data.index(zipfile.stringEndArchive)
+        zero_size = data[:end + 12] + bytes(4) + data[end + 16:]
+        cases = (
+            ("missing local header", data[directory:]),
+            ("missing directory", data[:directory] + data[end:]),
+            ("zero directory size", zero_size),
+            ("zero size and missing local header", zero_size[directory:]),
+        )
+        for codec, compress in (("raw", bytes), ("gzip", gzip.compress), *XZ_BZIP2_COMPRESSORS):
+            for case, payload in cases:
+                with self.subTest(codec=codec, case=case):
+                    path.write_bytes(compress(payload + b"x" * 70000))
+                    self.git("add", path.name)
+                    self.assertEqual(self.scan_tracked(), (2, "Tracked evidence scan could not complete.\n"))
+
     def test_tracked_scan_ignores_incidental_zip_end_in_metadata(self):
         path = self.repo / "evidence.bin"
         signature = zipfile.stringEndArchive + b"A" * 18
