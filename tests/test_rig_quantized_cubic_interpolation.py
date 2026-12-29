@@ -91,7 +91,7 @@ class QuantizedCubicQuaternionInterpolationTests(unittest.TestCase):
                 track = next(iter(rig.clips.values()))['tracks'][0]
                 # Integer keys are decoded then corrected to unit length; source tangents
                 # remain their independently decoded accessor values.
-                np.testing.assert_allclose(track['values'], expected_keys, atol=2e-7)
+                np.testing.assert_allclose(track['values'], expected_keys, rtol=0, atol=1e-12)
                 if component != 5126:
                     self.assertGreater(np.max(np.abs(decoded_lengths - 1.)), 1e-8)
                 self.check_samples(rig, expected_keys[0], expected_keys[1], outgoing, incoming)
@@ -101,6 +101,6 @@ class QuantizedCubicQuaternionInterpolationTests(unittest.TestCase):
                 reimported = load_character_model(exported)
                 roundtrip = type('RigView', (), {'clips': reimported.clips})()
                 exported_track = next(iter(reimported.clips.values()))['tracks'][0]
-                # Export is float data; compute against exactly the values and derivatives it carries.
-                self.check_samples(roundtrip, exported_track['values'][0], exported_track['values'][1],
-                                   exported_track['out_tangents'][0], exported_track['in_tangents'][1])
+                # Export stores float32 values, but must preserve the original curve.
+                np.testing.assert_allclose(exported_track['values'], expected_keys, rtol=0, atol=2e-7)
+                self.check_samples(roundtrip, expected_keys[0], expected_keys[1], outgoing, incoming)
