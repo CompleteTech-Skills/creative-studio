@@ -580,6 +580,55 @@ class InbetweenTests(unittest.TestCase):
                         self.assertGreaterEqual(result.getpixel((x, 0))[3], 127)
                         self.assertLessEqual(result.getpixel((x, 0))[3], 128)
 
+    def test_isolated_marks_survive_faint_only_mask_change(self):
+        a = Image.new('RGBA', (5, 1))
+        a.putpixel((0, 0), (255, 0, 0, 96))
+        a.putpixel((4, 0), (0, 0, 255, 96))
+        b = a.copy()
+        b.putpixel((2, 0), (0, 255, 0, 255))
+        for first, second in ((a, b), (b, a)):
+            for t in (.01, .25, .5, .75, .99):
+                with self.subTest(reverse=first is b, t=t):
+                    result = vfx2d_inbetween.interpolate(first, second, t)
+                    for x in (0, 4):
+                        self.assertEqual(result.getpixel((x, 0)), a.getpixel((x, 0)))
+                    if t == .5:
+                        self.assertEqual(result.getpixel((2, 0)), (0, 0, 0, 0))
+
+    def test_faint_only_mask_change_keeps_common_color_and_opacity(self):
+        a = Image.new('RGBA', (5, 1))
+        b = Image.new('RGBA', a.size)
+        for x in (0, 4):
+            a.putpixel((x, 0), (255, 0, 0, 64))
+            b.putpixel((x, 0), (0, 0, 255, 96))
+        b.putpixel((2, 0), (0, 255, 0, 255))
+        # Distance coverage is zero at the marks, so only the shared 64
+        # alpha units contribute, with equal red and blue premultiplied ink.
+        for first, second in ((a, b), (b, a)):
+            result = vfx2d_inbetween.interpolate(first, second, .5)
+            for x in (0, 4):
+                self.assertEqual(result.getpixel((x, 0)), (128, 0, 128, 64))
+
+    def test_translated_marks_survive_faint_only_mask_change(self):
+        a = Image.new('RGBA', (16, 9))
+        moved = Image.new('RGBA', a.size)
+        for x, ink in ((1, (255, 0, 0, 96)), (9, (0, 0, 255, 96))):
+            a.putpixel((x, 1), ink)
+            moved.putpixel((x+3, 4), ink)
+        b = moved.copy()
+        b.putpixel((8, 4), (0, 255, 0, 255))
+        for first, second, reference in ((a, b, (a, moved)), (b, a, (moved, a))):
+            for t in (.01, .125, .25, .5, .75, .875, .99):
+                with self.subTest(reverse=first is b, t=t):
+                    result = vfx2d_inbetween.interpolate(first, second, t)
+                    expected = vfx2d_inbetween.interpolate(*reference, t)
+                    for box in ((0, 0, 6, 9), (9, 0, 16, 9)):
+                        actual = np.asarray(result.crop(box), dtype=int)
+                        target = np.asarray(expected.crop(box), dtype=int)
+                        np.testing.assert_allclose(actual[:, :, 3], target[:, :, 3], atol=1)
+                        visible = target[:, :, 3] > 1
+                        np.testing.assert_array_equal(actual[visible, :3], target[visible, :3])
+
     def test_invalid_inputs(self):
         a = self.disc(12)
         for t in (-.1, 1.1, math.nan, math.inf):

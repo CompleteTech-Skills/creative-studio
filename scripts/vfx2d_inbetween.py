@@ -130,7 +130,7 @@ def _filter_groups(motion, shifts):
             yield (k,), weight, ((1.,), (1.,))
 
 
-def _corner_weights(first, second, motion, shifts, alphas, neighbors, np):
+def _corner_weights(first, second, motion, shifts, alphas, edge_eligible, fallback, np):
     """Split the filter between premultiplied ink and distance coverage."""
     def ratio(part, total):
         return np.divide(part, total, out=np.zeros_like(total), where=total > 0)
@@ -147,7 +147,7 @@ def _corner_weights(first, second, motion, shifts, alphas, neighbors, np):
             weights = filters[side]
             faint.append(sum(w * (corners[k] == 1) for k, w in zip(group, weights)))
             solid = [w * (corners[k] == 2) for k, w in zip(group, weights)]
-            fringe = [w * ((corners[k] == 1) & neighbors[side][k]) for k, w in zip(group, weights)]
+            fringe = [w * ((corners[k] == 1) & edge_eligible[side][k]) for k, w in zip(group, weights)]
             core.append(sum(solid))
             edge.append(sum(fringe))
             core_alpha.append(sum(w * alphas[side][k] for k, w in zip(group, solid)))
@@ -157,23 +157,30 @@ def _corner_weights(first, second, motion, shifts, alphas, neighbors, np):
         # Only their combined coverage above one must overlap.
         shared_core = np.maximum(core[0] + core[1] - 1, 0)
         core_share = [ratio(shared_core, amount) for amount in core]
+        shared_ink = shared_core
         edge_share = []
         for side in (0, 1):
             other = 1-side
             # A threshold crossing preserves the common opacity of the
             # overlapping edge and core. The excess follows the distance.
             overlap = np.maximum(edge[side] + core[other] - 1, 0)
-            common = overlap * np.minimum(ratio(edge_alpha[side], edge[side]),
-                                          ratio(core_alpha[other], core[other]))
+            edge_opacity = ratio(edge_alpha[side], edge[side])
+            core_opacity = ratio(core_alpha[other], core[other])
+            common = overlap * np.minimum(edge_opacity, core_opacity)
             edge_share.append(ratio(common, edge_alpha[side]))
             core_share[other] += ratio(common, core_alpha[other])
+            if fallback[other]:
+                # The fallback can put unchanged faint ink in the core.
+                # Count its common share when deciding how much nearby
+                # clear space can be filled by the distance field.
+                shared_ink = shared_ink + ratio(common, np.maximum(edge_opacity, core_opacity))
 
         empty = [np.maximum(1-f-c, 0) for f, c in zip(faint, core)]
         occupied = 1 - empty[0] * empty[1]
         total += weight * occupied
         # Outside both cores, faint ink blends directly with faint ink or
         # transparency. Count each pairing once, even for fractional shifts.
-        shared += weight * (shared_core + faint[0] * faint[1]
+        shared += weight * (shared_ink + faint[0] * faint[1]
                             + faint[0] * empty[1] + empty[0] * faint[1])
 
         for side, corners in enumerate((first, second)):
@@ -184,7 +191,7 @@ def _corner_weights(first, second, motion, shifts, alphas, neighbors, np):
             for k in group:
                 ink = corners[k]
                 share = np.where(ink == 2, core_share[side],
-                                 faint_share + neighbors[side][k] * edge_share[side])
+                                 faint_share + edge_eligible[side][k] * edge_share[side])
                 # An empty corner paired with faint ink contributes
                 # transparent black, without extending a nearby core into it.
                 share = np.where(ink == 0, faint[other], share)
@@ -395,10 +402,11 @@ def interpolate(a, b, t, align_centroids=True):
     if t == 1:
         return b.copy()
     aa, bb = np.asarray(a), np.asarray(b)
-    masks = []
+    masks, fallback = [], []
     for data in (aa, bb):
         mask = data[:, :, 3] >= 128
-        if not mask.any():
+        fallback.append(not mask.any())
+        if fallback[-1]:
             mask = data[:, :, 3] > 0
         masks.append(mask)
     if not masks[0].any() or not masks[1].any():
@@ -436,15 +444,20 @@ def interpolate(a, b, t, align_centroids=True):
                          for ink, (dx, dy) in zip(classes, shifts))
         alphas = [_corners(data[:, :, 3], dx, dy, np)
                   for data, (dx, dy) in zip((aa, bb), shifts)]
-        neighbors = []
-        for mask, (dx, dy) in zip(masks, shifts):
+        edge_eligible = []
+        for side, (mask, (dx, dy)) in enumerate(zip(masks, shifts)):
+            # Falling back to positive alpha can promote isolated faint
+            # ink to the other frame's core as well as connected edges.
+            if fallback[1-side]:
+                edge_eligible.append((True,) * 4)
+                continue
             padded = np.pad(mask, 1)
             adjacent = np.zeros_like(mask)
             for oy in range(3):
                 for ox in range(3):
                     adjacent |= padded[oy:oy+h, ox:ox+w]
-            neighbors.append(_corners(adjacent, dx, dy, np))
-        matching, changing = _corner_weights(first, second, motion, shifts, alphas, neighbors, np)
+            edge_eligible.append(_corners(adjacent, dx, dy, np))
+        matching, changing = _corner_weights(first, second, motion, shifts, alphas, edge_eligible, fallback, np)
     for side, (data, mask, (dx, dy), weight) in enumerate(zip((aa, bb), masks, shifts, (1-t, t))):
         x, y = xx + dx, yy + dy
         # Sample before extending colors so unchanged, antialiased edges
