@@ -3,13 +3,13 @@ from contextlib import closing
 import sqlite3
 import unittest
 
-import test_rig_asset_library_validation as rig_validation
+import test_asset_library as library_fixture
 from rig_errors import RigError
 
 
 class LibraryPayloadValidationTests(unittest.TestCase):
     def setUp(self):
-        self.fixture = rig_validation.library_fixture.AssetLibraryTests()
+        self.fixture = library_fixture.AssetLibraryTests()
         self.fixture.setUp()
         self.addCleanup(self.fixture.doCleanups)
         self.reference = self.fixture.register()
@@ -33,11 +33,15 @@ class LibraryPayloadValidationTests(unittest.TestCase):
     def test_hash_bound_payload_validation_rejects_changes_and_missing_bytes_read_only(self):
         self.assert_validation_preserves_manifest()
 
+        corrupted = bytes([self.original_payload[0] ^ 1]) + self.original_payload[1:]
+        blob = self.fixture.library.storage.root / 'blobs' / self.payload_record['sha256']
+        blob.write_bytes(corrupted)
         with closing(sqlite3.connect(self.fixture.library.database)) as db, db:
             db.execute('UPDATE blobs SET payload=? WHERE sha256=?',
-                       (b'changed payload bytes', self.payload_record['sha256']))
+                       (corrupted, self.payload_record['sha256']))
         self.assert_validation_preserves_manifest(expected_error=True)
 
+        blob.write_bytes(self.original_payload)
         with closing(sqlite3.connect(self.fixture.library.database)) as db, db:
             db.execute('DELETE FROM blobs WHERE sha256=?', (self.payload_record['sha256'],))
         self.assert_validation_preserves_manifest(expected_error=True)
