@@ -989,7 +989,7 @@ class _Builder:
         pending = [root]
         while pending:
             element = pending.pop()
-            pending.extend(element.children)
+            pending.extend(reversed(element.children))
             for child in element.children:
                 self.parents[id(child)] = element
             if element.namespace == SVG_NS and 'id' in element.attributes:

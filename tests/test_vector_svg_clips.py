@@ -526,3 +526,29 @@ class ClipTests(unittest.TestCase):
             with self.subTest(ref=ref):
                 doc = document(f'<defs><clipPath id="c"/></defs><rect clip-path="{ref}"/>')
                 self.assertEqual([item.feature for item in omitted(doc)], ['clip-path'])
+
+    def test_duplicate_ids_resolve_in_document_order(self):
+        first_wins = (
+            ('clip before shape',
+             '<defs><clipPath id="c"><rect width="5" height="10"/></clipPath></defs>'
+             '<rect id="c" width="10" height="10" clip-path="url(#c)"/>'),
+            ('two clipPaths',
+             '<defs><clipPath id="c"><rect width="5" height="10"/></clipPath>'
+             '<clipPath id="c"><rect x="5" width="5" height="10"/></clipPath></defs>'
+             '<rect width="10" height="10" clip-path="url(#c)"/>'),
+            ('nested clipPath before sibling clipPath',
+             '<defs><g><clipPath id="c"><rect width="5" height="10"/></clipPath></g>'
+             '<clipPath id="c"><rect x="5" width="5" height="10"/></clipPath></defs>'
+             '<rect width="10" height="10" clip-path="url(#c)"/>'),
+        )
+        for name, body in first_wins:
+            with self.subTest(case=name):
+                doc = document(body)
+                self.assertFalse(omitted(doc))
+                image = rasterize(doc)
+                self.assertEqual([image.getpixel((x, 5))[3] for x in (2, 7)], [255, 0])
+
+        with self.subTest(case='shape before clip'):
+            doc = document('<rect id="c" width="10" height="10" clip-path="url(#c)"/>'
+                           '<defs><clipPath id="c"><rect width="5" height="10"/></clipPath></defs>')
+            self.assertEqual([item.feature for item in omitted(doc)], ['clip-path'])
