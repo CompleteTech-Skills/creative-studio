@@ -41,6 +41,82 @@ class ImportedModel:
     report: dict = field(default_factory=dict)
 
 
+def _png_chunks(data: bytes):
+    offset = 8
+    while offset < len(data):
+        require(len(data) - offset >= 12, 'RIG_TEXTURE_DECODE', 'Truncated PNG chunk.')
+        length = struct.unpack_from('>I', data, offset)[0]
+        require(length <= len(data) - offset - 12, 'RIG_TEXTURE_DECODE', 'Truncated PNG chunk data or CRC.')
+        end = offset + 8 + length
+        yield offset, data[offset + 4:offset + 8], end
+        offset = end + 4
+
+
+def _png_compressed_metadata_offset(data, kind, start, end):
+    separator = data.find(b'\0', start, end)
+    if kind in (b'zTXt', b'iCCP'):
+        if 0 <= separator < end - 1 and data[separator + 1] == 0:
+            return separator + 2
+    elif 0 <= separator < end - 2 and data[separator + 1] != 0 and data[separator + 2] == 0:
+        # iTXt puts the language tag and translated keyword before the text.
+        language_end = data.find(b'\0', separator + 3, end)
+        if language_end >= 0:
+            keyword_end = data.find(b'\0', language_end + 1, end)
+            if keyword_end >= 0:
+                return keyword_end + 1
+    return end
+
+
+def png_metadata_workspace(data: bytes, available: int, check_deadline) -> int:
+    """Estimate Pillow's PNG metadata workspace, stopping once it exceeds the allowance."""
+    view = memoryview(data)
+    block = 16 * 1024
+    # iTXt can hold raw bytes, a four-byte Unicode string and a copy of that
+    # string in its metadata object. Allow extra space for conversion buffers.
+    copies = 12
+    scratch_charged = False
+    remaining = available
+    for offset, kind, end in _png_chunks(data):
+        check_deadline()
+        start = offset + 8
+        # Pillow also keeps records for chunks it does not decode into metadata.
+        remaining -= 1024
+        if kind not in (b'IHDR', b'IDAT', b'IEND'):
+            remaining -= copies * (end - start)
+        if remaining < 0:
+            return available + 1
+        if kind not in (b'zTXt', b'iTXt', b'iCCP'):
+            continue
+        start = _png_compressed_metadata_offset(data, kind, start, end)
+        if start == end:
+            continue
+        if not scratch_charged:
+            remaining -= 128 * 1024  # One inflater and bounded input/output buffers.
+            scratch_charged = True
+            if remaining < 0:
+                return available + 1
+        inflater = zlib.decompressobj()
+        try:
+            for pos in range(start, end, block):
+                pending = view[pos:min(pos + block, end)]
+                while True:
+                    check_deadline()
+                    maximum = min(block, remaining // copies + 1)
+                    output = inflater.decompress(pending, maximum)
+                    remaining -= copies * len(output)
+                    if remaining < 0:
+                        return available + 1
+                    pending = inflater.unconsumed_tail
+                    if inflater.eof or (not pending and len(output) < maximum):
+                        break
+                if inflater.eof:
+                    break
+        except zlib.error:
+            # The strict verifier applies Pillow's policy to malformed metadata.
+            continue
+    return available - remaining
+
+
 def _verify_png_raster(data: bytes, size: tuple[int, int]) -> None:
     """Reject complete-looking PNGs that Pillow repairs with missing black rows.
 
@@ -52,19 +128,10 @@ def _verify_png_raster(data: bytes, size: tuple[int, int]) -> None:
     require(data.startswith(b'\x89PNG\r\n\x1a\n'), 'RIG_TEXTURE_DECODE', 'Invalid PNG signature.')
     view = memoryview(data)
 
-    def chunks():
-        offset = 8
-        while offset < len(view):
-            require(len(view) - offset >= 12, 'RIG_TEXTURE_DECODE', 'Truncated PNG chunk.')
-            length = struct.unpack_from('>I', view, offset)[0]
-            require(length <= len(view) - offset - 12, 'RIG_TEXTURE_DECODE', 'Truncated PNG chunk data or CRC.')
-            kind = bytes(view[offset + 4:offset + 8]);end = offset + 8 + length
-            yield offset, kind, view[offset + 8:end], end
-            offset = end + 4
-
     seen_data = ended_data = seen_end = seen_palette = False
     expected = None
-    for offset, kind, payload, end in chunks():
+    for offset, kind, end in _png_chunks(data):
+        payload = view[offset + 8:end]
         require(all(65 <= b <= 90 or 97 <= b <= 122 for b in kind) and not kind[2] & 32,
                 'RIG_TEXTURE_DECODE', 'Invalid PNG chunk type.')
         require(zlib.crc32(view[offset + 4:end]) == struct.unpack_from('>I', view, end)[0],
@@ -104,8 +171,9 @@ def _verify_png_raster(data: bytes, size: tuple[int, int]) -> None:
             seen_end = True
     require(seen_end and (color != 3 or seen_palette), 'RIG_TEXTURE_DECODE', 'PNG end or palette is missing.')
     inflater = zlib.decompressobj();decoded = 0
-    for _, kind, payload, _ in chunks():
+    for offset, kind, end in _png_chunks(data):
         if kind != b'IDAT': continue
+        payload = view[offset + 8:end]
         for start in range(0, len(payload), 65536):
             pending = payload[start:start + 65536]
             require(not inflater.eof, 'RIG_TEXTURE_DECODE', 'PNG has data after its zlib stream.')
@@ -158,6 +226,7 @@ def verified_texture(data: bytes, limits: dict, total_pixels: int = 0):
                                 max_working_bytes=limits['memory_bytes'] // 2 - total_pixels * 16,
                                 expected_size=image.size)
                 image.verify()
+            del image  # Release the first parser's metadata before reopening.
             # Reopen the same immutable bytes: verify invalidates the first
             # parser and does not establish that its actual pixels can decode.
             # Release the pixel storage even if the caller retains the image

@@ -71,6 +71,31 @@ class RigRenderTests(unittest.TestCase):
         self.rig.manifest['limits']['memory_bytes']=4096
         with self.assertRaises(RigError):render_frame_sequence(self.rig,Path(self.temp.name)/'big',clip='bend',fps=60,width=2048,height=2048)
 
+    def test_saved_jpeg_previews_with_integral_float_source_limit(self):
+        from io import BytesIO
+        from PIL import Image
+        from rig_jobs import save_rig
+        from rig_models import TextureImage, load_rig
+
+        encoded = BytesIO()
+        Image.new('RGB', (2, 2), (255, 0, 0)).save(encoded, format='JPEG')
+        geometry = self.rig.geometry
+        geometry.images = [TextureImage('red', 'image/jpeg', encoded.getvalue())]
+        geometry.textures = [dict(source=0)]
+        geometry.meshes[0].attributes['TEXCOORD_0'] = np.zeros((4, 2))
+        geometry.materials[0]['pbrMetallicRoughness'] = dict(baseColorTexture=dict(index=0))
+        self.rig.manifest['limits']['source_bytes'] = 268435456.0
+        save_rig(self.rig, operation='test-texture')
+        rig = load_rig(self.rig.root)
+
+        image = render_rig_preview(rig, width=64, height=64, camera='front', transparent=True)
+        self.assertEqual(image.info['texture_shading'], 'base-color-texture')
+        self.assertIs(type(rig.manifest['limits']['source_bytes']), float)
+        pixels = np.asarray(image)
+        drawn = pixels[pixels[:, :, 3] > 0]
+        self.assertGreater(len(drawn), 0)
+        self.assertTrue(np.all(drawn[:, 0] > drawn[:, 1]))
+
 
 class TexturePreviewTests(unittest.TestCase):
     def setUp(self):
@@ -438,6 +463,45 @@ class TexturePreviewTests(unittest.TestCase):
         with self.assertRaises(RigError) as error:
             self.render()
         self.assertEqual(error.exception.report['code'],'RIG_LIMIT_TEXTURE')
+
+    def test_compressed_png_text_counts_against_preview_allowance(self):
+        from io import BytesIO
+        from unittest.mock import patch
+        from PIL import Image, PngImagePlugin
+        from rig_models import TextureImage
+        from rig_render import PreviewMemoryError
+
+        self.geometry.materials = [dict(pbrMetallicRoughness=dict(baseColorTexture=dict(index=0)))]
+        self.geometry.meshes = [self.card('card', 0, 0)]
+        self.rig.manifest['limits']['memory_bytes'] = 256*1024**2
+        original = self.geometry.images[0]
+        expected = self.render()
+        for international in (False, True):
+            with self.subTest(international=international):
+                metadata = PngImagePlugin.PngInfo()
+                note = 'a'*(768*1024)
+                for index in range(24):
+                    if international:
+                        metadata.add_itxt(f'note{index}', note + '🙂', lang='en', tkey='Note', zip=True)
+                    else:
+                        metadata.add_text(f'note{index}', note, zip=True)
+                encoded = BytesIO()
+                with Image.open(BytesIO(original.data)) as image:
+                    image.save(encoded, format='PNG', pnginfo=metadata)
+                data = encoded.getvalue()
+                self.assertLess(len(data), 64*1024)
+                self.geometry.images = [TextureImage('colors', 'image/png', data)]
+
+                with patch('PIL.Image.open', side_effect=AssertionError('texture opened before admission')):
+                    with self.assertRaises(PreviewMemoryError) as error:
+                        render_rig_preview(self.rig, width=100, height=100, memory_bytes=16*1024**2)
+                    self.assertEqual(error.exception.report['code'], 'RIG_LIMIT_TEXTURE')
+                    fallback = render_rig_preview(self.rig, width=100, height=100, memory_bytes=16*1024**2,
+                                                  _allow_texture_fallback=True)
+                    self.assertEqual(fallback.info['texture_fallback'], 'memory-budget')
+                    self.assertEqual(fallback.info['texture_shading'], 'base-color-only')
+
+                np.testing.assert_array_equal(self.render(), expected)
 
     def test_opposite_diagonals(self):
         self.geometry.materials=[dict(pbrMetallicRoughness=dict(baseColorFactor=color),alphaMode='BLEND')

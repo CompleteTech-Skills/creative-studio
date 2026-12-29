@@ -13,6 +13,7 @@ from pathlib import Path
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 from rig_animation import evaluate_animation
+from rig_contracts import merge_limits
 from rig_errors import RigError, atomic_json, require, sha256
 from rig_load_limits import image_dimensions
 from rig_math import unit
@@ -215,6 +216,8 @@ def render_rig_preview(rig,destination=None,*,clip=None,time=0.,pose=None,width=
     depth=np.full((height,width),-np.inf,dtype=np.float64);light=unit([-1,2,3])
     # Plan the whole frame before decoding. Scene imports can omit all sampling
     # when its workspace would exceed the budget, without mixing shading modes.
+    limits=merge_limits(rig.manifest['limits'])
+    texture_budget=int(budget-fixed-1024)
     bindings={}; planned={}; texture_bytes=0; peak=0
     for mesh in rig.geometry.meshes:
         check_deadline()
@@ -227,12 +230,16 @@ def render_rig_preview(rig,destination=None,*,clip=None,time=0.,pose=None,width=
             if index in planned:continue
             data=rig.geometry.images[index].data
             w,h=image_dimensions(data);pixels=w*h
-            require(len(data)<=rig.manifest['limits']['source_bytes'] and 0<pixels<=16_777_216,
+            require(len(data)<=limits['source_bytes'] and 0<pixels<=16_777_216,
                     'RIG_LIMIT_TEXTURE','Texture exceeds the source or pixel limit.')
-            png16=data.startswith(b'\x89PNG') and data[24]==16
+            is_png=data.startswith(b'\x89PNG')
+            png16=is_png and data[24]==16
             # Native verification reserves half its budget for 16 bytes/pixel.
             # Include encoded buffers and the larger lossless PNG16 workspace.
             workspace=(160 if png16 else 32)*pixels + 2*len(data)
+            if is_png and workspace<=texture_budget:
+                from rig_import import png_metadata_workspace
+                workspace+=png_metadata_workspace(data,texture_budget-workspace,check_deadline)
             retained=pixels*(8 if png16 else 4)
             planned[index]=(png16,workspace,retained)
     # Release the largest temporary workspaces first, breaking ties by image index.
@@ -244,7 +251,7 @@ def render_rig_preview(rig,destination=None,*,clip=None,time=0.,pose=None,width=
         _,workspace,retained=planned[index]
         peak=max(peak,texture_bytes+workspace)
         texture_bytes+=retained
-    fallback=fixed+peak+1024>budget
+    fallback=peak>texture_budget
     if fallback:
         if not _allow_texture_fallback:
             raise PreviewMemoryError('RIG_LIMIT_TEXTURE','Decoded textures exceed the memory budget.')
@@ -256,14 +263,14 @@ def render_rig_preview(rig,destination=None,*,clip=None,time=0.,pose=None,width=
         png16,workspace,_=planned[index]
         check_deadline()
         source=rig.geometry.images[index]
-        limits=dict(rig.manifest['limits'], memory_bytes=workspace)
-        with verified_texture(source.data, limits) as (image, mime):
+        with verified_texture(source.data, dict(limits, memory_bytes=workspace)) as (image, mime):
             require(mime == source.mime_type, 'RIG_TEXTURE_FORMAT', 'Texture MIME does not match its actual bytes.')
             check_deadline()
             if png16:
                 textures[index],_=png16_samples(source.data,check_deadline)
             else:
                 textures[index]=np.asarray(texture_rgba8(image,source.data)).copy()
+        del image  # The next decoder's workspace excludes prior metadata.
 
     thresholds={}; textured=False; opaque=[]; blended=[]
     for mesh in rig.geometry.meshes:
