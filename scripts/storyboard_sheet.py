@@ -12,8 +12,7 @@ Example input (paths are relative to the manifest's directory)::
 Run: python scripts/storyboard_sheet.py shots.json output --layout 3x2
 The output directory must not already exist. Add keyframe and caption fields to
 existing ordered shot records before exporting; this does not render artwork.
-Inputs must be regular files; keyframe paths cannot contain symlinks. Secure
-descriptor-relative, no-follow opens are required (not available on Windows).
+Inputs must be regular files; keyframe paths cannot contain symlinks. Secure directory-relative, no-follow opens are required.
 Grayscale PNGs without an alpha channel must use at most 8 bits per sample.
 For 16-bit RGB PNGs, use an alpha channel instead of a tRNS transparency key.
 Use sRGB or untagged PNGs, or RGB and palette PNGs with a valid RGB ICC
@@ -75,8 +74,110 @@ def _text(record, key, limit, required=False):
     return value
 
 
+if os.name == 'nt':
+    import ctypes
+    from ctypes import wintypes
+    import msvcrt
+
+    _kernel = ctypes.WinDLL('kernel32', use_last_error=True)
+    _ntdll = ctypes.WinDLL('ntdll')
+    _kernel.CreateFileW.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD,
+                                    ctypes.c_void_p, wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE]
+    _kernel.CreateFileW.restype = wintypes.HANDLE
+    _kernel.CloseHandle.argtypes = [wintypes.HANDLE]
+    _kernel.GetFileType.argtypes = [wintypes.HANDLE]
+    _kernel.GetFileInformationByHandleEx.argtypes = [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD]
+    _ntdll.RtlNtStatusToDosError.argtypes = [ctypes.c_long]
+    _ntdll.RtlNtStatusToDosError.restype = wintypes.ULONG
+
+    class _UnicodeString(ctypes.Structure):
+        _fields_ = [('Length', wintypes.USHORT), ('MaximumLength', wintypes.USHORT),
+                    ('Buffer', wintypes.LPWSTR)]
+
+    class _ObjectAttributes(ctypes.Structure):
+        _fields_ = [('Length', wintypes.ULONG), ('RootDirectory', wintypes.HANDLE),
+                    ('ObjectName', ctypes.POINTER(_UnicodeString)), ('Attributes', wintypes.ULONG),
+                    ('SecurityDescriptor', ctypes.c_void_p), ('SecurityQualityOfService', ctypes.c_void_p)]
+
+    class _IOStatus(ctypes.Structure):
+        _fields_ = [('Status', ctypes.c_void_p), ('Information', ctypes.c_size_t)]
+
+    class _FileAttributeTag(ctypes.Structure):
+        _fields_ = [('attributes', wintypes.DWORD), ('tag', wintypes.DWORD)]
+
+    _ntdll.NtCreateFile.argtypes = [ctypes.POINTER(wintypes.HANDLE), wintypes.ULONG,
+                                    ctypes.POINTER(_ObjectAttributes), ctypes.POINTER(_IOStatus),
+                                    ctypes.c_void_p, wintypes.ULONG, wintypes.ULONG, wintypes.ULONG,
+                                    wintypes.ULONG, ctypes.c_void_p, wintypes.ULONG]
+    _ntdll.NtCreateFile.restype = ctypes.c_long
+
+    def _check_windows_handle(handle, directory):
+        info = _FileAttributeTag()
+        if not _kernel.GetFileInformationByHandleEx(handle, 9, ctypes.byref(info), ctypes.sizeof(info)):
+            raise ctypes.WinError(ctypes.get_last_error())
+        if (info.attributes & 0x400 or bool(info.attributes & 0x10) != directory or
+                _kernel.GetFileType(handle) != 1):
+            raise ValueError('input must be a regular file or directory without reparse points')
+
+    def _windows_open_child(parent, name, directory):
+        # A single relative component, opened without traversing reparse points.
+        if not name or name in ('.', '..') or any(c in name for c in '\\/:\0'):
+            raise ValueError('input must stay within the input root')
+        buffer = ctypes.create_unicode_buffer(name)
+        size = len(name.encode('utf-16-le'))
+        if size > 65534:
+            raise ValueError('input path component is too long')
+        string = _UnicodeString(size, size, ctypes.cast(buffer, wintypes.LPWSTR))
+        attrs = _ObjectAttributes(ctypes.sizeof(_ObjectAttributes), parent, ctypes.pointer(string),
+                                  0x40, None, None)  # case insensitive
+        status = _IOStatus()
+        handle = wintypes.HANDLE()
+        options = 0x200000 | 0x20 | (1 if directory else 0x40)
+        result = _ntdll.NtCreateFile(ctypes.byref(handle), 0x100081, ctypes.byref(attrs),
+                                     ctypes.byref(status), None, 0, 7, 1, options, None, 0)
+        if result < 0:
+            raise ctypes.WinError(_ntdll.RtlNtStatusToDosError(result))
+        try:
+            _check_windows_handle(handle, directory)
+        except BaseException:
+            _kernel.CloseHandle(handle)
+            raise
+        return handle
+
+    def _windows_read_regular(root, parts, limit):
+        parent = root
+        try:
+            for part in parts[:-1]:
+                child = _windows_open_child(parent, part, True)
+                if parent is not root:
+                    _kernel.CloseHandle(parent)
+                parent = child
+            handle = _windows_open_child(parent, parts[-1], False)
+            try:
+                fd = msvcrt.open_osfhandle(handle.value, os.O_RDONLY | os.O_BINARY)
+                handle = None  # The file descriptor now owns the handle.
+                with os.fdopen(fd, 'rb') as stream:
+                    return stream.read(limit + 1)
+            finally:
+                if handle is not None:
+                    _kernel.CloseHandle(handle)
+        finally:
+            if parent is not root:
+                _kernel.CloseHandle(parent)
+
+
 @contextmanager
 def _input_root(path):
+    if os.name == 'nt':
+        handle = _kernel.CreateFileW(str(path), 0x100081, 7, None, 3, 0x02200000, None)
+        if handle == ctypes.c_void_p(-1).value:
+            raise ctypes.WinError(ctypes.get_last_error())
+        try:
+            _check_windows_handle(handle, True)
+            yield handle
+        finally:
+            _kernel.CloseHandle(handle)
+        return
     # Without descriptor-relative, no-follow opens there is no safe way to
     # confine reads in a directory that can be changed concurrently.
     if not all(hasattr(os, name) for name in ('O_DIRECTORY', 'O_NOFOLLOW', 'O_NONBLOCK')) or os.open not in os.supports_dir_fd:
@@ -89,6 +190,8 @@ def _input_root(path):
 
 
 def _read_regular(root_fd, parts, limit):
+    if os.name == 'nt':
+        return _windows_read_regular(root_fd, parts, limit)
     directory = os.dup(root_fd)
     try:
         for part in parts[:-1]:

@@ -19,8 +19,9 @@ SCRIPT = Path(__file__).resolve().parents[1] / 'scripts' / 'storyboard_sheet.py'
 
 
 class StoryboardTest(unittest.TestCase):
-    supports_file_access = (all(hasattr(os, name) for name in ('O_DIRECTORY', 'O_NOFOLLOW', 'O_NONBLOCK'))
-                            and os.open in os.supports_dir_fd)
+    supports_file_access = (os.name == 'nt' or
+                            (all(hasattr(os, name) for name in ('O_DIRECTORY', 'O_NOFOLLOW', 'O_NONBLOCK'))
+                             and os.open in os.supports_dir_fd))
 
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -568,6 +569,7 @@ class StoryboardTest(unittest.TestCase):
                                     capture_output=True, text=True)
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertTrue((out / 'storyboard.html').is_file())
+            self.assertTrue((out / 'page-001.png').is_file())
             self.shots[0]['focal_length_mm'] = 10**309
             self.write()
             invalid_out = self.root / 'invalid-output'
@@ -579,12 +581,13 @@ class StoryboardTest(unittest.TestCase):
         else:
             with self.assertRaisesRegex(ValueError, 'secure input file access is not supported'):
                 self.module.read_storyboard(self.manifest)
-        with mock.patch.object(self.module.os, 'supports_dir_fd', set()):
-            with self.assertRaisesRegex(ValueError, 'secure input file access is not supported'):
-                self.module.read_storyboard(self.manifest)
+        if os.name != 'nt':
+            with mock.patch.object(self.module.os, 'supports_dir_fd', set()):
+                with self.assertRaisesRegex(ValueError, 'secure input file access is not supported'):
+                    self.module.read_storyboard(self.manifest)
 
     def test_escape_and_symlink(self):
-        for path in ('../outside.png', 'C:\\outside.png', '/outside.png'):
+        for path in ('../outside.png', 'C:\\outside.png', '/outside.png', 'nested/../../outside.png'):
             with self.subTest(path=path):
                 self.shots[0]['keyframe'] = path
                 self.write()
@@ -646,8 +649,8 @@ class StoryboardTest(unittest.TestCase):
                 self.assertIn('regular file', result.stderr)
                 self.assertFalse((self.root / 'out').exists())
 
-    @unittest.skipUnless(hasattr(os, 'O_NOFOLLOW') and os.open in os.supports_dir_fd,
-                         'secure descriptor-relative opens require POSIX')
+    @unittest.skipUnless(os.name == 'nt' or (hasattr(os, 'O_NOFOLLOW') and os.open in os.supports_dir_fd),
+                         'secure directory-relative opens required')
     def test_replacement_with_symlink_is_rejected(self):
         spec = importlib.util.spec_from_file_location('storyboard_sheet_race', SCRIPT)
         module = importlib.util.module_from_spec(spec)
@@ -658,6 +661,13 @@ class StoryboardTest(unittest.TestCase):
         self.addCleanup(outside.rmdir)
         self.addCleanup(lambda: (outside / 'frame.png').unlink(missing_ok=True))
         Image.new('RGB', (1, 1)).save(outside / 'frame.png')
+        if os.name == 'nt':
+            probe = self.root / 'symlink-probe'
+            try:
+                probe.symlink_to(outside, target_is_directory=True)
+                probe.unlink()
+            except OSError as exc:
+                self.skipTest(f'symlinks unavailable: {exc}')
         nested = self.root / 'valid'
         nested.mkdir()
         Image.new('RGB', (1, 1)).save(nested / 'frame.png')
@@ -686,6 +696,37 @@ class StoryboardTest(unittest.TestCase):
                 with mock.patch.object(module, '_read_regular', side_effect=replace_before_open):
                     with self.assertRaises((OSError, ValueError)):
                         module.read_storyboard(self.manifest)
+
+    def test_windows_junction_replacement_is_rejected(self):
+        if os.name != 'nt':
+            return
+        outside = self.root / 'outside'
+        outside.mkdir()
+        Image.new('RGB', (1, 1)).save(outside / 'frame.png')
+        folder = self.root / 'nested'
+        folder.mkdir()
+        frame = folder / 'frame.png'
+        Image.new('RGB', (1, 1)).save(frame)
+        self.shots[0]['keyframe'] = 'nested/frame.png'
+        self.write()
+        self.assertEqual(len(self.module.read_storyboard(self.manifest)[0]), len(self.shots))
+        original = self.module._read_regular
+
+        def replace_before_open(root, parts, limit):
+            if len(parts) > 1:
+                frame.unlink()
+                folder.rmdir()
+                subprocess.run(['cmd', '/c', 'mklink', '/J', str(folder), str(outside)],
+                               check=True, capture_output=True)
+            return original(root, parts, limit)
+
+        try:
+            with mock.patch.object(self.module, '_read_regular', side_effect=replace_before_open):
+                with self.assertRaises((OSError, ValueError)):
+                    self.module.read_storyboard(self.manifest)
+        finally:
+            if folder.is_junction():
+                folder.rmdir()
 
     def test_invalid_records(self):
         for field, value, message in [('duration_frames', True, 'duration_frames'),
