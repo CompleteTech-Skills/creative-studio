@@ -58,6 +58,18 @@ it cannot decide whether a label is actually supported by an image. Neither API
 grants semantic approval. Foreground instance IoU, semantic labels, reconstruction
 and optional hidden-area reconstruction must remain separate result dimensions.
 
+`decomposition_correction_metrics.correction_metrics(original, reviewed, canvas_size)`
+compares final visible parts as bounded lists of mappings with `component_id`,
+`label`, and a source-space binary PIL `L` mask. The caller supplies stable,
+unique identities across the pair and a shared `(width, height)` canvas; labels
+are compared exactly. Added and removed parts, changed labels, and changed masks
+are separate counts. Per-identity mask metrics reuse `binary_mask_metrics`, and
+missing and extra pixel totals sum matched parts only; overlaps may count more
+than once. Added and removed part pixels are not included in those totals.
+The comparison is read-only and does not infer identities, establish correctness,
+or grant approval. It measures final differences, not individual editing actions
+or elapsed correction time; measure those and hierarchy/pivot changes separately.
+
 ## Security and integrated execution
 
 Run fixture-only deterministic regressions independently from actual model runs.
