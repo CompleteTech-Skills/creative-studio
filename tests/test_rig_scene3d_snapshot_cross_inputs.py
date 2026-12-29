@@ -34,7 +34,7 @@ class SnapshotCrossInputPaths(unittest.TestCase):
                  {'extra_payloads': {'Shared/file.bin': b'payload'},
                   'derived_documents': {'shared/FILE.BIN/child.json': document}}),
                 ('long multibyte component',
-                 {'extra_payloads': {'é' * 128: b'payload'},
+                 {'extra_payloads': {'é' * 128 + '/extra.bin': b'payload'},
                   'derived_documents': {'é' * 128 + '/child.json': document}}),
             ]
             for name, supplied in cases:
