@@ -1,6 +1,7 @@
 """Real native scene persistence, failure recovery and archive regressions."""
 from copy import deepcopy
 from contextlib import contextmanager, nullcontext
+import errno
 import hashlib
 import io
 import struct
@@ -1821,6 +1822,85 @@ EditorRepository(sys.argv[1]).transact_native(0, 'many', {}, stop)
         self.assertEqual(len(list((retained / 'native').iterdir())), 128)
         self.assertFalse(reopened.recovery())
         reopened.archive(self.root / 'bounded.zip')
+
+    @unittest.skipUnless(sys.platform == 'linux', 'Exercises the Linux pathname limit using directory descriptors.')
+    def test_discard_retains_interrupted_stage_with_overlong_nested_path(self):
+        component = 'd' * 250
+        depth = 17
+
+        @contextmanager
+        def deepest_directory(root, *, create=False):
+            fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                for _ in range(depth):
+                    if create:
+                        os.mkdir(component, dir_fd=fd)
+                    child = os.open(component, os.O_RDONLY | os.O_DIRECTORY, dir_fd=fd)
+                    os.close(fd)
+                    fd = child
+                yield fd
+            finally:
+                os.close(fd)
+
+        def interrupt(source, destination, scene):
+            destination.mkdir()
+            with deepest_directory(destination, create=True) as fd:
+                with open('payload.txt', 'wb', opener=lambda path, flags: os.open(path, flags, dir_fd=fd)) as payload:
+                    payload.write(b'native builder payload')
+            raise SystemExit
+
+        before = self.repo.snapshot()
+        with self.assertRaises(SystemExit):
+            self.repo.transact_native(0, 'long-path', {}, interrupt)
+        reopened = EditorRepository(self.repo.root)
+        item, = reopened.recovery()
+        stage = reopened.root / 'revisions' / item['stage']
+
+        result = reopened.discard_incomplete('long-path', 0, expected_sha256=before['sha256'])
+        retained = Path(result['retained_stage'])
+        self.assertEqual(retained.parent, reopened.root.parent)
+        self.assertFalse(stage.exists())
+        with deepest_directory(retained / 'native') as fd:
+            with open('payload.txt', 'rb', opener=lambda path, flags: os.open(path, flags, dir_fd=fd)) as payload:
+                self.assertEqual(payload.read(), b'native builder payload')
+        self.assertFalse(reopened.recovery())
+        self.assertEqual(reopened.snapshot(), before)
+        saved = reopened.apply(0, self.move(8), 'after-long-path')
+        self.assertEqual(self.mesh_x(saved), 8)
+        archive = self.root / 'after-long-path.zip'
+        reopened.archive(archive)
+        self.assertEqual(EditorRepository.restore_archive(archive, self.root / 'restored').snapshot(), saved)
+
+    def test_discard_distinguishes_windows_path_length_from_other_scan_errors(self):
+        import editor3d_repository as module
+
+        def interrupt(source, destination, scene):
+            raise SystemExit
+
+        with self.assertRaises(SystemExit):
+            self.repo.transact_native(0, 'interrupted', {}, interrupt)
+        item, = self.repo.recovery()
+        stage = self.repo.root / 'revisions' / item['stage']
+        scan = module._scan
+        error = OSError(errno.ENOENT, 'Missing path')
+
+        def scan_with_error(root, limits, **kwargs):
+            if root == stage:
+                raise error
+            return scan(root, limits, **kwargs)
+
+        with patch.object(module, '_scan', side_effect=scan_with_error):
+            with self.assertRaises(RigError) as refused:
+                self.repo.discard_incomplete('interrupted', 0)
+            self.assertEqual(refused.exception.report['code'], 'EDITOR3D_FILE')
+            self.assertTrue(stage.is_dir())
+            self.assertEqual(self.repo.recovery(), [item])
+            error.winerror = 206
+            result = self.repo.discard_incomplete('interrupted', 0)
+
+        self.assertTrue(Path(result['retained_stage']).is_dir())
+        self.assertFalse(stage.exists())
+        self.assertFalse(self.repo.recovery())
 
     def test_archive_receipt_has_a_separate_byte_allowance(self):
         import editor3d_repository as module

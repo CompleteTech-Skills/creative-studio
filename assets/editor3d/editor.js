@@ -212,12 +212,25 @@ function setTransform(object, value) {
   object.scale.fromArray(value.scale);
   object.updateMatrix();
 }
+function closeChannel(x, y) {
+  return Math.abs(x - y) <= 32 * Number.EPSILON * Math.max(1, Math.abs(x), Math.abs(y));
+}
+function sameRotation(a, b) {
+  // q and -q encode the same rotation.
+  return [1, -1].some(sign => a.every((x, i) => closeChannel(x, sign * b[i])));
+}
 function sameTransform(a, b) {
-  // Decomposition can introduce roundoff, and q and -q encode the same rotation.
-  const close = (x, y) => Math.abs(x - y) <= 32 * Number.EPSILON * Math.max(1, Math.abs(x), Math.abs(y));
-  return a.translation.every((x, i) => close(x, b.translation[i])) &&
-    a.scale.every((x, i) => close(x, b.scale[i])) &&
-    [1, -1].some(sign => a.rotation.every((x, i) => close(x, sign * b.rotation[i])));
+  return a.translation.every((x, i) => closeChannel(x, b.translation[i])) &&
+    a.scale.every((x, i) => closeChannel(x, b.scale[i])) && sameRotation(a.rotation, b.rotation);
+}
+function authoredDragTransform(record, preview) {
+  const { authored, local } = record;
+  return {
+    // The viewport may have lost local offsets when it reconstructed the saved world matrices.
+    translation: authored.translation.map((x, i) => x + (preview.translation[i] - local.translation[i])),
+    rotation: sameRotation(preview.rotation, local.rotation) ? authored.rotation : preview.rotation,
+    scale: authored.scale.map((x, i) => closeChannel(preview.scale[i], local.scale[i]) ? x : preview.scale[i]),
+  };
 }
 function worldRotationDelta(primary, start) {
   // TransformControls rotates the local quaternion after removing only the
@@ -240,10 +253,7 @@ function worldRotationDelta(primary, start) {
     rotation.copy(parent).multiply(primary.quaternion)
       .multiply(new THREE.Quaternion().fromArray(start.local.rotation).invert()).multiply(parent.invert());
   }
-  const pivot = new THREE.Vector3().setFromMatrixPosition(start.world);
-  return new THREE.Matrix4().makeTranslation(pivot)
-    .multiply(new THREE.Matrix4().makeRotationFromQuaternion(rotation))
-    .multiply(new THREE.Matrix4().makeTranslation(pivot.negate()));
+  return new THREE.Matrix4().makeRotationFromQuaternion(rotation);
 }
 function applyLocalRing(primary, start) {
   if (gizmo.mode !== "rotate" || gizmo.space !== "local" || !["X", "Y", "Z"].includes(gizmo.axis)) return;
@@ -269,8 +279,14 @@ function dragTransforms(current) {
   primary.updateMatrixWorld(true);
   const worldRotation = gizmo.mode === "rotate" &&
     (gizmo.space === "world" || gizmo.axis === "E" || gizmo.axis === "XYZE");
+  const moving = gizmo.mode === "translate";
+  const worldOffset = moving ? primary.position.clone().sub(new THREE.Vector3().fromArray(start.local.translation))
+    .applyMatrix3(new THREE.Matrix3().setFromMatrix4(primary.parent.matrixWorld)) : null;
+  // Work on the basis and the displacement from the pivot separately. An
+  // absolute world position can round away motion under a distant parent.
   const delta = worldRotation ? worldRotationDelta(primary, start) :
-    primary.matrixWorld.clone().multiply(start.world.clone().invert());
+    primary.matrixWorld.clone().setPosition(0, 0, 0).multiply(start.world.clone().setPosition(0, 0, 0).invert());
+  const pivot = new THREE.Vector3().setFromMatrixPosition(start.world);
   const transforms = new Map();
   for (const [id, record] of current.records) {
     if (transformReason(id)) return null;
@@ -280,9 +296,20 @@ function dragTransforms(current) {
       transforms.set(id, localTransform(primary));
       continue;
     }
-    const parent = object.parent.matrixWorld;
-    const matrix = parent.clone().invert().multiply(delta).multiply(record.world);
-    const position = new THREE.Vector3(), rotation = new THREE.Quaternion(), scale = new THREE.Vector3();
+    const parentInverse = object.parent.matrixWorld.clone().setPosition(0, 0, 0).invert();
+    const toLocal = new THREE.Matrix3().setFromMatrix4(parentInverse);
+    const position = new THREE.Vector3().fromArray(record.local.translation);
+    if (moving) {
+      position.add(worldOffset.clone().applyMatrix3(toLocal));
+      transforms.set(id, { ...record.local, translation: position.toArray() });
+      continue;
+    }
+    if (id !== current.primary) {
+      const fromPivot = new THREE.Vector3().setFromMatrixPosition(record.world).sub(pivot);
+      position.add(fromPivot.clone().applyMatrix4(delta).sub(fromPivot).applyMatrix3(toLocal));
+    }
+    const matrix = parentInverse.multiply(delta).multiply(record.world.clone().setPosition(0, 0, 0)).setPosition(position);
+    const rotation = new THREE.Quaternion(), scale = new THREE.Vector3();
     if (!matrix.elements.every(Number.isFinite) || !(matrix.determinant() > 0)) return null;
     matrix.decompose(position, rotation, scale);
     if (scale.toArray().some((value) => !(value > 1e-10))) return null;
@@ -1399,22 +1426,28 @@ function applyTranslation(current) {
 
   // The free handle always moves in world space, even in Local mode.
   const local = gizmo.space === "local" && gizmo.axis !== "XYZ";
-  const target = gizmo.worldPositionStart.clone();
+  const start = current.records.get(current.primary);
+  const origin = gizmo.worldPositionStart.clone();
   let rotation;
   if (local) {
-    const start = current.records.get(current.primary);
     // Undo the entire starting basis, including any shear from ancestors.
     // Translation and grid spacing use the rotated axes without the object's own scale.
     offset.applyMatrix3(new THREE.Matrix3().setFromMatrix4(start.world).invert())
       .multiply(new THREE.Vector3().fromArray(start.local.scale));
     rotation = new THREE.Quaternion().fromArray(start.local.rotation);
-    target.fromArray(start.local.translation).applyQuaternion(rotation.clone().invert());
+    origin.fromArray(start.authored.translation).applyQuaternion(rotation.clone().invert());
   }
-  for (const axis of gizmo.axis.toLowerCase()) {
-    target[axis] += offset[axis];
-    if (translationSnap) target[axis] = Math.round(target[axis] / translationSnap) * translationSnap;
+  const axes = gizmo.axis.toLowerCase();
+  for (const axis of "xyz") {
+    if (!axes.includes(axis)) offset[axis] = 0;
+    else if (translationSnap) {
+      const residual = origin[axis] - Math.round(origin[axis] / translationSnap) * translationSnap;
+      offset[axis] = Math.round((offset[axis] + residual) / translationSnap) * translationSnap - residual;
+    }
   }
-  gizmo.object.position.copy(local ? target.applyQuaternion(rotation) : gizmo.object.parent.worldToLocal(target));
+  if (local) offset.applyQuaternion(rotation);
+  else offset.applyMatrix3(new THREE.Matrix3().setFromMatrix4(gizmo.object.parent.matrixWorld).invert());
+  gizmo.object.position.fromArray(start.local.translation).add(offset);
 }
 $("snap").onchange = () => {
   translationSnap = Number($("snap").value);
@@ -1621,6 +1654,7 @@ function initialize() {
                 {
                   object: objects.get(id),
                   local: localTransform(objects.get(id)),
+                  authored: authoredTransform(id),
                   world: objects.get(id).matrixWorld.clone(),
                 },
               ]),
@@ -1664,7 +1698,9 @@ function initialize() {
             : "This drag would require shear, reflection or a singular transform.");
           return;
         }
-        commit([...preview].map(([id, transform]) => ({ op: "set-transform", id, transform })));
+        commit([...preview].map(([id, transform]) => ({
+          op: "set-transform", id, transform: authoredDragTransform(current.records.get(id), transform),
+        })));
       }
     });
     gizmo.addEventListener("objectChange", () => {
@@ -1679,8 +1715,8 @@ function initialize() {
           return;
         }
         applyTranslation(drag);
-        // Commit exactly the last preview. A drag can cross unsupported angles
-        // on the way to a representable rotation, so keep listening after rollback.
+        // Use the last preview to measure the edit. A drag can cross unsupported
+        // angles on the way to a representable rotation, so keep listening after rollback.
         drag.transforms = dragTransforms(drag);
         if (drag.transforms) {
           for (const [id, transform] of drag.transforms) {

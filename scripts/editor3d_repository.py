@@ -7,6 +7,7 @@ from __future__ import annotations
 
 from contextlib import contextmanager, nullcontext
 from copy import deepcopy
+import errno
 from functools import wraps
 import hashlib
 import io
@@ -1180,13 +1181,19 @@ class EditorRepository:
                      'RECOVERY', 'Private stage ownership marker is missing or unsafe.')
 
         check_owned(stage)
+        # Preserve stages whose contents are rejected or too long to inspect.
+        # Identity and ownership checks still have to succeed.
+        admitted = False
         try:
             _scan(stage, self.limits, bound_content=False)
-            admitted = True
         except (RigError, PermissionError):
-            # Retain a tree when admission rejects it or its contents cannot be
-            # inspected. Identity and ownership checks still have to succeed.
-            admitted = False
+            pass
+        except OSError as exc:
+            # Windows maps ERROR_FILENAME_EXCED_RANGE to ENOENT.
+            if exc.errno != errno.ENAMETOOLONG and getattr(exc, 'winerror', None) != 206:
+                raise
+        else:
+            admitted = True
         check_owned(stage)
         _rename_no_replace(stage, retained)
         try:

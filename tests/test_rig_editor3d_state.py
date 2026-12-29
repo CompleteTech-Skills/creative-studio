@@ -51,6 +51,10 @@ class EditorNativeStateTests(unittest.TestCase):
         elif mode == 'rounded-offset':
             root['transform'].update(translation=[2**29, 0, 0], scale=[2**-25] * 3)
             mesh['transform']['translation'] = [1, 0, 0]
+            peer = deepcopy(mesh)
+            peer.update(id='peer', name='Peer mesh')
+            peer['transform']['translation'] = [1, 0, 2]
+            document['nodes'].append(peer)
         elif mode == 'multi-drag':
             root['transform']['scale'] = [2, 1, 1]
             free = deepcopy(mesh)
@@ -241,13 +245,13 @@ class EditorNativeStateTests(unittest.TestCase):
         from playwright.sync_api import expect
 
         with self.open_editor('rounded-offset') as (page, repository):
-            def check(revision, translation, rotation=(0, 0, 0, 1)):
+            def check(revision, translation, rotation=(0, 0, 0, 1), scale=(1, 1, 1)):
                 expect(page.locator('#status')).to_have_text(f'Saved revision {revision}')
                 reopened = EditorRepository(repository.root).snapshot()
                 mesh = next(n for n in reopened['scene']['nodes'] if n['id'] == 'mesh')
                 self.assertEqual(mesh['transform']['translation'], translation)
                 np.testing.assert_allclose(mesh['transform']['rotation'], rotation, atol=1e-12)
-                self.assertEqual(mesh['transform']['scale'], [1, 1, 1])
+                self.assertEqual(mesh['transform']['scale'], list(scale))
 
             # The child's world X rounds to its parent's X in double precision.
             expect(page.get_by_label('translation X', exact=True)).to_have_value('1')
@@ -267,6 +271,31 @@ class EditorNativeStateTests(unittest.TestCase):
             field.fill('60')
             field.press('Tab')
             check(4, [1, 0, 1], (0, .5, 0, math.sqrt(.75)))
+
+            # Exercise the gizmo event path with deterministic local changes.
+            drag = """mode => {
+                const {gizmo} = hatchEditor;
+                if (gizmo.object.position.x !== 0) throw Error('Expected the rounded preview offset');
+                gizmo.dragging = true;
+                if (mode === 'scale') gizmo.object.scale.x *= 2;
+                if (mode === 'translate') gizmo.object.position.x += .5;
+                if (mode === 'rotate') gizmo.object.quaternion.set(0, 0, 0, 1);
+                gizmo.dispatchEvent({type: 'objectChange'});
+                gizmo.dragging = false;
+            }"""
+            page.select_option('#tool', 'scale')
+            page.evaluate(drag, 'scale')
+            check(5, [1, 0, 1], (0, .5, 0, math.sqrt(.75)), (2, 1, 1))
+            page.select_option('#tool', 'rotate')
+            page.evaluate(drag, 'rotate')
+            check(6, [1, 0, 1], scale=(2, 1, 1))
+            page.locator('[data-id="peer"]').click(modifiers=['Shift'])
+            page.select_option('#tool', 'translate')
+            page.evaluate(drag, 'translate')
+            check(7, [1.5, 0, 1], scale=(2, 1, 1))
+            reopened = EditorRepository(repository.root).snapshot()
+            peer = next(node for node in reopened['scene']['nodes'] if node['id'] == 'peer')
+            self.assertEqual(peer['transform']['translation'], [1.5, 0, 2])
 
     @unittest.skipUnless(os.environ.get('HATCH_EDITOR_BROWSER_TEST') == '1', 'Enable actual browser proof explicitly.')
     def test_invalid_numeric_edits_restore_inspector_without_commands(self):
