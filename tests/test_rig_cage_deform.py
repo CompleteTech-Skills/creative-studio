@@ -80,6 +80,49 @@ class CageTests(unittest.TestCase):
             with self.subTest(step=step), np.errstate(invalid='raise'):
                 with self.assertRaisesRegex(ValueError, 'float64'):
                     deform_with_cage(target, binding, cage.positions)
+        for dtype, bad_values, ok_value in (
+            (np.int64, (2**63 - 512, np.iinfo(np.int64).max), 2**63 - 1024),
+            (np.uint64, (2**64 - 1024, np.iinfo(np.uint64).max), 2**64 - 2048),
+        ):
+            for step in bad_values:
+                target.morphs['slide'] = {'POSITION': np.array([[step, 0, 0]], dtype=dtype)}
+                with self.subTest(dtype=dtype, step=step), np.errstate(invalid='raise'):
+                    with self.assertRaisesRegex(ValueError, 'float64'):
+                        deform_with_cage(target, binding, cage.positions)
+            target.morphs['slide'] = {'POSITION': np.array([[ok_value, 0, 0]], dtype=dtype)}
+            with self.subTest(dtype=dtype, ok=ok_value), np.errstate(invalid='raise'):
+                result = deform_with_cage(target, binding, cage.positions)
+                self.assertEqual(result.morphs['slide']['POSITION'][0, 0], float(ok_value))
+
+    def test_float64_precision_rejects_saturating_integer_maxima(self):
+        from unittest.mock import patch
+        import cage_deform
+
+        class SaturatingArray(np.ndarray):
+            def astype(self, dtype, *args, **kwargs):
+                dt = np.dtype(dtype)
+                if self.dtype.kind == 'f' and dt.kind in 'iu' and dt.itemsize == 8:
+                    info = np.iinfo(dt)
+                    clipped = np.clip(self, info.min, np.nextafter(2.0**(8*dt.itemsize - (dt.kind == 'i')), 0))
+                    out = np.ndarray.astype(clipped, dt, *args, **kwargs)
+                    out[self >= 2.0**(8*dt.itemsize - (dt.kind == 'i'))] = info.max
+                    return out.view(SaturatingArray)
+                return np.ndarray.astype(self, dtype, *args, **kwargs).view(SaturatingArray)
+
+        real_asarray = np.asarray
+        def wrapped_asarray(value, *args, **kwargs):
+            arr = real_asarray(value, *args, **kwargs)
+            return arr.view(SaturatingArray) if arr.dtype.kind in 'iu' else arr
+
+        target = mesh([[0,0,0]], [])
+        cage = tetra()
+        binding = bind_cage(target, cage)
+        with patch.object(cage_deform.np, 'asarray', side_effect=wrapped_asarray):
+            for dtype in (np.int64, np.uint64):
+                step = np.iinfo(dtype).max
+                target.morphs['slide'] = {'POSITION': np.array([[step, 0, 0]], dtype=dtype)}
+                with self.subTest(dtype=dtype), self.assertRaisesRegex(ValueError, 'float64'):
+                    deform_with_cage(target, binding, cage.positions)
 
     def test_float64_precision_before_array_promotion(self):
         cage = tetra()
@@ -226,6 +269,60 @@ class CageTests(unittest.TestCase):
         binding = bind_cage(target, cage)
         np.testing.assert_allclose(binding.weights[0], [.75,.25,0,0,0,0,0,0],
                                    rtol=0, atol=1e-14)
+
+    def test_near_coplanar_exterior_face_keeps_interior_weights(self):
+        from decimal import Context, localcontext
+        from cage_deform import _precise_weights
+
+        base_p = np.array([
+            [1.0, 1.0, 1.0],
+            [2.0, 1.5 + 2**-52, 1.5],
+            [2.0, 2.0, 1.5 + 2**-50],
+            [1.0, 2.0, 1.0],
+            [1.0, 1.0, 2.0],
+            [2.0, 1.0, 2.0],
+            [2.0, 2.0, 2.0],
+            [1.0, 2.0, 2.0],
+            [1.5, 1.5, 1.5],
+        ], dtype=float)
+        faces = np.array([
+            [0, 8, 1], [1, 8, 2], [2, 8, 3], [3, 8, 0],
+            [4, 5, 6], [4, 6, 7],
+            [0, 1, 5], [0, 5, 4],
+            [1, 2, 6], [1, 6, 5],
+            [2, 3, 7], [2, 7, 6],
+            [3, 0, 4], [3, 4, 7],
+        ], dtype=int)
+        # Case A: tiny exact volume (2**-154) fails both _spherical_weights and prec=40.
+        p1 = base_p.copy()
+        x1 = np.array([1.25 + 2**-52, 1.25, 1.5 - 2**-51])
+        # Case B: non-collinear point fails _precise_weights at prec=40.
+        p2 = base_p.copy()
+        p2[0] = [1.0, 0.75, 1.0]
+        p2[1] = [2.0, 1.5 + 2**-52, 1.5 + 2**-50]
+        p2[2] = [2.0 + 2**-52, 2.0, 1.5 + 3 * 2**-50]
+        x2 = np.array([1.5 + 2**-51, 1.0, 1.5 - 2**-49])
+        # Case C: moderate near-coplanar volume (~5e-12, outside the near=1e-12 list).
+        p3 = base_p.copy()
+        p3[1] = [2.0, 1.5, 1.5]
+        p3[2] = [2.0, 2.0, 1.5]
+        x3 = np.array([1.25, 1.1, 1.5 - 2e-11])
+
+        for name, p, x in (('spherical_and_prec40', p1, x1),
+                           ('noncollinear_prec40', p2, x2),
+                           ('above_near_threshold', p3, x3)):
+            with self.subTest(case=name):
+                cage = Mesh('cage', p, faces)
+                target = mesh([x], [])
+                binding = bind_cage(target, cage)
+                with localcontext(Context(prec=200)):
+                    expected = _precise_weights(x, p, faces).astype(float)
+                np.testing.assert_allclose(binding.weights[0], expected, rtol=0, atol=1e-12)
+                self.assertTrue(np.all(binding.weights[0] > 0))
+                moved = p.copy()
+                moved[0, 2] += 1.0
+                result = deform_with_cage(target, binding, moved)
+                self.assertAlmostEqual(result.positions[0, 2], x[2] + expected[0], places=12)
 
     def test_extreme_affine_scale_preserves_finite_points_and_morphs(self):
         cage = tetra()
@@ -539,6 +636,60 @@ class CageTests(unittest.TestCase):
         slopes = center_slopes()
         np.testing.assert_allclose(result.positions[:, 2], [0, slopes[1] - slopes[7]],
                                    atol=1e-11, rtol=0)
+
+    def test_shifted_nonuniform_cage_preserves_cancelling_residual_and_normal(self):
+        cage = box()
+        h = 2.**56
+        cage.positions = h * (2 * cage.positions - 1)
+        target = mesh([[0,0,0], [1,0,0], [0,1,0]], [[0,1,2]])
+        binding = bind_cage(target, cage)
+        # Full cancellation in residual_motion masked by a 2**42 shift.
+        moved = cage.positions.copy()
+        moved[:, 2] += 2.**42
+        moved[5, 2] += h
+        moved[3, 2] -= h
+        result = deform_with_cage(target, binding, moved)
+        np.testing.assert_allclose(result.positions[:, 2] - 2.**42, [0, .25, -.25],
+                                   rtol=0, atol=1e-12)
+        expected_normal = np.array([-.25, .25, 1.0]) / np.sqrt(1.125)
+        np.testing.assert_allclose(result.attributes['NORMAL'],
+                                   np.tile(expected_normal, (3, 1)), rtol=0, atol=1e-12)
+        # Partial cancellation where |residual_motion| >= 1e-5 * residual_bound
+        # still leaves float64 weight rounding large relative to |result|.
+        moved_partial = cage.positions.copy()
+        moved_partial[:, 2] += 2.**42
+        moved_partial[5, 2] += h
+        moved_partial[3, 2] -= (1 - 2.**-10) * h
+        result_partial = deform_with_cage(target, binding, moved_partial)
+        base_z = result_partial.positions[0, 2]
+        np.testing.assert_allclose(result_partial.positions[:, 2] - base_z,
+                                   [0, .25 - 2.**-10 / 6, -.25 + 2.**-10 / 12],
+                                   rtol=0, atol=2**-8)
+        np.testing.assert_allclose(result_partial.attributes['NORMAL'],
+                                   np.tile(expected_normal, (3, 1)), rtol=0, atol=1e-2)
+
+    def test_sheared_nonuniform_cage_morph_preserves_cancelling_residual(self):
+        unit = box()
+        unit.positions = 2 * unit.positions - 1
+        h = 2.**56
+        cage = mesh(h * unit.positions, unit.triangles)
+        target = mesh([[-h/4, 1, 0]], [])
+        offset = np.array([[h/2, 0, 0]])
+        target.morphs['slide'] = {'POSITION': offset}
+        binding = bind_cage(target, cage)
+        moved = cage.positions.copy()
+        moved[:, 2] += 2.**-11 * moved[:, 0]
+        moved[[5, 7], 2] += h
+        result = deform_with_cage(target, binding, moved)
+        step = 2**-16
+        samples = mesh([[-.25, step, 0], [.25, step, 0]], [])
+        start_w, end_w = bind_cage(samples, unit).weights[:, [5, 7]].sum(axis=1)
+        expected_residual = (end_w - start_w) / step
+        shear = 2.**-11 * (h / 2)
+        self.assertAlmostEqual(result.morphs['slide']['POSITION'][0, 2] - shear,
+                               float(np.float64(shear + expected_residual) - shear), places=2)
+        self.assertLess(abs((result.morphs['slide']['POSITION'][0, 2] - shear) - expected_residual),
+                        2**-7)
 
     def test_interior_morph_keeps_small_change_during_large_slide(self):
         unit = box()

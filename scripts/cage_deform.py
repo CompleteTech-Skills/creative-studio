@@ -6,10 +6,10 @@ Positions and morph offsets must be exactly representable as finite float64 valu
 """
 from copy import deepcopy
 from dataclasses import dataclass
-from decimal import Context, Decimal, localcontext
+from decimal import Context, Decimal, getcontext, localcontext
 from fractions import Fraction
 from itertools import chain
-from math import log10
+from math import ceil, log10
 
 import numpy as np
 
@@ -50,13 +50,16 @@ def _positions(value):
         return p
 
     # Comparing int64 with float64 directly promotes both to float64.
-    # Round-trip arrays instead, including when rounding exceeds the integer range.
+    # Reject floats at or above the integer type's exclusive upper bound before
+    # casting back, since out-of-range casts saturate on ARM64 and are UB in C.
     if source.dtype.kind == 'O':
         exact = all((int(x) if isinstance(x, np.integer) else x) == float(y)
                     for x, y in zip(source.flat, p.flat))
+    elif source.dtype.kind in 'iu':
+        limit = 2.0 ** (8 * source.itemsize - (source.dtype.kind == 'i'))
+        exact = bool(np.all(p < limit)) and np.array_equal(source, p.astype(source.dtype, copy=False))
     else:
-        with np.errstate(invalid='ignore'):
-            exact = np.array_equal(source, p.astype(source.dtype, copy=False))
+        exact = np.array_equal(source, p.astype(source.dtype, copy=False))
     if not exact:
         raise ValueError('positions must be exactly representable as float64')
     return p
@@ -175,20 +178,27 @@ def _angle(sine, cosine):
         angle = updated
 
 
+def _log10_abs(value):
+    if isinstance(value, Fraction):
+        return log10(abs(value.numerator)) - log10(value.denominator)
+    return log10(abs(float(value)))
+
+
 def _weight_context(p, scale, x, step):
     # Resolve small coordinates and morph steps relative to the cage, with
     # guard digits for the spherical area. Either endpoint of a tiny gap
     # can be near zero, so include the controls as well as the target.
     sizes = chain(p.flat, x, np.atleast_1d(step))
-    smallest = min((abs(v) for v in sizes if v), default=1.)
-    lost = max(0, int(log10(scale) - log10(smallest)))
+    smallest = min((_log10_abs(v) for v in sizes if v), default=0.0)
+    lost = max(0, int(log10(scale) - smallest))
     return localcontext(Context(prec=40 + lost))
 
 
 def _precise_weights(x, p, t, step=0):
     """Recover one dense row for binding or non-affine evaluation."""
     delta = _exact_offsets(p, x) - step
-    weights = np.full(len(p), Decimal(0))
+    faces = []
+    max_log_amp = -np.inf
     for face in t:
         a, b, c = delta[face]
         crosses = (_cross(b, c), _cross(c, a), _cross(a, b))
@@ -200,22 +210,46 @@ def _precise_weights(x, p, t, step=0):
                 result[face] = barycentric
                 return result
             continue
-
-        # Twice the spherical triangle's vector area is the sum of its
-        # edge angles times their unit normals. Resolve it in the basis
-        # (a,b,c) by signed volumes to get the same weights as _coordinates.
-        area = np.full(3, Decimal(0))
-        normals = np.array([[_decimal(v) for v in cross] for cross in crosses])
-        for normal, dot in zip(normals, (b @ c, c @ a, a @ b)):
-            length = (normal @ normal).sqrt()
-            area += normal * (_angle(length, _decimal(dot)) / length)
-        weights[face] += (normals @ area) / _decimal(volume)
-
-    weights = np.array([Fraction(w) for w in weights])
-    total = weights.sum()
-    if not total:
+        cross_max = max(abs(v) for cross in crosses for v in cross)
+        max_log_amp = max(max_log_amp, _log10_abs(cross_max) - _log10_abs(volume))
+        faces.append((face, crosses, (b @ c, c @ a, a @ b), volume))
+    if not faces:
         raise ValueError('singular mean-value coordinates')
-    return weights / total
+
+    # Size Decimal precision so dividing spherical area rounding noise by a
+    # tiny face volume cannot corrupt the normalized weights.
+    target_prec = getcontext().prec
+    log_amp = max_log_amp + log10(len(faces))
+    d_scale = max((abs(v) for row in delta for v in row), default=Fraction(0))
+    base_extra = max(0, ceil(_log10_abs(d_scale) + log_amp)) if d_scale else 0
+    prec = target_prec + 12
+
+    for _ in range(5):
+        with localcontext(Context(prec=prec)):
+            weights = np.full(len(p), Decimal(0))
+            for face, crosses, dots, volume in faces:
+                # Twice the spherical triangle's vector area is the sum of its
+                # edge angles times their unit normals. Resolve it in the basis
+                # (a,b,c) by signed volumes to get the same weights as _coordinates.
+                area = np.full(3, Decimal(0))
+                normals = np.array([[_decimal(v) for v in cross] for cross in crosses])
+                for normal, dot in zip(normals, dots):
+                    length = (normal @ normal).sqrt()
+                    area += normal * (_angle(length, _decimal(dot)) / length)
+                weights[face] += (normals @ area) / _decimal(volume)
+            total = weights.sum()
+            if total and total.is_finite():
+                log_total = total.adjusted()
+                max_w = max(abs(w) for w in weights)
+                log_cancel = max(0, max_w.adjusted() - log_total) if max_w else 0
+                needed = target_prec + max(0, ceil(log_amp - log_total) + log_cancel) + 12
+                if needed <= prec:
+                    weights = np.array([Fraction(w) for w in weights])
+                    return weights / weights.sum()
+                prec = max(needed, target_prec + base_extra + 12)
+            else:
+                prec = max(prec + target_prec, target_prec + base_extra + 12)
+    raise ValueError('singular mean-value coordinates')
 
 
 def _coordinates(x, p, t, scale, offset=None):
@@ -293,19 +327,37 @@ def _spherical_weights(delta, d, t, near, volume):
     s = np.zeros_like(theta)
     s[valid] = determinant[valid, None] / denom[valid]
     valid &= np.all(s != 0, axis=1)
+    if np.any(~valid & (volume != 0)):
+        return None
     # A subnormal sine can produce an overflowing reciprocal. Leave
     # exponent headroom for division and accumulation. Normalization
     # cancels this common power of two.
     factor = 2.0**-128
+    eps = np.finfo(float).eps
+    exact_det = np.zeros(len(t), dtype=bool)
+    exact_det[near] = True
+    det_rel = np.where(exact_det[valid], 0.0, eps / np.abs(determinant[valid]))
     w = np.zeros(len(delta))
+    error = 0.0
     for i in range(3):
         j, k = (i+1)%3, (i+2)%3
         angle = (theta[valid, i] - cos[valid, j]*theta[valid, k]
                  - cos[valid, k]*theta[valid, j])
-        contrib = factor * angle / (d[t[valid, i]]*sin[valid, j]*s[valid, k])
+        scale_i = d[t[valid, i]]*sin[valid, j]*s[valid, k]
+        contrib = factor * angle / scale_i
+        angle_err = eps * (theta[valid, i]
+                           + theta[valid, k] * (1/sin[valid, k] + 1/sin[valid, i])
+                           + theta[valid, j] * (1/sin[valid, j] + 1/sin[valid, i]))
+        error += np.sum(factor * angle_err / np.abs(scale_i)
+                        + np.abs(contrib) * (det_rel + eps))
         np.add.at(w, t[valid, i], contrib)
     total = w.sum()
-    if not np.isfinite(w).all() or not np.isfinite(total) or abs(total) < factor * 1e-14:
+    if (not np.isfinite(w).all() or not np.isfinite(total)
+            or not np.isfinite(error) or abs(total) < factor * 1e-14):
+        return None
+    # Reject rows where cancellation or a tiny determinant can corrupt
+    # normalized weights, since face-plane errors still pass w @ delta.
+    if error / abs(total) * (1 + np.max(np.abs(w)) / abs(total)) > 1e-11:
         return None
     w /= total
     return w if np.allclose(w @ delta, 0, atol=1e-9) else None
@@ -375,8 +427,9 @@ class _Deformation:
         linear, _, residual = self.exact
         self.affine = not np.any(residual)
         self.translation = self.affine and np.array_equal(linear, np.eye(3))
-        # A scale can underflow even when the scaled point is representable.
-        if any(v and abs(v) < float(np.finfo(float).tiny) for v in linear.flat):
+        # A scale, shift or residual can underflow even when the output is representable.
+        if any(v and abs(v) < float(np.finfo(float).tiny)
+               for part in self.exact for v in part.flat):
             self.coefficients = None
             return
         try:
@@ -384,6 +437,24 @@ class _Deformation:
         except OverflowError:
             # Finite controls can span more than the float64 range.
             self.coefficients = None
+
+    def _needs_exact_affine(self, *, vectors=False):
+        # Rounded coefficients or intermediate sums can merge points a float64
+        # step apart even when there is no cancellation. Include any nonzero
+        # residual term so a single float64 rounding per axis is required.
+        linear, shift, _ = self.coefficients
+        exact_linear, exact_shift, exact_residual = self.exact
+        rounded = np.any(exact_linear != linear, axis=0)
+        k = np.count_nonzero(linear, axis=0)
+        unit = (k == 1) & np.any(np.abs(linear) == 1, axis=0)
+        terms = k.copy()
+        if not vectors:
+            rounded |= exact_shift != shift
+            terms += shift != 0
+        if not self.affine:
+            terms += np.any(exact_residual != 0, axis=0)
+        multi = (k > 1) | (terms > 2) | ((terms == 2) & (k == 1) & ~unit)
+        return bool(np.any(rounded | multi))
 
     def _precise_residual(self, i, step=None):
         binding = self.binding
@@ -423,11 +494,20 @@ class _Deformation:
                 linear, _, residual = self.coefficients
                 start = binding.weights[i]
                 with np.errstate(over='ignore', invalid='ignore'):
-                    value = offset @ linear + (w - start) @ residual
-                    magnitude = (np.abs(offset) @ np.abs(linear)
-                                 + (np.abs(w) + np.abs(start)) @ np.abs(residual))
-                    if np.isfinite(value).all() and np.all(np.abs(value) >= 1e-5*magnitude):
+                    residual_change = (w - start) @ residual
+                    residual_bound = (np.abs(w) + np.abs(start)) @ np.abs(residual)
+                    value = offset @ linear + residual_change
+                    magnitude = np.abs(offset) @ np.abs(linear) + residual_bound
+                    accurate = (
+                        np.isfinite(value).all()
+                        and np.all(np.abs(value) >= 1e-5 * magnitude)
+                        and np.all(np.abs(residual_change) >= 1e-5 * residual_bound)
+                        and np.all(residual_bound <= 4 * np.abs(value))
+                    )
+                if accurate:
+                    if not self._needs_exact_affine(vectors=True):
                         return value
+                    change = np.array(exact_coordinates(residual_change[None])[0])
 
         step = np.array(exact_coordinates(offset[None])[0])
         if change is None:
@@ -457,22 +537,20 @@ class _Deformation:
                 if not self.affine:
                     weights = self.binding.weights
                     residual_motion = weights @ residual
+                    residual_bound = np.abs(weights) @ np.abs(residual)
                     result += residual_motion
-                    magnitude += np.abs(weights) @ np.abs(residual)
+                    magnitude += residual_bound
                 # Losing five decimal digits leaves about eleven in float64.
                 uncertain = ~np.isfinite(result) | (np.abs(result) < 1e-5*magnitude)
+                if not self.affine:
+                    # A shift or shear can mask cancellation inside the residual
+                    # term or leave float64 weight rounding visible in the output.
+                    uncertain |= (
+                        (np.abs(residual_motion) < 1e-5 * residual_bound)
+                        | (residual_bound > 4 * np.abs(result))
+                    )
 
-            # Rounded coefficients or intermediate sums can merge points
-            # a float64 step apart even when there is no cancellation.
-            # A single operation per axis with exact coefficients is safe.
-            exact_linear, exact_shift, _ = self.exact
-            rounded = np.any(exact_linear != linear, axis=0)
-            terms = np.count_nonzero(linear, axis=0)
-            if not vectors:
-                rounded |= exact_shift != shift
-                # A lone unit coefficient applies its sign without rounding.
-                terms += (shift != 0) & ~np.any(np.abs(linear) == 1, axis=0)
-            retry_affine = np.any(rounded | (terms > 1))
+            retry_affine = self._needs_exact_affine(vectors=vectors)
 
         # A weight can round to zero and hide its contribution entirely
         # from the cancellation check on surface and high-precision rows.
