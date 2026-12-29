@@ -3,11 +3,37 @@ from importlib.util import find_spec
 import math
 from pathlib import Path
 import sys
+import subprocess
 import unittest
+
+class HeightNormalDiscoveryTests(unittest.TestCase):
+    def test_discovery_with_numpy_import_blocked(self):
+        code = """import importlib.abc, sys, unittest
+class BlockNumpy(importlib.abc.MetaPathFinder):
+    def find_spec(self, fullname, path=None, target=None):
+        if fullname.split('.')[0] == 'numpy':
+            raise ImportError('3D import forbidden: ' + fullname)
+sys.meta_path.insert(0, BlockNumpy())
+suite = unittest.defaultTestLoader.discover('tests', pattern='test_lookdev_height_normal_wrap_oracle.py')
+assert suite.countTestCases() == 1, suite
+assert not unittest.defaultTestLoader.errors, unittest.defaultTestLoader.errors
+assert 'numpy' not in sys.modules
+"""
+        process = subprocess.run(
+            [sys.executable, '-c', code], cwd=Path(__file__).resolve().parents[1],
+            capture_output=True, text=True,
+        )
+        self.assertEqual(process.returncode, 0, process.stdout + process.stderr)
+
 
 # Leave this optional oracle out of discovery without NumPy. The strict 2D
 # delivery gate treats a reported unittest skip as a failure.
-if find_spec("numpy") is not None:
+try:
+    numpy_available = find_spec("numpy") is not None
+except ImportError:
+    numpy_available = False
+
+if numpy_available:
     import numpy as np
 
     sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
