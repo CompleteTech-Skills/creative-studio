@@ -75,6 +75,18 @@ def validate_file(path):
                 payloads_verified=False, network_calls=False)
 
 
+def _list_arguments(argv):
+    # argparse treats -1,2 as an option. Use --scales=-1,2 (or --margins=...)
+    # so _integers reports the same error regardless of the negative item's position.
+    args = []
+    for arg in argv:
+        if args and args[-1] in ('--scales', '--margins') and arg.startswith('-') and arg[1:2].isdigit():
+            args[-1] += '=' + arg
+        else:
+            args.append(arg)
+    return args
+
+
 def _integers(value, option):
     fields = [part.strip() for part in value.split(',')]
     try:
@@ -145,7 +157,7 @@ def main(argv=None):
     pack.add_argument('--input', required=True, help='PNG or SVG frame.')
     pack.add_argument('--margins', metavar='LEFT,TOP,RIGHT,BOTTOM', help='Fixed borders in pixels (default: detect).')
     pack.add_argument('--destination', required=True, help='New directory under an existing parent.')
-    args = parser.parse_args(argv)
+    args = parser.parse_args(_list_arguments(sys.argv[1:] if argv is None else argv))
     try:
         if args.command == 'capabilities':
             result = capabilities()

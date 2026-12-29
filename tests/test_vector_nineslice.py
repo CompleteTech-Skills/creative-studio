@@ -108,6 +108,13 @@ class NineSliceCliTests(unittest.TestCase):
         self.assertIn('source', self.pack(status=2)['message'].lower())
         self.assertFalse(self.out.exists())
 
+    def test_negative_first_margin_reports_argument_error(self):
+        error = self.pack('--margins', '-1,2,3,4', status=2)
+        self.assertEqual(error['code'], 'VECTOR_RIG2D_ARGUMENT')
+        self.assertIn('--margins', error['message'])
+        self.assertNotIn('-1,2,3,4', str(error))
+        self.assertFalse(self.out.exists())
+
     def test_bad_margins_and_existing_empty_directory(self):
         for margins in ('1,2,3', '1,,2,3', '1,2,-1,3', '6,1,7,1'):
             with self.subTest(margins=margins):

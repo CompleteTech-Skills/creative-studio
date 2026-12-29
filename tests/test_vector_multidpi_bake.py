@@ -89,6 +89,13 @@ class BakeCliTests(unittest.TestCase):
         self.assertIn('exist', self.bake('4', 2)['message'])
         self.assertFalse((self.out / 'sheet@4x.png').exists())
 
+    def test_negative_first_scale_reports_argument_error(self):
+        error = self.bake('-1,2', 2)
+        self.assertEqual(error['code'], 'VECTOR_RIG2D_ARGUMENT')
+        self.assertIn('--scales', error['message'])
+        self.assertNotIn('-1,2', str(error))
+        self.assertEqual(list(self.out.iterdir()), [])
+
     def test_invalid_scales_rig_and_destination_publish_nothing(self):
         for scales in ('1,', '1.5', '1,1', '0', '17'):
             with self.subTest(scales=scales):
