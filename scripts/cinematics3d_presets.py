@@ -99,11 +99,15 @@ def revise_vintage_grain(documents, previous, *, version, seed=None, strength=No
                  preset_path: canonical_bytes(validate_document(preset))}
     closure = registry.bytes()
     for existing in closure:
-        existing = existing.casefold()
         for path in revisions:
-            path = path.casefold()
-            if (existing == path or existing.startswith(path + '/') or
-                    path.startswith(existing + '/')):
+            for old_dir, new_dir in zip(existing.split('/')[:-1], path.split('/')[:-1]):
+                if old_dir.casefold() != new_dir.casefold():
+                    break
+                if old_dir != new_dir:
+                    raise ValueError('Revision paths conflict with the closure.')
+            old_folded, new_folded = existing.casefold(), path.casefold()
+            if (old_folded == new_folded or old_folded.startswith(new_folded + '/') or
+                    new_folded.startswith(old_folded + '/')):
                 raise ValueError('Revision paths conflict with the closure.')
     closure.update(revisions)
     revised = Registry(list(closure.items()))

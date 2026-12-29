@@ -160,6 +160,19 @@ class VintagePresetTests(unittest.TestCase):
         prior = Registry(list(documents.items())).reference(preset['id'], preset['version'])
         revise_vintage_grain(documents, prior, version=version)
 
+    def test_revision_rejects_differently_cased_shared_directories(self):
+        version = '2.0.0'
+        digest = sha256(version.encode('ascii')).hexdigest()
+        for path in ('Vintage/parent.json', 'vintage/Revisions/parent.json',
+                     f'vintage/revisions/{digest.upper()}/parent.json'):
+            with self.subTest(path=path):
+                documents = vintage_grain()
+                documents[path] = documents.pop('vintage/preset.json')
+                preset = decode_json(documents[path])
+                prior = Registry(list(documents.items())).reference(preset['id'], preset['version'])
+                with self.assertRaises(ValueError):
+                    revise_vintage_grain(documents, prior, version=version)
+
 
 if __name__ == '__main__':
     unittest.main()
