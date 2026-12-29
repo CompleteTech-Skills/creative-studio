@@ -537,6 +537,19 @@ def _krita_temporary_directory():
             raise _KritaCleanupError(exc.errno) from None
 
 
+def _clear_krita_invocation_details(report, exc):
+    # Earlier process output can contain paths too. Keep command status.
+    report.pop("version", None)
+    for command in report["commands"]:
+        command["diagnostics"] = ""
+    # Formatting a retained exception also includes chained errors and notes.
+    exc.__traceback__ = None
+    exc.__cause__ = None
+    exc.__context__ = None
+    if hasattr(exc, "__notes__"):
+        del exc.__notes__
+
+
 def exercise_krita(destination, *, executable=None, timeout=60):
     """Exercise an available Krita in temporary isolated configuration.
 
@@ -609,18 +622,17 @@ def exercise_krita(destination, *, executable=None, timeout=60):
         report.update(application_integration="failed", commands=commands,
                       reason="Krita " + stage + " failed: " + reason)
         if stage == "invocation":
-            # Earlier process output can contain paths too. Keep command status.
-            report.pop("version", None)
-            for command in commands:
-                command["diagnostics"] = ""
-            # Retained exceptions can be formatted even after the traceback is cleared.
             exc.filename = None
             exc.filename2 = None
             exc.strerror = reason
             exc.args = (exc.errno, reason)
-            exc.__traceback__ = None
-    except subprocess.TimeoutExpired:
+            _clear_krita_invocation_details(report, exc)
+    except subprocess.TimeoutExpired as exc:
         report.update(application_integration="failed", commands=commands, reason="Krita invocation timed out.")
+        exc.cmd = ["krita"]
+        exc.args = (exc.cmd, exc.timeout)
+        exc.output = exc.stderr = None
+        _clear_krita_invocation_details(report, exc)
     except ValueError as exc:
         report.update(application_integration="failed", commands=commands, reason=str(exc))
     atomic_json(report_path, report)

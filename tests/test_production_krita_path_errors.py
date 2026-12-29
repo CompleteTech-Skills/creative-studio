@@ -9,7 +9,7 @@ import tempfile
 import traceback
 import unittest
 from unittest.mock import patch
-from subprocess import CompletedProcess
+from subprocess import CompletedProcess, TimeoutExpired
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]/"scripts"))
 
@@ -38,8 +38,8 @@ class KritaPathErrorTests(unittest.TestCase):
     def assert_report_path_free(self, report):
         saved = (self.handoff/"consumer-integration.json").read_text(encoding="utf-8")
         self.assertEqual(json.loads(saved), report)
-        self.assertNotIn(str(self.parent), json.dumps(report))
-        self.assertNotIn(str(self.parent), saved)
+        self.assertNotIn(self.parent.name, json.dumps(report))
+        self.assertNotIn(self.parent.name, saved)
         self.assertEqual(report["schema_version"], 1)
         self.assertEqual(report["consumer"], "Krita")
         self.assertEqual(report["timeline_integration"], "not-performed")
@@ -56,7 +56,7 @@ class KritaPathErrorTests(unittest.TestCase):
         with patch.object(adapter.subprocess, "run", side_effect=failure):
             report = adapter.exercise_krita(self.handoff, executable=self.executable)
         self.assertIsNone(failure.__traceback__)
-        self.assertNotIn(str(self.parent), "".join(traceback.format_exception(failure)))
+        self.assertNotIn(self.parent.name, "".join(traceback.format_exception(failure)))
         self.assertIsNone(failure.filename)
         self.assertIsNone(failure.filename2)
         self.assertEqual(failure.errno, errno.EACCES)
@@ -64,6 +64,64 @@ class KritaPathErrorTests(unittest.TestCase):
         self.assert_report_path_free(report)
         self.assertEqual(report["application_integration"], "failed")
         self.assertIn(os.strerror(errno.EACCES), report["reason"])
+
+    def assert_detached(self, failure):
+        self.assertNotIn(self.parent.name, "".join(traceback.format_exception(failure)))
+        self.assertIsNone(failure.__traceback__)
+        self.assertIsNone(failure.__context__)
+        self.assertIsNone(failure.__cause__)
+
+    def test_permission_failure_detaches_active_caller_error(self):
+        failure = PermissionError(errno.EACCES, "denied", self.executable)
+        try:
+            raise FileNotFoundError(errno.ENOENT, "missing", str(self.parent/"caller"))
+        except FileNotFoundError as caller:
+            with patch.object(adapter.subprocess, "run", side_effect=failure):
+                report = adapter.exercise_krita(self.handoff, executable=self.executable)
+            self.assertEqual(caller.filename, str(self.parent/"caller"))
+        self.assert_detached(failure)
+        self.assert_report_path_free(report)
+
+    def test_permission_failure_detaches_explicit_cause(self):
+        failure = PermissionError(errno.EACCES, "denied", self.executable)
+        cause = FileNotFoundError(errno.ENOENT, "missing", str(self.parent/"cause"))
+
+        def run(*args, **kwargs):
+            raise failure from cause
+
+        with patch.object(adapter.subprocess, "run", side_effect=run):
+            report = adapter.exercise_krita(self.handoff, executable=self.executable)
+        self.assert_detached(failure)
+        self.assert_report_path_free(report)
+
+    def test_permission_failure_discards_path_in_exception_note(self):
+        failure = PermissionError(errno.EACCES, "denied", self.executable)
+        failure.add_note(self.executable)
+        with patch.object(adapter.subprocess, "run", side_effect=failure):
+            adapter.exercise_krita(self.handoff, executable=self.executable)
+        self.assert_detached(failure)
+
+    def test_timeout_after_png_discards_command_and_process_output(self):
+        failure = TimeoutExpired([self.executable], 1, output=b"private", stderr=b"private")
+
+        def run(command, **kwargs):
+            if "--export-filename" in command:
+                output = Path(command[-1])
+                if output.suffix == ".ora":
+                    raise failure
+                output.touch()
+            return CompletedProcess(command, 0, stdout=self.executable, stderr="")
+
+        with patch.object(adapter.subprocess, "run", side_effect=run):
+            report = adapter.exercise_krita(self.handoff, executable=self.executable)
+        self.assert_report_path_free(report)
+        self.assertEqual(report["reason"], "Krita invocation timed out.")
+        self.assertNotIn("version", report)
+        self.assertEqual(report["commands"][0]["diagnostics"], "")
+        self.assert_detached(failure)
+        self.assertIsNone(failure.output)
+        self.assertIsNone(failure.stderr)
+        self.assertNotIn(self.parent.name, repr(failure.args))
 
     def test_later_invocation_failure_discards_previous_output(self):
         for failure_call in (1, 2):
