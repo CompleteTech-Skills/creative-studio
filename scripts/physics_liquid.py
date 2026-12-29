@@ -9,11 +9,10 @@ from pathlib import Path
 import io
 import os
 import re
-import struct
 import time
 
 import physics_backends as core
-from physics_liquid_settings import admit
+from physics_liquid_settings import _native_float,admit
 from physics_liquid_validation import verify_geometry
 
 
@@ -23,10 +22,6 @@ BAKE_CLAIMS=dict(
     numerical_clock='native adaptive CFL; no rigid fixed-step equivalence claimed',
     coupling='authored kinematic obstacle to liquid only; no liquid-to-rigid feedback',
     mass_conservation='not guaranteed or certified')
-
-
-def _native_float(value):
-    return struct.unpack('<f',struct.pack('<f',value))[0] or 0.
 
 
 def _expected_domain_cage(domain):

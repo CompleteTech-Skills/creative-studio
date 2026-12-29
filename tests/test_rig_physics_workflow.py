@@ -17,3 +17,9 @@ class PhysicsWorkflowTests(unittest.TestCase):
         self.assertIn('HATCH_LIQUID_EVIDENCE: physics-evidence/liquid', job)
         for kind in ('fountain', 'sparks'):
             self.assertIn(f'physics_particle_example.py physics-evidence/{kind} --kind {kind}', job)
+
+    def test_native_job_verifies_required_liquid_evidence(self):
+        workflow = Path(__file__).resolve().parents[1] / '.github/workflows/physics-backends.yml'
+        job = workflow.read_text(encoding='utf-8').split('\n  native-physics:\n', 1)[1]
+        self.assertIn('for case in pouring baseline viscous stationary moving uncontained; do', job)
+        self.assertIn('python -B scripts/physics_liquid.py verify "physics-evidence/liquid/$case"', job)

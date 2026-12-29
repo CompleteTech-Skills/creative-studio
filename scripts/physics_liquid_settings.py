@@ -2,8 +2,13 @@
 from copy import deepcopy
 from fractions import Fraction
 import math
+import struct
 
 import physics_backends as core
+
+
+def _native_float(value):
+    return struct.unpack('<f',struct.pack('<f',value))[0] or 0.
 
 # Passive effectors have no rigid-body material controls in this profile.
 _OBSTACLE_MATERIAL = dict(density=1000, static_friction=.5, dynamic_friction=.5,
@@ -92,6 +97,8 @@ def admit(world, settings):
         'PHYSICS_LIQUID_UNSUPPORTED','Liquid domain must be an unrotated cube with <=63-byte id and bounded 8..64 resolution.')
     core.require(not d['combustion'] and d['max_secondary_particles']==0 and d['density']==1000 and d['temperature']==293.15 and 0<=d['viscosity']<=1,
         'PHYSICS_LIQUID_UNSUPPORTED','Only normalized incompressible water density, explicit viscosity and no secondary particles are supported.')
+    core.require(d['viscosity']==0 or _native_float(d['viscosity'])>0,
+        'PHYSICS_LIQUID_UNSUPPORTED','Positive viscosity must remain nonzero at native float32 precision.')
     core.require(Fraction(**solver['fixed_step'])==Fraction(world['fps']['denominator'],world['fps']['numerator']) and
         solver['substeps']==1 and solver['iterations']==1 and 'stability' not in solver,
         'PHYSICS_LIQUID_UNSUPPORTED','Liquid timing uses the output interval and separately recorded adaptive CFL settings.')

@@ -1,4 +1,5 @@
 from copy import deepcopy
+import math
 from pathlib import Path
 import sys
 import tempfile
@@ -90,6 +91,22 @@ class LiquidSettingsTests(unittest.TestCase):
         for change in changes:
             w=deepcopy(world);change(w)
             with self.assertRaises(core.BackendError):admit(w,settings)
+
+    def test_positive_viscosity_must_not_underflow_float32(self):
+        world,_,settings=build_liquid_inputs()
+        for value in (1e-50, 1e-46, 2**-150, math.nextafter(0.0, 1.0)):
+            with self.subTest(rejected=value):
+                w=deepcopy(world)
+                w['components'][0]['viscosity']=value
+                with self.assertRaises(core.BackendError) as error:
+                    admit(w,settings)
+                self.assertEqual(error.exception.report['code'],'PHYSICS_LIQUID_UNSUPPORTED')
+        for value in (0, 0.0, math.nextafter(2**-150, 1.0), 2**-149, 5e-7, 1.0):
+            with self.subTest(accepted=value):
+                w=deepcopy(world)
+                w['components'][0]['viscosity']=value
+                admitted,_=admit(w,settings)
+                self.assertEqual(admitted['components'][0]['viscosity'],value)
 
     def test_generated_schema_has_exact_fields_and_matches_validated_settings(self):
         import jsonschema
