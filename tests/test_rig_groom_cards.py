@@ -335,6 +335,34 @@ class GroomCardsTests(unittest.TestCase):
                         rows = positions.reshape(-1, 2, 3)
                         np.testing.assert_allclose(rows[:, 1] - rows[:, 0], expected, atol=1e-12)
 
+    def test_ribbon_twist_rounded_steps(self):
+        for segments, below in ((5, True), (11, False)):
+            points = [[0., 0., 0.]]
+            for i in range(segments):
+                angle = math.radians(i * 110)
+                x, y, z = points[-1]
+                points.append([x + 2 * math.cos(angle), y + 2 * math.sin(angle), z + .5])
+            limit = math.pi * segments
+            twist = math.nextafter(limit, 0) if below else limit
+            for direction in (-1, 1):
+                with self.subTest(segments=segments, direction=direction):
+                    case = guide(spline='catmull-rom', control_points=points, segments=segments,
+                                 width_profile=[.1, .1], twist_rad=direction * twist)
+                    with self.assertRaisesRegex(ValueError, 'Ribbon twist exceeds half a turn'):
+                        groom_cards.generate_geometry(case)
+                    groom_cards.generate_geometry(dict(case, twist_rad=direction * limit * .5))
+
+    def test_float32_ribbon_face_area_collapse(self):
+        for transverse in (1e-15, 1e-30):
+            with self.subTest(transverse=transverse):
+                case = guide(segments=1, twist_rad=0, width_profile=[1., 1.],
+                             control_points=[[4096. + i * .5e-4, i * transverse, i * 1e-14]
+                                             for i in range(4)])
+                with self.assertRaisesRegex(ValueError, 'degenerate geometry'):
+                    groom_cards.generate_geometry(case)
+                groom_cards.generate_geometry(dict(case, control_points=[
+                    [i * .5e-4, i * transverse, i * 1e-14] for i in range(4)]))
+
     def test_tube_twist_sampling(self):
         for section, sides in (('tube4', 4), ('tube6', 6)):
             for direction in (-1, 1):

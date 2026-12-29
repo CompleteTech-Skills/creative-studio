@@ -358,7 +358,9 @@ def generate_geometry(guide):
     for row in range(segments + 1):
         t = row / segments
         angle = twist * t
-        # Rounding the sampled angles can bring a step up to the side angle.
+        # Rounding sampled angles can push an individual step over its limit.
+        if sides == 1 and abs(angle - previous_angle) > math.pi:
+            raise ValueError('Ribbon twist exceeds half a turn per segment. Please increase segments.')
         if sides > 1 and abs(angle - previous_angle) >= side_angle:
             raise ValueError('Tube twist requires more segments')
         previous_angle = angle
@@ -452,6 +454,8 @@ def generate_geometry(guide):
     face_normals = _unscale_normals(crosses, scales)
     portable_normals = _unscale_normals(*_exact_face_crosses(portable, triangles))
     if (not np.isfinite(face_normals).all() or np.any(np.linalg.norm(face_normals, axis=1) <= 1e-12)
+            or not np.isfinite(portable_normals).all()
+            or np.any(np.linalg.norm(portable_normals, axis=1) <= 1e-12)
             or np.any(np.sum(face_normals * portable_normals, axis=1) <= 0)):
         raise ValueError('Guide produces degenerate geometry')
     _check_strip_triangles(rows, triangles)
