@@ -22,7 +22,7 @@ def build_liquid_inputs(*,frames=48,resolution=24,viscosity=0.,moving=False,stat
     boxes=[('inlet',[.36,.36,.36],[0,2.25,0])]
     if container:
         boxes += [('floor',[1.8,.1,1.8],[0,.05,0]),('left',[.1,1.,1.8],[-.85,.55,0]),
-            ('right',[.1,1.,1.8],[.85,.55,0]),('front',[1.8,1.,.1],[0,.55,-.85]),('back',[1.8,1.,.1],[0,.55,.85])]
+            ('right',[.1,1.,1.8],[.85,.55,0]),('front',[1.8,1.,.1],[0,.55,.85]),('back',[1.8,1.,.1],[0,.55,-.85])]
     if moving or stationary_paddle:boxes.append(('paddle',[.2,.6,1.2],[-.5,.45,0]))
     for identifier,size,translation in boxes:
         vertices,triangles=_box(size)

@@ -1349,6 +1349,63 @@ runpy.run_module('physics_liquid',run_name='__main__')
                 self.assertEqual(list((root/'moved').iterdir()),[])
                 if failure:self.assertFalse(destination.exists())
 
+    def test_cutaway_walls_face_review_camera(self):
+        world,_,_=build_liquid_inputs()
+        positions={body['id']:body['transform']['translation'] for body in world['bodies']}
+        # The camera is on canonical +X and +Z after the worker's basis change.
+        self.assertGreater(positions['right'][0],0)
+        self.assertLess(positions['left'][0],0)
+        self.assertGreater(positions['front'][2],0)
+        self.assertLess(positions['back'][2],0)
+
+    @unittest.skipUnless(sys.platform.startswith('linux'),'Procfs staging required')
+    def test_renamed_workspace_during_discovery_and_between_workers(self):
+        world,payloads,settings=build_liquid_inputs()
+        for timing in ('discovery','between'):
+            with self.subTest(timing=timing),tempfile.TemporaryDirectory() as name:
+                root=Path(name)
+                def move():
+                    workspace,=root.glob('.physics-demo-*')
+                    workspace.rename(root/'moved')
+                    workspace.mkdir()
+                    (workspace/'foreign').write_text('keep')
+                def discover(**kwargs):
+                    if timing=='discovery':move()
+                    return {}
+                def process(command,stage,*,label,**kwargs):
+                    self.assertEqual((stage/'inputs/project.json').read_bytes(),payloads['project.json'])
+                    if label=='simulate':
+                        staged_project(stage)
+                        if timing=='between':move()
+                    else:
+                        raise RuntimeError('reopen reached')
+                    return {}
+                with patch.object(core.BlenderBackend,'_discover',side_effect=discover), \
+                        patch.object(core,'_run_process',side_effect=process):
+                    with self.assertRaisesRegex(RuntimeError,'reopen reached'):
+                        simulate(world,payloads,root/'out',settings=settings)
+                foreign,=root.glob('.physics-demo-*/foreign')
+                self.assertEqual(foreign.read_text(),'keep')
+                self.assertEqual(list((root/'moved').iterdir()),[])
+                self.assertFalse((root/'out').exists())
+
+    @unittest.skipUnless(os.name=='posix','Process execution requires POSIX')
+    def test_nonzero_discovery_reports_discarded_logs(self):
+        world,payloads,settings=build_liquid_inputs()
+        with tempfile.TemporaryDirectory() as name:
+            executable=Path(name)/'fake-blender'
+            executable.write_text("#!/bin/sh\necho version-out\necho version-err >&2\nexit 2\n")
+            executable.chmod(0o700)
+            with self.assertRaises(core.BackendError) as error:
+                simulate(world,payloads,Path(name)/'out',settings=settings,executable=str(executable))
+            report=error.exception.report
+            self.assertEqual(report['process_exit_code'],2)
+            self.assertNotIn('preserved_workspace',report)
+            self.assertIn('version-out',report['stdout_tail'])
+            self.assertIn('version-err',report['stderr_tail'])
+            self.assertIn('discarded',report['message'])
+            self.assertFalse((Path(name)/'out').exists())
+
     @unittest.skipUnless(os.name=='posix','Liquid staging requires POSIX')
     def test_nonzero_worker_exit_reports_discarded_logs(self):
         world,payloads,settings=build_liquid_inputs()

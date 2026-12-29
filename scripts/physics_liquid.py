@@ -322,33 +322,41 @@ def simulate(world, source_payloads, destination, *, settings, executable=None, 
         core._write(path,payload)
         staged+=len(payload)
 
+    def discard_logs(exc):
+        exc.report.pop('preserved_workspace',None)
+        message=exc.report['message'].replace('inspect retained process logs.',
+            'the temporary workspace and process logs were discarded; see captured log tails.')
+        exc.report['message']=message
+        exc.args=(message,)
+
     result_info={}
 
     def build_files(stage_fd):
         nonlocal stage
-        # Blender needs a pathname; retain the private directory descriptor for
-        # verification, snapshotting and cleanup if that name is replaced.
-        held=os.fstat(stage_fd)
-        candidates=[]
-        for name in os.listdir(destination.parent):
-            try:
-                info=os.stat(destination.parent/name,follow_symlinks=False)
-            except FileNotFoundError:
-                continue
-            if os.path.samestat(held,info):
-                candidates.append(destination.parent/name)
-        core.require(len(candidates)==1,'PHYSICS_PUBLICATION_UNAVAILABLE',
-            'Private liquid workspace is no longer accessible.')
-        stage=candidates[0]
+        # This path is anchored to the held descriptor even in child processes.
+        # Procfs must expose the same inode to Blender; otherwise fail closed.
+        stage=Path('/proc')/str(os.getpid())/'fd'/str(stage_fd)
+        try:
+            accessible=os.path.samestat(os.stat(stage),os.fstat(stage_fd))
+        except OSError:
+            accessible=False
+        core.require(accessible,'PHYSICS_PUBLICATION_UNAVAILABLE',
+            'Private liquid workspace is not accessible through its descriptor.')
         pinned=core._DemoChild(stage_fd,'.')
         backend=core.BlenderBackend(executable)
-        identity=backend._discover(deadline=deadline,cancel_token=cancel_token)
+        try:
+            identity=backend._discover(deadline=deadline,cancel_token=cancel_token)
+        except core.BackendError as exc:
+            discard_logs(exc)
+            raise
         check_cancelled()
         core._remaining(deadline)
         identity={**identity,'solver_name':SOLVER_NAME,'solver_version':SOLVER_VERSION}
         for name,payload in source_payloads.items():
             core._write(stage/'inputs'/name,payload)
-        bundle,meshes,_,_=core._source_admission(stage/'inputs',world,project_manifest)
+        from rig_errors import directory_capability
+        with directory_capability(stage_fd) as capability:
+            bundle,meshes,_,_=core._source_admission(capability.path/'inputs',world,project_manifest)
         core.require(set(bundle['inventory'])==set(source_payloads),'PHYSICS_INPUTS','Source mapping must equal native dependency closure.')
         worker=Path(__file__).with_name('physics_liquid_worker.py').read_bytes()
         write_artifact('worker.py',worker)
@@ -360,7 +368,7 @@ def simulate(world, source_payloads, destination, *, settings, executable=None, 
         resources=[]
         for mode in ['simulate','reopen']:
             if mode=='reopen':
-                with core._Reader(stage) as reader:
+                with core._Reader(pinned) as reader:
                     report=core.parse(reader.read('liquid-report.json',1024*1024))
                     blend_hash=_baked_project_digest(report,reader.read('scene.blend',min(limit,budgets['bake_file_bytes'])))
                 job.update(mode=mode,expected_blend_sha256=blend_hash)
@@ -370,13 +378,9 @@ def simulate(world, source_payloads, destination, *, settings, executable=None, 
                     memory_bytes=min(2*1024**3,world['budgets']['memory_bytes']),
                     output_bytes=limit,cancel_token=cancel_token,label=mode))
             except core.BackendError as exc:
-                exc.report.pop('preserved_workspace',None)
-                message=exc.report['message'].replace('inspect retained process logs.',
-                    'the temporary workspace and process logs were discarded; see captured log tails.')
-                exc.report['message']=message
-                exc.args=(message,)
+                discard_logs(exc)
                 raise
-        with core._Reader(stage) as reader:
+        with core._Reader(pinned) as reader:
             verify_geometry(reader,world,vdb_sha256=report.get('vdb_sha256'),bobj_sha256=report.get('bobj_sha256'))
         manifest=dict(protocol=1,kind='hatch-native-liquid-cache',world_sha256=job['world_sha256'],
             settings_sha256=job['settings_sha256'],files=core._inventory(stage),backend=identity,resources=resources,project_manifest=project_manifest)

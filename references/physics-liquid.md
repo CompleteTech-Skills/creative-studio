@@ -88,6 +88,7 @@ faces and unused vertices from surface measurements and both motion checks.
 Jobs stage into an exclusive temporary destination and publish only after all
 checks pass. Existing destinations are preserved. Source closure, cache files,
 PNG dimensions, finite topology, resources and native version are checked.
+Execution requires Linux procfs with descriptor paths accessible to Blender; it fails closed when the pinned workspace is inaccessible.
 The process owner enforces deadlines, memory/output limits and cancellation.
 Both runs must report a measured peak RSS within budget and finish within
 one shared deadline. The cache manifest counts toward storage totals and must

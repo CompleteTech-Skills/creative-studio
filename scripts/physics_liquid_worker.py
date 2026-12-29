@@ -4,6 +4,7 @@ import gzip
 import struct
 import json
 import math
+import os
 from pathlib import Path
 import sys
 
@@ -164,8 +165,8 @@ def observe_initial_sources(scene,objects,bodies):
 
 
 def main():
-    root=Path(__file__).resolve().parent
-    arg=Path(sys.argv[sys.argv.index('--')+1]).resolve()
+    root=Path(os.path.abspath(__file__)).parent
+    arg=Path(os.path.abspath(sys.argv[sys.argv.index('--')+1]))
     if arg!=root/'liquid-job.json':raise ValueError('Unexpected liquid job path.')
     job=json.loads(arg.read_bytes())
     fields={'protocol','mode','expected_blend_sha256','world','settings','meshes','worker_sha256','world_sha256','settings_sha256',
