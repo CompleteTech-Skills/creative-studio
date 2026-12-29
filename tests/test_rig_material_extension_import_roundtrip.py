@@ -14,6 +14,36 @@ from rig_models import Geometry, Mesh, TextureImage
 
 
 class MaterialExtensionImportRoundtripTests(unittest.TestCase):
+    def assert_arrays_equal(self, actual, expected):
+        self.assertEqual(actual.keys(), expected.keys())
+        for key, array in expected.items():
+            np.testing.assert_array_equal(actual[key], array, strict=True, err_msg=key)
+
+    def assert_export_preserves_geometry(self, geometry, path):
+        original = deepcopy(geometry)
+        export_geometry(geometry, path)
+
+        self.assertEqual(len(geometry.meshes), len(original.meshes))
+        for mesh, before in zip(geometry.meshes, original.meshes):
+            self.assertEqual(mesh.id, before.id)
+            self.assertEqual(mesh.material, before.material)
+            self.assertEqual(mesh.name, before.name)
+            self.assertEqual(mesh.region, before.region)
+            self.assertEqual(mesh.source_node, before.source_node)
+            self.assertEqual(mesh.morph_defaults, before.morph_defaults)
+            np.testing.assert_array_equal(mesh.positions, before.positions, strict=True)
+            np.testing.assert_array_equal(mesh.triangles, before.triangles, strict=True)
+            self.assert_arrays_equal(mesh.attributes, before.attributes)
+            self.assertEqual(mesh.morphs.keys(), before.morphs.keys())
+            for target, attributes in before.morphs.items():
+                self.assert_arrays_equal(mesh.morphs[target], attributes)
+
+        self.assertEqual(geometry.materials, original.materials)
+        self.assertEqual(geometry.images, original.images)
+        self.assertEqual(geometry.textures, original.textures)
+        self.assertEqual(geometry.samplers, original.samplers)
+        self.assertEqual(geometry.extensions_used, original.extensions_used)
+
     def test_extensions_and_payloads_survive_import_and_reexport(self):
         clearcoat = {
             'clearcoatFactor': 0.63,
@@ -54,15 +84,12 @@ class MaterialExtensionImportRoundtripTests(unittest.TestCase):
             textures=[{'source': 0}],
             samplers=[{}],
         )
-        original = deepcopy((geometry.meshes[0].positions, geometry.meshes[0].triangles,
-                             geometry.meshes[0].attributes, geometry.materials, geometry.images,
-                             geometry.textures, geometry.samplers, geometry.extensions_used))
         expected_extensions = ['KHR_materials_clearcoat', 'KHR_texture_transform']
 
         with tempfile.TemporaryDirectory() as temporary:
             first_path = Path(temporary) / 'authored.glb'
             second_path = Path(temporary) / 'roundtrip.glb'
-            export_geometry(geometry, first_path)
+            self.assert_export_preserves_geometry(geometry, first_path)
             first = read_gltf(first_path).json
             self.assertEqual(first['extensionsUsed'], expected_extensions)
             self.assertEqual(first['materials'][0]['extensions']['KHR_materials_clearcoat'], clearcoat)
@@ -74,7 +101,7 @@ class MaterialExtensionImportRoundtripTests(unittest.TestCase):
 
             imported = load_character_model(first_path)
             self.assertEqual(imported.geometry.extensions_used, expected_extensions)
-            export_geometry(imported.geometry, second_path)
+            self.assert_export_preserves_geometry(imported.geometry, second_path)
             second = read_gltf(second_path).json
             self.assertEqual(second['extensionsUsed'], expected_extensions)
             roundtrip_clearcoat = second['materials'][0]['extensions']['KHR_materials_clearcoat']
@@ -84,19 +111,6 @@ class MaterialExtensionImportRoundtripTests(unittest.TestCase):
             self.assertEqual(transform['rotation'], 0.61)
             self.assertEqual(transform['scale'], [1.23, 0.84])
             self.assertEqual(transform['texCoord'], 1)
-
-        current = (geometry.meshes[0].positions, geometry.meshes[0].triangles,
-                   geometry.meshes[0].attributes, geometry.materials, geometry.images,
-                   geometry.textures, geometry.samplers, geometry.extensions_used)
-        for before, after in zip(original, current):
-            if isinstance(before, np.ndarray):
-                np.testing.assert_array_equal(after, before)
-            elif isinstance(before, dict) and any(isinstance(value, np.ndarray) for value in before.values()):
-                self.assertEqual(after.keys(), before.keys())
-                for key in before:
-                    np.testing.assert_array_equal(after[key], before[key])
-            else:
-                self.assertEqual(after, before)
 
 
 if __name__ == '__main__':
