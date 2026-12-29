@@ -38,6 +38,26 @@ Preset versions retain the same identity, a strictly increasing semantic version
 
 The v1 graph is a typed routing contract with bounded input/effect/output nodes, named ports, exactly one link per required input, matching RGBA/scalar/depth/vector/normal/matte/Cryptomatte types and no cycles. It does not execute nodes, infer conversion between color/data passes, or claim the Blender compositor mapping required by #252. `pass_contracts()` fixes depth as Euclidean camera distance in meters, motion vectors as pixels per frame (+X right/+Y up at document FPS), normals as canonical-world unit vectors and mattes as [0,1] coverage. Adapters must convert native passes explicitly or reject them; names alone cannot establish parity. Working color is explicitly scene-linear sRGB, alpha is explicit straight/premultiplied, and display encoding is separate. EXR requests reject PQ display encoding; actual color transformation remains backend work.
 
+## In-memory 3D LUT adapter
+
+`cinematics3d_lut.apply_lut(effect, pixels, table_bytes, *, input_encoding,
+output_encoding)` validates the cinematic LUT effect and verifies the supplied
+bytes against its `lut-file` reference before passing them to the existing
+LookDev 3D cube parser and tetrahedral evaluator. Both encoding declarations
+must be `linear-srgb`; the caller is responsible for the truth of those
+metadata declarations. No filesystem paths are read. The parser rejects 1D
+and malformed tables and clamps lookup coordinates to the declared domain.
+
+The adapter accepts finite float32 or float64 RGB or straight RGBA arrays,
+with 1 to 4,194,304 pixels. It returns a separate array, preserves alpha and
+interpolates RGB between the original and transformed values by the effect's
+strength. Disabled effects bypass the transform after the same validation.
+Image processing uses bounded blocks; the input and output arrays still occupy
+memory proportional to the image. Failures raise `RigError`. This numeric
+operation does not establish backend execution, a rendered result or approval.
+Run `python -m unittest discover -s tests -p test_rig_cinematics3d_lut.py -v`
+for the focused checks.
+
 ## Dependency graph and requirement-to-test map
 
 The executable integration sequence remains:
@@ -54,7 +74,7 @@ The executable integration sequence remains:
 | #242 baseline/compatibility / A2 | Evidence records original main, environment, schema/math, legacy production tests, unchanged legacy files and failed first environment attempt. |
 | #243 backend | Unavailable here; requires real process probing and trusted native worker integration. |
 | #244–#245 optics/motion | Registry/reference admission only; no blur or animated focus render proof. |
-| #246–#247 HDR/color | Explicit contracts/units; no EXR decoder, OCIO/LUT execution or pixel proof. |
+| #246–#247 HDR/color | Explicit contracts/units and an in-memory 3D LUT adapter; no EXR decoder, OCIO integration or rendered pixel proof. |
 | #248–#250 lens, volumes, materials | Typed requirements only; real scene/render integration and before/after pixel evidence remain open. |
 | #251–#253 passes/graph/mattes | Pass names and typed acyclic routing only; no multilayer EXR, Cryptomatte decoder or Blender compositor execution. |
 | #254 animated effects/transitions | Exact time representation only; interpolation and continuity execution remain open. |

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from contextlib import ExitStack, contextmanager, nullcontext
 from copy import deepcopy
+import errno
 import os
 from pathlib import Path
 import shutil
@@ -94,21 +95,48 @@ def _publish_revision_files(root, staged_files, rollback):
     # Even individual run subdirectories can be separate mounts. Finish all
     # copies before the first exclusive rename, with files closed for Windows.
     pending = []
-    for name, source in staged_files.items():
-        target = safe_path(root, name)
-        target.parent.mkdir(parents=True, exist_ok=True)
-        with tempfile.NamedTemporaryFile(dir=target.parent, prefix='.rig-save-', delete=False) as output:
-            temporary = Path(output.name)
-            original = os.fstat(output.fileno())
-            rollback.callback(_remove_if_owned, temporary, original)
-            with source.open('rb') as stream:
-                shutil.copyfileobj(stream, output)
-            output.flush()
-            os.fsync(output.fileno())
-        pending.append((temporary, target, original))
-    for temporary, target, original in pending:
-        _rename_no_replace(temporary, target)
-        rollback.callback(_remove_if_owned, target, original)
+    with ExitStack() as temporary_files:
+        for name, source in staged_files.items():
+            target = safe_path(root, name)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            with tempfile.NamedTemporaryFile(dir=target.parent, prefix='.rig-save-', delete=False) as output:
+                temporary = Path(output.name)
+                original = os.fstat(output.fileno())
+                temporary_files.callback(_remove_if_owned, temporary, original)
+                with source.open('rb') as stream:
+                    shutil.copyfileobj(stream, output)
+                output.flush()
+                os.fsync(output.fileno())
+            pending.append((temporary, target, original))
+        for temporary, target, original in pending:
+            # The rename can complete and still raise. Ownership protects a
+            # pre-existing destination if the rename never took place.
+            rollback.callback(_remove_if_owned, target, original)
+            _rename_no_replace(temporary, target)
+        temporary_files.pop_all()
+
+
+def _revision_stage(root):
+    try:
+        return tempfile.TemporaryDirectory(prefix='.rig-save-', dir=root.parent)
+    except OSError as exc:
+        if not isinstance(exc, PermissionError) and exc.errno != errno.EROFS:
+            raise
+        # An existing run and lock may be writable in a read-only parent.
+        # Keep staging out of the package inventory even with a custom TMPDIR.
+        fallback = Path(tempfile.gettempdir()).resolve()
+        if fallback.is_relative_to(root.resolve()):
+            raise
+        return tempfile.TemporaryDirectory(prefix='.rig-save-', dir=fallback)
+
+
+def _previous_manifest_active(path, previous):
+    try:
+        active = path.stat()
+    except OSError:
+        return False
+    return (active.st_ino != 0 and os.path.samestat(active, previous)
+            and active.st_mtime_ns == previous.st_mtime_ns and active.st_size == previous.st_size)
 
 
 _step_writer = local()
@@ -128,25 +156,31 @@ def _step_scope(rig=None, root=None):
 
 def save_rig(rig: RigAsset, *, bump=True, operation='save') -> dict:
     """Write immutable blobs first and atomically promote the one active manifest last."""
-    return _save_revision(rig, rig, bump=bump, operation=operation)
+    with _revision_writer(rig):
+        return _save_rig_locked(rig, bump=bump, operation=operation)
 
 
-def _save_revision(owner, rig, *, operation, bump=True, correction=None):
-    # Corrections edit a private copy. Check the original caller's identity
-    # and the actual destination, never just the path or the job status.
+@contextmanager
+def _revision_writer(rig):
     require(rig.root is not None, 'RIG_RUN', 'The rig needs a run directory.')
     pid, current, root = getattr(_step_writer, 'active', (None, None, None))
-    reuse = pid == os.getpid() and current is owner and root == owner.root == rig.root
-    # A second save during publication or rollback is an independent writer.
+    reuse = pid == os.getpid() and current is rig and root == rig.root
+    # Suspend reuse while a revision is in progress, including during rollback.
     with _step_scope(), (nullcontext() if reuse else job_lock(rig.root)):
-        return _save_rig_locked(rig, bump=bump, operation=operation, _correction=correction)
+        yield reuse
 
 
 def _save_rig_locked(rig: RigAsset, *, bump=True, operation='save', _correction=None) -> dict:
     """Caller holds the run lock or owns a private import stage."""
     # Keep the lock through rollback and job publication. Another save could
     # otherwise commit a blob that this one still owns and may remove.
-    root = Path(rig.root);old = read_json(root/'rig.json') if (root/'rig.json').exists() else None
+    root = Path(rig.root)
+    manifest_path = root/'rig.json'
+    try:
+        previous_manifest = manifest_path.stat()
+    except FileNotFoundError:
+        previous_manifest = None
+    old = read_json(manifest_path) if previous_manifest is not None else None
     if _correction is not None:
         # Direct callers may have prepared the edit before another writer committed.
         require(old and bump and _correction['expected_sha256'] == rig_signature(old),
@@ -164,13 +198,19 @@ def _save_rig_locked(rig: RigAsset, *, bump=True, operation='save', _correction=
                                             [*old['provenance']['ancestry'], rig_signature(old)][-1000:])
     # Imports already have a private run. For edits, keep proposed files outside
     # the entire tree that package_rig inventories until all checks pass.
-    with ExitStack() as rollback:
-        with (tempfile.TemporaryDirectory(prefix='.rig-save-', dir=root.parent) if old else nullcontext(root)) as stage:
+    rollback = ExitStack()
+    try:
+        with (_revision_stage(root) if old else nullcontext(root)) as stage:
             payload, staged_files = _prepare_revision(root, Path(stage), rig, manifest, old, bump, _correction)
             if old:
                 _publish_revision_files(root, staged_files, rollback)
-        atomic_bytes(root/'rig.json', payload)
-        rollback.pop_all()
+        atomic_bytes(manifest_path, payload)
+    except BaseException:
+        # Replacing the manifest commits the revision even if atomic_bytes
+        # subsequently raises. Keep the blobs if we cannot confirm rollback is safe.
+        if previous_manifest is not None and _previous_manifest_active(manifest_path, previous_manifest):
+            rollback.close()
+        raise
     rig.manifest = manifest
     if (root/'job.json').exists():
         job=read_json(root/'job.json')

@@ -27,10 +27,11 @@ from test_rig_gate import GROUPS
 
 
 class RigOperationsGateTests(unittest.TestCase):
-    def test_operations_gate_includes_bridge_and_director_suites(self):
+    def test_operations_gate_includes_package_bridge_and_director_suites_once(self):
         operations = GROUPS['operations-archive']
-        self.assertIn('test_rig_2d_bridge.py', operations)
-        self.assertIn('test_rig_director_assets.py', operations)
+        for suite in ('test_rig_package_portability.py', 'test_rig_restore_errors.py', 'test_rig_2d_bridge.py',
+                      'test_rig_director_assets.py', 'test_rig_director_scene.py', 'test_rig_director_scene_binding.py'):
+            self.assertEqual(operations.count(suite), 1, suite)
 
 
 class RigWorkflowTests(unittest.TestCase):
@@ -207,6 +208,37 @@ class RigWorkflowTests(unittest.TestCase):
         self.assertEqual(result['status'], 'succeeded')
         self.assertEqual(load_rig(root).manifest['limits']['attempts'], 2)
 
+    def test_configure_existing_run_in_read_only_parent(self):
+        from rig_operations import mutate
+
+        root = self.rig.root
+        parent = root.parent
+        lock = parent / ('.' + root.name + '.rig.lock')
+        self.assertTrue(lock.is_file())
+        if os.name == 'posix':
+            self.addCleanup(parent.chmod, parent.stat().st_mode & 0o777)
+            parent.chmod(0o555)
+        simulate_denial = os.name != 'posix' or os.access(parent, os.W_OK)
+        mkdir = tempfile.mkdtemp
+
+        def mkdtemp(suffix=None, prefix=None, dir=None):
+            # Exercise the same refusal on Windows and under a privileged user.
+            if simulate_denial and dir is not None and Path(dir) == parent:
+                raise PermissionError('Parent does not allow a new directory')
+            return mkdir(suffix, prefix, dir)
+
+        with patch('tempfile.mkdtemp', mkdtemp), \
+             patch.object(rig_jobs, '_prepare_revision', wraps=rig_jobs._prepare_revision) as prepare:
+            result = mutate(root, 'configure', {'limits': {'attempts': 2}})
+        stage = prepare.call_args.args[1]
+        self.assertFalse(stage.resolve().is_relative_to(root.resolve()))
+        self.assertFalse(stage.exists())
+        self.assertEqual(result['status'], 'succeeded')
+        reopened = load_rig(root)
+        self.assertEqual(reopened.manifest['revision'], self.rig.manifest['revision'] + 1)
+        self.assertEqual(reopened.manifest['limits']['attempts'], 2)
+        self.assertEqual(read_json(root / 'job.json')['rig_sha256'], rig_signature(reopened.manifest))
+
     def test_custom_step_saves_revision_and_caches_reopened_signature(self):
         root = self.rig.root
 
@@ -242,7 +274,8 @@ class RigWorkflowTests(unittest.TestCase):
         def correct(rig):
             apply_rig_corrections(rig, correction)
 
-        result = run_step(self.rig.root, 'edit', {}, correct, status='animation-ready')
+        with patch('rig_corrections.load_rig', side_effect=AssertionError('The step already loaded the rig')):
+            result = run_step(self.rig.root, 'edit', {}, correct, status='animation-ready')
         reopened = load_rig(self.rig.root)
         self.assertIn(0, reopened.weights['strip'].locked)
         self.assertEqual(result['rig_sha256'], rig_signature(reopened.manifest))
@@ -596,12 +629,31 @@ class RigWorkflowTests(unittest.TestCase):
         self.assertEqual(read_json(evidence), report)
         self.assertEqual(sha256(original), report['screenshot_sha256'])
 
+    def test_retained_viewer_before_comparison_support_is_complete(self):
+        from rig_viewer import review_ui_complete
+        retained = Path(__file__).resolve().parents[1]/'examples/rig-3d/humanoid/review-ui'
+        self.assertTrue(review_ui_complete(retained))
+
+    def test_retained_viewer_requires_picking_only_when_imported(self):
+        from rig_viewer import create_review_ui, review_ui_complete
+        retained = self.rig.root/'review-ui'
+        create_review_ui(self.rig, retained)
+        (retained/'viewer-picking.js').unlink()
+        self.assertTrue(review_ui_complete(retained))
+        with (retained/'viewer.js').open('a', encoding='utf-8') as entry:
+            entry.write("\nimport './viewer-picking.js'\n")
+        self.assertFalse(review_ui_complete(retained))
+
     def test_demo_verification_links_only_complete_retained_viewers(self):
         import verify_rig_demos
         from rig_viewer import create_review_ui
         rig = self.rig
         retained = rig.root/'review-ui'
         create_review_ui(rig, retained)
+        # Simulate a bundle generated before the standalone analysis modules shipped.
+        (retained/'viewer-picking.js').unlink()
+        (retained/'viewer-pose-deltas.js').unlink()
+        (retained/'viewer-boundaries.js').unlink()
         rig.clips.update({str(i): rig.clips['bend'] for i in range(6)})
         def build(asset, destination):
             destination.mkdir()
@@ -619,7 +671,7 @@ class RigWorkflowTests(unittest.TestCase):
              patch('rig_viewer.create_review_ui', side_effect=build), \
              patch('rig_browser.verify_browser', side_effect=compare):
             for missing in ('index.html', 'character.glb', 'review.json', 'viewer.js',
-                            'vendor/build/three.core.min.js', None):
+                            'viewer-comparison.js', 'viewer-ik.js', 'vendor/build/three.core.min.js', None):
                 with self.subTest(missing=missing):
                     if missing:
                         path = retained/missing

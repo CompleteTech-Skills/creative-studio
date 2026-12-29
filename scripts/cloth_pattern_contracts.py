@@ -175,17 +175,37 @@ def dart_edges(dart):
     return [(index, count - 1 - index) for index in range(count // 2)]
 
 
+def _cylinder_span(start, end, radius):
+    """Signed arc modulo one turn and its rounding uncertainty in meters."""
+    circumference = math.tau * radius
+    span = end - start
+    arc = math.remainder(span, circumference)
+    turns = abs(round(span / circumference))
+    # Allow for stored endpoints, subtraction and repeated circumference error.
+    error = (math.ulp(start) + math.ulp(end) + math.ulp(span)) / 2 + turns * math.ulp(circumference)
+    return (0. if abs(arc) <= error else arc), error
+
+
 def place_point(placement, point):
     """Return where a pattern point starts: meters from the anchor, in the canonical axes."""
     x, y = (value - origin for value, origin in zip(point, placement['pattern_origin_m']))
     radius = placement['cylinder_radius_m']
     # The cylinder is unrolled onto the pattern, so wrapping stretches nothing.
-    x, z = (x, 0.) if radius is None else (radius * math.sin(x / radius), radius * math.cos(x / radius))
-    i, j, k, w = placement['rotation']
-    turn = (2 * (j * z - k * y), 2 * (k * x - i * z), 2 * (i * y - j * x))
-    turned = (x + w * turn[0] + j * turn[2] - k * turn[1], y + w * turn[1] + k * turn[0] - i * turn[2],
-              z + w * turn[2] + i * turn[1] - j * turn[0])
+    z = 0.
+    if radius is not None:
+        arc, _ = _cylinder_span(placement['pattern_origin_m'][0], point[0], radius)
+        angle = arc / radius
+        x, z = radius * math.sin(angle), radius * math.cos(angle)
+    turned = _rotate(placement['rotation'], (x, y, z))
     return tuple(a + b for a, b in zip(turned, placement['translation_m']))
+
+
+def _rotate(rotation, vector):
+    x, y, z = vector
+    i, j, k, w = rotation
+    turn = (2 * (j * z - k * y), 2 * (k * x - i * z), 2 * (i * y - j * x))
+    return (x + w * turn[0] + j * turn[2] - k * turn[1], y + w * turn[1] + k * turn[0] - i * turn[2],
+            z + w * turn[2] + i * turn[1] - j * turn[0])
 
 
 def _check(condition, code, message, where, **details):
@@ -281,22 +301,24 @@ def _unique(items, where):
         seen.add(item['id'])
 
 
-def _same_length(points_a, points_b, pairs, ease, where):
-    def within_allowance(lengths):
-        limit = min(lengths) * (1 + ease) + LENGTH_TOLERANCE_M
-        return max(lengths) <= limit + _BOUNDARY_EPS
+def lengths_within_allowance(lengths, ease):
+    """Apply the seam length allowance, including the contract's rounding margin."""
+    limit = min(lengths) * (1 + ease) + LENGTH_TOLERANCE_M
+    return max(lengths) <= limit + _BOUNDARY_EPS
 
+
+def _same_length(points_a, points_b, pairs, ease, where):
     side_a, side_b = [], []
     for a, b in pairs:
         lengths = [math.dist(points[edge], points[(edge + 1) % len(points)])
                    for points, edge in ((points_a, a), (points_b, b))]
-        _check(within_allowance(lengths), 'SEAM_LENGTH',
+        _check(lengths_within_allowance(lengths, ease), 'SEAM_LENGTH',
                f'Edge {a} is sewn to edge {b}, but their lengths differ too much.', where,
                expected=dict(max_ease_fraction=ease), observed=lengths)
         side_a.append(lengths[0])
         side_b.append(lengths[1])
     totals = [math.fsum(side_a), math.fsum(side_b)]
-    _check(within_allowance(totals), 'SEAM_LENGTH',
+    _check(lengths_within_allowance(totals, ease), 'SEAM_LENGTH',
            'The two sides differ too much in total length.', where,
            expected=dict(max_ease_fraction=ease), observed=totals)
 

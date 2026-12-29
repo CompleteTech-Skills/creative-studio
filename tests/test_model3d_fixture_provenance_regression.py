@@ -729,6 +729,72 @@ class FixtureProvenanceRegression(unittest.TestCase):
                 save_rig(rig)
         self.assert_run_and_package(rig.root, before)
 
+    def test_interrupt_after_manifest_replacement_keeps_revision_readable(self):
+        rig = self.approved_fixture()
+        old = rig.manifest
+        rig.geometry.meshes[0].name = 'edited strip'
+        rig.weights['strip'].locked = np.array([0], dtype=np.uint32)
+        rig.clips['bend']['fps'] += 1
+        replace = os.replace
+
+        def interrupt_after_replace(source, target):
+            replace(source, target)
+            if target == rig.root / 'rig.json':
+                raise KeyboardInterrupt
+
+        with patch('os.replace', interrupt_after_replace), self.assertRaises(KeyboardInterrupt):
+            save_rig(rig)
+        reopened = load_rig(rig.root)
+        self.assertEqual(reopened.manifest['revision'], old['revision'] + 1)
+        self.assertEqual(reopened.geometry.meshes[0].name, 'edited strip')
+        self.assertEqual(reopened.weights['strip'].locked.tolist(), [0])
+        self.assertEqual(reopened.clips['bend'], rig.clips['bend'])
+        snapshot = rig.root / 'rig/revisions' / f'{old["revision"]:06d}-{rig_signature(old)}.json'
+        self.assertEqual(read_json(snapshot), old)
+
+    def test_save_preserves_published_files_when_commit_outcome_is_unknown(self):
+        rig = self.approved_fixture()
+        before = run_files(rig.root)
+        rig.clips['bend']['fps'] += 1
+        manifest_path = rig.root / 'rig.json'
+        stat = Path.stat
+        replace = os.replace
+        attempted = False
+
+        def fail_manifest(source, target):
+            nonlocal attempted
+            if target == manifest_path:
+                attempted = True
+                raise OSError('manifest replacement failed')
+            replace(source, target)
+
+        def check_manifest(path, *args, **kwargs):
+            if attempted and path == manifest_path:
+                raise PermissionError('Cannot confirm active manifest')
+            return stat(path, *args, **kwargs)
+
+        with patch('os.replace', fail_manifest), patch.object(Path, 'stat', check_manifest):
+            with self.assertRaisesRegex(OSError, 'manifest replacement failed'):
+                save_rig(rig)
+        self.assertEqual(load_rig(rig.root).manifest, rig.manifest)
+        after = run_files(rig.root)
+        self.assertCountEqual([Path(name).parent.as_posix() for name in after.keys() - before.keys()],
+                              ['animations', 'rig/revisions'])
+
+    def test_interrupt_after_blob_rename_rolls_back_uncommitted_files(self):
+        rig = self.approved_fixture()
+        before = run_files(rig.root)
+        rig.clips['bend']['fps'] += 1
+
+        def interrupt_after_rename(source, target):
+            _rename_no_replace(source, target)
+            if target.parent == rig.root / 'animations':
+                raise KeyboardInterrupt
+
+        with patch('rig_jobs._rename_no_replace', interrupt_after_rename), self.assertRaises(KeyboardInterrupt):
+            save_rig(rig)
+        self.assert_run_and_package(rig.root, before)
+
     def test_overlapping_saves_cannot_reuse_uncommitted_fixture_geometry(self):
         first, marked_bytes = self.legacy_fixture_at_archive_limit()
         second = load_rig(first.root)

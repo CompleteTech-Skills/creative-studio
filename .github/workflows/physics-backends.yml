@@ -2,15 +2,17 @@ name: Trusted physics backend lifecycle
 
 on:
   pull_request:
-  push:
-    branches: [main]
+  schedule:
+    # main only receives commits whose pull request was tested on the latest main.
+    # Two full runs a week catch changes in runners and downloads and keep caches warm.
+    - cron: '17 6 * * 1,4'
   workflow_dispatch:
 
 permissions:
   contents: read
 
 concurrency:
-  group: physics-backends-${{ github.ref }}
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || format('run-{0}', github.run_id) }}
   cancel-in-progress: true
 
 defaults:

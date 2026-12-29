@@ -1028,12 +1028,26 @@ def mux_video(output_dir, *, filename="review.mp4", ffmpeg=None, ffprobe=None):
         raise ValueError("review mux supports .mp4; PNG/WAV retain lossless RGBA/PCM masters")
     fps = fps_fraction(manifest["fps"])
     temporary = target.with_name(target.stem+".partial.mp4")
+    # Choose by encoded height, including the one-pixel pad required by yuv420p.
+    height = manifest["resolution"][1]
+    matrix = "bt709" if height + height % 2 >= 720 else "smpte170m"
+    expected_color = {"color_range": "tv", "color_space": matrix,
+                      "color_transfer": "iec61966-2-1", "color_primaries": "bt709"}
+    # Bound the image input at the end of the requested frame sequence.
+    # An output frame limit can stop audio consumption early on older FFmpeg.
+    input_us = round(Fraction(manifest["frame_count"], 1)/fps*1000000)
+    input_duration = f"{input_us//1000000}.{input_us%1000000:06d}"
     command = [str(executable), "-hide_banner", "-loglevel", "error", "-nostdin", "-y",
                "-framerate", f"{fps.numerator}/{fps.denominator}", "-start_number", "0",
-               "-i", str(output_dir/"frames/%06d.png"), "-i", str(output_dir/manifest["audio"]["path"]),
-               "-map", "0:v:0", "-map", "1:a:0", "-frames:v", str(manifest["frame_count"]),
+               "-t", input_duration, "-i", str(output_dir/"frames/%06d.png"),
+               "-i", str(output_dir/manifest["audio"]["path"]),
+               "-map", "0:v:0", "-map", "1:a:0",
                "-c:v", "libx264", "-preset", "veryfast", "-crf", "18", "-pix_fmt", "yuv420p",
-               "-vf", "pad=ceil(iw/2)*2:ceil(ih/2)*2", "-c:a", "aac", "-b:a", "160k",
+               "-vf", ("pad=ceil(iw/2)*2:ceil(ih/2)*2,"
+                       f"scale=in_range=pc:out_range=tv:out_color_matrix={matrix},format=yuv420p"),
+               "-color_range", "tv", "-colorspace", matrix,
+               "-color_primaries", "bt709", "-color_trc", "iec61966-2-1",
+               "-c:a", "aac", "-b:a", "160k",
                "-threads", "1", "-map_metadata", "-1", "-fflags", "+bitexact", "-flags:v", "+bitexact",
                "-movflags", "+faststart", str(temporary)]
     result = subprocess.run(command, capture_output=True, text=True, timeout=300)
@@ -1049,6 +1063,8 @@ def mux_video(output_dir, *, filename="review.mp4", ffmpeg=None, ffprobe=None):
     audios = [x for x in data["streams"] if x["codec_type"] == "audio"]
     if len(videos) != 1 or len(audios) != 1 or int(videos[0].get("nb_read_frames", -1)) != manifest["frame_count"]:
         raise ValueError("encoded review movie has incorrect video/audio stream or frame count")
+    if any(videos[0].get(key) != value for key, value in expected_color.items()):
+        raise ValueError("encoded review movie has incorrect color tags")
     if Fraction(videos[0]["avg_frame_rate"]) != fps:
         raise ValueError("encoded review movie FPS does not match production contract")
     expected = float(Fraction(manifest["frame_count"], 1)/fps)
