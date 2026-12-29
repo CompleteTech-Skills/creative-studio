@@ -312,6 +312,12 @@ class ContractTests(unittest.TestCase):
                         self.rejects(changed, 'PANO360_CAMERA', '/camera/kind')
 
     def test_horizon(self):
+        guide = (ROOT / 'references/camera3d-stereo-contracts.md').read_text(encoding='utf-8')
+        self.assertIn('For mono, use the fixed measured tilt of existing images.', guide)
+        self.assertIn('For stereo, use the measured tilt to level a rig before rendering.', guide)
+        self.assertIn('Refuse a stereo leveling\nrequest when only finished images are available', guide)
+        for layout in ('equirectangular_2_1', 'stereo_tb'):
+            validate_contract(pano(layout, camera=None, horizon=dict(level=True, tilt_rad=dict(pitch=.1, roll=-.2))))
         for (layout, projection), value in PANORAMAS.items():
             with self.subTest(layout=layout, projection=projection):
                 other = dict(level=False, tilt_rad=None) if value['horizon'] is None else None

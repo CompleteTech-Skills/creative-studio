@@ -200,7 +200,7 @@ When `level` is true, resolve one tilt source per frame.
 | --- | --- | --- |
 | Camera or rig reference | null | Use the camera rotation. Follow a rig to its camera, using the caller's camera if the rig leaves it null. |
 | null | null | Use the caller's camera rotation, including animation. |
-| null | pitch and roll | Use the fixed measured tilt of existing images. |
+| null | pitch and roll | For mono, use the fixed measured tilt of existing images. For stereo, use the measured tilt to level a rig before rendering. |
 
 A camera or rig reference together with explicit tilt is invalid when leveling.
 When `level` is false, `tilt_rad` may record a measured tilt or be null.
@@ -210,7 +210,9 @@ axis, which points back at the viewer: positive raised the camera's right side. 
 first, so a level direction `v` lies at `Rz(-roll) Rx(-pitch) v` in the tilted images.
 
 Level a stereo panorama by turning the rig before it renders. Turning two finished images
-would tilt the line between the eyes and add vertical disparity.
+would tilt the line between the eyes and add vertical disparity. Refuse a stereo leveling
+request when only finished images are available and there is no rig that can be leveled
+before rendering, even when measured tilt is supplied.
 
 ### Checks for consumers
 

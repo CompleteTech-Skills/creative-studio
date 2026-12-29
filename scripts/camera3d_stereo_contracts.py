@@ -358,7 +358,20 @@ def validate_request(value):
     """Validate a decoded standalone request and return ordinary JSON numbers."""
     _check_decimal_overflow(value, '/')
     if isinstance(value, dict) and value.get('kind') in KINDS:
-        _convert_numbers(value, _REQUESTS[value['kind']])
+        try:
+            _convert_numbers(value, _REQUESTS[value['kind']])
+        except RigError as exc:
+            message = exc.report['message']
+            if exc.report['code'] != 'STEREO_SCHEMA':
+                raise
+            field = exc.report['asset'].lstrip('/').replace('/', '.')
+            if message == 'Expected a whole number.':
+                message = 'must be an integer'
+            elif message.startswith('Number violates '):
+                message = 'violates ' + message[len('Number violates '):].rstrip('.')
+            else:
+                message = message.rstrip('.')
+            raise ValueError('Stereo schema: ' + field + ' ' + message) from None
     return validate(value)
 
 

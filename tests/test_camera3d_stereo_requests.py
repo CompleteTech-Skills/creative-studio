@@ -157,6 +157,21 @@ class StereoContractsTests(unittest.TestCase):
                                              '--file', str(path)], capture_output=True, text=True)
                     self.assertEqual(result.returncode == 0, valid, result.stderr)
 
+    def test_cli_decimal_errors_name_the_field(self):
+        cases = ((pano(width=200.5), 'Stereo schema: width must be an integer'),
+                 (rig(ipd_m=1000000000.5), 'Stereo schema: ipd_m violates maximum'),
+                 (rig(ipd_m=-0.5), 'Stereo schema: ipd_m violates exclusiveMinimum'))
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'spec.json'
+            for value, message in cases:
+                with self.subTest(message=message):
+                    path.write_text(json.dumps(value), encoding='utf-8')
+                    result = subprocess.run([sys.executable, '-S', str(CLI), 'validate',
+                                             '--file', str(path)], capture_output=True, text=True)
+                    self.assertEqual(result.returncode, 1)
+                    self.assertEqual(result.stdout, '')
+                    self.assertEqual(result.stderr.strip(), 'Validation failed: ' + message)
+
     def test_cli_overflow_keeps_standalone_error(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / 'spec.json'
