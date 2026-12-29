@@ -58,6 +58,25 @@ class BridgeReceiptMatrixAcceptance(unittest.TestCase):
     def validate(self, receipt, profile=None):
         return validate_receipt(receipt, self.request, profile or self.profile, {'rest', 'leap'})
 
+    def assert_z_rotation_basis(self, matrix):
+        for column, expected in enumerate(((0, 1, 0), (-1, 0, 0), (0, 0, 1))):
+            self.assertEqual(tuple(matrix[row][column] for row in range(3)), expected)
+
+    def test_basis_oracle_rejects_rotation_with_same_row_sums(self):
+        other_rotation = [
+            [0, 0, -1, 3],
+            [0, 1, 0, -2],
+            [1, 0, 0, 5],
+            [0, 0, 0, 1],
+        ]
+        candidate = copy.deepcopy(self.receipt)
+        candidate['view_matrix'] = other_rotation
+        self.assertIs(self.validate(candidate), candidate)
+        self.assertAlmostEqual(self.determinant3(other_rotation), 1.0)
+        self.assertEqual([sum(row[:3]) for row in other_rotation[:3]], [-1, 1, 1])
+        with self.assertRaises(AssertionError):
+            self.assert_z_rotation_basis(other_rotation)
+
     def test_rotation_translation_and_invalid_matrices_with_unchanged_bindings(self):
         # +90 degrees about Z maps x to y, y to -x; translation is (3, -2, 5).
         rotation_translation = [
@@ -85,7 +104,7 @@ class BridgeReceiptMatrixAcceptance(unittest.TestCase):
                 if name == 'valid-rotation-translation':
                     self.assertAlmostEqual(self.determinant3(matrix), 1.0)
                     # Verify the transformed basis and translation numerically, independently.
-                    self.assertEqual([sum(matrix[r][c] * 1 for c in range(3)) for r in range(3)], [-1, 1, 1])
+                    self.assert_z_rotation_basis(matrix)
                     self.assertEqual([matrix[r][3] for r in range(3)], [3, -2, 5])
                 elif name == 'reflection':
                     self.assertAlmostEqual(self.determinant3(matrix), -1.0)
