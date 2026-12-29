@@ -685,7 +685,7 @@ def measure_wav(path):
 
 @contextmanager
 def audio_stage(parent):
-    """Keep each WAV private until publication, preserving the outcome on cleanup errors."""
+    """Stage a private WAV under the resolved publication parent."""
     directory = tempfile.TemporaryDirectory(prefix='.audio-', dir=parent)
     try:
         yield Path(directory.name) / 'mix.wav'
@@ -717,22 +717,24 @@ def master_wav(path, destination, *, target_lufs=None, ceiling_dbfs=None):
 
     def use(signal):
         try:
-            _need(not os.path.lexists(destination), 'AUDIO_DESTINATION',
-                  'The destination already exists; choose a new path.')
             destination.parent.mkdir(parents=True, exist_ok=True)
-            stage = stack.enter_context(audio_stage(destination.parent))
+            # Resolve before tempfile can collapse '..' across a symlink.
+            output = destination.parent.resolve(strict=True) / destination.name
+            _need(not os.path.lexists(output), 'AUDIO_DESTINATION',
+                  'The destination already exists; choose a new path.')
+            stage = stack.enter_context(audio_stage(output.parent))
             receipt = master(signal, stage, settings)
-            return stage, {'ok': True, **_shape(signal), 'sha256': sha256(stage),
-                           'mastering': receipt, 'listened': False}
+            return stage, output, {'ok': True, **_shape(signal), 'sha256': sha256(stage),
+                                   'mastering': receipt, 'listened': False}
         except (OSError, RuntimeError):
             pass
         raise output_error()
 
     try:
         with ExitStack() as stack:
-            stage, result = _with_wave(path, use)
+            stage, output, result = _with_wave(path, use)
             # open_local_file checks the source again as _with_wave exits.
-            _rename_no_replace(stage, destination)
+            _rename_no_replace(stage, output)
             return result
     except (OSError, RuntimeError):
         pass

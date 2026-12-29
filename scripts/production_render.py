@@ -1242,6 +1242,7 @@ def mix_audio(root, tracks, output, frame_count, fps, sample_rate=48000, channel
                          "gain": gain, "id": track.get("id", "audio-" + str(len(prepared)))})
     output = _wav_path(output, destination=True)
     output.parent.mkdir(parents=True, exist_ok=True)
+    output = output.parent.resolve(strict=True) / output.name
     clipped = 0
     with audio_stage(output.parent) as temporary, ExitStack() as stack:
         for entry in prepared:

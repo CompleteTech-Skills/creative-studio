@@ -841,6 +841,31 @@ class AudioDspTests(unittest.TestCase):
         self.assertEqual('AUDIO_INPUT', self.failure('measure', '--input', 'a\0b.wav'))
 
     if os.name == 'posix':
+        def test_wav_publication_through_a_directory_symlink_followed_by_dot_dot(self):
+            source = write_wav(self.home / 'source.wav', [100, -100] * 100)
+            tracks = [{'file': {'path': source.name, 'sha256': file_hash(source)}}]
+            for mode in ('master', 'plain-mix', 'mastered-mix'):
+                with self.subTest(mode=mode):
+                    work = self.home / mode / 'work'
+                    exports = self.home / mode / 'exports'
+                    session = exports / 'session'
+                    work.mkdir(parents=True)
+                    session.mkdir(parents=True)
+                    link = work / 'link'
+                    link.symlink_to(session, target_is_directory=True)
+                    destination = link / '..' / 'take.wav'
+
+                    if mode == 'master':
+                        result = dsp.master_wav(source, destination, ceiling_dbfs=-1)
+                    else:
+                        settings = {'ceiling_dbfs': -1} if mode == 'mastered-mix' else None
+                        result = self.mix(destination, tracks, mastering=settings)
+
+                    published = exports / destination.name
+                    self.assertCountEqual(work.iterdir(), [link])
+                    self.assertCountEqual(exports.iterdir(), [session, published])
+                    self.assertEqual(file_hash(published), result['sha256'])
+
         def test_standalone_wav_round_trip_with_local_names(self):
             source = write_wav(self.home / 'source.wav', tone(440, 12000, .05, 48000), rate=48000)
             for name in ('aux.wav', 'take:2?.wav', r'side\track.wav', 'mix.wav.', 'mix.wav '):
