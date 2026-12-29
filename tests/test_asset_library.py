@@ -10,6 +10,7 @@ from pathlib import Path
 import sqlite3
 import stat
 import subprocess
+import sys
 from types import SimpleNamespace
 import tempfile
 import threading
@@ -719,6 +720,43 @@ class AssetLibraryTests(unittest.TestCase):
             original_filename='triangle.obj', acquired_at='2026-02-30T00:00:00Z', author='Test author')]
         with self.assertRaises(RigError):
             validate(bad_provenance, 'AssetProvenance')
+
+    def test_asset_library_demo_cli_success_and_existing_destination_rejection(self):
+        destination = self.root / 'cli-library'
+        command = [sys.executable, str(ROOT / 'scripts' / 'demonstrate_asset_library.py'),
+                   '--destination', str(destination)]
+
+        success = subprocess.run(command, capture_output=True, text=True, timeout=30)
+        self.assertEqual(success.returncode, 0, success.stderr)
+        result = json.loads(success.stdout)
+        self.assertEqual(result['schema_version'], 1)
+        self.assertTrue(result['fixture'])
+        self.assertTrue(result['payload_verified'])
+
+        before = {path.relative_to(destination): path.read_bytes()
+                  for path in destination.rglob('*') if path.is_file()}
+        rejected = subprocess.run(command, capture_output=True, text=True, timeout=30)
+        self.assertNotEqual(rejected.returncode, 0)
+        self.assertEqual(rejected.stdout, '')
+        self.assertIn('[LIBRARY_ROOT]', rejected.stderr)
+        self.assertNotIn('Traceback', rejected.stderr)
+        self.assertNotIn(str(self.root), rejected.stderr)
+        after = {path.relative_to(destination): path.read_bytes()
+                 for path in destination.rglob('*') if path.is_file()}
+        self.assertEqual(after, before)
+
+    def test_demo_reports_unreadable_manifest_before_creating_a_library(self):
+        import demonstrate_asset_library as demo
+        from io import StringIO
+
+        destination = self.root / 'unused'
+        with patch.object(sys, 'argv', ['demo', '--destination', str(destination)]), \
+             patch.object(demo, '__file__', str(self.root / 'scripts' / 'demo.py')), \
+             patch.object(sys, 'stderr', new_callable=StringIO) as errors:
+            self.assertEqual(demo.main(), 1)
+        self.assertIn('[LIBRARY_SOURCE]', errors.getvalue())
+        self.assertNotIn(str(self.root), errors.getvalue())
+        self.assertFalse(destination.exists())
 
     def test_original_creation_time_is_stable_across_versions(self):
         self.register()

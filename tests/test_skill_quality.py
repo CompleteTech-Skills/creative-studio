@@ -48,8 +48,8 @@ def troubleshooting_row(code):
 class SkillQuality(unittest.TestCase):
     def test_description_is_short_and_says_when_to_use_the_skill(self):
         description = re.search(r"^description: (.+)$", FRONTMATTER, re.MULTILINE).group(1)
-        self.assertLessEqual(len(description), 200)
-        self.assertRegex(description, r"\b[Uu]se\b")
+        self.assertLessEqual(len(description), 150)
+        self.assertRegex(description[:57], r"\b[Uu]se\b.*\b2D\b.*\b3D\b")
         self.assertIn("Does not install or publish implicitly", description)
 
     def test_description_covers_supported_uses(self):
@@ -57,6 +57,18 @@ class SkillQuality(unittest.TestCase):
         for use in ("pictograms", "stimuli", "cursors", "craft grids"):
             with self.subTest(use=use):
                 self.assertIn(use, description)
+
+    def test_optional_run_script_examples_match_working_cli_commands(self):
+        examples = section("Available Scripts").partition("### Examples")[2]
+        self.assertIn("If your harness provides `run_script`", examples)
+        for script, args in (("scripts/doctor.py", []), ("scripts/hatch.py", ["styles", "--search", "ink"])):
+            with self.subTest(script=script):
+                self.assertIn(f'run_script("{script}", {json.dumps(args)})', examples)
+                self.assertIn("`python " + " ".join([script, *args]) + "`", examples)
+                result = subprocess.run([sys.executable, script, *args], cwd=ROOT,
+                                        capture_output=True, text=True, timeout=60)
+                self.assertEqual(result.returncode, 0, result.stderr or result.stdout)
+                self.assertTrue(result.stdout.strip())
 
     def test_setup_guidance_covers_dependency_diagnostics(self):
         prerequisites = section("Prerequisites")
@@ -124,6 +136,8 @@ class SkillQuality(unittest.TestCase):
         reference_map = section("Reference map")
         for expected in (
             "](references/vfx2d-bubbles.md)",
+            "](references/decomposition-analysis.md)",
+            "](references/decomposition-integration-validation.md)",
             "](references/vector-rig2d-contracts.md)",
             "scripts/vector_rig2d.py validate --file",
             "](references/portability-and-operations.md)",
