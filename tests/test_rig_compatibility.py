@@ -59,6 +59,26 @@ assert 'test_rig_lookdev_scopes.py' not in patterns
         process = subprocess.run([sys.executable, '-c', code], cwd=ROOT, capture_output=True, text=True)
         self.assertEqual(process.returncode, 0, process.stdout + process.stderr)
 
+    def test_mipmap_oracle_is_discovered_only_by_lookdev(self):
+        from unittest.mock import patch
+        sys.path.insert(0, str(ROOT / 'scripts'))
+        import test_rig_gate
+        from verify_public_delivery import regression_modules
+
+        name = 'test_rig_lookdev_mipmap_alpha_oracle.py'
+        old_name = 'test_lookdev_mipmap_alpha_oracle.py'
+        self.assertIn(ROOT / 'tests' / name, (ROOT / 'tests').glob('*lookdev*py'))
+        self.assertIn(name, regression_modules('all'))
+        for filename in (name, old_name):
+            self.assertNotIn(filename, regression_modules('2d'))
+        patterns = []
+        with patch.object(sys, 'argv', ['test_rig_gate.py', 'compatibility']), \
+             patch.object(unittest.defaultTestLoader, 'discover', side_effect=lambda *a, **kw: patterns.append(kw['pattern']) or unittest.TestSuite()), \
+             patch.object(unittest.TextTestRunner, 'run', return_value=unittest.TestResult()):
+            self.assertEqual(test_rig_gate.main(), 0)
+        for filename in (name, old_name):
+            self.assertNotIn(filename, patterns)
+
     def test_schema_math_includes_material_and_track_contracts_once(self):
         groups = runpy.run_path(str(ROOT / 'scripts/test_rig_gate.py'))['GROUPS']
         for filename in (
