@@ -96,6 +96,32 @@ class RigRenderTests(unittest.TestCase):
         self.assertGreater(len(drawn), 0)
         self.assertTrue(np.all(drawn[:, 0] > drawn[:, 1]))
 
+    def test_saved_jpeg_with_many_header_comments_is_sampled(self):
+        from io import BytesIO
+        from PIL import Image
+        from rig_jobs import save_rig
+        from rig_load_limits import JPEG_IMAGE_SEGMENTS
+        from rig_models import TextureImage, load_rig
+
+        encoded = BytesIO()
+        Image.new('RGB', (2, 2), 'red').save(encoded, format='JPEG')
+        data = encoded.getvalue()
+        comments = b'\xff\xfe\x00\x02' * (JPEG_IMAGE_SEGMENTS + 1)
+        geometry = self.rig.geometry
+        geometry.images = [TextureImage('red', 'image/jpeg', data[:2] + comments + data[2:])]
+        geometry.textures = [dict(source=0)]
+        mesh = geometry.meshes[0]
+        mesh.attributes['TEXCOORD_0'] = np.zeros((len(mesh.positions), 2))
+        geometry.materials[mesh.material]['pbrMetallicRoughness'] = dict(baseColorTexture=dict(index=0))
+        save_rig(self.rig, operation='test-texture')
+        rig = load_rig(self.rig.root)
+
+        image = render_rig_preview(rig, width=64, height=64, camera='front', transparent=True)
+        self.assertEqual(image.info['texture_shading'], 'base-color-texture')
+        red, green, blue, alpha = image.getpixel((32, 32))
+        self.assertGreater(red, max(green, blue))
+        self.assertEqual(alpha, 255)
+
 
 class TexturePreviewTests(unittest.TestCase):
     def setUp(self):
@@ -593,6 +619,40 @@ class TexturePreviewTests(unittest.TestCase):
             decoder.assert_called_once()
         self.assertTrue(160<pixels[49,30,0]<190);self.assertEqual(pixels[49,30,1],0)
         self.assertGreater(pixels[49,70,1],200);self.assertEqual(pixels[49,70,0],0)
+
+    def test_jpeg_header_work_is_shared_within_each_preview(self):
+        from io import BytesIO
+        from PIL import Image
+        from unittest.mock import patch
+        from rig_load_limits import JPEG_IMAGE_SEGMENTS, JPEG_LOAD_SEGMENTS, _native_frame_offset
+        from rig_models import TextureImage
+
+        # Each probe fits the per-image cap. Only the last hits the frame's
+        # aggregate cap, even after allowing for the other JPEG headers.
+        comment_count = 3 * JPEG_IMAGE_SEGMENTS // 4
+        comments = b'\xff\xfe\x00\x02' * comment_count
+        image_count = JPEG_LOAD_SEGMENTS // comment_count + 1
+        self.geometry.images = []
+        self.geometry.textures = []
+        self.geometry.materials = []
+        self.geometry.meshes = []
+        for index in range(image_count):
+            name = f'card-{index}'
+            encoded = BytesIO()
+            Image.new('RGB', (2 + index, 2), 'red').save(encoded, format='JPEG')
+            data = encoded.getvalue()
+            self.geometry.images.append(TextureImage(name, 'image/jpeg', data[:2] + comments + data[2:]))
+            self.geometry.textures.append(dict(source=index))
+            self.geometry.materials.append(dict(pbrMetallicRoughness=dict(baseColorTexture=dict(index=index))))
+            self.geometry.meshes.append(self.card(name, index, index))
+
+        with patch('rig_load_limits._native_frame_offset', wraps=_native_frame_offset) as fallback:
+            for _ in range(2):
+                self.render()
+                fallback.assert_called_once()
+                self.assertIs(fallback.call_args.args[0], self.geometry.images[-1].data)
+                fallback.reset_mock()
+
     def test_textured_blend_over_opaque_in_both_orders(self):
         self.geometry.materials=[dict(pbrMetallicRoughness=dict(baseColorFactor=[1,1,1,.5],baseColorTexture=dict(index=0)),alphaMode='BLEND'),
                                  dict(pbrMetallicRoughness=dict(baseColorFactor=[0,0,1,1]))]

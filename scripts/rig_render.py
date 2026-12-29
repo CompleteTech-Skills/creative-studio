@@ -15,7 +15,7 @@ from PIL import Image, ImageDraw, ImageFont
 from rig_animation import evaluate_animation
 from rig_contracts import merge_limits
 from rig_errors import RigError, atomic_json, require, sha256
-from rig_load_limits import image_dimensions
+from rig_load_limits import JpegWork, image_dimensions
 from rig_math import unit
 from rig_models import rig_signature
 from rig_skeleton import evaluate_fk, neutral_pose
@@ -217,6 +217,7 @@ def render_rig_preview(rig,destination=None,*,clip=None,time=0.,pose=None,width=
     # Plan the whole frame before decoding. Scene imports can omit all sampling
     # when its workspace would exceed the budget, without mixing shading modes.
     limits=merge_limits(rig.manifest['limits'])
+    jpeg_work = JpegWork(native_compatibility=True)
     texture_budget=int(budget-fixed-1024)
     bindings={}; planned={}; texture_bytes=0; peak=0
     for mesh in rig.geometry.meshes:
@@ -229,7 +230,8 @@ def render_rig_preview(rig,destination=None,*,clip=None,time=0.,pose=None,width=
             index=binding['source']
             if index in planned:continue
             data=rig.geometry.images[index].data
-            w,h=image_dimensions(data);pixels=w*h
+            w, h = image_dimensions(data, jpeg_work)
+            pixels = w * h
             require(len(data)<=limits['source_bytes'] and 0<pixels<=16_777_216,
                     'RIG_LIMIT_TEXTURE','Texture exceeds the source or pixel limit.')
             is_png=data.startswith(b'\x89PNG')
