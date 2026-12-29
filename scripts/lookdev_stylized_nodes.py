@@ -79,8 +79,8 @@ def _node(nodes, kind, name):
 
 
 def _coordinate(nodes, links, texture):
-    coordinate = _node(nodes, 'ShaderNodeTexCoord', 'Generated object coordinates')
-    links.new(coordinate.outputs['Generated'], texture.inputs['Vector'])
+    coordinate = _node(nodes, 'ShaderNodeTexCoord', 'Object coordinates')
+    links.new(coordinate.outputs['Object'], texture.inputs['Vector'])
     return coordinate
 
 
@@ -155,8 +155,8 @@ def build_wooden_toy(material, settings=None):
     shader.inputs['Coat Weight'].default_value = values['clearcoat']
     shader.inputs['Coat Roughness'].default_value = 0.22
     grain = _node(nodes, 'ShaderNodeTexWave', 'Three-dimensional wood rings')
-    grain.wave_type = 'BANDS'
-    grain.bands_direction = 'RINGS'
+    grain.wave_type = 'RINGS'
+    grain.rings_direction = 'Z'
     grain.inputs['Scale'].default_value = values['scale']
     grain.inputs['Distortion'].default_value = 3.0
     grain.inputs['Detail'].default_value = 2.0
