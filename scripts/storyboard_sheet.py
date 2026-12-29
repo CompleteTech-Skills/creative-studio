@@ -25,6 +25,8 @@ PNG text keywords that conflict with image settings are rejected.
 The deck re-encodes oriented pixels and retains only the RGB ICC profile
 when present. Remove private information from profiles before sharing.
 Captions must use characters supported by Pillow's built-in default font.
+The print deck fits each complete sheet on US Letter paper with half-inch
+margins. Long captions can make the resulting print very small.
 """
 import argparse
 import base64
@@ -436,10 +438,16 @@ def export(panels, fps, destination, layout):
             for index, line in enumerate(lines):
                 draw.text((x + 12, y + image_h + 22 + index * line_h), line, font=font, fill='#111111')
             cards.append('<article><img alt="Keyframe" src="data:image/png;base64,' + encoded + '"><p>' + html.escape(caption) + '</p></article>')
-        page.save(destination / f'page-{start // per_page + 1:03d}.png', dpi=(300, 300))
-        html_pages.append('<section class="page">' + ''.join(cards) + '</section>')
+        with io.BytesIO() as buffer:
+            page.save(buffer, format='PNG', dpi=(300, 300))
+            sheet = buffer.getvalue()
+        (destination / f'page-{start // per_page + 1:03d}.png').write_bytes(sheet)
+        printable = base64.b64encode(sheet).decode('ascii')
+        html_pages.append('<section class="page">' + ''.join(cards) +
+                          '<img class="print-sheet" alt="Storyboard sheet" src="data:image/png;base64,' +
+                          printable + '"></section>')
     document = '''<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Storyboard</title>
-<style>body{font-family:sans-serif;margin:0;color:#111}.page{display:grid;grid-template-columns:repeat(COLS,1fr);gap:10px;break-after:page;padding:10px}article{border:1px solid #333;padding:8px;break-inside:avoid}img{display:block;width:100%;height:160px;object-fit:contain}p{white-space:pre-wrap;overflow-wrap:anywhere;font-size:11px}@media print{.page{height:auto}.page:last-child{break-after:auto}img{height:1.5in}}</style></head><body>'''.replace('COLS', str(cols))
+<style>body{font-family:sans-serif;margin:0;color:#111}.page{display:grid;grid-template-columns:repeat(COLS,1fr);gap:10px;padding:10px}article{border:1px solid #333;padding:8px}article img{display:block;width:100%;height:160px;object-fit:contain}p{white-space:pre-wrap;overflow-wrap:anywhere;font-size:11px}.print-sheet{display:none}@page{size:letter;margin:.5in}@media print{.page{display:block;box-sizing:border-box;width:7.5in;height:10in;padding:0;break-after:page}.page:last-child{break-after:auto}article{display:none}.print-sheet{display:block;width:100%;height:100%;object-fit:contain}}</style></head><body>'''.replace('COLS', str(cols))
     (destination / 'storyboard.html').write_text(document + ''.join(html_pages) + '</body></html>', encoding='utf-8')
 
 

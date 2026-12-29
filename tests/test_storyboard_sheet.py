@@ -3,6 +3,7 @@ import importlib.util
 import io
 import json
 import os
+import re
 from fractions import Fraction
 from pathlib import Path, PureWindowsPath
 import subprocess
@@ -50,7 +51,7 @@ class StoryboardTest(unittest.TestCase):
 
     def embedded_png(self, out, number=1):
         html = (out / 'storyboard.html').read_text(encoding='utf-8')
-        encoded = html.split('data:image/png;base64,')[number].split('"')[0]
+        encoded = re.findall(r'alt="Keyframe" src="data:image/png;base64,([^"]+)', html)[number - 1]
         return base64.b64decode(encoded, validate=True)
 
     def test_deck_excludes_private_data(self):
@@ -145,7 +146,7 @@ class StoryboardTest(unittest.TestCase):
         self.assertEqual([text.index(s['id']) for s in self.shots], sorted(text.index(s['id']) for s in self.shots))
         self.assertIn('&lt;Hello &amp; goodbye&gt;', text)
         self.assertIn('1.001', text)
-        self.assertEqual(text.count('data:image/png;base64,'), len(panels))
+        self.assertEqual(text.count('alt="Keyframe"'), len(panels))
         with Image.open(io.BytesIO(self.embedded_png(out))) as embedded:
             self.assertEqual(embedded.size, (40, 20))
             self.assertEqual(embedded.convert('RGBA').getpixel((0, 0)), (255, 0, 0, 255))
@@ -154,6 +155,36 @@ class StoryboardTest(unittest.TestCase):
             target = self.root / layout
             module.export(panels, fps, target, layout)
             self.assertEqual(len(list(target.glob('page-*.png'))), 1)
+
+    def test_print_sheets_fit_pages_with_long_captions(self):
+        self.shots = [dict(self.shots[0], id=f'shot-{i}',
+                           action='\n'.join(['line'] * 100) if i == 1 else 'end')
+                      for i in range(1, 12)]
+        self.write()
+        panels, fps = self.parse()
+        for layout, count in (('2x2', 3), ('3x2', 2), ('3x3', 2)):
+            with self.subTest(layout=layout):
+                out = self.root / layout
+                self.module.export(panels, fps, out, layout)
+                document = (out / 'storyboard.html').read_text(encoding='utf-8')
+                sections = re.findall(r'<section class="page">(.*?)</section>', document, re.DOTALL)
+                self.assertEqual(len(sections), count)
+                for index, section in enumerate(sections, 1):
+                    encoded = re.search(r'class="print-sheet"[^>]*base64,([^"]+)', section)
+                    self.assertIsNotNone(encoded)
+                    self.assertEqual(base64.b64decode(encoded.group(1)),
+                                     (out / f'page-{index:03d}.png').read_bytes())
+                if os.environ.get('HATCH_STORYBOARD_PRINT_TEST') == '1':
+                    from playwright.sync_api import sync_playwright
+                    with sync_playwright() as playwright:
+                        browser = playwright.chromium.launch()
+                        try:
+                            page = browser.new_page()
+                            page.goto((out / 'storyboard.html').as_uri(), wait_until='load')
+                            pdf = page.pdf(prefer_css_page_size=True, print_background=True)
+                        finally:
+                            browser.close()
+                    self.assertEqual(len(re.findall(rb'/Type\s*/Page\b', pdf)), count)
 
     def test_caption_spaces_reach_renderer(self):
         self.shots = [dict(self.shots[0], action='Enter\n    pause  here  \nExit')]
