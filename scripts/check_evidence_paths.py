@@ -2,6 +2,7 @@
 """Check local paths in Git history or restricted folder names in the checkout."""
 
 import argparse
+from bisect import bisect_left, bisect_right
 import bz2
 import hashlib
 import io
@@ -102,7 +103,7 @@ MAX_EXPANDED = 128 * 1024 * 1024
 MAX_ARCHIVE_DEPTH = 8
 XZ_DECODER_MEMORY = 128 * 1024 * 1024
 COMPRESSED_CHUNK_SIZE = 64 * 1024
-XZ_PADDING = re.compile(rb"\0*")
+ZERO_PADDING = re.compile(rb"\0*")
 
 
 class ArchiveLimitError(Exception):
@@ -120,57 +121,26 @@ def contains_folder(data):
     return False
 
 
-RETRYABLE_SCAN_ERRORS = (
+SCAN_ERRORS = (
     OSError, ValueError, EOFError, RuntimeError, zlib.error,
     lzma.LZMAError, zipfile.BadZipFile, tarfile.TarError,
 )
 
 
 def scan_decoded_parts(parts, depth):
-    # Joining supports content split across streams. Retry only at a complete
-    # wrapper boundary, keeping siblings at the same depth and stack level.
-    while True:
-        consumed = []
-        try:
-            if scan_bytes(b"".join(parts), depth, consumed=consumed):
-                return True
-            break
-        except RETRYABLE_SCAN_ERRORS:
-            for end in range(1, len(parts)):
-                prefix = b"".join(parts[:end])
-                prefix_consumed = []
-                try:
-                    found = scan_bytes(prefix, depth, consumed=prefix_consumed)
-                except RETRYABLE_SCAN_ERRORS:
-                    continue
-                if prefix_consumed == [(0, len(prefix))]:
-                    if found:
-                        return True
-                    parts = parts[end:]
-                    break
-            else:
-                raise
-
-    # TAR can skip invalid blocks between headers. Only skip fragments
-    # starting inside a range that the joined scan actually processed.
-    if len(parts) > 1:
-        ranges = iter(consumed)
-        current = next(ranges, None)
-        offset = 0
-        for part in parts:
-            while current and current[1] <= offset:
-                current = next(ranges, None)
-            if current is None or offset < current[0]:
-                if scan_bytes(part, depth):
-                    return True
-            offset += len(part)
-    return False
+    # Keep the joined view for split names and streams, and retain the
+    # boundaries where an independent archive can begin.
+    starts = []
+    offset = 0
+    for part in parts:
+        starts.append(offset)
+        offset += len(part)
+    return scan_bytes(b"".join(parts), depth, starts=starts)
 
 
-def scan_gzip(data, depth):
+def scan_gzip(data, depth, offset, boundaries, starts):
     parts = []
     remaining = MAX_EXPANDED
-    offset = 0
     while data.startswith(b"\x1f\x8b", offset):
         decoder = zlib.decompressobj(16 + zlib.MAX_WBITS)
         part = io.BytesIO()
@@ -188,22 +158,47 @@ def scan_gzip(data, depth):
         if part.tell():
             parts.append(part.getvalue())
         offset -= len(decoder.unused_data)
-        while data.startswith(b"\0", offset):
-            offset += 1
-    if offset < len(data) and not zipfile.is_zipfile(io.BytesIO(data[offset:])):
-        raise ValueError("unexpected trailing gzip data")
-    # A trailing ZIP can have arbitrary bytes before its first local header.
+        end = ZERO_PADDING.match(data, offset).end()
+        if offset in boundaries and not data.startswith(b"\x1f\x8b", end):
+            break
+        offset = end
+    if offset < len(data) and offset not in boundaries:
+        # A ZIP may follow gzip in the same part, beyond the search
+        # window of a ZIP reader looking backwards from the joined end.
+        index = bisect_right(starts, offset)
+        end = starts[index] if index < len(starts) else len(data)
+        trailing = io.BytesIO(data[offset:end])
+        if zipfile.is_zipfile(trailing):
+            if scan_zip(trailing, depth - 1):
+                return True, end
+        elif end == len(data) or not zipfile.is_zipfile(io.BytesIO(data[offset:])):
+            raise ValueError("unexpected trailing gzip data")
     return scan_decoded_parts(parts, depth), offset
 
 
-def scan_compressed(data, depth, make_decoder, *, xz_padding=False):
+XZ_MAGIC = b"\xfd7zXZ\x00"
+BZIP2_MAGIC = re.compile(rb"BZh[1-9]")
+
+
+def has_tar_header(data, offset):
+    # At nonzero offsets tarfile treats an invalid header as EOF.
+    try:
+        tarfile.TarInfo.frombuf(data[offset:offset + tarfile.BLOCKSIZE], tarfile.ENCODING, "surrogateescape")
+    except tarfile.TarError:
+        return False
+    return True
+
+
+def scan_compressed(data, depth, offset, boundaries, *, xz):
     if depth > MAX_ARCHIVE_DEPTH:
         raise ArchiveLimitError("archive limit")
     parts = []
     remaining = MAX_EXPANDED
-    offset = 0
     while offset < len(data):
-        decoder = make_decoder()
+        if xz:
+            decoder = lzma.LZMADecompressor(format=lzma.FORMAT_XZ, memlimit=XZ_DECODER_MEMORY)
+        else:
+            decoder = bz2.BZ2Decompressor()
         part = io.BytesIO()
         while not decoder.eof:
             chunk = b""
@@ -221,48 +216,23 @@ def scan_compressed(data, depth, make_decoder, *, xz_padding=False):
             parts.append(part.getvalue())
         offset -= len(decoder.unused_data)
         del decoder
-        if xz_padding:
-            # The XZ format permits multiples of four zero bytes between or
-            # after streams. Any other remaining data must start a new stream.
-            end = XZ_PADDING.match(data, offset).end()
+        # Always keep consecutive streams under one expansion limit, even
+        # when their headers coincide with outer member boundaries.
+        if xz:
+            end = ZERO_PADDING.match(data, offset).end()
+            if offset in boundaries and not data.startswith(XZ_MAGIC, end):
+                break
             if (end - offset) % 4:
                 raise ValueError("invalid XZ padding")
             offset = end
-    return scan_decoded_parts(parts, depth)
+            if offset in boundaries and not data.startswith(XZ_MAGIC, offset):
+                break
+        elif offset in boundaries and (not BZIP2_MAGIC.match(data, offset) or has_tar_header(data, offset)):
+            break
+    return scan_decoded_parts(parts, depth), offset
 
 
-def scan_bytes(data, depth=0, *, consumed=None):
-    if contains_folder(data):
-        return True
-    if depth > MAX_ARCHIVE_DEPTH or len(data) > MAX_EXPANDED:
-        raise ArchiveLimitError("archive limit")
-    stream = io.BytesIO(data)
-    # ZIP detection searches backwards and can select just the last ZIP in a TAR.
-    try:
-        archive = tarfile.open(fileobj=stream, mode="r:")
-    except tarfile.TarError:
-        is_tar = False
-    else:
-        is_tar = True
-        with archive:
-            # A concatenated TAR can have additional members past the padding.
-            archive.ignore_zeros = True
-            total = 0
-            for member in archive:
-                if contains_folder(os.fsencode(member.name)):
-                    return True
-                if (member.issym() or member.islnk()) and contains_folder(os.fsencode(member.linkname)):
-                    return True
-                if consumed is not None:
-                    # Block padding is skipped by tarfile, not read as file data.
-                    end = min(archive.offset, member.offset_data + member.size)
-                    consumed.append((member.offset, end))
-                total += member.size
-                if total > MAX_EXPANDED:
-                    raise ArchiveLimitError("archive limit")
-                if member.isfile() and scan_bytes(archive.extractfile(member).read(), depth + 1):
-                    return True
-
+def scan_zip(stream, depth):
     # A ZIP can follow a TAR or another ZIP. ZipFile opens the last one,
     # so probe the prefix before its first local header as well.
     stream.seek(0)
@@ -287,22 +257,67 @@ def scan_bytes(data, depth=0, *, consumed=None):
         stream.truncate(start)
         stream.seek(0)
 
-    covered = len(data)
-    if not is_tar and data.startswith(b"\xfd7zXZ\x00"):
-        result = scan_compressed(
-            data, depth + 1,
-            lambda: lzma.LZMADecompressor(format=lzma.FORMAT_XZ, memlimit=XZ_DECODER_MEMORY),
-            xz_padding=True,
-        )
-    elif not is_tar and len(data) >= 4 and data[:3] == b"BZh" and data[3:4] in b"123456789":
-        result = scan_compressed(data, depth + 1, bz2.BZ2Decompressor)
-    elif data.startswith(b"\x1f\x8b"):
-        result, covered = scan_gzip(data, depth + 1)
-    else:
-        return False
-    if consumed is not None:
-        consumed.append((0, covered))
-    return result
+    return False
+
+
+def scan_bytes(data, depth=0, *, starts=(0,)):
+    if contains_folder(data):
+        return True
+    if depth > MAX_ARCHIVE_DEPTH or len(data) > MAX_EXPANDED:
+        raise ArchiveLimitError("archive limit")
+    stream = io.BytesIO(data)
+    boundaries = set(starts)
+    pending = boundaries.copy()
+    covered = 0
+    for index, offset in enumerate(starts):
+        if offset < covered or offset not in pending:
+            continue
+        # An independent ZIP directory may be too far from the joined end.
+        if len(starts) > 1:
+            end = starts[index + 1] if index + 1 < len(starts) else len(data)
+            if scan_zip(io.BytesIO(data[offset:end]), depth):
+                return True
+
+        if has_tar_header(data, offset):
+            stream.seek(offset)
+            archive = tarfile.open(fileobj=stream, mode="r:")
+            with archive:
+                archive.ignore_zeros = True
+                total = 0
+                for member in archive:
+                    if contains_folder(os.fsencode(member.name)):
+                        return True
+                    if (member.issym() or member.islnk()) and contains_folder(os.fsencode(member.linkname)):
+                        return True
+                    total += member.size
+                    if total > MAX_EXPANDED:
+                        raise ArchiveLimitError("archive limit")
+                    # Delegate starts inside file data to the extracted file.
+                    # Gaps and block padding still need independent checks.
+                    pending.discard(member.offset)
+                    if member.isfile():
+                        start = member.offset_data
+                        end = min(archive.offset, start + member.size)
+                        inside = starts[bisect_right(starts, start):bisect_left(starts, end)]
+                        child_starts = [0] + [pos - start for pos in inside]
+                        if scan_bytes(archive.extractfile(member).read(), depth + 1, starts=child_starts):
+                            return True
+                        if end > start:
+                            pending.discard(start)
+                        pending.difference_update(inside)
+            continue
+
+        if data.startswith(XZ_MAGIC, offset) or BZIP2_MAGIC.match(data, offset):
+            found, covered = scan_compressed(
+                data, depth + 1, offset, boundaries, xz=data.startswith(XZ_MAGIC, offset),
+            )
+        elif data.startswith(b"\x1f\x8b", offset):
+            found, covered = scan_gzip(data, depth + 1, offset, boundaries, starts)
+        else:
+            continue
+        if found:
+            return True
+    return scan_zip(stream, depth)
 
 
 def read_tracked_payload(path, mode, *, dir_fd=None):
@@ -411,7 +426,7 @@ def main():
     if args.tracked is True:
         try:
             return 1 if report_tracked() else 0
-        except (ArchiveLimitError, *RETRYABLE_SCAN_ERRORS, subprocess.CalledProcessError):
+        except (ArchiveLimitError, *SCAN_ERRORS, subprocess.CalledProcessError):
             print("Tracked evidence scan could not complete.", file=sys.stderr)
             return 2
 

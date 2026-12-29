@@ -211,6 +211,62 @@ class EvidencePathGuard(unittest.TestCase):
         path.write_bytes(gzip.compress(header_and_data) + gzip.compress(padding) + gzip.compress(bytes(1024)))
         self.assert_archive_rejected(path, name)
 
+    def test_nested_member_inside_prefixed_tar_file(self):
+        path = self.repo / "evidence.gz"
+        name = SYNTHETIC_NAMES[0]
+        for codec, compress in (("gzip", gzip.compress), *XZ_BZIP2_COMPRESSORS):
+            with self.subTest(codec=codec):
+                receipt = compress(name * 100)
+                prefix = b"plain note"
+                member = tarfile.TarInfo("receipt")
+                member.size = len(prefix) + len(receipt)
+                parts = (member.tobuf() + prefix, receipt, bytes(1536 - member.size))
+                path.write_bytes(b"".join(gzip.compress(part) for part in parts))
+                self.assert_archive_rejected(path, name)
+
+    def test_nested_member_run_before_note(self):
+        path = self.repo / "evidence.xz"
+        name = SYNTHETIC_NAMES[0]
+        for codec, compress in (("gzip", gzip.compress), *XZ_BZIP2_COMPRESSORS):
+            for prefix in (b"", b"leading note"):
+                with self.subTest(codec=codec, prefix=prefix):
+                    parts = (prefix, compress(name[:5]), compress(name[5:]), b"plain note")
+                    path.write_bytes(b"".join(lzma.compress(part) for part in parts))
+                    self.assert_archive_rejected(path, name)
+
+    def test_nested_member_split_after_note(self):
+        path = self.repo / "evidence.xz"
+        for codec, compress in (("gzip", gzip.compress), *XZ_BZIP2_COMPRESSORS):
+            for truncated in (False, True):
+                with self.subTest(codec=codec, truncated=truncated):
+                    receipt = compress(b"clean receipt")
+                    if truncated:
+                        receipt = receipt[:-1]
+                    split = len(receipt) // 2
+                    parts = (b"plain note", receipt[:split], receipt[split:], b"end note")
+                    path.write_bytes(b"".join(lzma.compress(part) for part in parts))
+                    self.git("add", path.name)
+                    expected = (2, "Tracked evidence scan could not complete.\n") if truncated else (0, "")
+                    self.assertEqual(self.scan_tracked(), expected)
+
+    def test_nested_member_tar_after_bzip2(self):
+        path = self.repo / "evidence.xz"
+        tar = tarfile.TarInfo("BZh1-notes.txt").tobuf() + bytes(1024)
+        path.write_bytes(lzma.compress(bz2.compress(b"clean")) + lzma.compress(tar))
+        self.git("add", path.name)
+        self.assertEqual(self.scan_tracked(), (0, ""))
+
+    def test_nested_member_zip_before_long_note(self):
+        path = self.repo / "evidence.xz"
+        name = SYNTHETIC_NAMES[0]
+        for prefix in (gzip.compress(b"clean"), tarfile.TarInfo("clean").tobuf() + bytes(1024)):
+            with self.subTest(size=len(prefix)):
+                payload = io.BytesIO(prefix)
+                with zipfile.ZipFile(payload, "a", zipfile.ZIP_DEFLATED) as archive:
+                    archive.writestr("receipt.txt", name * 100)
+                path.write_bytes(lzma.compress(payload.getvalue()) + lzma.compress(b"x" * 70000))
+                self.assert_archive_rejected(path, name)
+
     def test_nested_member_count_exceeds_recursion_limit(self):
         path = self.repo / "evidence.xz"
         pair = lzma.compress(gzip.compress(b"clean")) + lzma.compress(bz2.compress(b"clean"))
