@@ -134,10 +134,14 @@ def decode_json(payload: bytes | str, *, max_bytes: int | None = None,
     return value
 
 
-def read_json(path: str | Path) -> Any:
+def read_json_bytes(path: str | Path) -> bytes:
     path = Path(path)
     require(path.stat().st_size <= MAX_JSON_BYTES, 'RIG_LIMIT_JSON', 'JSON exceeds 32 MiB.', asset=path.name)
-    return decode_json(path.read_bytes())
+    return path.read_bytes()
+
+
+def read_json(path: str | Path) -> Any:
+    return decode_json(read_json_bytes(path))
 
 
 def atomic_bytes(path: str | Path, payload: bytes) -> None:
@@ -154,9 +158,13 @@ def atomic_bytes(path: str | Path, payload: bytes) -> None:
         Path(temporary).unlink(missing_ok=True)
 
 
-def atomic_json(path: str | Path, value: Any) -> None:
+def encode_json(value: Any) -> bytes:
     finite_json(value)
-    atomic_bytes(path, (json.dumps(value, indent=2, ensure_ascii=False, allow_nan=False) + '\n').encode('utf-8'))
+    return (json.dumps(value, indent=2, ensure_ascii=False, allow_nan=False) + '\n').encode('utf-8')
+
+
+def atomic_json(path: str | Path, value: Any) -> None:
+    atomic_bytes(path, encode_json(value))
 
 
 def portable_name(name: str, *, profile: str = 'default') -> str:

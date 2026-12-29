@@ -4,7 +4,7 @@ from pathlib import Path
 import numpy as np
 from rig_contracts import validate_contract
 from rig_errors import atomic_json, object_hash, read_json, require, safe_path, sha256
-from rig_jobs import run_step, save_rig, configure_limits, next_version
+from rig_jobs import run_step, save_rig, configure_limits, next_version, write_rig_manifest
 from rig_models import load_rig, rig_signature, with_rotation_signs
 
 
@@ -107,7 +107,7 @@ def mutate(root,operation,parameters=None):
             atomic_json(archive, result)
             artifacts = [name]
             rig.manifest['validation'].append(dict(path=retained,sha256=sha256(rig.root/retained)))
-            atomic_json(rig.root/'rig.json',rig.manifest)
+            write_rig_manifest(rig.root, rig.manifest)
             ok=result['ok'] if operation=='validate' else result['report']['ok']
             require(ok,'RIG_VALIDATION_FAILED','Numerical validation failed; inspect the retained report.',asset=name,preserved=str(rig.root))
         elif operation=='correct':

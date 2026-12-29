@@ -9,6 +9,7 @@ import unittest
 import zipfile
 from unittest.mock import patch
 from rig_test_helpers import fixture
+import rig_errors
 import rig_package
 import rig_jobs
 import rig_models
@@ -209,6 +210,106 @@ class RigWorkflowTests(unittest.TestCase):
         with self.assertRaises(RigError) as error:run_step(self.rig.root,'failure',{},action,status='structurally-valid')
         self.assertEqual(error.exception.report['code'],'RIG_ATTEMPTS');self.assertEqual(read_json(self.rig.root/'job.json')['steps']['failure']['attempts'],3)
         self.assertTrue((self.rig.root/'rig.json').is_file())
+
+    def test_legacy_animation_bake_respects_start_and_finish_job_limits(self):
+        from rig import dispatch, parser
+        from rig_operations import resume
+
+        root = self.rig.root
+        manifest_path, job_path = root/'rig.json', root/'job.json'
+        clip = self.rig.clips['neutral']
+        clip['tracks'] = [dict(schema_version=1, target='b1', path='rotation', interpolation='CUBICSPLINE',
+                              times=[0., 1.], values=[[0, 0, 0, 1]]*2,
+                              in_tangents=[[0]*4]*2, out_tangents=[[0]*4]*2)]
+        path = 'animations/legacy-neutral.json'
+        atomic_json(root/path, clip)
+        descriptor = next(d for d in self.rig.manifest['animations'] if d['id'] == clip['id'])
+        descriptor.update(path=path, sha256=sha256(root/path))
+        atomic_json(manifest_path, self.rig.manifest)
+        self.assertEqual(load_rig(root).clips['neutral']['tracks'][0]['rotation_signs'], 'authored')
+
+        job = read_json(job_path)
+        job['history'][0]['note'] = 'é'*8192
+        atomic_json(job_path, job)
+        previous_manifest, previous_job = manifest_path.read_bytes(), job_path.read_bytes()
+        args = parser().parse_args(['animation-bake', '--run-dir', str(root), '--clip', 'neutral'])
+        during_save = []
+
+        def observe_save(*args, **kwargs):
+            running = job_path.read_bytes()
+            result = rig_jobs.save_rig(*args, **kwargs)
+            during_save.append((running, manifest_path.read_bytes()))
+            return result
+
+        # Measure this job's exact serialized boundaries with an unrestricted bake.
+        with patch('rig_operations.save_rig', side_effect=observe_save):
+            self.assertEqual(dispatch(args)['status'], 'succeeded')
+        running, _ = during_save.pop()
+        finished_size = job_path.stat().st_size
+        self.assertIn(b'"rotation_signs": "authored"', running)
+        self.assertLess(len(previous_job), len(running) - 1)
+        self.assertLess(len(running), finished_size)
+
+        for limit in (len(running) - 1, len(running)):
+            with self.subTest(limit=limit), patch.object(rig_errors, 'MAX_JSON_BYTES', limit):
+                manifest_path.write_bytes(previous_manifest)
+                job_path.write_bytes(previous_job)
+                during_save.clear()
+                with patch('rig_operations.save_rig', side_effect=observe_save):
+                    with self.assertRaises(RigError) as error:
+                        dispatch(args)
+                self.assertEqual(error.exception.report['code'], 'RIG_LIMIT_JSON')
+                if limit == len(running):
+                    self.assertEqual([manifest for _, manifest in during_save], [previous_manifest])
+                else:
+                    self.assertEqual(during_save, [])
+                self.assertEqual(manifest_path.read_bytes(), previous_manifest)
+                self.assertEqual(job_path.read_bytes(), previous_job)
+                self.assertEqual(load_rig(root).manifest, self.rig.manifest)
+                self.assertEqual(rig_jobs.status(root)['steps'], {})
+                self.assertEqual(resume(root)['resumed'], [])
+
+        manifest_path.write_bytes(previous_manifest)
+        job_path.write_bytes(previous_job)
+        with patch.object(rig_errors, 'MAX_JSON_BYTES', finished_size):
+            self.assertEqual(dispatch(args)['status'], 'succeeded')
+            self.assertEqual(job_path.stat().st_size, finished_size)
+            self.assertEqual(rig_jobs.status(root)['steps']['animate']['status'], 'succeeded')
+
+    def test_step_failure_diagnostics_respect_job_limit(self):
+        root = self.rig.root
+        manifest_path, job_path = root/'rig.json', root/'job.json'
+        previous_manifest, previous_job = manifest_path.read_bytes(), job_path.read_bytes()
+
+        def action(rig):
+            rig_jobs.save_rig(rig)
+            raise RigError('TEST_FAILURE', 'é'*8192)
+
+        with patch.object(rig_errors, 'MAX_JSON_BYTES', len(previous_job) + 8192):
+            with self.assertRaises(RigError) as error:
+                run_step(root, 'failure', {}, action, status='structurally-valid')
+            self.assertEqual(error.exception.report['code'], 'RIG_LIMIT_JSON')
+            self.assertEqual(manifest_path.read_bytes(), previous_manifest)
+            self.assertEqual(job_path.read_bytes(), previous_job)
+            self.assertEqual(rig_jobs.status(root)['steps'], {})
+
+    def test_save_refuses_job_history_overflow_before_publishing_manifest(self):
+        root = self.rig.root
+        manifest_path, job_path = root/'rig.json', root/'job.json'
+        job = read_json(job_path)
+        job['history'][0]['note'] = 'é'*8192
+        atomic_json(job_path, job)
+        previous_manifest, previous_job = manifest_path.read_bytes(), job_path.read_bytes()
+
+        with patch.object(rig_errors, 'MAX_JSON_BYTES', len(previous_job)):
+            with self.assertRaises(RigError) as error:
+                rig_jobs.save_rig(self.rig)
+            self.assertEqual(error.exception.report['code'], 'RIG_LIMIT_JSON')
+            self.assertEqual(manifest_path.read_bytes(), previous_manifest)
+            self.assertEqual(job_path.read_bytes(), previous_job)
+            self.assertEqual(load_rig(root).manifest, self.rig.manifest)
+            self.assertEqual(rig_jobs.status(root)['status'], job['status'])
+
     def test_archive_restore_relocates_and_rejects_traversal(self):
         path=Path(self.temp.name)/'rig.zip';package_rig(self.rig.root,path)
         out=Path(self.temp.name)/'relocated';restore_rig(path,out);self.assertEqual(rig_signature(load_rig(out).manifest),rig_signature(self.rig.manifest))
