@@ -142,16 +142,23 @@ def scan_decoded_parts(parts, depth):
 
 def padding_end(data, offset, starts, magic, alignment):
     end = ZERO_PADDING.match(data, offset).end()
-    # Consecutive streams share a budget. Otherwise the next outer member
-    # may have leading zeros of its own, even after valid stream padding.
-    if not data.startswith(magic, end):
-        for index in range(bisect_left(starts, offset), len(starts)):
-            boundary = starts[index]
-            if boundary > end:
-                break
-            if (boundary - offset) % alignment == 0:
-                return boundary
-    if (end - offset) % alignment:
+    aligned = (end - offset) % alignment == 0
+    if data.startswith(magic, end):
+        if aligned:
+            return end  # Consecutive streams share one expansion limit.
+        # Zeros can belong to an independent member only if the next
+        # stream starts at a boundary where it will be scanned separately.
+        index = bisect_left(starts, end)
+        if index == len(starts) or starts[index] != end:
+            raise ValueError("invalid XZ padding")
+    # Stop at valid padding before any zeros owned by the next member.
+    for index in range(bisect_left(starts, offset), len(starts)):
+        boundary = starts[index]
+        if boundary > end:
+            break
+        if (boundary - offset) % alignment == 0:
+            return boundary
+    if not aligned:
         raise ValueError("invalid XZ padding")
     return end
 

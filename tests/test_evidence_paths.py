@@ -631,6 +631,33 @@ class EvidencePathGuard(unittest.TestCase):
                 self.git("add", path.name)
                 self.assertEqual(self.scan_tracked(), expected)
 
+    def test_nested_member_xz_stream_padding(self):
+        path = self.repo / "evidence.bin"
+        clean = lzma.compress(b"clean receipt")
+        large = lzma.compress(bytes(700))
+        name = SYNTHETIC_NAMES[0]
+        restricted = lzma.compress(name * 50)
+        self.assertNotIn(name, restricted)
+        incomplete = (2, "Tracked evidence scan could not complete.\n")
+        cases = (
+            ("independent zero", (clean, b"\0", clean), (0, "")),
+            (
+                "independent zero after valid padding",
+                (clean + bytes(4), b"\0", restricted),
+                (1, "Tracked file contains a restricted folder name.\n"),
+            ),
+            ("no boundary before second stream", (clean, b"\0" + clean), incomplete),
+            ("misaligned first stream", (clean + b"\0", clean), incomplete),
+            ("aligned padding shares expansion limit", (large, bytes(4), large), incomplete),
+        )
+        for codec, compress in (("gzip", gzip.compress), *XZ_BZIP2_COMPRESSORS):
+            for case, parts, expected in cases:
+                with self.subTest(codec=codec, case=case), patch.object(guard, "MAX_EXPANDED", 1024):
+                    path.write_bytes(b"".join(compress(part) for part in parts))
+                    self.assertNotIn(name, path.read_bytes())
+                    self.git("add", path.name)
+                    self.assertEqual(self.scan_tracked(), expected)
+
     def test_tracked_scan_reports_malformed_xz_bzip2_privately(self):
         path = self.repo / "evidence.bin"
         for codec, compress in XZ_BZIP2_COMPRESSORS:
