@@ -696,7 +696,9 @@ class LiquidAdmissionAndCacheTests(unittest.TestCase):
                 (root/'liquid-cache.json').unlink()
                 manifest['files']=core._inventory(root)
                 core._write(root/'liquid-cache.json',core.canonical(manifest))
-                verify_cache(root)
+                geometry=verify_cache(root)['geometry']['samples'][1]
+                self.assertEqual(geometry['triangle_count'],0)
+                self.assertFalse(geometry['empty_frame'])
                 png=root/f'{prefix}frame-0001.png'
                 with Image.open(png) as image:blank=Image.new('RGB',image.size)
                 blank.save(png)
