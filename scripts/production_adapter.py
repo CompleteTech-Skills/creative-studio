@@ -606,7 +606,13 @@ def exercise_krita(destination, *, executable=None, timeout=60):
         reason = os.strerror(exc.errno) if isinstance(exc.errno, int) else "system error"
         if stage == "PNG verification" and exc.errno is None:
             reason = "unreadable PNG output"
-        report.update(application_integration="failed", commands=commands, reason="Krita " + stage + " failed: " + reason)
+        # OSError includes the executable and filename in its args and repr.
+        # Keep only the system reason in the public report and clear the caught
+        # invocation traceback so callers cannot later render a local path.
+        report.update(application_integration="failed", commands=commands,
+                      reason="Krita " + stage + " failed: " + reason)
+        if stage == "invocation":
+            exc.__traceback__ = None
     except subprocess.TimeoutExpired:
         report.update(application_integration="failed", commands=commands, reason="Krita invocation timed out.")
     except ValueError as exc:
