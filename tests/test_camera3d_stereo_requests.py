@@ -157,6 +157,20 @@ class StereoContractsTests(unittest.TestCase):
                                              '--file', str(path)], capture_output=True, text=True)
                     self.assertEqual(result.returncode == 0, valid, result.stderr)
 
+    def test_cli_overflow_keeps_standalone_error(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'spec.json'
+            cases = ((rig(ipd_m='token'), '1e309'), (pano(width='token'), '-1e309'),
+                     (dict(rig(), unexpected=['token']), '1e309'))
+            for request, token in cases:
+                with self.subTest(kind=request['kind'], token=token):
+                    path.write_text(json.dumps(request).replace('"token"', token), encoding='utf-8')
+                    result = subprocess.run([sys.executable, '-S', str(CLI), 'validate',
+                                             '--file', str(path)], capture_output=True, text=True)
+                    self.assertEqual(result.returncode, 1, result.stderr)
+                    self.assertEqual(result.stdout, '')
+                    self.assertEqual(result.stderr.strip(), 'Validation failed: Numbers must be finite.')
+
     def test_schemas_and_cli_without_site_packages(self):
         schemas = contracts.schemas()
         self.assertEqual(set(schemas), {'stereo-camera-rig.schema.json', 'pano360-spec.schema.json'})

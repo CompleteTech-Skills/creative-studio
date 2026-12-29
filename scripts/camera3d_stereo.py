@@ -111,8 +111,10 @@ def _verify(root, value, paths, referenced, prefix=''):
             if item['kind'] == CAMERA:
                 camera3d_contracts.validate(document, 'camera')
             else:
-                validate_document(document)
-        except ValueError:
+                validate_document(document, asset=where)
+        except ValueError as exc:
+            if isinstance(exc, RigError) and exc.report['code'] == 'RIG_NONFINITE':
+                raise
             # Camera3D messages repeat the rejected value.
             raise RigError('STEREO_REFERENCE', 'The referenced record is not valid. Validate it on its own.',
                            stage=STAGE, asset=where) from None
@@ -183,7 +185,7 @@ def validate_file(path, root=None):
         portable_name(name)
     except RigError:
         raise RigError('RIG_PATH', 'Cannot safely open this file.', stage=STAGE, asset='--file') from None
-    value = validate_document(document)
+    value = validate_document(document, asset='--file')
     files, referenced = {}, set()
     relative = _relative_under_root(folder, name, root)
     if relative is not None:

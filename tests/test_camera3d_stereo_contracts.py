@@ -451,6 +451,15 @@ class FileTests(unittest.TestCase):
         self.write('bounds.json', rig(camera=None, ipd_m=1e-6, near_clip_m=1e-6, far_clip_m=1e9))
         self.assertTrue(self.run_cli('validate', '--file', self.root / 'bounds.json')['ok'])
 
+    def test_document_overflow_keeps_structured_error(self):
+        data = json.dumps(rig(camera=None, ipd_m='token')).replace('"token"', '1e309').encode()
+        self.fails(data, 'RIG_NONFINITE', '--file')
+        link = reference('rig.json', self.write('rig.json', data), STEREO_RIG, 'sample')
+        self.fails(pano('stereo_sbs', FLAT, camera=link), 'RIG_NONFINITE', '/camera')
+
+        data = json.dumps(pano()).replace('"pitch": 0.1', '"pitch": -1e309').encode()
+        self.fails(data, 'RIG_NONFINITE', '--file')
+
     def test_examples_and_nested_references(self):
         for name, files in (('stereo-rig', 1), ('panorama', 1), ('vr180', 2)):
             with self.subTest(example=name):

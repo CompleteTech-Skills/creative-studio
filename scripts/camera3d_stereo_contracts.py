@@ -300,12 +300,22 @@ def is_request(value):
 
 def _decimal(token):
     try:
-        number = Decimal(token)
+        return Decimal(token)
     except InvalidOperation:
         # Defer the error until the field and record format are known.
         return Decimal('NaN')
-    require(math.isfinite(float(number)), 'RIG_NONFINITE', 'Numbers must be finite.')
-    return number
+
+
+def _check_decimal_overflow(value, asset):
+    """Check all JSON decimals once the caller knows the record format."""
+    if isinstance(value, Decimal) and value.is_finite():
+        _check(math.isfinite(float(value)), 'RIG_NONFINITE', 'Numbers must be finite.', asset)
+    elif isinstance(value, dict):
+        for item in value.values():
+            _check_decimal_overflow(item, asset)
+    elif isinstance(value, list):
+        for item in value:
+            _check_decimal_overflow(item, asset)
 
 
 def _convert_numbers(value, schema, where=''):
@@ -336,8 +346,9 @@ def decode_record(payload):
     return decode_json(payload, max_bytes=MAX_BYTES, parse_float=_decimal)
 
 
-def validate_document(value):
+def validate_document(value, *, asset='/'):
     """Validate a decoded camera document, including original decimal bounds."""
+    _check_decimal_overflow(value, asset)
     if isinstance(value, dict) and value.get('kind') in KINDS:
         _convert_numbers(value, _definitions()[value['kind']])
     return validate_contract(value)
@@ -345,6 +356,7 @@ def validate_document(value):
 
 def validate_request(value):
     """Validate a decoded standalone request and return ordinary JSON numbers."""
+    _check_decimal_overflow(value, '/')
     if isinstance(value, dict) and value.get('kind') in KINDS:
         _convert_numbers(value, _REQUESTS[value['kind']])
     return validate(value)
