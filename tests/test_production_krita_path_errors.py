@@ -18,6 +18,12 @@ from production_render import render_shot
 from test_production_render import fixture_project
 
 
+class FailingCleanup(tempfile.TemporaryDirectory):
+    def cleanup(self):
+        super().cleanup()
+        raise PermissionError(errno.EACCES, "denied", self.name)
+
+
 class KritaPathErrorTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -122,6 +128,80 @@ class KritaPathErrorTests(unittest.TestCase):
         self.assertIsNone(failure.output)
         self.assertIsNone(failure.stderr)
         self.assertNotIn(self.parent.name, repr(failure.args))
+
+    def test_timeout_before_cleanup_failure_keeps_both_reasons(self):
+        failure = TimeoutExpired([self.executable], 1, output=b"private", stderr=b"private")
+
+        def run(command, **kwargs):
+            if "--export-filename" in command:
+                output = Path(command[-1])
+                if output.suffix == ".ora":
+                    raise failure
+                output.touch()
+            return CompletedProcess(command, 0, str(self.handoff), "")
+
+        with patch.object(adapter.tempfile, "TemporaryDirectory", FailingCleanup), \
+             patch.object(adapter.subprocess, "run", side_effect=run):
+            report = adapter.exercise_krita(self.handoff, executable=self.executable)
+        self.assert_report_path_free(report)
+        self.assertEqual(report["application_integration"], "failed")
+        self.assertIn("Krita invocation timed out.", report["reason"])
+        self.assertIn("temporary cleanup failed: " + os.strerror(errno.EACCES), report["reason"])
+        self.assertEqual(report["commands"][0]["diagnostics"], "")
+        self.assert_detached(failure)
+        self.assertEqual(failure.cmd, ["krita"])
+        self.assertIsNone(failure.output)
+        self.assertIsNone(failure.stderr)
+
+    def test_decode_failure_after_png_discards_previous_and_invalid_output(self):
+        data = b"\xff" + os.fsencode(self.executable)
+        failure = UnicodeDecodeError("utf-8", data, 0, 1, "invalid start byte")
+
+        def run(command, **kwargs):
+            if "--export-filename" in command:
+                output = Path(command[-1])
+                if output.suffix == ".ora":
+                    raise failure
+                output.touch()
+            return CompletedProcess(command, 0, "", self.executable)
+
+        with patch.object(adapter.subprocess, "run", side_effect=run):
+            report = adapter.exercise_krita(self.handoff, executable=self.executable)
+        self.assert_report_path_free(report)
+        self.assertEqual(report["application_integration"], "failed")
+        self.assertIn("could not decode", report["reason"])
+        self.assertNotIn("version", report)
+        self.assertEqual(report["commands"][0]["diagnostics"], "")
+        self.assert_detached(failure)
+        self.assertNotIn(self.parent.name, repr(failure.args))
+        self.assertNotIn(os.fsencode(self.parent.name), failure.object)
+
+    def test_argument_encoding_failure_discards_path(self):
+        failure = UnicodeEncodeError("ascii", self.executable, 0, 1, "invalid character")
+        with patch.object(adapter.subprocess, "run", side_effect=failure):
+            report = adapter.exercise_krita(self.handoff, executable=self.executable)
+        self.assert_report_path_free(report)
+        self.assertIn("could not encode", report["reason"])
+        self.assert_detached(failure)
+        self.assertNotIn(self.parent.name, repr(failure.args))
+        self.assertEqual(failure.object, "")
+
+    def test_failed_export_and_cleanup_keep_both_reasons(self):
+        with patch.object(adapter.tempfile, "TemporaryDirectory", FailingCleanup), \
+             patch.object(adapter.subprocess, "run", return_value=CompletedProcess(
+                 ["krita"], 1, "", self.executable)):
+            report = adapter.exercise_krita(self.handoff, executable=self.executable)
+        self.assert_report_path_free(report)
+        self.assertIn("could not import and export", report["reason"])
+        self.assertIn("temporary cleanup failed", report["reason"])
+
+    def test_failed_export_discards_process_output(self):
+        with patch.object(adapter.subprocess, "run", return_value=CompletedProcess(
+                ["krita"], 1, "", self.executable)):
+            report = adapter.exercise_krita(self.handoff, executable=self.executable)
+        self.assert_report_path_free(report)
+        self.assertEqual(report["application_integration"], "failed")
+        self.assertEqual(report["commands"][0]["returncode"], 1)
 
     def test_later_invocation_failure_discards_previous_output(self):
         for failure_call in (1, 2):
