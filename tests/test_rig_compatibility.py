@@ -14,6 +14,51 @@ FROZEN={
 
 
 class RigCompatibilityTests(unittest.TestCase):
+    def test_stereo_acceptance_runs_only_in_schema_math(self):
+        from unittest.mock import patch
+
+        name = 'test_rig_camera3d_vr360_acceptance.py'
+        old_name = 'test_camera3d_vr360_acceptance.py'
+        with patch.object(sys, 'path', [str(ROOT / 'scripts'), *sys.path]):
+            from verify_public_delivery import regression_modules
+
+            self.assertTrue((ROOT / 'tests' / name).is_file())
+            self.assertNotIn(name, regression_modules('2d'))
+            self.assertNotIn(old_name, regression_modules('2d'))
+        groups = runpy.run_path(str(ROOT / 'scripts/test_rig_gate.py'))['GROUPS']
+        self.assertEqual(groups['schema-math'].count(name), 1)
+        self.assertIn(name, regression_modules('all'))
+
+        patterns = []
+        with patch.object(sys, 'argv', ['test_rig_gate.py', 'compatibility']), \
+             patch.object(unittest.defaultTestLoader, 'discover', side_effect=lambda *a, **kw: patterns.append(kw['pattern']) or unittest.TestSuite()), \
+             patch.object(unittest.TextTestRunner, 'run', return_value=unittest.TestResult()):
+            with self.assertRaises(SystemExit) as result:
+                runpy.run_path(str(ROOT / 'scripts/test_rig_gate.py'), run_name='__main__')
+        self.assertEqual(result.exception.code, 0)
+        self.assertNotIn(name, patterns)
+        self.assertNotIn(old_name, patterns)
+
+    def test_numpy_scope_tests_are_only_in_lookdev_discovery(self):
+        sys.path.insert(0, str(ROOT / 'scripts'))
+        from verify_public_delivery import regression_modules
+        name = 'test_rig_lookdev_scopes.py'
+        self.assertIn(ROOT / 'tests' / name, list((ROOT / 'tests').glob('*lookdev*py')))
+        self.assertNotIn(name, regression_modules('2d'))
+        self.assertNotIn('test_lookdev_scopes.py', regression_modules('2d'))
+        code = '''import runpy, sys, unittest
+from unittest.mock import patch
+sys.argv = ['test_rig_gate.py', 'compatibility']
+patterns = []
+with patch.object(unittest.defaultTestLoader, 'discover', side_effect=lambda *a, **kw: patterns.append(kw['pattern']) or unittest.TestSuite()), patch.object(unittest.TextTestRunner, 'run', return_value=unittest.TestResult()):
+ try: runpy.run_path('scripts/test_rig_gate.py', run_name='__main__')
+ except SystemExit as exc: assert exc.code == 0
+assert 'test_lookdev_scopes.py' not in patterns
+assert 'test_rig_lookdev_scopes.py' not in patterns
+'''
+        process = subprocess.run([sys.executable, '-c', code], cwd=ROOT, capture_output=True, text=True)
+        self.assertEqual(process.returncode, 0, process.stdout + process.stderr)
+
     def test_schema_math_includes_material_and_track_contracts_once(self):
         groups = runpy.run_path(str(ROOT / 'scripts/test_rig_gate.py'))['GROUPS']
         for filename in (
@@ -23,9 +68,64 @@ class RigCompatibilityTests(unittest.TestCase):
         ):
             self.assertEqual(groups['schema-math'].count(filename), 1, filename)
 
+    def test_schema_math_preserves_vrm_and_volume_coverage(self):
+        groups = runpy.run_path(str(ROOT / 'scripts/test_rig_gate.py'))['GROUPS']
+        for filename in ('test_rig_vrm_humanoid.py', 'test_rig_vfx_volume_fields.py'):
+            self.assertEqual(groups['schema-math'].count(filename), 1, filename)
+
+    def test_mjcf_jpeg_stereo_and_nla_each_run_in_one_gate(self):
+        groups = runpy.run_path(str(ROOT / 'scripts/test_rig_gate.py'))['GROUPS']
+        for gate, filename in (
+            ('schema-math', 'test_rig_robotics_mjcf_sdf.py'),
+            ('skinning', 'test_rig_jpeg_work.py'),
+            ('schema-math', 'test_rig_camera3d_vr360_acceptance.py'),
+            ('animation-ik', 'test_rig_nla_evaluator.py'),
+        ):
+            with self.subTest(filename=filename):
+                matches = [name for name, files in groups.items() for file in files if file == filename]
+                self.assertEqual(matches, [gate])
+
+    def test_skinning_runs_load_limits_and_jpeg_work_once(self):
+        groups = runpy.run_path(str(ROOT / 'scripts/test_rig_gate.py'))['GROUPS']
+        for filename in ('test_rig_load_limits.py', 'test_rig_jpeg_work.py'):
+            self.assertEqual(groups['skinning'].count(filename), 1, filename)
+
+    def test_volume_density_runs_only_with_numpy(self):
+        from unittest.mock import patch
+
+        validation = 'test_vfx_volume_fields.py'
+        density = 'test_rig_vfx_volume_fields.py'
+        with patch.object(sys, 'path', [str(ROOT / 'scripts'), *sys.path]):
+            from test_rig_gate import GROUPS
+            from verify_public_delivery import regression_modules
+
+            delivery = regression_modules('2d')
+            self.assertIn(validation, delivery)
+            self.assertNotIn(density, delivery)
+            self.assertEqual(GROUPS['schema-math'].count(density), 1)
+            checks = runpy.run_path(str(ROOT / 'tests' / validation))
+            self.assertIn('ValidationTests', checks)
+            self.assertNotIn('DensityTests', checks)
+            self.assertIn('DensityTests', runpy.run_path(str(ROOT / 'tests' / density)))
+
+    def test_spatial_audio_is_registered_only_for_3d(self):
+        groups = runpy.run_path(str(ROOT / 'scripts/test_rig_gate.py'))['GROUPS']
+        sys.path.insert(0, str(ROOT / 'scripts'))
+        try:
+            delivery = runpy.run_path(str(ROOT / 'scripts/verify_public_delivery.py'))
+        finally:
+            sys.path.pop(0)
+        filename = 'test_rig_audio_spatial_3d.py'
+        self.assertTrue((ROOT / 'tests' / filename).is_file())
+        self.assertEqual(groups['schema-math'].count(filename), 1)
+        self.assertNotIn(filename, delivery['regression_modules']('2d'))
+        self.assertNotIn('test_audio_spatial_3d.py', delivery['regression_modules']('2d'))
+
     def test_rig_test_requirements_include_xml_parser_for_2d_discovery(self):
-        requirements=(ROOT/'requirements-rig-test.txt').read_text(encoding='utf-8').splitlines()
-        self.assertIn('defusedxml==0.7.1', requirements)
+        test_requirements = (ROOT / 'requirements-rig-test.txt').read_text(encoding='utf-8').splitlines()
+        runtime_requirements = (ROOT / 'requirements-rig.txt').read_text(encoding='utf-8').splitlines()
+        self.assertIn('-r requirements-rig.txt', test_requirements)
+        self.assertIn('defusedxml==0.7.1', runtime_requirements)
 
     def test_existing_contract_bytes_are_unchanged(self):
         for name,digest in FROZEN.items():self.assertEqual(hashlib.sha256((ROOT/name).read_bytes()).hexdigest(),digest,name)
@@ -77,7 +177,9 @@ assert not failed,[(case.id(),str(case._exception)) for case in failed]
 assert len(ids)>=790,len(ids)
 assert len(ids)==len(set(ids)),'duplicate test discovery'
 assert not any(name.startswith(('test_rig_', 'test_model3d_', 'test_render3d_')) for name in ids),ids
-assert sum(name.startswith('test_production_pilot.') for name in ids)==13
+pilot_ids=[name for name in ids if name.startswith('test_production_pilot.')]
+assert len(pilot_ids)==14,pilot_ids
+assert 'test_production_pilot.ProductionPilotTests.test_departure_foley_begins_when_the_left_feet_land' in pilot_ids,pilot_ids
 assert any(name.startswith('test_production_workflow.') for name in ids)
 assert any(name.startswith('test_decomposition_review.') for name in ids)
 assert any(name.startswith('test_production_preview.') for name in ids)

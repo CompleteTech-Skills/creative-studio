@@ -269,9 +269,10 @@ class HostileInputTests(unittest.TestCase):
             taken.mkdir()
             blocker = Path(folder) / 'file'
             blocker.write_bytes(b'keep')
-            for output in (taken, blocker, blocker / 'below'):
+            for output in (taken, blocker, blocker / 'below', blocker / '..' / 'strip'):
                 code, out, err = self.run_main('--effect', 'dust_puff', '--cell', '64x64', '--output', str(output))
-                self.assertEqual((code, out, json.loads(err)['ok']), (1, '', False))
+                self.assertEqual((code, out), (1, ''))
+                self.assertFalse(json.loads(err)['ok'])
             self.assertEqual((sorted(os.listdir(folder)), os.listdir(taken), blocker.read_bytes()),
                              (['file', 'taken'], [], b'keep'))
 

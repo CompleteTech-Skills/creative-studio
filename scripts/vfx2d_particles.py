@@ -10,15 +10,10 @@ from __future__ import annotations
 
 import argparse
 from collections import namedtuple
-from contextlib import ExitStack, suppress
-import errno
-from functools import partial
 import hashlib
 import io
 import json
 import math
-import os
-from pathlib import Path
 import random
 import re
 import sys
@@ -26,7 +21,7 @@ import sys
 from PIL import Image, ImageDraw
 
 from asset_contracts import MAX_FRAME_COUNT, MAX_SOURCE_PIXELS, PILLOW_VERSION
-from atomic_publish import pinned_directory_fd, private_stage_fd, rename_no_replace_at, windows_private_stage
+from vfx2d_publication import output_files
 
 MIN_CELL, MAX_CELL = 32, 1024
 MAX_SEED = 2 ** 63 - 1
@@ -276,101 +271,17 @@ def render_strip(effect, *, seed=0, cell=(192, 208), frames=8, palette=None):
                    'margin': margin, 'pillow': PILLOW_VERSION}
 
 
-def _write_and_verify(files, open_file):
-    for name, data in files.items():
-        with open_file(name, 'xb') as stream:
-            stream.write(data)
-    for name, data in files.items():
-        with open_file(name, 'rb') as stream:
-            if stream.read(len(data) + 1) != data:
-                raise OSError(errno.EIO, 'staged strip file differs from the rendered bytes', name)
-
-
-def _pin_output_ancestor(ancestor, pin_directory, stack):
-    missing = []
-    while True:
-        try:
-            pinned = stack.enter_context(pin_directory(ancestor))
-        except FileNotFoundError:
-            if ancestor == ancestor.parent:
-                raise
-            missing.append(ancestor.name)
-            ancestor = ancestor.parent
-        else:
-            return ancestor, pinned, reversed(missing)
-
-
-def _open_output_parent(ancestor, parent, missing, stack):
-    if os.name == 'nt':
-        for name in missing:
-            # The Windows pin denies moves of the parent and all its ancestors.
-            with suppress(FileExistsError):
-                (parent.path / name).mkdir()
-            parent = stack.enter_context(parent.pin_child(name))
-        return parent
-
-    if not os.path.samestat(ancestor.stat(follow_symlinks=False), os.fstat(parent)):
-        raise OSError(errno.ESTALE, 'output parent changed before publication')
-    for name in missing:
-        with suppress(FileExistsError):
-            os.mkdir(name, dir_fd=parent)
-        parent = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
-        stack.callback(os.close, parent)
-    return parent
-
-
-def _publish_strip(destination, parent, files):
-    if os.name == 'nt':
-        with windows_private_stage(parent.path, prefix='.vfx2d-') as stage:
-            _write_and_verify(files, lambda name, mode: (stage.path / name).open(mode))
-            stage.publish_to(destination)
-        return
-
-    with private_stage_fd(parent, prefix='.vfx2d-') as stage_fd:
-        os.mkdir('payload', dir_fd=stage_fd)
-        payload_fd = os.open('payload', os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=stage_fd)
-        try:
-            def open_at(name, flags):
-                return os.open(name, flags | os.O_NOFOLLOW | os.O_NONBLOCK, 0o666, dir_fd=payload_fd)
-
-            _write_and_verify(files, partial(io.open, opener=open_at))
-            named = os.stat('payload', dir_fd=stage_fd, follow_symlinks=False)
-            if not os.path.samestat(os.fstat(payload_fd), named):
-                raise OSError(errno.ESTALE, 'staged strip directory changed before publication')
-            rename_no_replace_at(stage_fd, 'payload', parent, destination.name)
-        finally:
-            os.close(payload_fd)
-
-
 def write_strip(destination, effect, **options):
     """Publish a complete strip.png and strip.json in a new folder and return the metadata."""
-    destination = Path(destination)
-    if '\0' in os.fspath(destination):
-        raise ValueError('output path must not contain a NUL character')
-    if os.name == 'nt':
-        from atomic_windows import pinned_directory, validate_destination
-
-        destination = validate_destination(destination)
-        pin_directory = pinned_directory
-    else:
-        if destination.name in ('', '..') or '\\' in destination.name:
-            raise ValueError('output must name a new folder using a single filename component')
-        # Admit ordinary parent aliases such as macOS /var before pinning the physical path.
-        destination = Path(os.path.realpath(destination.parent)) / destination.name
-        pin_directory = pinned_directory_fd
-    if destination.exists() or destination.is_symlink():
-        raise ValueError(f'output already exists: {destination.name}; choose a new folder')
-    with ExitStack() as stack:
-        ancestor, pinned, missing = _pin_output_ancestor(destination.parent, pin_directory, stack)
+    with output_files(destination) as files:
         strip, metadata = render_strip(effect, **options)
         encoded = io.BytesIO()
         strip.save(encoded, format='PNG')
         png = encoded.getvalue()
         metadata['image'] = {'path': 'strip.png', 'sha256': hashlib.sha256(png).hexdigest(),
                              'pixels_sha256': hashlib.sha256(strip.tobytes()).hexdigest()}
-        files = {'strip.png': png, 'strip.json': (json.dumps(metadata, indent=2) + '\n').encode('utf-8')}
-        parent = _open_output_parent(ancestor, pinned, missing, stack)
-        _publish_strip(destination, parent, files)
+        files['strip.png'] = png
+        files['strip.json'] = (json.dumps(metadata, indent=2) + '\n').encode('utf-8')
     return metadata
 
 

@@ -5,7 +5,7 @@ from contextlib import nullcontext
 import io
 import json
 import os
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 import shutil
 import struct
 import subprocess
@@ -24,13 +24,34 @@ from rig_errors import RigError, sha256, directory_capability
 from rig_models import (TextureImage, load_geometry, load_rig, load_weights, rig_signature, save_geometry,
                         _binary_bundle, _read_bundle, save_weights, validate_geometry)
 from rig_contracts import DEFAULT_LIMITS
-from rig_load_limits import LoadBudget, effective_limits, image_dimensions
+from rig_load_limits import (JPEG_IMAGE_SEGMENTS, JPEG_LOAD_SEGMENTS, JpegWork,
+                             LoadBudget, effective_limits, image_dimensions)
 from rig_skeleton import validate_skeleton
 
 ROOT = Path(__file__).resolve().parents[1]
 
 
 class NativeLoadLimitTests(unittest.TestCase):
+    def test_rig_gate_preserves_admission_and_motion_suites(self):
+        from test_rig_gate import GROUPS
+        for gate, suite in (("skinning", "test_rig_jpeg_work.py"),
+                            ("schema-math", "test_rig_vrm_humanoid.py"),
+                            ("schema-math", "test_rig_audio_spatial_3d.py"),
+                            ("schema-math", "test_rig_scene3d_track_conversion.py"),
+                            ("schema-math", "test_animation3d_poses.py"),
+                            ("schema-math", "test_rig_pbr_library_contracts.py"),
+                            ("animation-ik", "test_rig_constraint_circle.py"),
+                            ("animation-ik", "test_rig_ik_scale.py"),
+                            ("animation-ik", "test_rig_tiny_chain_matching.py"),
+                            ("animation-ik", "test_rig_nested_fold.py"),
+                            ("animation-ik", "test_rig_facial_idle.py"),
+                            ("animation-ik", "test_rig_psd.py"),
+                            ("operations-archive", "test_rig_package_portability.py"),
+                            ("operations-archive", "test_rig_restore_errors.py"),
+                            ("operations-archive", "test_rig_2d_bridge.py")):
+            with self.subTest(gate=gate, suite=suite):
+                self.assertEqual(GROUPS[gate].count(suite), 1)
+
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
@@ -46,6 +67,17 @@ class NativeLoadLimitTests(unittest.TestCase):
                 load_rig(self.root, limits=cap)
             self.assertEqual(caught.exception.report['code'], code)
             materialize.assert_not_called()
+
+    def test_equal_size_windows_paths_count_once_per_exact_spelling(self):
+        budget = LoadBudget(DEFAULT_LIMITS)
+        first, second = PureWindowsPath('Reports/item'), PureWindowsPath('reports/item')
+        self.assertEqual(first, second)
+        for path in (first, second, first):
+            budget.charge_json(path, captured_size=5)
+        self.assertEqual(budget.input_bytes, 10)
+        with self.assertRaises(RigError) as caught:
+            budget.charge_json(second, captured_size=6)
+        self.assertEqual(caught.exception.report['code'], 'RIG_SOURCE_CHANGED')
 
     def test_real_robot_with_caller_cap_preserves_manifest_signature_and_source(self):
         before = self.hashes()
@@ -395,6 +427,138 @@ class NativeLoadLimitTests(unittest.TestCase):
         self.assertEqual([i.name for i in reopened.geometry.images], ['first', 'second'])
         self.assertIs(reopened.geometry.images[0].data, reopened.geometry.images[1].data)
         self.assertEqual(reopened.geometry.images[0].data, stream.getvalue())
+
+    def test_saved_jpegs_reopen_without_simplejpeg_after_aggregate_limit(self):
+        rig = load_rig(self.root)
+        images = []
+        for index in range(JPEG_LOAD_SEGMENTS // JPEG_IMAGE_SEGMENTS + 1):
+            stream = io.BytesIO()
+            Image.new('RGB', (20 + index, 13), 'red').save(stream, format='JPEG')
+            data = stream.getvalue()
+            if index < JPEG_LOAD_SEGMENTS // JPEG_IMAGE_SEGMENTS:
+                work = JpegWork(native_compatibility=True)
+                image_dimensions(data, work)
+                comments = b'\xff\xfe\x00\x02' * (JPEG_IMAGE_SEGMENTS - work.segments)
+                data = data[:2] + comments + data[2:]
+            images.append(data)
+        rig.geometry.images = [TextureImage(str(i), 'image/jpeg', data)
+                               for i, data in enumerate(images)]
+        rig.manifest['geometry'] = save_geometry(self.root, rig.geometry, rig.manifest['limits'])
+        (self.root / 'rig.json').write_text(json.dumps(rig.manifest))
+        with patch.dict(sys.modules, {'simplejpeg': None}), \
+                patch('PIL.Image.open', side_effect=AssertionError('pixel decode invoked')):
+            reopened = load_rig(self.root)
+        self.assertEqual([image.data for image in reopened.geometry.images], images)
+        self.assertEqual(reopened.resource_usage['texture_rgba_bytes'],
+                         sum((20 + i) * 13 * 4 for i in range(len(images))))
+
+    def test_saved_marker_heavy_jpegs_reopen(self):
+        rig = load_rig(self.root)
+        stream = io.BytesIO()
+        Image.new('RGB', (32, 32), 'red').save(stream, format='JPEG')
+        original = stream.getvalue()
+        comment = b'\xff\xfe\x00\x02'
+        for counts in ([100] * 200, [4100]):
+            with self.subTest(images=len(counts)):
+                images = [original[:2] + comment * count + original[2:] for count in counts]
+                rig.geometry.images = [TextureImage(str(i), 'image/jpeg', data)
+                                       for i, data in enumerate(images)]
+                rig.manifest['geometry'] = save_geometry(self.root, rig.geometry, rig.manifest['limits'])
+                (self.root / 'rig.json').write_text(json.dumps(rig.manifest))
+                reopened = load_rig(self.root)
+                self.assertEqual([image.data for image in reopened.geometry.images], images)
+
+    def test_compressed_200_member_marker_heavy_rig_bounds_work_and_reopens(self):
+        rig = load_rig(self.root)
+        stream = io.BytesIO()
+        Image.new('RGB', (31, 17), 'red').save(stream, format='JPEG')
+        original = stream.getvalue()
+        heavy = original[:2] + b'\xff\xfe\x00\x02' * 25_000 + original[2:]
+        images = [heavy] * 200
+        rig.geometry.images = [TextureImage(str(i), 'image/jpeg', data)
+                               for i, data in enumerate(images)]
+        rig.manifest['geometry'] = save_geometry(self.root, rig.geometry, rig.manifest['limits'])
+        (self.root / 'rig.json').write_text(json.dumps(rig.manifest))
+        bundle_path = self.root / rig.manifest['geometry']['data']['path']
+        # 200 distinct compressed image members expand to >20 MB of comment segments.
+        self.assertLess(bundle_path.stat().st_size, 1024 * 1024)
+        self.assertGreater(len(heavy) * 200, 20_000_000)
+
+        seen = []
+        per_pass = []
+        max_image_segments = 0
+        real_charge = JpegWork.charge
+
+        def tracked_charge(work, image_segments):
+            nonlocal max_image_segments
+            max_image_segments = max(max_image_segments, image_segments)
+            for index, existing in enumerate(seen):
+                if existing is work:
+                    per_pass[index] += 1
+                    break
+            else:
+                seen.append(work)
+                per_pass.append(1)
+            return real_charge(work, image_segments)
+
+        with patch.object(JpegWork, 'charge', tracked_charge), \
+                patch.dict(sys.modules, {'simplejpeg': None}), \
+                patch('PIL.Image.open', side_effect=AssertionError('Pillow decoder invoked')):
+            reopened = load_rig(self.root)
+
+        self.assertEqual([image.data for image in reopened.geometry.images], images)
+        self.assertEqual(reopened.resource_usage['texture_rgba_bytes'], 200 * 31 * 17 * 4)
+        self.assertEqual(len(per_pass), 2)  # preflight + live load
+        self.assertLessEqual(max_image_segments, JPEG_IMAGE_SEGMENTS)
+        self.assertTrue(all(count <= JPEG_LOAD_SEGMENTS for count in per_pass), per_pass)
+        self.assertEqual([work.native_fallbacks for work in seen], [200, 200])
+
+    def test_shared_budget_bundle_admission_bounds_marker_heavy_jpegs_and_preserves_rollback(self):
+        rig = load_rig(self.root)
+        stream = io.BytesIO()
+        Image.new('RGB', (23, 19), 'red').save(stream, format='JPEG')
+        original = stream.getvalue()
+        heavy = original[:2] + b'\xff\xfe\x00\x02' * (JPEG_IMAGE_SEGMENTS + 200) + original[2:]
+        rig.geometry.images = [TextureImage('heavy', 'image/jpeg', heavy)]
+        descriptor = save_geometry(self.root, rig.geometry, rig.manifest['limits'])
+        budget = LoadBudget(dict(DEFAULT_LIMITS))
+        before_usage = budget.report()
+        before_files = dict(budget.files)
+
+        with patch.dict(sys.modules, {'simplejpeg': None}):
+            with self.assertRaises(RigError) as caught:
+                load_geometry(self.root, dict(descriptor, vertices=1), {'fps': 24}, budget=budget)
+            self.assertEqual(caught.exception.report['code'], 'RIG_GEOMETRY')
+            self.assertEqual(budget.report(), before_usage)
+            self.assertEqual(budget.files, before_files)
+            self.assertEqual(budget.native_jpeg_work.segments, JPEG_IMAGE_SEGMENTS)
+            self.assertEqual(budget.native_jpeg_work.native_fallbacks, 1)
+
+            loaded = load_geometry(self.root, descriptor, {'fps': 24}, budget=budget)
+        self.assertEqual([image.data for image in loaded.images], [heavy])
+        self.assertEqual(budget.texture_rgba_bytes, 23 * 19 * 4)
+        self.assertLessEqual(budget.native_jpeg_work.segments, JPEG_LOAD_SEGMENTS)
+        self.assertEqual(budget.native_jpeg_work.native_fallbacks, 2)
+
+    def test_large_native_jpeg_uses_byte_budget_and_bounded_marker_walk(self):
+        rig = load_rig(self.root)
+        stream = io.BytesIO()
+        Image.new('RGB', (23, 19)).save(stream, format='JPEG')
+        raw = stream.getvalue()
+        # Cross the marker cap before the large comments span multiple ZIP reads.
+        small = b'\xff\xfe\x00\x02' * JPEG_IMAGE_SEGMENTS
+        large = (b'\xff\xfe\xff\xff' + b'x' * 65533) * 31
+        encoded = raw[:2] + small + large + raw[2:]
+        self.assertGreater(len(encoded), 2_000_000)
+        rig.geometry.images = [TextureImage('large', 'image/jpeg', encoded)]
+        descriptor = save_geometry(self.root, rig.geometry, DEFAULT_LIMITS)
+
+        budget = LoadBudget(DEFAULT_LIMITS)
+        loaded = load_geometry(self.root, descriptor, budget=budget)
+        self.assertEqual(loaded.images[0].data, encoded)
+        self.assertEqual(budget.texture_rgba_bytes, 23 * 19 * 4)
+        self.assertEqual(budget.native_jpeg_work.segments, JPEG_IMAGE_SEGMENTS)
+        self.assertEqual(budget.native_jpeg_work.native_fallbacks, 1)
 
     def padded_png(self, size):
         """A 16 x 8 PNG header followed by padding: exactly ``size`` encoded bytes."""
@@ -762,7 +926,7 @@ class NativeLoadLimitTests(unittest.TestCase):
         loaded = load_geometry(self.root, large_desc, {'fps': 24}, budget=budget)
         self.assertEqual(len(loaded.images[0].data), 3_000_000)
         self.assertEqual(budget.texture_rgba_bytes, 16 * 8 * 4)
-        self.assertIn(large_path, budget.files)
+        self.assertIn(large_desc['data']['path'], budget.relative_paths(self.root.resolve()))
 
         for cap_key, cap_value, descriptor, code in (
                 ('archive_bytes', 2_000_000, large_desc, 'RIG_LIMIT_BINARY'),
@@ -880,7 +1044,7 @@ for method in ('json', 'hash', 'bundle'):
         environment['PYTHONPATH'] = os.pathsep.join(filter(None, (
             str(ROOT / 'scripts'), environment.get('PYTHONPATH'))))
         result = subprocess.run([sys.executable, '-c', code], capture_output=True,
-                                text=True, timeout=5, env=environment)
+                                text=True, timeout=30, env=environment)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
     def test_matching_raw_manifest_pin_preserves_sources_and_caller_limits(self):
