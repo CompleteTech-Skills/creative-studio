@@ -3,12 +3,27 @@ import math
 from pathlib import Path
 import sys
 import unittest
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
 from physics_timing import clock, interpolate
 
 
 class PhysicsClockAcceptanceTests(unittest.TestCase):
+    def test_acceptance_rejects_missing_and_extra_brackets(self):
+        real_clock = clock
+        for length in (0, 5, 8):
+            with self.subTest(length=length):
+                def malformed_clock(world):
+                    result = real_clock(world)
+                    brackets = result['sample_brackets']
+                    result['sample_brackets'] = (brackets + brackets[:1])[:length]
+                    return result
+
+                with patch(__name__ + '.clock', side_effect=malformed_clock):
+                    with self.assertRaises(AssertionError):
+                        self.test_fractional_clock_matches_independent_rational_schedule()
+
     def test_fractional_clock_matches_independent_rational_schedule(self):
         fps = Fraction(7, 3)
         step = Fraction(2, 5) / 2
@@ -41,6 +56,7 @@ class PhysicsClockAcceptanceTests(unittest.TestCase):
         self.assertEqual(actual['computed_terminal_time'], {
             'numerator': (steps * step).numerator, 'denominator': (steps * step).denominator,
         })
+        self.assertEqual(len(actual['sample_brackets']), len(expected_brackets))
         for got, (frame, timestamp, lower, upper, alpha) in zip(actual['sample_brackets'], expected_brackets):
             self.assertEqual(got['frame'], frame)
             self.assertEqual(got['time'], {'numerator': timestamp.numerator, 'denominator': timestamp.denominator})
