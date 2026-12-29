@@ -94,6 +94,10 @@ unsupported. If a clip uses `fill-box`, `stroke-box`, `content-box` or `border-b
 `transform-box`, each layer that references it reports `clip-path`. Malformed transforms
 still stop inspection. Root clips are also unsupported.
 
+Straight SVG extrusion does not support clips: it rejects shapes with their own
+clip. Callers traversing groups must also reject shapes under any clipped
+ancestor; an isolated shape does not retain its parent groups.
+
 Gradients, patterns, masks, filters, blend modes, dashes, markers, text, images, `use`,
 `switch`, nested `svg`, `paint-order`, `vector-effect`, conditional attributes and a transform on the
 root are not drawn. `inspect` lists each one under `unsupported`, and `render` stops when a requested
