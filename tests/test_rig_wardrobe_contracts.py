@@ -53,6 +53,10 @@ def record(path, size=1):
     return dict(path=path, sha256='a' * 64, bytes=size)
 
 
+def raw_number(value, path, token):
+    return json.dumps(edit(value, path, 'RAW_NUMBER')).replace('"RAW_NUMBER"', token).encode('utf-8')
+
+
 def entry(name, slot):
     return dict(item=dict(id=name, version='1.0.0', manifest=record(f'items/{slot}.json')), offset=None)
 
@@ -84,6 +88,8 @@ class WardrobeContractTests(unittest.TestCase):
             "test_rig_scene3d_track_conversion.py",
             "test_animation3d_poses.py",
             "test_rig_pbr_library_contracts.py",
+            "test_rig_robotics_mjcf_sdf.py",
+            "test_rig_camera3d_vr360_acceptance.py",
         ):
             with self.subTest(filename=filename):
                 self.assertEqual(GROUPS["schema-math"].count(filename), 1, filename)
@@ -356,6 +362,43 @@ class WardrobeContractTests(unittest.TestCase):
                         if value is LOADOUT:
                             self.rejects(path.name, 'WARDROBE_SCHEMA', lambda name: read(path.parent, name))
 
+    def test_read_contract_checks_exact_decimal_bounds_in_both_formats(self):
+        translation = 'slots/helmet/offset/translation_m/0'
+        wearable = standalone_item()
+        outfit = standalone_loadout(wearable)
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory).resolve() / 'record.json'
+            for value, field, token in (
+                    (ITEM, 'fit_padding_m', '-1e-400'),
+                    (ITEM, 'fit_padding_m', '-1e-999999999999999999999'),
+                    (ITEM, 'max_overlap_volume_cm3', '-1e-400'),
+                    (ITEM, 'reference_bone/span_m', '1e-400'),
+                    (ITEM, 'reference_bone/span_m', '1000000000.00000001'),
+                    (ITEM, 'reference_bone/girth_m', '1000000000.00000001'),
+                    (ITEM, 'reference_bone/direction/1', '1.00000100000000001'),
+                    (ITEM, 'mesh_to_bone/translation_m/0', '-1000000000.00000001'),
+                    (LOADOUT, translation, '1.00000000000000001'),
+                    (LOADOUT, translation, '-1.00000000000000001'),
+                    (wearable, 'fit_padding_m', '-1e-400'),
+                    (wearable, 'reference_bone/girth_m', '100.000000000000001'),
+                    (outfit, 'equipped/0/socket_offset/translation_m/0', '-100.000000000000001'),
+                    (outfit, 'equipped/0/socket_offset/rotation_xyzw/3', '1.00000000000000001')):
+                with self.subTest(field=field, token=token):
+                    path.write_bytes(raw_number(value, field, token))
+                    self.rejects(path, 'WARDROBE_SCHEMA', read_contract)
+            for value, field, token, expected in (
+                    (LOADOUT, translation, '0.99999999999999999', 1.0),
+                    (LOADOUT, translation, '-1.0', -1.0),
+                    (ITEM, 'fit_padding_m', '-0e-400', -0.0),
+                    (ITEM, 'fit_padding_m', '1e-400', 0.0),
+                    (ITEM, 'schema_version', '1.0', 1.0),
+                    (ITEM, 'mesh/bytes', '20480.0', 20480.0)):
+                with self.subTest(field=field, token=token):
+                    path.write_bytes(raw_number(value, field, token))
+                    result = read_contract(path)
+                    self.assertEqual(result, edit(value, field, expected))
+                    json.dumps(result, allow_nan=False)
+
     def test_items_must_fit_the_loadout_that_names_them(self):
         items = {'helmet': ITEM}
         self.assertIs(check_loadout_items(LOADOUT, items), LOADOUT)
@@ -509,7 +552,7 @@ class WardrobeContractTests(unittest.TestCase):
             root = Path(directory).resolve() / 'project'
 
             def write_manifest(reference, manifest):
-                payload = json.dumps(manifest).encode('utf-8')
+                payload = manifest if isinstance(manifest, bytes) else json.dumps(manifest).encode('utf-8')
                 path = root / reference['path']
                 path.parent.mkdir(parents=True, exist_ok=True)
                 path.write_bytes(payload)
@@ -541,10 +584,15 @@ class WardrobeContractTests(unittest.TestCase):
             write_manifest(rig_manifest, {field: rig[field] for field in ('id', 'version', 'archetype')})
             self.rejects(loadout, 'RIG_SCHEMA', read)
             write_manifest(rig_manifest, rig)
-            payload = json.dumps(ITEM).replace('20480', '20480.000000000000001').encode('utf-8')
-            (root / item_manifest['path']).write_bytes(payload)
-            item_manifest.update(bytes=len(payload), sha256=sha256(payload).hexdigest())
-            self.rejects(loadout, 'WARDROBE_SCHEMA', read)
+            for field, token in (('mesh/bytes', '20480.000000000000001'), ('fit_padding_m', '-1e-400')):
+                with self.subTest(field=field, token=token):
+                    write_manifest(item_manifest, raw_number(ITEM, field, token))
+                    self.rejects(loadout, 'WARDROBE_SCHEMA', read)
+            write_manifest(item_manifest, ITEM)
+            translation = 'slots/helmet/offset/translation_m/0'
+            self.rejects(raw_number(loadout, translation, '1.00000000000000001'), 'WARDROBE_SCHEMA', read)
+            self.assertEqual(read(raw_number(loadout, translation, '0.99999999999999999')),
+                             (edit(loadout, translation, 1.0), rig, {'helmet': ITEM}))
             for bad_item in (edit(ITEM, 'mesh/path', loadout_path + '/helmet.glb'),
                              edit(ITEM, 'mesh/path', 'Outfits/helmet.glb'),
                              edit(ITEM, 'mesh/path', 'outfits/Daily/helmet.glb'),

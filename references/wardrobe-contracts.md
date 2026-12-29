@@ -3,7 +3,7 @@
 Two strict, versioned records describe wearables that several characters can share. A
 `wardrobe-item` says how one mesh sits on one bone of the body it was made for. A
 `wardrobe-loadout` says which items one rig wears. The contract functions validate records.
-Resizing, skin weights, clearance and equipping are separate work.
+Fitting, skin-weight transfer, clearance and equipping are separate from record validation.
 
 Version 1 supports two formats. Both `validate_contract` and `read_contract` accept
 either format. Each generated schema requires exactly one of the two shapes.
@@ -40,15 +40,16 @@ When opening `rig.json`, also validate the native rig manifest and compare its `
 items against the declared archetype.
 
 This example checks the loadout and its referenced JSON manifests. It leaves the rig's
-dependent files to the native rig loader. The decoder marks fractions that round to
-integers so wardrobe validation can reject them in schema versions and byte counts.
+dependent files to the native rig loader. `decode_contract` and `read_contract`
+check JSON numbers against the wardrobe field bounds before rounding to floats.
+Schema versions and byte counts must be exact integers.
 
 ```python
 from hashlib import sha256
 
 from rig_contracts import validate_contract as validate_rig_contract
 from rig_errors import MAX_JSON_BYTES, decode_json, open_payload, require
-from wardrobe_contracts import check_loadout_items, validate_contract
+from wardrobe_contracts import check_loadout_items, decode_contract
 
 
 def read_pinned_manifest(project_root, reference):
@@ -61,21 +62,21 @@ def read_pinned_manifest(project_root, reference):
             'Manifest byte count does not match.', asset=path)
     require(sha256(payload).hexdigest() == reference['sha256'], 'WARDROBE_HASH',
             'Manifest SHA-256 does not match.', asset=path)
-    return decode_json(payload, mark_rounded_integers=True)
+    return payload
 
 
 def read_loadout_manifests(project_root, loadout_path):
     with open_payload(project_root, loadout_path, profile='scene3d') as (stream, _):
         payload = stream.read(MAX_JSON_BYTES + 1)
-    loadout = validate_contract(decode_json(payload, mark_rounded_integers=True))
+    loadout = decode_contract(payload)
     require(loadout['kind'] == 'wardrobe-loadout' and 'slots' in loadout,
             'WARDROBE_KIND', 'Expected a project wardrobe loadout.')
     rig_ref = loadout['rig']
-    rig = validate_rig_contract(read_pinned_manifest(project_root, rig_ref['manifest']), 'Rig')
+    rig = validate_rig_contract(decode_json(read_pinned_manifest(project_root, rig_ref['manifest'])), 'Rig')
     for field in ('id', 'version', 'archetype'):
         require(rig[field] == rig_ref[field], 'WARDROBE_MISMATCH',
                 f'Rig {field} does not match the loadout.', expected=rig_ref[field], observed=rig[field])
-    items = {slot: read_pinned_manifest(project_root, entry['item']['manifest'])
+    items = {slot: decode_contract(read_pinned_manifest(project_root, entry['item']['manifest']))
              for slot, entry in loadout['slots'].items()}
     check_loadout_items(loadout, items, loadout_path=loadout_path)
     return loadout, rig, items

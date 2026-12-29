@@ -8,9 +8,12 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from copy import deepcopy
+from decimal import Context, Decimal, InvalidOperation
 from functools import lru_cache
 import math
+import operator
 from pathlib import Path, PurePosixPath
+import sys
 import unicodedata
 
 import rig_errors
@@ -31,6 +34,7 @@ UNIT_TOLERANCE = 1e-6
 # A larger override is a different fit, not a micro-offset.
 MAX_OFFSET_M = 1.
 LIMITS = {'total_bytes': MODEL3D_LIMITS['total_bytes']}
+_JSON_DECIMAL_CONTEXT = Context(traps=[InvalidOperation])
 
 
 @lru_cache(maxsize=1)
@@ -200,17 +204,81 @@ def _check_paths(files, *, allow_shared=False, reserved=()):
             directory = children
 
 
-def validate_contract(value):
-    """Validate strict shape and internal consistency; never read the files it names."""
-    finite_json(value)
-    kind = value.get('kind') if isinstance(value, dict) else None
-    _need(isinstance(kind, str) and kind in KINDS, 'KIND', 'Expected a versioned wardrobe document.',
-          expected=list(KINDS))
+@lru_cache(maxsize=2)
+def _validator_class(exact_numbers):
     try:
-        from jsonschema import Draft202012Validator
+        from jsonschema import Draft202012Validator, ValidationError, validators
     except ImportError as exc:
         raise RigError('WARDROBE_DEPENDENCY', 'Install requirements-rig.txt for contract validation.',
                        stage=STAGE) from exc
+    if not exact_numbers:
+        return Draft202012Validator
+
+    def integer(checker, value):
+        if isinstance(value, Decimal):
+            return value == value.to_integral_value()
+        return Draft202012Validator.TYPE_CHECKER.is_type(value, 'integer')
+
+    def bound(keyword, outside):
+        ordinary = Draft202012Validator.VALIDATORS[keyword]
+
+        def check(validator, limit, value, schema):
+            if not isinstance(value, Decimal):
+                yield from ordinary(validator, limit, value, schema)
+                return
+            if outside(value, Decimal(str(limit))):
+                yield ValidationError('Number is outside its allowed range.')
+            elif keyword == 'exclusiveMinimum' and outside(float(value), limit):
+                # Positive lengths must still be nonzero in the returned record.
+                yield ValidationError('Number is too small to represent.')
+        return check
+
+    bounds = {keyword: bound(keyword, outside) for keyword, outside in (
+        ('minimum', operator.lt), ('maximum', operator.gt), ('exclusiveMinimum', operator.le))}
+    types = Draft202012Validator.TYPE_CHECKER.redefine('integer', integer)
+    return validators.extend(Draft202012Validator, validators=bounds, type_checker=types)
+
+
+def _decimal_number(token):
+    try:
+        value = Decimal(token, context=_JSON_DECIMAL_CONTEXT)
+    except InvalidOperation:
+        # Exponents outside Decimal's range can still spell exact zero or a
+        # value closer to zero than any nonzero schema bound.
+        mantissa, _, exponent = token.lower().partition('e')
+        if not any(digit in '123456789' for digit in mantissa):
+            return Decimal('-0' if token.startswith('-') else '0')
+        if exponent.startswith('-'):
+            return Decimal('-1e-1000' if token.startswith('-') else '1e-1000')
+        raise RigError('RIG_NONFINITE', 'Numbers must be finite.') from None
+    if value.adjusted() >= sys.float_info.max_10_exp:
+        # Preserve the decoder's nonfinite error for binary float overflow.
+        rig_errors.finite_json(float(value))
+    return value
+
+
+def _native_numbers(value):
+    if isinstance(value, dict):
+        for key in value:
+            value[key] = _native_numbers(value[key])
+    elif isinstance(value, list):
+        for index, child in enumerate(value):
+            value[index] = _native_numbers(child)
+    elif isinstance(value, Decimal):
+        return float(value)
+    return value
+
+
+def validate_contract(value):
+    """Validate strict shape and internal consistency; never read the files it names."""
+    finite_json(value)
+    return _validate_contract(value, exact_numbers=False)
+
+
+def _validate_contract(value, *, exact_numbers):
+    kind = value.get('kind') if isinstance(value, dict) else None
+    _need(isinstance(kind, str) and kind in KINDS, 'KIND', 'Expected a versioned wardrobe document.',
+          expected=list(KINDS))
     # Validate just the selected branch for field-level errors. Both formats
     # require their discriminator and reject the other format's fields.
     standalone = _is_standalone(value)
@@ -219,7 +287,7 @@ def validate_contract(value):
     branch = definitions['standalone' if standalone else 'project'][kind]
     schema = obj({**header, **branch['properties']}, [*header, *branch['required']])
     schema['$defs'] = {'file': definitions['file']}
-    validator = Draft202012Validator(deepcopy(schema))
+    validator = _validator_class(exact_numbers)(deepcopy(schema))
     try:
         error = next(validator.iter_errors(value), None)
     except ValueError as exc:
@@ -239,6 +307,9 @@ def validate_contract(value):
     if standalone:
         _need(type(value['schema_version']) is int, 'SCHEMA',
               'Standalone records require an integer schema version.', asset='/schema_version')
+    if exact_numbers:
+        _native_numbers(value)
+    if standalone:
         return _validate_standalone(value)
     _need(not isinstance(value['schema_version'], rig_errors.RoundedJsonInteger), 'SCHEMA',
           'The schema version must be exactly 1.', asset='/schema_version')
@@ -255,12 +326,18 @@ def validate_contract(value):
     return value
 
 
+def decode_contract(payload):
+    """Validate wardrobe JSON bytes or text before returning native Python numbers."""
+    value = rig_errors.decode_json(payload, parse_float=_decimal_number)
+    return _validate_contract(value, exact_numbers=True)
+
+
 def read_contract(path):
     """Read and validate one document; a repeated JSON key, such as a slot listed twice, is an error."""
     path = Path(path)
     with rig_errors.open_payload(path.parent, path.name, profile='scene3d') as (stream, _):
         payload = stream.read(rig_errors.MAX_JSON_BYTES + 1)
-    return validate_contract(rig_errors.decode_json(payload, mark_rounded_integers=True))
+    return decode_contract(payload)
 
 
 def check_loadout_items(loadout, items, loadout_path=None):
