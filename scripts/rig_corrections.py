@@ -1,14 +1,122 @@
 """Hash-bound manual corrections; geometry and original sources remain immutable."""
 from __future__ import annotations
 from copy import deepcopy
+from fractions import Fraction
+import math
 import numpy as np
 from rig_contracts import validate_contract
-from rig_errors import atomic_json, job_lock, object_hash, require, safe_path, sha256
+from rig_errors import RigError, atomic_json, job_lock, object_hash, require, safe_path, sha256
 from rig_jobs import next_version, save_rig
 from rig_models import load_rig, rig_signature
-from rig_skeleton import skeleton_from_heads, validate_skeleton
+from rig_skeleton import evaluate_fk, hierarchy_order, skeleton_from_heads, validate_skeleton
+from rig_math import bone_matrix, decompose, transform_matrix
 from rig_ik import validate_controllers
 from rig_skinning import edit_weights, copy_weights, smooth_weights, validate_skin
+
+
+def _validate_bone_spec(spec):
+    # Use the same field constraints as the resulting bone before equality can
+    # hide values such as 1 for True or False for a numeric coordinate.
+    bone=dict(schema_version=1, rest=dict(translation=[0., 0., 0.],
+              rotation=[0., 0., 0., 1.], scale=[1., 1., 1.]), length=1.,
+              evidence=dict(source='human-landmark', reference='Correction', confidence=1.))
+    bone.update(spec)
+    validate_contract(bone, 'Bone')
+
+
+def _frame_spec(bone):
+    return {key: deepcopy(bone[key]) for key in ('head', 'tail', 'roll')}
+
+
+def _translation_bounds(original, target):
+    # Only the result of adding the displacement is rounded. The spacing
+    # above and below a power of two differs, so use both neighbours.
+    center = Fraction(target)
+    lower = Fraction(math.nextafter(target, -math.inf))
+    upper = Fraction(math.nextafter(target, math.inf))
+    return (lower + center) / 2 - Fraction(original), (center + upper) / 2 - Fraction(original)
+
+
+def _same_translation(old, bone):
+    for oh, ot, nh, nt in zip(old['head'], old['tail'], bone['head'], bone['tail']):
+        if oh == nh and ot == nt:
+            continue
+        head_min, head_max = _translation_bounds(oh, nh)
+        tail_min, tail_max = _translation_bounds(ot, nt)
+        low, high = max(head_min, tail_min), min(head_max, tail_max)
+        if low > high:
+            return False
+        # At a shared boundary both ties must round to the requested values.
+        if low == high and (float(Fraction(oh) + low) != nh or float(Fraction(ot) + low) != nt):
+            return False
+    return True
+
+
+def _localize_rest_frames(bones, worlds, changed):
+    """Express target worlds as local TRS, keeping reusable authored rests."""
+    children = {name: [] for name in bones}
+    for name, bone in bones.items():
+        if bone['parent'] is not None:
+            children[bone['parent']].append(name)
+
+    # Worlds were collected parent first. Resolve children before committing
+    # their parent's own local transform, since its scale may need to change.
+    for parent in reversed(worlds):
+        pending = [name for name in children[parent] if name in changed]
+        if pending:
+            inverse = np.linalg.inv(worlds[parent])
+            try:
+                for name in pending:
+                    rest = decompose(inverse @ worlds[name])
+                    # The parent's scale can amplify a small local rounding
+                    # error into shear when FK reconstructs the world frame.
+                    reconstructed = worlds[parent] @ transform_matrix(rest)
+                    decompose(reconstructed)
+                    # Even accepted shear can change the requested axes.
+                    require(np.allclose(reconstructed[:3, :3], worlds[name][:3, :3],
+                                        rtol=1e-12, atol=1e-12),
+                            'RIG_SHEAR', 'Local TRS cannot reproduce the requested world basis.')
+            except RigError as exc:
+                if exc.report['code'] != 'RIG_SHEAR':
+                    raise
+                # A rotated child can be incompatible with uneven world scale.
+                # Keep the parent's position and axes, stripping only its scale.
+                # Re-express every sibling so none inherits that scale change.
+                frame = decompose(worlds[parent])
+                frame['scale'] = [1., 1., 1.]
+                worlds[parent] = transform_matrix(frame)
+                changed.add(parent)
+                changed.update(children[parent])
+
+    # A tolerated shear is lost when converted to a quaternion. Localize
+    # against the frame FK actually reconstructs, including below siblings
+    # that were only re-expressed because their parent lost its scale.
+    actual = {}
+    for name, target in worlds.items():
+        bone = bones[name]
+        parent = bone['parent']
+        if parent is None:
+            if name in changed:
+                bone['rest'] = decompose(target)
+            actual[name] = transform_matrix(bone['rest'])
+        elif name in changed or not np.array_equal(actual[parent], worlds[parent]):
+            local = np.linalg.inv(actual[parent]) @ target
+            if name in changed:
+                bone['rest'] = decompose(local)
+            else:
+                # Inverting an uneven scale can magnify the discarded shear
+                # beyond the local TRS tolerance. Keep the authored local axes
+                # when they still give a valid world frame.
+                bone['rest']['translation'] = local[:3, 3].tolist()
+                try:
+                    decompose(actual[parent] @ transform_matrix(bone['rest']))
+                except RigError as exc:
+                    if exc.report['code'] != 'RIG_SHEAR':
+                        raise
+                    bone['rest'] = decompose(local)
+            actual[name] = actual[parent] @ transform_matrix(bone['rest'])
+        else:
+            actual[name] = target
 
 
 def validate_correction_binding(rig, correction):
@@ -42,27 +150,43 @@ def apply_rig_corrections(rig, correction, *, persist=True, resolve_template=Non
 def _apply_rig_corrections(rig, correction, *, persist=True, resolve_template=None):
     """Shared implementation; persisted callers must already hold the job lock."""
     validate_correction_binding(rig, correction)
-    result=deepcopy(rig);skeleton_changed=False;invalidated=[]
-    specs=[];evidence={}
+    result=deepcopy(rig);skeleton_changed=False;rebuild=False;template_changed=False;invalidated=[]
+    previous_skeleton=rig.manifest['skeleton']
+    specs=[];evidence={};original_ids={};corrected_elements=set()
+    # Each completed pair carries its most recently established world basis.
+    # None denotes the authored basis; bent bases are computed only at the end
+    # so an intermediate, temporarily degenerate edit remains admissible.
+    translated = {b['id']: (b, None) for b in previous_skeleton['bones']} if previous_skeleton else {}
+    pending_endpoints = {}
     if result.manifest['skeleton']:
         for bone in result.skeleton['bones']:
             specs.append({k:deepcopy(bone[k]) for k in ('id','role','parent','head','tail','deform','mirror','roll')})
-            evidence[bone['id']]=deepcopy(bone['evidence'])
+            evidence[bone['id']]=deepcopy(bone['evidence']);original_ids[bone['id']]=bone['id']
     for edit in correction['edits']:
         operation,target,value=edit['operation'],edit['target'],deepcopy(edit['value'])
+        structural_edit=operation in ('bone-add','bone-remove')
         index={b['id']:b for b in specs}
         if operation in ('bone-add','bone-update','bone-remove'):
             if operation=='bone-add':
+                rebuild=True
                 require(target not in index and isinstance(value,dict), 'RIG_BONE_EDIT', 'New bone ID must be unique.')
                 require(set(value) <= {'id','role','parent','head','tail','deform','mirror','roll'} and
                         {'role','parent','head','tail','deform'} <= set(value), 'RIG_BONE_EDIT', 'Provide bone role, parent, head, tail and deform flag.')
                 value.update(id=target);value.setdefault('mirror',None);value.setdefault('roll',0.)
+                _validate_bone_spec(value)
                 specs.append(value)
+                # A removed or renamed bone may already own this string ID.
+                identity = object()
+                original_ids[target] = identity
+                frame = _frame_spec(value)
+                translated[identity] = (frame, frame)
             else:
                 require(target in index, 'RIG_BONE_EDIT', 'Bone does not exist: '+target)
                 if operation=='bone-remove':
+                    rebuild=True
                     require(not any(b['parent']==target for b in specs), 'RIG_BONE_CHILDREN', 'Reparent or remove children before deleting a bone.')
                     specs=[b for b in specs if b['id']!=target]
+                    original_ids.pop(target,None)
                     for b in specs:
                         if b.get('mirror')==target:b['mirror']=None
                     result.manifest['controllers']['ik']=[c for c in result.manifest['controllers']['ik'] if target not in c['bones']]
@@ -75,10 +199,40 @@ def _apply_rig_corrections(rig, correction, *, persist=True, resolve_template=No
                 else:
                     require(isinstance(value,dict) and set(value) <= {'id','role','parent','head','tail','deform','mirror','roll'},
                             'RIG_BONE_EDIT', 'Unsupported bone correction field.')
+                    _validate_bone_spec({**index[target], **value})
                     renamed=value.get('id',target)
+                    structural_edit=any(field != 'role' and value[field]!=index[target].get(field) for field in value)
+                    if structural_edit:rebuild=True
                     require(renamed==target or renamed not in index, 'RIG_BONE_EDIT', 'Renamed bone ID already exists.')
-                    index[target].update(value)
+                    original = original_ids.get(target)
+                    fields = {'head', 'tail'}.intersection(value)
+                    current = index[target]
+                    roll_changed = 'roll' in value and value['roll'] != current['roll']
+                    if original in translated and (fields or roll_changed):
+                        prior, frame = translated[original]
+                        pending = pending_endpoints.pop(original, None)
+                        updated = _frame_spec({**current, **value})
+                        if roll_changed:
+                            # Subsequent moves must carry the axes at this edit.
+                            translated[original] = (updated, updated)
+                        elif (pending and len(fields) == 1 and pending not in fields
+                              and _same_translation(prior, updated)):
+                            translated[original] = (updated, frame)
+                        else:
+                            # An unmatched write was a bend. The next write
+                            # may start a move, even on the opposite endpoint.
+                            if pending and current[pending] != prior[pending]:
+                                prior = frame = _frame_spec(current)
+                            if len(fields) == 2:
+                                if not _same_translation(prior, updated):
+                                    frame = updated
+                                prior = updated
+                            else:
+                                pending_endpoints[original] = next(iter(fields))
+                            translated[original] = (prior, frame)
+                    current.update(value)
                     if renamed!=target:
+                        if target in original_ids:original_ids[renamed]=original_ids.pop(target)
                         for uncertainty in result.manifest['uncertainties']:
                             if uncertainty['code']=='RIG_ANATOMY_UNCERTAIN' and uncertainty['element']==target:
                                 uncertainty['element']=renamed
@@ -97,7 +251,9 @@ def _apply_rig_corrections(rig, correction, *, persist=True, resolve_template=No
                         for expression in result.manifest['facial']['expressions'].values():
                             if target in expression['bones']:expression['bones'][renamed]=expression['bones'].pop(target)
                         target=renamed
-            evidence[target]=dict(source='human-landmark',reference='Correction by '+correction['author']+': '+correction['reason'],confidence=1.)
+            if structural_edit:
+                corrected_elements.add(target)
+                evidence[target]=dict(source='human-landmark',reference='Correction by '+correction['author']+': '+correction['reason'],confidence=1.)
             skeleton_changed=True
         elif operation=='weights':
             require(not skeleton_changed, 'RIG_CORRECTION_ORDER', 'Regenerate binding after skeletal edits before editing weights.')
@@ -166,16 +322,65 @@ def _apply_rig_corrections(rig, correction, *, persist=True, resolve_template=No
             require(isinstance(value,dict) and set(value) <= {'template','landmarks'} and 'template' in value,'RIG_TEMPLATE_EDIT','Specify a template and optional landmarks.')
             template=value['template'] if resolve_template is None else resolve_template(value['template'])
             fitted=generate_skeleton(result.geometry,template,landmarks=value.get('landmarks'),character_id=result.manifest['character']['id'])
+            corrected_elements.clear()
+            pending_endpoints.clear()
+            original_ids = {b['id']: b['id'] for b in fitted['skeleton']['bones']}
+            translated = {b['id']: (b, None) for b in fitted['skeleton']['bones']}
             for key in ('skeleton','controllers','attachments','uncertainties'):result.manifest[key]=fitted[key]
+            result.manifest['archetype']=fitted['template_id']
             specs=[{k:b[k] for k in ('id','role','parent','head','tail','deform','mirror','roll')} for b in fitted['skeleton']['bones']]
-            evidence={b['id']:b['evidence'] for b in fitted['skeleton']['bones']};skeleton_changed=True
+            evidence={b['id']:b['evidence'] for b in fitted['skeleton']['bones']};skeleton_changed=True;rebuild=True;template_changed=True
     if skeleton_changed:
-        skeleton=skeleton_from_heads(specs,identifier=result.skeleton['id'],version=next_version(result.skeleton['version']))
-        for b in skeleton['bones']:b['evidence']=evidence[b['id']]
+        version=next_version((previous_skeleton or result.skeleton)['version'])
+        if not rebuild:
+            skeleton=deepcopy(result.skeleton)
+            skeleton['version']=version
+            for bone, spec in zip(skeleton['bones'], specs):bone['role']=spec['role']
+        else:
+            skeleton=skeleton_from_heads(specs,identifier=result.skeleton['id'],version=version)
+            if result.skeleton:
+                # Keep authored world frames for unchanged bones. Re-express a local
+                # frame only when its parent frame has actually changed.
+                old_bones={b['id']:b for b in result.skeleton['bones']}
+                old_world=evaluate_fk(result.skeleton)
+                new_bones={b['id']:b for b in skeleton['bones']}
+                worlds={}
+                changed=set()
+                for name in hierarchy_order(skeleton):
+                    bone=new_bones[name];old=old_bones.get(original_ids.get(name))
+                    parent=bone['parent'];parent_world=worlds.get(parent)
+                    unchanged=old is not None and all(bone[k]==old[k] for k in ('head','tail','roll'))
+                    same_parent=(old is not None and
+                        (parent is None and old['parent'] is None or
+                         parent is not None and parent in original_ids and original_ids[parent]==old['parent']))
+                    parent_unchanged=(parent is None or (same_parent and np.array_equal(parent_world,old_world[old['parent']])))
+                    tracked=translated.get(original_ids.get(name))
+                    authored_frame=tracked is None or tracked[1] is None
+                    if unchanged and same_parent and parent_unchanged and authored_frame:
+                        bone['rest']=deepcopy(old['rest']);worlds[name]=old_world[old['id']]
+                    else:
+                        # A trailing single-endpoint change is a bend, even
+                        # if rounding could explain the other endpoint staying put.
+                        last, frame = tracked if tracked is not None else (None, None)
+                        moved = (last is not None and bone['roll'] == last['roll'] and
+                                 all(bone[k] == last[k] for k in ('head', 'tail')))
+                        if moved:
+                            world=(old_world[old['id']].copy() if frame is None else bone_matrix(**frame))
+                            world[:3,3]=bone['head']
+                        elif unchanged and authored_frame:
+                            world=old_world[old['id']].copy();world[:3,3]=bone['head']
+                        else:
+                            world=bone_matrix(bone['head'],bone['tail'],bone['roll'])
+                        worlds[name]=world
+                        changed.add(name)
+                _localize_rest_frames(new_bones, worlds, changed)
+            for b in skeleton['bones']:b['evidence']=evidence[b['id']]
         result.manifest['skeleton']=skeleton
-        invalidated=['skins','animations','state_mapping','review','validation'];result.weights={};result.clips={};result.manifest['state_mapping']={}
+        invalidated=['animations','state_mapping','review','validation'];result.clips={};result.manifest['state_mapping']={}
+        if rebuild:invalidated.insert(0,'skins');result.weights={}
         for u in result.manifest['uncertainties']:
-            if evidence.get(u['element'],{}).get('source')=='human-landmark':u['resolution']='corrected'
+            if ((template_changed and evidence.get(u['element'],{}).get('source')=='human-landmark')
+                    or u['element'] in corrected_elements):u['resolution']='corrected'
     validate_skeleton(result.skeleton,result.manifest['limits'])
     validate_controllers(result.skeleton,result.manifest['controllers'])
     bone_ids={b['id'] for b in result.skeleton['bones']}
