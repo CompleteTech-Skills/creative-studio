@@ -4,6 +4,16 @@ Use Python 3.10+ and Pillow 10.1+. Commands work in PowerShell and POSIX shells.
 
 The `hatch.py` and `state_catalog.py` command-line entrypoints emit UTF-8 on stdout and stderr, including redirected output. Subprocess consumers should decode those streams as UTF-8.
 
+## Execution and evidence checklist
+
+1. **Prepare** a new run with profile, concept, style, user constraints, structured identity and required references. Keep inferred brand guidance separate, attributed and subordinate to explicit requirements. Report unresolved conflicts. Structured identity helps inspection; it does not prove visual consistency.
+2. **Acquire the base** through a claimed imagegen handoff or explicit import. Inspect canonical identity, transparency and color analysis, then record `base-review` before states.
+3. **Acquire each state.** Claim only ready jobs. Keep the existing claim/token until its output is ingested or failure is recorded. Optional mirroring is not a generation dependency. Derive only where the profile permits it and explicit approval covers asymmetries, markings, props and direction; never when identity forbids mirroring.
+4. **Extract and validate.** Preserve the conservative default. Use exact, hash-bound annotations for legitimate disconnected components or non-strip layouts; never disable validation globally. Keep one shared viewport and scale, including intended jump displacement. Choose validated resampling for the artwork. See [extraction and review](extraction-and-review.md) for diagnostics and calibration.
+5. **Review actual artifacts.** Build `review-ui`, inspect references, sources, extracted frames and actual-size timed playback on multiple backgrounds. Record identity, action, direction, loop, extraction and reduced-motion verdicts plus warning-specific notes. Submit the exact bound receipt. A change to covered artifacts requires fresh review; numerical QA cannot supply a semantic verdict.
+6. **Export/package.** An evaluation export may be unreviewed and must say so. Packaging requires current deterministic validation and passing visual review. Report source origin, fixture status, review status and exact output locations separately from integration status.
+
+
 ## Prepare and acquire sources
 
 Discover visual techniques with `python scripts/hatch.py styles`, inspect one with `style --style-preset ID`, and list separate themes with `style-modifiers`. Add `--json` for full metadata. Preparation supports aliases, repeated `--style-modifier` and user refinements through `--style-notes`; inspect [style compatibility](style-catalog.md) before calling imagegen. Every run freezes the selected instructions and catalog version/hash.

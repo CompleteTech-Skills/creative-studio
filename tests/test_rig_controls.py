@@ -2,10 +2,10 @@ import math
 import unittest
 import numpy as np
 from test_rig_math import chain_skeleton
-from rig_constraints import apply_constraints, constraint_order
+from rig_constraints import _rotation_delta, apply_constraints, constraint_order
 from rig_errors import RigError
 from rig_ik import match_fk_to_ik, solve_ik
-from rig_math import axis_angle, decompose, qangle
+from rig_math import axis_angle, decompose, qangle, quaternion
 from rig_skeleton import evaluate_fk, neutral_pose, rotate_bone, skeleton_from_heads
 
 
@@ -476,6 +476,90 @@ class RigControlTests(unittest.TestCase):
                     self.assertEqual(sum(c['constraint'] == name for c in result.constraints_applied), 1)
                 self.assertTrue(result.converged)
                 if orientation is None:self.assertIsNone(result.orientation_residual_rad)
+
+    def test_tiny_local_rotation_retains_all_components_in_either_sign(self):
+        rest = np.full(4, .5)
+        rotation = rest.copy()
+        rotation[2] = math.nextafter(.5, 0.)
+        # Inverse rest times a negative Z step has local signs (+, -, -).
+        half_step = (.5 - rotation[2]) / 2
+        expected = [half_step, -half_step, -half_step, 1.]
+        for sign in (1, -1):
+            with self.subTest(sign=sign):
+                actual = _rotation_delta(rest, sign * rotation)
+                np.testing.assert_allclose(actual, expected, rtol=1e-14, atol=0.)
+
+    def test_rotational_limits_preserve_both_signs_of_stored_and_normalized_rest(self):
+        skeleton = chain_skeleton()
+        bone = next(b for b in skeleton['bones'] if b['id'] == 'b1')
+        # Both forms leave a residual on Y when multiplied by the inverse rest.
+        rest = np.array([.5, .011, .5, .7070212160890224]) * .999999
+        bone['rest']['rotation'] = rest.tolist()
+        normalized = quaternion(rest)
+        for limit in (dict(type='locked', axes=[0, 2]), dict(type='ball', swing=1e-17),
+                      dict(type='hinge', minimum=-1., maximum=1.),
+                      dict(type='swing-twist', minimum=-1., maximum=1.)):
+            constraint = dict(schema_version=1, id='limit', bone='b1', **limit)
+            for rotation in (rest, -rest, normalized, -normalized):
+                with self.subTest(kind=limit['type'], rotation=rotation):
+                    pose = neutral_pose(skeleton)
+                    pose['bones']['b1'] = dict(rotation=rotation.tolist())
+                    fixed, _ = apply_constraints(skeleton, pose, [constraint])
+                    actual = fixed['bones']['b1']['rotation']
+                    expected = rotation if limit['type'] == 'ball' else normalized
+                    np.testing.assert_array_equal(actual, expected)
+
+    def test_position_limits_precede_aim_across_contact_release(self):
+        from rig_animation import clip_from_poses, evaluate_animation
+        from rig_models import Geometry, RigAsset
+
+        specs = [dict(id='b0', parent=None, head=[0, 0, 0], tail=[0, 1, 0]),
+                 dict(id='b1', parent='b0', head=[0, 1, 0], tail=[0, 2, 0]),
+                 dict(id='b2', parent='b1', head=[0, 2, 0], tail=[0, 3, 0]),
+                 dict(id='copy', parent='b0', head=[1, 0, 0], tail=[1, 1, 0]),
+                 dict(id='source', parent='b0', head=[4, 0, 0], tail=[4, 1, 0]),
+                 dict(id='target', parent='b0', head=[4, 2, 0], tail=[4, 3, 0]),
+                 dict(id='child', parent='copy', head=[1, 1, 0], tail=[1, 2, 0])]
+        skeleton = skeleton_from_heads([dict(s, role=s['id']) for s in specs])
+        chain = ik_chain()
+        contact = dict(schema_version=1, id='hold', chain='limb', start=0., end=.5,
+                       target=[0, 2, 0], kind='hand')
+        snapshots = []
+        for reverse in (False, True):
+            ids = ['a', 'b', 'c'] if not reverse else ['z', 'y', 'x']
+            controls = [dict(schema_version=1, id=ids[0], bone='copy', type='copy-position',
+                             target='source', influence=.5),
+                        dict(schema_version=1, id=ids[1], bone='copy', type='translation',
+                             axes=[0], minimum=0., maximum=.5),
+                        dict(schema_version=1, id=ids[2], bone='copy', type='aim',
+                             target='target', axis=[0, 1, 0])]
+            if reverse: controls.reverse()
+            rig = RigAsset(dict(id='test', skeleton=skeleton,
+                                controllers=dict(ik=[chain], constraints=controls)), Geometry([]))
+            pose = neutral_pose(skeleton)
+            clip = clip_from_poses(rig, 'release', [0., 1.], [pose, pose], contacts=[contact])
+            frames = []
+            for time in (.499999, .5):
+                sample = evaluate_animation(rig, clip, time)
+                world = evaluate_fk(skeleton, sample['pose'])
+                np.testing.assert_allclose(world['copy'][:3, 3], [1.5, 0, 0], atol=1e-10)
+                direction = world['target'][:3, 3] - world['copy'][:3, 3]
+                direction /= np.linalg.norm(direction)
+                np.testing.assert_allclose(world['copy'][:3, 1], direction, atol=1e-10)
+                residual = np.linalg.norm(world['b2'][:3, 3] - contact['target'])
+                self.assertLess(residual, 1e-8)
+                if time < .5:
+                    self.assertAlmostEqual(sample['contacts'][0]['residual_m'], residual, places=10)
+                else:
+                    self.assertEqual(sample['contacts'], [])
+                frames.append((world, residual))
+            for name in world:
+                np.testing.assert_allclose(frames[0][0][name], frames[1][0][name], atol=1e-10)
+            snapshots.append(frames)
+        for before, after in zip(*snapshots):
+            for name in before[0]:
+                np.testing.assert_allclose(before[0][name], after[0][name], atol=1e-10)
+            self.assertAlmostEqual(before[1], after[1], places=10)
 
     def test_hinge_and_prismatic_limits_act_on_actual_pose(self):
         skeleton = chain_skeleton();pose = rotate_bone(skeleton, neutral_pose(skeleton), 'b1', axis_angle([1, 0, 0], 1.2))

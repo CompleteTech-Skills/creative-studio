@@ -780,7 +780,15 @@ class CommandTests(CommandCase):
         self.assertEqual(result['tolerances'], dict(shortest_edge_m=.001, smallest_gap_m=.0001,
                                                     seam_length_difference_m=.0005))
         self.assertIn('cloth-simulation', result['not_implemented'])
+        self.assertIn('simple-panel-meshing-python-api', result['implemented'])
+        self.assertNotIn('panel-meshing', result['not_implemented'])
+        self.assertIn('internal-cutout-and-dart-meshing', result['not_implemented'])
+        self.assertIn('tack-meshing', result['not_implemented'])
         self.assertFalse(set(result['implemented']) & set(result['not_implemented']))
+        rows = (ROOT / 'docs/capabilities.md').read_text(encoding='utf-8').splitlines()
+        row = next(line for line in rows if 'cloth_pattern.py validate' in line)
+        self.assertIn('cloth_pattern_mesh.mesh_pattern', row)
+        self.assertIn('Internal cutouts, darts and tacks are not meshed', row)
 
     def test_optional_packages_are_never_needed(self):
         # Stand-ins that fail like an absent package. jsonschema is needed by validate alone.

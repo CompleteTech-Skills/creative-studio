@@ -24,6 +24,7 @@ from rig_errors import RigError
 import typography
 from typography_contracts import (CONVENTIONS, KINDS, LIMITS, MAX_GLYPHS, MAX_POINTS_PER_GLYPH, SCREW_HOLES_M,
                                   bevel_steps, schemas, validate_contract)
+from typography_caps import MAX_POINTS as MAX_CAP_POINTS
 
 EXAMPLES = ROOT / 'examples/typography'
 HOME = '/home/' + 'alice/secret'  # Split, because CI refuses added home-directory paths.
@@ -827,10 +828,17 @@ class CommandTests(unittest.TestCase):
         self.assertEqual(report['screw_hole_diameters_m'], dict(M3=.0034, M4=.0045))
         self.assertEqual(report['screw_hole_diameters_m'], SCREW_HOLES_M)
         self.assertEqual(report['minimums'], dict(residual_wall_thickness_m=.001, stroke_width_m=.0008))
-        self.assertEqual(report['limits'], dict(LIMITS, record_bytes=MIB))
+        self.assertEqual(report['limits'], dict(LIMITS, record_bytes=MIB, cap_points=MAX_CAP_POINTS))
         self.assertEqual((report['limits']['text_characters'], report['limits']['points_per_glyph']),
                          (MAX_GLYPHS, MAX_POINTS_PER_GLYPH))
         self.assertEqual((MAX_GLYPHS, MAX_POINTS_PER_GLYPH), (256, 4096))
+        self.assertEqual(report['limits']['cap_points'], 256)
+        self.assertIn('planar-cap-triangulation', report['implemented'])
+        self.assertIn('builtin-planar-glyph-layout', report['implemented'])
+        self.assertNotIn('glyph-layout', report['not_implemented'])
+        self.assertIn('file-font-layout', report['not_implemented'])
+        self.assertIn('bent-glyph-placement', report['not_implemented'])
+        self.assertNotIn('triangulation', report['not_implemented'])
         self.assertFalse(set(report['implemented']) & set(report['not_implemented']))
         self.assertFalse(report['network_calls'])
 

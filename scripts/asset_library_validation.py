@@ -13,7 +13,7 @@ from rig_errors import RigError, object_hash, require
 from rig_gltf import WIDTHS, _index, preflight_gltf, read_gltf, scene_graph
 from rig_import import load_character_model, skeleton_nodes
 from rig_interop import validate_gltf
-from rig_load_limits import _JSON_FACTOR, effective_limits, image_dimensions
+from rig_load_limits import _JSON_FACTOR, effective_limits, image_dimensions, JpegWork
 from rig_models import RigAsset
 from rig_skeleton import validate_skeleton
 from rig_skinning import validate_skin
@@ -171,8 +171,9 @@ def _preflight(path, size, limits):
     raster_budget = decode_limits['memory_bytes'] // 2
     dimensions = []
     total_pixels = raster_estimate = 0
+    jpeg_work = JpegWork()
     for buffer, offset, length in image_views:
-        width, height = image_dimensions(buffer[offset:offset + length])
+        width, height = image_dimensions(buffer[offset:offset + length], jpeg_work)
         pixels = width * height
         total_pixels += pixels
         raster_estimate = total_pixels * 16
