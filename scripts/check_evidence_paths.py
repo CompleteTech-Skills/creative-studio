@@ -5,7 +5,7 @@ import argparse
 from bisect import bisect_left, insort
 import bz2
 import hashlib
-from heapq import heappop, heappush
+from heapq import heapify, heappop, heappush
 import io
 import lzma
 import os
@@ -156,9 +156,10 @@ def padding_end(data, offset, starts, magic, alignment):
     return end
 
 
-def zip_ends(data, starts, offset=0):
+def zip_ends(data, starts):
     # In addition to the full buffer, probe the first member end that
     # includes each ZIP end record. Even its signature can straddle a split.
+    offset = 0
     while (pos := data.find(zipfile.stringEndArchive, offset)) != -1:
         index = bisect_left(starts, pos + zipfile.sizeEndCentDir)
         if index == len(starts):
@@ -168,7 +169,7 @@ def zip_ends(data, starts, offset=0):
     yield len(data)
 
 
-def scan_gzip(data, depth, offset, boundaries, starts):
+def scan_gzip(data, depth, offset, starts):
     parts = []
     remaining = MAX_EXPANDED
     while data.startswith(b"\x1f\x8b", offset):
@@ -189,10 +190,6 @@ def scan_gzip(data, depth, offset, boundaries, starts):
             parts.append(part.getvalue())
         offset -= len(decoder.unused_data)
         offset = padding_end(data, offset, starts, b"\x1f\x8b", 1)
-    if offset < len(data) and offset not in boundaries:
-        # ZIP contents are checked against the joined buffer in scan_bytes.
-        if not any(zipfile.is_zipfile(io.BytesIO(data[offset:end])) for end in zip_ends(data, starts, offset)):
-            raise ValueError("unexpected trailing gzip data")
     return scan_decoded_parts(parts, depth), offset
 
 
@@ -240,9 +237,9 @@ def scan_compressed(data, depth, offset, boundaries, starts, *, xz):
         # when their headers coincide with outer member boundaries.
         if xz:
             offset = padding_end(data, offset, starts, XZ_MAGIC, 4)
-            if offset in boundaries and not data.startswith(XZ_MAGIC, offset):
+            if not data.startswith(XZ_MAGIC, offset):
                 break
-        elif offset in boundaries and (not BZIP2_MAGIC.match(data, offset) or has_tar_header(data, offset)):
+        elif not BZIP2_MAGIC.match(data, offset) or (offset in boundaries and has_tar_header(data, offset)):
             break
     return scan_decoded_parts(parts, depth), offset
 
@@ -254,11 +251,14 @@ def claim_range(starts, pending, start, end):
     return [0] + [pos - start for pos in covered if pos > start]
 
 
-def scan_zip(data, depth, starts, pending):
+def scan_zip(data, depth, starts, pending, scanned, trailing):
     stream = io.BytesIO(data)
     ends = list(zip_ends(data, starts))
     seen = set()
-    covered = []
+    # Stored compression blocks can expose a literal end record even
+    # though its directory is only available in the decoded data.
+    covered = [(-end, start) for start, end in scanned]
+    heapify(covered)
     total = 0
 
     def claim(start, end):
@@ -314,6 +314,7 @@ def scan_zip(data, depth, starts, pending):
                 directory = name_end + len(member.extra) + len(member.comment)
         if start < 0 or start >= end:
             raise ValueError("invalid ZIP offset")
+        trailing.pop(start, None)
         # Also check the prefix for concatenated ZIPs without a member
         # boundary. Process later gap probes before truncating to it.
         if start:
@@ -329,8 +330,9 @@ def scan_bytes(data, depth=0, *, starts=(0,)):
         raise ArchiveLimitError("archive limit")
     boundaries = set(starts)
     pending = boundaries.copy()
-    if scan_zip(data, depth, starts, pending):
-        return True
+    scanned = []
+    failed = set()
+    trailing = {}
     stream = io.BytesIO(data)
     covered = 0
     for offset in starts:
@@ -356,21 +358,39 @@ def scan_bytes(data, depth=0, *, starts=(0,)):
                     if member.isfile():
                         start = member.offset_data
                         end = min(archive.offset, start + member.size)
+                        scanned.append((start, end))
                         child_starts = claim_range(starts, pending, start, end)
                         if scan_bytes(archive.extractfile(member).read(), depth + 1, starts=child_starts):
                             return True
             continue
 
-        if data.startswith(XZ_MAGIC, offset) or BZIP2_MAGIC.match(data, offset):
-            found, covered = scan_compressed(
-                data, depth + 1, offset, boundaries, starts, xz=data.startswith(XZ_MAGIC, offset),
-            )
-        elif data.startswith(b"\x1f\x8b", offset):
-            found, covered = scan_gzip(data, depth + 1, offset, boundaries, starts)
-        else:
+        try:
+            if data.startswith(XZ_MAGIC, offset) or BZIP2_MAGIC.match(data, offset):
+                found, covered = scan_compressed(
+                    data, depth + 1, offset, boundaries, starts, xz=data.startswith(XZ_MAGIC, offset),
+                )
+            elif data.startswith(b"\x1f\x8b", offset):
+                found, covered = scan_gzip(data, depth + 1, offset, starts)
+            else:
+                continue
+        except SCAN_ERRORS:
+            # A split ZIP can put a filename or compressed entry at a
+            # member boundary. Only a validated ZIP can claim that start.
+            if not offset or data.find(zipfile.stringFileHeader, 0, offset) < 0:
+                raise
+            failed.add(offset)
             continue
-        if found:
-            return True
+        if found or (offset == 0 and covered == len(data)):
+            return found
+        scanned.append((offset, covered))
+        if covered < len(data) and covered not in boundaries:
+            # Outside a member boundary, a separate ZIP must begin
+            # exactly where the compressed run ended.
+            trailing[covered] = offset
+    if scan_zip(data, depth, starts, pending, scanned, trailing):
+        return True
+    if not pending.isdisjoint(failed) or not pending.isdisjoint(trailing.values()):
+        raise ValueError("invalid compressed stream")
     return False
 
 
