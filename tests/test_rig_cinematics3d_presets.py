@@ -1,5 +1,6 @@
 """Vintage preset closure and display-sample preview."""
 from pathlib import Path
+from hashlib import sha256
 import sys
 from tempfile import TemporaryDirectory
 import unittest
@@ -139,6 +140,25 @@ class VintagePresetTests(unittest.TestCase):
         self.assertEqual(error.exception.report['code'], 'CINEMATICS_HISTORY')
         with self.assertRaises(ValueError):
             revise_vintage_grain(original, prior, version=prior['version'])
+
+    def test_revision_rejects_portable_file_directory_conflicts(self):
+        version = '2.0.0'
+        directory = 'vintage/revisions/' + sha256(version.encode('ascii')).hexdigest()
+        for path in ('vintage/revisions', 'VINTAGE/Revisions',
+                     directory + '/EFFECT.JSON/parent.json', directory + '/EFFECT.JSON'):
+            with self.subTest(path=path):
+                documents = vintage_grain()
+                documents[path] = documents.pop('vintage/preset.json')
+                preset = decode_json(documents[path])
+                prior = Registry(list(documents.items())).reference(preset['id'], preset['version'])
+                with self.assertRaises(ValueError):
+                    revise_vintage_grain(documents, prior, version=version)
+
+        documents = vintage_grain()
+        documents['vintage/revisions-extra'] = documents.pop('vintage/preset.json')
+        preset = decode_json(documents['vintage/revisions-extra'])
+        prior = Registry(list(documents.items())).reference(preset['id'], preset['version'])
+        revise_vintage_grain(documents, prior, version=version)
 
 
 if __name__ == '__main__':

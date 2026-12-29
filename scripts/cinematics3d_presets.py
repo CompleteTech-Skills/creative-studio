@@ -98,8 +98,13 @@ def revise_vintage_grain(documents, previous, *, version, seed=None, strength=No
     revisions = {effect_path: effect_bytes, stack_path: stack_bytes,
                  preset_path: canonical_bytes(validate_document(preset))}
     closure = registry.bytes()
-    if closure.keys() & revisions.keys():
-        raise ValueError('Revision paths are already in the closure.')
+    for existing in closure:
+        existing = existing.casefold()
+        for path in revisions:
+            path = path.casefold()
+            if (existing == path or existing.startswith(path + '/') or
+                    path.startswith(existing + '/')):
+                raise ValueError('Revision paths conflict with the closure.')
     closure.update(revisions)
     revised = Registry(list(closure.items()))
     return closure, revised.reference(preset['id'], version)
