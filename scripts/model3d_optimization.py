@@ -416,9 +416,20 @@ class _TriangleBVH:
         self._pos_list = self.positions.tolist()
         self._tri_list = tris.tolist()
         tv = self.positions[tris]
-        un = np.cross(tv[:, 1] - tv[:, 0], tv[:, 2] - tv[:, 0])
+        edge1 = tv[:, 1] - tv[:, 0]
+        edge2 = tv[:, 2] - tv[:, 0]
+        un = np.cross(edge1, edge2)
         un_len = np.linalg.norm(un, axis=1)
         un = np.where(un_len[:, None] > 0.0, un / np.where(un_len > 0.0, un_len, 1.0)[:, None], 0.0)
+        edge1_len = np.linalg.norm(edge1, axis=1)
+        edge2_len = np.linalg.norm(edge2, axis=1)
+        edge_max = np.maximum(edge1_len, edge2_len)
+        reliable = ((un_len > 1e-6 * edge1_len * edge2_len)
+                    & (np.abs(np.einsum('ij,ij->i', edge1, un)) <= 1e-12 * edge_max)
+                    & (np.abs(np.einsum('ij,ij->i', edge2, un)) <= 1e-12 * edge_max))
+        # A zero normal disables the face-plane shortcut, leaving the
+        # vertex-height bound and subdivision available for slivers.
+        un[~reliable] = 0.0
         self._tri_n_list = un.tolist()
         self._orig_idx_list = self.orig_idx.tolist()
 
@@ -443,10 +454,15 @@ class _TriangleBVH:
         ny = e1z * d2x - e1x * d2z
         nz = e1x * d2y - e1y * d2x
         nn = math.sqrt(nx * nx + ny * ny + nz * nz)
-        if nn == 0.0:
+        l2 = math.sqrt(d2x * d2x + d2y * d2y + d2z * d2z)
+        if nn <= 1e-6 * l1 * l2:
             return math.inf
         inv_nn = 1.0 / nn
         nx *= inv_nn; ny *= inv_nn; nz *= inv_nn
+        edge_max = max(l1, l2)
+        if (abs(e1x * nx + e1y * ny + e1z * nz) > 1e-12 * edge_max
+                or abs(d2x * nx + d2y * ny + d2z * nz) > 1e-12 * edge_max):
+            return math.inf
         u2x = ny * u1z - nz * u1y
         u2y = nz * u1x - nx * u1z
         u2z = nx * u1y - ny * u1x

@@ -9,7 +9,7 @@ sys.path.insert(0,str(Path(__file__).resolve().parents[1]/'scripts'))
 import numpy as np
 from model3d_geometry import sphere,box
 from model3d_optimization import (generate_lods,compare_meshes,repair_mesh,mesh_hash,
-                                 invalidated_derivatives,export_lods)
+                                 invalidated_derivatives,export_lods,_TriangleBVH)
 from rig_models import Geometry,Mesh
 from rig_errors import RigError
 from rig_import import load_character_model
@@ -42,6 +42,31 @@ class OptimizationTests(unittest.TestCase):
     def generate(self,**kwargs):
         return generate_lods(self.geometry,cell_sizes=[.08,.16],source_version='source-v1',
             regenerate_normals=True,max_distance=.15,min_silhouette_iou=.85,**kwargs)
+
+    def test_projection_rejects_ill_conditioned_source_normal(self):
+        sliver = np.array([[.5, .5, .5], [.65, .675, .7],
+                           [.35 + 5e-16, .325, .3]])
+        edge = sliver[1] - sliver[0]
+        normal = np.cross(edge, sliver[2] - sliver[0])
+        normal /= np.linalg.norm(normal)
+        u = edge / np.linalg.norm(edge)
+        v = np.cross(normal, u)
+        # This face covers the source projection in the erroneously tilted plane.
+        target = np.array([sliver[0] - 2*u - 2*v, sliver[0] + 4*u - 2*v,
+                           sliver[0] + 4*v])
+        bvh = _TriangleBVH(target, np.array([[0, 1, 2]]))
+        self.assertTrue(np.isinf(bvh.projection_patch_bound(sliver.tolist(), 0, 1e-6)))
+
+    def test_projection_disables_ill_conditioned_target_normal(self):
+        vertices = np.array([[.5, .5, .5], [.65, .675, .7],
+                             [.35 + 5e-16, .325, .3],
+                             [0., 0., 0.], [1., 0., 0.], [0., 1., 0.]])
+        bvh = _TriangleBVH(vertices, np.array([[0, 1, 2], [3, 4, 5]]))
+        bvh._ensure_adjacency()
+        # A zero normal makes eval_face skip b2 for the sliver. Healthy
+        # target faces retain their normal and the fast plane bound.
+        np.testing.assert_array_equal(bvh._tri_n_list[0], [0., 0., 0.])
+        np.testing.assert_allclose(bvh._tri_n_list[1], [0., 0., 1.])
     def test_actual_lods_material_identity_and_source_are_preserved(self):
         before=mesh_hash(self.mesh);result=self.generate()
         counts=[g.triangle_count for g in result.levels]
