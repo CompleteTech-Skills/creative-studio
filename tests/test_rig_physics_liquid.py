@@ -25,6 +25,27 @@ from physics_liquid_mesh import canonical_vertices,decode_bobj
 from test_rig_physics_liquid_mesh import encoded,vdb_container
 
 
+def descriptor_io_available():
+    return os.open in os.supports_dir_fd and hasattr(os, 'O_NOFOLLOW') and hasattr(os, 'O_DIRECTORY')
+
+
+def staging_available():
+    if not (sys.platform.startswith('linux') and descriptor_io_available()):
+        return False
+    try:
+        fd = os.open('.', os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            return os.path.samestat(os.stat(f'/proc/{os.getpid()}/fd/{fd}'), os.fstat(fd))
+        finally:
+            os.close(fd)
+    except OSError:
+        return False
+
+
+DESCRIPTOR_IO = descriptor_io_available()
+STAGING = staging_available()
+
+
 def substitute_project(baseline,moving):
     """Refresh all reopen references while keeping the original bake report."""
     blend=(moving/'scene.blend').read_bytes()
@@ -61,6 +82,7 @@ def substitute_geometry(baseline,viscous):
     path.write_bytes(core.canonical(manifest))
 
 
+@unittest.skipUnless(STAGING, 'Linux procfs staging required')
 @unittest.skipUnless(os.environ.get('HATCH_PHYSICS_BACKEND_TEST')=='1','Native backend opt-in required')
 class NativeLiquidTests(unittest.TestCase):
     @contextmanager
@@ -371,6 +393,49 @@ class LiquidWorkerSampleTests(unittest.TestCase):
 
 
 class LiquidAdmissionAndCacheTests(unittest.TestCase):
+    def test_reader_rejects_missing_descriptor_io(self):
+        with patch.object(core.os, 'supports_dir_fd', set()):
+            with self.assertRaises(core.BackendError) as error:
+                core._Reader('.')
+        self.assertEqual(error.exception.report['code'], 'PHYSICS_PLATFORM_UNSUPPORTED')
+
+    def test_simulate_rejects_unsupported_platform(self):
+        world,payloads,settings=build_liquid_inputs()
+        with patch('physics_liquid.os', SimpleNamespace(name='nt')):
+            with self.assertRaises(core.BackendError) as error:
+                simulate(world,payloads,'unused',settings=settings)
+        self.assertEqual(error.exception.report['code'], 'PHYSICS_PLATFORM_UNSUPPORTED')
+
+    @unittest.skipUnless(STAGING, 'Linux procfs staging required')
+    def test_unavailable_procfs_rejects_staging(self):
+        world,payloads,settings=build_liquid_inputs()
+        with tempfile.TemporaryDirectory() as name, patch('physics_liquid.os.path.samestat', return_value=False):
+            with self.assertRaises(core.BackendError) as error:
+                simulate(world,payloads,Path(name)/'out',settings=settings)
+        self.assertEqual(error.exception.report['code'], 'PHYSICS_PUBLICATION_UNAVAILABLE')
+
+    @unittest.skipUnless(STAGING, 'Linux procfs staging required')
+    def test_oversized_bake_is_stopped_before_reopen(self):
+        world,payloads,settings=build_liquid_inputs(frames=3,resolution=8)
+        world['budgets']['bake_file_bytes']=1024*1024
+        run=core._run_process
+        for delay in (0, 2):
+            with self.subTest(delay=delay), tempfile.TemporaryDirectory() as name:
+                calls=[]
+                def process(command,stage,**kwargs):
+                    calls.append(kwargs['label'])
+                    worker="from pathlib import Path; import time; Path('cache/data.vdb').parent.mkdir(); Path('cache/data.vdb').write_bytes(bytes(1024*1024+1)); time.sleep(%s)" % delay
+                    return run([sys.executable,'-c',worker],stage,slot_root=Path(name)/'slot',**kwargs)
+                with patch.object(core.BlenderBackend,'_discover',return_value={}), \
+                        patch.object(core,'_run_process',side_effect=process), \
+                        patch('physics_liquid.verify_geometry') as geometry:
+                    with self.assertRaises(core.BackendError) as error:
+                        simulate(world,payloads,Path(name)/'out',settings=settings)
+                self.assertEqual(error.exception.report['code'],'PHYSICS_RESOURCE_LIMIT')
+                self.assertEqual(calls,['simulate'])
+                geometry.assert_not_called()
+                self.assertFalse((Path(name)/'out').exists())
+
     def assert_no_liquid_artifacts(self, parent):
         # Descriptor-owned publication wrappers remain as empty directories.
         for path in parent.iterdir():
@@ -516,6 +581,7 @@ class LiquidAdmissionAndCacheTests(unittest.TestCase):
             report['job_sha256']=core.digest(core.canonical(job))
             path.write_bytes(core.canonical(report))
 
+    @unittest.skipUnless(DESCRIPTOR_IO, 'Descriptor-relative cache inspection required')
     def test_reopen_worker_checks_saved_render_path_before_replay(self):
         with self._cache() as (root,_):
             bpy=Mock()
@@ -538,6 +604,7 @@ class LiquidAdmissionAndCacheTests(unittest.TestCase):
                     main()
                 bpy.ops.render.render.assert_not_called()
 
+    @unittest.skipUnless(DESCRIPTOR_IO, 'Descriptor-relative cache inspection required')
     def test_reopen_worker_records_canonical_job_and_object_name(self):
         with self._cache() as (root,manifest):
             path=root/'liquid-job.json'
@@ -576,7 +643,7 @@ class LiquidAdmissionAndCacheTests(unittest.TestCase):
             self.assertEqual(replay['png_sha256'],{str(i):core.digest((root/f'replay-frame-{i:04d}.png').read_bytes())
                                                    for i in range(3)})
 
-    @unittest.skipUnless(os.name=='posix','Liquid cache inspection requires POSIX')
+    @unittest.skipUnless(DESCRIPTOR_IO, 'Descriptor-relative cache inspection required')
     def test_bobj_changes_after_inventory_refresh(self):
         with self._cache() as (root,manifest):
             path=root/'cache/mesh/fluid_mesh_0002.bobj.gz'
@@ -599,7 +666,7 @@ class LiquidAdmissionAndCacheTests(unittest.TestCase):
             (root/'cache/mesh/fluid_mesh_0004.bobj.gz').write_bytes(original)
             self._reject(root,manifest,'BOBJ.*frame')
 
-    @unittest.skipUnless(os.name=='posix','Liquid staging requires POSIX')
+    @unittest.skipUnless(STAGING, 'Linux procfs staging required')
     def test_bobj_changed_during_reopen_fails_before_inventory(self):
         world,payloads,settings=build_liquid_inputs(frames=3,resolution=8)
         with self._cache() as (root,_),tempfile.TemporaryDirectory() as name:
@@ -620,7 +687,7 @@ class LiquidAdmissionAndCacheTests(unittest.TestCase):
                 inventory.assert_not_called()
                 self.assert_no_liquid_artifacts(Path(name))
 
-    @unittest.skipUnless(os.name=='posix','Liquid cache inspection requires POSIX')
+    @unittest.skipUnless(DESCRIPTOR_IO, 'Descriptor-relative cache inspection required')
     def test_extra_frames_after_inventory_refresh(self):
         volume='cache/data/fluid_data_0001.vdb'
         cases=[(volume,'cache/data/fluid_data_0004.vdb','OpenVDB'),
@@ -632,7 +699,7 @@ class LiquidAdmissionAndCacheTests(unittest.TestCase):
                 core._write(root/extra,(root/source).read_bytes())
                 self._reject(root,manifest,label+' frame inventory')
 
-    @unittest.skipUnless(os.name=='posix','Liquid cache inspection requires POSIX')
+    @unittest.skipUnless(DESCRIPTOR_IO, 'Descriptor-relative cache inspection required')
     def test_swapped_vdb_frames_after_inventory_refresh(self):
         with self._cache() as (root,manifest):
             first,last=[root/f'cache/data/fluid_data_{n:04d}.vdb' for n in (1,3)]
@@ -642,7 +709,7 @@ class LiquidAdmissionAndCacheTests(unittest.TestCase):
             last.write_bytes(a)
             self._reject(root,manifest,'OpenVDB digest')
 
-    @unittest.skipUnless(os.name=='posix','Liquid cache inspection requires POSIX')
+    @unittest.skipUnless(DESCRIPTOR_IO, 'Descriptor-relative cache inspection required')
     def test_substituted_png_after_inventory_refresh(self):
         for prefix in ('','replay-'):
             with self.subTest(prefix=prefix),self._cache(moving=True) as (root,manifest):
@@ -652,7 +719,7 @@ class LiquidAdmissionAndCacheTests(unittest.TestCase):
                 first.write_bytes(last.read_bytes())
                 self._reject(root,manifest,'PNG digest.*'+first.name)
 
-    @unittest.skipUnless(os.name=='posix','Liquid cache inspection requires POSIX')
+    @unittest.skipUnless(DESCRIPTOR_IO, 'Descriptor-relative cache inspection required')
     def test_blank_png_only_when_liquid_and_visible_obstacles_are_absent(self):
         from PIL import Image
         for container,frame in [(False,0),(True,1)]:
@@ -669,7 +736,7 @@ class LiquidAdmissionAndCacheTests(unittest.TestCase):
                 report.write_bytes(core.canonical(replay))
                 self._reject(root,manifest,'Invalid native liquid PNG')
 
-    @unittest.skipUnless(os.name=='posix','Liquid cache inspection requires POSIX')
+    @unittest.skipUnless(DESCRIPTOR_IO, 'Descriptor-relative cache inspection required')
     def test_collinear_bobj_does_not_allow_blank_render(self):
         from PIL import Image
         for prefix in ('','replay-'):
@@ -708,7 +775,7 @@ class LiquidAdmissionAndCacheTests(unittest.TestCase):
                 report_path.write_bytes(core.canonical(report))
                 self._reject(root,manifest,'Invalid native liquid PNG')
 
-    @unittest.skipUnless(os.name=='posix','Liquid cache inspection requires POSIX')
+    @unittest.skipUnless(DESCRIPTOR_IO, 'Descriptor-relative cache inspection required')
     def test_matching_png_digest_still_requires_correct_dimensions(self):
         from PIL import Image
         with self._cache() as (root,manifest):
@@ -722,7 +789,7 @@ class LiquidAdmissionAndCacheTests(unittest.TestCase):
             report.write_bytes(core.canonical(replay))
             self._reject(root,manifest,'Invalid native liquid PNG')
 
-    @unittest.skipUnless(os.name=='posix','Liquid cache inspection requires POSIX')
+    @unittest.skipUnless(DESCRIPTOR_IO, 'Descriptor-relative cache inspection required')
     def test_frame_digest_maps_require_exact_frame_sets(self):
         with self._cache() as (root,manifest):
             for name,key in [('liquid-report.json','vdb_sha256'),('liquid-report.json','bobj_sha256'),
@@ -740,7 +807,7 @@ class LiquidAdmissionAndCacheTests(unittest.TestCase):
                         self._reject(root,manifest,'digest')
                 path.write_bytes(original)
 
-    @unittest.skipUnless(os.name=='posix','Liquid cache inspection requires POSIX')
+    @unittest.skipUnless(DESCRIPTOR_IO, 'Descriptor-relative cache inspection required')
     def test_viscous_geometry_cannot_replace_baseline_samples_and_bobjs(self):
         def viscous(world):
             world['components'][0]['viscosity']=.01
@@ -755,7 +822,7 @@ class LiquidAdmissionAndCacheTests(unittest.TestCase):
             path.write_bytes(core.canonical(report))
             self._reject(root,manifest,'replay-mesh-samples.json')
 
-    @unittest.skipUnless(os.name=='posix','Liquid cache inspection requires POSIX')
+    @unittest.skipUnless(DESCRIPTOR_IO, 'Descriptor-relative cache inspection required')
     def test_sample_binding_checks_exact_bytes_and_bake_job(self):
         for prefix in ('','replay-'):
             with self.subTest(prefix=prefix),self._cache() as (root,manifest):
@@ -769,7 +836,7 @@ class LiquidAdmissionAndCacheTests(unittest.TestCase):
             path.write_bytes(core.canonical(report))
             self._reject(root,manifest,'worker report identity')
 
-    @unittest.skipUnless(os.name=='posix','Liquid cache inspection requires POSIX')
+    @unittest.skipUnless(DESCRIPTOR_IO, 'Descriptor-relative cache inspection required')
     def test_project_credits_bind_both_worker_reports(self):
         with self._cache() as (root,manifest):
             path=root/'inputs/project.json'
@@ -792,7 +859,7 @@ class LiquidAdmissionAndCacheTests(unittest.TestCase):
             replay_path.write_bytes(core.canonical(replay))
             self._reject(root,manifest,'worker report identity')
 
-    @unittest.skipUnless(os.name=='posix','Liquid staging requires POSIX')
+    @unittest.skipUnless(STAGING, 'Linux procfs staging required')
     def test_staged_jobs_bind_project_path_and_complete_inventory(self):
         world,payloads,settings=build_liquid_inputs(frames=3,resolution=8)
         project='pour.json'
@@ -800,6 +867,7 @@ class LiquidAdmissionAndCacheTests(unittest.TestCase):
         inventory={name:dict(bytes=len(data),sha256=core.digest(data)) for name,data in payloads.items()}
         jobs=[]
         def process(command,stage,*,label,**kwargs):
+            self.assertEqual(kwargs['file_bytes'], world['budgets']['bake_file_bytes'])
             jobs.append(core.parse((stage/'liquid-job.json').read_bytes()))
             if label=='simulate':
                 staged_project(stage)
@@ -814,7 +882,7 @@ class LiquidAdmissionAndCacheTests(unittest.TestCase):
                 self.assertEqual(job.get('project_manifest'),project)
                 self.assertEqual(job.get('source_inventory_sha256'),core.digest(core.canonical(inventory)))
 
-    @unittest.skipUnless(os.name=='posix','Liquid cache inspection requires POSIX')
+    @unittest.skipUnless(DESCRIPTOR_IO, 'Descriptor-relative cache inspection required')
     def test_bake_claims_required_after_inventory_refresh(self):
         with self._cache() as (root,manifest):
             path=root/'liquid-report.json'
@@ -830,14 +898,14 @@ class LiquidAdmissionAndCacheTests(unittest.TestCase):
                         path.write_bytes(core.canonical(report))
                         self._reject(root,manifest,field)
 
-    @unittest.skipUnless(os.name=='posix','Liquid cache inspection requires POSIX')
+    @unittest.skipUnless(DESCRIPTOR_IO, 'Descriptor-relative cache inspection required')
     def test_moving_project_cannot_replace_baseline_after_rehashing_reopen(self):
         with self._cache() as (root,_),self._cache(moving=True) as (moving,_):
             substitute_project(root,moving)
             with self.assertRaisesRegex(core.BackendError,'Bake project digest'):
                 verify_cache(root)
 
-    @unittest.skipUnless(os.name=='posix','Liquid staging requires POSIX')
+    @unittest.skipUnless(STAGING, 'Linux procfs staging required')
     def test_project_changed_before_reopen_stops_after_bake(self):
         world,payloads,settings=build_liquid_inputs()
         def process(command,stage,*,label,**kwargs):
@@ -890,7 +958,7 @@ class LiquidAdmissionAndCacheTests(unittest.TestCase):
         self._refresh_report_jobs(root)
         return meshes['inlet']
 
-    @unittest.skipUnless(os.name=='posix','Liquid cache inspection requires POSIX')
+    @unittest.skipUnless(DESCRIPTOR_IO, 'Descriptor-relative cache inspection required')
     def test_rehashed_static_inlet_resize_requires_both_native_meshes(self):
         with self._cache(moving=True) as (root,manifest):
             inlet=self._change_inlet(root,manifest,resize=True)
@@ -902,7 +970,7 @@ class LiquidAdmissionAndCacheTests(unittest.TestCase):
             path.write_bytes(core.canonical(report))
             self._reject(root,manifest,'Reopened source mesh.*inlet')
 
-    @unittest.skipUnless(os.name=='posix','Liquid cache inspection requires POSIX')
+    @unittest.skipUnless(DESCRIPTOR_IO, 'Descriptor-relative cache inspection required')
     def test_source_mesh_inventory_and_obstacle_topology(self):
         with self._cache(moving=True) as (root,manifest):
             paddle=core.parse((root/'liquid-job.json').read_bytes())['meshes']['paddle']
@@ -923,7 +991,7 @@ class LiquidAdmissionAndCacheTests(unittest.TestCase):
                         self._reject(root,manifest,'source mesh')
                 path.write_bytes(original)
 
-    @unittest.skipUnless(os.name=='posix','Liquid cache inspection requires POSIX')
+    @unittest.skipUnless(DESCRIPTOR_IO, 'Descriptor-relative cache inspection required')
     def test_rehashed_static_inlet_move_requires_both_native_poses(self):
         with self._cache(moving=True) as (root,manifest):
             self._change_inlet(root,manifest)
@@ -934,7 +1002,7 @@ class LiquidAdmissionAndCacheTests(unittest.TestCase):
             path.write_bytes(core.canonical(report))
             self._reject(root,manifest,'Reopened source transform.*inlet')
 
-    @unittest.skipUnless(os.name=='posix','Liquid cache inspection requires POSIX')
+    @unittest.skipUnless(DESCRIPTOR_IO, 'Descriptor-relative cache inspection required')
     def test_source_transforms_check_all_roles_and_matrix_entries(self):
         with self._cache(moving=True) as (root,manifest):
             for name in ('liquid-report.json','replay-report.json'):
@@ -953,7 +1021,7 @@ class LiquidAdmissionAndCacheTests(unittest.TestCase):
                         self._reject(root,manifest,'source transform')
                 path.write_bytes(original)
 
-    @unittest.skipUnless(os.name=='posix','Liquid cache inspection requires POSIX')
+    @unittest.skipUnless(DESCRIPTOR_IO, 'Descriptor-relative cache inspection required')
     def test_resized_domain_with_compensated_bobjs_requires_both_cages(self):
         with self._cache() as (root,manifest):
             world=core.parse((root/'world.json').read_bytes())
@@ -984,7 +1052,7 @@ class LiquidAdmissionAndCacheTests(unittest.TestCase):
             path.write_bytes(core.canonical(report))
             self._reject(root,manifest,'Reopened domain cage')
 
-    @unittest.skipUnless(os.name=='posix','Liquid cache inspection requires POSIX')
+    @unittest.skipUnless(DESCRIPTOR_IO, 'Descriptor-relative cache inspection required')
     def test_domain_cage_and_transform_at_native_precision(self):
         def translated(world):
             domain=world['components'][0]
@@ -1007,6 +1075,7 @@ class LiquidAdmissionAndCacheTests(unittest.TestCase):
                         self._reject(root,manifest,'domain cage')
                 path.write_bytes(original)
 
+    @unittest.skipUnless(DESCRIPTOR_IO, 'Descriptor-relative cache inspection required')
     def test_renamed_domain_rejects_stale_replay(self):
         with self._cache() as (root,manifest):
             path=root/'world.json'
@@ -1024,6 +1093,7 @@ class LiquidAdmissionAndCacheTests(unittest.TestCase):
             self._refresh_report_jobs(root)
             self._reject(root,manifest,'replay binding')
 
+    @unittest.skipUnless(DESCRIPTOR_IO, 'Descriptor-relative cache inspection required')
     def test_stale_reopen_job_with_matching_domain(self):
         with self._cache() as (root,manifest):
             path=root/'replay-report.json'
@@ -1032,7 +1102,7 @@ class LiquidAdmissionAndCacheTests(unittest.TestCase):
             path.write_bytes(core.canonical(replay))
             self._reject(root,manifest,'replay binding')
 
-    @unittest.skipUnless(os.name=='posix','Liquid cache inspection requires POSIX')
+    @unittest.skipUnless(DESCRIPTOR_IO, 'Descriptor-relative cache inspection required')
     def test_rehashed_paddle_interpolation_requires_new_observations(self):
         with self._cache(moving=True) as (root,manifest):
             inputs=root/'inputs'
@@ -1066,7 +1136,7 @@ class LiquidAdmissionAndCacheTests(unittest.TestCase):
             path.write_bytes(core.canonical(report))
             self._reject(root,manifest,'Reopened liquid obstacle_motion')
 
-    @unittest.skipUnless(os.name=='posix','Liquid cache inspection requires POSIX')
+    @unittest.skipUnless(DESCRIPTOR_IO, 'Descriptor-relative cache inspection required')
     def test_obstacle_motion_checks_every_axis_key_and_static_object(self):
         with self._cache(moving=True) as (root,manifest):
             for name in ('liquid-report.json','replay-report.json'):
@@ -1085,6 +1155,7 @@ class LiquidAdmissionAndCacheTests(unittest.TestCase):
                         self._reject(root,manifest,'obstacle_motion')
                 path.write_bytes(original)
 
+    @unittest.skipUnless(DESCRIPTOR_IO, 'Descriptor-relative cache inspection required')
     def test_floor_material_overrides_rejected_by_simulation_and_verification(self):
         def change_floor(world):
             material=dict(world['materials'][0],id='floor-only',
@@ -1110,6 +1181,7 @@ class LiquidAdmissionAndCacheTests(unittest.TestCase):
                     verify_cache(root/'cache')
                 self.assertEqual(error.exception.report['code'],'PHYSICS_MATERIAL_UNSUPPORTED')
 
+    @unittest.skipUnless(DESCRIPTOR_IO, 'Descriptor-relative cache inspection required')
     def test_rehashed_source_settings_must_match_native_observations(self):
         for field,value in [('collision_distance',.5),('initial_velocity',[1,2,3]),
                             ('flow_behavior','GEOMETRY'),('emission_end_frame',1)]:
@@ -1130,6 +1202,7 @@ class LiquidAdmissionAndCacheTests(unittest.TestCase):
                 self._refresh_report_jobs(root)
                 self._reject(root,manifest,'native setting')
 
+    @unittest.skipUnless(DESCRIPTOR_IO, 'Descriptor-relative cache inspection required')
     def test_rehashed_world_and_render_settings_must_match_native_observations(self):
         world_cases=[
             ('gravity',lambda w:w.update(gravity=[0,0,0])),
@@ -1168,6 +1241,7 @@ class LiquidAdmissionAndCacheTests(unittest.TestCase):
             self._refresh_report_jobs(root)
             self._reject(root,manifest,'native setting.*render_samples')
 
+    @unittest.skipUnless(DESCRIPTOR_IO, 'Descriptor-relative cache inspection required')
     def test_small_positive_viscosity_requires_exact_native_float(self):
         with self._cache(world_override=lambda w:w['components'][0].update(viscosity=5e-7)) as (root,manifest):
             path=root/'liquid-report.json'
@@ -1181,6 +1255,7 @@ class LiquidAdmissionAndCacheTests(unittest.TestCase):
                     self._reject(root,manifest,'native setting.*'+field)
                     path.write_bytes(original)
 
+    @unittest.skipUnless(DESCRIPTOR_IO, 'Descriptor-relative cache inspection required')
     def test_rehashed_truncated_project(self):
         with self._cache() as (root,manifest):
             project=root/'scene.blend'
@@ -1193,6 +1268,7 @@ class LiquidAdmissionAndCacheTests(unittest.TestCase):
                 path.write_bytes(core.canonical(record))
             self._reject(root,manifest,'Malformed retained native project')
 
+    @unittest.skipUnless(DESCRIPTOR_IO, 'Descriptor-relative cache inspection required')
     def test_rehashed_boolean_substitutions(self):
         for name,key,field,pattern in [
             ('liquid-job.json','settings','mesh_scale','source job'),
@@ -1211,6 +1287,7 @@ class LiquidAdmissionAndCacheTests(unittest.TestCase):
                 path.write_bytes(core.canonical(record))
                 self._reject(root,manifest,pattern)
 
+    @unittest.skipUnless(DESCRIPTOR_IO, 'Descriptor-relative cache inspection required')
     def test_resource_records(self):
         def smaller_limits(world):
             world['budgets'].update(timeout_seconds=10,memory_bytes=1024**3)
@@ -1227,6 +1304,7 @@ class LiquidAdmissionAndCacheTests(unittest.TestCase):
                     manifest['resources']=records
                     self._reject(root,manifest,'resource records|process measurements|shared deadline')
 
+    @unittest.skipUnless(DESCRIPTOR_IO, 'Descriptor-relative cache inspection required')
     def test_backend_and_consistently_rewritten_version(self):
         with self._cache() as (root,manifest):
             backend=manifest['backend']
@@ -1242,6 +1320,7 @@ class LiquidAdmissionAndCacheTests(unittest.TestCase):
             manifest['backend']=dict(backend,application_version='Blender 4.5.4 LTS')
             self._reject(root,manifest,'backend identity')
 
+    @unittest.skipUnless(DESCRIPTOR_IO, 'Descriptor-relative cache inspection required')
     def test_storage_includes_actual_manifest_bytes(self):
         for key in ('cache_bytes','temporary_bytes'):
             with self.subTest(key=key),self._cache(world_override=lambda w:w['budgets'].update({key:200000})) as (root,manifest):
@@ -1257,7 +1336,7 @@ class LiquidAdmissionAndCacheTests(unittest.TestCase):
                         verify_cache(root)
                     workspace.assert_not_called()
 
-    @unittest.skipUnless(os.name=='posix','Liquid cache inspection requires POSIX')
+    @unittest.skipUnless(DESCRIPTOR_IO, 'Descriptor-relative cache inspection required')
     def test_manifest_file_limit_on_verification(self):
         limit=64*1024
         with self._cache(world_override=lambda w:w['budgets'].update(bake_file_bytes=limit)) as (root,manifest):
@@ -1269,7 +1348,7 @@ class LiquidAdmissionAndCacheTests(unittest.TestCase):
                 verify_cache(root)
             self.assertEqual(error.exception.report['code'],'PHYSICS_CACHE_CORRUPT')
 
-    @unittest.skipUnless(os.name=='posix','Liquid staging requires POSIX')
+    @unittest.skipUnless(STAGING, 'Linux procfs staging required')
     def test_manifest_file_limit_before_writing(self):
         world,payloads,settings=build_liquid_inputs(frames=3,resolution=8)
         limit=world['budgets']['bake_file_bytes']=64*1024
@@ -1296,6 +1375,7 @@ class LiquidAdmissionAndCacheTests(unittest.TestCase):
                 self.assertEqual(writes,[limit] if size==limit else [])
                 self.assert_no_liquid_artifacts(Path(name))
 
+    @unittest.skipUnless(STAGING, 'Linux procfs staging required')
     @unittest.skipUnless(os.name=='posix','POSIX command signals')
     def test_cli_signals_during_bake_remove_stage_and_preserve_status(self):
         # Run the real CLI and process guard. A short Python worker signals its
@@ -1324,6 +1404,7 @@ runpy.run_module('physics_liquid',run_name='__main__')
                 self.assertEqual(result.returncode,-number,result.stderr)
                 self.assert_no_liquid_artifacts(parent)
 
+    @unittest.skipUnless(STAGING, 'Linux procfs staging required')
     @unittest.skipUnless(os.name=='posix','POSIX command signals')
     def test_cli_signals_during_workspace_registration(self):
         launcher="""
@@ -1356,7 +1437,7 @@ runpy.run_module('physics_liquid',run_name='__main__')
                     self.assertEqual(result.returncode,-signal.SIGTERM,result.stderr)
                     self.assert_no_liquid_artifacts(Path(name))
 
-    @unittest.skipUnless(os.name=='posix','Liquid staging requires POSIX')
+    @unittest.skipUnless(STAGING, 'Linux procfs staging required')
     def test_replaced_workspace_never_publishes_or_deletes_foreign_files(self):
         import physics_publication as publication
         world,payloads,settings=build_liquid_inputs()
@@ -1401,7 +1482,7 @@ runpy.run_module('physics_liquid',run_name='__main__')
         self.assertGreater(positions['front'][2],0)
         self.assertLess(positions['back'][2],0)
 
-    @unittest.skipUnless(sys.platform.startswith('linux'),'Procfs staging required')
+    @unittest.skipUnless(STAGING, 'Linux procfs staging required')
     def test_renamed_workspace_during_discovery_and_between_workers(self):
         world,payloads,settings=build_liquid_inputs()
         for timing in ('discovery','between'):
@@ -1432,6 +1513,7 @@ runpy.run_module('physics_liquid',run_name='__main__')
                 self.assertEqual(list((root/'moved').iterdir()),[])
                 self.assertFalse((root/'out').exists())
 
+    @unittest.skipUnless(STAGING, 'Linux procfs staging required')
     @unittest.skipUnless(os.name=='posix','Process execution requires POSIX')
     def test_nonzero_discovery_reports_discarded_logs(self):
         world,payloads,settings=build_liquid_inputs()
@@ -1449,7 +1531,7 @@ runpy.run_module('physics_liquid',run_name='__main__')
             self.assertIn('discarded',report['message'])
             self.assertFalse((Path(name)/'out').exists())
 
-    @unittest.skipUnless(os.name=='posix','Liquid staging requires POSIX')
+    @unittest.skipUnless(STAGING, 'Linux procfs staging required')
     def test_nonzero_worker_exit_reports_discarded_logs(self):
         world,payloads,settings=build_liquid_inputs()
         run=core._run_process
@@ -1479,7 +1561,7 @@ runpy.run_module('physics_liquid',run_name='__main__')
             self.assertEqual(error.exception.report['code'],'PHYSICS_CANCELLED')
             self.assert_no_liquid_artifacts(Path(name))
 
-    @unittest.skipUnless(os.name=='posix','Liquid staging requires POSIX')
+    @unittest.skipUnless(STAGING, 'Linux procfs staging required')
     def test_shared_deadline_covers_discovery_and_verification(self):
         world,payloads,settings=build_liquid_inputs()
         world['budgets']['timeout_seconds']=60
@@ -1510,7 +1592,7 @@ runpy.run_module('physics_liquid',run_name='__main__')
                     self.assertIs(call.kwargs['cancel_token'],token)
                 self.assert_no_liquid_artifacts(Path(name))
 
-    @unittest.skipUnless(os.name=='posix','Liquid staging requires POSIX')
+    @unittest.skipUnless(STAGING, 'Linux procfs staging required')
     def test_cancelled_during_cache_verification_discards_stage(self):
         world,payloads,settings=build_liquid_inputs()
         token=Event()
@@ -1530,7 +1612,7 @@ runpy.run_module('physics_liquid',run_name='__main__')
             self.assertTrue(token.is_set())
             self.assert_no_liquid_artifacts(Path(name))
 
-    @unittest.skipUnless(os.name=='posix','Liquid staging requires POSIX')
+    @unittest.skipUnless(STAGING, 'Linux procfs staging required')
     def test_discovery_cannot_replace_checked_inputs(self):
         world,payloads,settings=build_liquid_inputs()
         original=payloads.copy()
@@ -1547,7 +1629,7 @@ runpy.run_module('physics_liquid',run_name='__main__')
             self.assertEqual(error.exception.report['code'],'PHYSICS_RESOURCE_LIMIT')
             self.assert_no_liquid_artifacts(Path(name))
 
-    @unittest.skipUnless(os.name=='posix','Liquid staging requires POSIX')
+    @unittest.skipUnless(STAGING, 'Linux procfs staging required')
     def test_storage_checked_before_inputs_worker_and_initial_job(self):
         world,payloads,settings=build_liquid_inputs()
         inputs=sum(map(len,payloads.values()))
@@ -1566,7 +1648,7 @@ runpy.run_module('physics_liquid',run_name='__main__')
                 self.assertEqual(write.call_count,expected)
                 self.assert_no_liquid_artifacts(Path(name))
 
-    @unittest.skipUnless(os.name=='posix','Liquid staging requires POSIX')
+    @unittest.skipUnless(STAGING, 'Linux procfs staging required')
     def test_reopen_charges_only_job_growth_against_current_stage(self):
         world,payloads,settings=build_liquid_inputs()
         world['budgets']['temporary_bytes']=200000
@@ -1589,7 +1671,7 @@ runpy.run_module('physics_liquid',run_name='__main__')
                     simulate(world,payloads,Path(name)/'out',settings=settings)
                 self.assertEqual(sum(c.args[0].name=='liquid-job.json' for c in write.call_args_list),2-excess)
 
-    @unittest.skipUnless(os.name=='posix','Liquid staging requires POSIX')
+    @unittest.skipUnless(STAGING, 'Linux procfs staging required')
     def test_simulate_reserves_source_copy_for_verification(self):
         world,payloads,settings=build_liquid_inputs()
         world['budgets']['temporary_bytes']=200000
@@ -1607,6 +1689,7 @@ runpy.run_module('physics_liquid',run_name='__main__')
                 simulate(world,payloads,Path(name)/'out',settings=settings)
             verify.assert_not_called()
 
+    @unittest.skipUnless(STAGING, 'Linux procfs staging required')
     def test_simulate_counts_manifest_before_writing(self):
         world,payloads,settings=build_liquid_inputs(frames=3,resolution=8)
         world['budgets']['cache_bytes']=200000
@@ -1626,6 +1709,7 @@ runpy.run_module('physics_liquid',run_name='__main__')
             self.assertFalse(any(call.args[0].name=='liquid-cache.json' for call in write.call_args_list))
             self.assertFalse(dest.exists())
 
+    @unittest.skipUnless(STAGING, 'Linux procfs staging required')
     def test_simulate_rejects_case_alias_sources_before_discovery(self):
         world,payloads,settings=build_liquid_inputs()
         aliased=dict(payloads)
@@ -1635,6 +1719,7 @@ runpy.run_module('physics_liquid',run_name='__main__')
                 simulate(world,aliased,Path(name)/'out',settings=settings,executable='/absent-blender')
             self.assertEqual(ctx.exception.report['code'],'PHYSICS_PATH_ALIAS')
 
+    @unittest.skipUnless(DESCRIPTOR_IO, 'Descriptor-relative cache inspection required')
     def test_verify_cache_rejects_malformed_backend_report_and_budget_overflow(self):
         for kwargs in [
             dict(backend_override=dict(id='pybullet')),

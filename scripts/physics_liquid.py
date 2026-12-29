@@ -381,7 +381,7 @@ def simulate(world, source_payloads, destination, *, settings, executable=None, 
             try:
                 resources.append(core._run_process(command,stage,deadline=deadline,
                     memory_bytes=min(2*1024**3,world['budgets']['memory_bytes']),
-                    output_bytes=limit,cancel_token=cancel_token,label=mode))
+                    output_bytes=limit,file_bytes=budgets['bake_file_bytes'],cancel_token=cancel_token,label=mode))
             except core.BackendError as exc:
                 discard_logs(exc)
                 raise
