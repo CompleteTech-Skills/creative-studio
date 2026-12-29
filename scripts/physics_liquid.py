@@ -248,6 +248,9 @@ def verify_cache(root, *, expected_world_sha256=None):
             report.get('cache_format')=='OPENVDB+BOBJECT' and report.get('build')==core.SUPPORTED_BLENDER_BUILD and
             replay.get('version')==report['version'] and replay.get('build')==report['build'],
             'PHYSICS_CACHE_CORRUPT','Liquid native report timing, cache or build differs.')
+        geometry=verify_geometry(reader,world,vdb_sha256=report.get('vdb_sha256'),bobj_sha256=report.get('bobj_sha256'))
+        # The worker hides all inlets and the two near walls for review.
+        visible_obstacles=set(d['colliders'])-{'front','right'}
         from PIL import Image
         for prefix,record in (('',report),('replay-',replay)):
             hashes=record.get('png_sha256')
@@ -267,11 +270,11 @@ def verify_cache(root, *, expected_world_sha256=None):
                         core.require(rendered.format=='PNG' and rendered.size==(settings['render_size'],)*2,
                             'PHYSICS_CACHE_CORRUPT','Native liquid render has incorrect format or dimensions.')
                         rendered.load()
-                        core.require(any(low!=high for low,high in rendered.convert('RGB').getextrema()),
-                            'PHYSICS_CACHE_CORRUPT','Native liquid render is blank or has incorrect dimensions.')
+                        if visible_obstacles or geometry['samples'][frame]['triangle_count']:
+                            core.require(any(low!=high for low,high in rendered.convert('RGB').getextrema()),
+                                'PHYSICS_CACHE_CORRUPT','Native liquid render is blank.')
                 except (OSError,ValueError,Image.DecompressionBombError) as exc:
                     raise core.BackendError('PHYSICS_CACHE_CORRUPT','Invalid native liquid PNG.') from exc
-        geometry=verify_geometry(reader,world,vdb_sha256=report.get('vdb_sha256'),bobj_sha256=report.get('bobj_sha256'))
         return dict(status='verified',world_sha256=manifest['world_sha256'],geometry=geometry,
             backend=manifest['backend'],resources=manifest['resources'],review_status='unreviewed',
             limitations=['mass conservation unverified','no two-way coupling','no secondary particles','no solver continuation'])

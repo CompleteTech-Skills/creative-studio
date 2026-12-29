@@ -89,11 +89,19 @@ def sample(scene,domain,frames,max_vertices,max_triangles):
     return result
 
 
-def render(scene,root,settings,prefix):
-    for frame in settings['render_frames']:
-        scene.frame_set(frame+1);scene.render.filepath=str(root/f'{prefix}frame-{frame:04d}.png')
-        if bpy.ops.render.render(write_still=True)!={'FINISHED'}:
-            raise ValueError('Liquid review render did not complete.')
+def render(scene,root,settings,prefix,domain,samples):
+    # Replay samples run backwards and review frames can be in any order.
+    has_surface={s['frame']:bool(s['triangles']) for s in samples}
+    original_hidden=domain.hide_render
+    try:
+        for frame in settings['render_frames']:
+            scene.frame_set(frame+1)
+            domain.hide_render=not has_surface[frame]
+            scene.render.filepath=str(root/f'{prefix}frame-{frame:04d}.png')
+            if bpy.ops.render.render(write_still=True)!={'FINISHED'}:
+                raise ValueError('Liquid review render did not complete.')
+    finally:
+        domain.hide_render=original_hidden
 
 
 def observe_inlet(obj):
@@ -186,7 +194,7 @@ def main():
         samples=sample(scene,domain,reversed(range(frames)),world['budgets']['vertices'],world['budgets']['triangles'])
         transforms,mesh_hashes=observe_initial_sources(scene,bpy.data.objects,world['bodies'])
         cage=observe_domain_cage(domain)
-        render(scene,root,settings,'replay-')
+        render(scene,root,settings,'replay-',domain,samples)
         write_samples_and_report(root,job,samples,dict(mode='reopen',blend_sha256=job['expected_blend_sha256'],
             domain_name=domain.name,domain_cage=cage,initial_source_transforms=transforms,source_mesh_sha256=mesh_hashes,
             obstacle_motion=obstacle_motion,
@@ -268,7 +276,7 @@ def main():
     camera.rotation_euler=(center-camera.location).to_track_quat('-Z','Y').to_euler();camera.data.type='ORTHO';camera.data.ortho_scale=size*1.5;scene.camera=camera
     bpy.ops.object.light_add(type='AREA',location=center+Vector((size,-size,size*2)));lamp=bpy.context.object;lamp.data.energy=1500;lamp.data.size=size*2
     lamp.rotation_euler=(center-lamp.location).to_track_quat('-Z','Y').to_euler()
-    render(scene,root,settings,'')
+    render(scene,root,settings,'',domain,samples)
     blend_hash=save_baked_project(root)
     report=dict(protocol=1,backend='Blender Mantaflow',version=bpy.app.version_string,build=bpy.app.build_hash.decode(),
         blend_sha256=blend_hash,domain_cage=cage,

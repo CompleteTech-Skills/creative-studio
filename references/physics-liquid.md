@@ -78,7 +78,11 @@ Three original and reopened PNG frames support visual inspection. When liquid
 entirely leaves an open domain, Blender may expose the domain cage as evaluated
 geometry. For an empty BOBJ the worker accepts only an empty mesh or a match
 to the original domain cube's coordinates and triangles. Any other surface
-fails the run. Verification compares complete meshes before excluding zero-area
+fails the run. Both review passes hide the cage on empty frames and show
+the domain on frames with liquid. A uniform PNG is allowed only when the
+verified surface is empty and no obstacle is visible. Inlets and the
+`front` and `right` walls are hidden for review.
+Verification compares complete meshes before excluding zero-area
 faces and unused vertices from surface measurements and both motion checks.
 
 Jobs stage into an exclusive temporary destination and publish only after all

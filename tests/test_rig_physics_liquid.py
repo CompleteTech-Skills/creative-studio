@@ -122,7 +122,10 @@ class NativeLiquidTests(unittest.TestCase):
         for case,options in [('baseline',{}),('viscous',dict(viscosity=.01)),('stationary',dict(stationary_paddle=True)),('moving',dict(moving=True)),('uncontained',dict(container=False))]:
             with self.subTest(case=case),self.workspace(case) as root:
                 world,payloads,settings=build_liquid_inputs(**options)
-                if case=='uncontained':settings['boundaries']['bottom']=False
+                if case=='uncontained':
+                    settings['boundaries']['bottom']=False
+                    # Ask for the drained frame first so visibility must be restored.
+                    settings['render_frames']=[47,0,24]
                 report=simulate(world,payloads,root,settings=settings)
                 self.assertTrue(report['geometry']['reopened_geometry_verified'])
                 results[case]=[x['geometry_sha256'] for x in report['geometry']['samples']]
@@ -137,6 +140,20 @@ class NativeLiquidTests(unittest.TestCase):
                     substitute_project(baseline,root)
                     with self.assertRaisesRegex(core.BackendError,'Bake project digest'):
                         verify_cache(baseline)
+                elif case=='uncontained':
+                    from PIL import Image,ImageChops
+                    samples=report['geometry']['samples']
+                    self.assertEqual(samples[47]['triangle_count'],0)
+                    self.assertGreater(samples[0]['triangle_count'],0)
+                    for prefix in ('','replay-'):
+                        with self.subTest(prefix=prefix):
+                            with Image.open(root/f'{prefix}frame-0047.png') as drained:
+                                # The neutral background has slight render noise across RGB.
+                                ranges=drained.convert('RGB').getextrema()
+                                self.assertLessEqual(max(hi for lo,hi in ranges)-min(lo for lo,hi in ranges),10)
+                            with Image.open(root/f'{prefix}frame-0000.png') as populated:
+                                red,_,blue=populated.convert('RGB').split()
+                                self.assertGreater(ImageChops.subtract(blue,red).getextrema()[1],30)
         for case in ('viscous','uncontained'):
             self.assertNotEqual(results['baseline'],results[case],case)
         self.assertNotEqual(results['stationary'],results['moving'])
@@ -217,8 +234,16 @@ class LiquidWorkerSampleTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as name:
             root=Path(name)
             scene=bpy.context.scene
-            bpy.ops.render.render.return_value={'FINISHED'}
-            module['render'](scene,root,dict(render_frames=[0,47]),'')
+            domain=SimpleNamespace(hide_render=False)
+            samples=[dict(frame=0,triangles=[[0,1,2]]),dict(frame=47,triangles=[])]
+            visibility=[]
+            def render(*,write_still):
+                visibility.append(domain.hide_render)
+                return {'FINISHED'}
+            bpy.ops.render.render.side_effect=render
+            module['render'](scene,root,dict(render_frames=[0,47]),'',domain,samples)
+            self.assertEqual(visibility,[False,True])
+            self.assertFalse(domain.hide_render)
             self.assertEqual(scene.render.filepath,str(root/'frame-0047.png'))
             def save(*,filepath):
                 self.assertEqual(scene.render.filepath,'//renders/frame-')
@@ -237,8 +262,10 @@ class LiquidWorkerSampleTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as name:
             root=Path(name)
             (root/'frame-0000.png').write_bytes(b'previous render')
+            domain=SimpleNamespace(hide_render=False)
             with self.assertRaisesRegex(ValueError,'render'):
-                module['render'](Mock(),root,dict(render_frames=[0]),'')
+                module['render'](Mock(),root,dict(render_frames=[0]),'',domain,[dict(frame=0,triangles=[])])
+            self.assertFalse(domain.hide_render)
 
     def test_scene_observation_reads_canonical_gravity_and_frame_rate(self):
         class Vec(tuple):
@@ -344,13 +371,15 @@ class LiquidWorkerSampleTests(unittest.TestCase):
 
 
 class LiquidAdmissionAndCacheTests(unittest.TestCase):
-    def _sample_files(self,root,domain):
+    def _sample_files(self,root,domain,empty_frame=None):
         # Small structural fixtures for the decoder, independent of Blender.
         samples=[]
-        faces=[[0,1,3],[2,4,8],[5,6,7]]
         for frame in range(3):
             height=frame/(16 if domain['viscosity'] else 8)
             points=[[x/8,y/8,height] for x in range(3) for y in range(3)]
+            faces=[[0,1,3],[2,4,8],[5,6,7]]
+            if frame==empty_frame:
+                points,faces=[],[]
             core._write(root/f'cache/mesh/fluid_mesh_{frame+1:04d}.bobj.gz',encoded(points,faces))
             volume=vdb_container(author=b'test'+b'x'*frame)
             core._write(root/f'cache/data/fluid_data_{frame+1:04d}.vdb',volume)
@@ -358,8 +387,9 @@ class LiquidAdmissionAndCacheTests(unittest.TestCase):
         for prefix,frames in [('',samples),('replay-',samples[::-1])]:
             core._write(root/(prefix+'mesh-samples.json'),core.canonical(dict(samples=frames)))
 
-    def _minimal_cache(self,root,*,backend_override=None,report_override=None,world_override=None,moving=False):
-        world,payloads,settings=build_liquid_inputs(frames=3,resolution=8,moving=moving)
+    def _minimal_cache(self,root,*,backend_override=None,report_override=None,world_override=None,
+                       moving=False,container=True,empty_frame=None):
+        world,payloads,settings=build_liquid_inputs(frames=3,resolution=8,moving=moving,container=container)
         if world_override is not None:world_override(world)
         world_bytes=core.canonical(world);settings_bytes=core.canonical(settings)
         world_hash=core.digest(world_bytes);settings_hash=core.digest(settings_bytes)
@@ -378,7 +408,7 @@ class LiquidAdmissionAndCacheTests(unittest.TestCase):
             project_manifest='project.json',source_inventory_sha256=core.digest(core.canonical(bundle['inventory'])),
             meshes=meshes,worker_sha256=core.digest(worker),world_sha256=world_hash,settings_sha256=settings_hash)
         core._write(root/'liquid-job.json',core.canonical(job))
-        self._sample_files(root,world['components'][0])
+        self._sample_files(root,world['components'][0],empty_frame)
         mesh_hashes={name:core.digest(core.canonical(dict(
             vertices=[list(map(_native_float,v)) for v in mesh['vertices']],triangles=mesh['triangles'])))
             for name,mesh in meshes.items()}
@@ -401,7 +431,8 @@ class LiquidAdmissionAndCacheTests(unittest.TestCase):
             hashes={}
             for frame in settings['render_frames']:
                 image=Image.new('RGB',(settings['render_size'],)*2)
-                image.putpixel((frame,int(bool(prefix))),(255,255,255))
+                if frame!=empty_frame or container:
+                    image.putpixel((frame,int(bool(prefix))),(255,255,255))
                 png=io.BytesIO()
                 image.save(png,'PNG')
                 core._write(root/f'{prefix}frame-{frame:04d}.png',png.getvalue())
@@ -613,6 +644,23 @@ class LiquidAdmissionAndCacheTests(unittest.TestCase):
                 self.assertNotEqual(first.read_bytes(),last.read_bytes())
                 first.write_bytes(last.read_bytes())
                 self._reject(root,manifest,'PNG digest.*'+first.name)
+
+    @unittest.skipUnless(os.name=='posix','Liquid cache inspection requires POSIX')
+    def test_blank_png_only_when_liquid_and_visible_obstacles_are_absent(self):
+        from PIL import Image
+        for container,frame in [(False,0),(True,1)]:
+            with self.subTest(container=container),self._cache(container=container,empty_frame=1) as (root,manifest):
+                # The uncontained cache has already passed with two blank frame 1 PNGs.
+                # A populated frame or a visible container still needs a nonblank image.
+                path=root/f'replay-frame-{frame:04d}.png'
+                with Image.open(path) as image:
+                    blank=Image.new('RGB',image.size)
+                blank.save(path)
+                report=root/'replay-report.json'
+                replay=core.parse(report.read_bytes())
+                replay['png_sha256'][str(frame)]=core.digest(path.read_bytes())
+                report.write_bytes(core.canonical(replay))
+                self._reject(root,manifest,'Invalid native liquid PNG')
 
     @unittest.skipUnless(os.name=='posix','Liquid cache inspection requires POSIX')
     def test_matching_png_digest_still_requires_correct_dimensions(self):
