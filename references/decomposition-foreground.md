@@ -54,7 +54,7 @@ mkdir -p output
 foreground-env/bin/python scripts/decomposition_foreground.py propose \
   photo.png output/proposals --enable-analysis --origin 'Actual source attribution' \
   --weights maskrcnn_resnet50_fpn_coco-bf2d0c1e.pth
-python scripts/decomposition_foreground.py inspect output/proposals
+foreground-env/bin/python scripts/decomposition_foreground.py inspect output/proposals
 foreground-env/bin/python scripts/decomposition_foreground.py select \
   output/proposals output/character --candidate candidate-1
 python scripts/hatch.py decompose-review-ui --run-dir output/character \

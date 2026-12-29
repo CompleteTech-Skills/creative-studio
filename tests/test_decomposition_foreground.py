@@ -279,6 +279,16 @@ class ForegroundContracts(unittest.TestCase):
         })
         self.assertEqual(contents(), before)
 
+    def test_documented_inspection_uses_provisioned_environment(self):
+        reference = (Path(__file__).resolve().parents[1] /
+                     'references/decomposition-foreground.md').read_text(encoding='utf-8')
+        self.assertIn('foreground-env/bin/pip install -r requirements-foreground.txt', reference)
+        commands = [line for line in reference.splitlines()
+                    if 'scripts/decomposition_foreground.py inspect ' in line]
+        self.assertEqual(commands, [
+            'foreground-env/bin/python scripts/decomposition_foreground.py inspect output/proposals',
+        ])
+
     def test_inspect_rejects_changed_proposal_artifacts(self):
         for relative in ('source/original.png', 'masks/candidate-1.png', 'masks/overlap.png', 'overlay.png'):
             with self.subTest(artifact=relative):
