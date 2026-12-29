@@ -35,6 +35,7 @@ class SceneSubdCreaseIdentityTests(unittest.TestCase):
 
     def test_valid_distinct_creases_and_adjacent_edges_are_unchanged_and_deterministic(self):
         request = surface_request()
+        request['vertex_creases'].append(dict(vertex=4, weight=0.75))
         request['edge_creases'] = [
             dict(vertices=[0, 1], weight=0.5),
             dict(vertices=[1, 2], weight=0.25),
