@@ -105,6 +105,10 @@ COMPRESSED_CHUNK_SIZE = 64 * 1024
 XZ_PADDING = re.compile(rb"\0*")
 
 
+class ArchiveLimitError(Exception):
+    """A hard limit that splitting the input into separate wrappers cannot reset."""
+
+
 def contains_folder(data):
     for prefix, digests in FOLDER_DIGESTS.items():
         start = 0
@@ -163,7 +167,7 @@ def scan_gzip(data, depth):
             expanded = decoder.decompress(chunk, remaining + 1)
             remaining -= len(expanded)
             if remaining < 0:
-                raise ValueError("archive limit")
+                raise ArchiveLimitError("archive limit")
             part.write(expanded)
         if part.tell():
             parts.append(part.getvalue())
@@ -172,12 +176,13 @@ def scan_gzip(data, depth):
             offset += 1
     if offset < len(data) and not zipfile.is_zipfile(io.BytesIO(data[offset:])):
         raise ValueError("unexpected trailing gzip data")
-    return scan_decoded_parts(parts, depth)
+    # A trailing ZIP can have arbitrary bytes before its first local header.
+    return scan_decoded_parts(parts, depth), offset
 
 
 def scan_compressed(data, depth, make_decoder, *, xz_padding=False):
     if depth > MAX_ARCHIVE_DEPTH:
-        raise ValueError("archive limit")
+        raise ArchiveLimitError("archive limit")
     parts = []
     remaining = MAX_EXPANDED
     offset = 0
@@ -194,7 +199,7 @@ def scan_compressed(data, depth, make_decoder, *, xz_padding=False):
             expanded = decoder.decompress(chunk, min(COMPRESSED_CHUNK_SIZE, remaining + 1))
             remaining -= len(expanded)
             if remaining < 0:
-                raise ValueError("archive limit")
+                raise ArchiveLimitError("archive limit")
             part.write(expanded)
         if part.tell():
             parts.append(part.getvalue())
@@ -214,7 +219,7 @@ def scan_bytes(data, depth=0, *, consumed=None):
     if contains_folder(data):
         return True
     if depth > MAX_ARCHIVE_DEPTH or len(data) > MAX_EXPANDED:
-        raise ValueError("archive limit")
+        raise ArchiveLimitError("archive limit")
     stream = io.BytesIO(data)
     # ZIP detection searches backwards and can select just the last ZIP in a TAR.
     try:
@@ -236,7 +241,7 @@ def scan_bytes(data, depth=0, *, consumed=None):
                 tar_end = max(tar_end, member.offset_data + ((member.size + 511) // 512) * 512)
                 total += member.size
                 if total > MAX_EXPANDED:
-                    raise ValueError("archive limit")
+                    raise ArchiveLimitError("archive limit")
                 if member.isfile() and scan_bytes(archive.extractfile(member).read(), depth + 1):
                     return True
 
@@ -257,7 +262,7 @@ def scan_bytes(data, depth=0, *, consumed=None):
                     return True
                 total += member.file_size
                 if total > MAX_EXPANDED:
-                    raise ValueError("archive limit")
+                    raise ArchiveLimitError("archive limit")
                 if member.file_size and scan_bytes(archive.read(member), depth + 1):
                     return True
         if start == 0:
@@ -267,6 +272,7 @@ def scan_bytes(data, depth=0, *, consumed=None):
         stream.truncate(start)
         stream.seek(0)
 
+    covered = len(data)
     if not is_tar and data.startswith(b"\xfd7zXZ\x00"):
         result = scan_compressed(
             data, depth + 1,
@@ -276,11 +282,11 @@ def scan_bytes(data, depth=0, *, consumed=None):
     elif not is_tar and len(data) >= 4 and data[:3] == b"BZh" and data[3:4] in b"123456789":
         result = scan_compressed(data, depth + 1, bz2.BZ2Decompressor)
     elif data.startswith(b"\x1f\x8b"):
-        result = scan_gzip(data, depth + 1)
+        result, covered = scan_gzip(data, depth + 1)
     else:
         return False
     if consumed is not None:
-        consumed.append(len(data))
+        consumed.append(covered)
     return result
 
 
@@ -390,7 +396,7 @@ def main():
     if args.tracked is True:
         try:
             return 1 if report_tracked() else 0
-        except (OSError, ValueError, EOFError, RuntimeError, zlib.error, lzma.LZMAError,
+        except (ArchiveLimitError, OSError, ValueError, EOFError, RuntimeError, zlib.error, lzma.LZMAError,
                 zipfile.BadZipFile, tarfile.TarError, subprocess.CalledProcessError):
             print("Tracked evidence scan could not complete.", file=sys.stderr)
             return 2

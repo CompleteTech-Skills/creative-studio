@@ -188,6 +188,28 @@ class EvidencePathGuard(unittest.TestCase):
                 path.write_bytes(b"".join(gzip.compress(part) for part in parts))
                 self.assert_archive_rejected(path, name)
 
+    def test_nested_member_expansion_limit_survives_outer_boundaries(self):
+        path = self.repo / "evidence.xz"
+        for codec, compress in (("gzip", gzip.compress), *XZ_BZIP2_COMPRESSORS):
+            with self.subTest(codec=codec):
+                member = lzma.compress(compress(bytes(700)))
+                path.write_bytes(member + member)
+                self.git("add", path.name)
+                with patch.object(guard, "MAX_EXPANDED", 1024):
+                    self.assertEqual(self.scan_tracked(), (2, "Tracked evidence scan could not complete.\n"))
+
+    def test_nested_member_between_gzip_and_trailing_zip(self):
+        path = self.repo / "evidence.bin"
+        name = SYNTHETIC_NAMES[0]
+        payload = io.BytesIO()
+        with zipfile.ZipFile(payload, "w") as archive:
+            archive.writestr("receipt.txt", b"clean")
+        parts = (gzip.compress(b"clean"), b"plain note", gzip.compress(name * 100), payload.getvalue())
+        for codec, compress in (("gzip", gzip.compress), *XZ_BZIP2_COMPRESSORS):
+            with self.subTest(codec=codec):
+                path.write_bytes(b"".join(compress(part) for part in parts))
+                self.assert_archive_rejected(path, name)
+
     def test_tracked_scan_limits_total_gzip_expansion(self):
         path = self.repo / "evidence.gz"
         path.write_bytes(gzip.compress(bytes(700)) + gzip.compress(bytes(700)))
