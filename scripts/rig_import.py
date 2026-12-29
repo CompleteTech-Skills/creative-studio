@@ -338,6 +338,7 @@ def _animations(document, ids, node_meshes, geometry, parents, scale):
             interpolation = sampler.get('interpolation', 'LINEAR')
             require(interpolation in ('STEP', 'LINEAR', 'CUBICSPLINE'), 'RIG_INTERPOLATION', 'Unsupported interpolation.')
             raw = document.accessor(sampler['output']).astype(float)
+            output = document.json['accessors'][_index(sampler['output'], len(document.json['accessors']), 'accessor')]
             targets = node_meshes.get(node, []) if path == 'weights' else [ids.get(node)]
             require(bool(targets) and all(t is not None for t in targets), 'RIG_ANIMATION_REFERENCE', 'Animation references unavailable geometry or bones.')
             for destination in targets:
@@ -345,6 +346,15 @@ def _animations(document, ids, node_meshes, geometry, parents, scale):
                 require(width > 0 and raw.size == len(times)*width*(3 if interpolation == 'CUBICSPLINE' else 1),
                         'RIG_ANIMATION_VALUES', 'Animation output count does not match its target/time base.')
                 values = raw.reshape(len(times), 3, width) if interpolation == 'CUBICSPLINE' else raw.reshape(len(times), width)
+                component_max = {5120: 127, 5121: 255, 5122: 32767, 5123: 65535}.get(output.get('componentType'))
+                if path == 'rotation' and output.get('normalized', False) and component_max:
+                    keys = values[:, 1] if interpolation == 'CUBICSPLINE' else values
+                    lengths = np.linalg.norm(keys, axis=1)
+                    # Four components rounded by at most half a step give a vector
+                    # error of at most one step, hence the same bound on its norm.
+                    require(np.all(np.abs(lengths-1) <= 1/component_max + 1e-12),
+                            'RIG_QUATERNION', 'Rotation keyframes must be unit quaternions within quantization error.')
+                    keys /= lengths[:, None]
                 if path in ('translation', 'scale') and node not in parents:values = values*scale
                 item = dict(schema_version=1, target=destination, path=path, interpolation=interpolation, times=times.tolist())
                 if interpolation == 'CUBICSPLINE':
@@ -546,7 +556,8 @@ def _gltf_model(path, *, scale=1., limits=None, source_reader=None, _animation_t
             matrix = np.diag([scale, scale, scale, 1.]) @ world[node_id]
             skin = None
             if 'skin' in node:
-                original = document.json['skins'][_index(node['skin'], len(document.json.get('skins', [])), 'skin')]
+                skins = document.json.get('skins', [])
+                original = skins[_index(node['skin'], len(skins), 'skin')]
                 joints = original['joints']
                 matrices = document.accessor(original['inverseBindMatrices']).reshape(-1, 4, 4).transpose(0, 2, 1) if 'inverseBindMatrices' in original else np.tile(np.eye(4), (len(joints), 1, 1))
                 require(len(matrices) >= len(joints), 'RIG_BIND_MATRIX', 'Imported inverse bind array is incomplete.')
@@ -653,5 +664,10 @@ def load_character_model(path: str | Path, *, scale=1., limits=None, blender=Non
         from rig_blender import import_blend
         return import_blend(path, scale=scale, limits=limits, executable=blender)
     require(suffix in ('.gltf', '.glb'), 'RIG_FORMAT', 'Supported model inputs are GLB, glTF, OBJ and Blender.')
-    return _gltf_model(path, scale=scale, limits=limits, source_reader=source_reader,
-                       _animation_targets=_animation_targets)
+    try:
+        return _gltf_model(path, scale=scale, limits=limits, source_reader=source_reader,
+                           _animation_targets=_animation_targets)
+    except RigError:
+        raise
+    except (AttributeError, TypeError, ValueError, KeyError, IndexError, OverflowError, RecursionError) as exc:
+        raise RigError('RIG_GLTF_DECODE', 'Malformed glTF data: ' + type(exc).__name__) from None

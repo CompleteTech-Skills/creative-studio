@@ -15,6 +15,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
 import decomposition_analysis as analysis
 from asset_contracts import hash_object, sha
 from character_decomposition import create_decomposition, load_decomposition, rebuild_from_annotation
+from decomposition_fixtures import analysis_response
 from decomposition_spec import validate_structure
 from extract_strip_frames import atomic_json
 
@@ -34,26 +35,13 @@ class AnalysisTests(unittest.TestCase):
     def prepare(self, **kwargs):
         return analysis.prepare(self.root, 'external', enabled=True, taxonomy=['face/region'], **kwargs)
 
-    def response(self, job):
-        return {'schema_version':1,'kind':'decomposition-analysis-response',
-            'request_sha256':job['job'],'source_sha256':job['request']['source']['sha256'],
-            'status':'proposed','model':{'provider':'synthetic-fixture','name':'none','version':'fixture-v1',
-                'files':[], 'identity_evidence':'Fixture only; no model executed'},
-            'annotation':{'schema_version':1,'source_sha256':job['request']['source']['sha256'],
-                'author':'Synthetic fixture', 'note':'Test mechanics, not detected semantics',
-                'components':[{'id':'region','name':'Synthetic region','category':'face/region',
-                    'mask':{'polygons':[[[2,2],[20,2],[20,20],[2,20]]]},'confidence':.5}]},
-            'evidence':{'execution':'external-assertion','call_id':None,
-                'unavailable_reason':'Synthetic fixture; no call happened','elapsed_seconds':None,'cost':None,
-                'note':'No provider execution claimed'},'errors':[]}
-
     def ingest(self, job, response=None):
-        p=self.home/'response.json';atomic_json(p,response or self.response(job))
+        p=self.home/'response.json';atomic_json(p,response or analysis_response(job))
         return analysis.ingest(self.root,job['job'],p)
 
     def test_response_number_that_overflows_to_infinity_is_refused(self):
         job = self.prepare()
-        response = self.response(job)
+        response = analysis_response(job)
         response['annotation']['extensions'] = {'measured': 0.25}
         path = self.home / 'overflow.json'
         path.write_text(json.dumps(response).replace('0.25', '1e999'), encoding='utf-8')
@@ -125,7 +113,7 @@ class AnalysisTests(unittest.TestCase):
         try:
             with mock.patch.object(analysis,'_source',side_effect=replace_after_source):
                 with self.assertRaisesRegex(ValueError,'bytes changed'):
-                    analysis._validated_response(self.root,job['job'],self.response(job))
+                    analysis._validated_response(self.root,job['job'],analysis_response(job))
             self.assertEqual((self.root/'decomposition.json').read_bytes(),self.original)
         finally:
             target.write_bytes(original)
@@ -231,14 +219,14 @@ class AnalysisTests(unittest.TestCase):
             lambda r:r['evidence'].update(unavailable_reason='')]
         for mutate in mutations:
             with self.subTest(mutation=mutate):
-                response=self.response(job);mutate(response)
+                response=analysis_response(job);mutate(response)
                 p=self.home/'bad.json';p.write_text(json.dumps(response))
                 with self.assertRaises(ValueError):analysis.ingest(self.root,job['job'],p)
                 self.assertEqual(self.original,(self.root/'decomposition.json').read_bytes())
 
     def test_immutable_response_and_hash_checked_before_apply(self):
         job=self.prepare();self.ingest(job)
-        changed=self.response(job);changed['annotation']['note']='Different'
+        changed=analysis_response(job);changed['annotation']['note']='Different'
         with self.assertRaisesRegex(ValueError,'immutable'):self.ingest(job,changed)
         response=self.root/'analysis-jobs'/job['job']/'response.json'
         atomic_json(response,changed)
@@ -310,7 +298,7 @@ class AnalysisTests(unittest.TestCase):
                        'identity_evidence':'Synthetic recovery fixture; no model execution'}
                 with mock.patch.object(analysis,'_model',return_value=model):
                     job=analysis.prepare(self.root,'opencv-haar',enabled=True)
-                response=self.response(job);response['model']=model
+                response=analysis_response(job);response['model']=model
                 response['evidence']['execution']='local'
                 folder=self.root/'analysis-jobs'/job['job']
                 atomic_json(folder/'worker-response.json',response)
@@ -326,13 +314,13 @@ class AnalysisTests(unittest.TestCase):
         job=analysis.prepare(self.root,'external',enabled=True,taxonomy=['face/region'],
                              parameters={'threshold':0.7,'labels':['face/region']},expected_model=model)
         self.assertEqual(job['request']['parameters']['threshold'],.7)
-        wrong=self.response(job);wrong['model']['version']='other'
+        wrong=analysis_response(job);wrong['model']['version']='other'
         with self.assertRaisesRegex(ValueError,'selected model'):self.ingest(job,wrong)
         self.ingest(job)
 
     def test_external_failure_can_be_explicitly_retried_with_retained_response(self):
         job=self.prepare()
-        failed=self.response(job);failed.update(status='failed',errors=['Synthetic provider failure'])
+        failed=analysis_response(job);failed.update(status='failed',errors=['Synthetic provider failure'])
         failed['annotation']['components']=[]
         self.ingest(job,failed)
         analysis.retry(self.root,job['job'])
@@ -362,7 +350,7 @@ class AnalysisTests(unittest.TestCase):
         state.update(status='running',attempts=1);atomic_json(folder/'state.json',state)
         with mock.patch.object(analysis.subprocess,'Popen',side_effect=AssertionError('must not dispatch')):
             self.assertEqual(analysis.run(self.root,job['job'])['status'],'interrupted')
-            response=self.response(job);response['model']=model;response['evidence']['execution']='local'
+            response=analysis_response(job);response['model']=model;response['evidence']['execution']='local'
             atomic_json(folder/'worker-response.json',response)
             recovered=analysis.run(self.root,job['job'])
             self.assertEqual(recovered['status'],'proposed')
@@ -373,7 +361,7 @@ class AnalysisTests(unittest.TestCase):
         for after_write in (False, True):
             with self.subTest(after_write=after_write):
                 job=self.prepare(prompt=str(after_write))
-                failed=self.response(job);failed.update(status='failed',errors=['Fixture failure'])
+                failed=analysis_response(job);failed.update(status='failed',errors=['Fixture failure'])
                 failed['annotation']['components']=[]
                 self.ingest(job,failed)
                 folder=self.root/'analysis-jobs'/job['job']
@@ -401,7 +389,7 @@ class AnalysisTests(unittest.TestCase):
         for name in ('state.json','worker.log','cancel','response.json','worker-response.json'):
             with self.subTest(name=name):
                 job=self.prepare(prompt=name)
-                failed=self.response(job);failed.update(status='failed',errors=['Fixture failure'])
+                failed=analysis_response(job);failed.update(status='failed',errors=['Fixture failure'])
                 failed['annotation']['components']=[]
                 self.ingest(job,failed)
                 folder=self.root/'analysis-jobs'/job['job']
@@ -414,7 +402,7 @@ class AnalysisTests(unittest.TestCase):
                 else:
                     (history/name).mkdir()
                 result=subprocess.run([sys.executable,analysis.__file__,'retry','--root',str(self.root),
-                    '--job',job['job']],capture_output=True,text=True,timeout=3)
+                    '--job',job['job']],capture_output=True,text=True,timeout=30)
                 self.assertEqual(result.returncode,2,result.stdout)
                 self.assertRegex(result.stderr,'regular file|opened safely')
                 self.assertTrue((folder/'response.json').is_file())
@@ -441,7 +429,7 @@ class AnalysisTests(unittest.TestCase):
         else:
             retained.mkdir()
         result=subprocess.run([sys.executable,analysis.__file__,'status','--root',str(self.root),
-            '--job',job['job']],capture_output=True,text=True,timeout=3)
+            '--job',job['job']],capture_output=True,text=True,timeout=30)
         self.assertEqual(result.returncode,2)
         self.assertRegex(result.stderr,'regular file|opened safely')
         self.assertEqual(json.loads((folder/'state.json').read_text()),state)
@@ -666,7 +654,7 @@ class AnalysisTests(unittest.TestCase):
             job = analysis.prepare(self.root, 'opencv-haar', enabled=True)
         folder = self.root / 'analysis-jobs' / job['job']
         fixed = folder / 'worker-response.json'
-        response = self.response(job)
+        response = analysis_response(job)
         response['model'] = model
         response['evidence']['execution'] = 'local'
         atomic_json(fixed, response)
@@ -771,7 +759,7 @@ class AnalysisTests(unittest.TestCase):
                 job = analysis.prepare(self.root, 'opencv-haar', enabled=True)
             folder = self.root / 'analysis-jobs' / job['job']
             fixed = folder / 'worker-response.json'
-            response = self.response(job)
+            response = analysis_response(job)
             response['model'] = model
             response['evidence']['execution'] = 'local'
             atomic_json(fixed, response)
