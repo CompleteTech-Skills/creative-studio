@@ -20,7 +20,8 @@ def capabilities():
                 operations={name: dict(available=False) for name in OPERATIONS}, limits=dict(LEGACY_LIMITS),
                 record_limits=dict(LIMITS), uv_boundaries=list(UV_BOUNDARIES), bit_depths=list(BIT_DEPTHS),
                 implemented=['contract-validation', 'strict-contract-validation', 'output-budget-check', 'hash-bound-payload-verification'],
-                not_implemented=list(OPERATIONS), network_calls=False)
+                not_implemented=['subdivision', 'displacement-baking', 'reference-verification', *OPERATIONS],
+                network_calls=False)
 
 
 def _verified(root, identity, record, keep=False):

@@ -20,7 +20,7 @@ sys.path.insert(0, str(ROOT / 'scripts'))
 from generate_schemas import build as generated_schemas
 from rig_errors import JsonFloat, RigError, RoundedJsonInteger, decode_json
 import subd_retopo
-from subd_retopo_contracts import (DISPLACEMENT, KINDS, LIMITS, MODEL3D_LIMITS, REPORT, SURFACE, check_surface,
+from subd_retopo_contracts import (DISPLACEMENT, KINDS, LIMITS, MODEL3D_LIMITS, OPERATIONS, REPORT, SURFACE, check_surface,
                                    crease_sharpness, file_references, schemas, subdivided_counts, validate_contract)
 
 # Joined here because the repository check refuses a literal home path.
@@ -181,10 +181,18 @@ class ContractTests(unittest.TestCase):
                 for name in target:
                     with self.subTest(kind=value['kind'], missing=path + '/' + name):
                         self.rejects(edit(value, path + '/' + name, KeyError), 'SCHEMA', '/' + path)
-            for version in (2, True, '1', None):
+            for version in (2, True, '1', None, Decimal('1'), 1+0j,
+                            decode_json('1.0000000000000001', mark_rounded_integers=True)):
                 self.rejects(edit(value, 'schema_version', version), 'SCHEMA', '/schema_version')
+            self.assertEqual(validate_contract(edit(value, 'schema_version', 1.0))['schema_version'], 1.0)
         for value in (None, [], {}, 'x', dict(kind='model3d-asset'), dict(kind=[SURFACE]), dict(kind={})):
             self.rejects(value, 'KIND')
+
+    def test_oversized_integer_in_string_field_is_sanitized(self):
+        for build in RECORDS:
+            with self.subTest(kind=build()['kind']):
+                error = self.rejects(edit(build(), 'id', 10**5000), 'SCHEMA')
+                self.assertEqual(error['message'], 'A value is not valid here.')
 
     def test_nonfinite_numbers_are_rejected(self):
         for value, path in ((surface(), 'level'), (surface(), 'edge_creases/0/weight'), (surface(), 'limits/faces'),
@@ -1480,6 +1488,9 @@ class CommandTests(unittest.TestCase):
         self.assertEqual(value['limits'], dict(record_bytes=1048576, creases=10000, vertex_index=10000000,
                                                max_output_polygons=10000000, reference_length=1024))
         self.assertIn('contract-validation', value['implemented'])
+        self.assertIn('hash-bound-payload-verification', value['implemented'])
+        self.assertEqual(value['not_implemented'],
+                         ['subdivision', 'displacement-baking', 'reference-verification', *OPERATIONS])
 
     def test_validate_needs_only_jsonschema(self):
         args = ('validate', '--file', str(self.manifest), '--root', str(self.root))

@@ -61,7 +61,7 @@ def _definitions():
         return dict(type='integer', minimum=minimum, maximum=maximum)
 
     def document(kind, fields):
-        fields = dict(schema_version={'const': 1}, kind={'const': kind}, id=identifier, version=version, **fields)
+        fields = dict(schema_version={'type': 'integer', 'const': 1}, kind={'const': kind}, id=identifier, version=version, **fields)
         # The Model3D extension list: later work can attach payloads without a new version.
         return obj(dict(fields, extensions=arr(obj(dict(namespace=identifier, payload=ref('file'))), 0, 32)),
                    list(fields))
@@ -1291,7 +1291,7 @@ def _validator_class():
 
 def _schema_error(value, schema):
     """Return the first error, followed into the first branch of a nullable field."""
-    # The version uses const alone, which compares a rounded float equal to 1.
+    # Refuse rounded JSON tokens even if they compare equal to the version.
     _need(not isinstance(value.get('schema_version'), RoundedJsonInteger), 'SCHEMA',
           'Expected an exact schema version.', asset='/schema_version')
     error = next(_validator_class()(schema).iter_errors(value), None)
@@ -1366,6 +1366,10 @@ def validate_contract(value):
     except ImportError as exc:
         raise RigError('SUBD_RETOPO_DEPENDENCY', 'Install requirements-rig.txt for contract validation.',
                        stage='subd-retopo') from exc
+    except RigError:
+        raise
+    except ValueError:
+        raise RigError('SUBD_RETOPO_SCHEMA', 'A value is not valid here.', stage='subd-retopo') from None
     if error:
         # Library messages repeat the rejected value or field name, which may be a local path.
         # Only a missing field's name comes from the schema.
