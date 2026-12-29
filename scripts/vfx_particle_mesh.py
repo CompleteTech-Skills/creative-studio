@@ -72,6 +72,11 @@ def _check_triples(values, minimum, maximum, *, indices=False):
     if not isinstance(values, Sequence) or not minimum <= len(values) <= maximum:
         raise ValueError('Invalid or oversized sequence.')
     for row in values:
+        if isinstance(row, memoryview):
+            code = row.format.lstrip('@=<>!')
+            formats = 'bBhHiIlLqQnN' if indices else 'bBhHiIlLqQnNefdg'
+            if row.ndim != 1 or len(code) != 1 or code not in formats:
+                raise ValueError('Invalid buffer row.')
         if (not isinstance(row, (Sequence, np.ndarray)) or len(row) != 3
                 or not all(map(valid_scalar, row))):
             raise ValueError('Expected rows of three numeric scalars.')
@@ -161,7 +166,7 @@ def _validated(mesh, seeds, impulse):
         # Keep mixed signed and unsigned integers exact until bounds are checked.
         raw = np.asarray(mesh.triangles, dtype=object)
         s = _coordinates(seeds)
-    except (TypeError, ValueError, OverflowError) as exc:
+    except (TypeError, ValueError, OverflowError, NotImplementedError) as exc:
         raise ValueError('Invalid mesh, seeds or impulse.') from exc
     if (p.ndim != 2 or p.shape[1:] != (3,) or not 4 <= len(p) <= MAX_INPUT_VERTICES
             or not np.isfinite(p).all() or raw.ndim != 2 or raw.shape[1:] != (3,)

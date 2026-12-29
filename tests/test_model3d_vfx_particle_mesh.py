@@ -602,6 +602,36 @@ class FractureTests(unittest.TestCase):
                     with self.assertRaises(ValueError):
                         fracture_convex(mesh, inputs['seeds'])
 
+    def test_memoryview_rows_validate_shape_and_format(self):
+        cube = box(2, 2, 2)
+        for field in ('positions', 'triangles', 'seeds'):
+            for row in (memoryview(np.zeros((3, 1))),
+                        memoryview(np.zeros(3, dtype=np.complex64))):
+                inputs = dict(positions=list(cube.positions), triangles=list(cube.triangles),
+                              seeds=[[0, 0, 0]])
+                inputs[field][0] = row
+                mesh = Mesh('cube', inputs['positions'], inputs['triangles'])
+                with self.subTest(field=field, shape=row.shape, format=row.format):
+                    with self.assertRaises(ValueError):
+                        fracture_convex(mesh, inputs['seeds'])
+
+        half = memoryview(np.zeros(3, dtype=np.float16))
+        try:
+            list(half)
+        except NotImplementedError:
+            with self.assertRaises(ValueError):
+                fracture_convex(cube, [half])
+        else:
+            piece, = fracture_convex(cube, [half])
+            self.assertAlmostEqual(volume(piece.mesh), volume(cube))
+
+        with patch('vfx_particle_mesh._coordinates', side_effect=NotImplementedError):
+            with self.assertRaises(ValueError):
+                fracture_convex(cube, [[0, 0, 0]])
+
+        piece, = fracture_convex(cube, [memoryview(np.zeros(3))])
+        self.assertAlmostEqual(volume(piece.mesh), volume(cube))
+
     def test_integer_triangle_inputs(self):
         cube = box(2, 2, 2)
         indices = cube.triangles.astype(np.uint16)
