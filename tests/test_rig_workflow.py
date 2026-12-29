@@ -293,6 +293,150 @@ class RigWorkflowTests(unittest.TestCase):
             self.assertEqual(job_path.read_bytes(), previous_job)
             self.assertEqual(rig_jobs.status(root)['steps'], {})
 
+    def test_refused_step_defers_revision_snapshot_until_promotion(self):
+        from rig_operations import mutate
+
+        for follow_up in ('validate', 'review'):
+            with self.subTest(follow_up=follow_up):
+                rig = self.rig if follow_up == 'validate' else fixture(Path(self.temp.name) / f'deferred-{follow_up}')
+                root = rig.root
+                revision = rig.manifest['revision']
+                signature = rig_signature(rig.manifest)
+                snapshot = root / f'rig/revisions/{revision:06d}-{signature}.json'
+                self.assertFalse(snapshot.exists())
+
+                # Run a step whose save_rig succeeds while staged, then refuse completion with RIG_LIMIT_JSON.
+                job_path = root / 'job.json'
+                job = read_json(job_path)
+                job['history'][0]['note'] = 'é' * 8192
+                atomic_json(job_path, job)
+                previous_job = job_path.read_bytes()
+                real_save = rig_jobs.save_rig
+                running_sizes = []
+
+                def observe_save(*args, **kwargs):
+                    running_sizes.append(job_path.stat().st_size)
+                    return real_save(*args, **kwargs)
+
+                if follow_up == 'validate':
+                    # Use configure (which calls save_rig inside run_step) with a cap that admits
+                    # the running record but refuses the completed job record.
+                    def cap_after_save(*args, **kwargs):
+                        running_sizes.append(job_path.stat().st_size)
+                        rig_errors.MAX_JSON_BYTES = running_sizes[-1]
+                        return real_save(*args, **kwargs)
+
+                    with patch.object(rig_errors, 'MAX_JSON_BYTES', rig_errors.MAX_JSON_BYTES), \
+                         patch('rig_jobs.save_rig', side_effect=cap_after_save):
+                        with self.assertRaises(RigError) as error:
+                            mutate(root, 'configure', {'limits': {'attempts': 2}})
+                    self.assertEqual(error.exception.report['code'], 'RIG_LIMIT_JSON')
+                else:
+                    def fail_after_save(active):
+                        observe_save(active, operation='staged-save')
+                        raise RigError('TEST_FAILURE', 'é' * 8192)
+
+                    with patch.object(rig_errors, 'MAX_JSON_BYTES', len(previous_job) + 8192):
+                        with self.assertRaises(RigError) as error:
+                            run_step(root, 'staged', {}, fail_after_save, status='animation-ready')
+                    self.assertEqual(error.exception.report['code'], 'RIG_LIMIT_JSON')
+                self.assertEqual(len(running_sizes), 1)
+                self.assertFalse(snapshot.exists())
+
+                # Now append to validation or review at the unchanged revision and signature.
+                if follow_up == 'validate':
+                    self.assertEqual(mutate(root, 'validate', {})['status'], 'succeeded')
+                else:
+                    atomic_json(root / 'validation/evidence.json', {'rendered': False})
+                    receipt = dict(
+                        schema_version=1, kind='hatch-3d-rig-review', rig_id=rig.manifest['id'],
+                        rig_version=rig.manifest['version'], expected_sha256=signature,
+                        author='unit fixture', reviewer_kind='synthetic-test', created_at=timestamp(),
+                        fixture=True,
+                        evidence=[dict(path='validation/evidence.json', sha256=sha256(root / 'validation/evidence.json'))],
+                        dimensions={k: dict(verdict='unreviewed', note='Pending human inspection.') for k in REVIEW_DIMENSIONS},
+                    )
+                    self.assertEqual(mutate(root, 'review', {'receipt': receipt})['status'], 'succeeded')
+
+                updated_before_save = read_json(root / 'rig.json')
+                self.assertEqual(updated_before_save['revision'], revision)
+                self.assertEqual(rig_signature(updated_before_save), signature)
+                self.assertFalse(snapshot.exists())
+
+                # Subsequent saves (both via step and direct save_rig) must succeed without RIG_REVISION_COLLISION.
+                self.assertEqual(mutate(root, 'configure', {'limits': {'attempts': 2}})['status'], 'succeeded')
+                self.assertTrue(snapshot.is_file())
+                self.assertEqual(read_json(snapshot), updated_before_save)
+                reloaded = load_rig(root)
+                self.assertEqual(reloaded.manifest['revision'], revision + 1)
+                rig_jobs.save_rig(reloaded, operation='direct-follow-up')
+                self.assertEqual(load_rig(root).manifest['revision'], revision + 2)
+
+    def test_staged_save_validates_existing_and_multiple_pending_revisions(self):
+        # Tampered revision snapshot on disk is still rejected during a staged save.
+        rig = self.rig
+        root = rig.root
+        revision = rig.manifest['revision']
+        signature = rig_signature(rig.manifest)
+        snapshot = root / f'rig/revisions/{revision:06d}-{signature}.json'
+        tampered = deepcopy(rig.manifest)
+        tampered['validation'].append(dict(path='validation/reports/tampered.json', sha256='0' * 64))
+        atomic_json(snapshot, tampered)
+        with self.assertRaises(RigError) as error:
+            run_step(root, 'tampered', {}, lambda active: rig_jobs.save_rig(active), status='animation-ready')
+        self.assertEqual(error.exception.report['code'], 'RIG_REVISION_COLLISION')
+        self.assertEqual(load_rig(root).manifest['revision'], revision)
+        snapshot.unlink()
+
+        # Multiple save_rig calls inside one step defer every snapshot until promotion,
+        # reject conflicting pending revisions, and publish all snapshots on success.
+        r0 = rig.manifest['revision']
+        sig0 = rig_signature(rig.manifest)
+        snap0 = root / f'rig/revisions/{r0:06d}-{sig0}.json'
+        r1_snapshot = None
+
+        def double_save_and_overflow(active):
+            nonlocal r1_snapshot
+            m1 = rig_jobs.save_rig(active, operation='first-save')
+            r1_snapshot = root / f'rig/revisions/{m1["revision"]:06d}-{rig_signature(m1)}.json'
+            rig_jobs.save_rig(active, operation='second-save')
+            raise RigError('TEST_FAILURE', 'é' * 8192)
+
+        previous_job = (root / 'job.json').read_bytes()
+        with patch.object(rig_errors, 'MAX_JSON_BYTES', len(previous_job) + 8192):
+            with self.assertRaises(RigError) as error:
+                run_step(root, 'double-overflow', {}, double_save_and_overflow, status='animation-ready')
+        self.assertEqual(error.exception.report['code'], 'RIG_LIMIT_JSON')
+        self.assertFalse(snap0.exists())
+        self.assertIsNotNone(r1_snapshot)
+        self.assertFalse(r1_snapshot.exists())
+        self.assertEqual(load_rig(root).manifest['revision'], r0)
+
+        def double_save_succeeds(active):
+            nonlocal r1_snapshot
+            m1 = rig_jobs.save_rig(active, operation='first-save')
+            r1_snapshot = root / f'rig/revisions/{m1["revision"]:06d}-{rig_signature(m1)}.json'
+            rig_jobs.save_rig(active, operation='second-save')
+
+        self.assertEqual(run_step(root, 'double-ok', {}, double_save_succeeds, status='animation-ready')['status'], 'succeeded')
+        self.assertTrue(snap0.is_file())
+        self.assertTrue(r1_snapshot.is_file())
+        self.assertEqual(load_rig(root).manifest['revision'], r0 + 2)
+
+        # Conflicting staged save_rig(bump=False) on the same revision raises RIG_REVISION_COLLISION.
+        report_path = root / 'validation/reports/x.json'
+        atomic_json(report_path, {'ok': True})
+
+        def conflicting_staged_saves(active):
+            rig_jobs.save_rig(active, bump=False, operation='first-nobump')
+            active.manifest['validation'].append(dict(path='validation/reports/x.json', sha256=sha256(report_path)))
+            rig_jobs.write_rig_manifest(active.root, active.manifest)
+            rig_jobs.save_rig(active, bump=False, operation='second-nobump')
+
+        with self.assertRaises(RigError) as error:
+            run_step(root, 'pending-collision', {}, conflicting_staged_saves, status='animation-ready')
+        self.assertEqual(error.exception.report['code'], 'RIG_REVISION_COLLISION')
+
     def test_save_refuses_job_history_overflow_before_publishing_manifest(self):
         root = self.rig.root
         manifest_path, job_path = root/'rig.json', root/'job.json'
