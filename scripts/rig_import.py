@@ -1094,7 +1094,7 @@ def _edge_agreement(edges, errors, radii, uncertainty, condition=1., depth=0, sl
                 data[0] += (sign if number < 2 else 1)*data[index]
                 data[index] *= .5
         result = _edge_agreement_box(*current, condition, depth+len(path),
-                                     None if slide is None else slide[:, selected])
+                                     None if slide is None else slide[:, selected], fixed_linear)
         if result is False:
             return False
         if result is True:
@@ -1106,8 +1106,59 @@ def _edge_agreement(edges, errors, radii, uncertainty, condition=1., depth=0, sl
     return True
 
 
-def _edge_agreement_box(edges, errors, radii, uncertainty, condition, depth, slide):
-    """Bound signed normal coefficients and unknown deviations in one box."""
+def _signed_normal_agreement(edges, errors, slide, normal_radii, condition, fixed_linear):
+    """Bound both normals in cones around the baked center normal."""
+    # Pair the baked and source edges. Express a shared slide as another
+    # affine term with a parameter in [-2, 2], like the morphs.
+    pairs = np.stack((edges, edges + errors), axis=2)
+    if slide is not None:
+        pairs = np.concatenate((pairs, np.stack((slide, slide), axis=1)[None] / 2))
+    normal_map = None
+    if fixed_linear is not None:
+        # The cofactor maps cross products through a common linear map.
+        columns = fixed_linear.T
+        normal_map = np.cross(columns[[1, 2, 0]], columns[[2, 0, 1]])
+        normal_radii = normal_radii * np.linalg.norm(normal_map, 2)
+        condition = 1.
+
+    def transform(normal):
+        return normal if normal_map is None else normal @ normal_map
+
+    a, b = pairs[0]
+    center = transform(np.cross(a, b))
+    size = np.hypot.reduce(center[0], axis=-1)
+    axis = center[0] / np.where(size > 0, size, 1.)[:, None]
+
+    def components(normal):
+        return np.sum(normal*axis, axis=-1), np.hypot.reduce(np.cross(axis, normal), axis=-1)
+
+    axial, transverse = components(center)
+    for i, (u, v) in enumerate(pairs[1:], 1):
+        # Squared weights are nonnegative. Linear and mixed terms can
+        # contribute in either direction, so bound their work by magnitude.
+        along, across = components(transform(np.cross(u, v)))
+        axial += 4*np.minimum(along, 0.)
+        transverse += 4*across
+        for j, (x, y) in enumerate(pairs[:i]):
+            along, across = components(transform(np.cross(x, v) + np.cross(u, y)))
+            factor = 2 if j == 0 else 4
+            axial -= factor*np.abs(along)
+            transverse += factor*across
+    axial -= normal_radii
+    transverse += normal_radii
+    if condition > 1.:
+        # A varying common transform can send some transverse deviation
+        # along the transformed axis. Its cofactor has the same condition
+        # number as the edge transform in three dimensions.
+        transverse *= condition
+        axial -= transverse
+    # The transverse components can oppose each other. Bound that loss
+    # by their length product and require the dot product to stay positive.
+    return np.all(axial > 0, axis=0) & (axial[0]*axial[1] > transverse[0]*transverse[1])
+
+
+def _edge_agreement_box(edges, errors, radii, uncertainty, condition, depth, slide, fixed_linear):
+    """Bound normal agreement and unknown deviations in one box."""
     def lengths(v):
         return np.linalg.norm(v, axis=-1)
 
@@ -1146,10 +1197,19 @@ def _edge_agreement_box(edges, errors, radii, uncertainty, condition, depth, sli
             error += 2*lengths(np.cross(errors[i, 0], v) + np.cross(u, errors[i, 1]))
         la, lb = la + lengths(u), lb + lengths(v)
     error += ua*(lb+rb) + ub*(la+ra) + ua*ub + ea*(rb+ub) + eb*(ra+ua)
-    margin -= ra*lb + rb*la + ra*rb
+    baked_radius = ra*lb + rb*la + ra*rb
+    margin -= baked_radius
     if not np.all(np.isfinite(error) & np.isfinite(margin)):
         return False
     uncertain = (error > 0) & (margin <= condition*error)
+    if np.any(uncertain):
+        # A large normal correction can increase the signed area. Compare
+        # the directions directly before requiring a smaller morph box.
+        source_radius = (ra+ua)*(lb+eb) + (rb+ub)*(la+ea) + (ra+ua)*(rb+ub)
+        normal_radii = np.stack((baked_radius[uncertain], source_radius[uncertain]))
+        uncertain[uncertain] = ~_signed_normal_agreement(
+            edges[:, :, uncertain], errors[:, :, uncertain],
+            None if slide is None else slide[:, uncertain], normal_radii, condition, fixed_linear)
     if not np.any(uncertain):
         return True
     if len(edges) == 1 or depth >= 20:

@@ -396,6 +396,7 @@ class RigBindShapeScaleTests(unittest.TestCase):
         # The inverse rounds toward zero, adding 1.526e-6 to a 1e-6 height.
         for motion in (None, (0, 'translation', [[0, 0, 0], [1, 0, 0]]),
                        (0, 'scale', [[1, 1, 1], [2, 2, 2]]),
+                       (0, 'scale', [[1, 1, 1], [2, 1, 1]]),
                        (0, 'rotation', [[0, 0, 0, 1], [0, 0, 1, 0]])):
             with self.subTest(motion=motion):
                 path = self.synthetic(1, 0, child_y=100.1,
@@ -453,6 +454,19 @@ class RigBindShapeScaleTests(unittest.TestCase):
                 path = self.synthetic(1, 0, child_y=100.1, morphs=morphs, animation=motion,
                                       vertices=[[0, 0, 0], [1, 0, 0], [0, height, 0]])
                 self.assertIsNotNone(load_character_model(path).skeleton)
+
+    def test_two_height_morphs_can_gain_height_from_bind_rounding(self):
+        vertices = [[0, 0, 0], [1, 0, 0], [0, 1e-6, 0]]
+        # The Y movements leave positive heights at every weight combination.
+        # Also exercise normals that tilt slightly away from the Z axis.
+        scale = (0, 'scale', [[1, 1, 1], [2, 1, 1]])
+        for motion in (None, scale):
+            for z in (0, 1e-8):
+                with self.subTest(motion=motion, z=z):
+                    raise_tip = [[0, 0, 0]]*2 + [[0, 1e-8, z]]
+                    path = self.synthetic(1, 0, child_y=100.1, vertices=vertices,
+                                          morphs=[(raise_tip, 0)]*2, animation=motion)
+                    self.assertIsNotNone(load_character_model(path).skeleton)
 
     def test_two_morphs_with_only_mixed_normal_change(self):
         # Each shear alone preserves height. Together at unit weights they
