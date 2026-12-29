@@ -73,6 +73,7 @@ class MaterialExtensionImportRoundtripTests(unittest.TestCase):
             )
 
             imported = load_character_model(first_path)
+            self.assertEqual(imported.geometry.extensions_used, expected_extensions)
             export_geometry(imported.geometry, second_path)
             second = read_gltf(second_path).json
             self.assertEqual(second['extensionsUsed'], expected_extensions)

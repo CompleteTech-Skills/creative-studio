@@ -39,6 +39,30 @@ class RigCompatibilityTests(unittest.TestCase):
         self.assertNotIn(name, patterns)
         self.assertNotIn(old_name, patterns)
 
+    def test_material_extension_roundtrip_runs_only_in_interoperability(self):
+        from unittest.mock import patch
+        from verify_public_delivery import regression_modules
+
+        name = 'test_rig_material_extension_import_roundtrip.py'
+        old_name = 'test_material_extension_import_roundtrip.py'
+        self.assertTrue((ROOT / 'tests' / name).is_file())
+        self.assertNotIn(name, regression_modules('2d'))
+        self.assertNotIn(old_name, regression_modules('2d'))
+        self.assertIn(name, regression_modules('all'))
+        groups = runpy.run_path(str(ROOT / 'scripts/test_rig_gate.py'))['GROUPS']
+        self.assertEqual([gate for gate, files in groups.items() for file in files if file == name],
+                         ['interoperability'])
+        patterns = []
+        with patch.object(sys, 'path', list(sys.path)), \
+             patch.object(sys, 'argv', ['test_rig_gate.py', 'compatibility']), \
+             patch.object(unittest.defaultTestLoader, 'discover', side_effect=lambda *a, **kw: patterns.append(kw['pattern']) or unittest.TestSuite()), \
+             patch.object(unittest.TextTestRunner, 'run', return_value=unittest.TestResult()):
+            with self.assertRaises(SystemExit) as result:
+                runpy.run_path(str(ROOT / 'scripts/test_rig_gate.py'), run_name='__main__')
+        self.assertEqual(result.exception.code, 0)
+        self.assertNotIn(name, patterns)
+        self.assertNotIn(old_name, patterns)
+
     def test_numpy_scope_tests_are_only_in_lookdev_discovery(self):
         sys.path.insert(0, str(ROOT / 'scripts'))
         from verify_public_delivery import regression_modules
