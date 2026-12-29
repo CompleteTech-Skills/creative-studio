@@ -388,6 +388,61 @@ class PlanarIKTests(unittest.TestCase):
                     self.assertEqual(result.residual, math.dist(result.joints[-1], target))
                     self.assertTrue(math.isfinite(result.residual))
 
+    def test_fabrik_aims_when_tip_distance_overflows(self):
+        cases = (
+            ([(-1e308, 0), (-1e308, 1e307), (-1e308, 2e307)], (1e308, 0), (1, 0)),
+            ([(-1e308, 0), (-1.1e308, 0), (-1.2e308, 0)], (1e308, 0), (1, 0)),
+            ([(-1e308, -1e308), (-1e308, -9e307), (-1e308, -8e307)], (1e308, 1e308), (1, 1)),
+        )
+        for chain, target, axis in cases:
+            length = math.dist(chain[0], chain[1])
+            step = [length * (component / math.hypot(*axis)) for component in axis]
+            for limits in (None, [(0, 0)]):
+                with self.subTest(chain=chain, target=target, limits=limits):
+                    result = solve_fabrik(chain, target, limits=limits)
+                    self.assertEqual(result.joints[0], chain[0])
+                    for i, actual in enumerate(result.joints[1:], 1):
+                        expected = tuple(coord + i*d for coord, d in zip(chain[0], step))
+                        self.assertLessEqual(math.dist(actual, expected), length * 1e-7)
+                    self.assertTrue(math.isinf(result.residual))
+
+        # A constrained bent chain also rotates to aim its tip at the target.
+        chain = [(-1e308, 0), (-1e308, 1e307), (-1e308, 2e307)]
+        result = solve_fabrik(chain, (1e308, 0), limits=[(math.pi / 2, math.pi / 2)])
+        self.assertEqual(result.joints[0], chain[0])
+        expected_tip = (-1e308 + math.sqrt(2) * 1e307, 0.0)
+        self.assertLessEqual(math.dist(result.joints[-1], expected_tip), 1e307 * 1e-7)
+        self.assertTrue(math.isinf(result.residual))
+
+    def test_fabrik_collinear_perturbation_avoids_overflow(self):
+        cases = (
+            ([(1.79e308, 0.0), (1.79e308, -7e307), (1.79e308, -1.4e308)],
+             (1.79e308, -1e308)),
+            ([(-1.79e308, 0.0), (-1.79e308, 7e307), (-1.79e308, 1.4e308)],
+             (-1.79e308, 1e308)),
+            # Both +scale and -scale overflow near (+float_max, +float_max);
+            # shrinking the perturbation keeps the chain finite and solvable.
+            ([(1.795e308, 1.795e308), (1.794e308, 1.794e308), (1.0e308, 1.0e308)],
+             (1.0005e308, 1.0005e308)),
+        )
+        for chain, target in cases:
+            lengths = [math.dist(a, b) for a, b in zip(chain, chain[1:])]
+            with self.subTest(chain=chain, target=target):
+                result = solve_fabrik(chain, target)
+                self.assertEqual(result.joints[0], chain[0])
+                for a, b, length in zip(result.joints, result.joints[1:], lengths):
+                    self.assertTrue(math.isclose(math.dist(a, b), length, rel_tol=1e-8))
+                self.assertEqual(result.residual, math.dist(result.joints[-1], target))
+                self.assertLessEqual(result.residual, sum(lengths) * 1e-7)
+
+        # A constrained chain near float max also stays finite when align_tip rotates it.
+        chain = [(1.79e308, 0.0), (1.79e308, -7e307), (1.79e308, -1.4e308)]
+        target = (1.79e308, -1e308)
+        result = solve_fabrik(chain, target, limits=[(0, math.pi / 2)])
+        self.assertEqual(result.joints[0], chain[0])
+        self.assertEqual(result.residual, math.dist(result.joints[-1], target))
+        self.assertLessEqual(result.residual, 1.4e308 * 1e-7)
+
     def test_fabrik_rotated_straight_seeds_close_at_root(self):
         for ux, uy in ((0, 1), (0, -1), (0.6, 0.8), (-0.8, 0.6), (-1, 0)):
             with self.subTest(direction=(ux, uy)):

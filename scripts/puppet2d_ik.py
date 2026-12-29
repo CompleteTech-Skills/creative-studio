@@ -55,11 +55,24 @@ def _input(joints, target, root):
 
 
 def _unit(dx, dy, fallback=(1.0, 0.0)):
+    if math.isinf(dx) or math.isinf(dy):
+        dx = math.copysign(1.0, dx) if math.isinf(dx) else 0.0
+        dy = math.copysign(1.0, dy) if math.isinf(dy) else 0.0
     length = math.hypot(dx, dy)
     if math.isinf(length) and math.isfinite(dx) and math.isfinite(dy):
         dx, dy = dx/2, dy/2
         length = math.hypot(dx, dy)
     return (dx / length, dy / length) if length else fallback
+
+
+def _distance_key(a, b):
+    # Compare exact unscaled distances when finite and scaled distances on overflow.
+    if not (all(map(math.isfinite, a)) and all(map(math.isfinite, b))):
+        return (2, 0.0)
+    distance = math.dist(a, b)
+    if math.isfinite(distance):
+        return (0, distance)
+    return (1, math.hypot(a[0]*0.25 - b[0]*0.25, a[1]*0.25 - b[1]*0.25))
 
 
 def _direction_delta(point, origin):
@@ -242,14 +255,21 @@ def solve_fabrik(joints, target, *, root=None, limits=None, tolerance=1e-5, max_
         tip = pose[-1]
         if target == root or tip == root or math.dist(tip, target) <= tolerance:
             return pose
-        tip_dx, tip_dy = _direction_delta(tip, root)
+        if all(map(math.isfinite, tip)):
+            tip_dx, tip_dy = _direction_delta(tip, root)
+        else:
+            # Sum local link offsets so an overflowed tip keeps its heading.
+            tip_dx = math.fsum(length*math.cos(angle) for angle, length in zip(angles, lengths))
+            tip_dy = math.fsum(length*math.sin(angle) for angle, length in zip(angles, lengths))
+            if tip_dx == tip_dy == 0:
+                return pose
         rotation = target_angle - math.atan2(tip_dy, tip_dx)
         rotated = [root]
         for angle, length in zip(angles, lengths):
             rotated.append((rotated[-1][0]+length*math.cos(angle+rotation),
                             rotated[-1][1]+length*math.sin(angle+rotation)))
         # World-space rounding can spoil an otherwise valid rotation.
-        if (math.dist(rotated[-1], target) < math.dist(tip, target) and
+        if (_distance_key(rotated[-1], target) < _distance_key(tip, target) and
                 (valid_pose(rotated) or not valid_pose(pose))):
             return rotated
         return pose
@@ -277,8 +297,8 @@ def solve_fabrik(joints, target, *, root=None, limits=None, tolerance=1e-5, max_
     if math.dist(points[-1], target) <= tolerance and valid_pose(points):
         return _result(points, target, 0, lengths, checked)
     best = forward(points)
-    best_error = math.dist(best[-1], target)
-    if best_error <= tolerance:
+    best_error = _distance_key(best[-1], target)
+    if best_error <= (0, tolerance):
         return _result(best, target, 0, lengths, checked)
 
     # The backward pass replaces the tip, so only the remaining joints
@@ -307,12 +327,30 @@ def solve_fabrik(joints, target, *, root=None, limits=None, tolerance=1e-5, max_
             scale = -scale
         if target == points[-2] and abs(tip_offset) > tip_roundoff:
             scale = 0.0
-        points = [p if i in (0, len(points)-1) else
-                  (p[0]-uy*scale*math.sin(math.pi*i/len(lengths)),
-                   p[1]+ux*scale*math.sin(math.pi*i/len(lengths)))
-                  for i, p in enumerate(points)]
+        if scale:
+            def perturb(step):
+                return [p if i in (0, len(points)-1) else
+                        (p[0]-uy*step*math.sin(math.pi*i/len(lengths)),
+                         p[1]+ux*step*math.sin(math.pi*i/len(lengths)))
+                        for i, p in enumerate(points)]
+
+            min_step = min(lateral_roundoff(p) for p in points[1:-1])
+            step = scale
+            while abs(step) > min_step or step == scale:
+                for signed in (step, -step):
+                    perturbed = perturb(signed)
+                    if (all(math.isfinite(c) for p in perturbed for c in p) and
+                            (step == scale or
+                             any(abs(lateral_offset(p)) > lateral_roundoff(p)
+                                 for p in perturbed[1:-1]))):
+                        points = perturbed
+                        step = 0.0
+                        break
+                if not step:
+                    break
+                step *= 0.5
     candidate = forward(points)
-    error = math.dist(candidate[-1], target)
+    error = _distance_key(candidate[-1], target)
     if error < best_error:
         best, best_error = candidate, error
     for iteration in range(1, max_iterations+1):
@@ -336,9 +374,9 @@ def solve_fabrik(joints, target, *, root=None, limits=None, tolerance=1e-5, max_
             previous_child = parent
             points[i] = (points[i+1][0]+lengths[i]*vx, points[i+1][1]+lengths[i]*vy)
         points = forward(points, child_angle)
-        error = math.dist(points[-1], target)
+        error = _distance_key(points[-1], target)
         if error < best_error:
             best, best_error = points[:], error
-        if best_error <= tolerance:
+        if best_error <= (0, tolerance):
             break
     return _result(best, target, iteration, lengths, checked)
