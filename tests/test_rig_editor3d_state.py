@@ -62,6 +62,15 @@ class EditorNativeStateTests(unittest.TestCase):
             peer.update(id='peer', name='Peer mesh')
             peer['transform']['translation'] = [1, 0, 0]
             document['nodes'].append(peer)
+        elif mode.startswith(('shared-offset-', 'rotated-offset-')):
+            rotated = mode.startswith('rotated-')
+            if rotated:
+                root['transform']['rotation'] = [0, 0, math.sin(math.pi / 8), math.cos(math.pi / 8)]
+            mesh['transform']['translation'] = [0, 0, 0] if rotated else [2, 0, 0]
+            peer = deepcopy(mesh)
+            peer.update(id='peer', name='Peer mesh')
+            peer['transform']['translation'] = [1, 1, 0] if rotated else [2, 3, 0]
+            document['nodes'].append(peer)
         elif mode == 'multi-drag':
             root['transform']['scale'] = [2, 1, 1]
             free = deepcopy(mesh)
@@ -228,7 +237,7 @@ class EditorNativeStateTests(unittest.TestCase):
             finally:browser.close()
 
     @contextmanager
-    def open_editor(self, mode='plain'):
+    def open_editor(self, mode='plain', *, with_url=False):
         from playwright.sync_api import sync_playwright
         from browser_runtime import launch_chromium
 
@@ -242,7 +251,7 @@ class EditorNativeStateTests(unittest.TestCase):
                     page.goto(server.url)
                     page.wait_for_function('() => window.editorReady')
                     page.locator('[data-id="mesh"]').click()
-                    yield page, repository
+                    yield (page, repository, server.url) if with_url else (page, repository)
                 finally:
                     server.shutdown()
                     thread.join(timeout=5)
@@ -251,7 +260,7 @@ class EditorNativeStateTests(unittest.TestCase):
     def test_multi_rotation_preserves_separation_lost_in_world_rounding(self):
         from playwright.sync_api import expect
 
-        with self.open_editor('rounded-rotation') as (page, repository):
+        with self.open_editor('rounded-rotation', with_url=True) as (page, repository, url):
             page.locator('[data-id="peer"]').click(modifiers=['Shift'])
             page.select_option('#tool', 'rotate')
             page.evaluate("""async () => {
@@ -268,11 +277,42 @@ class EditorNativeStateTests(unittest.TestCase):
             for identifier, expected in [('mesh', [0, 0, 0]), ('peer', [0, 1, 0])]:
                 node = next(n for n in saved['scene']['nodes'] if n['id'] == identifier)
                 np.testing.assert_allclose(node['transform']['translation'], expected, atol=1e-12)
-            page.reload()
+            page.goto('about:blank')
+            page.goto(url)
             page.wait_for_function('() => window.editorReady')
             for identifier, expected in [('mesh', [0, 0, 0]), ('peer', [0, 1, 0])]:
                 actual = page.evaluate("id => hatchEditor.snapshot.scene.nodes.find(n => n.id === id).transform.translation", identifier)
                 np.testing.assert_allclose(actual, expected, atol=1e-12)
+
+    @unittest.skipUnless(os.environ.get('HATCH_EDITOR_BROWSER_TEST') == '1', 'Enable actual browser proof explicitly.')
+    def test_multi_object_rotation_and_scale_with_zero_offset_components(self):
+        from playwright.sync_api import expect
+
+        for geometry in ('shared', 'rotated'):
+            for tool in ('rotate', 'scale'):
+                with self.subTest(geometry=geometry, tool=tool):
+                    with self.open_editor(f'{geometry}-offset-{tool}') as (page, repository):
+                        before = repository.snapshot()
+                        graph = SceneGraph(before['scene'])
+                        initial = {name: np.asarray(graph.evaluate_base(name)['world_matrix']) for name in ('mesh', 'peer')}
+                        page.locator('[data-id="peer"]').click(modifiers=['Shift'])
+                        page.select_option('#tool', tool)
+                        page.evaluate("""async mode => {
+                            const THREE = await import('/vendor/build/three.module.min.js');
+                            const {gizmo} = hatchEditor;
+                            gizmo.dragging = true;
+                            if (mode === 'rotate') gizmo.object.quaternion.setFromAxisAngle(new THREE.Vector3(0, 0, 1), Math.PI / 2);
+                            else gizmo.object.scale.multiplyScalar(2);
+                            gizmo.dispatchEvent({type: 'objectChange'});
+                            gizmo.dragging = false;
+                        }""", tool)
+                        expect(page.locator('#status')).to_have_text('Saved revision 1')
+                        saved = SceneGraph(EditorRepository(repository.root).snapshot()['scene'])
+                        primary = initial['mesh'][:3, 3]
+                        delta = (np.array([[0, -1, 0], [1, 0, 0], [0, 0, 1]]) if tool == 'rotate' else np.eye(3) * 2)
+                        expected = primary + delta @ (initial['peer'][:3, 3] - primary)
+                        actual = np.asarray(saved.evaluate_base('peer')['world_matrix'])[:3, 3]
+                        np.testing.assert_allclose(actual, expected, atol=1e-7)
 
     @unittest.skipUnless(os.environ.get('HATCH_EDITOR_BROWSER_TEST') == '1', 'Enable actual browser proof explicitly.')
     def test_partial_edits_preserve_rounded_local_offset_on_reopen(self):

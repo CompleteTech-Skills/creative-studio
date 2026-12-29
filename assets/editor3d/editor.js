@@ -299,15 +299,14 @@ function pivotOffset(primaryId, id) {
   if (!a || !b) return null;
   const bound = 64 * Number.EPSILON * (a.magnitude + b.magnitude);
   const offset = b.position.clone().sub(a.position);
-  if (!offset.toArray().every(Number.isFinite) || offset.toArray().some((value, i) =>
-    Math.abs(value) <= bound && (value !== 0 || a.position.getComponent(i) !== 0))) return null;
+  // Compare the uncertainty to the whole displacement, not individual axes:
+  // equal coordinates and axis-aligned offsets are valid, including coincidence.
+  const length = offset.length();
+  if (!Number.isFinite(bound) || !Number.isFinite(length) || (length > 0 && length <= bound)) return null;
   const basis = new THREE.Matrix3().setFromMatrix4(common.matrixWorld);
-  const components = offset.toArray(), terms = basis.elements;
+  if (!basis.elements.every(Number.isFinite) || !Number.isFinite(basis.determinant()) || basis.determinant() === 0) return null;
   offset.applyMatrix3(basis);
-  if (offset.toArray().some((value, row) => {
-    const size = components.reduce((sum, component, col) => sum + Math.abs(component * terms[col * 3 + row]), 0);
-    return !Number.isFinite(value) || !Number.isFinite(size) || (size > 0 && Math.abs(value) <= 64 * Number.EPSILON * size);
-  })) return null;
+  if (!offset.toArray().every(Number.isFinite)) return null;
   return offset;
 }
 function dragTransforms(current) {
