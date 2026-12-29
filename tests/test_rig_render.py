@@ -653,6 +653,38 @@ class TexturePreviewTests(unittest.TestCase):
                 self.assertIs(fallback.call_args.args[0], self.geometry.images[-1].data)
                 fallback.reset_mock()
 
+    def test_blend_composites_in_linear_light(self):
+        from io import BytesIO
+        from PIL import Image
+        from rig_models import TextureImage
+        data=BytesIO()
+        Image.new('RGBA',(1,1),(255,255,255,255)).save(data,format='PNG')
+        self.geometry.images=[TextureImage('white','image/png',data.getvalue())]
+        self.geometry.textures=[dict(source=0)]
+        intensity=.30+.70*3/np.sqrt(14)
+        def encode(linear):
+            return np.where(linear<=.0031308,12.92*linear,1.055*linear**(1/2.4)-.055)*255
+        for textured in (False,True):
+            with self.subTest(textured=textured):
+                pbr=dict(baseColorFactor=[1,1,1,.5])
+                if textured:pbr['baseColorTexture']=dict(index=0)
+                self.geometry.materials=[dict(pbrMetallicRoughness=pbr,alphaMode='BLEND'),
+                                         dict(pbrMetallicRoughness=dict(baseColorFactor=[0,0,0,1]))]
+                front=self.card('front',1,0);back=self.card('back',0,1)
+                for meshes in ([front,back],[back,front]):
+                    self.geometry.meshes=meshes
+                    pixel=self.render()[49,30]
+                    np.testing.assert_allclose(pixel[:3],encode(intensity*.5),atol=1)
+                    self.assertEqual(pixel[3],255)
+                # The gradient is specified in sRGB and must be decoded before mixing.
+                self.geometry.meshes=[front]
+                image=np.asarray(render_rig_preview(self.rig,width=100,height=100,camera='front',transparent=False))
+                bg=np.array([17,26,39])+np.array([15,22,24])*49/99
+                bg=bg.astype(np.uint8)/255
+                linear_bg=np.where(bg<=.04045,bg/12.92,((bg+.055)/1.055)**2.4)
+                np.testing.assert_allclose(image[49,30,:3],encode(.5*intensity+.5*linear_bg),atol=1)
+                self.assertEqual(image[49,30,3],255)
+
     def test_textured_blend_over_opaque_in_both_orders(self):
         self.geometry.materials=[dict(pbrMetallicRoughness=dict(baseColorFactor=[1,1,1,.5],baseColorTexture=dict(index=0)),alphaMode='BLEND'),
                                  dict(pbrMetallicRoughness=dict(baseColorFactor=[0,0,1,1]))]
@@ -660,7 +692,7 @@ class TexturePreviewTests(unittest.TestCase):
         self.geometry.meshes=[front,back];first=self.render()
         self.geometry.meshes=[back,front];second=self.render()
         np.testing.assert_array_equal(first,second)
-        self.assertTrue(110<first[49,30,0]<130);self.assertTrue(110<first[49,30,2]<130)
+        np.testing.assert_allclose(first[49,30,:3],[175,0,175],atol=1)
         self.assertEqual(first[49,30,3],255)
         self.assertEqual(first[49,70,0],0);self.assertGreater(first[49,70,2],200)
     def test_blend_depth_order_and_transparent_background(self):
@@ -670,7 +702,9 @@ class TexturePreviewTests(unittest.TestCase):
         self.geometry.meshes=[front,back]; first=self.render()
         self.geometry.meshes=[back,front]; second=self.render()
         np.testing.assert_array_equal(first,second)
-        pixel=first[45,45];self.assertTrue(155<=pixel[0]<=165);self.assertTrue(75<=pixel[2]<=85);self.assertTrue(190<=pixel[3]<=192)
+        pixel=first[45,45]
+        np.testing.assert_allclose(pixel[:3],[199,0,145],atol=1)
+        self.assertEqual(pixel[3],191)
 
     def test_pose_sheet_shares_deadline_across_cells(self):
         from lookdev_textures import texture_rgba8

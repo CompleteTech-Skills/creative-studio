@@ -282,7 +282,6 @@ def render_rig_preview(rig,destination=None,*,clip=None,time=0.,pose=None,width=
         base=np.array(pbr.get('baseColorFactor',[1.,1.,1.,1.] if pbr.get('baseColorTexture') else [.7,.7,.7,1.]))
         intensity=.30+.70*np.maximum(0,normals@light)
         colors=np.clip(base[:3][None,:]*intensity[:,None],0,1)
-        colors=np.where(colors<=.0031308,colors*12.92,1.055*colors**(1/2.4)-.055)*255
         texture=None; sampler={}
         if mesh.id in bindings:
             binding=bindings[mesh.id]
@@ -389,7 +388,7 @@ def render_rig_preview(rig,destination=None,*,clip=None,time=0.,pose=None,width=
                     rgb=sample[:,:,:3]/maximum;rgb=np.where(rgb<=.04045,rgb/12.92,((rgb+.055)/1.055)**2.4)
                     shade=wa*intensity[triangle[0]]+wb*intensity[triangle[1]]+wc*intensity[triangle[2]]
                     linear=np.clip(rgb*base[:3]*shade[:,:,None],0,1)
-                    color=np.where(linear<=.0031308,linear*12.92,1.055*linear**(1/2.4)-.055)*255
+                    color=linear
                     textured=True
                 mode=material.get('alphaMode','OPAQUE')
                 if mode=='MASK':
@@ -403,6 +402,13 @@ def render_rig_preview(rig,destination=None,*,clip=None,time=0.,pose=None,width=
                     alpha*=sample[:,:,3]/maximum
                 yield (slice(ty0,ty1+1),slice(tx0,tx1+1)),z,mask,color,alpha
 
+    # The background gradient is specified in sRGB bytes. Keep a linear
+    # framebuffer for blended scenes so opaque fragments are never quantized
+    # or encoded before the translucent layers are composited.
+    if blended:
+        background=rgba[:,:,:3].astype(float)/255
+        background=np.where(background<=.04045,background/12.92,((background+.055)/1.055)**2.4)
+
     rank = -1
     for item in opaque:
         for triangle in item[0].triangles:
@@ -412,7 +418,12 @@ def render_rig_preview(rig,destination=None,*,clip=None,time=0.,pose=None,width=
                 d=depth[region]
                 _depth_test(mask,region,z,rank,depth,depth_id,errors,plane_for)
                 depth_id[region][mask]=rank
-                rgba[region][:,:,:3][mask]=np.clip(color[mask],0,255).astype(np.uint8)
+                if blended:
+                    background[region][mask]=color[mask]
+                else:
+                    linear=np.clip(color[mask],0,1)
+                    encoded=np.where(linear<=.0031308,linear*12.92,1.055*linear**(1/2.4)-.055)
+                    rgba[region][:,:,:3][mask]=(encoded*255).astype(np.uint8)
                 rgba[region][:,:,3][mask]=np.rint(alpha[mask]*255).astype(np.uint8);d[mask]=z[mask]
 
     if blended:
@@ -436,10 +447,12 @@ def render_rig_preview(rig,destination=None,*,clip=None,time=0.,pose=None,width=
             if not np.any(found):break
             weight=(1-coverage)*layer[:,:,3];accum+=weight[:,:,None]*layer[:,:,:3];coverage+=weight
             ceiling[found]=nearest[found];ceiling_id[found]=nearest_id[found]
-        background=rgba.astype(float);bg_alpha=background[:,:,3]/255
+        bg_alpha=rgba[:,:,3].astype(float)/255
         out_alpha=coverage+(1-coverage)*bg_alpha
-        premult=accum+(1-coverage)[:,:,None]*bg_alpha[:,:,None]*background[:,:,:3]
-        rgba[:,:,:3]=np.clip(np.divide(premult,out_alpha[:,:,None],out=np.zeros_like(premult),where=out_alpha[:,:,None]>0),0,255).astype(np.uint8)
+        premult=accum+(1-coverage)[:,:,None]*bg_alpha[:,:,None]*background
+        linear=np.clip(np.divide(premult,out_alpha[:,:,None],out=np.zeros_like(premult),where=out_alpha[:,:,None]>0),0,1)
+        encoded=np.where(linear<=.0031308,linear*12.92,1.055*linear**(1/2.4)-.055)
+        rgba[:,:,:3]=(encoded*255).astype(np.uint8)
         rgba[:,:,3]=np.rint(out_alpha*255).astype(np.uint8)
     check_deadline()
     result=Image.fromarray(rgba)
