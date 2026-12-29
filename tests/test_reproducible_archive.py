@@ -1882,6 +1882,33 @@ class ReproducibleArchiveTests(unittest.TestCase):
         self.assertTrue(report['committed'])
         self.assertEqual(report['receipt'], expected)
 
+    def test_unavailable_stdout_reports_receipt_for_both_commands(self):
+        source = self.tree('source', {'note.txt': b'hello'})
+        archive = self.root / 'input.zip'
+        archives.pack(source, archive)
+        for stream_type in ('missing', 'closed'):
+            for command in ('pack', 'extract'):
+                with self.subTest(stream=stream_type, command=command):
+                    stream = None if stream_type == 'missing' else io.StringIO()
+                    if stream is not None:
+                        stream.close()
+                    destination = self.root / f'{command}-{stream_type}'
+                    if command == 'pack':
+                        destination = destination.with_suffix('.zip')
+                    input_path = source if command == 'pack' else archive
+                    errors = io.StringIO()
+                    with mock.patch.object(sys, 'stdout', stream), contextlib.redirect_stderr(errors):
+                        code = archives.main([command, str(input_path), str(destination)], standalone=True)
+                    report = json.loads(errors.getvalue())
+                    self.assertEqual((code, report['ok'], report['committed'], report['error']['code']),
+                                     (2, False, True, 'ARCHIVE_IO'))
+                    receipt = report['receipt']
+                    self.assertTrue(receipt['ok'])
+                    archive_path = destination if command == 'pack' else archive
+                    self.assertEqual(receipt['sha256'], hashlib.sha256(archive_path.read_bytes()).hexdigest())
+                    if command == 'extract':
+                        self.assertEqual((destination / 'note.txt').read_bytes(), b'hello')
+
     def test_buffered_receipt_flush_failure_keeps_stderr_as_json(self):
         source = self.tree('source', {'note.txt': b'hello'})
         archive = self.root / 'input.zip'

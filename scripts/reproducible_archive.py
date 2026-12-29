@@ -1095,6 +1095,8 @@ def extract(archive, destination, *, expected_sha256=None, max_files=MAX_FILES, 
 def _redirect_failed_stdout():
     # CPython flushes its standard streams again at shutdown. Drain any
     # buffered receipt bytes into the null device instead of the failed sink.
+    if sys.stdout is None or getattr(sys.stdout, 'closed', False):
+        return
     descriptor = sys.stdout.fileno()
     sink = os.open(os.devnull, os.O_WRONLY)
     if sink != descriptor:
@@ -1128,8 +1130,10 @@ def main(argv=None, *, standalone=False):
         error = dict(code='ARCHIVE_IO', message=str(exc))
     else:
         try:
+            if sys.stdout is None or getattr(sys.stdout, 'closed', False):
+                raise OSError('Standard output is unavailable.')
             print(json.dumps(result, indent=2, allow_nan=False), flush=True)
-        except OSError as exc:
+        except (OSError, ValueError) as exc:
             error = dict(code='ARCHIVE_IO', message=str(exc))
             if standalone:
                 with suppress(OSError, ValueError):
