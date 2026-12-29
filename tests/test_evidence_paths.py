@@ -188,6 +188,36 @@ class EvidencePathGuard(unittest.TestCase):
                 path.write_bytes(b"".join(gzip.compress(part) for part in parts))
                 self.assert_archive_rejected(path, name)
 
+    def test_nested_member_in_gap_between_tars(self):
+        path = self.repo / "evidence.bin"
+        name = SYNTHETIC_NAMES[0]
+        payload = io.BytesIO()
+        with tarfile.open(fileobj=payload, mode="w") as archive:
+            archive.addfile(tarfile.TarInfo("clean.txt"))
+        middle = gzip.compress(name * 100).ljust(512, b"\0")
+        for codec, compress in (("gzip", gzip.compress), *XZ_BZIP2_COMPRESSORS):
+            with self.subTest(codec=codec):
+                clean = compress(payload.getvalue())
+                path.write_bytes(clean + compress(middle) + clean)
+                self.assert_archive_rejected(path, name)
+
+    def test_nested_member_in_tar_file_padding(self):
+        path = self.repo / "evidence.gz"
+        name = SYNTHETIC_NAMES[0]
+        member = tarfile.TarInfo("clean.txt")
+        member.size = 1
+        header_and_data = member.tobuf() + b"x"
+        padding = gzip.compress(name * 100).ljust(511, b"\0")
+        path.write_bytes(gzip.compress(header_and_data) + gzip.compress(padding) + gzip.compress(bytes(1024)))
+        self.assert_archive_rejected(path, name)
+
+    def test_nested_member_count_exceeds_recursion_limit(self):
+        path = self.repo / "evidence.xz"
+        pair = lzma.compress(gzip.compress(b"clean")) + lzma.compress(bz2.compress(b"clean"))
+        path.write_bytes(pair * (sys.getrecursionlimit() // 2 + 1))
+        self.git("add", path.name)
+        self.assertEqual(self.scan_tracked(), (0, ""))
+
     def test_nested_member_expansion_limit_survives_outer_boundaries(self):
         path = self.repo / "evidence.xz"
         for codec, compress in (("gzip", gzip.compress), *XZ_BZIP2_COMPRESSORS):

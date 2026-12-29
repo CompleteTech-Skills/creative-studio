@@ -120,34 +120,50 @@ def contains_folder(data):
     return False
 
 
+RETRYABLE_SCAN_ERRORS = (
+    OSError, ValueError, EOFError, RuntimeError, zlib.error,
+    lzma.LZMAError, zipfile.BadZipFile, tarfile.TarError,
+)
+
+
 def scan_decoded_parts(parts, depth):
-    # Joining supports content split across streams. Inspect individual streams
-    # too, since they can carry nested wrappers or separate ZIP directories.
-    consumed = []
-    try:
-        if scan_bytes(b"".join(parts), depth, consumed=consumed):
-            return True
-    except (OSError, ValueError, EOFError, RuntimeError, zlib.error,
-            lzma.LZMAError, zipfile.BadZipFile, tarfile.TarError):
-        # A complete nested wrapper can end at an outer member boundary.
-        # Only split there after proving the prefix is a complete wrapper.
-        for end in range(1, len(parts)):
-            prefix_consumed = []
-            try:
-                found = scan_bytes(b"".join(parts[:end]), depth, consumed=prefix_consumed)
-            except (OSError, ValueError, EOFError, RuntimeError, zlib.error,
-                    lzma.LZMAError, zipfile.BadZipFile, tarfile.TarError):
-                continue
-            if prefix_consumed and prefix_consumed[0] == sum(map(len, parts[:end])):
-                return found or scan_decoded_parts(parts[end:], depth)
-        raise
-    covered = consumed[0] if consumed else 0
-    offset = 0
-    for part in parts:
-        if offset >= covered and (covered or len(parts) > 1):
-            if scan_bytes(part, depth):
+    # Joining supports content split across streams. Retry only at a complete
+    # wrapper boundary, keeping siblings at the same depth and stack level.
+    while True:
+        consumed = []
+        try:
+            if scan_bytes(b"".join(parts), depth, consumed=consumed):
                 return True
-        offset += len(part)
+            break
+        except RETRYABLE_SCAN_ERRORS:
+            for end in range(1, len(parts)):
+                prefix = b"".join(parts[:end])
+                prefix_consumed = []
+                try:
+                    found = scan_bytes(prefix, depth, consumed=prefix_consumed)
+                except RETRYABLE_SCAN_ERRORS:
+                    continue
+                if prefix_consumed == [(0, len(prefix))]:
+                    if found:
+                        return True
+                    parts = parts[end:]
+                    break
+            else:
+                raise
+
+    # TAR can skip invalid blocks between headers. Only skip fragments
+    # starting inside a range that the joined scan actually processed.
+    if len(parts) > 1:
+        ranges = iter(consumed)
+        current = next(ranges, None)
+        offset = 0
+        for part in parts:
+            while current and current[1] <= offset:
+                current = next(ranges, None)
+            if current is None or offset < current[0]:
+                if scan_bytes(part, depth):
+                    return True
+            offset += len(part)
     return False
 
 
@@ -232,21 +248,20 @@ def scan_bytes(data, depth=0, *, consumed=None):
             # A concatenated TAR can have additional members past the padding.
             archive.ignore_zeros = True
             total = 0
-            tar_end = 0
             for member in archive:
                 if contains_folder(os.fsencode(member.name)):
                     return True
                 if (member.issym() or member.islnk()) and contains_folder(os.fsencode(member.linkname)):
                     return True
-                tar_end = max(tar_end, member.offset_data + ((member.size + 511) // 512) * 512)
+                if consumed is not None:
+                    # Block padding is skipped by tarfile, not read as file data.
+                    end = min(archive.offset, member.offset_data + member.size)
+                    consumed.append((member.offset, end))
                 total += member.size
                 if total > MAX_EXPANDED:
                     raise ArchiveLimitError("archive limit")
                 if member.isfile() and scan_bytes(archive.extractfile(member).read(), depth + 1):
                     return True
-
-    if is_tar and consumed is not None:
-        consumed.append(tar_end)
 
     # A ZIP can follow a TAR or another ZIP. ZipFile opens the last one,
     # so probe the prefix before its first local header as well.
@@ -286,7 +301,7 @@ def scan_bytes(data, depth=0, *, consumed=None):
     else:
         return False
     if consumed is not None:
-        consumed.append(covered)
+        consumed.append((0, covered))
     return result
 
 
@@ -396,8 +411,7 @@ def main():
     if args.tracked is True:
         try:
             return 1 if report_tracked() else 0
-        except (ArchiveLimitError, OSError, ValueError, EOFError, RuntimeError, zlib.error, lzma.LZMAError,
-                zipfile.BadZipFile, tarfile.TarError, subprocess.CalledProcessError):
+        except (ArchiveLimitError, *RETRYABLE_SCAN_ERRORS, subprocess.CalledProcessError):
             print("Tracked evidence scan could not complete.", file=sys.stderr)
             return 2
 
