@@ -131,6 +131,44 @@ class ExplodedTests(unittest.TestCase):
         self.assertEqual(result["offsets"]["moving"], [-travel, -travel, 0])
         self.assertEqual(result["unresolved"], [])
 
+    def test_axis_with_mixed_scale_components(self):
+        width = 2**600
+        clearance = 2**-502
+        box = [[0, 0, 0], [width, clearance, 1]]
+        parts = [
+            {"id": "fixed", "bounds": box},
+            {"id": "moving", "bounds": box, "axis": [width, 4 * clearance, 0]},
+        ]
+        result = explode(parts, clearance=clearance)
+        self.assertEqual(result["offsets"]["moving"], [width / 2, 2 * clearance, 0])
+        self.assertEqual(result["unresolved"], [])
+
+    def test_radial_direction_with_mixed_scale_components(self):
+        width = 2**600
+        clearance = 2**-502
+        parts = [
+            {"id": "fixed", "bounds": [[0, 0, 0], [2 * width, 6 * clearance, 1]]},
+            {"id": "moving", "bounds": [[0, 0, 0], [width, 2 * clearance, 1]]},
+        ]
+        result = explode(parts, clearance=clearance)
+        self.assertEqual(result["offsets"]["moving"], [-3 * width / 4, -3 * clearance, 0])
+        self.assertEqual(result["unresolved"], [])
+
+    def test_mixed_scale_clearance_retry(self):
+        width = 2**600
+        y = 2**-449
+        clearance = 2**-502
+        box = [[0, y, 0], [width, y + 4 * clearance, 1]]
+        parts = [
+            {"id": "fixed", "bounds": box},
+            {"id": "moving", "bounds": box, "axis": [width, 8 * clearance, 0]},
+        ]
+        # The first candidate's Y travel rounds to contact at the low face.
+        self.assertEqual(y + 5 * clearance, box[1][1])
+        result = explode(parts, clearance=clearance)
+        self.assertEqual(result["offsets"]["moving"], [3 * width / 4, 6 * clearance, 0])
+        self.assertEqual(result["unresolved"], [])
+
     def test_leader_midpoint_spanning_zero(self):
         x = 2**54
         box = [[-x, 0, 0], [x + 2, 1, 1]]

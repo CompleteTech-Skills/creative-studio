@@ -57,10 +57,12 @@ def _leader(node, offset):
 def _scaled_direction(vector):
     # Measure travel and retries by the largest component. The Euclidean
     # length of a diagonal move can overflow even when every offset fits.
-    scale = max(map(abs, vector))
+    # A ratio can underflow even when the resulting translation is large enough
+    # to separate the boxes along that axis.
+    scale = Fraction(max(map(abs, vector)))
     if not scale:
         return None
-    return tuple(float(x / scale) for x in vector)
+    return tuple(Fraction(x) / scale for x in vector)
 
 
 def _radial_direction(a, b):
@@ -68,16 +70,7 @@ def _radial_direction(a, b):
     # round to the same float.
     delta = [(b_lo.exact + b_hi.exact) - (a_lo.exact + a_hi.exact)
              for a_lo, a_hi, b_lo, b_hi in zip(*a, *b)]
-    return _scaled_direction(delta) or (1.0, 0.0, 0.0)
-
-
-def _retry_limit(initial, component, clearance):
-    """Largest float within one extra clearance along the limiting axis."""
-    limit = Fraction(initial) + Fraction(clearance) / abs(Fraction(component))
-    distance = float(min(limit, sys.float_info.max))
-    if distance > limit:
-        distance = math.nextafter(distance, -math.inf)
-    return distance
+    return _scaled_direction(delta) or (1, 0, 0)
 
 
 def _vector(value, label):
@@ -85,7 +78,7 @@ def _vector(value, label):
             any(isinstance(x, bool) or not isinstance(x, (int, float)) or
                 not math.isfinite(x) for x in value)):
         raise ValueError(f'{label} must contain three finite numbers')
-    return tuple(float(x) for x in value)
+    return tuple(value)
 
 
 def explode(parts, factor=1.0, *, clearance=0.01, max_moves=10000):
@@ -104,6 +97,7 @@ def explode(parts, factor=1.0, *, clearance=0.01, max_moves=10000):
         raise ValueError('factor must be finite and between zero and one')
     if isinstance(clearance, bool) or not isinstance(clearance, (int, float)) or not math.isfinite(clearance) or clearance <= 0:
         raise ValueError('clearance must be finite and positive')
+    clearance = Fraction(clearance)
     if isinstance(max_moves, bool) or not isinstance(max_moves, int) or max_moves < 0:
         raise ValueError('max_moves must be a nonnegative integer')
     if not isinstance(parts, (list, tuple)) or len(parts) > 512:
@@ -120,15 +114,15 @@ def explode(parts, factor=1.0, *, clearance=0.01, max_moves=10000):
         if not isinstance(bounds, (list, tuple)) or len(bounds) != 2:
             raise ValueError('bounds must contain minimum and maximum vectors')
         lo, hi = (_vector(v, 'bounds') for v in bounds)
-        if any(a > b for a, b in zip(*bounds)):
+        if any(a > b for a, b in zip(lo, hi)):
             raise ValueError('bounds minimum exceeds maximum')
-        _check_extents(*bounds, lo, hi)
+        _check_extents(lo, hi, tuple(map(float, lo)), tuple(map(float, hi)))
         axis = None
         if 'axis' in part:
             axis = _scaled_direction(_vector(part['axis'], 'axis'))
             if axis is None:
                 raise ValueError('axis must be finite and nonzero')
-        nodes[key] = {'lo': bounds[0], 'hi': bounds[1], 'axis': axis, 'parent': part.get('parent')}
+        nodes[key] = {'lo': lo, 'hi': hi, 'axis': axis, 'parent': part.get('parent')}
         children[key] = []
     for key, node in nodes.items():
         parent = node['parent']
@@ -221,27 +215,32 @@ def explode(parts, factor=1.0, *, clearance=0.01, max_moves=10000):
                         high, low = left[1][i], right[0][i]
                         # The rounded faces may already be apart even when
                         # the exact boxes overlap. Travel must cover both.
-                        depth = max(high.rounded - low.rounded, high.exact - low.exact)
-                        distance = ((float(depth) + clearance) / abs(component)
-                                    if depth <= sys.float_info.max else math.inf)
+                        depth = max(Fraction(high.rounded) - Fraction(low.rounded),
+                                    high.exact - low.exact)
+                        distance = (depth + clearance) / abs(component)
                         distances.append((distance, i))
-                    initial, axis = min(distances)
-                    distance = _finite(initial)
+                    distance, axis = min(distances)
                     component = direction[axis]
                     side = 0 if component > 0 else 1
-                    outward = math.copysign(math.inf, component)
+                    outward = math.inf if side == 0 else -math.inf
                     limit = None
                     for retries_left in range(7, -1, -1):
+                        try:
+                            delta = [float(distance * ratio) for ratio in direction]
+                        except OverflowError as exc:
+                            raise ValueError("derived geometry must be finite") from exc
                         proposed = {
-                            descendant: [_finite(offsets[descendant][i] + distance * direction[i])
-                                         for i in range(3)]
+                            descendant: [_finite(offset + step)
+                                         for offset, step in zip(offsets[descendant], delta)]
                             for descendant in subtrees[key]
                         }
                         moved = envelope(key, proposed)
                         if separated(a, moved):
                             break
                         if limit is None:
-                            limit = _retry_limit(initial, component, clearance)
+                            # Allow up to one extra clearance along the limiting axis.
+                            limit = min(distance + clearance / abs(component),
+                                        Fraction(sys.float_info.max))
                         if distance >= limit:
                             break
                         face = moved[side][axis].rounded
@@ -253,7 +252,9 @@ def explode(parts, factor=1.0, *, clearance=0.01, max_moves=10000):
                             continue
                         # Measure from each limiting leaf's converted bound
                         # before rounding the sum with its inherited offset.
-                        travel = math.nextafter(distance, math.inf)
+                        rounded_distance = float(distance)
+                        travel = (math.nextafter(rounded_distance, math.inf)
+                                  if rounded_distance <= distance else rounded_distance)
                         bound = "lo" if side == 0 else "hi"
                         for leaf in leaves[key]:
                             origin = float(nodes[leaf][bound][axis])
@@ -263,9 +264,12 @@ def explode(parts, factor=1.0, *, clearance=0.01, max_moves=10000):
                                 start = Fraction(origin) + Fraction(inherited)
                                 # A large inherited offset can absorb the face change.
                                 next_total = math.nextafter(total, outward)
-                                travel = max(travel, (Fraction(target) - start) / Fraction(component),
-                                             (next_total - inherited) / component)
-                        distance = float(min(travel, limit))
+                                if not math.isfinite(next_total):
+                                    travel = limit
+                                    break
+                                travel = max(travel, (Fraction(target) - start) / component,
+                                             (Fraction(next_total) - Fraction(inherited)) / component)
+                        distance = Fraction(min(travel, limit))
                     if not separated(a, moved):
                         raise ValueError('requested clearance cannot be achieved after rounding')
                     # A common translation can round differently at each leaf.
