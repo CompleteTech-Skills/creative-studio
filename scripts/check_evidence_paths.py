@@ -138,6 +138,34 @@ def scan_decoded_parts(parts, depth):
     return scan_bytes(b"".join(parts), depth, starts=starts)
 
 
+def padding_end(data, offset, starts, magic, alignment):
+    end = ZERO_PADDING.match(data, offset).end()
+    # Consecutive streams share a budget. Otherwise the next outer member
+    # may have leading zeros of its own, even after valid stream padding.
+    if not data.startswith(magic, end):
+        for index in range(bisect_left(starts, offset), len(starts)):
+            boundary = starts[index]
+            if boundary > end:
+                break
+            if (boundary - offset) % alignment == 0:
+                return boundary
+    if (end - offset) % alignment:
+        raise ValueError("invalid XZ padding")
+    return end
+
+
+def zip_ends(data, starts, offset=0):
+    # In addition to the full buffer, probe the first member end that
+    # includes each ZIP end record. Even its signature can straddle a split.
+    while (pos := data.find(zipfile.stringEndArchive, offset)) != -1:
+        index = bisect_left(starts, pos + zipfile.sizeEndCentDir)
+        if index == len(starts):
+            break
+        yield starts[index]
+        offset = starts[index] - zipfile.sizeEndCentDir + 1
+    yield len(data)
+
+
 def scan_gzip(data, depth, offset, boundaries, starts):
     parts = []
     remaining = MAX_EXPANDED
@@ -158,20 +186,10 @@ def scan_gzip(data, depth, offset, boundaries, starts):
         if part.tell():
             parts.append(part.getvalue())
         offset -= len(decoder.unused_data)
-        end = ZERO_PADDING.match(data, offset).end()
-        if offset in boundaries and not data.startswith(b"\x1f\x8b", end):
-            break
-        offset = end
+        offset = padding_end(data, offset, starts, b"\x1f\x8b", 1)
     if offset < len(data) and offset not in boundaries:
-        # A ZIP may follow gzip in the same part, beyond the search
-        # window of a ZIP reader looking backwards from the joined end.
-        index = bisect_right(starts, offset)
-        end = starts[index] if index < len(starts) else len(data)
-        trailing = io.BytesIO(data[offset:end])
-        if zipfile.is_zipfile(trailing):
-            if scan_zip(trailing, depth - 1):
-                return True, end
-        elif end == len(data) or not zipfile.is_zipfile(io.BytesIO(data[offset:])):
+        # ZIP contents are checked against the joined buffer in scan_bytes.
+        if not any(zipfile.is_zipfile(io.BytesIO(data[offset:end])) for end in zip_ends(data, starts, offset)):
             raise ValueError("unexpected trailing gzip data")
     return scan_decoded_parts(parts, depth), offset
 
@@ -189,7 +207,7 @@ def has_tar_header(data, offset):
     return True
 
 
-def scan_compressed(data, depth, offset, boundaries, *, xz):
+def scan_compressed(data, depth, offset, boundaries, starts, *, xz):
     if depth > MAX_ARCHIVE_DEPTH:
         raise ArchiveLimitError("archive limit")
     parts = []
@@ -219,12 +237,7 @@ def scan_compressed(data, depth, offset, boundaries, *, xz):
         # Always keep consecutive streams under one expansion limit, even
         # when their headers coincide with outer member boundaries.
         if xz:
-            end = ZERO_PADDING.match(data, offset).end()
-            if offset in boundaries and not data.startswith(XZ_MAGIC, end):
-                break
-            if (end - offset) % 4:
-                raise ValueError("invalid XZ padding")
-            offset = end
+            offset = padding_end(data, offset, starts, XZ_MAGIC, 4)
             if offset in boundaries and not data.startswith(XZ_MAGIC, offset):
                 break
         elif offset in boundaries and (not BZIP2_MAGIC.match(data, offset) or has_tar_header(data, offset)):
@@ -232,12 +245,21 @@ def scan_compressed(data, depth, offset, boundaries, *, xz):
     return scan_decoded_parts(parts, depth), offset
 
 
-def scan_zip(stream, depth):
+def scan_zip(stream, depth, ends):
     # A ZIP can follow a TAR or another ZIP. ZipFile opens the last one,
     # so probe the prefix before its first local header as well.
-    stream.seek(0)
     total = 0
-    while zipfile.is_zipfile(stream):
+    # Work backwards so earlier local headers remain available. Skip ends
+    # inside a ZIP already scanned, and count each archive only once.
+    limit = stream.seek(0, io.SEEK_END)
+    while ends:
+        end = ends.pop()
+        if end > limit:
+            continue
+        if end < stream.seek(0, io.SEEK_END):
+            stream.truncate(end)
+        if not zipfile.is_zipfile(stream):
+            continue
         stream.seek(0)
         with zipfile.ZipFile(stream) as archive:
             start = archive.start_dir
@@ -254,8 +276,8 @@ def scan_zip(stream, depth):
             break
         if start < 0 or start >= stream.seek(0, io.SEEK_END):
             raise ValueError("invalid ZIP offset")
-        stream.truncate(start)
-        stream.seek(0)
+        limit = start
+        ends.append(start)
 
     return False
 
@@ -269,15 +291,9 @@ def scan_bytes(data, depth=0, *, starts=(0,)):
     boundaries = set(starts)
     pending = boundaries.copy()
     covered = 0
-    for index, offset in enumerate(starts):
+    for offset in starts:
         if offset < covered or offset not in pending:
             continue
-        # An independent ZIP directory may be too far from the joined end.
-        if len(starts) > 1:
-            end = starts[index + 1] if index + 1 < len(starts) else len(data)
-            if scan_zip(io.BytesIO(data[offset:end]), depth):
-                return True
-
         if has_tar_header(data, offset):
             stream.seek(offset)
             archive = tarfile.open(fileobj=stream, mode="r:")
@@ -309,7 +325,7 @@ def scan_bytes(data, depth=0, *, starts=(0,)):
 
         if data.startswith(XZ_MAGIC, offset) or BZIP2_MAGIC.match(data, offset):
             found, covered = scan_compressed(
-                data, depth + 1, offset, boundaries, xz=data.startswith(XZ_MAGIC, offset),
+                data, depth + 1, offset, boundaries, starts, xz=data.startswith(XZ_MAGIC, offset),
             )
         elif data.startswith(b"\x1f\x8b", offset):
             found, covered = scan_gzip(data, depth + 1, offset, boundaries, starts)
@@ -317,7 +333,7 @@ def scan_bytes(data, depth=0, *, starts=(0,)):
             continue
         if found:
             return True
-    return scan_zip(stream, depth)
+    return scan_zip(stream, depth, list(zip_ends(data, starts)))
 
 
 def read_tracked_payload(path, mode, *, dir_fd=None):

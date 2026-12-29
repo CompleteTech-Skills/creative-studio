@@ -259,13 +259,38 @@ class EvidencePathGuard(unittest.TestCase):
     def test_nested_member_zip_before_long_note(self):
         path = self.repo / "evidence.xz"
         name = SYNTHETIC_NAMES[0]
-        for prefix in (gzip.compress(b"clean"), tarfile.TarInfo("clean").tobuf() + bytes(1024)):
-            with self.subTest(size=len(prefix)):
-                payload = io.BytesIO(prefix)
-                with zipfile.ZipFile(payload, "a", zipfile.ZIP_DEFLATED) as archive:
-                    archive.writestr("receipt.txt", name * 100)
-                path.write_bytes(lzma.compress(payload.getvalue()) + lzma.compress(b"x" * 70000))
-                self.assert_archive_rejected(path, name)
+        for prefix in (b"", gzip.compress(b"clean"), tarfile.TarInfo("clean").tobuf() + bytes(1024)):
+            payload = io.BytesIO(prefix)
+            with zipfile.ZipFile(payload, "a", zipfile.ZIP_DEFLATED) as archive:
+                archive.writestr("receipt.txt", name * 100)
+            data = payload.getvalue()
+            for split in (False, True):
+                with self.subTest(size=len(prefix), split=split):
+                    parts = (data[:-10], data[-10:]) if split else (data,)
+                    parts += (b"x" * 70000,)
+                    self.assertNotIn(name, b"".join(parts))
+                    path.write_bytes(b"".join(lzma.compress(part) for part in parts))
+                    self.assert_archive_rejected(path, name)
+
+    def test_nested_member_zip_directory_needs_local_header(self):
+        path = self.repo / "evidence.bz2"
+        name = SYNTHETIC_NAMES[0]
+        for restricted in (False, True):
+            payload = io.BytesIO()
+            with zipfile.ZipFile(payload, "w", zipfile.ZIP_DEFLATED) as archive:
+                archive.writestr("receipt.txt", name * 100 if restricted else b"clean")
+            data = payload.getvalue()
+            self.assertNotIn(name, data)
+            directory = bz2.compress(data[archive.start_dir:])
+            with self.subTest(restricted=restricted):
+                path.write_bytes(bz2.compress(data[:archive.start_dir]) + directory)
+                if restricted:
+                    self.assert_archive_rejected(path, name)
+                else:
+                    self.git("add", path.name)
+                    self.assertEqual(self.scan_tracked(), (0, ""))
+                path.write_bytes(directory)
+                self.assertEqual(self.scan_tracked(), (2, "Tracked evidence scan could not complete.\n"))
 
     def test_nested_member_count_exceeds_recursion_limit(self):
         path = self.repo / "evidence.xz"
@@ -434,6 +459,9 @@ class EvidencePathGuard(unittest.TestCase):
         clean = lzma.compress(b"clean receipt")
         name = SYNTHETIC_NAMES[0]
         cases = (
+            ("independent zero", gzip.compress(clean + bytes(4)) + gzip.compress(b"\0note"), (0, "")),
+            ("gzip padding", gzip.compress(gzip.compress(b"clean") + bytes(4)) + gzip.compress(b"\0note"), (0, "")),
+            ("split padding", gzip.compress(clean + bytes(2)) + gzip.compress(bytes(2) + clean), (0, "")),
             ("valid padding", clean + bytes(4) + clean + bytes(8), (0, "")),
             (
                 "stream after padding",
