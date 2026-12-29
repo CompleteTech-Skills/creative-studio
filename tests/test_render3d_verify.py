@@ -111,8 +111,9 @@ class VerificationIntegration(unittest.TestCase):
         self.assertIn('-r requirements-rig-test.txt', requirements)
         self.assertIn('OpenEXR==', requirements)
         self.assertIn('pypng==', requirements)
-        readme = (ROOT / 'README.md').read_text(encoding='utf-8')
-        self.assertIn('requirements-render3d-test.txt', readme)
+        setup = (ROOT / 'docs/setup.md').read_text(encoding='utf-8')
+        row = next(line for line in setup.splitlines() if line.startswith('|') and 'Render3D' in line.split('|')[1])
+        self.assertIn('-r requirements-render3d-test.txt', row.split('|')[2])
         delivery = (ROOT / 'scripts/verify_public_delivery.py').read_text(encoding='utf-8')
         self.assertNotIn('test_render3d_verify', delivery)
 
@@ -498,6 +499,32 @@ class ImageVerification(unittest.TestCase):
                 self.assertAlmostEqual(report['channels']['A']['minimum'],((1<<depth)-1)//2/((1<<depth)-1))
                 self.assertEqual(report['sha256'],hashlib.sha256(path.read_bytes()).hexdigest())
 
+
+    @unittest.skipIf(sys.platform == 'win32', 'POSIX no-follow directory walk')
+    def test_temporary_paths_verify_without_following_nested_symlinks(self):
+        # On macOS also exercise the standard /tmp alias explicitly.
+        directories = (None, '/tmp') if sys.platform == 'darwin' else (None,)
+        for directory in directories:
+            with self.subTest(directory=directory), tempfile.TemporaryDirectory(dir=directory) as temporary:
+                workspace = Path(temporary)
+                fixture = workspace / 'fixture'
+                fixture.mkdir()
+                request, result, root, snapshot, backend = self.scene_result(fixture)
+                settings = request['settings']
+                relative = result['images'][0]['file']['path']
+                options = dict(output=settings['output'], resolution=settings['resolution'])
+                image = verify_image(root / relative, **options)
+                self.assertEqual(image['sha256'], result['images'][0]['file']['sha256'])
+                report = verify_result(request, result, root, snapshot_root=snapshot, expected_backend=backend)
+                self.assertEqual(report['decoded_images'], 2)
+
+                redirect = workspace / 'redirect'
+                redirect.symlink_to(fixture, target_is_directory=True)
+                redirected_root = redirect / root.name
+                with self.assertRaisesRegex(Render3DError, 'captured safely'):
+                    verify_image(redirected_root / relative, **options)
+                with self.assertRaisesRegex(Render3DError, 'inventory could not be verified safely'):
+                    verify_result(request, result, redirected_root, snapshot_root=snapshot, expected_backend=backend)
 
     def test_empty_idat_after_eof_accepts_but_trailing_compressed_data_rejects(self):
         def chunk(kind,payload):

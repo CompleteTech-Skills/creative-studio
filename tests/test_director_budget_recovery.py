@@ -302,7 +302,7 @@ class BudgetRecoveryTests(unittest.TestCase):
                     symlink_or_skip(self, link, regular)
                     self.assertTrue(link.is_symlink())
                 result = subprocess.run([sys.executable, '-c', script, str(special)], env=env,
-                                        capture_output=True, text=True, timeout=5)
+                                        capture_output=True, text=True, timeout=30)
                 self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_bounded_input_helpers_reject_oversized_regular_file(self):

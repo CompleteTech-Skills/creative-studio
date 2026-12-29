@@ -78,11 +78,11 @@ def definitions() -> dict:
                     rest=transform, head=vec, tail=vec, length=positive, roll=num, deform=boolean,
                     mirror=nullable_id, evidence=evidence))
     constraint = obj(dict(schema_version={'const': 1}, id=identifier, bone=identifier,
-                         type={'enum': ['hinge', 'ball', 'swing-twist', 'translation', 'locked',
+                         type={'enum': ['hinge', 'ball', 'swing-twist', 'translation', 'locked', 'scale',
                                         'aim', 'copy-rotation', 'copy-position']},
                          axis=vec, minimum=num, maximum=num, swing=positive, target=identifier,
                          point=vec, influence=dict(type='number', minimum=0, maximum=1),
-                         axes=arr({'enum': [0, 1, 2]}, 1, 3)),
+                         lock_translation_scale=boolean, axes=arr({'enum': [0, 1, 2]}, 1, 3)),
                      ['schema_version', 'id', 'bone', 'type'])
     ik = obj(dict(schema_version={'const': 1}, id=identifier, bones=arr(identifier, 3, 256),
                   solver={'enum': ['two-bone', 'fabrik']}, pole=vec,
@@ -232,7 +232,10 @@ def definitions() -> dict:
     verification_fields = dict(max_vertex_error_m=error_distance, max_joint_error_m=error_distance,
                                compared_vertices=count, tolerance_m=positive,
                                roundtrip_path=text, roundtrip_sha256=digest)
-    blender_export = obj({**blender_fields, **verification_fields}, list(blender_fields))
+    # Blender files can exceed the 32-bit GLB container limit.
+    blender_size = dict(type='integer', minimum=1)
+    blender_warnings = arr(obj(dict(code=text, message=text, expected=blender_size, observed=blender_size)), 1, 16)
+    blender_export = obj({**blender_fields, **verification_fields, 'warnings': blender_warnings}, list(blender_fields))
     blender_export['allOf'] = [{
         'if': {'properties': {'reopened': {'const': True}}},
         'then': {'required': list(verification_fields)},

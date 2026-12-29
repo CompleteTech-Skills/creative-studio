@@ -1,0 +1,31 @@
+{
+  "schema_version": 1,
+  "kind": "botany-vine-spec",
+  "id": "column-ivy",
+  "version": "1.0.0",
+  "seed": 1094,
+  "target": {
+    "type": "mesh",
+    "file": {
+      "path": "column.obj",
+      "sha256": "943ec5b1b37778dad94907443332543cbab5ffe93cef58d845ea694e21ca669b",
+      "bytes": 851
+    },
+    "collider_id": null
+  },
+  "roots_m": [
+    [0.26, 0, 0],
+    [-0.15, 0, 0.22]
+  ],
+  "max_nodes": 3000,
+  "node_step_m": 0.02,
+  "stem_radius_m": 0.004,
+  "standoff_m": 0.006,
+  "stem_spacing_m": 0.03,
+  "branch_probability": 0.06,
+  "phototropism": 0.4,
+  "light_direction": [0, 1, 0],
+  "leaf_probability": 0.5,
+  "tendril_curl_ratio": 0.6,
+  "stem_sides": 6
+}

@@ -57,10 +57,14 @@ def doctor(destination=None, profile=None):
         if profile:
             from profile_spec import load_profile
             from asset_contracts import check_resources
-            selected = load_profile(profile)
-            result['resources'] = check_resources(selected)
-            if set(selected['export']['formats']) & {'cards', 'flipbook', 'craft'} and not result['codecs']['freetype2']:
-                result['errors'].append('Selected profile needs FreeType for readable print labels.')
+            try:
+                selected = load_profile(profile)
+            except ValueError as exc:
+                result['errors'].append('Selected profile cannot be used: ' + str(exc))
+            else:
+                result['resources'] = check_resources(selected)
+                if set(selected['export']['formats']) & {'cards', 'flipbook', 'craft'} and not result['codecs']['freetype2']:
+                    result['errors'].append('Selected profile needs FreeType for readable print labels.')
     except ImportError:
         result['errors'].append('Pillow is missing: python -m pip install Pillow')
     result['optional'] = {'playwright_python': importlib.util.find_spec('playwright') is not None,

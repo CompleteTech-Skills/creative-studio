@@ -443,3 +443,189 @@ class RigImportScaleNoiseTests(unittest.TestCase):
                     head = evaluate_fk(model.skeleton, pose)[child][:3, 3]
                     np.testing.assert_allclose(head, np.asarray(offset)*unit_scale*lengths+[0, 0, shift],
                                                atol=1e-10, rtol=0)
+
+
+class RigMalformedGltfTests(unittest.TestCase):
+    def setUp(self):
+        import struct
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+        self.fixture = ROOT/'examples/rig-3d/robotic/exports/character.glb'
+        data = self.fixture.read_bytes()
+        size = struct.unpack_from('<I', data, 12)[0]
+        self.document = json.loads(data[20:20+size])
+        self.rest = data[20+size:]
+
+    def write_changed(self, change, extension='glb'):
+        import base64
+        import copy
+        import struct
+        doc = copy.deepcopy(self.document)
+        change(doc)
+        path = self.root/('changed.'+extension)
+        if extension == 'gltf':
+            binary_size = struct.unpack_from('<I', self.rest)[0]
+            doc['buffers'][0]['uri'] = 'data:application/octet-stream;base64,' + base64.b64encode(
+                self.rest[8:8+binary_size]).decode('ascii')
+            path.write_text(json.dumps(doc), encoding='utf-8')
+        else:
+            text = json.dumps(doc).encode('utf-8')
+            text += b' ' * (-len(text) % 4)
+            path.write_bytes(b'glTF'+struct.pack('<III', 2, 20+len(text)+len(self.rest), len(text))
+                             +b'JSON'+text+self.rest)
+        return path
+
+    def test_six_independent_malformed_values_and_valid_fixture(self):
+        cases = [
+            ('node', lambda d: d['nodes'].__setitem__(7, []), 'AttributeError'),
+            ('mesh', lambda d: d['meshes'].__setitem__(0, 1.5), 'AttributeError'),
+            ('children', lambda d: d['nodes'][0].update(children=None), 'TypeError'),
+            ('translation', lambda d: d['nodes'][0].update(translation=[0, 0, 'x']), 'ValueError'),
+            ('scale', lambda d: d['nodes'][0].update(scale=[10**400, 1, 1]), 'OverflowError'),
+            ('sampler', lambda d: d['animations'][2]['samplers'].__setitem__(0, {}), 'KeyError'),
+        ]
+        self.assertTrue(load_character_model(self.fixture).clips)
+        for extension in ('glb', 'gltf'):
+            for name, change, error_type in cases:
+                with self.subTest(extension=extension, case=name):
+                    path = self.write_changed(change, extension)
+                    with self.assertRaises(RigError) as caught:
+                        load_character_model(path)
+                    self.assertEqual(caught.exception.report['code'], 'RIG_GLTF_DECODE')
+                    self.assertIn(error_type, str(caught.exception))
+                    self.assertNotIn(str(self.root), str(caught.exception))
+
+    def test_decoder_preserves_typed_and_resource_failures(self):
+        from unittest.mock import patch
+        typed = RigError('RIG_EXISTING', 'existing diagnostic')
+        for error in (typed, OSError('disk failure'), MemoryError('resource exhaustion')):
+            with self.subTest(error=type(error).__name__), patch('rig_import._gltf_model', side_effect=error):
+                with self.assertRaises(type(error)) as caught:
+                    load_character_model(self.fixture)
+                self.assertIs(caught.exception, error)
+
+    def test_cli_error_does_not_publish_changes(self):
+        import shutil
+        import subprocess
+        import sys
+        run = self.root/'robotic'
+        shutil.copytree(ROOT/'examples/rig-3d/robotic', run)
+        path = self.write_changed(lambda d: d['nodes'].__setitem__(7, []))
+        def snapshot():
+            return {str(p.relative_to(run)): p.read_bytes() for p in run.rglob('*') if p.is_file()}
+        before = snapshot()
+        result = subprocess.run([sys.executable, str(ROOT/'scripts/rig.py'), 'animation-import',
+                                 '--run-dir', str(run), '--source', str(path)],
+                                capture_output=True, text=True)
+        self.assertNotEqual(result.returncode, 0)
+        output = json.loads(result.stdout)
+        self.assertFalse(output['ok'])
+        self.assertEqual(output['error']['code'], 'RIG_GLTF_DECODE')
+        self.assertIn('AttributeError', output['error']['message'])
+        self.assertNotIn(str(self.root), output['error']['message'])
+        self.assertNotIn('Traceback', result.stdout+result.stderr)
+        self.assertEqual(snapshot(), before)
+
+    def test_malformed_document_corpus_returns_model_or_typed_error(self):
+        # Each mutation starts from the same valid animated model.
+        cases = []
+        for section in ('nodes', 'meshes', 'skins', 'accessors', 'animations'):
+            for value in (None, [], 1.5, 'invalid', {}):
+                cases.append((section, value))
+        for value in (None, [], 1.5, 'invalid', {'hatchBone': []}):
+            cases.append(('extras', value))
+        for section, value in cases:
+            def change(doc):
+                if section == 'extras':
+                    doc['nodes'][0]['extras'] = value
+                else:
+                    doc[section][0] = value
+            with self.subTest(section=section, value=value):
+                try:
+                    load_character_model(self.write_changed(change))
+                except RigError:
+                    pass
+
+
+class QuantizedRotationTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+
+    def source(self, component, interpolation, keys, *, path='rotation', normalized=True):
+        builder = GltfBuilder()
+        position = builder.accessor([[0, 0, 0], [1, 0, 0], [0, 1, 0]], 'VEC3', bounds=True)
+        times = builder.accessor([0, 1], 'SCALAR', bounds=True)
+        output = builder.accessor(keys, 'VEC4' if path == 'rotation' else 'VEC3', component)
+        if normalized:
+            builder.json['accessors'][output]['normalized'] = True
+        builder.json.update(meshes=[dict(primitives=[dict(attributes=dict(POSITION=position))])],
+                            nodes=[dict(mesh=0)], scenes=[dict(nodes=[0])],
+                            animations=[dict(samplers=[dict(input=times, output=output, interpolation=interpolation)],
+                                             channels=[dict(sampler=0, target=dict(node=0, path=path))])])
+        source = self.root/'source.glb'
+        builder.write(source)
+        return source
+
+    def test_normalized_rotations_roundtrip_and_cubic_tangents(self):
+        from rig_animation import evaluate_animation, validate_animation
+        from rig_gltf import export_gltf
+        for component, maximum, signed in ((5120, 127, True), (5121, 255, False),
+                                           (5122, 32767, True), (5123, 65535, False)):
+            for interpolation in ('LINEAR', 'STEP', 'CUBICSPLINE'):
+                with self.subTest(component=component, interpolation=interpolation):
+                    original = np.array([(-1 if signed else 1), 1, 1, 2])/np.sqrt(7)
+                    encoded = np.rint(original*maximum).astype(int)
+                    values = np.array([[0, 0, 0, maximum], encoded])
+                    tangents = np.array([[0, 1, 2, 3], [4, 5, 6, 7],
+                                         [8, 9, 10, 11], [12, 13, 14, 15]])
+                    if signed:
+                        tangents[0, 0] = -3
+                    rows = np.array([tangents[0], values[0], tangents[1],
+                                     tangents[2], values[1], tangents[3]]) if interpolation == 'CUBICSPLINE' else values
+                    source = self.source(component, interpolation, rows)
+                    rig = create_run(source, self.root/f'run-{component}-{interpolation}')
+                    clip = next(iter(rig.clips.values()))
+                    track = clip['tracks'][0]
+                    validate_animation(rig, clip)
+                    decoded = encoded/maximum
+                    expected = decoded/np.linalg.norm(decoded)
+                    np.testing.assert_allclose(track['values'][1], expected, atol=1e-12)
+                    pose = evaluate_animation(rig, clip, 1)['pose']
+                    np.testing.assert_allclose(pose['bones'][track['target']]['rotation'], expected, atol=1e-12)
+                    if interpolation == 'CUBICSPLINE':
+                        np.testing.assert_array_equal(track['in_tangents'], tangents[[0, 2]]/maximum)
+                        np.testing.assert_array_equal(track['out_tangents'], tangents[[1, 3]]/maximum)
+                    out = self.root/f'export-{component}-{interpolation}.glb'
+                    export_gltf(rig, out, bake=False)
+                    imported = load_character_model(out)
+                    exported_track = next(iter(imported.clips.values()))['tracks'][0]
+                    np.testing.assert_allclose(exported_track['values'][1], expected, atol=1e-7)
+
+    def test_invalid_rotation_keys_and_nonrotation_control(self):
+        from rig_animation import evaluate_animation
+        for component, maximum in ((5120, 127), (5121, 255), (5122, 32767), (5123, 65535)):
+            for bad in ([0, 0, 0, 0], [0, 0, 0, maximum//2], [0, 0, 0, maximum-2]):
+                with self.subTest(component=component, bad=bad):
+                    source = self.source(component, 'LINEAR', [[0, 0, 0, maximum], bad])
+                    with self.assertRaises(RigError) as caught:
+                        rig = create_run(source, self.root/f'bad-{component}-{bad[-1]}')
+                        evaluate_animation(rig, next(iter(rig.clips.values())), .5)
+                    self.assertEqual(caught.exception.report['code'], 'RIG_QUATERNION')
+        source = self.source(5126, 'LINEAR', [[0, 0, 0, 1], [0, 0, 0, .99]], normalized=False)
+        with self.assertRaises(RigError) as caught:
+            rig = create_run(source, self.root/'bad-float')
+            evaluate_animation(rig, next(iter(rig.clips.values())), .5)
+        self.assertEqual(caught.exception.report['code'], 'RIG_QUATERNION')
+        key = np.array([1, 1, 1, 2])/np.sqrt(7)
+        source = self.source(5126, 'LINEAR', [[0, 0, 0, 1], key], normalized=False)
+        rig = create_run(source, self.root/'valid-float')
+        clip = next(iter(rig.clips.values()))
+        evaluate_animation(rig, clip, .5)
+        np.testing.assert_array_equal(clip['tracks'][0]['values'][1], key.astype(np.float32).astype(float))
+        source = self.source(5121, 'LINEAR', [[0, 0, 0], [10, 20, 30]], path='translation')
+        rig = create_run(source, self.root/'translation')
+        track = next(iter(rig.clips.values()))['tracks'][0]
+        np.testing.assert_allclose(track['values'], np.array([[0, 0, 0], [10, 20, 30]])/255)
