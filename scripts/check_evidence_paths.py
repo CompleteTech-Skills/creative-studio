@@ -2,6 +2,7 @@
 """Check local paths in Git history or restricted folder names in the checkout."""
 
 import argparse
+import bz2
 import hashlib
 import io
 import lzma
@@ -98,6 +99,10 @@ FOLDER_DIGESTS = {
     },
 }
 MAX_EXPANDED = 128 * 1024 * 1024
+MAX_ARCHIVE_DEPTH = 8
+XZ_DECODER_MEMORY = 128 * 1024 * 1024
+COMPRESSED_CHUNK_SIZE = 64 * 1024
+XZ_PADDING = re.compile(rb"\0*")
 
 
 def contains_folder(data):
@@ -111,9 +116,15 @@ def contains_folder(data):
     return False
 
 
+def scan_decoded_parts(parts, depth):
+    # Joining supports content split across streams. Inspect individual streams
+    # too, since they can carry nested wrappers or separate ZIP directories.
+    if scan_bytes(b"".join(parts), depth):
+        return True
+    return len(parts) > 1 and any(scan_bytes(part, depth) for part in parts)
+
+
 def scan_gzip(data, depth):
-    # gzip readers concatenate members. A ZIP reader would then see only the
-    # last central directory, so inspect each member and the joined stream.
     parts = []
     remaining = MAX_EXPANDED
     offset = 0
@@ -138,16 +149,57 @@ def scan_gzip(data, depth):
             offset += 1
     if offset < len(data) and not zipfile.is_zipfile(io.BytesIO(data[offset:])):
         raise ValueError("unexpected trailing gzip data")
-    if scan_bytes(b"".join(parts), depth):
-        return True
-    return len(parts) > 1 and any(scan_bytes(part, depth) for part in parts)
+    return scan_decoded_parts(parts, depth)
+
+
+def scan_compressed(data, depth, make_decoder, *, xz_padding=False):
+    if depth > MAX_ARCHIVE_DEPTH:
+        raise ValueError("archive limit")
+    parts = []
+    remaining = MAX_EXPANDED
+    offset = 0
+    while offset < len(data):
+        decoder = make_decoder()
+        part = io.BytesIO()
+        while not decoder.eof:
+            chunk = b""
+            if decoder.needs_input:
+                chunk = data[offset:offset + COMPRESSED_CHUNK_SIZE]
+                if not chunk:
+                    raise ValueError("incomplete compressed stream")
+                offset += len(chunk)
+            expanded = decoder.decompress(chunk, min(COMPRESSED_CHUNK_SIZE, remaining + 1))
+            remaining -= len(expanded)
+            if remaining < 0:
+                raise ValueError("archive limit")
+            part.write(expanded)
+        if part.tell():
+            parts.append(part.getvalue())
+        offset -= len(decoder.unused_data)
+        del decoder
+        if xz_padding:
+            # The XZ format permits multiples of four zero bytes between or
+            # after streams. Any other remaining data must start a new stream.
+            end = XZ_PADDING.match(data, offset).end()
+            if (end - offset) % 4:
+                raise ValueError("invalid XZ padding")
+            offset = end
+    return scan_decoded_parts(parts, depth)
 
 
 def scan_bytes(data, depth=0):
     if contains_folder(data):
         return True
-    if depth > 8 or len(data) > MAX_EXPANDED:
+    if depth > MAX_ARCHIVE_DEPTH or len(data) > MAX_EXPANDED:
         raise ValueError("archive limit")
+    if data.startswith(b"\xfd7zXZ\x00"):
+        return scan_compressed(
+            data, depth + 1,
+            lambda: lzma.LZMADecompressor(format=lzma.FORMAT_XZ, memlimit=XZ_DECODER_MEMORY),
+            xz_padding=True,
+        )
+    if data.startswith(b"BZh"):
+        return scan_compressed(data, depth + 1, bz2.BZ2Decompressor)
     stream = io.BytesIO(data)
     # ZIP detection searches backwards and can select just the last ZIP in a TAR.
     try:

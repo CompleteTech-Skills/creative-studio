@@ -1,11 +1,13 @@
 """Exercise the guard against synthetic files and commits in an isolated Git repository."""
 
 import binascii
+import bz2
 from contextlib import chdir, redirect_stderr
 import gzip
 import hashlib
 import io
 import json
+import lzma
 from pathlib import Path
 import re
 import subprocess
@@ -23,6 +25,7 @@ import check_evidence_paths as guard
 
 
 SYNTHETIC_NAMES = (b"faux-folder", b"mocked-build-evidence-cache")
+XZ_BZIP2_COMPRESSORS = (("xz", lzma.compress), ("bzip2", bz2.compress))
 RECEIPT = "tests/results/synthetic/receipt.log"
 ACCOUNT = "synthetic-operator"
 LINUX = "/home/" + ACCOUNT + "/artifact"
@@ -191,6 +194,125 @@ class EvidencePathGuard(unittest.TestCase):
         self.git("add", path.name)
         with patch.object(guard, "MAX_EXPANDED", 1024):
             self.assertEqual(self.scan_tracked(), (2, "Tracked evidence scan could not complete.\n"))
+
+    def test_tracked_scan_checks_xz_bzip2_tar_members(self):
+        path = self.repo / "evidence.bin"
+        name = SYNTHETIC_NAMES[0]
+        for codec, compress in XZ_BZIP2_COMPRESSORS:
+            for content, expected in (
+                (b"clean", (0, "")),
+                (name, (1, "Tracked file contains a restricted folder name.\n")),
+            ):
+                with self.subTest(codec=codec, status=expected[0]):
+                    nested = io.BytesIO()
+                    with zipfile.ZipFile(nested, "w", zipfile.ZIP_DEFLATED) as archive:
+                        archive.writestr("receipt.txt", content)
+                    receipt = nested.getvalue()
+                    self.assertNotIn(name, receipt)
+
+                    payload = io.BytesIO()
+                    with tarfile.open(fileobj=payload, mode="w") as archive:
+                        member = tarfile.TarInfo("receipt.zip")
+                        member.size = len(receipt)
+                        archive.addfile(member, io.BytesIO(receipt))
+                    compressed = compress(payload.getvalue())
+                    self.assertNotIn(name, compressed)
+                    path.write_bytes(compressed)
+                    self.git("add", path.name)
+                    self.assertEqual(self.scan_tracked(), expected)
+
+    def test_tracked_scan_checks_xz_bzip2_concatenated_and_combined_streams(self):
+        path = self.repo / "evidence.bin"
+        name = SYNTHETIC_NAMES[0]
+        payload = io.BytesIO()
+        with tarfile.open(fileobj=payload, mode="w") as archive:
+            member = tarfile.TarInfo("receipt.txt")
+            member.size = len(name)
+            archive.addfile(member, io.BytesIO(name))
+        tar_data = payload.getvalue()
+        split = tar_data.index(name) + len(name) // 2
+        cases = (
+            ("later stream", (b"clean", tar_data)),
+            ("split TAR", (tar_data[:split], tar_data[split:])),
+            ("nested gzip stream", (b"clean prefix", gzip.compress(name, mtime=0), b"clean suffix")),
+            ("buffered output", (bytes(70 * 1024) + name,)),
+        )
+        for codec, compress in XZ_BZIP2_COMPRESSORS:
+            for case, parts in cases:
+                with self.subTest(codec=codec, case=case):
+                    path.write_bytes(b"".join(compress(part) for part in parts))
+                    self.assertNotIn(name, path.read_bytes())
+                    self.git("add", path.name)
+                    self.assertEqual(
+                        self.scan_tracked(),
+                        (1, "Tracked file contains a restricted folder name.\n"),
+                    )
+
+    def test_tracked_scan_checks_xz_bzip2_stream_padding(self):
+        path = self.repo / "evidence.bin"
+        clean = lzma.compress(b"clean receipt")
+        name = SYNTHETIC_NAMES[0]
+        cases = (
+            ("valid padding", clean + bytes(4) + clean + bytes(8), (0, "")),
+            (
+                "stream after padding",
+                clean + bytes(4) + lzma.compress(name) + bytes(8),
+                (1, "Tracked file contains a restricted folder name.\n"),
+            ),
+            ("invalid padding", clean + bytes(5), (2, "Tracked evidence scan could not complete.\n")),
+        )
+        for case, data, expected in cases:
+            with self.subTest(case=case):
+                path.write_bytes(data)
+                self.git("add", path.name)
+                self.assertEqual(self.scan_tracked(), expected)
+
+    def test_tracked_scan_reports_malformed_xz_bzip2_privately(self):
+        path = self.repo / "evidence.bin"
+        for codec, compress in XZ_BZIP2_COMPRESSORS:
+            valid = compress(b"clean receipt")
+            corrupt = bytearray(valid)
+            corrupt[6:12] = b"\xff" * 6
+            cases = (
+                ("corrupt stream", corrupt),
+                ("truncated stream", valid[:-1]),
+                ("truncated later stream", valid + valid[:-1]),
+            )
+            for case, data in cases:
+                with self.subTest(codec=codec, case=case):
+                    path.write_bytes(data)
+                    self.git("add", path.name)
+                    self.assertEqual(self.scan_tracked(), (2, "Tracked evidence scan could not complete.\n"))
+
+    def test_tracked_scan_limits_xz_bzip2_expansion_per_wrapper(self):
+        path = self.repo / "evidence.bin"
+        cases = (
+            ((1024,), (0, "")),
+            ((512, 512), (0, "")),
+            ((1025,), (2, "Tracked evidence scan could not complete.\n")),
+            ((700, 700), (2, "Tracked evidence scan could not complete.\n")),
+        )
+        for codec, compress in XZ_BZIP2_COMPRESSORS:
+            for sizes, expected in cases:
+                with self.subTest(codec=codec, sizes=sizes):
+                    path.write_bytes(b"".join(compress(bytes(size)) for size in sizes))
+                    self.git("add", path.name)
+                    with patch.object(guard, "MAX_EXPANDED", 1024):
+                        self.assertEqual(self.scan_tracked(), expected)
+
+    def test_tracked_scan_limits_xz_bzip2_nesting(self):
+        path = self.repo / "evidence.bin"
+        for codec, compress in XZ_BZIP2_COMPRESSORS:
+            with self.subTest(codec=codec):
+                payload = b"clean receipt"
+                for _ in range(8):
+                    payload = compress(payload)
+                path.write_bytes(payload)
+                self.git("add", path.name)
+                self.assertEqual(self.scan_tracked(), (0, ""))
+
+                path.write_bytes(compress(payload))
+                self.assertEqual(self.scan_tracked(), (2, "Tracked evidence scan could not complete.\n"))
 
     def test_tracked_scan_checks_zip_after_gzip(self):
         name = SYNTHETIC_NAMES[0]

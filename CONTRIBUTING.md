@@ -117,9 +117,12 @@ The tests also scan every tracked text file for local paths. Run
 `python scripts/check_evidence_paths.py --tracked HEAD` to check a commit.
 
 The evidence path guard also supports `python scripts/check_evidence_paths.py --tracked`
-to scan tracked working-tree files for restricted folder names, including raw binary
-content and ZIP, TAR and gzip members. It checks symbolic link targets as text
-and scans submodule entries by name. Zstandard-compressed Blender data needs a
+to scan tracked working-tree files for restricted folder names in raw binary
+content, ZIP and TAR members, and gzip, XZ and bzip2 streams. It uses the Python
+standard library and applies limits to archive expansion and nesting. The guard
+reports an incomplete scan if a recognized stream is corrupt or truncated or if
+an archive exceeds either limit. It checks symbolic link targets as text and
+scans submodule entries by name. Zstandard-compressed Blender data needs a
 separate decompression check; the standard-library guard cannot inspect it.
 
 The existing workflow files define independent 2D, rig/native and Model3D gates.
