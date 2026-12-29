@@ -98,6 +98,13 @@ class Rig2DBridgeTests(unittest.TestCase):
             self.rig=fixture(self.home,name='textured')
         result=self.render('textured-bridge',job='base',camera='front')
         info=bridge.verify_bridge(self.rig.root,result['path'],expected_sha256=result['sha256'])
+        for module in ('rig_import.py','rig_load_limits.py'):
+            with self.subTest(module=module):
+                def changed_hash(path):
+                    return '0'*64 if Path(path).name==module else sha256(path)
+                with patch.object(bridge,'sha256',side_effect=changed_hash), self.assertRaises(RigError) as error:
+                    bridge.verify_bridge(self.rig.root,result['path'],expected_sha256=result['sha256'])
+                self.assertEqual(error.exception.report['code'],'RIG_BRIDGE_STALE')
         self.assertIn('TEXCOORD_0',info['renderer']['materials'])
         self.assertIn('nearest',info['renderer']['materials'])
         with Image.open(Path(result['path'])/info['frames'][0]['path']) as frame:

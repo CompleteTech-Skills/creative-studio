@@ -36,7 +36,8 @@ RENDERER = {
 
 def _renderer():
     return dict(RENDERER, implementation_sha256=hash_object({name:sha256(Path(__file__).with_name(name))
-        for name in ('rig_render.py','rig_animation.py','rig_skinning.py','lookdev_textures.py')}))
+        for name in ('rig_render.py','rig_animation.py','rig_skinning.py','lookdev_textures.py',
+                     'rig_import.py','rig_load_limits.py')}))
 
 
 def _capture(root, name, limit):
