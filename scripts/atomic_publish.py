@@ -163,7 +163,10 @@ def rename_no_replace_at(source_fd, source_name, destination_fd, destination_nam
 
 def windows_private_stage_supported():
     """Whether the separate native Windows handle-pinning adapter exists."""
-    from atomic_windows import supported
+    if __package__:
+        from .atomic_windows import supported
+    else:
+        from atomic_windows import supported
     return supported()
 
 
@@ -174,7 +177,10 @@ def windows_private_stage(parent, **policies):
     is active, finish all I/O, then publish the held payload through its method.
     This additive platform adapter does not alter the POSIX staging defaults.
     """
-    from atomic_windows import private_stage
+    if __package__:
+        from .atomic_windows import private_stage
+    else:
+        from atomic_windows import private_stage
     return private_stage(parent, **policies)
 
 
@@ -361,8 +367,25 @@ def _registered_directory(path):
             yield descriptor
 
 
+def macos_system_path(path):
+    """Canonicalize a known macOS top-level alias in an absolute path."""
+    if sys.platform != 'darwin' or path.anchor != '/' or len(path.parts) < 2:
+        return path
+    first, *tail = path.parts[1:]
+    if first not in ('etc', 'tmp', 'var'):
+        return path
+    target = Path('/private') / first
+    try:
+        link = os.readlink('/' + first)
+    except OSError:
+        return path
+    if link in (str(target), str(target.relative_to('/'))):
+        return target.joinpath(*tail)
+    return path
+
+
 @contextmanager
-def _pinned_directory_common(path):
+def _pinned_directory_common(path, *, search_only=False):
     """Open every existing path component without following symbolic links.
 
     The borrowed descriptor is valid only inside this context. Do not call
@@ -376,11 +399,18 @@ def _pinned_directory_common(path):
     path = Path(path).absolute()
     if any(part == '..' for part in path.parts):
         raise ValueError('pinned directory path must not contain parent traversal')
-    descriptor = os.open('/', os.O_RDONLY | os.O_DIRECTORY)
+    path = macos_system_path(path)
+    # Traversal needs only search permission. The leaf stays readable by default.
+    parts = path.parts[1:]
+    search = getattr(os, 'O_PATH', getattr(os, 'O_SEARCH', os.O_RDONLY))
+    flags = os.O_DIRECTORY | os.O_NOFOLLOW
+    leaf_access = search if search_only else os.O_RDONLY
+    descriptor = os.open('/', flags | (search if parts else leaf_access))
     error = None
     try:
-        for part in path.parts[1:]:
-            child = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=descriptor)
+        for index, part in enumerate(parts, 1):
+            access = leaf_access if index == len(parts) else search
+            child = os.open(part, flags | access, dir_fd=descriptor)
             previous, descriptor = descriptor, child
             # Transfer ownership before closing: even if close reports failure,
             # the new descriptor is closed and the old one is never retried.
@@ -408,8 +438,11 @@ def pinned_directory(path):
 
 
 @contextmanager
-def pinned_directory_fd(path):
+def pinned_directory_fd(path, *, search_only=False):
     """Lend a parent directory FD on POSIX without requiring procfs paths.
+
+    Set search_only for relative operations that need neither listing nor
+    syncing the parent. This uses O_PATH or O_SEARCH where available.
 
     The single canonical no-follow component walk is shared with the existing
     Linux adapter. Callers retain descriptor-relative I/O on macOS; this does not
@@ -417,7 +450,7 @@ def pinned_directory_fd(path):
     """
     if not private_stage_fd_supported():
         raise OSError(errno.ENOTSUP, 'descriptor-only parent pinning is unavailable')
-    with _pinned_directory_common(path) as descriptor:
+    with _pinned_directory_common(path, search_only=search_only) as descriptor:
         yield descriptor
 
 

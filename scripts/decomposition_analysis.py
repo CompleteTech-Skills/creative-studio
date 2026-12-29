@@ -18,7 +18,7 @@ import sys
 import tempfile
 import time
 
-from asset_contracts import hash_object, MAX_SOURCE_BYTES
+from asset_contracts import hash_object, parse_input_json, resolve_input_parent, MAX_SOURCE_BYTES
 from character_decomposition import (_annotation, load_decomposition, MAX_JSON_BYTES,
                                      rebuild_from_annotation)
 from decomposition_spec import (ANNOTATION_SCHEMA, HASH, TEXT, NOTE, BOOLEAN,
@@ -114,6 +114,7 @@ _WINDOWS_RECORD_IO = sys.platform == 'win32'
 
 def _record_bytes(path, maximum=MAX_RESPONSE_BYTES):
     """Read admitted regular bytes; analysis JSON retains its default8MiB quota."""
+    from asset_library import _owned_stream
     if type(maximum) is not int or not 1 <= maximum <= 200_000_000:
         raise ValueError('invalid regular-file byte bound')
     try:
@@ -125,7 +126,7 @@ def _record_bytes(path, maximum=MAX_RESPONSE_BYTES):
             descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     except OSError as exc:
         raise ValueError('analysis record cannot be opened safely: ' + str(path)) from exc
-    with os.fdopen(descriptor, 'rb') as stream:
+    with _owned_stream(descriptor) as stream:
         info = os.fstat(stream.fileno())
         if not stat.S_ISREG(info.st_mode) or info.st_size > maximum:
             raise ValueError('analysis record must be a bounded regular file: ' + str(path))
@@ -140,6 +141,15 @@ def _record_sha(path, maximum=MAX_RESPONSE_BYTES):
 
 
 def _record_json(path):
+    return _parse_record_json(_record_bytes(path))
+
+
+def _canonical_annotation(root, manifest):
+    path = safe_path(root, manifest['annotation']['path'])
+    return _parse_record_json(_record_bytes(path, MAX_JSON_BYTES))
+
+
+def _parse_record_json(data):
     def unique(pairs):
         result = {}
         for key, value in pairs:
@@ -148,7 +158,7 @@ def _record_json(path):
             result[key] = value
         return result
     try:
-        return json.loads(_record_bytes(path).decode('utf-8'), object_pairs_hook=unique,
+        return json.loads(data.decode('utf-8'), object_pairs_hook=unique,
             parse_constant=lambda value: (_ for _ in ()).throw(ValueError('nonfinite JSON number')))
     except (json.JSONDecodeError, UnicodeError, RecursionError) as exc:
         raise ValueError('invalid analysis JSON: ' + str(exc)) from exc
@@ -347,7 +357,7 @@ def prepare(root, backend, *, enabled=False, taxonomy=None, prompt='', max_secon
     # Applying this exact analysis changes the manifest revision. Repeating the
     # high-level analyze command must still reuse that accepted result instead
     # of spending another detector/provider call on its own output revision.
-    annotation = _record_json(safe_path(root, manifest['annotation']['path']))
+    annotation = _canonical_annotation(root, manifest)
     previous_id = annotation.get('extensions', {}).get('decomposition_analysis', {}).get('job')
     if previous_id:
         previous_job = _job(root, previous_id)
@@ -570,16 +580,36 @@ def _validated_response(root, identifier, response):
     return normalized
 
 
+def _is_fixed_worker_response(path, expected):
+    """Match the fixed worker receipt, expanding a Windows 8.3 leaf without following links."""
+    if sys.platform != 'win32':
+        return path == expected
+    if not path.name:
+        return False
+    import ntpath
+    from asset_library import _windows_long_leaf_path, _windows_source_path
+    expanded = _windows_long_leaf_path(os.fspath(path))
+    leaf = ntpath.basename(expanded)
+    candidate = path.with_name(leaf) if leaf and leaf not in ('.', '..') else path
+    return _windows_source_path(os.fspath(candidate)) == _windows_source_path(os.fspath(expected))
+
+
 def ingest(root, identifier, response_path):
     job = _job(root, identifier)
     status(root, identifier)
     path = Path(response_path)
-    if path.is_symlink() or not path.is_file() or path.stat().st_size > MAX_RESPONSE_BYTES:
-        raise ValueError('analysis response must be a bounded regular JSON file')
+    path = resolve_input_parent(path, 'analysis response') / path.name
     request = _record_json(job / 'request.json')
-    if request['backend'] == 'opencv-haar' and path.resolve() != (job / 'worker-response.json').resolve():
-        raise ValueError('local responses must come from the fixed worker; use external backend for imports')
-    response = _record_json(path)
+    if request['backend'] == 'opencv-haar':
+        expected = job.resolve() / 'worker-response.json'
+        if not _is_fixed_worker_response(path, expected):
+            raise ValueError('local responses must come from the fixed worker; use external backend for imports')
+        path = expected
+    try:
+        payload = _record_bytes(path)
+    except (OSError, ValueError):
+        raise ValueError('analysis response must be a bounded regular JSON file') from None
+    response = parse_input_json(payload, 'analysis response', MAX_RESPONSE_BYTES, allow_utf8_bom=False)
     _validated_response(root, identifier, response)
     state = _record_json(job / 'state.json')
     if state['status'] in ('cancelled', 'applied') or (job / 'cancel').exists():
@@ -677,7 +707,7 @@ def apply(root, identifier):
     current = load_decomposition(root)
     # Recover a crash after the atomic decomposition replacement but before the
     # job state acknowledgement without creating another revision.
-    current_annotation = _record_json(safe_path(root, current['annotation']['path']))
+    current_annotation = _canonical_annotation(root, current)
     if current_annotation.get('extensions', {}).get('decomposition_analysis') != evidence:
         if _record_sha(Path(root) / 'decomposition.json', MAX_JSON_BYTES) != info['request']['base_manifest_sha256']:
             raise ValueError('decomposition changed since analysis request; preserve reviewer edits')

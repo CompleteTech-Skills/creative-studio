@@ -91,6 +91,8 @@ WINDOWS_POSIX_ONLY_STORYBOARD_TESTS = (
     'test_storyboard_sheet.StoryboardTest.test_fifo_inputs_do_not_block',
     'test_storyboard_sheet.StoryboardTest.test_replacement_with_symlink_is_rejected',
 )
+WINDOWS_NO_SYMLINK_PRIVILEGE = (
+    'test_vector_clip2d_contracts.CommandTests.test_symbolic_links_and_link_loops_are_refused')
 WINDOWS_NO_FIFO = (
     'test_style_catalog.CatalogIntegrityTests.'
     'test_loader_rejects_named_pipes_without_blocking')
@@ -302,6 +304,7 @@ def run_tests(destination, *, scope='2d', workers=None, directory=TESTS,
     if os.name == 'nt':
         allowed.update(WINDOWS_POSIX_ONLY_PARTICLE_TESTS)
         allowed.update(WINDOWS_POSIX_ONLY_STORYBOARD_TESTS)
+        allowed.add(WINDOWS_NO_SYMLINK_PRIVILEGE)
         if not hasattr(os, 'mkfifo'):
             allowed.add(WINDOWS_NO_FIFO)
     unexpected = [item for item in skipped if item['test'] not in allowed]
