@@ -109,6 +109,10 @@ def _storage_limit(budgets):
     return min(256*1024**2,budgets['cache_bytes'],budgets['temporary_bytes'])
 
 
+def _storage_fits(total,input_bytes,budgets):
+    return total<=_storage_limit(budgets) and total+input_bytes<=budgets['temporary_bytes']
+
+
 def _verify_resources(records,budgets):
     timeout=min(180,budgets['timeout_seconds'])
     memory=min(2*1024**3,budgets['memory_bytes'])
@@ -159,7 +163,10 @@ def verify_cache(root, *, expected_world_sha256=None):
         reader=Snapshot()
         world=core.parse(reader.read('world.json',1024*1024));settings=core.parse(reader.read('liquid-settings.json',1024*1024))
         world,settings=admit(world,settings)
-        core.require(total<=_storage_limit(world['budgets']) and
+        inputs={name[len('inputs/'):]:value for name,value in payloads.items() if name.startswith('inputs/')}
+        input_bytes=sum(map(len,inputs.values()))
+        core.require(inputs and input_bytes<=core.MAX_INPUT_BYTES,'PHYSICS_CACHE_CORRUPT','Invalid liquid source inventory.')
+        core.require(_storage_fits(total,input_bytes,world['budgets']) and
             len(manifest_bytes)<=world['budgets']['bake_file_bytes'] and
             all(entry['bytes']<=world['budgets']['bake_file_bytes'] for entry in files),
             'PHYSICS_CACHE_CORRUPT','Liquid cache exceeds admitted world storage limits.')
@@ -180,8 +187,6 @@ def verify_cache(root, *, expected_world_sha256=None):
             core.digest(core.canonical(settings))==manifest['settings_sha256'] and
             (expected_world_sha256 is None or expected_world_sha256==manifest['world_sha256']),
             'PHYSICS_CACHE_CORRUPT','Liquid world or settings identity differs.')
-        inputs={name[len('inputs/'):]:value for name,value in payloads.items() if name.startswith('inputs/')}
-        core.require(inputs and sum(map(len,inputs.values()))<=core.MAX_INPUT_BYTES,'PHYSICS_CACHE_CORRUPT','Invalid liquid source inventory.')
         with core._temporary_workspace(prefix='hatch-liquid-source-') as private:
             for name,value in inputs.items():core._write(private/name,value)
             bundle,meshes,_,_=core._source_admission(private,world,core.path_name(manifest['project_manifest']))
@@ -270,7 +275,7 @@ def verify_cache(root, *, expected_world_sha256=None):
                         core.require(rendered.format=='PNG' and rendered.size==(settings['render_size'],)*2,
                             'PHYSICS_CACHE_CORRUPT','Native liquid render has incorrect format or dimensions.')
                         rendered.load()
-                        if visible_obstacles or geometry['samples'][frame]['triangle_count']:
+                        if visible_obstacles or not geometry['samples'][frame]['empty_frame']:
                             core.require(any(low!=high for low,high in rendered.convert('RGB').getextrema()),
                                 'PHYSICS_CACHE_CORRUPT','Native liquid render is blank.')
                 except (OSError,ValueError,Image.DecompressionBombError) as exc:
@@ -387,7 +392,7 @@ def simulate(world, source_payloads, destination, *, settings, executable=None, 
         manifest_bytes=core.canonical(manifest)
         total=len(manifest_bytes)+sum(x['bytes'] for x in manifest['files'])
         # verify_cache copies the retained inputs to a private source directory.
-        core.require(total<=limit and total+input_bytes<=budgets['temporary_bytes'] and
+        core.require(_storage_fits(total,input_bytes,budgets) and
             len(manifest_bytes)<=budgets['bake_file_bytes'] and
             all(x['bytes']<=budgets['bake_file_bytes'] for x in manifest['files']),
             'PHYSICS_RESOURCE_LIMIT','Liquid output exceeds admitted storage limits.')

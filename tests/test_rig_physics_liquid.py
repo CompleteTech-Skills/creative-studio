@@ -670,6 +670,43 @@ class LiquidAdmissionAndCacheTests(unittest.TestCase):
                 self._reject(root,manifest,'Invalid native liquid PNG')
 
     @unittest.skipUnless(os.name=='posix','Liquid cache inspection requires POSIX')
+    def test_collinear_bobj_does_not_allow_blank_render(self):
+        from PIL import Image
+        for prefix in ('','replay-'):
+            with self.subTest(prefix=prefix),self._cache(container=False) as (root,manifest):
+                world=core.parse((root/'world.json').read_bytes())
+                points=[[0,0,0],[.125,0,0],[.25,0,0]]
+                faces=[[0,1,2]]
+                bobj=root/'cache/mesh/fluid_mesh_0002.bobj.gz'
+                bobj.write_bytes(encoded(points,faces))
+                for sample_prefix in ('','replay-'):
+                    path=root/(sample_prefix+'mesh-samples.json')
+                    samples=core.parse(path.read_bytes())
+                    sample=next(x for x in samples['samples'] if x['frame']==1)
+                    sample['vertices']=canonical_vertices(dict(vertices=points),world['components'][0])
+                    sample['vertices'][1][1]+=1e-6
+                    sample['triangles']=faces
+                    path.write_bytes(core.canonical(samples))
+                    report_path=root/('replay-report.json' if sample_prefix else 'liquid-report.json')
+                    report=core.parse(report_path.read_bytes())
+                    report['samples_sha256']=core.digest(path.read_bytes())
+                    if not sample_prefix:report['bobj_sha256']['1']=core.digest(bobj.read_bytes())
+                    report_path.write_bytes(core.canonical(report))
+                # The same matched geometry is valid with nonblank renders.
+                (root/'liquid-cache.json').unlink()
+                manifest['files']=core._inventory(root)
+                core._write(root/'liquid-cache.json',core.canonical(manifest))
+                verify_cache(root)
+                png=root/f'{prefix}frame-0001.png'
+                with Image.open(png) as image:blank=Image.new('RGB',image.size)
+                blank.save(png)
+                report_path=root/('replay-report.json' if prefix else 'liquid-report.json')
+                report=core.parse(report_path.read_bytes())
+                report['png_sha256']['1']=core.digest(png.read_bytes())
+                report_path.write_bytes(core.canonical(report))
+                self._reject(root,manifest,'Invalid native liquid PNG')
+
+    @unittest.skipUnless(os.name=='posix','Liquid cache inspection requires POSIX')
     def test_matching_png_digest_still_requires_correct_dimensions(self):
         from PIL import Image
         with self._cache() as (root,manifest):
@@ -1208,11 +1245,15 @@ class LiquidAdmissionAndCacheTests(unittest.TestCase):
             with self.subTest(key=key),self._cache(world_override=lambda w:w['budgets'].update({key:200000})) as (root,manifest):
                 path=root/'liquid-cache.json'
                 size=sum(entry['bytes'] for entry in manifest['files'])
-                path.write_bytes(path.read_bytes().ljust(200000-size))
+                inputs=sum(entry['bytes'] for entry in manifest['files'] if entry['path'].startswith('inputs/'))
+                copy_bytes=inputs if key=='temporary_bytes' else 0
+                path.write_bytes(path.read_bytes().ljust(200000-size-copy_bytes))
                 verify_cache(root)
                 path.write_bytes(path.read_bytes()+b' ')
-                with self.assertRaisesRegex(core.BackendError,'storage limits'):
-                    verify_cache(root)
+                with patch.object(core,'_temporary_workspace') as workspace:
+                    with self.assertRaisesRegex(core.BackendError,'storage limits'):
+                        verify_cache(root)
+                    workspace.assert_not_called()
 
     @unittest.skipUnless(os.name=='posix','Liquid cache inspection requires POSIX')
     def test_manifest_file_limit_on_verification(self):

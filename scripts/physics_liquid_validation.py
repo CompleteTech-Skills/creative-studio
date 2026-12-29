@@ -189,6 +189,8 @@ def verify_geometry(reader,world,*,vdb_sha256,bobj_sha256,require_replay=True):
         core.require(vdb_sha256[str(frame)]==core.digest(data),
             'PHYSICS_CACHE_CORRUPT','Liquid OpenVDB digest differs: '+volume)
         validate_vdb(data)
+        # Render visibility follows the full sampled topology, before area filtering.
+        empty_frame=not mesh['triangles'] and not sample['triangles'] and (replay is None or not replay[frame]['triangles'])
         # Filter independently so rounding in one mesh cannot make the other move.
         vertices,triangles=_surface(vertices,mesh['triangles'],local=mesh['vertices'])
         evaluated,faces=_surface(sample['vertices'],sample['triangles'])
@@ -198,7 +200,7 @@ def verify_geometry(reader,world,*,vdb_sha256,bobj_sha256,require_replay=True):
         geometry_sha256=_surface_digest(vertices,triangles)
         evaluated_digests.add(_surface_digest(evaluated,faces))
         reports.append(dict(frame=frame,mesh_sha256=mesh_sha256,geometry_sha256=geometry_sha256,
-            native_vertex_error=error,**measurements(vertices,triangles)))
+            native_vertex_error=error,empty_frame=empty_frame,**measurements(vertices,triangles)))
     core.require(nontrivial,'PHYSICS_OUTPUT_MISSING','Native liquid never produced a nontrivial surface.')
     core.require(len({r['geometry_sha256'] for r in reports})>1,'PHYSICS_OUTPUT_MISSING','Native liquid mesh did not evolve.')
     core.require(len(evaluated_digests)>1,
