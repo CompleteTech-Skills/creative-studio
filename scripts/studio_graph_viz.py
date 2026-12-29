@@ -62,10 +62,25 @@ def _family(kind):
             'lookdev' if kind in lookdev_contracts.KINDS else None)
 
 
+def _manifest_limit(family):
+    """Return the owner's source byte limit and error code for a manifest family."""
+    return {
+        'asset-library': (asset_library_contracts.MAX_MANIFEST_BYTES, 'LIBRARY_LIMIT'),
+        'director': (director_contracts.MAX_BYTES, 'DIRECTOR_LIMIT'),
+        'lookdev': (lookdev_contracts.MAX_RESOURCE_BYTES, 'LOOKDEV_LIMIT'),
+        'scene3d': (scene3d_contracts.MAX_DOCUMENT_BYTES, 'SCENE3D_CONTRACT'),
+    }.get(family)
+
+
 def _decode_manifest(payload):
-    """Decode JSON normally; re-decode Scene3D manifests with rounding markers."""
+    """Decode JSON normally; check the owner's byte limit and Scene3D rounding."""
     value = decode_json(payload)
     family = _family(value.get('kind')) if isinstance(value, dict) else None
+    limit = _manifest_limit(family)
+    if limit is not None:
+        max_bytes, code = limit
+        require(len(payload) <= max_bytes, code, f'Manifest exceeds the {max_bytes}-byte bound.',
+                stage='studio-graph')
     if family == 'scene3d':
         value = decode_json(payload, mark_rounded_integers=True)
     return value, family
@@ -202,11 +217,16 @@ class _Graph:
         else:
             owner = model3d_contracts if family == 'model3d' else _opencad()
             owner.validate_contract(value)
-            made = OUTPUTS.get(kind, ())
-            # Both owners list files in the shared Model3D file shape; OpenCAD omits media_type.
-            for item in _files({name: child for name, child in value.items() if name not in made}):
+            if kind == 'opencad-build':
+                inputs = ([value['spec']] if value['spec'] is not None else []) + [value['source']['file']] + value['dependencies']
+                outputs = [artifact['file'] for artifact in value['artifacts']]
+            else:
+                made = OUTPUTS.get(kind, ())
+                inputs = _files({name: child for name, child in value.items() if name not in made})
+                outputs = _files([value[name] for name in made])
+            for item in inputs:
                 self.uses(key, item)
-            for item in _files([value[name] for name in made]):
+            for item in outputs:
                 self.makes(key, item)
         # A library version keeps its id in its identity; Director requests and results have only a method.
         name = value.get('id') or value.get('identity', {}).get('id') or value.get('method')
@@ -280,7 +300,8 @@ class _Graph:
             node['sha256'], payload = self.read(key[1], profile)
             node['status'] = 'verified'
             value, family = (None, None) if payload is None else _decode_manifest(payload)
-            if family is not None and (family != 'opencad' or _opencad() is not None):
+            if family is not None and (family != 'opencad' or
+                                       (value['kind'] == 'opencad-build' and _opencad() is not None)):
                 self.expand(key, value)
         except (OSError, ValueError, ArithmeticError, RecursionError) as exc:
             code = exc.report['code'] if isinstance(exc, RigError) else ''
@@ -372,7 +393,7 @@ class _Graph:
 
 
 def _files(value):
-    """Yield every declared file of a validated Model3D or OpenCAD record."""
+    """Yield file-shaped records from a validated manifest."""
     if isinstance(value, dict):
         if value.keys() - {'media_type'} == {'path', 'sha256', 'bytes'}:
             yield value

@@ -48,6 +48,30 @@ class Rig2DBridgeTests(unittest.TestCase):
         data=hatch.manifest(self.run)
         hatch.record_base_review(self.run,data,'Synthetic gate setup; no production visual approval.',True)
 
+    def test_base_import_uses_admitted_descriptor_and_verified_inputs(self):
+        import source_interface
+
+        result=self.render('base-snapshot',job='base')
+        read_input_at=source_interface.read_input_at
+
+        def replace_after_read(path,label):
+            snapshot=read_input_at(path,label)
+            Path(path).write_bytes(b'{}')
+            return snapshot
+
+        with patch.object(source_interface,'read_input_at',side_effect=replace_after_read) as read, \
+             patch.object(source_interface,'import_source',wraps=source_interface.import_source) as handoff, \
+             patch.object(hatch,'select_base',wraps=hatch.select_base) as select, \
+             patch.object(hatch,'inputs',wraps=hatch.inputs) as inputs:
+            bridge.import_bridge(self.rig.root,result['path'],self.run,expected_sha256=result['sha256'],
+                                 note='Synthetic base snapshot test.')
+        read.assert_called_once()
+        for call in (select.call_args,inputs.call_args):
+            self.assertIs(call.kwargs['profile'],handoff.call_args.kwargs['verified_profile'])
+            self.assertIs(call.kwargs['request'],handoff.call_args.kwargs['verified_request'])
+        receipt=hatch.job_for(hatch.manifest(self.run),'base')['import_receipt']
+        self.assertEqual(receipt['descriptor_sha256'],result['manifest']['descriptor_sha256'])
+
     def test_real_triangle_frames_import_with_exact_timing_and_portable_lineage(self):
         self.base();result=self.render('motion-render')
         info=result['manifest']

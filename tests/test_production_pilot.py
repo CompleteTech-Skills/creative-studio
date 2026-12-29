@@ -21,6 +21,7 @@ REPOSITORY = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPOSITORY/"scripts"))
 from production_contracts import load_project
 from production_demo import build_pilot, original_provenance
+from production_foley import cue_sheet
 from production_performance import evaluate_track
 from production_render import AssetCache, evaluate_frame, file_hash, render_frame, render_layer, transform_point
 from production_sources import restore_source_bundle
@@ -214,6 +215,14 @@ class ProductionPilotTests(unittest.TestCase):
         lifted = evaluate_frame(self.bundle, "arrival", 30)["instances"]["milo"]
         self.assertLess(lifted["components"]["leg-right"]["anchors"]["sole"][1],
                         earlier["components"]["leg-right"]["anchors"]["sole"][1]-5)
+
+    def test_departure_foley_begins_when_the_left_feet_land(self):
+        sheet, _ = cue_sheet(self.bundle, shot_id="departure", seed=7)
+        departure = sheet["shots"]["departure"]
+        opening = [(cue["frame"], cue["instance"], cue["component"], cue["anchor"])
+                   for cue in departure["cues"] if cue["frame"] <= 14]
+        self.assertEqual([(14, "milo", "leg-left", "sole"), (14, "luma", "leg-left", "sole")], opening)
+        self.assertIs(departure["audio"][0]["provenance"]["fixture"], False)
 
     def test_shared_handoff_is_exact_and_discontinuous_tampering_fails(self):
         target = read_json(self.root/"evidence/authored-geometry.json")["position"]

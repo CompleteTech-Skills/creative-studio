@@ -1,5 +1,6 @@
 """Offline native import with real Khronos validation and canonical reopening."""
 from io import BytesIO
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
 import os
@@ -7,6 +8,7 @@ from pathlib import Path
 import struct
 import shutil
 import tempfile
+from threading import Event
 from types import SimpleNamespace
 import traceback
 import unittest
@@ -15,10 +17,11 @@ from unittest.mock import patch
 import numpy as np
 from PIL import Image
 
+import asset_import_blender
 from asset_library import AssetLibrary
 from asset_library_import import ImportPipeline, resolve_import
 from rig_errors import RigError
-from rig_gltf import read_gltf
+from rig_gltf import GltfBuilder, read_gltf
 from rig_import import load_character_model
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -39,6 +42,61 @@ STATIC_OBJ = (b'# exact source with CRLF and tab indentation\r\n'
               b'f 1/1/1 2/2/1 3/3/1\r\nf -4/5/1 -2/3/1 -1/4/1\r\n')
 
 
+class BlenderDeadlineTests(unittest.TestCase):
+    def setUp(self):
+        root = tempfile.TemporaryDirectory()
+        self.addCleanup(root.cleanup)
+        self.root = Path(root.name)
+        self.clock = self.enterContext(patch.object(asset_import_blender, 'time'))
+        self.clock.monotonic.return_value = 9.95
+        self.system = self.enterContext(patch.object(asset_import_blender, 'os'))
+        self.signal = self.enterContext(patch.object(asset_import_blender, 'signal'))
+        self.system.wait4.return_value = (0, 0, None)
+        self.launch = self.enterContext(patch.object(asset_import_blender.subprocess, 'Popen'))
+
+    def assert_timeout(self, check_cancelled):
+        limits = dict(memory_bytes=512 * 1024**2, timeout_seconds=10)
+        with self.assertRaises(RigError) as error:
+            asset_import_blender._run('blender', 'reopen', self.root, limits, 4096, 10, check_cancelled)
+        self.assertEqual(error.exception.report['code'], 'ASSET_BLENDER_TIMEOUT')
+
+    def test_slow_prelaunch_check_exhausts_shared_deadline(self):
+        def slow_check():
+            self.clock.monotonic.return_value = 10.05
+            return False
+
+        self.assert_timeout(slow_check)
+        self.launch.assert_not_called()
+
+    def test_expired_live_child_is_reaped_before_another_check(self):
+        def still_running(pid, flags):
+            self.clock.monotonic.return_value = 10
+            return 0, 0, None
+
+        self.system.wait4.side_effect = still_running
+        checks = []
+
+        def check():
+            checks.append(self.clock.monotonic())
+            return False
+
+        self.assert_timeout(check)
+        self.assertEqual(checks, [9.95])
+        self.system.killpg.assert_called_once_with(self.launch.return_value.pid, self.signal.SIGKILL)
+        self.launch.return_value.wait.assert_called_once_with()
+
+    def test_slow_live_check_times_out_without_sleeping(self):
+        def check():
+            if self.system.wait4.called:
+                self.clock.monotonic.return_value = 10.05
+            return False
+
+        self.assert_timeout(check)
+        self.clock.sleep.assert_not_called()
+        self.system.killpg.assert_called_once_with(self.launch.return_value.pid, self.signal.SIGKILL)
+        self.launch.return_value.wait.assert_called_once_with()
+
+
 class ObjTriangulationTests(unittest.TestCase):
     def test_rejects_collinear_final_ear(self):
         from rig_obj import triangulate_polygon
@@ -48,6 +106,48 @@ class ObjTriangulationTests(unittest.TestCase):
         with self.assertRaises(RigError) as error:
             triangulate_polygon(points)
         self.assertEqual(error.exception.report['code'], 'RIG_OBJ_POLYGON')
+
+
+class ProbeCleanupTests(unittest.TestCase):
+    def test_cleanup_failure_preserves_cancellation_and_reports_success_cleanup(self):
+        original = RigError('CALLER_DEADLINE', 'Caller deadline expired.', correction='Retry later.')
+        cleanup = tempfile.TemporaryDirectory.cleanup
+
+        def cleanup_error(directory):
+            cleanup(directory)
+            raise OSError('synthetic temporary cleanup failure')
+
+        checks = iter((False, original))
+
+        def cancel_at_second_check():
+            answer = next(checks)
+            if isinstance(answer, RigError):
+                raise answer
+            return answer
+
+        pipeline = ImportPipeline.__new__(ImportPipeline)
+        pipeline.cancelled = cancel_at_second_check
+        pipeline.limits = {}
+        snapshot = dict(path=Path('triangle.glb'), original_filename='triangle.glb')
+        with patch.object(pipeline, '_snapshot', return_value=snapshot), \
+             patch('asset_library_import._inspect', return_value=(None, None, [], [], {})), \
+             patch.object(tempfile.TemporaryDirectory, 'cleanup', autospec=True, side_effect=cleanup_error):
+            with self.assertRaises(RigError) as error:
+                pipeline.probe('triangle.glb')
+            self.assertIs(error.exception, original)
+            pipeline.cancelled = None
+            with self.assertRaises(RigError) as error:
+                pipeline.probe('triangle.glb')
+            self.assertEqual(error.exception.report['code'], 'ASSET_IMPORT_IO')
+
+
+class ImportGuideTests(unittest.TestCase):
+    def test_fixture_marking_documents_replacement_and_source_preservation(self):
+        guide = (ROOT / 'references/asset-library/import.md').read_text(encoding='utf-8')
+        guide = ' '.join(guide.split())
+        self.assertIn('Fixture marking replaces a non-object value at either '
+                      '`asset.extras` or `asset.extras.hatchSource` in `normalized.glb`.', guide)
+        self.assertIn('The retained source preserves the original bytes.', guide)
 
 
 @unittest.skipUnless(shutil.which('node') and (VALIDATOR / 'package.json').is_file(),
@@ -67,6 +167,148 @@ class NativeImportTests(unittest.TestCase):
     def import_source(self, path, *, version='1.0.0', **kwargs):
         return self.pipeline.import_asset(path, identity=IDENTITY, version=version,
                                           metadata=METADATA, license_file=self.license, **kwargs)
+
+    def triangle_glb(self):
+        source = self.root / 'triangle.glb'
+        builder = GltfBuilder()
+        positions = builder.accessor([[0, 0, 0], [1, 0, 0], [0, 1, 0]], 'VEC3', bounds=True, target=34962)
+        builder.json.update(scenes=[dict(nodes=[0])], nodes=[dict(mesh=0)],
+                            meshes=[dict(primitives=[dict(attributes=dict(POSITION=positions))])])
+        builder.write(source)
+        return source
+
+    def test_pre_cancelled_probe_and_import_stop_before_acquisition(self):
+        source = self.triangle_glb()
+        self.pipeline = ImportPipeline(self.library, cancelled=lambda: True)
+        with patch.object(self.pipeline, '_snapshot') as snapshot, \
+             patch('asset_library_import.read_source_bytes') as license_read:
+            for operation in (self.pipeline.probe, self.import_source):
+                with self.assertRaises(RigError) as error:
+                    operation(source)
+                self.assertEqual(error.exception.report['code'], 'LIBRARY_IMPORT_CANCELLED')
+        snapshot.assert_not_called()
+        license_read.assert_not_called()
+        self.assertEqual(self.library.list_references(), [])
+
+    def test_cancellation_check_errors_are_not_blame_on_the_asset(self):
+        source = self.triangle_glb()
+        original = RigError('CALLER_DEADLINE', 'Caller deadline expired.', correction='Retry later.')
+
+        class Unreadable:
+            def __bool__(self):
+                raise ValueError('unreadable answer')
+
+        for answer in (original, ValueError('callback failed'), Unreadable(), True):
+            for operation in ('probe', 'import'):
+                for checkpoint in (1, 2):
+                    with self.subTest(answer=type(answer).__name__, operation=operation, checkpoint=checkpoint):
+                        calls = []
+
+                        def check():
+                            calls.append(None)
+                            if len(calls) < checkpoint:
+                                return False
+                            if isinstance(answer, Exception):
+                                raise answer
+                            return answer
+
+                        self.pipeline = ImportPipeline(self.library, cancelled=check)
+                        with self.assertRaises(RigError) as error:
+                            if operation == 'probe':
+                                self.pipeline.probe(source)
+                            else:
+                                self.import_source(source, fixture=True)
+                        if answer is original:
+                            self.assertIs(error.exception, original)
+                            self.assertEqual(error.exception.report['correction'], 'Retry later.')
+                        else:
+                            expected = 'LIBRARY_IMPORT_CANCELLED' if answer is True else 'ASSET_IMPORT_CANCEL_CHECK'
+                            self.assertEqual(error.exception.report['code'], expected)
+                            self.assertNotIn('Cannot process', error.exception.report['message'])
+        self.assertEqual(self.library.list_references(), [])
+
+    def test_cancel_verified_native_glb_before_registration(self):
+        source = self.triangle_glb()
+        original = source.read_bytes()
+        reports = {}
+
+        def cancel_when_verified():
+            for report in self.root.glob('asset-gltf-import-*/import-report.json'):
+                reports['import'] = json.loads(report.read_bytes())
+                for name in ('source', 'normalized'):
+                    reports[name] = json.loads(report.with_name(name + '-khronos.json').read_bytes())
+            return bool(reports)
+
+        self.pipeline = ImportPipeline(self.library, cancelled=cancel_when_verified)
+        with patch.object(tempfile, 'tempdir', str(self.root)), \
+             patch.object(self.library, 'register', wraps=self.library.register) as register:
+            with self.assertRaises(RigError) as error:
+                self.import_source(source, fixture=True)
+        self.assertEqual(error.exception.report['code'], 'LIBRARY_IMPORT_CANCELLED')
+        register.assert_not_called()
+        self.assertEqual(reports['import']['native_observation']['triangles'], 1)
+        self.assertEqual(reports['source']['asset_sha256'], hashlib.sha256(original).hexdigest())
+        self.assertTrue(reports['source']['ok'])
+        self.assertTrue(reports['normalized']['ok'])
+        self.assertEqual(source.read_bytes(), original)
+        self.assertEqual(list(self.root.glob('asset-gltf-import-*')), [])
+        self.assertEqual(AssetLibrary(self.library_path).list_references(), [])
+
+    def test_cancel_while_registration_waits_for_writer_leaves_no_durable_content(self):
+        source = self.triangle_glb()
+        cancelled, waiting = Event(), Event()
+        self.pipeline = ImportPipeline(self.library, cancelled=cancelled.is_set)
+        begin_writer = self.library._begin_writer
+
+        def observe_writer(db):
+            # SQLite invokes this trace before its actual BEGIN competes for the lock.
+            db.set_trace_callback(lambda sql: waiting.set() if sql == 'BEGIN IMMEDIATE' else None)
+            begin_writer(db)
+
+        store = self.library.storage.root
+        before = {name: set((store / name).iterdir()) for name in ('commits', 'blobs')}
+        with patch.object(self.library, '_begin_writer', observe_writer), ThreadPoolExecutor(1) as pool:
+            with self.library._connect() as blocker:
+                blocker.execute('BEGIN IMMEDIATE')
+                result = pool.submit(self.import_source, source, fixture=True)
+                self.assertTrue(waiting.wait(15), 'Native import did not attempt registration')
+                self.assertFalse(result.done())
+                cancelled.set()
+            with self.assertRaises(RigError) as error:
+                result.result(timeout=10)
+        self.assertEqual(error.exception.report['code'], 'LIBRARY_IMPORT_CANCELLED')
+        for name in before:
+            self.assertEqual(set((store / name).iterdir()), before[name])
+        reopened = AssetLibrary(self.library_path)
+        self.assertEqual(reopened.list_references(), [])
+        with reopened._connect() as db:
+            for table in ('versions', 'blobs', 'annotations'):
+                self.assertEqual(db.execute(f'SELECT COUNT(*) FROM {table}').fetchone()[0], 0)
+
+    @unittest.skipUnless(
+        os.environ.get('HATCH_BLENDER') and hasattr(os, 'wait4') and Path('/usr/bin/prlimit').is_file(),
+        'Requires pinned Blender 4.5.3 on Linux with prlimit and wait4',
+    )
+    def test_cancel_in_flight_blender_child_is_reaped(self):
+        system_wait4 = os.wait4
+        live = []
+
+        def observe_child(pid, flags):
+            result = system_wait4(pid, flags)
+            if result[0] == 0:
+                live.append(pid)
+            return result
+
+        self.pipeline = ImportPipeline(self.library, cancelled=lambda: bool(live))
+        with patch('asset_import_blender.os.wait4', side_effect=observe_child):
+            with self.assertRaises(RigError) as error:
+                self.pipeline.import_blender_fixture(
+                    identity=IDENTITY, version='1.0.0', metadata=METADATA, license_file=self.license)
+        self.assertEqual(error.exception.report['code'], 'LIBRARY_IMPORT_CANCELLED')
+        self.assertEqual(len(set(live)), 1)
+        with self.assertRaises(ChildProcessError):
+            system_wait4(live[0], os.WNOHANG)
+        self.assertEqual(AssetLibrary(self.library_path).list_references(), [])
 
     def external_source(self):
         source = self.root / 'fixture.gltf'
@@ -130,6 +372,22 @@ class NativeImportTests(unittest.TestCase):
         self.assertEqual(doc['textures'], [dict(source=0)])
         self.assertEqual(doc['buffers'][0].keys(), {'byteLength'})
         self.assertTrue(load_character_model(normalized).report['fixture'])
+
+    def test_cancel_after_obj_parse_stops_probe_and_skips_glb_validation(self):
+        from rig_obj import import_obj
+
+        source = self.root / 'panel.obj'
+        source.write_bytes(STATIC_OBJ)
+        for operation in (self.pipeline.probe, self.import_source):
+            with self.subTest(operation=operation.__name__), \
+                 patch('rig_obj.import_obj', wraps=import_obj) as parse, \
+                 patch('asset_library_import._checked') as validate:
+                self.pipeline.cancelled = lambda: parse.called
+                with self.assertRaises(RigError) as error:
+                    operation(source)
+                self.assertEqual(error.exception.report['code'], 'LIBRARY_IMPORT_CANCELLED')
+                validate.assert_not_called()
+        self.assertEqual(self.library.list_references(), [])
 
     def test_static_obj_retains_exact_bytes_and_mesh_attributes(self):
         source = self.root / 'authored.OBJ'
@@ -497,6 +755,83 @@ class NativeImportTests(unittest.TestCase):
             self.pipeline.probe(path)
         self.assertEqual(error.exception.report['code'], 'ASSET_IMPORT_FORMAT')
         self.assertEqual(self.library.list_references(), [])
+
+    def test_cancel_and_retry_fixture_with_non_object_extras(self):
+        source = self.external_source()
+        document = json.loads(source.read_bytes())
+        document['asset']['extras'] = ['original notes']
+        source.write_text(json.dumps(document), encoding='utf-8')
+        cancelled = Event()
+        self.pipeline = ImportPipeline(self.library, cancelled=cancelled.is_set)
+        register = self.library.register
+
+        def cancel_on_registration(*args, **kwargs):
+            cancelled.set()
+            return register(*args, **kwargs)
+
+        with patch.object(self.library, 'register', cancel_on_registration):
+            with self.assertRaises(RigError) as error:
+                self.import_source(source, fixture=True)
+        self.assertEqual(error.exception.report['code'], 'LIBRARY_IMPORT_CANCELLED')
+        self.assertEqual(AssetLibrary(self.library_path).list_references(), [])
+
+        cancelled.clear()
+        reference = self.import_source(source, fixture=True)
+        self.assertTrue(resolve_import(self.library, reference)['fixture'])
+        self.assertEqual(self.library.read_file(reference, 'source/model.gltf'), source.read_bytes())
+
+    def test_any_json_in_asset_extras_imports_and_can_still_be_marked(self):
+        path = self.external_source()
+        value = json.loads(path.read_bytes())
+        cases = [(extras, {}) for extras in ('made by hand', ['notes'], None, 7)]
+        cases += [({'author': 'A', 'hatchSource': record}, {'author': 'A'}) for record in ('text', ['notes'], None)]
+        cases.append(({'hatchSource': {'tool': 'T'}, 'hatchRig': None}, {'hatchRig': None}))
+        # A record that says it is no fixture must not win over the caller's word.
+        cases.append(({'hatchSource': {'tool': 'T', 'fixture': False}}, {}))
+        for index, (extras, kept) in enumerate(cases):
+            value['asset']['extras'] = extras
+            path.write_text(json.dumps(value), encoding='utf-8')
+            for fixture in (False, True):
+                with self.subTest(extras=extras, fixture=fixture):
+                    reference = self.pipeline.import_asset(
+                        path, identity=IDENTITY, version=f'1.{index}.{int(fixture)}', metadata=METADATA,
+                        license_file=self.license, fixture=fixture)
+                    self.assertIs(self.library.resolve(reference)['provenance']['fixture'], fixture)
+                    self.assertIs(resolve_import(self.library, reference)['fixture'], fixture)
+                    self.assertEqual(self.library.read_file(reference, 'source/model.gltf'), path.read_bytes())
+                    normalized = self.root / 'normalized.glb'
+                    normalized.write_bytes(self.library.read_file(reference, 'normalized.glb'))
+                    self.assertIs(load_character_model(normalized).report['fixture'], fixture)
+                    record = extras.get('hatchSource') if isinstance(extras, dict) else None
+                    marked = {**kept, 'hatchSource': {**(record if isinstance(record, dict) else {}), 'fixture': True}}
+                    self.assertEqual(read_gltf(normalized).json['asset']['extras'], marked if fixture else extras)
+
+    def test_a_marked_file_stays_a_fixture_beside_other_extras(self):
+        path = self.external_source()
+        value = json.loads(path.read_bytes())
+        for index, extras in enumerate(({'hatchSource': {'fixture': True}, 'hatchRig': None},
+                                        {'hatchSource': 'text', 'hatchRig': {'fixture': True}})):
+            with self.subTest(extras=extras):
+                value['asset']['extras'] = extras
+                path.write_text(json.dumps(value), encoding='utf-8')
+                reference = self.pipeline.import_asset(path, identity=IDENTITY, version=f'1.0.{index}',
+                                                       metadata=METADATA, license_file=self.license)
+                self.assertTrue(self.library.resolve(reference)['provenance']['fixture'])
+
+    def test_unit_conversion_accepts_any_json_in_node_extras(self):
+        path = self.external_source()
+        value = json.loads(path.read_bytes())
+        for index, extras in enumerate(('made by hand', ['notes'], None, {'hatchBone': None},
+                                        {'hatchBone': {'tail': [0, 1, 0]}})):
+            with self.subTest(extras=extras):
+                value['nodes'][0]['extras'] = extras
+                path.write_text(json.dumps(value), encoding='utf-8')
+                reference = self.pipeline.import_asset(path, identity=IDENTITY, version=f'1.0.{index}',
+                                                       metadata=METADATA, license_file=self.license, unit_scale=2.0)
+                normalized = self.root / 'normalized.glb'
+                normalized.write_bytes(self.library.read_file(reference, 'normalized.glb'))
+                scaled = {'hatchBone': {'tail': [0, 2, 0]}} if index == 4 else extras
+                self.assertEqual(read_gltf(normalized).json['nodes'][0]['extras'], scaled)
 
     def test_projected_output_and_combined_memory_fail_before_writing_or_validation(self):
         source = self.external_source()

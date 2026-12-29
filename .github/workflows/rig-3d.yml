@@ -1,11 +1,13 @@
 name: 3D rigging and compatibility gates
 on:
   pull_request:
-  push:
-    branches: [main]
+  schedule:
+    # main only receives commits whose pull request was tested on the latest main.
+    # Two full runs a week catch changes in runners and downloads and keep caches warm.
+    - cron: '17 6 * * 1,4'
   workflow_dispatch:
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || format('run-{0}', github.run_id) }}
   cancel-in-progress: true
 permissions:
   contents: read
@@ -17,6 +19,11 @@ jobs:
   compatibility-2d:
     name: Existing 2D compatibility
     runs-on: [self-hosted, linux, x64, cs-linux]
+    timeout-minutes: 45
+    env:
+      # The same as in Delivery. Without the browser tests the script reports skips and fails.
+      PYTHONUTF8: '1'
+      HATCH_DECOMPOSITION_BROWSER_TEST: '1'
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -26,17 +33,35 @@ jobs:
           python-version: '3.12'
       - run: python -m pip install -r requirements-delivery.txt
       - run: python -m playwright install --with-deps chromium
-      - run: python scripts/test_rig_gate.py compatibility 2>&1 | tee rig-compatibility-2d.log
-        env:
-          HATCH_DECOMPOSITION_BROWSER_TEST: '1'
+      - name: Install FFmpeg if absent
+        shell: bash
+        run: |
+          if ! command -v ffmpeg >/dev/null || ! command -v ffprobe >/dev/null; then
+            sudo apt-get update
+            sudo apt-get install -y ffmpeg
+          fi
+      # Pull requests run every 2D test file here once, in parallel worker processes.
+      # The results go outside the checkout, because the script stops when the checkout changes.
+      # Delivery (ubuntu-latest) then covers the rest of the delivery and doesn't repeat them.
+      - name: Run all 2D regressions in parallel
+        if: github.event_name == 'pull_request'
+        run: python scripts/verify_public_delivery.py --destination "$RUNNER_TEMP/compatibility-2d" --tests --test-scope 2d 2>&1 | tee "$RUNNER_TEMP/rig-compatibility-2d.log"
+      # The schedule runs them in one process too, to find tests that disturb each other.
+      - name: Run all 2D regressions in a single process
+        if: github.event_name != 'pull_request'
+        run: python scripts/test_rig_gate.py compatibility 2>&1 | tee "$RUNNER_TEMP/rig-compatibility-2d.log"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         if: always()
         with:
           name: rig-compatibility-2d-test-log
-          path: rig-compatibility-2d.log
+          path: |
+            ${{ runner.temp }}/rig-compatibility-2d.log
+            ${{ runner.temp }}/compatibility-2d/report.json
+            ${{ runner.temp }}/compatibility-2d/tests.log
   schema-math:
     name: 3D contracts and mathematical expectations
     runs-on: [self-hosted, linux, x64, cs-linux]
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -50,7 +75,9 @@ jobs:
         env:
           PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
           PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-        run: python scripts/check_evidence_paths.py "$PR_BASE_SHA" "$PR_HEAD_SHA"
+        run: |
+          python scripts/check_evidence_paths.py "$PR_BASE_SHA" "$PR_HEAD_SHA"
+          python scripts/check_evidence_paths.py --tracked
       - run: python -m unittest discover -s tests -p test_evidence_paths.py -v
       - run: python -m pip install -r requirements-rig-test.txt
       - run: python scripts/generate_schemas.py --check
@@ -64,6 +91,7 @@ jobs:
   rig-generation-skinning:
     name: Rig generation and real skinning
     runs-on: [self-hosted, linux, x64, cs-linux]
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -82,6 +110,7 @@ jobs:
   animation-ik:
     name: Animation, constraints, contacts and IK
     runs-on: [self-hosted, linux, x64, cs-linux]
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -109,6 +138,7 @@ jobs:
   interchange:
     name: Import/export and Khronos interoperability
     runs-on: [self-hosted, linux, x64, cs-linux]
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -141,6 +171,7 @@ jobs:
   blender:
     name: Blender headless save/reopen and deformation
     runs-on: [self-hosted, linux, x64, cs-linux]
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -175,6 +206,21 @@ jobs:
           test -x /usr/bin/prlimit
           test -f tools/rig/node_modules/gltf-validator/package.json
           python -m unittest -v test_rig_asset_library_import 2>&1 | tee rig-blender-asset-library.log
+      - name: Verify Model3D named parts through native Blender
+        shell: bash
+        env:
+          HATCH_RIG_BLENDER_TEST: '1'
+          PYTHONPATH: scripts:tests
+        run: |
+          test -x "$HATCH_BLENDER"
+          python - <<'PY' 2>&1 | tee rig-blender-model3d.log
+          import unittest
+
+          suite = unittest.defaultTestLoader.loadTestsFromName('test_model3d_blender')
+          result = unittest.TextTestRunner(verbosity=2).run(suite)
+          if not result.testsRun or result.skipped or not result.wasSuccessful():
+              raise SystemExit('Model3D Blender verification must run without skips or failures.')
+          PY
       - name: Install isolated schema validator for Blender Python 3.11
         run: |
           python -m pip install --target /tmp/camera-blender-site --python-version 3.11 --only-binary=:all: jsonschema==4.25.1
@@ -197,10 +243,12 @@ jobs:
             rig-blender-silent-png.log
             /tmp/camera-optics-gate/*
             rig-blender-asset-library.log
+              rig-blender-model3d.log
   browser:
     name: Three.js browser playback and vertex comparison
     # Playwright 1.55.0 supports Ubuntu 24.04; ubuntu-latest now selects 26.04.
     runs-on: [self-hosted, linux, x64, cs-linux]
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -221,6 +269,7 @@ jobs:
   demonstrations:
     name: Three-character and mechanical demonstrations
     runs-on: [self-hosted, linux, x64, cs-linux]
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -244,6 +293,7 @@ jobs:
   artifact-integrity:
     name: Operations, local API and archive restoration
     runs-on: [self-hosted, linux, x64, cs-linux]
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:

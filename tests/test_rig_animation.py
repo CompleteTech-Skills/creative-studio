@@ -6,7 +6,7 @@ import numpy as np
 from rig_test_helpers import fixture
 from rig_animation import (evaluate_track,evaluate_animation,validate_animation,blend_poses,crossfade,bake_clip,reduce_keys,clip_from_poses)
 from rig_ik import carried_pole,solve_ik
-from rig_skeleton import neutral_pose,rotate_bone,evaluate_fk,skeleton_from_heads
+from rig_skeleton import neutral_pose,rotate_bone,evaluate_fk,skeleton_from_heads,validate_skeleton
 from rig_math import decompose
 from rig_math import axis_angle,matrix_quaternion,qangle,qmatrix,qmul
 from rig_facial import apply_expressions
@@ -23,6 +23,57 @@ class RigAnimationTests(unittest.TestCase):
         track=dict(times=[0.,1.],values=[[0,0,0],[2,4,6]],path='translation',interpolation='STEP')
         np.testing.assert_allclose(evaluate_track(track,.999),[0,0,0]);np.testing.assert_allclose(evaluate_track(track,1),[2,4,6])
         track['interpolation']='LINEAR';np.testing.assert_allclose(evaluate_track(track,.25),[.5,1,1.5])
+
+    def test_locked_hinge_reports_small_translation_and_scale_corrections(self):
+        rest = next(b['rest'] for b in self.rig.skeleton['bones'] if b['id'] == 'b1')
+        rest['translation'] = [1000, 0, 0]
+        self.rig.manifest['controllers']['constraints'] = [
+            dict(schema_version=1, id='pivot', bone='b1', type='hinge', axis=[0, 0, 1],
+                 minimum=-1, maximum=1, lock_translation_scale=True)]
+        for channel, value in (('translation', [1000.005, 0, 0]), ('scale', [1.000005, 1, 1])):
+            with self.subTest(channel=channel):
+                start = neutral_pose(self.rig.skeleton)
+                end = deepcopy(start)
+                end['bones']['b1'] = {channel: value}
+                clip = clip_from_poses(self.rig, 'offset', [0., 1.], [start, end])
+                self.assertEqual(evaluate_animation(self.rig, clip, 0.)['constraints_applied'], [])
+                played = evaluate_animation(self.rig, clip, 1.)
+                self.assertEqual(played['pose']['bones']['b1'][channel], rest[channel])
+                self.assertEqual(played['constraints_applied'],
+                                 [dict(constraint='pivot', bone='b1', type='hinge')])
+
+    def test_exact_interior_rotation_key_preserves_stored_components(self):
+        # Within the unit-length tolerance, but another normalization changes it.
+        key = [0., 0., .6, .800001]
+        values = np.array([[0., 0., 0., 1.], key, [0., 0., 1., 0.]])
+        for interpolation in ('LINEAR', 'CUBICSPLINE'):
+            with self.subTest(interpolation=interpolation):
+                track = dict(times=[0., 1., 2.], values=values, path='rotation', interpolation=interpolation)
+                if interpolation == 'CUBICSPLINE':
+                    track.update(in_tangents=np.zeros_like(values), out_tangents=np.zeros_like(values))
+                sample = evaluate_track(track, 1.)
+                np.testing.assert_array_equal(sample, key)
+                self.assertFalse(np.shares_memory(sample, values))
+                nearby = evaluate_track(track, math.nextafter(1., 2.))
+                self.assertAlmostEqual(np.linalg.norm(nearby), 1.)
+
+    def test_held_rotation_preserves_components_only_on_constant_spans(self):
+        key = np.array([0., 0., .6, .800001])
+        values = np.array([key, key, -key])
+        track = dict(times=[0., 1., 2.], values=values, path='rotation', interpolation='LINEAR')
+        for time in (.25, 1.75):
+            np.testing.assert_array_equal(evaluate_track(track, time), key)
+
+        values[2] = key
+        track.update(interpolation='CUBICSPLINE', in_tangents=np.zeros_like(values),
+                     out_tangents=np.zeros_like(values))
+        track['in_tangents'][1, 0] = 1.
+        track['out_tangents'][1, 0] = 1.
+        self.assertLess(evaluate_track(track, .5)[0], 0.)
+        self.assertGreater(evaluate_track(track, 1.5)[0], 0.)
+        track['in_tangents'][1, 0] = 0.
+        np.testing.assert_array_equal(evaluate_track(track, .25), key)
+
     def test_cubic_hermite_uses_tangents_and_quaternion_normalization(self):
         track=dict(times=[0.,2.],values=[[0,0,0],[2,0,0]],in_tangents=[[0,0,0],[0,0,0]],out_tangents=[[2,0,0],[0,0,0]],path='translation',interpolation='CUBICSPLINE')
         np.testing.assert_allclose(evaluate_track(track,1),[1.5,0,0])
@@ -138,6 +189,232 @@ class RigAnimationTests(unittest.TestCase):
         with self.assertRaises(RigError):build_retarget_profile(self.rig,target)
         profile['source_rig']='wrong'
         with self.assertRaises(RigError):retarget_animation(self.rig,target,'bend',profile=profile)
+
+    def test_retarget_empty_joint_mapping_preserves_morphs(self):
+        source=self.rig;target=fixture(self.temp.name,name='morph-only-target')
+        profile=build_retarget_profile(source,target)
+        profile['mapping']={};profile['orientation_offsets']={}
+        pose=neutral_pose(source.skeleton)
+        pose['morphs']={'strip':{'blink':.7}}
+        clip=deepcopy(source.clips['neutral'])
+        clip['tracks']=[dict(schema_version=1,target='strip',path='weights',interpolation='LINEAR',
+                             times=[0.,1.],values=[[.2],[.8]])]
+        with self.subTest(operation='pose'):
+            result=retarget_pose(source,target,pose,profile)
+            self.assertEqual(result['morphs'],pose['morphs'])
+        with self.subTest(operation='animation'):
+            baked=retarget_animation(source,target,clip,profile=profile,partial=True)['clip']
+            tracks=[t for t in baked['tracks'] if t['target']=='strip' and t['path']=='weights']
+            self.assertEqual(len(tracks),1)
+            self.assertAlmostEqual(evaluate_animation(target,baked,.5)['pose']['morphs']['strip']['blink'],.5)
+
+    def test_morph_only_retarget_overrides_nonzero_target_default(self):
+        source = self.rig
+        target = fixture(self.temp.name, name="blink-target")
+        target.geometry.by_id()["strip"].morph_defaults = {"blink": .5}
+        profile = build_retarget_profile(source, target)
+        profile.update(mapping={}, orientation_offsets={})
+        clip = deepcopy(source.clips["neutral"])
+        clip["tracks"] = [dict(schema_version=1, target="strip", path="weights",
+                               interpolation="LINEAR", times=[0., 1.], values=[[0.], [0.]])]
+        baked = retarget_animation(source, target, clip, profile=profile, partial=True)["clip"]
+        pose = evaluate_animation(target, baked, .5)["pose"]
+        self.assertEqual(pose["morphs"]["strip"]["blink"], 0.)
+
+    def test_retarget_checks_final_joint_after_translation_limits(self):
+        source = self.rig
+        target = fixture(self.temp.name, name="limited-target")
+        pose = neutral_pose(source.skeleton)
+        pose["bones"]["b0"] = dict(scale=[1000.] * 3)
+        # Each offset contributes 1e308 in target space. Only their sum overflows.
+        for bone in source.skeleton["bones"][1:]:
+            bone["tail"][1] = bone["head"][1] + 1e-7
+            bone["length"] = 1e-305
+            pose["bones"][bone["id"]] = dict(translation=[1., 1., 0.])
+        validate_skeleton(source.skeleton)
+        profile = build_retarget_profile(source, target)
+        with np.errstate(over="ignore"):
+            with self.assertRaises(RigError) as caught:
+                retarget_pose(source, target, pose, profile)
+            self.assertEqual(caught.exception.report["code"], "RIG_NONFINITE")
+            self.assertEqual(caught.exception.report["asset"], "b2")
+
+            for limited in ("b2", "b1"):
+                with self.subTest(limited=limited):
+                    target.manifest["controllers"]["constraints"] = [
+                        dict(schema_version=1, id="limit", bone=limited, type="translation",
+                             minimum=0., maximum=0.)
+                    ]
+                    result = retarget_pose(source, target, pose, profile)
+                    self.assertEqual(result["bones"][limited]["translation"], [0., 1., 0.])
+                    world = evaluate_fk(target.skeleton, result)
+                    np.testing.assert_allclose(world["b2"][0, 3], 1e308)
+
+    def test_retarget_bakes_tiny_terminal_scale_but_checks_needed_parent(self):
+        source=self.rig;target=fixture(self.temp.name,name='tiny-target')
+        target.manifest['controllers']['constraints']=[]
+        clip=deepcopy(source.clips['neutral'])
+        clip['tracks']=[dict(schema_version=1,target='b2',path='scale',interpolation='LINEAR',
+                             times=[0.,1.],values=[[.1]*3,[.1]*3])]
+        target.skeleton['bones'][2]['rest']['scale']=[5e-10]*3
+        profile=build_retarget_profile(source,target)
+        with self.assertRaises(RigError) as caught:
+            retarget_pose(source, target, evaluate_animation(source, clip, 0.)['pose'], profile)
+        self.assertEqual(caught.exception.report['code'], 'RIG_SINGULAR_TRANSFORM')
+        baked=retarget_animation(source,target,clip,profile=profile)['clip']
+        self.assertFalse(any(t['target']=='b2' and t['path']=='scale' for t in baked['tracks']))
+        self.assertEqual(evaluate_animation(target,baked,.5)['pose']['bones'].get('b2', {}).get('scale',
+                         target.skeleton['bones'][2]['rest']['scale']),[5e-10]*3)
+
+        target.skeleton['bones'][2]['rest']['scale']=[1.]*3
+        target.skeleton['bones'][1]['rest']['scale']=[5e-10]*3
+        clip['tracks'][0]['target']='b1'
+        profile=build_retarget_profile(source,target)
+        with self.assertRaises(RigError) as caught:
+            retarget_animation(source,target,clip,profile=profile)
+        self.assertEqual(caught.exception.report['code'],'RIG_SINGULAR_TRANSFORM')
+
+        del profile['mapping']['b2']
+        del profile['orientation_offsets']['b2']
+        baked = retarget_animation(source, target, clip, profile=profile)['clip']
+        self.assertFalse(any(track['path'] == 'scale' for track in baked['tracks']))
+        evaluate_fk(target.skeleton, evaluate_animation(target, baked, .5)['pose'])
+
+    def test_retarget_bakes_tiny_scale_before_a_mapped_sibling(self):
+        source = self.rig
+        target = fixture(self.temp.name, name='tiny-sibling')
+        for rig in (source, target):
+            sibling = rig.skeleton['bones'][2]
+            sibling['parent'] = 'b0'
+            sibling['rest']['translation'] = [0., 2., 0.]
+        target.skeleton['bones'][1]['rest']['scale'] = [5e-10]*3
+        pose = neutral_pose(source.skeleton)
+        pose['bones']['b1'] = dict(scale=[.1]*3)
+        clip = clip_from_poses(source, 'shrink', [0., 1.], [pose, pose], fps=1)
+        for order in ('first', 'last'):
+            with self.subTest(tiny_leaf=order):
+                profile = build_retarget_profile(source, target)
+                with self.assertRaises(RigError) as caught:
+                    retarget_pose(source, target, pose, profile)
+                self.assertEqual(caught.exception.report['code'], 'RIG_SINGULAR_TRANSFORM')
+                baked = retarget_animation(source, target, clip, profile=profile)['clip']
+                self.assertFalse(any(t['path'] == 'scale' for t in baked['tracks']))
+                evaluate_fk(target.skeleton, evaluate_animation(target, baked, 0.)['pose'])
+            target.skeleton['bones'].reverse()
+
+    def _partial_chain(self):
+        source = self.rig
+        target = fixture(self.temp.name, name='partial-target')
+        identity = [0., 0., 0., 1.]
+        scales = [[2.**8, 2.**-22, 2.**-22]]
+        scales += [[2.**exponent, 1., 1.] for exponent in [29]*16 + [15]]
+        scales.append([1., 1., 2.**10])
+        terminal = f'b{len(scales) - 1}'
+        suffix = [29]*17 + [16]
+
+        bones = []
+        for index in range(len(scales) + len(suffix)):
+            bone = deepcopy(source.skeleton['bones'][0])
+            name = f'b{index}'
+            z_scale = 2.**suffix[index - len(scales)] if index >= len(scales) else 1.
+            bone.update(id=name, role=name, parent=f'b{index - 1}' if index else None,
+                        rest=dict(translation=[0., 0., 0.], rotation=identity,
+                                  scale=[1., 1., z_scale]))
+            bones.append(bone)
+        target.skeleton['bones'] = bones
+        source.skeleton['bones'] = deepcopy(bones[:len(scales)])
+        source.skeleton['bones'][0]['rest']['scale'] = [2.**-20, 1., 1.]
+        source.manifest['controllers']['constraints'] = []
+        target.manifest['controllers']['constraints'] = []
+
+        pose = neutral_pose(source.skeleton)
+        pose['bones'] = {f'b{index}': dict(scale=scale) for index, scale in enumerate(scales)}
+        # The final sample rotates local Z into the enlarged world X axis.
+        # The unmapped suffix then lifts the scale past float64 range.
+        rotated = deepcopy(pose)
+        rotated['bones'][terminal]['rotation'] = [.5, .5, .5, .5]
+        return source, target, pose, rotated, terminal
+
+    def test_retarget_pose_checks_unmapped_branch_in_either_sibling_order(self):
+        source, target, _, rotated, terminal = self._partial_chain()
+        sibling = deepcopy(target.skeleton['bones'][1])
+        sibling.update(id='sibling', role='sibling')
+        source.skeleton['bones'].append(sibling)
+        chain = target.skeleton['bones']
+        clip = clip_from_poses(source, 'rotated', [0., 1.], [rotated, rotated], fps=1)
+        lock = dict(schema_version=1, id='terminal-lock', bone=terminal, type='locked')
+        for position in (len(chain), len(source.skeleton['bones']) - 1):
+            target.skeleton['bones'] = chain[:position] + [deepcopy(sibling)] + chain[position:]
+            profile = build_retarget_profile(source, target, partial=True)
+            target.manifest['controllers']['constraints'] = []
+            with self.subTest(position=position, locked=False), np.errstate(over='ignore'):
+                with self.assertRaises(RigError) as caught:
+                    retarget_pose(source, target, rotated, profile)
+                self.assertEqual(caught.exception.report['code'], 'RIG_NONFINITE')
+                self.assertEqual(caught.exception.report['asset'], chain[-1]['id'])
+
+            target.manifest['controllers']['constraints'] = [lock]
+            with self.subTest(position=position, locked=True), np.errstate(over='ignore'):
+                result = retarget_pose(source, target, rotated, profile)
+                evaluate_fk(target.skeleton, result)
+            with self.subTest(position=position, baking=True), np.errstate(over='ignore'):
+                baked = retarget_animation(source, target, clip, profile=profile)['clip']
+                evaluate_fk(target.skeleton, evaluate_animation(target, baked, 0.)['pose'])
+
+    def test_retarget_rechecks_changed_branch_with_every_joint_mapped(self):
+        source, target, pose, rotated, terminal = self._partial_chain()
+        # Make the dangerous rotation the rest orientation. Locking the joint
+        # now causes overflow instead of preventing it.
+        bones = target.skeleton['bones']
+        tip = bones[-1]['id']
+        source_bones = source.skeleton['bones']
+        source_bones.extend(deepcopy(bones[len(source_bones):]))
+        pose['bones'][terminal]['rotation'] = [0., 0., 0., 1.]
+        for rig in (source, target):
+            joint = next(b for b in rig.skeleton['bones'] if b['id'] == terminal)
+            joint['rest']['rotation'] = rotated['bones'][terminal]['rotation']
+            sibling = deepcopy(bones[1])
+            sibling.update(id='sibling', role='sibling')
+            rig.skeleton['bones'].append(sibling)
+            validate_skeleton(rig.skeleton)
+        profile = build_retarget_profile(source, target)
+        clip = clip_from_poses(source, 'straight', [0., 1.], [pose, pose], fps=1)
+        evaluate_fk(target.skeleton, retarget_pose(source, target, pose, profile))
+        target.manifest['controllers']['constraints'] = [
+            dict(schema_version=1, id='terminal-lock', bone=terminal, type='locked'),
+        ]
+        for operation, sample in ((retarget_pose, pose), (retarget_animation, clip)):
+            with self.subTest(operation=operation.__name__), np.errstate(over='ignore'):
+                with self.assertRaises(RigError) as caught:
+                    operation(source, target, sample, profile=profile)
+                self.assertEqual(caught.exception.report['code'], 'RIG_NONFINITE')
+                self.assertEqual(caught.exception.report['asset'], tip)
+
+    def test_partial_retarget_locks_rotation_before_unmapped_suffix_fk(self):
+        source, target, pose, rotated, terminal = self._partial_chain()
+        bones = target.skeleton['bones']
+        clip = clip_from_poses(source, 'partial-chain', [0., 1.], [pose, rotated], fps=1)
+        profile = build_retarget_profile(source, target, partial=True)
+        with self.subTest(rotation_locked=False), np.errstate(over='ignore'):
+            with self.assertRaises(RigError) as caught:
+                retarget_animation(source, target, clip, profile=profile)
+            self.assertEqual(caught.exception.report['code'], 'RIG_NONFINITE')
+            self.assertEqual(caught.exception.report['asset'], bones[-1]['id'])
+
+        target.manifest['controllers']['constraints'] = [
+            dict(schema_version=1, id='terminal-lock', bone=terminal, type='locked'),
+        ]
+        with np.errstate(over='ignore'):
+            baked = retarget_animation(source, target, clip, partial=True)['clip']
+
+        self.assertTrue(any(track['target'] == terminal and track['path'] == 'scale'
+                            for track in baked['tracks']))
+        self.assertFalse(any(track['target'] == terminal and track['path'] == 'rotation'
+                             for track in baked['tracks']))
+        baked_pose = evaluate_animation(target, baked, .5, constraints=False)['pose']
+        world = evaluate_fk(target.skeleton, baked_pose)
+        tip = world[bones[-1]['id']]
+        np.testing.assert_array_equal(tip, np.diag([2.**507, 2.**-22, 2.**497, 1.]))
 
     def test_retarget_translation_uses_parent_rest_orientation(self):
         source=self.rig;target=fixture(self.temp.name,name='turned-target')

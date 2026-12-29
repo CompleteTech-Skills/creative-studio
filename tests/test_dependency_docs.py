@@ -8,7 +8,7 @@ import sys
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
-DOCUMENTS = ('README.md', 'CONTRIBUTING.md')
+DOCUMENTS = ('README.md', 'CONTRIBUTING.md', 'docs/setup.md')
 ANCHOR = re.compile(r'\]\((?!\w+://)([^)#\s]*)#([^)\s]+)\)')
 # Tools that no command or gate runs yet; the matrix must not present it as usable.
 PLANNED = ('OpenSCAD', 'FreeCAD', 'CadQuery/OCP', '`usd-core`')
@@ -46,8 +46,17 @@ def usage(script):
 
 class DependencyDocumentTests(unittest.TestCase):
     def setUp(self):
-        self.matrix = section('README.md', '### Environments and optional tools')
+        self.matrix = section('docs/setup.md', '## Environments and optional tools')
         self.gates = section('CONTRIBUTING.md', '## Test environments and gates')
+
+    def test_end_vision_python_versions_match_environments(self):
+        intro = read('references/end-vision-index.md').split('## ', 1)[0]
+        text = ' '.join(intro.split())
+        self.assertIn('Python 3.12', text)
+        self.assertIn('Python 3.11+', text)
+        self.assertIn('Python 3.10+', text)
+        self.assertRegex(text, r'Python 3\.10\+[^.]*2D')
+        self.assertRegex(text, r'Python 3\.11\+[^.]*requirements-rig\.txt')
 
     def test_links_to_sections_resolve(self):
         # tests/test_markdown_links.py checks that the linked files exist, but not their sections.
@@ -56,7 +65,8 @@ class DependencyDocumentTests(unittest.TestCase):
             self.assertTrue(links, document)
             for path, anchor in links:
                 with self.subTest(document=document, anchor=anchor):
-                    self.assertIn(anchor, anchors(read(path or document)))
+                    target = (Path(document).parent / path) if path else Path(document)
+                    self.assertIn(anchor, anchors((ROOT / target).read_text(encoding='utf-8')))
 
     def test_named_environments_exist_and_stay_separate(self):
         named = set(re.findall(r'requirements[\w-]*\.txt', self.matrix + self.gates))
@@ -68,7 +78,7 @@ class DependencyDocumentTests(unittest.TestCase):
         minimal, full = pins('requirements-delivery.txt'), pins('requirements-rig-test.txt')
         self.assertFalse({'numpy', 'pygltflib', 'simplejpeg'} & set(minimal))
         self.assertTrue([name for name in minimal if full.get(name, minimal[name]) != minimal[name]],
-                        'the pins agree now, so README.md can stop keeping these environments apart')
+                        'the pins agree now, so docs/setup.md can stop keeping these environments apart')
 
     def test_every_gate_and_scope_is_documented_as_it_runs(self):
         gates = set(re.search(r'\{([^}]+)\}', usage('test_rig_gate.py')).group(1).split(','))
@@ -93,6 +103,30 @@ class DependencyDocumentTests(unittest.TestCase):
         listed = set(re.findall(r'HATCH_\w+', ' '.join(row[1] for row in rows)))
         self.assertEqual(listed, switches)
 
+    def test_lookdev_style_switch_documents_native_setup(self):
+        workflow = ".github/workflows/lookdev-styles.yml"
+        row = next((line for line in self.gates.splitlines()
+                    if line.startswith("| `HATCH_LOOKDEV_STYLE_TEST` |")), "")
+        self.assertIn(f"]({workflow})", row)
+        setup = row.split("|")[3]
+        decoder = re.search(r"OpenEXR==[0-9.]+", read(workflow)).group()
+        for requirement in ("HATCH_BLENDER", "HATCH_LOOKDEV_BLENDER_PYTHONPATH", decoder):
+            self.assertIn(f"`{requirement}`", setup)
+
+    def test_foreground_switch_documents_native_setup(self):
+        workflow = '.github/workflows/decomposition-foreground.yml'
+        row = next((line for line in self.gates.splitlines()
+                    if line.startswith('| `HATCH_FOREGROUND_BACKEND_TEST` |')), '')
+        self.assertIn(f']({workflow})', row)
+        setup = row.split('|')[3]
+        self.assertIn('Linux', setup)
+        self.assertIn('procfs', setup)
+        self.assertIn('`requirements-foreground.txt`', setup)
+        for name in ('HATCH_FOREGROUND_WEIGHTS', 'HATCH_FOREGROUND_PENNFUDAN',
+                     'HATCH_FOREGROUND_EVIDENCE_DIRECTORY'):
+            self.assertIn(f'`{name}`', setup)
+        self.assertIn('`-r requirements-foreground.txt`', self.matrix)
+
     def test_gate_environments_and_required_options(self):
         rows = [line.split('|') for line in self.gates.splitlines() if line.startswith('|')]
         for gate in ('compatibility', 'schema-math', 'skinning', 'animation-ik',
@@ -101,11 +135,12 @@ class DependencyDocumentTests(unittest.TestCase):
                        'python scripts/test_rig_gate.py ' + gate in row[3])
             expected = 'requirements-delivery.txt' if gate == 'compatibility' else 'requirements-rig-test.txt'
             self.assertIn(expected, row[2])
-        for scope, requirement in [('2d', 'requirements-delivery.txt'), ('all', 'requirements-rig-test.txt')]:
+        for scope, requirement in [('2d', 'requirements-delivery.txt'), ('all', 'requirements-render3d-test.txt')]:
             row = next(row for row in rows if '--test-scope ' + scope in '|'.join(row))
             self.assertIn(requirement, row[2])
             self.assertIn('--tests', row[3])
             self.assertIn('--destination', row[3])
+        self.assertIn('-r requirements-rig-test.txt', read('requirements-render3d-test.txt'))
         model = next(row for row in rows if 'test_model3d_' in '|'.join(row))
         self.assertIn('requirements-rig-test.txt', model[2])
         self.assertIn('test_model3d_*.py', model[3])
@@ -119,14 +154,14 @@ class DependencyDocumentTests(unittest.TestCase):
         self.assertIn('HATCH_DECOMPOSITION_BROWSER_TEST=1 python scripts/test_rig_gate.py compatibility', self.gates)
         self.assertRegex(self.gates, r'(?i)component editor skips with its switch off')
         self.assertRegex(self.gates, r'(?i)missing Chromium is an error')
-        self.assertNotRegex(read('README.md'), r'python -m unittest discover -s tests(?: -v)?\s*\n```')
+        self.assertNotRegex(read('README.md') + read('docs/setup.md'), r'python -m unittest discover -s tests(?: -v)?\s*\n```')
 
     def test_all_scope_and_optional_workflows(self):
         self.assertIn('`tests/test_*.py` file directly in `tests/`', self.gates)
         self.assertIn('`tests/optional/`', self.gates)
         for workflow in ('rig-3d.yml', 'lookdev-pbr.yml', 'physics-backends.yml',
                          'scene3d-service.yml', 'silent-video.yml', 'decomposition-analysis.yml',
-                         'atomic-windows.yml'):
+                         'render3d-verification.yml', 'filesystem-publication.yml'):
             self.assertIn('.github/workflows/' + workflow, self.gates)
         for command in ('generate_schemas.py', 'generate_rig_templates.py'):
             self.assertIn('python scripts/' + command + ' --check', self.gates)

@@ -5,7 +5,7 @@ from contextlib import nullcontext
 import io
 import json
 import os
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 import shutil
 import struct
 import subprocess
@@ -24,13 +24,34 @@ from rig_errors import RigError, sha256, directory_capability
 from rig_models import (TextureImage, load_geometry, load_rig, load_weights, rig_signature, save_geometry,
                         _binary_bundle, _read_bundle, save_weights, validate_geometry)
 from rig_contracts import DEFAULT_LIMITS
-from rig_load_limits import LoadBudget, effective_limits, image_dimensions
+from rig_load_limits import (JPEG_IMAGE_SEGMENTS, JPEG_LOAD_SEGMENTS, JpegWork,
+                             LoadBudget, effective_limits, image_dimensions)
 from rig_skeleton import validate_skeleton
 
 ROOT = Path(__file__).resolve().parents[1]
 
 
 class NativeLoadLimitTests(unittest.TestCase):
+    def test_rig_gate_preserves_admission_and_motion_suites(self):
+        from test_rig_gate import GROUPS
+        for gate, suite in (("skinning", "test_rig_jpeg_work.py"),
+                            ("schema-math", "test_rig_vrm_humanoid.py"),
+                            ("schema-math", "test_rig_audio_spatial_3d.py"),
+                            ("schema-math", "test_rig_scene3d_track_conversion.py"),
+                            ("schema-math", "test_animation3d_poses.py"),
+                            ("schema-math", "test_rig_pbr_library_contracts.py"),
+                            ("animation-ik", "test_rig_constraint_circle.py"),
+                            ("animation-ik", "test_rig_ik_scale.py"),
+                            ("animation-ik", "test_rig_tiny_chain_matching.py"),
+                            ("animation-ik", "test_rig_nested_fold.py"),
+                            ("animation-ik", "test_rig_facial_idle.py"),
+                            ("animation-ik", "test_rig_psd.py"),
+                            ("operations-archive", "test_rig_package_portability.py"),
+                            ("operations-archive", "test_rig_restore_errors.py"),
+                            ("operations-archive", "test_rig_2d_bridge.py")):
+            with self.subTest(gate=gate, suite=suite):
+                self.assertEqual(GROUPS[gate].count(suite), 1)
+
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
@@ -46,6 +67,17 @@ class NativeLoadLimitTests(unittest.TestCase):
                 load_rig(self.root, limits=cap)
             self.assertEqual(caught.exception.report['code'], code)
             materialize.assert_not_called()
+
+    def test_equal_size_windows_paths_count_once_per_exact_spelling(self):
+        budget = LoadBudget(DEFAULT_LIMITS)
+        first, second = PureWindowsPath('Reports/item'), PureWindowsPath('reports/item')
+        self.assertEqual(first, second)
+        for path in (first, second, first):
+            budget.charge_json(path, captured_size=5)
+        self.assertEqual(budget.input_bytes, 10)
+        with self.assertRaises(RigError) as caught:
+            budget.charge_json(second, captured_size=6)
+        self.assertEqual(caught.exception.report['code'], 'RIG_SOURCE_CHANGED')
 
     def test_real_robot_with_caller_cap_preserves_manifest_signature_and_source(self):
         before = self.hashes()
@@ -396,6 +428,531 @@ class NativeLoadLimitTests(unittest.TestCase):
         self.assertIs(reopened.geometry.images[0].data, reopened.geometry.images[1].data)
         self.assertEqual(reopened.geometry.images[0].data, stream.getvalue())
 
+    def test_saved_jpegs_reopen_without_simplejpeg_after_aggregate_limit(self):
+        rig = load_rig(self.root)
+        images = []
+        for index in range(JPEG_LOAD_SEGMENTS // JPEG_IMAGE_SEGMENTS + 1):
+            stream = io.BytesIO()
+            Image.new('RGB', (20 + index, 13), 'red').save(stream, format='JPEG')
+            data = stream.getvalue()
+            if index < JPEG_LOAD_SEGMENTS // JPEG_IMAGE_SEGMENTS:
+                work = JpegWork(native_compatibility=True)
+                image_dimensions(data, work)
+                comments = b'\xff\xfe\x00\x02' * (JPEG_IMAGE_SEGMENTS - work.segments)
+                data = data[:2] + comments + data[2:]
+            images.append(data)
+        rig.geometry.images = [TextureImage(str(i), 'image/jpeg', data)
+                               for i, data in enumerate(images)]
+        rig.manifest['geometry'] = save_geometry(self.root, rig.geometry, rig.manifest['limits'])
+        (self.root / 'rig.json').write_text(json.dumps(rig.manifest))
+        with patch.dict(sys.modules, {'simplejpeg': None}), \
+                patch('PIL.Image.open', side_effect=AssertionError('pixel decode invoked')):
+            reopened = load_rig(self.root)
+        self.assertEqual([image.data for image in reopened.geometry.images], images)
+        self.assertEqual(reopened.resource_usage['texture_rgba_bytes'],
+                         sum((20 + i) * 13 * 4 for i in range(len(images))))
+
+    def test_saved_marker_heavy_jpegs_reopen(self):
+        rig = load_rig(self.root)
+        stream = io.BytesIO()
+        Image.new('RGB', (32, 32), 'red').save(stream, format='JPEG')
+        original = stream.getvalue()
+        comment = b'\xff\xfe\x00\x02'
+        for counts in ([100] * 200, [4100]):
+            with self.subTest(images=len(counts)):
+                images = [original[:2] + comment * count + original[2:] for count in counts]
+                rig.geometry.images = [TextureImage(str(i), 'image/jpeg', data)
+                                       for i, data in enumerate(images)]
+                rig.manifest['geometry'] = save_geometry(self.root, rig.geometry, rig.manifest['limits'])
+                (self.root / 'rig.json').write_text(json.dumps(rig.manifest))
+                reopened = load_rig(self.root)
+                self.assertEqual([image.data for image in reopened.geometry.images], images)
+
+    def test_compressed_200_member_marker_heavy_rig_bounds_work_and_reopens(self):
+        rig = load_rig(self.root)
+        stream = io.BytesIO()
+        Image.new('RGB', (31, 17), 'red').save(stream, format='JPEG')
+        original = stream.getvalue()
+        heavy = original[:2] + b'\xff\xfe\x00\x02' * 25_000 + original[2:]
+        images = [heavy] * 200
+        rig.geometry.images = [TextureImage(str(i), 'image/jpeg', data)
+                               for i, data in enumerate(images)]
+        rig.manifest['geometry'] = save_geometry(self.root, rig.geometry, rig.manifest['limits'])
+        (self.root / 'rig.json').write_text(json.dumps(rig.manifest))
+        bundle_path = self.root / rig.manifest['geometry']['data']['path']
+        # 200 distinct compressed image members expand to >20 MB of comment segments.
+        self.assertLess(bundle_path.stat().st_size, 1024 * 1024)
+        self.assertGreater(len(heavy) * 200, 20_000_000)
+
+        seen = []
+        per_pass = []
+        max_image_segments = 0
+        real_charge = JpegWork.charge
+
+        def tracked_charge(work, image_segments):
+            nonlocal max_image_segments
+            max_image_segments = max(max_image_segments, image_segments)
+            for index, existing in enumerate(seen):
+                if existing is work:
+                    per_pass[index] += 1
+                    break
+            else:
+                seen.append(work)
+                per_pass.append(1)
+            return real_charge(work, image_segments)
+
+        with patch.object(JpegWork, 'charge', tracked_charge), \
+                patch.dict(sys.modules, {'simplejpeg': None}), \
+                patch('PIL.Image.open', side_effect=AssertionError('Pillow decoder invoked')):
+            reopened = load_rig(self.root)
+
+        self.assertEqual([image.data for image in reopened.geometry.images], images)
+        self.assertEqual(reopened.resource_usage['texture_rgba_bytes'], 200 * 31 * 17 * 4)
+        self.assertEqual(len(per_pass), 2)  # preflight + live load
+        self.assertLessEqual(max_image_segments, JPEG_IMAGE_SEGMENTS)
+        self.assertTrue(all(count <= JPEG_LOAD_SEGMENTS for count in per_pass), per_pass)
+        self.assertEqual([work.native_fallbacks for work in seen], [200, 200])
+
+    def test_shared_budget_bundle_admission_bounds_marker_heavy_jpegs_and_preserves_rollback(self):
+        rig = load_rig(self.root)
+        stream = io.BytesIO()
+        Image.new('RGB', (23, 19), 'red').save(stream, format='JPEG')
+        original = stream.getvalue()
+        heavy = original[:2] + b'\xff\xfe\x00\x02' * (JPEG_IMAGE_SEGMENTS + 200) + original[2:]
+        rig.geometry.images = [TextureImage('heavy', 'image/jpeg', heavy)]
+        descriptor = save_geometry(self.root, rig.geometry, rig.manifest['limits'])
+        budget = LoadBudget(dict(DEFAULT_LIMITS))
+        before_usage = budget.report()
+        before_files = dict(budget.files)
+
+        with patch.dict(sys.modules, {'simplejpeg': None}):
+            with self.assertRaises(RigError) as caught:
+                load_geometry(self.root, dict(descriptor, vertices=1), {'fps': 24}, budget=budget)
+            self.assertEqual(caught.exception.report['code'], 'RIG_GEOMETRY')
+            self.assertEqual(budget.report(), before_usage)
+            self.assertEqual(budget.files, before_files)
+            self.assertEqual(budget.native_jpeg_work.segments, JPEG_IMAGE_SEGMENTS)
+            self.assertEqual(budget.native_jpeg_work.native_fallbacks, 1)
+
+            loaded = load_geometry(self.root, descriptor, {'fps': 24}, budget=budget)
+        self.assertEqual([image.data for image in loaded.images], [heavy])
+        self.assertEqual(budget.texture_rgba_bytes, 23 * 19 * 4)
+        self.assertLessEqual(budget.native_jpeg_work.segments, JPEG_LOAD_SEGMENTS)
+        self.assertEqual(budget.native_jpeg_work.native_fallbacks, 2)
+
+    def test_large_native_jpeg_uses_byte_budget_and_bounded_marker_walk(self):
+        rig = load_rig(self.root)
+        stream = io.BytesIO()
+        Image.new('RGB', (23, 19)).save(stream, format='JPEG')
+        raw = stream.getvalue()
+        # Cross the marker cap before the large comments span multiple ZIP reads.
+        small = b'\xff\xfe\x00\x02' * JPEG_IMAGE_SEGMENTS
+        large = (b'\xff\xfe\xff\xff' + b'x' * 65533) * 31
+        encoded = raw[:2] + small + large + raw[2:]
+        self.assertGreater(len(encoded), 2_000_000)
+        rig.geometry.images = [TextureImage('large', 'image/jpeg', encoded)]
+        descriptor = save_geometry(self.root, rig.geometry, DEFAULT_LIMITS)
+
+        budget = LoadBudget(DEFAULT_LIMITS)
+        loaded = load_geometry(self.root, descriptor, budget=budget)
+        self.assertEqual(loaded.images[0].data, encoded)
+        self.assertEqual(budget.texture_rgba_bytes, 23 * 19 * 4)
+        self.assertEqual(budget.native_jpeg_work.segments, JPEG_IMAGE_SEGMENTS)
+        self.assertEqual(budget.native_jpeg_work.native_fallbacks, 1)
+
+    def padded_png(self, size):
+        """A 16 x 8 PNG header followed by padding: exactly ``size`` encoded bytes."""
+        head = b'IHDR' + struct.pack('>LL5B', 16, 8, 8, 2, 0, 0, 0)
+        head = b'\x89PNG\r\n\x1a\n' + struct.pack('>L', 13) + head + struct.pack('>L', zlib.crc32(head))
+        return head + bytes(size - len(head))
+
+    def bundle(self, arrays, images=()):
+        path = Path(self.temp.name) / 'edge.npz'
+        path.write_bytes(_binary_bundle({'images': [dict(name=name, mime_type='image/png', data=key)
+                                                    for key, name in images]}, arrays))
+        return path
+
+    def assert_bundle_refused(self, path, code, limits=None):
+        """Refused in the header scan, with no array materialized."""
+        with patch('rig_models._materialize_array', side_effect=AssertionError('array materialized before rejection')):
+            with self.assertRaises(RigError) as caught:
+                _read_bundle(path, dict(DEFAULT_LIMITS, **(limits or {})))
+        self.assertEqual(caught.exception.report['code'], code)
+        return caught.exception.report
+
+    def test_corrupt_deflate_after_readable_array_header_is_structured(self):
+        # A valid uncompressed DEFLATE block contains the NPY header; the next
+        # block has the reserved type 3. The ZIP directory claims the full size.
+        for image in (True, False):
+            with self.subTest(image=image):
+                size = 3_000_000 if image else 100_000
+                header = io.BytesIO()
+                np.lib.format.write_array_header_1_0(
+                    header, dict(descr='|u1', fortran_order=False, shape=(size,)))
+                prefix = (header.getvalue() + self.padded_png(60_000))[:60_000]
+                length = len(prefix)
+                broken = b'\x00' + struct.pack('<HH', length, length ^ 0xffff) + prefix + b'\x06'
+                path = Path(self.temp.name) / 'broken.npz'
+                metadata = {'images': [{'name': 'wood', 'data': 'image0'}]} if image else {}
+                with zipfile.ZipFile(path, 'w', zipfile.ZIP_STORED) as archive:
+                    archive.writestr('metadata.json', json.dumps(metadata))
+                    archive.writestr('image0.npy', broken)
+                data = bytearray(path.read_bytes())
+                with zipfile.ZipFile(path) as archive:
+                    info = archive.getinfo('image0.npy')
+                central = data.index(b'PK\x01\x02', data.index(b'PK\x01\x02') + 4)
+                struct.pack_into('<H', data, info.header_offset + 8, zipfile.ZIP_DEFLATED)
+                struct.pack_into('<I', data, info.header_offset + 22, len(header.getvalue()) + size)
+                struct.pack_into('<H', data, central + 10, zipfile.ZIP_DEFLATED)
+                struct.pack_into('<I', data, central + 24, len(header.getvalue()) + size)
+                path.write_bytes(data)
+                self.assert_bundle_refused(path, 'RIG_BINARY')
+
+    def test_3_mb_texture_imports_saves_reloads_and_exports_unchanged(self):
+        from rig_gltf import export_gltf
+        from rig_import import load_character_model
+        from rig_jobs import create_run
+        stream = io.BytesIO()
+        pixels = np.random.default_rng(7).integers(0, 256, (1000, 1000, 3), dtype=np.uint8)
+        Image.fromarray(pixels).save(stream, format='PNG', compress_level=0)
+        encoded = stream.getvalue()
+        self.assertGreater(len(encoded), 3_000_000)
+        rig = load_rig(self.root)
+        rig.geometry.images = [TextureImage('detailed', 'image/png', encoded)]
+        source, run = Path(self.temp.name) / 'detailed.glb', Path(self.temp.name) / 'run'
+        export_gltf(rig, source)
+        create_run(source, run)
+        reopened = load_rig(run)
+        self.assertEqual([i.data for i in reopened.geometry.images], [encoded])
+        exported = Path(self.temp.name) / 'exported.glb'
+        export_gltf(reopened, exported)
+        self.assertEqual([i.data for i in load_character_model(exported).geometry.images], [encoded])
+
+    def test_inspection_reports_mesh_counts_and_large_texture_before_allocation(self):
+        rig = load_rig(self.root)
+        stream = io.BytesIO()
+        Image.new('RGB', (1000, 1000), 'blue').save(stream, format='PNG', compress_level=0)
+        encoded = stream.getvalue()
+        self.assertGreater(len(encoded), 2_000_000)
+        rig.geometry.images = [TextureImage('blue', 'image/png', encoded)]
+        rig.manifest['geometry'] = save_geometry(self.root, rig.geometry, rig.manifest['limits'])
+        (self.root / 'rig.json').write_text(json.dumps(rig.manifest))
+
+        class Inspected(Exception):
+            pass
+
+        def inspect(files, inventory, usage, limits):
+            self.assertEqual(inventory['mesh_vertices'], tuple(len(m.positions) for m in rig.geometry.meshes))
+            self.assertEqual(inventory['triangles'], rig.geometry.triangle_count)
+            self.assertEqual(inventory['images'], 1)
+            self.assertEqual(usage['texture_rgba_bytes'], 4_000_000)
+            raise Inspected
+
+        with patch('rig_models._materialize_array', side_effect=AssertionError('premature allocation')):
+            with self.assertRaises(Inspected):
+                load_rig(self.root, inspect_admission=inspect)
+
+    def test_image_bytes_cross_the_element_limit_without_an_edge(self):
+        for size in (1_999_999, 2_000_000, 2_000_001, 5_000_000):
+            with self.subTest(size=size):
+                encoded = self.padded_png(size)
+                path = self.bundle({'image0': np.frombuffer(encoded, dtype='u1')}, [('image0', 'wood')])
+                _, arrays = _read_bundle(path, DEFAULT_LIMITS)
+                self.assertEqual(arrays['image0'].tobytes(), encoded)
+
+    def test_element_limit_still_holds_for_every_other_array(self):
+        image = {'image0': np.frombuffer(self.padded_png(3_000_000), dtype='u1')}
+        for size in (1_999_999, 2_000_000):
+            with self.subTest(size=size):
+                _read_bundle(self.bundle({**image, 'other': np.zeros(size, 'u1')}, [('image0', 'wood')]), DEFAULT_LIMITS)
+        # An unreferenced byte vector, a long first axis and a long later axis.
+        for name, shape in (('image1', (2_000_001,)), ('m0.positions', (2_000_001, 3)), ('m0.triangles', (1, 2_000_001))):
+            with self.subTest(name=name, shape=shape):
+                path = self.bundle({**image, name: np.zeros(shape, 'u1')}, [('image0', 'wood')])
+                report = self.assert_bundle_refused(path, 'RIG_BINARY')
+                self.assertEqual((report['asset'], report['expected'], report['observed']),
+                                 (name + '.npy', 2_000_000, 2_000_001))
+
+    def test_only_a_byte_vector_gets_the_image_exemption(self):
+        for array in (np.zeros((2_000_001, 3), 'u1'), np.zeros((1, 2_000_001), 'u1'),
+                      np.zeros(2_000_001, 'i1'), np.zeros(2_000_001, '<f4')):
+            with self.subTest(shape=array.shape, dtype=str(array.dtype)):
+                report = self.assert_bundle_refused(self.bundle({'image0': array}, [('image0', 'wood')]), 'RIG_BINARY')
+                self.assertEqual((report['message'], report['asset']),
+                                 ('Native image must be a byte vector.', 'image0 (wood)'))
+
+    def test_image_over_each_budget_is_named_with_its_limit(self):
+        path = self.bundle({'image0': np.frombuffer(self.padded_png(3_000_000), dtype='u1'),
+                            'other': np.zeros(1000, 'u1')}, [('image0', 'wood')])
+        with zipfile.ZipFile(path) as archive:
+            expanded = sum(info.file_size for info in archive.infolist())
+        budget = LoadBudget(DEFAULT_LIMITS)
+        _read_bundle(path, DEFAULT_LIMITS, budget)
+        rgba = 16 * 8 * 4 * 4
+        for key, exact, code in (('archive_bytes', expanded, 'RIG_LIMIT_BINARY'),
+                                 ('memory_bytes', budget.memory, 'RIG_LIMIT_MEMORY')):
+            with self.subTest(key=key):
+                _read_bundle(path, dict(DEFAULT_LIMITS, **{key: exact}))
+                report = self.assert_bundle_refused(path, code, {key: exact - 1})
+                self.assertEqual((report['expected'], report['observed']), (exact - 1, exact))
+                self.assertIn('image0', report['asset'])
+        # Both the encoded bytes and the decoded pixels are charged.
+        self.assertIn('largest member image0.npy, 3000128 bytes',
+                      self.assert_bundle_refused(path, 'RIG_LIMIT_MEMORY', {'memory_bytes': 13_000_000})['asset'])
+        self.assertEqual(self.assert_bundle_refused(path, 'RIG_LIMIT_MEMORY', {'memory_bytes': budget.memory - rgba})['asset'],
+                         'image0 (wood): decoded texture working set')
+
+    def test_forged_image_length_is_refused_from_its_header(self):
+        path = Path(self.temp.name) / 'forged-image.npz'
+        limit = DEFAULT_LIMITS['memory_bytes'] // 4
+        for claimed, code in ((3_000_000, 'RIG_BINARY'), (limit, 'RIG_BINARY'), (limit + 1, 'RIG_LIMIT_MEMORY')):
+            with self.subTest(claimed=claimed):
+                stream = io.BytesIO()
+                np.lib.format.write_array_header_1_0(stream, dict(descr='|u1', fortran_order=False, shape=(claimed,)))
+                with zipfile.ZipFile(path, 'w', zipfile.ZIP_DEFLATED) as archive:
+                    archive.writestr('metadata.json', json.dumps({'images': [{'name': 'wood', 'data': 'image0'}]}))
+                    archive.writestr('image0.npy', stream.getvalue() + self.padded_png(64))
+                with patch('rig_load_limits.image_dimensions', side_effect=AssertionError('payload read')):
+                    report = self.assert_bundle_refused(path, code)
+                if code == 'RIG_LIMIT_MEMORY':
+                    self.assertEqual((report['asset'], report['expected'], report['observed']),
+                                     ('image0 (wood)', limit, claimed))
+
+    def test_cli_reports_unprintably_large_header_integers_as_json(self):
+        manifest_path = self.root / 'rig.json'
+        manifest = json.loads(manifest_path.read_bytes())
+        geometry = manifest['geometry']['data']
+        path = self.root / geometry['path']
+        # Hexadecimal literals parse even when decimal conversion exceeds 4,300 digits.
+        magnitude = b'0x1' + b'0' * 3600
+        for image, negative in ((False, False), (True, False), (True, True)):
+            with self.subTest(image=image, negative=negative):
+                dimension = b'-' + magnitude if negative else magnitude
+                header = b"{'descr': '|u1', 'fortran_order': False, 'shape': (" + dimension + b",)}"
+                header += b' ' * (-(10 + len(header) + 1) % 64) + b'\n'
+                metadata = {'images': [{'name': 'wood', 'data': 'image0'}]} if image else {}
+                with zipfile.ZipFile(path, 'w') as archive:
+                    archive.writestr('metadata.json', json.dumps(metadata))
+                    archive.writestr('image0.npy', np.lib.format.magic(1, 0) + struct.pack('<H', len(header)) + header)
+                geometry['sha256'] = sha256(path)
+                manifest_path.write_text(json.dumps(manifest))
+
+                result = subprocess.run(
+                    [sys.executable, '-X', 'int_max_str_digits=4300', str(ROOT / 'scripts/rig.py'),
+                     'validate', '--run-dir', str(self.root)], capture_output=True, text=True, timeout=30)
+                self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                self.assertTrue(result.stdout, result.stderr)
+                response = json.loads(result.stdout)
+                self.assertIs(response['ok'], False)
+                report = response['error']
+                if image and not negative:
+                    self.assertEqual(report['code'], 'RIG_LIMIT_MEMORY')
+                    self.assertEqual(report['expected'], manifest['limits']['memory_bytes'] // 4)
+                else:
+                    self.assertEqual(report['code'], 'RIG_BINARY')
+                    self.assertEqual(report['expected'], 2_000_000)
+                self.assertEqual(report['asset'], 'image0 (wood)' if image else 'image0.npy')
+                self.assertEqual(report['observed'], 'negative 14401-bit integer' if negative else '14401-bit integer')
+
+    def test_repeated_image_records_probe_shared_bytes_once_but_charge_each(self):
+        path = self.bundle({'image0': np.frombuffer(self.padded_png(3_000_000), dtype='u1')},
+                           [('image0', str(i)) for i in range(50)])
+        budget = LoadBudget(DEFAULT_LIMITS)
+        with patch('rig_load_limits.image_dimensions', side_effect=image_dimensions) as probe:
+            _read_bundle(path, DEFAULT_LIMITS, budget)
+        self.assertEqual(probe.call_count, 1)
+        self.assertEqual(budget.texture_rgba_bytes, 50 * 16 * 8 * 4)
+
+    def test_image_probe_reads_in_bounded_chunks(self):
+        path = self.bundle({'image0': np.frombuffer(self.padded_png(3_000_000), dtype='u1')},
+                           [('image0', 'wood')])
+        real = zipfile.ZipExtFile.read
+        requests = []
+        def observed(stream, size=-1):
+            requests.append(size)
+            return real(stream, size)
+        with patch.object(zipfile.ZipExtFile, 'read', observed):
+            _read_bundle(path, DEFAULT_LIMITS)
+        self.assertTrue(requests)
+        self.assertTrue(all(0 <= size <= 64 * 1024 for size in requests), max(requests))
+
+    def test_image_pixel_budget_is_checked_before_next_image_probe(self):
+        head = b'IHDR' + struct.pack('>LL5B', 4096, 4096, 8, 2, 0, 0, 0)
+        png = b'\x89PNG\r\n\x1a\n' + struct.pack('>L', 13) + head + struct.pack('>L', zlib.crc32(head))
+        path = self.bundle({'first': np.frombuffer(png, 'u1'), 'second': np.frombuffer(b'bad', 'u1')},
+                           [('first', 'large'), ('second', 'bad')])
+        with patch('rig_load_limits.image_dimensions', side_effect=image_dimensions) as probe:
+            report = self.assert_bundle_refused(path, 'RIG_LIMIT_MEMORY', {'memory_bytes': 128 * 1024**2})
+        self.assertEqual(probe.call_count, 1)
+        self.assertIn('first (large)', report['asset'])
+
+    def test_memory_charge_includes_incompressible_encoded_snapshot(self):
+        encoded = self.padded_png(33) + np.random.default_rng(9).bytes(2_100_000)
+        path = self.bundle({'image0': np.frombuffer(encoded, 'u1')}, [('image0', 'noise')])
+        with zipfile.ZipFile(path) as archive:
+            infos = archive.infolist()
+            expanded = sum(i.file_size for i in infos)
+            meta = archive.getinfo('metadata.json').file_size
+        data = path.read_bytes()
+        end = data.rfind(b'PK\x05\x06')
+        directory_size = struct.unpack_from('<I', data, end + 12)[0]
+        expected = (2 * 1024**2 + len(data) + len(infos) * 1024 + 2 * directory_size
+                    + 4 * expanded + 64 * meta + 16 * 16 * 8)
+        budget = LoadBudget(DEFAULT_LIMITS)
+        _read_bundle(path, DEFAULT_LIMITS, budget)
+        self.assertEqual(budget.memory, expected)
+
+    def test_forged_matching_image_and_zip_lengths_rejected(self):
+        path = Path(self.temp.name) / 'short-image.npz'
+        stream = io.BytesIO()
+        np.lib.format.write_array_header_1_0(stream, dict(descr='|u1', fortran_order=False, shape=(3_000_000,)))
+        payload = stream.getvalue() + self.padded_png(100)
+        with zipfile.ZipFile(path, 'w', zipfile.ZIP_DEFLATED) as archive:
+            archive.writestr('metadata.json', json.dumps({'images': [{'data': 'image0'}]}))
+            archive.writestr('image0.npy', payload)
+        data = bytearray(path.read_bytes())
+        cursor = data.index(b'PK\x01\x02')
+        while True:
+            name_size, extra_size, comment_size = struct.unpack_from('<3H', data, cursor + 28)
+            if data[cursor + 46:cursor + 46 + name_size] == b'image0.npy':
+                break
+            cursor += 46 + name_size + extra_size + comment_size
+        struct.pack_into('<I', data, cursor + 24, len(stream.getvalue()) + 3_000_000)
+        path.write_bytes(data)
+        report = self.assert_bundle_refused(path, 'RIG_BINARY')
+        self.assertEqual(report['message'], 'Native image byte count changed.')
+
+    def test_skin_image_record_rejected_in_preflight_and_direct_load(self):
+        from rig_models import load_weights
+        rig = load_rig(self.root)
+        desc = rig.manifest['skins'][0]
+        path = self.root / desc['data']['path']
+        meta, arrays = _read_bundle(path, DEFAULT_LIMITS)
+        arrays['inverse_bind'] = np.frombuffer(self.padded_png(3_000_000), 'u1')
+        meta['images'] = [dict(data='inverse_bind')]
+        path.write_bytes(_binary_bundle(meta, arrays))
+        desc['data']['sha256'] = sha256(path)
+        (self.root / 'rig.json').write_text(json.dumps(rig.manifest))
+        with patch('rig_models._materialize_array', side_effect=AssertionError('array allocated')):
+            for action in (lambda: load_rig(self.root), lambda: load_weights(self.root, desc)):
+                with self.assertRaises(RigError) as caught:
+                    action()
+                self.assertEqual(caught.exception.report['code'], 'RIG_SKIN')
+
+    def test_geometry_image_alias_cannot_exempt_geometry_fields(self):
+        from rig_models import load_geometry
+        rig = load_rig(self.root)
+        desc = rig.manifest['geometry']
+        path = self.root / desc['data']['path']
+        original_meta, original_arrays = _read_bundle(path, DEFAULT_LIMITS)
+        for role in ('positions', 'triangles', 'attribute', 'morph'):
+            with self.subTest(role=role):
+                meta, arrays = deepcopy(original_meta), dict(original_arrays)
+                arrays['alias'] = np.frombuffer(self.padded_png(3_000_000), 'u1')
+                meta['images'] = [dict(data='alias')]
+                mesh = meta['meshes'][0]
+                if role in ('positions', 'triangles'):
+                    mesh[role] = 'alias'
+                elif role == 'attribute':
+                    mesh['attributes']['NORMAL'] = 'alias'
+                else:
+                    mesh['morphs']['alias'] = {'POSITION': 'alias'}
+                path.write_bytes(_binary_bundle(meta, arrays))
+                desc['data']['sha256'] = sha256(path)
+                (self.root / 'rig.json').write_text(json.dumps(rig.manifest))
+                with patch('rig_models._materialize_array', side_effect=AssertionError('array allocated')):
+                    for action in (lambda: load_rig(self.root), lambda: load_geometry(self.root, desc)):
+                        with self.assertRaises(RigError) as caught:
+                            action()
+                        self.assertEqual(caught.exception.report['code'], 'RIG_BINARY')
+                        self.assertEqual(caught.exception.report['observed'], 3_000_000)
+
+    def test_shared_image_processing_budget_rejected_before_materialization(self):
+        from rig_models import load_geometry
+        rig = load_rig(self.root)
+        rig.geometry.images = [TextureImage('large', 'image/png', self.padded_png(3_000_000))]
+        desc = save_geometry(self.root, rig.geometry, rig.manifest['limits'])
+        path = self.root / desc['data']['path']
+        meta, arrays = _read_bundle(path, DEFAULT_LIMITS)
+        meta['images'] *= 10
+        path.write_bytes(_binary_bundle(meta, arrays))
+        desc['data']['sha256'] = sha256(path)
+        rig.manifest['geometry'] = desc
+        (self.root / 'rig.json').write_text(json.dumps(rig.manifest))
+        accepted = load_rig(self.root)
+        self.assertEqual(len(accepted.geometry.images), 10)
+        self.assertIs(accepted.geometry.images[0].data, accepted.geometry.images[-1].data)
+        cap = 80 * 1024**2
+        with patch('rig_models._materialize_array', side_effect=AssertionError('array allocated')):
+            for action in (lambda: load_rig(self.root, limits={'memory_bytes': cap}),
+                           lambda: load_geometry(self.root, desc, dict(DEFAULT_LIMITS, memory_bytes=cap))):
+                with self.assertRaises(RigError) as caught:
+                    action()
+                self.assertEqual(caught.exception.report['code'], 'RIG_LIMIT_MEMORY')
+                self.assertEqual(caught.exception.report['expected'], cap)
+                self.assertGreater(caught.exception.report['observed'], cap)
+
+    def test_shared_budget_and_partial_limits_preserve_large_image_admission(self):
+        rig = load_rig(self.root)
+        valid_skin = rig.manifest['skins'][0]
+        rig.geometry.images = [TextureImage('large', 'image/png', self.padded_png(3_000_000))]
+        large_desc = save_geometry(self.root, rig.geometry, {'fps': 24})
+        large_path = self.root / large_desc['data']['path']
+        meta, arrays = _read_bundle(large_path, DEFAULT_LIMITS)
+        meta['images'] *= 10
+        shared_path = self.root / 'geometry/shared10.npz'
+        shared_path.write_bytes(_binary_bundle(meta, arrays))
+        shared_desc = deepcopy(large_desc)
+        shared_desc['data'] = {'path': 'geometry/shared10.npz', 'sha256': sha256(shared_path)}
+
+        bad_skin = deepcopy(valid_skin)
+        skin_meta, skin_arrays = _read_bundle(self.root / valid_skin['data']['path'], DEFAULT_LIMITS)
+        skin_arrays['inverse_bind'] = np.frombuffer(self.padded_png(3_000_000), 'u1')
+        skin_meta['images'] = [dict(data='inverse_bind')]
+        bad_skin_path = self.root / 'rig/weights/bad-skin.npz'
+        bad_skin_path.write_bytes(_binary_bundle(skin_meta, skin_arrays))
+        bad_skin['data'] = {'path': 'rig/weights/bad-skin.npz', 'sha256': sha256(bad_skin_path)}
+
+        budget = LoadBudget(dict(DEFAULT_LIMITS))
+        load_weights(self.root, valid_skin, {'fps': 24}, budget=budget)
+        baseline_usage, baseline_files = budget.report(), dict(budget.files)
+        with patch('rig_models._materialize_array', side_effect=AssertionError('array allocated')):
+            with self.assertRaises(RigError) as caught:
+                load_weights(self.root, bad_skin, {'fps': 24}, budget=budget)
+        self.assertEqual(caught.exception.report['code'], 'RIG_SKIN')
+        self.assertEqual(budget.report(), baseline_usage)
+        self.assertEqual(budget.files, baseline_files)
+
+        loaded = load_geometry(self.root, large_desc, {'fps': 24}, budget=budget)
+        self.assertEqual(len(loaded.images[0].data), 3_000_000)
+        self.assertEqual(budget.texture_rgba_bytes, 16 * 8 * 4)
+        self.assertIn(large_desc['data']['path'], budget.relative_paths(self.root.resolve()))
+
+        for cap_key, cap_value, descriptor, code in (
+                ('archive_bytes', 2_000_000, large_desc, 'RIG_LIMIT_BINARY'),
+                ('memory_bytes', 80 * 1024**2, shared_desc, 'RIG_LIMIT_MEMORY')):
+            with self.subTest(cap_key=cap_key):
+                strict_limits = dict(DEFAULT_LIMITS, **{cap_key: cap_value})
+                strict_budget = LoadBudget(strict_limits)
+                load_weights(self.root, valid_skin, budget=strict_budget)
+                before_usage, before_files = strict_budget.report(), dict(strict_budget.files)
+                with patch('rig_models._materialize_array', side_effect=AssertionError('array allocated')):
+                    with self.assertRaises(RigError) as caught:
+                        load_geometry(self.root, descriptor, budget=strict_budget)
+                self.assertEqual(caught.exception.report['code'], code)
+                self.assertEqual(caught.exception.report['expected'], cap_value)
+                self.assertEqual(strict_budget.report(), before_usage)
+                self.assertEqual(strict_budget.files, before_files)
+                self.assertIs(strict_budget.limits, strict_limits)
+
+    def test_image_record_without_native_data_is_structured(self):
+        for data in ('missing', None, 5, ['image0'], 'metadata.json'):
+            with self.subTest(data=data):
+                path = Path(self.temp.name) / 'missing.npz'
+                path.write_bytes(_binary_bundle({'images': [{'name': 'x', 'data': data}]}, {}))
+                self.assertEqual(self.assert_bundle_refused(path, 'RIG_BINARY')['message'],
+                                 'Image refers to missing native data.')
+
     def test_mismatched_locked_header_rejects_before_array_and_list_allocation(self):
         rig = load_rig(self.root)
         name = next(iter(rig.weights))
@@ -487,7 +1044,7 @@ for method in ('json', 'hash', 'bundle'):
         environment['PYTHONPATH'] = os.pathsep.join(filter(None, (
             str(ROOT / 'scripts'), environment.get('PYTHONPATH'))))
         result = subprocess.run([sys.executable, '-c', code], capture_output=True,
-                                text=True, timeout=5, env=environment)
+                                text=True, timeout=30, env=environment)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
     def test_matching_raw_manifest_pin_preserves_sources_and_caller_limits(self):

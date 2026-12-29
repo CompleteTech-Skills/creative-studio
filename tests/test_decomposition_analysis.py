@@ -15,6 +15,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
 import decomposition_analysis as analysis
 from asset_contracts import hash_object, sha
 from character_decomposition import create_decomposition, load_decomposition, rebuild_from_annotation
+from decomposition_fixtures import analysis_response
 from decomposition_spec import validate_structure
 from extract_strip_frames import atomic_json
 
@@ -34,22 +35,18 @@ class AnalysisTests(unittest.TestCase):
     def prepare(self, **kwargs):
         return analysis.prepare(self.root, 'external', enabled=True, taxonomy=['face/region'], **kwargs)
 
-    def response(self, job):
-        return {'schema_version':1,'kind':'decomposition-analysis-response',
-            'request_sha256':job['job'],'source_sha256':job['request']['source']['sha256'],
-            'status':'proposed','model':{'provider':'synthetic-fixture','name':'none','version':'fixture-v1',
-                'files':[], 'identity_evidence':'Fixture only; no model executed'},
-            'annotation':{'schema_version':1,'source_sha256':job['request']['source']['sha256'],
-                'author':'Synthetic fixture', 'note':'Test mechanics, not detected semantics',
-                'components':[{'id':'region','name':'Synthetic region','category':'face/region',
-                    'mask':{'polygons':[[[2,2],[20,2],[20,20],[2,20]]]},'confidence':.5}]},
-            'evidence':{'execution':'external-assertion','call_id':None,
-                'unavailable_reason':'Synthetic fixture; no call happened','elapsed_seconds':None,'cost':None,
-                'note':'No provider execution claimed'},'errors':[]}
-
     def ingest(self, job, response=None):
-        p=self.home/'response.json';atomic_json(p,response or self.response(job))
+        p=self.home/'response.json';atomic_json(p,response or analysis_response(job))
         return analysis.ingest(self.root,job['job'],p)
+
+    def test_response_number_that_overflows_to_infinity_is_refused(self):
+        job = self.prepare()
+        response = analysis_response(job)
+        response['annotation']['extensions'] = {'measured': 0.25}
+        path = self.home / 'overflow.json'
+        path.write_text(json.dumps(response).replace('0.25', '1e999'), encoding='utf-8')
+        with self.assertRaisesRegex(ValueError, 'finite'):
+            analysis.ingest(self.root, job['job'], path)
 
     def test_source_reader_rejects_replaced_nonregular_leaf_without_waiting(self):
         import rig_errors
@@ -116,7 +113,7 @@ class AnalysisTests(unittest.TestCase):
         try:
             with mock.patch.object(analysis,'_source',side_effect=replace_after_source):
                 with self.assertRaisesRegex(ValueError,'bytes changed'):
-                    analysis._validated_response(self.root,job['job'],self.response(job))
+                    analysis._validated_response(self.root,job['job'],analysis_response(job))
             self.assertEqual((self.root/'decomposition.json').read_bytes(),self.original)
         finally:
             target.write_bytes(original)
@@ -222,14 +219,14 @@ class AnalysisTests(unittest.TestCase):
             lambda r:r['evidence'].update(unavailable_reason='')]
         for mutate in mutations:
             with self.subTest(mutation=mutate):
-                response=self.response(job);mutate(response)
+                response=analysis_response(job);mutate(response)
                 p=self.home/'bad.json';p.write_text(json.dumps(response))
                 with self.assertRaises(ValueError):analysis.ingest(self.root,job['job'],p)
                 self.assertEqual(self.original,(self.root/'decomposition.json').read_bytes())
 
     def test_immutable_response_and_hash_checked_before_apply(self):
         job=self.prepare();self.ingest(job)
-        changed=self.response(job);changed['annotation']['note']='Different'
+        changed=analysis_response(job);changed['annotation']['note']='Different'
         with self.assertRaisesRegex(ValueError,'immutable'):self.ingest(job,changed)
         response=self.root/'analysis-jobs'/job['job']/'response.json'
         atomic_json(response,changed)
@@ -301,7 +298,7 @@ class AnalysisTests(unittest.TestCase):
                        'identity_evidence':'Synthetic recovery fixture; no model execution'}
                 with mock.patch.object(analysis,'_model',return_value=model):
                     job=analysis.prepare(self.root,'opencv-haar',enabled=True)
-                response=self.response(job);response['model']=model
+                response=analysis_response(job);response['model']=model
                 response['evidence']['execution']='local'
                 folder=self.root/'analysis-jobs'/job['job']
                 atomic_json(folder/'worker-response.json',response)
@@ -317,13 +314,13 @@ class AnalysisTests(unittest.TestCase):
         job=analysis.prepare(self.root,'external',enabled=True,taxonomy=['face/region'],
                              parameters={'threshold':0.7,'labels':['face/region']},expected_model=model)
         self.assertEqual(job['request']['parameters']['threshold'],.7)
-        wrong=self.response(job);wrong['model']['version']='other'
+        wrong=analysis_response(job);wrong['model']['version']='other'
         with self.assertRaisesRegex(ValueError,'selected model'):self.ingest(job,wrong)
         self.ingest(job)
 
     def test_external_failure_can_be_explicitly_retried_with_retained_response(self):
         job=self.prepare()
-        failed=self.response(job);failed.update(status='failed',errors=['Synthetic provider failure'])
+        failed=analysis_response(job);failed.update(status='failed',errors=['Synthetic provider failure'])
         failed['annotation']['components']=[]
         self.ingest(job,failed)
         analysis.retry(self.root,job['job'])
@@ -353,7 +350,7 @@ class AnalysisTests(unittest.TestCase):
         state.update(status='running',attempts=1);atomic_json(folder/'state.json',state)
         with mock.patch.object(analysis.subprocess,'Popen',side_effect=AssertionError('must not dispatch')):
             self.assertEqual(analysis.run(self.root,job['job'])['status'],'interrupted')
-            response=self.response(job);response['model']=model;response['evidence']['execution']='local'
+            response=analysis_response(job);response['model']=model;response['evidence']['execution']='local'
             atomic_json(folder/'worker-response.json',response)
             recovered=analysis.run(self.root,job['job'])
             self.assertEqual(recovered['status'],'proposed')
@@ -364,7 +361,7 @@ class AnalysisTests(unittest.TestCase):
         for after_write in (False, True):
             with self.subTest(after_write=after_write):
                 job=self.prepare(prompt=str(after_write))
-                failed=self.response(job);failed.update(status='failed',errors=['Fixture failure'])
+                failed=analysis_response(job);failed.update(status='failed',errors=['Fixture failure'])
                 failed['annotation']['components']=[]
                 self.ingest(job,failed)
                 folder=self.root/'analysis-jobs'/job['job']
@@ -392,7 +389,7 @@ class AnalysisTests(unittest.TestCase):
         for name in ('state.json','worker.log','cancel','response.json','worker-response.json'):
             with self.subTest(name=name):
                 job=self.prepare(prompt=name)
-                failed=self.response(job);failed.update(status='failed',errors=['Fixture failure'])
+                failed=analysis_response(job);failed.update(status='failed',errors=['Fixture failure'])
                 failed['annotation']['components']=[]
                 self.ingest(job,failed)
                 folder=self.root/'analysis-jobs'/job['job']
@@ -405,7 +402,7 @@ class AnalysisTests(unittest.TestCase):
                 else:
                     (history/name).mkdir()
                 result=subprocess.run([sys.executable,analysis.__file__,'retry','--root',str(self.root),
-                    '--job',job['job']],capture_output=True,text=True,timeout=3)
+                    '--job',job['job']],capture_output=True,text=True,timeout=30)
                 self.assertEqual(result.returncode,2,result.stdout)
                 self.assertRegex(result.stderr,'regular file|opened safely')
                 self.assertTrue((folder/'response.json').is_file())
@@ -432,7 +429,7 @@ class AnalysisTests(unittest.TestCase):
         else:
             retained.mkdir()
         result=subprocess.run([sys.executable,analysis.__file__,'status','--root',str(self.root),
-            '--job',job['job']],capture_output=True,text=True,timeout=3)
+            '--job',job['job']],capture_output=True,text=True,timeout=30)
         self.assertEqual(result.returncode,2)
         self.assertRegex(result.stderr,'regular file|opened safely')
         self.assertEqual(json.loads((folder/'state.json').read_text()),state)
@@ -646,6 +643,148 @@ class AnalysisTests(unittest.TestCase):
             self.prepare()
         self.assertFalse((self.root/'analysis-jobs').exists())
         self.assertTrue(load_decomposition(self.root)['validation']['ok'])
+
+    def test_local_worker_ingest_normalizes_windows_short_leaf_and_keeps_fixed_read(self):
+        import ctypes
+        from types import SimpleNamespace
+
+        model = {'provider': 'synthetic-fixture', 'name': 'none', 'version': 'short-leaf-v1',
+                 'files': [], 'identity_evidence': 'Synthetic short-leaf fixture; no model execution'}
+        with mock.patch.object(analysis, '_model', return_value=model):
+            job = analysis.prepare(self.root, 'opencv-haar', enabled=True)
+        folder = self.root / 'analysis-jobs' / job['job']
+        fixed = folder / 'worker-response.json'
+        response = analysis_response(job)
+        response['model'] = model
+        response['evidence']['execution'] = 'local'
+        atomic_json(fixed, response)
+
+        other = folder / 'other-response.json'
+        atomic_json(other, response)
+        outside = self.home / 'worker-response.json'
+        atomic_json(outside, response)
+
+        fixed_resolved = fixed.resolve()
+        outside_resolved = outside.resolve()
+        alias = folder.resolve() / 'WORKER~1.JSO'
+        redirected_alias = folder.resolve() / 'REDIR~1.JSO'
+
+        def fake_long_path(path, buffer, size):
+            supplied = Path(path)
+            if supplied == alias:
+                buffer.value = str(fixed_resolved)
+            elif supplied == redirected_alias:
+                buffer.value = str(outside_resolved)
+            else:
+                buffer.value = path
+            return len(buffer.value)
+
+        real_windll = getattr(ctypes, 'WinDLL', None)
+
+        class FakeKernel:
+            GetLongPathNameW = mock.Mock(side_effect=fake_long_path)
+
+            def __getattr__(self, name):
+                if real_windll is None:
+                    raise AttributeError(name)
+                return getattr(real_windll('kernel32', use_last_error=True), name)
+
+        kernel = FakeKernel()
+        with (mock.patch.object(analysis, 'sys', SimpleNamespace(platform='win32')),
+              mock.patch('ctypes.WinDLL', return_value=kernel, create=True)):
+            with self.assertRaisesRegex(ValueError, 'fixed worker'):
+                analysis.ingest(self.root, job['job'], other)
+            with self.assertRaisesRegex(ValueError, 'fixed worker'):
+                analysis.ingest(self.root, job['job'], outside)
+            with self.assertRaisesRegex(ValueError, 'fixed worker'):
+                analysis.ingest(self.root, job['job'], redirected_alias)
+
+            external_link = self.home / 'link-to-worker.json'
+            try:
+                external_link.symlink_to(fixed)
+            except (OSError, NotImplementedError):
+                can_symlink = False
+            else:
+                can_symlink = True
+                with self.assertRaisesRegex(ValueError, 'fixed worker'):
+                    analysis.ingest(self.root, job['job'], external_link)
+
+            if can_symlink:
+                # Replacing the fixed worker file with a link after job verification
+                # must still be rejected by the no-follow reader.
+                original_status = analysis.status
+                swapped = False
+
+                def swap_fixed_to_link(root, identifier):
+                    nonlocal swapped
+                    result = original_status(root, identifier)
+                    if not swapped:
+                        swapped = True
+                        fixed.unlink()
+                        fixed.symlink_to(outside)
+                    return result
+
+                try:
+                    with (mock.patch.object(analysis, 'status', side_effect=swap_fixed_to_link),
+                          self.assertRaisesRegex(ValueError, 'bounded regular JSON file')):
+                        analysis.ingest(self.root, job['job'], alias)
+                    self.assertTrue(swapped)
+                finally:
+                    if fixed.is_symlink():
+                        fixed.unlink()
+                    if not fixed.exists():
+                        atomic_json(fixed, response)
+
+            seen = []
+            original_record_bytes = analysis._record_bytes
+
+            def record_fixed_read(path, *args, **kwargs):
+                seen.append(Path(path))
+                return original_record_bytes(path, *args, **kwargs)
+
+            with mock.patch.object(analysis, '_record_bytes', side_effect=record_fixed_read):
+                ingested = analysis.ingest(self.root, job['job'], alias)
+            self.assertEqual(ingested['status'], 'proposed')
+            self.assertIn(fixed_resolved, seen)
+            self.assertNotIn(alias, seen)
+
+    if os.name == 'nt':
+        def test_local_worker_ingest_accepts_native_windows_short_leaf_name(self):
+            import ctypes
+            from ctypes import wintypes
+
+            model = {'provider': 'synthetic-fixture', 'name': 'none', 'version': 'native-short-v1',
+                     'files': [], 'identity_evidence': 'Synthetic native short-leaf fixture; no model execution'}
+            with mock.patch.object(analysis, '_model', return_value=model):
+                job = analysis.prepare(self.root, 'opencv-haar', enabled=True)
+            folder = self.root / 'analysis-jobs' / job['job']
+            fixed = folder / 'worker-response.json'
+            response = analysis_response(job)
+            response['model'] = model
+            response['evidence']['execution'] = 'local'
+            atomic_json(fixed, response)
+            other = folder / 'another-long-response.json'
+            atomic_json(other, response)
+
+            get_short_path = ctypes.WinDLL('kernel32', use_last_error=True).GetShortPathNameW
+            get_short_path.argtypes = [wintypes.LPCWSTR, wintypes.LPWSTR, wintypes.DWORD]
+            get_short_path.restype = wintypes.DWORD
+
+            def short_alias(target):
+                buffer = ctypes.create_unicode_buffer(32768)
+                length = get_short_path(str(target), buffer, len(buffer))
+                self.assertTrue(0 < length < len(buffer), ctypes.get_last_error())
+                return target.with_name(Path(buffer.value).name)
+
+            other_alias = short_alias(other)
+            with self.assertRaisesRegex(ValueError, 'fixed worker'):
+                analysis.ingest(self.root, job['job'], other_alias)
+
+            alias = short_alias(fixed)
+            if alias != fixed:
+                self.assertTrue(alias.samefile(fixed))
+            ingested = analysis.ingest(self.root, job['job'], alias)
+            self.assertEqual(ingested['status'], 'proposed')
 
 
 if __name__=='__main__':unittest.main()

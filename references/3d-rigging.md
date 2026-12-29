@@ -115,13 +115,17 @@ Provide landmarks with `auto --landmarks landmarks.json`:
 
 Semantic mesh region IDs can come from imported `hatchRegion` extras or a `weights --regions` JSON mapping of mesh ID to allowed deform-bone IDs. These are explicit 3D annotations. A 2D mask or image decomposition does not supply hidden 3D geometry, depth, a joint position or approval.
 
+glTF allows any JSON value in `extras`. Where a file has text, a list, `null` or a number in the place of a Hatch record (`hatchSource`, `hatchRig`, `hatchBone`) or of the whole `extras`, the import goes on as if that record were not there. Bones, meshes and morph targets without a name then get a generic one. A model is a test fixture when `hatchSource` or `hatchRig` is an object that says so, whatever the other one holds.
+
 The primary weight method diffuses segment-distance seeds over actual mesh adjacency, then prunes and normalizes influences. Segmented regions constrain candidate bones. Rigid weighting serves mechanical parts. Large or unsuitable diffusion workloads use a recorded bounded distance fallback. Manual vertex locks survive regeneration. Four influences are the portable viewer profile; native data and glTF also support an explicitly configured eight-influence profile, which requires a compatible external consumer.
 
 ## Correct and version a rig
 
 `rig.json` is the active manifest. Geometry/weights/clips live in immutable content-addressed files. Previous manifests and correction documents remain under `rig/revisions` and `rig/corrections`. Every mutation promotes the final manifest atomically after dependent files are written. A failed promotion leaves the prior active revision usable.
 
-The correction envelope is strict and contains `rig_id`, `rig_version`, `expected_sha256`, author, reason, timestamp and ordered edits. Supported edits cover bone add/remove/update/rename/reparent, limits and IK chains, sockets, facial controllers/expressions, weights and template replacement. Bone changes invalidate active skins, animations, state mappings and reviews while preserving their old files. Weight changes retain compatible channels but invalidate deformation evidence and review.
+The correction envelope is strict and contains `rig_id`, `rig_version`, `expected_sha256`, author, reason, timestamp and ordered edits. Supported edits cover bone add/remove/update/rename/reparent, limits and IK chains, sockets, facial controllers/expressions, weights and template replacement. Bone corrections advance the skeleton version and invalidate animations, state mappings, validation and review. Role-only corrections preserve authored rest transforms and active skin bindings. Rebind after adding, removing, renaming or reparenting bones, changing endpoints, roll, mirror links or deform flags, or replacing the template. Previous revisions retain their files. Weight changes retain compatible channels but invalidate deformation evidence and review.
+
+If a corrected child frame would require shear under an unevenly scaled parent, the correction resets that parent's world scale to one while keeping its position and orientation. It recalculates the local transforms of all the parent's children so each keeps its intended world frame.
 
 ```bash
 python scripts/rig.py review-ui --run-dir output/character --destination output/review
@@ -131,6 +135,8 @@ python scripts/rig.py weights --run-dir output/character --method auto
 ```
 
 Before a correction writes history or a revision, it validates every declared IK chain against the corrected skeleton using the same declaration checks as validation/export. Missing or repeated bones, disconnected hierarchy, non-unit orientation and evaluated rest segments at or below `1e-8` meters are rejected. Rejection preserves the active manifest, immutable assets, correction history and caller's rig. The operation dispatcher retains a failed-job diagnostic separately; it does not promote a correction. Valid skeleton edits can still invalidate skins and animation, and need not pass animation-readiness validation before saving.
+
+For a bend, edit one endpoint and leave **Translate bone** unchecked. The viewer omits unchanged endpoints by default. For a translation, apply the same offset to the head and tail and check **Translate bone**. The viewer exports both endpoints, using the original position for any omitted endpoint. This lets the correction preserve the authored orientation even when rounding leaves one endpoint unchanged.
 
 The viewer downloads a correction bound to the current revision. A later edit makes that correction stale. `bone-edit --bone ID --file fields.json --author NAME --reason TEXT` creates the same bound operation from CLI fields. Use `weights-inspect --mesh ID --vertex N`; JSON weight edits can assign normalized weights, smooth, copy, explicitly mirror reviewed vertex pairs, lock or unlock vertices. Mirroring never silently invents symmetry.
 
@@ -210,7 +216,7 @@ The independent checks have separate scopes: Khronos validates glTF semantics; B
 
 `profiles/rig-export.schema.json` is the strict version-1 contract for the receipts returned by `export_gltf` and `export_blender`. Native GLB/glTF receipts retain the output/rig hashes, mesh and channel counts, and `independently_verified: false`; a later independent validator has its own report. The native `joints` count includes every exported skeleton bone/node, including a nondeforming root; it can exceed the union of glTF `skins[].joints`. Blender receipts retain their existing application, armature, action, sample, command and hash fields, and add `schema_version: 1` and `format: "blend"`. The Blender `bones` count measures the actual imported armature. A reopened Blender receipt must contain the numerical comparison and round-trip file evidence. The Python `verify=False` option produces a creation-only receipt with `reopened: false` and no reopen comparison fields. `independent: true` identifies the external Blender reader and does not override that distinction. Schema conformance alone does not establish artifact integrity or artistic approval. Frame manifests and portable archive inventories keep their separate existing contracts.
 
-Native `.glb` exports from `export_gltf` (the default for `rig.py export`) and `export_geometry` can exceed the import size limits because other programs can read the output. When a file is over the default import limit of 256 MiB, or its JSON is over 32 MiB, the native export receipt gains `warnings` with the code that import would report, the size and the limit. The field is absent otherwise. `rig.py import` and `create_run` never accept more than 256 MiB, so use smaller images or split the model to import it as a run again. Python callers that only need to read the file can pass `load_character_model` a higher `source_bytes`, as in `limits={**DEFAULT_LIMITS, 'source_bytes': 400_000_000}`. The JSON limit is fixed.
+Native `.glb` exports from `export_gltf` (the default for `rig.py export`) and `export_geometry` can exceed the import size limits because other programs can read the output. When a file is over the default import limit of 256 MiB, or its JSON is over 32 MiB, the native export receipt gains `warnings` with the code that import would report, the size and the limit. Blender exports likewise report a separate warning for each oversized `.blend` and verified `.roundtrip.glb`, naming the file and its actual size. The field is absent otherwise. `rig.py import` and `create_run` never accept more than 256 MiB, so use smaller images or split the model to import it as a run again. Python callers that only need to read the file can pass `load_character_model` a higher `source_bytes`, as in `limits={**DEFAULT_LIMITS, 'source_bytes': 400_000_000}`. The JSON limit is fixed.
 
 ## Review UI and visual acceptance
 
@@ -268,9 +274,20 @@ An embedded-buffer `.gltf` holds its images and geometry as base64 inside the JS
 
 `configure --file limits.json` uses strict bounded overrides. `status` shows active/pending/failed/stale work. `resume` retries failed/interrupted operations within the attempt budget. An OS file lock gives one writer ownership; claims survive in the journal and lock ownership releases after a process crash. Cache identity covers the core rig, parameters, implementation files and retained artifact hashes. Changing a covered input makes prior results stale. Failed exports never count as independent acceptance.
 
-Archive creation requires a new destination and holds the run writer lock. It streams bounded files, rejects files that change during capture, restores and loads the completed temporary ZIP to verify its actual closure, then publishes exclusively. A pre-existing or racing destination is preserved; only this attempt’s temporary files are removed.
+Archive creation requires a new destination and holds the run writer lock. It streams bounded files, checks exact referenced spellings and rejects case or Unicode aliases in every path component, rejects files that change during capture, restores and loads the completed temporary ZIP to verify its actual closure, then publishes exclusively. A pre-existing or racing destination is preserved; only this attempt’s temporary files are removed.
 
-Archive inventory covers every included file, hash and size. Restoration rejects path escapes, aliases/collisions, links, encrypted/special files, excessive expansion and unexpected/missing members, verifies all bytes in a fresh temporary directory, loads the actual rig, then promotes the directory. A restored fixture is evaluated again by the demonstration gate. Repeated demo verification writes new archives beneath a fresh `packages/verification-*` directory and records those exact relative paths, preserving previously retained packages.
+Archive inventory covers every included file, hash and size. Packing and restoration limit paths to 128 components, including the filename. Restoration rejects path escapes, duplicate members, filesystem collisions, links, encrypted/special files, excessive expansion and unexpected/missing members. Legacy case or Unicode aliases can restore where the destination filesystem can hold them. Restoration verifies all bytes in a fresh temporary directory, loads the actual rig, then promotes the directory. A restored fixture is evaluated again by the demonstration gate. Repeated demo verification writes new archives beneath a fresh `packages/verification-*` directory and records those exact relative paths, preserving previously retained packages.
+
+Restore reports `RIG_ARCHIVE_FORMAT` for outer ZIP parsing and decompression
+errors detected by the ZIP reader. A truncated stream trailer can go undetected
+if the reader returns the complete payload and all integrity checks pass.
+Unavailable or unsupported outer codecs report `RIG_ARCHIVE_CODEC`. Stored, deflate, BZIP2
+and LZMA outer members remain supported when their Python codecs are available.
+Native bundles use the loader's stored/deflate policy. Native ZIP format, read
+and decompression failures report `RIG_BINARY`. Metadata parsing and validation
+retain their specific diagnostics where applicable, such as `RIG_JSON` for
+malformed `metadata.json`. Filesystem and output errors remain distinct. Failed
+restores preserve the input and do not publish the destination.
 
 Restoration requires a new destination and rejects destination symlinks, including those with missing targets. If another writer creates that destination before publication, even as an empty directory or symlink, restoration fails, preserves the competing destination, and removes only its own temporary extraction directory.
 
@@ -284,6 +301,7 @@ Restoration requires a new destination and rejects destination symlinks, includi
 | `RIG_SOURCE_CHANGED`, `RIG_IDENTITY_CHANGED`, `RIG_HASH` | Restore exact retained bytes or import the intentional new source as a new identity/run |
 | `RIG_BIND_SHAPE`, unsupported extension, shear/reflection | Decode/apply the source transforms in an editor; preserve the original source alongside the derived input |
 | `RIG_MISSING_SKIN`, `RIG_WEIGHT_*` | Bind every mesh, correct references/weights, and regenerate only affected evidence |
+| `RIG_IK_SCALE` | Under non-uniform scale, a rotated segment missed its intended length or direction, or the solver encountered a sheared frame. Inspect the reported bone and its ancestors, which can be on a separate branch used by a constraint. Try uniform scale in that hierarchy or adjust the pose to avoid the reported problem |
 | `RIG_IK_*`, unreachable/residual report | Correct the chain/pole/limits or move the target inside the actual reachable workspace |
 | `RIG_REVIEW_UNCERTAINTY` | Resolve the recorded uncertainty through explicit anatomical corrections |
 | `RIG_LIMIT_*`, `RIG_RENDER_BUDGET` | Reduce mesh size, key count, frame dimensions or selected scope |
@@ -425,6 +443,30 @@ than two segments retain the previous matching pole: FABRIK steers each joint
 around its own neighbor axis, which can differ from the root-to-endpoint axis.
 Runtime segment-length checks, joint limits, endpoint orientation, actual
 residuals and bounded convergence reporting remain authoritative.
+
+For nonclosed FABRIK chains with a short intermediate neighbor axis, a target
+and pole exactly matching the seed can retain that seed when its interior pole
+projections agree within a floating-point uncertainty bound. The bound tracks
+rounding in each coordinate through the matching pole's projection and
+normalization. The alignment test measures the scalar triple product of the
+neighbor axis, joint offset and pole offset, with roundoff bounded by the
+magnitudes of its individual products. It repeats the test with projected
+offsets from both neighbors to reduce cancellation. It also checks the supplied
+pole with an integer-scaled determinant of the four original points. This
+combines each point's contributions before bounding its rounding error and
+allows for cancellation of the two adjacent segments once per axis. Uncertainty
+in the first bend alone cannot mask a later mismatch.
+
+FABRIK runs normally if a joint or pole projection is poorly resolved, if
+the projected pole could fall below the solver's cutoff, or if the target or
+pole was edited. This can move the seed even for equal folds. Otherwise the
+solver tries constraints and endpoint orientation on a copy of the seed.
+It keeps the result only if it converges. A failed trial, including a pose
+error during orientation evaluation, leaves the full iteration budget for a
+normal solve from the original seed.
+
+The single-pole contract for unequal nested folds remains an owner design
+decision. This safeguard does not guarantee preservation for those cases.
 
 Twelve independent boundary tests exercise ordinary near-folded matching,
 small segments at large world translations, both explicit backfolded pole

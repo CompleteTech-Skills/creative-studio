@@ -38,7 +38,7 @@ reopening or re-statting its path for that charge. Replacing `rig.json` with a
 smaller file after capture cannot lower the captured manifest's input or memory
 estimate; the optional manifest pin continues to verify the captured raw bytes.
 
-Before the first NumPy array allocation, admission inspects the complete native
+Before materializing any bundle array, admission inspects the complete native
 geometry/skin bundles and all retained JSON inputs. It measures actual NPY
 shape/dtype/payload lengths, mesh/influence/morph counts, clip timing/key counts,
 encoded files and PNG/JPEG dimensions. Manifest-declared vertex counts alone do
@@ -54,6 +54,35 @@ The `native-load-conservative-v1` working-set estimate charges a 2 MiB I/O/heade
 reserve, encoded bundle snapshots, ZIP directory/entry overhead, four times expanded
 bundle bytes, 64 times retained JSON bytes, and four times decoded RGBA texture
 bytes. PNG IHDR and JPEG SOF dimension-only probes follow the [PNG specification](https://www.w3.org/TR/png/#11IHDR) and [ITU-T T.81 frame header](https://www.w3.org/Graphics/JPEG/itu-t81.pdf). They do not instantiate image decoders or decompress ancillary text, and do not certify raster integrity. Repeated image records share one immutable encoded byte copy per native data key; locked-index header length must match its descriptor before any array/list allocation.
+
+Every axis of a geometry or skin array is limited to 2,000,000 elements. An embedded
+image is one byte vector, so that limit does not apply to it: its length is an encoded
+file size, bounded by `archive_bytes` (expanded bundle) and `memory_bytes` (the charges
+above). Only a one-dimensional `uint8` array named by a geometry image record and not
+also used by geometry is exempt; skin bundles cannot contain image records. With
+the default 2 GiB the charges admit one incompressible image of about 429 MB when little
+else is loaded; import is stricter, at 256 MiB for the whole source file. Each bundle pass
+probes shared image bytes once and charges decoded pixels for each record. An
+error over a budget gives the limit and the observed value when available. NumPy
+header integers wider than 64 bits are reported by bit length. The expanded bundle
+byte and working-set checks name the largest member, where `image3.npy` is the
+model's image 3 counted from 0. Image-specific checks name the image and its source
+name. Earlier snapshot, directory and metadata charges name the bundle or stage instead.
+The separate geometry processing estimate counts encoded bytes for each image record.
+Its header-derived check also runs before materializing bundle arrays.
+
+Asset-library and continuity image preflight admit at most 4,096 JPEG markers
+per image and 16,384 per pass. Counting starts after SOI and includes the frame,
+all intervening markers and the first start-of-scan marker. Excess is reported as
+`RIG_LIMIT_JPEG_SEGMENTS` with the relevant count and limit. These limits can
+reject unusually marker-heavy valid JPEGs. Native bundle preflight and loading
+preserve compatibility with saved rigs while bounding the Python marker walk to
+the same 4,096 markers per image and 16,384 per pass. At either threshold,
+the probe skips runs of empty markers and uses NumPy scratch arrays to follow
+segment lengths in blocks of up to 32 KiB from the first uncounted marker.
+Native probes always stop at the frame and use the same dimension checks
+regardless of installed decoders. All probes skip large metadata segments
+by length and skip fill runs efficiently.
 
 All geometry, attributes, morphs, skins, clips and retained review JSON share
 one budget; per-file admission cannot waive the aggregate. Header-derived RGBA capacity counts even when the encoded PNG is tiny. JSON and NPY input sizes are

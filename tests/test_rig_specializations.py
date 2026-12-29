@@ -1,7 +1,9 @@
 from copy import deepcopy
 from pathlib import Path
 import tempfile
+import time
 import unittest
+from unittest import mock
 import numpy as np
 from rig_test_helpers import fixture
 from rig_animation import clip_from_poses,evaluate_animation
@@ -10,8 +12,11 @@ from rig_facial import apply_expressions,gaze_at,finger_controls,appendage_contr
 from rig_attachments import socket_world,attach_prop,detach_prop,transfer_prop,prop_world,solve_grasp
 from rig_skeleton import neutral_pose,evaluate_fk,mirror_pose,rotate_bone,bone_tail
 from rig_skinning import evaluate_deformation
-from rig_math import decompose,axis_angle,compose,qmatrix,qmul
+from rig_math import decompose,axis_angle,compose,qinverse,qmatrix,qmul,quaternion
 from rig_ik import solve_ik
+from rig_constraints import apply_constraints
+import rig_retarget
+import rig_skeleton
 from rig_errors import RigError
 from rig_states import rig_capabilities,map_states
 from rig_models import Geometry,Mesh,RigAsset,SkinWeights,validate_geometry
@@ -228,11 +233,11 @@ class RigSpecializationTests(unittest.TestCase):
                 edits=[dict(operation='template',target='skeleton',value={'template':'humanoid'})])
             corrected,_=apply_rig_corrections(rig,correction)
             loaded=load_rig(corrected.root)
-            self.assertEqual(loaded.manifest['archetype'],'custom')
+            self.assertEqual(loaded.manifest['archetype'],'humanoid')
             for side in ('left','right'):
                 neutral=neutral_pose(loaded.skeleton)
                 actual=finger_controls(loaded,neutral,side=side,curl=.4,spread=.8)
-                reference=deepcopy(loaded);reference.manifest['archetype']='humanoid'
+                reference=deepcopy(loaded);reference.manifest['archetype']='custom'
                 self.assertEqual(actual,finger_controls(reference,neutral,side=side,curl=.4,spread=.8))
                 rest=evaluate_fk(loaded.skeleton,neutral);posed=evaluate_fk(loaded.skeleton,actual)
                 self.assertGreater(np.linalg.norm(bone_tail(loaded.skeleton,'pinky.3.'+side,posed,rest)-
@@ -675,3 +680,135 @@ class RigSpecializationTests(unittest.TestCase):
                                                            rest[joint],rtol=0,atol=1e-12)
             self.assertEqual(renamed_neutral,neutral_pose(renamed.skeleton))
         self.assertEqual(neutral,neutral_pose(skeleton))
+
+
+def full_fk_retarget(source,target,pose,profile):
+    """Reference joint loop: evaluate the whole target skeleton again for every joint."""
+    reverse={b:a for a,b in profile['mapping'].items()}
+    src={b['id']:b for b in source.skeleton['bones']};dst={b['id']:b for b in target.skeleton['bones']}
+    world=evaluate_fk(source.skeleton,pose);result=neutral_pose(target.skeleton,pose['id']+'-retargeted')
+    source_rest=evaluate_fk(source.skeleton);target_rest=evaluate_fk(target.skeleton)
+    for name in rig_skeleton.hierarchy_order(target.skeleton):
+        if name not in reverse:continue
+        original=reverse[name];bone=dst[name];incoming=pose['bones'].get(original,{})
+        parent=bone['parent']
+        parent_q=decompose(evaluate_fk(target.skeleton,result)[parent])['rotation'] if parent else [0,0,0,1]
+        goal=qmul(decompose(world[original])['rotation'],profile['orientation_offsets'][original])
+        values=result['bones'][name]=dict(rotation=quaternion(qmul(qinverse(parent_q),goal)).tolist())
+        if 'translation' in incoming:
+            ratio=profile['root_scale'] if parent is None else bone['length']/src[original]['length']
+            moved=np.asarray(incoming['translation'])-src[original]['rest']['translation']
+            if parent:
+                source_parent=src[original]['parent']
+                source_linear=source_rest[source_parent][:3,:3] if source_parent else np.eye(3)
+                moved=np.linalg.solve(target_rest[parent][:3,:3],source_linear@moved)
+            values['translation']=(np.asarray(bone['rest']['translation'])+moved*ratio).tolist()
+        if 'scale' in incoming:
+            values['scale']=(np.asarray(bone['rest']['scale'])*incoming['scale']/src[original]['rest']['scale']).tolist()
+    result['morphs']=deepcopy(pose['morphs'])
+    return apply_constraints(target.skeleton,result,target.manifest['controllers']['constraints'])[0]
+
+
+class RetargetSinglePassTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.temp=tempfile.TemporaryDirectory();cls.addClassCleanup(cls.temp.cleanup);cls.pairs={}
+        for kind,proportions in (('humanoid',(.82,1.18,1.)),('quadruped',(.82,.72,.88))):
+            source,_=create_demo(Path(cls.temp.name)/kind,kind,animate=False)
+            target,_=create_demo(Path(cls.temp.name)/(kind+'-target'),kind,identifier=kind+'-target',
+                                 proportions=proportions,animate=False)
+            cls.pairs[kind]=(source,target)
+
+    @staticmethod
+    def pose(rig,seed=0):
+        """Turn every joint, move and uniformly scale some, and set one morph."""
+        rng=np.random.default_rng(seed);pose=neutral_pose(rig.skeleton)
+        for index,bone in enumerate(rig.skeleton['bones']):
+            rest=bone['rest'];values=pose['bones'][bone['id']]={}
+            values['rotation']=quaternion(qmul(rest['rotation'],axis_angle(rng.normal(size=3),rng.uniform(-.6,.6)))).tolist()
+            if index%3==0:values['translation']=(np.asarray(rest['translation'])+rng.uniform(-.05,.05,3)).tolist()
+            if index%5==0:values['scale']=(np.asarray(rest['scale'])*rng.uniform(.8,1.2)).tolist()
+        mesh=next((m for m in rig.geometry.meshes if m.morphs),None)
+        if mesh is not None:pose['morphs']={mesh.id:{next(iter(mesh.morphs)):.4}}
+        return pose
+
+    def assert_same_pose(self,actual,expected):
+        self.assertEqual(actual['morphs'],expected['morphs'])
+        self.assertEqual(set(actual['bones']),set(expected['bones']))
+        for name,values in expected['bones'].items():
+            self.assertEqual(set(actual['bones'][name]),set(values))
+            for channel,value in values.items():
+                np.testing.assert_allclose(actual['bones'][name][channel],value,rtol=0,atol=1e-12,err_msg=name+' '+channel)
+
+    def test_matches_full_fk_per_joint(self):
+        for kind,(source,target) in self.pairs.items():
+            reordered=deepcopy(target);reordered.skeleton['bones'].reverse()
+            for label,rig in (('same',source),('proportions',target),('reversed',reordered)):
+                profile=rig_retarget.build_retarget_profile(source,rig)
+                for seed in range(2):
+                    with self.subTest(kind=kind,target=label,seed=seed):
+                        pose=self.pose(source,seed)
+                        self.assert_same_pose(rig_retarget.retarget_pose(source,rig,pose,profile),
+                                              full_fk_retarget(source,rig,pose,profile))
+
+    def test_unmapped_joints_still_carry_their_parents_motion(self):
+        for kind,(source,target) in self.pairs.items():
+            with self.subTest(kind=kind):
+                profile=rig_retarget.build_retarget_profile(source,target)
+                parents={b['parent'] for b in target.skeleton['bones']}
+                inner=[b['id'] for b in target.skeleton['bones'] if b['parent'] and b['id'] in parents][::2]
+                self.assertTrue(inner)
+                profile['mapping']={a:b for a,b in profile['mapping'].items() if b not in inner}
+                pose=self.pose(source)
+                self.assert_same_pose(rig_retarget.retarget_pose(source,target,pose,profile),
+                                      full_fk_retarget(source,target,pose,profile))
+
+    def test_each_target_joint_is_placed_once(self):
+        for kind,(source,target) in self.pairs.items():
+            profile=rig_retarget.build_retarget_profile(source,target)
+            bone_count=len(source.skeleton['bones'])+len(target.skeleton['bones'])
+            root=source.skeleton['root']
+            root_only=self.pose(source)
+            for name,values in root_only['bones'].items():
+                if name!=root:values.pop('translation',None)
+            for label,pose,expected in (('root-translation',root_only,bone_count),
+                                        ('nonroot-translation',self.pose(source),2*bone_count)):
+                with self.subTest(kind=kind,case=label):
+                    with mock.patch.object(rig_skeleton,'transform_matrix',wraps=rig_skeleton.transform_matrix) as placed:
+                        rig_retarget.retarget_pose(source,target,pose,profile)
+                    self.assertEqual(placed.call_count,expected)
+
+    def test_single_pass_translation_under_turned_scaled_parent_reuses_rest_fk(self):
+        source,target=self.pairs['humanoid']
+        turned=deepcopy(target)
+        root_bone=next(b for b in turned.skeleton['bones'] if b['id']==turned.skeleton['root'])
+        root_bone['rest']['rotation']=quaternion(qmul(root_bone['rest']['rotation'],axis_angle([0,1,0],np.pi/2))).tolist()
+        root_bone['rest']['scale']=[1.5,1.5,1.5]
+        profile=rig_retarget.build_retarget_profile(source,turned)
+        pose=self.pose(source)
+        self.assert_same_pose(rig_retarget.retarget_pose(source,turned,pose,profile),
+                              full_fk_retarget(source,turned,pose,profile))
+        clip=clip_from_poses(source,'move',[0.,.5,1.],[self.pose(source,0),self.pose(source,1),self.pose(source,2)],fps=4)
+        with mock.patch.object(rig_retarget,'evaluate_fk',wraps=rig_retarget.evaluate_fk) as fk:
+            baked=rig_retarget.retarget_animation(source,turned,clip,profile=profile)['clip']
+        # Rest FK is evaluated at most once per skeleton across all frames and contact setup.
+        rest_calls=[call for call in fk.call_args_list if len(call.args)==1 and 'pose' not in call.kwargs]
+        self.assertEqual(len(rest_calls),2)
+        expected=rig_retarget.retarget_pose(source,turned,evaluate_animation(source,clip,.5)['pose'],profile)
+        actual=evaluate_animation(turned,baked,.5)['pose']
+        expected_world=evaluate_fk(turned.skeleton,expected)
+        actual_world=evaluate_fk(turned.skeleton,actual)
+        for name in expected_world:
+            np.testing.assert_allclose(actual_world[name],expected_world[name],rtol=0,atol=1e-4,err_msg=name)
+
+    def test_humanoid_is_much_faster_than_full_fk_per_joint(self):
+        # The joint counts above pin the algorithm. This bound sits well below the
+        # measured gain so that a busy runner does not fail it.
+        source,target=self.pairs['humanoid'];self.assertEqual(len(target.skeleton['bones']),57)
+        profile=rig_retarget.build_retarget_profile(source,target);pose=self.pose(source);best={}
+        for _ in range(4):
+            for function in (full_fk_retarget,rig_retarget.retarget_pose):
+                start=time.perf_counter()
+                for _ in range(5):function(source,target,pose,profile)
+                best[function]=min(best.get(function,np.inf),time.perf_counter()-start)
+        self.assertGreater(best[full_fk_retarget]/best[rig_retarget.retarget_pose],2.5)

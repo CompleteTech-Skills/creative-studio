@@ -122,6 +122,19 @@ class ContinuityInspectionTests(unittest.TestCase):
         self.assertEqual(d['hierarchy'][1]['skin'], 0)
         self.assertFalse(d['visual_approval']);self.assertEqual(d['semantic_equivalence'],'unverified')
 
+    def test_inspects_non_object_extras_with_generic_morph_name(self):
+        for extras in (None, 'notes', [], {'targetNames': 'smile'}):
+            with self.subTest(extras=extras):
+                path, builder = gltf(self.root, skinned=True)
+                builder.json['asset']['extras'] = None
+                builder.json['nodes'][2]['extras'] = ['notes']
+                builder.json['meshes'][0]['extras'] = extras
+                builder.write(path)
+                inspection = inspect_asset(self.root, pointer(self.root, path))['inspection']
+                self.assertFalse(inspection['fixture'])
+                self.assertIn(digest('morph-0'), inspection['meshes'][0]['morphs'])
+                self.assertEqual(len(inspection['skins']['mesh-1-0']['joints']), 2)
+
     def test_saved_and_restored_native_rig_inspection_is_read_only(self):
         from rig_package import package_rig, restore_rig
         from rig_test_helpers import fixture
@@ -672,6 +685,24 @@ class ContinuityInspectionTests(unittest.TestCase):
         with self.assertRaisesRegex(Exception,'REFERENCE|NATIVE_DOCUMENT|SKIN|skin'):
             inspect_asset(self.root,pointer(self.root,self.root/'bad-skin.glb'),dependencies=[texture])
 
+    def test_missing_or_empty_skins_reports_invalid_reference(self):
+        from rig_errors import RigError
+        from rig_import import load_character_model
+
+        for extension in ('glb', 'gltf'):
+            for missing in (True, False):
+                for index in (0, 99, -1):
+                    with self.subTest(extension=extension, missing=missing, index=index):
+                        path, builder = gltf(self.root, 'bad-skin.' + extension)
+                        builder.json['nodes'][1]['skin'] = index
+                        if not missing:
+                            builder.json['skins'] = []
+                        builder.write(path)
+                        with self.assertRaises(RigError) as caught:
+                            load_character_model(path)
+                        self.assertEqual(caught.exception.report['code'], 'RIG_GLTF_REFERENCE')
+                        self.assertIn('Invalid skin index.', str(caught.exception))
+
     def test_source_hash_path_symlink_limits_unknown_fields_and_untrusted_scripts_fail_closed(self):
         path,b=gltf(self.root);good=pointer(self.root,path)
         for bad in [dict(good,sha256='0'*64),dict(good,path='../source.glb'),dict(good,arbitrary=True)]:
@@ -975,6 +1006,105 @@ class ContinuityInspectionTests(unittest.TestCase):
                          dict(code='RIG_LIMIT_VERTICES', expected=2, observed=3))
         error = rejected(canonical_bytes(dict(source=dict(source, sha256='0' * 64))))
         self.assertIn('CONTINUITY_INSPECTION_HASH', error['error'])
+
+    def test_cli_reports_jpeg_marker_limit_counts(self):
+        path, builder = gltf(self.root)
+        jpeg = b'\xff\xd8' + b'\xff\xe1\x00\x02' * 4096 + b'\xff\xc0\x00\x0b\x08\x00\x10\x00\x10\x01\x01\x11\x00'
+        builder.json['images'] = [dict(mimeType='image/jpeg', bufferView=builder.view(jpeg))]
+        builder.write(path)
+        request = self.root / 'request.json'
+        request.write_bytes(canonical_bytes(dict(source=pointer(self.root, path))))
+        result = subprocess.run([sys.executable, str(ROOT/'scripts/continuity_inspection.py'),
+                                 '--root', str(self.root), '--request', str(request)],
+                                capture_output=True, text=True)
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertEqual(result.stderr, '')
+        self.assertEqual(json.loads(result.stdout)['native_diagnostic'],
+                         dict(code='RIG_LIMIT_JPEG_SEGMENTS', expected=4096, observed=4097))
+
+    def test_direct_continuity_shares_jpeg_budget_across_image_records(self):
+        from unittest.mock import patch
+        from rig_errors import RigError
+
+        path, builder = gltf(self.root)
+        stream = io.BytesIO()
+        Image.new('RGB', (8, 8)).save(stream, format='JPEG')
+        data = stream.getvalue()
+        scan = data.index(b'\xff\xda')
+        view = builder.view(data[:scan] + b'\xff\xfe\x00\x02' * 3500 + data[scan:])
+        builder.json['images'] = [dict(mimeType='image/jpeg', bufferView=view) for _ in range(5)]
+        builder.write(path)
+        with patch('rig_import.load_character_model') as native, self.assertRaises(RigError) as error:
+            inspect_asset(self.root, pointer(self.root, path))
+        native.assert_not_called()
+        self.assertEqual(error.exception.report['code'], 'RIG_LIMIT_JPEG_SEGMENTS')
+        self.assertEqual(error.exception.report['expected'], 16384)
+        self.assertEqual(error.exception.report['observed'], 16385)
+
+    def test_saved_rig_continuity_enforces_jpeg_marker_limits_before_decode(self):
+        from unittest.mock import patch
+        from rig_errors import RigError
+        from rig_jobs import save_rig
+        from rig_load_limits import JPEG_IMAGE_SEGMENTS, JPEG_LOAD_SEGMENTS
+        from rig_models import TextureImage, load_rig
+        from rig_test_helpers import fixture
+
+        def make_jpeg(color, comments, after_frame):
+            stream = io.BytesIO()
+            Image.new('RGB', (16, 16), color).save(stream, format='JPEG')
+            raw = stream.getvalue()
+            offset = raw.index(b"\xff\xda") if after_frame else 2
+            return raw[:offset] + b'\xff\xfe\x00\x02' * comments + raw[offset:]
+
+        def build_saved_rig(name, comment_counts, after_frame=False):
+            rig = fixture(self.root, name=name, animated=False)
+            images = [make_jpeg((i * 40, 20, 60), count, after_frame)
+                      for i, count in enumerate(comment_counts)]
+            rig.geometry.images = [TextureImage(f'img-{i}', 'image/jpeg', data)
+                                   for i, data in enumerate(images)]
+            save_rig(rig, operation='fixture-marker-heavy-jpegs')
+            return rig, images
+
+        # Saved rig within both marker caps still passes continuity inspection.
+        ok_rig, ok_images = build_saved_rig('saved-jpeg-ok', [3500] * 4)
+        ok_report = inspect_asset(self.root, **self.native_request(ok_rig.root))['inspection']
+        self.assertEqual(len(ok_report['textures']), len(ok_images))
+
+        cases = (
+            ('aggregate', False, [3500] * 5, JPEG_LOAD_SEGMENTS, JPEG_LOAD_SEGMENTS + 1),
+            ('single', False, [25_000], JPEG_IMAGE_SEGMENTS, JPEG_IMAGE_SEGMENTS + 1),
+            ("aggregate-after-frame", True, [3500] * 5, JPEG_LOAD_SEGMENTS, JPEG_LOAD_SEGMENTS + 1),
+            ("single-after-frame", True, [5000], JPEG_IMAGE_SEGMENTS, JPEG_IMAGE_SEGMENTS + 1),
+        )
+        for name, after_frame, counts, expected, observed in cases:
+            with self.subTest(case=name):
+                rig, images = build_saved_rig('saved-jpeg-' + name, counts, after_frame)
+                # Ordinary load_rig remains compatible with marker-heavy saved rigs.
+                reopened = load_rig(rig.root)
+                self.assertEqual([image.data for image in reopened.geometry.images], images)
+
+                request = self.native_request(rig.root)
+                with patch('rig_import._decode_texture', side_effect=AssertionError('texture decode invoked')), \
+                        patch('rig_jpeg.verify_jpeg', side_effect=AssertionError('verify_jpeg invoked')), \
+                        patch('simplejpeg.decode_jpeg', side_effect=AssertionError('pixel decode invoked')), \
+                        patch('PIL.Image.open', side_effect=AssertionError('Pillow decode invoked')):
+                    with self.assertRaises(RigError) as caught:
+                        inspect_asset(self.root, **request)
+                self.assertEqual(caught.exception.report['code'], 'RIG_LIMIT_JPEG_SEGMENTS')
+                self.assertEqual(caught.exception.report['expected'], expected)
+                self.assertEqual(caught.exception.report['observed'], observed)
+
+                request_file = self.root / f'request-{name}.json'
+                request_file.write_bytes(canonical_bytes(request))
+                result = subprocess.run(
+                    [sys.executable, str(ROOT / 'scripts/continuity_inspection.py'),
+                     '--root', str(self.root), '--request', str(request_file)],
+                    capture_output=True, text=True,
+                )
+                self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                self.assertEqual(result.stderr, '')
+                self.assertEqual(json.loads(result.stdout)['native_diagnostic'],
+                                 dict(code='RIG_LIMIT_JPEG_SEGMENTS', expected=expected, observed=observed))
 
 
 if __name__=='__main__':unittest.main()

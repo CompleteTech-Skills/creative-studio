@@ -11,7 +11,6 @@ from pathlib import Path
 import stat
 from typing import Any
 import zipfile
-import zlib
 import numpy as np
 
 from rig_mesh_precision import preserves_face_winding
@@ -276,6 +275,8 @@ def validate_geometry(geometry: Geometry, limits: dict | None = None) -> None:
                 'RIG_VERTICES', 'Mesh positions must be nonempty finite Nx3 arrays.', asset=mesh.id)
         require(f.ndim == 2 and f.shape[1] == 3 and len(f) > 0 and f.dtype.kind in 'iu'
                 and f.min() >= 0 and f.max() < len(v), 'RIG_TRIANGLES', 'Triangle indices are invalid.', asset=mesh.id)
+        require('TEXCOORD_1' not in mesh.attributes or 'TEXCOORD_0' in mesh.attributes,
+                'RIG_ATTRIBUTE', f'Mesh {mesh.id} has TEXCOORD_1 but is missing TEXCOORD_0.', asset=mesh.id)
         material = _material_index(mesh.material, len(geometry.materials), mesh.id, code='RIG_MATERIAL')
         for coord in bindings[material]:
             require(coord in (0, 1) and 'TEXCOORD_' + str(coord) in mesh.attributes, 'RIG_TEXTURE_UV',
@@ -333,7 +334,7 @@ def _read_bundle(path: Path, limits: dict, budget=None, kind=None, expected_hash
                  max_total_morph_targets=None) -> tuple[dict, dict]:
     from rig_load_limits import LoadBudget, scan_bundle, read_bundle_member
     budget = budget if budget is not None else LoadBudget(limits)
-    metadata, headers, snapshot = scan_bundle(path, limits, budget, expected_hash)
+    metadata, headers, snapshot = scan_bundle(path, limits, budget, expected_hash, kind)
     _check_load_headers(metadata, headers, limits, kind, descriptor, max_total_morph_targets)
     arrays = {}
     try:
@@ -343,7 +344,8 @@ def _read_bundle(path: Path, limits: dict, budget=None, kind=None, expected_hash
                 # archive snapshot. No NumPy allocator consumes untrusted headers.
                 payload = read_bundle_member(archive, archive.getinfo(name + '.npy'))
                 arrays[name] = _materialize_array(payload, shape, dtype, offset, fortran)
-    except (OSError, ValueError, EOFError, zipfile.BadZipFile, RuntimeError, zlib.error) as exc:
+    except (OSError, ValueError, EOFError, zipfile.BadZipFile, RuntimeError) + (
+            (zipfile.zlib.error,) if zipfile.zlib is not None else ()) as exc:
         from rig_errors import RigError
         raise RigError('RIG_BINARY', 'Invalid native array data: ' + str(exc), asset=path.name) from exc
     return metadata, arrays
@@ -429,7 +431,11 @@ def load_geometry(root: Path, descriptor: dict, limits=None, *, budget=None, max
     limits = merge_limits(limits)
     path = safe_path(root, descriptor['data']['path'], exists=True)
     with bundle_admission(limits, budget) as admission:
-        meta, arrays = _read_bundle(path, limits, admission, 'geometry', descriptor['data']['sha256'], descriptor,
+        effective = dict(limits, memory_bytes=admission.limits['memory_bytes'],
+                         archive_bytes=admission.limits['archive_bytes'],
+                         archive_files=admission.limits['archive_files'],
+                         dependency_bytes=admission.limits['dependency_bytes'])
+        meta, arrays = _read_bundle(path, effective, admission, 'geometry', descriptor['data']['sha256'], descriptor,
                                     max_total_morph_targets)
         require(meta.get('schema_version') == 1, 'RIG_BINARY_VERSION', 'Unsupported geometry data version.')
         meshes = [Mesh(m['id'], arrays[m['positions']], arrays[m['triangles']], m['material'],
@@ -444,7 +450,7 @@ def load_geometry(root: Path, descriptor: dict, limits=None, *, budget=None, max
                 encoded_images[image['data']] = arrays[image['data']].tobytes()
         images = [TextureImage(i['name'], i['mime_type'], encoded_images[i['data']]) for i in meta['images']]
         value = Geometry(meshes, meta['materials'], images, meta['textures'], meta['samplers'], meta['extensions_used'])
-        validate_geometry(value, limits)
+        validate_geometry(value, effective)
         require(value.vertex_count == descriptor['vertices'] and value.triangle_count == descriptor['triangles']
                 and [m.id for m in meshes] == descriptor['meshes'], 'RIG_GEOMETRY', 'Geometry inventory mismatch.')
         return value
@@ -463,7 +469,11 @@ def load_weights(root: Path, descriptor: dict, limits=None, *, budget=None) -> S
     limits = merge_limits(limits)
     path = safe_path(root, descriptor['data']['path'], exists=True)
     with bundle_admission(limits, budget) as admission:
-        meta, arrays = _read_bundle(path, limits, admission, 'skin', descriptor['data']['sha256'], descriptor)
+        effective = dict(limits, memory_bytes=admission.limits['memory_bytes'],
+                         archive_bytes=admission.limits['archive_bytes'],
+                         archive_files=admission.limits['archive_files'],
+                         dependency_bytes=admission.limits['dependency_bytes'])
+        meta, arrays = _read_bundle(path, effective, admission, 'skin', descriptor['data']['sha256'], descriptor)
         require(meta == dict(schema_version=1, mesh=descriptor['mesh'], joints=descriptor['joints']),
                 'RIG_SKIN', 'Skin metadata differs from the rig.')
         require(set(arrays) == {'indices', 'weights', 'inverse_bind', 'locked'}, 'RIG_SKIN', 'Skin arrays are incomplete.')
@@ -485,8 +495,13 @@ def _check_load_headers(metadata, headers, limits, kind, descriptor, max_total_m
             meshes = metadata['meshes']
             require(isinstance(meshes, list) and 0 < len(meshes) <= 4096,
                     'RIG_GEOMETRY', 'Expected 1–4096 native mesh primitives.')
-            vertices = triangles = total_morph_targets = 0
+            vertices = triangles = total_morph_targets = allocation = 0
             mesh_vertices = []
+
+            def array_size(name):
+                shape, dtype = headers[name][:2]
+                return math.prod(shape) * dtype.itemsize
+
             for mesh in meshes:
                 v = headers[mesh['positions']][0]
                 t = headers[mesh['triangles']][0]
@@ -495,6 +510,9 @@ def _check_load_headers(metadata, headers, limits, kind, descriptor, max_total_m
                 vertices += v[0]
                 mesh_vertices.append(v[0])
                 triangles += t[0]
+                allocation += array_size(mesh['positions']) + array_size(mesh['triangles'])
+                allocation += sum(array_size(name) for name in mesh['attributes'].values())
+                allocation += sum(array_size(name) for fields in mesh['morphs'].values() for name in fields.values())
                 require(isinstance(mesh['morphs'], dict) and len(mesh['morphs']) <= limits['morphs'],
                         'RIG_LIMIT_MORPHS', 'Morph target count exceeds the load budget.')
                 total_morph_targets += len(mesh['morphs'])
@@ -503,6 +521,10 @@ def _check_load_headers(metadata, headers, limits, kind, descriptor, max_total_m
                         expected=max_total_morph_targets, observed=total_morph_targets)
             require(vertices <= limits['vertices'], 'RIG_LIMIT_VERTICES', 'Actual native vertex count exceeds the load budget.')
             require(triangles <= limits['triangles'], 'RIG_LIMIT_TRIANGLES', 'Actual native triangle count exceeds the load budget.')
+            allocation += sum(array_size(image['data']) for image in metadata.get('images', []))
+            require(allocation * 4 <= limits['memory_bytes'], 'RIG_LIMIT_MEMORY',
+                    'Estimated geometry processing allocation exceeds the memory budget.',
+                    expected=limits['memory_bytes'], observed=allocation * 4)
             return tuple(mesh_vertices), triangles
         elif kind == 'skin':
             require(len(metadata['joints']) <= limits['bones'], 'RIG_LIMIT_BONES', 'Native skin joint count exceeds the load budget.')
@@ -546,7 +568,7 @@ def _preflight_load(root, manifest, limits, verify_source, *, max_total_morph_ta
     inventory = {}
     for descriptor, kind in [(manifest['geometry'], 'geometry')] + [(d, 'skin') for d in manifest['skins']]:
         path = safe_path(root, descriptor['data']['path'], exists=True)
-        meta, headers, _ = scan_bundle(path, limits, budget, descriptor['data']['sha256'])
+        meta, headers, _ = scan_bundle(path, limits, budget, descriptor['data']['sha256'], kind)
         shape = _check_load_headers(meta, headers, limits, kind, descriptor, max_total_morph_targets)
         if inspect_admission is not None:
             if kind == 'geometry':
@@ -577,14 +599,14 @@ def _preflight_load(root, manifest, limits, verify_source, *, max_total_morph_ta
             budget.file(safe_path(root, evidence['path'], exists=True))
     if inspect_admission is not None:
         inventory.update(clip_channels=channels)
-        inspect_admission(frozenset(path.relative_to(root).as_posix() for path in budget.files),
-                          inventory, budget.report(), dict(limits))
+        inspect_admission(budget.relative_paths(root), inventory, budget.report(), dict(limits))
     return budget.report()
 
 
 def load_rig(root: str | Path, verify_source: bool = True, *, limits: dict | None = None,
              expected_manifest_sha256: str | None = None,
-             max_total_morph_targets: int | None = None, inspect_admission=None) -> RigAsset:
+             max_total_morph_targets: int | None = None, inspect_admission=None,
+             inspect_paths=None) -> RigAsset:
     """Load using restrictive caller caps without modifying source/review identity.
 
     Aggregate admission precedes every NumPy allocation. Limits cover native input
@@ -593,6 +615,8 @@ def load_rig(root: str | Path, verify_source: bool = True, *, limits: dict | Non
     A trusted inspection adapter may supply an admission callback to check the
     consumed relative paths and reserve its own work from header counts before
     materialization. The callback runs on the caller's immutable snapshot.
+    inspect_paths receives consumed paths after validation without requesting
+    admission statistics.
     """
     from rig_load_limits import LoadBudget, effective_limits
     if max_total_morph_targets is not None:
@@ -676,4 +700,6 @@ def load_rig(root: str | Path, verify_source: bool = True, *, limits: dict | Non
         require(any(r.get('expected_sha256')==rig_signature(manifest) and r.get('reviewer_kind') in ('human','agent')
                     and set(r.get('dimensions',{}))==set(REVIEW_DIMENSIONS) and all(v['verdict']=='approved' for v in r['dimensions'].values()) for r in receipts),
                 'RIG_REVIEW_MISSING','Approved status requires a matching real visual review receipt.')
+    if inspect_paths is not None:
+        inspect_paths(budget.relative_paths(root))
     return RigAsset(manifest, geometry, weights, clips, root, budget.report())

@@ -31,6 +31,12 @@ Call budgets count recorded claims, including failed and uncertain calls. Estima
 
 Bounds include 64 frames/state, 1,024 total frames, at most 2,000,000 source pixels and 64 MiB encoded bytes before decoding, a 64-million-pixel atlas ceiling plus a stricter estimated 768 MiB raster working-set bound, 256 MiB print-page buffers, 256-pixel cursor edges, 128-cell craft edges, and 1 GiB restored archive content. Estimates are conservative planning bounds, not precise peak-RAM guarantees. Native codec memory and browser decoding vary. Split larger jobs into profiles or reduce source resolution; do not bypass checks.
 
+The following checks apply to JSON files supplied to `hatch.py` and to `--profile` files supplied to helper scripts. These checks do not apply to `hatch.py rig` or `scripts/production.py`. Hatch checks profiles, companion state selections, constraints, identities, annotations, catalogs and receipts. These inputs must be regular UTF-8 files of at most 64 MiB, or the smaller bound for their format. The commands refuse linked files, nonfinite numbers (`NaN`, `Infinity`), repeated keys and more than 64 levels of JSON arrays or objects. The containing folder may be reached through a link.
+
+A `hatch.py ingest --receipt` file can start with a UTF-8 byte-order mark, which counts toward the byte limit. Save generation receipts previously written in UTF-16 as UTF-8. `decompose-analysis-ingest` uses its existing 8 MiB file reader and requires UTF-8 without a byte-order mark.
+
+Hatch can recover an earlier interrupted prepare or decomposition transaction before validating the new command's input. Commands that check existing review gates before admitting package metadata can also reconcile stale run state. These updates can be saved even if the new request fails validation.
+
 ## Migration and verified restoration
 
 Operational artifact references are relative to the run/frame tree. Original external paths and historical diagnostic path strings are preserved as attribution; they are not dependencies that must exist elsewhere. Locate restored assets through the relative frame manifest and current run directory. Keeping historical reports byte-for-byte avoids silently rewriting the evidence covered by an earlier review. Code, schema, Python, Pillow, platform and playback implementation versions are recorded. Generation receipts retain genuine call metadata when available and mark missing fields unavailable.
@@ -53,3 +59,11 @@ New claims retain exact UTF-8 prompt snapshots, input roles/hashes and identity.
 The restore destination must remain absent until publication. A destination symlink is rejected even if its target is missing. If another writer creates the destination during restoration, even as an empty directory or symlink, restoration fails and preserves it. Only this attempt's temporary extraction directory is removed. The restore CLI locks the requested leaf without following a newly introduced destination link and does not recover unrelated interrupted prepare transactions; their journals and files remain available to the prepare workflow.
 
 Cleanup's compact repair archive can also be restored, but requires rebuilding removed deterministic artifacts. `minimal-delivery` omits decoded rows and therefore may need matching originals or new generation. Never use cleanup as an incidental way to delete external imagegen results, user art or unrelated files. Installed packages remain separate and require explicit installation authority.
+
+## Operational scope, delegation and cleanup
+
+Installation is a separate, explicitly requested action with verified backups and rollback. Package creation, exported adapters, local browser exercises, installation and live integration are different outcomes. Do not claim an external consumer was exercised without evidence. No live installation, publishing or deployment is implied. Never shut down or terminate WSL.
+
+When authorized to delegate, one worker may own one existing generation claim or visual review; keep a single manifest owner. Handoffs retain token, prompt, image roles/hashes, identity and failure history. Workers follow imagegen's required output behavior and return the selected original source plus a QA note. Without delegation, execute sequentially.
+
+Cleanup affects only exact run-owned files. Preview it first. Keep repair archives, original inputs, external imagegen outputs, failure history and unrelated files. Removing files cannot remove image payloads already embedded in a conversation.

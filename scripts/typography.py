@@ -10,6 +10,7 @@ from pathlib import Path
 import sys
 
 from rig_errors import RigError, decode_json, open_payload, require
+from typography_caps import MAX_POINTS as MAX_CAP_POINTS
 from typography_contracts import (ALIGNMENTS, BEVEL_PROFILES, BUILTIN_FONT, CONVENTIONS, CURVES, EMBLEM_MODES,
                                   FONT_SIGNATURES, FONT_SUFFIXES, GLYPH_FITS, KINDS, LAYOUT, LIMITS,
                                   MIN_RESIDUAL_WALL_M, MIN_STROKE_M, PLATE_SHAPES, SCREW_HOLES_M, STAGE,
@@ -21,14 +22,15 @@ MAX_RECORD_BYTES = 1024 * 1024
 def capabilities():
     """Report the contracts, names and conventions; nothing is imported, probed or started."""
     return dict(schema_version=1, implementation_version=VERSION, contracts=list(KINDS), conventions=CONVENTIONS,
-                limits=dict(LIMITS, record_bytes=MAX_RECORD_BYTES),
+                limits=dict(LIMITS, record_bytes=MAX_RECORD_BYTES, cap_points=MAX_CAP_POINTS),
                 minimums=dict(residual_wall_thickness_m=MIN_RESIDUAL_WALL_M, stroke_width_m=MIN_STROKE_M),
                 fonts=dict(builtin=[BUILTIN_FONT], file_suffixes=list(FONT_SUFFIXES)),
                 alignments=list(ALIGNMENTS), curves=list(CURVES), glyph_fits=list(GLYPH_FITS),
                 bevel_profiles=list(BEVEL_PROFILES), plate_shapes=list(PLATE_SHAPES), emblem_modes=list(EMBLEM_MODES),
                 text_anchors=list(TEXT_ANCHORS), screw_hole_diameters_m=SCREW_HOLES_M,
-                implemented=['strict-contract-validation', 'hash-bound-file-verification', 'bevel-steps'],
-                not_implemented=['font-reading', 'glyph-layout', 'triangulation', 'letter-meshes', 'sign-geometry',
+                implemented=['strict-contract-validation', 'hash-bound-file-verification', 'bevel-steps',
+                             'planar-cap-triangulation', 'builtin-planar-glyph-layout'],
+                not_implemented=['font-reading', 'file-font-layout', 'bent-glyph-placement', 'letter-meshes', 'sign-geometry',
                                  'title-animation'],
                 network_calls=False)
 

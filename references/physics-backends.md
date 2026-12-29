@@ -116,6 +116,50 @@ than the world schema.
   DIRECT admits bounded initial velocities, shifted centers of mass and validated
   positive physical inertia tensors, with native readback and pose conversion.
   Unsupported requests are rejected instead of discarded.
+- Dynamic masses may differ by at most 20:1 across the world. Larger ratios fail
+  with `PHYSICS_MASS_UNSUPPORTED`. Even within this limit, a 0.5 m box dropped
+  2 m or more in Blender could rebound and fall off a 0.2 m box at ratios as low
+  as 6:1 with zero restitution. Smaller steps did not prevent it.
+- Estimated linear travel per solver step may reach at most 2/3 of the combined
+  thickness of a pair of colliders. Larger bounds fail admission with
+  `PHYSICS_TIME_UNSUPPORTED`. A suggested `substeps` value accounts for all
+  pairs, the tighter initial overlap limit, the clock, impulse alignment and
+  resource budgets. Suggestions reserve space for the largest possible PyBullet
+  solver-state document. An actual run enforces the 32 MiB limit on the encoded
+  bytes. Source geometry and animation can impose further limits. Bullet tests contact
+  once per step, so faster travel can skip a thin collider. Speed is bounded from
+  gravity, drop, initial velocity, forces and impulses through the last completed
+  step needed to sample the clip. Force duration follows Blender's baked effector
+  frames or PyBullet's exact step overlap. Swept free-flight bounds skip checks
+  for an isolated dynamic body against static colliders and for pairs of isolated
+  dynamic bodies when there are no kinematic colliders. A possible impact
+  can redirect a body outside its sweep. If any dynamic body could make
+  such contact, all pairs retain their travel checks and the resting
+  shortcut below is disabled. Kinematic motion, spin and
+  speed passed on by collisions are not predicted. Dynamic pairs use a time-based
+  bound, so long resting stacks can be refused conservatively. A stationary
+  sphere or flat box resting on a level static box face is charged only one
+  step of gravity against its support. Its pair check is skipped
+  with another resting body or a free body whose sweep misses it.
+  This requires centered mass, zero initial motion, no applied forces or impulses,
+  no other potential contact at the resting position and no kinematic colliders.
+  Blender also requires clearance from the support edges to allow for
+  single-precision rounding of positions and dimensions. Both this clearance
+  and the swept bounds allow for differences between admitted mesh vertices
+  and the declared primitive.
+  A positive PyBullet `contact_penetration_tolerance` disables this shortcut
+  because the body can fall into its support. Common gravity
+  cancels for pairs with equal linear damping and sleeping disabled when neither
+  body can hit another collider first, no third body can be redirected
+  into the pair and there are no kinematic colliders. PyBullet checks
+  its velocity limit after each step. Admission estimates travel independently of
+  that limit. In measured drops nothing passed
+  through at or below 1/2. Between 1/2 and 2/3 about one drop in six still did.
+  Requested angular velocity is also excluded. PyBullet does not check for missed
+  contacts after the run.
+- The mass ratio and travel limits do not block verification, inspection, seeking or export
+  of existing caches. Existing provenance, integrity, initial overlap and sample checks still apply.
+  A successful cache read does not mean its world meets the new simulation limits.
 - One collider per body with identity local transform, no sensor, group1 and
   mask`0xffffffff`. Both declared friction coefficients must agree and be<=1;
   Blender's single coefficient is not misrepresented as separate static/dynamic
@@ -149,7 +193,10 @@ than the world schema.
   Seed is retained in the immutable identity, but this adapter has no stochastic
   solver control. Quality labels do not secretly retune explicit solver settings.
 - Source bytes<=64MiB and cache/temporary caps<=256MiB. Conservative admission
-  requires at least512MiB host memory plus input/mesh/sample allowances. The
+  requires at least512MiB host memory plus input/mesh/sample allowances. PyBullet
+  writes each body's pose at step zero and every completed step, subject to a
+  32 MiB limit on the encoded solver-state document. Substep suggestions also
+  account for the worst-case encoded size. The
   actual process RSS, elapsed time, output bytes and solver-step count are recorded.
   Log/file count/byte caps, deadlines and cancellation are enforced while running.
   After exit, owned descendants are stopped and final file/log sizes are checked
@@ -174,7 +221,9 @@ An observer keeps the slot occupied until live members of the worker's process
 group have exited, including helpers that closed the inherited lock descriptor.
 New commands receive `PHYSICS_BUSY` during that wait. Launch and execution share
 a deadline, and discovery within a simulation or replay also counts against the
-operation deadline. Importing the adapters leaves signal handling to the caller.
+operation deadline. Blender version discovery has a 30-second cold-start allowance;
+a shorter remaining operation deadline takes precedence. A discovery timeout reports
+the effective allowance and keeps the `PHYSICS_TIMEOUT` code. Importing the adapters leaves signal handling to the caller.
 See `scripts/physics_worker_guard.py`.
 
 A child that leaves the worker's process group holds the slot for as long as it
@@ -203,13 +252,40 @@ finally:
     backend.cleanup(prepared)
 ```
 
+Animation export, DIRECT replay, bake and demo write and verify their exact file inventories
+through pinned POSIX directory descriptors immediately before exclusive publication.
+All four refuse publication where descriptor staging is unavailable, including Windows.
+If the destination parent moves during staging, publication stays in the pinned
+parent. The private stage does not isolate hostile processes running as the same
+user. Once created, the `.physics-export-*` wrapper remains because another
+process could have replaced its name. Successful cleanup leaves the wrapper
+empty after either success or failure. For example, a DIRECT replay timeout
+after staged verification leaves an empty wrapper and no replay destination.
+If cleanup fails, the wrapper may still contain files.
+
+Bake verifies its inventory in memory. Source verification still uses temporary
+storage for retained inputs. The demo stages nested outputs on the destination
+filesystem and leaves an empty `.physics-demo-*` wrapper after successful cleanup.
+It excludes internal staging wrappers from the published files and reports
+nested cache and animation cleanup failures in `nested_cleanup_diagnostics`
+in both its result and `acceptance.json`.
+
+All four commands return the absolute form of the
+requested path in `requested_destination`. After commit, `destination` is that path
+only if its device and inode still match the published directory. It is null
+if the path is missing, cannot be checked, or names a different entry.
+A non-null `cleanup_diagnostic` reports a failure after commit. Neither case
+means publication should be retried. DIRECT replay returns `committed: true`
+in all these cases. These publication fields appear only in the return value
+and stay out of `replay-report.json` and `replay.json`.
+
 The destination parent must exist, and each destination must be new. Complete
 staging precedes the reviewed exclusive native rename. A destination or dangling
-link created by another writer survives unchanged; only the attempt's own stage
-is removed. Prepared attempts execute once. Cancellation, timeout or failed
-output requires a fresh preparation; partial output is never presented as a
-checkpoint. Failed process diagnostics include bounded stdout/stderr tails and
-the owned workspace for inspection until explicit cleanup.
+link created by another writer survives unchanged. Prepared attempts execute
+once. Cancellation, timeout or failed output requires a fresh preparation.
+Partial output is never presented as a checkpoint. Failed process diagnostics
+include bounded stdout/stderr tails and the owned workspace for inspection
+until explicit cleanup.
 
 ## Native Blender bake versus continuation
 

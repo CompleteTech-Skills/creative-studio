@@ -24,6 +24,10 @@ The primitive library provides box, plane, cylinder, cone, sphere and torus with
 
 `model3d_topology` exposes measured reports, face components, explicit cleanup, winding orientation, flat/smooth shading, linear subdivision, and explicit convex supporting-plane hole caps. Cleanup is opt-in and does not merge attribute seams or remove disconnected semantic parts. General hole filling/remeshing and robust self-intersection solving are unavailable. Operations return copies; cases whose attributes/morphs cannot be preserved fail explicitly.
 
+`split_normals_by_angle(mesh, crease_angle_deg=30.0)` recomputes unit normals for smooth face fans. Neighboring faces link across an edge when their normals differ by at most the given angle plus a 0.0001-degree tolerance. An isolated sharp edge can stay shared in a closed fan when its faces reconnect through other links. At 30 degrees, a 32-segment cylinder has flat caps and a smooth wall. The split preserves corner positions, triangle order, UVs, colors, position morphs and the material slot. Matching vertices stay shared within a smooth region, so a smooth sphere keeps its indexing and unwelded faces can become compact. Fans that meet only at one vertex keep that vertex shared when their area-weighted normals agree. Exactly two open edges at the same positions can smooth together if no other edge uses those positions. This lets a UV seam keep separate vertices with equal normals and keeps ambiguous contacts between shells separate. Zero-area faces never join two smooth regions. Vertices used by no measurable face retain separate indices and keep their supplied normal direction, or use +Y without a usable normal. Tangents and directional morphs are rejected. Separate meshes never smooth together.
+
+Splitting is off by default. `--crease-angle-deg 30` on the `primitive` and `import` commands, or `export_mesh(..., crease_angle_deg=30)`, applies it to the encoded copy only. `editable.json` and `source/` keep the unsplit source. The manifest records the angle with round-trip precision and states the comparison tolerance. Flat primitives reject the option.
+
 At revision `2438104`, the triangle-contact module and command described by #1212 and its prerequisite #353 are absent. A pair of triangles can cross while sharing an indexed corner without producing a nonmanifold edge, winding, duplicate or degenerate finding in `topology_report`; `test_crossing_at_shared_corner_is_not_a_topology_finding` records that case. The unavailable self-intersection field must not be interpreted as a clean contact report. The triangle-contact prerequisite must land before shared-corner checks, pair-limit command coverage and contact timing can be evaluated.
 
 `model3d_mesh_import.import_mesh` returns a context-managed `MeshImport` owning its private source snapshot. Geometry, weights, skeleton, morphs and clips use the existing native importer. Keep the context alive while using its source paths. The import CLI preserves exact originals under `source/` and writes `source.json` alongside the derived mesh. The export hash inventory covers both.
@@ -42,6 +46,7 @@ Stanford PLY meshes and vertex-colored point clouds have a separate Python reade
 |---|---|
 | Six real primitives, indexed triangulation, original polygon loops, flat/smooth normals, analytic volumes/winding and allocation boundaries | test_model3d_primitives.py |
 | Duplicate/degenerate/isolation/edge/component measurements, explicit seam-safe cleanup/orientation/subdivision/hole cap | test_model3d_topology.py |
+| Crease splitting, smooth-surface indexing, UV seams, degenerate faces and the export flag | test_model3d_crease_normals.py |
 | Basis/unit/pivot roundtrips, reflection, normal/tangent morph math and converted real three-format outputs | test_model3d_coordinates.py |
 | Genuine OBJ/MTL/GLB/glTF output, material/UV/normal/source-byte preservation, unsupported loss rejection and destination races | test_model3d_interchange.py |
 | Native immutable snapshots, invalid inputs/resources and retained real rig/skin/morph/clip identity | test_model3d_mesh_import.py |
@@ -70,3 +75,88 @@ Source snapshots canonicalize the explicitly selected root once so system path
 aliases work on macOS and Windows; descendant symlinks remain rejected. Native
 glTF source hierarchies are capped at depth 256 as well as 10,000 total nodes,
 returning a structured resource diagnostic before Python recursion limits.
+
+## UV diagnostics
+
+`python scripts/model3d.py check-uvs --file model.glb` loads the model through
+`rig_import.load_character_model` and emits a JSON report for each mesh. The
+Python API `uv_diagnostics.inspect_uvs(mesh, texture_resolution=(1024, 1024))`
+accepts the native indexed mesh and a positive integer width and height. It is
+read-only and reports missing `TEXCOORD_0` explicitly. Integer positions and UVs
+retain their full precision. Extended-precision floating coordinates that cannot
+be represented exactly as Python floats produce `UV_INVALID`. Each island comprises
+triangles connected by shared indexed edges; its bounds include their referenced
+vertices. The out-of-range ratio is the fraction of referenced vertices with a
+coordinate outside the inclusive unit square.
+
+Flipped triangles have negative signed UV area. Zero UV-area and zero 3D-area
+triangles are counted separately and omitted from stretch and density statistics.
+Area stretch is absolute UV area divided by 3D area in square meters. Texel density
+is the square root of UV area times texture width and height divided by 3D area,
+in pixels per meter; the min, median and max are per-triangle, unweighted
+statistics. Empty statistics are `null`. If a positive stretch rounds to zero or
+overflows in floating point, diagnostics fail with `UV_INVALID`.
+A bounded spatial grid counts pairs of
+triangles with positive-area UV intersections once, including coincident faces;
+shared borders do not count. The count is per mesh and does not compare separate
+meshes. Dense overlaps can still require quadratic pair comparisons. The command
+uses the default 1024 by 1024 resolution and reports diagnostics, not a UV quality
+approval or an unwrap.
+
+## Offline box projection
+
+`uv_unwrap.box_project(mesh, margin=0.01)` returns a new native `Mesh` with
+`TEXCOORD_0` replaced. It groups triangles by signed dominant face normal, with
+X, then Y, then Z breaking ties. Six fixed tiles form a 3-by-2 grid; margin is
+an inset in UV units on every tile edge and must be at least zero and less than
+1/6. Each chart keeps its projected aspect ratio. Vertices are shared within a
+signed-axis chart and split at its seams; positions, triangle corner order, all
+other vertex attributes, morph deltas and mesh metadata are retained. Unused
+vertices are omitted. Input arrays are not modified. External per-vertex data,
+including skin weights stored separately from the mesh, is not remapped.
+Meshes with tangent attributes or tangent morph deltas are rejected: the new
+UVs require a compatible tangent basis and morph deltas, which this function
+does not compute.
+
+The function rejects degenerate or unrepresentable geometry, and uses
+`inspect_uvs` to reject out-of-range, degenerate or overlapping results. In
+particular, different surfaces that overlap in the same signed projection need
+another unwrap method. This is an offline box fallback, not a smart projection,
+lightmap worker or texture atlas compositor. The cube and cylinder fixtures
+check the resulting UVs numerically; they are not visual approval.
+
+## Base-color atlas packing
+
+`uv_pack.pack_atlas(geometry, (width, height), padding_px)` returns a new
+`Geometry` and pixel rectangles `(left, top, width, height)` in mesh order.
+`uv_pack.export_atlas(geometry, size, padding_px, destination)` publishes
+`model.glb` and the identical embedded texture as `atlas.png` together in a
+new directory. The parent must exist. Publication fails if the destination
+already exists, even as an empty directory. Pillow and the rigging
+requirements are needed. The source geometry and images are left unchanged.
+
+The deterministic shelf layout retains each whole PNG at its original size,
+including when the mesh uses only part of its texture. Each image receives the
+requested padding on every side. glTF UVs and PNG coordinates both
+start at the upper left. This is rectangle packing, not a UV unwrap or baking.
+Every vertex must have finite, real UV coordinates within the unit square.
+Triangles may reuse the same UV layout. Packing skips overlap diagnostics.
+Materials must have identical non-texture properties,
+PNG base-color textures using TEXCOORD_0, and identical clamp-to-edge samplers.
+Other texture channels, transforms, extensions and incompatible samplers are
+rejected. The atlas uses 8-bit RGBA. Convert any 16-bit PNG to 8-bit before
+packing. Atlas and input images are subject to the native texture pixel and
+memory budgets.
+
+Set both `magFilter` and `minFilter` explicitly to nearest (9728) or linear
+(9729). Omitted filters leave sampling up to the renderer, and mipmaps can
+mix neighboring tiles, so the packer rejects both cases. If either filter is
+linear, reserve at least one pixel of padding. The packer fills that padding
+with copies of the nearest edge and corner texels to preserve clamp-to-edge
+sampling. With two nearest filters, padding is optional and stays transparent.
+
+For nearest filtering at the base level, the packer uses float32 source UVs
+and float32 multiplication to identify each vertex's texel. It rejects a
+mapping if the encoded UV cannot address that texel in the atlas with both
+float32 and double precision multiplication. Interpolation across triangles
+can still shift sampling boundaries. Review the result for the intended renderer.

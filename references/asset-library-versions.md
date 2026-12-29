@@ -1,8 +1,8 @@
 # Exact asset version history, local promotion and collections
 
-Use `AssetVersions` with the canonical `AssetLibrary`. Register manifests and
-their sources through `AssetLibrary.register()`. Each reference carries the
-asset ID, exact version and SHA-256 of its manifest.
+Use `AssetVersions` with the canonical `AssetLibrary`. Use `versions.create()` for
+checked creation. Direct `AssetLibrary.register()` bypasses lifecycle checks.
+Each reference carries the asset ID, exact version and SHA-256 of its manifest.
 
 ```python
 from asset_library import AssetLibrary
@@ -73,10 +73,75 @@ They preserve published manifests and payloads. The optional collection adapter
 for offline search can use this owner directly; callers still rebuild derived
 indexes after metadata changes.
 
-This slice preserves #460 at `6212d2d8373e12618bd28eb039e05bbfa0327912`
-and adds the collections API from #310 at
-`80c827e6e4e68adb6cb4c1dff81caf9abb50d9f6`. Checked creation, scoped
-defaults and pins, and legacy migration remain follow-up work under open #142.
+## Creating versions
+
+Use `versions.create(manifest, sources, previous=reference)` for checked
+creation. Omit `previous` only for a new identity. Creation enforces the
+version increment described above and retains the exact parent, stable
+identity, author and license of the chosen parent. Every explicit fixture
+parent requires a fixture child. Comparison covers the file fields and
+compatibility declarations listed above. It does not assess geometry,
+dependency changes, MIME types, file formats outside the compatibility
+declaration or artistic suitability.
+
+Creation checks the interface against lower releases and rejects new gaps
+with higher releases in the same major line. For example, a backport to
+1.0.1 can add a file absent from 1.1.0 if the file is optional. A backport
+can keep an existing gap between its parent and a higher direct registration.
+
+Every numerically lower version contributes restrictions, fixture status,
+allowed-use limits, permission evidence and license evidence. Source records
+follow matching file digests through renames, including conflicting credits.
+Replacement bytes can have new records. A restriction or credit first recorded
+in 1.1.0 does not apply retroactively to 1.0.1, even when copying bytes from
+1.1.0. Check rights separately before copying. Use a new identity for a
+separately authorized change of attribution, license or broader uses.
+
+Creation passes the observed identity history to
+`AssetLibrary.register` as `expected_identity_refs`. The registry compares
+the snapshot under its writer lock, so a concurrent registration invalidates
+the attempt. Reload the history before retrying.
+
+## Named libraries and project bindings
+
+`ScopedResolver` takes an ordered list of explicitly named stores. The first
+store containing an identity shadows later stores. A missing default or broken
+exact reference fails there. If the version index and durable history disagree
+for that identity, run `recover()` before retrying selection.
+`select` returns a library name and an exact
+reference. `bind` persists the pair in a configured project store using the
+observed revision. Deprecation blocks explicit selection and new bindings
+in that library. `load` still opens existing pins after deprecation or a
+change of default.
+Reopen a relocated store under the same name to keep bindings intact.
+Each write appends one slot change. `bindings(project_id)` replays earlier
+snapshots and subsequent changes, up to 1,024 distinct slots and 4,096
+events per project. Replacing a slot costs one event. Project, library and
+slot names use canonical identifiers of at most 64 characters.
+
+## Legacy migration
+
+`LegacyMigration.preview` uses the native validators for legacy pet profiles,
+casts, clips and rig documents. It checks the supplied inventory against the
+manifest, requires original source provenance and verifies hash-bound native
+file references in the native object and inventoried JSON documents. Native
+rig and cast fixtures must retain fixture provenance. A clip also requires
+fixture provenance if any full-frame image declares `fixture: true` or
+`kind: fixture`. The adapter checks
+`path` with `sha256` and `receipt_path` with `receipt_sha256` against exact
+inventory names. It does not follow unpaired paths or inspect embedded
+binary dependencies. Native JSON is limited to 32 MiB.
+`apply` repeats those checks before registering the original
+bytes and preserving native IDs. Unsupported kinds, missing or changed files
+and stale plans fail. The owning cast and native validator remain responsible
+for complete clip semantics. Migration verifies stored payloads and grants no
+production approval.
+
+## Earlier validation
+
+The original slice preserved #460 at `6212d2d8373e12618bd28eb039e05bbfa0327912`
+and added the collections API from #310 at
+`80c827e6e4e68adb6cb4c1dff81caf9abb50d9f6`.
 
 Local validation on 18 November 2026 used Linux x86_64 and Python 3.12.14.
 The latest tested integration source is
@@ -114,3 +179,52 @@ The asset tests use disposable synthetic fixtures and canonical registration
 and events. They establish local persistence, replay, concurrency and immutable
 payload behavior for this slice. They do not establish cross-platform execution,
 native consumer activation, production review or complete #142 acceptance.
+
+Validation: `PYTHONPATH=scripts:tests python -m unittest discover -s tests -p
+ test_asset_library_versions.py -v` exercises real immutable payloads, concurrent
+promotion, rollback, restrictions, deterministic scope, relocated stores and
+migration. Storage publication and recovery remain covered by the storage suite.
+
+## Duplicate as a new asset
+
+`AssetVersions(library).duplicate(reference, identity=new_identity,
+version='1.0.0')` publishes an independent identity from an exact registered
+version in the same canonical library. On a legacy SQLite library, run
+`library.upgrade_storage()` first or duplication fails with `LIBRARY_DURABILITY`.
+Supply the complete new `AssetIdentity`,
+including a different ID and explicit creation time. Kind, subtype and original
+attribution must remain unchanged; licensing, allowed uses, provider/source
+receipts and fixture status are retained. This is copying, not generation.
+
+Every inventoried file is copied byte for byte through the registry's ordinary
+hash-checked registration path. Content-addressed blobs are deduplicated. Exact
+dependency, style and historical parent references retain their verified closure
+in that same library; the source exact reference is additionally retained as a
+provenance parent. This operation does not export a separate library or rewrite
+native IDs inside files. Portable cross-library packages remain the packaging
+owner's responsibility.
+
+The duplicate has no inherited selection, tags, favorites, previews or external
+integration claim. Technical payload verification does not grant artistic,
+licensing or distribution approval. Existing identities and concurrent creation
+of the requested identity fail through the ordinary identity-history guard. A source
+history change during staging also causes a conflict; reload before retrying.
+A cleanup error after publication reports the committed reference in `observed`;
+inspect it before retrying.
+An interrupted canonical commit uses normal `AssetLibrary.recover()`; inspect the
+recovered exact reference before retrying. Retrying an already recovered identity
+fails rather than publishing a second version.
+
+Copies must retain the rights, source records and fixture status required for
+the first unused patch after the source on the same major and minor line.
+For example, a restriction in 1.0.2 applies to a copy of 1.0.0 if 1.0.1 exists.
+
+For author and license, `create` checks the chosen parent. `duplicate` also
+requires `metadata.author` and `metadata.license` to match the source in every
+consecutive later patch before the first gap. A correction to either field in
+1.0.1 blocks copying 1.0.0 even when 1.0.2 is free. Copy the corrected version
+instead.
+
+If 1.0.1 is missing, restrictions and corrections in 1.0.2 do not block copying
+1.0.0. Later minor or major releases also do not block the copy. Later changes
+do not update existing copies.

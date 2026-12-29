@@ -161,7 +161,7 @@ def _image_admission(document,geometry_admission,limits):
         else:
             buffer,offset,length,_=document.view(item['bufferView'])
             payload=buffer[offset:offset+length]
-        width,height=image_dimensions(payload)
+        width,height=image_dimensions(payload,budget.jpeg_work)
         rgba=width*height*4
         # Same canonical decoded working-copy accounting as scan_bundle;
         # full PNG/JPEG integrity/pixel decoding stays with rig_import.
@@ -338,6 +338,7 @@ def _saved_rig_admission(paths, expected, inventory, native, limits):
 def _loaded_saved_rig(root, root_identity, source, dependencies, requested):
     from rig_gltf import MATERIAL_EXTENSIONS
     from rig_import import _decode_texture
+    from rig_load_limits import JpegWork, image_dimensions
     from rig_models import load_rig, retained_extension_groups
     from rig_skeleton import validate_skeleton
     from rig_skinning import validate_skin
@@ -383,6 +384,12 @@ def _loaded_saved_rig(root, root_identity, source, dependencies, requested):
             available += 4 * admission['texture_rgba_bytes']
             image_limits = dict(effective, memory_bytes=2 * available,
                                 source_bytes=effective['dependency_bytes'])
+            # Continuity preflight applies the strict JPEG marker caps to every
+            # saved image record before decoding any texture; load_rig keeps its
+            # compatibility handoff for reopening saved rigs.
+            jpeg_work = JpegWork()
+            for image in rig.geometry.images:
+                image_dimensions(image.data, jpeg_work)
             for image in rig.geometry.images:
                 mime, _ = _decode_texture(image.data, image_limits)
                 if mime != image.mime_type:
@@ -766,7 +773,7 @@ def _public_failure(exc):
         diagnostic = {'code': report['code']}
         # These errors report resource totals and limits, rather than arbitrary
         # JSON values or identifiers. Bound their public integer representation.
-        if report['code'] in {'RIG_LIMIT_BINARY', 'RIG_LIMIT_MEMORY', 'RIG_LIMIT_MORPHS',
+        if report['code'] in {'RIG_LIMIT_BINARY', 'RIG_LIMIT_JPEG_SEGMENTS', 'RIG_LIMIT_MEMORY', 'RIG_LIMIT_MORPHS',
                               'RIG_LIMIT_TRIANGLES', 'RIG_LIMIT_VERTICES'}:
             for key in ('expected', 'observed'):
                 count = report.get(key)
