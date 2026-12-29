@@ -29,8 +29,8 @@ def capabilities():
                 bevel_profiles=list(BEVEL_PROFILES), plate_shapes=list(PLATE_SHAPES), emblem_modes=list(EMBLEM_MODES),
                 text_anchors=list(TEXT_ANCHORS), screw_hole_diameters_m=SCREW_HOLES_M,
                 implemented=['strict-contract-validation', 'hash-bound-file-verification', 'bevel-steps',
-                             'planar-cap-triangulation'],
-                not_implemented=['font-reading', 'glyph-layout', 'letter-meshes', 'sign-geometry',
+                             'planar-cap-triangulation', 'builtin-planar-glyph-layout'],
+                not_implemented=['font-reading', 'file-font-layout', 'bent-glyph-placement', 'letter-meshes', 'sign-geometry',
                                  'title-animation'],
                 network_calls=False)
 

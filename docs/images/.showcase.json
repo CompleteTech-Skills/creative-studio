@@ -1,12 +1,85 @@
 {
- "config_sha256": "46e4626b09a9fcbb0dacaa8786135fe5b43071a238f2ebd9faa2f766ce5f292c",
- "fingerprint": "c1577041b2298b17fb4342e5591a646da9d7a5ae6d3d82fddef7456c99f2fd24",
+ "config_sha256": "9372e1d3d308adcf6d38edd4a30699f9ff8e768ce924a3eee25d11e67a0385b2",
+ "evidence": {
+  "config_sha256": "9372e1d3d308adcf6d38edd4a30699f9ff8e768ce924a3eee25d11e67a0385b2",
+  "inputs": {
+   "description": "Create reusable 2D characters, sprite animations and optional 3D rigs with provenance and review workflows.",
+   "icon_sha256": "4a3cf5c92a29030bcb777f6e194da5f10405f51102f116aa018bc19670f53976",
+   "language": "Python",
+   "license": "Apache-2.0",
+   "override_sha256": "b4f8af227b4d058d1efc0fa621e2e76afacc6bc31e836501b948c0279121a3e9",
+   "owner": "CompleteTech-Skills",
+   "repo": "creative-studio",
+   "topics": [
+    "2d-animation",
+    "3d-animation",
+    "agent-skills",
+    "blender",
+    "character-animation",
+    "codex-pets",
+    "codex-skill",
+    "completetech",
+    "gltf",
+    "python",
+    "rigging",
+    "sprite-animation"
+   ],
+   "type": "agent-skills",
+   "visibility": "public"
+  },
+  "missing": [],
+  "outputs": {
+   "README.md": {
+    "sha256": "7d2e6b7bc3d235d2998aaff63817753e52c2e29b5bc9378e040e62dd3979bc65"
+   },
+   "assets/art/characters.webp": {
+    "sha256": "0174b82cbfaa316c1154ee4868aa9bbf6f0631e85f55bc6a10353a454edb9846"
+   },
+   "assets/art/rigs.webp": {
+    "sha256": "8b7ddd7392a9def4cccf4639699b863bb0ee53beb422d679dda06bcdefea9789"
+   },
+   "assets/art/scenes.webp": {
+    "sha256": "8d0c4a8d18d23c6064f517e1f180972907faab5df67da6c5f03eb379854ef169"
+   },
+   "assets/art/studio.webp": {
+    "sha256": "135fa51ef9c26968f643b6448441ca9d6cb697b3dba9c0242a0feaa0429fbda6"
+   },
+   "assets/pip-parade.webp": {
+    "sha256": "ca157f3326911a3b3b3ae4004e6d220f9f4fc9be030d584296084b9f701f4118"
+   },
+   "assets/production-pilot.jpg": {
+    "sha256": "dd1be5d3e7e130ca3608b5db712fbf50fc49acf1a41a19dec4d3e818fb99c479"
+   },
+   "docs/images/badges/license.svg": {
+    "sha256": "b4778df38671926bf292845e72fbdf3a3c62720f9a95730cf7cbcf572ad219f3"
+   },
+   "docs/images/badges/python.svg": {
+    "sha256": "3625164ea2fb01a1563a19dbe9e748aef307a85698921875ac53389576dbd2e1"
+   },
+   "docs/images/badges/type.svg": {
+    "sha256": "b9bd81d805720f9dfdef3761a2658fae1727a420ce266e0e45581515416531fc"
+   },
+   "docs/images/banner.png": {
+    "sha256": "989e1ec02bd41fe137e301190ef6c10b6d2f84fadb49b1351b3392d3dc85a9f1"
+   },
+   "docs/images/card.svg": {
+    "sha256": "0715ce6e7d11d7c38d1f3fdded59315fc5b4e1224c9196eeebfd7c6362c77243"
+   },
+   "examples/rig-3d/quadruped/preview/pose-sheet.png": {
+    "sha256": "cc546c36a8629f34f1b47a392f2ac6835938531d3269bcb1b4e58cc3737560f8"
+   }
+  },
+  "pending_jobs": false,
+  "scope": "recorded-outputs",
+  "version": 1
+ },
+ "fingerprint": "3e33e650c0cd14740cd1194c387cb4eaad5d757fa9ae1ad6a22ba7ab1db2b23a",
  "inputs": {
-  "description": "Codex skill for reusable 2D characters, sprite animation, layered productions and optional 3D rigging, with provenance and review workflows.",
+  "description": "Create reusable 2D characters, sprite animations and optional 3D rigs with provenance and review workflows.",
   "icon_sha256": "4a3cf5c92a29030bcb777f6e194da5f10405f51102f116aa018bc19670f53976",
   "language": "Python",
   "license": "Apache-2.0",
-  "override_sha256": null,
+  "override_sha256": "b4f8af227b4d058d1efc0fa621e2e76afacc6bc31e836501b948c0279121a3e9",
   "owner": "CompleteTech-Skills",
   "repo": "creative-studio",
   "topics": [
@@ -28,43 +101,43 @@
  },
  "outputs": {
   "banner.png": {
-   "bytes": 129043,
+   "bytes": 126473,
    "chips": [
     {
      "box": [
       520,
-      240.2,
-      159.9,
-      38
-     ],
-     "kind": "key",
-     "source": "cli",
-     "text": "2D characters"
-    },
-    {
-     "box": [
-      691.9,
-      240.2,
-      143.7,
+      243.0,
+      90.3,
       38
      ],
      "kind": "attr",
-     "source": "cli",
-     "text": "Cast scenes"
+     "source": "topics",
+     "text": "Codex"
     },
     {
      "box": [
-      847.6,
-      240.2,
-      94.3,
+      622.3,
+      243.0,
+      96.1,
       38
      ],
      "kind": "attr",
-     "source": "cli",
-     "text": "3D rigs"
+     "source": "meta",
+     "text": "Python"
+    },
+    {
+     "box": [
+      730.4,
+      243.0,
+      140.3,
+      38
+     ],
+     "kind": "attr",
+     "source": "license",
+     "text": "Apache-2.0"
     }
    ],
-   "fingerprint": "c1577041b2298b17fb4342e5591a646da9d7a5ae6d3d82fddef7456c99f2fd24",
+   "fingerprint": "3e33e650c0cd14740cd1194c387cb4eaad5d757fa9ae1ad6a22ba7ab1db2b23a",
    "icon_source": "repo",
    "px": [
     2560,
@@ -72,7 +145,44 @@
    ],
    "repository_id": 1425032192,
    "scale": 2,
-   "sha256": "3397dce9db007846ce4cac924fb631120c2ccbe0827a49cd29de847e984787d5"
+   "sha256": "989e1ec02bd41fe137e301190ef6c10b6d2f84fadb49b1351b3392d3dc85a9f1"
+  },
+  "card.svg": {
+   "bytes": 28974,
+   "fingerprint": "3e33e650c0cd14740cd1194c387cb4eaad5d757fa9ae1ad6a22ba7ab1db2b23a",
+   "repository_id": 1425032192,
+   "sha256": "0715ce6e7d11d7c38d1f3fdded59315fc5b4e1224c9196eeebfd7c6362c77243"
+  }
+ },
+ "provenance": {
+  "fingerprint": "3e33e650c0cd14740cd1194c387cb4eaad5d757fa9ae1ad6a22ba7ab1db2b23a",
+  "first_run_at": "2026-12-28T22:56:30Z",
+  "last_changed_at": "2026-12-28T22:56:30Z",
+  "last_run_at": "2026-12-28T22:56:30Z",
+  "publisher": "CompleteTech LLC",
+  "run_count": 1,
+  "skill": "github-showcase-skill",
+  "skill_url": "https://github.com/CompleteTech-Skills/github-showcase-skill",
+  "skill_version": "1.0.0",
+  "standard": "ct-std-v1",
+  "surfaces": [
+   "README.md",
+   "assets/art/characters.webp",
+   "assets/art/rigs.webp",
+   "assets/art/scenes.webp",
+   "assets/art/studio.webp",
+   "assets/pip-parade.webp",
+   "assets/production-pilot.jpg",
+   "docs/images/badges/license.svg",
+   "docs/images/badges/python.svg",
+   "docs/images/badges/type.svg",
+   "docs/images/banner.png",
+   "docs/images/card.svg",
+   "examples/rig-3d/quadruped/preview/pose-sheet.png"
+  ],
+  "target": {
+   "id": "CompleteTech-Skills/creative-studio",
+   "kind": "repo"
   }
  },
  "schema": 1,

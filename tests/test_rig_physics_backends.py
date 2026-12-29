@@ -943,6 +943,37 @@ class PhysicsBackendAdmissionTests(unittest.TestCase):
         self.assertFalse((self.root/'locked-stdout.log').exists())
         with physics._slot(shared):pass
 
+    def test_separate_worker_home_counts_toward_output_budget(self):
+        with tempfile.TemporaryDirectory() as runtime:
+            code = 'import os;open(os.path.join(os.environ["HOME"],"cache"),"wb").write(b"x"*70000)'
+            error_code(self, 'PHYSICS_RESOURCE_LIMIT', lambda: physics._run_process(
+                [sys.executable, '-I', '-c', code], self.root, timeout=5, memory_bytes=1024**3,
+                output_bytes=65536, environment_root=Path(runtime)))
+
+    def test_separate_worker_home_shares_file_limit(self):
+        with tempfile.TemporaryDirectory() as runtime:
+            home = Path(runtime)
+            # The two process logs bring the workspace to 32 files.
+            for index in range(30):
+                (self.root / str(index)).touch()
+            for index in range(physics.MAX_FILES):
+                (home / str(index)).touch()
+
+            def run():
+                physics._run_process([sys.executable, "-I", "-c", "pass"], self.root,
+                    timeout=5, memory_bytes=1024**3, output_bytes=65536, environment_root=home)
+
+            run()  # Exactly MAX_FILES + 32 is allowed.
+            (home / "extra").touch()
+            for status in (None, 0):
+                with self.subTest(first_poll=status), patch.object(physics, "guarded_worker") as worker, \
+                        patch.object(physics, "_stop"), patch.object(physics, "_rss", return_value=0):
+                    process = worker.return_value.__enter__.return_value
+                    process.poll.side_effect = [status, 0]
+                    process.returncode = 0
+                    error_code(self, "PHYSICS_RESOURCE_LIMIT", run)
+                    process.poll.assert_called_once_with()
+
     def test_default_slot_stays_shared_and_isolation_is_opt_in(self):
         with patch.object(physics.tempfile,'gettempdir',return_value=str(self.root)):
             with patch.dict(os.environ):
@@ -1683,14 +1714,14 @@ class BlenderPhysicsLifecycleTests(unittest.TestCase):
     def test_immutable_result_ownership_and_exclusive_destination_races(self):
         modified=replace(self.result,usage={**self.result.usage,'solver_steps':0})
         error_code(self,'PHYSICS_OWNERSHIP',lambda:self.backend.bake(modified,self.path/'forged'))
-        import atomic_publish
-        original=atomic_publish._rename_no_replace
+        import physics_publication
+        original=physics_publication.rename_no_replace_at
         target=self.path/'racing'
         unrelated=self.path/'.unrelated-stage';unrelated.mkdir();(unrelated/'sentinel').write_bytes(b'preserve')
-        def racing(stage,destination):
-            Path(destination).mkdir()
-            return original(stage,destination)
-        with patch.object(atomic_publish,'_rename_no_replace',racing):
+        def racing(stage_fd, stage, destination_fd, destination):
+            os.mkdir(destination, dir_fd=destination_fd)
+            return original(stage_fd, stage, destination_fd, destination)
+        with patch.object(physics_publication,'rename_no_replace_at',racing):
             error_code(self,'PHYSICS_DESTINATION_EXISTS',lambda:self.backend.bake(self.result,target))
         self.assertTrue(target.is_dir());self.assertEqual(list(target.iterdir()),[])
         self.assertEqual((unrelated/'sentinel').read_bytes(),b'preserve')
