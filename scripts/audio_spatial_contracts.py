@@ -16,7 +16,7 @@ import struct
 import unicodedata
 import wave
 
-from portable_paths import existing_relative
+from portable_paths import existing_relative, name_keys
 
 SAMPLE_RATES = (8000, 11025, 16000, 22050, 24000, 32000, 44100, 48000, 88200, 96000, 176400, 192000)
 OUTPUT_MODES = ('binaural_hrtf', 'stereo_vbap', 'ambisonics_foa')
@@ -223,12 +223,12 @@ def validate_scene(value, root):
         _trajectory(emitter['trajectory'])
         ref = existing_relative(emitter['wav_ref'], profile='scene3d')
         parts = ref.split('/')
-        for index in range(1, len(parts) + 1):
-            prefix = '/'.join(parts[:index])
-            folded = unicodedata.normalize('NFC', prefix.casefold())
-            entry = (prefix, index == len(parts))
-            if folded in paths and paths[folded] != entry:
-                raise ValueError('portable WAV path collision')
-            paths[folded] = entry
+        for index, part in enumerate(parts):
+            entry = (part, index == len(parts) - 1)
+            for alias in name_keys(part):
+                key = (tuple(parts[:index]), alias)
+                if key in paths and paths[key] != entry:
+                    raise ValueError('portable WAV path collision')
+                paths[key] = entry
         total += _wav(root, ref, rate, MAX_TOTAL_WAV_BYTES - total)
     return {'valid': True, 'kind': value['kind'], 'output_mode': value['output_mode'], 'emitters': len(emitters)}
