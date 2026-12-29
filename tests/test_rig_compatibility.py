@@ -14,6 +14,32 @@ FROZEN={
 
 
 class RigCompatibilityTests(unittest.TestCase):
+    def test_drainage_confluence_runs_only_in_schema_math(self):
+        from unittest.mock import patch
+
+        name = 'test_rig_terrain_drainage_confluence_regression.py'
+        old_name = 'test_terrain_drainage_confluence_regression.py'
+        with patch.object(sys, 'path', [str(ROOT / 'scripts'), *sys.path]):
+            from verify_public_delivery import regression_modules
+
+            self.assertTrue((ROOT / 'tests' / name).is_file())
+            self.assertNotIn(old_name, regression_modules('2d'))
+            self.assertNotIn(name, regression_modules('2d'))
+            self.assertIn(name, regression_modules('all'))
+        groups = runpy.run_path(str(ROOT / 'scripts/test_rig_gate.py'))['GROUPS']
+        self.assertEqual([gate for gate, files in groups.items() if name in files], ['schema-math'])
+        self.assertEqual(groups['schema-math'].count(name), 1)
+
+        patterns = []
+        with patch.object(sys, 'argv', ['test_rig_gate.py', 'compatibility']), \
+             patch.object(unittest.defaultTestLoader, 'discover', side_effect=lambda *a, **kw: patterns.append(kw['pattern']) or unittest.TestSuite()), \
+             patch.object(unittest.TextTestRunner, 'run', return_value=unittest.TestResult()):
+            with self.assertRaises(SystemExit) as result:
+                runpy.run_path(str(ROOT / 'scripts/test_rig_gate.py'), run_name='__main__')
+        self.assertEqual(result.exception.code, 0)
+        self.assertNotIn(name, patterns)
+        self.assertNotIn(old_name, patterns)
+
     def test_stereo_acceptance_runs_only_in_schema_math(self):
         from unittest.mock import patch
 
