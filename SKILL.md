@@ -1,6 +1,6 @@
 ---
 name: hatch-pet
-description: Use to animate 2D characters, rig 3D meshes or make Codex pets, pictograms, stimuli, cursors and craft grids. Does not install or publish implicitly.
+description: Use to import, decompose, rig, animate or review 2D/3D. Codex pets, pictograms, stimuli, cursors, craft grids. Does not install or publish implicitly.
 metadata:
   author: CompleteTech LLC
   tags: [characters, animation, sprites, 3d-rigging, image-generation]

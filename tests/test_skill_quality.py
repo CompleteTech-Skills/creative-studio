@@ -54,7 +54,8 @@ class SkillQuality(unittest.TestCase):
 
     def test_description_covers_supported_uses(self):
         description = re.search(r"^description: (.+)$", FRONTMATTER, re.MULTILINE).group(1)
-        for use in ("pictograms", "stimuli", "cursors", "craft grids"):
+        for use in ("import", "decompose", "rig", "animate", "review", "Codex pets",
+                    "pictograms", "stimuli", "cursors", "craft grids"):
             with self.subTest(use=use):
                 self.assertIn(use, description)
 
