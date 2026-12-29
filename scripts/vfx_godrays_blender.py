@@ -108,11 +108,17 @@ def blocker_intersects_frustum(center, half_u, half_v, world_matrix, projection_
         return result
 
     center, u, v = (vector(value) for value in (center, half_u, half_v))
+    half_edges = np.stack((u, v))
+    scales = np.max(np.abs(half_edges), axis=1)
+    if np.any(scales == 0):
+        raise ValueError('blocker half-edges must be nonzero and perpendicular')
+    # Measure the angle at unit scale so squaring the components is safe.
+    directions = half_edges / scales[:, None]
+    directions /= np.linalg.norm(directions, axis=1)[:, None]
+    if abs(float(directions[0] @ directions[1])) > 1e-9:
+        raise ValueError('blocker half-edges must be nonzero and perpendicular')
+
     with np.errstate(over='ignore', invalid='ignore'):
-        unorm, vnorm = np.linalg.norm(u), np.linalg.norm(v)
-        if (not np.isfinite(unorm) or not np.isfinite(vnorm) or unorm == 0 or vnorm == 0
-                or abs(float(np.dot(u / unorm, v / vnorm))) > 1e-9):
-            raise ValueError('blocker half-edges must be nonzero and perpendicular')
         world = camera3d_math._matrix(world_matrix, rigid=True)
         projection = np.asarray(projection_matrix, dtype=float)
         # A common power of two keeps the determinant and corner checks

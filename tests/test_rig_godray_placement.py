@@ -55,6 +55,20 @@ class BlockerPlacementTests(unittest.TestCase):
         self.assertTrue(self.intersects([0, 0, -2], [4, 0, 0], [0, .25, 0]))
         self.assertTrue(self.intersects([0, 0, -2], [4, 0, 0], [0, 4, 0]))
 
+    def test_extreme_half_edge_lengths(self):
+        for length in (math.ulp(0.), 1e-170, 1e155, sys.float_info.max):
+            u, v = [length, 0, 0], [0, 1, 0]
+            for first, second in ((u, v), (v, u)):
+                with self.subTest(length=length, first=first):
+                    self.assertTrue(self.intersects([0, 0, -2], first, second))
+                    self.assertEqual(self.intersects([4, 0, -2], first, second), length > 2)
+
+        # Scaling each edge independently must preserve the angle test.
+        u = [1e155, 1e155, 0]
+        self.assertTrue(self.intersects([0, 0, -2], u, [1e-170, -1e-170, 0]))
+        with self.assertRaisesRegex(ValueError, 'nonzero and perpendicular'):
+            self.intersects([0, 0, -2], u, [1e-170, 0, 0])
+
     def test_clipped_corner_contact_and_gap(self):
         # The inner edge 64x + y = 128 * aspect + 2 touches only the
         # top right corner. At aspect 5 the stored x coefficient rounds up.
