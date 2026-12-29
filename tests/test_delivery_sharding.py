@@ -101,10 +101,12 @@ class ShardedRegressionTests(unittest.TestCase):
                 'reason': 'Requires named pipes'}
         links = {'test': ids['test_project_rejects_internal_file_and_directory_symlinks'],
                  'reason': 'Creating symlinks requires Windows privileges'}
+        clip_links = {'test': gate.WINDOWS_NO_SYMLINK_PRIVILEGE, 'reason': 'no symlink privilege'}
         other = dict(links, test=ids['test_production_manifest_size_limit'])
         wrong = [dict(fifo, reason='unrelated'), dict(links, reason='unrelated'), other]
         for system, skipped, unexpected in (
                 (SimpleNamespace(name='nt'), [fifo, links], []),
+                (SimpleNamespace(name='nt'), [fifo, links, clip_links], []),
                 (SimpleNamespace(name='nt', mkfifo=object()), [fifo, links], [fifo]),
                 (SimpleNamespace(name='nt'), [fifo, links] + wrong, wrong),
                 (SimpleNamespace(name='posix'), [fifo, links], [fifo, links])):
@@ -117,13 +119,16 @@ class ShardedRegressionTests(unittest.TestCase):
                 self.assertEqual(report['unexpected_skips'], unexpected)
                 self.assertEqual(report['ok'], not unexpected)
 
-    def test_only_windows_allows_the_two_posix_particle_skips(self):
+    def test_only_windows_allows_platform_specific_particle_and_clip_skips(self):
         cases = list(gate._cases(gate.load_module('test_vfx2d_particles.py')))
         names = {'test_a_missing_parent_that_becomes_a_symlink_is_refused',
                  'test_missing_parents_are_created_inside_the_pinned_ancestor'}
         skips = [{'test': case.id(), 'reason': 'requires POSIX'} for case in cases
                  if case.id().split('.')[-1] in names]
-        self.assertEqual(len(skips), 2)
+        clips = list(gate._cases(gate.load_module('test_vector_clip2d_contracts.py')))
+        skips.extend({'test': case.id(), 'reason': 'no symlink privilege'} for case in clips
+                     if case.id().endswith('.test_symbolic_links_and_link_loops_are_refused'))
+        self.assertEqual(len(skips), 3)
         other = {'test': 'test_vfx2d_particles.HostileInputTests.test_existing_output_is_never_replaced',
                  'reason': 'unexpected'}
         for system, skipped, unexpected in (('nt', skips, []), ('nt', skips + [other], [other]),

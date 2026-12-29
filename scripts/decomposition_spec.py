@@ -135,6 +135,10 @@ MANIFEST_SCHEMA = obj({'schema_version': {'type': 'integer', 'const': 1}, 'kind'
     'artifacts': {'type': 'object', 'additionalProperties': HASH}, 'extensions': EXTENSIONS})
 
 
+# Optional for manual runs and selections made before the receipt was pinned.
+MANIFEST_SCHEMA['properties']['foreground']['properties']['selection_receipt_sha256'] = HASH
+
+
 def schemas():
     from decomposition_analysis import schemas as analysis_schemas
     return {**analysis_schemas(), 'decomposition.schema.json': {'$schema': 'https://json-schema.org/draft/2020-12/schema',
@@ -159,9 +163,13 @@ def validate_structure(value, spec, label='decomposition'):
             if not matches or (join == 'oneOf' and matches != 1):
                 raise ValueError(label + ': value does not match the supported alternatives')
     kind = spec.get('type')
+    try:
+        finite_number = type(value) in (int, float) and math.isfinite(value)
+    except OverflowError as exc:
+        raise ValueError(label + ': number outside supported bounds') from exc
     tests = {'object': isinstance(value, dict), 'array': isinstance(value, list),
              'string': isinstance(value, str), 'integer': type(value) is int,
-             'number': type(value) in (int, float) and math.isfinite(value),
+             'number': finite_number,
              'boolean': type(value) is bool, 'null': value is None}
     if kind and not tests[kind]:
         raise ValueError(label + ': expected ' + kind)
@@ -204,6 +212,7 @@ def validate_structure(value, spec, label='decomposition'):
 def safe_path(root, value):
     # Geometry, review and transport use the same portable filename contract.
     from decomposition_package import _relative
+    from rig_errors import normalize_root, scoped_directory_descriptor
     _relative(value)
     if not isinstance(value, str) or not value or '\\' in value or ':' in value or '\0' in value:
         raise ValueError('unsafe decomposition artifact path')
@@ -211,9 +220,15 @@ def safe_path(root, value):
     if path.is_absolute() or any(p in ('.', '..', '') for p in value.split('/')):
         raise ValueError('decomposition artifact path escapes package')
     target = Path(root) / path
-    root = Path(root).resolve()
-    if not target.resolve().is_relative_to(root):
-        raise ValueError('decomposition artifact path escapes package')
+    with scoped_directory_descriptor(root) as root_fd:
+        if root_fd is None:
+            root = Path(root).resolve()
+            if not target.resolve().is_relative_to(root):
+                raise ValueError('decomposition artifact path escapes package')
+        else:
+            root = normalize_root(root)
+            target = root / path
+            normalize_root(target.parent)
     current = root
     for part in path.parts:
         current = current / part

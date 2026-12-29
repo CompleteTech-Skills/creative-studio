@@ -31,6 +31,25 @@ class PublicationTests(unittest.TestCase):
     def export(self):
         return physics.export_animation(CACHE, self.dest)
 
+    def test_deadline_with_pinned_parent_and_demo_workspace(self):
+        def build(scratch):
+            publication.write_inventory(scratch, {'nested': b'demo'})
+            return {'result': b'checked'}
+
+        def expired():
+            self.assertFalse(self.dest.exists())
+            self.assertEqual(list(next(self.root.glob('.physics-demo-*')).iterdir()), [])
+            stage = next(self.root.glob('.physics-export-*'))
+            self.assertEqual((stage / 'payload/result').read_bytes(), b'checked')
+            raise TimeoutError('deadline')
+
+        with atomic_publish.pinned_directory_fd(self.root) as parent:
+            with self.assertRaisesRegex(TimeoutError, 'deadline'):
+                publication.publish_checked_directory(
+                    Path('out'), build, parent_fd=parent, workspace=True, before_commit=expired)
+        self.assertFalse(self.dest.exists())
+        self.assertEqual(list(next(self.root.glob('.physics-export-*')).iterdir()), [])
+
     def test_retained_cache_export(self):
         report = self.export()
         data = (self.dest / 'transforms.json').read_bytes()
