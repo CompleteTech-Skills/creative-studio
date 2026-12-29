@@ -530,14 +530,14 @@ def _halfspaces_intersect(planes):
         origin = normal * bound
         axis = np.eye(3)[np.argmin(np.abs(normal))]
         u = np.cross(normal, axis)
-        u /= np.linalg.norm(u)
+        u /= np.hypot.reduce(u)
         v = np.cross(normal, u)
         point2 = np.zeros(2)
         prior = []
         for prev_normal, prev_bound in planes[:i]:
             row = np.array([prev_normal @ u, prev_normal @ v])
             limit = prev_bound - prev_normal @ origin
-            length = np.linalg.norm(row)
+            length = np.hypot.reduce(row)
             if length < slack:
                 if limit < -slack:
                     return False
@@ -567,6 +567,8 @@ def _halfspaces_intersect(planes):
 
 
 def _consistent_bind_translations(translations, joint_worlds, inverses, tolerance):
+    if not np.isfinite(tolerance):
+        return False
     residual = translations - translations[0]
     if np.all(np.abs(residual) <= tolerance):
         return True
@@ -608,16 +610,19 @@ def _consistent_bind_translations(translations, joint_worlds, inverses, toleranc
     # pairs of generators. Test the intersection of all such halfspaces.
     center = residual + (axes @ ((lower + upper)/2)[..., None])[..., 0]
     generators = axes * ((upper - lower)/2)[:, None, :]
-    scale = max(np.max(np.abs(center)), np.max(np.abs(generators)), tolerance)
+    scale = np.max([np.max(np.abs(center)), np.max(np.abs(generators)), tolerance])
+    if not np.isfinite(scale):
+        return False
     if scale == 0:
         return True
     constraints = []
     for c, matrix, gen in zip(center/scale, axes, generators/scale):
-        directions = np.column_stack((matrix, np.eye(3)))
+        col_lengths = np.hypot.reduce(matrix, axis=0)
+        directions = np.column_stack((matrix / np.where(col_lengths > 0, col_lengths, 1.), np.eye(3)))
         for j in range(6):
             for k in range(j):
                 normal = np.cross(directions[:, j], directions[:, k])
-                length = np.linalg.norm(normal)
+                length = np.hypot.reduce(normal)
                 if length < np.finfo(float).eps:
                     continue
                 normal /= length
@@ -699,29 +704,34 @@ def _preserves_morph_winding(triangles, baked, shifts, morph_edges, memory_bytes
     # Bound the change in each normal over the full independent [-2, 2]
     # weight box. Refuse faces for which that bound cannot prove agreement.
     # Reserve room for temporary arrays and the 20-level subdivision stack.
+    def lengths(v):
+        return np.hypot.reduce(v, axis=1)
+
     batch = max(1, min(8192, memory_bytes // (512 * 21 * (1 + len(morph_edges)))))
     for start in range(0, len(triangles), batch):
         a, b, c = triangles[start:start + batch].T
         ab, ac = baked[b] - baked[a], baked[c] - baked[a]
-        normal = np.linalg.norm(np.cross(ab, ac), axis=1)
         sa, sc = shifts[b] - shifts[a], shifts[c] - shifts[a]
-        ea, ec = np.linalg.norm(sa, axis=1), np.linalg.norm(sc, axis=1)
-        ba, bc = np.linalg.norm(ab, axis=1), np.linalg.norm(ac, axis=1)
-        edges = []
-        for delta, error in morph_edges:
-            u, v = delta[b] - delta[a], delta[c] - delta[a]
-            ea += 2 * np.linalg.norm(error[b] - error[a], axis=1)
-            ec += 2 * np.linalg.norm(error[c] - error[a], axis=1)
-            ba += 2 * np.linalg.norm(u, axis=1)
-            bc += 2 * np.linalg.norm(v, axis=1)
-            normal -= 2 * (np.linalg.norm(np.cross(ab, v), axis=1)
-                           + np.linalg.norm(np.cross(u, ac), axis=1))
-            edges.append((u, v))
-        for u, _ in edges:
-            for _, v in edges:
-                normal -= 4 * np.linalg.norm(np.cross(u, v), axis=1)
-        error = ea * bc + ec * ba + ea * ec
-        uncertain = np.flatnonzero((error != 0) & (normal <= error))
+        with np.errstate(over='ignore', invalid='ignore'):
+            normal = lengths(np.cross(ab, ac))
+            ea, ec = lengths(sa), lengths(sc)
+            ba, bc = lengths(ab), lengths(ac)
+            edges = []
+            for delta, error in morph_edges:
+                u, v = delta[b] - delta[a], delta[c] - delta[a]
+                ea += 2 * lengths(error[b] - error[a])
+                ec += 2 * lengths(error[c] - error[a])
+                ba += 2 * lengths(u)
+                bc += 2 * lengths(v)
+                normal -= 2 * (lengths(np.cross(ab, v)) + lengths(np.cross(u, ac)))
+                edges.append((u, v))
+            for u, _ in edges:
+                for _, v in edges:
+                    normal -= 4 * lengths(np.cross(u, v))
+            error = ea * bc + ec * ba + ea * ec
+        changed = (ea != 0) | (ec != 0)
+        valid = np.isfinite(normal) & np.isfinite(error)
+        uncertain = np.flatnonzero(changed & (~valid | (normal <= error)))
         if len(uncertain) and len(morph_edges) != 1:
             def pairs(x, y):
                 return np.stack((x[uncertain], y[uncertain]))
@@ -876,7 +886,7 @@ def _consistent_bind_shapes(shapes, joint_worlds, positions, inverses=None, skin
     joint_span = np.ptp(np.array([world[:3, 3] for world in joint_worlds]), axis=0)
     mesh_offsets = (positions - positions[0]) @ linear[0].T
     mesh_span = np.ptp(mesh_offsets, axis=0)
-    extent = max(np.max(joint_span), np.max(mesh_span))
+    extent = np.max([np.max(joint_span), np.max(mesh_span)])
     return (np.all(np.hypot.reduce(linear - linear[0], axis=1) <= epsilon * linear_size)
             and _consistent_bind_translations(shapes[:, :3, 3], joint_worlds, inverses, epsilon * extent)
             and np.all(np.abs(shapes[:, 3, :] - shapes[0, 3, :]) <= epsilon)
@@ -929,7 +939,7 @@ def _bind_motion(clips, ids, nodes, parents, world, scale):
                     controls = _curve_controls(local['rotation'])
                     active = np.any(controls[:, :3] != 0, axis=0)
                     if active.sum() == 1:
-                        d = np.linalg.norm(axes, axis=0)
+                        d = np.hypot.reduce(axes, axis=0)
                         d[~active] = d[~active].max()
                         scaled = (d*ratios)[:, :, None] * np.linalg.inv(axes @ rest)
                         gain = min(gain, np.linalg.norm(axes/d, 2)
@@ -1004,7 +1014,7 @@ def _local_motion(node, tracks, lo, hi):
 
     translations = controls('translation', [0., 0., 0.])
     translation = (translations.min(axis=0) + translations.max(axis=0))/2
-    dt = np.linalg.norm(translations-translation, axis=1).max()
+    dt = np.hypot.reduce(translations-translation, axis=1).max()
     slide = None
     track = tracks.get('translation')
     if (track is not None and dt and track['times'][0] <= lo and hi <= track['times'][-1]
@@ -1018,7 +1028,7 @@ def _local_motion(node, tracks, lo, hi):
         dt = 0.
         if len(translations) == 4:
             chord = np.stack((start + (end-start)/3, end - (end-start)/3))
-            dt = np.linalg.norm(translations[1:3] - chord, axis=1).max()
+            dt = np.hypot.reduce(translations[1:3] - chord, axis=1).max()
     scales = controls('scale', [1., 1., 1.])
     scale = (scales.min(axis=0) + scales.max(axis=0))/2
     ds = np.max(np.abs(scales-scale), axis=0)
@@ -1026,7 +1036,7 @@ def _local_motion(node, tracks, lo, hi):
     if 'rotation' in tracks:
         track = tracks['rotation']
         q = _interval_controls(track, lo, hi)
-        lengths = np.linalg.norm(q, axis=1)
+        lengths = np.hypot.reduce(q, axis=1)
         if np.min(lengths) <= EPS:
             dr = 2.
         else:
@@ -1038,7 +1048,7 @@ def _local_motion(node, tracks, lo, hi):
             rotation = q[0]
             # A convex quaternion cone of half-angle theta bounds rotation
             # matrix differences by 2 sin(theta), at most twice the chord.
-            dr = min(2., 2*np.max(np.linalg.norm(q-rotation, axis=1)))
+            dr = min(2., 2*np.max(np.hypot.reduce(q-rotation, axis=1)))
     # Fixed rotation preserves the length of the per-axis scale error.
     # With rotation motion, use the operator norm of each difference.
     deviation = ds if not dr else np.max(ds) + dr*np.max(np.abs(scale))
@@ -1154,13 +1164,16 @@ def _signed_normal_agreement(edges, errors, slide, normal_radii, condition, fixe
         axial -= transverse
     # The transverse components can oppose each other. Bound that loss
     # by their length product and require the dot product to stay positive.
-    return np.all(axial > 0, axis=0) & (axial[0]*axial[1] > transverse[0]*transverse[1])
+    valid = np.all(np.isfinite(axial) & (axial > 0) & np.isfinite(transverse), axis=0)
+    safe = np.where(axial > 0, axial, 1.)
+    with np.errstate(over='ignore', invalid='ignore'):
+        return valid & ((transverse[0]/safe[0])*(transverse[1]/safe[1]) < 1.)
 
 
 def _edge_agreement_box(edges, errors, radii, uncertainty, condition, depth, slide, fixed_linear):
     """Bound normal agreement and unknown deviations in one box."""
     def lengths(v):
-        return np.linalg.norm(v, axis=-1)
+        return np.hypot.reduce(v, axis=-1)
 
     a, b = edges[0]
     da, db = errors[0]
@@ -1199,7 +1212,7 @@ def _edge_agreement_box(edges, errors, radii, uncertainty, condition, depth, sli
     error += ua*(lb+rb) + ub*(la+ra) + ua*ub + ea*(rb+ub) + eb*(ra+ua)
     baked_radius = ra*lb + rb*la + ra*rb
     margin -= baked_radius
-    if not np.all(np.isfinite(error) & np.isfinite(margin)):
+    if not (np.isfinite(condition) and np.all(np.isfinite(error) & np.isfinite(margin))):
         return False
     uncertain = (error > 0) & (margin <= condition*error)
     if np.any(uncertain):
@@ -1340,11 +1353,11 @@ def _animated_winding(triangles, positions, morphs, skin, shapes, joints, nodes,
                     continue
                 edge, error, mass, radius, uncertainty, slide = pending.pop(i)
                 linear, translation, dl, dt, velocity, size = local_motion(i, lo, hi)
-                radius = size*radius + np.linalg.norm(dl*edge, axis=-1) + dt*np.abs(mass)
-                uncertainty = size*uncertainty + np.linalg.norm(dl*error, axis=-1)
+                radius = size*radius + np.hypot.reduce(dl*edge, axis=-1) + dt*np.abs(mass)
+                uncertainty = size*uncertainty + np.hypot.reduce(dl*error, axis=-1)
                 # Only the base has translation mass. A changing parent
                 # linear map can also perturb the inherited slide.
-                radius[0] += np.linalg.norm(dl*slide, axis=-1)
+                radius[0] += np.hypot.reduce(dl*slide, axis=-1)
                 slide = slide @ linear.T
                 if velocity is not None:
                     slide += mass[0, ..., None]*velocity
@@ -1372,8 +1385,8 @@ def _animated_winding(triangles, positions, morphs, skin, shapes, joints, nodes,
                 center = inverse @ (center + translation)
                 velocity = inverse @ (velocity + (step if step is not None else 0.))
                 # A(t)^-1 - A^-1 = A(t)^-1 (A - A(t)) A^-1.
-                spread = (spread + dt + np.linalg.norm(dl*center)
-                          + np.linalg.norm(dl*velocity))/minima[i]
+                spread = (spread + dt + np.hypot.reduce(dl*center)
+                          + np.hypot.reduce(dl*velocity))/minima[i]
             edge = edge + mass[..., None]*center
             slide = slide + mass[0, ..., None]*velocity
             radius = radius + spread*np.abs(mass)

@@ -11,7 +11,7 @@ from rig_contracts import merge_limits
 from rig_import import _consistent_bind_shapes, _preserves_morph_winding, load_character_model
 from rig_jobs import create_run
 from rig_errors import RigError, sha256
-from rig_math import axis_angle, decompose
+from rig_math import axis_angle, decompose, qmatrix
 from rig_skeleton import evaluate_fk
 from rig_animation import evaluate_track
 
@@ -776,6 +776,112 @@ class RigBindShapeScaleTests(unittest.TestCase):
                         with self.assertRaises(RigError) as caught:
                             load_character_model(path, scale=scale)
                         self.assertEqual(caught.exception.report['code'], 'RIG_BIND_SHAPE')
+
+    def test_large_morph_normals_do_not_bypass_winding_check(self):
+        def large_gltf(shear, morphs):
+            builder = GltfBuilder()
+            positions = builder.accessor([[0, 0, 0], [1e35, 0, 0], [1e35, 1e35, 0]], 'VEC3', bounds=True)
+            joints = builder.accessor([[0, 0, 0, 0]]*2 + [[0, 1, 0, 0]], 'VEC4', 5123)
+            weights = builder.accessor([[1, 0, 0, 0]]*2 + [[0, 1, 0, 0]], 'VEC4')
+            inverse = [np.diag([1e34, 1e34, 1e34, 1.]), np.diag([1e34, 1e34, 1e34, 1.])]
+            row, col, amount = shear
+            inverse[1][row, col] = amount
+            inverse[1][1, 3] = -2**-20
+            targets = [dict(POSITION=builder.accessor(values, 'VEC3', bounds=True)) for values in morphs]
+            builder.json.update(
+                meshes=[dict(primitives=[dict(attributes=dict(POSITION=positions, JOINTS_0=joints, WEIGHTS_0=weights),
+                                              targets=targets)],
+                             weights=[0.]*len(morphs))],
+                nodes=[dict(scale=[1e9, 1e9, 1e9], children=[1]),
+                       dict(translation=[0, 2**-20, 0]), dict(mesh=0, skin=0)],
+                skins=[dict(joints=[0, 1], inverseBindMatrices=builder.accessor(inverse, 'MAT4'))],
+                scenes=[dict(nodes=[0, 2])])
+            path = self.root/'large-morph.glb'
+            builder.write(path)
+            return path
+
+        lower = [[0, 0, 0]]*2 + [[0, -1e35, 0]]
+        parallel = [[0, 0, 0]]*2 + [[1e35, 0, 0]]
+        # At weight 0.9999975, source and baked normals have opposite Z signs.
+        for morphs in ([lower], [lower, parallel]):
+            with self.subTest(morph_count=len(morphs), reversing=True):
+                with self.assertRaises(RigError) as caught:
+                    load_character_model(large_gltf((1, 0, -5e28), morphs), scale=.01)
+                self.assertEqual(caught.exception.report['code'], 'RIG_BIND_SHAPE')
+        # A shear that keeps positive height preserves winding even when two
+        # morphs require box subdivision at 1e78 scale (1e156 cross products).
+        lift = [[0, 0, 0]]*2 + [[0, .4e35, 0]]
+        tilt = [[0, 0, 0]]*2 + [[0, 0, 1e35]]
+        self.assertIsNotNone(load_character_model(large_gltf((1, 0, 5e28), [lift, tilt]), scale=.01).skeleton)
+
+        # Direct check when cross products themselves overflow float64 to inf/NaN.
+        triangles = np.array([[0, 1, 2]])
+        baked = np.array([[0., 0, 0], [1e160, 0, 0], [1e160, 1e160, 0]])
+        delta = np.array([[0., 0, 0], [0, 0, 0], [0, -1e160, 0]])
+        zero = np.zeros_like(baked)
+        reversing = np.array([[0., 0, 0], [0, 0, 0], [0, -5e154, 0]])
+        preserving = np.array([[0., 0, 0], [0, 0, 0], [5e154, 0, 0]])
+        self.assertFalse(_preserves_morph_winding(triangles, baked, reversing, [(delta, zero)], 2**20))
+        self.assertTrue(_preserves_morph_winding(triangles, baked, preserving, [(delta, zero)], 2**20))
+        # Two morphs whose individual cross terms stay finite while |ab x ac| overflows to +inf.
+        half = np.array([[0., 0, 0], [0, 0, 0], [0, -0.6e148, 0]])
+        baked_inf = np.array([[0., 0, 0], [1e160, 0, 0], [1e160, 2e148, 0]])
+        shift_inf = np.array([[0., 0, 0], [0, 0, 0], [0, -1e140, 0]])
+        self.assertFalse(_preserves_morph_winding(triangles, baked_inf, shift_inf, [(half, zero), (half, zero)], 2**20))
+
+    def test_small_scale_rotated_joints_keep_zonotope_face_normals(self):
+        rotation = axis_angle([1, 1, 1], 1.)
+        matrix = 1e-9 * qmatrix(rotation)
+        bind = np.eye(4)
+        bind[:3, 3] = matrix @ [1e4, 1e4, 0]
+        world0 = np.eye(4)
+        world0[:3, :3] = matrix
+        world0[:3, 3] = matrix @ [1e12, 1e12, 0]
+        world1 = np.eye(4)
+        world1[:3, :3] = matrix
+        world1[:3, 3] = matrix @ [1e12, 1e12, 0]
+        worlds = np.stack((world0, world1))
+        inverses = (np.linalg.inv(worlds) @ bind).astype(np.float32)
+
+        def tiny_gltf(perturb_z):
+            builder = GltfBuilder()
+            positions = builder.accessor([[0, 0, 0], [1e-6, 0, 0], [0, 1e-6, 0]], 'VEC3', bounds=True)
+            joints = builder.accessor([[0, 0, 0, 0]]*2 + [[0, 1, 0, 0]], 'VEC4', 5123)
+            weights = builder.accessor([[1, 0, 0, 0]]*2 + [[0, 1, 0, 0]], 'VEC4')
+            inv = inverses.copy()
+            inv[0, 2, 3] = perturb_z
+            builder.json.update(
+                meshes=[dict(primitives=[dict(attributes=dict(POSITION=positions, JOINTS_0=joints, WEIGHTS_0=weights))])],
+                nodes=[dict(translation=world0[:3, 3].tolist(), rotation=rotation.tolist(), scale=[1e-9, 1e-9, 1e-9]),
+                       dict(translation=world1[:3, 3].tolist(), rotation=rotation.tolist(), scale=[1e-9, 1e-9, 1e-9]),
+                       dict(mesh=0, skin=0)],
+                skins=[dict(joints=[0, 1], inverseBindMatrices=builder.accessor(inv, 'MAT4'))],
+                scenes=[dict(nodes=[0, 1, 2])])
+            path = self.root/'tiny-rotated.glb'
+            builder.write(path)
+            return path
+
+        self.assertIsNotNone(load_character_model(tiny_gltf(0.), scale=1000).skeleton)
+        with self.assertRaises(RigError) as caught:
+            load_character_model(tiny_gltf(.05), scale=1000)
+        self.assertEqual(caught.exception.report['code'], 'RIG_BIND_SHAPE')
+
+        # Direct check across extreme bone scales (underflow and overflow of unnormalized cross products).
+        for bone_scale in (1e-9, 1e-200, 1e80):
+            with self.subTest(bone_scale=bone_scale):
+                scaled = bone_scale * qmatrix(rotation)
+                w = np.array([np.eye(4), np.eye(4)])
+                w[:, :3, :3] = scaled
+                w[0, :3, 3] = scaled @ [1e12, 1e12, 0]
+                w[1, :3, 3] = scaled @ [1e12, 1e12, 0]
+                b = np.eye(4)
+                b[:3, :3] = scaled
+                b[:3, 3] = scaled @ [1e4, 1e4, 0]
+                inv = (np.linalg.inv(w) @ b).astype(np.float32).astype(float)
+                pos = np.array([[0., 0, 0], [1e3, 0, 0], [0, 1e3, 0]])
+                self.assertTrue(_consistent_bind_shapes(w @ inv, w, pos, inv))
+                inv[0, 2, 3] = .05
+                self.assertFalse(_consistent_bind_shapes(w @ inv, w, pos, inv))
 
 
 class RigImportScaleNoiseTests(unittest.TestCase):
