@@ -56,9 +56,9 @@ class OpenRasterFinalReplaceTests(unittest.TestCase):
             destination.write_bytes(previous_output)
 
             partial = destination.with_name(destination.name + ".partial")
-            synthetic_source = "synthetic-partial-archive"
-            synthetic_destination = "synthetic-final-output"
-            host_error = OSError(errno.EIO, os.strerror(errno.EIO), synthetic_source, synthetic_destination)
+            host_error = OSError(errno.EIO, os.strerror(errno.EIO), str(partial), None, str(destination))
+            self.assertEqual(host_error.filename, str(partial))
+            self.assertEqual(host_error.filename2, str(destination))
             original_replace = Path.replace
 
             def fail_final_replace(path, target):
@@ -91,8 +91,7 @@ class OpenRasterFinalReplaceTests(unittest.TestCase):
                     self.assertNotIn(host_error, chain)
                     self.assertFalse(any(isinstance(link, OSError) for link in chain))
                     for text in [formatted, *(str(link) for link in chain)]:
-                        self.assertNotIn(synthetic_source, text)
-                        self.assertNotIn(synthetic_destination, text)
+                        self.assertNotIn(str(root), text)
                 else:
                     self.fail("expected the final replacement error to be translated")
 
