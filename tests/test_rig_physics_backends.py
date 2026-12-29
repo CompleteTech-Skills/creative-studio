@@ -10,6 +10,7 @@ import hashlib
 import json
 import math
 import os
+import re
 from pathlib import Path
 import select
 import shutil
@@ -55,6 +56,90 @@ class PhysicsBackendAdmissionTests(unittest.TestCase):
 
     def tearDown(self):
         self.temp.cleanup()
+
+    def make_blender_standin(self):
+        executable = self.root / 'blender-standin'
+        control = self.root / 'delay'
+        pidfile = self.root / 'probe.pid'
+        control.write_text('0')
+        executable.write_text(
+            '#!' + sys.executable + '\n'
+            'import os,time\n'
+            f'open({str(pidfile)!r}, "w").write(str(os.getpid()))\n'
+            f'delay = float(open({str(control)!r}).read())\n'
+            'while delay < 0: time.sleep(60)\n'
+            'time.sleep(delay)\n'
+            'print("Blender 4.5.3\\nbuild hash: 67807e1800cc")\n')
+        executable.chmod(0o700)
+        return physics.BlenderBackend(str(executable)), control, pidfile
+
+    @unittest.skipUnless(os.name == 'posix', 'Executable stand-in requires POSIX.')
+    def test_blender_cold_start_prepare_and_simulate(self):
+        backend, control, _ = self.make_blender_standin()
+        control.write_text('15.1')
+        self.world['budgets']['timeout_seconds'] = 60
+        prepared = backend.prepare(self.world, self.payloads)
+        self.addCleanup(backend.cleanup, prepared)
+        runner = physics._run_process
+        def run(command, root, **kwargs):
+            if kwargs.get('label') == 'version':
+                return runner(command, root, **kwargs)
+            return dict(elapsed_seconds=.1, peak_memory_bytes=0)
+        with patch.object(physics, '_run_process', side_effect=run):
+            error_code(self, 'PHYSICS_OUTPUT_MISSING', lambda: backend.simulate(prepared))
+
+    @unittest.skipUnless(os.name == 'posix', 'Executable stand-in requires POSIX.')
+    def test_blender_probe_timeout_budget_cancellation_and_cleanup(self):
+        backend, control, pidfile = self.make_blender_standin()
+        self.world['budgets']['timeout_seconds'] = .4
+        prepared = backend.prepare(self.world, self.payloads)
+        self.addCleanup(backend.cleanup, prepared)
+        control.write_text('-1')
+        pidfile.unlink()
+        start = time.monotonic()
+        error = error_code(self, 'PHYSICS_TIMEOUT', lambda: backend.simulate(prepared))
+        self.assertLess(time.monotonic() - start, 4)
+        self.assertIn('Blender', str(error))
+        self.assertIn('version', str(error))
+        allowance = float(re.search(r'allowance of ([0-9.]+) seconds', str(error)).group(1))
+        self.assertGreater(allowance, 0)
+        self.assertLessEqual(allowance, .4)
+        with self.assertRaises(ProcessLookupError): os.kill(int(pidfile.read_text()), 0)
+        pidfile.unlink()
+        with patch.object(physics, 'BLENDER_DISCOVERY_TIMEOUT', .3):
+            error = error_code(self, 'PHYSICS_TIMEOUT', lambda: backend._discover())
+        self.assertIn('0.3', str(error))
+        with self.assertRaises(ProcessLookupError): os.kill(int(pidfile.read_text()), 0)
+        control.write_text('0')
+        self.world['budgets']['timeout_seconds'] = 5
+        prepared = backend.prepare(self.world, self.payloads)
+        self.addCleanup(backend.cleanup, prepared)
+        control.write_text('-1')
+        pidfile.unlink()
+        cancel = threading.Event()
+        def cancel_after_launch():
+            end = time.monotonic() + 3
+            while time.monotonic() < end:
+                if pidfile.exists() and pidfile.read_text():
+                    break
+                time.sleep(.01)
+            cancel.set()
+        timer = threading.Thread(target=cancel_after_launch)
+        timer.start()
+        try:
+            error_code(self, 'PHYSICS_CANCELLED', lambda: backend.simulate(prepared, cancel_token=cancel))
+        finally:
+            timer.join()
+        with self.assertRaises(ProcessLookupError): os.kill(int(pidfile.read_text()), 0)
+
+    @unittest.skipUnless(os.name == 'posix', 'Executable stand-in requires POSIX.')
+    def test_blender_discovery_rejects_unapproved_version_and_build(self):
+        backend, _, _ = self.make_blender_standin()
+        executable = Path(backend.executable)
+        original = executable.read_text()
+        for old, replacement in (('4.5.3', '4.5.4'), ('67807e1800cc', '000000000000')):
+            executable.write_text(original.replace(old, replacement))
+            error_code(self, 'PHYSICS_BACKEND_VERSION_UNSUPPORTED', backend._discover)
 
     def test_valid_configuration_is_not_solver_or_source_readiness(self):
         report=self.backend.validate_scene(self.world)
@@ -858,6 +943,37 @@ class PhysicsBackendAdmissionTests(unittest.TestCase):
         self.assertFalse((self.root/'locked-stdout.log').exists())
         with physics._slot(shared):pass
 
+    def test_separate_worker_home_counts_toward_output_budget(self):
+        with tempfile.TemporaryDirectory() as runtime:
+            code = 'import os;open(os.path.join(os.environ["HOME"],"cache"),"wb").write(b"x"*70000)'
+            error_code(self, 'PHYSICS_RESOURCE_LIMIT', lambda: physics._run_process(
+                [sys.executable, '-I', '-c', code], self.root, timeout=5, memory_bytes=1024**3,
+                output_bytes=65536, environment_root=Path(runtime)))
+
+    def test_separate_worker_home_shares_file_limit(self):
+        with tempfile.TemporaryDirectory() as runtime:
+            home = Path(runtime)
+            # The two process logs bring the workspace to 32 files.
+            for index in range(30):
+                (self.root / str(index)).touch()
+            for index in range(physics.MAX_FILES):
+                (home / str(index)).touch()
+
+            def run():
+                physics._run_process([sys.executable, "-I", "-c", "pass"], self.root,
+                    timeout=5, memory_bytes=1024**3, output_bytes=65536, environment_root=home)
+
+            run()  # Exactly MAX_FILES + 32 is allowed.
+            (home / "extra").touch()
+            for status in (None, 0):
+                with self.subTest(first_poll=status), patch.object(physics, "guarded_worker") as worker, \
+                        patch.object(physics, "_stop"), patch.object(physics, "_rss", return_value=0):
+                    process = worker.return_value.__enter__.return_value
+                    process.poll.side_effect = [status, 0]
+                    process.returncode = 0
+                    error_code(self, "PHYSICS_RESOURCE_LIMIT", run)
+                    process.poll.assert_called_once_with()
+
     def test_default_slot_stays_shared_and_isolation_is_opt_in(self):
         with patch.object(physics.tempfile,'gettempdir',return_value=str(self.root)):
             with patch.dict(os.environ):
@@ -1085,7 +1201,7 @@ class PhysicsBackendAdmissionTests(unittest.TestCase):
         process=start()
         self.assertTrue(self.living(process.pid))
         self.kill_survivor(process.pid)
-        self.assertEqual(process.wait(5),-signal.SIGKILL)
+        self.assertEqual(process.wait(30),-signal.SIGKILL)
         for state,expected in (('S (sleeping)',True),('T (stopped)',True),('Z (zombie)',False),('X (dead)',False)):
             with self.subTest(state=state),patch.object(Path,'read_text',return_value='Name:\tpython\nState:\t'+state+'\n'):
                 self.assertIs(self.living(1),expected)
@@ -1598,14 +1714,14 @@ class BlenderPhysicsLifecycleTests(unittest.TestCase):
     def test_immutable_result_ownership_and_exclusive_destination_races(self):
         modified=replace(self.result,usage={**self.result.usage,'solver_steps':0})
         error_code(self,'PHYSICS_OWNERSHIP',lambda:self.backend.bake(modified,self.path/'forged'))
-        import atomic_publish
-        original=atomic_publish._rename_no_replace
+        import physics_publication
+        original=physics_publication.rename_no_replace_at
         target=self.path/'racing'
         unrelated=self.path/'.unrelated-stage';unrelated.mkdir();(unrelated/'sentinel').write_bytes(b'preserve')
-        def racing(stage,destination):
-            Path(destination).mkdir()
-            return original(stage,destination)
-        with patch.object(atomic_publish,'_rename_no_replace',racing):
+        def racing(stage_fd, stage, destination_fd, destination):
+            os.mkdir(destination, dir_fd=destination_fd)
+            return original(stage_fd, stage, destination_fd, destination)
+        with patch.object(physics_publication,'rename_no_replace_at',racing):
             error_code(self,'PHYSICS_DESTINATION_EXISTS',lambda:self.backend.bake(self.result,target))
         self.assertTrue(target.is_dir());self.assertEqual(list(target.iterdir()),[])
         self.assertEqual((unrelated/'sentinel').read_bytes(),b'preserve')

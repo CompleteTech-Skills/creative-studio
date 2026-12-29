@@ -218,3 +218,17 @@ def make_fixture(destination, name='cartoon', image_format='PNG'):
     annotation.write_text(json.dumps(spec, indent=2) + '\n', encoding='utf-8')
     return CharacterFixture(root, source, truth_foreground, foreground_mask, annotation, components,
                             foreground, size, name)
+
+
+def analysis_response(job):
+    return {'schema_version':1,'kind':'decomposition-analysis-response',
+        'request_sha256':job['job'],'source_sha256':job['request']['source']['sha256'],
+        'status':'proposed','model':{'provider':'synthetic-fixture','name':'none','version':'fixture-v1',
+            'files':[], 'identity_evidence':'Fixture only; no model executed'},
+        'annotation':{'schema_version':1,'source_sha256':job['request']['source']['sha256'],
+            'author':'Synthetic fixture', 'note':'Test mechanics, not detected semantics',
+            'components':[{'id':'region','name':'Synthetic region','category':'face/region',
+                'mask':{'polygons':[[[2,2],[20,2],[20,20],[2,20]]]},'confidence':.5}]},
+        'evidence':{'execution':'external-assertion','call_id':None,
+            'unavailable_reason':'Synthetic fixture; no call happened','elapsed_seconds':None,'cost':None,
+            'note':'No provider execution claimed'},'errors':[]}

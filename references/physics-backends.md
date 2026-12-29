@@ -221,7 +221,9 @@ An observer keeps the slot occupied until live members of the worker's process
 group have exited, including helpers that closed the inherited lock descriptor.
 New commands receive `PHYSICS_BUSY` during that wait. Launch and execution share
 a deadline, and discovery within a simulation or replay also counts against the
-operation deadline. Importing the adapters leaves signal handling to the caller.
+operation deadline. Blender version discovery has a 30-second cold-start allowance;
+a shorter remaining operation deadline takes precedence. A discovery timeout reports
+the effective allowance and keeps the `PHYSICS_TIMEOUT` code. Importing the adapters leaves signal handling to the caller.
 See `scripts/physics_worker_guard.py`.
 
 A child that leaves the worker's process group holds the slot for as long as it
@@ -250,13 +252,40 @@ finally:
     backend.cleanup(prepared)
 ```
 
+Animation export, DIRECT replay, bake and demo write and verify their exact file inventories
+through pinned POSIX directory descriptors immediately before exclusive publication.
+All four refuse publication where descriptor staging is unavailable, including Windows.
+If the destination parent moves during staging, publication stays in the pinned
+parent. The private stage does not isolate hostile processes running as the same
+user. Once created, the `.physics-export-*` wrapper remains because another
+process could have replaced its name. Successful cleanup leaves the wrapper
+empty after either success or failure. For example, a DIRECT replay timeout
+after staged verification leaves an empty wrapper and no replay destination.
+If cleanup fails, the wrapper may still contain files.
+
+Bake verifies its inventory in memory. Source verification still uses temporary
+storage for retained inputs. The demo stages nested outputs on the destination
+filesystem and leaves an empty `.physics-demo-*` wrapper after successful cleanup.
+It excludes internal staging wrappers from the published files and reports
+nested cache and animation cleanup failures in `nested_cleanup_diagnostics`
+in both its result and `acceptance.json`.
+
+All four commands return the absolute form of the
+requested path in `requested_destination`. After commit, `destination` is that path
+only if its device and inode still match the published directory. It is null
+if the path is missing, cannot be checked, or names a different entry.
+A non-null `cleanup_diagnostic` reports a failure after commit. Neither case
+means publication should be retried. DIRECT replay returns `committed: true`
+in all these cases. These publication fields appear only in the return value
+and stay out of `replay-report.json` and `replay.json`.
+
 The destination parent must exist, and each destination must be new. Complete
 staging precedes the reviewed exclusive native rename. A destination or dangling
-link created by another writer survives unchanged; only the attempt's own stage
-is removed. Prepared attempts execute once. Cancellation, timeout or failed
-output requires a fresh preparation; partial output is never presented as a
-checkpoint. Failed process diagnostics include bounded stdout/stderr tails and
-the owned workspace for inspection until explicit cleanup.
+link created by another writer survives unchanged. Prepared attempts execute
+once. Cancellation, timeout or failed output requires a fresh preparation.
+Partial output is never presented as a checkpoint. Failed process diagnostics
+include bounded stdout/stderr tails and the owned workspace for inspection
+until explicit cleanup.
 
 ## Native Blender bake versus continuation
 

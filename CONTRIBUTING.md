@@ -35,7 +35,7 @@ the implemented rigging and 2D production capabilities.
 
 ## Test environments and gates
 
-The [README matrix](README.md#environments-and-optional-tools) lists every
+The [setup matrix](docs/setup.md#environments-and-optional-tools) lists every
 environment and optional tool. Run each gate in its own environment, on Python
 3.12. A gate passes when its command exits with 0.
 
@@ -61,6 +61,11 @@ Other CI checks and their setup are in the [rig workflow](.github/workflows/rig-
 delivery command for the complete gate that CI runs. CI runs the 3D checks as
 separate jobs, never as `--test-scope all`.
 
+CI tests every pull request on the latest `main`, so it doesn't test the merge again. The
+workflows also run on Mondays and Thursdays. On pull requests the Linux
+2D tests run once, in parallel, in the job Existing 2D compatibility. The twice-weekly run
+also runs them in a single process.
+
 To run every `tests/test_*.py` file directly in `tests/`, use the last command.
 The separate `tests/optional/` suites run in their own workflows, linked above
 and in the switch table below. Without every required tool the command ends with
@@ -82,9 +87,10 @@ Some tests stay off until a switch is set to `1`:
 | `HATCH_LOOKDEV_STYLE_TEST` | [Style and OCIO renders](.github/workflows/lookdev-styles.yml) in Blender | Set `HATCH_BLENDER` to the executable and `HATCH_LOOKDEV_BLENDER_PYTHONPATH` to the directory containing Blender’s Python 3.11 `jsonschema` dependencies. Install `OpenEXR==3.3.4` in the test environment. |
 | `HATCH_PHYSICS_BACKEND_TEST` | [Physics solvers](references/physics-backends.md) | `HATCH_BLENDER`, `HATCH_PYBULLET_PYTHON` |
 | `HATCH_ANALYSIS_BACKEND_TEST` | OpenCV backend in `tests/optional/test_decomposition_analysis_backend.py`; [image analysis job](.github/workflows/decomposition-analysis.yml) | Install `requirements-analysis.txt` |
+| `HATCH_FOREGROUND_BACKEND_TEST` | [Foreground instance segmentation](.github/workflows/decomposition-foreground.yml) in `tests/optional/test_decomposition_foreground_backend.py` | On Linux with procfs, install `requirements-foreground.txt` in a separate environment. Set `HATCH_FOREGROUND_WEIGHTS` to the [pinned checkpoint](references/decomposition-foreground.md#provision-explicitly) and `HATCH_FOREGROUND_PENNFUDAN` to the directory containing the verified `FudanPed00001.png` and `FudanPed00001_mask.png` for the two-person test. Optionally set `HATCH_FOREGROUND_EVIDENCE_DIRECTORY` to retain results. |
 | `HATCH_SILENT_MEDIA_TEST` | `tests/test_silent_video.py` and native `tests/optional/test_silent_video*native.py`; [silent video job](.github/workflows/silent-video.yml) | FFmpeg and ffprobe |
 | `HATCH_SILENT_BLENDER_TEST` | `tests/optional/test_silent_video_blender_adapter.py`; [rig Blender job](.github/workflows/rig-3d.yml) | `HATCH_BLENDER` |
-| `HATCH_SCENE3D_WINDOWS_SNAPSHOT` | `tests/optional/test_scene3d_snapshot_publication_windows.py`; [Windows snapshot job](.github/workflows/atomic-windows.yml) | Windows |
+| `HATCH_SCENE3D_WINDOWS_SNAPSHOT` | `tests/optional/test_scene3d_snapshot_publication_windows.py`; [filesystem job](.github/workflows/filesystem-publication.yml) | Windows |
 
 In a POSIX shell, put a switch before the command, as in
 `HATCH_RIG_INTEROP_TEST=1 python scripts/test_rig_gate.py interoperability`. In

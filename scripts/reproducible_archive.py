@@ -9,8 +9,8 @@ check names, contents and execute permissions across builds. Standard library on
 from __future__ import annotations
 
 import argparse
-from contextlib import contextmanager
-from datetime import datetime, timedelta
+from contextlib import contextmanager, suppress
+from datetime import datetime, timedelta, timezone
 import errno
 import gzip
 import hashlib
@@ -23,6 +23,7 @@ import stat
 import struct
 import sys
 import tarfile
+import tempfile
 import unicodedata
 import zipfile
 import zlib
@@ -30,6 +31,7 @@ import zlib
 import atomic_publish
 from atomic_publish import (_validate_publication_path, pinned_directory_fd, private_stage_fd,
                             rename_no_replace_at, windows_private_stage)
+from portable_paths import existing_relative, is_windows_device_name as _is_windows_device, name_keys
 from rig_errors import RigError, object_hash, open_payload, portable_name, require, safe_path
 
 VERSION = 1
@@ -45,14 +47,48 @@ MAX_EPOCH = 4354819198
 # What a damaged or hostile archive can make the standard library raise.
 _MALFORMED = (zipfile.BadZipFile, tarfile.TarError, gzip.BadGzipFile, zlib.error, struct.error,
               EOFError, RuntimeError, ValueError, OverflowError, LookupError)
-_WINDOWS_DEVICE = re.compile(
-    r'^(?:CON|CONIN\$|CONOUT\$|PRN|AUX|NUL|COM[0-9\u00b9\u00b2\u00b3]|LPT[0-9\u00b9\u00b2\u00b3])\Z',
-    re.I,
-)
+DEFAULT_MAX_MEMBERS = MAX_FILES
+DEFAULT_MAX_BYTES = MAX_BYTES
+_INVENTORY_CHUNK = 1024 * 1024
+# Entries mapped to zero by the HFS+ FastUnicodeCompare table (Apple TN1150).
+_HFS_IGNORABLE = re.compile(r'[\u200c-\u200f\u202a-\u202e\u206a-\u206f\ufeff]')
 
 
-def _is_windows_device(part):
-    return bool(_WINDOWS_DEVICE.match(part.split('.', 1)[0].rstrip(' ')))
+def _looks_like_dos_alias(part):
+    # Windows can assign a numeric suffix on extraction, even when the
+    # source filesystem treats the short and long spellings as distinct.
+    stem, _, extension = part.partition('.')
+    return (len(stem) <= 8 and len(extension) <= 3 and '.' not in extension
+            and re.search(r'~[0-9]+$', stem) is not None)
+
+
+def _name_keys(part):
+    yield from name_keys(part)
+    hfs = _HFS_IGNORABLE.sub('', part)
+    yield 'hfs', unicodedata.normalize('NFD', unicodedata.normalize('NFD', hfs).casefold())
+
+
+class _NameCollisions:
+    def __init__(self):
+        self.count = 0
+        self.components = {}
+
+    def add(self, parts):
+        # Each component has one ID shared by all its alias keys. Descendants
+        # can identify their parent without storing full path prefixes.
+        parent = None
+        for depth, part in enumerate(parts, 1):
+            leaf = depth == len(parts)
+            entry = node = (part, leaf, object())
+            for key in _name_keys(part):
+                known = self.components.setdefault((parent, key), node)
+                if known is not node and (known[:2] != entry[:2] or leaf):
+                    return False
+                node = known
+            if node is entry:
+                self.count += 1
+            parent = node[2]
+        return True
 
 
 def _limits(max_files, max_bytes):
@@ -71,7 +107,8 @@ class _Names:
     """Admit portable NFC names that can coexist in one folder on every platform."""
 
     def __init__(self, max_files):
-        self.max_files, self.files, self.seen = max_files, 0, {}
+        self.max_files, self.files = max_files, 0
+        self.collisions = _NameCollisions()
 
     def add(self, name, *, source_name=None):
         self.files += 1
@@ -81,21 +118,17 @@ class _Names:
             for profile in ('default', 'scene3d'):
                 portable_name(name, profile=profile)
             parts = PurePosixPath(name).parts
-            valid = all(len(part.encode('utf-8')) <= 255 and not _is_windows_device(part) for part in parts)
+            valid = len(name.encode('utf-8')) <= 1024 and all(
+                len(part.encode('utf-8')) <= 255 and not _looks_like_dos_alias(part) for part in parts)
         except RigError:
             valid = False
         require(valid, 'ARCHIVE_PATH', 'Names must be portable NFC relative paths without traversal.',
                 asset=name, stage=STAGE)
         source_parts = source_name.split('/') if source_name not in (None, name) else parts
-        for depth in range(1, len(parts) + 1):
-            path = '/'.join(parts[:depth])
-            source_path = path if source_parts is parts else '/'.join(source_parts[:depth])
-            entry = (source_path, depth == len(parts))
-            known = self.seen.setdefault(unicodedata.normalize('NFC', path.casefold()), entry)
-            # Only the same parent folder on disk may repeat.
-            require(known is entry or (known == entry and not entry[1]), 'ARCHIVE_COLLISION',
-                    'Names collide after Unicode normalization or case folding.', asset=name, stage=STAGE)
-        require(len(self.seen) <= 2 * self.max_files, 'ARCHIVE_LIMIT', 'Archive has too many folders.', stage=STAGE)
+        require(self.collisions.add(source_parts), 'ARCHIVE_COLLISION',
+                'Names collide after Unicode normalization or case folding.', asset=name, stage=STAGE)
+        require(self.collisions.count <= 2 * self.max_files, 'ARCHIVE_LIMIT',
+                'Archive has too many folders.', stage=STAGE)
 
 
 def _format(path):
@@ -404,7 +437,7 @@ def _write_archive(output, kind, epoch, root, found, max_bytes):
     return records
 
 
-def pack(source, destination, *, source_date_epoch=None, max_files=MAX_FILES, max_bytes=MAX_BYTES):
+def _pack_folder(source, destination, *, source_date_epoch=None, max_files=MAX_FILES, max_bytes=MAX_BYTES):
     """Archive every regular file under source as the new file destination.
 
     The destination suffix selects the format. source_date_epoch defaults to the
@@ -468,6 +501,147 @@ def pack(source, destination, *, source_date_epoch=None, max_files=MAX_FILES, ma
                             'ARCHIVE_VERIFY', 'The staged archive changed before publication.', stage=STAGE)
                     publication.rename(result, stage_fd, parent_fd, destination.name)
     return result
+
+
+def _inventory_epoch():
+    value = os.environ.get('SOURCE_DATE_EPOCH')
+    if value is None:
+        return None
+    if not value.isascii() or not value.isdecimal():
+        raise ValueError('SOURCE_DATE_EPOCH must be a nonnegative integer')
+    result = int(value)
+    try:
+        date = datetime.fromtimestamp(result, timezone.utc)
+    except (OverflowError, OSError, ValueError) as exc:
+        raise ValueError('SOURCE_DATE_EPOCH is out of range') from exc
+    if date.year > 2107:
+        raise ValueError('SOURCE_DATE_EPOCH is out of range for ZIP')
+    return result
+
+
+def _inventory(root, names, max_members, max_bytes):
+    if not isinstance(max_members, int) or not isinstance(max_bytes, int) or max_members < 0 or max_bytes < 0:
+        raise ValueError('limits must be nonnegative integers')
+    if root.is_symlink() or getattr(root, 'is_junction', lambda: False)() or not root.is_dir():
+        raise ValueError('root must be a directory, not a link')
+    entries, collisions = [], _NameCollisions()
+    total = 0
+    for name in names:
+        if len(entries) >= max_members:
+            raise ValueError('too many archive members')
+        if not isinstance(name, str) or not name or '\\' in name or '\0' in name:
+            raise ValueError('member must be a portable relative path')
+        parts = name.split('/')
+        normalized = [unicodedata.normalize('NFC', p) for p in parts]
+        canonical = '/'.join(normalized)
+        if len(canonical.encode('utf-8')) > 1024:
+            raise ValueError('member path is too long')
+        if any(len(part.encode('utf-8')) > 255 for part in normalized):
+            raise ValueError('member path component is too long')
+        try:
+            existing_relative(canonical)
+        except ValueError as exc:
+            raise ValueError('member name is not portable') from exc
+        if any(_is_windows_device(part) or _looks_like_dos_alias(part) for part in normalized):
+            raise ValueError('member name is not portable')
+        if not collisions.add(parts):
+            raise ValueError('duplicate or colliding member')
+        path = root
+        for part in parts:
+            path = path / part
+            info = path.lstat()
+            if stat.S_ISLNK(info.st_mode) or getattr(path, 'is_junction', lambda: False)():
+                raise ValueError('links are not allowed')
+        if not stat.S_ISREG(info.st_mode):
+            raise ValueError('members must be regular files')
+        if info.st_nlink != 1:
+            raise ValueError('links are not allowed')
+        total += info.st_size
+        if total > max_bytes:
+            raise ValueError('archive byte limit exceeded')
+        entries.append((canonical, path, info))
+    return sorted(entries, key=lambda entry: entry[0])
+
+
+def _copy(source, destination, size):
+    remaining = size
+    while remaining:
+        chunk = source.read(min(_INVENTORY_CHUNK, remaining))
+        if not chunk:
+            raise ValueError('member changed while packing')
+        destination.write(chunk)
+        remaining -= len(chunk)
+    if source.read(1):
+        raise ValueError('member changed while packing')
+
+
+def _pack_inventory(root, names, destination, format, *, max_members=DEFAULT_MAX_MEMBERS, max_bytes=DEFAULT_MAX_BYTES):
+    """Write a deterministic archive, replacing destination only on success."""
+    if format not in ('zip', 'tar.gz'):
+        raise ValueError('format must be zip or tar.gz')
+    root, destination = Path(root), Path(destination)
+    epoch = _inventory_epoch()
+    entries = _inventory(root, names, max_members, max_bytes)
+    try:
+        destination_info = destination.stat()
+    except FileNotFoundError:
+        destination_info = None
+    if any(path.resolve() == destination.resolve() or
+           (destination_info is not None and os.path.samestat(info, destination_info))
+           for _, path, info in entries):
+        raise ValueError('destination is an inventory member')
+    zip_epoch = max(epoch if epoch is not None else 315532800, 315532800)
+    date = datetime.fromtimestamp(zip_epoch, timezone.utc)
+    zip_date = (date.year, date.month, date.day, date.hour, date.minute, date.second // 2 * 2)
+    fd, temporary = tempfile.mkstemp(prefix='.archive-', dir=destination.parent)
+    try:
+        with os.fdopen(fd, 'w+b') as out:
+            if format == 'zip':
+                with zipfile.ZipFile(out, 'w', compression=zipfile.ZIP_DEFLATED, compresslevel=9) as z:
+                    for name, path, info in entries:
+                        entry = zipfile.ZipInfo(name, zip_date)
+                        entry.create_system = 3
+                        entry.external_attr = (stat.S_IFREG | (0o755 if info.st_mode & 0o111 else 0o644)) << 16
+                        entry.compress_type = zipfile.ZIP_DEFLATED
+                        entry._compresslevel = 9
+                        entry.file_size = info.st_size
+                        with path.open('rb') as source, z.open(entry, 'w', force_zip64=info.st_size >= zipfile.ZIP64_LIMIT) as target:
+                            _copy(source, target, info.st_size)
+            else:
+                with gzip.GzipFile(filename='', mode='wb', fileobj=out, mtime=0, compresslevel=9) as gz:
+                    with tarfile.open(fileobj=gz, mode='w|', format=tarfile.PAX_FORMAT) as tar:
+                        for name, path, info in entries:
+                            entry = tarfile.TarInfo(name)
+                            entry.size = info.st_size
+                            entry.mode = 0o755 if info.st_mode & 0o111 else 0o644
+                            entry.uid = entry.gid = 0
+                            entry.uname = entry.gname = ''
+                            entry.mtime = epoch if epoch is not None else 0
+                            with path.open('rb') as source:
+                                tar.addfile(entry, source)
+                                if source.read(1):
+                                    raise ValueError('member changed while packing')
+        os.replace(temporary, destination)
+    finally:
+        if os.path.exists(temporary):
+            os.unlink(temporary)
+
+
+def pack(*args, **kwargs):
+    """Pack a folder or an explicit inventory.
+
+    pack(source, destination) creates a new archive and returns its verified
+    receipt. The destination suffix selects the format. Keyword options are
+    source_date_epoch, max_files and max_bytes.
+
+    pack(root, names, destination, format) writes the given relative POSIX
+    names as ZIP ('zip') or TAR.GZ ('tar.gz') and returns None. It replaces a
+    destination on success and accepts max_members and max_bytes. Inputs must
+    remain unchanged during packing.
+    """
+    if len(args) > 2 or {'root', 'names', 'format'} & kwargs.keys():
+        return _pack_inventory(*args, **kwargs)
+    return _pack_folder(*args, **kwargs)
 
 
 def _check_zip_directory(stream, max_files):
@@ -918,7 +1092,19 @@ def extract(archive, destination, *, expected_sha256=None, max_files=MAX_FILES, 
     return result
 
 
-def main(argv=None):
+def _redirect_failed_stdout():
+    # CPython flushes its standard streams again at shutdown. Drain any
+    # buffered receipt bytes into the null device instead of the failed sink.
+    descriptor = sys.stdout.fileno()
+    sink = os.open(os.devnull, os.O_WRONLY)
+    if sink != descriptor:
+        try:
+            os.dup2(sink, descriptor)
+        finally:
+            os.close(sink)
+
+
+def main(argv=None, *, standalone=False):
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest='command', required=True)
     command = commands.add_parser('pack', help='Archive a folder; honors SOURCE_DATE_EPOCH.')
@@ -933,8 +1119,6 @@ def main(argv=None):
     try:
         result = (pack(args.source, args.destination) if args.command == 'pack' else
                   extract(args.archive, args.destination, expected_sha256=args.sha256))
-        print(json.dumps(result, indent=2, allow_nan=False), flush=True)
-        return 0
     except RigError as exc:
         error = exc.report
     except ArchivePublicationCleanupError as exc:
@@ -942,8 +1126,17 @@ def main(argv=None):
         error = dict(code='ARCHIVE_IO', message=str(exc), cause=str(exc.__cause__))
     except OSError as exc:
         error = dict(code='ARCHIVE_IO', message=str(exc))
+    else:
+        try:
+            print(json.dumps(result, indent=2, allow_nan=False), flush=True)
+        except OSError as exc:
+            error = dict(code='ARCHIVE_IO', message=str(exc))
+            if standalone:
+                with suppress(OSError, ValueError):
+                    _redirect_failed_stdout()
+        else:
+            return 0
     report = dict(ok=False, error=error)
-    # A write to stdout can also fail after the operation returned its receipt.
     if result is not None:
         report.update(committed=True, receipt=result)
     print(json.dumps(report, indent=2), file=sys.stderr)
@@ -951,4 +1144,4 @@ def main(argv=None):
 
 
 if __name__ == '__main__':
-    raise SystemExit(main())
+    raise SystemExit(main(standalone=True))

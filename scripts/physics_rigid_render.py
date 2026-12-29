@@ -3,11 +3,11 @@
 Only integer cached poses are verified. Animation between samples is not a
 solver result. This produces diagnostic evidence, never artistic approval.
 """
+from contextlib import ExitStack
 from io import BytesIO
 from pathlib import Path
 import math
 import re
-import shutil
 import tempfile
 import time
 
@@ -74,7 +74,8 @@ def _png(payload):
             image.verify()
         with Image.open(BytesIO(payload)) as image:
             image.load()
-    except (UnidentifiedImageError, OSError, ValueError, SyntaxError, IndexError) as exc:  # Cut-short iCCP chunk.
+    except (UnidentifiedImageError, Image.DecompressionBombError, OSError, ValueError,
+            SyntaxError, IndexError) as exc:  # Cut-short iCCP chunk.
         raise p.BackendError('PHYSICS_REPLAY_FAILED', 'Replay PNG cannot be decoded: '+str(exc)) from exc
 
 
@@ -87,9 +88,12 @@ def _unchanged(root, bindings):
 
 def render_direct_cache(cache, destination, executable=None):
     started = time.monotonic()
-    destination = p._new_destination(destination)
+    requested = Path(destination).absolute()
+    destination = p._new_destination(requested)
     initial = p.verify_cache(cache)
-    with tempfile.TemporaryDirectory(prefix='hatch-physics-prepared-') as temporary:
+    with ExitStack() as workspaces:
+        temporary = workspaces.enter_context(tempfile.TemporaryDirectory(prefix='hatch-physics-prepared-'))
+        runtime = workspaces.enter_context(tempfile.TemporaryDirectory(prefix='hatch-physics-runtime-'))
         root = Path(temporary)
         source = root/'source-cache'
         source.mkdir(mode=0o700)
@@ -137,31 +141,51 @@ def render_direct_cache(cache, destination, executable=None):
         reports = []
         frame_count = len(p.parse((source/'states.json').read_bytes())['samples'])
         bindings = {'worker.py': p.digest(worker)}
+        sizes = {'worker.py': len(worker)}
+        sizes.update({'source-cache/'+item['path']: item['bytes'] for item in files})
         bindings.update({'source-cache/'+item['path']: item['sha256'] for item in files})
         for mode in ('render-replay', 'reopen-replay'):
+            bindings.pop('worker-report.json', None)
+            sizes.pop('worker-report.json', None)
             job['mode'] = mode
             job_path = root/'worker-job.json'
             if job_path.exists(): job_path.unlink()
             job_bytes = p.canonical(job)
             p._write(job_path, job_bytes)
             bindings['worker-job.json'] = p.digest(job_bytes)
+            sizes['worker-job.json'] = len(job_bytes)
             _unchanged(root, bindings)
             report_path = root/'worker-report.json'
             if report_path.exists(): report_path.unlink()
             p._run_process(backend._command(root), root, deadline=deadline,
                            memory_bytes=world['budgets']['memory_bytes'],
-                           output_bytes=min(world['budgets']['temporary_bytes'], p.MAX_CACHE_BYTES), label=mode)
+                           output_bytes=min(world['budgets']['temporary_bytes'], p.MAX_CACHE_BYTES), label=mode,
+                           environment_root=Path(runtime))
+            with p._Reader(root) as reader:
+                for stream in ('stdout', 'stderr'):
+                    name = mode+'-'+stream+'.log'
+                    payload = reader.read(name, p.MAX_LOG_BYTES)
+                    bindings[name] = p.digest(payload)
+                    sizes[name] = len(payload)
             _unchanged(root, bindings)
             with p._Reader(root) as reader:
-                report = p.parse(reader.read('worker-report.json', p.MAX_DOCUMENT_BYTES))
+                report_bytes = reader.read('worker-report.json', p.MAX_DOCUMENT_BYTES)
+                report = p.parse(report_bytes)
             _check_report(report, mode, replay, frame_count, worker_sha256=job['worker_sha256'],
                           world_sha256=job['world_sha256'])
             _renderer_identity(report['backend'], identity, reports[0]['backend'] if reports else None)
             with p._Reader(root) as reader:
-                p.require(p.digest(reader.read('scene.blend')) == report['blend_sha256'],
+                scene_bytes = reader.read('scene.blend')
+                p.require(p.digest(scene_bytes) == report['blend_sha256'],
                           'PHYSICS_REPLAY_FAILED', 'Actual retained blend differs from report.')
             bindings['scene.blend'] = report['blend_sha256']
-            p._write(root/(mode+'-report.json'), p.canonical(report))
+            sizes['scene.blend'] = len(scene_bytes)
+            bindings['worker-report.json'] = p.digest(report_bytes)
+            sizes['worker-report.json'] = len(report_bytes)
+            snapshot = p.canonical(report)
+            p._write(root/(mode+'-report.json'), snapshot)
+            bindings[mode+'-report.json'] = p.digest(snapshot)
+            sizes[mode+'-report.json'] = len(snapshot)
             reports.append(report)
             for image in report['previews']:
                 bindings[image['path']] = image['sha256']
@@ -178,6 +202,7 @@ def render_direct_cache(cache, destination, executable=None):
                           int.from_bytes(payload[20:24], 'big') == 128,
                           'PHYSICS_REPLAY_FAILED', 'Actual neutral replay PNG differs.')
                 _png(payload)
+                sizes[image['path']] = len(payload)
         # Both the retained native scene and every source byte survive independent reopen.
         p.verify_cache(source)
         p.require(reports[0]['blend_sha256'] == reports[1]['blend_sha256'],
@@ -187,29 +212,42 @@ def render_direct_cache(cache, destination, executable=None):
                       reports=reports, artistic_review='not-performed',
                       scope='DIRECT solved-state replay; Blender rendering only; integer cached frames verified',
                       interpolation_accuracy='not-established')
-        p._write(root/'replay-report.json', p.canonical(result))
-        # Exclusive publication stages on the destination filesystem.
-        stage = Path(tempfile.mkdtemp(prefix='.hatch-replay-', dir=destination.parent))
-        try:
+        result_bytes = p.canonical(result)
+        p._write(root/'replay-report.json', result_bytes)
+        bindings['replay-report.json'] = p.digest(result_bytes)
+        sizes['replay-report.json'] = len(result_bytes)
+
+        def build_files():
+            # Take over only the exact bytes checked in the replay workspace.
             with p._Reader(root) as reader:
+                p.require(reader.names() == set(bindings), 'PHYSICS_INPUT_CHANGED',
+                          'Private replay inventory changed.')
+                retained = {}
                 inventory = []
                 total = 0
-                for name in sorted(reader.names()):
+                for name in sorted(bindings):
                     payload = reader.read(name)
+                    p.require(len(payload) == sizes[name] and p.digest(payload) == bindings[name],
+                              'PHYSICS_INPUT_CHANGED', 'Private replay input/output changed: '+name)
                     total += len(payload)
                     p.require(total <= min(p.MAX_CACHE_BYTES, world['budgets']['cache_bytes'], world['budgets']['temporary_bytes']) and
                               len(payload) <= world['budgets']['bake_file_bytes'],
                               'PHYSICS_RESOURCE_LIMIT', 'Replay retained output exceeds admitted budget.')
-                    p._write(stage/name, payload)
+                    retained[name] = payload
                     inventory.append(dict(path=name, bytes=len(payload), sha256=p.digest(payload)))
             replay_manifest = p.canonical(dict(**result, files=inventory))
             p.require(total+len(replay_manifest) <= min(p.MAX_CACHE_BYTES, world['budgets']['cache_bytes'],
                                                        world['budgets']['temporary_bytes']) and
                       len(replay_manifest) <= world['budgets']['bake_file_bytes'],
                       'PHYSICS_RESOURCE_LIMIT', 'Replay inventory exceeds admitted retained budget.')
-            p._write(stage/'replay.json', replay_manifest)
+            retained['replay.json'] = replay_manifest
+            # Only retained bytes are needed from here. Finish cleanup before commit.
+            workspaces.close()
             p._remaining(deadline)
-            p._publish(stage, destination)
-        finally:
-            if stage.exists(): shutil.rmtree(stage)
-        return result
+            return retained
+
+        publication, cleanup_diagnostic = p._publish_inventory(
+            destination, build_files, before_commit=lambda: p._remaining(deadline))
+        return dict(result, committed=True, requested_destination=str(requested),
+                    destination=p._published_path(requested, publication),
+                    cleanup_diagnostic=cleanup_diagnostic)
