@@ -194,10 +194,10 @@ class SpatialTests(unittest.TestCase):
         with patch.object(Path, 'symlink_to', side_effect=OSError('unavailable')):
             self.check_symlink_loop()
 
-    def check_missing_component_in_symlink_target(self):
+    def check_wav_rejects_unresolvable_symlink(self, target):
         link = self.root / 'take.wav'
         try:
-            link.symlink_to('missing/../source.wav')
+            link.symlink_to(target)
         except (OSError, NotImplementedError):
             # Verify strict resolution is requested even without symlink support.
             link.write_bytes((self.root / 'source.wav').read_bytes())
@@ -215,14 +215,18 @@ class SpatialTests(unittest.TestCase):
         with context, self.assertRaisesRegex(ValueError, 'cannot decode WAV'):
             self.validate(value)
 
-    def test_wav_rejects_missing_component_in_symlink_target(self):
-        self.check_missing_component_in_symlink_target()
+    def test_wav_rejects_dangling_symlink(self):
+        self.check_wav_rejects_unresolvable_symlink('absent.wav')
 
     def test_missing_target_when_link_creation_is_unavailable(self):
         with patch.object(Path, 'symlink_to', side_effect=OSError('unavailable')):
-            self.check_missing_component_in_symlink_target()
+            self.check_wav_rejects_unresolvable_symlink('absent.wav')
 
     if os.name == 'posix':
+        def test_wav_rejects_missing_component_in_symlink_target(self):
+            # Windows can collapse missing/.. before checking the filesystem.
+            self.check_wav_rejects_unresolvable_symlink('missing/../source.wav')
+
         def test_wav_rejects_regular_file_before_parent_in_link_target(self):
             link = self.root / 'take.wav'
             try:
