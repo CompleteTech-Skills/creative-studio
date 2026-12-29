@@ -94,6 +94,7 @@ def _material(material, preset, settings):
     output = _node(nodes, 'ShaderNodeOutputMaterial', 'Tactile material output')
     shader = _node(nodes, 'ShaderNodeBsdfPrincipled', preset.replace('_', ' ').title())
     shader.inputs['Base Color'].default_value = tuple(values['base_color'])
+    shader.inputs['Alpha'].default_value = values['base_color'][3]
     shader.inputs['Roughness'].default_value = values['roughness']
     links.new(shader.outputs['BSDF'], output.inputs['Surface'])
     return values, nodes, links, shader

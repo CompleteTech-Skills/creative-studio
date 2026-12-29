@@ -41,7 +41,7 @@ class Node:
     def __init__(self, kind):
         self.bl_idname = kind
         self.inputs = SocketList(Socket(name) for name in (
-            'Base Color', 'Roughness', 'Subsurface Weight', 'Sheen Weight',
+            'Base Color', 'Alpha', 'Roughness', 'Subsurface Weight', 'Sheen Weight',
             'Normal', 'Height', 'Strength', 'Distance', 'Scale', 'Detail',
             'Distortion', 'Vector', 'Fac', 'Color', 'Color1', 'Color2',
             'IOR', 'Coat Weight', 'Coat Roughness', 'Bump', 'From Min', 'To Min',
@@ -113,6 +113,19 @@ class StylizedGraphTests(unittest.TestCase):
                 if preset == 'wooden_toy':
                     wave = next(n for n in textures if n.bl_idname == 'ShaderNodeTexWave')
                     self.assertEqual((wave.wave_type, wave.rings_direction), ('RINGS', 'Z'))
+
+    def test_each_preset_uses_normalized_base_color_alpha(self):
+        for build in (stylized.build_polymer_clay, stylized.build_plush_velvet,
+                      stylized.build_wooden_toy):
+            for alpha, expected in ((0.0, 0.0), (0.25, 0.25), (1.5, 1.0)):
+                with self.subTest(preset=build.__name__, alpha=alpha):
+                    material = Material()
+                    build(material, {'base_color': [1.0, 0.3, 0.6, alpha]})
+                    shader = next(n for n in material.node_tree.nodes
+                                  if n.bl_idname == 'ShaderNodeBsdfPrincipled')
+                    socket = shader.inputs['Alpha']
+                    self.assertEqual(socket.default_value, expected)
+                    self.assertFalse(any(target is socket for _, target in material.node_tree.links))
 
     def test_edge_masks_put_configured_tint_at_grazing_angle(self):
         for build, setting in ((stylized.build_plush_velvet, 'edge_brightening'),
