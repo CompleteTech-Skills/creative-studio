@@ -15,6 +15,50 @@ import vfx2d_inbetween
 
 @unittest.skipIf(np is None, 'NumPy and Pillow are optional')
 class InbetweenTests(unittest.TestCase):
+    def test_integer_crossing_with_unequal_shapes_is_stable(self):
+        for vertical in (False, True):
+            a = Image.new('RGBA', (6, 1))
+            b = Image.new('RGBA', a.size)
+            a.putpixel((1, 0), (255, 0, 0, 255))
+            for x in (2, 4):
+                b.putpixel((x, 0), (0, 0, 255, 255))
+            if vertical:
+                a, b = (image.transpose(Image.Transpose.TRANSPOSE) for image in (a, b))
+            for first, second in ((a, b), (b, a)):
+                midpoint = np.asarray(vfx2d_inbetween.interpolate(first, second, .5), dtype=int)
+                for t in (.49999999995000005, .5000000000499999):
+                    with self.subTest(vertical=vertical, reverse=first is b, t=t):
+                        actual = np.asarray(vfx2d_inbetween.interpolate(first, second, t), dtype=int)
+                        self.assertLessEqual(np.abs(actual - midpoint).max(), 1)
+
+    def test_corner_weights_populate_both_sides_at_integer_crossing(self):
+        ink = np.ones((1, 1), dtype=np.uint8)
+        corners = (ink,) * 4
+        matches, changes, crossings = vfx2d_inbetween._corner_weights(
+            corners, corners, (2, 0), ((-1, 0), (1.0000000001, 0)),
+            (corners, corners), np)
+        for side in range(2):
+            for index in (0, 1):
+                self.assertIsNotNone(matches[side][index])
+                self.assertIsNotNone(changes[side][index])
+                self.assertIsNotNone(crossings[side][index])
+
+    def test_antialiased_overlap_with_faint_only_core(self):
+        for fringe, wide, expected in ((1, 127, (170, 0, 85, 190)),
+                                       (32, 96, (159, 0, 96, 128))):
+            a = Image.new('RGBA', (16, 9))
+            b = Image.new('RGBA', a.size)
+            ImageDraw.Draw(a).rectangle((6, 0, 8, 8), fill=(255, 0, 0, 255))
+            ImageDraw.Draw(b).rectangle((2, 0, 12, 8), fill=(0, 0, 255, wide))
+            for x in (5, 9):
+                ImageDraw.Draw(a).line((x, 0, x, 8), fill=(255, 0, 0, fringe))
+            for first, second in ((a, b), (b, a)):
+                with self.subTest(fringe=fringe, wide=wide, reverse=first is b):
+                    result = vfx2d_inbetween.interpolate(first, second, .5)
+                    for x in (5, 9):
+                        for actual, wanted in zip(result.getpixel((x, 4)), expected):
+                            self.assertAlmostEqual(actual, wanted, delta=1)
+
     def disc(self, x, color=(240, 20, 10, 255)):
         image = Image.new('RGBA', (80, 48), (0, 255, 0, 0))
         ImageDraw.Draw(image).ellipse((x-7, 17, x+7, 31), fill=color)

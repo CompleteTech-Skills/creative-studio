@@ -91,7 +91,7 @@ def _sample(array, x, y, outside, np, links=None, corners=None, nearest=None, cr
                 # Excess over a faint-only core belongs to the original ink.
                 off_mask &= ~(valid & (core_opacity > 0) & (alpha > core_opacity))
             recover = (valid & off_mask & (alpha > 0) & (weight > 0)
-                       & (edge_share > 0) & (not other_fallback))
+                       & (edge_share > 0))
             extend = off_mask & ((corner_weight > 0) | recover)
             # Look up the actual positions, including those outside the canvas.
             py, px = yy[extend] + top, xx[extend] + left
@@ -160,8 +160,10 @@ def _corner_weights(first, second, motion, shifts, alphas, np):
     shared_empty = [[None]*4 for _ in range(2)]
     crossings = [[None]*4 for _ in range(2)]
     shared = total = 0.
+    bx, by = (coordinate % 1.0 for coordinate in shifts[1])
+    second_weights = ((1-bx)*(1-by), bx*(1-by), (1-bx)*by, bx*by)
     for group, weight, filters in _filter_groups(motion, shifts):
-        if not weight:
+        if not weight and not any(second_weights[k] for k in group):
             continue
         # Each filter mixes the same classes with its own bilinear weights.
         # At an integer crossing the departing neighbor's weight tends to zero.
@@ -449,11 +451,14 @@ def interpolate(a, b, t, align_centroids=True):
                    and np.array_equal(masks[0][y0:y1, x0:x1], masks[1][v0:v1, u0:u1])))
 
     centers = [(np.nonzero(mask)[1].mean(), np.nonzero(mask)[0].mean()) for mask in masks]
-    motion = tuple(b - a for a, b in zip(*centers)) if align_centroids else (0, 0)
+    motion = tuple(_pixel_shift(b - a) for a, b in zip(*centers)) if align_centroids else (0, 0)
     yy, xx = np.indices((h, w), dtype=float)
     blended = np.zeros((h, w, 4), dtype=float)
     links = np.zeros((2, h, w), dtype=bool)
-    shifts = [tuple(_pixel_shift(offset * d) for d in motion) for offset in (-t, 1-t)]
+    first_shift = tuple(_pixel_shift(-t * d) for d in motion)
+    second_shift = tuple(first + int(d) if d % 1 == 0 else _pixel_shift((1-t) * d)
+                         for first, d in zip(first_shift, motion))
+    shifts = (first_shift, second_shift)
     matching = None
     if not translated:
         distance = np.zeros((h, w), dtype=float)
