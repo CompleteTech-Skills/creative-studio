@@ -2,9 +2,10 @@
 """Check local paths in Git history or restricted folder names in the checkout."""
 
 import argparse
-from bisect import bisect_left
+from bisect import bisect_left, insort
 import bz2
 import hashlib
+from heapq import heappop, heappush
 import io
 import lzma
 import os
@@ -256,20 +257,32 @@ def claim_range(starts, pending, start, end):
 def scan_zip(data, depth, starts, pending):
     stream = io.BytesIO(data)
     ends = list(zip_ends(data, starts))
-    # A ZIP can follow a TAR or another ZIP. ZipFile opens the last one,
-    # so probe the prefix before its first local header as well.
+    seen = set()
+    covered = []
     total = 0
-    # Work backwards so earlier local headers remain available. Skip ends
-    # inside a ZIP already scanned, and count each archive only once.
-    limit = stream.seek(0, io.SEEK_END)
+
+    def claim(start, end):
+        if ends and start < ends[-1]:
+            heappush(covered, (-end, start))
+        return claim_range(starts, pending, start, end)
+
+    # Keep earlier local headers available even for split ZIPs in gaps.
+    # A probe can end at the next header or include trailing bytes, so
+    # check the end record itself for coverage and duplicate probes.
     while ends:
         end = ends.pop()
-        if end > limit:
+        stream.truncate(end)
+        record = zipfile._EndRecData(stream)
+        if record is None:
             continue
-        if end < stream.seek(0, io.SEEK_END):
-            stream.truncate(end)
-        if not zipfile.is_zipfile(stream):
+        pos = record[zipfile._ECD_LOCATION]
+        # Records move backwards as the prefix shrinks. Discard ranges
+        # we have passed, checking the one with the greatest end first.
+        while covered and pos < covered[0][1]:
+            heappop(covered)
+        if pos in seen or (covered and pos < -covered[0][0]):
             continue
+        seen.add(pos)
         stream.seek(0)
         with zipfile.ZipFile(stream) as archive:
             start = directory = archive.start_dir
@@ -285,9 +298,9 @@ def scan_zip(data, depth, starts, pending):
                 with archive.open(member) as entry:
                     local = struct.unpack_from(zipfile.structFileHeader, data, member.header_offset)
                     name_end = member.header_offset + zipfile.sizeFileHeader + local[zipfile._FH_FILENAME_LENGTH]
-                    claim_range(starts, pending, member.header_offset, name_end)
+                    claim(member.header_offset, name_end)
                     payload = name_end + local[zipfile._FH_EXTRA_FIELD_LENGTH]
-                    inside = claim_range(starts, pending, payload, payload + member.compress_size)
+                    inside = claim(payload, payload + member.compress_size)
                     # Only stored data preserves outer byte offsets.
                     child_starts = inside if member.compress_type == zipfile.ZIP_STORED else (0,)
                     if member.file_size and scan_bytes(entry.read(), depth + 1, starts=child_starts):
@@ -297,14 +310,14 @@ def scan_zip(data, depth, starts, pending):
                 # returned by ZipFile. Leave comments and gaps pending.
                 header = struct.unpack_from(zipfile.structCentralDir, data, directory)
                 name_end = directory + zipfile.sizeCentralDir + header[zipfile._CD_FILENAME_LENGTH]
-                claim_range(starts, pending, directory, name_end)
+                claim(directory, name_end)
                 directory = name_end + len(member.extra) + len(member.comment)
-        if start == 0:
-            break
-        if start < 0 or start >= stream.seek(0, io.SEEK_END):
+        if start < 0 or start >= end:
             raise ValueError("invalid ZIP offset")
-        limit = start
-        ends.append(start)
+        # Also check the prefix for concatenated ZIPs without a member
+        # boundary. Process later gap probes before truncating to it.
+        if start:
+            insort(ends, start)
 
     return False
 

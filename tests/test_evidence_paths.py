@@ -6,6 +6,7 @@ from contextlib import chdir, redirect_stderr
 import gzip
 import hashlib
 import io
+from itertools import product
 import json
 import lzma
 from pathlib import Path
@@ -283,13 +284,16 @@ class EvidencePathGuard(unittest.TestCase):
     def test_nested_member_split_zip_independent_stream(self):
         path = self.repo / "evidence.gz"
         name = SYNTHETIC_NAMES[0]
-        receipt = bz2.compress(name * 100)
-        for location in ("before", "gap", "stored", "extra", "comment", "after"):
-            with self.subTest(location=location):
+        nested = io.BytesIO()
+        with zipfile.ZipFile(nested, "w", zipfile.ZIP_DEFLATED) as archive:
+            archive.writestr("receipt.txt", name * 100)
+        locations = ("before", "gap", "prefixed gap", "stored", "extra", "comment", "after")
+        for location, receipt in product(locations, (bz2.compress(name * 100), nested.getvalue())):
+            with self.subTest(location=location, magic=receipt[:2]):
                 payload = io.BytesIO()
                 with zipfile.ZipFile(payload, "w") as archive:
                     archive.writestr("first", b"clean", zipfile.ZIP_BZIP2)
-                    if location == "gap":
+                    if location in ("gap", "prefixed gap"):
                         # Preserve the gap when ZipFile seeks to write the next entry.
                         payload.write(receipt)
                         archive.start_dir = payload.tell()
@@ -302,15 +306,54 @@ class EvidencePathGuard(unittest.TestCase):
                 data = payload.getvalue()
                 split = data.index(b"BZh9")
                 parts = [data[:split], data[split:]]
-                if location in ("gap", "stored", "extra", "comment"):
-                    pos = data.index(receipt)
-                    parts[1:] = [data[split:pos], receipt, data[pos + len(receipt):]]
-                elif location == "before":
+                if location == "before":
                     parts.insert(0, receipt)
-                else:
+                elif location == "after":
                     parts.append(receipt)
+                else:
+                    pos = data.index(receipt)
+                    middle = [receipt]
+                    if location == "prefixed gap":
+                        parts.insert(0, b"prefix")
+                        middle = [receipt[:-10], receipt[-10:]]
+                    parts[-1:] = [data[split:pos], *middle, data[pos + len(receipt):]]
+                self.assertNotIn(name, b"".join(parts))
                 path.write_bytes(b"".join(gzip.compress(part) for part in parts))
-                self.assert_archive_rejected(path, name)
+                self.assertNotIn(name, path.read_bytes())
+                self.git("add", path.name)
+                self.assertEqual(self.scan_tracked(), (1, "Tracked file contains a restricted folder name.\n"))
+
+    def test_nested_member_zip_expansion_counts_each_archive_once(self):
+        path = self.repo / "evidence.xz"
+        nested = io.BytesIO()
+        with zipfile.ZipFile(nested, "w", zipfile.ZIP_DEFLATED) as archive:
+            archive.writestr("receipt.txt", bytes(600))
+        receipt = nested.getvalue()
+        # A gap ZIP shares the enclosing scan's budget. A stored ZIP is
+        # already inspected as a child with its own expansion limit.
+        cases = (
+            (False, 400, (0, "")),
+            (False, 500, (2, "Tracked evidence scan could not complete.\n")),
+            (True, 500, (0, "")),
+        )
+        for stored, size, expected in cases:
+            with self.subTest(stored=stored, size=size):
+                payload = io.BytesIO()
+                with zipfile.ZipFile(payload, "w", zipfile.ZIP_DEFLATED) as archive:
+                    archive.writestr("first", bytes(size))
+                    if stored:
+                        archive.writestr("second", receipt, zipfile.ZIP_STORED)
+                    else:
+                        payload.write(receipt)
+                        archive.start_dir = payload.tell()
+                data = payload.getvalue()
+                end = data.index(receipt) + len(receipt)
+                # Both the last two probes see the same outer directory.
+                parts = (data[:end], data[end:], b"note")
+                path.write_bytes(b"".join(lzma.compress(part) for part in parts))
+                self.git("add", path.name)
+                with patch.object(guard, "MAX_EXPANDED", 1024):
+                    self.assertEqual(self.scan_tracked(), expected)
 
     def test_nested_member_zip_before_long_note(self):
         path = self.repo / "evidence.xz"
