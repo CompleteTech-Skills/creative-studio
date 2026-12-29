@@ -61,7 +61,9 @@ def card_rig(*cards,sampler=NEAREST):
         material=deepcopy(material)
         if image is not None:
             material.setdefault('pbrMetallicRoughness',{}).setdefault('baseColorTexture',{})['index']=len(geometry.textures)
-            geometry.textures.append(dict(source=len(geometry.images),sampler=0));geometry.images.append(TextureImage(f'image-{i}','image/png',image))
+            mime='image/jpeg' if image.startswith(b'\xff\xd8') else 'image/png'
+            geometry.textures.append(dict(source=len(geometry.images),sampler=0))
+            geometry.images.append(TextureImage(f'image-{i}',mime,image))
         geometry.materials.append(material)
         geometry.meshes.append(Mesh(f'card-{i}',np.array([[-1,-1,z],[1,-1,z],[1,1,z],[-1,1,z]],dtype=float),np.array([[0,1,2],[0,2,3]]),
                                     material=i,attributes={'TEXCOORD_0':np.array([[0,1],[1,1],[1,0],[0,0]],dtype=np.float32)}))
@@ -214,6 +216,27 @@ class RigTextureRenderTests(unittest.TestCase):
             with self.subTest(cutoff=cutoff):
                 out=render_rig_preview(rig,width=100,height=100,camera='front',transparent=True)
                 self.assertTrue(np.all(np.asarray(out)[10:88,59,3]==expected))
+
+    def test_mask_bilinear_quarter_weight_matches_cutoff_across_both_triangles(self):
+        # The center of column 25 is 18.46 pixels into the 49.92-pixel
+        # card, so its texel coordinate is 17.75 and texel 18 has weight .25.
+        for dimensions in (1,2):
+            size=(1,48) if dimensions==1 else (48,48)
+            pixels=np.full((*size,4),CLEAR,dtype=np.uint8)
+            pixels[0 if dimensions==1 else 18,18]=RED
+            tie=.25**dimensions
+            for cutoff,expected in ((tie,255),(tie+1e-12,0)):
+                with self.subTest(dimensions=dimensions,cutoff=cutoff):
+                    rig=card_rig((0,png(pixels),dict(alphaMode='MASK',alphaCutoff=cutoff)),
+                                 sampler=dict(minFilter=9729,magFilter=9729))
+                    if dimensions==2:
+                        uv=rig.geometry.meshes[0].attributes['TEXCOORD_0']
+                        uv[:,1]=uv[:,0]
+                    alpha=np.asarray(render_rig_preview(rig,width=64,height=64,camera='front',
+                                                        transparent=True))[:,:,3]
+                    rows=np.flatnonzero(alpha[:,26]==255)
+                    self.assertGreater(len(rows),45)
+                    np.testing.assert_array_equal(alpha[rows,25],expected)
 
     def test_bilinear_mask_preserves_exact_halfway_weight_at_integral_texel_coordinate(self):
         # Center column of a front-facing card at odd sizes lands at exact texel coordinate 16.
@@ -604,6 +627,33 @@ class RigTextureRenderTests(unittest.TestCase):
                 self.assertEqual(rig.geometry.images[0].data,data)
                 self.assertEqual(image[63,39,3],0)
                 self.assertColor(image[63,89],[*lit(BLUE),255])
+
+    def test_jpeg_preview_admits_metadata_before_opening(self):
+        stream=io.BytesIO()
+        Image.new('RGB',(8,8),RED[:3]).save(stream,format='JPEG')
+        original=stream.getvalue()
+        small=original[:2]+b'\xff\xfe\0\x06note'+original[2:]
+        baseline=self.render(card_rig((0,original,{})),memory_bytes=8*1024**2)
+        np.testing.assert_array_equal(self.render(card_rig((0,small,{})),memory_bytes=8*1024**2),baseline)
+        self.assertEqual(baseline[63,64,3],255)
+
+        # Large payloads can appear on either side of the frame header,
+        # and empty comments still add an object to Pillow's applist.
+        for name,marker,offset,payload_size,segments,size,limit,retained in (
+                ('large comments',b'\xff\xfe',2,60*1024,192,128,8192,0),
+                ('APP after SOF',b'\xff\xe3',original.index(b'\xff\xda'),60*1024,192,128,8192,0),
+                ('empty comments',b'\xff\xfe',2,0,3000,64,1280,0),
+                ('retained frame',b'\xff\xfe',2,60*1024,9,64,8192,6144)):
+            with self.subTest(case=name):
+                segment=marker+struct.pack('>H',payload_size+2)+b'x'*payload_size
+                data=original[:offset]+segment*segments+original[offset:]
+                rig=card_rig((0,data,{}))
+                with patch.object(Image,'open',wraps=Image.open) as opener:
+                    with self.assertRaises(RigError) as caught:
+                        render_rig_preview(rig,width=size,height=size,camera='front',transparent=True,
+                                           memory_bytes=limit*1024,retained_frame_bytes=retained*1024)
+                    self.assertEqual(caught.exception.report['code'],'RIG_LIMIT_TEXTURE')
+                    opener.assert_not_called()
 
     def test_native_texture_decode_diagnostics(self):
         good=texture([RED])

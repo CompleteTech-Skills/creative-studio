@@ -18,7 +18,7 @@ from rig_animation import evaluate_animation
 from rig_contracts import DEFAULT_LIMITS
 from rig_errors import RigError, atomic_json, require, sha256
 from rig_import import _png_passes, _verify_png_raster
-from rig_load_limits import image_dimensions
+from rig_load_limits import _JPEG_FRAMES, image_dimensions
 from rig_math import unit
 from rig_models import rig_signature
 from rig_skeleton import evaluate_fk, neutral_pose
@@ -73,7 +73,7 @@ class _Surface:
         require(np.isfinite(uv*self.pixels.shape[1::-1]).all(),'RIG_TEXTURE_UV','Texture coordinates overflow.')
         return uv
 
-    def _texels(self,x,y):
+    def _texels(self,x,y,*,alpha_only=False):
         def wrap(index,size,mode):
             if mode==_CLAMP:index=np.clip(index,0,size-1)
             elif mode==_MIRROR:index=np.mod(index,2*size);index=np.where(index<size,index,2*size-1-index)
@@ -81,24 +81,28 @@ class _Surface:
             return index.astype(np.int64)
         height,width=self.pixels.shape[:2]
         texel=self.pixels[wrap(y,height,self.sampler.get('wrapT',_REPEAT)),wrap(x,width,self.sampler.get('wrapS',_REPEAT))]
+        if alpha_only:return texel[:,3:4]/np.iinfo(texel.dtype).max
         if texel.dtype==np.uint16:
             rgb=texel[:,:3]/65535
             linear=np.where(rgb<=.04045,rgb/12.92,((rgb+.055)/1.055)**2.4)
             return np.column_stack([linear,texel[:,3]/65535])
         return np.column_stack([_LINEAR[texel[:,:3]],texel[:,3]/255])
 
-    def sample(self,texels,divisor,gradient,tolerance=0.):
-        """Sample in texel space, deferring division until the texel lookup."""
+    def uses_nearest(self,gradient):
         minified=np.linalg.norm(gradient,axis=1).max()>1
+        return self.sampler.get('minFilter' if minified else 'magFilter') in _NEAREST_FILTERS
+
+    def sample(self,texels,divisor,nearest_filter,tolerance=0.,*,alpha_only=False):
+        """Sample in texel space, deferring division until the texel lookup."""
         x,y=texels.T
         sx,sy=divisor
         tx,ty=np.broadcast_to(tolerance,2)
-        if self.sampler.get('minFilter' if minified else 'magFilter') in _NEAREST_FILTERS:
+        if nearest_filter:
             def nearest(position,scale,bound):
                 coord=position/scale
                 rounded=np.rint(coord)
                 return np.where((coord<rounded)&(rounded-coord<=bound),rounded,np.floor(coord))
-            value=self._texels(nearest(x,sx,tx),nearest(y,sy,ty))
+            value=self._texels(nearest(x,sx,tx),nearest(y,sy,ty),alpha_only=alpha_only)
         else:
             # Resolve both halfway ties and exact centers within the interpolation
             # error bound. Near a center, subtract before division to preserve
@@ -115,10 +119,49 @@ class _Surface:
                 return center,center+np.sign(delta),np.abs(delta)[:,None]
             x0,x1,fx=neighbors(x,sx,tx)
             y0,y1,fy=neighbors(y,sy,ty)
-            top=self._texels(x0,y0);top+=(self._texels(x1,y0)-top)*fx
-            bottom=self._texels(x0,y1);bottom+=(self._texels(x1,y1)-bottom)*fx
+            top=self._texels(x0,y0,alpha_only=alpha_only)
+            top+=(self._texels(x1,y0,alpha_only=alpha_only)-top)*fx
+            bottom=self._texels(x0,y1,alpha_only=alpha_only)
+            bottom+=(self._texels(x1,y1,alpha_only=alpha_only)-bottom)*fx
             value=top+(bottom-top)*fy
-        return value*self.factor
+        return value*(self.factor[3] if alpha_only else self.factor)
+
+    def mask_coverage(self,alpha,texels,divisor,nearest_filter,tolerance,vertex_alpha):
+        # Normalization, the factors and the cutoff itself can all round.
+        cutoff=self.cutoff
+        if 0<cutoff<=1:cutoff*=1-3*np.finfo(float).eps
+        keep=alpha>=cutoff
+        if nearest_filter or not 0<cutoff<=1:return keep
+
+        # A singleton axis always fetches the same texel, even when it wraps.
+        tolerance=np.where(np.array(self.pixels.shape[1::-1])>1,tolerance,0.)
+        bound=tolerance.sum()
+        if not bound:return keep
+        # Alpha changes by at most one per texel in each direction. Include
+        # the possible snap of the original sample when selecting candidates.
+        candidates=np.flatnonzero(~keep&(alpha+2*bound>=cutoff))
+        for start in range(0,len(candidates),256):
+            rows=candidates[start:start+256]
+            positions=texels[rows]
+            choices=[]
+            for axis,(radius,scale) in enumerate(zip(tolerance,divisor)):
+                pos=positions[:,axis]
+                if not radius:
+                    choices.append((pos,))
+                    continue
+                low,high=pos-radius*scale,pos+radius*scale
+                center=(np.floor(pos/scale)+.5)*scale
+                # Bilinear is affine in either coordinate within a cell.
+                # Its maximum over the error rectangle is at a corner or
+                # where that rectangle crosses a texel center.
+                choices.append((low,np.clip(center,low,high),high)
+                               if np.any((low<center)&(center<high)) else (low,high))
+            for x in choices[0]:
+                for y in choices[1]:
+                    upper=self.sample(np.column_stack([x,y]),divisor,False,alpha_only=True)[:,0]
+                    if vertex_alpha is not None:upper*=vertex_alpha[rows]
+                    keep[rows]|=upper>=cutoff
+        return keep
 
 
 def _textured_materials(geometry):
@@ -144,14 +187,52 @@ def _cache_bytes(rig,sizes):
                for source,(w,h) in sizes.items())
 
 
-def _texture_sizes(rig,sources,*,memory_bytes=None):
+def _jpeg_workspace(data):
+    """Probe through the scan header and estimate Pillow's Python allocations."""
+    header_bytes=0
+
+    def charge(marker,start,size):
+        nonlocal header_bytes
+        if 0xe0<=marker<=0xef or marker==0xfe:
+            # Pillow retains every APP/COM payload and its list entry. Allow
+            # extra copies for ICC assembly, XMP and concatenated EXIF.
+            header_bytes+=4*size+256
+            if marker==0xe1 and data.startswith(b'Exif\0\0',start,start+size):
+                # Pillow bounds the embedded TIFF value bytes by the EXIF
+                # length. Reserve the decoded values and directory objects.
+                header_bytes+=48*size
+            elif marker==0xe2 and data.startswith(b'MPF\0',start,start+size):
+                header_bytes+=96*size  # TIFF directory and per-image dictionaries
+            elif marker==0xed and data.startswith(b'Photoshop 3.0\0',start,start+size):
+                header_bytes+=16*size  # resource dictionary and value objects
+        elif marker==0xdb:
+            header_bytes+=32*size  # quantization tables expand to Python integers
+        else:
+            # A marker Pillow does not consume by length can make it read
+            # more APP/COM payloads than were encountered by this probe.
+            require(marker in _JPEG_FRAMES or marker in (0xc4,0xcc,0xda,0xdc,0xdd,0xdf),
+                    'RIG_TEXTURE_DECODE','Unsupported marker in JPEG texture header.')
+            header_bytes+=size  # frame, coding tables and scan header reads
+
+    dimensions=image_dimensions(data,jpeg_segment=charge)
+    return dimensions,header_bytes
+
+
+def _texture_sizes(rig,sources,*,memory_bytes=None,retained_frame_bytes=0):
     """Admit all assigned images and their decoding workspace before opening them."""
-    limit=_memory_budget(rig,memory_bytes)//2
-    sizes={};workspace=0
+    budget=_memory_budget(rig,memory_bytes)
+    limit=min(budget//2,budget-retained_frame_bytes)
+    sizes={};raster_workspace=jpeg_peak=0
     for source in dict.fromkeys(sources):
         data=rig.geometry.images[source].data
-        width,height=image_dimensions(data)
-        workspace+=width*height*(_PNG16_WORK_BYTES_PER_PIXEL if _multichannel_png16(data) else _TEXTURE_WORK_BYTES_PER_PIXEL)
+        if data.startswith(b'\xff\xd8'):
+            (width,height),header_bytes=_jpeg_workspace(data)
+            # Pillow drops each image's header when it returns the RGBA array.
+            jpeg_peak=max(jpeg_peak,header_bytes)
+        else:
+            width,height=image_dimensions(data)
+        raster_workspace+=width*height*(_PNG16_WORK_BYTES_PER_PIXEL if _multichannel_png16(data) else _TEXTURE_WORK_BYTES_PER_PIXEL)
+        workspace=raster_workspace+jpeg_peak
         require(0<width*height<=_TEXTURE_PIXEL_LIMIT,
                 'RIG_LIMIT_TEXTURE','Decoded texture exceeds the pixel limit.')
         require(workspace<=limit,
@@ -409,11 +490,19 @@ def _shade_textured(surface,tri,intensity,uv,vertex_color,weights,window,mask):
              +np.abs(slopes[0])*xy_max[0]+np.abs(slopes[1])*xy_max[1])/divisor
     tolerance=np.where(varying,4*np.finfo(float).eps*(np.abs(origin)+delta_bound*(1+area_err/divisor)+num_err),0.)
     tolerance=np.minimum(np.where(np.isfinite(tolerance),tolerance,0.),.25)
-    value=surface.sample(texels,divisor,slopes/area,tolerance)
+    nearest_filter=surface.uses_nearest(slopes/area)
+    value=surface.sample(texels,divisor,nearest_filter,tolerance)
+    vertex_alpha=None
     if vertex_color is not None:
-        channels,divisor,_=interpolate(np.asarray(vertex_color,dtype=np.float64)[order])
-        value*=np.clip(channels/divisor,0,1)
-    return np.clip(value[:,:3]*(weights@intensity)[:,None],0,1),value[:,3]
+        channels,color_divisor,_=interpolate(np.asarray(vertex_color,dtype=np.float64)[order])
+        channels/=color_divisor
+        np.clip(channels,0,1,out=channels)
+        value*=channels
+        vertex_alpha=channels[:,3]
+    coverage=value[:,3]
+    if surface.alpha_mode=='MASK':
+        coverage=surface.mask_coverage(coverage,texels,divisor,nearest_filter,tolerance,vertex_alpha)
+    return np.clip(value[:,:3]*(weights@intensity)[:,None],0,1),coverage
 
 
 def _draw_textured(rgba,depth,surface,tri,intensity,uv,vertex_color,available_bytes):
@@ -422,14 +511,9 @@ def _draw_textured(rgba,depth,surface,tri,intensity,uv,vertex_color,available_by
     if found is None:return False
     window,weights,z,inside=found;region=depth[window];mask=inside&(z>region)
     if not np.any(mask):return False
-    linear,alpha=_shade_textured(surface,tri,intensity,uv,vertex_color,weights,window,mask)
+    linear,coverage=_shade_textured(surface,tri,intensity,uv,vertex_color,weights,window,mask)
     if surface.alpha_mode=='MASK':
-        # Allow rounding in normalized texture and vertex channels, the
-        # material factor, both multiplications and the cutoff itself.
-        cutoff=surface.cutoff
-        if 0<cutoff<=1:cutoff*=1-3*np.finfo(float).eps
-        keep=alpha>=cutoff
-        mask[mask]=keep;linear=linear[keep]
+        mask[mask]=coverage;linear=linear[coverage]
     rgba[window][mask]=np.rint(np.column_stack([_encode_srgb(linear),np.ones(len(linear))])*255).astype(np.uint8)
     region[mask]=z[mask]
     return True
@@ -657,7 +741,8 @@ def render_rig_preview(rig,destination=None,*,clip=None,time=0.,pose=None,width=
 def _prepare_surfaces(rig,width,height,*,retained_frame_bytes=0,memory_bytes=None,check_deadline=None):
     """Admit texture and preview budgets before decoding assigned surfaces once."""
     budget=_memory_budget(rig,memory_bytes)
-    sizes=_texture_sizes(rig,_textured_materials(rig.geometry).values(),memory_bytes=budget)
+    sizes=_texture_sizes(rig,_textured_materials(rig.geometry).values(),memory_bytes=budget,
+                         retained_frame_bytes=retained_frame_bytes)
     _preview_buffers(rig,width,height,bool(sizes),_cache_bytes(rig,sizes),retained_frame_bytes,budget)
     return _load_surfaces(rig,sizes=sizes,check_deadline=check_deadline)
 
