@@ -4,6 +4,7 @@ Refusal cases add at most a few bytes to a valid stream or its transformed
 samples. They must be rejected before the native decoder is constructed.
 Successful compatibility controls execute the real installed decoder.
 """
+import hashlib
 import io
 import struct
 import tempfile
@@ -15,7 +16,10 @@ import zlib
 
 from test_render3d_verify import DEPENDENCIES, Render3DError, output, verify_image, decode_image
 from exr_consumption import ZLIB_DECODER_STATE, _consume_dwa_ac
-from render3d_verify import _exr_envelope
+from render3d_snapshot import Scene3DAdapter, create_snapshot
+from render3d_verify import _exr_envelope, verify_result
+from rig_errors import object_hash
+from scene3d_example import build_example
 
 if DEPENDENCIES:
     import numpy as np
@@ -617,6 +621,124 @@ class CodecConsumption(unittest.TestCase):
         finally:
             tracemalloc.stop()
         self.assertLessEqual(admitted_peak - baseline, lo)
+
+
+@unittest.skipUnless(DEPENDENCIES, 'optional OpenEXR/pypng decoder packages unavailable')
+class EXRSequenceBinding(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        root = Path(temporary.name)
+        source = root / 'source'
+        self.snapshot_root = root / 'snapshot'
+        self.output_root = root / 'output'
+        build_example(source)
+        snapshot = create_snapshot(source, self.snapshot_root, Scene3DAdapter())
+
+        self.request = dict(
+            schema_version=1, kind='render3d-request', id='exr-sequence', mode='3d',
+            project=dict(id='project', version='1.0.0'),
+            scene=dict(id='example-scene', version='1.0.0'),
+            shot=dict(id='example-shot', version='1.0.0'), camera='camera',
+            snapshot=self.file_reference(self.snapshot_root, 'snapshot.json'),
+            fps=dict(numerator=30000, denominator=1001), frame_range=dict(start=7, end=9),
+            source_start=dict(numerator=2, denominator=7), playback_rate=dict(numerator=3, denominator=2),
+            settings=dict(
+                engine='cycles', device_policy='cpu', device=None, allow_cpu_fallback=False,
+                resolution=[2, 2], samples=1, seed=0, denoise=False,
+                output=output('exr', 32, passes=['combined', 'depth']), exposure=0, view_transform='standard',
+                resources=dict(memory_bytes=1024**2, storage_bytes=1024**2, timeout_seconds=60,
+                               workers=1, max_frames=2)),
+            priority=0, max_attempts=1, cache_policy='verify-reuse',
+            destination=dict(path='output', owner_token='test'))
+        self.backend = dict(id='blender', adapter_version='1.0.0', application_version='fixture',
+                            executable_sha256='0' * 64, worker_sha256='1' * 64,
+                            platform='fixture', engine='cycles', device='cpu')
+
+        self.fixtures = {
+            (7, 'combined'): ('frames/000007.exr',
+                              dict(R=(.25, 2.), G=(.5, 3.), B=(.75, 4.), A=(.5, 1.))),
+            (7, 'depth'): ('passes/depth/000007.exr', dict(Z=(5., 9.))),
+            (8, 'combined'): ('frames/000008.exr',
+                              dict(R=(1., 6.), G=(1.25, 7.), B=(1.5, 8.), A=(.25, .75))),
+            (8, 'depth'): ('passes/depth/000008.exr', dict(Z=(10., 18.))),
+        }
+        images = []
+        for (frame, pass_name), (name, extrema) in self.fixtures.items():
+            path = self.output_root / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            channels = {channel: np.array([[low, high], [high, low]], dtype=np.float32)
+                        for channel, (low, high) in extrema.items()}
+            with OpenEXR.File({'compression': OpenEXR.NO_COMPRESSION}, channels) as writer:
+                writer.write(str(path))
+            images.append(dict(frame=frame, pass_name=pass_name, format='exr', bit_depth=32,
+                               resolution=[2, 2], file=self.file_reference(self.output_root, name)))
+        self.result = dict(
+            schema_version=1, kind='render3d-result', job='exr-sequence', status='partial',
+            request_sha256=object_hash(self.request), snapshot_sha256=snapshot['snapshot_sha256'],
+            backend=self.backend, requested_frames=[7, 8], successful=[7, 8],
+            failed=[], skipped=[], reused=[], images=images, diagnostics=[], logs=[], manifest=None,
+            usage=dict(elapsed_seconds=0, peak_memory_bytes=None, output_bytes=None, measurement='unavailable'),
+            verification=dict(status='not-run', verifier=None, evidence=None))
+
+    @staticmethod
+    def file_reference(root, name):
+        data = (root / name).read_bytes()
+        return dict(path=name, bytes=len(data), sha256=hashlib.sha256(data).hexdigest())
+
+    def verify(self):
+        return verify_result(self.request, self.result, self.output_root,
+                             snapshot_root=self.snapshot_root, expected_backend=self.backend)
+
+    def test_decoded_exr_passes_bind_to_frame_and_exact_source_time(self):
+        # Presentation time uses the output index. Source time uses the offset
+        # from frame 7, scaled by the playback rate and added to 2/7 seconds.
+        times = {
+            7: (dict(numerator=7007, denominator=30000), dict(numerator=2, denominator=7)),
+            8: (dict(numerator=1001, denominator=3750), dict(numerator=47007, denominator=140000)),
+        }
+        report = self.verify()
+        self.assertEqual(report['status'], 'passed')
+        self.assertEqual(report['decoded_frames'], 2)
+        self.assertEqual(report['decoded_images'], 4)
+        self.assertEqual(report['snapshot_sha256'], self.result['snapshot_sha256'])
+        self.assertEqual(report['request_sha256'], self.result['request_sha256'])
+        self.assertCountEqual([(image['frame'], image['pass_name']) for image in report['images']],
+                              self.fixtures.keys())
+        self.assertEqual(report['output_bytes'], sum((self.output_root / name).stat().st_size
+                                                    for name, _ in self.fixtures.values()))
+        for image in report['images']:
+            frame, pass_name = image['frame'], image['pass_name']
+            with self.subTest(frame=frame, pass_name=pass_name):
+                name, extrema = self.fixtures[frame, pass_name]
+                presentation, source = times[frame]
+                self.assertEqual(image['presentation_time'], presentation)
+                self.assertEqual(image['source_time'], source)
+                self.assertEqual(image['decoder'], 'OpenEXR')
+                self.assertEqual(image['channels'], {
+                    channel: dict(type='float', minimum=low, maximum=high)
+                    for channel, (low, high) in extrema.items()})
+                self.assertEqual({key: image[key] for key in ('path', 'bytes', 'sha256')},
+                                 self.file_reference(self.output_root, name))
+
+    def test_missing_depth_record_refuses_inventory_with_file_still_present(self):
+        name, _ = self.fixtures[8, 'depth']
+        self.result['images'] = [image for image in self.result['images'] if image['file']['path'] != name]
+        self.assertTrue((self.output_root / name).is_file())
+        with self.assertRaisesRegex(Render3DError, 'exact requested frame/pass inventory') as refused:
+            self.verify()
+        self.assertEqual(refused.exception.report['category'], 'incomplete-output')
+
+    def test_swapped_depth_paths_refuse_frame_pass_identity(self):
+        first, second = (image for image in self.result['images'] if image['pass_name'] == 'depth')
+        expected_path = first['file']['path']
+        # Move the digest and size with each path so both references still
+        # describe actual files and only the frame/pass assignment is wrong.
+        first['file'], second['file'] = second['file'], first['file']
+        with self.assertRaisesRegex(Render3DError, 'path does not match frame/pass identity') as refused:
+            self.verify()
+        self.assertEqual(refused.exception.report['category'], 'corrupt-output')
+        self.assertEqual(refused.exception.report['path'], expected_path)
 
 
 if __name__ == '__main__':
