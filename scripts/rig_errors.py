@@ -414,7 +414,7 @@ def open_payload(root: str | Path, name: str, *, root_identity=None, profile: st
 
 def is_local_filename(name: str) -> bool:
     """Check one local filename without imposing archive portability rules."""
-    if name in ('', '.', '..') or Path(name).name != name:
+    if name in ('', '.', '..') or '\0' in name or Path(name).name != name:
         return False
     if os.name == 'nt':
         # Exclude devices, alternate data streams and suffixes Win32 can strip.
@@ -425,7 +425,11 @@ def is_local_filename(name: str) -> bool:
 
 def open_local_file(root: Path, name: str):
     """Open a single local filename with the same read guards as an archive payload."""
-    require(is_local_filename(name), 'RIG_PATH', 'Expected a local filename.')
+    try:
+        require(is_local_filename(name), 'RIG_PATH', 'Expected a local filename.')
+    except RigError as refused:
+        refused.__context__ = None
+        raise
     return _open_file(root, name, local_leaf=True)
 
 
@@ -443,12 +447,11 @@ def _open_file(root, name, *, root_identity=None, profile='default', buffering=-
         if not local_leaf:
             return safe_path(root, name, exists=True, profile=profile).stat()
         info = target.lstat()
-        require(stat.S_ISREG(info.st_mode), 'RIG_PAYLOAD_TYPE', 'Expected a regular file without links.')
+        require(stat.S_ISREG(info.st_mode), 'RIG_PAYLOAD_TYPE', 'Expected a regular file without links.', asset=name)
         return info
 
     if local_leaf:
         target = root / name
-        current_stat()
     else:
         target = safe_path(root, name, exists=True, profile=profile)
 
@@ -478,12 +481,16 @@ def _open_file(root, name, *, root_identity=None, profile='default', buffering=-
                 descriptors.append(os.open(part, directory_flags, dir_fd=descriptors[-1]))
             check_root(os.fstat(descriptors[-1]))
             root_open = True
+            if local_leaf:
+                current_stat()
             parts = PurePosixPath(name).parts
             for part in parts[:-1]:
                 descriptors.append(os.open(part, directory_flags, dir_fd=descriptors[-1]))
             descriptor = os.open(parts[-1], flags | os.O_NOFOLLOW, dir_fd=descriptors[-1])
         else:
             root_open = True
+            if local_leaf:
+                current_stat()
             descriptor = os.open(target, flags)
         with os.fdopen(descriptor, 'rb', buffering=buffering) as stream:
             before = os.fstat(stream.fileno())
@@ -521,6 +528,9 @@ def _open_file(root, name, *, root_identity=None, profile='default', buffering=-
             require(fingerprint(before) == fingerprint(after) == fingerprint(current),
                     'RIG_PAYLOAD_CHANGED', 'Payload changed during reading.', asset=name)
         return
+    except RigError as refused:
+        refused.__context__ = None
+        raise
     except OSError as exc:
         refused = payload_io_error(exc, name, folder=not root_open)
     finally:

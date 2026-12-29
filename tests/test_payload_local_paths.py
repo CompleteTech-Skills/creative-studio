@@ -98,6 +98,35 @@ class PayloadLocalPathTests(unittest.TestCase):
                     self.assertEqual(stream.read(), b'payload')
                 canonical.assert_called_once_with(alias)
 
+    def test_local_file_refusals_hide_paths_and_caller_context(self):
+        def read(root, name):
+            with open_local_file(root, name) as (stream, _):
+                return stream.read()
+
+        def case(_):
+            missing = self.refused(lambda: self.during_fallback(lambda: read(self.root, 'absent.wav')),
+                                   'absent.wav', reason=errno.ENOENT)
+            self.assertIsNone(missing.__context__)
+            self.assertIn('read the payload', str(missing))
+            folder = self.refused(lambda: read(self.home/'absent-folder', 'absent.wav'),
+                                  'absent.wav', reason=errno.ENOENT)
+            self.assertIn('open the folder', str(folder))
+            with failing('lstat', errno.EACCES, lambda path: path.name == 'hero.bin'):
+                denied = self.refused(lambda: read(self.root/'models', 'hero.bin'),
+                                      'hero.bin', reason=errno.EACCES)
+            self.assertIn('read the payload', str(denied))
+            error = self.refused(lambda: self.during_fallback(lambda: read(self.root, 'models')),
+                                 'models', codes=('RIG_PAYLOAD_TYPE',))
+            self.assertIsNone(error.__context__)
+        self.each_reader(case)
+        try:
+            (self.root/'linked.wav').symlink_to('models/hero.bin')
+        except OSError:
+            return
+        self.each_reader(lambda _: self.assertIsNone(self.refused(
+            lambda: self.during_fallback(lambda: read(self.root, 'linked.wav')),
+            'linked.wav', codes=('RIG_PAYLOAD_TYPE',)).__context__))
+
     def test_refused_open_gives_the_name_the_reason_and_a_clean_cause(self):
         def case(descriptors):
             self.assertEqual(self.read(), b'payload')

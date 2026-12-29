@@ -616,7 +616,20 @@ def _wav_path(value, *, destination=False):
     except Exception:
         # A path provider's diagnostic can include the private filename.
         raw = None
-    return Path(check_wav_path(raw, destination=destination))
+    path = Path(check_wav_path(raw, destination=destination))
+    if destination:
+        if __package__:
+            from .atomic_publish import _validate_publication_path
+        else:
+            from atomic_publish import _validate_publication_path
+        try:
+            _validate_publication_path(path)
+        except ValueError:
+            valid = False
+        else:
+            valid = True
+        _need(valid, 'AUDIO_DESTINATION', 'The destination path cannot be encoded or contains a null byte.')
+    return path
 
 
 def _path_free_wav_errors(function):
@@ -699,17 +712,12 @@ def audio_stage(parent):
 def master_wav(path, destination, *, target_lufs=None, ceiling_dbfs=None):
     """Write a mastered copy to a new file; the input is never changed."""
     if __package__:
-        from .atomic_publish import _rename_no_replace, _validate_publication_path
+        from .atomic_publish import _rename_no_replace
     else:
-        from atomic_publish import _rename_no_replace, _validate_publication_path
+        from atomic_publish import _rename_no_replace
     settings = mastering_settings(target_lufs, ceiling_dbfs)
     _need(settings is not None, 'AUDIO_SETTINGS', 'Give a loudness target, a peak ceiling or both.')
     destination = _wav_path(destination, destination=True)
-    try:
-        encoded = _validate_publication_path(destination)
-    except ValueError:
-        encoded = None
-    _need(encoded is not None, 'AUDIO_DESTINATION', 'The destination path cannot be encoded or contains a null byte.')
 
     def output_error():
         return RigError('AUDIO_OUTPUT', 'The mastered file could not be written; nothing was published.',

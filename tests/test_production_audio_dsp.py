@@ -13,6 +13,7 @@ import subprocess
 import sys
 import tempfile
 import tracemalloc
+import traceback
 import unittest
 from unittest.mock import patch
 import wave
@@ -751,6 +752,22 @@ class AudioDspTests(unittest.TestCase):
             dsp.master_wav(source, self.home / 'out.wav', ceiling_dbfs=-1)
         self.assertEqual('AUDIO_DESTINATION', caught.exception.report['code'])
         self.assertEqual([source], list(self.home.iterdir()))
+
+    def test_mix_rejects_invalid_destination_before_creating_parent_or_staging(self):
+        names = ['mix\0.wav', 'folder\0/out.wav']
+        if os.name == 'posix':
+            names += ['\ud800mix.wav', '\ud800folder/out.wav']
+        for name in names:
+            with self.subTest(name=ascii(name)):
+                output = self.home / 'unwritten' / name
+                with (patch.object(dsp, 'audio_stage') as unused,
+                      self.assertRaises(RigError) as caught):
+                    mix_audio(self.home, [], output, 1, FPS, sample_rate=RATE)
+                self.assertEqual('AUDIO_DESTINATION', caught.exception.report['code'])
+                self.assertNotIn(str(self.home), ''.join(traceback.format_exception(caught.exception)))
+                self.assertIsNone(caught.exception.__context__)
+                self.assertFalse((self.home / 'unwritten').exists())
+                unused.assert_not_called()
 
     def test_command_reports_levels_and_never_replaces_a_file(self):
         source, output = write_wav(self.home / 'in.wav', tone(440, 3000, 1)), self.home / 'out.wav'
