@@ -2,7 +2,7 @@
 """Check local paths in Git history or restricted folder names in the checkout."""
 
 import argparse
-from bisect import bisect_left, insort
+from bisect import bisect_left
 import bz2
 import hashlib
 from heapq import heapify, heappop, heappush
@@ -163,19 +163,6 @@ def padding_end(data, offset, starts, magic, alignment):
     return end
 
 
-def zip_ends(data, starts):
-    # In addition to the full buffer, probe the first member end that
-    # includes each ZIP end record. Even its signature can straddle a split.
-    offset = 0
-    while (pos := data.find(zipfile.stringEndArchive, offset)) != -1:
-        index = bisect_left(starts, pos + zipfile.sizeEndCentDir)
-        if index == len(starts):
-            break
-        yield starts[index]
-        offset = starts[index] - zipfile.sizeEndCentDir + 1
-    yield len(data)
-
-
 def scan_gzip(data, depth, offset, starts):
     parts = []
     remaining = MAX_EXPANDED
@@ -260,8 +247,6 @@ def claim_range(starts, pending, start, end):
 
 def scan_zip(data, depth, starts, pending, scanned, trailing):
     stream = io.BytesIO(data)
-    ends = list(zip_ends(data, starts))
-    seen = set()
     # Stored compression blocks can expose a literal end record even
     # though its directory is only available in the decoded data.
     covered = [(-end, start) for start, end in scanned]
@@ -269,28 +254,28 @@ def scan_zip(data, depth, starts, pending, scanned, trailing):
     total = 0
 
     def claim(start, end):
-        if ends and start < ends[-1]:
+        if start <= previous:
             heappush(covered, (-end, start))
         return claim_range(starts, pending, start, end)
 
-    # Keep earlier local headers available even for split ZIPs in gaps.
-    # A probe can end at the next header or include trailing bytes, so
-    # check the end record itself for coverage and duplicate probes.
-    while ends:
-        end = ends.pop()
-        stream.truncate(end)
-        record = zipfile._EndRecData(stream)
-        if record is None:
+    # Walk end records backwards so enclosing ZIPs claim their entries
+    # first. A long suffix in the same member can put any earlier record
+    # outside ZipFile's search window, even without a second ZIP.
+    previous = data.rfind(zipfile.stringEndArchive)
+    while previous != -1:
+        pos = previous
+        previous = data.rfind(zipfile.stringEndArchive, 0, pos)
+        end = pos + zipfile.sizeEndCentDir
+        if end > len(data):
             continue
-        pos = record[zipfile._ECD_LOCATION]
-        # Records move backwards as the prefix shrinks. Discard ranges
-        # we have passed, checking the one with the greatest end first.
+        # Discard ranges we have passed, checking the greatest end first.
         while covered and pos < covered[0][1]:
             heappop(covered)
-        if pos in seen or (covered and pos < -covered[0][0]):
+        if covered and pos < -covered[0][0]:
             continue
-        seen.add(pos)
-        stream.seek(0)
+        # Keep all local headers through the fixed end record. Comments
+        # and trailing bytes remain available in the original data.
+        stream.truncate(end)
         with zipfile.ZipFile(stream) as archive:
             start = directory = archive.start_dir
             for member in archive.infolist():
@@ -322,10 +307,6 @@ def scan_zip(data, depth, starts, pending, scanned, trailing):
         if start < 0 or start >= end:
             raise ValueError("invalid ZIP offset")
         trailing.pop(start, None)
-        # Also check the prefix for concatenated ZIPs without a member
-        # boundary. Process later gap probes before truncating to it.
-        if start:
-            insort(ends, start)
 
     return False
 

@@ -348,27 +348,31 @@ class EvidencePathGuard(unittest.TestCase):
                         archive.start_dir = payload.tell()
                 data = payload.getvalue()
                 end = data.index(receipt) + len(receipt)
-                # Both the last two probes see the same outer directory.
-                parts = (data[:end], data[end:], b"note")
-                path.write_bytes(b"".join(lzma.compress(part) for part in parts))
-                self.git("add", path.name)
-                with patch.object(guard, "MAX_EXPANDED", 1024):
-                    self.assertEqual(self.scan_tracked(), expected)
+                for parts in ((data[:end], data[end:], b"note"), (data + b"note",)):
+                    with self.subTest(members=len(parts)), patch.object(guard, "MAX_EXPANDED", 1024):
+                        path.write_bytes(b"".join(lzma.compress(part) for part in parts))
+                        self.git("add", path.name)
+                        self.assertEqual(self.scan_tracked(), expected)
 
     def test_nested_member_zip_before_long_note(self):
-        path = self.repo / "evidence.xz"
+        path = self.repo / "evidence.bin"
         name = SYNTHETIC_NAMES[0]
+        note = b"x" * 70000  # Longer than ZipFile's backward search window.
         for prefix in (b"", gzip.compress(b"clean"), tarfile.TarInfo("clean").tobuf() + bytes(1024)):
             payload = io.BytesIO(prefix)
             with zipfile.ZipFile(payload, "a", zipfile.ZIP_DEFLATED) as archive:
                 archive.writestr("receipt.txt", name * 100)
             data = payload.getvalue()
-            for split in (False, True):
-                with self.subTest(size=len(prefix), split=split):
-                    parts = (data[:-10], data[-10:]) if split else (data,)
-                    parts += (b"x" * 70000,)
-                    self.assertNotIn(name, b"".join(parts))
-                    path.write_bytes(b"".join(lzma.compress(part) for part in parts))
+            self.assertNotIn(name, data)
+            cases = (
+                (data, note),
+                (data[:-10], data[-10:], note),
+                (data + note,),
+                (data[:-10], data[-10:] + note),
+            )
+            for (codec, compress), parts in product((("gzip", gzip.compress), *XZ_BZIP2_COMPRESSORS), cases):
+                with self.subTest(codec=codec, prefix=len(prefix), sizes=list(map(len, parts))):
+                    path.write_bytes(b"".join(compress(part) for part in parts))
                     self.assert_archive_rejected(path, name)
 
     def test_nested_member_zip_directory_needs_local_header(self):
