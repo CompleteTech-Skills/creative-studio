@@ -442,6 +442,7 @@ class _Deformation:
         # Mean-value coordinates reproduce affine maps. Apply that part
         # directly, since distinct points may have identical rounded weights.
         # Only affine morphs can be evaluated as a batch of vectors.
+        retry_affine = False
         if self.coefficients is None:
             result = np.empty_like(points)
             uncertain = np.ones_like(points, dtype=bool)
@@ -455,22 +456,41 @@ class _Deformation:
                     magnitude += np.abs(shift)
                 if not self.affine:
                     weights = self.binding.weights
-                    result += weights @ residual
+                    residual_motion = weights @ residual
+                    result += residual_motion
                     magnitude += np.abs(weights) @ np.abs(residual)
                 # Losing five decimal digits leaves about eleven in float64.
                 uncertain = ~np.isfinite(result) | (np.abs(result) < 1e-5*magnitude)
+
+            # Rounded coefficients or intermediate sums can merge points
+            # a float64 step apart even when there is no cancellation.
+            # A single operation per axis with exact coefficients is safe.
+            exact_linear, exact_shift, _ = self.exact
+            rounded = np.any(exact_linear != linear, axis=0)
+            terms = np.count_nonzero(linear, axis=0)
+            if not vectors:
+                rounded |= exact_shift != shift
+                # A lone unit coefficient applies its sign without rounding.
+                terms += (shift != 0) & ~np.any(np.abs(linear) == 1, axis=0)
+            retry_affine = np.any(rounded | (terms > 1))
 
         # A weight can round to zero and hide its contribution entirely
         # from the cancellation check on surface and high-precision rows.
         if not self.affine:
             uncertain[self.binding.surface_faces != _DENSE] = True
-        linear, shift, residual = self.exact
-        for i in np.flatnonzero(uncertain.any(axis=1)):
+        retry_row = uncertain.any(axis=1)
+        linear, shift, _ = self.exact
+        for i in np.flatnonzero(retry_row | retry_affine):
             value = exact_coordinates(points[i:i+1])[0] @ linear
             if not vectors:
                 value += shift
             if not self.affine:
-                value += self._bound_residual(i)
+                if retry_row[i]:
+                    value += self._bound_residual(i)
+                else:
+                    # Keep the dense weight calculation when only the affine
+                    # sum needs more precision, and round after combining them.
+                    value += exact_coordinates(residual_motion[i:i+1])[0]
             try:
                 result[i] = value.astype(float)
             except OverflowError as exc:

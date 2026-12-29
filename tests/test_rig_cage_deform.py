@@ -239,6 +239,59 @@ class CageTests(unittest.TestCase):
         np.testing.assert_array_equal(result.positions, moved[:3])
         np.testing.assert_array_equal(result.morphs['lift']['POSITION'], np.tile(moved[3], (3,1)))
 
+    def test_affine_shift_rounding_preserves_adjacent_controls(self):
+        for cage, face in ((tetra(), [0,1,2]), (box(), [0,1,3])):
+            with self.subTest(controls=len(cage.positions)):
+                cage.positions[:, 0] = 2*cage.positions[:, 0] - 1
+                moved = cage.positions.copy()
+                moved[:, 0] = np.where(moved[:, 0] < 0, 1.5, np.nextafter(1.5, 2.))
+                target = mesh(cage.positions[face], [[0,1,2]])
+                result = deform_with_cage(target, bind_cage(target, cage), moved)
+                np.testing.assert_array_equal(result.positions, moved[face])
+                np.testing.assert_array_equal(result.attributes['NORMAL'], np.tile([0,0,1], (3,1)))
+
+    def test_affine_product_rounding_preserves_an_interior_edge_point(self):
+        cage = tetra()
+        cage.positions[1, 0] = 2
+        right = np.nextafter(1.5, 2.)
+        moved = cage.positions.copy()
+        moved[:, 0] = 1.5
+        moved[1, 0] += 3*(right - 1.5)
+        # The exact product is just above half the spacing at 1.5.
+        x = np.nextafter(1/3, 1.)
+        target = mesh([[0,0,0], [x,0,0], [0,1,0]], [[0,1,2]])
+        result = deform_with_cage(target, bind_cage(target, cage), moved)
+        np.testing.assert_array_equal(result.positions, [[1.5,0,0], [right,0,0], [1.5,1,0]])
+        np.testing.assert_array_equal(result.attributes['NORMAL'], np.tile([0,0,1], (3,1)))
+
+    def test_affine_axis_rounding_preserves_edge_during_nonuniform_cage_edit(self):
+        cage = box()
+        cage.positions[:, 0] = 2*cage.positions[:, 0] - 1
+        right = np.nextafter(1.5, 2.)
+        moved = cage.positions.copy()
+        moved[:, 0] = np.where(moved[:, 0] < 0, 1.5, right)
+        moved[6, 1] += .25
+        target = mesh([[-.75,.25,.5], [.75,.25,.5], [-.75,.75,.5]], [[0,1,2]])
+        binding = bind_cage(target, cage)
+        result = deform_with_cage(target, binding, moved)
+        np.testing.assert_array_equal(result.positions[:, 0], [1.5, right, 1.5])
+        np.testing.assert_allclose(result.positions[:, 1],
+                                   target.positions[:, 1] + .25*binding.weights[:, 6])
+        np.testing.assert_array_equal(result.attributes['NORMAL'], np.tile([0,0,1], (3,1)))
+
+    def test_affine_scale_rounding_preserves_control_and_morph_offset(self):
+        cage = tetra()
+        moved = cage.positions.copy()
+        cage.positions[1, 0] = 49
+        target = mesh(cage.positions[:3], [[0,1,2]])
+        offset = np.tile(cage.positions[1], (3,1))
+        target.morphs['slide'] = {'POSITION': offset}
+        result = deform_with_cage(target, bind_cage(target, cage), moved)
+        with self.subTest('positions'):
+            np.testing.assert_array_equal(result.positions, moved[:3])
+        with self.subTest('morph offsets'):
+            np.testing.assert_array_equal(result.morphs['slide']['POSITION'], np.tile(moved[1], (3,1)))
+
     def test_single_control_contraction_preserves_tiny_position(self):
         cage = box()
         target = mesh(cage.positions[[0,1,3]], [[0,1,2]])
