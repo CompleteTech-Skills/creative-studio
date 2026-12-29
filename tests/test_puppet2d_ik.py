@@ -40,6 +40,18 @@ class PlanarIKTests(unittest.TestCase):
         result = solve_two_link([(0, 0), (2, 0), (4, 0)], (10, 0))
         self.assertAlmostEqual(result.residual, 6)
 
+    def test_two_link_root_target_normalizes_subnormal_seed_heading(self):
+        for step in (math.ulp(0.0), 1e-320, -1e-320):
+            with self.subTest(step=step):
+                chain = [(0.0, 0.0), (step, step), (1.0, 0.0)]
+                result = solve_two_link(chain, chain[0])
+                self.assertEqual(result.joints[0], chain[0])
+                self.assertEqual(result.joints[1], (-step, -step))
+                self.assertTrue(math.isclose(result.residual, 1.0, rel_tol=1e-15))
+                for start, end, a, b in zip(chain, chain[1:], result.joints, result.joints[1:]):
+                    self.assertTrue(math.isclose(math.dist(start, end), math.dist(a, b),
+                                                 rel_tol=1e-8))
+
     def test_two_link_clamps_when_target_displacement_overflows(self):
         for target in ((1e308, 0), (0, -1e308), (-1e308, 5e307),
                        (1e308, -1e308), (7e307, 7e307)):
@@ -442,6 +454,47 @@ class PlanarIKTests(unittest.TestCase):
         self.assertEqual(result.joints[0], chain[0])
         self.assertEqual(result.residual, math.dist(result.joints[-1], target))
         self.assertLessEqual(result.residual, 1.4e308 * 1e-7)
+
+    def test_fabrik_reaches_pins_when_backward_joints_would_overflow(self):
+        cases = (
+            ([(1e308, 0), (1.75e308, 0), (1e308, 0)], (1.6e308, 1e307), None, None),
+            ([(0, 0), (7.5e307, 0), (0, 0)], (1.6e308, 1e307), (1e308, 0), None),
+            ([(1.79e308, 0), (1.79e308, -5e307), (1.79e308, -1e308),
+              (1.79e308, -1.5e308)], (1.75e308, -1e308), None, None),
+            ([(1.79e308, 0), (1.79e308, -5e307), (1.79e308, -1e308),
+              (1.79e308, -1.5e308)], (1.75e308, -1e308), None, [(-2.9, 2.9)]*2),
+        )
+        for chain, target, root, limits in cases:
+            lengths = [math.dist(a, b) for a, b in zip(chain, chain[1:])]
+            tolerance = sum(lengths) * 1e-10
+            for sign in (1, -1):
+                reflected = [(sign*x, y) for x, y in chain]
+                pin = (sign*target[0], target[1])
+                anchor = (sign*root[0], root[1]) if root is not None else reflected[0]
+                with self.subTest(chain=reflected, pin=pin, root=anchor, limits=limits):
+                    result = solve_fabrik(reflected, pin, root=anchor, limits=limits,
+                                          tolerance=tolerance)
+                    self.assertEqual(result.joints[0], anchor)
+                    self.assertTrue(all(math.isfinite(c) for p in result.joints for c in p))
+                    for a, b, length in zip(result.joints, result.joints[1:], lengths):
+                        self.assertTrue(math.isclose(math.dist(a, b), length, rel_tol=1e-8))
+                    if limits is not None:
+                        headings = [math.atan2(b[1]-a[1], b[0]-a[0])
+                                    for a, b in zip(result.joints, result.joints[1:])]
+                        for a, b, (lo, hi) in zip(headings, headings[1:], limits):
+                            turn = math.remainder(b-a, math.tau)
+                            self.assertLessEqual(lo, turn)
+                            self.assertLessEqual(turn, hi)
+                    self.assertEqual(result.residual, math.dist(result.joints[-1], pin))
+                    self.assertLessEqual(result.residual, tolerance)
+
+    def test_fabrik_keeps_subnormal_link_when_steps_are_finite(self):
+        step = math.ulp(0.0)
+        chain = [(0, 0), (1.75e308, 0), (1.75e308, step)]
+        target = (1.75e308, -step)
+        result = solve_fabrik(chain, target, tolerance=step, max_iterations=2)
+        self.assertEqual(result.joints, (*chain[:2], target))
+        self.assertEqual(result.residual, 0.0)
 
     def test_fabrik_rotated_straight_seeds_close_at_root(self):
         for ux, uy in ((0, 1), (0, -1), (0.6, 0.8), (-0.8, 0.6), (-1, 0)):

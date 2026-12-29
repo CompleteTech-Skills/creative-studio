@@ -17,6 +17,7 @@ is authoritative even when the iteration budget is exhausted.
 from dataclasses import dataclass
 from fractions import Fraction
 import math
+import sys
 
 
 @dataclass(frozen=True)
@@ -55,12 +56,14 @@ def _input(joints, target, root):
 
 
 def _unit(dx, dy, fallback=(1.0, 0.0)):
-    if math.isinf(dx) or math.isinf(dy):
-        dx = math.copysign(1.0, dx) if math.isinf(dx) else 0.0
-        dy = math.copysign(1.0, dy) if math.isinf(dy) else 0.0
     length = math.hypot(dx, dy)
-    if math.isinf(length) and math.isfinite(dx) and math.isfinite(dy):
+    if math.isinf(length):
         dx, dy = dx/2, dy/2
+        length = math.hypot(dx, dy)
+    elif 0 < length < sys.float_info.min:
+        # Bring even the smallest subnormal into the normal range before
+        # measuring the norm, so division produces a unit direction.
+        dx, dy = math.ldexp(dx, 54), math.ldexp(dy, 54)
         length = math.hypot(dx, dy)
     return (dx / length, dy / length) if length else fallback
 
@@ -76,11 +79,22 @@ def _distance_key(a, b):
 
 
 def _direction_delta(point, origin):
-    # A common scale preserves heading when a coordinate difference overflows.
+    # Both points are finite. Scale them together if a difference overflows.
     dx, dy = point[0]-origin[0], point[1]-origin[1]
     if math.isinf(dx) or math.isinf(dy):
         return point[0]/2-origin[0]/2, point[1]/2-origin[1]/2
     return dx, dy
+
+
+class _FabrikOverflow(ArithmeticError):
+    pass
+
+
+def _advance(point, length, dx, dy):
+    x, y = point[0]+length*dx, point[1]+length*dy
+    if not (math.isfinite(x) and math.isfinite(y)):
+        raise _FabrikOverflow
+    return x, y
 
 
 def _turn(angle, previous):
@@ -242,35 +256,93 @@ def solve_fabrik(joints, target, *, root=None, limits=None, tolerance=1e-5, max_
         except OverflowError as exc:
             raise ValueError("insufficient world-coordinate precision to translate pose") from exc
 
+    # Reconstructing an already valid pin with sin/cos can displace a
+    # short link by more than its length near the origin.
+    if (math.dist(points[-1], target) <= tolerance and _preserves_lengths(points, lengths)
+            and _within_limits(points, checked)):
+        return _result(points, target, 0, lengths, checked)
+
+    try:
+        return _iterate_fabrik(points, root, target, lengths, checked, tolerance, max_iterations)
+    except _FabrikOverflow:
+        # Quarter-scale both passes to leave room for the full chain
+        # length at either anchor. Keep the world origin to preserve
+        # coordinates of short links near zero. Delay scaling until an
+        # overflow because scaling can round off subnormal links.
+        return _iterate_fabrik(points, root, target, lengths, checked, tolerance,
+                               max_iterations, scaled=True)
+
+
+def _iterate_fabrik(world_seed, root, world_target, world_lengths, checked, tolerance,
+                    max_iterations, *, scaled=False, completed=0, previous_best=None):
+    if scaled:
+        points = [(x*0.25, y*0.25) for x, y in world_seed]
+        root = (root[0]*0.25, root[1]*0.25)
+        target = (world_target[0]*0.25, world_target[1]*0.25)
+        lengths = [length*0.25 for length in world_lengths]
+    else:
+        points, target, lengths = world_seed[:], world_target, world_lengths
+
+    def to_world(pose):
+        world = [(x*4, y*4) for x, y in pose]
+        world[0] = world_seed[0]
+        return world
+
+    def finite_pose(pose):
+        return all(math.isfinite(c) for p in pose for c in p)
+
+    def valid_pose(pose):
+        return _preserves_lengths(pose, world_lengths) and _within_limits(pose, checked)
+
+    def pose_error(pose):
+        if scaled and not valid_pose(pose):
+            return (2, 0.0)
+        return _distance_key(pose[-1], world_target)
+
     constrained = any(bounds != (-math.pi, math.pi) for bounds in checked)
     dx, dy = _direction_delta(target, root)
     target_angle = math.atan2(dy, dx)
+    first = _unit(*_direction_delta(points[1], root))
+    ux, uy = _unit(dx, dy, first)
 
-    def valid_pose(pose):
-        return _preserves_lengths(pose, lengths) and _within_limits(pose, checked)
+    def lateral_offset(p):
+        offset = (p[1]-root[1])*ux - (p[0]-root[0])*uy
+        if not math.isfinite(offset):
+            raise _FabrikOverflow
+        return offset
+
+    def world_candidate(pose):
+        if not scaled:
+            return pose
+        world = to_world(pose)
+        if finite_pose(world):
+            return world
+        # A bend can run outside the world range on one side of the pin.
+        # Its reflection about the target axis has the same lengths and
+        # residual. Use it only if the rounded world pose obeys the limits.
+        reflected = [world_seed[0]]
+        for x, y in pose[1:]:
+            twice_offset = 2 * lateral_offset((x, y))
+            reflected.append(((x + twice_offset*uy)*4, (y - twice_offset*ux)*4))
+        return reflected if valid_pose(reflected) else world
 
     def align_tip(pose, angles):
         # Projection can undo the same backward correction on every pass.
         # Rotating about the free root preserves all relative turns.
         tip = pose[-1]
-        if target == root or tip == root or math.dist(tip, target) <= tolerance:
+        world_pose = world_candidate(pose)
+        if target == root or tip == root or math.dist(world_pose[-1], world_target) <= tolerance:
             return pose
-        if all(map(math.isfinite, tip)):
-            tip_dx, tip_dy = _direction_delta(tip, root)
-        else:
-            # Sum local link offsets so an overflowed tip keeps its heading.
-            tip_dx = math.fsum(length*math.cos(angle) for angle, length in zip(angles, lengths))
-            tip_dy = math.fsum(length*math.sin(angle) for angle, length in zip(angles, lengths))
-            if tip_dx == tip_dy == 0:
-                return pose
+        tip_dx, tip_dy = _direction_delta(tip, root)
         rotation = target_angle - math.atan2(tip_dy, tip_dx)
         rotated = [root]
         for angle, length in zip(angles, lengths):
-            rotated.append((rotated[-1][0]+length*math.cos(angle+rotation),
-                            rotated[-1][1]+length*math.sin(angle+rotation)))
+            rotated.append(_advance(rotated[-1], length, math.cos(angle+rotation),
+                                    math.sin(angle+rotation)))
         # World-space rounding can spoil an otherwise valid rotation.
-        if (_distance_key(rotated[-1], target) < _distance_key(tip, target) and
-                (valid_pose(rotated) or not valid_pose(pose))):
+        world_rotated = world_candidate(rotated)
+        if (pose_error(world_rotated) < pose_error(world_pose) and
+                (scaled or valid_pose(world_rotated) or not valid_pose(world_pose))):
             return rotated
         return pose
 
@@ -287,28 +359,23 @@ def solve_fabrik(joints, target, *, root=None, limits=None, tolerance=1e-5, max_
             elif angles:
                 turn = _turn(angle, angles[-1])
                 angle = angles[-1] + _project_turn(turn, checked[i-1])
-            result.append((result[-1][0]+length*math.cos(angle),
-                           result[-1][1]+length*math.sin(angle)))
+            result.append(_advance(result[-1], length, math.cos(angle), math.sin(angle)))
             angles.append(angle)
         return align_tip(result, angles) if constrained else result
 
-    # Reconstructing an already valid pin with sin/cos can displace a
-    # short link by more than its length near the origin.
-    if math.dist(points[-1], target) <= tolerance and valid_pose(points):
-        return _result(points, target, 0, lengths, checked)
-    best = forward(points)
-    best_error = _distance_key(best[-1], target)
+    best = world_candidate(forward(points))
+    best_error = pose_error(best)
+    if scaled:
+        # Retain the best world pose found before the change of scale.
+        fallback = world_seed if previous_best is None else previous_best
+        fallback_error = pose_error(fallback)
+        if fallback_error < best_error:
+            best, best_error = fallback, fallback_error
     if best_error <= (0, tolerance):
-        return _result(best, target, 0, lengths, checked)
+        return _result(best, world_target, completed, world_lengths, checked)
 
     # The backward pass replaces the tip, so only the remaining joints
     # determine whether the chain starts at a collinear fixed point.
-    first = _unit(*_direction_delta(points[1], root))
-    ux, uy = _unit(dx, dy, first)
-
-    def lateral_offset(p):
-        return (p[1]-root[1])*ux - (p[0]-root[0])*uy
-
     def lateral_roundoff(p):
         # Subtraction of world coordinates and the two products in the cross
         # product can each contribute rounding at their respective scales.
@@ -339,7 +406,7 @@ def solve_fabrik(joints, target, *, root=None, limits=None, tolerance=1e-5, max_
             while abs(step) > min_step or step == scale:
                 for signed in (step, -step):
                     perturbed = perturb(signed)
-                    if (all(math.isfinite(c) for p in perturbed for c in p) and
+                    if (finite_pose(to_world(perturbed) if scaled else perturbed) and
                             (step == scale or
                              any(abs(lateral_offset(p)) > lateral_roundoff(p)
                                  for p in perturbed[1:-1]))):
@@ -349,16 +416,17 @@ def solve_fabrik(joints, target, *, root=None, limits=None, tolerance=1e-5, max_
                 if not step:
                     break
                 step *= 0.5
-    candidate = forward(points)
-    error = _distance_key(candidate[-1], target)
+    candidate = world_candidate(forward(points))
+    error = pose_error(candidate)
     if error < best_error:
         best, best_error = candidate, error
-    for iteration in range(1, max_iterations+1):
-        previous_child = points[-1]
-        points[-1] = target
+
+    def backward(candidate):
+        previous_child = candidate[-1]
+        candidate[-1] = target
         child_angle = None
         for i in range(len(lengths)-1, -1, -1):
-            parent, child = points[i], points[i+1]
+            parent, child = candidate[i], candidate[i+1]
             # If the moved child lands on its parent, keep the old bend.
             reference = previous_child if parent == child else child
             vx, vy = _unit(*_direction_delta(parent, reference))
@@ -372,11 +440,26 @@ def solve_fabrik(joints, target, *, root=None, limits=None, tolerance=1e-5, max_
                     vx, vy = -math.cos(angle), -math.sin(angle)
                 child_angle = angle
             previous_child = parent
-            points[i] = (points[i+1][0]+lengths[i]*vx, points[i+1][1]+lengths[i]*vy)
-        points = forward(points, child_angle)
-        error = _distance_key(points[-1], target)
+            candidate[i] = _advance(child, lengths[i], vx, vy)
+        return child_angle
+
+    for iteration in range(completed+1, max_iterations+1):
+        previous = points
+        points = points[:]
+        try:
+            child_angle = backward(points)
+            points = forward(points, child_angle)
+        except _FabrikOverflow:
+            if scaled:
+                raise
+            # Retry only the interrupted iteration and keep its budget.
+            return _iterate_fabrik(previous, root, world_target, world_lengths, checked,
+                                   tolerance, max_iterations, scaled=True,
+                                   completed=iteration-1, previous_best=best)
+        candidate = world_candidate(points)
+        error = pose_error(candidate)
         if error < best_error:
-            best, best_error = points[:], error
+            best, best_error = candidate, error
         if best_error <= (0, tolerance):
             break
-    return _result(best, target, iteration, lengths, checked)
+    return _result(best, world_target, iteration, world_lengths, checked)
