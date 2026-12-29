@@ -77,7 +77,7 @@ def _cubic_rotation_flip(track: dict, left: int) -> bool:
     # validation tolerance). Allow for four products and three additions.
     if abs(dot) <= 8 * math.ulp(1.):
         dot = sum(Fraction(float(x)) * Fraction(float(y)) for x, y in zip(a, b))
-    dt = track['times'][left+1] - track['times'][left]
+    dt = float(track['times'][left+1]) - float(track['times'][left])
     m0 = dt*np.asarray(track['out_tangents'][left], dtype=float)
     m1 = dt*np.asarray(track['in_tangents'][left+1], dtype=float)
     if dot < 0 and _rotation_safe(_rotation_controls(a, -b, m0, -m1)):
@@ -192,7 +192,13 @@ def signed_cubic_rotation(track: dict) -> dict:
 
 
 def evaluate_track(track: dict, time: float) -> np.ndarray:
-    times = track['times'];values = np.asarray(track['values'], dtype=float)
+    path, interpolation = track['path'], track['interpolation']
+    aligned_rotation = (path == 'rotation' and interpolation == 'CUBICSPLINE'
+                        and track.get('rotation_signs') != 'authored')
+    # Use the same precision for playback as for the segment safety check.
+    cubic_dtype = float if aligned_rotation else None
+    times = np.asarray(track['times'], dtype=float) if aligned_rotation else track['times']
+    values = np.asarray(track['values'], dtype=float)
     require(math.isfinite(time), 'RIG_NONFINITE', 'Animation time must be finite.')
     # NumPy scalar times can otherwise round both Hermite fractions to float32.
     time = float(time)
@@ -200,29 +206,30 @@ def evaluate_track(track: dict, time: float) -> np.ndarray:
     if time >= times[-1]:return values[-1].copy()
     right = int(np.searchsorted(times, time, side='right'));left = right-1
     # Even at zero weight, interpolation can renormalize a rest rotation.
-    if time == times[left] or track['interpolation'] == 'STEP':
+    if time == times[left] or interpolation == 'STEP':
         return values[left].copy()
     dt = times[right]-times[left];u = (time-times[left])/dt
     a, b = values[left], values[right]
     # Renormalizing a held rotation can change which side of a half-turn
     # a joint limit sees. Preserve the same components as at the keys.
-    if track['interpolation'] == 'CUBICSPLINE':
-        out_tangent = np.asarray(track['out_tangents'][left]);in_tangent = np.asarray(track['in_tangents'][right])
-        if track['path'] == 'rotation':
-            if _cubic_rotation_flip(track, left):
+    if interpolation == 'CUBICSPLINE':
+        out_tangent = np.asarray(track['out_tangents'][left], dtype=cubic_dtype)
+        in_tangent = np.asarray(track['in_tangents'][right], dtype=cubic_dtype)
+        if path == 'rotation':
+            if aligned_rotation and _cubic_rotation_flip(track, left):
                 b = -b;in_tangent = -in_tangent
             # Opposite keys can become a hold only after sign alignment.
             if np.array_equal(a, b) and not np.any(out_tangent) and not np.any(in_tangent):
                 return a.copy()
-            if track.get('rotation_signs') != 'authored':
+            if aligned_rotation:
                 v = (times[right]-time)/dt
                 return quaternion(v*v*(1+2*u)*a + u*u*(1+2*v)*b
                                   + dt*u*v*(v*out_tangent - u*in_tangent))
         # Authored rotations retain the original operation order. Normalization
         # can amplify small rounding differences when tangents nearly cancel.
         result = (2*u**3-3*u**2+1)*a+(u**3-2*u**2+u)*dt*out_tangent+(-2*u**3+3*u**2)*b+(u**3-u**2)*dt*in_tangent
-        return quaternion(result) if track['path'] == 'rotation' else result
-    if track['path'] == 'rotation':
+        return quaternion(result) if path == 'rotation' else result
+    if path == 'rotation':
         # SLERP takes the shortest arc, so opposite signs also hold still.
         if np.array_equal(a, b) or np.array_equal(a, -b):
             return a.copy()

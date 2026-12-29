@@ -155,6 +155,33 @@ class RigAnimationTests(unittest.TestCase):
             np.testing.assert_array_equal(evaluate_track(track, 1.), values[0])
             np.testing.assert_array_equal(evaluate_track(track, 3.5), values[1])
 
+    def test_cubic_rotation_float32_tangents_cancel_at_full_precision(self):
+        identity = [0., 0., 0., 1.]
+        for right_sign, policy in ((-1, {}), (1, {'rotation_signs': 'aligned'})):
+            track = dict(times=[0., 5.], values=[identity, [0., 0., 0., float(right_sign)]],
+                         in_tangents=[[0.]*4, [right_sign*1.5e8, 0., 0., 0.]],
+                         out_tangents=[[1e8, 0., 0., 0.], [0.]*4],
+                         path='rotation', interpolation='CUBICSPLINE', **policy)
+            expected = evaluate_track(track, 2.)
+            np.testing.assert_allclose(expected, identity, atol=1e-8)
+            for fields in (('in_tangents', 'out_tangents'), ('times',)):
+                with self.subTest(right_sign=right_sign, fields=fields):
+                    arrays = {field: np.asarray(track[field], dtype=np.float32) for field in fields}
+                    np.testing.assert_allclose(evaluate_track(track | arrays, 2.), expected, atol=1e-8)
+
+    def test_cubic_rotation_float32_key_times_preserve_safe_segment(self):
+        # Rounding the duration to 1 would let the tangents cancel the keys
+        # exactly at the midpoint.
+        track = dict(times=[2.**-26, 1.], values=[[0., 0., 0., 1.]]*2,
+                     in_tangents=[[0.]*4, [0., 0., 0., 4.]],
+                     out_tangents=[[0., 0., 0., -4.], [0.]*4],
+                     path='rotation', interpolation='CUBICSPLINE')
+        midpoint = sum(track['times'])/2
+        expected = evaluate_track(track, midpoint)
+        np.testing.assert_array_equal(expected, track['values'][0])
+        track['times'] = np.asarray(track['times'], dtype=np.float32)
+        np.testing.assert_array_equal(evaluate_track(track, midpoint), expected)
+
     def test_cubic_rotation_falls_back_for_entire_degenerate_segment(self):
         track = dict(times=[0., 1.], path='rotation', interpolation='CUBICSPLINE',
                      values=[[0, 0, 0, 1], [0, 0, .8, -.6]],
