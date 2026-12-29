@@ -232,6 +232,42 @@ class EvidencePathGuard(unittest.TestCase):
                     path.write_bytes(outer(b"clean prefix") + outer(inner(name * 100)))
                     self.assert_archive_rejected(path, name)
 
+    def test_clean_split_tar_and_independent_archive(self):
+        path = self.repo / "evidence.bin"
+        payload = io.BytesIO()
+        with tarfile.open(fileobj=payload, mode="w") as archive:
+            member = tarfile.TarInfo("receipt.txt")
+            member.size = 11
+            archive.addfile(member, io.BytesIO(b"clean input"))
+        data = payload.getvalue()
+        for codec, compress in XZ_BZIP2_COMPRESSORS:
+            for extra in (b"", bz2.compress(SYNTHETIC_NAMES[0] * 100)):
+                with self.subTest(codec=codec, extra=bool(extra)):
+                    parts = [data[:517], data[517:]] + ([extra] if extra else [])
+                    path.write_bytes(b"".join(compress(part) for part in parts))
+                    self.git("add", path.name)
+                    expected = (1, "Tracked file contains a restricted folder name.\n") if extra else (0, "")
+                    self.assertEqual(self.scan_tracked(), expected)
+
+    def test_independent_nested_stream_in_both_orders(self):
+        path = self.repo / "evidence.bin"
+        compressors = (("gzip", gzip.compress), *XZ_BZIP2_COMPRESSORS)
+        for outer_name, outer in compressors:
+            for inner_name, inner in compressors:
+                for reverse in (False, True):
+                    for truncated in (False, True):
+                        with self.subTest(outer=outer_name, inner=inner_name, reverse=reverse, truncated=truncated):
+                            nested = inner(b"clean receipt")
+                            if truncated:
+                                nested = nested[:-1]
+                            parts = [nested, b"plain note"]
+                            if reverse:
+                                parts.reverse()
+                            path.write_bytes(b"".join(outer(part) for part in parts))
+                            self.git("add", path.name)
+                            expected = (2, "Tracked evidence scan could not complete.\n") if truncated else (0, "")
+                            self.assertEqual(self.scan_tracked(), expected)
+
     def test_tracked_scan_checks_xz_bzip2_tar_members(self):
         path = self.repo / "evidence.bin"
         name = SYNTHETIC_NAMES[0]
