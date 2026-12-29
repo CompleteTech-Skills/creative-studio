@@ -252,6 +252,25 @@ def _scaled_values(values):
     return [n * (scale // d) for n, d in ratios], scale
 
 
+def _exact_face_crosses(positions, triangles):
+    # A steep taper can lose its narrow row in an edge subtraction. Keep
+    # both edge differences and cross products in integer coordinate units.
+    axes = [_scaled_values(axis) for axis in positions.T]
+    points = list(zip(*(values for values, _ in axes)))
+    (_, sx), (_, sy), (_, sz) = axes
+    scales = sy * sz, sz * sx, sx * sy
+    crosses = []
+    for a, b, c in triangles:
+        p, q, r = points[a], points[b], points[c]
+        crosses.append(_cross(_difference(q, p), _difference(r, p)))
+    return crosses, scales
+
+
+def _unscale_normals(crosses, scales):
+    sx, sy, sz = scales
+    return np.array([(x / sx, y / sy, z / sz) for x, y, z in crosses])
+
+
 def _sample_width(widths, row, segments):
     i, remainder = divmod(row * (len(widths) - 1), segments)
     if remainder == 0:
@@ -327,15 +346,22 @@ def generate_geometry(guide):
         raise ValueError('Repeated controls are unusable')
     if sides == 1 and abs(twist) > math.pi * segments:
         raise ValueError('Ribbon twist exceeds half a turn per segment. Please increase segments.')
-    if sides > 1 and abs(twist) / segments >= 2 * math.pi / sides:
+    side_angle = math.tau / sides
+    if sides > 1 and abs(twist) >= segments * side_angle:
         raise ValueError('Tube twist requires more segments')
 
     positions = []
     uv = []
     tangents = []
     previous_tangent = frame = None
+    previous_angle = 0.0
     for row in range(segments + 1):
         t = row / segments
+        angle = twist * t
+        # Rounding the sampled angles can bring a step up to the side angle.
+        if sides > 1 and abs(angle - previous_angle) >= side_angle:
+            raise ValueError('Tube twist requires more segments')
+        previous_angle = angle
         center, derivative = _sample(points, spline, row, segments)
         tangent = _unit(derivative)
         tangents.append(tangent)
@@ -352,7 +378,6 @@ def generate_geometry(guide):
             frame = _unit(frame - tangent*np.dot(frame, tangent))
         previous_tangent = tangent
         other = np.cross(tangent, frame)
-        angle = twist*t
         rotated = math.cos(angle)*frame + math.sin(angle)*other
         other = np.cross(tangent, rotated)
         width = _sample_width(widths, row, segments)
@@ -423,24 +448,27 @@ def generate_geometry(guide):
         if (np.any(np.sum(area * tangents, axis=1) <= 0)
                 or np.any(np.sum(turns * tangents[:, None, :], axis=2) < 0)):
             raise ValueError('Guide produces collapsed or inverted float32 tube ring')
-    # AB and BC include the row edge in both triangles. Using the diagonal
-    # instead can lose the narrow edge of a steep taper to cancellation.
-    a, b, c = positions[triangles].transpose(1, 0, 2)
-    face_normals = np.cross(b - a, c - b)
-    a, b, c = portable[triangles].transpose(1, 0, 2)
-    portable_normals = np.cross(b - a, c - b)
+    crosses, scales = _exact_face_crosses(positions, triangles)
+    face_normals = _unscale_normals(crosses, scales)
+    portable_normals = _unscale_normals(*_exact_face_crosses(portable, triangles))
     if (not np.isfinite(face_normals).all() or np.any(np.linalg.norm(face_normals, axis=1) <= 1e-12)
             or np.any(np.sum(face_normals * portable_normals, axis=1) <= 0)):
         raise ValueError('Guide produces degenerate geometry')
     _check_strip_triangles(rows, triangles)
     _check_duplicate_faces(portable, triangles)
-    normals = np.zeros_like(positions)
-    for corner in range(3):
-        np.add.at(normals, triangles[:, corner], face_normals)
+    # A small face can contribute the only surviving component after adjacent
+    # large faces cancel. Accumulate area weights before converting to float.
+    sums = [[0, 0, 0] for _ in positions]
+    for triangle, cross in zip(triangles, crosses):
+        for vertex in triangle:
+            total = sums[vertex]
+            for axis, value in enumerate(cross):
+                total[axis] += value
     if sides > 1:
-        for row in range(segments+1):
-            a, b = row*stride, row*stride+sides
-            normals[a] = normals[b] = normals[a] + normals[b]
+        for a in range(0, len(positions), stride):
+            b = a + sides
+            sums[a] = sums[b] = [u + v for u, v in zip(sums[a], sums[b])]
+    normals = _unscale_normals(sums, scales)
     lengths = np.linalg.norm(normals, axis=1)
     if not np.isfinite(lengths).all() or np.any(lengths <= 1e-12):
         raise ValueError('Guide produces unusable normals')

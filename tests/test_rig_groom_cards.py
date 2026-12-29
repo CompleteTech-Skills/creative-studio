@@ -5,6 +5,7 @@ import shutil
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 import numpy as np
 
@@ -14,6 +15,7 @@ import groom_cards
 from rig_models import validate_geometry
 from rig_gltf import export_geometry, read_gltf
 from rig_interop import validate_gltf
+from rig_mesh_precision import exact_cross
 
 
 def guide(**changes):
@@ -345,6 +347,30 @@ class GroomCardsTests(unittest.TestCase):
                     case['segments'] = 4
                     groom_cards.generate_geometry(case)
 
+    def test_tube_twist_sampling_at_rounded_limit(self):
+        for section, sides, segments in (('tube4', 4, 11), ('tube6', 6, 15691)):
+            limit = segments * (math.tau / sides)
+            for direction in (-1, 1):
+                with self.subTest(section=section, direction=direction):
+                    case = guide(cross_section=section, segments=segments,
+                                 twist_rad=direction * limit, width_profile=[.2, .2])
+                    # At the authored cutoff, reject before sampling a large guide.
+                    with (mock.patch.object(groom_cards, '_sample',
+                                            side_effect=AssertionError('Guide was sampled')),
+                          self.assertRaisesRegex(ValueError, 'Tube twist requires more segments')):
+                        groom_cards.generate_geometry(case)
+
+    def test_tube_twist_sampling_checks_rounded_steps(self):
+        for section, sides, segments in (('tube4', 4, 3), ('tube6', 6, 9)):
+            # The authored total is below the cutoff, but one rounded step reaches it.
+            limit = segments * (math.tau / sides)
+            with self.subTest(section=section):
+                case = guide(cross_section=section, segments=segments,
+                             twist_rad=math.nextafter(limit, 0), width_profile=[.2, .2])
+                with self.assertRaisesRegex(ValueError, 'Tube twist requires more segments'):
+                    groom_cards.generate_geometry(case)
+                groom_cards.generate_geometry(dict(case, twist_rad=limit * (1 - 1e-12)))
+
     def test_float32_tube_ring_collapse(self):
         for section in ('tube4', 'tube6'):
             for x in (0, 4096):
@@ -357,6 +383,11 @@ class GroomCardsTests(unittest.TestCase):
                             groom_cards.generate_geometry(case)
                     else:
                         groom_cards.generate_geometry(case)
+
+    def check_normal_alignment(self, positions, triangles, normals):
+        face_normals = np.array([exact_cross(face) for face in positions[triangles]], dtype=float)
+        alignment = np.sum(face_normals * normals[triangles].mean(axis=1), axis=1)
+        self.assertGreater(alignment.min(), 0)
 
     def check_export(self, geometry):
         mesh = geometry.meshes[0]
@@ -375,16 +406,26 @@ class GroomCardsTests(unittest.TestCase):
             np.testing.assert_allclose(positions, mesh.positions, atol=1e-6)
             np.testing.assert_allclose(normals, mesh.attributes['NORMAL'], atol=1e-6)
             np.testing.assert_allclose(uv, mesh.attributes['TEXCOORD_0'], atol=1e-6)
-            a, b, c = positions[triangles].transpose(1, 0, 2)
-            # Anchor at the corner shared by the row and longitudinal edges
-            # so the narrower row of a steep taper retains its full width.
-            face = np.cross(c - b, a - b)
-            alignment = np.sum(face * normals[triangles].mean(axis=1), axis=1)
-            self.assertGreater(alignment.min(), 0)
+            self.check_normal_alignment(positions, triangles, normals)
             validator = Path(os.environ.get('HATCH_GLTF_VALIDATOR_ROOT', ROOT / 'tools/rig/node_modules/gltf-validator'))
             if shutil.which('node') and validator.exists():
                 self.assertTrue(validate_gltf(path)['ok'])
             return positions
+
+    def test_steep_twisted_taper_normals(self):
+        cases = (([1, 2**56], [.025, .05, .1]),
+                 ([2**56, 2**56, 1], [.025, .05, .1]),
+                 ([1, 2**50], [.0025, .005, .01]))
+        for widths, heights in cases:
+            segments = len(widths) - 1
+            with self.subTest(widths=widths, tip=heights[-1]):
+                case = guide(segments=segments, twist_rad=segments * math.pi / 4,
+                             width_profile=widths,
+                             control_points=[[0, y, 0] for y in (0, *heights)])
+                geometry = groom_cards.generate_geometry(case)
+                mesh = geometry.meshes[0]
+                self.check_normal_alignment(mesh.positions, mesh.triangles, mesh.attributes['NORMAL'])
+                self.check_export(geometry)
 
     def test_width_profile_rows(self):
         large = 2**56
