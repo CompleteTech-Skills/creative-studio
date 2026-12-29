@@ -5,6 +5,7 @@ from pathlib import Path
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 from PIL import Image
 
@@ -13,6 +14,18 @@ import silent_video as video
 
 
 class OrderedFrameHolds(unittest.TestCase):
+    def test_exposure_check_rejects_a_rounded_request_rate(self):
+        make_request = video.make_request
+
+        def rounded_request(source):
+            request = make_request(source)
+            request['source']['fps'] = {'numerator': 30, 'denominator': 1}
+            return request
+
+        with patch.object(video, 'make_request', side_effect=rounded_request):
+            with self.assertRaisesRegex(AssertionError, '1, 5.*1001, 5000'):
+                self.test_repeated_content_keeps_each_ordered_frame_and_its_exposure()
+
     def test_repeated_content_keeps_each_ordered_frame_and_its_exposure(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
@@ -63,10 +76,8 @@ class OrderedFrameHolds(unittest.TestCase):
                     decoded_colors.append(image.convert('RGB').getpixel((0, 0)))
             self.assertEqual(decoded_colors, authored_colors)
 
-            exposure = Fraction(len(inventory) * fps['denominator'], fps['numerator'])
-            self.assertEqual(exposure, Fraction(1001, 5000))
-            rate = Fraction(fps['numerator'], fps['denominator'])
-            self.assertEqual(Fraction(len(inventory), 1) / rate, exposure)
+            rate = video.fps_fraction(request['source']['fps'])
+            self.assertEqual(Fraction(len(inventory), 1) / rate, Fraction(1001, 5000))
 
             # Repeating a path aliases one source file and remains invalid;
             # repeated bytes at distinct paths above are valid frame holds.
