@@ -29,10 +29,18 @@ class SeededColorMaskTests(unittest.TestCase):
         self.assertEqual(mask.mode, 'L')
         self.assertEqual(mask.size, self.image.size)
         self.assertEqual(
-            [(x, y) for y in range(3) for x in range(7) if mask.getpixel((x, y))],
-            expected,
+            mask.tobytes(),
+            bytes(255 if (x, y) in expected else 0 for y in range(3) for x in range(7)),
         )
         self.assertEqual(self.image.tobytes(), self.original.tobytes())
+
+    def test_pixel_assertion_rejects_nonbinary_mask_values(self):
+        for value in (1, 254):
+            with self.subTest(value=value):
+                mask = Image.new('L', self.image.size, 0)
+                mask.putpixel((0, 0), value)
+                with self.assertRaises(AssertionError):
+                    self.assert_pixels(mask, [(0, 0)])
 
     def test_unseeded_selects_matching_opaque_pixels_in_both_regions(self):
         mask = decode_mask({'colors': self.selection}, self.image.size, image=self.image)
