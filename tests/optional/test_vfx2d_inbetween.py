@@ -334,10 +334,55 @@ class InbetweenTests(unittest.TestCase):
         for x in (0, 6):
             b.putpixel((x, 0), (100, 110, 120, 255))
         result = vfx2d_inbetween.interpolate(a, b, .5)
-        # The ends change from distance -3 to +1. Their midpoint is outside.
+        # The midpoint is outside the silhouette, so only common ink remains.
         for x in (0, 6):
-            self.assertEqual(result.getpixel((x, 0))[3], 0)
+            self.assertEqual(result.getpixel((x, 0)), (70, 80, 90, 1))
         self.assertEqual(result.getpixel((2, 0)), a.getpixel((2, 0)))
+        later = vfx2d_inbetween.interpolate(a, b, .8)
+        for x in (0, 6):
+            *rgb, alpha = later.getpixel((x, 0))
+            self.assertAlmostEqual(alpha, 1 + .7 * 254, delta=1)
+            self.assertEqual(tuple(rgb), (84, 94, 104))
+
+    def test_antialiased_overlap_reaches_full_foreground_inside_shape(self):
+        for fringe, narrow, wide, other_color in (
+            (32, 255, 255, (0, 0, 255)),
+            (1, 255, 255, (255, 0, 0)),
+            (96, 192, 224, (0, 0, 255)),
+            (96, 224, 192, (0, 0, 255)),
+        ):
+            a = Image.new('RGBA', (16, 9))
+            b = Image.new('RGBA', a.size)
+            ImageDraw.Draw(a).rectangle((6, 0, 8, 8), fill=(255, 0, 0, narrow))
+            ImageDraw.Draw(b).rectangle((2, 0, 12, 8), fill=(*other_color, wide))
+            for x in (5, 9):
+                ImageDraw.Draw(a).line((x, 0, x, 8), fill=(255, 0, 0, fringe))
+            for first, second in ((a, b), (b, a)):
+                with self.subTest(fringe=fringe, reverse=first is b):
+                    result = vfx2d_inbetween.interpolate(first, second, .5)
+                    for x, neighbor in ((5, 6), (9, 8)):
+                        self.assertEqual(result.getpixel((x, 4)), result.getpixel((neighbor, 4)))
+                        self.assertEqual(result.getpixel((x, 4))[3], (narrow + wide) // 2)
+                        # On the top row the outside canvas limits coverage to .5.
+                        self.assertAlmostEqual(result.getpixel((x, 0))[3],
+                                               .5 * fringe + .25 * (narrow + wide), delta=1)
+
+    def test_foreground_extension_ignores_faint_off_mask_color(self):
+        a = Image.new('RGBA', (8, 1))
+        b = Image.new('RGBA', a.size)
+        ImageDraw.Draw(a).line((3, 0, 5, 0), fill=(255, 0, 0, 255))
+        ImageDraw.Draw(b).line((0, 0, 5, 0), fill=(255, 0, 0, 255))
+        a.putpixel((2, 0), (0, 255, 0, 1))
+        # At x=0, the first filter sees .2 faint ink and the second .7
+        # solid ink. The faint and clear overlap is .06 out of .76 ink.
+        # The remaining weight extends solid red across the distance field.
+        coverage = .5 + .2 * -1.8 + .8 * .4
+        expected = 255 * coverage * (1 - .06 / .76) + .2 * .06
+        for first, second, t in ((a, b, .8), (b, a, .2)):
+            with self.subTest(reverse=first is b):
+                *rgb, alpha = vfx2d_inbetween.interpolate(first, second, t).getpixel((0, 0))
+                self.assertAlmostEqual(alpha, expected, delta=1)
+                self.assertEqual(tuple(rgb), (255, 0, 0))
 
     def test_aligned_edges_blend_without_extended_foreground_color(self):
         a = Image.new('RGBA', (12, 1))
@@ -477,6 +522,24 @@ class InbetweenTests(unittest.TestCase):
                 result = vfx2d_inbetween.interpolate(a, b, t)
                 self.assertAlmostEqual(result.getpixel((7, 0))[3], 127, delta=1)
 
+    def test_moving_threshold_crossing_does_not_fill_shared_clear_corners(self):
+        a = Image.new('RGBA', (16, 1))
+        b = Image.new('RGBA', a.size)
+        ink = (200, 40, 10)
+        for image, stroke in ((a, ((0, 255), (1, 127))),
+                              (b, ((9, 255), (10, 255), (11, 128)))):
+            for x, alpha in stroke:
+                image.putpixel((x, 0), (*ink, alpha))
+        # Motion is ten pixels. Only the edge fraction of each filter
+        # should contribute appreciable alpha at x=11.
+        for first, second in ((a, b), (b, a)):
+            for t in (.95, .97, .99):
+                with self.subTest(reverse=first is b, t=t):
+                    result = vfx2d_inbetween.interpolate(first, second, t if first is a else 1-t)
+                    *rgb, alpha = result.getpixel((11, 0))
+                    self.assertAlmostEqual(alpha, (1 - 10*(1-t)) * 128, delta=1)
+                    self.assertEqual(tuple(rgb), ink)
+
     def test_faint_mark_crosses_integer_sampling_on_both_axes(self):
         a = Image.new('RGBA', (12, 1))
         b = Image.new('RGBA', a.size)
@@ -579,6 +642,33 @@ class InbetweenTests(unittest.TestCase):
                     for x in (0, 2):
                         self.assertGreaterEqual(result.getpixel((x, 0))[3], 127)
                         self.assertLessEqual(result.getpixel((x, 0))[3], 128)
+
+    def test_isolated_threshold_crossing_keeps_common_mark(self):
+        a = Image.new('RGBA', (9, 1))
+        for x in (0, 8):
+            a.putpixel((x, 0), (255, 255, 255, 255))
+        a.putpixel((4, 0), (255, 0, 0, 127))
+        b = a.copy()
+        b.putpixel((4, 0), (255, 0, 0, 128))
+        for first, second in ((a, b), (b, a)):
+            for t in (.1, .5, .8, .95):
+                with self.subTest(reverse=first is b, t=t):
+                    result = vfx2d_inbetween.interpolate(first, second, t)
+                    *rgb, alpha = result.getpixel((4, 0))
+                    self.assertIn(alpha, (127, 128))
+                    self.assertEqual(tuple(rgb), (255, 0, 0))
+
+    def test_faint_excess_over_fallback_core_keeps_its_own_color(self):
+        a = Image.new('RGBA', (5, 1))
+        b = Image.new('RGBA', a.size)
+        for x in (1, 3):
+            a.putpixel((x, 0), (0, 255, 0, 255))
+        a.putpixel((2, 0), (255, 0, 0, 96))
+        b.putpixel((2, 0), (0, 0, 255, 64))
+        for first, second, t in ((a, b, .875), (b, a, .125)):
+            with self.subTest(reverse=first is b):
+                result = vfx2d_inbetween.interpolate(first, second, t)
+                self.assertEqual(result.getpixel((2, 0)), (45, 0, 210, 68))
 
     def test_isolated_marks_survive_faint_only_mask_change(self):
         a = Image.new('RGBA', (5, 1))
