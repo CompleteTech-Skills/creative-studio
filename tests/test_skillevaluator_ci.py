@@ -108,6 +108,12 @@ def formats(data, target=None):
     sarif = {'version': '2.1.0', 'runs': [
         {'tool': {'driver': {'name': 'SkillEvaluator', 'version': '1.5.0'}},
          'properties': {'status': data['overall_status']}, 'results': []}]}
+    if data['incomplete_scans']:
+        sarif['runs'][0]['invocations'] = [{
+            'executionSuccessful': False,
+            'toolExecutionNotifications': [{'descriptor': {'id': 'incomplete/' + tool}, 'level': 'error'}
+                                           for tool in data['incomplete_scans']],
+        }]
     for result in data['results']:
         md += f"### {markers[result['status']]} {result['validator']}\n"
     for row, finding in findings:
@@ -157,14 +163,22 @@ class SkillEvaluatorCI(unittest.TestCase):
     def test_workflow_uses_own_runner_and_scans_only_changes_to_itself(self):
         workflow = ADVISORY_WORKFLOW.read_text(encoding='utf-8')
         self.assertIn('runs-on: [self-hosted, linux, x64, cs-linux]', workflow)
-        self.assertIn('  pull_request:\n    paths:\n      - .github/workflows/skillevaluator.yml\n'
-                      '      - scripts/skillevaluator_ci.py\n  schedule:', workflow)
+        triggers = re.search(r'(?ms)^on:\n(.*?)^permissions:', workflow).group(1)
+        self.assertEqual(triggers.splitlines(), [
+            '  pull_request:', '    paths:', '      - .github/workflows/skillevaluator.yml',
+            '      - scripts/skillevaluator_ci.py', '  schedule:', "    - cron: '17 6 * * 1,4'",
+            '  workflow_dispatch:',
+        ])
         install = next(line.strip().removeprefix('run: ') for line in workflow.splitlines()
                        if line.strip().startswith('run: python -m pip install '))
         self.assertIn('skillevaluator[security]==1.5.0', shlex.split(install))
         self.assertIn('ref: 29deb79c358789b415f474922db81139fb5b1f3e', workflow)
         self.assertIn('SKILLEVALUATOR_CI_REDACTION:', workflow)
         self.assertIn('path: ${{ runner.temp }}/skillevaluator-reports/', workflow)
+        self.assertIn('permissions:\n  contents: read\n', workflow)
+        self.assertNotIn(': write', workflow)
+        self.assertNotIn('secrets.', workflow)
+        self.assertIn('if-no-files-found: error', workflow)
 
     def test_expected_validators_and_execution(self):
         full = report('full')
@@ -231,6 +245,18 @@ class SkillEvaluatorCI(unittest.TestCase):
             timestamped = md.replace('\n\n## Summary', '\n**Generated:** January 01, 2026 at 01:00 PM UTC\n\n## Summary')
             write_reports(directory, data, timestamped, sarif)
             ci.read_reports(directory, BASENAME, 0, 'security')
+            timestamped_sarif = copy.deepcopy(sarif)
+            timestamped_sarif['runs'][0]['invocations'] = [
+                {'executionSuccessful': True, 'endTimeUtc': '2026-01-01T13:00:00Z'}]
+            write_reports(directory, data, timestamped, timestamped_sarif)
+            ci.read_reports(directory, BASENAME, 0, 'security')
+            failed_invocation = copy.deepcopy(sarif)
+            failed_invocation['runs'][0]['invocations'] = [{'executionSuccessful': False}]
+            notification = copy.deepcopy(sarif)
+            notification['runs'][0]['invocations'] = [{
+                'executionSuccessful': True,
+                'toolExecutionNotifications': [{'level': 'error', 'message': {'text': 'scan failed'}}],
+            }]
             wrong_line = copy.deepcopy(sarif)
             wrong_line['runs'][0]['results'][1]['locations'][0]['physicalLocation']['region']['startLine'] = 7
             wrong_path = copy.deepcopy(sarif)
@@ -247,6 +273,8 @@ class SkillEvaluatorCI(unittest.TestCase):
                 (md.replace('tools/tool', 'other/tool', 1), sarif),
                 (md, wrong_line),
                 (md, wrong_path),
+                (timestamped, failed_invocation),
+                (timestamped, notification),
                 (md, formats(report())[1]),
             ]
             for index, (wrong_md, wrong_sarif) in enumerate(contradictions):
@@ -254,7 +282,8 @@ class SkillEvaluatorCI(unittest.TestCase):
                     write_reports(directory, data, wrong_md, wrong_sarif)
                     ci.read_reports(directory, BASENAME, 0, 'security')
 
-    def run_workflow(self, temp, full, *, full_code=0, full_md=None, source_tokens=()):
+    def run_workflow(self, temp, full, *, full_code=0, security_code=0, full_md=None,
+                     security_data=None, source_tokens=(), missing_suffix=None):
         summary = temp / 'summary'
         calls = []
         stdout, stderr = io.StringIO(), io.StringIO()
@@ -262,8 +291,12 @@ class SkillEvaluatorCI(unittest.TestCase):
         def run(cmd, **kwargs):
             calls.append((cmd, kwargs))
             is_full = '--skip' in cmd
-            write_reports(Path(cmd[-1]), full if is_full else report(), full_md if is_full else None)
-            return SimpleNamespace(returncode=full_code if is_full else 0)
+            output = Path(cmd[-1])
+            write_reports(output, full if is_full else (security_data or report()),
+                          full_md if is_full else None)
+            if missing_suffix:
+                (output / (BASENAME + missing_suffix)).unlink()
+            return SimpleNamespace(returncode=(full_code if is_full else security_code))
 
         with patch.dict(os.environ, {'RUNNER_TEMP': str(temp), 'GITHUB_STEP_SUMMARY': str(summary)}), \
              patch.object(ci, 'copy_security_tree'), patch.object(ci.subprocess, 'run', side_effect=run), \
@@ -283,9 +316,63 @@ class SkillEvaluatorCI(unittest.TestCase):
             status, calls, summary, _ = self.run_workflow(temp, report('full'), full_md=truncated)
             self.assertEqual(status, 1)
             self.assertEqual(len(calls), 2)
-            self.assertIn('security verdict: passed', summary)
+            self.assertIn('security verdict: completed', summary)
             self.assertIn('full: scan evidence could not be verified', summary)
             self.assertEqual([path.name for path in (temp / 'skillevaluator-reports').iterdir()], ['security'])
+
+    def test_completed_verdicts_commands_and_coverage_are_explicit(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            status, calls, summary, _ = self.run_workflow(Path(tmp), report('full'))
+            self.assertEqual(status, 0)
+            self.assertEqual(len(calls), 2)
+            full_command, security_command = [cmd for cmd, _ in calls]
+            self.assertEqual(Path(full_command[2]), Path.cwd().resolve())
+            self.assertEqual(Path(security_command[2]).name, 'hatch-pet')
+            self.assertTrue(Path(security_command[2]).is_relative_to(Path(tmp)))
+            for command in (full_command, security_command):
+                self.assertIn('--no-llm', command)
+                self.assertEqual(command[command.index('--profile') + 1], 'default')
+                self.assertEqual(command[command.index('-r') + 1], 'json,markdown,sarif')
+            self.assertEqual(full_command[full_command.index('--skip') + 1], 'security')
+            self.assertEqual(security_command[security_command.index('--checks') + 1], 'security')
+            self.assertIn('full verdict: completed', summary)
+            self.assertIn('security verdict: completed', summary)
+            self.assertIn('Scan coverage: complete for the stated scope', summary)
+            self.assertIn('examples/rig-3d', summary)
+            self.assertIn('examples/production-pilot', summary)
+            self.assertNotIn('passed', summary.lower())
+
+    def test_incomplete_security_coverage_is_reported_even_with_failed_verdict(self):
+        security = report()
+        row = result_for(security, ci.SECURITY)
+        row.update(status='failed', passed=False, incomplete_scans=['skillspector'],
+                   reported_incomplete_scans=['skillspector'])
+        security.update(overall_status='failed', overall_passed=False, incomplete_scans=['skillspector'])
+        with tempfile.TemporaryDirectory() as tmp:
+            status, _, summary, _ = self.run_workflow(
+                Path(tmp), report('full'), security_code=1, security_data=security)
+            self.assertEqual(status, 0)
+            self.assertIn('security verdict: failed; incomplete scanners: skillspector', summary)
+            self.assertIn('Scan coverage: incomplete', summary)
+            self.assertNotIn('passed', summary.lower())
+
+    def test_each_missing_report_format_fails_the_advisory_job(self):
+        for suffix in ('.json', '.md', '.sarif.json'):
+            with self.subTest(suffix=suffix), tempfile.TemporaryDirectory() as tmp:
+                status, _, summary, _ = self.run_workflow(
+                    Path(tmp), report('full'), missing_suffix=suffix)
+                self.assertEqual(status, 1)
+                self.assertIn('security: scan evidence could not be verified', summary)
+                self.assertIn('full: scan evidence could not be verified', summary)
+                self.assertIn('Scan coverage: unverified', summary)
+
+    def test_security_copy_limit_boundary(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / 'source'
+            root.mkdir()
+            (root / 'payload').write_bytes(b'12345')
+            with patch.object(ci, 'LIMIT', 5), self.assertRaisesRegex(ValueError, '64 MiB limit'):
+                ci.copy_security_tree(root, Path(tmp) / 'target')
 
     def test_exact_pin_audit_with_unsupported_declarations_is_advisory(self):
         data = report('full')
@@ -306,7 +393,9 @@ class SkillEvaluatorCI(unittest.TestCase):
             self.assertEqual(status, 0)
             self.assertIn('Unsupported declarations or metadata reported: 2', summary)
             self.assertIn('full verdict: incomplete', summary)
-            self.assertIn('security verdict: passed', summary)
+            self.assertIn('security verdict: completed', summary)
+            self.assertIn('Scan coverage: incomplete', summary)
+            self.assertNotIn('Scan coverage: complete', summary)
             artifact = temp / 'skillevaluator-reports' / 'full' / (BASENAME + '.json')
             self.assertIn('Synthetic advisory', artifact.read_text(encoding='utf-8'))
         dependency['legacy']['warnings'].append('requirements-delivery.txt: pip-audit returned a malformed JSON report; scan did not complete')

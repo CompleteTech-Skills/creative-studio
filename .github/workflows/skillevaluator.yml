@@ -50,7 +50,7 @@ jobs:
         with:
           name: skillevaluator-tier1-${{ github.sha }}
           path: ${{ runner.temp }}/skillevaluator-reports/
-          if-no-files-found: ignore
+          if-no-files-found: error
           retention-days: 30
       - name: Remove downloaded scanners
         if: always()

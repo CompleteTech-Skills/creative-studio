@@ -225,7 +225,17 @@ def sarif_evidence(sarif):
     if not isinstance(run['results'], list):
         raise ValueError('missing SARIF results')
     findings = Counter(json.dumps(finding, sort_keys=True) for finding in run['results'])
-    return driver['name'], driver['version'], run['properties']['status'], findings
+    # With timestamps off the pinned exporter omits a successful invocation,
+    # but always records incomplete scanners, even when findings also fail the run.
+    invocations = run.get('invocations', [{'executionSuccessful': True}])
+    if not isinstance(invocations, list) or len(invocations) != 1:
+        raise ValueError('invalid SARIF invocations')
+    invocation = invocations[0]
+    successful = invocation['executionSuccessful']
+    notifications = invocation.get('toolExecutionNotifications', [])
+    if type(successful) is not bool or not isinstance(notifications, list):
+        raise ValueError('invalid SARIF execution evidence')
+    return driver['name'], driver['version'], run['properties']['status'], findings, successful, notifications
 
 
 def read_reports(directory, basename, code, scan, target=None):
@@ -319,6 +329,7 @@ def main():
              'Full repository: Tier 1 checks except security. Security: copy excluding examples/rig-3d and examples/production-pilot.',
              'LLM checks are disabled. Findings are advisory. See the artifact for redacted findings and publication eligibility.']
     failures = []
+    coverage = {}
     try:
         runner_temp = Path(os.environ['RUNNER_TEMP'])
         reports = runner_temp / 'skillevaluator-reports'
@@ -341,7 +352,9 @@ def main():
                     result = subprocess.run(cmd, check=False, stdin=subprocess.DEVNULL,
                                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
                     data = read_reports(out, REPORT, result.returncode, name, target)
-                    lines.append(f"- {name} verdict: {data['overall_status']}; incomplete scanners: "
+                    coverage[name] = data['incomplete_scans']
+                    verdict = 'completed' if data['overall_status'] == 'passed' else data['overall_status']
+                    lines.append(f"- {name} verdict: {verdict}; incomplete scanners: "
                                  f"{', '.join(data['incomplete_scans']) or 'none reported'}.")
                     if name == 'full':
                         risk = next(r for r in data['results'] if r['validator'] == RISK)
@@ -367,6 +380,12 @@ def main():
         failures.append('setup')
         lines.append('- Scan setup failed.')
     finally:
+        if coverage.keys() != {'full', 'security'}:
+            lines.append('- Scan coverage: unverified')
+        elif any(coverage.values()):
+            lines.append('- Scan coverage: incomplete')
+        else:
+            lines.append('- Scan coverage: complete for the stated scope')
         with open(os.environ['GITHUB_STEP_SUMMARY'], 'a', encoding='utf-8') as summary:
             summary.write('\n'.join(lines) + '\n')
     if failures:
