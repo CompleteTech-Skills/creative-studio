@@ -271,6 +271,45 @@ function applyLocalRing(primary, start) {
   primary.quaternion.fromArray(start.local.rotation)
     .multiply(new THREE.Quaternion().setFromAxisAngle(axis, facing < 0 ? -angle : angle)).normalize();
 }
+function pivotOffset(primaryId, id) {
+  // Form both positions below their common ancestor, before its potentially
+  // very large world translation can erase their separation.
+  const ancestors = new Set();
+  for (let object = objects.get(primaryId).parent; object; object = object.parent) ancestors.add(object);
+  let common = objects.get(id).parent;
+  while (common && !ancestors.has(common)) common = common.parent;
+  if (!common) return null;
+  function relative(identifier) {
+    let object = objects.get(identifier), matrix = new THREE.Matrix4(), magnitude = 0;
+    while (object !== common) {
+      const nodeId = object?.[editorNode], node = nodes.get(nodeId);
+      // Authored transforms cannot reproduce constrained, attached or pivoted nodes.
+      if (!node || Object.hasOwn(nativeTransformReadonly, nodeId)) return null;
+      const t = node.transform;
+      const local = new THREE.Matrix4().compose(new THREE.Vector3().fromArray(t.translation),
+        new THREE.Quaternion().fromArray(t.rotation), new THREE.Vector3().fromArray(t.scale));
+      matrix.premultiply(local);
+      magnitude = magnitude * new THREE.Matrix3().setFromMatrix4(local).elements.reduce((a, x) => a + Math.abs(x), 0) +
+        new THREE.Vector3().fromArray(t.translation).length();
+      object = object.parent;
+    }
+    return { position: new THREE.Vector3().setFromMatrixPosition(matrix), magnitude };
+  }
+  const a = relative(primaryId), b = relative(id);
+  if (!a || !b) return null;
+  const bound = 64 * Number.EPSILON * (a.magnitude + b.magnitude);
+  const offset = b.position.clone().sub(a.position);
+  if (!offset.toArray().every(Number.isFinite) || offset.toArray().some((value, i) =>
+    Math.abs(value) <= bound && (value !== 0 || a.position.getComponent(i) !== 0))) return null;
+  const basis = new THREE.Matrix3().setFromMatrix4(common.matrixWorld);
+  const components = offset.toArray(), terms = basis.elements;
+  offset.applyMatrix3(basis);
+  if (offset.toArray().some((value, row) => {
+    const size = components.reduce((sum, component, col) => sum + Math.abs(component * terms[col * 3 + row]), 0);
+    return !Number.isFinite(value) || !Number.isFinite(size) || (size > 0 && Math.abs(value) <= 64 * Number.EPSILON * size);
+  })) return null;
+  return offset;
+}
 function dragTransforms(current) {
   const primary = objects.get(current.primary);
   if (!primary || (current.primaryObject && primary !== current.primaryObject)) return null;
@@ -286,7 +325,6 @@ function dragTransforms(current) {
   // absolute world position can round away motion under a distant parent.
   const delta = worldRotation ? worldRotationDelta(primary, start) :
     primary.matrixWorld.clone().setPosition(0, 0, 0).multiply(start.world.clone().setPosition(0, 0, 0).invert());
-  const pivot = new THREE.Vector3().setFromMatrixPosition(start.world);
   const transforms = new Map();
   for (const [id, record] of current.records) {
     if (transformReason(id)) return null;
@@ -305,7 +343,8 @@ function dragTransforms(current) {
       continue;
     }
     if (id !== current.primary) {
-      const fromPivot = new THREE.Vector3().setFromMatrixPosition(record.world).sub(pivot);
+      const fromPivot = current.offsets.get(id);
+      if (!fromPivot) return null;
       position.add(fromPivot.clone().applyMatrix4(delta).sub(fromPivot).applyMatrix3(toLocal));
     }
     const matrix = parentInverse.multiply(delta).multiply(record.world.clone().setPosition(0, 0, 0)).setPosition(position);
@@ -430,7 +469,10 @@ async function commit(commands) {
     if (displayed === false) return;
     $("status").textContent = "Saved revision " + revision;
   } catch (error) {
-    if (currentSnapshot === acknowledged) clearPreview();
+    if (currentSnapshot === acknowledged) {
+      clearPreview();
+      buildCollections();
+    }
     await refreshAfterRejection(error);
   } finally {
     saving = false;
@@ -1659,6 +1701,7 @@ function initialize() {
                 },
               ]),
           ),
+          offsets: new Map(roots().filter(id => id !== primary).map(id => [id, pivotOffset(primary, id)])),
         };
       } else if (drag) {
         const current = drag;

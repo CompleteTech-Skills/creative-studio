@@ -32,7 +32,7 @@ class EditorNativeStateTests(unittest.TestCase):
         document = graph.document()
         mesh = next(n for n in document['nodes'] if n['id'] == 'mesh')
         root = next(n for n in document['nodes'] if n['id'] == 'root')
-        if mode in ('collection-hidden', 'collection-editor-hidden', 'inherited-lock'):
+        if mode in ('collection-hidden', 'collection-editor-hidden', 'collection-visible', 'inherited-lock'):
             document['collections'] = [dict(id='actors', name='Actors', visible=mode != 'collection-hidden',
                 editor_visible=mode != 'collection-editor-hidden', locked=mode == 'inherited-lock')]
             (root if mode == 'inherited-lock' else mesh)['collections'] = ['actors']
@@ -54,6 +54,13 @@ class EditorNativeStateTests(unittest.TestCase):
             peer = deepcopy(mesh)
             peer.update(id='peer', name='Peer mesh')
             peer['transform']['translation'] = [1, 0, 2]
+            document['nodes'].append(peer)
+        elif mode == 'rounded-rotation':
+            root['transform'].update(translation=[2**29, 0, 0], scale=[2**-25] * 3)
+            mesh['transform']['translation'] = [0, 0, 0]
+            peer = deepcopy(mesh)
+            peer.update(id='peer', name='Peer mesh')
+            peer['transform']['translation'] = [1, 0, 0]
             document['nodes'].append(peer)
         elif mode == 'multi-drag':
             root['transform']['scale'] = [2, 1, 1]
@@ -239,6 +246,33 @@ class EditorNativeStateTests(unittest.TestCase):
                 finally:
                     server.shutdown()
                     thread.join(timeout=5)
+
+    @unittest.skipUnless(os.environ.get('HATCH_EDITOR_BROWSER_TEST') == '1', 'Enable actual browser proof explicitly.')
+    def test_multi_rotation_preserves_separation_lost_in_world_rounding(self):
+        from playwright.sync_api import expect
+
+        with self.open_editor('rounded-rotation') as (page, repository):
+            page.locator('[data-id="peer"]').click(modifiers=['Shift'])
+            page.select_option('#tool', 'rotate')
+            page.evaluate("""async () => {
+                const THREE = await import('/vendor/build/three.module.min.js');
+                const {gizmo, objects} = hatchEditor;
+                if (gizmo.object !== objects.get('mesh')) throw Error('Unexpected primary');
+                gizmo.dragging = true;
+                gizmo.object.quaternion.setFromAxisAngle(new THREE.Vector3(0, 0, 1), Math.PI / 2);
+                gizmo.dispatchEvent({type: 'objectChange'});
+                gizmo.dragging = false;
+            }""")
+            expect(page.locator('#status')).to_have_text('Saved revision 1')
+            saved = EditorRepository(repository.root).snapshot()
+            for identifier, expected in [('mesh', [0, 0, 0]), ('peer', [0, 1, 0])]:
+                node = next(n for n in saved['scene']['nodes'] if n['id'] == identifier)
+                np.testing.assert_allclose(node['transform']['translation'], expected, atol=1e-12)
+            page.reload()
+            page.wait_for_function('() => window.editorReady')
+            for identifier, expected in [('mesh', [0, 0, 0]), ('peer', [0, 1, 0])]:
+                actual = page.evaluate("id => hatchEditor.snapshot.scene.nodes.find(n => n.id === id).transform.translation", identifier)
+                np.testing.assert_allclose(actual, expected, atol=1e-12)
 
     @unittest.skipUnless(os.environ.get('HATCH_EDITOR_BROWSER_TEST') == '1', 'Enable actual browser proof explicitly.')
     def test_partial_edits_preserve_rounded_local_offset_on_reopen(self):
@@ -528,6 +562,30 @@ class EditorNativeStateTests(unittest.TestCase):
         self.assertEqual(reopened['revision'], 3)
         self.assertEqual(next(node['transform']['translation'][0] for node in reopened['scene']['nodes']
                               if node['id'] == 'mesh'), 5)
+
+    @unittest.skipUnless(os.environ.get('HATCH_EDITOR_BROWSER_TEST') == '1', 'Enable actual native-state browser proof explicitly.')
+    def test_offline_collection_rejection_restores_control_before_failed_refresh(self):
+        from playwright.sync_api import expect
+
+        with self.open_editor('collection-visible') as (page, repository):
+            control = page.locator('#collections input')
+            expect(control).to_be_checked()
+            attempts = []
+            def abort_api(route):
+                attempts.append((route.request.method, route.request.url))
+                route.abort()
+            page.route('**/api/**', abort_api)
+            control.uncheck()
+            expect(page.locator('#status')).to_contain_text('Showing last acknowledged revision')
+            expect(page.locator('#collections input')).to_be_checked()
+            self.assertTrue(page.evaluate("hatchEditor.objects.get('mesh').visible"))
+            self.assertTrue(any(method == 'POST' and url.endswith('/api/commands') for method, url in attempts))
+            self.assertTrue(any(method == 'GET' and url.endswith('/api/snapshot') for method, url in attempts))
+            self.assertEqual(repository.snapshot()['revision'], 0)
+            page.unroute('**/api/**', abort_api)
+            page.locator('#collections input').uncheck()
+            expect(page.locator('#status')).to_have_text('Saved revision 1')
+            self.assertFalse(repository.snapshot()['scene']['collections'][0]['visible'])
 
     @unittest.skipUnless(os.environ.get('HATCH_EDITOR_BROWSER_TEST') == '1', 'Enable actual native-state browser proof explicitly.')
     def test_collection_control_saves_effective_visibility_without_overwriting_authored_flag(self):
