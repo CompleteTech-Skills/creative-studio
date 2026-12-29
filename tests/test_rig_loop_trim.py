@@ -379,6 +379,51 @@ class RootMotionTests(unittest.TestCase):
         self.assertEqual(restored, self.clip)
         self.assertEqual(evaluate_animation(self.rig, restored, 1.)['root_motion'], [0., 1., 3.])
 
+    def test_root_hinge_lock_refuses_horizontal_travel_in_both_directions(self):
+        hinge = dict(schema_version=1, id='root-hinge', bone=self.root, type='hinge',
+                     minimum=-1., maximum=1., lock_translation_scale=True)
+        cases = (
+            (.5, [1., 0., 0.], dict(interpolation='LINEAR', times=[0., 1.],
+                                    values=[[0., 0., 0.], [2., 0., 0.]])),
+            (.5, [0., 0., 2.], dict(interpolation='STEP', times=[0., .5, 1.],
+                                    values=[[0., 0., 0.], [0., 0., 2.], [0., 0., 0.]])),
+            (.5, [0., 0., 2.], dict(interpolation='CUBICSPLINE', times=[0., 1.],
+                                    values=[[0., 0., 0.], [0., 0., 0.]],
+                                    out_tangents=[[0., 0., 8.], [0., 0., 0.]],
+                                    in_tangents=[[0., 0., 0.], [0., 0., -8.]])),
+        )
+        for time, expected, samples in cases:
+            clip = dict(self.clip, tracks=[dict(self.track, **samples)])
+            self.rig.manifest['controllers']['constraints'] = []
+            stationary, motion = extract_root_motion(self.rig, clip)
+            self.rig.manifest['controllers']['constraints'] = [hinge]
+            with self.subTest(interpolation=samples['interpolation']):
+                raw = evaluate_animation(self.rig, clip, time, constraints=False)
+                played = evaluate_animation(self.rig, clip, time)
+                self.assertEqual(raw['root_motion'], expected)
+                self.assertEqual(played['root_motion'], [0., 0., 0.])
+                for convert, args in ((extract_root_motion, (clip,)),
+                                      (restore_root_motion, (stationary, motion))):
+                    with self.subTest(convert=convert.__name__):
+                        with self.assertRaises(RigError) as caught:
+                            convert(self.rig, *args)
+                        self.assertEqual(caught.exception.report['code'], 'RIG_ROOT_MOTION_LIMIT')
+
+    def test_hinges_leave_unaffected_travel_convertible(self):
+        hinge = dict(schema_version=1, id='hinge', bone=self.root, type='hinge',
+                     minimum=-1., maximum=1.)
+        for options in ({}, {'lock_translation_scale': False},
+                        {'bone': 'b1', 'lock_translation_scale': True}):
+            with self.subTest(options=options):
+                self.rig.manifest['controllers']['constraints'] = [dict(hinge, **options)]
+                stationary, motion = extract_root_motion(self.rig, self.clip)
+                self.assertEqual(restore_root_motion(self.rig, stationary, motion), self.clip)
+
+        self.rig.manifest['controllers']['constraints'] = [dict(hinge, lock_translation_scale=True)]
+        self.track.update(times=[0., 1.], values=[[2., 0., 3.], [2., 1., 3.]])
+        stationary, motion = extract_root_motion(self.rig, self.clip)
+        self.assertEqual(restore_root_motion(self.rig, stationary, motion), self.clip)
+
     def test_fixed_aim_refuses_travel_in_both_directions(self):
         self.track.update(times=[0., 1.], values=[[0., 0., 0.], [1., 1., 0.]])
         stationary, motion = extract_root_motion(self.rig, self.clip)

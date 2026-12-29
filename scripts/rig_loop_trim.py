@@ -7,7 +7,8 @@ Tangents are derivatives per second, matching native cubic interpolation.
 Contacts need time-varying target rebasing and are deliberately refused.
 Fixed aim points also require rebasing when horizontal travel changes.
 Travel on a limited root axis is refused because playback clamps it after
-interpolation and loop accumulation.
+interpolation and loop accumulation. A root hinge that locks translation
+and scale also prevents horizontal travel by restoring the rest translation.
 Looping clips with net vertical travel are also refused: in-place playback
 does not accumulate any cycle displacement.
 Exact loop durations must keep the same cycle boundaries when saved as JSON.
@@ -81,9 +82,14 @@ def _check_embedded_track(rig, clip, track):
             if c['type'] == 'aim' and 'target' not in c:
                 require(not moving, 'RIG_ROOT_MOTION_AIM',
                         'Horizontal root motion conversion cannot rebase fixed aim points.')
-            if c['type'] == 'translation' and c['bone'] == rig.skeleton['root']:
+            if c['bone'] != rig.skeleton['root']:
+                continue
+            if c['type'] == 'translation':
                 require(moving.isdisjoint(c.get('axes', [0, 1, 2])), 'RIG_ROOT_MOTION_LIMIT',
                         'Cannot convert root motion along a translation-limited axis.')
+            elif c['type'] == 'hinge' and c.get('lock_translation_scale', False):
+                require(not moving, 'RIG_ROOT_MOTION_LIMIT',
+                        'Cannot convert horizontal root motion when a hinge locks root translation.')
     if clip['loop']:
         start = evaluate_track(track, 0)[1]
         end = evaluate_track(track, clip['duration'])[1]
