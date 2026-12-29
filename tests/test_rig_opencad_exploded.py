@@ -336,6 +336,63 @@ class ExplodedTests(unittest.TestCase):
                 self.assertEqual(dx - 1, gap)
                 self.assertGreaterEqual(x + dx - (x + 1), clearance)
 
+    def test_retry_when_only_exact_gap_is_short(self):
+        x = 2.0**55
+        largest = sys.float_info.max
+        unit = math.ulp(largest)
+        cases = (
+            ((x - 16, x - 8), (x - 12, x - 8), 3 + 2**-51, 7.0),
+            ((largest - 4 * unit, largest - 2 * unit),
+             (largest - 3 * unit, largest - 2 * unit),
+             0.75 * unit + math.ulp(1.75 * unit) / 2, 1.75 * unit),
+        )
+        for wall, part, clearance, first in cases:
+            for sign, axis in itertools.product((1, -1), (False, True)):
+                with self.subTest(wall=wall, sign=sign, explicit_axis=axis):
+                    def box(bounds):
+                        lo, hi = sorted(sign * face for face in bounds)
+                        return [[lo, 0, 0], [hi, 1, 1]]
+
+                    parts = [{"id": "wall", "bounds": box(wall)},
+                             {"id": "part", "bounds": box(part)}]
+                    if axis:
+                        parts[1]["axis"] = [sign, 0, 0]
+                    result = explode(parts, clearance=clearance)
+                    travel = sign * result["offsets"]["part"][0]
+                    self.assertEqual(travel, math.nextafter(first, math.inf))
+                    low, high = (face + travel for face in part)
+                    self.assertTrue(math.isfinite(high))
+                    self.assertLess(low, high)
+                    self.assertGreaterEqual(Fraction(low) - Fraction(wall[1]), clearance)
+                    self.assertGreaterEqual(Fraction(part[0]) + Fraction(travel) - Fraction(wall[1]),
+                                            clearance)
+                    self.assertEqual(result["unresolved"], [])
+
+    def test_retry_uses_exact_limiting_leaf_with_inherited_offset(self):
+        x = 2**55
+
+        def box(lo, hi, bottom, top):
+            return [[-x + lo, bottom, 0], [-x + hi, top, 1]]
+
+        parts = [
+            {"id": "anchor", "bounds": [[-x - 104, 0, 0], [-96, 12, 1]]},
+            {"id": "outer", "bounds": box(-96, 16, 0, 12), "axis": [1, 0, 0]},
+            {"id": "wall", "parent": "outer", "bounds": box(-96, -79, 10, 12)},
+            {"id": "group", "parent": "outer", "bounds": box(-87, 16, 0, 5), "axis": [1, 0, 0]},
+            {"id": "fixed", "parent": "group", "bounds": box(-72, 8, 0, 2)},
+            {"id": "exact", "parent": "group", "bounds": box(-52, 16, 0, 2), "axis": [-36, 10, 0]},
+            {"id": "rounded", "parent": "group", "bounds": box(-87, 4, 4, 5)},
+        ]
+        # Moving "exact" up brings the group into the wall. At travel 17,
+        # "exact" gives an exact gap of 7 and "rounded" gives a rounded gap
+        # of 8. Advancing the exact leaf's offset needs travel 20 instead of 24.
+        result = explode(parts, clearance=8)
+        offsets = result["offsets"]
+        self.assertEqual(offsets["wall"][0], x + 8)
+        self.assertEqual(offsets["group"][0], x + 32)
+        self.assertEqual(offsets["exact"], [x - 8, 10, 0])
+        self.assertEqual(result["unresolved"], [])
+
     def test_rounded_faces_after_group_translation(self):
         parts = [
             {"id": "wall", "bounds": [[0, 0, 0], [1e8, 1, 1]]},

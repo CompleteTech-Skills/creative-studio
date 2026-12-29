@@ -170,10 +170,12 @@ def explode(parts, factor=1.0, *, clearance=0.01, max_moves=10000):
                 all(a[0][i].exact < b[1][i].exact and
                     b[0][i].exact < a[1][i].exact for i in range(3)))
 
-    def has_clearance(left, right):
+    def rounded_gap(left, right):
         # Float subtraction can round a short gap up to the clearance.
-        return (Fraction(right.rounded) - Fraction(left.rounded) >= clearance and
-                right.exact - left.exact >= clearance)
+        return Fraction(right.rounded) - Fraction(left.rounded)
+
+    def has_clearance(left, right):
+        return rounded_gap(left, right) >= clearance and right.exact - left.exact >= clearance
 
     def separated(a, b):
         return any(has_clearance(a[1][i], b[0][i]) or
@@ -215,8 +217,7 @@ def explode(parts, factor=1.0, *, clearance=0.01, max_moves=10000):
                         high, low = left[1][i], right[0][i]
                         # The rounded faces may already be apart even when
                         # the exact boxes overlap. Travel must cover both.
-                        depth = max(Fraction(high.rounded) - Fraction(low.rounded),
-                                    high.exact - low.exact)
+                        depth = max(rounded_gap(low, high), high.exact - low.exact)
                         distance = (depth + clearance) / abs(component)
                         distances.append((distance, i))
                     distance, axis = min(distances)
@@ -241,34 +242,43 @@ def explode(parts, factor=1.0, *, clearance=0.01, max_moves=10000):
                             # Allow up to one extra clearance along the limiting axis.
                             limit = min(distance + clearance / abs(component),
                                         Fraction(sys.float_info.max))
-                        if distance >= limit:
+                        if distance >= limit or not retries_left:
                             break
-                        face = moved[side][axis].rounded
-                        target = math.nextafter(face, outward)
                         # A shorter move can still round outward. Reserve the
                         # final attempt for the largest allowed distance.
-                        if retries_left == 1 or not math.isfinite(target):
+                        if retries_left == 1:
                             distance = limit
                             continue
-                        # Measure from each limiting leaf's converted bound
-                        # before rounding the sum with its inherited offset.
+                        face = moved[side][axis]
+                        left, right = (a[1][axis], face) if side == 0 else (face, a[0][axis])
+                        target = None
+                        if rounded_gap(left, right) < clearance:
+                            target = math.nextafter(face.rounded, outward)
+                            if not math.isfinite(target):
+                                distance = limit
+                                continue
+                        exact_short = right.exact - left.exact < clearance
                         rounded_distance = float(distance)
                         travel = (math.nextafter(rounded_distance, math.inf)
                                   if rounded_distance <= distance else rounded_distance)
                         bound = "lo" if side == 0 else "hi"
                         for leaf in leaves[key]:
-                            origin = float(nodes[leaf][bound][axis])
+                            origin = nodes[leaf][bound][axis]
                             total = proposed[leaf][axis]
-                            if origin + total == face:
-                                inherited = offsets[leaf][axis]
-                                start = Fraction(origin) + Fraction(inherited)
-                                # A large inherited offset can absorb the face change.
-                                next_total = math.nextafter(total, outward)
-                                if not math.isfinite(next_total):
-                                    travel = limit
-                                    break
-                                travel = max(travel, (Fraction(target) - start) / component,
-                                             (Fraction(next_total) - Fraction(inherited)) / component)
+                            rounds_to_face = target is not None and float(origin) + total == face.rounded
+                            sets_exact_face = exact_short and Fraction(origin) + Fraction(total) == face.exact
+                            if not (rounds_to_face or sets_exact_face):
+                                continue
+                            inherited = Fraction(offsets[leaf][axis])
+                            if rounds_to_face:
+                                start = Fraction(float(origin)) + inherited
+                                travel = max(travel, (Fraction(target) - start) / component)
+                            # A large inherited offset can absorb a step in travel.
+                            next_total = math.nextafter(total, outward)
+                            if not math.isfinite(next_total):
+                                travel = limit
+                                break
+                            travel = max(travel, (Fraction(next_total) - inherited) / component)
                         distance = Fraction(min(travel, limit))
                     if not separated(a, moved):
                         raise ValueError('requested clearance cannot be achieved after rounding')
