@@ -111,12 +111,18 @@ class LayeredAlphaWorkflowTests(unittest.TestCase):
                                 alpha='premultiplied', output_alpha='premultiplied')
         self.assertImageClose(left_premul, expected_premul)
 
-        # Reversing foreground and background order is observably different.
-        reversed_order = composite(middle, foreground, matte, top_effect,
+        # Isolate layer order by using the same full coverage and opacity in both calls.
+        forward_order = composite(foreground, middle, identity_matte, identity_effect,
                                   alpha='straight', output_alpha='straight')
+        reversed_order = composite(middle, foreground, identity_matte, identity_effect,
+                                  alpha='straight', output_alpha='straight')
+        self.assertImageClose(forward_order, over_oracle(
+            foreground, middle, identity_matte, 1.0)[0])
+        self.assertImageClose(reversed_order, over_oracle(
+            middle, foreground, identity_matte, 1.0)[0])
         self.assertGreater(max(abs(a - b)
-                               for a, b in zip(reversed_order[0][0],
-                                               over_oracle(foreground, middle, matte, opacity)[0][0][0])),
+                               for a, b in zip(reversed_order[0][0][:3],
+                                               forward_order[0][0][:3])),
                            0.1)
         self.assertEqual(mid_bottom[0][1], [0.0, 0.0, 0.0, 0.0])
 
