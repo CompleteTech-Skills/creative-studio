@@ -17,6 +17,7 @@ from pathlib import Path
 import re
 import stat
 import time
+from types import MappingProxyType
 from typing import Any, Protocol, TypedDict
 import uuid
 
@@ -24,9 +25,11 @@ from portable_paths import existing_relative
 from rig_errors import RigError, RoundedJsonInteger, atomic_json, decode_json, job_lock, object_hash, timestamp
 
 RESOURCES = ('cpu', 'blender', 'preview', 'archive', 'io', 'hash', 'index')
-DEFAULT_LIMITS = dict(cpu=2, blender=1, preview=1, archive=1, io=2, hash=2, index=1,
-                     runtime_seconds=300, attempts=3, jobs=4096, journal_bytes=1048576,
-                     stage_bytes=268435456, stage_files=4096)
+DEFAULT_LIMITS = MappingProxyType(dict(
+    cpu=2, blender=1, preview=1, archive=1, io=2, hash=2, index=1,
+    runtime_seconds=300, attempts=3, jobs=4096, journal_bytes=1048576,
+    stage_bytes=268435456, stage_files=4096,
+))
 ACTIVE = {'running', 'staged', 'verified', 'publishing'}
 STATUSES = {'queued', 'interrupted', 'running', 'staged', 'verified', 'publishing',
             'published', 'failed', 'cancelled'}
@@ -331,7 +334,7 @@ class JobContext:
 class JobManager:
     def __init__(self, root: str | Path, *, limits: dict | None = None, create: bool = False):
         self.root = _safe_tree(root)
-        self.limits = _limits(limits)
+        requested_limits = _limits(limits)
         if create:
             if self.root.exists() and not self.root.is_dir():
                 fail('PATH', 'Job store root must be a directory.')
@@ -351,7 +354,7 @@ class JobManager:
             if not config.exists():
                 if not create:
                     fail('CORRUPT', 'Job store has no durable resource configuration.')
-                atomic_json(config, {'schema_version': 1, 'limits': self.limits})
+                atomic_json(config, {'schema_version': 1, 'limits': requested_limits})
             try:
                 if not config.is_file() or config.stat().st_nlink != 1 or config.stat().st_size > 4096:
                     fail('CORRUPT', 'Invalid job resource configuration file.')
@@ -362,9 +365,14 @@ class JobManager:
                 actual = _saved_limits(saved['limits'])
             except (OSError, ValueError, TypeError) as exc:
                 raise RigError('ASSET_JOB_CORRUPT', 'Cannot read job resource configuration.') from exc
-            if limits is not None and self.limits != actual:
+            if limits is not None and requested_limits != actual:
                 fail('LIMIT', 'Resource configuration is immutable; reopen with the stored limits.')
-            self.limits = actual
+            self._limits = MappingProxyType(actual)
+
+    @property
+    def limits(self) -> dict:
+        """Return a copy of the durable store limits."""
+        return self._limits.copy()
 
     def _path(self, identifier):
         return _safe_tree(self.root / 'records' / (_identifier(identifier) + '.json'))
@@ -376,11 +384,11 @@ class JobManager:
         path = self._path(identifier)
         try:
             info = path.lstat()
-            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_size > self.limits['journal_bytes']:
+            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_size > self._limits['journal_bytes']:
                 fail('CORRUPT', 'Job record is not a bounded owned regular file.')
             with path.open('rb') as source:
-                data = source.read(self.limits['journal_bytes'] + 1)
-            record = decode_json(data, max_bytes=self.limits['journal_bytes'], mark_rounded_integers=True)
+                data = source.read(self._limits['journal_bytes'] + 1)
+            record = decode_json(data, max_bytes=self._limits['journal_bytes'], mark_rounded_integers=True)
         except (OSError, ValueError, RecursionError) as exc:
             raise RigError('ASSET_JOB_RECORD', 'Cannot load the requested job record.') from exc
         required = set(JobRecord.__annotations__)
@@ -410,21 +418,21 @@ class JobManager:
             valid = False
         if not valid:
             fail('CORRUPT', 'Job journal identity, parameters, state or resource contract is invalid.')
-        record['attempts'] = _saved_count(record['attempts'], self.limits['attempts'])
-        record['sequence'] = _saved_count(record['sequence'], self.limits['jobs'] - 1)
+        record['attempts'] = _saved_count(record['attempts'], self._limits['attempts'])
+        record['sequence'] = _saved_count(record['sequence'], self._limits['jobs'] - 1)
         record['limits'] = _saved_limits(record['limits'])
-        if record['limits'] != self.limits:
+        if record['limits'] != self._limits:
             fail('CORRUPT', 'Job limits differ from the durable store configuration.')
         for field in ('parameters', 'verified', 'receipt', 'error'):
             if record[field] is not None:
                 _plain_floats(record[field])
         if record['staged'] is not None:
             _plain_floats(record['staged']['data'])
-        _json(record, self.limits['journal_bytes'])
+        _json(record, self._limits['journal_bytes'])
         return record
 
     def _admit(self, record, *, reserve_receipt=False):
-        limit = self.limits['journal_bytes']
+        limit = self._limits['journal_bytes']
         # Each extra JSON node requires at least one byte in the indented receipt.
         reserve = min(16384, limit // 4) if reserve_receipt else 0
         _json(record, limit - reserve, max_nodes=65536 - reserve, persisted=True)
@@ -475,8 +483,8 @@ class JobManager:
         known = {}
         with os.scandir(_safe_tree(self.root / 'records')) as paths:
             for index, entry in enumerate(paths):
-                if (len(known) >= self.limits['jobs']
-                        or index >= self.limits['jobs'] + MAX_ATOMIC_TEMPORARIES):
+                if (len(known) >= self._limits['jobs']
+                        or index >= self._limits['jobs'] + MAX_ATOMIC_TEMPORARIES):
                     break
                 path = Path(entry.path)
                 if path.suffix == '.json' and _valid_job_id(path.stem):
@@ -496,14 +504,14 @@ class JobManager:
         with os.scandir(_safe_tree(self.root / 'records')) as paths:
             for entry in paths:
                 entries += 1
-                if entries > self.limits['jobs'] + MAX_ATOMIC_TEMPORARIES:
+                if entries > self._limits['jobs'] + MAX_ATOMIC_TEMPORARIES:
                     fail('LIMIT', 'Job store exceeds its directory entry ceiling.')
                 path = Path(entry.path)
                 temporary = _ATOMIC_TEMP.fullmatch(path.name)
                 if temporary and _valid_job_id(temporary.group(1)):
                     info = _safe_tree(path).lstat()
                     if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
-                        or info.st_size > self.limits['journal_bytes']
+                        or info.st_size > self._limits['journal_bytes']
                         or (os.name != 'nt' and (info.st_uid != os.geteuid() or info.st_mode & 0o077))):
                         fail('CORRUPT', 'Atomic journal temporary is not a bounded private regular file.')
                     temporaries += 1
@@ -513,7 +521,7 @@ class JobManager:
                     continue
                 if path.suffix != '.json' or not _valid_job_id(path.stem):
                     fail('CORRUPT', 'Unexpected file in the job record inventory.')
-                if len(result) >= self.limits['jobs']:
+                if len(result) >= self._limits['jobs']:
                     fail('LIMIT', 'Job store exceeds its record ceiling.')
                 cached = known.get(path.stem)
                 if cached and cached[0] == self._stamp(path.lstat()):
@@ -539,7 +547,7 @@ class JobManager:
         estimates = {} if estimates is None else dict.copy(estimates)
         if any(not isinstance(k, str) or not _number(v, 0, 2**53) for k, v in estimates.items()):
             fail('ESTIMATE', 'Resource estimates must contain finite nonnegative measurements.')
-        parameters = _json(parameters, self.limits['journal_bytes'] // 4, snapshot=True)
+        parameters = _json(parameters, self._limits['journal_bytes'] // 4, snapshot=True)
         digest = object_hash(parameters)
         identifier = _identifier(key) if key is not None else uuid.uuid4().hex
         known = self._snapshot()
@@ -551,12 +559,12 @@ class JobManager:
                     fail('CONFLICT', 'Idempotency key already names a different request.')
                 return deepcopy(record)
             sequence = records[-1]['sequence'] + 1 if records else 0
-            if len(records) >= self.limits['jobs'] or sequence >= self.limits['jobs']:
+            if len(records) >= self._limits['jobs'] or sequence >= self._limits['jobs']:
                 fail('LIMIT', 'Job record budget is exhausted.')
             record = JobRecord(schema_version=1, id=identifier, kind=kind,
                 sequence=sequence,
                 status='queued', parameters=parameters, parameters_sha256=digest,
-                resources=resources, estimates=estimates, limits=deepcopy(self.limits),
+                resources=resources, estimates=estimates, limits=self._limits.copy(),
                 progress=0., operation='queued', attempts=0, created_at=timestamp(), started_at=None,
                 finished_at=None, history=[], staged=None, verified=None, receipt=None, error=None)
             self._write(record)

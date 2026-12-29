@@ -306,6 +306,22 @@ manager.resume(identifier)
             atomic_json(path, dict(schema_version=1, limits=limits))
             self.error('ASSET_JOB_CORRUPT', lambda: JobManager(self.manager.root))
 
+    def test_public_limits_copy_preserves_durable_configuration(self):
+        self.manager.limits['io'] = 1
+        submitted = self.manager.submit('import', {'text': 'a'}, key='first')
+        reopened = JobManager(self.manager.root)
+        self.assertEqual(reopened.list()[0]['limits'], reopened.limits)
+        self.assertEqual(submitted['limits'], reopened.limits)
+        self.assertEqual(self.manager.limits, reopened.limits)
+        self.assertEqual(reopened.run('first', self.adapter)['status'], 'published')
+        with self.assertRaises(AttributeError):
+            self.manager.limits = {'io': 1}
+
+    def test_default_limits_are_read_only(self):
+        # Assign the same value so a regression cannot affect other tests.
+        with self.assertRaises(TypeError):
+            jobs.DEFAULT_LIMITS['io'] = jobs.DEFAULT_LIMITS['io']
+
     def test_saved_record_requires_complete_normalized_limits(self):
         record = self.manager.submit('import', {'text': 'a'}, key='limits')
         path = self.manager.root / 'records/limits.json'

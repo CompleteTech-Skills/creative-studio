@@ -31,7 +31,8 @@ both creation and reopen verify owner-only permissions.
 
 Defaults/hard ceilings: cpu/io/hash 2 slots, other named pools 1; runtime 300 s,
 3 attempts, 4096 jobs, 1 MiB per journal record, 256 MiB / 4096 staged files.
-Limits may only decrease and persist across reopen. Integral float counts are
+Limits may only decrease and persist across reopen. `JobManager.limits` returns
+a copy of the durable limits. Integral float counts are
 normalized before range/read operations; booleans, fractions and oversized
 numbers fail with typed diagnostics. Progress/cancellation/time/storage checks
 are cooperative checkpoints, not sandboxing or process preemption. Adapters must
