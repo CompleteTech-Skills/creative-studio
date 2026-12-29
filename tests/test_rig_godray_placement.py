@@ -69,6 +69,31 @@ class BlockerPlacementTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'nonzero and perpendicular'):
             self.intersects([0, 0, -2], u, [1e-170, 0, 0])
 
+        # Adding the center and half-edge can exceed the float range.
+        for x, expected in ((1e308, True), (sys.float_info.max, False)):
+            with self.subTest(x=x):
+                self.assertEqual(self.intersects([x, 0, -2], [1e308, 0, 0],
+                                                 [0, 1, 0]), expected)
+
+        # Rotating two finite half-edges can also push camera-space corners
+        # beyond the float range.
+        length = sys.float_info.max
+        diagonal = math.sqrt(.5)
+        self.world[:2, :2] = [[diagonal, -diagonal], [diagonal, diagonal]]
+        for z, expected in ((-2, True), (-11, False)):
+            with self.subTest(z=z):
+                self.assertEqual(self.intersects([0, 0, z], [length, 0, 0],
+                                                 [0, length, 0]), expected)
+
+    def test_extreme_projected_coordinates(self):
+        # Every camera-space corner fits in a float, but the two terms of
+        # the shifted projection add to more than the float range.
+        self.projection = np.array([[1.75, 0, -1.5, 0], [0, 1, 0, 0],
+                                    [0, 0, -17/15, -8/15], [0, 0, -1, 0]])
+        length = sys.float_info.max
+        self.assertFalse(self.intersects([length / 2, 0, -length], [length / 4, 0, 0],
+                                         [0, 1, 0]))
+
     def test_clipped_corner_contact_and_gap(self):
         # The inner edge 64x + y = 128 * aspect + 2 touches only the
         # top right corner. At aspect 5 the stored x coefficient rounds up.

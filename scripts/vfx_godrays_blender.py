@@ -121,30 +121,25 @@ def blocker_intersects_frustum(center, half_u, half_v, world_matrix, projection_
     with np.errstate(over='ignore', invalid='ignore'):
         world = camera3d_math._matrix(world_matrix, rigid=True)
         projection = np.asarray(projection_matrix, dtype=float)
-        # A common power of two keeps the determinant and corner checks
-        # in range. Retain the original coefficients for clipping below.
+        # Normalize the determinant check by a common power of two. Keep
+        # the original coefficients for clipping.
         exponent = math.frexp(np.max(np.abs(projection), initial=0.))[1]
-        normalized = camera3d_math._matrix(np.ldexp(projection, -exponent))
+        camera3d_math._matrix(np.ldexp(projection, -exponent))
         clips = None if clip_distances is None else _validate_clips(clip_distances, projection)
-        # A long half-edge can nearly cancel the center at a corner. Keep
-        # the transform exact from the first subtraction through every cut.
-        inverse_rotation = _exact_inverse_rotation(world[:3, :3])
-        translation = world[:3, 3]
-        camera_center = inverse_rotation @ (_exact_vector(center) - _exact_vector(translation))
-        camera_u = inverse_rotation @ _exact_vector(u)
-        camera_v = inverse_rotation @ _exact_vector(v)
 
-        corners = [camera_center - camera_u - camera_v,
-                   camera_center + camera_u - camera_v,
-                   camera_center + camera_u + camera_v,
-                   camera_center - camera_u + camera_v]
-        polygon = [np.r_[corner, 1] for corner in corners]
-        try:
-            projected = np.asarray(polygon, dtype=float) @ normalized.T
-        except OverflowError as exc:
-            raise ValueError('blocker projection must be finite') from exc
-    if not np.isfinite(projected).all():
-        raise ValueError('blocker projection must be finite')
+    # A long half-edge can nearly cancel the center or push a corner beyond
+    # float range. Keep the transform exact from subtraction through clipping.
+    inverse_rotation = _exact_inverse_rotation(world[:3, :3])
+    translation = world[:3, 3]
+    camera_center = inverse_rotation @ (_exact_vector(center) - _exact_vector(translation))
+    camera_u = inverse_rotation @ _exact_vector(u)
+    camera_v = inverse_rotation @ _exact_vector(v)
+
+    corners = [camera_center - camera_u - camera_v,
+               camera_center + camera_u - camera_v,
+               camera_center + camera_u + camera_v,
+               camera_center - camera_u + camera_v]
+    polygon = [np.r_[corner, 1] for corner in corners]
 
     result = _intersects(polygon, projection, clips, _POSITION_RTOL)
     if result is True:
