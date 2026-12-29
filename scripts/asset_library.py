@@ -21,7 +21,7 @@ import sqlite3
 import stat
 import sys
 import tempfile
-from typing import BinaryIO, Iterator, Literal, NoReturn, Protocol, TypeVar, cast
+from typing import BinaryIO, Callable, Iterator, Literal, NoReturn, Protocol, TypeVar, cast
 
 from asset_library_types import (AssetAnnotations, AssetFile, AssetFormat, AssetRef, AssetVersion,
                                  SceneAssetReference)
@@ -613,7 +613,9 @@ class AssetLibrary:
             self.storage.ready()
 
     def register(self, manifest: AssetVersion, sources: dict[str, _SourcePathType], *,
-                 expected_identity_refs: list[AssetRef] | None = None) -> AssetRef:
+                 expected_identity_refs: list[AssetRef] | None = None,
+                 expected_source_refs: list[AssetRef] | None = None,
+                 before_publish: Callable[[], None] | None = None) -> AssetRef:
         """Register all inventoried logical files from explicit source paths.
 
         Files are always re-read and hashed; a supplied manifest never certifies
@@ -621,6 +623,10 @@ class AssetLibrary:
         exact-byte store (optional dependency resolution is a later policy).
         Supply the identity's observed references to require that exact history
         at publication. An empty list requires a previously unused identity.
+        Supplying a nonempty source history for duplication requires canonical
+        storage and guards that history in the same transaction.
+        A trusted caller may raise from before_publish to cancel under the
+        writer lock, while all SQL writes can still be rolled back.
         """
         manifest = cast(AssetVersion, load_manifest(canonical_bytes(manifest)))
         if not isinstance(sources, dict):
@@ -653,8 +659,27 @@ class AssetLibrary:
                 if expected['id'] != identity or key in expected_history:
                     _fail('REQUEST', 'Expected identity references must be unique and match this identity.')
                 expected_history.add(key)
+        source_history = None
+        if expected_source_refs is not None:
+            if (not isinstance(expected_source_refs, list) or not expected_source_refs
+                    or len(expected_source_refs) > MAX_VERSIONS):
+                _fail('REQUEST', 'Expected source references must be a nonempty bounded list.')
+            source_history = set()
+            for expected in expected_source_refs:
+                validate(expected, 'AssetRef')
+                key = (expected['id'], expected['version'], expected['sha256'])
+                if expected['id'] != expected_source_refs[0]['id'] or key in source_history:
+                    _fail('REQUEST', 'Expected source references must be unique and share an identity.')
+                source_history.add(key)
         with self._connect() as db:
             self._begin_writer(db)
+            if source_history is not None:
+                if self.storage is None:
+                    _fail('DURABILITY', 'Upgrade legacy storage before duplicating assets.')
+                source_id = expected_source_refs[0]['id']
+                current = set(db.execute('SELECT id,version,sha256 FROM versions WHERE id=?', (source_id,)))
+                if current != source_history:
+                    _fail('CONFLICT', 'Source history changed after lifecycle validation; reload before duplicating.')
             if expected_history is not None:
                 current = set(db.execute('SELECT id,version,sha256 FROM versions WHERE id=?', (identity,)))
                 if current != expected_history:
@@ -707,6 +732,9 @@ class AssetLibrary:
                        (identity, version, 0, canonical_bytes(annotations)))
             if self.storage:
                 self.storage.check_projection(db, pending=(identity, version))
+            if before_publish is not None:
+                before_publish()
+            if self.storage:
                 self.storage.append(dict(schema_version=1, kind='version', value=manifest), payloads)
         return reference
 
@@ -724,15 +752,25 @@ class AssetLibrary:
             self.storage.check_version(manifest)
         return manifest
 
+    def _read_verified_payload(self, db: sqlite3.Connection, f: AssetFile) -> bytes:
+        row = db.execute('SELECT payload FROM blobs WHERE sha256=? AND length(payload)=?', (f['sha256'], f['bytes'])).fetchone()
+        if not row or len(row[0]) != f['bytes'] or hashlib.sha256(row[0]).hexdigest() != f['sha256']:
+            _fail('CORRUPT', 'Required inventoried content is absent or corrupt.', f['path'])
+        if self.storage:
+            payload = self.storage._read(self.storage.root / 'blobs' / f['sha256'], f['bytes'])
+            if payload != row[0]:
+                _fail('CORRUPT', 'Canonical immutable payload differs from its verified index.', f['path'])
+        return cast(bytes, row[0])
+
     def _verify_payloads(self, db: sqlite3.Connection, manifest: AssetVersion) -> None:
         for f in manifest['files']:
-            row = db.execute('SELECT payload FROM blobs WHERE sha256=? AND length(payload)=?', (f['sha256'], f['bytes'])).fetchone()
-            if not row or len(row[0]) != f['bytes'] or hashlib.sha256(row[0]).hexdigest() != f['sha256']:
-                _fail('CORRUPT', 'Required inventoried content is absent or corrupt.', f['path'])
-            if self.storage:
-                payload = self.storage._read(self.storage.root / 'blobs' / f['sha256'], f['bytes'])
-                if payload != row[0]:
-                    _fail('CORRUPT', 'Canonical immutable payload differs from its verified index.', f['path'])
+            self._read_verified_payload(db, f)
+
+    def _read_resolved_file(self, record: AssetFile) -> bytes:
+        """Recheck one file from a previously resolved manifest for staging."""
+        with self._connect() as db:
+            self._begin_reader(db)
+            return self._read_verified_payload(db, record)
 
     def resolve(self, reference: AssetRef) -> AssetVersion:
         validate(reference, 'AssetRef')
