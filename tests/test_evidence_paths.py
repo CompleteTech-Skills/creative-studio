@@ -323,6 +323,60 @@ class EvidencePathGuard(unittest.TestCase):
                 self.git("add", path.name)
                 self.assertEqual(self.scan_tracked(), (1, "Tracked file contains a restricted folder name.\n"))
 
+    def test_tracked_scan_ignores_incidental_zip_end_in_metadata(self):
+        path = self.repo / "evidence.bin"
+        signature = zipfile.stringEndArchive + b"A" * 18
+        for location in ("entry comment", "extra", "archive comment"):
+            payload = io.BytesIO()
+            with zipfile.ZipFile(payload, "w") as archive:
+                entry = zipfile.ZipInfo("note.txt")
+                if location == "entry comment":
+                    entry.comment = signature
+                elif location == "extra":
+                    entry.extra = b"XY" + len(signature).to_bytes(2, "little") + signature
+                else:
+                    archive.comment = signature
+                archive.writestr(entry, b"clean")
+            data = payload.getvalue()
+            for codec, compress in (("raw", bytes), ("gzip", gzip.compress), *XZ_BZIP2_COMPRESSORS):
+                with self.subTest(location=location, codec=codec):
+                    path.write_bytes(compress(data))
+                    self.git("add", path.name)
+                    self.assertEqual(self.scan_tracked(), (0, ""))
+
+    def test_tracked_scan_limits_incidental_zip_ends_to_archive_comment(self):
+        path = self.repo / "evidence.zip"
+        signature = zipfile.stringEndArchive + b"A" * 18
+        comment = signature * (zipfile.ZIP_MAX_COMMENT // len(signature))
+        with zipfile.ZipFile(path, "w") as archive:
+            archive.writestr("first", b"clean")
+            archive.comment = comment.rjust(zipfile.ZIP_MAX_COMMENT, b"x")
+        self.git("add", path.name)
+        self.assertEqual(self.scan_tracked(), (0, ""))
+        with path.open("ab") as output:
+            output.write(signature)
+        self.assertEqual(self.scan_tracked(), (2, "Tracked evidence scan could not complete.\n"))
+
+    def test_tracked_scan_checks_zip_directory_in_entry_comment(self):
+        path = self.repo / "evidence.zip"
+        name = SYNTHETIC_NAMES[0]
+        nested = self.receipt_zip(name * 100)
+        with patch.object(zipfile, "ZIP64_LIMIT", 1):
+            nested64 = self.receipt_zip(name * 100)
+        directory = nested[nested.index(zipfile.stringCentralDir):]
+        for content, expected in (
+            (nested, (1, "Tracked file contains a restricted folder name.\n")),
+            (nested64, (1, "Tracked file contains a restricted folder name.\n")),
+            (directory, (2, "Tracked evidence scan could not complete.\n")),
+        ):
+            with self.subTest(size=len(content)):
+                with zipfile.ZipFile(path, "w") as archive:
+                    archive.writestr("first", b"clean")
+                    archive.getinfo("first").comment = content + zipfile.stringEndArchive + b"A" * 18
+                self.assertNotIn(name, path.read_bytes())
+                self.git("add", path.name)
+                self.assertEqual(self.scan_tracked(), expected)
+
     def test_nested_member_zip_expansion_counts_each_archive_once(self):
         path = self.repo / "evidence.xz"
         nested = io.BytesIO()

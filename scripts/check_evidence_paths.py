@@ -245,17 +245,40 @@ def claim_range(starts, pending, start, end):
     return [0] + [pos - start for pos in covered if pos > start]
 
 
+def has_zip_directory(data, pos, size):
+    # The directory immediately precedes the end record, regardless of
+    # any prefix. Let ZipFile resolve ZIP64 sizes and offsets itself.
+    locator = pos - zipfile.sizeEndCentDir64Locator
+    if locator >= 0 and data.startswith(zipfile.stringEndArchive64Locator, locator):
+        return True
+    return size == 0 or (size <= pos and data.startswith(zipfile.stringCentralDir, pos - size))
+
+
+def in_zip_range(ranges, pos):
+    # Probes move backwards. Discard ranges we have passed, checking the
+    # greatest end first so overlapping ranges need no special handling.
+    while ranges and pos < ranges[0][1]:
+        heappop(ranges)
+    return bool(ranges) and pos < -ranges[0][0]
+
+
 def scan_zip(data, depth, starts, pending, scanned, trailing):
     stream = io.BytesIO(data)
     # Stored compression blocks can expose a literal end record even
     # though its directory is only available in the decoded data.
     covered = [(-end, start) for start, end in scanned]
     heapify(covered)
+    metadata = []
+    unconfirmed = None
     total = 0
 
-    def claim(start, end):
+    def claim(start, end, metadata_end=None):
         if start <= previous:
             heappush(covered, (-end, start))
+        # Extra fields and comments can contain real archives. Only
+        # ignore signatures there when they lack a plausible directory.
+        if metadata_end is not None and end < metadata_end and end <= previous:
+            heappush(metadata, (-metadata_end, end))
         return claim_range(starts, pending, start, end)
 
     # Walk end records backwards so enclosing ZIPs claim their entries
@@ -268,10 +291,16 @@ def scan_zip(data, depth, starts, pending, scanned, trailing):
         end = pos + zipfile.sizeEndCentDir
         if end > len(data):
             continue
-        # Discard ranges we have passed, checking the greatest end first.
-        while covered and pos < covered[0][1]:
-            heappop(covered)
-        if covered and pos < -covered[0][0]:
+        # An archive comment is encountered before its enclosing ZIP.
+        # Defer errors only as far as the longest possible comment.
+        if unconfirmed is not None and unconfirmed >= end + zipfile.ZIP_MAX_COMMENT:
+            raise zipfile.BadZipFile("missing central directory")
+        if in_zip_range(covered, pos):
+            continue
+        record = struct.unpack_from(zipfile.structEndArchive, data, pos)
+        if not has_zip_directory(data, pos, record[zipfile._ECD_SIZE]):
+            if unconfirmed is None and not in_zip_range(metadata, pos):
+                unconfirmed = pos
             continue
         # Keep all local headers through the fixed end record. Comments
         # and trailing bytes remain available in the original data.
@@ -290,8 +319,8 @@ def scan_zip(data, depth, starts, pending, scanned, trailing):
                 with archive.open(member) as entry:
                     local = struct.unpack_from(zipfile.structFileHeader, data, member.header_offset)
                     name_end = member.header_offset + zipfile.sizeFileHeader + local[zipfile._FH_FILENAME_LENGTH]
-                    claim(member.header_offset, name_end)
                     payload = name_end + local[zipfile._FH_EXTRA_FIELD_LENGTH]
+                    claim(member.header_offset, name_end, payload)
                     inside = claim(payload, payload + member.compress_size)
                     # Only stored data preserves outer byte offsets.
                     child_starts = inside if member.compress_type == zipfile.ZIP_STORED else (0,)
@@ -302,12 +331,19 @@ def scan_zip(data, depth, starts, pending, scanned, trailing):
                 # returned by ZipFile. Leave comments and gaps pending.
                 header = struct.unpack_from(zipfile.structCentralDir, data, directory)
                 name_end = directory + zipfile.sizeCentralDir + header[zipfile._CD_FILENAME_LENGTH]
-                claim(directory, name_end)
-                directory = name_end + len(member.extra) + len(member.comment)
+                next_header = name_end + len(member.extra) + len(member.comment)
+                claim(directory, name_end, next_header)
+                directory = next_header
         if start < 0 or start >= end:
             raise ValueError("invalid ZIP offset")
+        # If this end record and comment cover the rightmost stray
+        # signature, they also cover every intervening stray signature.
+        if unconfirmed is not None and unconfirmed < end + record[zipfile._ECD_COMMENT_SIZE]:
+            unconfirmed = None
         trailing.pop(start, None)
 
+    if unconfirmed is not None:
+        raise zipfile.BadZipFile("missing central directory")
     return False
 
 
