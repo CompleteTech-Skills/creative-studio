@@ -685,6 +685,7 @@
                   "swing-twist",
                   "translation",
                   "locked",
+                  "scale",
                   "aim",
                   "copy-rotation",
                   "copy-position"
@@ -733,6 +734,9 @@
                 "type": "number",
                 "minimum": 0,
                 "maximum": 1
+              },
+              "lock_translation_scale": {
+                "type": "boolean"
               },
               "axes": {
                 "type": "array",
@@ -1088,6 +1092,7 @@
                   "swing-twist",
                   "translation",
                   "locked",
+                  "scale",
                   "aim",
                   "copy-rotation",
                   "copy-position"
@@ -1136,6 +1141,9 @@
                 "type": "number",
                 "minimum": 0,
                 "maximum": 1
+              },
+              "lock_translation_scale": {
+                "type": "boolean"
               },
               "axes": {
                 "type": "array",
@@ -1265,6 +1273,7 @@
             "swing-twist",
             "translation",
             "locked",
+            "scale",
             "aim",
             "copy-rotation",
             "copy-position"
@@ -1313,6 +1322,9 @@
           "type": "number",
           "minimum": 0,
           "maximum": 1
+        },
+        "lock_translation_scale": {
+          "type": "boolean"
         },
         "axes": {
           "type": "array",
@@ -4013,6 +4025,7 @@
                       "swing-twist",
                       "translation",
                       "locked",
+                      "scale",
                       "aim",
                       "copy-rotation",
                       "copy-position"
@@ -4061,6 +4074,9 @@
                     "type": "number",
                     "minimum": 0,
                     "maximum": 1
+                  },
+                  "lock_translation_scale": {
+                    "type": "boolean"
                   },
                   "axes": {
                     "type": "array",
