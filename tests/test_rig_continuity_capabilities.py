@@ -1282,7 +1282,10 @@ class CapabilityTest(unittest.TestCase):
 
 class ContinuityCapabilityAdmissionTest(unittest.TestCase):
     def test_unavailable_and_supported_operations_are_order_independent(self):
-        with tempfile.TemporaryDirectory() as temp:
+        # Hold the measured peak like CapabilityTest so earlier tests cannot
+        # exhaust the 512 MiB RigOwner reservation before these assertions run.
+        with patch('continuity_capabilities._peak_memory_bytes', lambda: 64*1024*1024), \
+                tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
             (root / 'evidence').mkdir()
             (root / 'project.json').write_bytes(b'{"fixture":true}\n')
@@ -1344,6 +1347,11 @@ class ContinuityCapabilityAdmissionTest(unittest.TestCase):
                     'missing_fields': by_id['geometry']['missing_fields'],
                 })
             self.assertEqual(outcomes[0], outcomes[1])
+
+
+    def test_unavailable_and_supported_operations_ignore_high_process_peak(self):
+        with patch('continuity_capabilities._peak_memory_bytes', lambda: 480*1024*1024):
+            self.test_unavailable_and_supported_operations_are_order_independent()
 
 
     def test_rig_coverage_stays_out_of_2d_gates(self):
