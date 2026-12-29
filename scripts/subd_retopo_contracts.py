@@ -10,8 +10,9 @@ from __future__ import annotations
 from collections import Counter
 from collections.abc import Mapping
 from copy import deepcopy
+from contextvars import ContextVar
 from decimal import Decimal, ROUND_CEILING, ROUND_FLOOR, localcontext
-from functools import lru_cache
+from functools import lru_cache, wraps
 from math import gcd
 from numbers import Real
 import unicodedata
@@ -238,6 +239,37 @@ def _two_sizes_fit(target, a_lo, a_hi, b_lo, b_hi):
     return lo + (target - lo) % 3 <= hi
 
 
+# Exact allocation searches are optional necessary checks, not proofs of existence.
+# Bound both work and storage, then retain the checks already made by the caller.
+_SEARCH_BUDGET = 50000
+_search_budget = ContextVar('subd_search_budget', default=None)
+
+
+class _SearchLimit(Exception):
+    pass
+
+
+def _spend_search():
+    budget = _search_budget.get()
+    if budget is not None:
+        budget[0] -= 1
+        if budget[0] < 0:
+            raise _SearchLimit
+
+
+def _bounded_search(function):
+    @wraps(function)
+    def run(*args, **kwargs):
+        token = _search_budget.set([_SEARCH_BUDGET])
+        try:
+            return function(*args, **kwargs)
+        except _SearchLimit:
+            return True
+        finally:
+            _search_budget.reset(token)
+    return run
+
+
 def _surplus_fits(vertices, copies, target, cycles):
     """Can two nonnegative integer allocations on these cycles have this dot product?"""
     small, large = sorted((vertices, copies))
@@ -249,6 +281,7 @@ def _surplus_fits(vertices, copies, target, cycles):
         # Split the smaller total. Each unit moved to the longer part
         # increases the dot product by the difference of the two parts.
         for first in range(min(small // 2, target // large) + 1):
+            _spend_search()
             rest = target - first * large
             step = small - 2 * first
             if rest == 0 or (0 < rest <= step * large and rest % step == 0):
@@ -265,10 +298,12 @@ def _surplus_fits(vertices, copies, target, cycles):
     # (small-part)*left. These bounds narrow the search and each recursive
     # step at least halves the smaller total.
     for part in range(small, (target - 1) // large, -1):
+        _spend_search()
         gap = part * large - target
         least = (gap + part - 1) // part
         most = gap // (2 * part - small)
         for left in range(least, most + 1):
+            _spend_search()
             if _surplus_fits(small - part, left, part * left - gap, cycles - 1):
                 return True
     return False
@@ -284,6 +319,7 @@ def _ngon_multi_fits(vertices, ngons, extra):
     max_k = min(ngons // 3, vertices // 5)
     k_lo = max(2, (vertices - extra // 3 + 4) // 5)
     for cycles in range(k_lo, max_k + 1):
+        _spend_search()
         # Reserve five vertices and three copies per cycle. Each extra
         # vertex already adds three corners. Further corners must come
         # from whole extra copies of the cycles that got those vertices.
@@ -327,6 +363,7 @@ def _pure_multi_fits(multi, triangles, quads, ngons, extra):
         return False
     lengths = range(lo_m + (-lo_m % 5), hi_m + 1, 5) if not extra else range(lo_m, hi_m + 1)
     for m in lengths:
+        _spend_search()
         if (_two_sizes_fit(multi - m, t_lo, t_hi, q_lo, q_hi) and
                 (not extra or _ngon_multi_fits(m, ngons, extra))):
             return True
@@ -358,6 +395,7 @@ def _fixed_ngons_fit(boundary, interior, multi, sides, triangles, quads, ngons, 
     f0 = (triangles - t0) + (quads - q0) + nbi
     j_lo, j_hi = max(0, fewest - f0), min((q_hi - q0) // 3, most - f0)
     for j in range(j_lo, j_hi + 1):
+        _spend_search()
         qm, tm = q0 + 3 * j, t0 - 4 * j
         if (_pure_multi_fits(multi, tm, qm, nm, em) and
                 _bi_fits(boundary, interior, triangles - tm, quads - qm, nbi, ebi)):
@@ -365,6 +403,7 @@ def _fixed_ngons_fit(boundary, interior, multi, sides, triangles, quads, ngons, 
     return False
 
 
+@_bounded_search
 def _cycle_sizes_fit(boundary, interior, multi, sides, triangles, quads, ngons, extra):
     # On a degree-two component every face follows the entire cycle. All
     # edges of that cycle therefore have the same number of incident faces.
@@ -475,8 +514,12 @@ def _cycle_sizes_fit(boundary, interior, multi, sides, triangles, quads, ngons, 
                 longest = 5
                 lengths = [5]
             for t_bi in range(t_lo, t_hi + 1, step):
+                _spend_search()
+                q_start = max(q_lo, (bi_corners - 3 * t_bi - 5 * n_hi - extra + 3) // 4)
+                q_start += (q_lo - q_start) % step
                 q_top = min(q_hi, (bi_corners - 3 * t_bi - 5 * n_lo) // 4)
-                for q_bi in range(q_lo, q_top + 1, step):
+                for q_bi in range(q_start, q_top + 1, step):
+                    _spend_search()
                     rem_bi = bi_corners - 3 * t_bi - 4 * q_bi
                     rem_multi = sides - 3 * (triangles - t_bi) - 4 * (quads - q_bi)
                     lo = max(n_lo, fewest - t_bi - q_bi, (rem_bi - extra + 4) // 5,
@@ -489,6 +532,7 @@ def _cycle_sizes_fit(boundary, interior, multi, sides, triangles, quads, ngons, 
                         candidates = [ngons - rem_multi // length for length in lengths
                                       if rem_multi % length == 0]
                     for n_bi in candidates:
+                        _spend_search()
                         if not lo <= n_bi <= hi or n_bi % step:
                             continue
                         e_bi = rem_bi - 5 * n_bi
@@ -562,6 +606,7 @@ def _crease_components(adjacent, check_cut=False):
     return components
 
 
+@_bounded_search
 def _loops_fit(lengths, count, target):
     """Can exactly count loops supply target edges?"""
     if not 0 <= count <= len(lengths):
@@ -581,6 +626,8 @@ def _loops_fit(lengths, count, target):
 def _piece_sums(lengths, limit, max_count):
     # Bit s of reachable[k] records k pieces totalling k * base + s
     # vertices. Subtract the shortest length to keep repeated pieces compact.
+    if (max_count + 1) * (min(limit, sum(lengths)) + 1) > 8000000:
+        raise _SearchLimit
     base = min(lengths, default=0)
     reachable = [1] + [0] * max_count
     mask = (1 << (min(limit, sum(lengths)) + 1)) - 1
@@ -591,6 +638,7 @@ def _piece_sums(lengths, limit, max_count):
             take = min(batch, copies)
             if take <= max_count and take * length <= limit:
                 for count in range(min(max_count, used + take), take - 1, -1):
+                    _spend_search()
                     reachable[count] |= (reachable[count - take] << (take * (length - base))) & mask
                 used += take
             copies -= take
@@ -640,6 +688,7 @@ def _path_cycles_fit(faces, boundary, interior, long_b, long_i, room_b, room_i, 
     return False
 
 
+@_bounded_search
 def _degree_two_creases_fit(vertices, faces, boundary, loops, paths, max_new):
     interior = vertices - boundary
     loop_total, cycles = sum(loops), len(loops)
@@ -657,16 +706,20 @@ def _degree_two_creases_fit(vertices, faces, boundary, loops, paths, max_new):
     loop_base, loop_sums = _piece_sums(loops, boundary, hi_count)
     path_base, path_sums = _piece_sums(long_paths, boundary, min(len(long_paths), boundary // 3))
     for count_b in range(lo_count, hi_count + 1):
+        _spend_search()
         remaining_faces = faces - (2 * cycles - count_b)
         for length in _attainable_sizes(loop_sums[count_b], count_b * loop_base,
                                         max(0, loop_total - interior), boundary):
+            _spend_search()
             rem_b, rem_i = boundary - length, interior - (loop_total - length)
             if rem_b in (1, 2) or rem_i in (1, 2):
                 continue
             lo_paths = max(0, len(long_paths) - rem_i // 3)
             hi_paths = min(len(path_sums) - 1, rem_b // 3)
             for long_b in range(lo_paths, hi_paths + 1):
+                _spend_search()
                 for size in _attainable_sizes(path_sums[long_b], long_b * path_base, path_total - rem_i, rem_b):
+                    _spend_search()
                     room_b, room_i = rem_b - size, rem_i - (path_total - size)
                     if _path_cycles_fit(remaining_faces, rem_b, rem_i, long_b, len(long_paths) - long_b,
                                         room_b, room_i, pairs):
@@ -1211,22 +1264,24 @@ def check_surface(displacement, surface):
 @lru_cache(maxsize=1)
 def _validator_class():
     from jsonschema import Draft202012Validator, validators
+    from jsonschema.exceptions import ValidationError
 
     types = Draft202012Validator.TYPE_CHECKER
+    types = types.redefine('number', lambda checker, item: type(item) is int or isinstance(item, float))
 
     def exact_integer(checker, value):
         return not isinstance(value, RoundedJsonInteger) and types.is_type(value, 'integer')
 
     def exact_bound(keyword):
-        validate = Draft202012Validator.VALIDATORS[keyword]
-
         def compare(validator, bound, value, schema):
+            if not validator.is_type(value, 'number'):
+                return
             if isinstance(value, (JsonFloat, int)) and isinstance(bound, float):
                 # Neither 1e-9 nor 1e27 is exactly representable as a float.
                 bound = Decimal(str(bound))
             value = _exact(value)
-            yield from validate(validator, bound, value, schema)
-
+            if (value < bound if keyword == 'minimum' else value > bound):
+                yield ValidationError('Number is outside its allowed range.')
         return compare
 
     bounds = {key: exact_bound(key) for key in ('minimum', 'maximum')}

@@ -132,5 +132,7 @@ The record sets no quality threshold. A caller decides which ratios are good eno
   four bytes per value for EXR or two for PNG.
 
 Validation checks necessary relationships among the counts, such as whether there are
-enough distinct edges to support the reported valences. It cannot prove that a mesh
+enough distinct edges to support the reported valences. Some allocation checks use a
+bounded search; when its work or memory limit is reached, validation falls back to
+the necessary bounds already checked. It cannot prove that a mesh
 with all the stated properties exists, that a count is correct or that an operation ran.

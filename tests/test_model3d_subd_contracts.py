@@ -2,6 +2,7 @@
 import contextlib
 from copy import deepcopy
 from decimal import Decimal
+from fractions import Fraction
 import hashlib
 import io
 import json
@@ -440,6 +441,57 @@ class ContractTests(unittest.TestCase):
         self.assertEqual(single_ngon['result']['face_corners'], 32)
         validate_contract(single_ngon)
         self.rejects(edit(single_ngon, 'result/face_corners', 31), 'TOPOLOGY', '/result')
+
+    def test_large_report_allocation_search_is_bounded(self):
+        # Run in a child so a regression cannot stall the entire test suite.
+        script = r"""
+import sys
+sys.path[:0] = ['scripts', 'tests']
+from test_model3d_subd_contracts import report, surface
+from subd_retopo_contracts import validate_contract
+value = report()
+value['result'].update(vertices=500006, edges=500006, triangles=333330,
+    quads=250000, ngons=5, face_corners=2000016, boundary_edges=0,
+    non_manifold_edges=12, interior_vertices=499994, interior_valence4_vertices=0,
+    singularity_poles=499994, quad_ratio=250000/583335,
+    interior_valence4_ratio=0, signed_volume_m3=None)
+validate_contract(value)
+"""
+        result = subprocess.run([sys.executable, '-c', script], cwd=ROOT, capture_output=True, text=True, timeout=30)
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_large_crease_allocation_search_is_bounded(self):
+        script = r"""
+import sys
+sys.path[:0] = ['scripts', 'tests']
+from test_model3d_subd_contracts import surface
+from subd_retopo_contracts import validate_contract
+creases = []
+start = 0
+for length in range(4, 203, 2):
+    for i in range(length):
+        a, b = start + i, start + (i + 1) % length
+        creases.append(dict(vertices=sorted((a, b)), weight=1))
+    start += length
+for length in list(range(4, 203, 2)) + [2] * 500:
+    for i in range(length - 1):
+        creases.append(dict(vertices=[start + i, start + i + 1], weight=1))
+    start += length
+value = surface(level=1, edge_creases=creases, vertex_creases=[])
+value['limits'].update(faces=100000, vertices=100000)
+value['cage'].update(vertices=21600, edges=21600, faces=400, face_corners=32399)
+validate_contract(value)
+"""
+        result = subprocess.run([sys.executable, '-c', script], cwd=ROOT, capture_output=True, text=True, timeout=30)
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_non_json_numbers_are_rejected_in_file_bound_records(self):
+        for make, path in ((surface, 'edge_creases/0/weight'),
+                           (report, 'result/signed_volume_m3'), (displacement, 'scale_m')):
+            for number in (Decimal('NaN'), Decimal('0.5'), Fraction(1, 2), 1j):
+                with self.subTest(kind=make.__name__, number=number):
+                    with self.assertRaises(RigError):
+                        validate_contract(edit(make(), path, number))
 
     def test_large_nonmanifold_split_needs_a_cycle_allocation(self):
         pentagons = [tuple(range(5)), tuple(range(5, 10))]
