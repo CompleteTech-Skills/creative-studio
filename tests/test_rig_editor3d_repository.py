@@ -1263,6 +1263,84 @@ repo.transact_native(0, 'oversized-interruption', {}, unverified)
         self.assertFalse(list((self.repo.root / 'revisions').glob('.editor-*')))
         self.repo.apply(0, self.move(), 'retry')
 
+    def test_setup_write_failure_uses_null_identity_rmdir_without_discard_rename(self):
+        import editor3d_repository as module
+        write = module._write_metadata
+
+        def full(path, value):
+            if path.parent.name == 'journal' and value.get('stage_identity') is not None:
+                raise OSError(errno.ENOSPC, 'disk full')
+            write(path, value)
+
+        with patch.object(module, '_write_metadata', side_effect=full), \
+             patch.object(module, '_rename_no_replace', wraps=module._rename_no_replace) as rename, \
+             patch.object(module.shutil, 'rmtree', side_effect=PermissionError('interrupted cleanup')):
+            with self.assertRaises(RigError) as caught:
+                self.repo.apply(0, self.move(), 'full-setup')
+        self.assertIsInstance(caught.exception.__cause__, OSError)
+        rename.assert_not_called()
+        self.assertFalse(list(self.repo.root.parent.glob('.editor-discard-*')))
+        self.assertFalse(list((self.repo.root / 'revisions').glob('.editor-*')))
+        self.assertFalse(self.repo.recovery())
+        saved = self.repo.apply(0, self.move(7), 'retry-after-setup-enospc')
+        self.assertEqual(saved['revision'], 1)
+        self.assertEqual(self.mesh_x(saved), 7)
+
+    def test_verified_journal_write_failure_rolls_back_unverified_build(self):
+        import editor3d_repository as module
+        write = module._write_metadata
+        before = self.repo.snapshot()
+
+        def full(path, value):
+            if path.parent.name == 'journal' and value.get('status') == 'verified':
+                raise OSError(errno.ENOSPC, 'disk full')
+            write(path, value)
+
+        with patch.object(module, '_write_metadata', side_effect=full):
+            with self.assertRaises(RigError) as caught:
+                self.repo.apply(0, self.move(6), 'full-verified')
+        self.assertIsInstance(caught.exception.__cause__, OSError)
+        self.assertEqual(self.repo.snapshot()['sha256'], before['sha256'])
+        self.assertFalse(self.repo.recovery())
+        self.assertFalse(list((self.repo.root / 'revisions').glob('.editor-*')))
+        self.assertFalse(list(self.repo.root.parent.glob('.editor-discard-*')))
+        saved = self.repo.apply(0, self.move(9), 'retry-after-verified-enospc')
+        self.assertEqual(saved['revision'], 1)
+        self.assertEqual(self.mesh_x(saved), 9)
+
+    def test_verified_journal_sync_failure_preserves_persisted_verified_stage(self):
+        import editor3d_repository as module
+        sync = module._sync_directory
+        journal_dir = self.repo.root / 'journal'
+        fail_next_journal_sync = False
+        replace = module._replace_metadata
+
+        def track_replace(path, payload, *, directory=None):
+            nonlocal fail_next_journal_sync
+            replace(path, payload, directory=directory)
+            if path.parent == journal_dir and json.loads(payload.decode('utf-8')).get('status') == 'verified':
+                fail_next_journal_sync = True
+
+        def fail_sync(path):
+            nonlocal fail_next_journal_sync
+            if fail_next_journal_sync and Path(path) == journal_dir:
+                fail_next_journal_sync = False
+                raise OSError(errno.EIO, 'journal dir sync failed')
+            sync(path)
+
+        with patch.object(module, '_replace_metadata', side_effect=track_replace), \
+             patch.object(module, '_sync_directory', side_effect=fail_sync):
+            with self.assertRaises(RigError) as caught:
+                self.repo.apply(0, self.move(11), 'sync-verified')
+        self.assertIsInstance(caught.exception.__cause__, OSError)
+        reopened = EditorRepository(self.repo.root)
+        attempt, = reopened.recovery()
+        self.assertEqual(attempt['status'], 'verified')
+        self.assertTrue(attempt['can_recover'])
+        recovered = reopened.recover('sync-verified', 0)
+        self.assertEqual(recovered['revision'], 1)
+        self.assertEqual(self.mesh_x(recovered), 11)
+
     def test_setup_exit_preserves_foreign_and_legacy_stages(self):
         import editor3d_repository as module
         script = """import os, sys, editor3d_repository as module

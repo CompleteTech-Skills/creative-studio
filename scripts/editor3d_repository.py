@@ -864,9 +864,10 @@ class EditorRepository:
             stage.mkdir(mode=0o700)
             marker = stage / _stage_marker(stage.name)
             marker.mkdir(mode=0o700)
-            pending['stage_identity'] = _stage_identity(stage)
+            updated = dict(pending, stage_identity=_stage_identity(stage))
             _sync_directory(stage)
-            _write_metadata(journal, pending)
+            _write_metadata(journal, updated)
+            pending = updated
             scene_path = build(stage / 'native')
             bundle = _load_native_bundle(stage / 'native', self.limits)
             _require(expected_inventory is None or bundle['inventory'] == expected_inventory,
@@ -890,13 +891,16 @@ class EditorRepository:
                              record_sha256=_digest(record), undo=undo, redo=redo)
             _sync_directory_tree(stage)
             _sync_directory(stage.parent)
-            pending.update(status='verified', new_head=next_head, record_sha256=next_head['record_sha256'])
-            _write_metadata(journal, pending)
+            updated = dict(pending, status='verified', new_head=next_head, record_sha256=next_head['record_sha256'])
+            _write_metadata(journal, updated)
+            pending = updated
             marker.rmdir()
             _sync_directory(stage)
             _rename_no_replace(stage, safe_path(self.root, f'revisions/{revision:08d}'))
             _sync_directory(safe_path(self.root, 'revisions'))
-            pending['status'] = 'published'; _write_metadata(journal, pending)
+            updated = dict(pending, status='published')
+            _write_metadata(journal, updated)
+            pending = updated
             installed_record = self._record(revision)
             _require(installed_record == record, 'HASH', 'Installed revision differs from its verified transaction.')
             self._bundle(installed_record)
@@ -906,7 +910,10 @@ class EditorRepository:
         except Exception:
             # A verified/published revision is retained for explicit recovery.
             # An uncommitted private build can be removed without losing native inputs.
-            if pending['status'] == 'building' and self._discard_build(pending) is None:
+            current = pending
+            if pending['status'] == 'building' and journal.is_file():
+                current = self._journal(journal)
+            if current['status'] == 'building' and self._discard_build(current) is None:
                 journal.unlink()
                 _sync_directory(journal.parent)
             raise
