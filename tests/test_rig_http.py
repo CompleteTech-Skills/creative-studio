@@ -292,3 +292,34 @@ class RigHttpTests(unittest.TestCase):
             dict(operation='bone-update',target='elbow',value={'head':[.1,1,0]})))
         self.assertEqual(code,200,value)
         self.assertEqual(load_rig(self.rig.root).manifest['uncertainties'],[record])
+
+    def test_http_quadruped_correction_survives_restore_and_selection(self):
+        from copy import deepcopy
+        from rig_models import load_rig
+        from rig_package import package_rig, restore_rig
+        from rig_retarget import build_retarget_profile
+        from rig_states import rig_capabilities
+        code, value = self.request('POST', '/v1/rig-jobs/fixture/generate', {'template': 'custom', 'replace': True})
+        self.assertEqual(code, 200, value)
+        before = load_rig(self.rig.root)
+        self.assertEqual(before.manifest['archetype'], 'custom')
+        correction = self.correction(dict(operation='template', target='skeleton', value={'template': 'quadruped'}))
+        code, value = self.request('PATCH', '/v1/rigs/fixture', correction)
+        self.assertEqual(code, 200, value)
+        loaded = load_rig(self.rig.root)
+        self.assertEqual(loaded.manifest['archetype'], 'quadruped')
+        self.assertEqual(len(loaded.skeleton['bones']), 27)
+        self.assertIn('quadrupedal', rig_capabilities(loaded))
+        archive = Path(self.temp.name) / 'http.zip'
+        destination = Path(self.temp.name) / 'http-restored'
+        package_rig(self.rig.root, archive)
+        restore_rig(archive, destination)
+        restored = load_rig(destination)
+        self.assertEqual(restored.manifest['archetype'], 'quadruped')
+        self.assertIn('quadrupedal', rig_capabilities(restored))
+        self.assertTrue(build_retarget_profile(loaded, restored)['mapping'])
+        other = deepcopy(restored)
+        other.manifest['archetype'] = 'custom'
+        with self.assertRaises(RigError) as caught:
+            build_retarget_profile(other, restored)
+        self.assertEqual(caught.exception.report['code'], 'RIG_RETARGET_ARCHETYPE')

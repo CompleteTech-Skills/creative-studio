@@ -91,7 +91,6 @@ class SceneEvaluationTests(unittest.TestCase):
         cheap=self.evaluate(12)
         for target in ('first','root'):
             with self.assertRaises(RigError):frame_camera(cheap,dict(width=640,height=480),[target])
-        from rig_skinning import evaluate_deformation
         with patch('scene3d_evaluate.MAX_NATIVE_CACHE_VERTICES',1), \
                 patch('rig_skinning.evaluate_deformation',wraps=evaluate_deformation) as deformer:
             with self.assertRaises(RigError):

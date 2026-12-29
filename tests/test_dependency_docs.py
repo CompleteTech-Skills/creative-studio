@@ -49,6 +49,15 @@ class DependencyDocumentTests(unittest.TestCase):
         self.matrix = section('docs/setup.md', '## Environments and optional tools')
         self.gates = section('CONTRIBUTING.md', '## Test environments and gates')
 
+    def test_end_vision_python_versions_match_environments(self):
+        intro = read('references/end-vision-index.md').split('## ', 1)[0]
+        text = ' '.join(intro.split())
+        self.assertIn('Python 3.12', text)
+        self.assertIn('Python 3.11+', text)
+        self.assertIn('Python 3.10+', text)
+        self.assertRegex(text, r'Python 3\.10\+[^.]*2D')
+        self.assertRegex(text, r'Python 3\.11\+[^.]*requirements-rig\.txt')
+
     def test_links_to_sections_resolve(self):
         # tests/test_markdown_links.py checks that the linked files exist, but not their sections.
         for document in DOCUMENTS:
@@ -103,6 +112,20 @@ class DependencyDocumentTests(unittest.TestCase):
         decoder = re.search(r"OpenEXR==[0-9.]+", read(workflow)).group()
         for requirement in ("HATCH_BLENDER", "HATCH_LOOKDEV_BLENDER_PYTHONPATH", decoder):
             self.assertIn(f"`{requirement}`", setup)
+
+    def test_foreground_switch_documents_native_setup(self):
+        workflow = '.github/workflows/decomposition-foreground.yml'
+        row = next((line for line in self.gates.splitlines()
+                    if line.startswith('| `HATCH_FOREGROUND_BACKEND_TEST` |')), '')
+        self.assertIn(f']({workflow})', row)
+        setup = row.split('|')[3]
+        self.assertIn('Linux', setup)
+        self.assertIn('procfs', setup)
+        self.assertIn('`requirements-foreground.txt`', setup)
+        for name in ('HATCH_FOREGROUND_WEIGHTS', 'HATCH_FOREGROUND_PENNFUDAN',
+                     'HATCH_FOREGROUND_EVIDENCE_DIRECTORY'):
+            self.assertIn(f'`{name}`', setup)
+        self.assertIn('`-r requirements-foreground.txt`', self.matrix)
 
     def test_gate_environments_and_required_options(self):
         rows = [line.split('|') for line in self.gates.splitlines() if line.startswith('|')]

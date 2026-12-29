@@ -12,6 +12,7 @@ The reference renderer turns a validated production project into indexed RGBA PN
 - [Resume, dependency reuse, and resource bounds](#resume-dependency-reuse-and-resource-bounds)
 - [Review actual output locally](#review-actual-output-locally)
 - [Portable editor handoff](#portable-editor-handoff)
+- [Synthetic foley](#synthetic-foley)
 - [Reproduce focused checks](#reproduce-focused-checks)
 
 ## Render a shot or scene
@@ -230,9 +231,52 @@ The numbered sequence provides editable animation pixels. The ORA files provide 
 
 The optional `--exercise-krita` runs the available executable through its documented [export command](https://docs.krita.org/en/reference_manual/linux_command_line.html), with temporary configuration/cache/data directories and offscreen Qt. It installs no application. It records version, commands, diagnostics, exported evidence, and results in `consumer-integration.json`. If the executable is unavailable, the report says `not-performed`; adapter success does not become an integration result. Even successful drawing import/export leaves `timeline_integration: not-performed` until the actual animation timeline import is separately exercised. Visual acceptance remains a separate review in every case.
 
+## Synthetic foley
+
+`production_foley.py` computes short sound effects from a seed and places them on a scene's footfalls and prop handoffs. No recording is used:
+
+```bash
+python scripts/production_sources.py restore-pilot --destination output/milo-luma
+python scripts/production_foley.py cues \
+  --project output/milo-luma \
+  --scene seed-exchange \
+  --destination work/seed-foley --seed 7 --footstep footstep_stone
+
+python scripts/production_foley.py synthesize \
+  --sound chime_gentle --seed 7 --sample-rate 48000 --duration-s 1.5 \
+  --destination work/chime.wav
+```
+
+The sounds are `footstep_soft`, `footstep_stone`, `prop_handoff_tap`, `servo_whir` and `chime_gentle`. Each is a mono 16-bit WAV at 24 or 48 kHz, from 0.01 to 10 seconds long. It starts and ends at zero, its samples sum to zero, and it peaks at -12 dBFS. The same sound, seed, rate and duration give the same bytes on every platform. `synthesize` is the way to get the servo and the chime, which no authored event asks for.
+
+`synthesize` rounds the decimal duration in `--duration-s` to the nearest sample. An exact half sample rounds up.
+
+`cues` reads the project and never changes it. Choose a new destination outside the project. Use a direct path without links, junctions or `..` for both commands. The [publisher](atomic-publication.md) leaves an empty private staging directory beside the output.
+
+The cue folder contains `cue-sheet.json` and one WAV per shot that has events. A shot gets a single track however many steps it has, because a render mixes at most 32 tracks for a whole scene. A sheet can contain up to 4,096 cues and each track can span up to ten minutes.
+
+- **Footfalls** start on the first frame of an authored `foot` contact during clip playback when the character and foot component are visible. Add a contact to the clip for each landing you want to hear. A contact that continues across a loop or a cut between clips sounds only once. A retained pose can carry an existing contact through a gap. At a clip entry, if the previous frame was outside playback or the outgoing placement never played a foot marker for that same component and anchor, a new contact sounds only if its anchor came down by more than 0.01 world pixels since the previous frame. When adjacent shots declare position continuity for the character, frame 0 uses the preceding shot’s last displayed frame and the same clip entry rule. Otherwise only a looping clip can cue a step at frame 0, using the last frame of its cycle.
+- **Handoffs** use `prop_handoff_tap` on the frame of an ownership change when the prop is visible.
+- **Rate** follows the existing scene audio. All tracks must be 16-bit mono or stereo PCM WAVs at the same supported rate. With no existing audio, the default is 48 kHz. Even with `--shot`, the full scene and each shot must fit the renderer's 512 MiB stereo WAV limit.
+- **Timing** uses the scene timeline even with `--shot`. Each cue's `start_sample` is the rounded scene sample of the event minus the rounded scene sample of the shot's first frame. A standalone shot render reuses the same WAV, so a cue can differ from its rounded shot-local position by one sample.
+- **Evidence:** `cues` in the sheet lists each event's frame, source, sound, seed and samples. Every track's provenance has the origin `synthetic-foley`.
+
+The WAV generator writes standard little-endian PCM. Use a little-endian host for scene mixing. The existing renderer swaps native samples an extra time on big-endian hosts, which can affect gain and overlapping tracks.
+
+To use the sheet, work on a copy of the project. If another source records the scene's hash as evidence, preserve that file and give the editable scene its own independent file before exporting. The check also detects hard links and case aliases.
+
+For both manifest edits below, write a fresh file in the same directory and use `os.replace` to replace the manifest in the copy. Editing either manifest in place can change the original project when the copy shares hard links with it.
+
+1. Copy only missing WAVs to the paths listed in the sheet, creating missing directories under `audio/foley`. Never replace files or follow links. Skip an existing regular file only if its SHA-256 matches the sheet. Stop if a file differs or a directory is blocked.
+2. Append `shots.<shot-id>.audio` from the sheet to the `audio` list of that shot in its scene file. To match the exporter's checks for the 16 MiB scene and 1 GiB project source limits, write `(json.dumps(scene, indent=2) + "\n").encode("utf-8")` to the fresh file and replace the scene manifest.
+3. Update the scene's SHA-256 in a fresh copy of `project.json` without changing the formatting. Replace `project.json` and run `production.py validate`.
+
+This changes the shot, so its reviews need renewal. Lower `gain` in a record to make its track quieter; run `cues` again with another seed for different steps. Nobody has listened to the result, so listen before approving it.
+
 ## Reproduce focused checks
 
 ```bash
+python -m unittest discover -s tests -p 'test_production_foley.py' -v
 python -m unittest discover -s tests -p 'test_production_render.py' -v
 python -m unittest discover -s tests -p 'test_production_adapter.py' -v
 python -m unittest discover -s tests -p 'test_production_preview.py' -v

@@ -136,23 +136,23 @@ class ReplayAdmissionTests(unittest.TestCase):
 class NativeReplayTests(unittest.TestCase):
     def test_expired_replay_deadline_prevents_publication(self):
         cache = Path(__file__).resolve().parent/'results/physics-backends-20261024/pybullet-demo/cache'
-        monotonic, write = time.monotonic, p._write
+        import physics_publication as publication
+        monotonic, verify = time.monotonic, publication._verify_payload
         elapsed = 0
 
-        def write_staged(path, payload):
+        def verify_late(fd, expected):
             nonlocal elapsed
-            write(path, payload)
-            if path.name == 'replay.json':
-                elapsed = 301  # The destination is staged after both workers have exited.
+            verify(fd, expected)
+            elapsed = 301  # Staging and verification have completed.
 
-        with tempfile.TemporaryDirectory() as tmp, patch.object(p, '_write', side_effect=write_staged), \
+        with tempfile.TemporaryDirectory() as tmp, patch.object(publication, '_verify_payload', side_effect=verify_late), \
                 patch.object(time, 'monotonic', side_effect=lambda: monotonic() + elapsed):
             destination = Path(tmp)/'replay'
             with self.assertRaises(p.BackendError) as raised:
                 render_direct_cache(cache, destination, os.environ['HATCH_BLENDER'])
             self.assertEqual(elapsed, 301)
             self.assertEqual(raised.exception.report['code'], 'PHYSICS_TIMEOUT')
-            self.assertEqual(list(Path(tmp).iterdir()), [])
+            self.assertFalse(destination.exists())
 
     def test_direct_solved_cache_render_and_independent_reopen(self):
         world, sources = build_inputs(backend='pybullet')

@@ -333,6 +333,44 @@ class TransitionTests(PoseCase):
         locked = pose_transition(self.rig, self.pose, target, locked_bones=['b0'])
         self.assert_moved(evaluate_animation(self.rig, locked, 1)['pose'], [0, 0, .2])
 
+    def test_only_scale_locked_hinges_refuse_scaled_poses_and_transitions(self):
+        hinge = dict(bone='b0', type='hinge', axis=[0, 0, 1], minimum=-.4, maximum=.7)
+        target = deepcopy(self.pose)
+        target['bones']['b0'] = {'scale': [2, 2, 2]}
+        self.limit(**hinge, lock_translation_scale=True)
+        for function, args in ((validate_pose, (target,)), (pose_transition, (self.pose, target))):
+            with self.subTest(function=function.__name__):
+                report = self.refuses('ANIMATION_POSE_LIMIT', function, self.rig, *args)
+                self.assertEqual((report['asset'], report['observed']), ('b0', ['limit']))
+
+        self.limit(**hinge)
+        self.assertEqual(validate_pose(self.rig, target), target)
+        clip = pose_transition(self.rig, self.pose, target)
+        played = evaluate_animation(self.rig, clip, clip['duration'])['pose']
+        self.assertEqual(played['bones']['b0']['scale'], [2, 2, 2])
+
+    def test_scale_lock_checks_the_actual_clip_endpoint(self):
+        self.limit(bone='b0', type='hinge', axis=[0, 0, 1], minimum=-.4, maximum=.7,
+                   lock_translation_scale=True)
+        scaled = deepcopy(self.pose)
+        scaled['bones']['b0'] = {'scale': [1, 1, 2]}
+        clip = clip_from_poses(self.rig, 'scaled', [0., 1.], [self.pose, scaled])
+        with patch('animation3d_poses.clip_from_poses', return_value=clip):
+            self.refuses('ANIMATION_POSE_LIMIT', pose_transition, self.rig, self.pose, self.pose)
+
+    def test_scale_constraint_checks_poses_and_allows_rigid_transitions(self):
+        self.limit(bone='b0', type='scale')
+        target = deepcopy(self.pose)
+        target['bones']['b0'] = {'scale': [2, 1, 1]}
+        for function, args in ((validate_pose, (target,)), (pose_transition, (self.pose, target))):
+            with self.subTest(function=function.__name__):
+                self.refuses('ANIMATION_POSE_LIMIT', function, self.rig, *args)
+        target['bones']['b0'] = {'translation': [1, 2, 3], 'rotation': axis_angle([1, 0, 0], .5).tolist()}
+        clip = pose_transition(self.rig, self.pose, target)
+        played = evaluate_animation(self.rig, clip, clip['duration'])['pose']['bones']['b0']
+        np.testing.assert_allclose(played['translation'], [1, 2, 3])
+        np.testing.assert_allclose(played['rotation'], target['bones']['b0']['rotation'])
+
     def test_a_short_translation_gap_at_rest_is_refused_in_both_directions(self):
         self.limit(bone='b0', type='translation', minimum=.01, maximum=2, axes=[0])
         moved = edit_pose(self.rig, self.pose, bones={'b0': {'translation': [2, 0, 0]}})
