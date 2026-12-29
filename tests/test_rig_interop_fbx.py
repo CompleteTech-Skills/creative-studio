@@ -1,0 +1,162 @@
+"""Offline contracts for the bounded FBX-to-GLB bridge."""
+import hashlib
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / 'scripts'))
+
+from rig_errors import RigError
+from rig_gltf import export_geometry
+from rig_import import load_character_model
+from rig_test_helpers import fixture
+from interop_fbx import convert_fbx
+
+
+class FbxInteropTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+        self.source = self.root / 'source.fbx'
+        self.source_bytes = b'FBX fixture bytes\x00with binary content'
+        self.source.write_bytes(self.source_bytes)
+        self.template = self.root / 'template.glb'
+        export_geometry(fixture(self.root).geometry, self.template)
+        self.helper = self.root / 'fake_blender.py'
+        self.observed = self.root / 'snapshot.bin'
+        self.write_helper()
+
+    def write_helper(self, *, fail=False, delay=0, vertex_count=4):
+        """A subprocess stand-in for Blender that consumes the worker CLI."""
+        body = f'''#!{sys.executable}
+import json
+from pathlib import Path
+import shutil
+import sys
+import time
+args = sys.argv[sys.argv.index("--") + 1:]
+opts = dict(zip(args[::2], args[1::2]))
+source = Path(opts["--input"])
+output = Path(opts["--output"])
+report = Path(opts["--report"])
+Path({str(self.observed)!r}).write_bytes(source.read_bytes())
+time.sleep({delay!r})
+output.write_bytes(b"partial conversion")
+if {fail!r}:
+    raise SystemExit(7)
+shutil.copyfile({str(self.template)!r}, output)
+report.write_text(json.dumps({{"vertex_count": {vertex_count!r}, "observed": {{"mesh_count": 1}}}}))
+'''
+        self.helper.write_text(body, encoding='utf-8')
+        self.helper.chmod(0o755)
+
+    def test_snapshot_is_byte_exact_and_report_has_digest(self):
+        output = self.root / 'converted.glb'
+        result = convert_fbx(self.source, output, blender=str(self.helper))
+        self.assertEqual(self.observed.read_bytes(), self.source_bytes)
+        self.assertEqual(result['source_bytes'], len(self.source_bytes))
+        self.assertEqual(result['source_sha256'], hashlib.sha256(self.source_bytes).hexdigest())
+        self.assertEqual(result['source_snapshot'], self.source_bytes)
+        self.assertEqual(result['vertex_count'], 4)
+        self.assertTrue(output.is_file())
+        self.assertIsNotNone(load_character_model(output))
+        self.assertIn('loss_report', result)
+
+    def test_input_byte_bound_is_checked_before_starting_blender(self):
+        with self.assertRaises(RigError):
+            convert_fbx(self.source, self.root / 'too-large.glb',
+                        blender=str(self.helper), max_input_bytes=len(self.source_bytes) - 1)
+        self.assertFalse(self.observed.exists())
+
+    def test_vertex_bound_rejects_report_and_does_not_publish_output(self):
+        output = self.root / 'too-many.glb'
+        with self.assertRaises(RigError):
+            convert_fbx(self.source, output, blender=str(self.helper), max_vertices=3)
+        self.assertFalse(output.exists())
+
+    def test_unsafe_or_nonfresh_destinations_are_rejected(self):
+        with self.assertRaises(RigError):
+            convert_fbx(self.source, self.source, blender=str(self.helper))
+        existing = self.root / 'existing.glb'
+        existing.write_bytes(b'keep me')
+        with self.assertRaises(RigError):
+            convert_fbx(self.source, existing, blender=str(self.helper))
+        self.assertEqual(existing.read_bytes(), b'keep me')
+
+    def test_symlink_input_and_output_are_rejected(self):
+        linked_input = self.root / 'linked.fbx'
+        linked_output = self.root / 'linked-output.glb'
+        try:
+            linked_input.symlink_to(self.source)
+            linked_output.symlink_to(self.root / 'not-created.glb')
+        except (NotImplementedError, OSError) as exc:
+            self.skipTest(f'symlinks unavailable: {type(exc).__name__}')
+        with self.assertRaises(RigError):
+            convert_fbx(linked_input, self.root / 'symlink-input.glb', blender=str(self.helper))
+        with self.assertRaises(RigError):
+            convert_fbx(self.source, linked_output, blender=str(self.helper))
+        self.assertFalse((self.root / 'not-created.glb').exists())
+
+    def test_actual_glb_vertices_are_bounded_even_if_worker_underreports(self):
+        # The worker claims one vertex, while the independently decoded GLB
+        # contains the fixture geometry. A report cannot bypass the API limit.
+        self.write_helper(vertex_count=1)
+        with self.assertRaises(RigError) as caught:
+            convert_fbx(self.source, self.root / 'actual-over-limit.glb',
+                        blender=str(self.helper), max_vertices=3)
+        self.assertIn('VERTEX', caught.exception.report['code'])
+        self.assertFalse((self.root / 'actual-over-limit.glb').exists())
+
+    def test_timeout_is_reported_and_no_output_is_published(self):
+        self.write_helper(delay=1)
+        output = self.root / 'timeout.glb'
+        with self.assertRaises(RigError) as caught:
+            convert_fbx(self.source, output, blender=str(self.helper), timeout=0.05)
+        self.assertIn('TIMEOUT', caught.exception.report['code'])
+        self.assertFalse(output.exists())
+
+    def test_missing_blender_has_stable_error_code(self):
+        with self.assertRaises(RigError) as caught:
+            convert_fbx(self.source, self.root / 'missing.glb', blender='no-such-blender-executable')
+        self.assertEqual(caught.exception.report['code'], 'INTEROP_BLENDER_MISSING')
+
+    def test_failed_conversion_cleans_partial_stage_and_keeps_destination_absent(self):
+        self.write_helper(fail=True)
+        output = self.root / 'failed.glb'
+        with self.assertRaises(RigError):
+            convert_fbx(self.source, output, blender=str(self.helper))
+        self.assertFalse(output.exists())
+        self.assertEqual(list(self.root.glob('.failed.glb*')), [])
+
+
+@unittest.skipUnless(os.environ.get('HATCH_RIG_FBX_BLENDER_TEST') == '1',
+                     'set HATCH_RIG_FBX_BLENDER_TEST=1 to run the live Blender round trip')
+class FbxInteropLiveTests(unittest.TestCase):
+    def test_blender_round_trip_fixture(self):
+        blender = os.environ.get('HATCH_BLENDER', 'blender')
+        if not __import__('shutil').which(blender):
+            self.skipTest('Blender executable is unavailable')
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source = root / 'fixture.fbx'
+            output = root / 'roundtrip.glb'
+            # The live fixture is created by Blender itself, so this check
+            # exercises both FBX export/import and the public bridge.
+            create = root / 'create_fixture.py'
+            create.write_text('''import bpy\nfrom pathlib import Path\nbpy.ops.object.select_all(action="SELECT")\nbpy.ops.object.delete(use_global=False)\nbpy.ops.mesh.primitive_cube_add()\nbpy.ops.export_scene.fbx(filepath=r"''' + str(source) + '''")\n''', encoding='utf-8')
+            subprocess.run([blender, '--background', '--factory-startup', '--disable-autoexec',
+                            '--python', str(create)], check=True, timeout=120,
+                           capture_output=True)
+            result = convert_fbx(source, output, blender=blender)
+            self.assertGreater(result['vertex_count'], 0)
+            self.assertIsNotNone(load_character_model(output))
+
+
+if __name__ == '__main__':
+    unittest.main()
