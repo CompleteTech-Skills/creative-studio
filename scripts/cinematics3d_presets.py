@@ -2,8 +2,8 @@
 
 The preview runs only the existing grain operation on supplied straight display
 RGBA samples. It is not a renderer, backend capability probe, or look approval.
-Each settings combination receives a deterministic content-derived version;
-these independent versions do not assert an ordered preset revision history.
+Standalone settings have content-derived versions. Explicit revisions add an
+ordered history over unchanged prior bytes.
 """
 from hashlib import sha256
 
@@ -53,15 +53,8 @@ def vintage_grain(*, seed=0, strength=0.05, bypass=False):
     return documents
 
 
-def preview(documents, image, frame, *, capabilities=None):
-    """Validate the closure, resolve its stack, and preview supplied samples.
-
-    Admission is a separate interpretation of caller-supplied backend claims;
-    pixel processing here neither requires nor proves backend support.
-    """
-    registry = Registry(list(documents.items()))
-    raw_preset = decode_json(documents[_PRESET])
-    preset = registry.get(registry.reference(raw_preset['id'], raw_preset['version']))
+def _vintage_parts(registry, reference):
+    preset = registry.get(reference)
     if preset['kind'] != 'cinematics3d-preset' or preset['id'] != 'vintage-preset':
         raise ValueError('Expected the vintage preset.')
     stack = registry.get(preset['stack'])
@@ -70,6 +63,60 @@ def preview(documents, image, frame, *, capabilities=None):
     effect = registry.get(stack['effects'][0])
     if effect['id'] != 'vintage-grain' or effect['operation']['type'] != 'film-grain':
         raise ValueError('Expected the vintage grain effect.')
+    return preset, stack, effect
+
+
+def revise_vintage_grain(documents, previous, *, version, seed=None, strength=None, bypass=None):
+    """Return a new byte closure and the exact reference to its new vintage preset.
+
+    The caller supplies an advancing version and the exact prior preset reference.
+    Settings left as None retain their prior values.
+    """
+    registry = Registry(list(documents.items()))
+    preset, stack, effect = _vintage_parts(registry, previous)
+    if bypass is not None and not isinstance(bypass, bool):
+        raise ValueError('Bypass must be boolean.')
+    parameters = effect['operation']['parameters']
+    if seed is not None:
+        parameters['seed'] = seed
+    if strength is not None:
+        parameters['strength'] = strength
+    if bypass is not None:
+        effect['enabled'] = not bypass
+
+    effect['version'] = version
+    effect_bytes = canonical_bytes(validate_document(effect))
+    # Version strings can exceed filesystem component limits.
+    revision_dir = 'vintage/revisions/' + sha256(version.encode('ascii')).hexdigest()
+    effect_path = revision_dir + '/effect.json'
+    stack_path = revision_dir + '/stack.json'
+    preset_path = revision_dir + '/preset.json'
+
+    stack.update(version=version, effects=[_reference(effect_path, effect_bytes, effect)])
+    stack_bytes = canonical_bytes(validate_document(stack))
+    preset.update(version=version, stack=_reference(stack_path, stack_bytes, stack), previous=previous)
+    revisions = {effect_path: effect_bytes, stack_path: stack_bytes,
+                 preset_path: canonical_bytes(validate_document(preset))}
+    closure = registry.bytes()
+    if closure.keys() & revisions.keys():
+        raise ValueError('Revision paths are already in the closure.')
+    closure.update(revisions)
+    revised = Registry(list(closure.items()))
+    return closure, revised.reference(preset['id'], version)
+
+
+def preview(documents, image, frame, *, capabilities=None, preset_reference=None):
+    """Validate the closure and preview samples using an exact preset reference.
+
+    If no reference is given, select the standalone preset at its original path.
+    Admission is a separate interpretation of caller-supplied backend claims;
+    pixel processing here neither requires nor proves backend support.
+    """
+    registry = Registry(list(documents.items()))
+    if preset_reference is None:
+        raw_preset = decode_json(documents[_PRESET])
+        preset_reference = registry.reference(raw_preset['id'], raw_preset['version'])
+    preset, _, effect = _vintage_parts(registry, preset_reference)
     effects = registry.effective_stack(preset['stack'])
     # apply_grain validates input even for a disabled effect.
     pixels = apply_grain(image, effects[0] if effects else effect, frame)
