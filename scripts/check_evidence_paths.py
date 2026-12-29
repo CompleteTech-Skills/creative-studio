@@ -119,8 +119,13 @@ def contains_folder(data):
 def scan_decoded_parts(parts, depth):
     # Joining supports content split across streams. Inspect individual streams
     # too, since they can carry nested wrappers or separate ZIP directories.
-    if scan_bytes(b"".join(parts), depth):
+    consumed = []
+    if scan_bytes(b"".join(parts), depth, consumed=consumed):
         return True
+    # A complete compressed wrapper has already consumed the joined data;
+    # its fragments are not independent archives and may be truncated.
+    if consumed:
+        return False
     return len(parts) > 1 and any(scan_bytes(part, depth) for part in parts)
 
 
@@ -187,26 +192,19 @@ def scan_compressed(data, depth, make_decoder, *, xz_padding=False):
     return scan_decoded_parts(parts, depth)
 
 
-def scan_bytes(data, depth=0):
+def scan_bytes(data, depth=0, *, consumed=None):
     if contains_folder(data):
         return True
     if depth > MAX_ARCHIVE_DEPTH or len(data) > MAX_EXPANDED:
         raise ValueError("archive limit")
-    if data.startswith(b"\xfd7zXZ\x00"):
-        return scan_compressed(
-            data, depth + 1,
-            lambda: lzma.LZMADecompressor(format=lzma.FORMAT_XZ, memlimit=XZ_DECODER_MEMORY),
-            xz_padding=True,
-        )
-    if data.startswith(b"BZh"):
-        return scan_compressed(data, depth + 1, bz2.BZ2Decompressor)
     stream = io.BytesIO(data)
     # ZIP detection searches backwards and can select just the last ZIP in a TAR.
     try:
         archive = tarfile.open(fileobj=stream, mode="r:")
     except tarfile.TarError:
-        pass
+        is_tar = False
     else:
+        is_tar = True
         with archive:
             # A concatenated TAR can have additional members past the padding.
             archive.ignore_zeros = True
@@ -246,9 +244,21 @@ def scan_bytes(data, depth=0):
         stream.truncate(start)
         stream.seek(0)
 
-    if data.startswith(b"\x1f\x8b"):
-        return scan_gzip(data, depth + 1)
-    return False
+    if not is_tar and data.startswith(b"\xfd7zXZ\x00"):
+        result = scan_compressed(
+            data, depth + 1,
+            lambda: lzma.LZMADecompressor(format=lzma.FORMAT_XZ, memlimit=XZ_DECODER_MEMORY),
+            xz_padding=True,
+        )
+    elif not is_tar and len(data) >= 4 and data[:3] == b"BZh" and data[3:4] in b"123456789":
+        result = scan_compressed(data, depth + 1, bz2.BZ2Decompressor)
+    elif data.startswith(b"\x1f\x8b"):
+        result = scan_gzip(data, depth + 1)
+    else:
+        return False
+    if consumed is not None:
+        consumed.append(True)
+    return result
 
 
 def read_tracked_payload(path, mode, *, dir_fd=None):

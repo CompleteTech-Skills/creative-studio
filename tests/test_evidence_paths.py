@@ -195,6 +195,43 @@ class EvidencePathGuard(unittest.TestCase):
         with patch.object(guard, "MAX_EXPANDED", 1024):
             self.assertEqual(self.scan_tracked(), (2, "Tracked evidence scan could not complete.\n"))
 
+    def test_tracked_scan_accepts_tar_with_bzip_like_first_name(self):
+        path = self.repo / "evidence.tar"
+        for filename in ("BZh-notes.txt", "BZh1-notes.txt"):
+            with self.subTest(filename=filename):
+                with tarfile.open(path, "w") as archive:
+                    archive.addfile(tarfile.TarInfo(filename))
+                self.git("add", path.name)
+                self.assertEqual(self.scan_tracked(), (0, ""))
+        path.write_bytes(b"BZh-notes are ordinary text")
+        self.assertEqual(self.scan_tracked(), (0, ""))
+
+    def test_tracked_scan_nested_stream_split_across_members(self):
+        path = self.repo / "evidence.bin"
+        compressors = (("gzip", gzip.compress), *XZ_BZIP2_COMPRESSORS)
+        for outer_name, outer in compressors:
+            for inner_name, inner in compressors:
+                for truncated in (False, True):
+                    with self.subTest(outer=outer_name, inner=inner_name, truncated=truncated):
+                        nested = inner(b"clean receipt")
+                        if truncated:
+                            nested = nested[:-1]
+                        split = len(nested) // 2
+                        path.write_bytes(outer(nested[:split]) + outer(nested[split:]))
+                        self.git("add", path.name)
+                        expected = (2, "Tracked evidence scan could not complete.\n") if truncated else (0, "")
+                        self.assertEqual(self.scan_tracked(), expected)
+
+    def test_tracked_scan_checks_independent_nested_stream_after_prefix(self):
+        path = self.repo / "evidence.bin"
+        name = SYNTHETIC_NAMES[0]
+        compressors = (("gzip", gzip.compress), *XZ_BZIP2_COMPRESSORS)
+        for outer_name, outer in compressors:
+            for inner_name, inner in compressors:
+                with self.subTest(outer=outer_name, inner=inner_name):
+                    path.write_bytes(outer(b"clean prefix") + outer(inner(name * 100)))
+                    self.assert_archive_rejected(path, name)
+
     def test_tracked_scan_checks_xz_bzip2_tar_members(self):
         path = self.repo / "evidence.bin"
         name = SYNTHETIC_NAMES[0]
