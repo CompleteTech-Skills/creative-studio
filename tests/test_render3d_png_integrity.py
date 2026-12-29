@@ -28,6 +28,11 @@ def tiny_png(width=2, height=1, compressed=None):
 
 
 class RenderPngIntegrityTests(unittest.TestCase):
+    def test_workflow_selects_this_render3d_module(self):
+        workflow = (ROOT / '.github/workflows/render3d-verification.yml').read_text(encoding='utf-8')
+        self.assertTrue(Path(__file__).name.startswith('test_render3d_'))
+        self.assertIn(f'"{Path(__file__).name}"', workflow)
+
     def test_png_crc_compressed_stream_and_advertised_dimensions(self):
         with tempfile.TemporaryDirectory() as temporary:
             path = Path(temporary) / 'tiny.png'
@@ -40,14 +45,14 @@ class RenderPngIntegrityTests(unittest.TestCase):
             self.assertEqual(report['resolution'], [2, 1])
 
             valid = tiny_png()
-            # Corrupt compressed image data without updating the stored CRC.
+            # Corrupt the stored CRC while leaving the compressed stream intact.
             idat_start = valid.index(b'IDAT')
             length = struct.unpack('>I', valid[idat_start - 4:idat_start])[0]
             data_at = idat_start + 4
             damaged_crc = bytearray(valid)
-            damaged_crc[data_at + length // 2] ^= 0x01
+            damaged_crc[data_at + length] ^= 0x01
             path.write_bytes(damaged_crc)
-            with self.assertRaises(Render3DError):
+            with self.assertRaisesRegex(Render3DError, 'PNG CRC mismatch'):
                 verify_image(path, **options)
 
             # Truncate the zlib stream and rebuild the chunk CRC, isolating the
@@ -57,14 +62,7 @@ class RenderPngIntegrityTests(unittest.TestCase):
             with self.assertRaises(Render3DError):
                 verify_image(path, **options)
 
-            # Keep the payload valid but advertise a different width in IHDR.
-            wrong_dimensions = bytearray(valid)
-            ihdr_start = wrong_dimensions.index(b'IHDR') + 4
-            wrong_dimensions[ihdr_start:ihdr_start + 4] = struct.pack('>I', 3)
-            ihdr_payload = bytes(wrong_dimensions[ihdr_start:ihdr_start + 13])
-            crc_at = ihdr_start + 13
-            wrong_dimensions[crc_at:crc_at + 4] = struct.pack(
-                '>I', zlib.crc32(ihdr_payload, zlib.crc32(b'IHDR')) & 0xffffffff)
-            path.write_bytes(wrong_dimensions)
-            with self.assertRaises(Render3DError):
-                verify_image(path, **options)
+            # The image is valid at 2x1 but does not match the requested 3x1.
+            path.write_bytes(valid)
+            with self.assertRaisesRegex(Render3DError, 'PNG dimensions or precision differ from request'):
+                verify_image(path, **dict(options, resolution=[3, 1]))
