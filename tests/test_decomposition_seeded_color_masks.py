@@ -50,10 +50,26 @@ class SeededColorMaskTests(unittest.TestCase):
         self.assert_pixels(mask, [(0, 0), (1, 0), (2, 0), (5, 2), (6, 2)])
 
     def test_polygon_restriction_is_applied_before_seed_components(self):
-        selection = {**self.selection, 'within': [[[0, 0], [2, 0], [2, 1], [0, 1]]],
-                     'seeds': [[0, 0]]}
-        mask = decode_mask({'colors': selection}, self.image.size, image=self.image)
-        self.assert_pixels(mask, [(0, 0), (1, 0), (2, 0)])
+        # A matching bridge at x=2 joins both sides before polygon clipping.
+        for x in range(5):
+            self.image.putpixel((x, 0), (100, 120, 140, 255))
+        self.original = self.image.copy()
+        within = [
+            [[0, 0], [1, 0], [1, 1], [0, 1]],
+            [[3, 0], [4, 0], [4, 1], [3, 1]],
+        ]
+        selection = {**self.selection, 'within': within}
+        self.assert_pixels(
+            decode_mask({'colors': selection}, self.image.size, image=self.image),
+            [(0, 0), (1, 0), (3, 0), (4, 0)],
+        )
+        for seed, expected in (
+                ([0, 0], [(0, 0), (1, 0)]),
+                ([4, 0], [(3, 0), (4, 0)])):
+            with self.subTest(seed=seed):
+                seeded = {**selection, 'seeds': [seed]}
+                mask = decode_mask({'colors': seeded}, self.image.size, image=self.image)
+                self.assert_pixels(mask, expected)
 
     def test_seed_excluded_by_polygon_or_not_matching_color_fails(self):
         excluded = {**self.selection, 'within': [[[0, 0], [2, 0], [2, 1], [0, 1]]],
