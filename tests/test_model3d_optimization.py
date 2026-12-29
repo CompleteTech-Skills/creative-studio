@@ -21,6 +21,7 @@ class OptimizationDocumentationTests(unittest.TestCase):
         self.assertEqual(len(entries), 1)
         models = entries[0]
         self.assertIn("](references/model3d/ply.md)", models)
+        self.assertIn("](references/model3d/blender-named-parts.md)", models)
         self.assertIn("](references/model3d/collider-vertex-limit-status.md)", models)
         self.assertIn("python scripts/model3d_optimization.py", models)
         self.assertIn("](references/model3d/optimization.md)", models)
@@ -499,6 +500,40 @@ class OptimizationTests(unittest.TestCase):
         self.assertEqual(report['delta_m3'], -gap/12)
         self.assertEqual(report['ratio'], .5)
 
+    def test_thin_tetrahedron_volume_change_is_independent_of_vertex_order(self):
+        from model3d_optimization_remesh import closed_mesh_volume, compare_mesh_volumes
+
+        vertices = np.array([[2.**33, 0., 0.], [0., 1., 0.], [0., 1., 0.], [0., 1., 1.]])
+        faces = np.array([[0, 1, 2], [0, 2, 3], [0, 3, 1], [1, 3, 2]])
+        widths = np.array([257.49, 257.51]) * 2.**-20
+        expected = widths / 6
+        for order in ([0, 1, 2, 3], [1, 3, 0, 2]):
+            with self.subTest(order=order):
+                volumes = []
+                for width in widths:
+                    vertices[2, 0] = width
+                    volumes.append(closed_mesh_volume(vertices[order], np.argsort(order)[faces]))
+                report = compare_mesh_volumes(*volumes)
+                self.assertTrue(report['available'])
+                self.assertEqual(report['source_m3'], expected[0])
+                self.assertEqual(report['target_m3'], expected[1])
+                delta = expected[1] - expected[0]
+                self.assertEqual(report['delta_m3'], delta)
+                self.assertEqual(report['relative_change'], delta / expected[0])
+
+    def test_nearly_filling_cavity_keeps_precision_in_enclosed_volume(self):
+        from fractions import Fraction
+        from model3d_optimization_remesh import closed_mesh_volume
+
+        outer = box(name='outer')
+        inner_side = 1. - 2.**-27
+        vertices = np.vstack((outer.positions, outer.positions * inner_side))
+        faces = np.vstack((outer.triangles, outer.triangles[:, ::-1] + len(outer.positions)))
+        volume = closed_mesh_volume(vertices, faces)
+        self.assertTrue(volume['available'], volume)
+        exact = 1 - Fraction(inner_side)**3
+        self.assertEqual(volume['volume_m3'], float(exact))
+
     def test_closed_mesh_volume_before_after_and_cad_shrinkage(self):
         from model3d_optimization_remesh import closed_mesh_volume
         # 1. Exact closed volume checks: unit cube, inward cube, hollow cube with cavity, far-from-origin, extreme scales
@@ -786,6 +821,56 @@ class OptimizationTests(unittest.TestCase):
             self.assertTrue(report['levels'][0]['parts'][0]['comparison']['volume']['available'])
             self.assertGreater(report['levels'][0]['parts'][0]['comparison']['distance_tests'][0],0)
 
+    def test_cli_rejects_obj_vertex_payloads_before_publishing(self):
+        from contextlib import redirect_stdout
+        from io import StringIO
+        from unittest.mock import patch
+        from model3d_interchange import export_mesh
+        from model3d_optimization import main
+        from rig_source_snapshot import import_snapshot
+
+        self.mesh.attributes = {}
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            export_mesh(self.geometry, root/'source', format='obj')
+            source = root/'source'/'model.obj'
+            clean = source.read_text(encoding='utf-8')
+            records = clean.splitlines()
+            vertex = next(i for i, line in enumerate(records) if line.startswith('v '))
+            destination = root/'lods'
+            args = ['lod', '--input', str(source), '--destination', str(destination),
+                    '--cells', '.08', '.16', '--source-version', 'v', '--max-distance', '.15']
+
+            # The plain OBJ and its diffuse MTL stay within the profile.
+            with patch.object(sys, 'argv', args), redirect_stdout(StringIO()) as output:
+                self.assertEqual(main(), 0, output.getvalue())
+            self.assertTrue((destination/'lods.json').is_file())
+
+            for i, payload in enumerate((' 1', ' 1 0 0', ' 1 0 0 .5', '#MRGB ffff0000')):
+                with self.subTest(payload=payload):
+                    destination = root/f'rejected-{i}'
+                    args[4] = str(destination)
+                    extended = records.copy()
+                    if payload.startswith('#'):
+                        extended.insert(vertex, payload)
+                    else:
+                        extended[vertex] += payload + ' # trailing comment'
+                    source.write_text('\n'.join(extended) + '\n', encoding='utf-8')
+                    with patch.object(sys, 'argv', args), redirect_stdout(StringIO()) as output:
+                        status = main()
+                    self.assertEqual(status, 1, output.getvalue()[:200])
+                    self.assertEqual(json.loads(output.getvalue())['code'], 'MODEL3D_LOD_ATTRIBUTE')
+                    self.assertFalse(destination.exists())
+
+            destination = root/'rejected-snapshot'
+            with import_snapshot(source) as snapshot:
+                result = generate_lods(snapshot.model.geometry, cell_sizes=[.08, .16],
+                                       source_version='v', max_distance=.15)
+                with self.assertRaises(RigError) as error:
+                    export_lods(result, destination, source_snapshot=snapshot)
+                self.assertEqual(error.exception.report['code'], 'MODEL3D_LOD_ATTRIBUTE')
+            self.assertFalse(destination.exists())
+
     def test_raster_work_budget_applies_to_generation(self):
         with self.assertRaises(RigError) as caught:
             self.generate(pixel_budget=1)
@@ -947,6 +1032,39 @@ class OptimizationTests(unittest.TestCase):
             self.assertEqual(invalidated_derivatives(self.geometry,source,deps),[])
             source.meshes[0].triangles[0]=source.meshes[0].triangles[0,::-1]
             self.assertEqual(invalidated_derivatives(self.geometry,source,deps),['preview'])
+
+    def test_lods_preserve_isolated_positions_and_native_dependency_hash(self):
+        from rig_models import load_geometry
+
+        loose = np.array([[2.25, 0., 0.], [-3.125, 1., 0.]])
+        self.mesh.attributes = {}
+        self.mesh.positions = np.vstack((loose[:1], self.mesh.positions, loose[1:]))
+        self.mesh.triangles += 1
+        original_hash = mesh_hash(self.mesh)
+        result = self.generate()
+        self.assertEqual([level.triangle_count for level in result.levels], [528, 464, 254])
+        for level in result.levels:
+            mesh = level.meshes[0]
+            used = np.unique(mesh.triangles)
+            unused = np.setdiff1d(np.arange(len(mesh.positions)), used)
+            np.testing.assert_array_equal(mesh.positions[unused], loose)
+            if level is not result.levels[0]:
+                np.testing.assert_array_equal(mesh.attributes['NORMAL'][unused], [[0., 1., 0.]] * 2)
+                np.testing.assert_allclose(np.linalg.norm(mesh.attributes['NORMAL'][used], axis=1), 1.)
+        self.assertEqual(mesh_hash(self.mesh), original_hash)
+
+        with tempfile.TemporaryDirectory() as temp:
+            root = export_lods(result, Path(temp)/'lods')
+            source = load_geometry(root, json.loads((root/'source.json').read_text()))
+            stored = source.meshes[0]
+            np.testing.assert_array_equal(stored.positions[[0, -1]], loose)
+            hashes = json.loads((root/'lods.json').read_text())['source_meshes']
+            self.assertEqual(hashes, {'face': original_hash})
+            self.assertEqual(mesh_hash(stored), original_hash)
+            dependencies = {'preview': hashes}
+            self.assertEqual(invalidated_derivatives(self.geometry, source, dependencies), [])
+            stored.positions[-1, 0] += 1.
+            self.assertEqual(invalidated_derivatives(self.geometry, source, dependencies), ['preview'])
 
     def test_export_rejects_native_source_that_recorded_archive_limits_cannot_load(self):
         for limit,value in (('archive_bytes',1),('archive_files',2)):

@@ -59,6 +59,7 @@ def _shell_winding_number(point, comp_pos, local_tris):
 
 
 _MAX_SHELL_WORK = 5_000_000
+_VOLUME_RELATIVE_TOLERANCE = 1e-12
 
 
 class _ShellBudgetExceeded(Exception):
@@ -144,8 +145,8 @@ def closed_mesh_volume(positions, triangles) -> dict:
 
     Checks edge incidence, orientation, and single-fan manifold vertex links.
     Translates each edge-connected shell to a local vertex origin and applies
-    power-of-two scaling with exact floating summation (and rational fallback on
-    near-cancelling sums) so far-from-origin and extreme-scale meshes keep precision.
+    power-of-two scaling with compensated summation. Exact arithmetic recovers
+    shell or cavity volumes when the rounding bound threatens relative accuracy.
     Checks shell surfaces for strict separation before using solid-angle winding
     numbers to classify cavities. Intersecting, touching, ambiguously wound or
     over-budget shell pairs return available=False. Open or non-manifold meshes return available=False.
@@ -254,6 +255,7 @@ def closed_mesh_volume(positions, triangles) -> dict:
         groups.setdefault(r, []).append(fi)
     eps = np.finfo(np.float64).eps
     comp_vols = []
+    comp_errors = []
     comp_data = []
     for root in sorted(groups):
         sub_tris = tris[groups[root]]
@@ -268,22 +270,28 @@ def closed_mesh_volume(positions, triangles) -> dict:
         max_abs = float(np.max(np.abs(local)))
         if max_abs == 0.0:
             vol_c = 0.0
+            error_c = 0.0
         else:
             _, exp = math.frexp(max_abs)
-            p = np.ldexp(local, -exp)
-            a, b, c = p[local_tris[:, 0]], p[local_tris[:, 1]], p[local_tris[:, 2]]
-            forward = a * (b[:, [1, 2, 0]] * c[:, [2, 0, 1]])
-            reverse = a * (b[:, [2, 0, 1]] * c[:, [1, 2, 0]])
-            diff = (forward - reverse).sum(axis=1)
+            with np.errstate(under='ignore'):
+                p = np.ldexp(local, -exp)
+                a, b, c = p[local_tris[:, 0]], p[local_tris[:, 1]], p[local_tris[:, 2]]
+                forward = a * (b[:, [1, 2, 0]] * c[:, [2, 0, 1]])
+                reverse = a * (b[:, [2, 0, 1]] * c[:, [1, 2, 0]])
+                diff = (forward - reverse).sum(axis=1)
             vol6 = math.fsum(diff.tolist())
             term_mag = float(np.sum(np.abs(forward)) + np.sum(np.abs(reverse)))
+            # Bound translation, scaling, products and sums against the terms
+            # before cancellation. Include an absolute floor for subnormals.
+            error6 = 64 * (float(eps) * term_mag + forward.size * math.ulp(0.0))
             try:
-                # The exact helper batches faces, so even large shells can
-                # recover coordinates lost when subtracting the local origin.
-                if not math.isfinite(vol6) or abs(vol6) <= 64.0 * eps * term_mag:
+                # A reliable sign alone is insufficient for a volume change.
+                if error6 > _VOLUME_RELATIVE_TOLERANCE * (abs(vol6) - error6):
                     vol_c = float(_exact_closed_volume6(comp_pos, local_tris) / 6)
+                    error_c = math.ulp(vol_c)
                 else:
                     vol_c = math.ldexp(vol6 / 6.0, 3 * exp)
+                    error_c = math.ldexp(error6 / 6.0, 3 * exp) + math.ulp(vol_c)
             except OverflowError:
                 return dict(available=False, closed=True, volume_m3=None,
                             reason='enclosed volume exceeds float64 range')
@@ -291,6 +299,7 @@ def closed_mesh_volume(positions, triangles) -> dict:
                 return dict(available=False, closed=True, volume_m3=None,
                             reason='enclosed volume exceeds float64 range')
         comp_vols.append(vol_c)
+        comp_errors.append(error_c)
         if len(groups) > 1:
             bmin = comp_pos.min(axis=0)
             bmax = comp_pos.max(axis=0)
@@ -367,7 +376,18 @@ def closed_mesh_volume(positions, triangles) -> dict:
         abs(comp_vols[i]) if (depths[i] % 2 == 0) else -abs(comp_vols[i])
         for i in range(k)
     ]
-    volume = math.fsum(signed_terms)
+    try:
+        volume = math.fsum(signed_terms)
+        if any(depths):
+            error = math.fsum(comp_errors) + math.ulp(volume)
+            if error > _VOLUME_RELATIVE_TOLERANCE * (abs(volume) - error):
+                # Subtract cavities before rounding the individual shells.
+                volume6 = sum((-1 if depth % 2 else 1) * abs(_exact_closed_volume6(p, t))
+                              for depth, (p, t, _, _) in zip(depths, comp_data))
+                volume = float(volume6 / 6)
+    except OverflowError:
+        return dict(available=False, closed=True, volume_m3=None,
+                    reason='enclosed volume exceeds float64 range')
     if not math.isfinite(volume):
         return dict(available=False, closed=True, volume_m3=None,
                     reason='enclosed volume exceeds float64 range')
@@ -752,8 +772,18 @@ def vertex_cluster_remesh(mesh: Mesh, *, cell_size, source_version, limits=None,
         return 2*np.bincount(ids)-np.bincount(ids[faces[:,0]],minlength=len(components))
     require(np.array_equal(euler_terms(component_id,f),euler_terms(output_ids,triangles)),
             'MODEL3D_REMESH_TOPOLOGY','Grid would change a component Euler characteristic.')
-    # Recomputed smooth normals are explicit output derivatives, not source normals.
-    output.attributes={'NORMAL':_normals(output)}
+    require(not leftover, 'MODEL3D_REMESH_TOPOLOGY', 'Grid would isolate a surface vertex.')
+    # Recompute smooth normals on the surface. Retained isolated vertices have
+    # no incident faces, so use a deterministic +Y unit normal for those only.
+    if isolated:
+        surface_indices = np.cumsum(used, dtype=np.int64) - 1
+        surface = Mesh(mesh.id, positions[used], surface_indices[triangles])
+        normals = np.empty_like(positions)
+        normals[used] = _normals(surface)
+        normals[~used] = (0., 1., 0.)
+    else:
+        normals = _normals(output)
+    output.attributes = {'NORMAL': normals}
     source=dict(id=mesh.id,name=mesh.name,region=mesh.region,source_node=mesh.source_node,material=mesh.material,
                 positions=v.tolist(),triangles=f.tolist(),source_version=source_version)
     payload=json.dumps(source,sort_keys=True,separators=(',',':'),allow_nan=False).encode()

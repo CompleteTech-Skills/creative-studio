@@ -52,8 +52,10 @@ tolerance (`surface_distance_tolerance`) in each comparison.
 Supported simplification is smooth untextured position-only geometry. Existing
 normals require the explicit `regenerate_normals=True` policy. UVs, tangents,
 colors, morphs, skins, animation and textured meshes need a richer backend and
-are rejected. Distinct named meshes/material slots never merge. Intentional
-open boundaries remain fixed with identical boundary edges. Optional
+are rejected. OBJ imports for LODs require XYZ-only `v` records and reject
+`#MRGB` vertex colors. Diffuse MTL materials are supported. Distinct named
+meshes and material slots never merge. Intentional open boundaries remain
+fixed with identical boundary edges. Optional
 `protected_vertices={mesh_id: [indices]}` pins source attachment/feature vertices
 exactly. Input positions must be exactly representable as float64, including
 any protected coordinates supplied in a wider floating-point type.
@@ -77,15 +79,18 @@ referenced vertices and triangle interiors, before/after enclosed volumes for cl
 meshes, and front/side/top pixel silhouette IoUs in one common per-pair viewport.
 Only positions referenced by triangles contribute to the surface bounds,
 distance queries and silhouette viewport. Isolated positions remain in the
-native meshes and their dependency hashes.
+native meshes and their dependency hashes. Reduced levels assign those vertices
+a +Y unit normal because they have no incident faces. OBJ export is rejected
+if the native OBJ reader cannot recover the isolated positions on reimport.
 Opposite orthographic views have the same silhouette.
 
 For closed, manifold, consistently wound meshes (including manifold vertex
 links), `comparison.volume` (and `remesh.volume`, plus the per-level `volume`
 summary when all parts have available volumes) records `available: true`, `closed: true`,
 `unit: "cubic_meter"`, `source_m3`, `target_m3`, `delta_m3`, `relative_change`,
-and `ratio`. When cancellation makes a shell's volume sum unreliable, the
-comparison recomputes it in batches with exact arithmetic at any face count.
+and `ratio`. When the rounding bound threatens the `1e-12` relative volume
+tolerance, the comparison recomputes the shell or cavity volume with exact
+arithmetic in face batches.
 For multi-shell meshes, the comparison checks for surface
 contact before using winding to classify nested cavities. Separate solids
 add even with opposite windings. Intersecting, touching or ambiguously wound

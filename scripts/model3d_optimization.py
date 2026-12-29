@@ -1063,8 +1063,10 @@ def _untextured(geometry):
     return not geometry.images and not geometry.textures
 
 
-def _require_unrigged(model):
+def _require_lod_source(model):
     require(not model.skeleton and not model.weights and not model.clips,'MODEL3D_LOD_ATTRIBUTE','Rigged/animated input requires a skin-aware simplifier.')
+    require(not model.report.get('obj_has_vertex_payload'), 'MODEL3D_LOD_ATTRIBUTE',
+            'OBJ vertex positions must contain only XYZ. Extra vertex fields and #MRGB colors require another importer.')
 
 
 def _metadata_hashes(geometry):
@@ -1217,7 +1219,7 @@ def _publish_lods(result, destination, *, format, source_snapshot):
     for level,record in zip(result.levels[1:],report['levels']):
         _verify_geometry(level,[(p['mesh'],p['sha256']) for p in record['parts']],report)
     if source_snapshot is not None:
-        _require_unrigged(source_snapshot.model)
+        _require_lod_source(source_snapshot.model)
         _verify_geometry(source_snapshot.model.geometry,source_meshes,report)
     destination=Path(destination);destination.parent.mkdir(parents=True,exist_ok=True)
     stage=Path(tempfile.mkdtemp(prefix='.model3d-lod-',dir=destination.parent))
@@ -1260,7 +1262,7 @@ def main():
     try:
         with import_snapshot(a.input) as snapshot:
             model=snapshot.model
-            _require_unrigged(model)
+            _require_lod_source(model)
             result=generate_lods(model.geometry,cell_sizes=a.cells,source_version=a.source_version,
                 distance_budget=a.distance_budget,pixel_budget=a.pixel_budget,
                 regenerate_normals=a.regenerate_normals,max_distance=a.max_distance,min_silhouette_iou=a.min_silhouette_iou)
