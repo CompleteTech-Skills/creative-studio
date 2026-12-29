@@ -125,9 +125,9 @@ def build_plush_velvet(material, settings=None):
     layer.inputs['Blend'].default_value = 0.35
     ramp = _node(nodes, 'ShaderNodeValToRGB', 'Soft velvet edge lift')
     ramp.color_ramp.elements[0].position = 0.0
-    ramp.color_ramp.elements[0].color = (values['edge_brightening'],) * 3 + (1.0,)
+    ramp.color_ramp.elements[0].color = (0.0, 0.0, 0.0, 1.0)
     ramp.color_ramp.elements[1].position = 1.0
-    ramp.color_ramp.elements[1].color = (0.0, 0.0, 0.0, 1.0)
+    ramp.color_ramp.elements[1].color = (values['edge_brightening'],) * 3 + (1.0,)
     links.new(layer.outputs['Facing'], ramp.inputs['Fac'])
     tint = _node(nodes, 'ShaderNodeMixRGB', 'Velvet edge color')
     tint.blend_type = 'ADD'
@@ -175,9 +175,9 @@ def build_wooden_toy(material, settings=None):
     layer.inputs['Blend'].default_value = 0.2
     ramp = _node(nodes, 'ShaderNodeValToRGB', 'Soft edge wear mask')
     ramp.color_ramp.elements[0].position = 0.0
-    ramp.color_ramp.elements[0].color = (values['edge_wear'],) * 3 + (1.0,)
+    ramp.color_ramp.elements[0].color = (0.0, 0.0, 0.0, 1.0)
     ramp.color_ramp.elements[1].position = 1.0
-    ramp.color_ramp.elements[1].color = (0.0, 0.0, 0.0, 1.0)
+    ramp.color_ramp.elements[1].color = (values['edge_wear'],) * 3 + (1.0,)
     links.new(layer.outputs['Facing'], ramp.inputs['Fac'])
     tint = _node(nodes, 'ShaderNodeMixRGB', 'Worn wood edge tint')
     tint.blend_type = 'ADD'
