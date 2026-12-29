@@ -15,7 +15,8 @@ python scripts/subd_retopo.py validate --file SPEC.json --root PROJECT_ROOT
 ```
 
 `capabilities` needs only the Python standard library. It lists the operations, all with
-`available: false`, and the limits.
+`available: false`. Its `limits` describe legacy requests; `record_limits` describes
+the file-bound records below.
 
 `validate` needs `requirements-rig.txt`. For the file-bound records below it checks the size and SHA-256
 of every file the record declares. This includes the cage and extension files named

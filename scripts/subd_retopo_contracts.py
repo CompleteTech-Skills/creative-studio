@@ -1270,7 +1270,8 @@ def _validator_class():
     types = types.redefine('number', lambda checker, item: type(item) is int or isinstance(item, float))
 
     def exact_integer(checker, value):
-        return not isinstance(value, RoundedJsonInteger) and types.is_type(value, 'integer')
+        return (types.is_type(value, 'number') and not isinstance(value, RoundedJsonInteger)
+                and types.is_type(value, 'integer'))
 
     def exact_bound(keyword):
         def compare(validator, bound, value, schema):

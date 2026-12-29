@@ -2,6 +2,7 @@
 import contextlib
 from copy import deepcopy
 from decimal import Decimal
+from enum import IntEnum
 from fractions import Fraction
 import hashlib
 import io
@@ -492,6 +493,18 @@ validate_contract(value)
                 with self.subTest(kind=make.__name__, number=number):
                     with self.assertRaises(RigError):
                         validate_contract(edit(make(), path, number))
+
+    def test_integer_fields_reject_int_subclasses_and_accept_integral_floats(self):
+        class Dimension(IntEnum):
+            ZERO = 0
+            VALID = 1
+            TOO_LARGE = 8193
+
+        for field in ('width', 'height'):
+            for value in Dimension:
+                with self.subTest(field=field, value=value):
+                    self.rejects(edit(displacement(), 'image/' + field, value), 'SCHEMA', '/image/' + field)
+            validate_contract(edit(displacement(), 'image/' + field, 1.0))
 
     def test_large_nonmanifold_split_needs_a_cycle_allocation(self):
         pentagons = [tuple(range(5)), tuple(range(5, 10))]
@@ -1463,7 +1476,10 @@ class CommandTests(unittest.TestCase):
         self.assertEqual((status, value), self.run_cli('capabilities'))
         self.assertEqual(status, 0)
         self.assertEqual({item['available'] for item in value['operations'].values()}, {False})
-        self.assertEqual((value['contracts'], value['limits'], value['network_calls']), (list(KINDS), LIMITS, False))
+        self.assertEqual((value['contracts'], value['record_limits'], value['network_calls']), (list(KINDS), LIMITS, False))
+        self.assertEqual(value['limits'], dict(record_bytes=1048576, creases=10000, vertex_index=10000000,
+                                               max_output_polygons=10000000, reference_length=1024))
+        self.assertIn('contract-validation', value['implemented'])
 
     def test_validate_needs_only_jsonschema(self):
         args = ('validate', '--file', str(self.manifest), '--root', str(self.root))

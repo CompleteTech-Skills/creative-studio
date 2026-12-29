@@ -17,9 +17,9 @@ from subd_retopo_contracts import (BIT_DEPTHS, DISPLACEMENT, KINDS, LEGACY_LIMIT
 def capabilities():
     """Report what this version can do; no operation is available yet."""
     return dict(schema_version=1, implementation_version=VERSION, contracts=list(KINDS),
-                operations={name: dict(available=False) for name in OPERATIONS}, limits=dict(LIMITS),
-                uv_boundaries=list(UV_BOUNDARIES), bit_depths=list(BIT_DEPTHS), legacy_limits=dict(LEGACY_LIMITS),
-                implemented=['strict-contract-validation', 'output-budget-check', 'hash-bound-payload-verification'],
+                operations={name: dict(available=False) for name in OPERATIONS}, limits=dict(LEGACY_LIMITS),
+                record_limits=dict(LIMITS), uv_boundaries=list(UV_BOUNDARIES), bit_depths=list(BIT_DEPTHS),
+                implemented=['contract-validation', 'strict-contract-validation', 'output-budget-check', 'hash-bound-payload-verification'],
                 not_implemented=list(OPERATIONS), network_calls=False)
 
 
