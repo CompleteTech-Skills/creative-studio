@@ -6,13 +6,15 @@ import unittest
 from collections.abc import Mapping
 from unittest.mock import patch
 
+import numpy as np
+
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1] / 'scripts'))
 import cinematics3d_pass_admission as admission
 from test_rig_cinematics3d_memory import render
 
 
 def half(*values):
-    return memoryview(struct.pack(str(len(values)) + 'e', *values)).cast('e')
+    return np.array(values, dtype=np.float16)
 
 
 def buffer(kind, channels, width=2, height=1):
@@ -21,6 +23,13 @@ def buffer(kind, channels, width=2, height=1):
 
 
 class PassAdmissionTests(unittest.TestCase):
+    def test_half_fixture_exports_float16_samples(self):
+        view = memoryview(half(-3, 0, 1))
+        self.assertEqual(view.format, 'e')
+        self.assertEqual(view.itemsize, 2)
+        self.assertEqual(view.nbytes, 6)
+        self.assertEqual(struct.unpack('3e', view.tobytes()), (-3.0, 0.0, 1.0))
+
     def fixture(self):
         layout = {'beauty': ('rgba', ('R', 'G', 'B', 'A')),
                   'motion': ('vector', ('X', 'Y'))}
