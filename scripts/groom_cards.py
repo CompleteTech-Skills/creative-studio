@@ -8,9 +8,10 @@ for evaluation. Width samples are linearly interpolated at equally spaced
 root-to-tip parameters; widths are full ribbon width or tube diameter.
 Twist is the total radians applied linearly from root to tip. Sampling is
 uniform in spline parameter, not arc length. Tube seams duplicate vertices.
-For tubes, twist per segment must be less than one cross-section side angle;
-increase segments when a guide exceeds that limit. Float32 intersection
-checks cover each strip and its immediate neighbors. Across the entire mesh,
+Ribbons allow up to half a turn per segment. For tubes, twist per segment
+must be less than one cross-section side angle. Increase segments when a
+guide requires finer twist sampling. Float32 intersection checks cover
+each strip and its immediate neighbors. Across the entire mesh,
 coplanar float32 triangles may share edges or vertices but no surface area.
 """
 from __future__ import annotations
@@ -324,6 +325,8 @@ def generate_geometry(guide):
         raise ValueError('Invalid controls, widths or twist')
     if np.any(np.linalg.norm(np.diff(points, axis=0), axis=1) <= 1e-12):
         raise ValueError('Repeated controls are unusable')
+    if sides == 1 and abs(twist) > math.pi * segments:
+        raise ValueError('Ribbon twist exceeds half a turn per segment. Please increase segments.')
     if sides > 1 and abs(twist) / segments >= 2 * math.pi / sides:
         raise ValueError('Tube twist requires more segments')
 

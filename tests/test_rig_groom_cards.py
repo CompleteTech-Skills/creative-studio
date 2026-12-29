@@ -312,6 +312,27 @@ class GroomCardsTests(unittest.TestCase):
                     else:
                         groom_cards.generate_geometry(case)
 
+    def test_ribbon_twist_sampling(self):
+        for spline in ('cubic', 'catmull-rom'):
+            for direction in (-1, 1):
+                with self.subTest(spline=spline, direction=direction):
+                    case = guide(spline=spline, segments=1, twist_rad=direction * math.tau,
+                                 width_profile=[.25, .25],
+                                 control_points=[[1, i, 0] for i in range(4)])
+                    with self.assertRaisesRegex(ValueError, 'increase segments'):
+                        groom_cards.generate_geometry(case)
+                    coarse = dict(case, segments=2, twist_rad=1.5 * case['twist_rad'])
+                    with self.assertRaisesRegex(ValueError, 'increase segments'):
+                        groom_cards.generate_geometry(coarse)
+
+                    geometry = groom_cards.generate_geometry(dict(case, segments=4))
+                    # Around +Y, positive twist rotates the root width from -Z toward -X.
+                    expected = .25 * np.array([[0, 0, -1], [-direction, 0, 0], [0, 0, 1],
+                                               [direction, 0, 0], [0, 0, -1]])
+                    for positions in (geometry.meshes[0].positions, self.check_export(geometry)):
+                        rows = positions.reshape(-1, 2, 3)
+                        np.testing.assert_allclose(rows[:, 1] - rows[:, 0], expected, atol=1e-12)
+
     def test_tube_twist_sampling(self):
         for section, sides in (('tube4', 4), ('tube6', 6)):
             for direction in (-1, 1):
