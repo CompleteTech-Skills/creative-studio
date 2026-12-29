@@ -166,7 +166,11 @@ class ExplodedTests(unittest.TestCase):
         # The first candidate's Y travel rounds to contact at the low face.
         self.assertEqual(y + 5 * clearance, box[1][1])
         result = explode(parts, clearance=clearance)
-        self.assertEqual(result["offsets"]["moving"], [3 * width / 4, 6 * clearance, 0])
+        dx, dy, dz = result["offsets"]["moving"]
+        self.assertEqual(dx / width, dy / (8 * clearance))
+        self.assertEqual(dz, 0)
+        self.assertGreaterEqual(Fraction(y + dy) - Fraction(box[1][1]), clearance)
+        self.assertLess(dy, 6 * clearance)
         self.assertEqual(result["unresolved"], [])
 
     def test_leader_midpoint_spanning_zero(self):
@@ -327,14 +331,64 @@ class ExplodedTests(unittest.TestCase):
         step = math.ulp(float(x))
         box = [[x, 0, 0], [x + 1, 1, 1]]
         parts = [{"id": "a", "bounds": box}, {"id": "b", "bounds": box}]
-        # The cap can round outward short of the target, coincide with it,
-        # or leave room beyond it that the move need not use.
-        for clearance, gap in ((3 * step / 8, 3 * step / 4),
-                               (step / 2, step), (5 * step / 4, 2 * step)):
+        # A midpoint retry can clear the wall before reaching the next face.
+        for clearance in (3 * step / 8, step / 2, 5 * step / 4):
             with self.subTest(clearance=clearance):
                 dx = explode(parts, clearance=clearance)["offsets"]["b"][0]
-                self.assertEqual(dx - 1, gap)
+                self.assertGreaterEqual(dx - 1, clearance)
+                self.assertLessEqual(dx - 1, 2 * clearance)
                 self.assertGreaterEqual(x + dx - (x + 1), clearance)
+
+    def test_cycle_detection_tracks_descendant_offsets(self):
+        d = 2.0**56 + 16.0
+        def box(x1, y1, x2, y2):
+            return [[x1, y1, 0], [x2, y2, 1]]
+        parts = [
+            {"id": "root_wall", "bounds": box(100, 100, d + 96, d + 96)},
+            {"id": "outer", "bounds": box(0, 0, d + 96, d + 96), "axis": [-1, -1, 0]},
+            {"id": "obs2", "parent": "outer", "bounds": box(d, d + 64, d + 64, d + 96)},
+            {"id": "obs1", "parent": "outer", "bounds": box(d + 64, d, d + 96, d + 64)},
+            {"id": "group", "parent": "outer", "bounds": box(0, 0, d - 32, d - 32), "axis": [-1, 1, 0]},
+            {"id": "stopper", "parent": "group", "bounds": box(0, 0, d - 32, d - 32)},
+            {"id": "leaf", "parent": "group", "bounds": box(0, 0, 89, 84), "axis": [1, 1, 0]},
+        ]
+        result = explode(parts, clearance=4)
+        self.assertEqual(result["unresolved"], [])
+        self.assertLess(result["offsets"]["leaf"][0], -29)
+
+    def test_retry_crosses_rounding_midpoint_before_overflow_or_collapse(self):
+        largest = sys.float_info.max
+        unit = math.ulp(largest)
+        x = 2.0**55
+        cases = [
+            (2.0**1023, 0.5 * unit,
+             (2.0**1023 - 2 * unit, 2.0**1023),
+             [(2.0**1023 - 1.5 * unit, largest - 2 * unit)]),
+            (x, 4, (x - 16, x), [(x - 12, x - 4), (x - 8, x - 4)]),
+        ]
+        for _, clearance, wall, leaves in cases:
+            for sign in (1, -1):
+                with self.subTest(clearance=clearance, sign=sign):
+                    def box(pair):
+                        lo, hi = sorted(sign * value for value in pair)
+                        return [[lo, 0, 0], [hi, 1, 1]]
+                    wall_box = box(wall)
+                    wall_box[1][1] = 4
+                    parts = [{"id": "wall", "bounds": wall_box},
+                             {"id": "group", "bounds": box(leaves[0]), "axis": [sign, 0, 0]}]
+                    for i, pair in enumerate(leaves):
+                        leaf_box = box(pair)
+                        leaf_box[0][1], leaf_box[1][1] = 2 * i, 2 * i + 1
+                        parts.append({"id": str(i), "parent": "group", "bounds": leaf_box})
+                    result = explode(parts, clearance=clearance)
+                    travel = sign * result["offsets"]["group"][0]
+                    self.assertEqual(travel, math.nextafter(2 * unit if clearance == 0.5 * unit else 16.0, math.inf))
+                    for i, pair in enumerate(leaves):
+                        off = result["offsets"][str(i)][0]
+                        lo, hi = (v[0] for v in box(pair))
+                        self.assertTrue(math.isfinite(hi + off))
+                        self.assertLess(lo + off, hi + off)
+                    self.assertEqual(result["unresolved"], [])
 
     def test_retry_when_only_exact_gap_is_short(self):
         x = 2.0**55

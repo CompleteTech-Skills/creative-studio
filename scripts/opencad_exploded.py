@@ -193,7 +193,8 @@ def explode(parts, factor=1.0, *, clearance=0.01, max_moves=10000):
         boxes = {key: envelope(key) for key in siblings}
         seen = set()
         while moves < max_moves and pair_checks < _MAX_PAIR_CHECKS:
-            placement = tuple(tuple(offsets[key]) for key in siblings)
+            placement = tuple(tuple(offsets[leaf])
+                              for key in siblings for leaf in leaves[key])
             if placement in seen:
                 break
             seen.add(placement)
@@ -272,7 +273,16 @@ def explode(parts, factor=1.0, *, clearance=0.01, max_moves=10000):
                             inherited = Fraction(offsets[leaf][axis])
                             if rounds_to_face:
                                 start = Fraction(float(origin)) + inherited
-                                travel = max(travel, (Fraction(target) - start) / component)
+                                boundary = (Fraction(face.rounded) + Fraction(target)) / 2
+                                threshold = (boundary - start) / component
+                                # Cross the midpoint even when a tie rounds inward.
+                                if threshold < limit:
+                                    step = float(threshold)
+                                    if step <= threshold:
+                                        step = math.nextafter(step, math.inf)
+                                    travel = max(travel, step)
+                                else:
+                                    travel = limit
                             # A large inherited offset can absorb a step in travel.
                             next_total = math.nextafter(total, outward)
                             if not math.isfinite(next_total):
