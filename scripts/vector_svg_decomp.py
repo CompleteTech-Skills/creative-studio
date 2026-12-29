@@ -13,7 +13,7 @@ from asset_contracts import sha
 from character_decomposition import NoVisiblePixelsError, create_decomposition
 from decomposition_masks import MAX_COMPONENTS, MAX_MASK_PIXELS, MAX_TOTAL_RUNS, binary, mask_to_runs
 from decomposition_spec import TEXT, check_slug
-from vector_svg import _apply, _viewport, load_svg, rasterize
+from vector_svg import _apply, _has_clip, _viewport, load_svg, rasterize
 
 
 def _identifier(layer_id, used):
@@ -49,9 +49,11 @@ def convert_svg(source, run_dir, *, width=None, height=None, dpi=None,
     source against which the decomposition's existing validation operates.
     """
     document = load_svg(source)
-    options = dict(width=width, height=height, dpi=dpi)
-    flattened = rasterize(document, **options)  # Reject unsupported visible features.
     layers = [layer for layer in document.layers if layer.visible]
+    # Ownership renders must round coverage at the same stage as the composite.
+    shared_scanlines = _has_clip(layer.node for layer in layers if layer.node)
+    options = dict(width=width, height=height, dpi=dpi, _shared_scanlines=shared_scanlines)
+    flattened = rasterize(document, **options)  # Reject unsupported visible features.
     if not layers:
         raise ValueError('SVG has no visible layers')
     if len(layers) > MAX_COMPONENTS or len(layers) * flattened.width * flattened.height > MAX_MASK_PIXELS:

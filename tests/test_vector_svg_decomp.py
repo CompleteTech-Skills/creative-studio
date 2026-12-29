@@ -112,6 +112,25 @@ class SvgDecompositionTests(unittest.TestCase):
                 with Image.open(target / result['components'][0]['mask']['path']) as mask:
                     self.assertEqual(mask.getpixel((0, 0)), 255)
 
+    def test_unclipped_layer_keeps_faint_pixel_in_mixed_document(self):
+        source = self.root / 'mixed.svg'
+        source.write_text('<svg xmlns="http://www.w3.org/2000/svg" width="2" height="1">'
+                          '<defs><clipPath id="right"><rect x="1" width="1" height="1"/>'
+                          '</clipPath></defs>'
+                          '<g id="faint" fill="#ff000001"><rect width=".375" height="1"/>'
+                          '<rect x=".375" width=".375" height="1"/></g>'
+                          '<rect id="clipped" width="2" height="1" clip-path="url(#right)"/>'
+                          '</svg>')
+        flattened = rasterize(load_svg(source))
+        self.assertEqual(flattened.getpixel((0, 0)), (255, 0, 0, 1))
+        target = self.root / 'mixed'
+        result = convert_svg(source, target)
+        masks = {component['id']: component['mask']['path'] for component in result['components']}
+        for layer, bounds in [('faint', (0, 0, 1, 1)), ('clipped', (1, 0, 2, 1))]:
+            with Image.open(target / masks[layer]) as mask:
+                self.assertEqual(mask.getbbox(), bounds)
+        self.assertEqual(recompose(target).tobytes(), flattened.tobytes())
+
     def test_clipped_layers_keep_explicit_origin_and_use_clipped_bounds_for_default(self):
         source = self.write_svg('<defs><clipPath id="window"><rect x="2" y="1" width="4" height="4"/>'
                                 '</clipPath></defs>'

@@ -59,8 +59,10 @@ lengths, `auto` or `100%`. With `auto` or `100%`, the size follows the viewBox.
   share a budget of 200,000 declaration entries with inline styles. Across all fills and strokes,
   drawing can sample up to 4 million curve points, visit 4 million pixel rows including gaps and
   process 60 million edge crossings. Clipped rendering can hold up to 524,288 scanline
-  intervals at once, including masks and intermediate blends. Reports have a 64 MiB budget that counts escaped
-  names each time they appear and reserves space for the other fields in each record.
+  intervals at once and process up to 60 million span operations per render across blends,
+  opacity changes, clip unions and intersections, and pixel coverage. Reports have a 64 MiB
+  budget that counts escaped names each time they appear and reserves space for the other
+  fields in each record.
 - CSS beyond `*`, element, `.class` and `#id` selectors. Geometry uses SVG attributes, with inline
   root width and height also supported. Logical sizes and minimum and maximum dimensions
   are refused. Use a single supported keyword such as `inline`, `block` or
@@ -134,3 +136,6 @@ otherwise the center of the layer's rendered bounds is used. The SVG SHA-256 is 
 in `extensions.vector_svg.sha256`; the package archives the flattened PNG as its source,
 not the SVG file. Keep the original SVG separately. Review the pending components and
 pivots through the normal decomposition workflow.
+
+When the composite uses shared scanlines, every ownership render uses the same compositing
+mode. Root opacity applies to the flattened image only.

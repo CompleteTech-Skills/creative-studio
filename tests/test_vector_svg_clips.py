@@ -53,6 +53,52 @@ class ClipTests(unittest.TestCase):
                 rasterize(doc)
             self.assertEqual(caught.exception.report['code'], 'SVG_LIMIT')
 
+    def test_cumulative_span_work_limits_nested_overlays(self):
+        from unittest.mock import patch
+        import vector_svg
+        from rig_errors import RigError
+
+        bars = '<path d="' + ' '.join(f'M{x} 0h1v1H{x}Z' for x in (0, 2, 4, 6)) + '"/>'
+        frame = ('<defs><clipPath id="c"><rect width="8" height="1"/></clipPath></defs>'
+                 '<g clip-path="url(#c)">')
+        overlay = '<rect width="8" height="1" fill="red" fill-opacity=".5"/>'
+        shallow = document(frame + bars + overlay + '</g>')
+        deep = document(frame + '<g>' * 6 + bars + (overlay + '</g>') * 6 + '</g>')
+        with patch.dict(vector_svg.LIMITS, live_spans=128, crossings=1000):
+            self.assertEqual(rasterize(deep).getpixel((0, 0)), (251, 0, 0, 255))
+            with patch.dict(vector_svg.LIMITS, span_operations=600):
+                for _ in range(2):
+                    self.assertEqual(rasterize(shallow).getpixel((0, 0)), (128, 0, 0, 255))
+                with self.assertRaises(RigError) as caught:
+                    rasterize(deep)
+                self.assertEqual(caught.exception.report['code'], 'SVG_LIMIT')
+                self.assertIn('span operations', str(caught.exception))
+
+    def test_cumulative_span_work_counts_opacity_scaling(self):
+        from unittest.mock import patch
+        import vector_svg
+        from rig_errors import RigError
+
+        doc = document('<g opacity=".5">' + '<rect width="1" height=".0625"/>' * 2 + '</g>')
+        canvas = vector_svg._Canvas(10, 10)
+        # The two input intervals use up the budget before the opacity pass.
+        with patch.dict(vector_svg.LIMITS, span_operations=2):
+            with self.assertRaises(RigError) as caught:
+                next(canvas.node_samples(doc.layers[0].node, vector_svg.IDENTITY, 0.5))
+            self.assertEqual(caught.exception.report['code'], 'SVG_LIMIT')
+
+    def test_cumulative_span_work_counts_empty_intersections(self):
+        from unittest.mock import patch
+        import vector_svg
+        from rig_errors import RigError
+
+        canvas = vector_svg._Canvas(10, 10)
+        # Disjoint intervals still require comparisons despite producing no output.
+        with patch.dict(vector_svg.LIMITS, span_operations=2):
+            with self.assertRaises(RigError) as caught:
+                canvas.intersect([(0, 1), (2, 3), (4, 5)], [(6, 7)])
+            self.assertEqual(caught.exception.report['code'], 'SVG_LIMIT')
+
     def test_hidden_clip_children_do_not_resolve_references(self):
         for attr in ('visibility="hidden"', 'display="none"'):
             with self.subTest(attr=attr):

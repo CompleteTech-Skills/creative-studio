@@ -40,7 +40,8 @@ LIMITS = dict(file_bytes=16 * 1024**2, report_bytes=64 * 1024**2, elements=100_0
               coordinate=1e6, pixels=2**24, pixels_per_side=16384, buffer_pixels=2**26, strip_pixels=65536,
               # Work budgets for one render, so a small hostile file cannot run for hours.
               curve_points=4_000_000, clip_segments=4_000_000, edges=4_000_000, shape_edges=1_000_000, rows=4_000_000,
-              crossings=60_000_000, crossing_batch=65536, live_spans=524288, painted_pixels=2**31)
+              crossings=60_000_000, crossing_batch=65536, live_spans=524288, span_operations=60_000_000,
+              painted_pixels=2**31)
 # What a rendered element can use and this module cannot draw.
 UNSUPPORTED_FEATURES = ('blend-mode', 'clip-path', 'conditional', 'dash-pattern', 'filter', 'gradient', 'image',
                         'marker', 'mask', 'nested-svg', 'paint-order', 'pattern', 'root-transform', 'switch',
@@ -1555,7 +1556,8 @@ class _SpanList(list):
 class _Canvas:
     def __init__(self, width, height):
         self.width, self.height = width, height
-        self.spent = dict(curve_points=0, clip_segments=0, edges=0, rows=0, crossings=0, live_spans=0, painted_pixels=0)
+        self.spent = dict(curve_points=0, clip_segments=0, edges=0, rows=0, crossings=0, live_spans=0,
+                          span_operations=0, painted_pixels=0)
         self.buffers = 0
         self.clip_nodes = 0
 
@@ -1708,6 +1710,7 @@ class _Canvas:
                 yield left, index, color
                 yield end, index, None
 
+        self.spend('span_operations', len(lower) + len(upper))
         colors = [None, None]
         result = _SpanList(self)
         previous = 0
@@ -1749,6 +1752,7 @@ class _Canvas:
                 spans = self.intersect(spans, mask)
             if spans:
                 if opacity < 1:
+                    self.spend('span_operations', len(spans))
                     scaled = _SpanList(self)
                     for a, b, color in spans:
                         scaled.append((a, b, tuple(_round_ratio(v * numerator, denominator) for v in color)))
@@ -1775,6 +1779,7 @@ class _Canvas:
         for row, lines in groupby(samples, key=lambda item: item[0] // SAMPLES):
             changes = defaultdict(lambda: [0] * 4)
             for _, spans in lines:
+                self.spend('span_operations', len(spans))
                 for left, end, color in spans:
                     for pos, weight in ((left >> 8, 256 - (left & 255)),
                                         ((left >> 8) + 1, left & 255),
@@ -1812,6 +1817,7 @@ class _Canvas:
         result = _SpanList(self)
         i = j = 0
         while i < len(a) and j < len(b):
+            self.spend('span_operations', 1)
             left, right = max(a[i][0], b[j][0]), min(a[i][1], b[j][1])
             if left < right:
                 result.append((left, right, *a[i][2:]))
@@ -1844,6 +1850,7 @@ class _Canvas:
             spans = _SpanList(self)
             for child in children:
                 spans.extend(self.clip_spans(child, sample, right))
+            self.spend('span_operations', len(spans))
             spans.sort()
             merged = _SpanList(self)
             for left, end in spans:
@@ -1970,7 +1977,8 @@ def _omitted(document, layers):
     return tuple(item for item in document.unsupported if item.layer is None or item.layer in names)
 
 
-def rasterize(document, layer_ids=None, *, width=None, height=None, dpi=None, allow_unsupported=False):
+def rasterize(document, layer_ids=None, *, width=None, height=None, dpi=None, allow_unsupported=False,
+              _shared_scanlines=False):
     """Draw layers onto one transparent RGBA canvas of the whole document.
 
     Without `layer_ids` this is the composite of the visible layers. Every layer
@@ -1978,10 +1986,11 @@ def rasterize(document, layer_ids=None, *, width=None, height=None, dpi=None, al
     are composited. A named layer is drawn even when the document hides it.
     """
     layers = _selected(document, layer_ids)
-    return _rasterize(document, layers, _omitted(document, layers), width, height, dpi, allow_unsupported)
+    return _rasterize(document, layers, _omitted(document, layers), width, height, dpi, allow_unsupported,
+                      shared_scanlines=_shared_scanlines)
 
 
-def _rasterize(document, layers, missing, width, height, dpi, allow_unsupported):
+def _rasterize(document, layers, missing, width, height, dpi, allow_unsupported, *, shared_scanlines=False):
     if missing and not allow_unsupported:
         _fail('SVG_UNSUPPORTED', 'This artwork uses features that cannot be drawn: '
               + ', '.join(sorted({item.feature for item in missing})) + '.', missing[0].line,
@@ -1991,7 +2000,7 @@ def _rasterize(document, layers, missing, width, height, dpi, allow_unsupported)
     image = canvas.new()
     nodes = tuple(layer.node for layer in layers if layer.node)
     opacity = _opacity(document)
-    if _has_clip(nodes):
+    if shared_scanlines or _has_clip(nodes):
         # Even at full opacity, rounding siblings separately can erase their
         # combined coverage. Keep the whole selection on shared scanlines.
         root = Group(None, None, IDENTITY, None, document.opacity, nodes)
