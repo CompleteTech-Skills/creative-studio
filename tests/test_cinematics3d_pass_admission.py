@@ -3,6 +3,7 @@ import pathlib
 import struct
 import sys
 import unittest
+from collections.abc import Mapping
 from unittest.mock import patch
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1] / 'scripts'))
@@ -64,6 +65,58 @@ class PassAdmissionTests(unittest.TestCase):
             result = admission.admit_passes(render(2, 1), layout, buffers, budget_bytes=264)
         self.assertEqual(result['mask']['coverage'], (1.0, 0.0))
         estimate.assert_called_once()
+
+    def test_identity_and_visibility_rejected_before_validation(self):
+        for field, value in [('frame', 5), ('camera', 'other'), ('view_layer', 'other'),
+                             ('frame', True), ('camera', ''), ('view_layer', '')]:
+            with self.subTest(field=field, value=value):
+                layout, buffers = self.fixture()
+                buffers['motion'][field] = value
+                with patch.object(admission, 'validate_passes') as spy:
+                    with self.assertRaises(ValueError):
+                        admission.admit_passes(render(2, 1), layout, buffers, budget_bytes=100000)
+                    spy.assert_not_called()
+        layout, buffers = self.fixture()
+        with patch.object(admission, 'validate_passes') as spy:
+            with self.assertRaises(ValueError):
+                admission.admit_passes(render(2, 1), layout, buffers,
+                                       budget_bytes=100000, visibility='beauty')
+            spy.assert_not_called()
+
+    def test_duplicate_identical_passes_are_counted_in_estimator(self):
+        layout = {'first': ('matte', ('M',)), 'second': ('matte', ('M',))}
+        buffers = {name: buffer('matte', {'M': array.array('f', [1, 0])}) for name in layout}
+        with patch.object(admission, 'estimate_memory', wraps=admission.estimate_memory) as spy:
+            admission.admit_passes(render(2, 1), layout, buffers, budget_bytes=528)
+        self.assertEqual(spy.call_args.args[1],
+                         [{'type': 'matte', 'count': 2, 'bytes_per_component': 4}])
+        self.assertEqual(spy.call_args.kwargs['budget_bytes'], 16)
+
+    def test_changing_buffer_mapping_cannot_replace_admitted_views(self):
+        small = buffer('scalar', {'V': array.array('f', [7])}, 1, 1)
+        large = buffer('scalar', {'V': array.array('f', [9] * 10000)}, 100, 100)
+        class ChangingMapping(Mapping):
+            def __init__(self):
+                self.reads = 0
+            def __iter__(self):
+                return iter(('value',))
+            def __len__(self):
+                return 1
+            def __getitem__(self, key):
+                if key != 'value':
+                    raise KeyError(key)
+                self.reads += 1
+                return small if self.reads <= 2 else large
+        buffers = ChangingMapping()
+        result = admission.admit_passes(render(1, 1), {'value': ('scalar', ('V',))},
+                                        buffers, budget_bytes=132)
+        self.assertEqual(result['value']['V'], (7.0,))
+        self.assertEqual(buffers.reads, 1)
+
+    def test_reference_excludes_result_mappings_from_allowance(self):
+        text = (pathlib.Path(__file__).resolve().parents[1] /
+                'references/cinematics3d-contracts.md').read_text()
+        self.assertIn('allowance excludes the outer and per-pass dictionaries', text)
 
     def test_over_budget_never_invokes_validator(self):
         layout, buffers = self.fixture()

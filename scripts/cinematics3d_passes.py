@@ -48,20 +48,15 @@ def _samples(value, count):
     return values, fmt[-1]
 
 
-def validate_passes(layout, buffers, *, visibility=None):
-    """Return validated, detached planar samples, or raise ValueError.
-
-    Names and channel order must match exactly; no missing pass is synthesized.
-    Precision may differ between channels and passes. The result preserves HDR
-    and signed values and performs no color conversion or compositing.
-    """
+def _preflight_passes(layout, buffers, *, visibility=None):
+    """Snapshot and check all pass metadata before decoding any samples."""
     if not isinstance(layout, Mapping) or not layout or not isinstance(buffers, Mapping):
         _fail('Expected nonempty layout and buffer mappings')
     if set(layout) != set(buffers):
         _fail('Requested pass names do not match buffers')
     if visibility is not None and (not isinstance(visibility, str) or visibility not in layout):
         _fail('Visibility must name a requested matte pass')
-    result, precisions = {}, {}
+    snapshot_layout, snapshot_buffers = {}, {}
     identity = None
     for name, spec in layout.items():
         if not isinstance(name, str) or not name or not isinstance(spec, (tuple, list)) or len(spec) != 2:
@@ -71,6 +66,7 @@ def validate_passes(layout, buffers, *, visibility=None):
                 not isinstance(names, (tuple, list)) or len(names) not in _COUNTS[kind] or
                 any(not isinstance(n, str) or not n for n in names) or len(set(names)) != len(names)):
             _fail('Invalid or unsupported pass layout')
+        names = tuple(names)
         buf = buffers[name]
         if not isinstance(buf, Mapping) or buf.get('kind') != kind:
             _fail('Pass kind mismatch')
@@ -88,12 +84,31 @@ def validate_passes(layout, buffers, *, visibility=None):
         channels = buf.get('channels')
         if not isinstance(channels, Mapping) or tuple(channels) != tuple(names):
             _fail('Channel names or order differ from layout')
+        snapshot_layout[name] = (kind, tuple(names))
+        snapshot_buffers[name] = {'kind': kind, 'width': width, 'height': height,
+                                  'frame': frame, 'camera': camera, 'view_layer': layer,
+                                  'channels': {channel: channels[channel] for channel in names}}
+    if visibility is not None and snapshot_layout[visibility][0] != 'matte':
+        _fail('Visibility must name a requested matte pass')
+    return snapshot_layout, snapshot_buffers
+
+
+def validate_passes(layout, buffers, *, visibility=None):
+    """Return validated, detached planar samples, or raise ValueError.
+
+    Names and channel order must match exactly; no missing pass is synthesized.
+    Precision may differ between channels and passes. The result preserves HDR
+    and signed values and performs no color conversion or compositing.
+    """
+    layout, buffers = _preflight_passes(layout, buffers, visibility=visibility)
+    result, precisions = {}, {}
+    for name, (kind, names) in layout.items():
+        buf = buffers[name]
+        width, height, channels = buf['width'], buf['height'], buf['channels']
         result[name], precisions[name] = {}, {}
         for channel in names:
             values, precision = _samples(channels[channel], width * height)
             result[name][channel], precisions[name][channel] = values, precision
-    if visibility is not None and layout[visibility][0] != 'matte':
-        _fail('Visibility must name a requested matte pass')
     coverage = None if visibility is None else next(iter(result[visibility].values()))
     for name, (kind, names) in layout.items():
         channels = result[name]

@@ -44,12 +44,12 @@ The v1 graph is a typed routing contract with bounded input/effect/output nodes,
 budget_bytes=...)` admits callers that already hold decoded planar buffers. It
 derives dimensions, pass channel counts and component precision from the actual
 layout and buffer metadata, requires the shared buffer identity and render
-dimensions to agree, then checks the decoded payload and a conservative bound
-for the validator's detached output (128 bytes per returned sample) before
+dimensions to agree, then checks the decoded payload and a conservative allowance
+for the validator's detached sample tuples and floats (128 bytes per sample) before
 calling `validate_passes`. The returned value is the validator's unchanged
-result. The bound covers decoded payload and detached Python results only; it is
-not a peak process or GPU memory
-limit and says nothing about renderer scheduling, caches or other allocations.
+result. The allowance excludes the outer and per-pass dictionaries. This is
+not a peak process or GPU memory limit and says nothing about renderer
+scheduling, caches or other allocations.
 
 ## In-memory 3D LUT adapter
 
