@@ -256,6 +256,62 @@ class EvidencePathGuard(unittest.TestCase):
         self.git("add", path.name)
         self.assertEqual(self.scan_tracked(), (0, ""))
 
+    def test_nested_member_split_tar_filename(self):
+        path = self.repo / "evidence.gz"
+        data = tarfile.TarInfo("prefixBZh1-notes.txt").tobuf() + bytes(1024)
+        path.write_bytes(gzip.compress(data[:6]) + gzip.compress(data[6:]))
+        self.git("add", path.name)
+        self.assertEqual(self.scan_tracked(), (0, ""))
+
+    def test_nested_member_split_zip_entry(self):
+        path = self.repo / "evidence.gz"
+        name = SYNTHETIC_NAMES[0]
+        for restricted in (False, True):
+            payload = io.BytesIO()
+            with zipfile.ZipFile(payload, "w", zipfile.ZIP_BZIP2) as archive:
+                archive.writestr("prefixBZh1-notes.txt", name * 100 if restricted else b"clean")
+            data = payload.getvalue()
+            self.assertNotIn(name, data)
+            for split in (data.index(b"BZh9"), data.index(b"BZh1"), data.rindex(b"BZh1")):
+                with self.subTest(restricted=restricted, split=split):
+                    parts = (data[:split], data[split:-10], data[-10:])
+                    path.write_bytes(b"".join(gzip.compress(part) for part in parts))
+                    self.git("add", path.name)
+                    expected = (1, "Tracked file contains a restricted folder name.\n") if restricted else (0, "")
+                    self.assertEqual(self.scan_tracked(), expected)
+
+    def test_nested_member_split_zip_independent_stream(self):
+        path = self.repo / "evidence.gz"
+        name = SYNTHETIC_NAMES[0]
+        receipt = bz2.compress(name * 100)
+        for location in ("before", "gap", "stored", "extra", "comment", "after"):
+            with self.subTest(location=location):
+                payload = io.BytesIO()
+                with zipfile.ZipFile(payload, "w") as archive:
+                    archive.writestr("first", b"clean", zipfile.ZIP_BZIP2)
+                    if location == "gap":
+                        # Preserve the gap when ZipFile seeks to write the next entry.
+                        payload.write(receipt)
+                        archive.start_dir = payload.tell()
+                    if location == "comment":
+                        archive.getinfo("first").comment = receipt
+                    second = zipfile.ZipInfo("second")
+                    if location == "extra":
+                        second.extra = b"XY" + len(receipt).to_bytes(2, "little") + receipt
+                    archive.writestr(second, b"note" + (receipt if location == "stored" else b""))
+                data = payload.getvalue()
+                split = data.index(b"BZh9")
+                parts = [data[:split], data[split:]]
+                if location in ("gap", "stored", "extra", "comment"):
+                    pos = data.index(receipt)
+                    parts[1:] = [data[split:pos], receipt, data[pos + len(receipt):]]
+                elif location == "before":
+                    parts.insert(0, receipt)
+                else:
+                    parts.append(receipt)
+                path.write_bytes(b"".join(gzip.compress(part) for part in parts))
+                self.assert_archive_rejected(path, name)
+
     def test_nested_member_zip_before_long_note(self):
         path = self.repo / "evidence.xz"
         name = SYNTHETIC_NAMES[0]

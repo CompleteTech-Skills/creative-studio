@@ -2,7 +2,7 @@
 """Check local paths in Git history or restricted folder names in the checkout."""
 
 import argparse
-from bisect import bisect_left, bisect_right
+from bisect import bisect_left
 import bz2
 import hashlib
 import io
@@ -11,6 +11,7 @@ import os
 from pathlib import Path
 import re
 import stat
+import struct
 import subprocess
 import sys
 import tarfile
@@ -245,7 +246,16 @@ def scan_compressed(data, depth, offset, boundaries, starts, *, xz):
     return scan_decoded_parts(parts, depth), offset
 
 
-def scan_zip(stream, depth, ends):
+def claim_range(starts, pending, start, end):
+    """Remove covered boundaries and return offsets relative to the entry."""
+    covered = starts[bisect_left(starts, start):bisect_left(starts, end)]
+    pending.difference_update(covered)
+    return [0] + [pos - start for pos in covered if pos > start]
+
+
+def scan_zip(data, depth, starts, pending):
+    stream = io.BytesIO(data)
+    ends = list(zip_ends(data, starts))
     # A ZIP can follow a TAR or another ZIP. ZipFile opens the last one,
     # so probe the prefix before its first local header as well.
     total = 0
@@ -262,7 +272,7 @@ def scan_zip(stream, depth, ends):
             continue
         stream.seek(0)
         with zipfile.ZipFile(stream) as archive:
-            start = archive.start_dir
+            start = directory = archive.start_dir
             for member in archive.infolist():
                 start = min(start, member.header_offset)
                 if contains_folder(member.filename.encode("utf-8")):
@@ -270,8 +280,25 @@ def scan_zip(stream, depth, ends):
                 total += member.file_size
                 if total > MAX_EXPANDED:
                     raise ArchiveLimitError("archive limit")
-                if member.file_size and scan_bytes(archive.read(member), depth + 1):
-                    return True
+                # ZipFile validates the local header. Keep extra fields,
+                # comments and gaps available for independent streams.
+                with archive.open(member) as entry:
+                    local = struct.unpack_from(zipfile.structFileHeader, data, member.header_offset)
+                    name_end = member.header_offset + zipfile.sizeFileHeader + local[zipfile._FH_FILENAME_LENGTH]
+                    claim_range(starts, pending, member.header_offset, name_end)
+                    payload = name_end + local[zipfile._FH_EXTRA_FIELD_LENGTH]
+                    inside = claim_range(starts, pending, payload, payload + member.compress_size)
+                    # Only stored data preserves outer byte offsets.
+                    child_starts = inside if member.compress_type == zipfile.ZIP_STORED else (0,)
+                    if member.file_size and scan_bytes(entry.read(), depth + 1, starts=child_starts):
+                        return True
+                # The central header repeats the filename. Use its on-disk
+                # length since a Unicode extra field can change the name
+                # returned by ZipFile. Leave comments and gaps pending.
+                header = struct.unpack_from(zipfile.structCentralDir, data, directory)
+                name_end = directory + zipfile.sizeCentralDir + header[zipfile._CD_FILENAME_LENGTH]
+                claim_range(starts, pending, directory, name_end)
+                directory = name_end + len(member.extra) + len(member.comment)
         if start == 0:
             break
         if start < 0 or start >= stream.seek(0, io.SEEK_END):
@@ -287,9 +314,11 @@ def scan_bytes(data, depth=0, *, starts=(0,)):
         return True
     if depth > MAX_ARCHIVE_DEPTH or len(data) > MAX_EXPANDED:
         raise ArchiveLimitError("archive limit")
-    stream = io.BytesIO(data)
     boundaries = set(starts)
     pending = boundaries.copy()
+    if scan_zip(data, depth, starts, pending):
+        return True
+    stream = io.BytesIO(data)
     covered = 0
     for offset in starts:
         if offset < covered or offset not in pending:
@@ -310,17 +339,13 @@ def scan_bytes(data, depth=0, *, starts=(0,)):
                         raise ArchiveLimitError("archive limit")
                     # Delegate starts inside file data to the extracted file.
                     # Gaps and block padding still need independent checks.
-                    pending.discard(member.offset)
+                    claim_range(starts, pending, member.offset, member.offset_data)
                     if member.isfile():
                         start = member.offset_data
                         end = min(archive.offset, start + member.size)
-                        inside = starts[bisect_right(starts, start):bisect_left(starts, end)]
-                        child_starts = [0] + [pos - start for pos in inside]
+                        child_starts = claim_range(starts, pending, start, end)
                         if scan_bytes(archive.extractfile(member).read(), depth + 1, starts=child_starts):
                             return True
-                        if end > start:
-                            pending.discard(start)
-                        pending.difference_update(inside)
             continue
 
         if data.startswith(XZ_MAGIC, offset) or BZIP2_MAGIC.match(data, offset):
@@ -333,7 +358,7 @@ def scan_bytes(data, depth=0, *, starts=(0,)):
             continue
         if found:
             return True
-    return scan_zip(stream, depth, list(zip_ends(data, starts)))
+    return False
 
 
 def read_tracked_payload(path, mode, *, dir_fd=None):
