@@ -371,6 +371,13 @@ class LiquidWorkerSampleTests(unittest.TestCase):
 
 
 class LiquidAdmissionAndCacheTests(unittest.TestCase):
+    def assert_no_liquid_artifacts(self, parent):
+        # Descriptor-owned publication wrappers remain as empty directories.
+        for path in parent.iterdir():
+            self.assertTrue(path.name.startswith(('.physics-demo-','.physics-export-')),str(path))
+            self.assertTrue(path.is_dir())
+            self.assertEqual(list(path.iterdir()),[])
+
     def _sample_files(self,root,domain,empty_frame=None):
         # Small structural fixtures for the decoder, independent of Blender.
         samples=[]
@@ -611,7 +618,7 @@ class LiquidAdmissionAndCacheTests(unittest.TestCase):
                 with self.assertRaisesRegex(core.BackendError,'BOBJ digest'):
                     simulate(world,payloads,Path(name)/'out',settings=settings)
                 inventory.assert_not_called()
-                self.assertEqual(list(Path(name).iterdir()),[])
+                self.assert_no_liquid_artifacts(Path(name))
 
     @unittest.skipUnless(os.name=='posix','Liquid cache inspection requires POSIX')
     def test_extra_frames_after_inventory_refresh(self):
@@ -803,7 +810,7 @@ class LiquidAdmissionAndCacheTests(unittest.TestCase):
                 patch.object(core,'_run_process',process):
             with self.assertRaisesRegex(core.BackendError,'Bake project digest'):
                 simulate(world,payloads,Path(name)/'out',settings=settings)
-            self.assertEqual(list(Path(name).iterdir()),[])
+            self.assert_no_liquid_artifacts(Path(name))
 
     def _change_inlet(self,root,manifest,*,resize=False):
         inputs=root/'inputs'
@@ -1244,7 +1251,7 @@ class LiquidAdmissionAndCacheTests(unittest.TestCase):
                     simulate(world,payloads,Path(name)/'out',settings=settings)
                 writes=[len(c.args[1]) for c in write.call_args_list if c.args[0].name=='liquid-cache.json']
                 self.assertEqual(writes,[limit] if size==limit else [])
-                self.assertEqual(list(Path(name).iterdir()),[])
+                self.assert_no_liquid_artifacts(Path(name))
 
     @unittest.skipUnless(os.name=='posix','POSIX command signals')
     def test_cli_signals_during_bake_remove_stage_and_preserve_status(self):
@@ -1272,7 +1279,7 @@ runpy.run_module('physics_liquid',run_name='__main__')
                     cwd=Path(core.__file__).parent,capture_output=True,text=True,timeout=30,
                     env=dict(os.environ,HATCH_PHYSICS_SLOT_ROOT=str(Path(name)/'slot')))
                 self.assertEqual(result.returncode,-number,result.stderr)
-                self.assertEqual(list(parent.iterdir()),[])
+                self.assert_no_liquid_artifacts(parent)
 
     @unittest.skipUnless(os.name=='posix','POSIX command signals')
     def test_cli_signals_during_workspace_registration(self):
@@ -1282,10 +1289,18 @@ signal.signal(signal.SIGTERM,signal.SIG_DFL)
 create=tempfile.mkdtemp
 def interrupt(*args,**options):
     path=create(*args,**options)
-    if os.path.basename(path).startswith(('.output.liquid-','hatch-liquid-source-')):
+    if os.path.basename(path).startswith('hatch-liquid-source-'):
         os.kill(os.getpid(),signal.SIGTERM)
     return path
 tempfile.mkdtemp=interrupt
+mkdir=os.mkdir
+def interrupt_mkdir(path,*args,**options):
+    result=mkdir(path,*args,**options)
+    if str(path).startswith('.physics-demo-'):
+        os.kill(os.getpid(),signal.SIGTERM)
+    return result
+os.supports_dir_fd.add(interrupt_mkdir)
+os.mkdir=interrupt_mkdir
 runpy.run_module('physics_liquid',run_name='__main__')
 """
         with self._cache() as (root,_):
@@ -1296,7 +1311,63 @@ runpy.run_module('physics_liquid',run_name='__main__')
                         cwd=Path(core.__file__).parent,capture_output=True,text=True,timeout=30,
                         env=dict(os.environ,TMPDIR=name))
                     self.assertEqual(result.returncode,-signal.SIGTERM,result.stderr)
-                    self.assertEqual(list(Path(name).iterdir()),[])
+                    self.assert_no_liquid_artifacts(Path(name))
+
+    @unittest.skipUnless(os.name=='posix','Liquid staging requires POSIX')
+    def test_replaced_workspace_never_publishes_or_deletes_foreign_files(self):
+        import physics_publication as publication
+        world,payloads,settings=build_liquid_inputs()
+        def process(command,stage,*,label,**kwargs):
+            if label=='simulate':staged_project(stage)
+            return {}
+        for failure in (False,True):
+            with self.subTest(failure=failure),tempfile.TemporaryDirectory() as name:
+                root=Path(name); destination=root/'out'
+                def verify(stage,**kwargs):
+                    workspace,=root.glob('.physics-demo-*')
+                    workspace.rename(root/'moved')
+                    workspace.mkdir()
+                    (workspace/'foreign').write_text('keep')
+                    return {'status':'verified'}
+                rename=publication.rename_no_replace_at
+                def commit(*args):
+                    if failure:raise OSError('publication failed')
+                    return rename(*args)
+                with patch.object(core.BlenderBackend,'_discover',return_value={}), \
+                        patch.object(core,'_run_process',process),patch('physics_liquid.verify_geometry'), \
+                        patch('physics_liquid.verify_cache',verify), \
+                        patch.object(publication,'rename_no_replace_at',side_effect=commit):
+                    if failure:
+                        with self.assertRaises(core.BackendError):
+                            simulate(world,payloads,destination,settings=settings)
+                    else:
+                        self.assertEqual(simulate(world,payloads,destination,settings=settings)['status'],'verified')
+                        self.assertTrue((destination/'liquid-cache.json').is_file())
+                        self.assertFalse((destination/'foreign').exists())
+                foreign,=root.glob('.physics-demo-*/foreign')
+                self.assertEqual(foreign.read_text(),'keep')
+                self.assertEqual(list((root/'moved').iterdir()),[])
+                if failure:self.assertFalse(destination.exists())
+
+    @unittest.skipUnless(os.name=='posix','Liquid staging requires POSIX')
+    def test_nonzero_worker_exit_reports_discarded_logs(self):
+        world,payloads,settings=build_liquid_inputs()
+        run=core._run_process
+        def process(command,stage,**kwargs):
+            return run([sys.executable,'-c',"import sys; print('out'); print('err',file=sys.stderr); sys.exit(2)"],stage,**kwargs)
+        with tempfile.TemporaryDirectory() as name,patch.object(core.BlenderBackend,'_discover',return_value={}), \
+                patch.object(core,'_run_process',process):
+            with self.assertRaises(core.BackendError) as error:
+                simulate(world,payloads,Path(name)/'out',settings=settings)
+            report=error.exception.report
+            self.assertEqual(report['code'],'PHYSICS_BACKEND_CRASH')
+            self.assertEqual(report['process_exit_code'],2)
+            self.assertNotIn('preserved_workspace',report)
+            self.assertIn('out',report['stdout_tail'])
+            self.assertIn('err',report['stderr_tail'])
+            self.assertIn('discarded',report['message'])
+            self.assertNotIn('retained process logs',str(error.exception))
+            self.assert_no_liquid_artifacts(Path(name))
 
     def test_cancelled_at_entry_skips_admission(self):
         token=Event()
@@ -1306,7 +1377,7 @@ runpy.run_module('physics_liquid',run_name='__main__')
             with self.assertRaises(core.BackendError) as error:
                 simulate(world,payloads,Path(name)/'out',settings=settings,cancel_token=token)
             self.assertEqual(error.exception.report['code'],'PHYSICS_CANCELLED')
-            self.assertEqual(list(Path(name).iterdir()),[])
+            self.assert_no_liquid_artifacts(Path(name))
 
     @unittest.skipUnless(os.name=='posix','Liquid staging requires POSIX')
     def test_shared_deadline_covers_discovery_and_verification(self):
@@ -1337,7 +1408,7 @@ runpy.run_module('physics_liquid',run_name='__main__')
                 for call in run.call_args_list:
                     self.assertEqual(call.kwargs['deadline'],160)
                     self.assertIs(call.kwargs['cancel_token'],token)
-                self.assertEqual(list(Path(name).iterdir()),[])
+                self.assert_no_liquid_artifacts(Path(name))
 
     @unittest.skipUnless(os.name=='posix','Liquid staging requires POSIX')
     def test_cancelled_during_cache_verification_discards_stage(self):
@@ -1357,7 +1428,7 @@ runpy.run_module('physics_liquid',run_name='__main__')
                 simulate(world,payloads,Path(name)/'out',settings=settings,cancel_token=token)
             self.assertEqual(error.exception.report['code'],'PHYSICS_CANCELLED')
             self.assertTrue(token.is_set())
-            self.assertEqual(list(Path(name).iterdir()),[])
+            self.assert_no_liquid_artifacts(Path(name))
 
     @unittest.skipUnless(os.name=='posix','Liquid staging requires POSIX')
     def test_discovery_cannot_replace_checked_inputs(self):
@@ -1374,7 +1445,7 @@ runpy.run_module('physics_liquid',run_name='__main__')
             # Only the original inputs fit. The worker file would exceed the limit.
             self.assertEqual({c.args[0].name:c.args[1] for c in write.call_args_list},original)
             self.assertEqual(error.exception.report['code'],'PHYSICS_RESOURCE_LIMIT')
-            self.assertEqual(list(Path(name).iterdir()),[])
+            self.assert_no_liquid_artifacts(Path(name))
 
     @unittest.skipUnless(os.name=='posix','Liquid staging requires POSIX')
     def test_storage_checked_before_inputs_worker_and_initial_job(self):
@@ -1393,7 +1464,7 @@ runpy.run_module('physics_liquid',run_name='__main__')
                     simulate(world,payloads,Path(name)/'out',settings=settings)
                 self.assertEqual(error.exception.report['code'],'PHYSICS_RESOURCE_LIMIT')
                 self.assertEqual(write.call_count,expected)
-                self.assertEqual(list(Path(name).iterdir()),[])
+                self.assert_no_liquid_artifacts(Path(name))
 
     @unittest.skipUnless(os.name=='posix','Liquid staging requires POSIX')
     def test_reopen_charges_only_job_growth_against_current_stage(self):

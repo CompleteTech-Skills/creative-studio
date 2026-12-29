@@ -307,6 +307,8 @@ def simulate(world, source_payloads, destination, *, settings, executable=None, 
         'PHYSICS_RESOURCE_LIMIT','Liquid inputs exceed admitted storage limits.')
     destination=core._new_destination(destination)
 
+    stage=None
+
     def write_artifact(name,payload,*,replace=False):
         nonlocal staged
         path=stage/name
@@ -320,7 +322,25 @@ def simulate(world, source_payloads, destination, *, settings, executable=None, 
         core._write(path,payload)
         staged+=len(payload)
 
-    with core._temporary_workspace(prefix='.'+destination.name+'.liquid-',dir=destination.parent) as stage:
+    result_info={}
+
+    def build_files(stage_fd):
+        nonlocal stage
+        # Blender needs a pathname; retain the private directory descriptor for
+        # verification, snapshotting and cleanup if that name is replaced.
+        held=os.fstat(stage_fd)
+        candidates=[]
+        for name in os.listdir(destination.parent):
+            try:
+                info=os.stat(destination.parent/name,follow_symlinks=False)
+            except FileNotFoundError:
+                continue
+            if os.path.samestat(held,info):
+                candidates.append(destination.parent/name)
+        core.require(len(candidates)==1,'PHYSICS_PUBLICATION_UNAVAILABLE',
+            'Private liquid workspace is no longer accessible.')
+        stage=candidates[0]
+        pinned=core._DemoChild(stage_fd,'.')
         backend=core.BlenderBackend(executable)
         identity=backend._discover(deadline=deadline,cancel_token=cancel_token)
         check_cancelled()
@@ -345,9 +365,17 @@ def simulate(world, source_payloads, destination, *, settings, executable=None, 
                     blend_hash=_baked_project_digest(report,reader.read('scene.blend',min(limit,budgets['bake_file_bytes'])))
                 job.update(mode=mode,expected_blend_sha256=blend_hash)
                 write_artifact('liquid-job.json',core.canonical(job),replace=True)
-            resources.append(core._run_process(command,stage,deadline=deadline,
-                memory_bytes=min(2*1024**3,world['budgets']['memory_bytes']),
-                output_bytes=limit,cancel_token=cancel_token,label=mode))
+            try:
+                resources.append(core._run_process(command,stage,deadline=deadline,
+                    memory_bytes=min(2*1024**3,world['budgets']['memory_bytes']),
+                    output_bytes=limit,cancel_token=cancel_token,label=mode))
+            except core.BackendError as exc:
+                exc.report.pop('preserved_workspace',None)
+                message=exc.report['message'].replace('inspect retained process logs.',
+                    'the temporary workspace and process logs were discarded; see captured log tails.')
+                exc.report['message']=message
+                exc.args=(message,)
+                raise
         with core._Reader(stage) as reader:
             verify_geometry(reader,world,vdb_sha256=report.get('vdb_sha256'),bobj_sha256=report.get('bobj_sha256'))
         manifest=dict(protocol=1,kind='hatch-native-liquid-cache',world_sha256=job['world_sha256'],
@@ -360,11 +388,20 @@ def simulate(world, source_payloads, destination, *, settings, executable=None, 
             all(x['bytes']<=budgets['bake_file_bytes'] for x in manifest['files']),
             'PHYSICS_RESOURCE_LIMIT','Liquid output exceeds admitted storage limits.')
         core._write(stage/'liquid-cache.json',manifest_bytes)
-        result=verify_cache(stage,expected_world_sha256=job['world_sha256'])
+        files=core._snapshot_workspace(pinned)
+        result_info['result']=verify_cache(pinned,expected_world_sha256=job['world_sha256'])
+        core.require(core._snapshot_workspace(pinned)==files,'PHYSICS_CACHE_CORRUPT',
+            'Liquid artifacts changed during verification.',category='cache-corruption')
+        return files
+
+    def before_commit():
         check_cancelled()
         core._remaining(deadline)
-        core._publish(stage,destination)
-        return result
+
+    receipt,diagnostic=core._publish_inventory(destination,build_files,workspace=True,before_commit=before_commit)
+    if diagnostic is not None:
+        result_info['result']['cleanup_diagnostic']=diagnostic
+    return result_info['result']
 
 
 def main(argv=None):
