@@ -40,6 +40,18 @@ class PlanarIKTests(unittest.TestCase):
         result = solve_two_link([(0, 0), (2, 0), (4, 0)], (10, 0))
         self.assertAlmostEqual(result.residual, 6)
 
+    def test_two_link_clamps_when_target_displacement_overflows(self):
+        for target in ((1e308, 0), (0, -1e308), (-1e308, 5e307),
+                       (1e308, -1e308), (7e307, 7e307)):
+            chain = ((-target[0], -target[1]), (-target[0]/2, -target[1]/2), (0, 0))
+            for sign in (1, -1):
+                with self.subTest(target=target, sign=sign):
+                    result = solve_two_link(chain, target, bend_sign=sign)
+                    length = math.dist(chain[0], chain[1])
+                    for actual, expected in zip(result.joints, chain):
+                        self.assertLessEqual(math.dist(actual, expected), length * 1e-14)
+                    self.assertTrue(math.isclose(result.residual, math.hypot(*target), rel_tol=1e-14))
+
     def test_two_link_nearly_equal_folded_lengths(self):
         for chain in ([(0, 0), (100, 0), (200.0000000000001, 0)],
                       [(0, 0), (100.0000000000001, 0), (200.0000000000001, 0)]):
@@ -357,6 +369,24 @@ class PlanarIKTests(unittest.TestCase):
                 self.assert_pose(solve_fabrik(chain, target), [1]*4, target)
         result = solve_fabrik(chain, (8, 0))
         self.assertAlmostEqual(result.residual, 4)
+
+    def test_fabrik_aims_when_target_displacement_overflows(self):
+        cases = (
+            ([(-1e308, 0), (-1e308, 5e307), (-1e308, 1e308)], (1e308, 5e307), (4, 1)),
+            ([(-7e307, -7e307), (-1.1e308, -7e307), (-1.5e308, -7e307)], (6e307, 6e307), (1, 1)),
+        )
+        for chain, target, axis in cases:
+            length = math.dist(chain[0], chain[1])
+            step = [length * (component / math.hypot(*axis)) for component in axis]
+            for limits in (None, [(0, 0)]):
+                with self.subTest(target=target, limits=limits):
+                    result = solve_fabrik(chain, target, limits=limits)
+                    self.assertEqual(result.joints[0], chain[0])
+                    for i, actual in enumerate(result.joints[1:], 1):
+                        expected = tuple(coord + i*d for coord, d in zip(chain[0], step))
+                        self.assertLessEqual(math.dist(actual, expected), length * 1e-7)
+                    self.assertEqual(result.residual, math.dist(result.joints[-1], target))
+                    self.assertTrue(math.isfinite(result.residual))
 
     def test_fabrik_rotated_straight_seeds_close_at_root(self):
         for ux, uy in ((0, 1), (0, -1), (0.6, 0.8), (-0.8, 0.6), (-1, 0)):

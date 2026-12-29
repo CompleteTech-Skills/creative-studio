@@ -56,7 +56,18 @@ def _input(joints, target, root):
 
 def _unit(dx, dy, fallback=(1.0, 0.0)):
     length = math.hypot(dx, dy)
+    if math.isinf(length) and math.isfinite(dx) and math.isfinite(dy):
+        dx, dy = dx/2, dy/2
+        length = math.hypot(dx, dy)
     return (dx / length, dy / length) if length else fallback
+
+
+def _direction_delta(point, origin):
+    # A common scale preserves heading when a coordinate difference overflows.
+    dx, dy = point[0]-origin[0], point[1]-origin[1]
+    if math.isinf(dx) or math.isinf(dy):
+        return point[0]/2-origin[0]/2, point[1]/2-origin[1]/2
+    return dx, dy
 
 
 def _turn(angle, previous):
@@ -146,8 +157,12 @@ def solve_two_link(joints, target, *, bend_sign=1, root=None):
     second = squared(points[1], points[2])
     twice_dot = first + distance_sq - second
     area_sq = 4*first*distance_sq - twice_dot**2
-    direction = _unit(target[0]-root[0], target[1]-root[1],
-                      _unit(points[1][0]-points[0][0], points[1][1]-points[0][1]))
+    if distance_sq:
+        # The exact displacement can exceed the float range before normalization.
+        scale = max(abs(dx), abs(dy))
+        direction = _unit(float(dx/scale), float(dy/scale))
+    else:
+        direction = _unit(*_direction_delta(points[1], points[0]))
     if distance_sq and area_sq >= 0:
         scale = twice_dot / (2*distance_sq)
         px, py = rx + scale*dx, ry + scale*dy
@@ -215,7 +230,8 @@ def solve_fabrik(joints, target, *, root=None, limits=None, tolerance=1e-5, max_
             raise ValueError("insufficient world-coordinate precision to translate pose") from exc
 
     constrained = any(bounds != (-math.pi, math.pi) for bounds in checked)
-    target_angle = math.atan2(target[1]-root[1], target[0]-root[0])
+    dx, dy = _direction_delta(target, root)
+    target_angle = math.atan2(dy, dx)
 
     def valid_pose(pose):
         return _preserves_lengths(pose, lengths) and _within_limits(pose, checked)
@@ -226,7 +242,8 @@ def solve_fabrik(joints, target, *, root=None, limits=None, tolerance=1e-5, max_
         tip = pose[-1]
         if target == root or tip == root or math.dist(tip, target) <= tolerance:
             return pose
-        rotation = target_angle - math.atan2(tip[1]-root[1], tip[0]-root[0])
+        tip_dx, tip_dy = _direction_delta(tip, root)
+        rotation = target_angle - math.atan2(tip_dy, tip_dx)
         rotated = [root]
         for angle, length in zip(angles, lengths):
             rotated.append((rotated[-1][0]+length*math.cos(angle+rotation),
@@ -241,11 +258,9 @@ def solve_fabrik(joints, target, *, root=None, limits=None, tolerance=1e-5, max_
         result = [root]
         angles = []
         for i, length in enumerate(lengths):
-            dx = candidate[i+1][0]-result[i][0]
-            dy = candidate[i+1][1]-result[i][1]
+            dx, dy = _direction_delta(candidate[i+1], result[i])
             if dx == dy == 0:
-                dx = points[i+1][0]-points[i][0]
-                dy = points[i+1][1]-points[i][1]
+                dx, dy = _direction_delta(points[i+1], points[i])
             angle = math.atan2(dy, dx)
             if i == 0 and root_angle is not None:
                 angle = root_angle
@@ -268,8 +283,7 @@ def solve_fabrik(joints, target, *, root=None, limits=None, tolerance=1e-5, max_
 
     # The backward pass replaces the tip, so only the remaining joints
     # determine whether the chain starts at a collinear fixed point.
-    dx, dy = target[0]-root[0], target[1]-root[1]
-    first = _unit(points[1][0]-root[0], points[1][1]-root[1])
+    first = _unit(*_direction_delta(points[1], root))
     ux, uy = _unit(dx, dy, first)
 
     def lateral_offset(p):
@@ -309,7 +323,7 @@ def solve_fabrik(joints, target, *, root=None, limits=None, tolerance=1e-5, max_
             parent, child = points[i], points[i+1]
             # If the moved child lands on its parent, keep the old bend.
             reference = previous_child if parent == child else child
-            vx, vy = _unit(parent[0]-reference[0], parent[1]-reference[1])
+            vx, vy = _unit(*_direction_delta(parent, reference))
             if constrained:
                 # Both headings point towards the tip. The child is fixed
                 # on this pass, so subtract the bounded turn from its angle.
