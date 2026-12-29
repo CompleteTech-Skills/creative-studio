@@ -434,6 +434,92 @@ class FractureTests(unittest.TestCase):
         piece, = fracture_convex(mesh, [[2.0**598, 2.0**-502, -2.0**-502]], impulse=speed)
         np.testing.assert_array_equal(piece.velocity, [speed, 2.0**-77, -2.0**-77])
 
+    def test_cut_grazing_subdivided_cap_edge_in_every_order(self):
+        seeds = [[-0.5, 0.75, 0.0], [0.5, 0.75, 0.0], [-0.25, 0.5, 0.0]]
+        expected = {
+            (-0.5, 0.75, 0.0): Fraction(1, 1),
+            (0.5, 0.75, 0.0): Fraction(8, 3),
+            (-0.25, 0.5, 0.0): Fraction(13, 3),
+        }
+        for order in permutations(seeds):
+            with self.subTest(order=order):
+                pieces = self.check_pieces(box(2, 2, 2), order)
+                for seed, piece in zip(order, pieces):
+                    key = tuple(seed)
+                    if key == (-0.5, 0.75, 0.0):
+                        self.check_exact_volume(piece.mesh, seed, expected[key])
+                    else:
+                        self.assertAlmostEqual(volume(piece.mesh), float(expected[key]), delta=1e-12)
+                prism = pieces[order.index([-0.5, 0.75, 0.0])].mesh
+                np.testing.assert_array_equal(prism.positions.min(axis=0), [-1.0, 0.0, -1.0])
+                np.testing.assert_array_equal(prism.positions.max(axis=0), [0.0, 1.0, 1.0])
+                self.assertTrue(np.all(prism.positions[:, 0] - prism.positions[:, 1] <= -1.0))
+
+    def test_rounding_inverted_triangle_is_rejected(self):
+        h = 2**-52
+        positions = np.array([
+            [1.0, 0.0, 0.0], [2.5, 0.0, 0.0], [2.5, 3.0, 0.0], [1.0, 3.0, 0.0],
+            [1.0, 0.0, 2.0], [2.5, 0.0, 2.0], [2.5, 3.0, 2.0], [1.0, 3.0, 2.0],
+            [1.0, 1.5 + h, 2.0], [2.5, 1.5 + 3 * h, 2.0], [2.25, 1.5 + 3 * h, 2.0],
+        ])
+        triangles = np.array([
+            [0, 3, 2], [0, 2, 1],
+            [0, 1, 5], [0, 5, 4],
+            [2, 3, 7], [2, 7, 6],
+            [0, 4, 8], [0, 8, 3], [3, 8, 7],
+            [1, 2, 9], [1, 9, 5], [2, 6, 9],
+            [4, 5, 9], [4, 9, 8],
+            [8, 9, 10], [9, 6, 10], [6, 7, 10], [7, 8, 10],
+        ])
+        mesh = Mesh('subdivided_top', positions, triangles)
+        seeds = [(1.5 + h, 0.5 + 2 * h, 1.0), (1.5 - h, 2.5 + 2 * h, 1.0)]
+        piece, = fracture_convex(mesh, [seeds[0]])
+        self.check_exact_volume(piece.mesh, seeds[0], Fraction(9, 1))
+        for order in permutations(seeds):
+            with self.subTest(order=order), self.assertRaises(ValueError):
+                fracture_convex(mesh, order)
+
+    def test_duplicate_rounded_vertices_pinch_is_rejected(self):
+        h = 2**-52
+        cube = box(4, 4, 4)
+        mesh = Mesh('translated', cube.positions + [1, 1, 1], cube.triangles)
+        x0 = 1.5 - 37 / 64 + 2 * h
+        yc, zc, db = 0.25, 1.5, 0.25 * h
+        seeds = [
+            (x0, yc, zc),
+            (x0 + 2 / 64, yc, zc + 12 / 64),
+            (x0 + 2 / 64, yc, zc - 12 / 64),
+            (x0 + 1 / 64, yc - 3 / 64 - db, zc + 8 / 64),
+            (x0 + 1 / 64, yc + 3 / 64 + db, zc + 8 / 64),
+            (x0 + 1 / 64, yc - 3 / 64 - db, zc - 8 / 64),
+            (x0 + 1 / 64, yc + 3 / 64 + db, zc - 8 / 64),
+        ]
+        with self.assertRaises(ValueError):
+            fracture_convex(mesh, seeds)
+
+    def test_rounded_triangle_putting_seed_outside_is_rejected(self):
+        h = 2**-52
+        positions = np.array([
+            [1.0, 0.0, 0.0], [2.0, 0.0, 0.0], [2.0, 2.0, 0.0], [1.0, 2.0, 0.0],
+            [1.0, 0.0, 1.5], [2.0, 0.0, 1.0], [2.0, 2.0, 1.0], [1.0, 2.0, 1.5],
+            [1.5, 1.0, 1.25], [1.5 + 2 * h, 1.0 + 3 * h, 1.25 - h],
+        ])
+        triangles = np.array([
+            [0, 3, 2], [0, 2, 1],
+            [0, 1, 5], [0, 5, 4],
+            [2, 3, 7], [2, 7, 6],
+            [0, 4, 7], [0, 7, 3],
+            [1, 2, 6], [1, 6, 5],
+            [4, 5, 8], [5, 9, 8], [5, 6, 9], [6, 7, 9], [7, 8, 9], [7, 4, 8],
+        ])
+        mesh = Mesh('sloped_top', positions, triangles)
+        seeds = [(1.5, 0.125, 1.1875), (1.5, 1.875 + 2 * h, 1.1875)]
+        piece, = fracture_convex(mesh, [seeds[0]])
+        self.check_exact_volume(piece.mesh, seeds[0], Fraction(5, 2))
+        for order in permutations(seeds):
+            with self.subTest(order=order), self.assertRaises(ValueError):
+                fracture_convex(mesh, order)
+
     def check_pieces(self, mesh, seeds):
         pieces = fracture_convex(mesh, seeds, impulse=2.0)
         self.assertEqual(len(pieces), len(seeds))
@@ -443,9 +529,14 @@ class FractureTests(unittest.TestCase):
             np.testing.assert_array_equal(result.positions, repeat.mesh.positions)
             np.testing.assert_array_equal(result.triangles, repeat.mesh.triangles)
             np.testing.assert_array_equal(piece.velocity, repeat.velocity)
+            self.assertEqual(len(np.unique(result.positions, axis=0)), len(result.positions))
             self.assertTrue(np.isfinite(piece.velocity).all())
             self.assertAlmostEqual(np.linalg.norm(piece.velocity), 2.0)
             self.assertGreater(volume(result), 0)
+            offsets = np.array([[Fraction(x) - Fraction(y) for x, y in zip(p, seeds[i])]
+                                for p in result.positions])
+            u, v, w = offsets[result.triangles].transpose(1, 0, 2)
+            self.assertTrue(np.all((u * np.cross(v, w)).sum(axis=1) > 0))
             edges = Counter()
             for tri in result.triangles:
                 for a, b in zip(tri, np.roll(tri, -1)):

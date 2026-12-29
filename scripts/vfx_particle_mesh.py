@@ -216,7 +216,7 @@ def _clip(vertices, faces, plane):
     # when its endpoints were created by earlier cuts.
     nx, ny, nz, c = plane
     distances = [nx * x + ny * y + nz * z + c * w for x, y, z, w in vertices]
-    if max(distances[v] for face in faces for v in face) <= 0:
+    if max(distances[v] for face, _ in faces for v in face) <= 0:
         return vertices, faces
     intersections = {}
     out = []
@@ -233,7 +233,11 @@ def _clip(vertices, faces, plane):
             vertices.append(tuple(x // divisor for x in point))
         return intersections[key]
 
-    for face in faces:
+    for face, normal in faces:
+        # Skip faces with no strictly kept vertex; a cut grazing a subdivided
+        # edge otherwise leaves collinear zero-distance vertices as a face.
+        if not any(distances[v] < 0 for v in face):
+            continue
         poly = []
         for a, b in zip(face, face[1:] + face[:1]):
             if distances[a] <= 0:
@@ -242,8 +246,8 @@ def _clip(vertices, faces, plane):
                 poly.append(intersection(a, b))
         poly = [v for i, v in enumerate(poly) if v != poly[i-1]]
         if len(poly) >= 3:
-            out.append(poly)
-    edges = Counter((a, b) for face in out for a, b in zip(face, face[1:] + face[:1]))
+            out.append((poly, normal))
+    edges = Counter((a, b) for face, _ in out for a, b in zip(face, face[1:] + face[:1]))
     boundary = [(b, a) for (a, b), count in edges.items() if edges[(b, a)] == 0 for _ in range(count)]
     if not boundary:
         raise ValueError('Clip produced an invalid or empty shard.')
@@ -261,30 +265,162 @@ def _clip(vertices, faces, plane):
         cap.append(nxt)
     if len(cap) != len(boundary) or len(cap) < 3:
         raise ValueError('Clip produced multiple or degenerate caps.')
-    out.append(cap)
-    if len(out) > MAX_INTERMEDIATE_FACES or sum(map(len, out)) > MAX_INTERMEDIATE_FACES * 4:
+    out.append((cap, (int(nx), int(ny), int(nz))))
+    if len(out) > MAX_INTERMEDIATE_FACES or sum(len(face) for face, _ in out) > MAX_INTERMEDIATE_FACES * 4:
         raise ValueError('Intermediate face limit exceeded.')
     return vertices, out
 
 
-def _triangulate(face, points):
-    # Use the output integer grid throughout. Scaling axes in floats can
-    # make every turn of a narrow, oblique polygon appear collinear.
-    while len(face) > 3:
-        polygon = points[face]
-        edges = np.roll(polygon, -1, axis=0) - polygon
-        turns = np.cross(np.roll(edges, 1, axis=0), edges)
-        normal = np.cross(polygon, edges).sum(axis=0)
-        # Project onto the polygon normal. Both the ear and the remainder
-        # must have positive area, even along subdivided cap edges.
-        areas = turns @ normal
-        scores = np.minimum(areas, normal @ normal - areas)
-        i = int(np.argmax(scores))
-        if scores[i] <= 0:
+def _triangulate(face, points, normal, site):
+    # Use the common exact integer grid and exact outward face normal
+    # throughout so float64 rounding cannot flip a face inward or move
+    # a rounded triangle plane across the shard's seed.
+    nx, ny, nz = normal
+    sx, sy, sz = (int(x) for x in site)
+    coords = {v: tuple(int(x) for x in points[v]) for v in face}
+
+    def triangle_area(u, v, w):
+        ax, ay, az = coords[u]
+        bx, by, bz = coords[v]
+        cx, cy, cz = coords[w]
+        ux, uy, uz = bx - ax, by - ay, bz - az
+        vx, vy, vz = cx - ax, cy - ay, cz - az
+        crx = uy * vz - uz * vy
+        cry = uz * vx - ux * vz
+        crz = ux * vy - uy * vx
+        area = crx * nx + cry * ny + crz * nz
+        if area <= 0 or (sx - ax) * crx + (sy - ay) * cry + (sz - az) * crz >= 0:
+            return 0
+        return area
+
+    if len(face) == 3:
+        if triangle_area(face[0], face[1], face[2]) <= 0:
             raise ValueError('Shard face has no nondegenerate triangulation.')
-        yield [face[i-1], face[i], face[(i+1) % len(face)]]
-        face.pop(i)
-    yield face
+        return [face]
+
+    # Sum of oriented triangle areas equals the polygon's projected area.
+    p0x, p0y, p0z = coords[face[0]]
+    total = 0
+    for u, v in zip(face, face[1:] + face[:1]):
+        ax, ay, az = coords[u]
+        bx, by, bz = coords[v]
+        ux, uy, uz = ax - p0x, ay - p0y, az - p0z
+        vx, vy, vz = bx - ax, by - ay, bz - az
+        total += ((uy * vz - uz * vy) * nx + (uz * vx - ux * vz) * ny
+                  + (ux * vy - uy * vx) * nz)
+    if total <= 0:
+        raise ValueError('Shard face has no nondegenerate triangulation.')
+
+    # Fast greedy ear clipping; both the ear and remaining polygon must keep
+    # positive area along the exact face normal, with the seed strictly behind.
+    work = list(face)
+    rem_total = total
+    tris = []
+    while len(work) > 3:
+        best = None
+        best_area = 0
+        best_score = 0
+        n = len(work)
+        for idx in range(n):
+            u, v, w = work[idx - 1], work[idx], work[(idx + 1) % n]
+            area = triangle_area(u, v, w)
+            score = min(area, rem_total - area)
+            if score <= best_score:
+                continue
+            if n == 4:
+                other = work[(idx + 2) % 4]
+                if triangle_area(w, other, u) <= 0:
+                    continue
+            best = idx
+            best_area = area
+            best_score = score
+        if best is None:
+            break
+        tris.append([work[best - 1], work[best], work[(best + 1) % n]])
+        rem_total -= best_area
+        work.pop(best)
+    else:
+        if triangle_area(work[0], work[1], work[2]) > 0:
+            tris.append(work)
+            return tris
+
+    # Fallback: try deterministic vertex fans so tiny near-boundary edges can
+    # pair with an apex that keeps the seed strictly behind every triangle.
+    m = len(face)
+    best_fan = None
+    best_min = 0
+    for pivot in range(m):
+        fan = []
+        fan_min = None
+        u = face[pivot]
+        for step in range(1, m - 1):
+            v = face[(pivot + step) % m]
+            w = face[(pivot + step + 1) % m]
+            area = triangle_area(u, v, w)
+            if area <= 0:
+                fan = None
+                break
+            fan_min = area if fan_min is None else min(fan_min, area)
+            fan.append([u, v, w])
+        if fan is not None and fan_min > best_min:
+            best_fan = fan
+            best_min = fan_min
+    if best_fan is not None:
+        return best_fan
+
+    # Exact interval DP fallback for polygons with multiple constrained edges.
+    if m <= 64:
+        area_cache = {}
+
+        def cached_area(i, k, j):
+            key = (i, k, j)
+            if key not in area_cache:
+                area_cache[key] = triangle_area(face[i], face[k], face[j])
+            return area_cache[key]
+
+        memo = {}
+
+        def solve(i, j):
+            if j - i < 2:
+                return 0, None
+            state = (i, j)
+            if state not in memo:
+                best_dp = (0, None)
+                for k in range(i + 1, j):
+                    area = cached_area(i, k, j)
+                    if area <= best_dp[0]:
+                        continue
+                    score = area
+                    if k - i >= 2:
+                        left_score, _ = solve(i, k)
+                        if left_score <= best_dp[0]:
+                            continue
+                        score = min(score, left_score)
+                    if j - k >= 2:
+                        right_score, _ = solve(k, j)
+                        if right_score <= best_dp[0]:
+                            continue
+                        score = min(score, right_score)
+                    if score > best_dp[0]:
+                        best_dp = (score, k)
+                memo[state] = best_dp
+            return memo[state]
+
+        if solve(0, m - 1)[0] > 0:
+            dp_tris = []
+
+            def emit(i, j):
+                if j - i < 2:
+                    return
+                _, k = memo[(i, j)]
+                dp_tris.append([face[i], face[k], face[j]])
+                emit(i, k)
+                emit(k, j)
+
+            emit(0, m - 1)
+            return dp_tris
+
+    raise ValueError('Shard face has no nondegenerate triangulation.')
 
 
 def _check_plane(points, restored, point, normal, extent, boundary):
@@ -306,14 +442,20 @@ def _check_plane(points, restored, point, normal, extent, boundary):
         raise ValueError(f'Shard cannot be represented on its {boundary} boundary.')
 
 
-def _check_volume(points, grid, indices, numerators, denominators):
+def _check_volume(points, grid, indices, tri_normals, rounded_grid, site_grid,
+                  numerators, denominators):
     # Check the rounded output itself. Dividing every axis by the longest
     # span can underflow both the area and the volume of a slender shard.
     a, b, c = points[indices].transpose(1, 0, 2)
     cross = np.cross(b - a, c - a)
     volume6 = ((a - points[0]) * cross).sum()
-    if np.any(np.all(cross == 0, axis=1)) or volume6 <= 0:
-        raise ValueError('Shard cannot be represented without collapsed faces or volume.')
+    if np.any((cross * tri_normals).sum(axis=1) <= 0) or volume6 <= 0:
+        raise ValueError('Shard cannot be represented without collapsed or inverted faces.')
+    # Every rounded triangle must keep the shard's seed strictly behind it
+    # and the rounded shell must wind once around the seed without self-touching.
+    if (np.any(((site_grid - rounded_grid[indices[:, 0]]) * cross).sum(axis=1) >= 0)
+            or _winding(rounded_grid, indices, site_grid) != 1):
+        raise ValueError('Shard cannot be represented as an outward shell around its seed.')
 
     # Move the exact vertices to the rounded grid in the same index order
     # on every face. Each move sweeps a tetrahedron from the current triangle
@@ -366,10 +508,11 @@ def fracture_convex(mesh, seeds, *, impulse=1.0):
     pieces = []
     for i, velocity in enumerate(velocities):
         vertices = [(*v, 1) for v in points]
-        faces = [list(tri) for tri in triangles]
+        faces = [(list(tri), tuple(int(x) for x in normal))
+                 for tri, normal in zip(triangles, normals)]
         for plane, _, _ in planes[i]:
             vertices, faces = _clip(vertices, faces, plane)
-        used = sorted({v for face in faces for v in face})
+        used = sorted({v for face, _ in faces for v in face})
         remap = {old: new for new, old in enumerate(used)}
         # Convert directly from the grid in both frames. Restoring world
         # positions from rounded local coordinates can erase a narrow cut.
@@ -378,11 +521,20 @@ def fracture_convex(mesh, seeds, *, impulse=1.0):
         numerators = clipped[:, :3] + clipped[:, 3:] * offset
         result = np.asarray(clipped[:, :3] / (clipped[:, 3:] * extent), dtype=float)
         positions = np.asarray(numerators / denominators[:, None], dtype=float)
+        if len(np.unique(positions, axis=0)) != len(positions):
+            raise ValueError('Shard cannot be represented with welded vertices.')
         rounded, grid = _integer_grid(positions)
+        common = math.lcm(scale, grid)
+        rounded_grid = rounded * (common // grid)
+        site_grid = (sites[i] + offset) * (common // scale)
         tris = []
-        for face in faces:
-            tris.extend(_triangulate([remap[k] for k in face], rounded))
+        tri_normals = []
+        for face, normal in faces:
+            face_tris = _triangulate([remap[k] for k in face], rounded_grid, normal, site_grid)
+            tris.extend(face_tris)
+            tri_normals.extend([normal] * len(face_tris))
         indices = np.asarray(tris, dtype=int)
+        tri_normals = np.asarray(tri_normals, dtype=object)
         # Check the actual float coordinates, not just the pre-restoration mesh.
         # A large world-space origin can move a cap into a neighboring cell.
         restored = np.asarray((rounded * scale - offset * grid) / (extent * grid), dtype=float)
@@ -390,7 +542,8 @@ def fracture_convex(mesh, seeds, *, impulse=1.0):
             _check_plane(result, restored, midpoint, normal, extent, 'Voronoi cell')
         for point, normal in zip(p[triangles[:, 0]], normals):
             _check_plane(result, restored, point, normal, extent, 'source mesh')
-        _check_volume(rounded, grid, indices, numerators, denominators)
+        _check_volume(rounded, grid, indices, tri_normals, rounded_grid, site_grid,
+                      numerators, denominators)
         shard = Mesh(f'debris-{i}', positions, indices)
         pieces.append(DebrisPiece(shard, velocity))
     return pieces
