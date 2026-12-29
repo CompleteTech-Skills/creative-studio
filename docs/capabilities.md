@@ -35,8 +35,10 @@ Creative Studio keeps the [hatch-pet skill](../SKILL.md) name. Run scripts from 
 | Draw speech, thought and shout bubbles with fitted text and tails in PNG and SVG. | Works | `vfx2d_bubbles.py` | [Bubbles](../references/vfx2d-bubbles.md) |
 | Generate seeded dust, sparks, sparkles, smoke and speed lines. | Works | `vfx2d_particles.py` | [Effect strips](../references/vfx2d-particles.md) |
 | Add shadows, rim light and glow to transparent art. | Works | `vfx2d_compositor.py` | [Compositing](../references/vfx2d-compositor.md) |
+| Squash, stretch and bend a sprite with area correction and ground-contact measurements. | Works | `vfx2d_squash.py` | [Squash and stretch](../references/vfx2d-squash.md) |
 | Build 16- or 47-tile atlases and 2:1 isometric packs, check seams and write Tiled and Godot metadata. | Works | `sprite2d_isotiles.py` | [Tiles](../references/sprite2d-isotiles.md) |
 | Describe cubic Bézier puppets on SVG group bones, Lottie profiles and nine-slice packs. No binding, morphing, drawing or export. | Contract only | `vector_rig2d.py validate --file FILE` | [Vector rigs](../references/vector-rig2d-contracts.md) |
+| Validate bone and shape key tracks for a 2D vector puppet. | Contract only | `vector_clip2d.py validate --file CLIP.json [--rig RIG.json]` | [Vector puppet clips](../references/vector-clip2d-contracts.md) |
 
 ## Decomposition
 
@@ -81,6 +83,7 @@ Creative Studio keeps the [hatch-pet skill](../SKILL.md) name. Run scripts from 
 | Verify project dependencies, convert Blender and glTF transforms, edit hierarchies transactionally, import GLB/glTF and snapshot immutable nested prefabs. | Works | `scene3d_contracts.py`, `scene3d_edit.py` | [Documents](../references/scene3d-contracts.md), [service](../references/scene3d-service.md), [capture](../references/scene3d-capture.md) |
 | Build editable meshes and terrain from seeded recipes, including fantasy and science-fiction environments. | Works | `scene3d_environment.create_environment` | [Geometry](../references/scene3d-environment.md), [catalog](../references/scene3d-catalog.md) |
 | Evaluate shot frames with node tracks, native clips and per-instance material choices. | Works | `scene3d_evaluate.evaluate_scene`, `scene3d_materials` | [Playback](../references/3d-animation-contracts.md#play-node-tracks-in-a-scene3d-shot), [materials](../references/scene3d-material-projection.md) |
+| Validate records for branching trees, leaves, climbing vines and looping wind. No plants are generated. | Contract only | `botany.py validate --file FILE` | [Plant contracts](../references/botany-contracts.md) |
 | Check physical material values, estimates and sources without a preset library or rendering. | Contract only | `pbr_library_contracts.py validate --file PRESET` | [PBR presets](../references/pbr-material-presets.md) |
 | Build Blender shaders and evaluate animated material and light parameters. | Works | `lookdev_blender`, `lookdev_tracks` | [Shaders](../references/lookdev-blender.md), [parameters](../references/lookdev-contracts.md) |
 | Process textures and UVs and generate seeded hair-card maps. | Works | `lookdev_textures`, `groom_textures.py` | [Texture operations](../references/lookdev-textures.md) |

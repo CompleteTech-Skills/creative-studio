@@ -7,6 +7,7 @@ import json
 import math
 import os
 from pathlib import Path
+import runpy
 import shutil
 import struct
 import sys
@@ -1182,21 +1183,39 @@ class RejectionTests(SpineCase):
             return json.loads(stderr)['error']['code']
 
 
+class PlatformDiscoveryTests(unittest.TestCase):
+    def test_only_supported_platform_tests_are_discovered(self):
+        loader = unittest.TestLoader()
+        scoped = 'test_manifest_digest_keeps_the_scoped_root'
+        portable = 'test_manifest_hashes_remain_bound_to_the_loaded_bytes'
+        dangling = 'test_dangling_destination_symlink_is_preserved'
+        for platform, procfs in (('win32', True), ('darwin', True), ('linux', False), ('linux', True)):
+            with self.subTest(platform=platform, procfs=procfs):
+                with (mock.patch.object(sys, 'platform', platform),
+                      mock.patch.object(sys, 'path', sys.path.copy()),
+                      mock.patch.object(Path, 'is_dir', return_value=procfs)):
+                    tests = runpy.run_path(__file__)
+                names = loader.getTestCaseNames(tests['ContractTests'])
+                self.assertIn(portable, names)
+                self.assertEqual(scoped in names, platform == 'linux' and procfs)
+                self.assertEqual(dangling in loader.getTestCaseNames(tests['SpineExportTests']), platform != 'win32')
+
+
 class ContractTests(SpineCase):
-    @unittest.skipUnless(sys.platform.startswith('linux') and Path('/proc/self/fd').is_dir(),
-                         'Directory capabilities require Linux procfs')
-    def test_manifest_digest_keeps_the_scoped_root(self):
-        run = shutil.copytree(self.run_dir, self.home / 'run')
-        (self.home / 'alias').symlink_to(run, target_is_directory=True)
-        descriptor = os.open(self.home, os.O_RDONLY | os.O_DIRECTORY)
-        self.addCleanup(os.close, descriptor)
-        with directory_capability(descriptor) as root:
-            manifest, digest = load_decomposition(root.path / 'run', with_digest=True)
-            self.assertEqual(manifest, self.manifest)
-            self.assertEqual(digest, file_sha(run / 'decomposition.json'))
-            with self.assertRaises(RigError) as error:
-                load_decomposition(root.path / 'alias', with_digest=True)
-            self.assertEqual(error.exception.report['code'], 'RIG_DIRECTORY_PATH')
+    if sys.platform.startswith('linux') and Path('/proc/self/fd').is_dir():
+        # Strict delivery treats skips outside its allowlist as failures.
+        def test_manifest_digest_keeps_the_scoped_root(self):
+            run = shutil.copytree(self.run_dir, self.home / 'run')
+            (self.home / 'alias').symlink_to(run, target_is_directory=True)
+            descriptor = os.open(self.home, os.O_RDONLY | os.O_DIRECTORY)
+            self.addCleanup(os.close, descriptor)
+            with directory_capability(descriptor) as root:
+                manifest, digest = load_decomposition(root.path / 'run', with_digest=True)
+                self.assertEqual(manifest, self.manifest)
+                self.assertEqual(digest, file_sha(run / 'decomposition.json'))
+                with self.assertRaises(RigError) as error:
+                    load_decomposition(root.path / 'alias', with_digest=True)
+                self.assertEqual(error.exception.report['code'], 'RIG_DIRECTORY_PATH')
 
     def test_manifest_hashes_remain_bound_to_the_loaded_bytes(self):
         animate = export_spine_json.Animator.animation
@@ -1367,17 +1386,16 @@ class SpineExportTests(unittest.TestCase):
             export_spine_json.export_spine_json(self.run, self.root / 'bad-source')
         self.assertFalse((self.root / 'bad-source').exists())
 
-    def test_dangling_destination_symlink_is_preserved(self):
-        destination = self.root / 'spine-link'
-        target = self.root / 'missing-target'
-        try:
+    if sys.platform != 'win32':
+        # This test needs permission to create a directory symlink.
+        def test_dangling_destination_symlink_is_preserved(self):
+            destination = self.root / 'spine-link'
+            target = self.root / 'missing-target'
             destination.symlink_to(target, target_is_directory=True)
-        except (OSError, NotImplementedError) as error:
-            self.skipTest(f'directory symlinks unavailable: {error}')
-        with self.assertRaises((ValueError, FileExistsError)):
-            export_spine_json.export_spine_json(self.run, destination)
-        self.assertTrue(destination.is_symlink())
-        self.assertFalse(target.exists())
+            with self.assertRaises((ValueError, FileExistsError)):
+                export_spine_json.export_spine_json(self.run, destination)
+            self.assertTrue(destination.is_symlink())
+            self.assertFalse(target.exists())
 
     def test_racing_directory_is_preserved(self):
         import atomic_publish

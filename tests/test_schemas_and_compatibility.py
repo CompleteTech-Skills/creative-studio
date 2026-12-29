@@ -19,9 +19,9 @@ ROOT=Path(__file__).resolve().parents[1]
 
 
 class ContractChecks(unittest.TestCase):
-    def test_generator_includes_foreground_and_spine_schemas(self):
+    def test_generator_includes_foreground_spine_and_vector_clip_schemas(self):
         generated = build()
-        for name in ('decomposition-foreground', 'spine-skeleton', 'spine-loss-report'):
+        for name in ('decomposition-foreground', 'spine-skeleton', 'spine-loss-report', 'vector-puppet-clip'):
             path = ROOT / 'profiles' / f'{name}.schema.json'
             with self.subTest(name=name):
                 self.assertEqual(generated[path], json.loads(path.read_text(encoding='utf-8')))

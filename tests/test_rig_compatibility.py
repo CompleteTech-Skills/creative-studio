@@ -14,6 +14,31 @@ FROZEN={
 
 
 class RigCompatibilityTests(unittest.TestCase):
+    def test_stereo_acceptance_runs_only_in_schema_math(self):
+        from unittest.mock import patch
+
+        name = 'test_rig_camera3d_vr360_acceptance.py'
+        old_name = 'test_camera3d_vr360_acceptance.py'
+        with patch.object(sys, 'path', [str(ROOT / 'scripts'), *sys.path]):
+            from verify_public_delivery import regression_modules
+
+            self.assertTrue((ROOT / 'tests' / name).is_file())
+            self.assertNotIn(name, regression_modules('2d'))
+            self.assertNotIn(old_name, regression_modules('2d'))
+        groups = runpy.run_path(str(ROOT / 'scripts/test_rig_gate.py'))['GROUPS']
+        self.assertEqual(groups['schema-math'].count(name), 1)
+        self.assertIn(name, regression_modules('all'))
+
+        patterns = []
+        with patch.object(sys, 'argv', ['test_rig_gate.py', 'compatibility']), \
+             patch.object(unittest.defaultTestLoader, 'discover', side_effect=lambda *a, **kw: patterns.append(kw['pattern']) or unittest.TestSuite()), \
+             patch.object(unittest.TextTestRunner, 'run', return_value=unittest.TestResult()):
+            with self.assertRaises(SystemExit) as result:
+                runpy.run_path(str(ROOT / 'scripts/test_rig_gate.py'), run_name='__main__')
+        self.assertEqual(result.exception.code, 0)
+        self.assertNotIn(name, patterns)
+        self.assertNotIn(old_name, patterns)
+
     def test_numpy_scope_tests_are_only_in_lookdev_discovery(self):
         sys.path.insert(0, str(ROOT / 'scripts'))
         from verify_public_delivery import regression_modules
@@ -47,6 +72,23 @@ assert 'test_rig_lookdev_scopes.py' not in patterns
         groups = runpy.run_path(str(ROOT / 'scripts/test_rig_gate.py'))['GROUPS']
         for filename in ('test_rig_vrm_humanoid.py', 'test_rig_vfx_volume_fields.py'):
             self.assertEqual(groups['schema-math'].count(filename), 1, filename)
+
+    def test_mjcf_jpeg_stereo_and_nla_each_run_in_one_gate(self):
+        groups = runpy.run_path(str(ROOT / 'scripts/test_rig_gate.py'))['GROUPS']
+        for gate, filename in (
+            ('schema-math', 'test_rig_robotics_mjcf_sdf.py'),
+            ('skinning', 'test_rig_jpeg_work.py'),
+            ('schema-math', 'test_rig_camera3d_vr360_acceptance.py'),
+            ('animation-ik', 'test_rig_nla_evaluator.py'),
+        ):
+            with self.subTest(filename=filename):
+                matches = [name for name, files in groups.items() for file in files if file == filename]
+                self.assertEqual(matches, [gate])
+
+    def test_skinning_runs_load_limits_and_jpeg_work_once(self):
+        groups = runpy.run_path(str(ROOT / 'scripts/test_rig_gate.py'))['GROUPS']
+        for filename in ('test_rig_load_limits.py', 'test_rig_jpeg_work.py'):
+            self.assertEqual(groups['skinning'].count(filename), 1, filename)
 
     def test_volume_density_runs_only_with_numpy(self):
         from unittest.mock import patch

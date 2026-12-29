@@ -32,6 +32,20 @@ class SkillManifestTests(unittest.TestCase):
         self.assertLessEqual(size, MAX_ENTRY_POINT_CHARS,
                              'move detail from SKILL.md into references/')
 
+    def test_reference_map_keeps_duplicate_and_operations_guides(self):
+        reference_map = self.skill.split('## Reference map\n', 1)[1].split('\n## ', 1)[0]
+        links = LINK.findall(reference_map)
+        for guide in ('asset-library-versions.md#duplicate-as-a-new-asset',
+                      'portability-and-operations.md', 'studio-artifact-cache.md'):
+            with self.subTest(guide=guide):
+                self.assertEqual(links.count('references/' + guide), 1)
+
+    def test_duplicate_and_archive_links_fit_the_entry_point(self):
+        links = LINK.findall(self.skill)
+        self.assertEqual(links.count('references/asset-library-versions.md#duplicate-as-a-new-asset'), 1)
+        self.assertEqual(links.count('references/render3d-archives.md'), 1)
+        self.assertLess(len(self.skill), MAX_ENTRY_POINT_CHARS)
+
     def test_name_matches_the_documented_installation_and_invocation(self):
         readme = read('README.md')
         installed = re.findall(r'git clone \S+ "[^"]*/skills/([^"/]+)"', readme)
@@ -46,15 +60,25 @@ class SkillManifestTests(unittest.TestCase):
             with self.subTest(guide=guide):
                 self.assertIn('references/' + guide, links)
 
+    def test_reference_map_links_end_vision_index(self):
+        reference_map = self.skill.split('## Reference map\n', 1)[1].split('\n## ', 1)[0]
+        self.assertIn('references/end-vision-index.md', local_links(reference_map))
+
     def test_entry_point_has_no_merge_conflicts(self):
         self.assertNotRegex(self.skill, r"(?m)^(?:<{7}|={7}|>{7})(?: |$)")
 
-    def test_reference_map_links_both_vfx2d_guides(self):
+    def test_reference_map_and_capabilities_link_all_vfx2d_guides(self):
         reference_map = self.skill.split('## Reference map\n', 1)[1].split('\n## ', 1)[0]
         links = local_links(reference_map)
-        for guide in ('vfx2d-bubbles.md', 'vfx2d-particles.md'):
+        self.assertIn('docs/capabilities.md', local_links(read('README.md')))
+        capabilities = read('docs/capabilities.md').splitlines()
+        for effect in ('bubbles', 'compositor', 'particles', 'squash'):
+            guide = f'references/vfx2d-{effect}.md'
             with self.subTest(guide=guide):
-                self.assertIn('references/' + guide, links)
+                self.assertEqual(links.count(guide), 1)
+                rows = [row for row in capabilities if f'`vfx2d_{effect}.py`' in row]
+                self.assertEqual(len(rows), 1)
+                self.assertIn('../' + guide, local_links(rows[0]))
 
     def test_3d_foundations_keep_model_lighting_and_verification_guides(self):
         foundations = self.skill.split("## 3D document foundations\n", 1)[1].split("\n## ", 1)[0]
@@ -91,9 +115,10 @@ class SkillManifestTests(unittest.TestCase):
     def test_reference_map_links_foreground_compositor_and_vector_guides(self):
         reference_map = self.skill.split('## Reference map\n', 1)[1].split('\n## ', 1)[0]
         links = local_links(reference_map)
-        for guide in ('decomposition-foreground.md', 'vfx2d-compositor.md', 'vector-rig2d-contracts.md'):
+        for guide in ('character-decomposition.md', 'decomposition-foreground.md',
+                      'vfx2d-compositor.md', 'vector-rig2d-contracts.md'):
             with self.subTest(guide=guide):
-                self.assertIn('references/' + guide, links)
+                self.assertEqual(links.count('references/' + guide), 1)
 
     def test_foreground_and_gaffer_guides_are_in_their_workflow_sections(self):
         for heading, guide in (('Reference map', 'decomposition-foreground.md'),
@@ -108,11 +133,26 @@ class SkillManifestTests(unittest.TestCase):
         entries = [line for line in self.skill.splitlines() if line.startswith('- **Materials**')]
         self.assertEqual(len(entries), 1)
         self.assertIn(entries[0], foundations.splitlines())
-        self.assertIn('references/pbr-material-presets.md', local_links(entries[0]))
+        links = local_links(entries[0])
+        self.assertEqual(links.count('references/pbr-material-presets.md'), 1)
+        self.assertEqual(links.count('references/lookdev-procedural-textures.md'), 1)
+        self.assertIn('python scripts/pbr_library_contracts.py validate --file', entries[0])
 
     def test_models_link_to_ply_guide(self):
         models = next(line for line in self.skill.splitlines() if line.startswith('- **Models:**'))
         self.assertIn('references/model3d/ply.md', local_links(models))
+
+    def test_plant_validation_in_3d_foundations(self):
+        section = self.skill.split('## 3D document foundations\n', 1)[1].split('\n## ', 1)[0]
+        entries = [line for line in section.splitlines() if 'references/botany-contracts.md' in local_links(line)]
+        self.assertEqual(len(entries), 1)
+        self.assertIn('python scripts/botany.py validate --file FILE', entries[0])
+
+    def test_plant_validation_in_capabilities(self):
+        rows = [line for line in read('docs/capabilities.md').splitlines()
+                if '../references/botany-contracts.md' in local_links(line)]
+        self.assertEqual(len(rows), 1)
+        self.assertIn('| Contract only | `botany.py validate --file FILE` |', rows[0])
 
     def test_local_links_resolve(self):
         for document in ('SKILL.md', *('references/' + guide for guide in REFERENCE_GUIDES)):
