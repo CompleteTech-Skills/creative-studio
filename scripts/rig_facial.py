@@ -219,6 +219,50 @@ def _template_hand(bones, side, order):
     return True
 
 
+def jaw_controls(rig, pose: dict, *, separation=0.) -> dict:
+    """Apply a bounded symmetric opening to an explicitly authored parallel gripper.
+
+    ``separation`` is the increase in distance between the jaw joint origins,
+    in metres.  It is measured from the authored rest pose and does not include
+    surface clearance, which depends on the jaw geometry.
+    """
+    require(type(separation) in (int, float) and math.isfinite(separation)
+            and 0 <= separation <= .12,
+            'RIG_JAW_CONTROL', 'Jaw separation must be finite and within [0, 0.12] metres.')
+    bones = rig.skeleton['bones']
+    left = [bone for bone in bones if bone['role'] == 'jaw.left']
+    right = [bone for bone in bones if bone['role'] == 'jaw.right']
+    grippers = [bone for bone in bones if bone['role'] == 'gripper']
+    require(len(left) == len(right) == len(grippers) == 1,
+            'RIG_JAW_UNAVAILABLE', 'Jaw control requires one left jaw, one right jaw and one gripper.')
+    left, right, gripper = left[0], right[0], grippers[0]
+    require(left['parent'] == right['parent'] == gripper['id']
+            and left['deform'] and right['deform'],
+            'RIG_JAW_UNAVAILABLE', 'Parallel jaws must be represented deforming children of their common gripper.')
+    represented = set()
+    for skin in getattr(rig, 'weights', {}).values():
+        active = skin.indices[skin.weights > 0]
+        represented.update(skin.joints[int(index)] for index in np.unique(active))
+    require(left['id'] in represented and right['id'] in represented,
+            'RIG_JAW_UNAVAILABLE', 'Both jaw joints must influence represented geometry.')
+    rest = evaluate_fk(rig.skeleton)
+    inverse_parent = np.linalg.inv(rest[gripper['id']])
+    left_origin = (inverse_parent @ np.r_[rest[left['id']][:3, 3], 1.])[:3]
+    right_origin = (inverse_parent @ np.r_[rest[right['id']][:3, 3], 1.])[:3]
+    axis = right_origin - left_origin
+    length = float(np.linalg.norm(axis))
+    require(math.isfinite(length) and length > 1e-8,
+            'RIG_JAW_UNAVAILABLE', 'Jaw rest origins must define a nonzero separation axis.')
+    axis /= length
+    half = float(separation) * .5
+    result = deepcopy(pose)
+    for bone, sign in ((left, -1.), (right, 1.)):
+        values = result['bones'].setdefault(bone['id'], {})
+        base = np.asarray(bone['rest']['translation'], dtype=float)
+        values['translation'] = (base + sign * half * axis).tolist()
+    return result
+
+
 def finger_controls(rig, pose: dict, *, side: str, curl=0., spread=0., fingers=None) -> dict:
     require(side in ('left', 'right') and 0 <= curl <= 1 and -1 <= spread <= 1,
             'RIG_FINGER_CONTROL', 'Finger controls exceed their bounded ranges.')

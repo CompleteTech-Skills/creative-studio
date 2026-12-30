@@ -8,7 +8,7 @@ import numpy as np
 from rig_test_helpers import fixture
 from rig_animation import clip_from_poses,evaluate_animation
 from rig_demo import author_motions,create_demo
-from rig_facial import apply_expressions,gaze_at,finger_controls,appendage_controls,validate_eyelid_bindings
+from rig_facial import apply_expressions,gaze_at,finger_controls,appendage_controls,jaw_controls,validate_eyelid_bindings
 from rig_attachments import socket_world,attach_prop,detach_prop,transfer_prop,prop_world,solve_grasp
 from rig_skeleton import neutral_pose,evaluate_fk,mirror_pose,rotate_bone,bone_tail
 from rig_skinning import evaluate_deformation
@@ -209,6 +209,56 @@ class EyelidCorrectionTests(unittest.TestCase):
             self.assertEqual((self.rig.root/'rig.json').read_bytes(),before)
             self.assertEqual(self.rig.manifest['facial']['eyelids'],[self.binding])
 
+
+
+class RoboticJawControlTests(unittest.TestCase):
+    def test_real_robotic_demo_separates_jaws_in_parent_frame_and_reopens(self):
+        with tempfile.TemporaryDirectory() as directory:
+            rig, _ = create_demo(Path(directory) / 'robot', 'robotic', animate=True)
+            posed = evaluate_animation(rig, 'gripper-slide', .5)['pose']
+            before_world = evaluate_fk(rig.skeleton, posed)
+            before_deform = evaluate_deformation(rig, posed)
+            opened = jaw_controls(rig, posed, separation=.06)
+            opened_world = evaluate_fk(rig.skeleton, opened)
+            opened_deform = evaluate_deformation(rig, opened)
+            left0, right0 = before_world['jaw.left'][:3, 3], before_world['jaw.right'][:3, 3]
+            left1, right1 = opened_world['jaw.left'][:3, 3], opened_world['jaw.right'][:3, 3]
+            self.assertAlmostEqual(np.linalg.norm(right1-left1)-np.linalg.norm(right0-left0), .06, places=9)
+            np.testing.assert_allclose((left1+right1)/2, (left0+right0)/2, atol=1e-10)
+            for name in ('jaw.left-shell', 'jaw.right-shell'):
+                with self.subTest(mesh=name):
+                    self.assertGreater(np.linalg.norm(opened_deform[name]['positions']-
+                                                      before_deform[name]['positions']), 1e-4)
+            self.assertEqual(opened, jaw_controls(rig, opened, separation=.06))
+            reopened = evaluate_fk(rig.skeleton, jaw_controls(rig, opened, separation=0.))
+            for name in ('jaw.left', 'jaw.right'):
+                np.testing.assert_allclose(reopened[name], before_world[name], atol=1e-12)
+            self.assertEqual(opened['bones']['gripper']['translation'], posed['bones']['gripper']['translation'])
+            rest_world = evaluate_fk(rig.skeleton)
+            self.assertFalse(np.allclose(before_world['shoulder'], rest_world['shoulder']))
+            np.testing.assert_allclose(opened_world['shoulder'], before_world['shoulder'], atol=1e-12)
+
+    def test_jaw_control_is_order_independent_and_rejects_unsupported_or_unskinned(self):
+        with tempfile.TemporaryDirectory() as directory:
+            rig, _ = create_demo(Path(directory) / 'robot', 'robotic', animate=False)
+        pose = neutral_pose(rig.skeleton)
+        expected = jaw_controls(rig, pose, separation=.04)
+        reversed_rig = deepcopy(rig)
+        reversed_rig.skeleton['bones'].reverse()
+        self.assertEqual(expected, jaw_controls(reversed_rig, neutral_pose(reversed_rig.skeleton), separation=.04))
+        for value in (float('nan'), float('inf'), -float('inf')):
+            with self.subTest(value=value), self.assertRaises(RigError):
+                jaw_controls(rig, pose, separation=value)
+        with tempfile.TemporaryDirectory() as directory:
+            humanoid, _ = create_demo(Path(directory) / 'human', 'humanoid', animate=False)
+        with self.assertRaises(RigError):
+            jaw_controls(humanoid, neutral_pose(humanoid.skeleton), separation=.04)
+        unskinned = deepcopy(rig)
+        for skin in unskinned.weights.values():
+            if 'jaw.left' in skin.joints:
+                skin.weights[skin.indices == skin.joints.index('jaw.left')] = 0.
+        with self.assertRaises(RigError):
+            jaw_controls(unskinned, neutral_pose(unskinned.skeleton), separation=.04)
 
 
 class RigSpecializationTests(unittest.TestCase):
