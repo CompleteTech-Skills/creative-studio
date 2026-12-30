@@ -48,6 +48,10 @@ def evaluate_ik_constraint(rig, pose: dict, constraint: dict, frame: int) -> dic
     closed. Only the rig solver's supported whole-pose blend is admitted.
     """
     validate_contract(dict(schema_version=1, kind='animation_constraint_3d', value=constraint))
+    _fail(not any(field in constraint for field in
+                  ('target_object_id', 'position_limits', 'rotation_limits')),
+          'ANIMATION_IK_SPACE',
+          'Object targets and record-level position or rotation limits are unsupported by this evaluator.')
     _fail(constraint['type'] in ('two_bone_ik', 'multi_bone_ik'),
           'ANIMATION_IK_TYPE', 'This evaluator accepts only two_bone_ik and multi_bone_ik records.')
     _fail(type(frame) is int, 'ANIMATION_IK_FRAME', 'IK frame must be an integer.')

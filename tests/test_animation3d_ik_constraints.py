@@ -108,6 +108,16 @@ class Animation3DIKConstraintTests(unittest.TestCase):
             evaluate_ik_constraint(self.rig, pose, bad_target, 5)
         self.assertEqual(pose, self.pose)
 
+    def test_unsupported_object_target_and_record_limits_fail_closed(self):
+        for field, value in (
+                ('target_object_id', 'crate-1'),
+                ('position_limits', {'minimum': [0., 0., 0.], 'maximum': [1., 1., 1.]}),
+                ('rotation_limits', {'minimum_rad': [0., 0., 0.], 'maximum_rad': [1., 1., 1.]})):
+            with self.subTest(field=field):
+                with self.assertRaises(RigError) as raised:
+                    evaluate_ik_constraint(self.rig, self.pose, self.constraint(**{field: value}), 5)
+                self.assertEqual(raised.exception.report['code'], 'ANIMATION_IK_SPACE')
+
     def test_target_bone_must_resolve_and_supported_partial_blend_is_measured(self):
         target = self.constraint(target={'kind': 'bone', 'actor_id': 'other', 'bone_id': 'b2'})
         with self.assertRaises(RigError):

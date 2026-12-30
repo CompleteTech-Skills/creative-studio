@@ -23,6 +23,9 @@ pole in native world coordinates; otherwise the rig controller's pole is
 used. A target with another kind or a coordinate space that cannot be resolved
 by this pose evaluator is rejected. It does not guess a conversion from
 `local`, `parent`, actor, object, or scene space.
+Records containing `target_object_id`, `position_limits`, or `rotation_limits`
+are rejected with `ANIMATION_IK_SPACE`; object target conversion and
+record-level limit application are not implemented by this evaluator.
 
 `enabled: false` and frames outside the half-open `start_frame` through
 `end_frame` interval leave the pose unchanged and report an inactive
