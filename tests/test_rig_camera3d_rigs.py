@@ -52,11 +52,11 @@ class SteadicamFollowTests(unittest.TestCase):
         self.assertLess(output_span, input_span * .5)
 
     def test_held_target_has_equal_elapsed_time_at_different_sample_rates(self):
-        duration = 1
         coarse = samples([[0, 0, 0]] + [[1, 0, 0]] * 24)
         fine_times = [{'frame': i, 'subframe_ticks': 0} for i in range(49)]
-        fine = samples([[0, 0, 0]] + [[1, 0, 0]] * 48, {'numerator': 48, 'denominator': 1}, fine_times)
-        # Both paths describe one second, with the step at t=0 and equal endpoint.
+        fine = samples([[0, 0, 0]] * 2 + [[1, 0, 0]] * 47,
+                       {'numerator': 48, 'denominator': 1}, fine_times)
+        # Both paths describe one second, with a step at t=1/24 second.
         a = rigs.steadicam_follow(coarse, FPS, damping=4.0, camera_offset=[0, 0, 2])[-1]
         b = rigs.steadicam_follow(fine, {'numerator': 48, 'denominator': 1}, damping=4.0, camera_offset=[0, 0, 2])[-1]
         self.assertAlmostEqual(a['translation'][0], b['translation'][0], places=8)

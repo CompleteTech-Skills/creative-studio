@@ -26,7 +26,9 @@ def steadicam_follow(samples, fps, damping, camera_offset=(0.0, 0.0, 0.0),
     second. The first position is initialized at the subject plus the world
     space camera offset (or at ``initial_position`` when supplied). Samples
     carry exact animation clock times and return the standard camera3d sample
-    shape. Camera local -Z points at the subject and +Y is the up direction.
+    shape. Each interval holds the preceding sample's subject position, so a
+    new position first affects following intervals. Camera local -Z points at
+    the subject and +Y is the up direction.
     """
     if (isinstance(damping, bool) or not isinstance(damping, (int, float))
             or not math.isfinite(damping) or damping <= 0):
@@ -53,7 +55,8 @@ def steadicam_follow(samples, fps, damping, camera_offset=(0.0, 0.0, 0.0),
     for index, (sample, target) in enumerate(zip(samples, targets)):
         if index:
             dt = float(times[index] - times[index - 1])
-            destination = [target[i] + offset[i] for i in range(3)]
+            previous_target = targets[index - 1]
+            destination = [previous_target[i] + offset[i] for i in range(3)]
             decay = math.exp(-omega * dt)
             for axis in range(3):
                 error = position[axis] - destination[axis]
