@@ -41,6 +41,8 @@ def main() -> None:
 
     bpy.ops.wm.read_factory_settings(use_empty=True)
     bpy.ops.import_scene.fbx(filepath=str(source), use_anim=True)
+    if any(image.source == "FILE" and not image.packed_file for image in bpy.data.images):
+        raise ValueError("External texture references are not allowed.")
     meshes = [obj for obj in bpy.context.scene.objects if obj.type == "MESH"]
     vertex_count = sum(len(obj.data.vertices) for obj in meshes)
     # The API independently checks this reported count before publication. The

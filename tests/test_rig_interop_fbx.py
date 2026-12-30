@@ -225,6 +225,63 @@ report.write_text(json.dumps({{"vertex_count": {vertex_count!r}, "observed": {{"
 @unittest.skipUnless(os.environ.get('HATCH_RIG_BLENDER_TEST') == '1' and sys.platform.startswith('linux') and os.access('/usr/bin/prlimit', os.X_OK),
                      'set HATCH_RIG_BLENDER_TEST=1 to run the live Blender round trip')
 class FbxInteropLiveTests(unittest.TestCase):
+    def test_external_texture_is_rejected_before_publication(self):
+        blender = os.environ.get('HATCH_BLENDER', 'blender')
+        if not __import__('shutil').which(blender):
+            self.skipTest('Blender executable is unavailable')
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / 'input').mkdir()
+            source = root / 'input' / 'textured.fbx'
+            output = root / 'converted.glb'
+            texture = root / 'external.png'
+            create = root / 'create_textured.py'
+            create.write_text('''import bpy, sys
+source, texture = sys.argv[sys.argv.index("--") + 1:]
+bpy.ops.wm.read_factory_settings(use_empty=True)
+bpy.ops.mesh.primitive_cube_add()
+image = bpy.data.images.new("external", width=2, height=2)
+image.filepath_raw = texture
+image.file_format = "PNG"
+image.save()
+bpy.data.images.remove(image)
+image = bpy.data.images.load(texture)
+material = bpy.data.materials.new("textured")
+material.use_nodes = True
+nodes = material.node_tree.nodes
+tex = nodes.new("ShaderNodeTexImage")
+tex.image = image
+material.node_tree.links.new(tex.outputs["Color"], nodes.get("Principled BSDF").inputs["Base Color"])
+bpy.context.object.data.materials.append(material)
+bpy.ops.export_scene.fbx(filepath=source, path_mode="RELATIVE")
+''', encoding='utf-8')
+            subprocess.run([blender, '--background', '--factory-startup', '--disable-autoexec',
+                            '--python-exit-code', '1', '--python', str(create), '--',
+                            str(source), str(texture)], check=True, timeout=120, capture_output=True)
+            # Verify Blender resolves the reference from a staged copy, not merely
+            # that conversion fails for some unrelated reason.
+            stage = root / 'stage'
+            stage.mkdir()
+            snapshot = stage / 'snapshot.fbx'
+            snapshot.write_bytes(source.read_bytes())
+            probe = root / 'probe_texture.py'
+            probe.write_text('''import bpy, sys
+from pathlib import Path
+source, texture = sys.argv[sys.argv.index("--") + 1:]
+bpy.ops.wm.read_factory_settings(use_empty=True)
+bpy.ops.import_scene.fbx(filepath=source)
+assert any(image.source == "FILE" and not image.packed_file and
+           Path(bpy.path.abspath(image.filepath)).resolve() == Path(texture).resolve()
+           for image in bpy.data.images)
+''', encoding='utf-8')
+            subprocess.run([blender, '--background', '--factory-startup', '--disable-autoexec',
+                            '--python-exit-code', '1', '--python', str(probe), '--',
+                            str(snapshot), str(texture)], check=True, timeout=120, capture_output=True)
+            with self.assertRaises(RigError) as caught:
+                convert_fbx(source, output, blender=blender)
+            self.assertEqual(caught.exception.report['code'], 'INTEROP_CONVERSION')
+            self.assertFalse(output.exists())
+
     def test_blender_round_trip_fixture(self):
         blender = os.environ.get('HATCH_BLENDER', 'blender')
         if not __import__('shutil').which(blender):
