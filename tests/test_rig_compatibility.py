@@ -121,6 +121,31 @@ assert 'test_rig_lookdev_scopes.py' not in patterns
         self.assertNotIn(filename, delivery['regression_modules']('2d'))
         self.assertNotIn('test_audio_spatial_3d.py', delivery['regression_modules']('2d'))
 
+    def test_spatial_audio_mirror_regression_runs_only_in_schema_math(self):
+        from unittest.mock import patch
+
+        name = 'test_rig_audio_spatial_mirror_regression.py'
+        old_name = 'test_audio_spatial_mirror_regression.py'
+        with patch.object(sys, 'path', [str(ROOT / 'scripts'), *sys.path]):
+            from verify_public_delivery import regression_modules
+
+            self.assertTrue((ROOT / 'tests' / name).is_file())
+            self.assertFalse((ROOT / 'tests' / old_name).exists())
+            self.assertNotIn(name, regression_modules('2d'))
+            self.assertNotIn(old_name, regression_modules('2d'))
+            self.assertIn(name, regression_modules('all'))
+        groups = runpy.run_path(str(ROOT / 'scripts/test_rig_gate.py'))['GROUPS']
+        self.assertEqual(groups['schema-math'].count(name), 1)
+        patterns = []
+        with patch.object(sys, 'argv', ['test_rig_gate.py', 'compatibility']), \
+             patch.object(unittest.defaultTestLoader, 'discover', side_effect=lambda *a, **kw: patterns.append(kw['pattern']) or unittest.TestSuite()), \
+             patch.object(unittest.TextTestRunner, 'run', return_value=unittest.TestResult()):
+            with self.assertRaises(SystemExit) as result:
+                runpy.run_path(str(ROOT / 'scripts/test_rig_gate.py'), run_name='__main__')
+        self.assertEqual(result.exception.code, 0)
+        self.assertNotIn(name, patterns)
+        self.assertNotIn(old_name, patterns)
+
     def test_rig_test_requirements_include_xml_parser_for_2d_discovery(self):
         test_requirements = (ROOT / 'requirements-rig-test.txt').read_text(encoding='utf-8').splitlines()
         runtime_requirements = (ROOT / 'requirements-rig.txt').read_text(encoding='utf-8').splitlines()
