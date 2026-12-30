@@ -1,6 +1,9 @@
 import unittest
+from pathlib import Path
+import sys
 
-from scripts.packaging_planar import validate_layout
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
+from packaging_planar import validate_layout
 
 
 class PackagingPlanarTests(unittest.TestCase):
