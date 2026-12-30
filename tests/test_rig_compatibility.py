@@ -14,6 +14,19 @@ FROZEN={
 
 
 class RigCompatibilityTests(unittest.TestCase):
+    def test_pointcloud_nearest_regression_is_only_in_model3d_discovery(self):
+        from unittest.mock import patch
+
+        name = 'test_model3d_pointcloud_nearest_block_regression.py'
+        old_name = 'test_pointcloud_nearest_block_regression.py'
+        with patch.object(sys, 'path', [str(ROOT / 'scripts'), *sys.path]):
+            from verify_public_delivery import regression_modules
+
+            self.assertIn(ROOT / 'tests' / name, (ROOT / 'tests').glob('test_model3d_*.py'))
+            self.assertIn(name, regression_modules('all'))
+            self.assertNotIn(name, regression_modules('2d'))
+            self.assertNotIn(old_name, regression_modules('2d'))
+
     def test_stereo_acceptance_runs_only_in_schema_math(self):
         from unittest.mock import patch
 
