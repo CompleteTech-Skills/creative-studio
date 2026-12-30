@@ -2,8 +2,8 @@
   "schema_version": 1,
   "kind": "hatch-3d-rig",
   "id": "demo-winged-creature",
-  "version": "1.0.3",
-  "revision": 3,
+  "version": "1.0.4",
+  "revision": 4,
   "character": {
     "schema_version": 1,
     "id": "demo-winged-creature",
@@ -1679,7 +1679,7 @@
     {
       "schema_version": 1,
       "id": "body-mesh-skin",
-      "version": "1.0.3",
+      "version": "1.0.4",
       "mesh": "body-mesh",
       "joints": [
         "pelvis",
@@ -1730,7 +1730,7 @@
     {
       "schema_version": 1,
       "id": "ear-left-skin",
-      "version": "1.0.3",
+      "version": "1.0.4",
       "mesh": "ear-left",
       "joints": [
         "pelvis",
@@ -1781,7 +1781,7 @@
     {
       "schema_version": 1,
       "id": "ear-right-skin",
-      "version": "1.0.3",
+      "version": "1.0.4",
       "mesh": "ear-right",
       "joints": [
         "pelvis",
@@ -1832,7 +1832,7 @@
     {
       "schema_version": 1,
       "id": "eye-white-left-skin",
-      "version": "1.0.3",
+      "version": "1.0.4",
       "mesh": "eye-white-left",
       "joints": [
         "pelvis",
@@ -1883,7 +1883,7 @@
     {
       "schema_version": 1,
       "id": "eye-white-right-skin",
-      "version": "1.0.3",
+      "version": "1.0.4",
       "mesh": "eye-white-right",
       "joints": [
         "pelvis",
@@ -1934,7 +1934,7 @@
     {
       "schema_version": 1,
       "id": "head-mesh-skin",
-      "version": "1.0.3",
+      "version": "1.0.4",
       "mesh": "head-mesh",
       "joints": [
         "pelvis",
@@ -1985,7 +1985,7 @@
     {
       "schema_version": 1,
       "id": "leg-front.left-skin",
-      "version": "1.0.3",
+      "version": "1.0.4",
       "mesh": "leg-front.left",
       "joints": [
         "pelvis",
@@ -2036,7 +2036,7 @@
     {
       "schema_version": 1,
       "id": "leg-front.right-skin",
-      "version": "1.0.3",
+      "version": "1.0.4",
       "mesh": "leg-front.right",
       "joints": [
         "pelvis",
@@ -2087,7 +2087,7 @@
     {
       "schema_version": 1,
       "id": "leg-middle.left-skin",
-      "version": "1.0.3",
+      "version": "1.0.4",
       "mesh": "leg-middle.left",
       "joints": [
         "pelvis",
@@ -2138,7 +2138,7 @@
     {
       "schema_version": 1,
       "id": "leg-middle.right-skin",
-      "version": "1.0.3",
+      "version": "1.0.4",
       "mesh": "leg-middle.right",
       "joints": [
         "pelvis",
@@ -2189,7 +2189,7 @@
     {
       "schema_version": 1,
       "id": "leg-rear.left-skin",
-      "version": "1.0.3",
+      "version": "1.0.4",
       "mesh": "leg-rear.left",
       "joints": [
         "pelvis",
@@ -2240,7 +2240,7 @@
     {
       "schema_version": 1,
       "id": "leg-rear.right-skin",
-      "version": "1.0.3",
+      "version": "1.0.4",
       "mesh": "leg-rear.right",
       "joints": [
         "pelvis",
@@ -2291,7 +2291,7 @@
     {
       "schema_version": 1,
       "id": "muzzle-skin",
-      "version": "1.0.3",
+      "version": "1.0.4",
       "mesh": "muzzle",
       "joints": [
         "pelvis",
@@ -2342,7 +2342,7 @@
     {
       "schema_version": 1,
       "id": "neck-mesh-skin",
-      "version": "1.0.3",
+      "version": "1.0.4",
       "mesh": "neck-mesh",
       "joints": [
         "pelvis",
@@ -2393,7 +2393,7 @@
     {
       "schema_version": 1,
       "id": "nose-skin",
-      "version": "1.0.3",
+      "version": "1.0.4",
       "mesh": "nose",
       "joints": [
         "pelvis",
@@ -2444,7 +2444,7 @@
     {
       "schema_version": 1,
       "id": "paw-front.left-skin",
-      "version": "1.0.3",
+      "version": "1.0.4",
       "mesh": "paw-front.left",
       "joints": [
         "pelvis",
@@ -2495,7 +2495,7 @@
     {
       "schema_version": 1,
       "id": "paw-front.right-skin",
-      "version": "1.0.3",
+      "version": "1.0.4",
       "mesh": "paw-front.right",
       "joints": [
         "pelvis",
@@ -2546,7 +2546,7 @@
     {
       "schema_version": 1,
       "id": "paw-middle.left-skin",
-      "version": "1.0.3",
+      "version": "1.0.4",
       "mesh": "paw-middle.left",
       "joints": [
         "pelvis",
@@ -2597,7 +2597,7 @@
     {
       "schema_version": 1,
       "id": "paw-middle.right-skin",
-      "version": "1.0.3",
+      "version": "1.0.4",
       "mesh": "paw-middle.right",
       "joints": [
         "pelvis",
@@ -2648,7 +2648,7 @@
     {
       "schema_version": 1,
       "id": "paw-rear.left-skin",
-      "version": "1.0.3",
+      "version": "1.0.4",
       "mesh": "paw-rear.left",
       "joints": [
         "pelvis",
@@ -2699,7 +2699,7 @@
     {
       "schema_version": 1,
       "id": "paw-rear.right-skin",
-      "version": "1.0.3",
+      "version": "1.0.4",
       "mesh": "paw-rear.right",
       "joints": [
         "pelvis",
@@ -2750,7 +2750,7 @@
     {
       "schema_version": 1,
       "id": "pupil-left-skin",
-      "version": "1.0.3",
+      "version": "1.0.4",
       "mesh": "pupil-left",
       "joints": [
         "pelvis",
@@ -2801,7 +2801,7 @@
     {
       "schema_version": 1,
       "id": "pupil-right-skin",
-      "version": "1.0.3",
+      "version": "1.0.4",
       "mesh": "pupil-right",
       "joints": [
         "pelvis",
@@ -2852,7 +2852,7 @@
     {
       "schema_version": 1,
       "id": "tail-mesh-skin",
-      "version": "1.0.3",
+      "version": "1.0.4",
       "mesh": "tail-mesh",
       "joints": [
         "pelvis",
@@ -2903,7 +2903,7 @@
     {
       "schema_version": 1,
       "id": "wing-membrane-left-skin",
-      "version": "1.0.3",
+      "version": "1.0.4",
       "mesh": "wing-membrane-left",
       "joints": [
         "pelvis",
@@ -2954,7 +2954,7 @@
     {
       "schema_version": 1,
       "id": "wing-membrane-right-skin",
-      "version": "1.0.3",
+      "version": "1.0.4",
       "mesh": "wing-membrane-right",
       "joints": [
         "pelvis",
@@ -3005,7 +3005,7 @@
     {
       "schema_version": 1,
       "id": "wing-strut-left-skin",
-      "version": "1.0.3",
+      "version": "1.0.4",
       "mesh": "wing-strut-left",
       "joints": [
         "pelvis",
@@ -3056,7 +3056,7 @@
     {
       "schema_version": 1,
       "id": "wing-strut-right-skin",
-      "version": "1.0.3",
+      "version": "1.0.4",
       "mesh": "wing-strut-right",
       "joints": [
         "pelvis",
@@ -3635,8 +3635,8 @@
     {
       "id": "walk",
       "version": "1.0.0",
-      "path": "animations/walk-f1bb47ea1b8a0f94dee1a06d36253054e5799dbcca1b742222773b57dd53a714.json",
-      "sha256": "429dd76c9cf057aa5e41e8bcab8457b6d7b7eac1b38a8f9a4ef65456a66bd2dc"
+      "path": "animations/walk-c2b0a9ca8bf4ee2bed0af5aeab43d905253fb5b2376262d3ff0515daed4945dc.json",
+      "sha256": "e46a7df33208c4076545be6249deef040cf2c40ebd50d2d2d94fc73aa95a405f"
     },
     {
       "id": "wing-flap",
@@ -5741,15 +5741,16 @@
   "provenance": {
     "schema_version": 1,
     "tool_version": "1.0.0",
-    "operation": "selective-catalog-mapping",
-    "created_at": "2026-10-20T10:50:07Z",
+    "operation": "reauthor-walk-contact-poles",
+    "created_at": "2026-12-30T22:16:18Z",
     "input_hashes": {
-      "previous": "bbe088b839918e02b0445b130088e37cf788d0ed828a060fef57970f603988bc"
+      "previous": "06f4bd0e04d2b4f02027acc8420762d999493a09a7bb46a6be7933960c38559f"
     },
     "ancestry": [
       "7a46570952eb8c2f29862d2197c6d73f6661f91e25485f31b9f0a4b80973993c",
       "06edd271856ae18545ea8d89169b8b6097295f0a219d6f51fa80cbeb3afbe99c",
-      "bbe088b839918e02b0445b130088e37cf788d0ed828a060fef57970f603988bc"
+      "bbe088b839918e02b0445b130088e37cf788d0ed828a060fef57970f603988bc",
+      "06f4bd0e04d2b4f02027acc8420762d999493a09a7bb46a6be7933960c38559f"
     ]
   },
   "limits": {

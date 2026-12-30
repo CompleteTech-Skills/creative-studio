@@ -2,7 +2,7 @@
   "report": {
     "schema_version": 1,
     "kind": "hatch-3d-motion-range",
-    "rig_sha256": "06f4bd0e04d2b4f02027acc8420762d999493a09a7bb46a6be7933960c38559f",
+    "rig_sha256": "9472355feb03ee47134f1ceacc430d72a74033831ce36c5f1901702b066736b2",
     "ok": true,
     "metrics": {
       "tested_range_poses": 48,
@@ -31,7 +31,7 @@
       }
     ],
     "artifacts": [],
-    "created_at": "2026-10-20T10:57:11Z"
+    "created_at": "2026-12-30T22:16:37Z"
   },
   "poses": [
     {
@@ -310,8 +310,8 @@
       "constraint": "wing-root.left-limit",
       "value": -1.5,
       "finite": true,
-      "max_edge_stretch": 1.0000000000000373,
-      "max_vertex_displacement_m": 1.3179609134227772,
+      "max_edge_stretch": 1.000000000000037,
+      "max_vertex_displacement_m": 1.3179609134227768,
       "newly_degenerate_triangles": 0
     },
     {
@@ -390,8 +390,8 @@
       "constraint": "wing-root.right-limit",
       "value": -1.5,
       "finite": true,
-      "max_edge_stretch": 1.0000000000000373,
-      "max_vertex_displacement_m": 1.3179609134227772,
+      "max_edge_stretch": 1.000000000000037,
+      "max_vertex_displacement_m": 1.3179609134227768,
       "newly_degenerate_triangles": 0
     },
     {

@@ -14,7 +14,7 @@
     "numeric": true,
     "independent_khronos": true,
     "independent_blender": true,
-    "independent_threejs": true,
+    "independent_threejs": false,
     "rendered_evidence": true,
     "archive_restore": true,
     "blender_cpu_render": true
@@ -152,7 +152,7 @@
     },
     {
       "name": "winged-creature",
-      "rig_sha256": "06f4bd0e04d2b4f02027acc8420762d999493a09a7bb46a6be7933960c38559f",
+      "rig_sha256": "9472355feb03ee47134f1ceacc430d72a74033831ce36c5f1901702b066736b2",
       "fixture": true,
       "numeric": {
         "hierarchy_cycles": 0,
@@ -163,17 +163,23 @@
         "weight_sum_max_error": 2.220446049250313e-16,
         "bind_pose_max_error_m": 4.440892098500626e-16,
         "nonfinite_vertices": 0,
+        "contact_orientation/walk/c2b0a9ca8bf4ee2bed0af5aeab43d905253fb5b2376262d3ff0515daed4945dc/clip_version": "1.0.0",
+        "contact_orientation/walk/c2b0a9ca8bf4ee2bed0af5aeab43d905253fb5b2376262d3ff0515daed4945dc/max_error_rad": 6.750315488012631e-16,
+        "contact_orientation/walk/c2b0a9ca8bf4ee2bed0af5aeab43d905253fb5b2376262d3ff0515daed4945dc/samples": 153,
+        "contact_orientation/walk/c2b0a9ca8bf4ee2bed0af5aeab43d905253fb5b2376262d3ff0515daed4945dc/converged": true,
         "max_vertex_displacement_m": 0.8909119336911907,
         "distinct_sampled_poses": 27,
         "clips": 6,
         "contact_tolerance_m": 0.01,
-        "max_contact_error_m": 4.996003610813204e-16,
-        "max_planted_drift_m": 6.849500233248632e-16
+        "max_contact_error_m": 5.474255194514172e-16,
+        "max_planted_drift_m": 5.551115123125783e-16,
+        "max_contact_orientation_error_rad": 6.750315488012631e-16,
+        "orientation_samples": 153
       },
       "native_roundtrip": {
         "independent": false,
         "reader": "hatch-native",
-        "max_vertex_error_m": 8.786245479917824e-05,
+        "max_vertex_error_m": 8.785856924806952e-05,
         "mesh_samples": 504,
         "tolerance_m": 0.01,
         "ok": true
@@ -201,17 +207,12 @@
       },
       "blender": {
         "version": "4.5.3 LTS",
-        "max_vertex_error_m": 9.143751973173257e-05,
+        "max_vertex_error_m": 9.151210396714539e-05,
         "reopened": true
-      },
-      "threejs": {
-        "version": "0.180.0",
-        "browser": "140.0.7339.16",
-        "max_vertex_error_m": 8.836771415161445e-05
       },
       "archive": {
         "path": "packages/winged-creature.zip",
-        "sha256": "4b0568f04f47a13bc32d36b6067c8983353c98506d7ee730584bc6945ef08801",
+        "sha256": "a8ef4a4243c6ab0f6429ac2a5292bdbc0e2309db47566edbddb3bddfa1db5489",
         "restored_and_evaluated": true
       }
     },

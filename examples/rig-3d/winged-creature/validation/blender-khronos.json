@@ -3,7 +3,7 @@
   "uri": "character.roundtrip.glb",
   "mimeType": "model/gltf-binary",
   "validatorVersion": "2.0.0-dev.3.10",
-  "validatedAt": "2026-10-20T10:57:28.256Z",
+  "validatedAt": "2026-12-30T22:17:05.443Z",
   "issues": {
     "numErrors": 0,
     "numWarnings": 28,
@@ -205,6 +205,6 @@
     "maxInfluences": 4,
     "maxAttributes": 4
   },
-  "asset_sha256": "913724b0a242769cb166b92959e142138b9eb4a38040b0ecbe53297466584cbd",
+  "asset_sha256": "6e4b1f150a0b6e52cb4c3cf6548bd962cc4f6f1d482b9ff1e447bd36691aabc0",
   "ok": true
 }

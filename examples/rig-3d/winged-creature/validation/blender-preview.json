@@ -3,9 +3,9 @@
   "blender_version": "4.5.3 LTS",
   "engine": "Cycles CPU",
   "samples": 16,
-  "rig_sha256": "06f4bd0e04d2b4f02027acc8420762d999493a09a7bb46a6be7933960c38559f",
+  "rig_sha256": "9472355feb03ee47134f1ceacc430d72a74033831ce36c5f1901702b066736b2",
   "source_sha256": "b0cb3ae3cbe5e4a68f667ceb0705c2adb94fab624a982cfb00c4e2fb5fc47f72",
-  "blend_sha256": "ad3b04ec5570cf8b3fde180105d45f7e91636f4b86759a9176d45c07d34a0e62",
+  "blend_sha256": "2a1451984eec4980bf040193c1f31f8ad0a10fad3f1961092d93a5df19813e37",
   "fixture": true,
   "clip": "walk",
   "camera": "three-quarter",
@@ -17,12 +17,12 @@
     {
       "path": "preview/blender/frame-0000.png",
       "time": 0.0,
-      "sha256": "a3484649e4bd389eb394dfc62074e098c6ca9394d868ddb9edd046a6fb403804"
+      "sha256": "4ec10e5f52dd161517f8936fb40787c116e7dac035567bbc8d9a31aecbcc765d"
     },
     {
       "path": "preview/blender/frame-0001.png",
       "time": 0.65,
-      "sha256": "8f44b305d27eab7737674c23701d0f4680efdc9c591edbaab8e57133866d3491"
+      "sha256": "2e796b7930d4bb6fa7f96cf6dc5885432c24cfbe9e75147fd7619b1c736b63b2"
     }
   ]
 }
