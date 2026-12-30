@@ -9,6 +9,7 @@ from __future__ import annotations
 from contextlib import contextmanager
 from copy import deepcopy
 import hashlib
+import base64
 import json
 import os
 from pathlib import Path
@@ -521,3 +522,49 @@ class IdentityRegistry:
     def history(self):
         return [dict(sequence=row[0], action=row[1], subject=row[2], details=_unpack(row[3]))
                 for row in self.db.execute('SELECT sequence,action,subject,details FROM history ORDER BY sequence')]
+
+    def history_page(self, *, limit=100, cursor=None):
+        """Read a bounded history page from a stable sequence high-water mark.
+
+        The opaque cursor carries the last returned sequence and the high-water
+        mark captured on the first call. Later inserts therefore appear only in
+        a newly started query, even when another registry handle writes between
+        pages. The query itself reads at most ``limit + 1`` rows and unpacks only
+        the rows returned to the caller.
+        """
+        if type(limit) is not int or not 1 <= limit <= 1000:
+            raise ValueError('CONTINUITY_LIMIT: history page limit must be between 1 and 1000')
+
+        after = 0
+        if cursor is None:
+            high_water_mark = self.db.execute(
+                'SELECT coalesce(max(sequence), 0) FROM history').fetchone()[0]
+        else:
+            if not isinstance(cursor, str) or not cursor or len(cursor) > 256:
+                raise ValueError('CONTINUITY_CURSOR: invalid history cursor')
+            try:
+                raw = base64.urlsafe_b64decode(cursor.encode('ascii') + b'=' * (-len(cursor) % 4))
+                state = json.loads(raw.decode('ascii'))
+                if (not isinstance(state, dict) or set(state) != {'after', 'high_water_mark'}
+                        or type(state['after']) is not int or type(state['high_water_mark']) is not int
+                        or state['after'] < 0 or state['high_water_mark'] < state['after']):
+                    raise ValueError
+                after, high_water_mark = state['after'], state['high_water_mark']
+            except (ValueError, TypeError, UnicodeError, json.JSONDecodeError):
+                raise ValueError('CONTINUITY_CURSOR: invalid history cursor') from None
+
+        rows = self.db.execute(
+            'SELECT sequence,action,subject,details FROM history '
+            'WHERE sequence > ? AND sequence <= ? ORDER BY sequence LIMIT ?',
+            (after, high_water_mark, limit + 1)).fetchall()
+        has_more = len(rows) > limit
+        selected = rows[:limit]
+        items = [dict(sequence=row[0], action=row[1], subject=row[2], details=_unpack(row[3]))
+                 for row in selected]
+        next_cursor = None
+        if has_more and selected:
+            state = json.dumps({'after': selected[-1][0], 'high_water_mark': high_water_mark},
+                               separators=(',', ':'), sort_keys=True).encode('ascii')
+            next_cursor = base64.urlsafe_b64encode(state).decode('ascii').rstrip('=')
+        return dict(items=items, next_cursor=next_cursor, high_water_mark=high_water_mark,
+                    has_more=has_more)
