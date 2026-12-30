@@ -118,6 +118,66 @@ class BladeTextureTests(unittest.TestCase):
         self.assertNotEqual(a['normal'].tobytes(), c['normal'].tobytes())
         self.assertEqual(a['alpha'].tobytes(), c['alpha'].tobytes())
 
+    def test_new_shapes_have_distinct_silhouettes_and_matching_maps(self):
+        from PIL import ImageOps
+        shapes = ('palmate', 'needle_cluster', 'fern_frond', 'petal')
+        generated = {shape: self.make(shape) for shape in shapes}
+        silhouettes = {shape: maps['alpha'].tobytes()
+                       for shape, maps in generated.items()}
+        self.assertEqual(len(set(silhouettes.values())), len(shapes))
+
+        for shape, maps in generated.items():
+            with self.subTest(shape=shape):
+                alpha = maps['alpha']
+                self.assertIsNotNone(alpha.getbbox())
+                self.assertEqual(alpha.getbbox(), maps['albedo'].getchannel('a').getbbox())
+                self.assertEqual(alpha.getbbox(), maps['normal'].getchannel('A').getbbox())
+                self.assertEqual(alpha.getbbox(), maps['subsurface'].getbbox())
+                partial = False
+                for color, normal, coverage in zip(
+                        maps['albedo'].get_flattened_data(),
+                        maps['normal'].get_flattened_data(),
+                        alpha.get_flattened_data()):
+                    self.assertEqual(color[3], coverage)
+                    self.assertEqual(normal[3], coverage)
+                    self.assertTrue(all(c <= coverage for c in color[:3]))
+                    if coverage == 0:
+                        self.assertEqual(color[:3], (0, 0, 0))
+                        self.assertEqual(normal[:3], (0, 0, 0))
+                    else:
+                        decoded = [c / 255 * 2 - 1 for c in normal[:3]]
+                        self.assertAlmostEqual(math.sqrt(sum(c*c for c in decoded)),
+                                               1, delta=0.012)
+                        partial |= coverage < 255
+                self.assertTrue(partial)
+
+        # These four forms have a centered axis in this generator: paired
+        # lobes, needles, pinnae and petal shoulders must mirror around it.
+        for shape in shapes:
+            with self.subTest(shape=shape, symmetry=True):
+                alpha = generated[shape]['alpha']
+                self.assertEqual(alpha.tobytes(), ImageOps.mirror(alpha).tobytes())
+
+    def test_new_shape_landmarks_and_vein_relief_are_visible(self):
+        shapes = ('palmate', 'needle_cluster', 'fern_frond', 'petal')
+        outputs = {shape: self.make(shape) for shape in shapes}
+        # A central raised axis creates a consistent relief signature; each
+        # requested leaflet/lobe form must also vary along its length.
+        for shape, maps in outputs.items():
+            with self.subTest(shape=shape):
+                alpha = maps['alpha']
+                box = alpha.getbbox()
+                self.assertIsNotNone(box)
+                self.assertGreater(box[2] - box[0], 12)
+                self.assertGreater(box[3] - box[1], 12)
+                row_coverage = [sum(alpha.crop((0, y, 96, y + 1)).get_flattened_data())
+                                for y in range(96)]
+                self.assertGreater(max(row_coverage), min(row_coverage) + 255)
+                relief = {pixel[:3] for pixel, coverage in zip(
+                    maps['normal'].get_flattened_data(),
+                    alpha.get_flattened_data()) if coverage}
+                self.assertGreater(len(relief), 1)
+
     def test_invalid_inputs(self):
         base = dict(shape='ovate', size=64, length=0.8, width=0.5, vein_count=4)
         for change in ({'shape': 'fern'}, {'size': 0}, {'size': 513},
