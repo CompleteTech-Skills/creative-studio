@@ -49,8 +49,24 @@ class RigFacsTests(unittest.TestCase):
         self.assertEqual(normalize_channel('eyeBlinkLeft'), 'eyeBlinkLeft')
         self.assertEqual(normalize_channel('eye_blink_l'), 'eyeBlinkLeft')
         self.assertEqual(normalize_channel('blink.L'), 'eyeBlinkLeft')
+        self.assertEqual(normalize_channel('blinkLeft'), 'eyeBlinkLeft')
         self.assertEqual(normalize_channel('eye_blink_r'), 'eyeBlinkRight')
         self.assertEqual(normalize_channel('blink.R'), 'eyeBlinkRight')
+        self.assertEqual(normalize_channel('blinkRight'), 'eyeBlinkRight')
+
+    def test_compact_blink_left_and_right_morphs_are_mapped(self):
+        self.rig.manifest['facial']['expressions'] = {}
+        self.rig.geometry.meshes[0].morphs.pop('blink')
+        self.add_morph(self.rig, 'strip', 'blinkLeft')
+        self.add_morph(self.rig, 'strip', 'blinkRight')
+
+        report = inspect_facial_coverage(self.rig)
+
+        self.assertEqual(report['mapped'], [
+            {'channel': 'eyeBlinkLeft', 'target': 'strip::blinkLeft', 'range': [0.0, 1.0]},
+            {'channel': 'eyeBlinkRight', 'target': 'strip::blinkRight', 'range': [0.0, 1.0]},
+        ])
+        self.assertEqual(report['unused_targets'], [])
 
     def test_mesh_qualified_alias_and_unused_target_inventory(self):
         self.rig.geometry.meshes[0].morphs.pop('blink')

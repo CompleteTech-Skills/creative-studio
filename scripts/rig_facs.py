@@ -47,6 +47,7 @@ def normalize_channel(name: str) -> str | None:
     aliases = {
         'eyeblinkl': 'eyeBlinkLeft', 'eyeblinkr': 'eyeBlinkRight',
         'blinkl': 'eyeBlinkLeft', 'blinkr': 'eyeBlinkRight',
+        'blinkleft': 'eyeBlinkLeft', 'blinkright': 'eyeBlinkRight',
         'eyeblinkleft': 'eyeBlinkLeft', 'eyeblinkright': 'eyeBlinkRight',
     }
     return _CANONICAL_BY_NORMALIZED.get(normalized, aliases.get(normalized))
