@@ -1,14 +1,14 @@
 """Keep offline bundle coverage in the 3D test gate."""
+import sys
 import unittest
+from pathlib import Path
 
-from test_rig_gate import GROUPS
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
+from test_rig_gate import GROUPS, compatibility_files
 
 
 class OfflineBundleGateTests(unittest.TestCase):
     def test_offline_bundle_suite_is_excluded_from_2d_and_registered_in_rig_gate(self):
         filename = 'test_rig_studio_offline_bundle.py'
-        excluded_prefixes = (
-            'test_rig_', 'test_model3d_', 'test_render3d_', 'test_animation3d_'
-        )
-        self.assertTrue(filename.startswith(excluded_prefixes))
+        self.assertNotIn(filename, compatibility_files())
         self.assertIn(filename, GROUPS['operations-archive'])
