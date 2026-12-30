@@ -87,6 +87,7 @@ Creative Studio keeps the [hatch-pet skill](../SKILL.md) name. Run scripts from 
 | Build Blender shaders and evaluate animated material and light parameters. | Works | `lookdev_blender`, `lookdev_tracks` | [Shaders](../references/lookdev-blender.md), [parameters](../references/lookdev-contracts.md) |
 | Process textures and UVs and generate seeded hair-card maps. | Works | `lookdev_textures`, `groom_textures.py` | [Texture operations](../references/lookdev-textures.md) |
 | Size and power studio lights from subject bounds. | Works | `lookdev_gaffer_presets` | [Lights](../references/lookdev-gaffer.md) |
+| Rotate scene-linear equirectangular HDR images and adjust their exposure in memory. | Works | `lookdev_hdri_gen.transform` | [HDRI yaw and exposure](../references/lookdev-hdri.md#python) |
 | Apply style recipes and grade colors with 3D lookup tables. | Works | `lookdev_styles`, `lookdev_cube_lut` | [Styles](../references/lookdev-styles.md), [LUTs](../references/lookdev-cube-lut.md) |
 | Compute perspective and orthographic projections and translate optics to Blender. | Works | `camera3d_math`, `camera3d_blender` | [Optics](../references/camera3d-optics.md) |
 | Describe camera paths and constraints. | Contract only | `camera3d_contracts` | [Cameras](../references/camera3d-contracts.md) |
