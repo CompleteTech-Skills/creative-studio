@@ -103,6 +103,25 @@ class ContractTests(unittest.TestCase):
             record = stack(sample_count=count)
             self.assertNotEqual(self.validate(record).returncode, 0)
 
+    def test_validate_file_rejects_duplicate_keys(self):
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / 'spec.json'
+            path.write_text('{"schema_version":1,"kind":"tolerance-stackup-spec",'
+                            '"unit":"meter","id":"assembly","contributors":[],"target_gap":'
+                            '{"min_m":0.005,"max_m":0.007},"cpk_target":1.33,'
+                            '"sample_count":100001,"sample_count":10}', encoding='utf-8')
+            result = self.cli('validate', '--file', path)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('Duplicate JSON key: sample_count', result.stderr)
+
+    def test_validate_file_rejects_oversized_input(self):
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / 'spec.json'
+            path.write_bytes(b' ' * (32 * 1024 * 1024 + 1))
+            result = self.cli('validate', '--file', path)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('bound', result.stderr)
+
     def test_lightweight_import(self):
         code = ("import sys; import cad_tolerance_contracts; import cad_tolerance; "
                 "assert not any(n in sys.modules for n in "

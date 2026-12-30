@@ -8,6 +8,7 @@ from pathlib import Path
 import sys
 
 from cad_tolerance_contracts import schemas, validate_contract
+from rig_errors import MAX_JSON_BYTES, RigError, decode_json
 
 
 def capabilities():
@@ -27,13 +28,13 @@ def capabilities():
 def validate_file(path):
     """Read and validate one JSON contract document, reporting no local paths."""
     try:
-        with Path(path).open('r', encoding='utf-8') as stream:
-            document = json.load(stream, parse_constant=lambda value: (_ for _ in ()).throw(
-                ValueError(f'nonfinite JSON number {value}')))
+        with Path(path).open('rb') as stream:
+            payload = stream.read(MAX_JSON_BYTES + 1)
+        document = decode_json(payload, max_bytes=MAX_JSON_BYTES)
     except (OSError, UnicodeError):
         raise ValueError('Cannot read --file. Give a readable JSON file.') from None
-    except json.JSONDecodeError as exc:
-        raise ValueError(f'Invalid JSON at line {exc.lineno}, column {exc.colno}.') from None
+    except RigError as exc:
+        raise ValueError(f'Invalid JSON: {exc}.') from None
     except ValueError as exc:
         raise ValueError(f'Invalid JSON number: {exc}.') from None
     result = validate_contract(document)
