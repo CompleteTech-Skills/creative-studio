@@ -21,6 +21,22 @@ def _bounded_count(count):
     return count
 
 
+def _string_excitation(size, seed):
+    """Shape one period of seeded noise around its fundamental."""
+    rng = random.Random(seed)
+    noise = [rng.uniform(-1.0, 1.0) for _ in range(size)]
+    mean = sum(noise) / size
+    cycle = [math.cos(math.tau * i / size) for i in range(size)]
+    # Each non-DC Fourier bin of the noise has magnitude at most size.
+    # A cosine of amplitude 2 adds at least that much to bin 1. Choose
+    # its sign to reinforce the noise already there, avoiding cancellation.
+    projection = sum(x * c for x, c in zip(noise, cycle))
+    amplitude = math.copysign(2.0, projection)
+    # Both terms are bounded by 2. A fixed scale caps the peak at .5
+    # and preserves seed variation even in two-sample loops.
+    return [(x - mean + amplitude * c) / 8 for x, c in zip(noise, cycle)]
+
+
 class PluckedString:
     """A Karplus-Strong string with patch envelope, velocity and ring decay.
 
@@ -48,17 +64,14 @@ class PluckedString:
         self._delay = whole
         self._filter_new = 1 - d
         self._filter_previous = d
-        self._filter_state = 0.0
         self._loop_gain = 10 ** (-3 * period / (sample_rate * settings['ring_s']))
         self._previous_input = 0.0
         self._previous_output = 0.0
-        rng = random.Random(seed)
-        noise = [rng.uniform(-1.0, 1.0) for _ in range(whole)]
-        mean = sum(noise) / len(noise)
-        self._buffer = [value - mean for value in noise]
-        peak = max(abs(value) for value in self._buffer)
-        if peak > .5:
-            self._buffer = [value * (.5 / peak) for value in self._buffer]
+        self._buffer = _string_excitation(max(2, whole), seed)
+        if whole == 1:
+            # Store the other half of the zero-mean pair in the allpass.
+            # Its initial input contributes 1 / (1 + a) at DC.
+            self._previous_input = (1 + self._allpass) * self._buffer.pop()
         self._position = 0
         self._ring_s = settings['ring_s']
         self._sample_rate = sample_rate
@@ -75,11 +88,10 @@ class PluckedString:
             delayed = self._buffer[self._position]
             next_value = (self._allpass * delayed + self._previous_input -
                           self._allpass * self._previous_output)
+            filtered = (self._filter_new * next_value +
+                        self._filter_previous * self._previous_output)
             self._previous_input = delayed
             self._previous_output = next_value
-            filtered = (self._filter_new * next_value +
-                        self._filter_previous * self._filter_state)
-            self._filter_state = filtered
             self._buffer[self._position] = filtered * self._loop_gain
             self._position = (self._position + 1) % size
             patch_envelope = envelope_gain(self._envelope, self._ring_s,

@@ -1,4 +1,5 @@
 """Offline tests for the deterministic MIDI pluck and drum voices."""
+from itertools import product
 import math
 import random
 import sys
@@ -53,6 +54,29 @@ class MidiSynthPercussionTest(unittest.TestCase):
                 fundamental = (frequency >= expected - 3) & (frequency <= expected + 3)
                 peak = frequency[fundamental][int(np.argmax(spectrum[fundamental]))]
                 self.assertLessEqual(abs(peak - expected), 3.0)
+
+    def test_pluck_fundamental_is_strongest_partial_at_start(self):
+        cases = product((16000, 44100), (48, 60, 72, 84), (0, .5, 1), range(5))
+        for rate, pitch, brightness, seed in cases:
+            with self.subTest(rate=rate, pitch=pitch, brightness=brightness, seed=seed):
+                patch = pluck_patch(brightness=brightness)
+                count = rate // 20  # First 50 ms
+                samples = synth.render_pluck(patch, pitch, rate, count, seed=seed)
+                # Search the entire spectrum, padding to give 5 Hz bin spacing.
+                spectrum = np.abs(np.fft.rfft(samples * np.hanning(count), n=4 * count))
+                bin_hz = rate / (4 * count)
+                peak_hz = np.argmax(spectrum) * bin_hz
+                expected = midi_contracts.note_frequency_hz(pitch, patch['a4_hz'])
+                self.assertAlmostEqual(peak_hz, expected, delta=bin_hz / 2)
+
+    def test_pluck_short_delays_preserve_seeded_excitation(self):
+        patch = pluck_patch(brightness=0)
+        # The classic filter leaves two whole samples at A8 and one at B8.
+        for pitch in (117, 119):
+            with self.subTest(pitch=pitch):
+                samples = synth.render_pluck(patch, pitch, 16000, 800, seed=0)
+                self.assertTrue(any(samples))
+                self.assertNotEqual(samples, synth.render_pluck(patch, pitch, 16000, 800, seed=2))
 
     def test_pluck_loop_phase_tunes_pitches_above_quarter_sample_rate(self):
         rate = 16000
