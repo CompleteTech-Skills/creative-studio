@@ -372,7 +372,9 @@ error of the positions and half extents as contact.
   motion observed through that interval. The travel bound grows with elapsed
   time, so long runs can eventually group distant bodies even at rest.
   Admitted native starting penetrations remain in the check with a bounded,
-  mass-weighted allowance for separation work and speed. Pair depths contribute
+  mass-weighted allowance for separation work and speed. Separation work uses
+  the larger dynamic mass in each pair (or the dynamic mass against a static
+  body), since a support can hold the other body while it rises. Pair depths contribute
   once as contact groups merge; their pushes can accumulate up a stack, so the
   allowance includes each distinct pair without granting unrelated bodies energy.
 

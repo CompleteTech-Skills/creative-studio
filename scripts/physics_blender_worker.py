@@ -486,10 +486,10 @@ def energy_gain(world, tracks, dt, periods, overlapping):
             continue
         total = sum(mass[name] for name in members)
         weights = [(tracks[name], mass[name]/total) for name in members]
-        # Each admitted initial pair can supply at most m_eff * |g| * depth
-        # joules while it separates. For two dynamic bodies m_eff is their
-        # reduced mass; against a static body it is the dynamic mass. Divide
-        # by group mass to express the allowance in J/kg. Summing unique
+        # Allow the larger dynamic mass in each admitted pair to rise by the
+        # full depth: a support can hold the other body in place. Against a
+        # static body use the dynamic mass. Divide this work by group mass
+        # to express the allowance in J/kg. Summing unique
         # native pairs accounts for correction work accumulating up a stack.
         # Filtering to dynamic members means a later group merge inherits
         # only its own pair work, with no duplicate or unrelated allowance.
@@ -502,12 +502,7 @@ def energy_gain(world, tracks, dt, periods, overlapping):
             if not dynamic_pair or not set(dynamic_pair).issubset(member_ids):
                 continue
             pair_mass = sum(mass[name] for name in dynamic_pair)
-            if len(dynamic_pair) == 1:
-                effective_mass = mass[dynamic_pair[0]]
-            else:
-                left_mass, right_mass = (mass[name] for name in dynamic_pair)
-                effective_mass = left_mass*right_mass/(left_mass+right_mass)
-            separation_work += effective_mass*pull*depth
+            separation_work += max(mass[name] for name in dynamic_pair)*pull*depth
             # Order distinct contacts from the bottom of the stack upward.
             # Each successive correction can add another ~0.05 m/s, so the
             # speed allowance grows with stack height, not just pair count.

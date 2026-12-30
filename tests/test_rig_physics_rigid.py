@@ -319,6 +319,18 @@ class TrajectoryCheckTests(unittest.TestCase):
                     self.assertEqual(failure.body_ids,['crate'])
                     self.assertEqual(self.worker['LAST_VALID_FRAME'],0)
 
+    def test_synthetic_heavy_box_separates_from_light_box_on_floor(self):
+        floor=self.body('floor','static',(4,.2,4),(0,-.1,0))
+        light=self.body('light','dynamic',(1,1,1),(0,.5,0),mass=1)
+        heavy=self.body('heavy','dynamic',(1,1,1),(0,1.499,0),mass=10)
+        paths={'heavy':[(0,1.499+.001*k/10,0) for k in range(11)]}
+        for bodies in ([floor,light,heavy],[heavy,light,floor]):
+            with self.subTest(order=[body['id'] for body in bodies]):
+                pairs=self.overlaps(bodies)
+                self.assertEqual(set(pairs),{frozenset({'light','heavy'})})
+                self.assertAlmostEqual(next(iter(pairs.values())),.001,places=6)
+                self.assertIsNone(self.trajectory_failure(bodies,paths,fps=240,step=240))
+
     def test_synthetic_separation_of_admitted_stacks_passes_at_all_rates(self):
         # Each adjacent pair, including the floor contact, starts at the
         # admitted depth for 1 m boxes at this rate (0.25/fps). Separation speeds accumulate up the stack:
