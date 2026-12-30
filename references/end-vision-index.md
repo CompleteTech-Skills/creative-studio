@@ -18,7 +18,8 @@ are separate optional installations; discovery does not install or exercise them
 
 [studio.py](../scripts/studio.py) provides `capabilities` discovery and forwards
 `doctor` arguments to [studio_doctor.py](../scripts/studio_doctor.py), which
-probes local dependencies and filesystem behavior. Use `python
+probes local dependencies only. Filesystem behavior is checked by
+[doctor.py](../scripts/doctor.py). Use `python
 scripts/studio.py doctor --help` for doctor options; the dispatcher does not
 change the existing [hatch.py](../scripts/hatch.py) 2D workflow.
 [studio_qa.py](../scripts/studio_qa.py) validates a rubric, while

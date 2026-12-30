@@ -44,7 +44,7 @@ class StudioCliTests(unittest.TestCase):
                                     cwd=caller, capture_output=True, text=True, check=False)
         self.assertEqual(result.returncode, 17)
         self.assertIn("OUT:['validate', '--label', 'two words']", result.stdout)
-        self.assertIn(f'CWD:{caller}', result.stdout)
+        self.assertIn(f'CWD:{os.path.realpath(caller)}', result.stdout)
         self.assertEqual(result.stderr.strip(), 'ERR')
 
     def test_forwarded_help_reaches_target_script_unchanged(self):
@@ -73,6 +73,11 @@ class StudioCliTests(unittest.TestCase):
         self.assertEqual(actual.returncode, expected.returncode)
         self.assertEqual(actual.stdout, expected.stdout)
         self.assertEqual(actual.stderr, expected.stderr)
+
+    def test_end_vision_index_assigns_filesystem_probe_to_doctor(self):
+        index = (ROOT / 'references' / 'end-vision-index.md').read_text(encoding='utf-8')
+        self.assertIn('probes local dependencies only.', index)
+        self.assertIn('[doctor.py](../scripts/doctor.py)', index)
 
     def test_capabilities_lists_dependencies_and_script_availability(self):
         result = self.run_cli('capabilities')
