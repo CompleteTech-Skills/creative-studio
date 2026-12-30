@@ -83,7 +83,7 @@ def demonstrate(destination):
         actual_geometry_triangles=imported.report['geometry']['triangles'],
         portable=portable, reopen_status=reopened['status'],
         production_approved=False, visual_approved=False,
-        limitations=['Native CPU preview is base-color-only.', 'Source fixtures are not production artwork.',
+        limitations=['Native CPU preview shades base colors and base-color textures only.', 'Source fixtures are not production artwork.',
                      'This proves graph/import/prefab/snapshot integration, not a scene renderer or timeline UI.'])
     (destination/'acceptance.json').write_text(json.dumps(receipt, sort_keys=True, indent=2, allow_nan=False)+'\n')
     return receipt
