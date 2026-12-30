@@ -64,6 +64,21 @@ class StudioDiffTests(unittest.TestCase):
         new = self.tree('new', list(reversed(specs)))
         self.assertEqual(self.compare(old, new, '--json').stdout, self.compare(new, old, '--json').stdout)
 
+    def test_reordered_dependencies_and_outputs_remain_clean(self):
+        before = [target('left'), target('right'),
+                  target('join', depends=['left', 'right'], outputs=['out/first', 'out/second']),
+                  target('downstream', depends=['join'])]
+        after = [target('left'), target('right'),
+                 target('join', depends=['right', 'left'], outputs=['out/second', 'out/first']),
+                 target('downstream', depends=['join'])]
+        old = self.tree('old', before)
+        new = self.tree('new', after)
+        rows = self.rows(self.report(old, new))
+        self.assertEqual(rows['join']['change'], 'unchanged')
+        self.assertEqual(rows['join']['status'], 'clean')
+        self.assertEqual(rows['join']['changed_fields'], [])
+        self.assertEqual(rows['downstream']['status'], 'clean')
+
     def test_changed_source_marks_diamond_direct_cause_and_downstream_only(self):
         specs = [target('root', inputs=['src/input']), target('left', depends=['root']),
                  target('right', depends=['root']), target('join', depends=['left', 'right']),

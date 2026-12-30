@@ -90,7 +90,12 @@ def compare_projects(old_project, new_project, old_dir, new_dir):
             changed_fields.append('target')
         else:
             for field in ('stage', 'resources', 'outputs', 'depends_on'):
-                if before[field] != after[field]:
+                before_value = before[field]
+                after_value = after[field]
+                if field in ('outputs', 'depends_on'):
+                    before_value = set(before_value)
+                    after_value = set(after_value)
+                if before_value != after_value:
                     causes.append(f'{field}_changed')
                     changed_fields.append(field)
             before_inputs = old_hashes[identifier]
