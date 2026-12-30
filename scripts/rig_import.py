@@ -249,13 +249,42 @@ def _cubic_in_bounds(controls, contains, splits_left=8):
             and _cubic_in_bounds(np.array([middle, inner[1], edges[2], controls[3]]), contains, splits_left-1))
 
 
-def _rest_worlds(nodes, parents, order, source):
-    """Return bone rest worlds without exporter scale noise, and whether any was removed.
+def _scale_noise_ancestors(nodes, parents, order, rotations=()):
+    """Find near-uniform scale ancestors whose rest or animated descendant rotates.
 
-    A rotated child turns its parent's uneven scale into shear, so noise that is
-    harmless on one bone can fail ``decompose`` further down the chain. Only a
-    skeleton that would be refused is changed, and every joint keeps its source
-    position. Larger scale differences and reflections stay, so they are still refused.
+    Positive XYZ scale spread must be within ``SCALE_NOISE`` of uniformity and
+    greater than the existing 1e-6 decomposition tolerance. Descendant rotation
+    can turn that difference into shear even when the unbent rest pose still
+    decomposes successfully.
+    """
+    rotated = set(rotations)
+    for i in order:
+        linear = node_matrix(nodes[i])[:3, :3]
+        lengths = np.linalg.norm(linear, axis=0)
+        if np.all(lengths > 0):
+            axes = linear/lengths
+            if not np.allclose(axes, np.eye(3), atol=1e-10, rtol=0):rotated.add(i)
+    children = {i: [] for i in order}
+    for child in order:
+        if child in parents and parents[child] in children:children[parents[child]].append(child)
+    has_rotated_descendant, subtree_has_rotation = {}, {}
+    for i in reversed(order):
+        has_rotated_descendant[i] = any(subtree_has_rotation[child] for child in children[i])
+        subtree_has_rotation[i] = i in rotated or has_rotated_descendant[i]
+    noisy_ancestors = set()
+    for i in order:
+        lengths = np.linalg.norm(node_matrix(nodes[i])[:3, :3], axis=0)
+        if (has_rotated_descendant[i] and _scale_is_noise(lengths).item()
+                and np.ptp(lengths) > 1e-6*lengths.min()):
+            noisy_ancestors.add(i)
+    return noisy_ancestors
+
+
+def _rest_worlds(nodes, parents, order, source, repair_nodes=None):
+    """Return repaired bone rest worlds and whether any exporter noise was removed.
+
+    Only selected near-uniform scales are averaged; every joint keeps its source
+    position. Larger scale differences and reflections stay unchanged.
     """
     result = {}
     for i in order:
@@ -264,7 +293,7 @@ def _rest_worlds(nodes, parents, order, source):
         # A root's source world already holds the import unit scale.
         axes = result[parents[i]][:3, :3] @ linear if i in parents else source[i][:3, :3]
         clean = source[i].copy()
-        clean[:3, :3] = axes/lengths*_even_scales(lengths)
+        clean[:3, :3] = axes/lengths*(_even_scales(lengths) if repair_nodes is None or i in repair_nodes else lengths)
         moved = np.linalg.norm(clean[:3, :3]-source[i][:3, :3], axis=0)
         # Written so that an overflow to NaN also keeps the source, which is then refused.
         if not np.all(moved <= AXIS_DRIFT*np.linalg.norm(source[i][:3, :3], axis=0)):return source, False
@@ -272,7 +301,7 @@ def _rest_worlds(nodes, parents, order, source):
     return result, True
 
 
-def _import_skeleton(document: GltfDocument, parents, world, order, scale, repair=False):
+def _import_skeleton(document: GltfDocument, parents, world, order, scale, repair=False, repair_nodes=None):
     nodes = document.json['nodes']
     needed, deform, virtual = skeleton_nodes(document, parents, world, order)
     if not needed:return None, {}, world, False
@@ -286,7 +315,7 @@ def _import_skeleton(document: GltfDocument, parents, world, order, scale, repai
     roots = [i for i in order if i not in parents]
     normalized = {i: np.diag([scale, scale, scale, 1.]) @ world[i] for i in order}
     evened = False
-    if repair:normalized, evened = _rest_worlds(nodes, parents, order, normalized)
+    if repair:normalized, evened = _rest_worlds(nodes, parents, order, normalized, repair_nodes)
     bones = []
     if virtual:
         require('import-root' not in used, 'RIG_DUPLICATE_BONE', 'Reserved import root collides with source bone.')
@@ -1413,11 +1442,22 @@ def _gltf_model(path, *, scale=1., limits=None, source_reader=None, _animation_t
     document = read_gltf(path, limits, source_reader=source_reader)
     require(np.isfinite(scale) and 0 < scale <= 10000, 'RIG_SCALE', 'Import scale must be finite and positive.')
     parents, world, order = scene_graph(document, import_scale=scale)
+    rotations = {channel.get('target', {}).get('node') for animation in document.json.get('animations', [])
+                 for channel in animation.get('channels', [])
+                 if channel.get('target', {}).get('path') == 'rotation'}
+    rotations.discard(None)
+    repair_nodes = _scale_noise_ancestors(document.json['nodes'], parents, order, rotations)
     try:
         skeleton, ids, normalized, evened = _import_skeleton(document, parents, world, order, scale)
     except RigError as exc:
         if exc.report['code'] != 'RIG_SHEAR':raise
+        # Keep the original failed-rest fallback: it repairs every near-uniform
+        # scale candidate, including accumulated noise that caused validation to fail.
         skeleton, ids, normalized, evened = _import_skeleton(document, parents, world, order, scale, repair=True)
+    else:
+        if repair_nodes:
+            skeleton, ids, normalized, evened = _import_skeleton(document, parents, world, order, scale, repair=True,
+                                                                  repair_nodes=repair_nodes)
     geometry = Geometry([], deepcopy(document.json.get('materials', [])), _images(document),
                         deepcopy(document.json.get('textures', [])), deepcopy(document.json.get('samplers', [])),
                         [x for x in document.json.get('extensionsUsed', []) if x in document.json.get('extensionsRequired', []) or x.startswith('KHR_materials') or x == 'KHR_texture_transform'])
