@@ -21,6 +21,12 @@ class TrackTests(unittest.TestCase):
         self.assertEqual(t,copy)
         self.assertEqual(evaluate_track(track([0,0,0,1],[0,0,0,-1],'quaternion'),5),[0.,0.,0.,1.])
 
+    def test_cubic_quaternion_preserves_authored_signs(self):
+        t=track([0,0,0,1],[0,0,-.6,-.8],'quaternion','cubic')
+        for key in t['keys']:key.update(in_tangent=[0]*4,out_tangent=[0]*4)
+        for actual,expected in zip(evaluate_track(t,5),[0,0,-3,1],strict=True):
+            self.assertAlmostEqual(actual,expected/10**.5)
+
     def test_step_events_easing_and_resume_are_authored(self):
         switch=track(False,True,'discrete','step')
         self.assertFalse(evaluate_track(switch,9));self.assertTrue(evaluate_track(switch,10))
