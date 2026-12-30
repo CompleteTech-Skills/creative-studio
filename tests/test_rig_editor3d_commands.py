@@ -54,6 +54,29 @@ class EditorTransformTransactionTests(unittest.TestCase):
             'expected_digest': self.graph.digest, 'commands': result['inverse']})
         self.assertEqual(self.graph.transform('mesh'), original)
 
+    def test_pivot_transform_is_accepted_and_inverse_restores_it(self):
+        scene = self.graph.document()
+        mesh = next(node for node in scene['nodes'] if node['id'] == 'mesh')
+        mesh['transform']['pivot'] = [0.5, 0, 0]
+        self.graph = SceneGraph(scene)
+        original = self.graph.transform('mesh')
+        result = apply_set_transform(self.graph, self.library,
+                                     self.envelope([self.command('mesh', 5)]))
+        self.assertEqual(result['inverse'][0]['payload']['transform'], original)
+        apply_set_transform(self.graph, self.library, {
+            'schema_version': 1, 'expected_revision': self.graph.revision,
+            'expected_digest': self.graph.digest, 'commands': result['inverse']})
+        self.assertEqual(self.graph.transform('mesh'), original)
+
+    def test_scene3d_scale_limit_is_reported_as_payload_error_before_commit(self):
+        before = self.graph.document()
+        command = self.command('mesh', 5)
+        command['payload']['transform']['scale'] = [2_000_000, 1, 1]
+        with self.assertRaises(RigError) as raised:
+            apply_set_transform(self.graph, self.library, self.envelope([command]))
+        self.assertEqual(raised.exception.report['code'], 'EDITOR3D_PAYLOAD')
+        self.assertEqual(self.graph.document(), before)
+
     def test_stale_digest_and_invalid_payload_leave_graph_unchanged(self):
         before = self.graph.document()
         stale = self.envelope([self.command('mesh', 4)])

@@ -8,9 +8,9 @@ from __future__ import annotations
 from copy import deepcopy
 import re
 
-from editor3d_contracts import _definitions
 from rig_errors import RigError, finite_json
 from scene3d_edit import apply_commands
+from scene3d_contracts import validator
 
 
 _DIGEST = re.compile(r"[0-9a-f]{64}\Z")
@@ -41,8 +41,7 @@ def apply_set_transform(graph, library, envelope):
     if envelope["expected_revision"] != graph.revision or envelope["expected_digest"] != graph.digest:
         _reject("Scene revision or digest is stale.", "EDITOR3D_CONFLICT")
 
-    from jsonschema import Draft202012Validator
-    transform_validator = Draft202012Validator(_definitions()["Transform"])
+    transform_validator = validator('transform')
     commands = []
     original = {}
     order = []
