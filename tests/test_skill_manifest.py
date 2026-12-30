@@ -6,9 +6,9 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 # The strictest supported harness refuses a larger entry point at small context sizes.
 MAX_ENTRY_POINT_CHARS = 15_000
-REFERENCE_GUIDES = ('3d-foundations.md', 'acoustic-contracts.md', 'cast-production.md',
-                    'decomposition-foreground.md', 'lookdev-gaffer.md', 'rig-workflow.md',
-                    'state-selection.md', 'style-selection.md', 'vfx2d-bubbles.md')
+REFERENCE_GUIDES = ('3d-foundations.md', 'acoustic-contracts.md', 'camera3d-stereo-contracts.md',
+                    'cast-production.md', 'decomposition-foreground.md', 'lookdev-gaffer.md',
+                    'rig-workflow.md', 'state-selection.md', 'style-selection.md', 'vfx2d-bubbles.md')
 LINK = re.compile(r'\]\(([^)\s]+)\)')
 
 
@@ -33,6 +33,7 @@ class SkillManifestTests(unittest.TestCase):
             ('pbr-material-presets', 'pbr_library_contracts.py validate --file FILE'),
             ('botany-contracts', 'botany.py validate --file FILE'),
             ('cinematics3d-contracts', 'cinematics3d_contracts.py --validate FILE'),
+            ('camera3d-stereo-contracts', 'camera3d_stereo.py validate --file FILE'),
             ('acoustic-contracts', 'acoustic.py validate --file FILE'),
             ('cloth-pattern-contracts', 'cloth_pattern.py validate --file FILE'),
         )
@@ -62,9 +63,13 @@ class SkillManifestTests(unittest.TestCase):
 
     def test_entry_point_fits_the_smallest_read_budget(self):
         # Count UTF-16 units, as the harness does; these documents contain no CJK text.
-        size = len(self.skill.encode('utf-16-le')) // 2
-        self.assertLessEqual(size, MAX_ENTRY_POINT_CHARS,
-                             'move detail from SKILL.md into references/')
+        # read_text normalizes newlines, but a Windows checkout can contain CRLF.
+        for newline in ('\n', '\r\n'):
+            with self.subTest(newline=newline):
+                text = self.skill.replace('\n', newline)
+                size = len(text.encode('utf-16-le')) // 2
+                self.assertLessEqual(size, MAX_ENTRY_POINT_CHARS,
+                                     'move detail from SKILL.md into references/')
 
     def test_reference_map_keeps_duplicate_and_operations_guides(self):
         reference_map = self.skill.split('## Reference map\n', 1)[1].split('\n## ', 1)[0]
@@ -93,6 +98,20 @@ class SkillManifestTests(unittest.TestCase):
         for guide in (*REFERENCE_GUIDES, 'lookdev-cube-lut.md'):
             with self.subTest(guide=guide):
                 self.assertIn('references/' + guide, links)
+
+    def test_readme_leads_to_stereo_and_midi_contracts(self):
+        self.assertIn('docs/capabilities.md', local_links(read('README.md')))
+        links = local_links(read('docs/capabilities.md'))
+        self.assertIn('../references/midi-contracts.md', links)
+        self.assertIn('../references/camera3d-stereo-contracts.md', links)
+
+    def test_stereo_validation_is_a_camera_contract(self):
+        cameras = read('docs/capabilities.md').split(
+            '## 3D models, scenes, materials, cameras\n', 1)[1].split('\n## ', 1)[0]
+        rows = [line for line in cameras.splitlines()
+                if '../references/camera3d-stereo-contracts.md' in local_links(line)]
+        self.assertEqual(len(rows), 1)
+        self.assertIn('| Contract only | `camera3d_stereo.py validate --file FILE` |', rows[0])
 
     def test_reference_map_links_end_vision_index(self):
         reference_map = self.skill.split('## Reference map\n', 1)[1].split('\n## ', 1)[0]
@@ -157,6 +176,7 @@ class SkillManifestTests(unittest.TestCase):
     def test_reference_guides_are_listed_once_in_their_workflow_sections(self):
         for heading, guide in (('Reference map', 'decomposition-foreground.md'),
                                ('3D document foundations', 'acoustic-contracts.md'),
+                               ('3D document foundations', 'camera3d-stereo-contracts.md'),
                                ('3D document foundations', 'lookdev-gaffer.md')):
             with self.subTest(guide=guide):
                 self.assertEqual(REFERENCE_GUIDES.count(guide), 1)
@@ -192,10 +212,12 @@ class SkillManifestTests(unittest.TestCase):
                 with self.subTest(document=document, target=target):
                     self.assertTrue((ROOT / document).parent.joinpath(target).is_file())
 
-    def test_foundations_link_cloth_and_render3d_guides_once(self):
+    def test_foundations_link_stereo_cloth_lookdev_and_render3d_guides_once(self):
         foundations = self.skill.partition('\n## 3D document foundations\n')[2].partition('\n## ')[0]
         links = local_links(foundations)
-        for guide in ('references/cloth-pattern-contracts.md', 'references/render3d-archives.md',
+        for guide in ('references/camera3d-stereo-contracts.md', 'references/cloth-pattern-contracts.md',
+                      'references/pbr-material-presets.md', 'references/lookdev-procedural-textures.md',
+                      'references/lookdev-hdri.md', 'references/render3d-archives.md',
                       'references/render3d-verification.md'):
             with self.subTest(guide=guide):
                 self.assertEqual(links.count(guide), 1)
