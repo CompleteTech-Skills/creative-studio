@@ -56,6 +56,7 @@ def build():
     from decomposition_spec import schemas as decomposition_schemas
     from decomposition_foreground import RECEIPT as foreground_receipt
     from rig_contracts import schemas as rig_schemas
+    from acoustic_contracts import schemas as acoustic_schemas
     from model3d_contracts import schemas as model3d_schemas
     from model3d_mesh_contracts import schemas as model3d_mesh_schemas
     from director_contracts import schemas as director_schemas
@@ -85,6 +86,7 @@ def build():
                 **foreground_receipt,
             },
             **{ROOT / 'profiles' / name: value for name, value in rig_schemas().items()},
+            **{ROOT / 'profiles' / name: value for name, value in acoustic_schemas().items()},
             **{ROOT / 'profiles' / name: value for name, value in model3d_schemas().items()},
             **{ROOT / 'profiles' / name: value for name, value in model3d_mesh_schemas().items()},
             **{ROOT / 'profiles' / name: value for name, value in director_schemas().items()},
