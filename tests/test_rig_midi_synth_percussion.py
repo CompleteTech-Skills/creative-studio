@@ -16,8 +16,8 @@ def pluck_patch(ring_s=1.0, brightness=.5):
     return {'a4_hz': 440, 'karplus_strong': {'ring_s': ring_s, 'brightness': brightness}}
 
 
-def drum_patch(drums):
-    return {'drum_kit': {'drums': drums}}
+def drum_patch(drums, velocity_sensitivity=1):
+    return {'drum_kit': {'drums': drums}, 'velocity_sensitivity': velocity_sensitivity}
 
 
 def kick(pitch=36, decay_s=.1, gain_db=0):
@@ -90,6 +90,19 @@ class MidiSynthPercussionTest(unittest.TestCase):
         full = synth.render_drum(drum_patch([kick(gain_db=0)]), 36, rate, 400, seed=13)
         index = next(i for i, value in enumerate(full) if value != 0)
         self.assertAlmostEqual(quiet[index] / full[index], 10 ** (-6 / 20), places=12)
+
+    def test_drum_velocity_uses_contract_sensitivity_after_voice_envelope(self):
+        rate = 8000
+        patch = drum_patch([kick(decay_s=.1)], velocity_sensitivity=1)
+        full = synth.render_drum(patch, 36, rate, 400, seed=13)
+        soft = synth.render_drum(patch, 36, rate, 400, seed=13, velocity=64)
+        expected_gain = midi_contracts.velocity_gain(64, 1)
+        for actual, reference in zip(soft, full):
+            self.assertAlmostEqual(actual, reference * expected_gain, places=15)
+
+        insensitive = drum_patch([kick(decay_s=.1)], velocity_sensitivity=0)
+        self.assertEqual(synth.render_drum(insensitive, 36, rate, 400, seed=13, velocity=64),
+                         synth.render_drum(insensitive, 36, rate, 400, seed=13, velocity=127))
 
     def test_drum_tone_continues_at_end_frequency_after_fall_sweep(self):
         rate = 8000

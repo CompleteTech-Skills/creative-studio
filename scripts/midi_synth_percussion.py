@@ -8,7 +8,7 @@ from __future__ import annotations
 import math
 import random
 
-from midi_contracts import fall, note_frequency_hz, sample_count
+from midi_contracts import fall, note_frequency_hz, sample_count, velocity_gain
 
 MAX_DELAY_SAMPLES = 1_000_000
 MAX_RENDER_SAMPLES = 10_000_000
@@ -77,11 +77,10 @@ class PluckedString:
 class DrumVoice:
     """A pitched falling drum tone plus deterministic decaying noise."""
 
-    def __init__(self, drum, sample_rate, seed=0, velocity=127):
+    def __init__(self, drum, sample_rate, seed=0):
         self._drum = drum
         self._rate = sample_rate
         self._length = sample_count(drum['decay_s'], sample_rate)
-        self._velocity = max(0.0, min(1.0, velocity / 127))
         self._gain = 10 ** (drum['gain_db'] / 20)
         self._random = random.Random(seed)
         self._age = 0
@@ -107,7 +106,7 @@ class DrumVoice:
             noise_level = .8 if self._drum['sound'] == 'hihat' else .35
             noise = self._random.uniform(-1.0, 1.0) * noise_level
             scale = 1.0 if tone is None else 1.0 / (1.0 + noise_level)
-            value = (noise + tone_value) * scale * decay * self._gain * self._velocity
+            value = (noise + tone_value) * scale * decay * self._gain
             output.append(value)
             self._age += 1
         return output
@@ -126,8 +125,10 @@ def render_pluck(patch, pitch, sample_rate, samples, seed=0):
     return PluckedString(patch, pitch, sample_rate, seed).render(samples)
 
 
-def render_drum(patch, pitch, sample_rate, samples, seed=0):
+def render_drum(patch, pitch, sample_rate, samples, seed=0, velocity=127):
     """Render a kit assignment; ``samples`` does not change its decay envelope."""
     drum = resolve_drum(patch['drum_kit'], pitch)
-    return DrumVoice(drum, sample_rate, seed).render(samples)
+    wave = DrumVoice(drum, sample_rate, seed).render(samples)
+    gain = velocity_gain(velocity, patch['velocity_sensitivity'])
+    return [value * gain for value in wave]
 
