@@ -12,7 +12,8 @@ import tempfile
 import numpy as np
 
 from director_scene_publish import publish_scene
-from camera3d_math import look_at, blender_camera_transform
+from camera3d_math import (look_at, blender_camera_transform, scene_camera_optics,
+                           projection_matrix, frustum_planes)
 from rig_animation import clip_from_poses, evaluate_animation
 from rig_blender import find_blender
 from rig_contracts import COORDINATES
@@ -159,8 +160,11 @@ def evaluate_frame(rigs, scene, frame, *, include_vertices=True):
     pickup=evaluate_animation(rigs['aster'],'aster-investigation',3.)['pose']
     hand=evaluate_fk(rigs['aster'].skeleton,pickup)['hand.right']
     key=(np.asarray(transforms['aster']['world_matrix'])@hand) if frame<72 else np.asarray(actors['aster']['bones']['hand.right'])
+    camera = 'wide' if frame < 60 else 'investigation'
+    camera_settings = next(item['camera'] for item in scene['nodes'] if item['id'] == camera)
     return dict(frame=frame,time=dict(numerator=frame,denominator=24),nodes=transforms,actors=actors,
-                key_matrix=(key @ KEY_IN_HAND).tolist(),key_owner='aster' if frame>=72 else None,camera='wide' if frame<60 else 'investigation')
+                key_matrix=(key @ KEY_IN_HAND).tolist(),key_owner='aster' if frame>=72 else None,
+                camera=camera,camera_settings=deepcopy(camera_settings))
 
 
 
@@ -425,7 +429,10 @@ def build_performance(asset_root,destination,*,blender=None):
         snapshots={str(frame):evaluate_frame(rigs,scene,frame) for frame in SAMPLES}
         # Canonical frame evaluator is pure: order does not mutate the native state.
         for frame in reversed(SAMPLES):require(evaluate_frame(rigs,scene,frame)==snapshots[str(frame)],'DIRECTOR_ORDER','Frame evaluation changed with order.')
-        visibility = [validate_visibility(sample) for sample in snapshots.values()]
+        from rig_import import load_character_model
+        key_geometry = load_character_model(stage/'assets/access-key.glb').geometry
+        visibility = [validate_visibility(sample, key_geometry) for sample in snapshots.values()]
+        framing_summary = validate_framing(rigs, scene, key_geometry)
         all_samples=[evaluate_frame(rigs,scene,frame,include_vertices=False) for frame in range(121)]
         from director_scene_binding import bind_scene_project
         binding = bind_scene_project(stage, stage/'scene-project', [dict(frame=s['frame'], matrix=s['key_matrix']) for s in all_samples])
@@ -452,8 +459,6 @@ def build_performance(asset_root,destination,*,blender=None):
                 math.isclose(reopened['world']['exposure'], job['world']['exposure'], abs_tol=1e-6),
                 'DIRECTOR_BLENDER_WORLD', 'Native world state differs from canonical scene.')
         require([x['frame'] for x in reopened['samples']] == SAMPLES, 'DIRECTOR_BLENDER_SAMPLES', 'Native sample inventory differs.')
-        from rig_import import load_character_model
-        key_geometry = load_character_model(stage/'assets/access-key.glb').geometry
         laboratory = load_character_model(stage/'assets/laboratory.glb').geometry
         _verify_laboratory(reopened['samples'], laboratory)
         mesh_count = len(laboratory.meshes) + len(key_geometry.meshes) + sum(
@@ -478,6 +483,7 @@ def build_performance(asset_root,destination,*,blender=None):
         require(maximum<.01,'DIRECTOR_BLENDER_MATCH','Blender deformation differs from native evaluation.',observed=maximum)
         report=dict(schema_version=1,fixture=True,production_approved=False,source_assets_sha256=sha256(stage/'assets/assets.json'),
             scene_sha256=sha256(stage/'scene.json'),scene_project=binding,native_sha256=sha256(stage/'laboratory.blend'),samples=SAMPLES,visibility=visibility,
+            framing_summary=framing_summary,
             max_vertex_error_m=maximum,reopened=reopened,created=created,frames=120,fps=24,review_status='unreviewed')
         atomic_json(stage/'performance.json',report)
         return report
@@ -485,20 +491,72 @@ def build_performance(asset_root,destination,*,blender=None):
     return publish_scene(destination, '.director-performance-', assemble)
 
 
-def validate_visibility(sample):
-    camera = np.asarray(sample['nodes'][sample['camera']]['world_matrix'])
-    inverse = np.linalg.inv(camera)
+def _framing_state(sample):
+    camera_node = sample['nodes'][sample['camera']]
+    optics = scene_camera_optics(sample['camera_settings'])
+    render = dict(schema_version=1, kind='camera3d-render', id='director-framing', version='1.0.0',
+                  width=640, height=360, pixel_aspect=dict(numerator=1, denominator=1),
+                  overscan=1, gate_fit='crop', output='png', color_space='srgb',
+                  transparent=False, max_pixels=640*360)
+    projection = projection_matrix(optics, render)
+    world = np.asarray(camera_node['world_matrix'])
+    return world, projection, frustum_planes(world, projection)
+
+
+def _mesh_points(geometry, matrix):
+    matrix = np.asarray(matrix)
+    for mesh in geometry.meshes:
+        yield transform_points(matrix, mesh.positions)
+
+
+def validate_visibility(sample, key_geometry=None):
+    """Check evaluated robot vertices and, when supplied, the moving key mesh."""
+    world, projection, planes = _framing_state(sample)
     report = {}
+    objects = {}
     for actor, evaluated in sample['actors'].items():
-        vertices = np.concatenate([np.asarray(v) for v in evaluated['vertices'].values()])
-        local = np.column_stack((vertices, np.ones(len(vertices)))) @ inverse.T
+        objects[actor] = np.concatenate([np.asarray(v) for v in evaluated['vertices'].values()])
+    if key_geometry is not None:
+        objects['key'] = np.concatenate(list(_mesh_points(key_geometry, sample['key_matrix'])))
+    for name, vertices in objects.items():
+        homogeneous = np.column_stack((vertices, np.ones(len(vertices))))
+        distances = homogeneous @ planes.T
+        require(np.all(distances >= -1e-8), 'DIRECTOR_VISIBILITY',
+                f'{name} crosses the selected camera frustum, near or far clip plane.')
+        local = homogeneous @ np.linalg.inv(world).T
         depth = -local[:, 2]
-        require(np.all(depth > .05), 'DIRECTOR_VISIBILITY', 'Robot crosses camera near plane.')
-        coordinates = local[:, :2] / depth[:, None] / math.tan(.9/2)
-        coordinates[:, 0] /= 640/360
-        require(np.all(np.abs(coordinates) < 1), 'DIRECTOR_VISIBILITY', 'Robot is clipped by selected camera.')
-        report[actor] = dict(minimum=coordinates.min(axis=0).tolist(), maximum=coordinates.max(axis=0).tolist())
-    return dict(frame=sample['frame'], camera=sample['camera'], robots=report)
+        clip = local @ projection.T
+        coordinates = clip[:, :2] / clip[:, 3, None]
+        report[name] = dict(minimum=coordinates.min(axis=0).tolist(), maximum=coordinates.max(axis=0).tolist(),
+                            minimum_margin_m=float(distances.min()))
+    robots = {name: report[name] for name in sample['actors']}
+    result = dict(frame=sample['frame'], camera=sample['camera'], robots=robots)
+    if key_geometry is not None:
+        result['key'] = report['key']
+    return result
+
+
+def validate_framing(rigs, scene, key_geometry, frames=range(120)):
+    """Stream evaluated geometry through Camera3D frustum checks for displayed frames."""
+    tightest = None
+    frames_checked = 0
+    for frame in frames:
+        sample = evaluate_frame(rigs, scene, frame, include_vertices=True)
+        report = validate_visibility(sample, key_geometry)
+        frames_checked += 1
+        for name in (*sample['actors'], 'key'):
+            margin = (report['key'] if name == 'key' else report['robots'][name])['minimum_margin_m']
+            if (tightest is None or (margin, frame, name) <
+                    (tightest['margin_m'], tightest['frame'], tightest['object'])):
+                planes = _framing_state(sample)[2]
+                points = (np.concatenate(list(_mesh_points(key_geometry, sample['key_matrix']))) if name == 'key'
+                          else np.concatenate([np.asarray(v) for v in sample['actors'][name]['vertices'].values()]))
+                distances = np.column_stack((points, np.ones(len(points)))) @ planes.T
+                tightest = dict(frame=frame, object=name, plane=['left','right','bottom','top','near','far'][int(np.argmin(distances.min(axis=0)))],
+                                margin_m=float(margin))
+        del sample, report
+    require(frames_checked > 0, 'DIRECTOR_VISIBILITY', 'At least one displayed frame is required.')
+    return dict(frames_checked=frames_checked, tightest=tightest)
 
 
 if __name__ == '__main__':
