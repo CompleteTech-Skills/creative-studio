@@ -87,7 +87,7 @@ class Model3DExportCompareTests(unittest.TestCase):
         export_mesh(Geometry([geometry.meshes[0]], geometry.materials), truncated_dir, format='glb')
         report = compare_exports(reference_dir / 'model.glb', truncated_dir / 'model.glb')
         self.assertEqual(report['status'], 'mismatch')
-        self.assertLess(report['triangle_coverage'], 1.0)
+        self.assertEqual(report['triangle_coverage'], 0.5)
         self.assertTrue(report['missing_triangles'])
 
     def test_swapped_material_binding_is_detected(self):

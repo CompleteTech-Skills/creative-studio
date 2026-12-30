@@ -95,7 +95,7 @@ def compare_exports(source, exported, *, scale=1.0, tolerances=None):
                            if left['faces'][key]['uv'] != right['faces'][key]['uv'])
     material_ok = not material_mismatches
     matched_names = sorted(source_names & export_names)
-    coverage = (min(left['triangles'], right['triangles']) - missing) / max(1, left['triangles'])
+    coverage = (left['triangles'] - missing) / max(1, left['triangles'])
     coverage = max(0.0, min(1.0, coverage))
     files = {'reference': {'sha256': hashlib.sha256(source.read_bytes()).hexdigest(), 'bytes': source.stat().st_size,
                            'inventory': reference_inventory},
