@@ -105,8 +105,20 @@ def _export_recomposition(root, manifest, destination, include_inferred=False, s
 
 
 def dispatch(root, args):
-    recover_decomposition(root)
     command = args.command
+    # Reject incompatible opt-in combinations before recovery or run creation
+    # can publish anything in a new destination.
+    if command == 'decompose':
+        if args.analysis_backend and not args.enable_analysis:
+            raise ValueError('--analysis-backend requires explicit --enable-analysis')
+        if args.enable_analysis and not args.analysis_backend:
+            raise ValueError('--enable-analysis requires --analysis-backend')
+        if args.analysis_taxonomy and not args.analysis_backend:
+            raise ValueError('--analysis-taxonomy requires --analysis-backend')
+        if (args.analysis_backend == 'opencv-haar' and args.analysis_taxonomy and
+                any(category not in ('face/region', 'face/eye-region') for category in args.analysis_taxonomy)):
+            raise ValueError('opencv-haar supports only face/region and face/eye-region taxonomy')
+    recover_decomposition(root)
     if command == 'decompose':
         _require(args, 'source')
         threshold = args.key_threshold or 0
@@ -115,7 +127,28 @@ def dispatch(root, args):
             name=args.pet_name or args.display_name or None, character_id=args.pet_id, pixel_art=args.pixel_art,
             origin=args.origin or 'User supplied image; attribution not provided', fixture=args.fixture_mode,
             mode=args.decomposition_mode, chroma_key=args.chroma_key, key_threshold=threshold)
-        return _status(root, value)
+        result = _status(root, value)
+        if not args.analysis_backend:
+            return result
+        from decomposition_analysis import prepare, run
+        try:
+            prepared = prepare(root, args.analysis_backend, enabled=args.enable_analysis,
+                               taxonomy=args.analysis_taxonomy)
+        except (ImportError, OSError, ValueError, AttributeError) as exc:
+            # The faithful decomposition remains a valid manual run when the
+            # optional local detector cannot be prepared.
+            return {**result, 'analysis': {'status': 'unavailable', 'job': None,
+                'job_id': None,
+                'scope': args.analysis_taxonomy or ['face/region', 'face/eye-region'],
+                'reason': str(exc),
+                'next_command': f'python scripts/hatch.py decompose-review-ui --run-dir {root} --destination {root}-review'}}
+        info = (run(root, prepared['job']) if args.analysis_backend == 'opencv-haar' else prepared)
+        status = info['status']
+        return {**result, 'analysis': {'job': info['job'], 'job_id': info['job'], 'status': status,
+            'scope': info['request']['taxonomy'],
+            'next_command': (f'python scripts/hatch.py decompose-analysis-run --run-dir {root} --job {info["job"]}'
+                if status in ('ready', 'interrupted', 'running') else
+                f'python scripts/hatch.py decompose-analysis-status --run-dir {root} --job {info["job"]}')}}
     if command == 'decompose-import':
         _require(args, 'source')
         from decomposition_package import import_decomposition
