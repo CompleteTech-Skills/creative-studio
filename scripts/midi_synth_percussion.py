@@ -8,7 +8,8 @@ from __future__ import annotations
 import math
 import random
 
-from midi_contracts import fall, note_frequency_hz, sample_count, velocity_gain
+from midi_contracts import (envelope_gain, fall, note_frequency_hz, sample_count,
+                            velocity_gain)
 
 MAX_DELAY_SAMPLES = 1_000_000
 MAX_RENDER_SAMPLES = 10_000_000
@@ -21,9 +22,14 @@ def _bounded_count(count):
 
 
 class PluckedString:
-    """A Karplus-Strong string with a pitch-corrected fractional delay."""
+    """A Karplus-Strong string with patch envelope, velocity and ring decay.
 
-    def __init__(self, patch, pitch, sample_rate, seed=0):
+    ``ring_s`` is both the natural string decay time and the held duration for
+    the patch envelope; the envelope's release then follows it. The string
+    ring decay and patch envelope multiply before velocity is applied.
+    """
+
+    def __init__(self, patch, pitch, sample_rate, seed=0, velocity=127):
         settings = patch['karplus_strong']
         frequency = note_frequency_hz(pitch, patch['a4_hz'])
         brightness = settings['brightness']
@@ -62,6 +68,10 @@ class PluckedString:
         self._buffer = [value / peak for value in self._buffer]
         self._position = 0
         self._ring_samples = sample_count(settings['ring_s'], sample_rate)
+        self._ring_s = settings['ring_s']
+        self._sample_rate = sample_rate
+        self._envelope = patch['envelope']
+        self._velocity_gain = velocity_gain(velocity, patch['velocity_sensitivity'])
         self._brightness = brightness
         self._age = 0
 
@@ -88,7 +98,9 @@ class PluckedString:
             self._buffer[self._position] = next_value
             self._position = (self._position + 1) % size
             envelope = 10 ** (-3 * self._age / max(1, self._ring_samples))
-            result.append(next_value * envelope)
+            patch_envelope = envelope_gain(self._envelope, self._ring_s,
+                                           self._age / self._sample_rate)
+            result.append(next_value * envelope * patch_envelope * self._velocity_gain)
             self._age += 1
         return result
 
@@ -139,9 +151,9 @@ def resolve_drum(kit, pitch):
     raise ValueError(f'no drum is assigned to pitch {pitch}')
 
 
-def render_pluck(patch, pitch, sample_rate, samples, seed=0):
-    """Render a plucked string for the requested number of samples."""
-    return PluckedString(patch, pitch, sample_rate, seed).render(samples)
+def render_pluck(patch, pitch, sample_rate, samples, seed=0, velocity=127):
+    """Render a plucked string with envelope and velocity for the requested samples."""
+    return PluckedString(patch, pitch, sample_rate, seed, velocity).render(samples)
 
 
 def render_drum(patch, pitch, sample_rate, samples, seed=0, velocity=127):

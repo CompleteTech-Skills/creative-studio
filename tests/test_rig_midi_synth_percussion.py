@@ -13,7 +13,10 @@ import midi_contracts
 
 
 def pluck_patch(ring_s=1.0, brightness=.5):
-    return {'a4_hz': 440, 'karplus_strong': {'ring_s': ring_s, 'brightness': brightness}}
+    return {'a4_hz': 440, 'velocity_sensitivity': 1,
+            'envelope': {'attack_s': .01, 'decay_s': .02,
+                         'sustain_level': .5, 'release_s': .03},
+            'karplus_strong': {'ring_s': ring_s, 'brightness': brightness}}
 
 
 def drum_patch(drums, velocity_sensitivity=1):
@@ -77,6 +80,27 @@ class MidiSynthPercussionTest(unittest.TestCase):
         late = np.sqrt(np.mean(samples[rate // 2:rate * 3 // 4] ** 2))
         self.assertGreater(early, 0)
         self.assertLess(late, early)
+
+    def test_pluck_velocity_uses_contract_sensitivity_after_envelopes(self):
+        rate = 8000
+        patch = pluck_patch(ring_s=.2)
+        full = synth.render_pluck(patch, 57, rate, 800, seed=13)
+        soft = synth.render_pluck(patch, 57, rate, 800, seed=13, velocity=64)
+        expected_gain = midi_contracts.velocity_gain(64, 1)
+        for actual, reference in zip(soft, full):
+            self.assertAlmostEqual(actual, reference * expected_gain, places=15)
+
+    def test_pluck_applies_patch_attack_decay_sustain_and_release(self):
+        rate = 8000
+        patch = pluck_patch(ring_s=.1)
+        samples = synth.render_pluck(patch, 57, rate, 1200, seed=17)
+        raw = synth.render_pluck({**patch, 'envelope': {
+            'attack_s': .01, 'decay_s': .02, 'sustain_level': 1, 'release_s': .03
+        }}, 57, rate, 1200, seed=17)
+        # At the start of attack the patch envelope is zero; during release the
+        # same deterministic string is attenuated relative to a held note.
+        self.assertEqual(samples[0], 0)
+        self.assertLess(abs(samples[840]), abs(raw[840]))
 
     def test_pluck_ideal_peak_stays_in_range_across_seeds_and_pitches(self):
         for pitch in (36, 57, 72):
