@@ -9,6 +9,7 @@ import os
 from pathlib import Path, PurePosixPath
 import shutil
 import sys
+import tempfile
 
 import camera3d_contracts
 from camera3d_stereo_contracts import (CAMERA, CUBE_FACES, DEFAULT_IPD_M, EYES, EYE_PLACEMENTS, KINDS, LAYOUTS,
@@ -34,10 +35,81 @@ def capabilities():
                 eye_order=list(EYES), eye_placements=list(EYE_PLACEMENTS),
                 layouts=LAYOUTS, packings=list(PACKINGS),
                 camera_axes=dict(right='+X', up='+Y', forward='-Z'), cube_faces=CUBE_FACES,
-                implemented=['strict-contract-validation', 'hash-bound-file-verification'],
+                implemented=['strict-contract-validation', 'hash-bound-file-verification', 'stereo-packing'],
                 not_implemented=['stereo-pair-solving', 'comfort-check', 'cubemap-reprojection',
-                                 'horizon-leveling', 'stereo-packing', 'panorama-rendering', 'panorama-viewer'],
+                                 'horizon-leveling', 'panorama-rendering', 'panorama-viewer'],
                 network_calls=False)
+
+
+def pack_images(left_path, right_path, mode, destination, *, half_size=False, eye_order='left-first'):
+    """Preflight local PNG files before decode and publish one complete output."""
+    # Keep imaging packages out of validation and capability discovery.
+    from PIL import Image
+    import camera3d_stereo_pack
+    import atomic_publish
+
+    images, stage = [], None
+    try:
+        for path in (left_path, right_path):
+            info = os.stat(path)
+            require(info.st_size <= MAX_FILE_BYTES, 'STEREO_LIMIT',
+                    'An input image exceeds the file byte limit.', stage=STAGE, asset='--left/--right',
+                    expected=MAX_FILE_BYTES, observed=info.st_size)
+            image = Image.open(path, formats=('PNG',))
+            images.append(image)
+            require(image.format == 'PNG', 'STEREO_IMAGE', 'Inputs must be PNG images.',
+                    stage=STAGE, asset='--left/--right')
+            require(getattr(image, 'n_frames', 1) == 1, 'STEREO_IMAGE', 'Inputs must contain one frame.',
+                    stage=STAGE, asset='--left/--right')
+            require(image.mode == 'RGB', 'STEREO_IMAGE', 'Inputs must be 8-bit RGB PNG images.',
+                    stage=STAGE, asset='--left/--right')
+            width, height = image.size
+            require(width > 0 and height > 0, 'STEREO_IMAGE', 'Inputs must have nonempty dimensions.',
+                    stage=STAGE, asset='--left/--right')
+        left, right = images
+        require(left.size == right.size, 'STEREO_IMAGE', 'Eye dimensions must match.',
+                stage=STAGE, asset='--right')
+        width, height = left.size
+        require(width <= MAX_SIDE and height <= MAX_SIDE and width * height <= MAX_PIXELS,
+                'STEREO_LIMIT', 'An input image exceeds the dimension or pixel limit.', stage=STAGE,
+                asset='--left/--right', expected=MAX_PIXELS)
+        output_size = ((width if half_size else width * 2, height) if mode == 'sbs' else
+                       (width, height if half_size else height * 2) if mode == 'tb' else (width, height))
+        total_pixels = 2 * width * height + output_size[0] * output_size[1]
+        require(total_pixels <= camera3d_stereo_pack.MAX_TOTAL_PIXELS, 'STEREO_LIMIT',
+                'Combined input and output pixels exceed the packing budget.', stage=STAGE,
+                asset='--left/--right', expected=camera3d_stereo_pack.MAX_TOTAL_PIXELS, observed=total_pixels)
+        # Force lazy PNG decoding only after every cheap header/stat check passes.
+        left.load()
+        right.load()
+        result = camera3d_stereo_pack.pack(left, right, mode=mode, half=half_size, order=eye_order)
+        parent = os.path.dirname(os.fspath(destination)) or '.'
+        descriptor, stage = tempfile.mkstemp(prefix='.stereo-pack-', suffix='.png', dir=parent)
+        os.close(descriptor)
+        result.save(stage, format='PNG')
+        atomic_publish._rename_no_replace(stage, destination)
+        stage = None
+        return dict(ok=True, mode=mode, width=result.width, height=result.height, format='PNG',
+                    destination=os.path.basename(destination), network_calls=False)
+    except RigError:
+        raise
+    except FileExistsError:
+        raise RigError('STEREO_EXISTS', 'The destination already exists.', stage=STAGE,
+                       asset='--destination') from None
+    except Image.DecompressionBombError:
+        raise RigError('STEREO_LIMIT', 'An input image exceeds the pixel limit.', stage=STAGE,
+                       asset='--left/--right', expected=MAX_PIXELS) from None
+    except (OSError, ValueError, RuntimeError, SyntaxError):
+        raise RigError('STEREO_IMAGE', 'Cannot safely read or pack these images.', stage=STAGE,
+                       asset='--left/--right') from None
+    finally:
+        if stage is not None:
+            try:
+                os.unlink(stage)
+            except OSError:
+                pass
+        for image in images:
+            image.close()
 
 
 @contextmanager
@@ -203,9 +275,20 @@ def main(argv=None):
     validate = commands.add_parser('validate', help='Validate one record and the files it declares.')
     validate.add_argument('--file', required=True, help='Stereo rig or panorama JSON document.')
     validate.add_argument('--root', help='Folder that every referenced path starts from (default: folder of --file).')
+    pack = commands.add_parser('pack', help='Pack two RGB PNG eyes into a stereo PNG.')
+    pack.add_argument('--left', required=True, help='Left eye PNG.')
+    pack.add_argument('--right', required=True, help='Right eye PNG.')
+    pack.add_argument('--mode', required=True, choices=('sbs', 'tb', 'anaglyph_dubois'))
+    pack.add_argument('--destination', required=True, help='New PNG destination.')
+    pack.add_argument('--half-size', action='store_true', help='Halve the SBS width or TB height.')
+    pack.add_argument('--eye-order', choices=('left-first', 'right-first'), default='left-first',
+                      help='Eye placement for SBS/TB layouts.')
     args = parser.parse_args(argv)
     try:
-        result = capabilities() if args.command == 'capabilities' else validate_file(args.file, args.root)
+        result = (capabilities() if args.command == 'capabilities' else
+                  validate_file(args.file, args.root) if args.command == 'validate' else
+                  pack_images(args.left, args.right, args.mode, args.destination,
+                              half_size=args.half_size, eye_order=args.eye_order))
     except RequestError as exc:
         print(exc, file=sys.stderr)
         return 1
