@@ -358,8 +358,9 @@ def build_support_pillars(vertices, triangles, *, buildplate_y=None, tip_gap=0,
     if len(clear) * 4 * segments > max_triangles:
         raise ValueError('triangle limit exceeded')
 
-    plate = minimum_y if buildplate_y is None else _height_parameter(buildplate_y, 'buildplate_y')
-    gap = _height_parameter(tip_gap, 'tip_gap')
+    plate = Fraction(minimum_y if buildplate_y is None else
+                     _height_parameter(buildplate_y, 'buildplate_y'))
+    gap = Fraction(_height_parameter(tip_gap, 'tip_gap'))
     supports, skipped, unresolved = [], [], []
     candidates = []
     for site in selection['sites']:

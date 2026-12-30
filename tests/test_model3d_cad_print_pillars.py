@@ -88,6 +88,36 @@ class SupportPillarTests(unittest.TestCase):
         self.assertEqual(_closed_volume_sign(np.asarray(result['vertices'], dtype=float),
                                              np.asarray(result['triangles'], dtype=np.int64)), 1)
 
+    def test_float_heights_keep_exact_pillar_bounds(self):
+        for plate in (-1.0, None):
+            with self.subTest(buildplate_y=plate):
+                height = Fraction(1, 3)
+                vertices = [(0, height, 0), (2, height, 0), (0, height, 2),
+                            (5, -1.0, 5)]
+                result = build_support_pillars(vertices, [(0, 1, 2)],
+                                               buildplate_y=plate, tip_gap=.5,
+                                               pillar_radius=.2, segments=8)
+                support, = result['supports']
+                self.assertIsInstance(support['tip_y'], Fraction)
+                self.assertEqual(support['tip_y'], Fraction(-1, 6))
+                self.assertIsInstance(support['buildplate_y'], Fraction)
+                self.assertEqual(support['buildplate_y'], -1)
+                self.assertEqual({p[1] for p in result['vertices']},
+                                 {Fraction(-1), Fraction(-1, 6)})
+                self.assertTrue(all(isinstance(p[1], Fraction) for p in result['vertices']))
+
+    def test_large_y_offset_preserves_exact_float_gap(self):
+        height = 2**54
+        vertices = [(0, height, 0), (2, height, 0), (0, height, 2)]
+        result = build_support_pillars(vertices, [(0, 1, 2)],
+                                       buildplate_y=float(height - 4), tip_gap=2.5,
+                                       pillar_radius=.2, segments=8)
+        support, = result['supports']
+        self.assertEqual(support['tip_y'], Fraction(height) - Fraction(5, 2))
+        self.assertEqual(Fraction(height) - support['tip_y'], Fraction(5, 2))
+        self.assertIsInstance(support['tip_y'], Fraction)
+        self.assertTrue(all(isinstance(p[1], Fraction) for p in result['vertices']))
+
     def test_triangle_budget_rejected_before_mesh_output(self):
         with self.assertRaisesRegex(ValueError, 'triangle|budget|limit'):
             build_support_pillars(*self.island(), buildplate_y=0,
