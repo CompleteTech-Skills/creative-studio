@@ -173,8 +173,10 @@ def predecode_quantization(source: str | Path, destination: str | Path, limits: 
         accessor.pop('byteOffset', None)
         accessor['componentType'] = 5126
         accessor.pop('normalized', None)
-        if semantic == 'POSITION':
-            accessor['min'], accessor['max'] = values.min(axis=0).tolist(), values.max(axis=0).tolist()
+        if semantic == 'POSITION' or 'min' in accessor:
+            accessor['min'] = values.min(axis=0).tolist()
+        if semantic == 'POSITION' or 'max' in accessor:
+            accessor['max'] = values.max(axis=0).tolist()
         decoded += 1
 
     output_json['extensionsUsed'] = [x for x in output_json.get('extensionsUsed', []) if x != _EXTENSION]

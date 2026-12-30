@@ -125,7 +125,8 @@ class QuantizationPredecodeTests(unittest.TestCase):
         doc['accessors'] = [
             dict(bufferView=0, byteOffset=0, componentType=5122, count=3, type='VEC3',
                  min=[-1, 0, -2], max=[3, 4, 3]),
-            dict(bufferView=0, byteOffset=6, componentType=5121, count=3, type='VEC2', normalized=True),
+            dict(bufferView=0, byteOffset=6, componentType=5121, count=3, type='VEC2', normalized=True,
+                 min=[0, 0], max=[255, 255]),
         ]
         doc['meshes'][0]['primitives'][0]['attributes']['TEXCOORD_0'] = 1
         _, output, _ = self.convert(_glb(doc, binary))
@@ -135,6 +136,9 @@ class QuantizationPredecodeTests(unittest.TestCase):
                                    [[1, 2, 3], [-1, 4, 2], [3, 0, -2]])
         np.testing.assert_allclose(decoded.accessor(primitive['attributes']['TEXCOORD_0']),
                                    [[0, 1], [128 / 255, 64 / 255], [1, 0]], atol=1e-7)
+        uv_accessor = decoded.json['accessors'][primitive['attributes']['TEXCOORD_0']]
+        self.assertEqual(uv_accessor['min'], [0.0, 0.0])
+        self.assertEqual(uv_accessor['max'], [1.0, 1.0])
         self.assertEqual(decoded.json['bufferViews'][0]['byteStride'], 8)
         self.assertNotEqual(decoded.json['accessors'][primitive['attributes']['POSITION']]['bufferView'], 0)
         self.assertNotEqual(decoded.json['accessors'][primitive['attributes']['TEXCOORD_0']]['bufferView'], 0)
