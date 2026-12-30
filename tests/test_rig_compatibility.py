@@ -40,6 +40,18 @@ class RigCompatibilityTests(unittest.TestCase):
         self.assertEqual(result.exception.code, 0)
         self.assertNotIn(name, patterns)
         self.assertNotIn(old_name, patterns)
+    def test_pointcloud_nearest_regression_is_only_in_model3d_discovery(self):
+        from unittest.mock import patch
+
+        name = 'test_model3d_pointcloud_nearest_block_regression.py'
+        old_name = 'test_pointcloud_nearest_block_regression.py'
+        with patch.object(sys, 'path', [str(ROOT / 'scripts'), *sys.path]):
+            from verify_public_delivery import regression_modules
+
+            self.assertIn(name, [path.name for path in (ROOT / 'tests').glob('test_model3d_*.py')])
+            self.assertIn(name, regression_modules('all'))
+            self.assertNotIn(name, regression_modules('2d'))
+            self.assertNotIn(old_name, regression_modules('2d'))
 
     def test_stereo_acceptance_runs_only_in_schema_math(self):
         from unittest.mock import patch
@@ -66,13 +78,17 @@ class RigCompatibilityTests(unittest.TestCase):
         self.assertNotIn(name, patterns)
         self.assertNotIn(old_name, patterns)
 
-    def test_numpy_scope_tests_are_only_in_lookdev_discovery(self):
+    def test_optional_3d_tests_stay_out_of_2d_discovery(self):
         sys.path.insert(0, str(ROOT / 'scripts'))
         from verify_public_delivery import regression_modules
         name = 'test_rig_lookdev_scopes.py'
         self.assertIn(ROOT / 'tests' / name, list((ROOT / 'tests').glob('*lookdev*py')))
         self.assertNotIn(name, regression_modules('2d'))
         self.assertNotIn('test_lookdev_scopes.py', regression_modules('2d'))
+        deviation = 'test_model3d_cad_tolerance_perturb.py'
+        self.assertIn(ROOT / 'tests' / deviation, list((ROOT / 'tests').glob('test_model3d_*.py')))
+        self.assertNotIn(deviation, regression_modules('2d'))
+        self.assertNotIn('test_cad_tolerance_perturb.py', regression_modules('2d'))
         code = '''import runpy, sys, unittest
 from unittest.mock import patch
 sys.argv = ['test_rig_gate.py', 'compatibility']
@@ -80,11 +96,33 @@ patterns = []
 with patch.object(unittest.defaultTestLoader, 'discover', side_effect=lambda *a, **kw: patterns.append(kw['pattern']) or unittest.TestSuite()), patch.object(unittest.TextTestRunner, 'run', return_value=unittest.TestResult()):
  try: runpy.run_path('scripts/test_rig_gate.py', run_name='__main__')
  except SystemExit as exc: assert exc.code == 0
+assert 'test_cad_tolerance_perturb.py' not in patterns
+assert 'test_model3d_cad_tolerance_perturb.py' not in patterns
 assert 'test_lookdev_scopes.py' not in patterns
 assert 'test_rig_lookdev_scopes.py' not in patterns
 '''
         process = subprocess.run([sys.executable, '-c', code], cwd=ROOT, capture_output=True, text=True)
         self.assertEqual(process.returncode, 0, process.stdout + process.stderr)
+
+    def test_mipmap_oracle_is_discovered_only_by_lookdev(self):
+        from unittest.mock import patch
+        sys.path.insert(0, str(ROOT / 'scripts'))
+        import test_rig_gate
+        from verify_public_delivery import regression_modules
+
+        name = 'test_rig_lookdev_mipmap_alpha_oracle.py'
+        old_name = 'test_lookdev_mipmap_alpha_oracle.py'
+        self.assertIn(ROOT / 'tests' / name, (ROOT / 'tests').glob('*lookdev*py'))
+        self.assertIn(name, regression_modules('all'))
+        for filename in (name, old_name):
+            self.assertNotIn(filename, regression_modules('2d'))
+        patterns = []
+        with patch.object(sys, 'argv', ['test_rig_gate.py', 'compatibility']), \
+             patch.object(unittest.defaultTestLoader, 'discover', side_effect=lambda *a, **kw: patterns.append(kw['pattern']) or unittest.TestSuite()), \
+             patch.object(unittest.TextTestRunner, 'run', return_value=unittest.TestResult()):
+            self.assertEqual(test_rig_gate.main(), 0)
+        for filename in (name, old_name):
+            self.assertNotIn(filename, patterns)
 
     def test_schema_math_includes_material_and_track_contracts_once(self):
         groups = runpy.run_path(str(ROOT / 'scripts/test_rig_gate.py'))['GROUPS']
@@ -147,6 +185,31 @@ assert 'test_rig_lookdev_scopes.py' not in patterns
         self.assertEqual(groups['schema-math'].count(filename), 1)
         self.assertNotIn(filename, delivery['regression_modules']('2d'))
         self.assertNotIn('test_audio_spatial_3d.py', delivery['regression_modules']('2d'))
+
+    def test_spatial_audio_mirror_regression_runs_only_in_schema_math(self):
+        from unittest.mock import patch
+
+        name = 'test_rig_audio_spatial_mirror_regression.py'
+        old_name = 'test_audio_spatial_mirror_regression.py'
+        with patch.object(sys, 'path', [str(ROOT / 'scripts'), *sys.path]):
+            from verify_public_delivery import regression_modules
+
+            self.assertTrue((ROOT / 'tests' / name).is_file())
+            self.assertFalse((ROOT / 'tests' / old_name).exists())
+            self.assertNotIn(name, regression_modules('2d'))
+            self.assertNotIn(old_name, regression_modules('2d'))
+            self.assertIn(name, regression_modules('all'))
+        groups = runpy.run_path(str(ROOT / 'scripts/test_rig_gate.py'))['GROUPS']
+        self.assertEqual(groups['schema-math'].count(name), 1)
+        patterns = []
+        with patch.object(sys, 'argv', ['test_rig_gate.py', 'compatibility']), \
+             patch.object(unittest.defaultTestLoader, 'discover', side_effect=lambda *a, **kw: patterns.append(kw['pattern']) or unittest.TestSuite()), \
+             patch.object(unittest.TextTestRunner, 'run', return_value=unittest.TestResult()):
+            with self.assertRaises(SystemExit) as result:
+                runpy.run_path(str(ROOT / 'scripts/test_rig_gate.py'), run_name='__main__')
+        self.assertEqual(result.exception.code, 0)
+        self.assertNotIn(name, patterns)
+        self.assertNotIn(old_name, patterns)
 
     def test_rig_test_requirements_include_xml_parser_for_2d_discovery(self):
         test_requirements = (ROOT / 'requirements-rig-test.txt').read_text(encoding='utf-8').splitlines()

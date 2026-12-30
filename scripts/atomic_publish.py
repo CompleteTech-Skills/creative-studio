@@ -7,14 +7,17 @@ import stat
 
 
 _UNAVAILABLE_MESSAGE = 'Atomic exclusive rename is unavailable on this system.'
-_UNSUPPORTED_MESSAGE = ("This drive can't publish without the risk of replacing something; "
-                        "choose a folder on another drive.")
-_AMBIGUOUS_MESSAGE = ("The system or drive may lack support for atomic exclusive rename. "
-                      "Try another drive only if the system supports this operation.")
+_DRIVE_LIMIT = "This drive can't publish without the risk of replacing something"
+_UNSUPPORTED_MESSAGE = f'{_DRIVE_LIMIT}; choose a folder on another drive.'
+_AMBIGUOUS_MESSAGE = (f'{_DRIVE_LIMIT}; choose a folder on another drive only '
+                      'if your system supports exclusive rename.')
+_ENOSYS_MESSAGE = (f'{_DRIVE_LIMIT} because exclusive rename is unavailable on this system. '
+                   'Use a system that supports it and, if needed, choose a folder on another drive.')
 _DIAGNOSTIC_MESSAGES = frozenset((
     _UNAVAILABLE_MESSAGE,
     _UNSUPPORTED_MESSAGE,
     _AMBIGUOUS_MESSAGE,
+    _ENOSYS_MESSAGE,
 ))
 
 
@@ -144,7 +147,7 @@ def _rename_no_replace(stage, destination, *, source_dir_fd=None, destination_di
     if result != 0:
         error = ctypes.get_errno()
         if error == errno.ENOSYS:
-            raise OSError(errno.ENOTSUP, _UNAVAILABLE_MESSAGE, str(destination))
+            raise OSError(errno.ENOTSUP, _ENOSYS_MESSAGE, str(destination))
         if error == errno.EINVAL and not _destination_inside_source(
                 stage, destination, source_dir_fd, destination_dir_fd):
             # With RENAME_NOREPLACE, glibc can translate ENOSYS to EINVAL.

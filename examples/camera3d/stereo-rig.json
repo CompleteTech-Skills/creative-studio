@@ -1,0 +1,19 @@
+{
+  "schema_version": 1,
+  "kind": "stereo-camera-rig",
+  "id": "stereo-rig",
+  "version": "1.0.0",
+  "camera": {
+    "id": "camera",
+    "version": "1.0.0",
+    "path": "main-camera.json",
+    "sha256": "d598bc983bdf1a1e0fe372cf19a3ebe0b3c5daab717ebc55b0adcefea6e5d547",
+    "kind": "camera3d-camera"
+  },
+  "projection_mode": "off_axis",
+  "ipd_m": 0.063,
+  "convergence_distance_m": 2.5,
+  "comfort_max_disparity_deg": 1,
+  "near_clip_m": 0.1,
+  "far_clip_m": 100
+}

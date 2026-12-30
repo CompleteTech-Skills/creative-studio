@@ -74,6 +74,11 @@ Identical bytes share a blob while distinct manifests retain their own provenanc
 The registry is the library authority, not a competing native rig or production
 version authority. There is no separate search index in this slice.
 
+The library and its outputs need a drive and system that can [publish without
+replacing existing files or folders](atomic-publication.md). If the drive lacks
+this support, choose a folder on another drive. If the system lacks it, changing
+drives alone won't help.
+
 Use local folders for the library, jobs folder and search index. SQLite requires
 file locks that some network drives do not preserve. Windows device namespace
 paths such as `\\?\` are rejected before creating a library. Share paths use

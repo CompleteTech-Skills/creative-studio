@@ -2,13 +2,17 @@
 """Check local paths in Git history or restricted folder names in the checkout."""
 
 import argparse
+from bisect import bisect_left
+import bz2
 import hashlib
+from heapq import heapify, heappop, heappush
 import io
 import lzma
 import os
 from pathlib import Path
 import re
 import stat
+import struct
 import subprocess
 import sys
 import tarfile
@@ -98,6 +102,14 @@ FOLDER_DIGESTS = {
     },
 }
 MAX_EXPANDED = 128 * 1024 * 1024
+MAX_ARCHIVE_DEPTH = 8
+XZ_DECODER_MEMORY = 128 * 1024 * 1024
+COMPRESSED_CHUNK_SIZE = 64 * 1024
+ZERO_PADDING = re.compile(rb"\0*")
+
+
+class ArchiveLimitError(Exception):
+    """A hard limit that splitting the input into separate wrappers cannot reset."""
 
 
 def contains_folder(data):
@@ -111,12 +123,49 @@ def contains_folder(data):
     return False
 
 
-def scan_gzip(data, depth):
-    # gzip readers concatenate members. A ZIP reader would then see only the
-    # last central directory, so inspect each member and the joined stream.
+SCAN_ERRORS = (
+    OSError, ValueError, EOFError, RuntimeError, zlib.error,
+    lzma.LZMAError, zipfile.BadZipFile, tarfile.TarError,
+)
+
+
+def scan_decoded_parts(parts, depth):
+    # Keep the joined view for split names and streams, and retain the
+    # boundaries where an independent archive can begin.
+    starts = []
+    offset = 0
+    for part in parts:
+        starts.append(offset)
+        offset += len(part)
+    return scan_bytes(b"".join(parts), depth, starts=starts)
+
+
+def padding_end(data, offset, starts, magic, alignment):
+    end = ZERO_PADDING.match(data, offset).end()
+    aligned = (end - offset) % alignment == 0
+    if data.startswith(magic, end):
+        if aligned:
+            return end  # Consecutive streams share one expansion limit.
+        # Zeros can belong to an independent member only if the next
+        # stream starts at a boundary where it will be scanned separately.
+        index = bisect_left(starts, end)
+        if index == len(starts) or starts[index] != end:
+            raise ValueError("invalid XZ padding")
+    # Stop at valid padding before any zeros owned by the next member.
+    for index in range(bisect_left(starts, offset), len(starts)):
+        boundary = starts[index]
+        if boundary > end:
+            break
+        if (boundary - offset) % alignment == 0:
+            return boundary
+    if not aligned:
+        raise ValueError("invalid XZ padding")
+    return end
+
+
+def scan_gzip(data, depth, offset, starts):
     parts = []
     remaining = MAX_EXPANDED
-    offset = 0
     while data.startswith(b"\x1f\x8b", offset):
         decoder = zlib.decompressobj(16 + zlib.MAX_WBITS)
         part = io.BytesIO()
@@ -129,73 +178,270 @@ def scan_gzip(data, depth):
             expanded = decoder.decompress(chunk, remaining + 1)
             remaining -= len(expanded)
             if remaining < 0:
-                raise ValueError("archive limit")
+                raise ArchiveLimitError("archive limit")
             part.write(expanded)
         if part.tell():
             parts.append(part.getvalue())
         offset -= len(decoder.unused_data)
-        while data.startswith(b"\0", offset):
-            offset += 1
-    if offset < len(data) and not zipfile.is_zipfile(io.BytesIO(data[offset:])):
-        raise ValueError("unexpected trailing gzip data")
-    if scan_bytes(b"".join(parts), depth):
-        return True
-    return len(parts) > 1 and any(scan_bytes(part, depth) for part in parts)
+        offset = padding_end(data, offset, starts, b"\x1f\x8b", 1)
+    return scan_decoded_parts(parts, depth), offset
 
 
-def scan_bytes(data, depth=0):
-    if contains_folder(data):
-        return True
-    if depth > 8 or len(data) > MAX_EXPANDED:
-        raise ValueError("archive limit")
-    stream = io.BytesIO(data)
-    # ZIP detection searches backwards and can select just the last ZIP in a TAR.
+XZ_MAGIC = b"\xfd7zXZ\x00"
+BZIP2_MAGIC = re.compile(rb"BZh[1-9]")
+
+
+def has_tar_header(data, offset):
+    # At nonzero offsets tarfile treats an invalid header as EOF.
     try:
-        archive = tarfile.open(fileobj=stream, mode="r:")
+        tarfile.TarInfo.frombuf(data[offset:offset + tarfile.BLOCKSIZE], tarfile.ENCODING, "surrogateescape")
     except tarfile.TarError:
-        pass
-    else:
-        with archive:
-            # A concatenated TAR can have additional members past the padding.
-            archive.ignore_zeros = True
-            total = 0
-            for member in archive:
-                if contains_folder(os.fsencode(member.name)):
-                    return True
-                if (member.issym() or member.islnk()) and contains_folder(os.fsencode(member.linkname)):
-                    return True
-                total += member.size
-                if total > MAX_EXPANDED:
-                    raise ValueError("archive limit")
-                if member.isfile() and scan_bytes(archive.extractfile(member).read(), depth + 1):
-                    return True
+        return False
+    return True
 
-    # A ZIP can follow a TAR or another ZIP. ZipFile opens the last one,
-    # so probe the prefix before its first local header as well.
-    stream.seek(0)
+
+def scan_compressed(data, depth, offset, boundaries, starts, *, xz):
+    if depth > MAX_ARCHIVE_DEPTH:
+        raise ArchiveLimitError("archive limit")
+    parts = []
+    remaining = MAX_EXPANDED
+    while offset < len(data):
+        if xz:
+            decoder = lzma.LZMADecompressor(format=lzma.FORMAT_XZ, memlimit=XZ_DECODER_MEMORY)
+        else:
+            decoder = bz2.BZ2Decompressor()
+        part = io.BytesIO()
+        while not decoder.eof:
+            chunk = b""
+            if decoder.needs_input:
+                chunk = data[offset:offset + COMPRESSED_CHUNK_SIZE]
+                if not chunk:
+                    raise ValueError("incomplete compressed stream")
+                offset += len(chunk)
+            expanded = decoder.decompress(chunk, min(COMPRESSED_CHUNK_SIZE, remaining + 1))
+            remaining -= len(expanded)
+            if remaining < 0:
+                raise ArchiveLimitError("archive limit")
+            part.write(expanded)
+        if part.tell():
+            parts.append(part.getvalue())
+        offset -= len(decoder.unused_data)
+        del decoder
+        # Always keep consecutive streams under one expansion limit, even
+        # when their headers coincide with outer member boundaries.
+        if xz:
+            offset = padding_end(data, offset, starts, XZ_MAGIC, 4)
+            if not data.startswith(XZ_MAGIC, offset):
+                break
+        elif not BZIP2_MAGIC.match(data, offset) or (offset in boundaries and has_tar_header(data, offset)):
+            break
+    return scan_decoded_parts(parts, depth), offset
+
+
+def claim_range(starts, pending, start, end):
+    """Remove covered boundaries and return offsets relative to the entry."""
+    covered = starts[bisect_left(starts, start):bisect_left(starts, end)]
+    pending.difference_update(covered)
+    return [0] + [pos - start for pos in covered if pos > start]
+
+
+def has_zip_directory(data, pos, record):
+    # The directory immediately precedes the end record, regardless of
+    # any prefix. Let ZipFile resolve ZIP64 sizes and offsets itself.
+    locator = pos - zipfile.sizeEndCentDir64Locator
+    if locator >= 0 and data.startswith(zipfile.stringEndArchive64Locator, locator):
+        return True
+    size = record[zipfile._ECD_SIZE]
+    if size == 0:
+        return (record[zipfile._ECD_ENTRIES_THIS_DISK] == record[zipfile._ECD_ENTRIES_TOTAL] == 0
+                and record[zipfile._ECD_OFFSET] <= pos)
+    return size <= pos and data.startswith(zipfile.stringCentralDir, pos - size)
+
+
+def first_zip_header_end(data, stop):
+    """Find the earliest complete local or central header and filename."""
+    earliest = stop + 1
+    for magic, layout, name_index in (
+        (zipfile.stringFileHeader, zipfile.structFileHeader, zipfile._FH_FILENAME_LENGTH),
+        (zipfile.stringCentralDir, zipfile.structCentralDir, zipfile._CD_FILENAME_LENGTH),
+    ):
+        size = struct.calcsize(layout)
+        pos = 0
+        while (pos := data.find(magic, pos, earliest)) != -1 and pos + size < earliest:
+            length = struct.unpack_from(layout, data, pos)[name_index]
+            if length:
+                earliest = min(earliest, pos + size + length)
+            pos += len(magic)
+    return earliest
+
+
+def in_zip_range(ranges, pos):
+    # Probes move backwards. Discard ranges we have passed, checking the
+    # greatest end first so overlapping ranges need no special handling.
+    while ranges and pos < ranges[0][1]:
+        heappop(ranges)
+    return bool(ranges) and pos < -ranges[0][0]
+
+
+def scan_zip(data, depth, starts, pending, scanned, trailing):
+    stream = io.BytesIO(data)
+    # Stored compression blocks can expose a literal end record even
+    # though its directory is only available in the decoded data.
+    covered = [(-end, start) for start, end in scanned]
+    heapify(covered)
+    metadata = []
+    header_end = None
+    unconfirmed = None
     total = 0
-    while zipfile.is_zipfile(stream):
-        stream.seek(0)
+
+    def claim(start, end, metadata_end=None):
+        if start <= previous:
+            heappush(covered, (-end, start))
+        # Extra fields and comments can contain real archives. Only
+        # ignore signatures there when they lack a plausible directory.
+        if metadata_end is not None and end < metadata_end and end <= previous:
+            heappush(metadata, (-metadata_end, end))
+        return claim_range(starts, pending, start, end)
+
+    # Walk end records backwards so enclosing ZIPs claim their entries
+    # first. A long suffix in the same member can put any earlier record
+    # outside ZipFile's search window, even without a second ZIP.
+    previous = data.rfind(zipfile.stringEndArchive)
+    while previous != -1:
+        pos = previous
+        previous = data.rfind(zipfile.stringEndArchive, 0, pos)
+        end = pos + zipfile.sizeEndCentDir
+        if end > len(data):
+            continue
+        # An archive comment is encountered before its enclosing ZIP.
+        # Defer errors only as far as the longest possible comment.
+        if unconfirmed is not None and unconfirmed >= end + zipfile.ZIP_MAX_COMMENT:
+            raise zipfile.BadZipFile("missing central directory")
+        if in_zip_range(covered, pos):
+            continue
+        record = struct.unpack_from(zipfile.structEndArchive, data, pos)
+        if not has_zip_directory(data, pos, record):
+            if unconfirmed is None and not in_zip_range(metadata, pos):
+                # A stray end signature alone does not imply a damaged ZIP.
+                # Probes move backwards, so one header search suffices.
+                if header_end is None:
+                    header_end = first_zip_header_end(data, pos)
+                if header_end <= pos:
+                    unconfirmed = pos
+            continue
+        # Keep all local headers through the fixed end record. Comments
+        # and trailing bytes remain available in the original data.
+        stream.truncate(end)
         with zipfile.ZipFile(stream) as archive:
-            start = archive.start_dir
+            start = directory = archive.start_dir
             for member in archive.infolist():
                 start = min(start, member.header_offset)
                 if contains_folder(member.filename.encode("utf-8")):
                     return True
                 total += member.file_size
                 if total > MAX_EXPANDED:
-                    raise ValueError("archive limit")
-                if member.file_size and scan_bytes(archive.read(member), depth + 1):
-                    return True
-        if start == 0:
-            break
-        if start < 0 or start >= stream.seek(0, io.SEEK_END):
+                    raise ArchiveLimitError("archive limit")
+                # ZipFile validates the local header. Keep extra fields,
+                # comments and gaps available for independent streams.
+                with archive.open(member) as entry:
+                    local = struct.unpack_from(zipfile.structFileHeader, data, member.header_offset)
+                    name_end = member.header_offset + zipfile.sizeFileHeader + local[zipfile._FH_FILENAME_LENGTH]
+                    payload = name_end + local[zipfile._FH_EXTRA_FIELD_LENGTH]
+                    claim(member.header_offset, name_end, payload)
+                    inside = claim(payload, payload + member.compress_size)
+                    # Only stored data preserves outer byte offsets.
+                    child_starts = inside if member.compress_type == zipfile.ZIP_STORED else (0,)
+                    if member.file_size and scan_bytes(entry.read(), depth + 1, starts=child_starts):
+                        return True
+                # The central header repeats the filename. Use its on-disk
+                # length since a Unicode extra field can change the name
+                # returned by ZipFile. Leave comments and gaps pending.
+                header = struct.unpack_from(zipfile.structCentralDir, data, directory)
+                name_end = directory + zipfile.sizeCentralDir + header[zipfile._CD_FILENAME_LENGTH]
+                next_header = name_end + len(member.extra) + len(member.comment)
+                claim(directory, name_end, next_header)
+                directory = next_header
+        if start < 0 or start >= end:
             raise ValueError("invalid ZIP offset")
-        stream.truncate(start)
-        stream.seek(0)
+        # If this end record and comment cover the rightmost stray
+        # signature, they also cover every intervening stray signature.
+        if unconfirmed is not None and unconfirmed < end + record[zipfile._ECD_COMMENT_SIZE]:
+            unconfirmed = None
+        trailing.pop(start, None)
 
-    if data.startswith(b"\x1f\x8b"):
-        return scan_gzip(data, depth + 1)
+    if unconfirmed is not None:
+        raise zipfile.BadZipFile("missing central directory")
+    return False
+
+
+def scan_bytes(data, depth=0, *, starts=(0,)):
+    if contains_folder(data):
+        return True
+    if depth > MAX_ARCHIVE_DEPTH or len(data) > MAX_EXPANDED:
+        raise ArchiveLimitError("archive limit")
+    boundaries = set(starts)
+    pending = boundaries.copy()
+    scanned = []
+    failed = set()
+    trailing = {}
+    stream = io.BytesIO(data)
+    covered = 0
+    for offset in starts:
+        if offset < covered or offset not in pending:
+            continue
+        if has_tar_header(data, offset):
+            stream.seek(offset)
+            archive = tarfile.open(fileobj=stream, mode="r:")
+            with archive:
+                archive.ignore_zeros = True
+                total = 0
+                for member in archive:
+                    if contains_folder(os.fsencode(member.name)):
+                        return True
+                    if (member.issym() or member.islnk()) and contains_folder(os.fsencode(member.linkname)):
+                        return True
+                    total += member.size
+                    if total > MAX_EXPANDED:
+                        raise ArchiveLimitError("archive limit")
+                    # Delegate starts inside file data to the extracted file.
+                    # Gaps and block padding still need independent checks.
+                    claim_range(starts, pending, member.offset, member.offset_data)
+                    if member.isfile():
+                        start = member.offset_data
+                        end = min(archive.offset, start + member.size)
+                        scanned.append((start, end))
+                        child_starts = claim_range(starts, pending, start, end)
+                        if scan_bytes(archive.extractfile(member).read(), depth + 1, starts=child_starts):
+                            return True
+            continue
+
+        try:
+            if data.startswith(XZ_MAGIC, offset) or BZIP2_MAGIC.match(data, offset):
+                found, covered = scan_compressed(
+                    data, depth + 1, offset, boundaries, starts, xz=data.startswith(XZ_MAGIC, offset),
+                )
+            elif data.startswith(b"\x1f\x8b", offset):
+                found, covered = scan_gzip(data, depth + 1, offset, starts)
+            else:
+                continue
+        except SCAN_ERRORS:
+            # A split ZIP can put a filename or compressed entry at a
+            # member boundary. Only a validated ZIP can claim that start.
+            if not offset or data.find(zipfile.stringFileHeader, 0, offset) < 0:
+                raise
+            failed.add(offset)
+            continue
+        if found or (offset == 0 and covered == len(data)):
+            return found
+        scanned.append((offset, covered))
+        if covered < len(data) and covered not in boundaries:
+            # Outside a member boundary, a separate ZIP must begin
+            # exactly where the compressed run ended.
+            trailing[covered] = offset
+    if scan_zip(data, depth, starts, pending, scanned, trailing):
+        return True
+    if not pending.isdisjoint(failed) or not pending.isdisjoint(trailing.values()):
+        raise ValueError("invalid compressed stream")
     return False
 
 
@@ -305,8 +551,7 @@ def main():
     if args.tracked is True:
         try:
             return 1 if report_tracked() else 0
-        except (OSError, ValueError, EOFError, RuntimeError, zlib.error, lzma.LZMAError,
-                zipfile.BadZipFile, tarfile.TarError, subprocess.CalledProcessError):
+        except (ArchiveLimitError, *SCAN_ERRORS, subprocess.CalledProcessError):
             print("Tracked evidence scan could not complete.", file=sys.stderr)
             return 2
 
