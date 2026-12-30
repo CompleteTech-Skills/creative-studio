@@ -22,6 +22,11 @@ PROTOCOL = 1
 LAST_VALID_FRAME = None
 # Energy a gravity-only world may gain, as a share of the energy it released.
 ENERGY_GAIN_LIMIT = .03
+# Bullet turns a fifth of the penetration per solver step into separation speed,
+# so even a sound contact without restitution returns up to a fifth of its speed.
+REBOUND_LIMIT = .2
+# Solver steps that a contact may take to stop a body and push it out again.
+REBOUND_SETTLE_STEPS = 3
 BASIS = Matrix(((1., 0., 0., 0.), (0., 0., -1., 0.),
                 (0., 1., 0., 0.), (0., 0., 0., 1.)))
 
@@ -521,18 +526,96 @@ def energy_gain(world, tracks, dt, periods, overlapping):
     return found
 
 
+def dead_rebound(world, half_extents, tracks, turns, dt, periods, overlapping):
+    """First body that bounced off another dynamic one with restitution 0 on both.
+
+    The fall and the flight after it are parabolas under the same gravity, so
+    together they give the impact time and both speeds without a sample there.
+    """
+    gravity = world['gravity']
+    pull = math.hypot(*gravity)
+    if not pull or world['forces'] or world['joints'] or any(body['mode'] == 'kinematic' for body in world['bodies']):
+        return None
+    down = tuple(value/pull for value in gravity)
+    solver = world['solver']
+    step = solver['fixed_step']['numerator']/solver['fixed_step']['denominator']/solver['substeps']
+    settle = REBOUND_SETTLE_STEPS*step
+    longest = 1+math.ceil(settle/dt)
+    restitution = {material['id']: material['restitution'] for material in world['materials']}
+    mass = {body['id']: body['mass']['kilograms'] for body in world['bodies'] if body['mode'] == 'dynamic'}
+    dead = [body['id'] for body in world['bodies'] if body['mode'] == 'dynamic' and
+            restitution[body['colliders'][0]['material']] == 0]
+    radius = {name: math.hypot(*half) for name, half in half_extents.items()}
+
+    def drop(start, end):
+        return _dot(tuple(b-a for a, b in zip(start, end)), down)
+
+    def free(track, k):
+        """Whether nothing but gravity acted on a body around sample k."""
+        slack = .25*pull*dt*dt+2.**-20*max(1., *map(abs, track[k]))
+        return all(abs(a-2*b+c-g*dt*dt) <= slack for a, b, c, g in zip(*track[k-1:k+2], gravity))
+
+    def energy(name, k, vertical=True):
+        """Kinetic energy in interval k, with an upper bound for the spin."""
+        start, end = tracks[name][k:k+2]
+        squared = math.dist(start, end)**2-(0. if vertical else drop(start, end)**2)
+        cosine = abs(sum(a*b for a, b in zip(turns[name][k], turns[name][k+1])))
+        return mass[name]*(max(0., squared)+(2*radius[name]*math.acos(min(1., cosine)))**2)/(2*dt*dt)
+
+    found = None
+    for name in dead:
+        if name in overlapping:
+            continue
+        track = tracks[name]
+        flying = [k for k in range(1, len(track)-1) if free(track, k)]
+        for before, after in zip(flying, flying[1:]):
+            # The last sample of the fall and the first sample of the flight.
+            last, first = before+1, after-1
+            if not 1 <= first-last <= longest or (found and last >= found[0]):
+                continue
+            falling = drop(*track[last-1:last+1])/dt+pull*dt/2
+            rising = pull*dt/2-drop(*track[first:first+2])/dt
+            if falling <= 0 or rising <= 0:
+                continue
+            elapsed = (first-last)*dt
+            impact = ((drop(track[last], track[first])+rising*elapsed+pull*elapsed**2/2) /
+                      (falling+rising+pull*elapsed))
+            impact = min(elapsed, max(0., impact))
+            falling += pull*impact
+            rising += pull*(elapsed-impact)
+            if rising <= REBOUND_LIMIT*falling+pull*settle:
+                continue
+            # A passive impact without restitution cannot turn a fall around.
+            # Only sideways motion, spin or the other bodies could pay for it.
+            members = next(group for start, stop, group in periods if start <= last < stop and name in group)
+            supply = energy(name, last-1, vertical=False)+sum(energy(other, last-1) for other in members if other != name)
+            if supply >= mass[name]*rising**2/2:
+                continue
+            below = [(math.dist(track[last], tracks[other][last])-radius[other], other) for other in members
+                     if other != name and other in dead and drop(track[last], tracks[other][last]) > 0]
+            if below and min(below)[0] <= radius[name]+falling*elapsed:
+                other = min(below)[1]
+                found = (last, f'Dynamic body {name} hit {other} at {falling:.3g} m/s and rebounded at '
+                               f'{rising:.3g} m/s although both have restitution 0',
+                         'lower the mass ratio or the drop, or use the pybullet backend', [name, other])
+    return found
+
+
 def check_trajectories(world, states, native):
     """Refuse a completed bake whose samples cannot be a rigid-body motion."""
     global LAST_VALID_FRAME
     half_extents = {b['id']: tuple(size/2 for size in _dimensions(b)) for b in native}
     tracks = {body['id']: [] for body in world['bodies']}
+    turns = {body['id']: [] for body in world['bodies']}
     for sample in states:
         for pose in sample['bodies']:
             tracks[pose['id']].append(pose['translation'])
+            turns[pose['id']].append(pose['rotation'])
     overlapping = initial_overlaps(native)
     dt, travel, periods = trajectory_motion(world, tracks, half_extents, overlapping)
     faults = [fault for fault in (static_box_crossing(native, half_extents, tracks, travel),
-                                  energy_gain(world, tracks, dt, periods, overlapping)) if fault is not None]
+                                  energy_gain(world, tracks, dt, periods, overlapping),
+                                  dead_rebound(world, half_extents, tracks, turns, dt, periods, overlapping)) if fault is not None]
     if faults:
         frame, message, advice, body_ids = min(faults, key=lambda fault: fault[0])
         LAST_VALID_FRAME = frame

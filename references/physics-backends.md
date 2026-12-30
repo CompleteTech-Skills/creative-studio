@@ -119,7 +119,9 @@ than the world schema.
 - Dynamic masses may differ by at most 20:1 across the world. Larger ratios fail
   with `PHYSICS_MASS_UNSUPPORTED`. Even within this limit, a 0.5 m box dropped
   2 m or more in Blender could rebound and fall off a 0.2 m box at ratios as low
-  as 6:1 with zero restitution. Smaller steps did not prevent it.
+  as 6:1 with zero restitution. Smaller steps did not prevent it. The
+  [check after the bake](#trajectory-check-on-a-finished-blender-bake) refuses
+  most of these runs.
 - Estimated linear travel per solver step may reach at most 2/3 of the combined
   thickness of a pair of colliders. Larger bounds fail admission with
   `PHYSICS_TIME_UNSUPPORTED`. A suggested `substeps` value accounts for all
@@ -332,10 +334,11 @@ labels the interpolation and extrapolation is rejected. See the timing guide.
 
 ## Trajectory check on a finished Blender bake
 
-Discrete Bullet steps can carry a small body across a thin slab, or return a
-bounce with more energy than the drop had, without reporting an error. After the
+Discrete Bullet steps can carry a small body across a thin slab, return a
+bounce with more energy than the drop had, or bounce a heavy body off a lighter
+one without any restitution, without reporting an error. After the
 bake, the Blender worker reads its own samples and fails the run with
-`PHYSICS_NUMERICAL_INSTABILITY` in these two cases. The error report includes
+`PHYSICS_NUMERICAL_INSTABILITY` in these three cases. The error report includes
 the last valid frame and the complete list of involved `body_ids`. The adapter
 publishes no samples or cache from a refused bake.
 
@@ -374,16 +377,28 @@ error of the positions and half extents as contact.
   If a member starts with its native collider overlapping another collider,
   the group is exempt because the solver can add energy when it pushes the
   bodies apart.
+- **Rebound without restitution:** in the same kind of world, a dynamic body fell on
+  another dynamic body, both with restitution 0, and flew off again at more than a
+  fifth of its impact speed, plus three solver steps of gravity. Bullet turns a fifth
+  of the penetration per step into separation speed, so a sound contact stays below
+  that: up to 4% of the drop height at any step size. The worker derives both speeds
+  from the free fall before and the free flight after the impact. A rebound passes if
+  sideways motion, spin or the other bodies in the contact group had enough energy to
+  cause it, or if the body started with an overlap.
 
 For a crossing, use a smaller solver step by raising `substeps`, or make the
-slab thicker. For an energy-gain refusal, lower `restitution`. Bullet multiplies
+slab thicker. For a rebound, lower the mass ratio or the drop, or use the DIRECT
+adapter. For an energy-gain refusal, lower `restitution`. Bullet multiplies
 the two contact materials' restitution values. Even with both values at 0.9,
 a drop can gain enough energy to be refused. Finer steps can suppress the
 bounce entirely ([#1033](https://github.com/CompleteTech-Skills/creative-studio/issues/1033)).
 
 The check sees output samples, not solver steps. It can miss a crossing close to a
 slab's edge or at a low frame rate, where going around was possible, and energy
-that only shows as spin or stays below the limit. Crossings of static spheres,
+that only shows as spin or stays below the limit. A rebound below its limit can still
+tip a body off a small support: with a 0.5 m box on a 0.2 m one, 3 of 56 such drops
+passed, at ratios of 6:1 and 8:1 from 3 m. A rebound also passes if it lasts less than
+about three output frames, or if damping bends the free fall. Crossings of static spheres,
 kinematic bodies and other dynamic bodies are not checked, and the DIRECT adapter
 does not run it.
 
