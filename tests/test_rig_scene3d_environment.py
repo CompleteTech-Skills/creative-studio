@@ -736,6 +736,25 @@ class GeometryTests(unittest.TestCase):
 
 
 class TerrainTests(unittest.TestCase):
+    def test_scatter_rejects_steep_footprint_corner(self):
+        class StubTerrain:
+            width=4
+            depth=4
+            def __init__(self): self.samples=[]
+            def sample(self,x,z):
+                self.samples.append((x,z))
+                slope=35 if x>=.3 and z>=.3 else 20
+                return dict(height=0,normal=[0,1,0],slope=slope)
+
+        class StubRandom:
+            def uniform(self,low,high): return 0
+
+        terrain=StubTerrain()
+        with patch('scene3d_terrain.random.Random',return_value=StubRandom()):
+            with self.assertRaisesRegex(RigError,'Impossible placement'):
+                scatter(terrain,1,seed=1,max_slope=25,retries=1,clearance=.4)
+        self.assertIn((.4,.4),terrain.samples)
+
     def test_seed_slope_and_triangle_sampling(self):
         a=Heightfield(seed=8,max_slope=10);b=Heightfield(seed=8,max_slope=10)
         self.assertEqual(a.mesh().obj(),b.mesh().obj())

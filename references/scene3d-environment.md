@@ -128,8 +128,9 @@ this places seeded cylinder props on the heightfield:
 
 The primitive is built and validated once from its bounded dimensions. Placement
 clearance comes from its actual local XZ bounds, and its lowest local Y point is
-offset to the sampled terrain surface. The footprint is passed to the scatter
-solver, so spacing, exclusions, slope, seed and retry limits apply to the full
+offset to the sampled terrain surface. The scatter solver checks slope at the
+candidate origin and the corners of a conservative square covering the prop's
+XZ bounds; spacing, exclusions, seed and retry limits also account for the full
 prop footprint. Each prop has a stable recipe-derived child ID. Node and
 aggregate triangle budgets are checked before multiplying the mesh across the
 requested scatter count; an invalid primitive, impossible layout or exhausted

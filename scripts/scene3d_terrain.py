@@ -167,8 +167,17 @@ def scatter(terrain, total, spacing=1, seed=0, max_slope=30, exclusions=(), retr
         if len(points)==total: break
         x=rng.uniform(-terrain.width/2+clearance,terrain.width/2-clearance);z=rng.uniform(-terrain.depth/2+clearance,terrain.depth/2-clearance)
         if any(a-clearance<=x<=c+clearance and b-clearance<=z<=d+clearance for a,b,c,d in exclusions): continue
-        sample=terrain.sample(x,z)
-        if sample['slope']>max_slope:continue
+        # Clearance is the radius of a conservative circle around the complete
+        # local XZ bounds. Check its centre and corners so a steep part of a
+        # prop's footprint cannot pass based only on the origin slope.
+        slope_samples=[(x,z)]
+        corner_offset=clearance
+        slope_samples.extend((x+dx,z+dz) for dx,dz in (
+            (-corner_offset,-corner_offset),(-corner_offset,corner_offset),
+            (corner_offset,-corner_offset),(corner_offset,corner_offset)))
+        samples=[terrain.sample(sx,sz) for sx,sz in slope_samples]
+        if any(sample['slope']>max_slope for sample in samples):continue
+        sample=samples[0]
         key=(math.floor(x/spacing),math.floor(z/spacing))
         if any((x-p[0])**2+(z-p[2])**2<spacing**2 for dx in (-1,0,1) for dz in (-1,0,1)
                for p in grid.get((key[0]+dx,key[1]+dz),())):continue
