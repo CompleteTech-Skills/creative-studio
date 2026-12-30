@@ -1,10 +1,10 @@
 """Create a two-dimensional kerf-slot living-hinge pattern.
 
 All dimensions and exported coordinates are millimeters. The radius estimate
-uses the outer-fiber strain model ``epsilon = t / (2 R + t)``. It assumes a
+uses the outer-fiber strain model ``epsilon = t / (2 R)``. It assumes a
 constant-thickness sheet bent to a circular neutral surface and takes the
-outer-fiber distance as half the thickness. Solving for radius gives
-``R = t * (1 / epsilon_allowable - 1) / 2``. Material strain is caller-supplied.
+outer-fiber distance as half the thickness. Solving for neutral surface radius
+gives ``R = t / (2 * epsilon_allowable)``. Material strain is caller-supplied.
 The estimate ignores slot-end stress concentration, anisotropy, temperature,
 fatigue, creep, bend direction, and manufacturing effects; it does not predict
 service life or certify a material or design.
@@ -56,19 +56,19 @@ def _number(value, name):
 
 
 def minimum_bend_radius(thickness_mm, allowable_strain):
-    """Calculate radius from ``epsilon = t / (2R + t)`` and a strain limit.
+    """Calculate neutral-surface radius from ``epsilon = t / (2R)``.
 
     The caller supplies material allowable strain as a dimensionless value in
     (0, 1]. The model assumes uniform circular bending and outer-fiber strain
-    ``t / (2R + t)``. A value of one gives its zero-radius limiting case. This
-    ignores kerf-end stress concentration, fatigue, creep, anisotropy and
-    manufacturing effects; it is not a service-life or certification result.
+    ``t / (2R)``. This ignores kerf-end stress concentration, fatigue, creep,
+    anisotropy and manufacturing effects; it is not a service-life or
+    certification result.
     """
     t = _number(thickness_mm, 'thickness')
     strain = _number(allowable_strain, 'allowable strain')
     if t <= 0 or not 0 < strain <= 1:
         raise ValueError('thickness must be positive and allowable strain must be in (0, 1]')
-    return max(0.0, t * (1.0 / strain - 1.0) / 2.0)
+    return t / (2.0 * strain)
 
 
 def living_hinge_pattern(spec: LivingHingeSpec) -> LivingHingePattern:

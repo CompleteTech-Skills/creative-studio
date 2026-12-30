@@ -82,10 +82,10 @@ class LivingHingeAcceptanceTests(unittest.TestCase):
         self.assertAlmostEqual((second_x - first_x) % 10, 5)
 
     def test_radius_uses_documented_strain_model_and_limits(self):
-        # epsilon = t / (2R + t), so R = t * (1/epsilon - 1) / 2.
+        # The neutral-surface model is epsilon = t / (2R).
         pattern = living_hinge_pattern(self.spec(thickness_mm=2, allowable_strain=0.2))
-        self.assertAlmostEqual(pattern.minimum_bend_radius_mm, 4)
-        self.assertEqual(living_hinge_pattern(self.spec(allowable_strain=1.0)).minimum_bend_radius_mm, 0)
+        self.assertAlmostEqual(pattern.minimum_bend_radius_mm, 5)
+        self.assertAlmostEqual(living_hinge_pattern(self.spec(allowable_strain=1.0)).minimum_bend_radius_mm, 1)
         self.assertGreater(living_hinge_pattern(self.spec(allowable_strain=0.1)).minimum_bend_radius_mm,
                            pattern.minimum_bend_radius_mm)
 

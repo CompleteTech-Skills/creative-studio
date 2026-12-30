@@ -118,6 +118,16 @@ def write_bvh(motion: BvhMotion, *, source_unit: str, source_basis) -> bytes:
     children = [[] for _ in joints]
     for i, joint in enumerate(joints[1:], 1):
         children[joint.parent].append(i)
+    preorder = []
+
+    def collect_preorder(index):
+        preorder.append(index)
+        for child in children[index]:
+            collect_preorder(child)
+
+    collect_preorder(0)
+    require(preorder == list(range(len(joints))), 'BVH_HEADER',
+            'Joint indices must follow hierarchy preorder.')
     scale = _UNITS[source_unit]
     lines = []
     output_size = 0

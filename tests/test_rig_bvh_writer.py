@@ -121,6 +121,25 @@ class BvhWriterTests(unittest.TestCase):
         with self.assertRaises(RigError):
             write_bvh(broken, source_unit='cm', source_basis=axis_rotation('Y', 90))
 
+    def test_rejects_joint_indices_that_are_not_hierarchy_preorder(self):
+        from dataclasses import replace
+        source = (b'HIERARCHY\nROOT Root\n{\n OFFSET 0 0 0\n CHANNELS 3 Xrotation Yrotation Zrotation\n'
+                  b' JOINT A\n {\n  OFFSET 0 1 0\n  CHANNELS 3 Xrotation Yrotation Zrotation\n'
+                  b'  JOINT C\n  {\n   OFFSET 0 1 0\n   CHANNELS 3 Xrotation Yrotation Zrotation\n  }\n }\n'
+                  b' JOINT B\n {\n  OFFSET 1 0 0\n  CHANNELS 3 Xrotation Yrotation Zrotation\n }\n}\n'
+                  b'MOTION\nFrames: 1\nFrame Time: 0.1\n0 0 0 10 0 0 0 20 0 0 30 0\n')
+        preorder_motion = read_bvh(source, source_unit='cm', source_basis=np.eye(3))
+        order = (0, 1, 3, 2)  # Root, A, B, C: B's subtree breaks preorder.
+        joints = tuple(replace(preorder_motion.joints[i],
+                               parent=(None if i == 0 else order.index(preorder_motion.joints[i].parent)))
+                       for i in order)
+        motion = replace(preorder_motion, joints=joints,
+                         translations=preorder_motion.translations[:, order],
+                         rotations=preorder_motion.rotations[:, order])
+        self.assertEqual([joint.parent for joint in motion.joints], [None, 0, 0, 1])
+        with self.assertRaises(RigError):
+            write_bvh(motion, source_unit='cm', source_basis=np.eye(3))
+
     def test_limits_fail_cleanly_before_returning_bytes(self):
         from unittest.mock import patch
         motion = self.read(*fixture())
