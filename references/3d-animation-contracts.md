@@ -4,6 +4,12 @@ Issue [#67](https://github.com/CompleteTech-Skills/creative-studio/issues/67) ad
 
 Poses of a rig are edited, blended, mirrored and stored with [`animation3d_poses`](3d-animation-poses.md).
 
+## NLA timeline and curves
+
+The separate `nla_contracts` module exposes version-one Draft 2020-12 schemas through `schemas()` for `nla-fcurve` and `nla-timeline`. `nla_animation.py capabilities` reports the available contract; `nla_animation.py validate --file FILE` checks a local JSON document and returns structured diagnostics. Validation preserves caller-owned Python values and does not sample curves, blend strips or play a timeline. The shared generated schema registry is not part of this contract module.
+
+F-curves use finite frame/value and handle coordinates, strictly increasing key frames, handle modes `AUTO_CLAMPED`, `VECTOR`, `FREE` or `ALIGNED`, and extrapolation modes `HOLD`, `CYCLE`, `CYCLE_OFFSET` or `PING_PONG`. Timelines contain ordered tracks and bounded strips with positive scale and repeat, valid ranges, blend lengths and influences. Active strips that overlap on the same track must agree on blend weight; adjacent strips and independent tracks are allowed. This is document validation only and does not define evaluated animation output.
+
 ## Run and inspect
 
 Install the optional `requirements-rig.txt` environment, then:
