@@ -63,6 +63,22 @@ rebuilds the destination index, and publishes to a new directory. Move it elsewh
 `AssetLibrary`: no absolute source path or original library is required. Original
 source files are never changed. All registered versions, dependencies, source and
 license evidence, previews, annotation history and durable events remain protected.
+The backup directory contains `backup.json`, a compact receipt with the canonical
+record snapshot, distinct blob count, canonical payload bytes, and version count.
+Keep a copy of this receipt separately when making the backup. Later, use
+`verify_backup(backup_directory, receipt)` to compare the retained receipt with
+the moved directory's `backup.json` and independently measure its canonical
+contents. The receipt may be supplied as a mapping or a path to bounded JSON.
+The check validates exact fields and types, bounds reads, and uses
+`Storage.materialize()` and its integrity checks to verify records and payloads.
+A damaged or missing canonical record/blob is reported as an integrity failure;
+a sound backup with a different snapshot is reported as a mismatch. The check
+does not repair the backup or rebuild a live index. Run
+`python scripts/asset_library_backup.py BACKUP_DIRECTORY RECEIPT.json` for the
+local command. A match shows that measured local contents agree with the supplied
+receipt; by itself it cannot prove who created the receipt or where the backup
+came from.
+
 The conservative GC only deletes verified content-addressed blobs unreachable from
 **every** committed version. There is no implicit retirement or old-version deletion;
 project pins, shared users, rollback retention and active jobs cannot lose a
