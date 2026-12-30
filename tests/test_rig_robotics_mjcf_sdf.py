@@ -7,7 +7,7 @@ from unittest import mock
 import xml.etree.ElementTree as ET
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1] / 'scripts'))
-from robotics_mjcf_sdf import Link, Joint, write_mjcf, MAX_LINKS
+from robotics_mjcf_sdf import Link, Joint, write_mjcf, read_mjcf, MAX_LINKS, MAX_DEPTH
 
 
 def rotate(q, v):
@@ -190,6 +190,109 @@ class MjcfWriterTests(unittest.TestCase):
         with self.assertRaises(ValueError): write_mjcf(link)
         link = self.arm(); link.children = [Link(str(i), (0, 0, 0), (0, 0, 0, 1), 1, (1, 1, 1)) for i in range(MAX_LINKS)]
         with self.assertRaises(ValueError): write_mjcf(link)
+
+
+class MjcfReaderTests(unittest.TestCase):
+    def fixture(self):
+        s = math.sqrt(0.5)
+        tip = Link('tip', (-0.3, 0.6, 0.2), (0.5, 0.5, 0.5, 0.5), 1.4,
+                   (1.2, 1.5, 1.8), (0.2, -0.1, 0.4),
+                   Joint('slide_tip', 'slide', (1, 2, -1), (0.1, 0.2, -0.3), (-0.25, 0.75)))
+        arm = Link('arm', (0.8, -0.2, 0.5), (s, 0, 0, s), 2.0,
+                   (2.0, 2.5, 3.0), (-0.2, 0.3, 0.1),
+                   Joint('hinge_arm', 'hinge', (0, 1, 1), (0.2, -0.1, 0.3), (-0.8, 1.1)), [tip])
+        return Link('base', (0.4, 0.7, -0.2), (0.5, 0.5, -0.5, 0.5), 3.0,
+                    (3.0, 3.5, 4.0), (0.1, 0.2, -0.3), None, [arm])
+
+    def test_nested_rotated_hinge_slide_round_trip(self):
+        original = self.fixture()
+        restored = read_mjcf(write_mjcf(original))
+        self.assertEqual([n.name for n in (restored, restored.children[0], restored.children[0].children[0])],
+                         ['base', 'arm', 'tip'])
+        original_nodes = [original, original.children[0], original.children[0].children[0]]
+        restored_nodes = [restored, restored.children[0], restored.children[0].children[0]]
+        for before, after in zip(original_nodes, restored_nodes):
+            with self.subTest(link=before.name):
+                for expected, actual in zip(before.translation, after.translation):
+                    self.assertAlmostEqual(expected, actual, delta=1e-12)
+                # Quaternion sign is immaterial; compare the absolute dot product.
+                dot = abs(sum(a*b for a, b in zip(before.rotation, after.rotation)))
+                self.assertAlmostEqual(dot, 1.0, delta=1e-10)
+                self.assertAlmostEqual(before.mass, after.mass, delta=1e-12)
+                for expected, actual in zip(before.inertia, after.inertia):
+                    self.assertAlmostEqual(expected, actual, delta=1e-12)
+                for expected, actual in zip(before.center, after.center):
+                    self.assertAlmostEqual(expected, actual, delta=1e-12)
+                if before.joint is not None:
+                    self.assertEqual(before.joint.kind, after.joint.kind)
+                    self.assertEqual(before.joint.name, after.joint.name)
+                    # The writer serializes a unit axis, so compare direction.
+                    axis_length = math.sqrt(sum(value * value for value in before.joint.axis))
+                    for expected, actual in zip((value / axis_length for value in before.joint.axis), after.joint.axis):
+                        self.assertAlmostEqual(expected, actual, delta=1e-12)
+                    for expected, actual in zip(before.joint.position, after.joint.position):
+                        self.assertAlmostEqual(expected, actual, delta=1e-12)
+                    for expected, actual in zip(before.joint.limits, after.joint.limits):
+                        self.assertAlmostEqual(expected, actual, delta=1e-12)
+
+        # Independently transform each center through its complete parent chain.
+        def centers(root):
+            found = {}
+            def walk(node, parent_pos, parent_rot):
+                x1, y1, z1, w1 = parent_rot
+                x2, y2, z2, w2 = node.rotation
+                q_xyzw = (w1*x2+x1*w2+y1*z2-z1*y2, w1*y2-x1*z2+y1*w2+z1*x2,
+                          w1*z2+x1*y2-y1*x2+z1*w2, w1*w2-x1*x2-y1*y2-z1*z2)
+                q = (q_xyzw[3], q_xyzw[0], q_xyzw[1], q_xyzw[2])
+                pdelta = rotate((parent_rot[3], *parent_rot[:3]), node.translation)
+                p = tuple(parent_pos[i]+pdelta[i] for i in range(3))
+                cdelta = rotate(q, node.center)
+                found[node.name] = tuple(p[i]+cdelta[i] for i in range(3))
+                if node.joint is not None:
+                    jdelta = rotate(q, node.joint.position)
+                    found[node.name + ':joint'] = tuple(p[i]+jdelta[i] for i in range(3))
+                for child in node.children:
+                    walk(child, p, q_xyzw)
+            walk(root, (0, 0, 0), (0, 0, 0, 1))
+            return found
+        expected, actual = centers(original), centers(restored)
+        for name in expected:
+            for e, a in zip(expected[name], actual[name]):
+                self.assertAlmostEqual(e, a, delta=1e-5)
+
+    def test_reader_rejects_malformed_values_duplicate_names_and_features(self):
+        valid = write_mjcf(self.fixture())
+        root_pos = ET.fromstring(valid).find('./worldbody/body').get('pos')
+        cases = [
+            valid.replace(f'pos="{root_pos}"', 'pos="nan 0 0"', 1),
+            valid.replace('mass="3"', 'mass="oops"'),
+            valid.replace('<compiler angle="radian" />', '<compiler angle="degree" />'),
+            valid.replace('</mujoco>', '<extension /></mujoco>'),
+        ]
+        for xml in cases:
+            with self.subTest(xml=xml[:90]), self.assertRaises(ValueError):
+                read_mjcf(xml)
+        duplicate = valid.replace('name="tip"', 'name="arm"')
+        with self.assertRaisesRegex(ValueError, 'duplicate'):
+            read_mjcf(duplicate)
+
+    def test_reader_rejects_dtd_and_resource_bounds(self):
+        with self.assertRaises(ValueError):
+            read_mjcf('<!DOCTYPE mujoco [<!ENTITY x "boom">]><mujoco>&x;</mujoco>')
+        with self.assertRaises(ValueError):
+            read_mjcf(' ' * (1024 * 1024 + 1))
+        deep = '<mujoco><worldbody>' + '<body name="b" pos="0 0 0" quat="1 0 0 0">' * (MAX_DEPTH + 1) + '</body>' * (MAX_DEPTH + 1) + '</worldbody></mujoco>'
+        with self.assertRaises(ValueError):
+            read_mjcf(deep)
+        bodies = ''.join(f'<body name="b{i}" pos="0 0 0" quat="1 0 0 0"><inertial pos="0 0 0" quat="1 0 0 0" mass="1" diaginertia="1 1 1" /></body>' for i in range(MAX_LINKS + 1))
+        oversized = '<mujoco><compiler angle="radian" /><worldbody><body name="root" pos="0 0 0" quat="1 0 0 0"><inertial pos="0 0 0" quat="1 0 0 0" mass="1" diaginertia="1 1 1" />' + bodies + '</body></worldbody></mujoco>'
+        with self.assertRaises(ValueError):
+            read_mjcf(oversized)
+
+    def test_reader_reuses_principal_moment_validation(self):
+        xml = write_mjcf(self.fixture()).replace('diaginertia="3 3.5 4"', 'diaginertia="1 1 3"', 1)
+        with self.assertRaisesRegex(ValueError, 'principal moments'):
+            read_mjcf(xml)
 
 
 if __name__ == '__main__': unittest.main()
