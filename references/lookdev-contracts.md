@@ -29,7 +29,7 @@ Current delivery status reports recovered original Milo/Luma transport bytes and
 | `material-instance3d` | Exact base version plus typed whole-property surface overrides |
 | `material-variant3d` | Reusable derived material with optional alternate graph |
 | `texture3d` | Exact original file bytes, dimensions, encoding, role, wrap/filter and normal convention |
-| `material-graph3d` | Bounded typed nodes, socket links, surface output and cycle detection; graph execution is deferred |
+| `material-graph3d` | Bounded typed nodes, socket links, surface output and cycle detection; the supported offline CPU value evaluator is documented in [typed graph evaluation](lookdev-graph.md) |
 | `light3d` | Point/directional/spot/area/environment definitions with typed intensity and geometry |
 | `lighting-rig3d` | Exact reusable light references |
 | `look3d` | Exact material/light/quality references plus identity/style snapshot hashes and explicit color management |
@@ -89,3 +89,5 @@ print(library.effective_material(ref))
 ## Requirement-to-test traceability
 
 `tests/test_lookdev_contracts.py` exercises every kind through generated schema and runtime roundtrip; exact-byte dependency closure; missing content and wrong hashes/versions/kinds/paths; immutable nested inheritance and effective hashing; typed overrides/conflicts; valid and malformed socket graphs/cycles; physical range/unit/angle/rotation/color constraints; portable paths and case/Unicode aliases; numeric/JSON/allocation bounds; explicit unsupported-feature behavior; import isolation; schema drift; and the real CLI workflow. Legacy style, production-contract, schema and compatibility suites verify the unchanged owners. Actual command outputs are summarized in the PR and retained validation record; renderer acceptance is deliberately not inferred from contract tests.
+
+`tests/test_lookdev_graph.py` covers CPU evaluation of mixed colors, shared inputs, inherited graph selection, multiply/clamp arithmetic, work bounds, missing texture samples, and preservation of registered source bytes. These checks establish evaluator semantics only; they do not validate a renderer or bake.
