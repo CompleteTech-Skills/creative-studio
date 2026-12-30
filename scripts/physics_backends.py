@@ -493,7 +493,7 @@ def _rss(pid):
     return 0
 
 
-def _tree_size(*roots):
+def _tree_size(*roots, file_bytes=None):
     total = 0
     count = 0
     walks = (os.walk(root, followlinks=False) for root in roots)
@@ -508,6 +508,8 @@ def _tree_size(*roots):
                 # Final inventory verification runs after the process exits.
                 continue
             require(stat.S_ISREG(info.st_mode), 'PHYSICS_WORKER_OUTPUT', 'Worker produced an unexpected nonregular file.')
+            require(file_bytes is None or info.st_size <= file_bytes,
+                    'PHYSICS_RESOURCE_LIMIT', 'Worker file exceeded the configured per-file output cap.', category='resource-exhaustion')
             total += info.st_size
             count += 1
             require(count <= MAX_FILES + 32, 'PHYSICS_RESOURCE_LIMIT', 'Worker file count exceeds admission.', category='resource-exhaustion')
@@ -661,7 +663,8 @@ def _slot(slot_root=None):
 
 
 def _run_process(command, root, *, memory_bytes, output_bytes, timeout=None, deadline=None,
-                 cancel_token=None, progress=None, label='simulation', slot_root=None, environment_root=None):
+                 cancel_token=None, progress=None, label='simulation', slot_root=None, environment_root=None,
+                 file_bytes=None):
     stdout = root / (label + '-stdout.log')
     stderr = root / (label + '-stderr.log')
     start = time.monotonic()
@@ -672,8 +675,8 @@ def _run_process(command, root, *, memory_bytes, output_bytes, timeout=None, dea
 
     def output_size():
         if environment_root is None or environment_root == root:
-            return _tree_size(root)
-        return _tree_size(root, environment_root)
+            return _tree_size(root, file_bytes=file_bytes)
+        return _tree_size(root, environment_root, file_bytes=file_bytes)
 
     def check_deadline():
         if cancel_token is not None and cancel_token.is_set():

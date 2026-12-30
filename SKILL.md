@@ -131,6 +131,7 @@ Read [3D foundations](references/3d-foundations.md) before writing versioned 3D 
 - **Cloth patterns:** `python scripts/cloth_pattern.py validate --file FILE`; see [cloth pattern contracts](references/cloth-pattern-contracts.md).
 - [Studio gaffer rigs](references/lookdev-gaffer.md) size and power lights from world bounds.
 - [Generate HDR environments](references/lookdev-hdri.md).
+- [Mantaflow liquid demo and limits](references/physics-liquid.md).
 - See [Render3D image verification](references/render3d-verification.md) for independent PNG and EXR checks and their evidence limits.
 - [Archive and restore Render3D deliveries](references/render3d-archives.md).
 
