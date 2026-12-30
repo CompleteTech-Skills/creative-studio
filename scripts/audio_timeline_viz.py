@@ -37,6 +37,7 @@ SPECTRUM_WINDOW = 1024
 SPECTRUM_BANDS = 48
 SPECTRUM_FLOOR_DB = -72.0
 MAX_SPECTROGRAM_CELLS = 300_000
+SPECTRUM_REFERENCE_POWER = ((SPECTRUM_WINDOW - 1) / 4) ** 2
 
 
 def _fraction(value):
@@ -161,6 +162,7 @@ def _spectrogram(raw, frames, channels, size, rate, width):
         hi = min(window // 2, max(lo, math.floor(edges[band + 1] * window / rate)))
         bin_groups.append(range(lo, hi + 1))
     result = [[0.0] * bands for _ in range(width)]
+    received_window = [False] * width
     hop, stride = window // 4, size * channels
     scale = 1 << (size * 8 - 1)
     hann = [0.5 - 0.5 * math.cos(2 * math.pi * i / (window - 1)) for i in range(window)]
@@ -179,6 +181,7 @@ def _spectrogram(raw, frames, channels, size, rate, width):
         spectra = [_fft(samples) for samples in channel_samples]
         center = min(frames - 1, max(0, start + window // 2))
         x = min(width - 1, round(center * width / frames))
+        received_window[x] = True
         for band, bins in enumerate(bin_groups):
             energy = max((sum(real[k] ** 2 + imag[k] ** 2 for real, imag in spectra)
                           for k in bins), default=0.0)
@@ -186,7 +189,7 @@ def _spectrogram(raw, frames, channels, size, rate, width):
     # A window is held until the next center, keeping every timeline pixel filled.
     prev = [0.0] * bands
     for x in range(width):
-        if any(result[x]):
+        if received_window[x]:
             prev = result[x]
         else:
             result[x] = prev.copy()
@@ -197,7 +200,7 @@ def _heat_color(power):
     # Reference is one full-scale peak sine per channel; summed channels can
     # exceed 0 dBFS, so saturate at the bright end of the display scale.
     db = SPECTRUM_FLOOR_DB if power <= 0 else max(SPECTRUM_FLOOR_DB, min(0.0,
-        10 * math.log10(power / (SPECTRUM_WINDOW ** 2 / 4))))
+        10 * math.log10(power / SPECTRUM_REFERENCE_POWER)))
     value = round(18 + 237 * (db - SPECTRUM_FLOOR_DB) / -SPECTRUM_FLOOR_DB)
     return (value, value, value)
 
@@ -206,13 +209,16 @@ def render(path, *, beats=(), shots=(), fps=Fraction(24), width=1000, height=240
     """Render waveform by default or a log spectrogram (full-scale peak sine
     reference, summed channels saturating at 0 dBFS,
     -72 dBFS floor, 40 Hz to min(20 kHz, Nyquist), zero-padded 1024-frame
-    Hann windows with 75% overlap for short clips and boundaries).
+    Hann windows with 75% overlap for short clips and boundaries. Spectrogram
+    mode requires height >= 178 so all 48 frequency bands have a row.
     """
     if mode not in ('waveform', 'spectrogram'):
         raise ValueError('mode must be waveform or spectrogram')
     if (type(width) is not int or type(height) is not int or
             not 200 <= width <= 4096 or not 160 <= height <= 2048 or width * height > MAX_PIXELS):
         raise ValueError('canvas dimensions exceed limits')
+    if mode == 'spectrogram' and height < 178:
+        raise ValueError('spectrogram mode requires height of at least 178')
     fps = _fraction(fps)
     if fps <= 0 or fps > 1000:
         raise ValueError('fps must be positive and at most 1000')
@@ -323,7 +329,7 @@ def render(path, *, beats=(), shots=(), fps=Fraction(24), width=1000, height=240
                  center - round(low * amplitude / scale), WAVE_COLOR)
     else:
         spectrum, edges = _spectrogram(raw, frames, channels, size, rate, right - left + 1)
-        rows = min(SPECTRUM_BANDS, max(1, height - 130))
+        rows = SPECTRUM_BANDS
         top, bottom = 90, height - 40
         row_height = max(1, (bottom - top) // rows)
         for band in range(rows):

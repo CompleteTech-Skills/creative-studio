@@ -33,7 +33,8 @@ class SpectrogramTests(unittest.TestCase):
             out.writeframes(struct.pack('<' + 'h' * len(samples), *samples))
 
     def render(self, **options):
-        return viz.render(self.wav, mode='spectrogram', width=360, height=200, **options)
+        height = options.pop('height', 200)
+        return viz.render(self.wav, mode='spectrogram', width=360, height=height, **options)
 
     def cells(self, svg):
         root = ET.fromstring(svg)
@@ -78,6 +79,33 @@ class SpectrogramTests(unittest.TestCase):
                             for a, b in zip(impulse_cells, silent_cells)))
         impulse_image = Image.open(io.BytesIO(impulse_png)).convert('RGB')
         self.assertNotEqual(impulse_image.tobytes(), silence_image.tobytes())
+
+    def test_silent_tail_returns_to_floor_after_tone(self):
+        self.make_wav(self.tone(512, 2048) + [0] * 6144)
+        svg, _ = self.render()
+        _, cells = self.cells(svg)
+        tail = [cell for cell in cells if int(cell.get('x')) == 280]
+        self.assertEqual(len(tail), viz.SPECTRUM_BANDS)
+        self.assertEqual({cell.get('fill') for cell in tail}, {'#121212'})
+
+    def test_full_scale_bin_centered_sine_reaches_zero_db_reference(self):
+        self.make_wav(self.tone(512, 4096, amplitude=32767))
+        svg, _ = self.render()
+        _, cells = self.cells(svg)
+        peak = self.strongest_frequency(cells, 180)
+        self.assertLess(abs(math.log2(float(peak.get('data-frequency')) / 512)), 0.3)
+        self.assertEqual(peak.get('fill'), '#ffffff')
+
+    def test_minimum_spectrogram_height_keeps_all_frequency_bands(self):
+        self.make_wav(self.tone(512, 4096))
+        svg, png = self.render(height=178)
+        _, cells = self.cells(svg)
+        self.assertEqual(len(cells), 281 * viz.SPECTRUM_BANDS)
+        self.assertEqual(len({cell.get('data-frequency') for cell in cells}),
+                         viz.SPECTRUM_BANDS)
+        self.assertEqual(Image.open(io.BytesIO(png)).size, (360, 178))
+        with self.assertRaisesRegex(ValueError, 'height of at least 178'):
+            self.render(height=160)
 
     def test_alternating_bands_have_expected_log_frequency_peaks(self):
         rate = 8192
