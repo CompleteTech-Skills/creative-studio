@@ -130,6 +130,15 @@ import studio_pack_measurements
         with self.assertRaisesRegex(ValueError, 'no visible pixels'):
             self.measure([self.character(Image.new('RGBA', (24, 16)))], [self.fake_rig()])
 
+    def test_empty_profile_and_rig_paths_are_rejected(self):
+        for key in ('profile', 'rig_root'):
+            for value in ('', '   '):
+                with self.subTest(key=key, value=value):
+                    record = {**self.character(), key: value}
+                    with mock.patch.object(measurements, '_load_rig', return_value=self.fake_rig()):
+                        with self.assertRaisesRegex(ValueError, key):
+                            measurements.measure_pack([record])
+
     def test_hidden_rgb_and_unused_cells_do_not_change_visible_metrics(self):
         clean = self.measure([self.character()])[0]['metrics']
         hidden = self.measure([self.character(atlas(hidden_rgb=(7, 19, 31)))])[0]['metrics']

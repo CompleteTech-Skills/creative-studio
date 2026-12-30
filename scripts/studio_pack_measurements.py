@@ -56,9 +56,16 @@ def _load_rig(root):
     return load_rig(root)
 
 
+def _explicit_path(value, name):
+    if (not isinstance(value, (str, Path))
+            or (isinstance(value, str) and not value.strip())):
+        raise ValueError(f'{name} must be an explicitly provided nonempty path')
+
+
 def _metrics(atlas, profile, reference_palette, rig_root):
-    if profile is None:
-        raise ValueError('profile must be explicitly provided')
+    if not isinstance(profile, dict):
+        _explicit_path(profile, 'profile')
+    _explicit_path(rig_root, 'rig_root')
     profile_data = load_profile(profile)
     layout = profile_data['layout']
     cell_width, cell_height = layout['cell_width'], layout['cell_height']
