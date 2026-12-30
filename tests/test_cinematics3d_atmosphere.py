@@ -18,7 +18,7 @@ def channel(*values):
 
 
 def make_fixture(points, *, camera=(0, 0, 0), alpha='straight', density=.2,
-                 hidden=False, enabled=True, scope='scene'):
+                 hidden=False, with_visibility=False, enabled=True, scope='scene'):
     """Make metric depth from scene positions and the selected camera position."""
     distances = [math.dist(camera, point) for point in points]
     if hidden:
@@ -28,13 +28,16 @@ def make_fixture(points, *, camera=(0, 0, 0), alpha='straight', density=.2,
     if alpha == 'premultiplied':
         rgb = [(r * a, g * a, b * a, a) for r, g, b, a in rgb]
     layout = {'beauty': ('rgba', ('R', 'G', 'B', 'A')),
-              'distance': ('depth', ('Z',)), 'coverage': ('matte', ('M',))}
+              'distance': ('depth', ('Z',))}
+    if hidden or with_visibility:
+        layout['coverage'] = ('matte', ('M',))
     buffers = {}
     values = {
         'beauty': dict(zip(('R', 'G', 'B', 'A'), (channel(*(p[i] for p in rgb)) for i in range(4)))),
         'distance': {'Z': channel(*distances)},
-        'coverage': {'M': channel(*([1.0] * (count - 1) + ([0.0] if hidden else [])))},
     }
+    if hidden or with_visibility:
+        values['coverage'] = {'M': channel(*([1.0] * (count - 1) + ([0.0] if hidden else [1.0])))}
     for name, (kind, _) in layout.items():
         buffers[name] = {'kind': kind, 'width': count, 'height': 1,
                          'camera': 'cam', 'frame': 1, 'view_layer': 'main',
@@ -76,7 +79,7 @@ class CinematicsAtmosphereTests(unittest.TestCase):
         result, _, buffers = self.run_haze([(0, 0, 4)], density=0, alpha='premultiplied')
         self.assertEqual(tuple(result[0, 0]), tuple([buffers['beauty']['channels'][c][0]
                                                     for c in ('R', 'G', 'B', 'A')]))
-        layout, buffers, effect, _ = make_fixture([(0, 0, 4)], alpha='premultiplied')
+        layout, buffers, effect, _ = make_fixture([(0, 0, 4)], alpha='premultiplied', with_visibility=True)
         buffers['coverage']['channels']['M'][0] = .25
         effect['operation']['parameters']['density_per_meter'] = .8
         out = atmosphere.apply_depth_atmosphere(render(1, 1), effect, layout, buffers,
@@ -104,6 +107,11 @@ class CinematicsAtmosphereTests(unittest.TestCase):
         bad_buffers['distance'] = dict(buffers['distance'], kind='scalar')
         with self.assertRaises(ValueError):
             atmosphere.apply_depth_atmosphere(render(1, 1), effect, bad_layout, bad_buffers,
+                scatter_rgb=(0, 0, 0), budget_bytes=100_000)
+        layout, buffers, effect, _ = make_fixture([(0, 0, 2)])
+        buffers['distance']['width'] = 2
+        with self.assertRaises(ValueError):
+            atmosphere.apply_depth_atmosphere(render(1, 1), effect, layout, buffers,
                 scatter_rgb=(0, 0, 0), budget_bytes=100_000)
         effect['scope'] = 'object'
         with self.assertRaises(ValueError):
