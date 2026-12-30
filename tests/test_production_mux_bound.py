@@ -50,7 +50,7 @@ class MuxInputBoundTests(unittest.TestCase):
     def test_duration_bounds_manifest_sequence_at_rational_and_integer_rates(self):
         for fps in ("30000/1001", "24/1"):
             with self.subTest(fps=fps), tempfile.TemporaryDirectory() as temporary:
-                root = self.make_render(temporary, fps)
+                root = self.make_render(Path(temporary).resolve(), fps)
                 target = root / "review.mp4"
                 target.write_bytes(b"keep existing movie")
                 with patch("production_render.subprocess.run",
@@ -71,7 +71,7 @@ class MuxInputBoundTests(unittest.TestCase):
     def test_probe_extra_frame_refuses_publication_and_preserves_existing_movie(self):
         fps = "30000/1001"
         with tempfile.TemporaryDirectory() as temporary:
-            root = self.make_render(temporary, fps)
+            root = self.make_render(Path(temporary).resolve(), fps)
             target = root / "review.mp4"
             target.write_bytes(b"keep existing movie")
             with patch("production_render.subprocess.run",
