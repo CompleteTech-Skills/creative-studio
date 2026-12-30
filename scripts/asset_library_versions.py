@@ -683,7 +683,11 @@ def _native_reference_closure(document, records):
         item = pending.pop(); visited += 1
         if visited > 100000: fail('MIGRATION', 'Native reference graph exceeds migration budget.')
         if isinstance(item, dict):
-            for path_key, hash_key in [('path', 'sha256'), ('receipt_path', 'receipt_sha256')]:
+            for path_key, hash_key in [('path', 'sha256'), ('receipt_path', 'receipt_sha256'),
+                                       ('roundtrip_path', 'roundtrip_sha256')]:
+                if (path_key == 'roundtrip_path'
+                        and (path_key in item) != (hash_key in item)):
+                    fail('MIGRATION', 'A native roundtrip reference must include both path and digest.')
                 if path_key in item and hash_key in item:
                     path = item[path_key]
                     if not isinstance(path, str) or path not in records or records[path]['sha256'] != item[hash_key]:
