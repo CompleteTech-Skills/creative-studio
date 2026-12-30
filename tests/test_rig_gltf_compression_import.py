@@ -117,6 +117,24 @@ class QuantizationPredecodeTests(unittest.TestCase):
         with self.assertRaises(RigError):
             self.convert(_glb(doc, binary))
 
+    def test_rejects_quantized_position_with_sparse_overrides(self):
+        dense = np.array([[0, 0, 0], [1, 0, 0], [0, 1, 0]], dtype='<i2').tobytes()
+        binary = dense + b'\x01\0' + np.array([2, 3, 4], dtype='<i2').tobytes()
+        doc = _document(binary)
+        doc['bufferViews'].extend([
+            dict(buffer=0, byteOffset=len(dense), byteLength=1),
+            dict(buffer=0, byteOffset=len(dense) + 2, byteLength=6),
+        ])
+        doc['accessors'] = [dict(
+            bufferView=0, componentType=5122, count=3, type='VEC3',
+            sparse=dict(count=1,
+                        indices=dict(bufferView=1, componentType=5121),
+                        values=dict(bufferView=2)),
+        )]
+        with self.assertRaises(RigError) as caught:
+            self.convert(_glb(doc, binary))
+        self.assertEqual(caught.exception.report['code'], 'RIG_GLTF_SPARSE')
+
     def test_rejects_excessive_declared_count_before_expansion(self):
         binary = np.array([[0, 0, 0]], dtype='<i2').tobytes()
         doc = _document(binary)

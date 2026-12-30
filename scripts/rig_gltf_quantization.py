@@ -143,6 +143,8 @@ def predecode_quantization(source: str | Path, destination: str | Path, limits: 
     expansion = 0
     for accessor_index in targets:
         accessor = accessors[accessor_index]
+        require('sparse' not in accessor, 'RIG_GLTF_SPARSE',
+                'Quantized accessors with sparse overrides are not supported by predecode.')
         count = accessor.get('count')
         width = {'SCALAR': 1, 'VEC2': 2, 'VEC3': 3, 'VEC4': 4}.get(accessor.get('type'))
         require(type(count) is int and width is not None and count > 0 and count <= limits['vertices'],
