@@ -60,6 +60,15 @@ class NlaContractTests(unittest.TestCase):
         self.assertIs(validate_contract(doc), doc)
         self.assertEqual(doc, before)
 
+    def test_strip_limit_applies_per_track(self):
+        tracks = []
+        for track_index in range(2):
+            strips = [strip(frame, frame + 1) for frame in range(3000)]
+            tracks.append(dict(id=f'track-{track_index}', strips=strips))
+        doc = timeline(tracks)
+        self.assertTrue(Draft202012Validator(schemas()['nla-timeline.schema.json']).is_valid(doc))
+        self.assertIs(validate_contract(doc), doc)
+
     def test_fcurve_keys_are_strictly_ordered(self):
         self.reject(fcurve([key(1, 0), key(1, 2)]))
         self.reject(fcurve([key(2, 0), key(1, 2)]))

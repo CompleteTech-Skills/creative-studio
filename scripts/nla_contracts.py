@@ -74,14 +74,14 @@ def validate_contract(value):
             previous = key['frame']
         return value
     seen = set()
-    strip_count = 0
     for ti, track in enumerate(value['tracks']):
         _bad(track['id'] not in seen, 'NLA_TRACK_ID', 'Track IDs must be unique.', f'/tracks/{ti}/id')
         seen.add(track['id'])
         active = []
+        strip_count = 0
         for si, strip in enumerate(track['strips']):
             strip_count += 1
-            _bad(strip_count <= MAX_STRIPS, 'NLA_LIMIT', 'Timeline has too many strip records.', f'/tracks/{ti}/strips/{si}')
+            _bad(strip_count <= MAX_STRIPS, 'NLA_LIMIT', 'Track has too many strip records.', f'/tracks/{ti}/strips/{si}')
             where = f'/tracks/{ti}/strips/{si}'
             start, end = strip['start_frame'], strip['end_frame']
             _bad(end > start, 'NLA_STRIP_RANGE', 'Strip end_frame must be after start_frame.', where)
