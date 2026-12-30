@@ -112,6 +112,11 @@ class Animation3DIKConstraintTests(unittest.TestCase):
         target = self.constraint(target={'kind': 'bone', 'actor_id': 'other', 'bone_id': 'b2'})
         with self.assertRaises(RigError):
             evaluate_ik_constraint(self.rig, self.pose, target, 5)
+        conflicting_targets = self.constraint(target={
+            'kind': 'bone', 'actor_id': 'other', 'bone_id': 'b2', 'property': 'translation'})
+        with self.assertRaises(RigError) as raised:
+            evaluate_ik_constraint(self.rig, self.pose, conflicting_targets, 5)
+        self.assertEqual(raised.exception.report['code'], 'ANIMATION_IK_TARGET')
         partial = evaluate_ik_constraint(self.rig, self.pose, self.constraint(weight=.5), 5)
         self.assertTrue(partial['applied'])
         self.assertGreater(partial['residual_m'], 0.)

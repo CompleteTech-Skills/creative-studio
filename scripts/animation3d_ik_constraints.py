@@ -22,6 +22,8 @@ def _endpoint(rig, pose, bone):
 
 
 def _target_position(rig, pose, record):
+    _fail(not ('target_position' in record and 'target' in record),
+          'ANIMATION_IK_TARGET', 'IK must use either target_position or target, not both.')
     if 'target_position' in record:
         # The contract's vec3 is an explicit native world-space position.
         return np.asarray(record['target_position'], dtype=float)
