@@ -3,10 +3,11 @@
 Every pair of segments from distinct wires is checked, including endpoints.
 Circular bundles use their centreline distance and summed radii. Ribbon runs
 use an oriented rectangular cross-section. A closest-point projection gives a
-conservative cross-section envelope: ``intersection`` means the centerlines
-or the envelope overlap; ``warning`` means only the requested clearance band
-is entered. Ribbon envelope overlap is conservative and should be confirmed
-with a more detailed geometric review when it matters. Pair work is bounded.
+conservative cross-section envelope. ``intersection`` means the centerlines
+touch or cross, or two circular bundles' radii overlap. ``warning`` means a
+ribbon envelope overlaps or the requested clearance band is entered. Ribbon
+envelope overlap is conservative and should be confirmed with a more detailed
+geometric review when it matters. Pair work is bounded.
 """
 import math
 
@@ -138,8 +139,8 @@ def check_clearance(runs, required_clearance_m=0, max_pairs=MAX_PAIRS):
     ``min_separation_m`` is between centerlines. ``required_clearance_m`` is
     the requested surface-to-surface gap. Circular bundles are classified
     exactly by their radii. Ribbon cross-sections use their oriented support
-    envelope at the closest-point direction; that can conservatively flag an
-    intersection and is called out in the module documentation.
+    envelope at the closest-point direction; envelope overlap is reported as a
+    warning and is called out in the module documentation.
     """
     required = _number(required_clearance_m, 'required clearance')
     if required < 0:

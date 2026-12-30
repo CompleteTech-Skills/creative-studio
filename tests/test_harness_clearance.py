@@ -4,6 +4,7 @@ import sys
 import unittest
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1] / 'scripts'))
+import harness_clearance
 from harness_clearance import check_clearance
 
 
@@ -18,6 +19,15 @@ def pair_report(reports, first, second):
 
 
 class HarnessClearanceTests(unittest.TestCase):
+    def test_documentation_matches_intersection_and_warning_statuses(self):
+        module_doc = ' '.join(harness_clearance.__doc__.split())
+        function_doc = ' '.join(check_clearance.__doc__.split())
+        self.assertIn('centerlines touch or cross', module_doc)
+        self.assertIn("two circular bundles' radii overlap", module_doc)
+        self.assertIn('ribbon envelope overlaps', module_doc)
+        self.assertIn('warning', function_doc)
+        self.assertIn('envelope overlap is reported as a warning', function_doc)
+
     def test_crossing_inside_segments_with_distant_endpoints(self):
         reports = check_clearance([
             wire('east-west', [(-2, 0, 0), (2, 0, 0)], .05),
