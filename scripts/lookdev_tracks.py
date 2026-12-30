@@ -57,7 +57,10 @@ def _validate_frame(frame):
 
 def evaluate_track(track, frame):
     _validate_frame(frame)
-    track=validate_track(track)
+    return _sample_track(validate_track(track), frame)
+
+
+def _sample_track(track, frame):
     keys=track['keys']
     if frame<=keys[0]['frame']:return deepcopy(keys[0]['value'])
     if frame>=keys[-1]['frame']:return deepcopy(keys[-1]['value'])
@@ -82,6 +85,25 @@ def evaluate_track(track, frame):
         require(all(x>=0 for x in result) and (len(result)==3 or result[3]<=1),
                 'LOOKDEV_TRACK_RANGE','Authored cubic curve leaves scene-linear RGB/alpha bounds; revise its derivatives.')
     return result[0] if kind=='scalar' else result
+
+
+def _validate_binding(path, track, authored):
+    require(path[0] not in ('schema_version', 'sha256'), 'LOOKDEV_TRACK',
+            'Root state metadata is reserved.')
+    kind = track['property']
+    if kind == 'scalar':
+        require(type(authored) in (int, float), 'LOOKDEV_TRACK',
+                'Scalar track requires an authored number.')
+    elif kind == 'discrete':
+        authored_type = type(authored)
+        require(authored_type in (str, bool) and
+                all(type(key['value']) is authored_type for key in track['keys']),
+                'LOOKDEV_TRACK', 'Discrete keys must match the authored Boolean or string type.')
+    else:
+        dimension = len(track['keys'][0]['value'])
+        require(isinstance(authored, (list, tuple)) and len(authored) == dimension and
+                all(type(component) in (int, float) for component in authored),
+                'LOOKDEV_TRACK', 'Track requires an authored numeric sequence with matching dimensions.')
 
 
 def evaluate_state(base, tracks, frame, *, locks=()):
@@ -117,12 +139,16 @@ def evaluate_state(base, tracks, frame, *, locks=()):
             target[part] = target[part].copy()
             target = target[part]
         require(isinstance(target,dict) and path[-1] in target,'LOOKDEV_TRACK','Unknown authored property.')
-        value=evaluate_track(entry['track'],frame)
-        if any(tuple(p) == key[:len(p)] or key == tuple(p[:len(key)]) for p in locks):
-            require(canonical_bytes(value) == canonical_bytes(target[path[-1]]),
+        authored = target[path[-1]]
+        track = validate_track(entry['track'])
+        value = _sample_track(track, frame)
+        locked = any(tuple(p) == key[:len(p)] or key == tuple(p[:len(key)]) for p in locks)
+        if locked:
+            require(canonical_bytes(value) == canonical_bytes(authored),
                     "LOOKDEV_CONTINUITY_LOCK", "Animated property violates continuity lock.")
-            continue
-        target[path[-1]] = value
+        _validate_binding(key, track, authored)
+        if not locked:
+            target[path[-1]] = tuple(value) if isinstance(authored, tuple) else value
     refresh_state_color(base, result, digest_locked=any(tuple(p) == ("color", "sha256") for p in locks))
     finite_json(result)
     if has_digest:

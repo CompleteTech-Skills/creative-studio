@@ -9,17 +9,16 @@ from __future__ import annotations
 from copy import deepcopy
 from functools import lru_cache
 import math
-import unicodedata
 
 from animation3d_time import MAX_FRAMES, TICKS_PER_FRAME, rate
 from rig_contracts import arr, obj, ref
-from rig_errors import RigError, finite_json, portable_name, require
+from rig_errors import RigError, finite_json, require
+from _vector2d_shared import EASING_MODES, check_files, check_structure, extension_schema, schema_records
+from vector_rig2d_contracts import LIMITS as RIG_LIMITS
 
 VERSION = '1.0.0'
 CLIP, RIG = 'vector-puppet-clip', 'vector-puppet-rig'
-EASING_MODES = ('hold', 'linear', 'cubic-bezier')
-# 4352 is four properties for each of 1024 bones and a weight for each of 256 shape keys.
-LIMITS = dict(tracks=4352, keyframes=50_000, frame=MAX_FRAMES, translation=1e6, rotation=360_000, scale=1000,
+LIMITS = dict(keyframes=50_000, frame=MAX_FRAMES, translation=1e6, rotation=360_000, scale=1000,
               handle_value=1000, file_bytes=256 * 1024**2)
 # Per property: the rig list that holds its target, its range, and its value at rest.
 PROPERTIES = dict(
@@ -28,6 +27,8 @@ PROPERTIES = dict(
     scale=dict(target='bones', minimum=-LIMITS['scale'], maximum=LIMITS['scale'], rest=[1, 1]),
     opacity=dict(target='bones', minimum=0, maximum=1, rest=1),
     weight=dict(target='shape_keys', minimum=0, maximum=1, rest=0))
+LIMITS['tracks'] = (sum(rule['target'] == 'bones' for rule in PROPERTIES.values()) * RIG_LIMITS['bones'] +
+                    sum(rule['target'] == 'shape_keys' for rule in PROPERTIES.values()) * RIG_LIMITS['shape_keys'])
 # Rounding allowed where an eased value touches the end of its range, relative to that range.
 RANGE_TOLERANCE = 1e-9
 _END = r'(?![\s\S])'
@@ -40,16 +41,8 @@ def _nullable(schema):
 
 @lru_cache(maxsize=1)
 def _definitions():
-    identifier = dict(type='string', pattern=r'^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}' + _END)
-    version = dict(type='string', maxLength=64,
-                   pattern=r'^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)' + _END)
+    identifier, version, file = schema_records(LIMITS['file_bytes'])
     # Relative and slash-separated. No component ends in a dot or space, which also excludes "." and "..".
-    character = r'[^/\\:<>"|?*\x00-\x1f\x7f\ud800-\udfff'
-    component = character + ']*' + character + r' .]'
-    path = dict(type='string', minLength=1, maxLength=1024,
-                pattern='^(?!~)' + component + '(?:/' + component + ')*' + _END)
-    file = obj(dict(path=path, sha256=dict(type='string', pattern='^[0-9a-f]{64}' + _END),
-                    bytes=dict(type='integer', minimum=1, maximum=LIMITS['file_bytes'])))
     handle = _nullable(obj(dict(
         time=dict(type='number', minimum=0, maximum=1),
         value=dict(type='number', minimum=-LIMITS['handle_value'], maximum=LIMITS['handle_value']))))
@@ -72,7 +65,7 @@ def _definitions():
                   rig=identifier, fps=fps, duration_frames=dict(type='integer', minimum=1, maximum=MAX_FRAMES),
                   tracks=arr(track, 0, LIMITS['tracks']))
     # The Model3D extension list: later work can attach payloads without a new version.
-    clip = obj(dict(fields, extensions=arr(obj(dict(namespace=identifier, payload=ref('file'))), 0, 32)),
+    clip = obj(dict(fields, extensions=extension_schema(identifier, ref('file'), arr)),
                list(fields))
     # The part of a rig that a clip refers to. The rig's own contract checks the rest.
     named = dict(type='array', items=dict(type='object', properties=dict(id=identifier), required=['id']))
@@ -97,28 +90,8 @@ def _check(condition, code, message, asset, **details):
 
 
 def _structure(value, schema, code):
-    try:
-        from jsonschema import Draft202012Validator, validators
-    except ImportError as exc:
-        raise RigError('VECTOR_CLIP2D_DEPENDENCY', 'Install jsonschema from requirements-delivery.txt or '
-                       'requirements-rig.txt for contract validation.', stage='vector-clip2d') from exc
-    # JSON Schema calls 8.0 an integer; exporters need the JSON spelling to be one too.
-    strict = Draft202012Validator.TYPE_CHECKER.redefine('integer', lambda checker, item: type(item) is int)
-    try:
-        error = next(validators.extend(Draft202012Validator, type_checker=strict)(schema).iter_errors(value), None)
-    except ValueError as exc:
-        # Python refuses to print an integer of more than 4300 digits in the library's message.
-        raise RigError(code, 'A number is far outside its allowed range.', stage='vector-clip2d') from exc
-    if error is None:
-        return
-    # Library messages repeat the rejected value or field name. Only a missing field's name comes from the schema.
-    message, expected = 'This value is not valid here.', {error.validator: error.validator_value}
-    if error.validator == 'required':
-        message, expected = error.message, None
-    elif error.validator == 'additionalProperties':
-        message, expected = 'This object has an unknown field.', list(error.schema['properties'])
-    raise RigError(code, message, stage='vector-clip2d', expected=expected,
-                   asset=''.join(f'/{part}' for part in error.absolute_path))
+    check_structure(value, schema, code=code, stage='vector-clip2d',
+                    pointer=lambda path: ''.join(f'/{part}' for part in path))
 
 
 def frame_ticks(frame):
@@ -181,16 +154,7 @@ def file_references(value):
 
 
 def _files(value):
-    files, aliases = {}, {}
-    for asset, item in file_references(value):
-        path = item['path']
-        try:
-            portable = portable_name(path, profile='scene3d') == unicodedata.normalize('NFC', path)
-        except RigError:
-            portable = False
-        _check(portable and aliases.setdefault(path.casefold(), path) == path, 'PATH',
-               'Paths must be portable, use Unicode NFC and not differ only by letter case.', asset)
-        _check(files.setdefault(path, item) == item, 'HASH_CONFLICT', 'Conflicting records for the same path.', asset)
+    check_files(file_references(value), _check)
 
 
 def _count_keyframes(value):

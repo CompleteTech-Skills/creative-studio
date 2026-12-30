@@ -6,6 +6,9 @@ uses a 50 mm perspective camera at the identity transform; `optics.json` and
 `render.json` define its physical gate and 360×240 raster intent. `registry.json`
 pins their exact original bytes.
 
+`stereo-rig.json`, `panorama.json` and `vr180.json` are records for the
+[stereo and 360 panorama contracts](../../references/camera3d-stereo-contracts.md).
+
 ```bash
 python scripts/camera3d_contracts.py --validate examples/camera3d/main-camera.json
 python scripts/camera3d_contracts.py --validate examples/camera3d/registry.json
