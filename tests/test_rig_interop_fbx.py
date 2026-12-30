@@ -7,6 +7,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'scripts'))
@@ -15,9 +16,12 @@ from rig_errors import RigError
 from rig_gltf import export_geometry
 from rig_import import load_character_model
 from rig_test_helpers import fixture
+import interop_fbx
 from interop_fbx import convert_fbx
 
 
+@unittest.skipUnless(sys.platform.startswith('linux') and os.access('/usr/bin/prlimit', os.X_OK),
+                     'conversion limits require Linux prlimit')
 class FbxInteropTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
@@ -69,19 +73,75 @@ report.write_text(json.dumps({{"vertex_count": {vertex_count!r}, "observed": {{"
     def run_helper(self, command, **kwargs):
         """Run the fake worker with Python while recording the Blender invocation."""
         self.calls.append((command, kwargs.copy()))
-        return subprocess.run([sys.executable, str(self.helper), *command[1:]], **kwargs)
+        return subprocess.run([*command[:4], sys.executable, str(self.helper), *command[5:]], **kwargs)
+
+    def test_changed_source_is_rejected_before_conversion(self):
+        original = interop_fbx.open_payload
+        from contextlib import contextmanager
+
+        @contextmanager
+        def changing(*args, **kwargs):
+            with original(*args, **kwargs) as (stream, info):
+                yield stream, info
+                self.source.write_bytes(b'changed while reading')
+
+        with mock.patch.object(interop_fbx, 'open_payload', changing):
+            with self.assertRaises(RigError) as caught:
+                convert_fbx(self.source, self.root / 'changed.glb', blender=sys.executable, runner=self.run_helper)
+        self.assertEqual(caught.exception.report['code'], 'RIG_PAYLOAD_CHANGED')
+        self.assertFalse(self.calls)
+
+    def test_replaced_source_is_rejected_before_conversion(self):
+        original = interop_fbx.open_payload
+        from contextlib import contextmanager
+
+        @contextmanager
+        def changing(*args, **kwargs):
+            with original(*args, **kwargs) as (stream, info):
+                yield stream, info
+                self.source.unlink()
+                self.source.symlink_to(self.template)
+
+        with mock.patch.object(interop_fbx, 'open_payload', changing):
+            with self.assertRaises(RigError):
+                convert_fbx(self.source, self.root / 'redirected.glb', blender=sys.executable, runner=self.run_helper)
+        self.assertFalse(self.calls)
+
+    def test_unavailable_limits_fail_before_starting_blender(self):
+        with mock.patch.object(interop_fbx.sys, 'platform', 'win32'):
+            with self.assertRaises(RigError) as caught:
+                convert_fbx(self.source, self.root / 'unlimited.glb', blender=sys.executable, runner=self.run_helper)
+        self.assertEqual(caught.exception.report['code'], 'INTEROP_LIMIT_UNAVAILABLE')
+        self.assertFalse(self.calls)
+
+    def test_import_memory_and_output_are_limited(self):
+        for body in ("x = bytearray(256 * 1024 * 1024)",
+                     "open(opts['--output'], 'wb').write(b'x' * (2 * 1024 * 1024))"):
+            with self.subTest(body=body):
+                self.helper.write_text('import sys\nfrom pathlib import Path\n'
+                    'args = sys.argv[sys.argv.index("--") + 1:]\n'
+                    'opts = dict(zip(args[::2], args[1::2]))\n' + body + '\n')
+                output = self.root / 'limited.glb'
+                with mock.patch.object(interop_fbx, 'MAX_CONVERSION_MEMORY', 128 * 1024**2), \
+                     mock.patch.object(interop_fbx, 'MAX_CONVERSION_FILE', 1024**2):
+                    with self.assertRaises(RigError) as caught:
+                        convert_fbx(self.source, output, blender=sys.executable, runner=self.run_helper)
+                self.assertEqual(caught.exception.report['code'], 'INTEROP_CONVERSION')
+                self.assertFalse(output.exists())
 
     def test_snapshot_is_byte_exact_and_report_has_digest(self):
         output = self.root / 'converted.glb'
         result = convert_fbx(self.source, output, blender=sys.executable, runner=self.run_helper)
         self.assertEqual(len(self.calls), 1)
         command, options = self.calls[0]
-        self.assertEqual(Path(command[0]).resolve(), Path(sys.executable).resolve())
-        self.assertEqual(command[1:7], ['--background', '--factory-startup', '--disable-autoexec',
+        self.assertEqual(Path(command[4]).resolve(), Path(sys.executable).resolve())
+        self.assertEqual(command[5:11], ['--background', '--factory-startup', '--disable-autoexec',
                                          '--python-exit-code', '1', '--python'])
-        self.assertEqual(Path(command[7]).name, 'interop_fbx_worker.py')
-        self.assertEqual(command[8], '--')
+        self.assertEqual(Path(command[11]).name, 'interop_fbx_worker.py')
+        self.assertEqual(command[12], '--')
         self.assertEqual(options['timeout'], 120)
+        self.assertEqual(options['stdout'], subprocess.DEVNULL)
+        self.assertEqual(options['stderr'], subprocess.DEVNULL)
         self.assertEqual(self.observed.read_bytes(), self.source_bytes)
         self.assertEqual(result['source_bytes'], len(self.source_bytes))
         self.assertEqual(result['source_sha256'], hashlib.sha256(self.source_bytes).hexdigest())
@@ -162,7 +222,7 @@ report.write_text(json.dumps({{"vertex_count": {vertex_count!r}, "observed": {{"
         self.assertEqual(list(self.root.glob('.failed.glb*')), [])
 
 
-@unittest.skipUnless(os.environ.get('HATCH_RIG_BLENDER_TEST') == '1',
+@unittest.skipUnless(os.environ.get('HATCH_RIG_BLENDER_TEST') == '1' and sys.platform.startswith('linux') and os.access('/usr/bin/prlimit', os.X_OK),
                      'set HATCH_RIG_BLENDER_TEST=1 to run the live Blender round trip')
 class FbxInteropLiveTests(unittest.TestCase):
     def test_blender_round_trip_fixture(self):

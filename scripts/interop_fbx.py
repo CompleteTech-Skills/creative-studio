@@ -10,7 +10,11 @@ import subprocess
 import sys
 import tempfile
 
-from rig_errors import RigError, require
+from rig_errors import RigError, open_payload, require
+
+# Linux prlimit enforces these before Blender starts, including during import.
+MAX_CONVERSION_MEMORY = 3 * 1024**3
+MAX_CONVERSION_FILE = 128 * 1024**2
 
 
 def _blender_executable(configured):
@@ -44,28 +48,33 @@ def _destination(path, source):
 def convert_fbx(input_path, output_path, *, blender=None,
                 max_input_bytes=64 * 1024 * 1024, max_vertices=250_000,
                 timeout=120, runner=subprocess.run):
-    """Convert one FBX snapshot to a validated GLB and publish it without replacement."""
+    """Convert on Linux with prlimit; fail closed where limits cannot be enforced."""
     require(type(max_input_bytes) is int and max_input_bytes > 0 and
             type(max_vertices) is int and max_vertices > 0 and
             isinstance(timeout, (int, float)) and not isinstance(timeout, bool) and 0 < timeout <= 300,
             'INTEROP_LIMIT', 'Conversion limits must be positive and timeout at most 300 seconds.',
             stage='interop-fbx')
     try:
-        source_argument = Path(input_path)
-        require(not source_argument.is_symlink(), 'INTEROP_INPUT',
-                'FBX input cannot be a symbolic link.', stage='interop-fbx')
-        source = source_argument.resolve(strict=True)
-        require(source.is_file() and source.suffix.lower() == '.fbx', 'INTEROP_INPUT',
+        source = Path(input_path).absolute()
+        require(source.suffix.lower() == '.fbx', 'INTEROP_INPUT',
                 'Input must be an existing FBX file.', stage='interop-fbx')
-        # One bounded read creates the immutable bytes passed to the subprocess.
-        with source.open('rb') as stream:
+        with open_payload(source.parent, source.name) as (stream, info):
+            require(info.st_size <= max_input_bytes, 'INTEROP_INPUT_LIMIT',
+                    'FBX input exceeds its byte limit.', stage='interop-fbx', expected=max_input_bytes,
+                    observed=info.st_size)
             data = stream.read(max_input_bytes + 1)
-        require(len(data) <= max_input_bytes, 'INTEROP_INPUT_LIMIT',
-                'FBX input exceeds its byte limit.', stage='interop-fbx', expected=max_input_bytes,
-                observed=len(data))
-    except OSError as exc:
+            require(len(data) <= max_input_bytes, 'INTEROP_INPUT_LIMIT',
+                    'FBX input exceeds its byte limit.', stage='interop-fbx', expected=max_input_bytes,
+                    observed=len(data))
+    except (OSError, ValueError) as exc:
+        if isinstance(exc, RigError):
+            raise
         raise RigError('INTEROP_INPUT', 'FBX input could not be read.', stage='interop-fbx',
                        observed=type(exc).__name__) from None
+    limiter = '/usr/bin/prlimit'
+    require(sys.platform.startswith('linux') and os.path.isfile(limiter) and os.access(limiter, os.X_OK),
+            'INTEROP_LIMIT_UNAVAILABLE', 'Conversion requires Linux and executable /usr/bin/prlimit.',
+            stage='interop-fbx')
     destination = _destination(output_path, source)
     executable = _blender_executable(blender)
     digest = hashlib.sha256(data).hexdigest()
@@ -77,11 +86,12 @@ def convert_fbx(input_path, output_path, *, blender=None,
             staged = workspace / 'converted.glb'
             report_path = workspace / 'worker-report.json'
             snapshot.write_bytes(data)
-            command = [executable, '--background', '--factory-startup', '--disable-autoexec',
+            command = [limiter, f'--as={MAX_CONVERSION_MEMORY}', f'--fsize={MAX_CONVERSION_FILE}',
+                       '--', executable, '--background', '--factory-startup', '--disable-autoexec',
                        '--python-exit-code', '1', '--python', str(worker), '--', '--input', str(snapshot), '--output', str(staged),
                        '--report', str(report_path), '--max-vertices', str(max_vertices)]
             try:
-                completed = runner(command, check=False, capture_output=True, text=True, timeout=timeout,
+                completed = runner(command, check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=timeout,
                                    cwd=str(workspace), env={**os.environ, 'PYTHONNOUSERSITE': '1'})
             except subprocess.TimeoutExpired as exc:
                 raise RigError('INTEROP_TIMEOUT', 'Blender exceeded the conversion time limit.',
@@ -89,7 +99,7 @@ def convert_fbx(input_path, output_path, *, blender=None,
             except OSError as exc:
                 raise RigError('INTEROP_BLENDER_MISSING', 'Blender could not be started.',
                                stage='interop-fbx', observed=type(exc).__name__) from None
-            require(completed.returncode == 0 and staged.is_file(), 'INTEROP_CONVERSION',
+            require(completed.returncode == 0 and staged.is_file() and staged.stat().st_size <= MAX_CONVERSION_FILE, 'INTEROP_CONVERSION',
                     'Blender did not produce a GLB.', stage='interop-fbx',
                     observed={'returncode': completed.returncode})
             try:
