@@ -361,6 +361,7 @@ def _animations(document, ids, node_meshes, geometry, parents, scale):
                 if path in ('translation', 'scale') and node not in parents:values = values*scale
                 item = dict(schema_version=1, target=destination, path=path, interpolation=interpolation, times=times.tolist())
                 if interpolation == 'CUBICSPLINE':
+                    if path == 'rotation':item['rotation_signs'] = 'authored'
                     item.update(values=values[:, 1].tolist(), in_tangents=values[:, 0].tolist(), out_tangents=values[:, 2].tolist())
                 else:item['values'] = values.tolist()
                 tracks.append(item)

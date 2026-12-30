@@ -1,7 +1,7 @@
 """Real native-rig admission, aggregate budgets and immutable-source regressions."""
 from concurrent.futures import ThreadPoolExecutor, wait
 from copy import deepcopy
-from contextlib import nullcontext
+from contextlib import chdir, nullcontext
 import io
 import json
 import os
@@ -20,7 +20,8 @@ import zlib
 import numpy as np
 from PIL import Image, PngImagePlugin
 
-from rig_errors import RigError, sha256, directory_capability
+from rig_errors import RigError, sha256, directory_capability, atomic_json
+from rig_jobs import save_rig
 from rig_models import (TextureImage, load_geometry, load_rig, load_weights, rig_signature, save_geometry,
                         _binary_bundle, _read_bundle, save_weights, validate_geometry)
 from rig_contracts import DEFAULT_LIMITS
@@ -60,6 +61,54 @@ class NativeLoadLimitTests(unittest.TestCase):
 
     def hashes(self):
         return {str(path.relative_to(self.root)): sha256(path) for path in self.root.rglob('*') if path.is_file()}
+
+    def test_save_and_reopen_relative_root(self):
+        rig = load_rig(self.root)
+        revision = rig.manifest['revision']
+        with chdir(self.root.parent):
+            rig.root = Path(self.root.name)
+            save_rig(rig)
+            reopened = load_rig(Path(self.root.name))
+        self.assertEqual(reopened.manifest['revision'], revision + 1)
+        self.assertEqual(reopened.manifest, rig.manifest)
+        self.assertEqual(reopened.clips, rig.clips)
+
+    def test_save_reuses_legacy_clip_and_rejects_over_budget_before_promotion(self):
+        rig = load_rig(self.root)
+        descriptor = rig.manifest['animations'][0]
+        clip = rig.clips[descriptor['id']]
+        track = dict(schema_version=1, target=rig.skeleton['root'], path='rotation',
+                     interpolation='CUBICSPLINE', times=[0., 1.],
+                     values=[[0, 0, 0, 1], [0, 0, 0, -1]],
+                     in_tangents=[[0]*4, [0]*4], out_tangents=[[0]*4, [0]*4])
+        clip.update(tracks=[track], duration=1., contacts=[])
+        path = self.root / 'animations/legacy-budget.json'
+        atomic_json(path, clip)
+        descriptor.update(path='animations/legacy-budget.json', sha256=sha256(path))
+        atomic_json(self.root / 'rig.json', rig.manifest)
+        usage = load_rig(self.root).resource_usage['input_bytes']
+        rig.manifest['limits']['dependency_bytes'] = usage + 1024
+        atomic_json(self.root / 'rig.json', rig.manifest)
+        rig = load_rig(self.root)
+        save_rig(rig, bump=False)
+        self.assertEqual(rig.manifest['animations'][0]['path'], descriptor['path'])
+        self.assertEqual(load_rig(self.root).clips[clip['id']]['tracks'][0]['rotation_signs'], 'authored')
+
+        before = (self.root / 'rig.json').read_bytes()
+        rig.clips[clip['id']]['tracks'][0].update(
+            times=[i / 1000 for i in range(1001)], values=[[0, 0, 0, 1]]*1001,
+            in_tangents=[[0]*4]*1001, out_tangents=[[0]*4]*1001)
+        with self.assertRaises(RigError) as caught:
+            save_rig(rig, bump=False)
+        self.assertEqual(caught.exception.report['code'], 'RIG_LIMIT_BINARY')
+        self.assertEqual((self.root / 'rig.json').read_bytes(), before)
+        reopened = load_rig(self.root)
+        reopened.manifest['limits']['memory_bytes'] = 2 * 1024**2 + 1024
+        with self.assertRaises(RigError) as caught:
+            save_rig(reopened, bump=False)
+        self.assertEqual(caught.exception.report['code'], 'RIG_LIMIT_MEMORY')
+        self.assertEqual((self.root / 'rig.json').read_bytes(), before)
+        load_rig(self.root)
 
     def assert_before_arrays(self, cap, code='RIG_LIMIT_MEMORY'):
         with patch('rig_models._materialize_array', side_effect=AssertionError('array materialized before rejection')) as materialize:
