@@ -79,6 +79,43 @@ HATCH_GLTF_VALIDATOR_ROOT=/path/to/node_modules/gltf-validator \
   PYTHONPATH=scripts:tests python -m unittest test_rig_asset_library_import -v
 ```
 
+## Batch inventory probe
+
+`probe_batch(sources)` inventories an explicit sequence of local source paths without
+creating library versions. It preserves caller order and probes each selection
+serially with the same checks and report fields as `probe`. Repeated paths are
+kept as separate selections. It does not crawl directories, convert assets, or
+render previews.
+
+The hard limits are 32 selections and 512 MiB of cumulative inventory bytes.
+`max_items` and `max_inventory_bytes` can request lower ceilings. The selection
+count is validated before any source is opened. The byte budget counts every file
+in a successful probe's `files` inventory, including local buffers and images.
+Probing stops when the budget is exhausted; no later source is opened. Cancellation
+also stops the batch. Each result records its original zero-based input index and
+either the ordinary probe report or a sanitized failure, so a malformed or missing
+source does not obscure its valid neighbors. The response has `stopped` set to
+`cancelled`, `budget_exhausted`, or `None`, the applicable `stop_index` (or `None`),
+and the total `inventory_bytes`. A source's `geometry_validated` value is exactly
+the value returned by `probe` for that source.
+
+```python
+paths = ["/assets/hero.glb", "/assets/prop.gltf", "/assets/hero.glb"]
+batch = ImportPipeline(library).probe_batch(paths, max_items=8,
+                                              max_inventory_bytes=64 * 1024**2)
+for item in batch["results"]:
+    if "error" in item:
+        print(item["index"], item["error"]["code"])
+    else:
+        print(item["index"], item["probe"]["format"],
+              item["probe"]["geometry_validated"])
+print(batch["stopped"], batch["stop_index"], batch["inventory_bytes"])
+```
+
+The example deliberately repeats a selection: each entry remains independently
+associated with its input index. Batch probing is inventory only; it never calls
+`import_asset` or publishes a library version.
+
 ## Static Wavefront OBJ
 
 Pass a local `.obj` source to `import_asset` with the same metadata and license
