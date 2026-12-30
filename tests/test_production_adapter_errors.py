@@ -136,13 +136,15 @@ class AdapterPathErrorTests(unittest.TestCase):
                     shutil.copyfile(self.handoff/"animation"/"000000.png", output)
                 else:
                     shutil.copyfile(command[1], output)
-            return subprocess.CompletedProcess(command, 0, "", "")
+            return subprocess.CompletedProcess(command, 0, str(self.handoff), "")
 
         with patch.object(adapter.tempfile, "TemporaryDirectory", FailingCleanup), \
              patch.object(adapter.subprocess, "run", side_effect=run):
             report = adapter.exercise_krita(self.handoff, executable="krita")
         self.assertEqual(report["application_integration"], "failed")
         self.assertEqual(len(report["commands"]), 2)
+        self.assertNotIn("version", report)
+        self.assertEqual([item["diagnostics"] for item in report["commands"]], ["", ""])
         self.assertIn("temporary cleanup failed", report["reason"])
         persisted = (self.handoff/"consumer-integration.json").read_text(encoding="utf-8")
         self.assertEqual(json.loads(persisted), report)
