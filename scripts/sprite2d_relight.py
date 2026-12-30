@@ -89,22 +89,39 @@ def _unit(vector, name):
 
 
 def relight(albedo, normals, light, *, ramp=(0.0, 0.5, 1.0),
-            ambient=(0.15, 0.15, 0.15), highlight=0.2, shininess=32):
-    """Apply directional toon lighting to paired RGBA images of equal dimensions.
+            ambient=(0.15, 0.15, 0.15), highlight=0.2, shininess=32,
+            point_light=None, falloff=(0.0, 1.0)):
+    """Apply directional or point toon lighting to paired RGBA images.
 
     Normals encode view-space XYZ in RGB: 128 is zero, 255 is +1, and
     0 is clamped to -1. +X is right, +Y is up and +Z points toward the viewer;
     RGB normals are normalized and their alpha is ignored. The light vector
-    points from the surface toward the light. A uniform N dot L ramp spans
-    [0, 1], ambient RGB is added to the diffuse multiplier, and a white Blinn
-    highlight (strength 0..1) is added only on light-facing surfaces. Channels
-    clamp to 0..255 and round half up. Albedo alpha is retained unchanged.
+    points from the surface toward the light. With point_light set to (x, y, z),
+    the coordinates use pixel units from the image's bottom-left corner; pixel
+    centers are (x + 0.5, height - y - 0.5, 0). Thus +Y is up and positive Z
+    points toward the viewer. Point light distance uses these same units, with
+    full direct intensity through falloff's inner distance and a linear fade to
+    zero at its outer distance. At an exact source/surface coincidence, the
+    direction is +Z. A uniform N dot L ramp spans [0, 1], ambient RGB is added
+    to the diffuse multiplier, and a white Blinn highlight (strength 0..1) is
+    added only on light-facing surfaces. Point falloff attenuates diffuse and
+    highlight while ambient remains. Channels clamp to 0..255 and round half
+    up. Albedo alpha is retained unchanged.
     """
     _rgba(albedo)
     _rgba(normals)
     if albedo.size != normals.size:
         raise ValueError('albedo and normals must have equal dimensions')
     direction = _unit(_vector(light, 'light'), 'light')
+    if point_light is not None:
+        source = _vector(point_light, 'point_light')
+        if not isinstance(falloff, (tuple, list)) or len(falloff) != 2:
+            raise ValueError('falloff must have inner and outer distances')
+        inner, outer = (_number(value, 0, 1e100, 'falloff') for value in falloff)
+        if inner >= outer:
+            raise ValueError('falloff inner distance must be less than outer distance')
+    else:
+        source = None
     if not isinstance(ramp, (tuple, list)) or not ramp:
         raise ValueError('ramp must be a nonempty sequence')
     levels = tuple(_number(v, 0, 1, 'ramp') for v in ramp)
@@ -117,19 +134,32 @@ def relight(albedo, normals, light, *, ramp=(0.0, 0.5, 1.0),
     halfway = (direction[0], direction[1], direction[2] + 1)
     halfway = _unit(halfway, 'halfway') if any(halfway) else None
     pixels = []
-    for (r, g, b, alpha), (nx, ny, nz, _) in zip(_pixel_data(albedo), _pixel_data(normals)):
+    width, height = albedo.size
+    for index, ((r, g, b, alpha), (nx, ny, nz, _)) in enumerate(
+            zip(_pixel_data(albedo), _pixel_data(normals))):
         if not alpha:
             pixels.append((0, 0, 0, 0))
             continue
         vector = tuple(max(-1, (channel - 128) / 127) for channel in (nx, ny, nz))
         # A zero-encoded normal has no orientation; use the front-facing normal.
         normal = _unit(vector, 'normal') if any(vector) else (0.0, 0.0, 1.0)
-        dot = max(0.0, sum(a * b for a, b in zip(normal, direction)))
+        attenuation = 1.0
+        pixel_direction = direction
+        pixel_halfway = halfway
+        if source is not None:
+            x, y = index % width, height - (index // width) - 1
+            to_light = (source[0] - (x + 0.5), source[1] - (y + 0.5), source[2])
+            distance = math.hypot(*to_light)
+            pixel_direction = _unit(to_light, 'point light direction') if distance else (0.0, 0.0, 1.0)
+            attenuation = min(1.0, max(0.0, (outer - distance) / (outer - inner)))
+            half_vector = (pixel_direction[0], pixel_direction[1], pixel_direction[2] + 1)
+            pixel_halfway = _unit(half_vector, 'halfway') if any(half_vector) else None
+        dot = max(0.0, sum(a * b for a, b in zip(normal, pixel_direction)))
         diffuse = levels[min(int(dot * len(levels)), len(levels) - 1)]
         spec = 0.0
-        if dot > 0 and halfway is not None:
-            spec = highlight * max(0.0, sum(a * b for a, b in zip(normal, halfway))) ** shininess
-        rgb = tuple(min(255, int(channel * (diffuse + tint) + 255 * spec + 0.5))
+        if dot > 0 and pixel_halfway is not None:
+            spec = highlight * max(0.0, sum(a * b for a, b in zip(normal, pixel_halfway))) ** shininess
+        rgb = tuple(min(255, int(channel * (diffuse * attenuation + tint) + 255 * spec * attenuation + 0.5))
                     for channel, tint in zip((r, g, b), ambient))
         pixels.append((*rgb, alpha))
     result = Image.new('RGBA', albedo.size)
