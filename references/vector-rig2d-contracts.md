@@ -2,8 +2,8 @@
 
 Three strict, versioned records describe vector artwork that stays vector: a puppet of cubic
 Bezier paths on a bone hierarchy, a Lottie export profile and a pack of 9-slice UI frames.
-This foundation validates them. It does not parse an SVG, move a bone, morph a path, write a
-Lottie file or draw a pixel.
+The validator checks records only. Separate tools bind SVG artwork, evaluate bone transforms,
+bake rest poses and pack nine-slice frames. They do not morph paths or export Lottie.
 
 ```sh
 python scripts/vector_rig2d.py capabilities
@@ -114,6 +114,47 @@ The size, margins and padding must be whole pixels at every scale, because a bor
 inside a pixel would blur or shift its corner. A 15-pixel margin therefore cannot be used at
 1.5x. A scaled frame has at most 16,384 pixels per side and 67,108,864 in all.
 
+## Binding SVG artwork
+
+With `scripts` on the Python path and `requirements-delivery.txt` installed:
+
+```python
+from vector_rig2d_bind import bind_svg, evaluate_outlines
+
+rig = bind_svg(b'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24">'
+               b'<g id="bar" transform-origin="4 8">'
+               b'<rect x="3" y="7" width="12" height="2"/></g></svg>', rig_id='lever')
+bar = next(b['id'] for b in rig['bones'] if b['svg_id'] == 'bar')
+outlines = evaluate_outlines(rig, {bar: {'rotation': 30, 'scale': [1.25, 1]}})
+```
+
+`bind_svg` takes SVG bytes and returns a validated rig, ready to serialize as JSON for
+`validate` or `bake-multidpi`. Optional `source_path` records a portable relative SVG path
+with its byte count and hash; the binder never opens that path. The rig uses the view box,
+not CSS pixel dimensions. It keeps visible layers in paint order and assigns numbered bone
+and path IDs separately from original `svg_id` values. Top-level shapes and shapes with
+transforms or explicit origins get their own bones so strokes transform with their geometry.
+The [SVG reader](vector-svg.md) resolves inheritance, converts quadratics exactly and uses
+its usual cubic approximation for arcs. The binder refuses unsupported visible features,
+non-centered or non-meet aspect settings, root or group opacity other than 1, and element
+opacity other than 1 over both fill and stroke. Individual paint opacities are supported.
+
+For reviewed decomposition pivots, pass `decomposition_pivots={layer_id: [x, y]}` using
+**visible top-level SVG layer IDs** and source pixel coordinates. Supply the same `width`,
+`height` or `dpi` options as the decomposition. The binder inverts the viewport and layer
+transform. It does not match components by name or change review status. Otherwise each
+bone uses its explicit `transform-origin`, including zero, or the center of the local
+geometric bounds of its descendant curves, excluding stroke width.
+
+An empty group or move-only path with an explicit origin or decomposition pivot creates a
+bone without a path. The binder keeps its ancestors, but the anchor does not contribute to
+their bounds. Give each ancestor without geometry its own pivot or binding fails. Branches
+without geometry or anchors are skipped. The rig still needs at least one path.
+
+`evaluate_outlines` returns new outlines keyed by path ID in world SVG units. It applies
+explicit `translation`, `rotation` and `scale` values in [clip order](vector-clip2d-contracts.md#pose)
+to points and both handles, without sampling animation, changing the rig or drawing pixels.
+
 ## Rest-pose multi-DPI baking
 
 `vector_multidpi_bake.bake_multidpi(rig, scales, destination)` validates a rig
@@ -133,5 +174,30 @@ published files remain and may need manual removal before retrying.
 The baker preserves path order, parent transforms, cubic handles, solid paint,
 and `transform` strokes. It rejects omitted features, extensions and the
 `uniform` and `fixed` stroke modes rather than approximating them. Shape keys
-are not applied to the rest pose. This callable has no shared command-line
-entry point; integration into the dispatcher remains separate.
+are not applied to the rest pose. The example `mascot.rig.json` is for validation,
+not baking: its strokes use `uniform` and `fixed` widths.
+
+With `requirements-delivery.txt` installed, supply a compatible rig and an
+**existing** directory. The command prints the saved manifest under `manifest`.
+
+```sh
+python scripts/vector_rig2d.py bake-multidpi --rig RIG.json --scales 1,2,4 --destination SHEETS
+```
+
+## Packing a nine-slice frame
+
+Use a PNG or whole-pixel SVG and a **new** destination under an existing parent.
+The packer needs exclusive directory publication. It never reuses an existing
+directory, even an empty one.
+
+```sh
+python scripts/vector_rig2d.py pack-nineslice --input FRAME.png --destination PACK
+python scripts/vector_rig2d.py pack-nineslice --input examples/vector-rig2d/dialogue-frame.svg --margins 16,16,16,16 --destination DIALOGUE
+```
+
+Omit `--margins` to detect a unique longest interior run of identical columns
+and rows. For a uniform or ambiguous frame, give left, top, right and bottom
+in whole pixels, leaving at least one interior pixel on each axis. Content
+padding defaults to those margins. The pack contains `frame.png`, `frame.9.png`,
+two stretched previews and `metadata.json` for CSS, Godot 4 and Android.
+The command prints the saved metadata under `metadata`.

@@ -18,6 +18,7 @@ import subprocess
 import sys
 import time
 from types import FunctionType
+from typing import NamedTuple
 import zlib
 from PIL import Image, ImageDraw, ImageFont
 from PIL.ImageFont import load_default as _pillow_default
@@ -31,7 +32,7 @@ from character_decomposition import (
 from decomposition_analysis import (
     MAX_RESPONSE_BYTES, _parse_record_json, _record_bytes, _record_json as read_json,
 )
-from decomposition_masks import MAX_TOTAL_RUNS, binary, count, intersect, mask_to_runs, union
+from decomposition_masks import MAX_TOTAL_RUNS, binary, count, intersect, mask_to_runs, subtract, union
 from decomposition_review import check_foreground_review_size
 from decomposition_spec import (ASSET, BOOLEAN, CONFIDENCE, HASH, TEXT, array,
                                 obj, safe_path, validate_structure)
@@ -237,10 +238,36 @@ def _receipt_assets(receipt):
     return assets
 
 
-def load(root):
+def _load_validated(root):
     root = normalize_root(root)
     receipt_bytes = _record_bytes(safe_path(root, RECEIPT_NAME), MAX_RESPONSE_BYTES)
     return _validate_receipt(root, receipt_bytes)
+
+
+def load(root):
+    return _load_validated(root).receipt
+
+
+def inspect(root):
+    """Return the validated receipt, source-sized binary uncovered mask and coverage counts."""
+    receipt, support, occupied, overlaps = _load_validated(root)
+    uncovered_mask = subtract(support, occupied)
+    source_support_pixels = count(support)
+    uncovered_pixels = count(uncovered_mask)
+    overlap_pixels = count(overlaps)
+    candidate_count = len(receipt['candidates'])
+    coverage = {
+        'candidate_count': candidate_count,
+        'source_support_pixels': source_support_pixels,
+        'transparent_pixels': support.width * support.height - source_support_pixels,
+        'covered_pixels': source_support_pixels - uncovered_pixels,
+        'uncovered_pixels': uncovered_pixels,
+        'overlap_pixels': overlap_pixels,
+        'uncovered_status': 'unresolved' if uncovered_pixels else 'none',
+        'overlap_status': 'unresolved' if overlap_pixels else 'none',
+        'next_step': 'review_candidates' if candidate_count else 'manual_selection',
+    }
+    return {'receipt': receipt, 'uncovered_mask': uncovered_mask, 'coverage': coverage}
 
 
 @lru_cache(maxsize=1)
@@ -310,6 +337,13 @@ def _draw_candidate(overlay, mask, candidate, renderer):
     return overlay
 
 
+class _ValidatedProposal(NamedTuple):
+    receipt: dict
+    support: Image.Image
+    occupied: Image.Image
+    overlaps: Image.Image
+
+
 def _validate_receipt(root, receipt_bytes):
     receipt = _parse_record_json(receipt_bytes)
     _receipt_assets(receipt)
@@ -358,7 +392,7 @@ def _validate_receipt(root, receipt_bytes):
     actual_pixels = overlay.tobytes()
     if overlay.mode != 'RGBA' or not any(actual_pixels == preview.tobytes() for preview in expected_overlays.values()):
         raise ValueError('foreground overlay disagrees with source and candidate masks')
-    return receipt
+    return _ValidatedProposal(receipt, support, occupied, overlaps)
 
 
 def _worker(stage, weights, threshold):
@@ -668,7 +702,7 @@ def verify_selection(root, manifest, annotation):
     receipt_bytes = _record_bytes(receipt_path, MAX_RESPONSE_BYTES)
     if hashlib.sha256(receipt_bytes).hexdigest() != record['receipt_sha256']:
         raise ValueError('foreground receipt digest differs from the canonical selection')
-    receipt = _validate_receipt(retained, receipt_bytes)
+    receipt = _validate_receipt(retained, receipt_bytes).receipt
     source = receipt['source']
     if (source['asset']['sha256'] != manifest['source']['sha256'] or
             (source['width'], source['height']) != (manifest['canvas']['width'], manifest['canvas']['height']) or
@@ -717,7 +751,8 @@ def _capture_snapshot(root, snapshot):
         target.write_bytes(data)
         remaining -= len(data)
     (snapshot / RECEIPT_NAME).write_bytes(receipt_bytes)
-    return _validate_receipt(snapshot, receipt_bytes), hashlib.sha256(receipt_bytes).hexdigest()
+    receipt = _validate_receipt(snapshot, receipt_bytes).receipt
+    return receipt, hashlib.sha256(receipt_bytes).hexdigest()
 
 
 def select(root, identifiers, destination, *, name=None):
@@ -782,6 +817,8 @@ def main(argv=None):
     propose_parser.add_argument('--enable-analysis', action='store_true'); propose_parser.add_argument('--fixture', action='store_true')
     propose_parser.add_argument('--score-threshold', type=float, default=.7)
     propose_parser.add_argument('--max-seconds', type=int, default=120)
+    inspection = sub.add_parser('inspect', help='report coverage of a validated proposal')
+    inspection.add_argument('proposals')
     choose = sub.add_parser('select'); choose.add_argument('proposals'); choose.add_argument('destination')
     choose.add_argument('--candidate', action='append', required=True); choose.add_argument('--name')
     arguments = parser.parse_args(args)
@@ -791,6 +828,8 @@ def main(argv=None):
             result = propose(arguments.source, arguments.destination, weights=arguments.weights,
                 enabled=arguments.enable_analysis, origin=arguments.origin, fixture=arguments.fixture,
                 score_threshold=arguments.score_threshold, max_seconds=arguments.max_seconds)
+        elif arguments.command == 'inspect':
+            result = inspect(arguments.proposals)['coverage']
         else: result = select(arguments.proposals, arguments.candidate, arguments.destination, name=arguments.name)
         print(json.dumps(result, indent=2)); return 0
     except (ValueError, OSError) as exc:
