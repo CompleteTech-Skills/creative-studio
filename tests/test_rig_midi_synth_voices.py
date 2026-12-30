@@ -94,6 +94,22 @@ class MidiSynthVoiceTest(unittest.TestCase):
         np.testing.assert_allclose(np.concatenate((first, second)), whole, atol=1e-12, rtol=0)
         self.assertAlmostEqual(split_phase, whole_phase, places=12)
 
+    def test_noninteger_additive_ratio_preserves_phase_across_blocks(self):
+        spec = patch(settings={'partials': [{'ratio': 1.5, 'level': 1.0}]})
+        whole, whole_phase = render_voice(spec, 69, 127, 8000, 0, 2000)
+        first, phase = render_voice(spec, 69, 127, 8000, 0, 1150)
+        second, split_phase = render_voice(spec, 69, 127, 8000, 1150, 850, phase=phase)
+        np.testing.assert_allclose(np.concatenate((first, second)), whole, atol=1e-12, rtol=0)
+        self.assertAlmostEqual(split_phase, whole_phase, places=12)
+
+    def test_noninteger_fm_ratio_preserves_phase_across_blocks(self):
+        spec = patch('two_op_fm', settings={'modulator_ratio': 1.5, 'modulation_index': .7})
+        whole, whole_phase = render_voice(spec, 69, 127, 8000, 0, 2000)
+        first, phase = render_voice(spec, 69, 127, 8000, 0, 1150)
+        second, split_phase = render_voice(spec, 69, 127, 8000, 1150, 850, phase=phase)
+        np.testing.assert_allclose(np.concatenate((first, second)), whole, atol=1e-12, rtol=0)
+        self.assertAlmostEqual(split_phase, whole_phase, places=12)
+
     def test_fm_sidebands_are_bounded_and_finite(self):
         # The renderer documents a bounded sideband strategy; at an extreme index
         # it must still return finite, bounded samples without allocating per-sideband buffers.

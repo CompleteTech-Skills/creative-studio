@@ -123,5 +123,5 @@ def render_voice(patch, pitch, velocity, sample_rate, start_sample, count, *,
         wave = np.sin(base_phase + bounded_index * np.sin(base_phase * ratio))
 
     result = amp * wave
-    next_phase = (phase + (2 * math.pi * fundamental / sample_rate) * count) % (2 * math.pi)
+    next_phase = phase + (2 * math.pi * fundamental / sample_rate) * count
     return result, next_phase
