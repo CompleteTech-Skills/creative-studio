@@ -1,8 +1,8 @@
 """Bounded LM-63 Type C text parsing and piecewise-linear photometry.
 
 Vertical angles are measured from nadir. Missing vertical hemispheres contribute
-zero; horizontal symmetry is inferred from the last horizontal angle. Flux is
-integrated analytically for the same interpolation used by sample_candela.
+zero. Horizontal symmetry is inferred from the grid endpoints. Flux is integrated
+analytically for the same interpolation used by sample_candela.
 """
 from bisect import bisect_right
 from dataclasses import dataclass
@@ -16,14 +16,15 @@ MAX_SAMPLES = 500_000
 MAX_VALUE = 1e100
 
 
-def _bracket(grid, value):
+def _bracket(grid, value, *, shift=0):
     """Return the nearer and farther indices, near distance and interval width."""
-    # Negative azimuths here are in [-180, 0). Shifting the upper half
-    # of the grid by 360 is exact, even when adding 360 to the query isn't.
-    if value < 0:
-        right = bisect_right(grid, value, key=lambda angle: angle - 360)
-        left_distance = math.fsum((360, value, -grid[right - 1]))
-        right_distance = (grid[right] - 360) - value
+    if not shift and value < 0:
+        shift = 360
+    if shift:
+        # Compare on the query's origin to retain small signed offsets.
+        right = min(len(grid) - 1, bisect_right(grid, value, key=lambda angle: angle - shift))
+        left_distance = math.fsum((shift, value, -grid[right - 1]))
+        right_distance = (grid[right] - shift) - value
     else:
         right = min(len(grid) - 1, bisect_right(grid, value))
         left_distance = value - grid[right - 1]
@@ -69,6 +70,7 @@ class Photometry:
         horizontal = self.horizontal_angles
         if len(horizontal) == 1:
             return row_value(self.candela[0]) / scale
+        shift = 0
         if horizontal[-1] in (90, 180):
             # Keep integer offsets exact until the whole turns are removed.
             period = 2 * int(horizontal[-1])
@@ -79,7 +81,19 @@ class Photometry:
             phi = phi_deg % (-360 if phi_deg < 0 else 360)
             if phi < -180:
                 phi += 360
-        h_near, h_far, offset, span = _bracket(horizontal, phi)
+            if horizontal[-1] == 270:
+                # On the 180-degree origin, reflecting across 90/270 is
+                # negation of the unmeasured half's signed azimuth.
+                shift = 180
+                if phi < -90:
+                    phi += 180
+                elif phi <= 90:
+                    phi = -phi
+                elif phi <= 270:
+                    phi -= 180
+                else:
+                    phi = 360 - phi
+        h_near, h_far, offset, span = _bracket(horizontal, phi, shift=shift)
         return _interpolate(row_value(self.candela[h_near]), row_value(self.candela[h_far]),
                             offset, span) / scale
 
@@ -114,7 +128,7 @@ class Photometry:
         if len(integrated) == 1:
             return integrated[0] * (2 * math.pi / scale)
         h = self.horizontal_angles
-        factor = {90: 4, 180: 2, 360: 1}[h[-1]]
+        factor = {90: 4, 180: 2, 270: 2, 360: 1}[h[-1]]
         total = math.fsum((b - a) * (x + y)
                           for a, b, x, y in zip(h, h[1:], integrated, integrated[1:]))
         return total * (factor * math.pi / 360 / scale)
@@ -167,16 +181,23 @@ def parse_ies(text):
         raise ValueError('invalid ballast or power fields')
     if len(values) != 13 + nv + nh + nv * nh:
         raise ValueError('declared counts do not match numeric data')
-    vertical = tuple(values[13:13 + nv])
-    horizontal = tuple(values[13 + nv:13 + nv + nh])
+    horizontal_start = 13 + nv
+    start = horizontal_start + nh
+    vertical = tuple(values[13:horizontal_start])
+    horizontal = tuple(values[horizontal_start:start])
     if (vertical[0] not in (0, 90) or vertical[-1] not in (90, 180)
             or any(a >= b or math.radians(b - a) / 2 == 0
                    for a, b in zip(vertical, vertical[1:]))):
         raise ValueError('unsupported or nonmonotonic vertical angles')
-    if (horizontal[0] != 0 or (nh > 1 and horizontal[-1] not in (90, 180, 360))
-            or any(a >= b for a, b in zip(horizontal, horizontal[1:]))):
+    if horizontal[-1] == 270:
+        # Check the authored endpoints before float rounding.
+        endpoints_valid = (horizontal[0] == 90
+                           and Decimal(tokens[horizontal_start]) == 90
+                           and Decimal(tokens[start - 1]) == 270)
+    else:
+        endpoints_valid = horizontal[0] == 0 and (nh == 1 or horizontal[-1] in (90, 180, 360))
+    if not endpoints_valid or any(a >= b for a, b in zip(horizontal, horizontal[1:])):
         raise ValueError('unsupported or nonmonotonic horizontal angles')
-    start = 13 + nv + nh
     if horizontal[-1] == 360:
         # A common positive multiplier preserves equality. Float rounding
         # can hide a discontinuity, so compare the original decimal values.

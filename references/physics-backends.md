@@ -252,27 +252,40 @@ finally:
     backend.cleanup(prepared)
 ```
 
-Animation export writes and verifies its exact file inventory through pinned
-POSIX directory descriptors immediately before exclusive publication. It refuses
-where descriptor staging is unavailable, including Windows. If the destination
-parent is moved during export, publication remains in the pinned parent. The
-success report gives the requested destination separately; its destination is null
-if that path no longer identifies the published directory. A cleanup diagnostic
-on a success report means publication committed but cleanup failed; do not retry
-the export as though it had failed. The private stage does not isolate hostile
-processes running as the same user. Animation export retains an empty
-`.physics-export-*` wrapper after success or failure when cleanup succeeds; it
-may retain contents if cleanup fails. The outer name is never removed because it
-could have been replaced. A demo can include this wrapper beside its animation.
-The other physics publishers retain their existing path-based publication behavior.
+Animation export, DIRECT replay, bake and demo write and verify their exact file inventories
+through pinned POSIX directory descriptors immediately before exclusive publication.
+All four refuse publication where descriptor staging is unavailable, including Windows.
+If the destination parent moves during staging, publication stays in the pinned
+parent. The private stage does not isolate hostile processes running as the same
+user. Once created, the `.physics-export-*` wrapper remains because another
+process could have replaced its name. Successful cleanup leaves the wrapper
+empty after either success or failure. For example, a DIRECT replay timeout
+after staged verification leaves an empty wrapper and no replay destination.
+If cleanup fails, the wrapper may still contain files.
+
+Bake verifies its inventory in memory. Source verification still uses temporary
+storage for retained inputs. The demo stages nested outputs on the destination
+filesystem and leaves an empty `.physics-demo-*` wrapper after successful cleanup.
+It excludes internal staging wrappers from the published files and reports
+nested cache and animation cleanup failures in `nested_cleanup_diagnostics`
+in both its result and `acceptance.json`.
+
+All four commands return the absolute form of the
+requested path in `requested_destination`. After commit, `destination` is that path
+only if its device and inode still match the published directory. It is null
+if the path is missing, cannot be checked, or names a different entry.
+A non-null `cleanup_diagnostic` reports a failure after commit. Neither case
+means publication should be retried. DIRECT replay returns `committed: true`
+in all these cases. These publication fields appear only in the return value
+and stay out of `replay-report.json` and `replay.json`.
 
 The destination parent must exist, and each destination must be new. Complete
 staging precedes the reviewed exclusive native rename. A destination or dangling
-link created by another writer survives unchanged. Other publishers remove only
-their own stage. Prepared attempts execute once. Cancellation, timeout or failed
-output requires a fresh preparation; partial output is never presented as a
-checkpoint. Failed process diagnostics include bounded stdout/stderr tails and
-the owned workspace for inspection until explicit cleanup.
+link created by another writer survives unchanged. Prepared attempts execute
+once. Cancellation, timeout or failed output requires a fresh preparation.
+Partial output is never presented as a checkpoint. Failed process diagnostics
+include bounded stdout/stderr tails and the owned workspace for inspection
+until explicit cleanup.
 
 ## Native Blender bake versus continuation
 
@@ -316,6 +329,63 @@ Inspection is labeled hash-verified sample-cache replay. Frame inspection reads
 completed output samples. Exact-time seeking may interpolate verified completed
 solver brackets for DIRECT, or completed output samples for Blender; provenance
 labels the interpolation and extrapolation is rejected. See the timing guide.
+
+## Trajectory check on a finished Blender bake
+
+Discrete Bullet steps can carry a small body across a thin slab, or return a
+bounce with more energy than the drop had, without reporting an error. After the
+bake, the Blender worker reads its own samples and fails the run with
+`PHYSICS_NUMERICAL_INSTABILITY` in these two cases. The error report includes
+the last valid frame and the complete list of involved `body_ids`. The adapter
+publishes no samples or cache from a refused bake.
+
+The worker uses the same native starting poses and mesh dimensions for both
+the initial overlap test and the trajectory checks. Excessive overlaps fail
+before baking with `PHYSICS_INITIAL_OVERLAP`. For smaller overlaps that pass
+admission, the trajectory checks treat penetration within float32 rounding
+error of the positions and half extents as contact.
+
+- **Static box crossing:** the center of a dynamic body entered a static box by one
+  face and left by the opposite face, in any direction. When that happened between
+  two samples, it counts only if the body could not have traveled around the box in
+  that time. Starting below or beside a slab, rolling off its edge, falling through
+  a gap, or sinking in briefly and returning to the entry side all pass. A
+  sample exactly on the opposite face needs a later sample beyond that face
+  with too little travel to have reached a side in the meantime.
+
+  With one solver step per frame, the center follows the segment between
+  samples. With multiple steps, the worker estimates whether a detour was
+  possible. A force or kinematic push in the following interval cannot
+  increase the travel allowed for an earlier crossing.
+
+  The travel estimate allows for acceleration from rest and for passive impacts
+  to transfer a whole contact group's kinetic energy to one body. A moving
+  kinematic body can add energy, as can the solver when separating an initial
+  overlap. With multiple solver steps per output frame, the check stops ruling
+  out detours for all bodies from the first possible push or from an initial
+  overlap. Further impacts can relay that energy before the next sample.
+- **Energy gain:** in a world with gravity and no force, joint or kinematic body, a group
+  of bodies that can touch each other gained more than 3% of the energy gravity
+  could have released. The budget allows for one solver step of travel,
+  rounding of the sampled positions and drops that can occur between samples.
+  Groups merge from the first interval when contact is possible, using only
+  motion observed through that interval. The travel bound grows with elapsed
+  time, so long runs can eventually group distant bodies even at rest.
+  If a member starts with its native collider overlapping another collider,
+  the group is exempt because the solver can add energy when it pushes the
+  bodies apart.
+
+For a crossing, use a smaller solver step by raising `substeps`, or make the
+slab thicker. For an energy-gain refusal, lower `restitution`. Bullet multiplies
+the two contact materials' restitution values. Even with both values at 0.9,
+a drop can gain enough energy to be refused. Finer steps can suppress the
+bounce entirely ([#1033](https://github.com/CompleteTech-Skills/creative-studio/issues/1033)).
+
+The check sees output samples, not solver steps. It can miss a crossing close to a
+slab's edge or at a low frame rate, where going around was possible, and energy
+that only shows as spin or stays below the limit. Crossings of static spheres,
+kinematic bodies and other dynamic bodies are not checked, and the DIRECT adapter
+does not run it.
 
 ## Reproduce inspectable outputs
 

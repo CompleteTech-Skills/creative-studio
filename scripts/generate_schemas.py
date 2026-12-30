@@ -52,6 +52,7 @@ def build():
         '$defs':{'identity':identity,'source':source,'annotation':annotation},
         'oneOf':[{'$ref':'#/$defs/'+name} for name in ('identity','source','annotation')]}
     from style_registry import catalog_schema
+    from botany_contracts import schemas as botany_schemas
     from decomposition_spec import schemas as decomposition_schemas
     from decomposition_foreground import RECEIPT as foreground_receipt
     from rig_contracts import schemas as rig_schemas
@@ -61,6 +62,7 @@ def build():
     from director_graph import schemas as director_graph_schemas
     from cloth_pattern_contracts import schemas as cloth_pattern_schemas
     from director_planner import schemas as director_planner_schemas
+    from camera3d_stereo_contracts import contract_schemas as camera3d_stereo_schemas
     from lookdev_contracts import schemas as lookdev_schemas
     from pbr_library_contracts import schemas as pbr_library_schemas
     from scene3d_contracts import schemas as scene3d_schemas
@@ -71,8 +73,10 @@ def build():
     from render3d_contracts import schemas as render3d_schemas
     from animation3d_contracts import schemas as animation3d_schemas
     from vector_rig2d_contracts import schemas as vector_rig2d_schemas
+    from vector_clip2d_contracts import schemas as vector_clip2d_schemas
     from continuity_capabilities import schemas as continuity_capability_schemas
     return {ROOT/'profiles/profile.schema.json':profile,ROOT/'profiles/asset-inputs.schema.json':inputs,
+            **{ROOT / 'profiles' / name: value for name, value in botany_schemas().items()},
             ROOT/'profiles/style-catalog.schema.json':catalog_schema(),
             **{ROOT / 'profiles' / name: value for name, value in decomposition_schemas().items()},
             ROOT / 'profiles/decomposition-foreground.schema.json': {
@@ -86,6 +90,7 @@ def build():
             **{ROOT / 'profiles' / name: value for name, value in director_graph_schemas().items()},
             **{ROOT / 'profiles' / name: value for name, value in cloth_pattern_schemas().items()},
             **{ROOT / 'profiles' / name: value for name, value in director_planner_schemas().items()},
+            **{ROOT / 'profiles' / name: value for name, value in camera3d_stereo_schemas().items()},
             **{ROOT / 'profiles' / name: value for name, value in lookdev_schemas().items()},
             **{ROOT / 'profiles' / name: value for name, value in pbr_library_schemas().items()},
             **{ROOT / 'profiles' / name: value for name, value in scene3d_schemas().items()},
@@ -96,6 +101,7 @@ def build():
             **{ROOT / 'profiles' / name: value for name, value in render3d_schemas().items()},
             **{ROOT / 'profiles' / name: value for name, value in animation3d_schemas().items()},
             **{ROOT / 'profiles' / name: value for name, value in vector_rig2d_schemas().items()},
+            **{ROOT / 'profiles' / name: value for name, value in vector_clip2d_schemas().items()},
             **{ROOT / 'profiles' / f'continuity-capability-{name}.schema.json': value
                for name, value in continuity_capability_schemas().items()}}
 

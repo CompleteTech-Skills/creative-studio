@@ -47,7 +47,7 @@ run. Report per-category and per-image values alongside aggregate values.
 | Visible mask quality | Median source-space binary IoU at least 0.80 and minimum per scored part 0.60; no source resizing to improve scores |
 | Original/source fidelity | Original encoded bytes unchanged; observed selected pixels recompose with maximum channel error 0, exact alpha and full selected coverage |
 | Uncertainty | All ambiguous orientation/occlusion/pivot claims remain pending; 0 false automatic approval or rig-ready assertions |
-| Probability calibration | Report ten equal-width confidence-bin counts, empirical precision, mean confidence and absolute gap; require ECE at most 0.10 only for providers declaring calibrated probabilities, otherwise mark uncalibrated and do not treat scores as probabilities |
+| Probability calibration | Report ten equal-width probability bins with scored counts, observed accuracy, mean declared probability and absolute gap. Require ECE at most 0.10 only for providers declaring calibrated probabilities. Mark other providers uncalibrated and do not treat their scores as probabilities. |
 | Operational success | Every source has a recorded success, explicit unsupported result or typed failure; success rate and denominator reported without omitting failures |
 | Correction burden | Report edited parts, mask pixels, hierarchy/pivot changes and elapsed correction time separately; corrected results receive no automatic quality credit |
 
@@ -57,6 +57,37 @@ without resampling. Empty/empty masks are unscored (`null`), never perfect.
 it cannot decide whether a label is actually supported by an image. Neither API
 grants semantic approval. Foreground instance IoU, semantic labels, reconstruction
 and optional hidden-area reconstruction must remain separate result dimensions.
+
+`decomposition_calibration.calibration_metrics(observations, evaluation_kind=...)`
+takes a `category`, a declared `probability` from 0 to 1, and an independently
+reviewed `outcome` (`True` or `False`) per observation. Use `None` for an
+undeclared probability or unknown outcome. Call separately with
+`evaluation_kind='fixture'` and `evaluation_kind='real'` for the respective
+inputs. Observations with either missing value are withheld from every scored
+denominator and still counted in the applicable unknown or uncalibrated totals.
+
+The overall summary and each category summary include ten `reliability_bins`
+ordered by increasing probability. Each row contains `lower_bound`,
+`upper_bound`, `sample_count`, `observed_accuracy` (the fraction of scored
+outcomes that are `True`), `mean_probability`, and `absolute_gap` between the
+last two statistics. Each bin includes its lower bound and excludes its upper
+bound, except the final bin also includes 1. Empty bins have count 0 and `null`
+for accuracy, mean probability, and gap. Each summary's
+`expected_calibration_error` (ECE) is the sum of each populated bin's absolute
+gap times its scored count, divided by the summary's total scored count. ECE is
+`null` when the summary has no scored observations.
+
+`decomposition_correction_metrics.correction_metrics(original, reviewed, canvas_size)`
+compares final visible parts as bounded lists of mappings with `component_id`,
+`label`, and a source-space binary PIL `L` mask. The caller supplies stable,
+unique identities across the pair and a shared `(width, height)` canvas; labels
+are compared exactly. Added and removed parts, changed labels, and changed masks
+are separate counts. Per-identity mask metrics reuse `binary_mask_metrics`, and
+missing and extra pixel totals sum matched parts only; overlaps may count more
+than once. Added and removed part pixels are not included in those totals.
+The comparison is read-only and does not infer identities, establish correctness,
+or grant approval. It measures final differences, not individual editing actions
+or elapsed correction time; measure those and hierarchy/pivot changes separately.
 
 ## Security and integrated execution
 

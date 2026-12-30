@@ -9,11 +9,13 @@ from copy import deepcopy
 import hashlib
 import json
 import re
+import tempfile
+from pathlib import Path
 from os import PathLike
 from typing import Protocol
 
 from asset_library import read_source_bytes, validate_legacy_document
-from asset_library_contracts import ID_PATTERN, VERSION_PATTERN, validate
+from asset_library_contracts import ID_PATTERN, VERSION_PATTERN, seal, validate
 from asset_library_types import AssetRef, AssetVersion
 from rig_errors import RigError, decode_json, object_hash
 
@@ -27,8 +29,10 @@ _SELECTION_OPERATIONS = ('promote', 'rollback')
 class LifecycleStore(Protocol):
     def resolve(self, reference: AssetRef) -> AssetVersion: ...
     def inspect(self, reference: AssetRef, *, verify_payloads: bool = True) -> AssetVersion: ...
+    def read_file(self, reference: AssetRef, path: str) -> bytes: ...
     def register(self, manifest: AssetVersion, sources: dict[str, str | PathLike[str]], *,
-                 expected_identity_refs: list[AssetRef] | None = None) -> AssetRef: ...
+                 expected_identity_refs: list[AssetRef] | None = None,
+                 expected_source_refs: list[AssetRef] | None = None) -> AssetRef: ...
     def identity_references(self, identity: str) -> list[AssetRef]: ...
     def append_event(self, stream: str, *, expected_revision: int, document: dict) -> dict: ...
     def events(self, stream: str) -> list[dict]: ...
@@ -271,7 +275,7 @@ class AssetVersions:
     def compare(self, previous, candidate):
         return compare_manifests(self.library.resolve(exact(previous)), self.library.resolve(exact(candidate)))
 
-    def create(self, manifest, sources, *, previous=None):
+    def create(self, manifest, sources, *, previous=None, _expected_source_refs=None):
         """Register a new immutable version; originals and prior versions stay live."""
         validate(manifest, 'AssetVersion')
         known = self.history(manifest['identity']['id'])
@@ -308,7 +312,83 @@ class AssetVersions:
             for parent in manifest['provenance']['parents']:
                 if self.library.inspect(parent, verify_payloads=False)['provenance']['fixture']:
                     fail('PROVENANCE', 'A child must retain parent fixture status.')
-        return self.library.register(deepcopy(manifest), sources, expected_identity_refs=known)
+        options = {'expected_identity_refs': known}
+        if _expected_source_refs is not None:
+            options['expected_source_refs'] = _expected_source_refs
+        return self.library.register(deepcopy(manifest), sources, **options)
+
+    def duplicate(self, reference, *, identity, version='1.0.0'):
+        """Copy exact registered bytes to a new identity in this same library.
+
+        Immutable dependency/parent/style references retain their complete
+        verified closure in the canonical store. No native IDs inside payloads
+        are rewritten, and no selection, preview or approval is inherited.
+        """
+        reference = exact(reference)
+        source = self.library.resolve(reference)
+        identity = deepcopy(identity)
+        validate(identity, 'AssetIdentity')
+        semver(version)
+        if identity['id'] == reference['id']:
+            fail('IDENTITY', 'Duplication requires an explicit different asset identity.')
+        for field in ('kind', 'subtype', 'attribution'):
+            if identity[field] != source['identity'][field]:
+                fail('IDENTITY', 'Duplication must preserve source kind, subtype and attribution.')
+        # History is sorted. Each occupied patch advances the first available backport.
+        source_version = semver(reference['version'])
+        major, minor, patch = source_version
+        successor = (major, minor, patch + 1)
+        digests = {item['sha256'] for item in source['files']}
+        credits = _source_credits(source)
+        source_history = self.history(reference['id'])
+        for ref in source_history:
+            release_version = semver(ref['version'])
+            if release_version > successor:
+                break
+            if release_version == successor:
+                successor = (major, minor, successor[2] + 1)
+            release = source if ref == reference else self.library.inspect(ref, verify_payloads=False)
+            if (release_version > source_version
+                    and (release['metadata']['license'] != source['metadata']['license']
+                         or release['metadata']['author'] != source['metadata']['author'])):
+                fail('ATTRIBUTION', 'Retain source author and license from the patch history.')
+            _retain_rights(release, source, digests, credits)
+        candidate = deepcopy(source)
+        candidate['identity'] = identity
+        candidate['version'] = version
+        candidate['metadata']['review_status'] = 'unreviewed'
+        candidate['previews'] = []
+        provenance = candidate['provenance']
+        if reference not in provenance['parents']:
+            provenance['parents'].append(reference)
+        provenance['method'] = 'fixture' if provenance['fixture'] else 'derived'
+        edit = 'Duplicated exact registered payload into a new library identity; native source IDs unchanged.'
+        if edit not in provenance['edits']:
+            provenance['edits'].append(edit)
+        candidate['publication']['integration'] = 'not-exercised'
+        candidate['publication']['visibility'] = 'private'
+        candidate = seal(candidate)
+        # register remains the only publication authority. It verifies the full
+        # retained closure and performs expected-identity CAS inside its writer
+        # transaction. Staging contains exact bytes and is never a second store.
+        committed = None
+        try:
+            with tempfile.TemporaryDirectory(prefix='asset-duplicate-') as directory:
+                staging = Path(directory).resolve(strict=True)
+                sources = {}
+                for index, record in enumerate(source['files']):
+                    path = staging / str(index)
+                    path.write_bytes(self.library._read_resolved_file(record))
+                    sources[record['path']] = path
+                committed = self.create(candidate, sources, _expected_source_refs=source_history)
+        except OSError:
+            if committed is not None:
+                raise RigError('LIBRARY_VERSION_CLEANUP',
+                               'Duplicate was published, but temporary staging cleanup failed.',
+                               observed=committed) from None
+            raise RigError('LIBRARY_VERSION_STAGING',
+                           'Duplicate staging or publication failed; inspect the library before retrying.') from None
+        return committed
 
     def promotion_plan(self, reference, *, consumers=None):
         """Inspect an exact candidate and report the revision used for selection."""

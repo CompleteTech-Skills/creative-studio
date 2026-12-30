@@ -12,7 +12,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: render3d-verification-${{ github.workflow }}-${{ github.ref }}
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || format('run-{0}', github.run_id) }}
   cancel-in-progress: true
 
 defaults:
@@ -50,6 +50,7 @@ jobs:
 
           patterns = (
               "test_render3d_verify.py",
+              "test_render3d_png_integrity.py",
               "test_render3d_verify_codec_consumption.py",
               "test_render3d_codec_compatibility.py",
           )

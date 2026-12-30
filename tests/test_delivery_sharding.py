@@ -13,6 +13,7 @@ from unittest.mock import patch
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'scripts'))
 import verify_public_delivery as gate
+import test_rig_gate as rig_gate
 
 PASSING = '''
 import unittest
@@ -23,6 +24,26 @@ class Passing(unittest.TestCase):
 
 
 class ShardedRegressionTests(unittest.TestCase):
+    def test_scene3d_catalog_equivalence_stays_in_3d_gates(self):
+        catalog = 'test_rig_scene3d_catalog.py'
+        old_name = 'test_scene3d_catalog_equivalence.py'
+        self.assertNotIn(old_name, gate.regression_modules('2d'))
+        self.assertNotIn(catalog, gate.regression_modules('2d'))
+        self.assertIn(catalog, rig_gate.GROUPS['interoperability'])
+        self.assertIn('test_rig_scene3d_catalog',
+                      (ROOT / '.github/workflows/scene3d-service.yml').read_text(encoding='utf-8'))
+        discovered = []
+        def discover(_directory, pattern):
+            discovered.append(pattern)
+            return unittest.TestSuite()
+        with patch.object(sys, 'argv', ['test_rig_gate.py', 'compatibility']), \
+                patch.object(sys, 'path', list(sys.path)), \
+                patch.object(unittest.defaultTestLoader, 'discover', side_effect=discover):
+            self.assertEqual(rig_gate.main(), 0)
+        self.assertNotIn(old_name, discovered)
+        self.assertNotIn(catalog, discovered)
+        self.assertIn('class CatalogEquivalenceTests', (ROOT / 'tests' / catalog).read_text(encoding='utf-8'))
+
     def test_pointcloud_icp_is_in_model3d_not_2d(self):
         tests = ROOT / 'tests'
         name = 'test_model3d_pointcloud_icp.py'
@@ -94,13 +115,16 @@ class ShardedRegressionTests(unittest.TestCase):
             self.assertTrue(report['ok'], report)
             self.assertEqual(len(report['skipped']), 1)
 
-    def test_only_windows_allows_the_two_posix_particle_skips(self):
+    def test_only_windows_allows_platform_specific_particle_and_clip_skips(self):
         cases = list(gate._cases(gate.load_module('test_vfx2d_particles.py')))
         names = {'test_a_missing_parent_that_becomes_a_symlink_is_refused',
                  'test_missing_parents_are_created_inside_the_pinned_ancestor'}
         skips = [{'test': case.id(), 'reason': 'requires POSIX'} for case in cases
                  if case.id().split('.')[-1] in names]
-        self.assertEqual(len(skips), 2)
+        clips = list(gate._cases(gate.load_module('test_vector_clip2d_contracts.py')))
+        skips.extend({'test': case.id(), 'reason': 'no symlink privilege'} for case in clips
+                     if case.id().endswith('.test_symbolic_links_and_link_loops_are_refused'))
+        self.assertEqual(len(skips), 3)
         other = {'test': 'test_vfx2d_particles.HostileInputTests.test_existing_output_is_never_replaced',
                  'reason': 'unexpected'}
         for system, skipped, unexpected in (('nt', skips, []), ('nt', skips + [other], [other]),

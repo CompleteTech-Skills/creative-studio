@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import shutil
 import struct
+import subprocess
 import sys
 import tempfile
 from types import SimpleNamespace
@@ -190,6 +191,115 @@ class ForegroundContracts(unittest.TestCase):
     def test_valid_native_binary_masks_and_retained_overlap(self):
         self.assertEqual(len(fg.load(self.root)['candidates']), 2)
         self.assertEqual(fg.count(fg._mask(self.root,self.receipt['overlap'],(8,6))),12)
+
+    def test_inspect_reports_exact_uncovered_support_separately_from_overlap(self):
+        source = self.root / self.receipt['source']['asset']['path']
+        rgba = Image.new('RGBA', (8, 6), (24, 60, 90, 77))
+        rgba.putpixel((0, 0), (24, 60, 90, 0))
+        rgba.putpixel((1, 1), (24, 60, 90, 1))
+        rgba.putpixel((7, 5), (24, 60, 90, 255))
+        rgba.save(source)
+        self.receipt['source']['asset']['sha256'] = sha(source)
+        for candidate, holes in zip(self.receipt['candidates'], (((0, 0), (1, 1)), ((7, 5),))):
+            path = self.root / candidate['mask']['path']
+            with Image.open(path) as image:
+                mask = image.copy()
+            for point in holes:
+                mask.putpixel(point, 0)
+            mask.save(path)
+            candidate['mask']['sha256'] = sha(path)
+            candidate['pixels'] -= len(holes)
+        self.refresh_overlay()
+        self.save()
+
+        with patch.dict(sys.modules, {'torch': None, 'torchvision': None}), \
+             patch.object(fg, '_weight', side_effect=AssertionError('inspection accessed weights')), \
+             patch.object(fg, '_image_bytes', wraps=fg._image_bytes) as reads:
+            result = fg.inspect(self.root)
+        self.assertCountEqual([Path(call.args[0]).name for call in reads.call_args_list],
+                              ['original.png', 'candidate-1.png', 'candidate-2.png', 'overlap.png', 'overlay.png'])
+        self.assertEqual(result['receipt'], self.receipt)
+        expected = Image.new('L', rgba.size)
+        expected.putpixel((1, 1), 255)
+        expected.putpixel((7, 5), 255)
+        mask = result['uncovered_mask']
+        self.assertEqual((mask.mode, mask.size), ('L', rgba.size))
+        self.assertEqual(mask.tobytes(), expected.tobytes())
+        self.assertEqual(result['coverage'], {
+            'candidate_count': 2, 'source_support_pixels': 47, 'transparent_pixels': 1,
+            'covered_pixels': 45, 'uncovered_pixels': 2, 'overlap_pixels': 12,
+            'uncovered_status': 'unresolved', 'overlap_status': 'unresolved',
+            'next_step': 'review_candidates',
+        })
+
+    def test_inspect_zero_candidates_leaves_visible_support_for_manual_selection(self):
+        source = self.root / self.receipt['source']['asset']['path']
+        rgba = Image.new('RGBA', (8, 6), (24, 60, 90, 0))
+        rgba.putpixel((7, 0), (24, 60, 90, 1))
+        rgba.putpixel((0, 5), (24, 60, 90, 255))
+        rgba.save(source)
+        self.receipt['source']['asset']['sha256'] = sha(source)
+        for candidate in self.receipt['candidates']:
+            (self.root / candidate['mask']['path']).unlink()
+        self.receipt['candidates'] = []
+        overlap = self.root / self.receipt['overlap']['path']
+        Image.new('L', rgba.size).save(overlap)
+        self.receipt['overlap']['sha256'] = sha(overlap)
+        self.refresh_overlay()
+        self.save()
+
+        result = fg.inspect(self.root)
+        expected = Image.new('L', rgba.size)
+        expected.putpixel((7, 0), 255)
+        expected.putpixel((0, 5), 255)
+        self.assertEqual(result['uncovered_mask'].tobytes(), expected.tobytes())
+        self.assertEqual(result['coverage'], {
+            'candidate_count': 0, 'source_support_pixels': 2, 'transparent_pixels': 46,
+            'covered_pixels': 0, 'uncovered_pixels': 2, 'overlap_pixels': 0,
+            'uncovered_status': 'unresolved', 'overlap_status': 'none',
+            'next_step': 'manual_selection',
+        })
+
+    def test_inspect_cli_prints_coverage_without_modifying_proposal(self):
+        directory = self.root.parent
+
+        def contents():
+            return {path.relative_to(directory): path.read_bytes() if path.is_file() else None
+                    for path in directory.rglob('*')}
+
+        before = contents()
+        result = subprocess.run([sys.executable, '-B', fg.__file__, 'inspect', str(self.root)],
+                                capture_output=True, text=True, check=False)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout), {
+            'candidate_count': 2, 'source_support_pixels': 48, 'transparent_pixels': 0,
+            'covered_pixels': 48, 'uncovered_pixels': 0, 'overlap_pixels': 12,
+            'uncovered_status': 'none', 'overlap_status': 'unresolved',
+            'next_step': 'review_candidates',
+        })
+        self.assertEqual(contents(), before)
+
+    def test_documented_inspection_uses_provisioned_environment(self):
+        reference = (Path(__file__).resolve().parents[1] /
+                     'references/decomposition-foreground.md').read_text(encoding='utf-8')
+        self.assertIn('foreground-env/bin/pip install -r requirements-foreground.txt', reference)
+        commands = [line for line in reference.splitlines()
+                    if 'scripts/decomposition_foreground.py inspect ' in line]
+        self.assertEqual(commands, [
+            'foreground-env/bin/python scripts/decomposition_foreground.py inspect output/proposals',
+        ])
+
+    def test_inspect_rejects_changed_proposal_artifacts(self):
+        for relative in ('source/original.png', 'masks/candidate-1.png', 'masks/overlap.png', 'overlay.png'):
+            with self.subTest(artifact=relative):
+                path = self.root / relative
+                original = path.read_bytes()
+                try:
+                    path.write_bytes(original + b'changed')
+                    with self.assertRaisesRegex(ValueError, 'hash mismatch'):
+                        fg.inspect(self.root)
+                finally:
+                    path.write_bytes(original)
 
     def test_preview_box_and_label_stay_inside_the_half_open_source_bounds(self):
         source = Image.new('RGBA', (9, 9), (24, 60, 90, 77))
