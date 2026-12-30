@@ -101,8 +101,9 @@ class SilentAv1Native(core.SilentContracts):
             capture_output=True, timeout=60)
         self.assertEqual(result.returncode, 0, result.stderr.decode(errors='replace'))
         request = video.make_request(self.source, profile='webm-av1-sdr')
-        with self.assertRaisesRegex(ValueError, 'stream inventory'):
+        with self.assertRaisesRegex(ValueError, 'exactly one video stream') as refusal:
             video.verify_export(output, request)
+        self.assertEqual(refusal.exception.evidence['audio_stream_count'], 1)
 
 
 if __name__ == '__main__':
