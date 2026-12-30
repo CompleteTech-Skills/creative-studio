@@ -105,9 +105,27 @@ def generate_skin_weights(geometry: Geometry, skeleton: dict, *, method='auto',
         old = (previous or {}).get(mesh.id)
         if old is not None and len(old.locked):
             require(len(old.weights) == len(values), 'RIG_LOCKED_TOPOLOGY', 'Manual weight locks require unchanged topology.')
-            for vertex in old.locked:
-                row = {old.joints[int(j)]: float(w) for j, w in zip(old.indices[vertex], old.weights[vertex]) if w > 0}
-                weight = edit_weights(weight, {int(vertex): row}, max_influences=count, lock=True)
+            require(isinstance(old.indices, np.ndarray) and isinstance(old.weights, np.ndarray)
+                    and old.indices.ndim == 2 and old.indices.shape == old.weights.shape
+                    and old.indices.dtype.kind in 'iu' and old.indices.shape[0] == len(old.weights)
+                    and old.indices.shape[1] > 0
+                    and len(old.joints) > 0 and old.indices.min() >= 0
+                    and old.indices.max() < len(old.joints),
+                    'RIG_SKIN_INDEX', 'Previous skin indices must reference its joint array.')
+            require(isinstance(old.locked, np.ndarray) and old.locked.ndim == 1
+                    and old.locked.dtype.kind in 'iu'
+                    and old.locked.min() >= 0 and old.locked.max() < len(old.weights),
+                    'RIG_LOCKED_VERTEX', 'Previous manual lock references a missing vertex.')
+            assignments = {}
+            for vertex_value in old.locked:
+                vertex = int(vertex_value)
+                assignments[vertex] = {
+                    old.joints[int(j)]: float(w)
+                    for j, w in zip(old.indices[vertex], old.weights[vertex]) if w > 0
+                }
+            # edit_weights applies the established correction, pruning and normalization
+            # rules to the entire lock set with a single bounded skin copy.
+            weight = edit_weights(weight, assignments, max_influences=count, lock=True)
         validate_skin(weight, mesh, skeleton, limits)
         result[mesh.id] = weight
     return result
