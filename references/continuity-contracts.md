@@ -145,6 +145,33 @@ differences and explicitly does not claim geometric/visual comparison.
 `deprecate(id, expected_sha256=..., reason=...)` retains historical bytes and
 existing project bindings; deprecated versions cannot be newly selected/migrated.
 
+## Local read-only history and pin inspection
+
+`scripts/continuity_history.py` provides read-only JSON commands for an existing
+registry and asset root. The asset root is required because reads recheck pinned
+reference bytes. The command refuses a missing registry instead of creating one.
+
+```sh
+python scripts/continuity_history.py --registry project/continuity.sqlite --asset-root project/assets project project-id
+python scripts/continuity_history.py --registry project/continuity.sqlite --asset-root project/assets identity robot
+python scripts/continuity_history.py --registry project/continuity.sqlite --asset-root project/assets history --limit 100
+python scripts/continuity_history.py --registry project/continuity.sqlite --asset-root project/assets compare robot-r1 robot-r2
+```
+
+The `project` command returns the verified current instance pins, revision hashes,
+selection state and deprecation state. The `identity` command returns the
+identity's selected revision and verified revision pins. `history` returns one
+page in sequence order; its opaque `next_cursor` keeps the original high-water
+mark so records appended by another writer are left for a new query. Page sizes
+range from 1 to 1000, defaulting to 100. `compare` revalidates both revisions
+and returns exact document field changes. It marks geometric inspection as not
+performed and does not issue reviews or grant visual approval. Structured
+request errors are JSON on standard output with exit status 2.
+
+Python callers can use `inspect_project`, `inspect_identity`, `history_page` and
+`compare_revisions` from `scripts/continuity_history.py`; the page helper accepts
+the same limit and cursor as `IdentityRegistry.history_page`.
+
 ## Selected-version migration boundary
 
 `register_bindings` rechecks target deprecation and all native/project references
