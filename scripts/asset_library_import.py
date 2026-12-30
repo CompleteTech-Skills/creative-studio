@@ -1,5 +1,6 @@
 """Bounded offline glTF and static OBJ ingestion into the canonical AssetLibrary."""
 from contextlib import contextmanager
+from collections.abc import Sequence
 from copy import deepcopy
 from fractions import Fraction
 from functools import wraps
@@ -27,6 +28,10 @@ BLENDER_VALIDATOR = '2.0.0-dev.3.10'
 TOOL = 'hatch-native-gltf-import'
 OBJ_TOOL = 'hatch-native-obj-import'
 VERSION = '1.0.0'
+# Batch probing is intentionally smaller than the native source ceiling. These
+# caps bound both caller work and the aggregate exact inventory returned.
+MAX_BATCH_PROBE_ITEMS = 32
+MAX_BATCH_PROBE_BYTES = 512 * 1024**2
 # These extensions use retained node/material/texture indices and do not
 # introduce additional external resources or buffer offsets.
 EXTENSIONS = MATERIAL_EXTENSIONS | {'KHR_lights_punctual'}
@@ -364,8 +369,10 @@ class ImportPipeline:
                 'LIBRARY_IMPORT_CANCELLED', 'Import cancelled before publication.', stage='asset-import',
                 correction='Retry when the import is no longer cancelled.'))
 
-    def _snapshot(self, source, root, *, retained_bytes=0):
+    def _snapshot(self, source, root, *, retained_bytes=0, maximum_total_bytes=None):
         total_limit = min(scene3d_import.MAX_SOURCE_BYTES, self.limits['dependency_bytes'])
+        if maximum_total_bytes is not None:
+            total_limit = min(total_limit, maximum_total_bytes)
         require(retained_bytes < total_limit, 'RIG_LIMIT_DEPENDENCIES',
                 'Captured source leaves no budget for the import.')
         snapshot = source_snapshot(source, root,
@@ -377,12 +384,17 @@ class ImportPipeline:
     @_propagate_cancellation
     def probe(self, source):
         """Inspect exact source closure and budget the native representation."""
+        return self._probe(source)
+
+    @_propagate_cancellation
+    def _probe(self, source, *, maximum_total_bytes=None):
         with _private_diagnostics('source'):
             self._check_cancelled()
             temporary = tempfile.TemporaryDirectory(prefix='asset-gltf-probe-')
             cancelled = False
             try:
-                snapshot = self._snapshot(source, Path(temporary.name) / 'source')
+                snapshot = self._snapshot(source, Path(temporary.name) / 'source',
+                                          maximum_total_bytes=maximum_total_bytes)
                 _, _, inventory, embedded, preflight = _inspect_source(snapshot, self.limits)
                 self._check_cancelled()
                 fmt = snapshot['path'].suffix[1:]
@@ -398,6 +410,77 @@ class ImportPipeline:
                 except OSError:
                     if not cancelled:
                         raise
+
+    @_propagate_cancellation
+    def probe_batch(self, sources, *, max_items=MAX_BATCH_PROBE_ITEMS,
+                    max_inventory_bytes=MAX_BATCH_PROBE_BYTES):
+        """Probe explicit local sources serially, preserving each caller index.
+
+        A failed source is recorded and the next source is tried. Cancellation
+        or exhaustion of the cumulative captured inventory stops the batch.
+        """
+        require(type(max_items) is int and 1 <= max_items <= MAX_BATCH_PROBE_ITEMS,
+                'ASSET_IMPORT_BATCH_LIMIT', 'Batch item limit must be in [1, 32].')
+        require(type(max_inventory_bytes) is int and 1 <= max_inventory_bytes <= MAX_BATCH_PROBE_BYTES,
+                'ASSET_IMPORT_BATCH_LIMIT', 'Batch inventory byte limit must be in [1, 512 MiB].')
+        require(isinstance(sources, Sequence) and not isinstance(sources, (str, bytes, bytearray)),
+                'ASSET_IMPORT_BATCH_REQUEST', 'Batch sources must be a finite sequence of local paths.')
+        selected = sources
+        # This check occurs before the first cancellation callback or source open.
+        require(len(selected) <= max_items, 'ASSET_IMPORT_BATCH_COUNT',
+                'Batch has more selected items than its configured limit.',
+                expected=max_items, observed=len(selected))
+        results = []
+        inventory_bytes = 0
+        stopped = None
+        stop_index = None
+        for index, source in enumerate(selected):
+            remaining = max_inventory_bytes - inventory_bytes
+            if remaining <= 0:
+                results.append(dict(index=index, error=dict(
+                    code='ASSET_IMPORT_BATCH_BUDGET', stage='asset-import',
+                    message='The cumulative batch inventory budget is exhausted.',
+                    asset='source', expected=max_inventory_bytes, observed=inventory_bytes,
+                    retryable=False, correction='Increase the batch inventory budget or remove this selection.',
+                    preserved=None)))
+                stopped, stop_index = 'budget_exhausted', index
+                break
+            try:
+                probe = self._probe(source, maximum_total_bytes=remaining)
+            except RigError as exc:
+                code = exc.report.get('code')
+                if code == 'LIBRARY_IMPORT_CANCELLED':
+                    results.append(dict(index=index, error=exc.report))
+                    stopped, stop_index = 'cancelled', index
+                    break
+                if code in ('SCENE3D_IMPORT_LIMIT', 'LIBRARY_PAYLOAD') and remaining < min(
+                        scene3d_import.MAX_SOURCE_BYTES, self.limits['dependency_bytes']):
+                    results.append(dict(index=index, error=dict(
+                        code='ASSET_IMPORT_BATCH_BUDGET', stage='asset-import',
+                        message='Selected source exceeds the remaining batch inventory budget.',
+                        asset='source', expected=remaining, observed=None, retryable=False,
+                        correction='Increase the batch inventory budget or remove this selection.',
+                        preserved=None)))
+                    stopped, stop_index = 'budget_exhausted', index
+                    break
+                results.append(dict(index=index, error=exc.report))
+                continue
+            item_bytes = sum(entry['bytes'] for entry in probe['files'])
+            # The snapshot enforces this before reading dependencies; retain a
+            # defensive check in case the inventory contract changes.
+            if item_bytes > remaining:
+                results.append(dict(index=index, error=dict(
+                    code='ASSET_IMPORT_BATCH_BUDGET', stage='asset-import',
+                    message='Selected source exceeds the remaining batch inventory budget.',
+                    asset='source', expected=remaining, observed=item_bytes, retryable=False,
+                    correction='Increase the batch inventory budget or remove this selection.',
+                    preserved=None)))
+                stopped, stop_index = 'budget_exhausted', index
+                break
+            inventory_bytes += item_bytes
+            results.append(dict(index=index, probe=probe))
+        return dict(results=results, stopped=stopped, stop_index=stop_index,
+                    inventory_bytes=inventory_bytes)
 
     def import_asset(self, source, *, identity, version, metadata, license_file,
                      unit_scale=1.0, fixture=False):
