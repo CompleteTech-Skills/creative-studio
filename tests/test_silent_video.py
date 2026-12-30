@@ -8,10 +8,12 @@ from fractions import Fraction
 import hashlib
 import io
 import errno
+import fnmatch
 import json
 import os
 from pathlib import Path
 import shutil
+import shlex
 import struct
 import subprocess
 import sys
@@ -57,6 +59,23 @@ class ObservedReads(io.BytesIO):
 MEDIA_AVAILABLE = bool(shutil.which('ffmpeg') and shutil.which('ffprobe') and video.secure_publication_supported())
 if os.environ.get('HATCH_SILENT_MEDIA_TEST') == '1' and not MEDIA_AVAILABLE:
     raise RuntimeError('HATCH_SILENT_MEDIA_TEST requires real FFmpeg and ffprobe')
+
+
+class SilentMediaDiscovery(unittest.TestCase):
+    def test_workflow_discovers_cinematics_delivery_cases(self):
+        root = Path(__file__).resolve().parents[1]
+        workflow = (root / '.github/workflows/silent-video.yml').read_text(encoding='utf-8')
+        commands = [shlex.split(line.strip().split(' | ', 1)[0][len('- run: '):])
+                    for line in workflow.splitlines()
+                    if line.strip().startswith('- run: python -m unittest discover -s tests/optional ')]
+        self.assertTrue(commands, 'silent media workflow must discover optional tests')
+        filename = 'test_silent_video_cinematics3d_native.py'
+        self.assertTrue(any(fnmatch.fnmatchcase(filename, command[command.index('-p') + 1])
+                            for command in commands))
+        suite = unittest.TestLoader().discover(str(root / 'tests/optional'), pattern=filename)
+        ids = {case.id().rsplit('.', 1)[-1] for group in suite for cases in group for case in cases}
+        self.assertEqual(ids, {'test_blender_inventory_exports_ordered_silent_mp4_and_webm',
+                               'test_changed_frame_is_rejected_before_encode'})
 
 
 def chunk(kind, payload):

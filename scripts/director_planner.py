@@ -16,6 +16,7 @@ from rig_errors import RigError, finite_json, object_hash
 
 GRAMMAR = r'two robots (?:explore|exploring) (?:an? )?(?:abandoned )?laboratory[.!]?'
 DEFAULT_PROMPT = 'Two robots exploring an abandoned laboratory.'
+MVP_MIN_SHOT_FRAMES = 24
 
 
 def _require(condition, code, message):
@@ -61,7 +62,7 @@ def build_intent(prompt=DEFAULT_PROMPT, *, project_id='robot-laboratory', weight
     interpreted = parse_request(prompt)
     fps = {'numerator': 24, 'denominator': 1}
     total = duration_frames(5, fps)
-    lengths = allocate_frames(total, weights, minimum_frames=24)
+    lengths = allocate_frames(total, weights, minimum_frames=MVP_MIN_SHOT_FRAMES)
     first_end = lengths[0]
     plan = {'schema_version': 1, 'kind': 'director-mvp-intent', 'project_id': project_id,
             'interpretation': interpreted, 'state': 'planned', 'production_complete': False,
@@ -109,15 +110,19 @@ def validate_intent(plan):
     _require(plan['frame_rate'] == {'numerator': 24, 'denominator': 1} and plan['duration_frames'] == 120
              and plan['resolution'] == [640, 360], 'TIME', 'MVP requires exactly 120 frames at 24 fps and 640x360.')
     _require([item['id'] for item in plan['characters']] == ['aster', 'moss'], 'IDENTITY', 'MVP requires exactly Aster and Moss.')
-    _require(len(plan['shots']) == 2, 'SHOTS', 'MVP requires exactly two shots.')
+    shots = plan['shots']
+    _require(len(shots) == 2, 'SHOTS', 'MVP requires exactly two shots.')
+    _require(len({shot['camera_id'] for shot in shots}) == 2, 'SHOTS', 'MVP requires two distinct camera IDs.')
     cursor = 0
     ids = set()
-    for shot in plan['shots']:
+    for shot in shots:
         _require(shot['id'] not in ids, 'SHOTS', 'Duplicate shot identity.')
         ids.add(shot['id'])
         _require(type(shot['start_frame']) is int and type(shot['end_frame']) is int and
                  shot['start_frame'] == cursor and shot['end_frame'] > cursor and
                  shot['duration_frames'] == shot['end_frame'] - cursor, 'TIME', 'Shot gap, overlap or invalid interval.')
+        _require(shot['duration_frames'] >= MVP_MIN_SHOT_FRAMES, 'TIME',
+                 f'Each MVP shot requires at least {MVP_MIN_SHOT_FRAMES} frames.')
         _require(shot['transition'] == 'cut' and shot['actors'] == ['aster', 'moss'], 'SHOTS', 'Unsupported shot transition or missing robot.')
         _require(bool(shot['actions']) and bool(shot['composition']), 'STORY', 'Each shot needs visible actions and composition.')
         for marker in shot['markers']:

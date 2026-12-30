@@ -330,6 +330,63 @@ completed output samples. Exact-time seeking may interpolate verified completed
 solver brackets for DIRECT, or completed output samples for Blender; provenance
 labels the interpolation and extrapolation is rejected. See the timing guide.
 
+## Trajectory check on a finished Blender bake
+
+Discrete Bullet steps can carry a small body across a thin slab, or return a
+bounce with more energy than the drop had, without reporting an error. After the
+bake, the Blender worker reads its own samples and fails the run with
+`PHYSICS_NUMERICAL_INSTABILITY` in these two cases. The error report includes
+the last valid frame and the complete list of involved `body_ids`. The adapter
+publishes no samples or cache from a refused bake.
+
+The worker uses the same native starting poses and mesh dimensions for both
+the initial overlap test and the trajectory checks. Excessive overlaps fail
+before baking with `PHYSICS_INITIAL_OVERLAP`. For smaller overlaps that pass
+admission, the trajectory checks treat penetration within float32 rounding
+error of the positions and half extents as contact.
+
+- **Static box crossing:** the center of a dynamic body entered a static box by one
+  face and left by the opposite face, in any direction. When that happened between
+  two samples, it counts only if the body could not have traveled around the box in
+  that time. Starting below or beside a slab, rolling off its edge, falling through
+  a gap, or sinking in briefly and returning to the entry side all pass. A
+  sample exactly on the opposite face needs a later sample beyond that face
+  with too little travel to have reached a side in the meantime.
+
+  With one solver step per frame, the center follows the segment between
+  samples. With multiple steps, the worker estimates whether a detour was
+  possible. A force or kinematic push in the following interval cannot
+  increase the travel allowed for an earlier crossing.
+
+  The travel estimate allows for acceleration from rest and for passive impacts
+  to transfer a whole contact group's kinetic energy to one body. A moving
+  kinematic body can add energy, as can the solver when separating an initial
+  overlap. With multiple solver steps per output frame, the check stops ruling
+  out detours for all bodies from the first possible push or from an initial
+  overlap. Further impacts can relay that energy before the next sample.
+- **Energy gain:** in a world with gravity and no force, joint or kinematic body, a group
+  of bodies that can touch each other gained more than 3% of the energy gravity
+  could have released. The budget allows for one solver step of travel,
+  rounding of the sampled positions and drops that can occur between samples.
+  Groups merge from the first interval when contact is possible, using only
+  motion observed through that interval. The travel bound grows with elapsed
+  time, so long runs can eventually group distant bodies even at rest.
+  If a member starts with its native collider overlapping another collider,
+  the group is exempt because the solver can add energy when it pushes the
+  bodies apart.
+
+For a crossing, use a smaller solver step by raising `substeps`, or make the
+slab thicker. For an energy-gain refusal, lower `restitution`. Bullet multiplies
+the two contact materials' restitution values. Even with both values at 0.9,
+a drop can gain enough energy to be refused. Finer steps can suppress the
+bounce entirely ([#1033](https://github.com/CompleteTech-Skills/creative-studio/issues/1033)).
+
+The check sees output samples, not solver steps. It can miss a crossing close to a
+slab's edge or at a low frame rate, where going around was possible, and energy
+that only shows as spin or stays below the limit. Crossings of static spheres,
+kinematic bodies and other dynamic bodies are not checked, and the DIRECT adapter
+does not run it.
+
 ## Reproduce inspectable outputs
 
 ```bash
