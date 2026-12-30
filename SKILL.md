@@ -108,10 +108,10 @@ Run each from this skill's directory: `python scripts/doctor.py`. If the harness
 - [Ten uses](references/additional-uses.md): inputs, semantics, constraints, commands and external requirements.
 - [Profiles and exports](references/profiles-and-exports.md), [QA rubric](references/qa-rubric.md), [Codex contract](references/codex-pet-contract.md), [default animation table](references/animation-rows.md).
 - [Traceability](references/traceability.md): L01–L10 / I01–I10 / U01–U10 and validation evidence.
-- [3D rigging](references/3d-rigging.md): contracts, commands, API, limits and troubleshooting. See [Import native 3D frames into 2D runs](references/rig-2d-bridge.md).
+- [3D rigging](references/3d-rigging.md): contracts, commands, API, limits, troubleshooting; [2D frame imports](references/rig-2d-bridge.md).
 - [LookDev 3D LUTs](references/lookdev-cube-lut.md) covers `.cube` files, color encodings and generated looks.
-- [Continuity replay timelines](references/continuity-temporal.md): timeline prerequisite and unmeasured storage limits.
-- [Production contracts](references/production-contracts.md), [operations](references/production-operations.md), [rendering and editor handoff](references/production-rendering.md), [pilot recipe and migration](references/production-pilot.md).
+- [Continuity replay timelines](references/continuity-temporal.md): prerequisites; storage limits unmeasured; [rig/bind comparison](references/continuity-rig-comparison.md).
+- [Production contracts](references/production-contracts.md), [operations](references/production-operations.md), [render/editor handoff](references/production-rendering.md), [pilot/migration](references/production-pilot.md).
 - [Silent video export](references/silent-video.md) covers PNG color checks and movie verification.
 - [Production traceability](references/production-traceability.md): P01–P15; [current validation](references/production-validation.md) and [demonstration index](examples/production-pilot/README.md).
 
