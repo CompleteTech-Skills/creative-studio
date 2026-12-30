@@ -32,7 +32,7 @@ policy, dimensions and selected pass before opening the image. `max_bytes` and
 `memory_bytes` must be integers in `1..2**40`; booleans, floats and nonpositive
 values reject before capture or decoder construction. Standalone EXR inspection
 can verify one depth or normal pass without a combined pass. Full render requests
-still require the combined pass through the canonical settings contract.
+still require the combined pass through the canonical settings contract. For a separate numerical diagnostic across matched combined, depth and normal EXR files, see [Render3D pass consistency](render3d-pass-consistency.md).
 
 The verification result proves decoded image integrity and input identity binding. It cannot prove that a render interpreted a material correctly or that a supplied image actually came from Blender. The supervisor's retained process evidence and the separate real-geometry, shadow, lighting, deformation, camera and color acceptance tests provide that evidence. Likewise, declared color-space/alpha policies are retained as requested metadata; pixel decoding alone cannot prove the scene's color transforms or alpha association. Numerical ranges are evidence, not production artwork approval.
 
