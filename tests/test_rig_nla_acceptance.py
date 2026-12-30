@@ -22,6 +22,24 @@ ROOT = Path(__file__).resolve().parents[1]
 DEMO = ROOT / 'examples' / 'rig-3d' / 'humanoid'
 
 
+def reference_slerp(start, end, weight):
+    """Small test-side SLERP reference, independent of rig_math.slerp."""
+    start = np.asarray(start, dtype=float)
+    end = np.asarray(end, dtype=float)
+    start /= np.linalg.norm(start)
+    end /= np.linalg.norm(end)
+    dot = float(np.dot(start, end))
+    if dot < 0:
+        end = -end
+        dot = -dot
+    dot = float(np.clip(dot, -1., 1.))
+    if dot > .9995:
+        result = start + weight * (end - start)
+        return result / np.linalg.norm(result)
+    angle = np.arccos(dot)
+    return (np.sin((1 - weight) * angle) * start + np.sin(weight * angle) * end) / np.sin(angle)
+
+
 class SampledNlaAcceptanceTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -42,6 +60,30 @@ class SampledNlaAcceptanceTests(unittest.TestCase):
             locomotion = evaluate_animation(rig, walk, time, _validated=True)['pose']
             crouched = evaluate_animation(rig, crouch, time, _validated=True)['pose']
             under = blend_poses(rig, locomotion, crouched, 0.35)
+            root_id = rig.skeleton['root']
+            root_bone = next(bone for bone in rig.skeleton['bones'] if bone['id'] == root_id)
+            root_rest = np.asarray(root_bone['rest']['translation'])
+            walk_root = np.asarray(locomotion['bones'].get(root_id, {}).get('translation', root_rest))
+            crouch_root = np.asarray(crouched['bones'].get(root_id, {}).get('translation', root_rest))
+            expected_root = walk_root * .65 + crouch_root * .35
+            np.testing.assert_allclose(under['bones'][root_id]['translation'], expected_root, atol=1e-7, rtol=0)
+
+            blend_rotations = 0
+            for bone in rig.skeleton['bones']:
+                if not bone['role'].startswith(('thigh.', 'shin.', 'foot.', 'spine.')):
+                    continue
+                bone_id = bone['id']
+                walk_q = locomotion['bones'].get(bone_id, {}).get('rotation', bone['rest']['rotation'])
+                crouch_q = crouched['bones'].get(bone_id, {}).get('rotation', bone['rest']['rotation'])
+                if np.allclose(qmatrix(walk_q), qmatrix(crouch_q), atol=1e-7, rtol=0):
+                    continue
+                expected_q = reference_slerp(walk_q, crouch_q, .35)
+                under_q = under['bones'].get(bone_id, {}).get('rotation', bone['rest']['rotation'])
+                np.testing.assert_allclose(qmatrix(under_q), qmatrix(expected_q), atol=1e-6, rtol=0)
+                self.assertFalse(np.allclose(qmatrix(under_q), qmatrix(walk_q), atol=1e-7, rtol=0))
+                self.assertFalse(np.allclose(qmatrix(under_q), qmatrix(crouch_q), atol=1e-7, rtol=0))
+                blend_rotations += 1
+            self.assertGreater(blend_rotations, 0)
             gesture = evaluate_animation(rig, wave, time, _validated=True)['pose']
             result = deepcopy(under)
             for bone, sampled in gesture['bones'].items():
