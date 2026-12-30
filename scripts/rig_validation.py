@@ -192,9 +192,11 @@ def validate_rig(rig, *, require_animation=False) -> dict:
     return report
 
 
-def test_motion_ranges(rig) -> dict:
+def test_motion_ranges(rig, *, surface_crossings=False, max_surface_pair_tests=100_000,
+                       surface_example_limit=20) -> dict:
     report = _report(rig, 'hatch-3d-motion-range')
     tests = [];max_stretch = 1.;max_displacement = 0.;nonfinite = 0
+    crossing_reports = []
     constraints = rig.manifest['controllers']['constraints']
     for constraint in constraints:
         kind = constraint['type']
@@ -220,11 +222,38 @@ def test_motion_ranges(rig) -> dict:
                 tests.append(dict(constraint=constraint['id'], value=value, finite=True,
                                   max_edge_stretch=stretch, max_vertex_displacement_m=displacement,
                                   newly_degenerate_triangles=sum(m['newly_degenerate_triangles'] for m in metrics)))
+                if surface_crossings:
+                    from rig_surface_crossings import analyze_surface_crossings
+                    crossing_reports.append(analyze_surface_crossings(
+                        rig.geometry.meshes,
+                        {mesh.id: geometry[mesh.id]['positions'] for mesh in rig.geometry.meshes},
+                        rest_positions={mesh.id: mesh.positions for mesh in rig.geometry.meshes},
+                        max_pair_tests=max_surface_pair_tests,
+                        example_limit=surface_example_limit,
+                        pose_id=pose['id']))
             except RigError as exc:
                 nonfinite += 1;tests.append(dict(constraint=constraint['id'], value=value, finite=False, error=exc.report))
     report['metrics'].update(tested_range_poses=len(tests), nonfinite_poses=nonfinite,
                               max_edge_stretch=max_stretch, max_vertex_displacement_m=max_displacement)
     _check(report, 'range-finiteness', nonfinite == 0, 'Real geometry was evaluated at the declared representative joint limits.', nonfinite)
     _check(report, 'stretch-review', True, 'Extreme range stretching requires visual review; it is measured, not hidden.', max_stretch, warning=max_stretch > 2.)
+    if surface_crossings:
+        complete = bool(crossing_reports) and all(row['coverage']['complete'] for row in crossing_reports)
+        totals = {key: sum(row[group]['count'] for row in crossing_reports)
+                  for key, group in (('rest_crossings', 'rest'), ('posed_crossings', 'posed'),
+                                     ('introduced_crossings', 'introduced'))}
+        ambiguous = sum(row['coverage']['ambiguous_pairs'] for row in crossing_reports)
+        degenerate = sum(row['coverage']['degenerate_faces'] for row in crossing_reports)
+        exhausted = any(row['coverage']['budget_exhausted'] for row in crossing_reports)
+        diagnostic = dict(poses=crossing_reports, coverage=dict(complete=complete,
+                          ambiguous_pairs=ambiguous, degenerate_faces=degenerate,
+                          budget_exhausted=exhausted), **totals,
+                          scope='bounded proper triangle crossings only; not general collision clearance')
+        report['checks'][-1] = dict(name='surface-intersections',
+                                    status='passed' if complete and not totals['posed_crossings'] else 'warning',
+                                    message=('Bounded crossing checks found no proper crossings.' if complete and not totals['posed_crossings']
+                                             else 'Crossings were found or diagnostic coverage is incomplete; this is not a collision-clearance result.'),
+                                    value=diagnostic)
+        return dict(report=report, poses=tests, surface_crossings=diagnostic)
     _check(report, 'surface-intersections', False, 'Robust arbitrary mesh self-intersection analysis is unavailable in the bounded core.', unavailable=True)
     return dict(report=report, poses=tests)
