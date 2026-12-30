@@ -121,6 +121,17 @@ class MidiSynthVoiceTest(unittest.TestCase):
         self.assertTrue(np.isfinite(samples).all())
         self.assertLessEqual(float(np.max(np.abs(samples))), 1.0)
 
+    def test_fm_above_guard_carrier_disables_modulation(self):
+        settings = {'modulator_ratio': 1, 'modulation_index': 2}
+        modulated, _ = render_voice(
+            patch('two_op_fm', settings=settings), 106, 127, 8000, 0, 2000,
+        )
+        unmodulated, _ = render_voice(
+            patch('two_op_fm', settings={**settings, 'modulation_index': 0}),
+            106, 127, 8000, 0, 2000,
+        )
+        np.testing.assert_allclose(modulated, unmodulated, atol=1e-12, rtol=0)
+
     def test_rejects_invalid_rates_and_excessive_allocations(self):
         spec = patch(settings={'partials': [{'ratio': 1, 'level': 1.0}]})
         for rate in (0, -1, 12345, 44100.5, True):

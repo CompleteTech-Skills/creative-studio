@@ -45,10 +45,12 @@ def render_voice(patch, pitch, velocity, sample_rate, start_sample, count, *,
     blocks, pass the returned phase to the next call and advance start_sample
     by count. A block is limited to ten million samples before allocation.
 
-    FM uses a bounded instantaneous-frequency strategy: its modulation index is
-    capped so the greatest instantaneous frequency (carrier plus index times
-    modulator frequency) stays below 45% of the sample rate. This intentionally
-    softens extreme patches and leaves a guard band for sidebands.
+    FM uses a bounded modulation strategy: its index is capped so the modulation
+    contribution (index times modulator frequency) fits below a carrier ceiling
+    of 45% of the sample rate. This intentionally softens extreme patches and
+    leaves a guard band for sidebands. If the carrier itself is above that
+    ceiling, the modulation index is zero and the output is an unmodulated
+    carrier; the carrier frequency is not clamped.
     """
     if not isinstance(patch, dict) or patch.get('engine') not in ('additive', 'two_op_fm'):
         raise ValueError('patch engine must be additive or two_op_fm')
