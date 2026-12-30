@@ -51,6 +51,25 @@ class MidiSynthPercussionTest(unittest.TestCase):
                 peak = frequency[fundamental][int(np.argmax(spectrum[fundamental]))]
                 self.assertLessEqual(abs(peak - expected), 1.1)
 
+    def test_pluck_loop_phase_tunes_pitches_above_quarter_sample_rate(self):
+        rate = 16000
+        brightness = .5
+        older_weight = .5 - .5 * brightness
+        for pitch in (108, 112):
+            with self.subTest(pitch=pitch):
+                voice = synth.PluckedString(pluck_patch(brightness=brightness), pitch, rate)
+                frequency = midi_contracts.note_frequency_hz(pitch, 440)
+                omega = 2 * math.pi * frequency / rate
+                delay = voice._delay
+                whole = math.floor(delay)
+                fraction = delay - whole
+                tap_real = (1 - fraction) + fraction * math.cos(omega)
+                tap_imag = -fraction * math.sin(omega)
+                interpolation_lag = omega * whole - math.atan2(tap_imag, tap_real)
+                filter_lag = math.atan2(older_weight * math.sin(omega),
+                                        (1 - older_weight) + older_weight * math.cos(omega))
+                self.assertAlmostEqual(interpolation_lag + filter_lag, 2 * math.pi, places=10)
+
     def test_pluck_ring_time_controls_decay(self):
         rate = 8000
         samples = np.asarray(synth.render_pluck(pluck_patch(ring_s=.2), 57, rate, rate), dtype=float)

@@ -31,7 +31,26 @@ class PluckedString:
         omega = 2 * math.pi * frequency / sample_rate
         phase_lag = math.atan2(older_weight * math.sin(omega),
                                (1 - older_weight) + older_weight * math.cos(omega))
-        delay = sample_rate / frequency - phase_lag / omega
+        period = sample_rate / frequency
+
+        # Linear interpolation has its own phase lag, which depends on the
+        # fractional delay. Solve for a delay that includes both loop stages.
+        def loop_phase_lag(delay):
+            whole = math.floor(delay)
+            fraction = delay - whole
+            tap_real = (1 - fraction) + fraction * math.cos(omega)
+            tap_imag = -fraction * math.sin(omega)
+            interpolation_lag = omega * whole - math.atan2(tap_imag, tap_real)
+            return interpolation_lag + phase_lag
+
+        low, high = max(0.0, period - 2), period
+        for _ in range(60):
+            middle = (low + high) / 2
+            if loop_phase_lag(middle) < 2 * math.pi:
+                low = middle
+            else:
+                high = middle
+        delay = (low + high) / 2
         if not math.isfinite(delay) or delay < 2 or delay > MAX_DELAY_SAMPLES:
             raise ValueError('string delay is outside the supported range')
         self._delay = delay
@@ -52,7 +71,7 @@ class PluckedString:
         result = []
         size = len(self._buffer)
         for _ in range(count):
-            # Linear interpolation at the fractional-period tap corrects tuning.
+            # Linear interpolation realizes the fractional-period tap.
             tap = (self._position - self._delay) % size
             left = math.floor(tap)
             fraction = tap - left
