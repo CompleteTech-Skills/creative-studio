@@ -72,6 +72,25 @@ class PreparedWorkspaceRecoveryTests(unittest.TestCase):
         finally:
             next_workspace.close()
 
+    def test_unavailable_collector_skips_reclaim_and_preserves_occupant(self):
+        lock = self.parent / (recovery._COLLECTOR + '-' + str(os.getuid()))
+        lock.write_text('occupied')
+        lock.chmod(0o666)
+        for failure in ('unsafe', 'permission'):
+            with self.subTest(failure=failure):
+                original = recovery._marker
+                def marker(pfd, name, create=False):
+                    if failure == 'permission' and name == lock.name:
+                        raise PermissionError('foreign collector')
+                    return original(pfd, name, create)
+                with patch.object(recovery, '_marker', side_effect=marker), \
+                     patch.object(recovery, '_reclaim') as reclaim:
+                    workspace = recovery.reserve(self.parent, prefix=self.prefix)
+                    self.assertTrue(workspace.path.is_dir())
+                    workspace.close()
+                    reclaim.assert_not_called()
+                self.assertEqual(lock.read_text(), 'occupied')
+
     def test_missing_marker_and_symlink_entries_are_untouched(self):
         missing = self.parent / (self.prefix + 'missing-marker')
         missing.mkdir()

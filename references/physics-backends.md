@@ -219,7 +219,9 @@ through preparation, ownership transfer, idle time, simulation and cleanup. A
 later allocation scans only the same temporary parent and reclaims a directory
 when its lock can be acquired and its private marker confirms the current user
 and directory identity. Missing or ambiguous markers, links and substituted
-directories are left untouched. The lock metadata is stored beside the workspace,
+directories are left untouched. If the shared collector lock is unsafe or
+unavailable, allocation continues without reclaiming on that call. The lock
+metadata is stored beside the workspace,
 outside solver inputs and outputs. This recovery applies only to prepared
 workspaces; destination-side publication staging and worker termination behavior
 are unchanged.

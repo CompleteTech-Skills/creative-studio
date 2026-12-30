@@ -1407,8 +1407,9 @@ class BlenderBackend:
         self.estimate_resources(world, source_bytes=source_bytes)
         identity = self._discover()
         with ExitStack() as unprepared:
-            workspace = reserve(prefix='hatch-physics-prepared-')
-            unprepared.callback(workspace.close)
+            with defer_termination():
+                workspace = reserve(prefix='hatch-physics-prepared-')
+                unprepared.callback(workspace.close)
             root = workspace.path
             inputs = root / 'inputs'
             inputs.mkdir(mode=0o700)

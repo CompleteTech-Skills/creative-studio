@@ -138,9 +138,15 @@ def reserve(parent=None, prefix='hatch-physics-prepared-'):
     parent = Path(parent or tempfile.gettempdir()).absolute()
     pfd = _parent(parent); collector = fd = None; name = prefix + secrets.token_hex(12); made = False
     try:
-        collector = _collector(pfd)
-        fcntl.flock(collector, fcntl.LOCK_EX)
-        _reclaim(pfd, prefix, fcntl)
+        try:
+            collector = _collector(pfd)
+            fcntl.flock(collector, fcntl.LOCK_EX)
+        except OSError:
+            if collector is not None:
+                os.close(collector)
+                collector = None
+        if collector is not None:
+            _reclaim(pfd, prefix, fcntl)
         os.mkdir(name, 0o700, dir_fd=pfd); made = True
         directory = os.stat(name, dir_fd=pfd, follow_symlinks=False)
         marker_name = name + _SUFFIX
