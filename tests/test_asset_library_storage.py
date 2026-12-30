@@ -1028,5 +1028,81 @@ class PathFreeFailureTests(unittest.TestCase):
             self.assert_path_free('LIBRARY_SYMLINK', lambda: read_source_bytes(link / 'asset.glb'), asset='asset.glb')
 
 
+class QuotaBreakdownTests(unittest.TestCase):
+    """Quota views and admission share the durable record inventory."""
+
+    def setUp(self):
+        fixture = foundation_fixture.AssetLibraryTests()
+        fixture.setUp()
+        self.addCleanup(fixture.doCleanups)
+        self.fixture = fixture
+        self.library = fixture.library
+        self.root = fixture.root
+
+    def register(self):
+        return self.fixture.register()
+
+    def test_duplicate_payloads_and_reachability_are_reported_separately(self):
+        first = self.register()
+        initial = self.library.storage_status()
+        self.assertEqual(initial['payload_bytes'], initial['bytes'])
+        self.assertEqual(initial['unreachable_bytes'], 0)
+        exact_payloads = {hashlib.sha256(path.read_bytes()).hexdigest(): path.read_bytes()
+                          for path in self.fixture.sources.values()}
+        with self.library._connect() as db:
+            self.library._begin_writer(db)
+            self.library.storage.append(
+                dict(schema_version=1, kind='version', value=self.fixture.manifest), exact_payloads)
+        retried = self.library.storage_status()
+        self.assertEqual(retried['payload_bytes'], initial['payload_bytes'])
+        self.assertEqual(retried['record_count'], initial['record_count'])
+        self.assertEqual(retried['record_bytes'], initial['record_bytes'])
+
+        duplicate_identity = deepcopy(self.fixture.manifest)
+        duplicate_identity['identity']['id'] = 'another-triangle'
+        second = self.library.register(seal(duplicate_identity), self.fixture.sources)
+        self.assertNotEqual(first['id'], second['id'])
+        duplicate = self.library.storage_status()
+        self.assertEqual(duplicate['payload_bytes'], initial['payload_bytes'])
+        self.assertEqual(duplicate['record_count'], initial['record_count'] + 1)
+        self.assertGreater(duplicate['record_bytes'], initial['record_bytes'])
+
+        orphan = b'orphan payload for quota accounting'
+        digest = hashlib.sha256(orphan).hexdigest()
+        self.library.storage._publish(self.library.storage.root / 'blobs', digest, orphan)
+        with_orphan = self.library.storage_status()
+        self.assertEqual(with_orphan['payload_bytes'], duplicate['payload_bytes'])
+        self.assertEqual(with_orphan['unreachable_bytes'], len(orphan))
+
+    def test_annotation_and_event_records_consume_record_quota(self):
+        self.register()
+        start = self.library.storage_status()
+        reference = self.library.list_references()[0]
+        self.library.update_annotations(reference, expected_revision=0, tags=['growing'], favorite=False, note='growth')
+        annotated = self.library.storage_status()
+        self.assertEqual(annotated['record_count'], start['record_count'] + 1)
+        self.assertGreater(annotated['record_bytes'], start['record_bytes'])
+        event = self.library.append_event('quota', expected_revision=0, document={'kind': 'import'})
+        after_event = self.library.storage_status()
+        self.assertEqual(event['revision'], 1)
+        self.assertEqual(after_event['record_count'], annotated['record_count'] + 1)
+        self.assertGreater(after_event['record_bytes'], annotated['record_bytes'])
+        self.assertEqual(after_event['payload_bytes'], start['payload_bytes'])
+
+    def test_recovery_at_record_limit_and_refusal_precedes_blob_publication(self):
+        import asset_library_storage
+        self.register()
+        status = self.library.storage_status()
+        with patch.object(asset_library_storage, 'MAX_RECORDS', status['record_count']):
+            self.library.recover()
+            fresh = b'not published when its commit cannot fit'
+            digest = hashlib.sha256(fresh).hexdigest()
+            record = dict(schema_version=1, kind='test-quota', value={'nonce': 'new'})
+            with self.assertRaises(RigError) as raised:
+                self.library.storage.append(record, {digest: fresh})
+            self.assertEqual(raised.exception.report['code'], 'LIBRARY_DURABILITY')
+            self.assertFalse((self.library.storage.root / 'blobs' / digest).exists())
+
+
 if __name__ == '__main__':
     unittest.main()
