@@ -1,0 +1,11 @@
+{
+  "points": [
+    {
+      "i": 0,
+      "point": "The branch conflicts with main.",
+      "done": "Merged main in commit e71206124. Resolved scripts/test_rig_gate.py by keeping both the PR's robotics acceptance test and main's lens oracle test in schema-math. The robotics acceptance test and the full schema-math gate pass."
+    }
+  ],
+  "tests": "In repo/, using Python 3.12.3 from ~/sessions/9/venv: `python -m unittest discover -s tests -p 'test_rig_robotics_sim_bridge_acceptance.py' -v` passed (1 test); `python scripts/test_rig_gate.py schema-math` passed (586 tests, 2 skipped: Windows junction and explicit Blender optical acceptance). After merging main, compiled and scanned all 27 Python files changed by this PR or main; compilation passed and no duplicate imports, functions, classes, or test methods were found. Initial `python3 -m venv` setup failed because ensurepip was unavailable; created the same isolated environment with uv and installed requirements-rig-test.txt. No other test failures or unrun tests in the affected gate.",
+  "left": []
+}
